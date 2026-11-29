@@ -12,6 +12,8 @@
 //! and account for their own regions without interfering with one another.
 
 #[cfg(any(test, feature = "test-host"))]
+use core::marker::PhantomData;
+#[cfg(any(test, feature = "test-host"))]
 use std::cell::Cell;
 use std::sync::OnceLock;
 
@@ -24,7 +26,7 @@ use std::sync::OnceLock;
 /// anonymous region ID from [`Host::alloc_region`] to [`crate::Platform::map`]
 /// MUST fail with [`crate::PlatformError::InvalidArgument`]; shareable backing
 /// regions from [`Host::alloc_backing`] and read-only file-backed regions from
-/// [`Host::map_readonly_private`] (when mapped read-only/exec) are accepted.
+/// [`Host::map_readonly_private`] (or registered read-only sources) are accepted.
 ///
 /// Plain integer data (never a table handle) so `rvisor-kernel-core` stays
 /// below `rvisor-kernel-table`.
@@ -102,8 +104,10 @@ pub trait Host: Send + Sync + 'static {
 
     /// Map `len` bytes at `offset` from read-only source `source_id` privately
     /// (copy-on-write in the warden) while remaining backed by the registered
-    /// read-only source fd so [`crate::Platform::map`] may map it read-only/exec
-    /// into guest address spaces (rejecting writable `Platform::map` requests).
+    /// read-only source fd so [`crate::Platform::map`] may map it without ever
+    /// modifying the underlying file (stub-process backends map it `MAP_PRIVATE`;
+    /// hypervisor backends without per-mapping private CoW may reject writable
+    /// mappings of read-only file sources).
     fn map_readonly_private(
         &self,
         source_id: u64,
@@ -163,24 +167,35 @@ thread_local! {
 }
 
 /// RAII guard restoring the previous thread-local scoped [`Host`] on drop.
+///
+/// Intentionally `!Send` and `!Sync` so it must be dropped on the same thread
+/// that called [`enter_scoped_host`]. Nested guards must be dropped in LIFO order.
 #[cfg(any(test, feature = "test-host"))]
+#[must_use = "ScopedHostGuard restores the previous Host immediately when dropped"]
 pub struct ScopedHostGuard {
     prev: Option<&'static dyn Host>,
+    _not_send: PhantomData<*const ()>,
 }
 
 #[cfg(any(test, feature = "test-host"))]
 impl Drop for ScopedHostGuard {
     fn drop(&mut self) {
-        SCOPED_HOST.with(|slot| slot.set(self.prev));
+        let _ = SCOPED_HOST.try_with(|slot| slot.set(self.prev));
     }
 }
 
 /// Install a thread-local scoped [`Host`] override consulted before the process-wide
 /// singleton on the current thread. Restores the previous override when dropped.
+///
+/// Nested guards must be dropped in LIFO order on the installing thread.
 #[cfg(any(test, feature = "test-host"))]
+#[must_use = "ScopedHostGuard restores the previous Host immediately when dropped"]
 pub fn enter_scoped_host(instance: &'static dyn Host) -> ScopedHostGuard {
     let prev = SCOPED_HOST.with(|slot| slot.replace(Some(instance)));
-    ScopedHostGuard { prev }
+    ScopedHostGuard {
+        prev,
+        _not_send: PhantomData,
+    }
 }
 
 /// Execute `f` with `instance` installed as the thread-local scoped [`Host`] override.
@@ -199,7 +214,7 @@ pub fn init_host(instance: &'static dyn Host) -> Result<(), HostInitError> {
 /// thread-local test override before the process-wide singleton).
 pub fn try_host() -> Option<&'static dyn Host> {
     #[cfg(any(test, feature = "test-host"))]
-    if let Some(scoped) = SCOPED_HOST.with(Cell::get) {
+    if let Some(scoped) = SCOPED_HOST.try_with(Cell::get).ok().flatten() {
         return Some(scoped);
     }
     HOST_INSTANCE.get().copied()
@@ -291,6 +306,16 @@ mod tests {
             with_scoped_host(&INNER, || {
                 assert_eq!(host().monotonic_nanos(), 200);
             });
+            assert_eq!(host().monotonic_nanos(), 100);
+
+            // Unwinding past `with_scoped_host` must restore the outer override.
+            let panicked = std::panic::catch_unwind(|| {
+                with_scoped_host(&INNER, || {
+                    assert_eq!(host().monotonic_nanos(), 200);
+                    panic!("deliberate unwind test");
+                });
+            });
+            assert!(panicked.is_err());
             assert_eq!(host().monotonic_nanos(), 100);
         });
         assert!(try_host().is_none());

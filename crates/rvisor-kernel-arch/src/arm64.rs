@@ -1,13 +1,28 @@
 //! arm64 (`aarch64`) Linux architecture definitions.
 //!
-//! Step 0 defines the contract types (`Regs`, `GeneralRegs`, `FpState`,
-//! `UserPtRegs`, verified Linux arm64 syscall numbers, and the Rule H2
-//! [`ARM64_LAYOUT`]). Package A1 builds out signal-frame construction/parsing
-//! with FP records, ELF/auxv stack setup, and the signal-return trampoline bytes.
+//! Defines the arm64 register containers (`Regs`, `GeneralRegs`, `FpState`,
+//! `UserPtRegs`), `CpuFeatures`, verified Linux arm64 syscall numbers, the Rule H2
+//! [`ARM64_LAYOUT`], the fixed signal-return trampoline (`trampoline`), and
+//! Linux 6.12 `rt_sigframe` build/parse helpers (`signal`).
 
 use crate::layout::{AddressRange, AddressSpaceLayout};
 use crate::{Arch, ArchKind, FpStateLayout};
 use rvisor_kernel_abi::elf::EM_AARCH64;
+
+pub mod signal;
+pub mod trampoline;
+
+pub use signal::{
+    FPSIMD_CONTEXT_SIZE, FPSIMD_MAGIC, RT_SIGFRAME_ALIGN, RT_SIGFRAME_INFO_OFFSET,
+    RT_SIGFRAME_SIZE, RT_SIGFRAME_UC_OFFSET, SIGCONTEXT_SIZE, SIGINFO_SIZE, UC_MCONTEXT_OFFSET,
+    UCONTEXT_SIZE, build_rt_sigframe, build_rt_sigframe_into, parse_rt_sigframe,
+    parse_rt_sigframe_at, parse_ucontext, restore_rt_sigframe, sanitize_user_pstate,
+    validate_frame_addr, validate_user_pstate,
+};
+pub use trampoline::{
+    MOV_X8_RT_SIGRETURN_INSN, SIGRETURN_TRAMPOLINE_BYTES, SIGRETURN_TRAMPOLINE_INSNS,
+    SIGRETURN_TRAMPOLINE_LEN, SIGRETURN_TRAMPOLINE_OFFSET, SVC_0_INSN, sigreturn_trampoline_page,
+};
 
 /// Guest page size on arm64 (4 KiB).
 pub const PAGE_SIZE: u64 = 4096;
@@ -23,7 +38,7 @@ pub const RED_ZONE_SIZE: u64 = 0;
 
 /// Machine code bytes mapped at `ARM64_LAYOUT.sigreturn_trampoline_addr`:
 /// `mov x8, #139` (`0xd2801168`); `svc #0` (`0xd4000001`).
-pub const SIGRETURN_TRAMPOLINE: &[u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+pub const SIGRETURN_TRAMPOLINE: &[u8] = &trampoline::SIGRETURN_TRAMPOLINE_BYTES;
 
 /// Feature mask bit indicating standard 528-byte AArch64 FPSIMD/NEON state.
 pub const FP_FEATURE_FPSIMD: u64 = 1 << 0;
@@ -56,11 +71,64 @@ pub struct CpuFeatures {
 }
 
 impl CpuFeatures {
+    /// Compare 16 4-bit unsigned ARMv8 ID register fields (`self_nib >= base_nib`).
+    ///
+    /// A zero `baseline` register imposes no constraint (permissive default for
+    /// unpopulated feature descriptors).
+    const fn unsigned_id_reg_superset(host: u64, baseline: u64) -> bool {
+        if baseline == 0 {
+            return true;
+        }
+        let mut shift = 0u32;
+        while shift < 64 {
+            let h = (host >> shift) & 0xF;
+            let b = (baseline >> shift) & 0xF;
+            if h < b {
+                return false;
+            }
+            shift += 4;
+        }
+        true
+    }
+
+    /// Compare `ID_AA64PFR0_EL1` 4-bit fields, handling signed fields `FP` (`[19:16]`)
+    /// and `AdvSIMD` (`[23:20]`) where `0xF` (`-1`) means absent while `0x0..=0x7`
+    /// encode ascending implemented versions (`0xF < 0x0 < 0x1 < ...`).
+    const fn pfr0_superset(host: u64, baseline: u64) -> bool {
+        if baseline == 0 {
+            return true;
+        }
+        let mut shift = 0u32;
+        while shift < 64 {
+            let h = ((host >> shift) & 0xF) as u8;
+            let b = ((baseline >> shift) & 0xF) as u8;
+            if shift == 16 || shift == 20 {
+                // Signed 4-bit nibble: sign-extend 4-bit two's complement to i8 (`0xF => -1`).
+                let hs = ((h << 4) as i8) >> 4;
+                let bs = ((b << 4) as i8) >> 4;
+                if hs < bs {
+                    return false;
+                }
+            } else if h < b {
+                return false;
+            }
+            shift += 4;
+        }
+        true
+    }
+
     /// Returns `true` if a host exposing `self` can safely run or restore a guest
-    /// expecting `baseline` feature bits and matching cache-line geometry (when non-zero).
+    /// expecting `baseline` feature bits, `ID_AA64*` nibble capabilities, and matching
+    /// cache-line geometry (when non-zero).
     pub const fn is_superset_of(&self, baseline: &Self) -> bool {
         (self.hwcap & baseline.hwcap) == baseline.hwcap
             && (self.hwcap2 & baseline.hwcap2) == baseline.hwcap2
+            && Self::unsigned_id_reg_superset(self.id_aa64isar0, baseline.id_aa64isar0)
+            && Self::unsigned_id_reg_superset(self.id_aa64isar1, baseline.id_aa64isar1)
+            && Self::pfr0_superset(self.id_aa64pfr0, baseline.id_aa64pfr0)
+            && Self::unsigned_id_reg_superset(self.id_aa64pfr1, baseline.id_aa64pfr1)
+            && Self::unsigned_id_reg_superset(self.id_aa64mmfr0, baseline.id_aa64mmfr0)
+            && Self::unsigned_id_reg_superset(self.id_aa64mmfr1, baseline.id_aa64mmfr1)
             && (baseline.dczid_el0 == 0 || self.dczid_el0 == baseline.dczid_el0)
             && (baseline.ctr_el0 == 0 || self.ctr_el0 == baseline.ctr_el0)
     }
@@ -75,13 +143,16 @@ pub mod pstate {
     pub const I_BIT: u64 = 0x0000_0080;
     pub const A_BIT: u64 = 0x0000_0100;
     pub const D_BIT: u64 = 0x0000_0200;
-    /// Speculative Store Bypass Safe (ARMv8.5-A+, live in EL0t PSTATE on Apple Silicon / Neoverse).
+    pub const DAIF_MASK: u64 = F_BIT | I_BIT | A_BIT | D_BIT;
+    /// Speculative Store Bypass Safe (`SSBS`, ARMv8.5-A+) user-accessible flag.
     pub const SSBS_BIT: u64 = 0x0000_1000;
-    /// Software Step bit (MDSCR/PSTATE.SS, bit 21).
+    /// Privileged Software Step (`DBG_SPSR_SS`, bit 21); must not be forged by EL0.
     pub const SS_BIT: u64 = 0x0020_0000;
     pub const NZCV_MASK: u64 = 0xF000_0000;
     /// Architectural RES0 bits in `SPSR_EL1` for AArch64 user mode.
     pub const RES0_MASK: u64 = 0xFFFF_FFFF_0CDF_E020;
+    /// Bits forbidden in EL0t AArch64 user-mode `PSTATE` during `rt_sigreturn`.
+    pub const FORBIDDEN_MASK: u64 = MODE_MASK | MODE32_BIT | DAIF_MASK | SS_BIT | RES0_MASK;
 }
 
 /// Linux `NT_*` ptrace regset identifiers on arm64 (`uapi/linux/elf.h`).
@@ -128,8 +199,8 @@ pub struct UserPtRegs {
 /// arm64 general-purpose registers plus EL0 thread pointer (`TPIDR_EL0`) and saved `orig_x0`.
 ///
 /// Passed across `Platform::run` (288 bytes, zero implicit padding). Floating-point /
-/// NEON state ([`FpState`]) is stored separately in its own buffer/column rather than
-/// copied by value on every trap.
+/// NEON state ([`FpState`]) is stored separately and transferred via
+/// `Platform::get_fp_state` / `Platform::set_fp_state` rather than copied on every trap.
 ///
 /// On arm64 the thread pointer is a user-writable system register carried as
 /// per-task state (`NT_ARM_TLS` under ptrace). `orig_x0` preserves the first
@@ -164,6 +235,44 @@ pub struct FpState {
     pub _reserved: [u32; 2],
 }
 
+impl FpState {
+    /// Exact byte size of `struct user_fpsimd_state` (528 bytes).
+    pub const SIZE: usize = 528;
+
+    /// Serialize into its exact 528-byte little-endian `user_fpsimd_state` image.
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        for (i, vreg) in self.vregs.iter().enumerate() {
+            let off = i * 16;
+            out[off..off + 8].copy_from_slice(&vreg[0].to_le_bytes());
+            out[off + 8..off + 16].copy_from_slice(&vreg[1].to_le_bytes());
+        }
+        out[512..516].copy_from_slice(&self.fpsr.to_le_bytes());
+        out[516..520].copy_from_slice(&self.fpcr.to_le_bytes());
+        out[520..524].copy_from_slice(&self._reserved[0].to_le_bytes());
+        out[524..528].copy_from_slice(&self._reserved[1].to_le_bytes());
+        out
+    }
+
+    /// Deserialize from its exact 528-byte little-endian `user_fpsimd_state` image.
+    pub fn from_le_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+        let mut vregs = [[0u64; 2]; 32];
+        for (i, slot) in vregs.iter_mut().enumerate() {
+            let off = i * 16;
+            slot[0] = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            slot[1] = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+        }
+        let fpsr = u32::from_le_bytes(bytes[512..516].try_into().unwrap());
+        let fpcr = u32::from_le_bytes(bytes[516..520].try_into().unwrap());
+        Self {
+            vregs,
+            fpsr,
+            fpcr,
+            _reserved: [0; 2],
+        }
+    }
+}
+
 impl Regs {
     /// Snapshot `x0` into `orig_x0` upon syscall entry for potential restart.
     pub fn save_orig_x0(&mut self) {
@@ -189,13 +298,13 @@ pub struct Arm64;
 
 impl Arch for Arm64 {
     const KIND: ArchKind = ArchKind::Arm64;
+    const PLATFORM_NAME: &'static str = PLATFORM_NAME;
     const ELF_MACHINE: u16 = EM_AARCH64;
     const PAGE_SIZE: u64 = PAGE_SIZE;
     const SYSCALL_INSN_LEN: u64 = SYSCALL_INSN_LEN;
-    const LAYOUT: AddressSpaceLayout = ARM64_LAYOUT;
-    const PLATFORM_NAME: &'static str = PLATFORM_NAME;
-    const SIGRETURN_TRAMPOLINE: &'static [u8] = SIGRETURN_TRAMPOLINE;
     const RED_ZONE_SIZE: u64 = RED_ZONE_SIZE;
+    const SIGRETURN_TRAMPOLINE: &'static [u8] = &trampoline::SIGRETURN_TRAMPOLINE_BYTES;
+    const LAYOUT: AddressSpaceLayout = ARM64_LAYOUT;
     const DEFAULT_FP_LAYOUT: FpStateLayout = DEFAULT_FP_LAYOUT;
 
     type Regs = Regs;
@@ -208,10 +317,6 @@ impl Arch for Arm64 {
         regs.pt.sp = sp;
         regs.pt.pstate = pstate::MODE_EL0T;
         regs
-    }
-
-    fn init_fp_state() -> Self::FpState {
-        FpState::default()
     }
 
     fn syscall_nr(regs: &Self::Regs) -> u64 {
@@ -237,6 +342,18 @@ impl Arch for Arm64 {
         regs.pt.x[0] = value;
     }
 
+    fn save_syscall_restart_state(regs: &mut Self::Regs) {
+        regs.save_orig_x0();
+    }
+
+    fn prepare_syscall_restart(regs: &mut Self::Regs) {
+        regs.prepare_syscall_restart();
+    }
+
+    fn prepare_restart_syscall_block(regs: &mut Self::Regs) {
+        regs.prepare_restart_syscall_block();
+    }
+
     fn ip(regs: &Self::Regs) -> u64 {
         regs.pt.pc
     }
@@ -259,18 +376,6 @@ impl Arch for Arm64 {
 
     fn set_tls(regs: &mut Self::Regs, value: u64) {
         regs.tpidr_el0 = value;
-    }
-
-    fn save_syscall_restart_state(regs: &mut Self::Regs) {
-        regs.save_orig_x0();
-    }
-
-    fn prepare_syscall_restart(regs: &mut Self::Regs) {
-        regs.prepare_syscall_restart();
-    }
-
-    fn prepare_restart_syscall_block(regs: &mut Self::Regs) {
-        regs.prepare_restart_syscall_block();
     }
 }
 
@@ -351,4 +456,43 @@ pub mod syscall {
     pub const SYS_GETRANDOM: u64 = 278;
     pub const SYS_RSEQ: u64 = 293;
     pub const SYS_CLONE3: u64 = 435;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arm64_cpu_features_is_superset_checks_id_regs_and_signed_pfr0() {
+        let base = CpuFeatures {
+            hwcap: 0x3,
+            hwcap2: 0x1,
+            id_aa64isar0: 0x0010_0020,
+            id_aa64isar1: 0x0000_0001,
+            // FP=0x0 (present), AdvSIMD=0x1 (FP16), EL0=0x1
+            id_aa64pfr0: (0x1 << 20) | 0x1,
+            id_aa64pfr1: 0x1,
+            id_aa64mmfr0: 0x2,
+            id_aa64mmfr1: 0x1,
+            dczid_el0: 4,
+            ctr_el0: 0x8444_c004,
+        };
+        assert!(base.is_superset_of(&base));
+
+        // Lower nibble in id_aa64isar0 must fail.
+        let mut weaker = base;
+        weaker.id_aa64isar0 = 0x0010_0010;
+        assert!(!weaker.is_superset_of(&base));
+
+        // Higher nibble in id_aa64isar0 succeeds.
+        let mut stronger = base;
+        stronger.id_aa64isar0 = 0x0020_0020;
+        assert!(stronger.is_superset_of(&base));
+
+        // Signed FP nibble: 0xF (absent) is strictly LESS than 0x0 (present).
+        let mut no_fp = base;
+        no_fp.id_aa64pfr0 = (0x1 << 20) | (0xF << 16) | 0x1;
+        assert!(!no_fp.is_superset_of(&base));
+        assert!(base.is_superset_of(&no_fp));
+    }
 }

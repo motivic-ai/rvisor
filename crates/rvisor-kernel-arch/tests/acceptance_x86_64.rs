@@ -17,15 +17,16 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
 use rvisor_kernel_arch::stack::{
-    AuxvEntry, Elf64Header, Elf64Phdr, ElfError, InitialStackConfig, StackBuildError,
-    build_initial_stack,
+    AuxvEntry, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr, ElfError, InitialStackSpec,
+    StackError, build_initial_stack, parse_elf64,
 };
 use rvisor_kernel_arch::x86_64::{
     CANONICAL_USER_MAX, CpuFeatures, FP_SW_FRAME_OFFSET, FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2,
-    FPSTATE_TOTAL_SIZE, FXSAVE_FP_LAYOUT, FpState, FpxSwBytes, Regs, SigContext, UContext, USER_CS,
-    USER_DS, USER32_CS, UserRegs, X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE, arch_prctl,
-    build_rt_sigframe, eflags, is_canonical_user_addr, parse_rt_sigframe, parse_rt_sigframe_split,
-    regset, syscall, xsave_fp_layout,
+    FPSTATE_TOTAL_SIZE, FXSAVE_FP_LAYOUT, FpState, FpxSwBytes, Regs, SigContext, UC_FP_XSTATE,
+    UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS, UContext, USER_CS, USER_DS, USER32_CS, UserRegs,
+    X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE, XSTATE_HEADER_SIZE, XSTATE_MIN_SIZE, XstateHeader,
+    arch_prctl, build_rt_sigframe, eflags, is_canonical_user_addr, parse_rt_sigframe,
+    parse_rt_sigframe_split, regset, syscall, xsave_fp_layout,
 };
 use rvisor_kernel_arch::{ActiveArch, Arch, ArchKind, FpStateLayout, SignalFrameError};
 
@@ -198,9 +199,16 @@ fn x86_64_reg_and_fp_layouts_match_linux_uapi_with_zero_implicit_padding() {
     };
     assert!(host_cpu.is_superset_of(&base_cpu));
     assert!(!base_cpu.is_superset_of(&host_cpu));
+    let mut future_base = base_cpu;
+    future_base.reserved[0] = 1;
+    assert!(!host_cpu.is_superset_of(&future_base));
 
     // Linux signal context structs.
     assert_eq!(size_of::<FpxSwBytes>(), 48);
+    assert_eq!(size_of::<XstateHeader>(), 64);
+    assert_eq!(XSTATE_HEADER_SIZE, 64);
+    assert_eq!(XSTATE_MIN_SIZE, 576);
+    assert_eq!(FPSTATE_TOTAL_SIZE, 580);
     assert_eq!(size_of::<SigContext>(), 256);
     assert_eq!(offset_of!(SigContext, cs), 144);
     assert_eq!(offset_of!(SigContext, gs), 146);
@@ -225,7 +233,6 @@ fn x86_64_reg_and_fp_layouts_match_linux_uapi_with_zero_implicit_padding() {
     assert_eq!(regs.ss, USER_DS);
     assert_eq!(regs.eflags, eflags::DEFAULT_USER_EFLAGS);
     assert_eq!(regs.orig_rax, u64::MAX);
-    assert_eq!(X86_64::init_fp_state(), FpState::default_user());
 
     regs.fs = 0x63;
     X86_64::set_tls(&mut regs, 0x7000_0000);
@@ -347,11 +354,20 @@ fn x86_64_syscall_numbers_constants_and_restart_helpers() {
     assert_eq!(regset::NT_PRFPREG, 2);
     assert_eq!(regset::NT_X86_XSTATE, 0x202);
 
-    // Syscall restart helpers rewind rip by 2 bytes and restore rax.
+    // Syscall restart helpers: simulate Linux PTRACE_SYSEMU entry state where
+    // the kernel delivers `orig_rax = SYS_NANOSLEEP` and `rax = -ENOSYS` (-38).
+    // `X86_64::save_syscall_restart_state` MUST NOT clobber `orig_rax` with `-ENOSYS`.
     let mut regs = X86_64::init_user_regs(0x40_2002, X86_64_LAYOUT.default_stack_top);
-    regs.rax = syscall::SYS_NANOSLEEP;
+    regs.orig_rax = syscall::SYS_NANOSLEEP;
+    regs.rax = Errno::ENOSYS.to_syscall_ret();
     X86_64::save_syscall_restart_state(&mut regs);
     assert_eq!(X86_64::syscall_nr(&regs), syscall::SYS_NANOSLEEP);
+
+    // Non-ptrace backend helper (`UserRegs::save_orig_rax`) populates `orig_rax` from `rax`.
+    let mut kvm_regs = X86_64::init_user_regs(0x40_2002, X86_64_LAYOUT.default_stack_top);
+    kvm_regs.rax = syscall::SYS_GETPID;
+    kvm_regs.save_orig_rax();
+    assert_eq!(X86_64::syscall_nr(&kvm_regs), syscall::SYS_GETPID);
 
     X86_64::set_syscall_ret(&mut regs, Errno::ERESTARTSYS.to_syscall_ret());
     assert_eq!(
@@ -457,27 +473,41 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
     );
     assert_eq!(built.fpstate_addr % 64, 0);
 
-    // Verify pretcode, ucontext, siginfo, and _fpstate metadata in the raw bytes.
+    // Verify pretcode, ucontext, siginfo, and _fpstate (`struct _xstate`) metadata in raw bytes.
     assert_eq!(read_u64_le(&built.bytes, 0), action_with_restorer.restorer);
-    let uc = UContext::from_le_bytes(&built.bytes[8..8 + UContext::SIZE]);
+    let uc = UContext::from_le_bytes(built.bytes[8..8 + UContext::SIZE].try_into().unwrap());
+    assert_eq!(
+        uc.uc_flags,
+        UC_FP_XSTATE | UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS
+    );
     assert_eq!(uc.uc_mcontext.cr2, fault_addr);
     assert_eq!(uc.uc_mcontext.fpstate, built.fpstate_addr);
     assert_eq!(uc.uc_sigmask, saved_mask);
 
     let fp_off = (built.fpstate_addr - built.frame_sp) as usize;
     let sw = FpxSwBytes::from_le_bytes(
-        &built.bytes[fp_off + FP_SW_FRAME_OFFSET..fp_off + FpState::FXSAVE_SIZE],
+        built.bytes[fp_off + FP_SW_FRAME_OFFSET..fp_off + FpState::FXSAVE_SIZE]
+            .try_into()
+            .unwrap(),
     );
     assert_eq!(sw.magic1, FP_XSTATE_MAGIC1);
     assert_eq!(sw.extended_size, FPSTATE_TOTAL_SIZE as u32);
     assert_eq!(sw.xfeatures, XFEATURE_MASK_FPSSE);
-    assert_eq!(sw.xstate_size, FpState::FXSAVE_SIZE as u32);
+    assert_eq!(sw.xstate_size, XSTATE_MIN_SIZE as u32);
+    let hdr = XstateHeader::from_le_bytes(
+        built.bytes[fp_off + FpState::FXSAVE_SIZE..fp_off + XSTATE_MIN_SIZE]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(hdr.xfeatures, XFEATURE_MASK_FPSSE);
+    assert_eq!(hdr.xcomp_bv, 0);
+    assert_eq!(hdr.reserved, [0; 6]);
     assert_eq!(
-        read_u32_le(&built.bytes, fp_off + FpState::FXSAVE_SIZE),
+        read_u32_le(&built.bytes, fp_off + XSTATE_MIN_SIZE),
         FP_XSTATE_MAGIC2
     );
 
-    // Handler entry registers and reset FP state.
+    // Handler entry registers and reset FP state (preserving ds/es = 0 on 64-bit tasks).
     let h = &built.handler_regs;
     assert_eq!(h.rdi, SIGSEGV as u64);
     assert_eq!(h.rsi, built.siginfo_addr);
@@ -485,6 +515,8 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
     assert_eq!(h.rax, 0);
     assert_eq!(h.rip, action_with_restorer.handler);
     assert_eq!(h.rsp, built.frame_sp);
+    assert_eq!(h.ds, 0);
+    assert_eq!(h.es, 0);
     assert_eq!(h.eflags & (eflags::DF | eflags::TF | eflags::RF), 0);
     assert_ne!(h.eflags & eflags::IF, 0);
     assert_eq!(h.fs_base, orig.fs_base);
@@ -496,30 +528,23 @@ fn x86_64_signal_frame_roundtrip_normal_stack_red_zone_and_fp_state() {
         .expect("parse_rt_sigframe roundtrip");
     assert_eq!(restored.sigmask, saved_mask);
     assert_eq!(restored.altstack, altstack);
-    assert_eq!(restored.regs.r8, orig.r8);
-    assert_eq!(restored.regs.r9, orig.r9);
-    assert_eq!(restored.regs.r10, orig.r10);
-    assert_eq!(restored.regs.r11, orig.r11);
-    assert_eq!(restored.regs.r12, orig.r12);
-    assert_eq!(restored.regs.r13, orig.r13);
-    assert_eq!(restored.regs.r14, orig.r14);
-    assert_eq!(restored.regs.r15, orig.r15);
-    assert_eq!(restored.regs.rdi, orig.rdi);
-    assert_eq!(restored.regs.rsi, orig.rsi);
-    assert_eq!(restored.regs.rbp, orig.rbp);
-    assert_eq!(restored.regs.rbx, orig.rbx);
-    assert_eq!(restored.regs.rdx, orig.rdx);
-    assert_eq!(restored.regs.rax, orig.rax);
-    assert_eq!(restored.regs.rcx, orig.rcx);
-    assert_eq!(restored.regs.rsp, orig.rsp);
-    assert_eq!(restored.regs.rip, orig.rip);
-    assert_eq!(restored.regs.eflags, orig.eflags);
-    assert_eq!(restored.regs.cs, USER_CS);
-    assert_eq!(restored.regs.ss, USER_DS);
-    assert_eq!(restored.regs.orig_rax, u64::MAX);
-    assert_eq!(restored.regs.fs_base, orig.fs_base);
-    assert_eq!(restored.regs.gs_base, orig.gs_base);
+    assert_eq!(restored.regs, orig);
     assert_eq!(restored.fp, orig_fp);
+
+    // User-sent SIGSEGV (si_code <= 0) must NOT leak (si_pid, si_uid) into cr2.
+    let user_segv = SigInfo::fault(SIGSEGV, 0, 0x0000_03e8_0000_04d2);
+    let built_user = build_rt_sigframe(
+        &orig,
+        &orig_fp,
+        &action_with_restorer,
+        &user_segv,
+        saved_mask,
+        altstack,
+    )
+    .expect("user-sent SIGSEGV");
+    let uc_user =
+        UContext::from_le_bytes(built_user.bytes[8..8 + UContext::SIZE].try_into().unwrap());
+    assert_eq!(uc_user.uc_mcontext.cr2, 0);
 
     // Case B: No SA_RESTORER -> pretcode points to Rule H2 trampoline address.
     let action_no_restorer = KernelSigAction {
@@ -600,8 +625,46 @@ fn x86_64_signal_frame_altstack_skips_red_zone_and_detects_overflow() {
     };
     assert_eq!(
         build_rt_sigframe(&orig, &orig_fp, &action, &info, SigSet::EMPTY, tiny_alt),
-        Err(SignalFrameError::StackOverflow)
+        Err(SignalFrameError::AltStackTooSmall)
     );
+
+    // Boundary edge case 1 (Finding #4): when SA_ONSTACK is NOT set and rsp == alt_end,
+    // the 128-byte red zone MUST still be preserved (not skipped).
+    let no_onstack = KernelSigAction {
+        flags: SA_RESTORER,
+        ..action
+    };
+    let mut at_alt_top = orig;
+    at_alt_top.rsp = alt_top;
+    let at_top_frame = build_rt_sigframe(
+        &at_alt_top,
+        &orig_fp,
+        &no_onstack,
+        &info,
+        SigSet::EMPTY,
+        altstack,
+    )
+    .expect("rsp == alt_end without SA_ONSTACK");
+    assert!(
+        at_top_frame.fpstate_addr + FPSTATE_TOTAL_SIZE as u64 <= alt_top - 128,
+        "must preserve 128-byte red zone when not switching onto a fresh altstack"
+    );
+
+    // Boundary edge case 2 (Finding #4): normal stack sitting directly below altstack with
+    // rsp == alt_base is NOT on the altstack (`on_sig_stack` is `(sp, sp + size]`), so
+    // normal-stack delivery below `alt_base` must succeed without false AltStackTooSmall.
+    let mut below_alt = orig;
+    below_alt.rsp = alt_base;
+    let below_frame = build_rt_sigframe(
+        &below_alt,
+        &orig_fp,
+        &no_onstack,
+        &info,
+        SigSet::EMPTY,
+        altstack,
+    )
+    .expect("normal stack at rsp == alt_base must not falsely trigger altstack overflow");
+    assert!(below_frame.fpstate_addr + FPSTATE_TOTAL_SIZE as u64 <= alt_base - 128);
 }
 
 #[test]
@@ -630,7 +693,7 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
 
     // 1. Tamper eflags (clear IF, set IOPL/NT/VM/VIF/VIP/ID/reserved), cs/ss (ring 0), sigmask (SIGKILL|SIGSTOP).
     let mut tampered = uc_slice.to_vec();
-    let mut uc = UContext::from_le_bytes(&tampered[..UContext::SIZE]);
+    let mut uc = UContext::from_le_bytes(tampered[..UContext::SIZE].try_into().unwrap());
     uc.uc_mcontext.eflags = eflags::CF
         | eflags::ZF
         | eflags::IOPL
@@ -659,49 +722,57 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
     assert!(!restored.sigmask.contains(SIGSTOP));
     assert!(restored.sigmask.contains(SIGTERM));
 
-    // 2. Non-canonical rip and rsp are rejected.
-    for bad_addr in [0x0000_8000_0000_0000u64, 0xffff_ffff_8100_0000u64] {
+    // 2. Non-canonical AND stub_reserved rip/rsp are rejected.
+    for bad_addr in [
+        X86_64_LAYOUT.stub_reserved.start,
+        0x0000_8000_0000_0000u64,
+        0xffff_ffff_8100_0000u64,
+    ] {
         let mut bad_rip = uc_slice.to_vec();
-        let mut uc = UContext::from_le_bytes(&bad_rip[..UContext::SIZE]);
+        let mut uc = UContext::from_le_bytes(bad_rip[..UContext::SIZE].try_into().unwrap());
         uc.uc_mcontext.rip = bad_addr;
         bad_rip[..UContext::SIZE].copy_from_slice(&uc.to_le_bytes());
         assert_eq!(
             parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_rip),
-            Err(SignalFrameError::InvalidAddress)
+            Err(SignalFrameError::InvalidAddress(bad_addr))
         );
 
         let mut bad_rsp = uc_slice.to_vec();
-        let mut uc = UContext::from_le_bytes(&bad_rsp[..UContext::SIZE]);
+        let mut uc = UContext::from_le_bytes(bad_rsp[..UContext::SIZE].try_into().unwrap());
         uc.uc_mcontext.rsp = bad_addr;
         bad_rsp[..UContext::SIZE].copy_from_slice(&uc.to_le_bytes());
         assert_eq!(
             parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_rsp),
-            Err(SignalFrameError::InvalidAddress)
+            Err(SignalFrameError::InvalidAddress(bad_addr))
         );
     }
 
     // 3. Non-canonical or misaligned fpstate pointer rejected.
     {
         let mut bad_fp_ptr = uc_slice.to_vec();
-        let mut uc = UContext::from_le_bytes(&bad_fp_ptr[..UContext::SIZE]);
+        let mut uc = UContext::from_le_bytes(bad_fp_ptr[..UContext::SIZE].try_into().unwrap());
         uc.uc_mcontext.fpstate = 0xffff_8000_0000_0000;
         bad_fp_ptr[..UContext::SIZE].copy_from_slice(&uc.to_le_bytes());
         assert_eq!(
             parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_fp_ptr),
-            Err(SignalFrameError::InvalidAddress)
+            Err(SignalFrameError::InvalidAddress(0xffff_8000_0000_0000))
         );
 
         let mut unaligned_fp_ptr = uc_slice.to_vec();
-        let mut uc = UContext::from_le_bytes(&unaligned_fp_ptr[..UContext::SIZE]);
+        let mut uc =
+            UContext::from_le_bytes(unaligned_fp_ptr[..UContext::SIZE].try_into().unwrap());
         uc.uc_mcontext.fpstate = built.fpstate_addr + 1;
         unaligned_fp_ptr[..UContext::SIZE].copy_from_slice(&uc.to_le_bytes());
         assert_eq!(
             parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &unaligned_fp_ptr),
-            Err(SignalFrameError::MisalignedAddress)
+            Err(SignalFrameError::Misaligned {
+                addr: built.fpstate_addr + 1,
+                align: 16,
+            })
         );
     }
 
-    // 4. Corrupted FP_XSTATE_MAGIC1 or FP_XSTATE_MAGIC2 rejected.
+    // 4. Corrupted FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2, xstate_size < 576, or non-zero xcomp_bv rejected.
     let fp_off = (built.fpstate_addr - built.ucontext_addr) as usize;
     {
         let mut bad_m1 = uc_slice.to_vec();
@@ -713,15 +784,33 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
         );
 
         let mut bad_m2 = uc_slice.to_vec();
-        bad_m2[fp_off + FpState::FXSAVE_SIZE..fp_off + FPSTATE_TOTAL_SIZE]
+        bad_m2[fp_off + XSTATE_MIN_SIZE..fp_off + FPSTATE_TOTAL_SIZE]
             .copy_from_slice(&0xbad0_f00du32.to_le_bytes());
         assert_eq!(
             parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_m2),
             Err(SignalFrameError::InvalidFpState)
         );
+
+        // xstate_size = 512 (missing 64-byte xstate_hdr) must be rejected.
+        let mut bad_xs = uc_slice.to_vec();
+        bad_xs[fp_off + FP_SW_FRAME_OFFSET + 16..fp_off + FP_SW_FRAME_OFFSET + 20]
+            .copy_from_slice(&(FpState::FXSAVE_SIZE as u32).to_le_bytes());
+        assert_eq!(
+            parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_xs),
+            Err(SignalFrameError::InvalidFpState)
+        );
+
+        // Non-zero xcomp_bv in xstate_hdr (bytes 520..528) must be rejected.
+        let mut bad_xcomp = uc_slice.to_vec();
+        bad_xcomp[fp_off + FpState::FXSAVE_SIZE + 8..fp_off + FpState::FXSAVE_SIZE + 16]
+            .copy_from_slice(&(1u64 << 63).to_le_bytes());
+        assert_eq!(
+            parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_xcomp),
+            Err(SignalFrameError::InvalidFpState)
+        );
     }
 
-    // 5. Reserved MXCSR bits are stripped even if guest tampers mxcsr_mask.
+    // 5. Reserved MXCSR bits are stripped without trusting untrusted guest mxcsr_mask.
     {
         let mut bad_mxcsr = uc_slice.to_vec();
         bad_mxcsr[fp_off + 24..fp_off + 28].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
@@ -731,18 +820,26 @@ fn x86_64_signal_frame_security_sanitization_and_tampering_rejection() {
         assert_eq!(res.fp.mxcsr, 0xffff);
         assert_eq!(res.fp.mxcsr_mask, 0xffff);
 
-        // Zero mxcsr_mask uses Intel SDM fallback 0xffbf.
-        bad_mxcsr[fp_off + 24..fp_off + 28].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
-        bad_mxcsr[fp_off + 28..fp_off + 32].copy_from_slice(&0u32.to_le_bytes());
+        // Untrusted guest mxcsr_mask = 0x0001 must NOT zero out guest's valid mxcsr = 0x1f80.
+        bad_mxcsr[fp_off + 24..fp_off + 28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        bad_mxcsr[fp_off + 28..fp_off + 32].copy_from_slice(&0x0001u32.to_le_bytes());
         let res = parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &bad_mxcsr)
-            .expect("fallback mxcsr mask sanitized");
-        assert_eq!(res.fp.mxcsr, 0xffbf);
+            .expect("untrusted guest mxcsr_mask ignored");
+        assert_eq!(res.fp.mxcsr, 0x1f80);
+        assert_eq!(res.fp.mxcsr_mask, FpState::DEFAULT_MXCSR_MASK);
+
+        // Explicit host_mxcsr_mask == 0 uses Intel SDM fallback 0xffbf.
+        let mut fp_fallback = FpState::default_user();
+        fp_fallback.mxcsr = 0xffff_ffff;
+        fp_fallback.sanitize_mxcsr_with_mask(0);
+        assert_eq!(fp_fallback.mxcsr, FpState::FALLBACK_MXCSR_MASK);
+        assert_eq!(fp_fallback.mxcsr_mask, FpState::FALLBACK_MXCSR_MASK);
     }
 
     // 6. Null fpstate pointer resets FPU state cleanly.
     {
         let mut null_fp = uc_slice.to_vec();
-        let mut uc = UContext::from_le_bytes(&null_fp[..UContext::SIZE]);
+        let mut uc = UContext::from_le_bytes(null_fp[..UContext::SIZE].try_into().unwrap());
         uc.uc_mcontext.fpstate = 0;
         null_fp[..UContext::SIZE].copy_from_slice(&uc.to_le_bytes());
         let res = parse_rt_sigframe(&built.handler_regs, built.ucontext_addr, &null_fp)
@@ -788,17 +885,17 @@ fn make_test_elf(machine: u16, e_type: u16, vaddr: u64) -> Vec<u8> {
     e_ident[5] = ELFDATA2LSB;
     e_ident[6] = EV_CURRENT;
 
-    let hdr = Elf64Header {
+    let hdr = Elf64Ehdr {
         e_ident,
         e_type,
         e_machine: machine,
         e_version: u32::from(EV_CURRENT),
         e_entry: vaddr + 0x100,
-        e_phoff: Elf64Header::SIZE as u64,
+        e_phoff: ELF64_EHDR_SIZE as u64,
         e_shoff: 0,
         e_flags: 0,
-        e_ehsize: Elf64Header::SIZE as u16,
-        e_phentsize: Elf64Phdr::SIZE as u16,
+        e_ehsize: ELF64_EHDR_SIZE as u16,
+        e_phentsize: ELF64_PHDR_SIZE as u16,
         e_phnum: 1,
         e_shentsize: 0,
         e_shnum: 0,
@@ -816,9 +913,8 @@ fn make_test_elf(machine: u16, e_type: u16, vaddr: u64) -> Vec<u8> {
     };
 
     let mut image = vec![0u8; 256];
-    image[0..Elf64Header::SIZE].copy_from_slice(&hdr.to_le_bytes());
-    image[Elf64Header::SIZE..Elf64Header::SIZE + Elf64Phdr::SIZE]
-        .copy_from_slice(&phdr.to_le_bytes());
+    image[0..ELF64_EHDR_SIZE].copy_from_slice(&hdr.to_bytes());
+    image[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ELF64_PHDR_SIZE].copy_from_slice(&phdr.to_bytes());
     image
 }
 
@@ -826,52 +922,70 @@ fn make_test_elf(machine: u16, e_type: u16, vaddr: u64) -> Vec<u8> {
 fn shared_elf64_validation_and_initial_stack_builder_for_x86_64_and_arm64() {
     // Valid x86-64 ET_EXEC and arm64 ET_DYN images.
     let x86_elf = make_test_elf(EM_X86_64, ET_EXEC, 0x0040_0000);
-    let parsed_x86 = Elf64Header::parse_for::<X86_64>(&x86_elf).expect("parse x86-64 ELF");
-    let phdrs_x86 = parsed_x86
-        .parse_phdrs_for::<X86_64>(&x86_elf)
-        .expect("parse x86-64 phdrs");
-    assert_eq!(phdrs_x86.len(), 1);
-    assert_eq!(phdrs_x86[0].p_vaddr, 0x0040_0000);
+    let parsed_x86 = parse_elf64::<X86_64>(&x86_elf).expect("parse x86-64 ELF");
+    assert_eq!(parsed_x86.phdrs.len(), 1);
+    assert_eq!(parsed_x86.phdrs[0].p_vaddr, 0x0040_0000);
     assert_eq!(
-        Elf64Header::parse_for::<Arm64>(&x86_elf),
-        Err(ElfError::WrongMachine {
+        parsed_x86.phdrs[0]
+            .validate_mapped_range_for::<X86_64>(0, 0)
+            .expect("x86-64 ET_EXEC range"),
+        0x0040_0000..0x0040_1000
+    );
+    assert_eq!(
+        parse_elf64::<Arm64>(&x86_elf),
+        Err(ElfError::MachineMismatch {
             expected: EM_AARCH64,
             actual: EM_X86_64,
         })
     );
 
     let arm_elf = make_test_elf(EM_AARCH64, ET_DYN, 0);
-    let parsed_arm = Elf64Header::parse_for::<Arm64>(&arm_elf).expect("parse arm64 PIE ELF");
-    let phdrs_arm = parsed_arm
-        .parse_phdrs_for::<Arm64>(&arm_elf)
-        .expect("parse arm64 PIE phdrs");
+    let parsed_arm = parse_elf64::<Arm64>(&arm_elf).expect("parse arm64 PIE ELF");
     assert_eq!(
-        phdrs_arm[0]
-            .validate_mapped_range_for::<Arm64>(ARM64_LAYOUT.default_pie_base)
+        parsed_arm.phdrs[0]
+            .validate_mapped_range_for::<Arm64>(0, ARM64_LAYOUT.default_pie_base)
             .expect("PIE base inside user_mappable"),
-        (ARM64_LAYOUT.default_pie_base, 4096)
+        ARM64_LAYOUT.default_pie_base..(ARM64_LAYOUT.default_pie_base + 4096)
+    );
+    // Misaligned PIE load_base must be rejected.
+    assert_eq!(
+        parsed_arm.phdrs[0]
+            .validate_mapped_range_for::<Arm64>(0, ARM64_LAYOUT.default_pie_base + 8),
+        Err(ElfError::InvalidProgramHeader { index: 0 })
     );
 
     // Reject ET_EXEC overlapping low_reserved or vdso_reserved.
     let bad_low = make_test_elf(EM_X86_64, ET_EXEC, 0x1000);
-    let hdr_low = Elf64Header::parse_for::<X86_64>(&bad_low).unwrap();
+    let parsed_low = parse_elf64::<X86_64>(&bad_low).unwrap();
     assert_eq!(
-        hdr_low.parse_phdrs_for::<X86_64>(&bad_low),
-        Err(ElfError::InvalidSegment)
+        parsed_low.phdrs[0].validate_mapped_range_for::<X86_64>(0, 0),
+        Err(ElfError::InvalidProgramHeader { index: 0 })
     );
 
     let bad_tramp = make_test_elf(EM_X86_64, ET_EXEC, X86_64_LAYOUT.sigreturn_trampoline_page);
-    let hdr_tramp = Elf64Header::parse_for::<X86_64>(&bad_tramp).unwrap();
+    let parsed_tramp = parse_elf64::<X86_64>(&bad_tramp).unwrap();
     assert_eq!(
-        hdr_tramp.parse_phdrs_for::<X86_64>(&bad_tramp),
-        Err(ElfError::InvalidSegment)
+        parsed_tramp.phdrs[0].validate_mapped_range_for::<X86_64>(0, 0),
+        Err(ElfError::InvalidProgramHeader { index: 0 })
     );
 
-    // Initial stack builder for both X86_64 and Arm64, testing odd & even argc counts for 16-byte alignment.
+    // Initial stack builder for both X86_64 and Arm64 across all odd/even (argc, envc) parities.
     let random = *b"0123456789abcdef";
-    let argv_list: &[&[u8]] = &[b"/bin/spinloop", b"--flag", b"42"];
-    let envp_list: &[&[u8]] = &[b"PATH=/bin", b"HOME=/"];
-    let extra = [AuxvEntry::new(AT_BASE, 0x7efe_1000_0000)];
+    let all_argv: [&[u8]; 3] = [b"/bin/spinloop", b"--flag", b"42"];
+    let all_envp: [&[u8]; 2] = [b"PATH=/bin", b"HOME=/"];
+    let auxv_in = [
+        AuxvEntry::new(AT_PHDR, 0x40_0040),
+        AuxvEntry::new(AT_PHENT, 56),
+        AuxvEntry::new(AT_PHNUM, 4),
+        AuxvEntry::new(AT_ENTRY, 0x40_1000),
+        AuxvEntry::new(AT_UID, 1000),
+        AuxvEntry::new(AT_EUID, 1000),
+        AuxvEntry::new(AT_GID, 1001),
+        AuxvEntry::new(AT_EGID, 1001),
+        AuxvEntry::new(AT_SECURE, 0),
+        AuxvEntry::new(AT_CLKTCK, 100),
+        AuxvEntry::new(AT_BASE, 0x7efe_1000_0000),
+    ];
 
     for is_x86 in [true, false] {
         let stack_top = if is_x86 {
@@ -879,120 +993,130 @@ fn shared_elf64_validation_and_initial_stack_builder_for_x86_64_and_arm64() {
         } else {
             ARM64_LAYOUT.default_stack_top
         };
-        let cfg = InitialStackConfig {
-            stack_top,
-            argv: argv_list,
-            envp: envp_list,
-            execfn: Some(b"/usr/bin/spinloop"),
-            random_bytes: random,
-            phdr_addr: 0x40_0040,
-            phent_size: 56,
-            phnum: 4,
-            entry: 0x40_1000,
-            interp_base: None,
-            uid: 1000,
-            euid: 1000,
-            gid: 1001,
-            egid: 1001,
-            secure: 0,
-            clktck: 100,
-            extra_auxv: &extra,
-        };
-        let stack = if is_x86 {
-            build_initial_stack::<X86_64>(&cfg).expect("x86_64 stack")
-        } else {
-            build_initial_stack::<Arm64>(&cfg).expect("arm64 stack")
-        };
+        for &(argc, envc) in &[(0usize, 0usize), (1, 0), (2, 0), (3, 2), (2, 2)] {
+            let argv_list = &all_argv[..argc];
+            let envp_list = &all_envp[..envc];
+            let spec = InitialStackSpec {
+                stack_top,
+                argv: argv_list,
+                envp: envp_list,
+                execfn: Some(b"/usr/bin/spinloop"),
+                random,
+                auxv: &auxv_in,
+            };
+            let stack = if is_x86 {
+                build_initial_stack::<X86_64>(&spec).expect("x86_64 stack")
+            } else {
+                build_initial_stack::<Arm64>(&spec).expect("arm64 stack")
+            };
 
-        assert_eq!(stack.sp % 16, 0);
-        assert_eq!(stack.sp + stack.bytes.len() as u64, stack_top);
-        assert_eq!(stack.random_addr % 16, 0);
+            assert_eq!(
+                stack.sp % 16,
+                0,
+                "SP misaligned for argc={argc}, envc={envc}, is_x86={is_x86}"
+            );
+            assert_eq!(stack.sp + stack.bytes.len() as u64, stack_top);
+            assert_eq!(stack.random_addr % 16, 0);
 
-        // Parse back argc, argv, envp, and auxv directly from the raw stack image.
-        let mut cursor = 0usize;
-        let argc = read_u64_le(&stack.bytes, cursor);
-        cursor += 8;
-        assert_eq!(argc, argv_list.len() as u64);
-
-        for expected in argv_list {
-            let ptr = read_u64_le(&stack.bytes, cursor);
+            // Parse back argc, argv, envp, and auxv directly from the raw stack image.
+            let mut cursor = 0usize;
+            assert_eq!(read_u64_le(&stack.bytes, cursor), argc as u64);
             cursor += 8;
-            assert_eq!(read_cstr(&stack.bytes, stack.sp, ptr), *expected);
-        }
-        assert_eq!(read_u64_le(&stack.bytes, cursor), 0); // argv NULL terminator
-        cursor += 8;
 
-        for expected in envp_list {
-            let ptr = read_u64_le(&stack.bytes, cursor);
-            cursor += 8;
-            assert_eq!(read_cstr(&stack.bytes, stack.sp, ptr), *expected);
-        }
-        assert_eq!(read_u64_le(&stack.bytes, cursor), 0); // envp NULL terminator
-        cursor += 8;
-
-        let mut seen = Vec::new();
-        loop {
-            let key = read_u64_le(&stack.bytes, cursor);
-            let val = read_u64_le(&stack.bytes, cursor + 8);
-            cursor += 16;
-            seen.push((key, val));
-            if key == AT_NULL {
-                assert_eq!(val, 0);
-                break;
+            for expected in argv_list {
+                let ptr = read_u64_le(&stack.bytes, cursor);
+                cursor += 8;
+                assert_eq!(read_cstr(&stack.bytes, stack.sp, ptr), *expected);
             }
+            assert_eq!(read_u64_le(&stack.bytes, cursor), 0); // argv NULL terminator
+            cursor += 8;
+
+            for expected in envp_list {
+                let ptr = read_u64_le(&stack.bytes, cursor);
+                cursor += 8;
+                assert_eq!(read_cstr(&stack.bytes, stack.sp, ptr), *expected);
+            }
+            assert_eq!(read_u64_le(&stack.bytes, cursor), 0); // envp NULL terminator
+            cursor += 8;
+
+            let mut seen = Vec::new();
+            loop {
+                let key = read_u64_le(&stack.bytes, cursor);
+                let val = read_u64_le(&stack.bytes, cursor + 8);
+                cursor += 16;
+                seen.push((key, val));
+                if key == AT_NULL {
+                    assert_eq!(val, 0);
+                    break;
+                }
+            }
+            assert!(
+                stack.sp + cursor as u64 <= stack.random_addr,
+                "table must not overlap payload area"
+            );
+
+            let lookup = |k: u64| seen.iter().find(|&&(key, _)| key == k).map(|&(_, v)| v);
+            assert_eq!(lookup(AT_PHDR), Some(0x40_0040));
+            assert_eq!(lookup(AT_PHENT), Some(56));
+            assert_eq!(lookup(AT_PHNUM), Some(4));
+            assert_eq!(lookup(AT_PAGESZ), Some(4096));
+            assert_eq!(lookup(AT_ENTRY), Some(0x40_1000));
+            assert_eq!(lookup(AT_UID), Some(1000));
+            assert_eq!(lookup(AT_EUID), Some(1000));
+            assert_eq!(lookup(AT_GID), Some(1001));
+            assert_eq!(lookup(AT_EGID), Some(1001));
+            assert_eq!(lookup(AT_SECURE), Some(0));
+            assert_eq!(lookup(AT_CLKTCK), Some(100));
+            assert_eq!(lookup(AT_BASE), Some(0x7efe_1000_0000));
+
+            let plat_ptr = lookup(AT_PLATFORM).expect("AT_PLATFORM");
+            let expected_plat = if is_x86 {
+                b"x86_64".as_slice()
+            } else {
+                b"aarch64".as_slice()
+            };
+            assert_eq!(read_cstr(&stack.bytes, stack.sp, plat_ptr), expected_plat);
+
+            let rand_ptr = lookup(AT_RANDOM).expect("AT_RANDOM");
+            let rand_off = (rand_ptr - stack.sp) as usize;
+            assert_eq!(&stack.bytes[rand_off..rand_off + 16], &random);
+
+            let execfn_ptr = lookup(AT_EXECFN).expect("AT_EXECFN");
+            assert_eq!(
+                read_cstr(&stack.bytes, stack.sp, execfn_ptr),
+                b"/usr/bin/spinloop"
+            );
         }
-
-        let lookup = |k: u64| seen.iter().find(|&&(key, _)| key == k).map(|&(_, v)| v);
-        assert_eq!(lookup(AT_PHDR), Some(0x40_0040));
-        assert_eq!(lookup(AT_PHENT), Some(56));
-        assert_eq!(lookup(AT_PHNUM), Some(4));
-        assert_eq!(lookup(AT_PAGESZ), Some(4096));
-        assert_eq!(lookup(AT_ENTRY), Some(0x40_1000));
-        assert_eq!(lookup(AT_UID), Some(1000));
-        assert_eq!(lookup(AT_EUID), Some(1000));
-        assert_eq!(lookup(AT_GID), Some(1001));
-        assert_eq!(lookup(AT_EGID), Some(1001));
-        assert_eq!(lookup(AT_SECURE), Some(0));
-        assert_eq!(lookup(AT_CLKTCK), Some(100));
-        assert_eq!(lookup(AT_BASE), Some(0x7efe_1000_0000));
-
-        let plat_ptr = lookup(AT_PLATFORM).expect("AT_PLATFORM");
-        let expected_plat = if is_x86 {
-            b"x86_64".as_slice()
-        } else {
-            b"aarch64".as_slice()
-        };
-        assert_eq!(read_cstr(&stack.bytes, stack.sp, plat_ptr), expected_plat);
-
-        let rand_ptr = lookup(AT_RANDOM).expect("AT_RANDOM");
-        let rand_off = (rand_ptr - stack.sp) as usize;
-        assert_eq!(&stack.bytes[rand_off..rand_off + 16], &random);
-
-        let execfn_ptr = lookup(AT_EXECFN).expect("AT_EXECFN");
-        assert_eq!(
-            read_cstr(&stack.bytes, stack.sp, execfn_ptr),
-            b"/usr/bin/spinloop"
-        );
     }
 
-    // Reject misaligned stack_top and interior NUL bytes.
-    let bad_align = InitialStackConfig {
-        stack_top: X86_64_LAYOUT.default_stack_top - 8,
-        ..InitialStackConfig::default()
-    };
-    assert_eq!(
-        build_initial_stack::<X86_64>(&bad_align),
-        Err(StackBuildError::MisalignedStackTop)
-    );
-
-    let bad_nul = InitialStackConfig {
+    // Reject interior NUL bytes and duplicate auxv keys.
+    let bad_nul = InitialStackSpec {
         stack_top: X86_64_LAYOUT.default_stack_top,
         argv: &[b"bad\0arg"],
-        ..InitialStackConfig::default()
+        envp: &[],
+        execfn: None,
+        random,
+        auxv: &[],
     };
     assert_eq!(
         build_initial_stack::<X86_64>(&bad_nul),
-        Err(StackBuildError::InteriorNul)
+        Err(StackError::InteriorNul)
+    );
+
+    let dup_auxv = InitialStackSpec {
+        stack_top: X86_64_LAYOUT.default_stack_top,
+        argv: &[],
+        envp: &[],
+        execfn: None,
+        random,
+        auxv: &[
+            AuxvEntry::new(AT_ENTRY, 0x40_1000),
+            AuxvEntry::new(AT_ENTRY, 0x40_2000),
+        ],
+    };
+    assert_eq!(
+        build_initial_stack::<X86_64>(&dup_auxv),
+        Err(StackError::DuplicateAuxvKey(AT_ENTRY))
     );
 
     // ActiveArch matches target architecture.

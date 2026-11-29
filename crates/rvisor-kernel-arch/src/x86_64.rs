@@ -11,8 +11,8 @@
 
 use rvisor_kernel_abi::elf::EM_X86_64;
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SA_ONSTACK, SA_RESTORER, SIGBUS, SIGSEGV, SS_DISABLE, SigInfo, SigSet,
-    SignalStack,
+    FIRST_STD_SIGNAL, KernelSigAction, SA_ONSTACK, SA_RESTORER, SIGBUS, SIGNAL_MAX, SIGSEGV,
+    SS_DISABLE, SigInfo, SigSet, SignalStack,
 };
 
 use crate::layout::{AddressRange, AddressSpaceLayout};
@@ -115,10 +115,7 @@ pub mod eflags {
 
     /// Strictly sanitize `requested` `RFLAGS` during `ptrace(PTRACE_SETREGS)`.
     pub const fn sanitize_for_ptrace(current: u64, requested: u64) -> u64 {
-        ((current & (ID | PTRACE_MUTABLE_MASK)) & !PTRACE_MUTABLE_MASK)
-            | IF
-            | FIXED
-            | (requested & PTRACE_MUTABLE_MASK)
+        (current & ID) | IF | FIXED | (requested & PTRACE_MUTABLE_MASK)
     }
 }
 
@@ -204,10 +201,13 @@ impl UserRegs {
 
 /// Magic placed in `FpxSwBytes::magic1` to mark an xstate-format signal FP frame (`"FPXS"`).
 pub const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
-/// Trailing 32-bit sentinel at `fpstate + extended_size - 4` (`"FPXE"`).
+/// Trailing 32-bit sentinel at `fpstate + xstate_size` (`"FPXE"`).
 pub const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 /// Byte size of `FP_XSTATE_MAGIC2`.
 pub const FP_XSTATE_MAGIC2_SIZE: usize = 4;
+/// Byte size of the mandatory 64-byte XSAVE header (`struct _header`) at bytes `512..576`
+/// of `struct _xstate`.
+pub const XSTATE_HEADER_SIZE: usize = 64;
 /// Byte offset of `struct _fpx_sw_bytes` inside the 512-byte FXSAVE area.
 pub const FP_SW_FRAME_OFFSET: usize = 464;
 /// Required alignment of `_fpstate` on the x86-64 signal stack (64 bytes for XSAVE compatibility).
@@ -222,6 +222,43 @@ pub const XFEATURE_MASK_FPSSE: u64 = XFEATURE_MASK_FP | XFEATURE_MASK_SSE;
 pub const UC_FP_XSTATE: u64 = 0x1;
 pub const UC_SIGCONTEXT_SS: u64 = 0x2;
 pub const UC_STRICT_RESTORE_SS: u64 = 0x4;
+
+/// Linux x86-64 `struct _header` (`xstate_hdr`, 64 bytes at offset 512 of `struct _xstate`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct XstateHeader {
+    pub xfeatures: u64,
+    /// Compacted-format bitmap (`xcomp_bv`; must be zero in standard signal frames).
+    pub xcomp_bv: u64,
+    pub reserved: [u64; 6],
+}
+
+impl XstateHeader {
+    pub const SIZE: usize = XSTATE_HEADER_SIZE;
+
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.xfeatures.to_le_bytes());
+        out[8..16].copy_from_slice(&self.xcomp_bv.to_le_bytes());
+        for (i, &w) in self.reserved.iter().enumerate() {
+            let off = 16 + i * 8;
+            out[off..off + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_le_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+        let mut reserved = [0u64; 6];
+        for (i, slot) in reserved.iter_mut().enumerate() {
+            *slot = read_u64_le(bytes, 16 + i * 8);
+        }
+        Self {
+            xfeatures: read_u64_le(bytes, 0),
+            xcomp_bv: read_u64_le(bytes, 8),
+            reserved,
+        }
+    }
+}
 
 /// Linux `struct _fpx_sw_bytes` stored at bytes `464..512` of `_fpstate` in a signal frame (48 bytes).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -250,7 +287,7 @@ impl FpxSwBytes {
         out
     }
 
-    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+    pub fn from_le_bytes(bytes: &[u8; Self::SIZE]) -> Self {
         let mut padding = [0u32; 7];
         for (i, slot) in padding.iter_mut().enumerate() {
             *slot = read_u32_le(bytes, 20 + i * 4);
@@ -325,20 +362,26 @@ impl FpState {
         }
     }
 
-    /// Mask reserved upper bits in `mxcsr` and `mxcsr_mask` so `FXRSTOR` cannot `#GP`.
+    /// Mask reserved upper bits in `mxcsr` against the trusted `host_mxcsr_mask`
+    /// so `FXRSTOR`/`XRSTOR` cannot `#GP`, ignoring untrusted guest-supplied `mxcsr_mask`.
     ///
     /// Upper bits `16..=31` of MXCSR are architecturally reserved on x86-64 and
-    /// always stripped; if `mxcsr_mask` is 0, Intel SDM Vol. 1 §11.6.6 specifies
-    /// `0x0000_ffbf` as the effective mask.
-    pub fn sanitize_mxcsr(&mut self) {
-        let clamped_mask = self.mxcsr_mask & Self::DEFAULT_MXCSR_MASK;
-        let effective_mask = if clamped_mask == 0 {
+    /// always stripped; if `host_mxcsr_mask` is 0, Intel SDM Vol. 1 §11.6.6
+    /// specifies `0x0000_ffbf` as the effective mask.
+    pub fn sanitize_mxcsr_with_mask(&mut self, host_mxcsr_mask: u32) {
+        let effective = if host_mxcsr_mask == 0 {
             Self::FALLBACK_MXCSR_MASK
         } else {
-            clamped_mask
+            host_mxcsr_mask & Self::DEFAULT_MXCSR_MASK
         };
-        self.mxcsr &= effective_mask;
-        self.mxcsr_mask = clamped_mask;
+        self.mxcsr &= effective;
+        self.mxcsr_mask = effective;
+    }
+
+    /// Mask reserved bits in `mxcsr` using [`Self::DEFAULT_MXCSR_MASK`] without
+    /// trusting the guest-supplied `self.mxcsr_mask`.
+    pub fn sanitize_mxcsr(&mut self) {
+        self.sanitize_mxcsr_with_mask(Self::DEFAULT_MXCSR_MASK);
     }
 
     pub fn to_le_bytes(&self) -> [u8; Self::FXSAVE_SIZE] {
@@ -372,7 +415,7 @@ impl FpState {
         out
     }
 
-    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+    pub fn from_le_bytes(bytes: &[u8; Self::FXSAVE_SIZE]) -> Self {
         let mut st_space = [[0u64; 2]; 8];
         for (i, reg) in st_space.iter_mut().enumerate() {
             let off = 32 + i * 16;
@@ -478,6 +521,8 @@ impl CpuFeatures {
             && (self.ext_leaf1_ecx & baseline.ext_leaf1_ecx) == baseline.ext_leaf1_ecx
             && (self.ext_leaf1_edx & baseline.ext_leaf1_edx) == baseline.ext_leaf1_edx
             && (self.xcr0 & baseline.xcr0) == baseline.xcr0
+            && (self.reserved[0] & baseline.reserved[0]) == baseline.reserved[0]
+            && (self.reserved[1] & baseline.reserved[1]) == baseline.reserved[1]
             && (baseline.clflush_size == 0 || self.clflush_size == baseline.clflush_size)
             && self.virt_addr_bits >= baseline.virt_addr_bits
             && self.phys_addr_bits >= baseline.phys_addr_bits
@@ -492,7 +537,9 @@ impl CpuFeatures {
 pub type Regs = UserRegs;
 
 impl UserRegs {
-    /// Snapshot `rax` into `orig_rax` upon syscall entry for potential restart.
+    /// Platform-backend helper: snapshot `rax` into `orig_rax` upon syscall entry
+    /// (used by KVM and seccomp-trap backends before returning `Exit::Syscall`;
+    /// Linux `PTRACE_SYSEMU` already populates `orig_rax` and overwrites `rax = -ENOSYS`).
     pub fn save_orig_rax(&mut self) {
         self.orig_rax = self.rax;
     }
@@ -541,10 +588,6 @@ impl Arch for X86_64 {
         }
     }
 
-    fn init_fp_state() -> Self::FpState {
-        FpState::default_user()
-    }
-
     fn syscall_nr(regs: &Self::Regs) -> u64 {
         regs.orig_rax
     }
@@ -586,8 +629,11 @@ impl Arch for X86_64 {
         regs.fs = 0;
     }
 
-    fn save_syscall_restart_state(regs: &mut Self::Regs) {
-        regs.save_orig_rax();
+    fn save_syscall_restart_state(_regs: &mut Self::Regs) {
+        // No-op on x86-64: `Platform::run` returning `Exit::Syscall` guarantees
+        // `orig_rax` already holds the syscall number (natively under Linux
+        // `PTRACE_SYSEMU`, which overwrites `rax = -ENOSYS`, and via
+        // `UserRegs::save_orig_rax()` in KVM / seccomp-trap backends).
     }
 
     fn prepare_syscall_restart(regs: &mut Self::Regs) {
@@ -677,7 +723,7 @@ impl SigContext {
         out
     }
 
-    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+    pub fn from_le_bytes(bytes: &[u8; Self::SIZE]) -> Self {
         let mut reserved1 = [0u64; 8];
         for (i, slot) in reserved1.iter_mut().enumerate() {
             *slot = read_u64_le(bytes, 192 + i * 8);
@@ -742,7 +788,8 @@ impl UContext {
         out
     }
 
-    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+    pub fn from_le_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+        let mc_bytes: &[u8; SigContext::SIZE] = bytes[40..296].try_into().unwrap();
         Self {
             uc_flags: read_u64_le(bytes, 0),
             uc_link: read_u64_le(bytes, 8),
@@ -752,7 +799,7 @@ impl UContext {
                 _pad: read_u32_le(bytes, 28),
                 size: read_u64_le(bytes, 32),
             },
-            uc_mcontext: SigContext::from_le_bytes(&bytes[40..296]),
+            uc_mcontext: SigContext::from_le_bytes(mc_bytes),
             uc_sigmask: SigSet(read_u64_le(bytes, 296)),
         }
     }
@@ -762,8 +809,12 @@ impl UContext {
 /// `pretcode` (8) + `ucontext` (304) + `siginfo` (128) = 440 bytes.
 pub const RT_SIGFRAME_HEADER_SIZE: usize = 8 + UContext::SIZE + SigInfo::SIZE;
 
-/// Total size of the FXSAVE signal FP frame including trailing `FP_XSTATE_MAGIC2` (516 bytes).
-pub const FPSTATE_TOTAL_SIZE: usize = FpState::FXSAVE_SIZE + FP_XSTATE_MAGIC2_SIZE;
+/// Minimum `xstate_size` for an xstate-format `_fpstate` (`FXSAVE` 512B + `XstateHeader` 64B = 576 bytes).
+pub const XSTATE_MIN_SIZE: usize = FpState::FXSAVE_SIZE + XSTATE_HEADER_SIZE;
+
+/// Total size of the baseline xstate signal FP frame (`struct _xstate` + `FP_XSTATE_MAGIC2`):
+/// 512 (FXSAVE) + 64 (`xstate_hdr`) + 4 (`FP_XSTATE_MAGIC2`) = 580 bytes.
+pub const FPSTATE_TOTAL_SIZE: usize = XSTATE_MIN_SIZE + FP_XSTATE_MAGIC2_SIZE;
 
 /// Built Linux x86-64 `rt_sigframe` ready to write into guest stack memory at `frame_sp`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -776,12 +827,19 @@ pub struct BuiltSignalFrame {
     pub siginfo_addr: u64,
     /// Guest address of 64-byte-aligned `_fpstate` (stored in `uc_mcontext.fpstate`).
     pub fpstate_addr: u64,
-    /// Contiguous frame bytes covering `[frame_sp, fpstate_addr + 516)`.
+    /// Contiguous frame bytes covering `[frame_sp, fpstate_addr + FPSTATE_TOTAL_SIZE)`.
     pub bytes: Vec<u8>,
     /// General register state prepared for entering the signal handler.
     pub handler_regs: Regs,
     /// Clean floating-point / SSE state prepared for entering the signal handler.
     pub handler_fp: FpState,
+}
+
+/// Returns `true` if `addr` is a canonical user address strictly below `X86_64_LAYOUT.guest_max_addr`
+/// (i.e. outside the upper Rule H2 `stub_reserved` hole).
+#[inline]
+pub const fn is_guest_user_addr(addr: u64) -> bool {
+    is_canonical_user_addr(addr) && addr < X86_64_LAYOUT.guest_max_addr
 }
 
 /// Build a Linux x86-64 `rt_sigframe` and compute handler-entry registers and FPU state.
@@ -791,11 +849,12 @@ pub struct BuiltSignalFrame {
 ///   else `X86_64_LAYOUT.sigreturn_trampoline_addr`)
 /// - `[frame_sp + 8 .. frame_sp + 312)`: `ucontext_t` (`UContext`, 304 bytes)
 /// - `[frame_sp + 312 .. frame_sp + 440)`: `siginfo_t` (`SigInfo`, 128 bytes)
-/// - `[fpstate_addr .. fpstate_addr + 516)`: 64-byte-aligned `_fpstate` with `_fpx_sw_bytes`
-///   (`FP_XSTATE_MAGIC1`) and trailing `FP_XSTATE_MAGIC2`
+/// - `[fpstate_addr .. fpstate_addr + 580)`: 64-byte-aligned `struct _xstate`:
+///   FXSAVE (0..464) + `_fpx_sw_bytes` (`FP_XSTATE_MAGIC1`, 464..512) +
+///   64-byte `XstateHeader` (512..576) + trailing `FP_XSTATE_MAGIC2` (576..580)
 ///
 /// Respects the 128-byte System V AMD64 red zone on the normal stack (skipping
-/// the red zone when starting at the top of an enabled `altstack`), enforces
+/// the red zone ONLY when switching onto an enabled `SA_ONSTACK` altstack), enforces
 /// `(handler_rsp + 8) % 16 == 0`, clears `DF`/`TF`/`RF` in `eflags`, and resets
 /// handler FPU state to [`FpState::default_user`].
 pub fn build_rt_sigframe(
@@ -806,8 +865,11 @@ pub fn build_rt_sigframe(
     sigmask: SigSet,
     altstack: SignalStack,
 ) -> Result<BuiltSignalFrame, SignalFrameError> {
-    if !is_canonical_user_addr(action.handler) {
-        return Err(SignalFrameError::InvalidAddress);
+    if info.signo < FIRST_STD_SIGNAL || info.signo > SIGNAL_MAX {
+        return Err(SignalFrameError::InvalidSignal(info.signo));
+    }
+    if !is_guest_user_addr(action.handler) {
+        return Err(SignalFrameError::InvalidAddress(action.handler));
     }
 
     let pretcode = if (action.flags & SA_RESTORER) != 0 {
@@ -815,8 +877,8 @@ pub fn build_rt_sigframe(
     } else {
         X86_64_LAYOUT.sigreturn_trampoline_addr
     };
-    if !is_canonical_user_addr(pretcode) {
-        return Err(SignalFrameError::InvalidAddress);
+    if !is_guest_user_addr(pretcode) {
+        return Err(SignalFrameError::InvalidAddress(pretcode));
     }
 
     let alt_enabled = (altstack.flags & SS_DISABLE) == 0 && altstack.size > 0;
@@ -824,28 +886,31 @@ pub fn build_rt_sigframe(
         altstack
             .sp
             .checked_add(altstack.size)
-            .ok_or(SignalFrameError::StackOverflow)?
+            .ok_or(SignalFrameError::AltStackTooSmall)?
     } else {
         0
     };
-    let on_altstack = alt_enabled && regs.rsp >= altstack.sp && regs.rsp < alt_end;
+    // Match Linux `on_sig_stack(sp)`: downward-growing stack occupies `(ss_sp, ss_sp + ss_size]`.
+    let on_altstack = alt_enabled && regs.rsp > altstack.sp && regs.rsp <= alt_end;
     let switch_to_altstack = (action.flags & SA_ONSTACK) != 0 && alt_enabled && !on_altstack;
-    let starting_at_alt_top = switch_to_altstack || (alt_enabled && regs.rsp == alt_end);
 
+    // Skip the 128-byte System V red zone ONLY when switching onto a fresh altstack.
     let base_sp = if switch_to_altstack {
         alt_end
-    } else if starting_at_alt_top {
-        regs.rsp
     } else {
         regs.rsp
             .checked_sub(RED_ZONE_SIZE)
             .ok_or(SignalFrameError::StackOverflow)?
     };
 
-    // Place 64-byte-aligned _fpstate + trailing FP_XSTATE_MAGIC2 below base_sp.
-    let fpstate_raw = base_sp
-        .checked_sub(FPSTATE_TOTAL_SIZE as u64)
-        .ok_or(SignalFrameError::StackOverflow)?;
+    // Place 64-byte-aligned _fpstate (FXSAVE + 64B xstate_hdr + trailing FP_XSTATE_MAGIC2) below base_sp.
+    let fpstate_raw = base_sp.checked_sub(FPSTATE_TOTAL_SIZE as u64).ok_or(
+        if switch_to_altstack || on_altstack {
+            SignalFrameError::AltStackTooSmall
+        } else {
+            SignalFrameError::StackOverflow
+        },
+    )?;
     let fpstate_addr = fpstate_raw & !(FP_STATE_ALIGN - 1);
     let fpstate_end = fpstate_addr
         .checked_add(FPSTATE_TOTAL_SIZE as u64)
@@ -854,13 +919,22 @@ pub fn build_rt_sigframe(
     // Place pretcode + ucontext + siginfo below fpstate with (frame_sp + 8) % 16 == 0.
     let frame_raw = fpstate_addr
         .checked_sub(RT_SIGFRAME_HEADER_SIZE as u64)
-        .ok_or(SignalFrameError::StackOverflow)?;
-    let frame_sp = (frame_raw & !15u64)
-        .checked_sub(8)
-        .ok_or(SignalFrameError::StackOverflow)?;
+        .ok_or(if switch_to_altstack || on_altstack {
+            SignalFrameError::AltStackTooSmall
+        } else {
+            SignalFrameError::StackOverflow
+        })?;
+    let frame_sp =
+        (frame_raw & !15u64)
+            .checked_sub(8)
+            .ok_or(if switch_to_altstack || on_altstack {
+                SignalFrameError::AltStackTooSmall
+            } else {
+                SignalFrameError::StackOverflow
+            })?;
 
     if (switch_to_altstack || on_altstack) && frame_sp < altstack.sp {
-        return Err(SignalFrameError::StackOverflow);
+        return Err(SignalFrameError::AltStackTooSmall);
     }
 
     let total_len_u64 = fpstate_end
@@ -873,7 +947,10 @@ pub fn build_rt_sigframe(
     let ucontext_addr = frame_sp + 8;
     let siginfo_addr = ucontext_addr + UContext::SIZE as u64;
 
-    let cr2 = if info.signo == SIGSEGV || info.signo == SIGBUS {
+    // Only populate `cr2` for kernel-generated fault signals (`si_code > 0`);
+    // user-sent signals (`SI_USER`, `SI_TKILL`, etc., `si_code <= 0`) carry
+    // `(si_pid, si_uid)` in `info.fields[0..8]`, not a faulting address.
+    let cr2 = if (info.signo == SIGSEGV || info.signo == SIGBUS) && info.code > 0 {
         info.addr()
     } else {
         0
@@ -911,7 +988,7 @@ pub fn build_rt_sigframe(
     };
 
     let ucontext = UContext {
-        uc_flags: UC_FP_XSTATE | UC_SIGCONTEXT_SS,
+        uc_flags: UC_FP_XSTATE | UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS,
         uc_link: 0,
         uc_stack: altstack,
         uc_mcontext: sigcontext,
@@ -931,7 +1008,11 @@ pub fn build_rt_sigframe(
     bytes[siginfo_off + 12..siginfo_off + 16].copy_from_slice(&info._pad.to_le_bytes());
     bytes[siginfo_off + 16..siginfo_off + SigInfo::SIZE].copy_from_slice(&info.fields);
 
-    // Write _fpstate (FXSAVE bytes 0..464, _fpx_sw_bytes 464..512, FP_XSTATE_MAGIC2 512..516).
+    // Write `struct _xstate`:
+    // - 0..464: FXSAVE state
+    // - 464..512: `_fpx_sw_bytes` (`magic1 = FP_XSTATE_MAGIC1`, `xstate_size = 576`, `extended_size = 580`)
+    // - 512..576: 64-byte `XstateHeader` (`xfeatures = XFEATURE_MASK_FPSSE`, `xcomp_bv = 0`, reserved zero)
+    // - 576..580: `FP_XSTATE_MAGIC2`
     let fp_off = (fpstate_addr - frame_sp) as usize;
     let fp_raw = fp.to_le_bytes();
     bytes[fp_off..fp_off + FP_SW_FRAME_OFFSET].copy_from_slice(&fp_raw[..FP_SW_FRAME_OFFSET]);
@@ -939,15 +1020,22 @@ pub fn build_rt_sigframe(
         magic1: FP_XSTATE_MAGIC1,
         extended_size: FPSTATE_TOTAL_SIZE as u32,
         xfeatures: XFEATURE_MASK_FPSSE,
-        xstate_size: FpState::FXSAVE_SIZE as u32,
+        xstate_size: XSTATE_MIN_SIZE as u32,
         padding: [0; 7],
     };
     bytes[fp_off + FP_SW_FRAME_OFFSET..fp_off + FpState::FXSAVE_SIZE]
         .copy_from_slice(&sw_bytes.to_le_bytes());
-    bytes[fp_off + FpState::FXSAVE_SIZE..fp_off + FPSTATE_TOTAL_SIZE]
+    let xstate_hdr = XstateHeader {
+        xfeatures: XFEATURE_MASK_FPSSE,
+        xcomp_bv: 0,
+        reserved: [0; 6],
+    };
+    bytes[fp_off + FpState::FXSAVE_SIZE..fp_off + XSTATE_MIN_SIZE]
+        .copy_from_slice(&xstate_hdr.to_le_bytes());
+    bytes[fp_off + XSTATE_MIN_SIZE..fp_off + FPSTATE_TOTAL_SIZE]
         .copy_from_slice(&FP_XSTATE_MAGIC2.to_le_bytes());
 
-    // Prepare handler entry registers (preserving TLS fs_base/gs_base).
+    // Prepare handler entry registers (preserving TLS fs_base/gs_base and ds/es).
     let mut handler_regs = *regs;
     handler_regs.rdi = info.signo as u64;
     handler_regs.rsi = siginfo_addr;
@@ -958,8 +1046,6 @@ pub fn build_rt_sigframe(
     handler_regs.orig_rax = u64::MAX;
     handler_regs.cs = USER_CS;
     handler_regs.ss = USER_DS;
-    handler_regs.ds = USER_DS;
-    handler_regs.es = USER_DS;
     handler_regs.eflags = eflags::sanitize_for_sigreturn(regs.eflags, regs.eflags)
         & !(eflags::DF | eflags::TF | eflags::RF);
 
@@ -987,20 +1073,27 @@ pub fn parse_rt_sigframe(
     frame_bytes: &[u8],
 ) -> Result<RestoredSignalState<Regs, FpState>, SignalFrameError> {
     if frame_bytes.len() < UContext::SIZE {
-        return Err(SignalFrameError::BufferTooSmall);
+        return Err(SignalFrameError::BufferTooSmall {
+            expected: UContext::SIZE,
+            actual: frame_bytes.len(),
+        });
     }
 
-    let uc = UContext::from_le_bytes(&frame_bytes[..UContext::SIZE]);
+    let uc_arr: &[u8; UContext::SIZE] = frame_bytes[..UContext::SIZE].try_into().unwrap();
+    let uc = UContext::from_le_bytes(uc_arr);
     let fpstate_ptr = uc.uc_mcontext.fpstate;
 
     let fp_slice = if fpstate_ptr == 0 {
         None
     } else {
-        if !is_canonical_user_addr(fpstate_ptr) {
-            return Err(SignalFrameError::InvalidAddress);
+        if !is_guest_user_addr(fpstate_ptr) {
+            return Err(SignalFrameError::InvalidAddress(fpstate_ptr));
         }
         if !fpstate_ptr.is_multiple_of(16) {
-            return Err(SignalFrameError::MisalignedAddress);
+            return Err(SignalFrameError::Misaligned {
+                addr: fpstate_ptr,
+                align: 16,
+            });
         }
         let fp_off_u64 = fpstate_ptr
             .checked_sub(ucontext_addr)
@@ -1020,26 +1113,34 @@ pub fn parse_rt_sigframe(
 
 /// Parse a Linux x86-64 `rt_sigframe` from separate `ucontext` and optional `_fpstate` slices.
 ///
-/// Strictly validates canonical user addresses for `rip`/`rsp`, sanitizes
-/// `eflags` via [`eflags::FIX_EFLAGS`] (preserving `IF` and never allowing
-/// `IOPL`, `VM`, `VIF`, `VIP`, `NT`, or reserved bits), enforces CPL=3
+/// Strictly validates canonical guest-user addresses (`< X86_64_LAYOUT.guest_max_addr`)
+/// for `rip`/`rsp`, sanitizes `eflags` via [`eflags::FIX_EFLAGS`] (preserving `IF` and
+/// never allowing `IOPL`, `VM`, `VIF`, `VIP`, `NT`, or reserved bits), enforces CPL=3
 /// (`cs = USER_CS`, `ss = USER_DS`), sets `orig_rax = u64::MAX`, validates
-/// `_fpx_sw_bytes` and trailing `FP_XSTATE_MAGIC2` when present, sanitizes
-/// `mxcsr`, and strips uncatchable signals (`SIGKILL`/`SIGSTOP`) from `sigmask`.
+/// `_fpx_sw_bytes`, `XstateHeader` (512..576), and trailing `FP_XSTATE_MAGIC2` when
+/// present, sanitizes `mxcsr` without trusting untrusted guest `mxcsr_mask`, and strips
+/// uncatchable signals (`SIGKILL`/`SIGSTOP`) from `sigmask`.
 pub fn parse_rt_sigframe_split(
     current_regs: &Regs,
     ucontext_bytes: &[u8],
     fpstate_bytes: Option<&[u8]>,
 ) -> Result<RestoredSignalState<Regs, FpState>, SignalFrameError> {
     if ucontext_bytes.len() < UContext::SIZE {
-        return Err(SignalFrameError::BufferTooSmall);
+        return Err(SignalFrameError::BufferTooSmall {
+            expected: UContext::SIZE,
+            actual: ucontext_bytes.len(),
+        });
     }
 
-    let uc = UContext::from_le_bytes(&ucontext_bytes[..UContext::SIZE]);
+    let uc_arr: &[u8; UContext::SIZE] = ucontext_bytes[..UContext::SIZE].try_into().unwrap();
+    let uc = UContext::from_le_bytes(uc_arr);
     let mc = &uc.uc_mcontext;
 
-    if !is_canonical_user_addr(mc.rip) || !is_canonical_user_addr(mc.rsp) {
-        return Err(SignalFrameError::InvalidAddress);
+    if !is_guest_user_addr(mc.rip) {
+        return Err(SignalFrameError::InvalidAddress(mc.rip));
+    }
+    if !is_guest_user_addr(mc.rsp) {
+        return Err(SignalFrameError::InvalidAddress(mc.rsp));
     }
 
     // Preserve TLS bases and segment registers not stored in sigcontext.
@@ -1085,21 +1186,30 @@ fn parse_and_sanitize_fpstate(fp_bytes: &[u8]) -> Result<FpState, SignalFrameErr
         return Err(SignalFrameError::InvalidFpState);
     }
 
-    let sw = FpxSwBytes::from_le_bytes(&fp_bytes[FP_SW_FRAME_OFFSET..FpState::FXSAVE_SIZE]);
+    let sw_arr: &[u8; FpxSwBytes::SIZE] = fp_bytes[FP_SW_FRAME_OFFSET..FpState::FXSAVE_SIZE]
+        .try_into()
+        .unwrap();
+    let sw = FpxSwBytes::from_le_bytes(sw_arr);
     if sw.magic1 == FP_XSTATE_MAGIC1 {
         let xstate_size = sw.xstate_size as usize;
         let extended_size = sw.extended_size as usize;
-        if xstate_size < FpState::FXSAVE_SIZE {
+        if xstate_size < XSTATE_MIN_SIZE {
             return Err(SignalFrameError::InvalidFpState);
         }
-        let min_ext = xstate_size
+        let expected_ext = xstate_size
             .checked_add(FP_XSTATE_MAGIC2_SIZE)
             .ok_or(SignalFrameError::InvalidFpState)?;
-        if extended_size < min_ext || extended_size > fp_bytes.len() {
+        if extended_size != expected_ext || extended_size > fp_bytes.len() {
             return Err(SignalFrameError::InvalidFpState);
         }
-        let magic2_off = extended_size - FP_XSTATE_MAGIC2_SIZE;
-        let magic2 = read_u32_le(fp_bytes, magic2_off);
+        let hdr_arr: &[u8; XstateHeader::SIZE] = fp_bytes[FpState::FXSAVE_SIZE..XSTATE_MIN_SIZE]
+            .try_into()
+            .unwrap();
+        let hdr = XstateHeader::from_le_bytes(hdr_arr);
+        if hdr.xcomp_bv != 0 || hdr.reserved != [0; 6] {
+            return Err(SignalFrameError::InvalidFpState);
+        }
+        let magic2 = read_u32_le(fp_bytes, xstate_size);
         if magic2 != FP_XSTATE_MAGIC2 {
             return Err(SignalFrameError::InvalidFpState);
         }
@@ -1107,7 +1217,8 @@ fn parse_and_sanitize_fpstate(fp_bytes: &[u8]) -> Result<FpState, SignalFrameErr
         return Err(SignalFrameError::InvalidFpState);
     }
 
-    let mut fp = FpState::from_le_bytes(&fp_bytes[..FpState::FXSAVE_SIZE]);
+    let fx_arr: &[u8; FpState::FXSAVE_SIZE] = fp_bytes[..FpState::FXSAVE_SIZE].try_into().unwrap();
+    let mut fp = FpState::from_le_bytes(fx_arr);
     // Keep hardware- and software-reserved areas zero for deterministic snapshot bytes.
     fp._reserved = [0; 12];
     fp.sw_reserved = [0; 12];

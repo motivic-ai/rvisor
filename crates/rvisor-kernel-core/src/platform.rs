@@ -153,6 +153,11 @@ pub enum Exit {
 pub struct VcpuId(pub u32);
 
 /// Configuration for creating a new virtual CPU context.
+///
+/// `id` is a caller-supplied hint/requested identifier. Backends may either
+/// echo `cfg.id` (rejecting duplicates with [`PlatformError::InvalidArgument`])
+/// or allocate a backend-chosen [`VcpuId`]; callers MUST always use the
+/// [`VcpuId`] returned by [`Platform::new_vcpu`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct VcpuConfig {
     pub id: VcpuId,
@@ -236,6 +241,10 @@ impl std::error::Error for PlatformError {}
 ///   otherwise.
 /// - [`Self::run`] transfers general registers only; FP/SIMD/XSAVE state is
 ///   transferred separately via [`Self::get_fp_state`] / [`Self::set_fp_state`].
+/// - Whenever [`Self::run`] returns `Ok(Exit::Syscall)`, `Arch::syscall_nr(&regs)`
+///   MUST already hold the guest's syscall number (on x86-64, `regs.orig_rax`,
+///   populated natively by `ptrace` or via `UserRegs::save_orig_rax()` by KVM /
+///   seccomp-trap backends; on arm64, `regs.pt.x[8]`).
 /// - Guest memory reads and writes do not pass through `Platform`: the warden
 ///   accesses backing extents directly through `rvisor-kernel-mm` and
 ///   `rvisor-kernel-frames` (recording software dirty bits on every write).
