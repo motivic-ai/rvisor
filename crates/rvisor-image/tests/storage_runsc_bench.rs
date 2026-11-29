@@ -1178,7 +1178,11 @@ impl RunSample {
 
     /// Take every metric of `workload` from the workload's `key=value` output; a
     /// `<key>_error=<reason>` line marks that one metric as a gap.
-    fn take(&mut self, workload: WorkloadKind, map: &BTreeMap<String, String>) -> Result<(), String> {
+    fn take(
+        &mut self,
+        workload: WorkloadKind,
+        map: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
         for spec in METRICS.iter().filter(|m| m.workload == workload) {
             match map.get(&format!("{}_error", spec.key)) {
                 Some(reason) => {
@@ -1373,7 +1377,11 @@ fn execute_one_run(
         .and_then(|()| fs::create_dir_all(scratch_root.join("vol")))
         .map_err(|e| format!("mkdir scratch: {e}"));
     if let Err(e) = r {
-        for w in [WorkloadKind::Rootfs, WorkloadKind::Volume, WorkloadKind::Coldstart] {
+        for w in [
+            WorkloadKind::Rootfs,
+            WorkloadKind::Volume,
+            WorkloadKind::Coldstart,
+        ] {
             s.record(w, Err(e.clone()));
         }
         return s;
@@ -1621,7 +1629,10 @@ fn resolve_warden_runner(fixture: &ImageFixture) -> Result<RunnerKind, String> {
     let raw = env::var("RVISOR_WARDEN_BIN").map_err(|_| "RVISOR_WARDEN_BIN not set".to_owned())?;
     let bin = PathBuf::from(raw.trim());
     if !bin.is_file() {
-        return Err(format!("RVISOR_WARDEN_BIN `{}` is not a file", bin.display()));
+        return Err(format!(
+            "RVISOR_WARDEN_BIN `{}` is not a file",
+            bin.display()
+        ));
     }
     Ok(RunnerKind::RvisorWarden {
         bin,
@@ -1823,7 +1834,11 @@ fn fmt_ratio(
     if sm <= 0.0 || bm <= 0.0 {
         return "—".to_owned();
     }
-    let slower = if spec.higher_is_better { bm / sm } else { sm / bm };
+    let slower = if spec.higher_is_better {
+        bm / sm
+    } else {
+        sm / bm
+    };
     let mut text = if slower >= 1.0 {
         format!("{slower:.2}x slower")
     } else {
@@ -1967,7 +1982,9 @@ fn bench_storage_runsc_3col() {
     let warden_runner = resolve_warden_runner(&fixture);
     match &warden_runner {
         Ok(RunnerKind::RvisorWarden { platform, .. }) => {
-            println!("rvisor: rvisor-warden --platform {platform} --image <image_id> --blob-dir <store>")
+            println!(
+                "rvisor: rvisor-warden --platform {platform} --image <image_id> --blob-dir <store>"
+            )
         }
         Ok(_) => unreachable!(),
         Err(reason) => println!("rvisor: not run ({reason})"),
@@ -2015,7 +2032,11 @@ fn bench_storage_runsc_3col() {
             &params,
         );
         print_run_line("native", run_num, params.runs, &ns);
-        assert!(ns.gaps.is_empty(), "native workload run failed: {:?}", ns.gaps);
+        assert!(
+            ns.gaps.is_empty(),
+            "native workload run failed: {:?}",
+            ns.gaps
+        );
         native_runs.push(ns);
 
         if let Some(ref rr) = runsc_runner {
