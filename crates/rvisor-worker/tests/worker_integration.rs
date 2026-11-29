@@ -220,6 +220,7 @@ fn make_spawn_item_with_epoch(
             memory_mib,
         },
         deadline_unix_ms: 4_000_000_000_000,
+        tenant_id: 0,
     }
 }
 

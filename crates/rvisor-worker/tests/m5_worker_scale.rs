@@ -471,6 +471,7 @@ fn make_item(req_byte: u8, shard: u16, seq: u64, cpu_millis: u32, memory_mib: u3
             memory_mib,
         },
         deadline_unix_ms: 4_000_000_000_000,
+        tenant_id: 0,
     }
 }
 
