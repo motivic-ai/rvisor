@@ -7,8 +7,15 @@ use crate::ids::{
 };
 use crate::records::ExitRecord;
 use crate::{
-    FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_frame_version,
+    FRAME_MAGIC, JOIN_GPU_CLASSES_VERSION, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError,
+    is_supported_version,
 };
+
+/// A session version, or the one frame above it: a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`].
+fn is_supported_frame(version: u16, msg_type: u16) -> bool {
+    is_supported_version(version)
+        || (version == JOIN_GPU_CLASSES_VERSION && msg_type == WorkerMessage::MSG_JOIN_REQ)
+}
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -44,7 +51,8 @@ impl FrameHeader {
             return Err(WireError::InvalidMagic(magic));
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-        if !is_supported_frame_version(version) {
+        let msg_type = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+        if !is_supported_frame(version, msg_type) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -56,7 +64,7 @@ impl FrameHeader {
         }
         Ok(Self {
             version,
-            msg_type: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+            msg_type,
             payload_len,
             correlation_id: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
         })
@@ -124,7 +132,8 @@ pub struct HostProbe {
     pub warden_build_digest: Digest,
     /// Assignable GPU slots by class: strictly ascending by [`GpuClass`], no zero `count`, at
     /// most [`MAX_GPU_SLOT_CLASSES`]. Carried, and checked, only by a `JoinRequest` framed at
-    /// v3; a v1 or v2 frame drops it unread and its reader sees `gpu_count` alone.
+    /// [`JOIN_GPU_CLASSES_VERSION`]; a v1 or v2 frame, which is what `encode_frame` builds,
+    /// drops it unread and its reader sees `gpu_count` alone.
     pub gpu_classes: Vec<GpuSlotClass>,
 }
 
@@ -579,7 +588,9 @@ impl WorkerMessage {
         version: u16,
         correlation_id: u64,
     ) -> Result<Vec<u8>, WireError> {
-        if !is_supported_frame_version(version) {
+        let join_with_classes =
+            version == JOIN_GPU_CLASSES_VERSION && matches!(self, Self::JoinRequest(_));
+        if !is_supported_version(version) && !join_with_classes {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut payload = Vec::new();
@@ -602,7 +613,7 @@ impl WorkerMessage {
                 put_u32(&mut payload, m.probe.page_size_bytes);
                 payload.push(m.probe.user_va_bits);
                 payload.extend_from_slice(&m.probe.warden_build_digest);
-                if version >= 3 {
+                if version >= JOIN_GPU_CLASSES_VERSION {
                     validate_gpu_classes(&m.probe.gpu_classes)?;
                     put_u16(&mut payload, m.probe.gpu_classes.len() as u16);
                     for slot in &m.probe.gpu_classes {
@@ -859,7 +870,7 @@ impl WorkerMessage {
 
     /// Decode a message body given a parsed [`FrameHeader`]'s wire `version` and `msg_type`.
     pub fn decode_payload(version: u16, msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
-        if !is_supported_frame_version(version) {
+        if !is_supported_frame(version, msg_type) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut cur = Cursor::new(payload);
@@ -892,7 +903,7 @@ impl WorkerMessage {
                 let user_va_bits = cur.get_u8()?;
                 let warden_build_digest = cur.get_array::<32>()?;
                 let mut gpu_classes = Vec::new();
-                if version >= 3 {
+                if version >= JOIN_GPU_CLASSES_VERSION {
                     let count = cur.get_u16()? as usize;
                     if count > MAX_GPU_SLOT_CLASSES {
                         return Err(WireError::InvalidField(GPU_CLASSES_FIELD));

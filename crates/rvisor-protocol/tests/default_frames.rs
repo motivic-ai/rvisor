@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Frames built without naming a version stay at v2 and keep the bytes they had before
-//! `MAX_FRAME_VERSION` existed, so a build that knows nothing newer than v2 still reads them.
+//! `JOIN_GPU_CLASSES_VERSION` existed, so a build that knows nothing newer than v2 still reads
+//! them. The one frame such a build refuses is a `JoinRequest` its sender framed at v3.
 //!
 //! `golden/default_frames_v2.txt` holds what the commit named in its first line emitted for
 //! the samples below; `lines()` is what this build emits.
@@ -391,33 +392,43 @@ fn a_v2_build_reads_a_default_join_and_refuses_a_v3_join() {
 }
 
 #[test]
-fn only_a_named_version_reaches_v3_and_no_session_negotiates_it() {
+fn v3_exists_for_the_join_alone_and_no_session_negotiates_it() {
     use rvisor_protocol::{
-        MAX_FRAME_VERSION, PROTOCOL_VERSION, is_supported_frame_version, is_supported_version,
+        JOIN_GPU_CLASSES_VERSION, PROTOCOL_VERSION, is_supported_version,
         negotiate_protocol_version,
     };
-    assert_eq!((PROTOCOL_VERSION, MAX_FRAME_VERSION), (2, 3));
-    assert!(is_supported_frame_version(3) && !is_supported_frame_version(4));
+    assert_eq!((PROTOCOL_VERSION, JOIN_GPU_CLASSES_VERSION), (2, 3));
     assert!(is_supported_version(2) && !is_supported_version(3));
     assert_eq!(negotiate_protocol_version(1, 3), Some(2));
     assert_eq!(negotiate_protocol_version(3, 3), None);
 
-    // The warden control protocol has no v3 form.
-    for (name, msg) in warden_samples() {
-        assert_eq!(
-            msg.encode_frame_with_version(3, 7),
-            Err(WireError::UnsupportedVersion(3)),
-            "{name}"
-        );
-    }
-    // Every worker message other than the join is the same payload at v2 and v3.
+    let refused = Err(WireError::UnsupportedVersion(3));
     for (name, msg) in worker_samples().into_iter().skip(1) {
-        let v2 = msg.encode_frame_with_version(2, 7).unwrap();
-        let v3 = msg.encode_frame_with_version(3, 7).unwrap();
-        assert_eq!(
-            v2[FrameHeader::WIRE_LEN..],
-            v3[FrameHeader::WIRE_LEN..],
-            "{name}"
-        );
+        assert_eq!(msg.encode_frame_with_version(3, 7), refused, "{name}");
+    }
+    for (name, msg) in warden_samples() {
+        assert_eq!(msg.encode_frame_with_version(3, 7), refused, "{name}");
+    }
+
+    // Any other frame relabelled v3 is refused at the header, as a v2 build refuses it.
+    for line in GOLDEN.lines().filter(|l| !l.starts_with('#')) {
+        let (name, hex) = line.split_once(' ').unwrap();
+        let mut frame = unhex(hex);
+        frame[4] = 3;
+        let header = FrameHeader::decode(&frame);
+        let payload = &frame[FrameHeader::WIRE_LEN..];
+        let msg_type = u16::from_le_bytes([frame[6], frame[7]]);
+        if name == "join_request" {
+            assert_eq!(header.unwrap().version, 3);
+            continue;
+        }
+        assert_eq!(header, Err(WireError::UnsupportedVersion(3)), "{name}");
+        if name.starts_with("warden_") {
+            let got = WardenControlMessage::decode_payload(3, msg_type, payload);
+            assert_eq!(got, Err(WireError::UnsupportedVersion(3)), "{name}");
+        } else {
+            let got = WorkerMessage::decode_payload(3, msg_type, payload);
+            assert_eq!(got, Err(WireError::UnsupportedVersion(3)), "{name}");
+        }
     }
 }

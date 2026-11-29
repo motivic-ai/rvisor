@@ -3,8 +3,8 @@
 //! `HostProbe::gpu_classes` on `JoinRequest`: carried by a v3 frame, dropped by an older one.
 
 use rvisor_protocol::{
-    FrameHeader, GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest, MAX_FRAME_VERSION,
-    MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, MIN_SUPPORTED_PROTOCOL_VERSION,
+    FrameHeader, GpuClass, GpuSlotClass, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION,
+    JoinRequest, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, MIN_SUPPORTED_PROTOCOL_VERSION,
     PROTOCOL_VERSION, WireError, WorkerMessage,
 };
 
@@ -98,7 +98,7 @@ fn raw_class(count: u16, model: &[u8], driver_version: &[u8], mig_profile: &[u8]
 
 #[test]
 fn v3_join_round_trips_gpu_classes() {
-    assert_eq!(MAX_FRAME_VERSION, 3);
+    assert_eq!(JOIN_GPU_CLASSES_VERSION, 3);
     for classes in [Vec::new(), mixed_host()] {
         let msg = join(classes);
         let frame = msg.encode_frame_with_version(3, 9).unwrap();

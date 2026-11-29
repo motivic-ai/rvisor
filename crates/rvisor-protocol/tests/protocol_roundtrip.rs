@@ -430,8 +430,8 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(
-        WorkerMessage::decode_payload(rvisor_protocol::MAX_FRAME_VERSION + 1, 1, &[]),
-        Err(WireError::UnsupportedVersion(4))
+        WorkerMessage::decode_payload(PROTOCOL_VERSION + 1, 2, &[]),
+        Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(
         WardenControlMessage::decode_payload(PROTOCOL_VERSION + 1, 102, &[]),
