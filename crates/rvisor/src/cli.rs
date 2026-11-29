@@ -515,7 +515,7 @@ fn cmd_attach(_: &mut GlobalOpts, _: &[String]) -> Result<i32, CliExit> {
 
 #[cfg(unix)]
 fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
-    let mut req = CreateSandboxRequest::new();
+    let mut req = CreateSandboxRequest::new().with_wait_ready(true);
     let mut no_tty = false;
     let mut i = 0;
     while i < args.len() {
@@ -2182,7 +2182,8 @@ fn print_subcommand_help(cmd: &str) {
         "output" => println!(
             "Usage: rvisor output <shard:sequence> [--offset N] [--json]\n\n\
              Prints what the sandbox has written to its console from byte offset N (default 0),\n\
-             while it runs and after it has exited."
+             while it runs and after it has exited. With --json the bytes are shown as UTF-8,\n\
+             invalid sequences replaced; `offset` and `next` count the original bytes."
         ),
         "snapshot" => println!(
             "Usage: rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass] [--json]"

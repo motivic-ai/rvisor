@@ -79,15 +79,24 @@ impl Drop for RawMode {
 pub(crate) struct Ephemeral {
     client: Client,
     id: JobId,
+    exited: AtomicBool,
 }
 
 impl Ephemeral {
     /// `client` should have short timeouts: it is used on the way out.
     pub(crate) fn new(client: Client, id: JobId) -> Self {
-        Self { client, id }
+        Self {
+            client,
+            id,
+            exited: AtomicBool::new(false),
+        }
     }
 
+    /// Terminate it, unless its main process has been seen to exit.
     pub(crate) fn terminate(&self) {
+        if self.exited.load(Ordering::Acquire) {
+            return;
+        }
         match self.client.terminate_sandbox(self.id, None) {
             Ok(_) => {}
             Err(e) if e.is_not_found() => {}
@@ -158,7 +167,8 @@ impl Signals {
                     process::exit(128 + signal);
                 }
                 if self.winch.swap(false, Ordering::AcqRel) {
-                    send_window_size(&writer);
+                    let writer = writer.clone();
+                    thread::spawn(move || send_window_size(&writer));
                 }
                 let mut woken = [0u8; 64];
                 match self.wake.read(&mut woken) {
@@ -207,7 +217,7 @@ pub(crate) fn stdin_is_tty() -> bool {
 ///
 /// `raw` puts the local terminal in raw mode for the session, which is right when both it
 /// and the guest's console are terminals. Without it the local terminal keeps its line
-/// editing and its Ctrl-C. `ephemeral` is terminated on every way out.
+/// editing and its Ctrl-C. `ephemeral` is terminated on every way out but its own exit.
 pub(crate) fn interact(
     client: &Client,
     id: JobId,
@@ -218,6 +228,7 @@ pub(crate) fn interact(
 ) -> Result<i32, Error> {
     let ephemeral = ephemeral.map(Arc::new);
     let _terminate = ephemeral.clone().map(TerminateOnDrop);
+    let exited = ephemeral.clone();
     let mut session = client.attach_console(id, options)?;
     let writer = session.writer();
     let raw_mode = if raw { Some(RawMode::enter()?) } else { None };
@@ -240,6 +251,11 @@ pub(crate) fn interact(
             }
             ConsoleEvent::Exit(exit) => {
                 drop(raw_mode);
+                if let Some(ephemeral) = &exited
+                    && exit.reason != ExitReason::Moved as u8
+                {
+                    ephemeral.exited.store(true, Ordering::Release);
+                }
                 if exit.reason != ExitReason::Exited as u8
                     && exit.reason != ExitReason::Signaled as u8
                 {

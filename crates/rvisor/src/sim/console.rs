@@ -79,12 +79,12 @@ fn not_found(wants_json: bool) -> RawResponse {
 pub(super) fn handle_attach(
     id_str: &str,
     req: &ParsedRequest,
-    state: &SimState,
+    state: &mut SimState,
     wants_json: bool,
 ) -> RawResponse {
-    let Some(sb) = parse_job_id(id_str)
+    let Some(id) = parse_job_id(id_str)
         .ok()
-        .and_then(|id| state.sandboxes.get(&id))
+        .filter(|id| state.sandboxes.contains_key(id))
     else {
         return not_found(wants_json);
     };
@@ -100,18 +100,19 @@ pub(super) fn handle_attach(
             "attach needs `Connection: Upgrade` and `Upgrade: rvisor-console/1`",
         );
     }
-    if sb.exit.is_some() {
+    // Like a create that has returned before the scheduler placed the job.
+    if state.unplaced.remove(&id) {
         return RawResponse::error(
             wants_json,
             409,
             "Conflict",
-            "no_console",
-            "sandbox has exited",
+            "not_placed",
+            "sandbox is not placed yet",
         );
     }
     let mut resp = RawResponse::text(101, "Switching Protocols", String::new());
     resp.attach = Some(Attach {
-        id: sb.job_id,
+        id,
         offset: query_u64(req, "offset").unwrap_or(0),
         kill_on_close: query_u64(req, "kill_on_close") == Some(1),
     });
@@ -295,13 +296,20 @@ pub(super) fn run_session(
     let _ = write_half.set_write_timeout(Some(Duration::from_secs(30)));
 
     // The 101, `Start`, the replay and the prompt leave in one write, so a client must cope
-    // with frames that arrive in the same read as the response head.
-    let (start, replay) = {
+    // with frames that arrive in the same read as the response head. An exited sandbox gets
+    // its replay and its `Exit`.
+    let (start, replay, exited) = {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        st.consoles
+        let exited = st
+            .sandboxes
+            .get(&attach.id)
+            .is_some_and(|sb| sb.exit.is_some());
+        let (start, replay) = st
+            .consoles
             .entry(attach.id)
             .or_default()
-            .read_from(attach.offset)
+            .read_from(attach.offset);
+        (start, replay, exited)
     };
     let mut hello = format!(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {CONSOLE_PROTOCOL}\r\nX-Rvisor-Mode: sim\r\n\r\n"
@@ -329,7 +337,9 @@ pub(super) fn run_session(
         line: Vec::new(),
         flood_left: 0,
     };
-    session.output(PROMPT);
+    if !exited {
+        session.output(PROMPT);
+    }
 
     let mut inbuf = Vec::new();
     let mut scratch = [0u8; 8192];

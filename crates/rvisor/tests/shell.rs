@@ -55,17 +55,19 @@ impl Stack {
         all.remove(0)
     }
 
-    /// The sandbox has exited, by itself or by `kill_on_close`, and the client asked for
-    /// its termination as well.
-    fn assert_nothing_left(&self) -> SandboxInfo {
+    /// The sandbox has exited, by itself or by `kill_on_close`. The client asks for its
+    /// termination on every way out but the sandbox's own exit.
+    fn assert_nothing_left(&self, terminated: bool) -> SandboxInfo {
         let deadline = Instant::now() + pty::WAIT;
         loop {
             let sandbox = self.only_sandbox();
             if sandbox.exit.is_some() {
-                assert!(
-                    self.sim.terminate_requests() >= 1,
-                    "client sent no terminate"
-                );
+                let sent = self.sim.terminate_requests();
+                if terminated {
+                    assert!(sent >= 1, "client sent no terminate");
+                } else {
+                    assert_eq!(sent, 0, "client terminated a sandbox that had exited");
+                }
                 return sandbox;
             }
             assert!(
@@ -133,7 +135,7 @@ fn shell_on_a_terminal_is_raw_unbuffered_resizable_and_exits_with_the_remote_sta
     screen.wait_for(at, b"exit 7\r\n");
     assert_restored(&pty, &before);
 
-    let sandbox = stack.assert_nothing_left();
+    let sandbox = stack.assert_nothing_left(false);
     let exit = sandbox.exit.expect("exit record");
     assert_eq!((exit.reason, exit.exit_code), (ExitReason::Exited, 7));
     assert_eq!(stack.sim.kill_on_close_kills(), 0);
@@ -146,7 +148,7 @@ fn shell_reports_death_by_signal_as_128_plus_the_signal() {
     let (mut child, _screen, _) = shell_on_pty(&stack, &pty);
     pty.send(b"signal 9\r");
     assert_eq!(child.wait().code(), Some(137));
-    stack.assert_nothing_left();
+    stack.assert_nothing_left(false);
 }
 
 #[test]
@@ -161,7 +163,7 @@ fn sigterm_restores_the_terminal_and_terminates_the_sandbox() {
         child.signal(signal);
         assert_eq!(child.wait().code(), Some(status), "{signal:?}");
         assert_restored(&pty, &before);
-        stack.assert_nothing_left();
+        stack.assert_nothing_left(true);
     }
 }
 
@@ -176,7 +178,7 @@ fn a_dropped_connection_restores_the_terminal_and_terminates_the_sandbox() {
     assert_eq!(child.wait().code(), Some(1));
     screen.wait_for(at, b"console stream ended without an exit frame");
     assert_restored(&pty, &before);
-    stack.assert_nothing_left();
+    stack.assert_nothing_left(true);
 }
 
 #[test]
@@ -184,47 +186,66 @@ fn a_flood_is_held_back_by_a_stalled_terminal_and_ctrl_c_still_gets_through() {
     let stack = Stack::start();
     let mut pty = Pty::open(24, 80);
     let mut child = pty.spawn(&mut stack.rvisor(&["shell"]));
-    let mut seen = Vec::new();
-    let mut buf = [0u8; 4096];
-    while !seen.ends_with(b"[resize 24x80]\r\n") {
-        let n = pty.master.read(&mut buf).expect("read pty");
-        seen.extend_from_slice(&buf[..n]);
-    }
+    let mut master = pty.master.try_clone().expect("dup pty master");
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !seen.ends_with(b"[resize 24x80]\r\n") {
+            match master.read(&mut buf) {
+                Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(pty::WAIT)
+        .expect("the prompt and the window size did not show");
 
     // 1 GiB, far more than every buffer between the simulator and this terminal holds.
     // Nobody reads the terminal for a while, so the client must stop taking output; the
-    // Ctrl-C typed meanwhile has to pass in the other direction and stop the flood.
+    // Ctrl-C typed meanwhile has to pass in the other direction and stop the flood. What
+    // arrives after it is what the socket and pty buffers held, not the flood.
     pty.send(b"flood 1048576\r");
     thread::sleep(Duration::from_millis(500));
     pty.send(b"\x03");
     let screen = pty.screen();
     let end = screen.wait_for(0, b"^C\r\nsim$ ");
-    assert!(
-        end < 256 << 20,
-        "{end} bytes arrived before the Ctrl-C took"
-    );
+    assert!(end < 32 << 20, "{end} bytes arrived before the Ctrl-C took");
 
     pty.send(b"exit\r");
     assert_eq!(child.wait().code(), Some(0));
-    stack.assert_nothing_left();
+    stack.assert_nothing_left(false);
 }
 
 fn run_piped(stack: &Stack, args: &[&str], input: &[u8]) -> (Option<i32>, Vec<u8>, String) {
-    let mut child = stack
-        .rvisor(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input).unwrap();
+    let mut child = Proc(
+        stack
+            .rvisor(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn"),
+    );
+    let mut stdout = child.0.stdout.take().unwrap();
+    let mut stderr = child.0.stderr.take().unwrap();
+    let out = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let err = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).map(|_| buf)
+    });
+    let mut stdin = child.0.stdin.take().unwrap();
+    let _ = stdin.write_all(input);
     drop(stdin);
-    let out = child.wait_with_output().expect("wait");
+    let status = child.wait();
     (
-        out.status.code(),
-        out.stdout,
-        String::from_utf8_lossy(&out.stderr).into_owned(),
+        status.code(),
+        out.join().unwrap().expect("read stdout"),
+        String::from_utf8_lossy(&err.join().unwrap().expect("read stderr")).into_owned(),
     )
 }
 
@@ -239,13 +260,13 @@ fn shell_without_a_terminal_forwards_stdin_its_end_and_the_exit_status() {
         stdout,
         b"sim$ echo \xff\xfe bytes\r\n\xef\xbf\xbd\xef\xbf\xbd bytes\r\nsim$ exit 3\r\n"
     );
-    stack.assert_nothing_left();
+    stack.assert_nothing_left(false);
 
     let stack = Stack::start();
     let (status, stdout, stderr) = run_piped(&stack, &["shell"], b"echo last\n");
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(stdout, b"sim$ echo last\r\nlast\r\nsim$ ");
-    let sandbox = stack.assert_nothing_left();
+    let sandbox = stack.assert_nothing_left(false);
     assert_eq!(sandbox.exit.unwrap().reason, ExitReason::Exited);
 }
 
@@ -267,10 +288,10 @@ fn shell_needs_a_spec_digest_and_refuses_what_the_server_would_ignore() {
     assert!(stack.client.list_sandboxes().unwrap().is_empty());
 }
 
-fn create(stack: &Stack) -> JobId {
+fn create(stack: &Stack, wait_ready: bool) -> JobId {
     stack
         .client
-        .create_sandbox(&CreateSandboxRequest::new())
+        .create_sandbox(&CreateSandboxRequest::new().with_wait_ready(wait_ready))
         .expect("create")
         .job_id
 }
@@ -278,7 +299,12 @@ fn create(stack: &Stack) -> JobId {
 #[test]
 fn attach_leaves_the_sandbox_alone_and_output_replays_what_it_wrote() {
     let stack = Stack::start();
-    let id = rvisor_sdk::format_job_id(create(&stack));
+    // A create that does not wait for the sandbox to be ready can return before it is
+    // placed, and an attach then is refused; `rvisor shell` waits.
+    let id = rvisor_sdk::format_job_id(create(&stack, false));
+    let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("409"), "{stderr}");
 
     let mut pty = Pty::open(24, 80);
     let before = pty.termios();
@@ -311,9 +337,10 @@ fn attach_leaves_the_sandbox_alone_and_output_replays_what_it_wrote() {
     assert_eq!(stdout, [&said[21..], b"sim$ "].concat());
     assert_eq!(stack.sim.terminate_requests(), 0);
 
-    let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
-    assert_eq!(status, Some(1));
-    assert!(stderr.contains("409"), "{stderr}");
+    // Attached after the exit: everything it wrote, then its exit status.
+    let (status, stdout, stderr) = run_piped(&stack, &["attach", &id], b"");
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, [&said[..], b"sim$ "].concat());
     let (status, _, _) = run_piped(&stack, &["attach", "9:999"], b"");
     assert_eq!(status, Some(3));
 }
@@ -321,7 +348,7 @@ fn attach_leaves_the_sandbox_alone_and_output_replays_what_it_wrote() {
 #[test]
 fn attach_with_kill_on_close_ends_the_sandbox_when_the_client_dies() {
     let stack = Stack::start();
-    let id = rvisor_sdk::format_job_id(create(&stack));
+    let id = rvisor_sdk::format_job_id(create(&stack, true));
     let pty = Pty::open(24, 80);
     let screen = pty.screen();
     let mut child = pty.spawn(&mut stack.rvisor(&["attach", &id, "--kill-on-close"]));

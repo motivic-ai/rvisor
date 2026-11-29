@@ -111,13 +111,15 @@ impl Screen {
     pub fn wait_for(&self, from: usize, needle: &[u8]) -> usize {
         let deadline = Instant::now() + WAIT;
         let mut seen = self.0.0.lock().unwrap();
+        let mut start = from;
         loop {
             let found = seen
-                .get(from..)
+                .get(start..)
                 .and_then(|tail| tail.windows(needle.len()).position(|w| w == needle));
             if let Some(pos) = found {
-                return from + pos + needle.len();
+                return start + pos + needle.len();
             }
+            start = start.max((seen.len() + 1).saturating_sub(needle.len()));
             let left = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !left.is_zero(),

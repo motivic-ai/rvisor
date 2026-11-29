@@ -786,7 +786,7 @@ class Sandbox:
         """Attach the local terminal to this sandbox's console until its main process exits,
         and return the status to exit with (see `rvisor.console.interact`).
 
-        `with rvisor.Sandbox(spec_digest=...) as sb: sys.exit(sb.interact(kill_on_close=True))`
+        `with rvisor.Sandbox(spec_digest=..., wait_ready=True) as sb: sys.exit(sb.interact(kill_on_close=True))`
         is `rvisor shell`: the sandbox is terminated on the way out.
         """
         with self.attach(kill_on_close=kill_on_close) as session:

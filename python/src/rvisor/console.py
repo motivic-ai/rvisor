@@ -259,16 +259,19 @@ def interact(
             else:
                 _write_all(stdout_fd, event)
     finally:
+        if saved_termios is not None:
+            import termios
+
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, saved_termios)
+            except termios.error:
+                pass
+        for signum, handler in saved_handlers:
+            signal.signal(signum, handler)
         stop.set()
         poke()
         if thread.ident is not None:
             thread.join(timeout=1.0)
-        if saved_termios is not None:
-            import termios
-
-            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved_termios)
-        for signum, handler in saved_handlers:
-            signal.signal(signum, handler)
         if not thread.is_alive():
             os.close(wake_r)
             os.close(wake_w)

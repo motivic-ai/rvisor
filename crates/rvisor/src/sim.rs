@@ -6,7 +6,7 @@
 //! and optional `--strict-g1` mode returning `501 Not Implemented` for M2/M3
 //! endpoints (`exec`, `snapshot`, `fork`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -182,6 +182,7 @@ struct SimState {
     snapshots: BTreeMap<String, String>,
     worker_endpoint: String,
     consoles: BTreeMap<JobId, console::OutputRing>,
+    unplaced: BTreeSet<JobId>,
     terminate_requests: u64,
     kill_on_close_kills: u64,
 }
@@ -199,6 +200,7 @@ impl SimState {
             snapshots: BTreeMap::new(),
             worker_endpoint: format!("sim://{bind_addr}"),
             consoles: BTreeMap::new(),
+            unplaced: BTreeSet::new(),
             terminate_requests: 0,
             kill_on_close_kills: 0,
         }
@@ -1073,7 +1075,7 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
                     "method_not_allowed",
                     "use GET",
                 ),
-                "attach" => console::handle_attach(id_str, req, &state, wants_json),
+                "attach" => console::handle_attach(id_str, req, &mut state, wants_json),
                 "output" => console::handle_output(id_str, req, &state, wants_json),
                 _ => RawResponse::error(
                     wants_json,
@@ -1115,6 +1117,7 @@ struct CreateFields {
     memory_mib: Option<u32>,
     shape_class: Option<u32>,
     deadline_unix_ms: Option<u64>,
+    wait_ready: bool,
 }
 
 fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
@@ -1177,6 +1180,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         fields.deadline_unix_ms = obj.get("deadline_unix_ms").and_then(JsonValue::as_u64);
+        fields.wait_ready = obj.get("wait_ready").and_then(JsonValue::as_bool) == Some(true);
     } else if !body_str.is_empty() {
         let kv = parse_kv_lines(body_str);
         if let Some(s) = kv.get("request_id") {
@@ -1313,6 +1317,9 @@ fn handle_create_sandbox(
             };
             state.idempotency.insert(req_key, id);
             state.sandboxes.insert(id, info.clone());
+            if !fields.wait_ready {
+                state.unplaced.insert(id);
+            }
             state.sandbox_resources.insert(
                 id,
                 (
