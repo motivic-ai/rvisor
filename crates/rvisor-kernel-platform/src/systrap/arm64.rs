@@ -113,7 +113,7 @@ use rvisor_kernel_arch::arm64::{
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
     Access, DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
-    SignalInfo, SpaceId, VcpuConfig, VcpuId,
+    RegionId, SignalInfo, SpaceId, VcpuConfig, VcpuId,
 };
 
 use super::SeccompTrapConfig;
@@ -269,6 +269,12 @@ const CMD_DRAIN_KICK: u32 = 7;
 const CMD_MMAP: u32 = 2;
 const CMD_MPROTECT: u32 = 3;
 const CMD_MUNMAP: u32 = 4;
+/// Move the `SCM_RIGHTS` fd (always fd 0) to cache fd `mm_arg5`, then map it.
+const CMD_MMAP_INSTALL: u32 = 8;
+/// Map cache fd `mm_arg5`.
+const CMD_MMAP_FD: u32 = 9;
+/// Close cache fd `mm_arg5`.
+const CMD_CLOSE: u32 = 10;
 
 const EXIT_SYSCALL: u32 = 1;
 const EXIT_FAULT: u32 = 2;
@@ -454,6 +460,7 @@ const MM_ALLOWED_SYSCALLS: &[u32] = &[
     sys::SYS_RECVMSG as u32,    // 212
     sys::SYS_SENDTO as u32,     // 206 (MM reply datagram)
     sys::SYS_CLOSE as u32,      // 57
+    sys::SYS_DUP3 as u32,       // 24 (move a received backing fd into the fd cache)
     sys::SYS_EXIT_GROUP as u32, // 94
 ];
 
@@ -562,7 +569,8 @@ struct MmReqPage {
     mm_arg2: u64,
     mm_arg3: u64,
     mm_arg4: u64,
-    _pad_cl0: [u8; 0x40],
+    mm_arg5: u64,
+    _pad_cl0: [u8; 0x38],
 
     // Cache line 1 (0x080..0x100): spawner-thread request
     spawn_seq: AtomicU32,
@@ -699,6 +707,7 @@ const _: () = {
     assert!(offset_of!(MmReqPage, mm_arg2) == 0x028);
     assert!(offset_of!(MmReqPage, mm_arg3) == 0x030);
     assert!(offset_of!(MmReqPage, mm_arg4) == 0x038);
+    assert!(offset_of!(MmReqPage, mm_arg5) == 0x040);
     assert!(offset_of!(MmReqPage, spawn_seq) == 0x080);
     assert!(offset_of!(MmReqPage, spawn_slot) == 0x084);
     assert!(offset_of!(MmReqPage, stub_pid) == 0x088);
@@ -1141,12 +1150,18 @@ global_asm!(
     "b.eq .Lst_arm64_mm_cmd_mprotect",
     "cmp w9, #{CMD_MUNMAP}",
     "b.eq .Lst_arm64_mm_cmd_munmap",
+    "cmp w9, #{CMD_MMAP_FD}",
+    "b.eq .Lst_arm64_mm_cmd_mmap_fd",
+    "cmp w9, #{CMD_MMAP_INSTALL}",
+    "b.eq .Lst_arm64_mm_cmd_mmap",
+    "cmp w9, #{CMD_CLOSE}",
+    "b.eq .Lst_arm64_mm_cmd_close",
     "mov x0, #-22",                         // -EINVAL
     "b .Lst_arm64_mm_reply_ret",
 
-    // --- CMD_MMAP: recvmsg(fd=3) one SCM_RIGHTS fd, mmap, close(fd) ---
+    // --- CMD_MMAP / CMD_MMAP_INSTALL: recvmsg(fd=3) one SCM_RIGHTS fd, mmap, close(fd) ---
     // Guest vCPUs can rewrite this RW stack at any time, so nothing is read back from it:
-    // the stub's only fd besides 3 is the one just received, which is therefore fd 0.
+    // fds 0..2 are closed and cache fds start at FD_CACHE_BASE, so the received fd is fd 0.
     ".Lst_arm64_mm_cmd_mmap:",
     "sub sp, sp, #128",
     ".Lst_arm64_mm_mmap_recv:",
@@ -1179,6 +1194,9 @@ global_asm!(
     "cmp x0, #0",
     "b.le .Lst_arm64_mm_fatal",
     "add sp, sp, #128",
+    "ldr w9, [x21, #{OFF_MM_CMD}]",
+    "cmp w9, #{CMD_MMAP_INSTALL}",
+    "b.eq .Lst_arm64_mm_install",
 
     "ldr x0, [x21, #{OFF_MM_ARG0}]",        // addr (from RO MmReqPage)
     "ldr x1, [x21, #{OFF_MM_ARG1}]",        // len
@@ -1193,9 +1211,43 @@ global_asm!(
     "mov x8, #57",                          // SYS_CLOSE
     "svc #0",
     "mov x0, x24",
+    ".Lst_arm64_mm_mmap_check:",
     "ldr x9, [x21, #{OFF_MM_ARG0}]",
     "cmp x0, x9",                           // MAP_FIXED succeeds only at `addr`
     "b.eq .Lst_arm64_mm_reply_ok",
+    "b .Lst_arm64_mm_reply_ret",
+
+    // --- CMD_MMAP_INSTALL tail: dup3(0, cache fd), close(0), then map the cache fd ---
+    ".Lst_arm64_mm_install:",
+    "mov x0, #0",
+    "ldr x1, [x21, #{OFF_MM_ARG5}]",
+    "mov x2, #0",
+    "mov x8, #24",                          // SYS_DUP3
+    "svc #0",
+    "mov x24, x0",
+    "mov x0, #0",
+    "mov x8, #57",                          // SYS_CLOSE
+    "svc #0",
+    "mov x0, x24",
+    "tbnz x0, #63, .Lst_arm64_mm_reply_ret",
+
+    // --- CMD_MMAP_FD: map cache fd `mm_arg5` (a warden-chosen number in stub-RO memory) ---
+    ".Lst_arm64_mm_cmd_mmap_fd:",
+    "ldr x0, [x21, #{OFF_MM_ARG0}]",
+    "ldr x1, [x21, #{OFF_MM_ARG1}]",
+    "ldr x2, [x21, #{OFF_MM_ARG2}]",
+    "ldr x3, [x21, #{OFF_MM_ARG3}]",
+    "ldr x4, [x21, #{OFF_MM_ARG5}]",
+    "ldr x5, [x21, #{OFF_MM_ARG4}]",
+    "mov x8, #222",                         // SYS_MMAP
+    "svc #0",
+    "b .Lst_arm64_mm_mmap_check",
+
+    // --- CMD_CLOSE: drop cache fd `mm_arg5` ---
+    ".Lst_arm64_mm_cmd_close:",
+    "ldr x0, [x21, #{OFF_MM_ARG5}]",
+    "mov x8, #57",                          // SYS_CLOSE
+    "svc #0",
     "b .Lst_arm64_mm_reply_ret",
 
     // --- CMD_MPROTECT ---
@@ -2190,6 +2242,9 @@ global_asm!(
     CMD_MMAP = const CMD_MMAP,
     CMD_MPROTECT = const CMD_MPROTECT,
     CMD_MUNMAP = const CMD_MUNMAP,
+    CMD_MMAP_INSTALL = const CMD_MMAP_INSTALL,
+    CMD_MMAP_FD = const CMD_MMAP_FD,
+    CMD_CLOSE = const CMD_CLOSE,
     CMD_GET_FP = const CMD_GET_FP,
     CMD_SET_FP = const CMD_SET_FP,
     CMD_DRAIN_KICK = const CMD_DRAIN_KICK,
@@ -2211,6 +2266,7 @@ global_asm!(
     OFF_MM_ARG2 = const offset_of!(MmReqPage, mm_arg2),
     OFF_MM_ARG3 = const offset_of!(MmReqPage, mm_arg3),
     OFF_MM_ARG4 = const offset_of!(MmReqPage, mm_arg4),
+    OFF_MM_ARG5 = const offset_of!(MmReqPage, mm_arg5),
     OFF_MM_SPAWN_SEQ = const offset_of!(MmReqPage, spawn_seq),
     OFF_MM_SPAWN_SLOT = const offset_of!(MmReqPage, spawn_slot),
     OFF_MM_STUB_PID = const offset_of!(MmReqPage, stub_pid),
@@ -3823,11 +3879,24 @@ struct SlotTable {
     free: Vec<u32>,
 }
 
+/// First stub fd number of the backing-fd cache (fds `FD_CACHE_BASE..+FD_CACHE_SLOTS`).
+const FD_CACHE_BASE: u64 = 16;
+const FD_CACHE_SLOTS: usize = 64;
+
+/// A backing fd already installed in the stub. `fd` tracks the registry's fd guard, so an
+/// entry matches only while that exact backing is still registered.
+struct CachedFd {
+    region: RegionId,
+    fd: Weak<OwnedFd>,
+}
+
 struct MmInner {
     /// Monotonic sequence number of the last MM RPC submitted to Thread 0.
     mm_seq: u32,
     /// Monotonic sequence number of the last spawn submitted to the spawner thread.
     spawn_seq: u32,
+    fd_cache: Vec<Option<CachedFd>>,
+    next_victim: usize,
 }
 
 /// Lock order:
@@ -3990,6 +4059,8 @@ impl StubProcess {
             mm_lock: Mutex::new(MmInner {
                 mm_seq: 0,
                 spawn_seq: 0,
+                fd_cache: (0..FD_CACHE_SLOTS).map(|_| None).collect(),
+                next_victim: 0,
             }),
             slots: Mutex::new(SlotTable::default()),
         };
@@ -4511,7 +4582,7 @@ impl StubProcess {
     }
 
     /// Reset `mm_ack_seq` and write `cmd` + args into stub-RO `MmReqPage`.
-    fn rpc_mm_prepare_locked(&self, mm: &MmInner, cmd: u32, args: [u64; 5]) {
+    fn rpc_mm_prepare_locked(&self, mm: &MmInner, cmd: u32, args: [u64; 6]) {
         self.shm_mm_ack_seq().store(mm.mm_seq, Ordering::Relaxed);
         let req = self.mm_req();
         // SAFETY: Caller holds `mm_lock`; Thread 0 is parked waiting on `mm_req.mm_seq != prev_seq`.
@@ -4522,17 +4593,77 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*req).mm_arg2, args[2]);
             core::ptr::write_volatile(&raw mut (*req).mm_arg3, args[3]);
             core::ptr::write_volatile(&raw mut (*req).mm_arg4, args[4]);
+            core::ptr::write_volatile(&raw mut (*req).mm_arg5, args[5]);
         }
     }
 
-    fn rpc_mmap_locked(&self, mm: &mut MmInner, req: StubMmapArgs) -> Result<(), PlatformError> {
-        self.rpc_mm_prepare_locked(
-            mm,
-            CMD_MMAP,
-            [req.addr, req.len, req.prot, req.flags, req.offset],
-        );
+    /// Map `req`. A backing with a registry fd guard is sent to the stub once and kept at
+    /// a warden-chosen cache fd; later maps of it skip `sendmsg`/`recvmsg`/`close`.
+    fn rpc_mmap_locked(
+        &self,
+        mm: &mut MmInner,
+        req: StubMmapArgs,
+        cache_key: Option<(RegionId, &Arc<OwnedFd>)>,
+    ) -> Result<(), PlatformError> {
+        let args = |fd: u64| [req.addr, req.len, req.prot, req.flags, req.offset, fd];
+        let Some((region, guard)) = cache_key else {
+            self.rpc_mm_prepare_locked(mm, CMD_MMAP, args(0));
+            send_fd_over_socket(self.parent_sock.as_raw_fd(), req.fd)?;
+            return self.rpc_mm_submit_locked(mm);
+        };
+        let hit = mm.fd_cache.iter().position(|e| {
+            e.as_ref().is_some_and(|c| {
+                c.region == region && c.fd.upgrade().is_some_and(|a| Arc::ptr_eq(&a, guard))
+            })
+        });
+        if let Some(i) = hit {
+            self.rpc_mm_prepare_locked(mm, CMD_MMAP_FD, args(FD_CACHE_BASE + i as u64));
+            return self.rpc_mm_submit_locked(mm);
+        }
+        let i = self.evict_fd_cache_locked(mm)?;
+        self.rpc_mm_prepare_locked(mm, CMD_MMAP_INSTALL, args(FD_CACHE_BASE + i as u64));
         send_fd_over_socket(self.parent_sock.as_raw_fd(), req.fd)?;
-        self.rpc_mm_submit_locked(mm)
+        self.rpc_mm_submit_locked(mm)?;
+        mm.fd_cache[i] = Some(CachedFd {
+            region,
+            fd: Arc::downgrade(guard),
+        });
+        Ok(())
+    }
+
+    /// Close dead cache entries and return a free slot, evicting round-robin when every
+    /// entry is live (`dup3` replaces the evicted fd atomically).
+    fn evict_fd_cache_locked(&self, mm: &mut MmInner) -> Result<usize, PlatformError> {
+        self.close_dead_fds_locked(mm)?;
+        let i = match mm.fd_cache.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                let i = mm.next_victim;
+                mm.next_victim = (i + 1) % FD_CACHE_SLOTS;
+                i
+            }
+        };
+        mm.fd_cache[i] = None;
+        Ok(i)
+    }
+
+    /// Close cache fds whose registry backing has been released, so the stub stops pinning it.
+    fn close_dead_fds_locked(&self, mm: &mut MmInner) -> Result<(), PlatformError> {
+        for i in 0..FD_CACHE_SLOTS {
+            if mm.fd_cache[i]
+                .as_ref()
+                .is_some_and(|c| c.fd.strong_count() == 0)
+            {
+                mm.fd_cache[i] = None;
+                self.rpc_mm_prepare_locked(
+                    mm,
+                    CMD_CLOSE,
+                    [0, 0, 0, 0, 0, FD_CACHE_BASE + i as u64],
+                );
+                self.rpc_mm_submit_locked(mm)?;
+            }
+        }
+        Ok(())
     }
 
     fn rpc_mprotect_locked(
@@ -4542,7 +4673,7 @@ impl StubProcess {
         len: u64,
         prot: u64,
     ) -> Result<(), PlatformError> {
-        self.rpc_mm_prepare_locked(mm, CMD_MPROTECT, [addr, len, prot, 0, 0]);
+        self.rpc_mm_prepare_locked(mm, CMD_MPROTECT, [addr, len, prot, 0, 0, 0]);
         self.rpc_mm_submit_locked(mm)
     }
 
@@ -4552,8 +4683,12 @@ impl StubProcess {
         addr: u64,
         len: u64,
     ) -> Result<(), PlatformError> {
-        self.rpc_mm_prepare_locked(mm, CMD_MUNMAP, [addr, len, 0, 0, 0]);
-        self.rpc_mm_submit_locked(mm)
+        self.rpc_mm_prepare_locked(mm, CMD_MUNMAP, [addr, len, 0, 0, 0, 0]);
+        self.rpc_mm_submit_locked(mm)?;
+        // Backings are released after their last unmap. The unmap already took effect, so a
+        // failed close (stub already killed) is not its error.
+        let _ = self.close_dead_fds_locked(mm);
+        Ok(())
     }
 
     /// Issue one vCPU-thread command on `slot` and wait (bounded) for `STATE_STUB_READY`.
@@ -5280,6 +5415,10 @@ impl Platform for SeccompTrapPlatform {
         let resolved = resolve_map_source(&self.registry, &ARM64_LAYOUT, at, src)?;
         let linux_prot = prot_to_linux(prot) as u64;
         let linux_flags = resolved.flags as u64;
+        let region = match src {
+            MapSource::Extents(run) => Some(run.region),
+            MapSource::Device(_) => None,
+        };
 
         let mut mm = stub
             .mm_lock
@@ -5295,6 +5434,7 @@ impl Platform for SeccompTrapPlatform {
                 fd: resolved.fd,
                 offset: resolved.file_offset,
             },
+            region.zip(resolved._fd_guard.as_ref()),
         );
         drop(resolved);
         res
