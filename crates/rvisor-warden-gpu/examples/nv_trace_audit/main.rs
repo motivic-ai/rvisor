@@ -18,13 +18,14 @@ use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion, IoctlKind};
 
 const USAGE: &str = "\
 Usage: nv_trace_audit (--driver VER | --proc-version FILE) [--abi-profile VER]
-                      (--shim-tables | [--label NAME] [--alias FROM=TO]... TRACE)
+                      (--shim-tables | [--alias FROM=TO]... ([--label NAME] TRACE)...)
 
   --driver VER         driver version the trace was recorded on (e.g. 580.95.05)
   --proc-version FILE  read it from a copy of /proc/driver/nvidia/version
   --abi-profile VER    use this version-tree profile for layouts
   --shim-tables        print the C layout tables for the recorder and exit
-  --label NAME         workload name for the report header
+  --newest-profile     print the newest driver version in the version tree and exit
+  --label NAME         workload name of the next TRACE in the reports
   --alias FROM=TO      treat recorded paths starting with FROM as NVIDIA node TO
                        (e.g. /dev/null=/dev/nvidiactl), for traces of stand-in devices";
 
@@ -191,17 +192,21 @@ fn shim_tables(abi: &DriverAbi) -> String {
 
 fn run(args: &[String]) -> Result<String, String> {
     let (mut driver, mut profile, mut tables) = (None, None, false);
-    let (mut label, mut aliases, mut trace) = ("trace".to_string(), Vec::new(), None);
+    let (mut label, mut aliases, mut traces) = (None, Vec::new(), Vec::new());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} needs a value"));
         let version = |v: &String| DriverVersion::parse(v).map_err(|e| e.to_string());
         match arg.as_str() {
             "-h" | "--help" => return Ok(USAGE.to_string()),
+            "--newest-profile" => {
+                let newest = DriverAbi::version_nodes().iter().map(|n| n.version).max();
+                return Ok(newest.map(|v| format!("{v}\n")).unwrap_or_default());
+            }
             "--shim-tables" => tables = true,
             "--driver" => driver = Some(version(value()?)?),
             "--abi-profile" => profile = Some(version(value()?)?),
-            "--label" => label = value()?.clone(),
+            "--label" => label = Some(value()?.clone()),
             "--proc-version" => {
                 let path = value()?;
                 let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -214,7 +219,7 @@ fn run(args: &[String]) -> Result<String, String> {
                 aliases.push((from.to_string(), to.to_string()));
             }
             other if other.starts_with('-') => return Err(format!("unknown argument: {other}")),
-            other => trace = Some(other.to_string()),
+            other => traces.push((label.take().unwrap_or_else(|| other.to_string()), other)),
         }
     }
     let driver = driver.ok_or("one of --driver or --proc-version is required")?;
@@ -222,16 +227,24 @@ fn run(args: &[String]) -> Result<String, String> {
     if tables {
         return Ok(shim_tables(&abi));
     }
-    let path = trace.ok_or("no trace file given")?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    let cfg = audit::Config {
-        label,
-        driver: driver.to_string(),
-        abi,
-        how,
-        aliases,
-    };
-    Ok(audit::audit(&String::from_utf8_lossy(&bytes), &cfg))
+    if traces.is_empty() {
+        return Err("no trace file given".into());
+    }
+    let (mut out, mut all) = (String::new(), Vec::new());
+    for (label, path) in traces {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let cfg = audit::Config {
+            label: label.clone(),
+            driver: driver.to_string(),
+            abi,
+            how: how.clone(),
+            aliases: aliases.clone(),
+        };
+        let (report, rows) = audit::audit(&String::from_utf8_lossy(&bytes), &cfg);
+        out += &report;
+        all.push((label, rows));
+    }
+    Ok(out + &audit::combined(&all))
 }
 
 fn main() -> ExitCode {

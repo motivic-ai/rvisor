@@ -958,7 +958,17 @@ impl Audit<'_> {
     }
 }
 
-pub fn audit(text: &str, cfg: &Config) -> String {
+/// One worklist line of one trace, for the table over all traces.
+pub struct Row {
+    pub call: String,
+    pub count: usize,
+    pub sizes: String,
+    pub params: String,
+    pub verdicts: String,
+    pub handled: bool,
+}
+
+pub fn audit(text: &str, cfg: &Config) -> (String, Vec<Row>) {
     let (records, unparsed) = parse(text);
     // GPUs the proxy assigns: the minors the trace opened, with the UUIDs it registered.
     let mut minors = BTreeSet::new();
@@ -1131,5 +1141,88 @@ pub fn audit(text: &str, cfg: &Config) -> String {
             }
         }
     }
-    a.report(records.len(), unparsed, &profiles)
+    let rows = a
+        .order
+        .iter()
+        .map(|key| {
+            let s = &a.stats[key];
+            Row {
+                call: a.describe(key),
+                count: s.count,
+                sizes: list(&s.sizes),
+                params: list(&s.nested_sizes),
+                verdicts: counts(&s.verdicts),
+                handled: s.verdicts.keys().all(|v| v.starts_with("handled")),
+            }
+        })
+        .collect();
+    (a.report(records.len(), unparsed, &profiles), rows)
+}
+
+/// The worklist over all traces as one table, and the line the roadmap quotes.
+pub fn combined(traces: &[(String, Vec<Row>)]) -> String {
+    let mut order: Vec<&str> = Vec::new();
+    for (_, rows) in traces {
+        for r in rows {
+            if !order.contains(&r.call.as_str()) {
+                order.push(&r.call);
+            }
+        }
+    }
+    let labels: Vec<&str> = traces.iter().map(|(l, _)| l.as_str()).collect();
+    let mut o = format!(
+        "==== worklist over {} trace(s): {} distinct calls, first-seen order ====\n",
+        traces.len(),
+        order.len()
+    );
+    let _ = writeln!(
+        o,
+        "| # | call | n: {} | block B | params B | proxy |",
+        labels.join(" / ")
+    );
+    let _ = writeln!(o, "|---|---|---|---|---|---|");
+    let mut denied = 0;
+    for (i, call) in order.iter().enumerate() {
+        let hits: Vec<Option<&Row>> = traces
+            .iter()
+            .map(|(_, rows)| rows.iter().find(|r| r.call == *call))
+            .collect();
+        let merge = |f: fn(&Row) -> &str, sep: &str| {
+            let mut parts: Vec<&str> = Vec::new();
+            for r in hits.iter().flatten() {
+                for part in f(r).split(sep).filter(|p| !p.is_empty()) {
+                    if !parts.contains(&part) {
+                        parts.push(part);
+                    }
+                }
+            }
+            parts.join(sep)
+        };
+        let n: Vec<String> = hits
+            .iter()
+            .map(|h| h.map_or("-".into(), |r| r.count.to_string()))
+            .collect();
+        // Verdict counts differ per trace; the table keeps the verdict and drops the count.
+        let mut verdicts: Vec<&str> = Vec::new();
+        for r in hits.iter().flatten() {
+            for v in r.verdicts.split("; ") {
+                let v = v.rsplit_once(" x").map_or(v, |(v, _)| v);
+                if !verdicts.contains(&v) {
+                    verdicts.push(v);
+                }
+            }
+        }
+        denied += usize::from(hits.iter().flatten().any(|r| !r.handled));
+        let _ = writeln!(
+            o,
+            "| {} | {call} | {} | {} | {} | {} |",
+            i + 1,
+            n.join(" / "),
+            merge(|r| &r.sizes, ","),
+            merge(|r| &r.params, ","),
+            verdicts.join("; ")
+        );
+    }
+    let _ = writeln!(o, "denied: {denied} of {} distinct calls", order.len());
+    o
 }
