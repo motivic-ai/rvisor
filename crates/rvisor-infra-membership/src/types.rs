@@ -277,6 +277,7 @@ pub struct ReplicaEndpoint {
 
 /// Real-time notification emitted immediately when a membership transition commits.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MembershipEvent {
     /// A worker joined (or rejoined with a higher monotonic [`LeaseTerm`]).
     /// Pushed immediately to scheduler shards without waiting for telemetry.

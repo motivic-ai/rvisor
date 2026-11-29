@@ -59,6 +59,7 @@ pub struct LeaseExpiryCandidate {
 
 /// Replicated Raft command applied deterministically by [`MembershipStateMachine`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MembershipCommand {
     Join {
         negotiated_protocol_version: u16,
