@@ -56,18 +56,28 @@ impl ChecksumAccum {
             }
         }
 
-        // Fast native-endian 64-bit word folding (byte-order invariant per RFC 1071 §2(B)).
+        // Fast SIMD-friendly native-endian 32->64-bit word folding (byte-order invariant
+        // per RFC 1071 §2(B)): 4 independent u64 lanes auto-vectorize to SSE2/AVX2/NEON
+        // without carry branches or overflow (bounded by <= 16 MiB outer blocks).
         let mut local: u128 = 0;
         let (chunks32, rem32) = data.as_chunks::<32>();
-        for c in chunks32 {
-            let w0 = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as u128;
-            let w1 =
-                u64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]) as u128;
-            let w2 = u64::from_ne_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]])
-                as u128;
-            let w3 = u64::from_ne_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]])
-                as u128;
-            local += w0 + w1 + w2 + w3;
+        for block in chunks32.chunks(524_288) {
+            let mut acc = [0u64; 4];
+            for c in block {
+                let w0 = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as u64;
+                let w1 = u32::from_ne_bytes([c[4], c[5], c[6], c[7]]) as u64;
+                let w2 = u32::from_ne_bytes([c[8], c[9], c[10], c[11]]) as u64;
+                let w3 = u32::from_ne_bytes([c[12], c[13], c[14], c[15]]) as u64;
+                let w4 = u32::from_ne_bytes([c[16], c[17], c[18], c[19]]) as u64;
+                let w5 = u32::from_ne_bytes([c[20], c[21], c[22], c[23]]) as u64;
+                let w6 = u32::from_ne_bytes([c[24], c[25], c[26], c[27]]) as u64;
+                let w7 = u32::from_ne_bytes([c[28], c[29], c[30], c[31]]) as u64;
+                acc[0] += w0 + w4;
+                acc[1] += w1 + w5;
+                acc[2] += w2 + w6;
+                acc[3] += w3 + w7;
+            }
+            local += (acc[0] as u128) + (acc[1] as u128) + (acc[2] as u128) + (acc[3] as u128);
         }
         let (chunks8, rem8) = rem32.as_chunks::<8>();
         for c in chunks8 {

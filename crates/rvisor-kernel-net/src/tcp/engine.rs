@@ -1602,6 +1602,7 @@ impl TcpEngine {
         best
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_icmp_packet_too_big(
         &self,
         local_ip: &IpAddrBytes,
@@ -1894,24 +1895,26 @@ struct ConnSockoptAdapter {
 
 impl ConnSockoptAdapter {
     fn from_rows(tuple: &ConnTupleRow, row: &TcpOptsRow, info: Option<TcpInfo>) -> Self {
-        let mut opts = SocketOptions::default();
-        opts.tcp_nodelay = (row.opt_flags & OPT_FLAG_NODELAY) != 0;
-        opts.tcp_cork = (row.opt_flags & OPT_FLAG_CORK) != 0;
-        opts.keepalive = (row.opt_flags & OPT_FLAG_KEEPALIVE) != 0;
-        opts.reuse_addr = (row.opt_flags & OPT_FLAG_REUSEADDR) != 0;
-        opts.reuse_port = (row.opt_flags & OPT_FLAG_REUSEPORT) != 0;
-        opts.ipv6_v6only = (row.opt_flags & OPT_FLAG_V6ONLY) != 0;
+        let mut opts = SocketOptions {
+            tcp_nodelay: (row.opt_flags & OPT_FLAG_NODELAY) != 0,
+            tcp_cork: (row.opt_flags & OPT_FLAG_CORK) != 0,
+            keepalive: (row.opt_flags & OPT_FLAG_KEEPALIVE) != 0,
+            reuse_addr: (row.opt_flags & OPT_FLAG_REUSEADDR) != 0,
+            reuse_port: (row.opt_flags & OPT_FLAG_REUSEPORT) != 0,
+            ipv6_v6only: (row.opt_flags & OPT_FLAG_V6ONLY) != 0,
+            tcp_keepidle: row.keepidle_secs as i32,
+            tcp_keepintvl: row.keepintvl_secs as i32,
+            tcp_keepcnt: row.keepcnt as i32,
+            tcp_user_timeout: row.user_timeout_ms,
+            ip_ttl: tuple.ttl as i32,
+            ipv6_unicast_hops: tuple.ttl as i32,
+            ..SocketOptions::default()
+        };
         opts.linger.onoff = (row.opt_flags & OPT_FLAG_LINGER_ON) != 0;
         opts.linger.linger_secs = row.linger_secs as i32;
-        opts.tcp_keepidle = row.keepidle_secs as i32;
-        opts.tcp_keepintvl = row.keepintvl_secs as i32;
-        opts.tcp_keepcnt = row.keepcnt as i32;
-        opts.tcp_user_timeout = row.user_timeout_ms;
         if row.maxseg_override > 0 {
             opts.tcp_maxseg = row.maxseg_override as i32;
         }
-        opts.ip_ttl = tuple.ttl as i32;
-        opts.ipv6_unicast_hops = tuple.ttl as i32;
         Self {
             domain: tuple.domain as i32,
             opts,

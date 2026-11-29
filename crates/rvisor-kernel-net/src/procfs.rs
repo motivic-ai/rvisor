@@ -227,7 +227,7 @@ pub fn format_proc_net_tcp(entries: &[TcpProcEntry]) -> String {
         let l_hex = fmt_ipv4_hex_le(&e.local_ip);
         let r_hex = fmt_ipv4_hex_le(&e.remote_ip);
         let st = e.state.to_linux_state();
-        let inode = ((e.handle.shard as u64) << 32) | (e.handle.index as u64) + 1000;
+        let inode = ((e.handle.shard as u64) << 32) | ((e.handle.index as u64) + 1000);
         let _ = writeln!(
             out,
             "{sl:4}: {l_hex}:{lp:04X} {r_hex}:{rp:04X} {st:02X} {tx:08X}:{rx:08X} 00:00000000 {ret:08X}     0        0 {inode} 1 0000000000000000 {rto} 4 0 10 -1",
@@ -256,7 +256,7 @@ pub fn format_proc_net_tcp6(entries: &[TcpProcEntry]) -> String {
         let l_hex = fmt_ipv6_hex_le(&e.local_ip);
         let r_hex = fmt_ipv6_hex_le(&e.remote_ip);
         let st = e.state.to_linux_state();
-        let inode = ((e.handle.shard as u64) << 32) | (e.handle.index as u64) + 2000;
+        let inode = ((e.handle.shard as u64) << 32) | ((e.handle.index as u64) + 2000);
         let _ = writeln!(
             out,
             "{sl:4}: {l_hex}:{lp:04X} {r_hex}:{rp:04X} {st:02X} {tx:08X}:{rx:08X} 00:00000000 {ret:08X}     0        0 {inode} 1 0000000000000000 {rto} 4 0 10 -1",

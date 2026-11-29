@@ -659,8 +659,10 @@ fn gvisor_listen_no_accept_non_unicast_v4_and_v6() {
 /// Ported from gVisor `tcp_test.go: TestScaledWindowConnect`.
 #[test]
 fn gvisor_scaled_window_connect_and_unscaled_syn() {
-    let mut cfg = TcpConfig::default();
-    cfg.default_rcvbuf = 512 * 1024;
+    let cfg = TcpConfig {
+        default_rcvbuf: 512 * 1024,
+        ..TcpConfig::default()
+    };
     let mut net = TestNet::with_config(cfg);
 
     let sock = net.stack.tcp_socket(AF_INET).unwrap();
@@ -852,10 +854,12 @@ fn gvisor_zero_window_send_and_persist_probe() {
 /// Ported from gVisor `tcp_test.go: TestNoWindowShrinking`.
 #[test]
 fn gvisor_no_window_shrinking() {
-    let mut cfg = TcpConfig::default();
-    cfg.default_rcvbuf = 65536;
-    cfg.enable_window_scaling = false;
-    cfg.enable_delayed_ack = false;
+    let cfg = TcpConfig {
+        default_rcvbuf: 65536,
+        enable_window_scaling: false,
+        enable_delayed_ack: false,
+        ..TcpConfig::default()
+    };
     let mut net = TestNet::with_config(cfg);
     let (sock, peer) = net.create_active_established_v4(8083, 0x5000, TcpOptions::default());
 
@@ -899,11 +903,13 @@ fn gvisor_no_window_shrinking() {
 /// Ported from gVisor `tcp_test.go: TestIncreaseWindowOnRead` and `TestIncreaseWindowOnBufferResize`.
 #[test]
 fn gvisor_increase_window_on_read_and_buffer_resize() {
-    let mut cfg = TcpConfig::default();
-    cfg.default_rcvbuf = 4096;
-    cfg.enable_window_scaling = false;
-    cfg.enable_delayed_ack = false;
-    cfg.enable_rcv_autotuning = false;
+    let cfg = TcpConfig {
+        default_rcvbuf: 4096,
+        enable_window_scaling: false,
+        enable_delayed_ack: false,
+        enable_rcv_autotuning: false,
+        ..TcpConfig::default()
+    };
     let mut net = TestNet::with_config(cfg);
     let (sock, mut peer) = net.create_active_established_v4(8084, 0x6000, TcpOptions::default());
 
@@ -2372,9 +2378,11 @@ fn gvisor_eifel_spurious_rto_recovery_with_timestamps() {
 /// Ported from gVisor `tcp_test.go: TestMaxRTO` and `TestMaxRetransmitsTimeout`.
 #[test]
 fn gvisor_max_rto_backoff_and_max_retransmits_timeout() {
-    let mut cfg = TcpConfig::default();
-    cfg.min_rto_us = 200_000;
-    cfg.max_rto_us = 1_000_000; // cap RTO at 1s for fast deterministic verification
+    let cfg = TcpConfig {
+        min_rto_us: 200_000,
+        max_rto_us: 1_000_000, // cap RTO at 1s for fast deterministic verification
+        ..TcpConfig::default()
+    };
     let mut net = TestNet::with_config(cfg);
     let (sock, _) = net.create_active_established_v4(8123, 0xe300, TcpOptions::default());
 
@@ -2651,10 +2659,12 @@ fn gvisor_icmp_pmtud_reduces_mss_and_retransmits() {
 /// RFC 4821 PLPMTUD black-hole step-down and upward probing over a silent MTU black-hole link.
 #[test]
 fn gvisor_plpmtud_blackhole_recovery_and_upward_probe() {
-    let mut cfg = TcpConfig::default();
-    cfg.enable_plpmtud = true;
-    cfg.enable_timestamps = false;
-    cfg.min_rto_us = 200_000;
+    let cfg = TcpConfig {
+        enable_plpmtud: true,
+        enable_timestamps: false,
+        min_rto_us: 200_000,
+        ..TcpConfig::default()
+    };
     let mut link = TwoNodeLink::new(cfg);
 
     let srv = link.b.tcp_socket(AF_INET).unwrap();
@@ -2930,10 +2940,12 @@ fn gvisor_reuseport_distributes_connections_and_avoids_bound_ports() {
 /// Ported from gVisor `tcp_test.go: TestReceiveBufferAutoTuning`, `TestTCPDeferAccept`, `TestSetTTL`.
 #[test]
 fn gvisor_receive_buffer_autotuning_and_defer_accept_and_ttl() {
-    let mut cfg = TcpConfig::default();
-    cfg.default_rcvbuf = 16_384;
-    cfg.max_rcvbuf = 256 * 1024;
-    cfg.enable_rcv_autotuning = true;
+    let cfg = TcpConfig {
+        default_rcvbuf: 16_384,
+        max_rcvbuf: 256 * 1024,
+        enable_rcv_autotuning: true,
+        ..TcpConfig::default()
+    };
     let mut net = TestNet::with_config(cfg);
 
     // 1. Set IP_TTL = 42 and verify on wire!
@@ -3324,8 +3336,10 @@ fn gvisor_retransmit_ipv4_id_uniqueness() {
 /// Ported from gVisor `tcp_test.go: TestECNFlagsAccept`.
 #[test]
 fn gvisor_ecn_negotiation_and_ce_mark_echo() {
-    let mut cfg = TcpConfig::default();
-    cfg.enable_ecn = true;
+    let cfg = TcpConfig {
+        enable_ecn: true,
+        ..TcpConfig::default()
+    };
     let mut net = TestNet::with_config(cfg);
     let l = net.stack.tcp_socket(AF_INET).unwrap();
     net.stack

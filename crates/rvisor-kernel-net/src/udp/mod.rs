@@ -607,6 +607,7 @@ impl UdpTable {
     }
 
     /// Propagate an ICMP error (`PortUnreachable`, `PacketTooBig`, etc.) to a connected UDP socket.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_icmp_error(
         &mut self,
         local_ip: &IpAddrBytes,

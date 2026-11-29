@@ -250,6 +250,7 @@ impl IcmpEngine {
     }
 
     /// Send an ICMPv4 or ICMPv6 Echo Request from a ping socket.
+    #[allow(clippy::too_many_arguments)]
     pub fn send_echo(
         &mut self,
         id: IcmpSocketId,

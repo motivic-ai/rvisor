@@ -150,6 +150,9 @@ struct AuxConnState {
     plpmtu_ceiling_mss: u16,
 }
 
+/// Snapshot of out-of-order receive segments for a single slot `(seq, payload, has_fin)`.
+pub type OooSlotSnapshot = (u32, Vec<(u32, Vec<u8>, bool)>);
+
 /// Snapshot output produced by one [`TcpShard`] during a stop-the-world pause.
 #[derive(Clone, Debug, Default)]
 pub struct ShardSnapshot {
@@ -174,7 +177,7 @@ pub struct ShardSnapshot {
     pub extent_refs_snapshotted: usize,
     pub rx_snapshots: Vec<(u32, ExtentRingSnapshot)>,
     pub tx_snapshots: Vec<(u32, ExtentRingSnapshot)>,
-    pub ooo_snapshots: Vec<(u32, Vec<(u32, Vec<u8>, bool)>)>,
+    pub ooo_snapshots: Vec<OooSlotSnapshot>,
 }
 
 /// Summary row for `/proc/net/tcp` and `/proc/net/tcp6` formatting.
@@ -894,9 +897,11 @@ impl TcpShard {
         };
         meta.encode(self.buf_meta.row_bytes_mut(idx));
 
-        let mut timers = TimersRow::default();
-        timers.rto_deadline_us = now_us.saturating_add(DEFAULT_INITIAL_RTO_US as u64);
-        timers.last_activity_us = now_us;
+        let timers = TimersRow {
+            rto_deadline_us: now_us.saturating_add(DEFAULT_INITIAL_RTO_US as u64),
+            last_activity_us: now_us,
+            ..TimersRow::default()
+        };
         timers.encode(self.timers.row_bytes_mut(idx));
         self.mark_timer_active(idx);
 
@@ -1644,8 +1649,8 @@ impl TcpShard {
                 let off = rxt_start.wrapping_sub(hot.snd_una) as usize;
                 if len > 0 && off + len <= self.tx_bufs[idx].len() {
                     self.emit_data_segment(
-                        idx, &tuple, &mut hot, &mut warm, &mut meta, rxt_start, off, len, false,
-                        now_us, true, sink,
+                        idx, &tuple, &mut hot, &mut warm, &mut meta, rxt_start, off, len, eff_mss,
+                        false, now_us, true, sink,
                     );
                     if seq_gt(rxt_end, self.aux[idx].high_rxt) {
                         self.aux[idx].high_rxt = rxt_end;
@@ -2728,7 +2733,7 @@ impl TcpShard {
                         hot.snd_nxt = hot.snd_nxt.wrapping_add(send_len as u32);
                         self.emit_data_segment(
                             idx, &tuple, &mut hot, &mut warm, &mut meta, seq, in_flight, send_len,
-                            false, now_us, false, sink,
+                            eff_mss, false, now_us, false, sink,
                         );
                         warm.warm_flags |= WARM_FLAG_TLP_IN_FLIGHT;
                         self.aux[idx].sent.tlp_probe_seq = Some(seq);
@@ -2742,8 +2747,8 @@ impl TcpShard {
                     let off = ps.wrapping_sub(hot.snd_una) as usize;
                     if len > 0 && off + len <= self.tx_bufs[idx].len() {
                         self.emit_data_segment(
-                            idx, &tuple, &mut hot, &mut warm, &mut meta, ps, off, len, false,
-                            now_us, true, sink,
+                            idx, &tuple, &mut hot, &mut warm, &mut meta, ps, off, len, eff_mss,
+                            false, now_us, true, sink,
                         );
                         warm.warm_flags |= WARM_FLAG_TLP_IN_FLIGHT;
                         self.aux[idx].sent.tlp_probe_seq = Some(ps);
@@ -2871,6 +2876,7 @@ impl TcpShard {
                                 rxt_seq,
                                 0,
                                 len,
+                                new_eff_mss,
                                 include_fin,
                                 now_us,
                                 true,
@@ -2954,6 +2960,7 @@ impl TcpShard {
     // ICMP Error Propagation (PMTUD / Unreachable)
     // ========================================================================
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_icmp_packet_too_big(
         &mut self,
         local_ip: &IpAddrBytes,
@@ -2994,7 +3001,18 @@ impl TcpShard {
                 let len = self.tx_bufs[idx].len().min(new_mss as usize);
                 let seq = hot.snd_una;
                 self.emit_data_segment(
-                    idx, &tuple, &mut hot, &mut warm, &mut meta, seq, 0, len, false, now_us, true,
+                    idx,
+                    &tuple,
+                    &mut hot,
+                    &mut warm,
+                    &mut meta,
+                    seq,
+                    0,
+                    len,
+                    new_mss as u32,
+                    false,
+                    now_us,
+                    true,
                     sink,
                 );
                 hot.encode(self.hot.row_bytes_mut(idx));
@@ -3210,6 +3228,7 @@ impl TcpShard {
                 seq,
                 in_flight,
                 send_len,
+                eff_mss,
                 include_fin,
                 now_us,
                 false,
@@ -3267,6 +3286,7 @@ impl TcpShard {
         seq: u32,
         tx_offset: usize,
         payload_len: usize,
+        eff_mss: u32,
         include_fin: bool,
         now_us: u64,
         is_retransmit: bool,
@@ -3308,8 +3328,6 @@ impl TcpShard {
         };
 
         let total_len = tcp_packet_len(tuple.ip_version, &opts, payload_len);
-        let eff_mss =
-            self.effective_mss(tuple, warm, &TcpOptsRow::decode(self.opts.row_bytes(idx)));
         let is_gso = self.config.gso_enabled && payload_len > (eff_mss as usize);
 
         let mut nic_flags = 0u16;
@@ -4333,7 +4351,7 @@ impl TcpShard {
         let mut free_list = Vec::new();
         let mut live_count = 0usize;
 
-        for idx in 0..n {
+        for (idx, tracked) in timer_tracked.iter_mut().enumerate().take(n) {
             let meta = BufMetaRow::decode(buf_meta.row_bytes(idx));
             rx_bufs.push(ExtentRingBuf::new(meta.rx_cap.max(4096) as usize));
             tx_bufs.push(ExtentRingBuf::new(meta.tx_cap.max(4096) as usize));
@@ -4372,7 +4390,7 @@ impl TcpShard {
                 }
 
                 if t_row.earliest_deadline().is_some() {
-                    timer_tracked[idx] = true;
+                    *tracked = true;
                     timer_active.push(idx as u32);
                 }
             } else {

@@ -101,6 +101,7 @@ impl SentSegTracker {
     /// RFC 8985 §6.2 RACK update upon receiving cumulative ACK `ack` and SACK ranges.
     ///
     /// Returns the most recent RTT sample in microseconds (if a non-ambiguous sample was measured).
+    #[allow(clippy::too_many_arguments)]
     pub fn rack_update(
         &mut self,
         warm: &mut SackCubicRackRow,

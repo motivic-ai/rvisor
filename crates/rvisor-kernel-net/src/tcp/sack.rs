@@ -454,8 +454,8 @@ impl SackScoreboard {
     }
 
     /// RFC 6675 `IsLost(SeqNum)`: returns `true` if `seq` is NOT SACKed and either
-    /// >= `DupThresh` discontiguous SACKed segments OR >= `DupThresh * SMSS` SACKed bytes
-    /// exist strictly above `seq`.
+    /// at least `DupThresh` discontiguous SACKed segments OR at least `DupThresh * SMSS`
+    /// SACKed bytes exist strictly above `seq`.
     pub fn is_lost(&self, seq: u32) -> bool {
         if self.ranges.is_empty() {
             return false;

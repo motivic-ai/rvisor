@@ -977,9 +977,11 @@ fn t2_proc_net_and_sysctl_formatters() {
 
 #[test]
 fn t2_multicore_sharded_dataplane_stress_no_deadlocks() {
-    let mut cfg = TcpConfig::default();
-    cfg.checksum = ChecksumMode::Offloaded;
-    cfg.enable_delayed_ack = false;
+    let cfg = TcpConfig {
+        checksum: ChecksumMode::Offloaded,
+        enable_delayed_ack: false,
+        ..TcpConfig::default()
+    };
     let engine = Arc::new(TcpEngine::new(16, 64, cfg));
 
     let local_ip = IpAddrBytes::v4(10, 0, 0, 1);
