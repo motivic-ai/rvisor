@@ -1186,6 +1186,7 @@ dependencies = [
  "rvisor-ring",
  "rvisor-warden-control",
  "rvisor-warden-gpuio",
+ "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
 ]
