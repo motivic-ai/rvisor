@@ -399,3 +399,490 @@ lookup (N=100000): ShardLog(Fast+compact)=  6.7 ns  |  std::RandomState= 19.4 ns
 RPC AppendCreate encode+decode:   4274095 ops/s  ( 234.0 ns/op, N=500000)
 RPC CreateReply encode+decode:    6831364 ops/s  ( 146.4 ns/op, N=500000)
 ```
+
+---
+
+## Issue 301: heartbeat replies off the follower's fsync path, and the leader lease
+
+### What changed and what is measured
+
+- **`eb43014`**: a follower answers an `AppendEntries` that writes nothing (heartbeat, ReadIndex probe, resend) at once, with `match_index` capped at its persisted index; an append that writes entries is still acknowledged only once synced. Before it, every reply waited for the follower's pending WAL sync, so a sync stall longer than `check_quorum_timeout_ms` (480 ms) deposed a healthy leader.
+- **`02f90cd`**: leader lease (`ReplicatedLog::has_lease`). Measured: the cost of a lease check against a ReadIndex round, same trial.
+- Before/after for the reply change: `e6381d2` (main plus the `OutcomeUnknown` commit, old reply rule) against `eb43014`, back to back, alternating A B A B, one binary per commit built from the same tree with only `crates/rvisor-infra-log/src` switched.
+
+### Commands
+
+```sh
+# replication cells, leader changes: rvisor-infra-data's 3-node Raft bench (the one issue 301 reported)
+cargo test --release -p rvisor-infra-data --test replication_bench -- --ignored --nocapture --test-threads=1
+# rvisor-infra-log's own replication, failover and (at 02f90cd) read cells
+cargo run --release -p rvisor-infra-log --example bench_raft
+```
+
+### Environment & Metadata
+
+- **Commits:** `e6381d2` (before) and `eb43014` (after) for the reply change; `02f90cd` for the read cell. Branch `control-raft-followups`.
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`; `--release`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, `ext4` on a virtualised disk shared with other agents' builds; WALs under `/tmp` on it.
+- **Host load:** 1-minute load average 80-176 during the runs (32 hardware threads); exact values per run below.
+- **Order and exit status:** `bench_raft` e6381d2 (exit 0, 71.9 s), eb43014 (exit 0), e6381d2 (exit 101: `shard leader` panic at the start of the third 16-shard `mem` trial, no leader at that instant at load 170; the bench now waits for one), eb43014 (exit 0); then `replication_bench` e6381d2, eb43014, e6381d2, eb43014 (all exit 0, 62.9-69.6 s); then `bench_raft` 02f90cd (exit 0, 72.5 s).
+
+### Summary: leader changes under fdatasync (`replication_bench`, Raft write cells)
+
+12 write cells per run (2 ops x 1/16 clients x 3 trials), 24 per commit.
+
+| Commit | Cells with redirects | Redirects per affected cell | Errors | Write ops/s range (all cells) |
+|---|---:|---|---:|---|
+| `e6381d2` (old reply rule) | 3 of 24 | 2586 (CounterAdd 16), 20 (RingAppend 1), 1634 (RingAppend 16) | 60 | 88-2406 |
+| `eb43014` (heartbeats off the fsync path) | 0 of 24 | - | 0 | 75-1988 |
+
+`bench_raft`'s own `wal-fdatasync` cells (1-shard, `B=1024 c=8` and `B=1 c=16`) showed `leader_changes=0` at every commit in every trial, so they neither show the problem nor its absence. Its 16-shard (48-node) cells changed leader at both commits (`leader_changes` 6-45 before, 0-17 after) including the `mem` cells that never touch a disk: that is CPU starvation on this host, not the reply rule.
+
+### Summary: leader reads (`bench_raft` at `02f90cd`, 3 nodes, in-memory, 16 readers on the leader)
+
+| Trial | ReadIndex reads/s (p50 / p99 us) | Lease-check reads/s (p50 / p99 us) | Fallbacks to ReadIndex |
+|---|---:|---:|---:|
+| 1 | 31,874 (444 / 1,768) | 172,364,620 (0.05 / 0.06) | 0 |
+| 2 | 27,452 (586 / 971) | 213,216,494 (0.04 / 0.05) | 0 |
+| 3 | 26,937 (594 / 964) | 174,302,574 (0.05 / 0.06) | 0 |
+
+The lease read is an atomic load and a clock read; `applied_index()` stands in for the local state read in both modes, so this is the gate's cost, not a service's read path.
+
+### What was decided
+
+- The reply change stays. On this host the old rule lost leadership in 3 of 24 fsync write cells (20-2586 redirects in the affected cells, the shape issue 301 reported), the new one in none of 24. With 24 cells each that is suggestive, not statistically settled; the mechanism is shown by the DST tests (`dst_stalled_follower_disks_do_not_depose_leader` fails on the old rule). Throughput: the before and after ranges overlap, so nothing is claimed about it.
+- The lease stays: a lease check costs more than 5,000x less than a ReadIndex round here (172-213M against 27-32k reads/s). What a service gains depends on its own read path (issue 301 reports 24.7-25.8k ops/s ReadIndex reads against 196-580k leader-local reads in `rvisor-infra-data`).
+- Not measured: real NVMe `fdatasync`, separate machines, the lease under a real network partition outside the tests.
+
+### Raw Output: `replication_bench`
+
+stdout and stderr together, verbatim; the `bench op failed` lines are the bench's stderr.
+
+<details><summary>run 1, e6381d2</summary>
+
+```text
+
+running 1 test
+test bench_3node_raft ... trial=1 op=CounterAdd clients=1 ops/s=259 p50_us=3361 p99_us=10042 redirects=0 errors=0
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+trial=1 op=CounterAdd clients=16 ops/s=500 p50_us=7734 p99_us=1377165 redirects=2586 errors=16
+trial=1 op=RingAppend clients=1 ops/s=243 p50_us=3460 p99_us=10137 redirects=0 errors=0
+trial=1 op=RingAppend clients=16 ops/s=2283 p50_us=5889 p99_us=25820 redirects=0 errors=0
+trial=1 op=CounterGet clients=1 ops/s=4154 p50_us=181 p99_us=1925 redirects=0 errors=0
+trial=1 op=CounterGet clients=16 ops/s=17248 p50_us=740 p99_us=5805 redirects=0 errors=0
+trial=1 op=CounterGetStale clients=1 ops/s=16449 p50_us=21 p99_us=184 redirects=0 errors=0
+trial=1 op=CounterGetStale clients=16 ops/s=316378 p50_us=20 p99_us=293 redirects=0 errors=0
+trial=2 op=CounterAdd clients=1 ops/s=173 p50_us=5279 p99_us=16053 redirects=0 errors=0
+trial=2 op=CounterAdd clients=16 ops/s=2406 p50_us=5716 p99_us=16654 redirects=0 errors=0
+trial=2 op=RingAppend clients=1 ops/s=190 p50_us=4040 p99_us=19952 redirects=0 errors=0
+trial=2 op=RingAppend clients=16 ops/s=821 p50_us=14454 p99_us=66430 redirects=0 errors=0
+trial=2 op=CounterGet clients=1 ops/s=4207 p50_us=154 p99_us=2979 redirects=0 errors=0
+trial=2 op=CounterGet clients=16 ops/s=17979 p50_us=679 p99_us=4938 redirects=0 errors=0
+trial=2 op=CounterGetStale clients=1 ops/s=45313 p50_us=18 p99_us=92 redirects=0 errors=0
+trial=2 op=CounterGetStale clients=16 ops/s=300524 p50_us=19 p99_us=308 redirects=0 errors=0
+trial=3 op=CounterAdd clients=1 ops/s=271 p50_us=2855 p99_us=12418 redirects=0 errors=0
+trial=3 op=CounterAdd clients=16 ops/s=1244 p50_us=7575 p99_us=43182 redirects=0 errors=0
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+trial=3 op=RingAppend clients=1 ops/s=113 p50_us=5646 p99_us=15258 redirects=20 errors=1
+trial=3 op=RingAppend clients=16 ops/s=1387 p50_us=8792 p99_us=52542 redirects=0 errors=0
+trial=3 op=CounterGet clients=1 ops/s=4023 p50_us=173 p99_us=2288 redirects=0 errors=0
+trial=3 op=CounterGet clients=16 ops/s=21655 p50_us=566 p99_us=5036 redirects=0 errors=0
+trial=3 op=CounterGetStale clients=1 ops/s=42704 p50_us=18 p99_us=121 redirects=0 errors=0
+trial=3 op=CounterGetStale clients=16 ops/s=393287 p50_us=19 p99_us=182 redirects=0 errors=0
+
+| op | clients | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | errors |
+|---|---:|---:|---:|---:|---:|
+| CounterAdd | 1 | 173-271 | 2855-5279 | 10042-16053 | 0 |
+| CounterAdd | 16 | 500-2406 | 5716-7734 | 16654-1377165 | 16 |
+| RingAppend | 1 | 113-243 | 3460-5646 | 10137-19952 | 1 |
+| RingAppend | 16 | 821-2283 | 5889-14454 | 25820-66430 | 0 |
+| CounterGet | 1 | 4023-4207 | 154-181 | 1925-2979 | 0 |
+| CounterGet | 16 | 17248-21655 | 566-740 | 4938-5805 | 0 |
+| CounterGetStale | 1 | 16449-45313 | 18-21 | 92-184 | 0 |
+| CounterGetStale | 16 | 300524-393287 | 19-20 | 182-308 | 0 |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 62.88s
+
+wall=62.89s exit=0
+```
+
+</details>
+
+<details><summary>run 1, eb43014</summary>
+
+```text
+
+running 1 test
+test bench_3node_raft ... trial=1 op=CounterAdd clients=1 ops/s=210 p50_us=3516 p99_us=12013 redirects=0 errors=0
+trial=1 op=CounterAdd clients=16 ops/s=1988 p50_us=6889 p99_us=20080 redirects=0 errors=0
+trial=1 op=RingAppend clients=1 ops/s=258 p50_us=3398 p99_us=9814 redirects=0 errors=0
+trial=1 op=RingAppend clients=16 ops/s=1331 p50_us=10519 p99_us=32047 redirects=0 errors=0
+trial=1 op=CounterGet clients=1 ops/s=3389 p50_us=150 p99_us=4245 redirects=0 errors=0
+trial=1 op=CounterGet clients=16 ops/s=12172 p50_us=797 p99_us=9200 redirects=0 errors=0
+trial=1 op=CounterGetStale clients=1 ops/s=33434 p50_us=18 p99_us=112 redirects=0 errors=0
+trial=1 op=CounterGetStale clients=16 ops/s=161720 p50_us=24 p99_us=1759 redirects=0 errors=0
+trial=2 op=CounterAdd clients=1 ops/s=87 p50_us=7946 p99_us=75368 redirects=0 errors=0
+trial=2 op=CounterAdd clients=16 ops/s=709 p50_us=17455 p99_us=107235 redirects=0 errors=0
+trial=2 op=RingAppend clients=1 ops/s=117 p50_us=7844 p99_us=28108 redirects=0 errors=0
+trial=2 op=RingAppend clients=16 ops/s=1052 p50_us=13127 p99_us=44610 redirects=0 errors=0
+trial=2 op=CounterGet clients=1 ops/s=2492 p50_us=167 p99_us=5302 redirects=0 errors=0
+trial=2 op=CounterGet clients=16 ops/s=12168 p50_us=768 p99_us=8873 redirects=0 errors=0
+trial=2 op=CounterGetStale clients=1 ops/s=45475 p50_us=17 p99_us=75 redirects=0 errors=0
+trial=2 op=CounterGetStale clients=16 ops/s=92383 p50_us=41 p99_us=3760 redirects=0 errors=0
+trial=3 op=CounterAdd clients=1 ops/s=98 p50_us=8008 p99_us=46985 redirects=0 errors=0
+trial=3 op=CounterAdd clients=16 ops/s=1050 p50_us=14906 p99_us=38209 redirects=0 errors=0
+trial=3 op=RingAppend clients=1 ops/s=105 p50_us=7966 p99_us=39214 redirects=0 errors=0
+trial=3 op=RingAppend clients=16 ops/s=824 p50_us=16204 p99_us=82949 redirects=0 errors=0
+trial=3 op=CounterGet clients=1 ops/s=4416 p50_us=160 p99_us=2469 redirects=0 errors=0
+trial=3 op=CounterGet clients=16 ops/s=15655 p50_us=769 p99_us=6000 redirects=0 errors=0
+trial=3 op=CounterGetStale clients=1 ops/s=45949 p50_us=17 p99_us=58 redirects=0 errors=0
+trial=3 op=CounterGetStale clients=16 ops/s=192548 p50_us=26 p99_us=1111 redirects=0 errors=0
+
+| op | clients | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | errors |
+|---|---:|---:|---:|---:|---:|
+| CounterAdd | 1 | 87-210 | 3516-8008 | 12013-75368 | 0 |
+| CounterAdd | 16 | 709-1988 | 6889-17455 | 20080-107235 | 0 |
+| RingAppend | 1 | 105-258 | 3398-7966 | 9814-39214 | 0 |
+| RingAppend | 16 | 824-1331 | 10519-16204 | 32047-82949 | 0 |
+| CounterGet | 1 | 2492-4416 | 150-167 | 2469-5302 | 0 |
+| CounterGet | 16 | 12168-15655 | 768-797 | 6000-9200 | 0 |
+| CounterGetStale | 1 | 33434-45949 | 17-18 | 58-112 | 0 |
+| CounterGetStale | 16 | 92383-192548 | 24-41 | 1111-3760 | 0 |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 69.60s
+
+wall=69.60s exit=0
+```
+
+</details>
+
+<details><summary>run 2, e6381d2</summary>
+
+```text
+
+running 1 test
+test bench_3node_raft ... trial=1 op=CounterAdd clients=1 ops/s=114 p50_us=7985 p99_us=27456 redirects=0 errors=0
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+trial=1 op=CounterAdd clients=16 ops/s=346 p50_us=11958 p99_us=672543 redirects=0 errors=16
+trial=1 op=RingAppend clients=1 ops/s=103 p50_us=8031 p99_us=36204 redirects=0 errors=0
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+bench op failed: timeout: proposal outcome unknown: not leader (term=1, hint=None)
+trial=1 op=RingAppend clients=16 ops/s=248 p50_us=16197 p99_us=953123 redirects=1634 errors=27
+trial=1 op=CounterGet clients=1 ops/s=5434 p50_us=155 p99_us=500 redirects=0 errors=0
+trial=1 op=CounterGet clients=16 ops/s=12769 p50_us=829 p99_us=7905 redirects=0 errors=0
+trial=1 op=CounterGetStale clients=1 ops/s=21641 p50_us=17 p99_us=195 redirects=0 errors=0
+trial=1 op=CounterGetStale clients=16 ops/s=120287 p50_us=25 p99_us=3409 redirects=0 errors=0
+trial=2 op=CounterAdd clients=1 ops/s=103 p50_us=8077 p99_us=50562 redirects=0 errors=0
+trial=2 op=CounterAdd clients=16 ops/s=1127 p50_us=15085 p99_us=28186 redirects=0 errors=0
+trial=2 op=RingAppend clients=1 ops/s=138 p50_us=6979 p99_us=16411 redirects=0 errors=0
+trial=2 op=RingAppend clients=16 ops/s=1088 p50_us=13956 p99_us=41131 redirects=0 errors=0
+trial=2 op=CounterGet clients=1 ops/s=4207 p50_us=166 p99_us=2844 redirects=0 errors=0
+trial=2 op=CounterGet clients=16 ops/s=6153 p50_us=1029 p99_us=26959 redirects=0 errors=0
+trial=2 op=CounterGetStale clients=1 ops/s=14756 p50_us=17 p99_us=1011 redirects=0 errors=0
+trial=2 op=CounterGetStale clients=16 ops/s=212690 p50_us=18 p99_us=707 redirects=0 errors=0
+trial=3 op=CounterAdd clients=1 ops/s=88 p50_us=8084 p99_us=69240 redirects=0 errors=0
+trial=3 op=CounterAdd clients=16 ops/s=533 p50_us=18031 p99_us=203428 redirects=0 errors=0
+trial=3 op=RingAppend clients=1 ops/s=105 p50_us=8072 p99_us=44795 redirects=0 errors=0
+trial=3 op=RingAppend clients=16 ops/s=1020 p50_us=15417 p99_us=38823 redirects=0 errors=0
+trial=3 op=CounterGet clients=1 ops/s=1529 p50_us=158 p99_us=8651 redirects=0 errors=0
+trial=3 op=CounterGet clients=16 ops/s=4815 p50_us=1039 p99_us=27491 redirects=0 errors=0
+trial=3 op=CounterGetStale clients=1 ops/s=14937 p50_us=17 p99_us=390 redirects=0 errors=0
+trial=3 op=CounterGetStale clients=16 ops/s=196110 p50_us=20 p99_us=351 redirects=0 errors=0
+
+| op | clients | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | errors |
+|---|---:|---:|---:|---:|---:|
+| CounterAdd | 1 | 88-114 | 7985-8084 | 27456-69240 | 0 |
+| CounterAdd | 16 | 346-1127 | 11958-18031 | 28186-672543 | 16 |
+| RingAppend | 1 | 103-138 | 6979-8072 | 16411-44795 | 0 |
+| RingAppend | 16 | 248-1088 | 13956-16197 | 38823-953123 | 27 |
+| CounterGet | 1 | 1529-5434 | 155-166 | 500-8651 | 0 |
+| CounterGet | 16 | 4815-12769 | 829-1039 | 7905-27491 | 0 |
+| CounterGetStale | 1 | 14756-21641 | 17-17 | 195-1011 | 0 |
+| CounterGetStale | 16 | 120287-212690 | 18-25 | 351-3409 | 0 |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 67.53s
+
+wall=67.59s exit=0
+```
+
+</details>
+
+<details><summary>run 2, eb43014</summary>
+
+```text
+
+running 1 test
+test bench_3node_raft ... trial=1 op=CounterAdd clients=1 ops/s=75 p50_us=8082 p99_us=270749 redirects=0 errors=0
+trial=1 op=CounterAdd clients=16 ops/s=657 p50_us=18530 p99_us=111639 redirects=0 errors=0
+trial=1 op=RingAppend clients=1 ops/s=112 p50_us=7988 p99_us=26421 redirects=0 errors=0
+trial=1 op=RingAppend clients=16 ops/s=770 p50_us=15180 p99_us=61464 redirects=0 errors=0
+trial=1 op=CounterGet clients=1 ops/s=3562 p50_us=125 p99_us=4414 redirects=0 errors=0
+trial=1 op=CounterGet clients=16 ops/s=11278 p50_us=775 p99_us=10867 redirects=0 errors=0
+trial=1 op=CounterGetStale clients=1 ops/s=30855 p50_us=18 p99_us=141 redirects=0 errors=0
+trial=1 op=CounterGetStale clients=16 ops/s=102128 p50_us=28 p99_us=3394 redirects=0 errors=0
+trial=2 op=CounterAdd clients=1 ops/s=98 p50_us=8063 p99_us=56140 redirects=0 errors=0
+trial=2 op=CounterAdd clients=16 ops/s=1105 p50_us=14460 p99_us=44343 redirects=0 errors=0
+trial=2 op=RingAppend clients=1 ops/s=150 p50_us=5202 p99_us=19565 redirects=0 errors=0
+trial=2 op=RingAppend clients=16 ops/s=1261 p50_us=12154 p99_us=25746 redirects=0 errors=0
+trial=2 op=CounterGet clients=1 ops/s=4737 p50_us=161 p99_us=1642 redirects=0 errors=0
+trial=2 op=CounterGet clients=16 ops/s=12030 p50_us=656 p99_us=12301 redirects=0 errors=0
+trial=2 op=CounterGetStale clients=1 ops/s=26200 p50_us=18 p99_us=128 redirects=0 errors=0
+trial=2 op=CounterGetStale clients=16 ops/s=253704 p50_us=18 p99_us=446 redirects=0 errors=0
+trial=3 op=CounterAdd clients=1 ops/s=140 p50_us=6599 p99_us=30623 redirects=0 errors=0
+trial=3 op=CounterAdd clients=16 ops/s=1159 p50_us=12422 p99_us=44454 redirects=0 errors=0
+trial=3 op=RingAppend clients=1 ops/s=123 p50_us=7962 p99_us=52191 redirects=0 errors=0
+trial=3 op=RingAppend clients=16 ops/s=1371 p50_us=10823 p99_us=39338 redirects=0 errors=0
+trial=3 op=CounterGet clients=1 ops/s=3451 p50_us=168 p99_us=3948 redirects=0 errors=0
+trial=3 op=CounterGet clients=16 ops/s=13970 p50_us=697 p99_us=7982 redirects=0 errors=0
+trial=3 op=CounterGetStale clients=1 ops/s=30312 p50_us=18 p99_us=172 redirects=0 errors=0
+trial=3 op=CounterGetStale clients=16 ops/s=246755 p50_us=20 p99_us=460 redirects=0 errors=0
+
+| op | clients | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | errors |
+|---|---:|---:|---:|---:|---:|
+| CounterAdd | 1 | 75-140 | 6599-8082 | 30623-270749 | 0 |
+| CounterAdd | 16 | 657-1159 | 12422-18530 | 44343-111639 | 0 |
+| RingAppend | 1 | 112-150 | 5202-7988 | 19565-52191 | 0 |
+| RingAppend | 16 | 770-1371 | 10823-15180 | 25746-61464 | 0 |
+| CounterGet | 1 | 3451-4737 | 125-168 | 1642-4414 | 0 |
+| CounterGet | 16 | 11278-13970 | 656-775 | 7982-12301 | 0 |
+| CounterGetStale | 1 | 26200-30855 | 18-18 | 128-172 | 0 |
+| CounterGetStale | 16 | 102128-253704 | 18-28 | 446-3394 | 0 |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 64.54s
+
+wall=64.56s exit=0
+```
+
+</details>
+
+### Raw Output: `bench_raft`
+
+<details><summary>1-e6381d2</summary>
+
+```text
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
+--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.658 batches=298 creates=305152 creates_per_s=184025 batches_per_s=179.7 mb_per_s=35.3 p50_us=33565.2 p95_us=109694.8 p99_us=192821.1 max_us=295997.6 leader_syncs=73 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.582 batches=149 creates=152576 creates_per_s=96434 batches_per_s=94.2 mb_per_s=18.5 p50_us=80213.0 p95_us=158890.3 p99_us=192551.4 max_us=194750.7 leader_syncs=38 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.718 batches=145 creates=148480 creates_per_s=86444 batches_per_s=84.4 mb_per_s=16.6 p50_us=70781.2 p95_us=337990.4 p99_us=338740.7 max_us=338831.8 leader_syncs=37 leader_changes=0 errors=0
+--- 1-shard (3 nodes) wal-fdatasync batch=1 conc=16 (3 trials x 5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.078 batches=1078 creates=1078 creates_per_s=212 batches_per_s=212.3 mb_per_s=0.0 p50_us=23777.3 p95_us=289776.9 p99_us=343869.4 max_us=417618.5 leader_syncs=110 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.028 batches=1617 creates=1617 creates_per_s=322 batches_per_s=321.6 mb_per_s=0.1 p50_us=20007.9 p95_us=163349.4 p99_us=364743.0 max_us=449471.1 leader_syncs=174 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.009 batches=3143 creates=3143 creates_per_s=627 batches_per_s=627.5 mb_per_s=0.1 p50_us=14192.2 p95_us=96108.4 p99_us=162662.3 max_us=187912.8 leader_syncs=262 leader_changes=0 errors=0
+--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.736 batches=366 creates=374784 creates_per_s=215875 batches_per_s=210.8 mb_per_s=41.4 p50_us=107673.3 p95_us=621383.2 p99_us=709324.0 max_us=912888.7 leader_syncs=0 leader_changes=14 errors=25593
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.806 batches=675 creates=691200 creates_per_s=382731 batches_per_s=373.8 mb_per_s=73.5 p50_us=135192.8 p95_us=346906.8 p99_us=446428.7 max_us=517942.2 leader_syncs=0 leader_changes=16 errors=24296
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.764 batches=790 creates=808960 creates_per_s=458672 batches_per_s=447.9 mb_per_s=88.1 p50_us=109375.8 p95_us=482076.8 p99_us=610269.7 max_us=778645.5 leader_syncs=0 leader_changes=14 errors=18703
+--- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.622 batches=889 creates=910336 creates_per_s=561213 batches_per_s=548.1 mb_per_s=107.8 p50_us=149144.1 p95_us=412475.4 p99_us=541480.5 max_us=603925.6 leader_syncs=0 leader_changes=6 errors=8671
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=2.179 batches=849 creates=869376 creates_per_s=398943 batches_per_s=389.6 mb_per_s=76.6 p50_us=96692.5 p95_us=402658.7 p99_us=1277668.6 max_us=1281586.1 leader_syncs=0 leader_changes=45 errors=869
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.691 batches=615 creates=629760 creates_per_s=372512 batches_per_s=363.8 mb_per_s=71.5 p50_us=91703.6 p95_us=299020.3 p99_us=937483.2 max_us=950954.9 leader_syncs=0 leader_changes=45 errors=37026
+--- 3-node leader-kill failover wal-fdatasync (3 trials) ---
+[trial=1] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=209.57 max_retry_ms=216.50 acked=7424 retries=348 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=3 new_leader=1 old_term=1 new_term=2 failover_ms=189.43 max_retry_ms=194.05 acked=5696 retries=284 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=1 new_leader=2 old_term=1 new_term=2 failover_ms=175.48 max_retry_ms=189.32 acked=7872 retries=238 duplicates=0 losses=0 quorum_match=true
+wall=71.89s exit=0
+```
+
+</details>
+
+<details><summary>1-eb43014</summary>
+
+```text
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
+--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.586 batches=207 creates=211968 creates_per_s=133682 batches_per_s=130.5 mb_per_s=25.7 p50_us=56925.0 p95_us=104695.8 p99_us=118762.8 max_us=148979.0 leader_syncs=57 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.541 batches=403 creates=412672 creates_per_s=267838 batches_per_s=261.6 mb_per_s=51.4 p50_us=26651.7 p95_us=54981.8 p99_us=62640.5 max_us=69596.4 leader_syncs=111 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.509 batches=445 creates=455680 creates_per_s=301905 batches_per_s=294.8 mb_per_s=58.0 p50_us=23352.8 p95_us=50737.0 p99_us=74932.4 max_us=75272.7 leader_syncs=124 leader_changes=0 errors=0
+--- 1-shard (3 nodes) wal-fdatasync batch=1 conc=16 (3 trials x 5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.012 batches=7582 creates=7582 creates_per_s=1513 batches_per_s=1512.8 mb_per_s=0.3 p50_us=9151.6 p95_us=19231.1 p99_us=55575.0 max_us=74182.8 leader_syncs=800 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.096 batches=5911 creates=5911 creates_per_s=1160 batches_per_s=1160.0 mb_per_s=0.2 p50_us=9910.6 p95_us=37270.2 p99_us=83547.2 max_us=119767.7 leader_syncs=611 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.085 batches=1483 creates=1483 creates_per_s=292 batches_per_s=291.6 mb_per_s=0.1 p50_us=15895.0 p95_us=204165.2 p99_us=389661.3 max_us=539209.5 leader_syncs=126 leader_changes=0 errors=0
+--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.585 batches=1152 creates=1179648 creates_per_s=744125 batches_per_s=726.7 mb_per_s=142.9 p50_us=49365.4 p95_us=172910.1 p99_us=247750.0 max_us=364380.3 leader_syncs=0 leader_changes=10 errors=60602
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.666 batches=1154 creates=1181696 creates_per_s=709452 batches_per_s=692.8 mb_per_s=136.2 p50_us=44572.2 p95_us=235771.8 p99_us=339547.8 max_us=442926.0 leader_syncs=0 leader_changes=16 errors=36390
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.908 batches=1087 creates=1113088 creates_per_s=583450 batches_per_s=569.8 mb_per_s=112.0 p50_us=47825.0 p95_us=207073.6 p99_us=402907.1 max_us=452658.5 leader_syncs=0 leader_changes=17 errors=41200
+--- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=2.095 batches=929 creates=951296 creates_per_s=454069 batches_per_s=443.4 mb_per_s=87.2 p50_us=125701.6 p95_us=570472.5 p99_us=1085923.4 max_us=1168122.1 leader_syncs=0 leader_changes=6 errors=558
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.669 batches=1714 creates=1755136 creates_per_s=1051735 batches_per_s=1027.1 mb_per_s=201.9 p50_us=87098.2 p95_us=298086.3 p99_us=344350.9 max_us=553638.9 leader_syncs=0 leader_changes=0 errors=0
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=2.006 batches=1728 creates=1769472 creates_per_s=881932 batches_per_s=861.3 mb_per_s=169.3 p50_us=77326.4 p95_us=366053.4 p99_us=502197.2 max_us=553664.9 leader_syncs=0 leader_changes=6 errors=1151
+--- 3-node leader-kill failover wal-fdatasync (3 trials) ---
+[trial=1] FAILOVER dur=wal-fdatasync killed=1 new_leader=3 old_term=1 new_term=2 failover_ms=193.55 max_retry_ms=217.22 acked=1664 retries=252 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=1 new_leader=3 old_term=1 new_term=3 failover_ms=367.40 max_retry_ms=373.02 acked=3904 retries=553 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=1 new_leader=2 old_term=1 new_term=2 failover_ms=234.19 max_retry_ms=245.62 acked=5376 retries=408 duplicates=0 losses=0 quorum_match=true
+wall=77.34s exit=0
+```
+
+</details>
+
+<details><summary>2-e6381d2</summary>
+
+```text
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
+--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.579 batches=137 creates=140288 creates_per_s=88847 batches_per_s=86.8 mb_per_s=17.1 p50_us=86538.5 p95_us=153994.7 p99_us=170320.1 max_us=171028.0 leader_syncs=39 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.543 batches=166 creates=169984 creates_per_s=110174 batches_per_s=107.6 mb_per_s=21.2 p50_us=57447.1 p95_us=170774.1 p99_us=199966.8 max_us=204772.2 leader_syncs=46 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.532 batches=217 creates=222208 creates_per_s=145045 batches_per_s=141.6 mb_per_s=27.8 p50_us=48612.2 p95_us=131996.7 p99_us=134884.1 max_us=136046.3 leader_syncs=59 leader_changes=0 errors=0
+--- 1-shard (3 nodes) wal-fdatasync batch=1 conc=16 (3 trials x 5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.045 batches=3892 creates=3892 creates_per_s=771 batches_per_s=771.5 mb_per_s=0.1 p50_us=15850.7 p95_us=49781.0 p99_us=78611.0 max_us=168060.2 leader_syncs=398 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.041 batches=3767 creates=3767 creates_per_s=747 batches_per_s=747.3 mb_per_s=0.1 p50_us=16247.2 p95_us=51956.3 p99_us=80154.9 max_us=131557.9 leader_syncs=387 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.019 batches=2399 creates=2399 creates_per_s=478 batches_per_s=478.0 mb_per_s=0.1 p50_us=23829.6 p95_us=100450.9 p99_us=133039.2 max_us=220634.5 leader_syncs=242 leader_changes=0 errors=0
+--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.579 batches=82 creates=83968 creates_per_s=53193 batches_per_s=51.9 mb_per_s=10.2 p50_us=151905.8 p95_us=658391.3 p99_us=730532.1 max_us=790503.4 leader_syncs=0 leader_changes=20 errors=48259
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=2.101 batches=389 creates=398336 creates_per_s=189638 batches_per_s=185.2 mb_per_s=36.4 p50_us=120584.9 p95_us=404253.9 p99_us=801058.0 max_us=859952.3 leader_syncs=0 leader_changes=20 errors=39887
+
+thread 'main' (1428324) panicked at crates/rvisor-infra-log/examples/bench_raft/main.rs:413:63:
+shard leader
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+Command exited with non-zero status 101
+wall=41.20s exit=101
+```
+
+</details>
+
+<details><summary>2-eb43014</summary>
+
+```text
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
+--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.521 batches=183 creates=187392 creates_per_s=123237 batches_per_s=120.3 mb_per_s=23.7 p50_us=55986.1 p95_us=108475.8 p99_us=131193.1 max_us=142877.0 leader_syncs=55 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.541 batches=247 creates=252928 creates_per_s=164183 batches_per_s=160.3 mb_per_s=31.5 p50_us=42438.9 p95_us=106185.5 p99_us=128781.1 max_us=128791.3 leader_syncs=55 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.525 batches=261 creates=267264 creates_per_s=175263 batches_per_s=171.2 mb_per_s=33.7 p50_us=39464.7 p95_us=94732.6 p99_us=99300.6 max_us=130032.0 leader_syncs=71 leader_changes=0 errors=0
+--- 1-shard (3 nodes) wal-fdatasync batch=1 conc=16 (3 trials x 5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.058 batches=3813 creates=3813 creates_per_s=754 batches_per_s=753.8 mb_per_s=0.1 p50_us=15945.3 p95_us=59998.2 p99_us=91346.4 max_us=135953.6 leader_syncs=436 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.033 batches=4244 creates=4244 creates_per_s=843 batches_per_s=843.3 mb_per_s=0.2 p50_us=13807.4 p95_us=49133.5 p99_us=91649.3 max_us=295343.8 leader_syncs=442 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.007 batches=4100 creates=4100 creates_per_s=819 batches_per_s=818.8 mb_per_s=0.2 p50_us=15674.9 p95_us=47946.6 p99_us=88168.5 max_us=115002.8 leader_syncs=466 leader_changes=0 errors=0
+--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.703 batches=418 creates=428032 creates_per_s=251357 batches_per_s=245.5 mb_per_s=48.3 p50_us=118368.0 p95_us=459946.4 p99_us=719152.7 max_us=800490.9 leader_syncs=0 leader_changes=12 errors=34217
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=2.031 batches=330 creates=337920 creates_per_s=166386 batches_per_s=162.5 mb_per_s=31.9 p50_us=176116.0 p95_us=439096.5 p99_us=582401.4 max_us=660342.1 leader_syncs=0 leader_changes=17 errors=36513
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.729 batches=910 creates=931840 creates_per_s=538896 batches_per_s=526.3 mb_per_s=103.5 p50_us=113196.0 p95_us=400271.3 p99_us=554847.4 max_us=648590.6 leader_syncs=0 leader_changes=13 errors=20814
+--- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.851 batches=756 creates=774144 creates_per_s=418126 batches_per_s=408.3 mb_per_s=80.3 p50_us=224087.3 p95_us=540941.9 p99_us=699950.2 max_us=815886.3 leader_syncs=0 leader_changes=8 errors=2213
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.736 batches=745 creates=762880 creates_per_s=439332 batches_per_s=429.0 mb_per_s=84.4 p50_us=184011.5 p95_us=535306.3 p99_us=834114.0 max_us=904992.2 leader_syncs=0 leader_changes=9 errors=4623
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.698 batches=886 creates=907264 creates_per_s=534169 batches_per_s=521.6 mb_per_s=102.6 p50_us=135930.0 p95_us=425414.3 p99_us=571261.4 max_us=626155.6 leader_syncs=0 leader_changes=9 errors=11153
+--- 3-node leader-kill failover wal-fdatasync (3 trials) ---
+[trial=1] FAILOVER dur=wal-fdatasync killed=1 new_leader=3 old_term=1 new_term=2 failover_ms=179.77 max_retry_ms=192.20 acked=5888 retries=240 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=184.26 max_retry_ms=269.30 acked=5088 retries=118 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=274.60 max_retry_ms=282.22 acked=6336 retries=437 duplicates=0 losses=0 quorum_match=true
+wall=64.18s exit=0
+```
+
+</details>
+
+<details><summary>head-02f90cd</summary>
+
+```text
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
+--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.543 batches=56 creates=57344 creates_per_s=37172 batches_per_s=36.3 mb_per_s=7.1 p50_us=38237.8 p95_us=1326152.2 p99_us=1334077.9 max_us=1335116.4 leader_syncs=25 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.858 batches=74 creates=75776 creates_per_s=40781 batches_per_s=39.8 mb_per_s=7.8 p50_us=129743.0 p95_us=593705.4 p99_us=593894.3 max_us=594078.2 leader_syncs=24 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.866 batches=50 creates=51200 creates_per_s=27442 batches_per_s=26.8 mb_per_s=5.3 p50_us=171333.8 p95_us=543981.6 p99_us=694047.6 max_us=694047.6 leader_syncs=18 leader_changes=0 errors=0
+--- 1-shard (3 nodes) wal-fdatasync batch=1 conc=16 (3 trials x 5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.011 batches=6976 creates=6976 creates_per_s=1392 batches_per_s=1392.3 mb_per_s=0.3 p50_us=10389.5 p95_us=21325.1 p99_us=34747.2 max_us=88776.0 leader_syncs=759 leader_changes=0 errors=0
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.013 batches=6598 creates=6598 creates_per_s=1316 batches_per_s=1316.2 mb_per_s=0.3 p50_us=12056.4 p95_us=20088.7 p99_us=28605.8 max_us=40260.3 leader_syncs=734 leader_changes=0 errors=0
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1 conc=16 secs=5.005 batches=5230 creates=5230 creates_per_s=1045 batches_per_s=1045.0 mb_per_s=0.2 p50_us=12365.1 p95_us=36614.9 p99_us=55233.8 max_us=110580.2 leader_syncs=538 leader_changes=0 errors=0
+--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.630 batches=643 creates=658432 creates_per_s=403907 batches_per_s=394.4 mb_per_s=77.6 p50_us=107391.0 p95_us=272277.0 p99_us=447319.9 max_us=457840.2 leader_syncs=0 leader_changes=14 errors=44280
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=2.093 batches=933 creates=955392 creates_per_s=456533 batches_per_s=445.8 mb_per_s=87.7 p50_us=92060.4 p95_us=300271.7 p99_us=499342.3 max_us=775499.7 leader_syncs=0 leader_changes=11 errors=40937
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=2.428 batches=699 creates=715776 creates_per_s=294828 batches_per_s=287.9 mb_per_s=56.6 p50_us=106844.8 p95_us=337050.5 p99_us=1164760.1 max_us=1277928.7 leader_syncs=0 leader_changes=15 errors=31831
+--- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.709 batches=524 creates=536576 creates_per_s=314010 batches_per_s=306.6 mb_per_s=60.3 p50_us=240473.6 p95_us=544361.2 p99_us=637244.9 max_us=694602.2 leader_syncs=0 leader_changes=13 errors=20387
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.577 batches=1189 creates=1217536 creates_per_s=772161 batches_per_s=754.1 mb_per_s=148.3 p50_us=82688.2 p95_us=282007.1 p99_us=646933.0 max_us=667363.5 leader_syncs=0 leader_changes=12 errors=16496
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.651 batches=1818 creates=1861632 creates_per_s=1127651 batches_per_s=1101.2 mb_per_s=216.5 p50_us=64097.3 p95_us=182904.5 p99_us=320258.5 max_us=396116.3 leader_syncs=0 leader_changes=9 errors=19050
+--- 3-node leader-kill failover wal-fdatasync (3 trials) ---
+[trial=1] FAILOVER dur=wal-fdatasync killed=2 new_leader=1 old_term=1 new_term=2 failover_ms=208.82 max_retry_ms=208.92 acked=12704 retries=357 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=1 new_leader=3 old_term=1 new_term=2 failover_ms=202.72 max_retry_ms=211.43 acked=17120 retries=375 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=1 new_leader=3 old_term=1 new_term=2 failover_ms=180.45 max_retry_ms=188.26 acked=16864 retries=313 duplicates=0 losses=0 quorum_match=true
+--- 1-shard (3 nodes) mem leader reads: read_index vs lease, conc=16 (3 trials x 2s) ---
+[trial=1] READ mode=read_index clients=16 secs=2.0 reads=63748 reads_per_s=31874 p50_us=444.12 p99_us=1768.21 max_us=9392.2 fallbacks=0 errors=0
+[trial=1] READ mode=lease clients=16 secs=2.0 reads=344729240 reads_per_s=172364620 p50_us=0.05 p99_us=0.06 max_us=40035.6 fallbacks=0 errors=0
+[trial=2] READ mode=read_index clients=16 secs=2.0 reads=54903 reads_per_s=27452 p50_us=586.36 p99_us=970.83 max_us=5643.0 fallbacks=0 errors=0
+[trial=2] READ mode=lease clients=16 secs=2.0 reads=426432989 reads_per_s=213216494 p50_us=0.04 p99_us=0.05 max_us=12606.9 fallbacks=0 errors=0
+[trial=3] READ mode=read_index clients=16 secs=2.0 reads=53874 reads_per_s=26937 p50_us=594.03 p99_us=964.25 max_us=5915.1 fallbacks=0 errors=0
+[trial=3] READ mode=lease clients=16 secs=2.0 reads=348605147 reads_per_s=174302574 p50_us=0.05 p99_us=0.06 max_us=24050.6 fallbacks=0 errors=0
+wall=72.54s exit=0
+```
+
+</details>
+
+### Run log (load average before/after each run)
+
+```text
+=== run=1 commit=e6381d2 load=95.58 92.61 80.30 start=15:30:36
+exit=0 end=15:31:48 load=130.11 104.45 85.34
+=== run=1 commit=eb43014 load=130.11 104.45 85.34 start=15:31:48
+exit=0 end=15:33:06 load=120.42 106.01 87.37
+=== run=2 commit=e6381d2 load=120.42 106.01 87.37 start=15:33:06
+exit=101 end=15:33:47 load=170.17 119.77 92.74
+=== run=2 commit=eb43014 load=170.17 119.77 92.74 start=15:33:47
+exit=0 end=15:34:51 load=175.82 132.77 99.15
+=== repl run=1 commit=e6381d2 load=101.93 140.10 121.57 start=15:43:55
+exit=0 end=15:44:57 load=79.35 125.36 117.68
+=== repl run=1 commit=eb43014 load=79.35 125.36 117.68 start=15:44:57
+exit=0 end=15:46:07 load=108.38 123.07 117.35
+=== repl run=2 commit=e6381d2 load=108.38 123.07 117.35 start=15:46:07
+exit=0 end=15:47:15 load=119.77 122.81 117.60
+=== repl run=2 commit=eb43014 load=119.77 122.81 117.60 start=15:47:15
+exit=0 end=15:48:19 load=135.07 125.44 118.80
+=== bench_raft 02f90cd load=135.07 125.44 118.80 start=15:48:19
+exit=0 end=15:49:32 load=84.37 113.58 115.27
+```
