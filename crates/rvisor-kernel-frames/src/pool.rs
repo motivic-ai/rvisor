@@ -641,8 +641,9 @@ impl ExtentPool {
     }
 
     /// Returns the host memory behind `slice` (`Host::discard_pages`); the pages read as
-    /// zero afterwards, so only call it on pages already known to be zero that nobody can
-    /// write meanwhile (e.g. under a snapshot's frozen hold). The caller holds a reference.
+    /// zero afterwards. The caller holds a reference, knows the pages are zero, and must
+    /// guarantee no writer reaches them in place meanwhile. A reference alone does not
+    /// (`MmManager::write_file` writes a clean, shared page-cache extent in place).
     pub fn discard_zero_pages(&self, slice: ExtentSlice) -> Result<(), FrameError> {
         let (region, page) = {
             let state = self.state.read().expect("ExtentPool lock poisoned");

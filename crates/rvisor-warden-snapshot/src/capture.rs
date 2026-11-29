@@ -261,8 +261,8 @@ pub struct CaptureOptions {
     pub filter_false_dirty: bool,
     /// Fold all-zero dirty pages into [`ExtentBacking::Zero`] instead of packing 4 KiB zeros.
     pub fold_zero_pages: bool,
-    /// Return folded all-zero extent pages to the host after reading them, so capture
-    /// does not leave never-written (fault-around) pages committed.
+    /// Return folded all-zero pages of private anonymous VMAs to the host after reading
+    /// them, so capture does not leave never-written (fault-around) pages committed.
     pub discard_zero_pages: bool,
     /// Compact a table's delta chain into a fresh full table image once its
     /// delta layer count reaches this threshold (`0` disables automatic compaction).
@@ -382,6 +382,9 @@ struct FrozenPageRun {
     page_start: u64,
     page_count: u32,
     source: FrozenRunSource,
+    /// Pages of a private anonymous VMA: every writer breaks CoW while frozen, so a
+    /// zero page may be returned to the host. Clean file pages are written in place.
+    discardable: bool,
 }
 
 #[derive(Clone)]
@@ -895,6 +898,7 @@ impl SnapshotEngine {
 
                         let is_anon_shared =
                             !vma.is_file_backed() && vma.flags.contains(MappingFlags::SHARED);
+                        let is_anon_private = !vma.is_file_backed() && !vma.flags.is_shared();
                         capture_vma_runs(
                             mm,
                             as_handle,
@@ -902,6 +906,7 @@ impl SnapshotEngine {
                             vma.start,
                             vma.end,
                             is_anon_shared,
+                            is_anon_private,
                             &mut hold,
                             &mut frozen_runs,
                         )?;
@@ -1153,6 +1158,7 @@ fn capture_file_content_runs<P: Platform>(
                     page_start: run_start,
                     page_count: run_slice.page_count,
                     source: FrozenRunSource::Extent(run_slice),
+                    discardable: false,
                 });
             }
             cur = Some((page, slice));
@@ -1163,6 +1169,7 @@ fn capture_file_content_runs<P: Platform>(
                 page_start: run_start,
                 page_count: run_slice.page_count,
                 source: FrozenRunSource::Extent(run_slice),
+                discardable: false,
             });
         }
     }
@@ -1173,6 +1180,7 @@ fn capture_file_content_runs<P: Platform>(
             page_start: run_start,
             page_count: run_slice.page_count,
             source: FrozenRunSource::Extent(run_slice),
+            discardable: false,
         });
     }
     Ok(())
@@ -1186,6 +1194,7 @@ fn capture_vma_runs<P: Platform>(
     vma_start: u64,
     vma_end: u64,
     copy_eagerly: bool,
+    discardable: bool,
     hold: &mut FrozenExtentHold,
     out: &mut Vec<FrozenPageRun>,
 ) -> Result<(), SnapshotError> {
@@ -1208,6 +1217,7 @@ fn capture_vma_runs<P: Platform>(
                 page_start: run_start,
                 page_count: run_slice.page_count,
                 source: FrozenRunSource::CopiedBytes(buf),
+                discardable: false,
             });
         } else {
             hold.acquire(run_slice)?;
@@ -1216,6 +1226,7 @@ fn capture_vma_runs<P: Platform>(
                 page_start: run_start,
                 page_count: run_slice.page_count,
                 source: FrozenRunSource::Extent(run_slice),
+                discardable,
             });
         }
         Ok(())
@@ -1323,7 +1334,7 @@ fn commit_memory_delta(
             {
                 stats.false_dirty_pages += 1;
                 if matches!(prev.backing, ExtentBacking::Zero { .. }) {
-                    discard.push(cur_ext_id, cur_ext_page);
+                    discard.push(run.discardable, cur_ext_id, cur_ext_page);
                 }
                 // Update clean tracking to current (ExtentId, extent_page) keeping old blob pointer!
                 obj_clean.insert(
@@ -1341,7 +1352,7 @@ fn commit_memory_delta(
             if options.fold_zero_pages && is_all_zero(&page_buf) {
                 stats.dirty_pages_committed += 1;
                 stats.zero_pages_folded += 1;
-                discard.push(cur_ext_id, cur_ext_page);
+                discard.push(run.discardable, cur_ext_id, cur_ext_page);
                 zero_updates.push((run.object_id, logical_page, cur_ext_id, cur_ext_page));
                 continue;
             }
@@ -1487,6 +1498,7 @@ fn commit_memory_full(
     struct LivePageData {
         extent_id: Option<ExtentId>,
         extent_page: u32,
+        discardable: bool,
         bytes: Vec<u8>,
     }
 
@@ -1510,6 +1522,7 @@ fn commit_memory_full(
                 LivePageData {
                     extent_id,
                     extent_page,
+                    discardable: run.discardable,
                     bytes: page_buf.to_vec(),
                 },
             );
@@ -1542,6 +1555,7 @@ fn commit_memory_full(
                                 LivePageData {
                                     extent_id: None,
                                     extent_page: 0,
+                                    discardable: false,
                                     bytes,
                                 },
                             );
@@ -1579,7 +1593,11 @@ fn commit_memory_full(
                 placed.insert(key);
                 if options.fold_zero_pages && is_all_zero(&page_data.bytes) {
                     stats.zero_pages_folded += 1;
-                    discard.push(page_data.extent_id, page_data.extent_page);
+                    discard.push(
+                        page_data.discardable,
+                        page_data.extent_id,
+                        page_data.extent_page,
+                    );
                     let backing = ExtentBacking::Zero {
                         len: PAGE_SIZE as u32,
                     };
@@ -1639,7 +1657,11 @@ fn commit_memory_full(
         }
         if options.fold_zero_pages && is_all_zero(&page_data.bytes) {
             stats.zero_pages_folded += 1;
-            discard.push(page_data.extent_id, page_data.extent_page);
+            discard.push(
+                page_data.discardable,
+                page_data.extent_id,
+                page_data.extent_page,
+            );
             let backing = ExtentBacking::Zero {
                 len: PAGE_SIZE as u32,
             };
@@ -1751,9 +1773,11 @@ fn read_frozen_page(
     }
 }
 
-/// Returns zero-folded frozen extent pages to the host, coalesced into runs. Reading a
-/// never-written page through the warden mapping commits it; the frozen hold keeps the
-/// page immutable until commit ends, so punching it back keeps its (zero) content.
+/// Returns zero-folded pages of private anonymous VMAs to the host, coalesced into runs.
+/// Reading a never-written page through the warden mapping commits it. Only those pages
+/// are immutable until commit ends (every writer breaks CoW on the held extent), so only
+/// they keep their (zero) content when punched. Clean file pages are not frozen: a
+/// `pwrite` lands in place (see `FrozenPageRun::discardable`).
 struct ZeroDiscard<'a> {
     pool: &'a ExtentPool,
     enabled: bool,
@@ -1769,8 +1793,8 @@ impl<'a> ZeroDiscard<'a> {
         }
     }
 
-    fn push(&mut self, extent: Option<ExtentId>, page: u32) {
-        let Some(extent) = extent.filter(|_| self.enabled) else {
+    fn push(&mut self, discardable: bool, extent: Option<ExtentId>, page: u32) {
+        let Some(extent) = extent.filter(|_| self.enabled && discardable) else {
             return;
         };
         if let Some(run) = &mut self.run

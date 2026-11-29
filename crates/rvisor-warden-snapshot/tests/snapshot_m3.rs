@@ -2807,3 +2807,127 @@ fn discarding_zero_folded_pages_keeps_neighbouring_content() {
 
     mm.destroy_address_space(&reg, as_h).unwrap();
 }
+
+/// `BlobStore` whose first `put` runs a live `pwrite` into `fc`, racing the background commit.
+struct PwriteOnFirstPut {
+    inner: MemoryStore,
+    mm: Arc<MmManager<MockPlatform>>,
+    fc: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileContent>,
+    fired: AtomicBool,
+}
+
+impl BlobStore for PwriteOnFirstPut {
+    fn put(
+        &self,
+        id: &BlobId,
+        data: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        if !self.fired.swap(true, Ordering::AcqRel) {
+            self.mm.write_file(self.fc, 0, b"LIVE DATA").unwrap();
+        }
+        self.inner.put(id, data)
+    }
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.inner.get(id)
+    }
+    fn get_range(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+    fn head(&self, id: &BlobId) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        self.inner.head(id)
+    }
+    fn delete(
+        &self,
+        id: &BlobId,
+        expected_version: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+    fn list(
+        &self,
+        class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        self.inner.list(class)
+    }
+}
+
+/// A clean zero `MAP_PRIVATE` file page is not frozen (`write_file` writes it in place), so
+/// capture must not discard it: a `pwrite` racing the commit would be wiped from the live file.
+#[test]
+fn live_pwrite_to_clean_private_file_page_survives_capture() {
+    let _h = test_host();
+    for discard in [false, true] {
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+        let stw = StopTheWorldCoordinator::new();
+        let mm = Arc::new(
+            MmManager::new(
+                &ts,
+                Arc::new(ExtentPool::new()),
+                MockPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap(),
+        );
+        let reg = q.register();
+        let as_h = mm.create_address_space(&reg).unwrap();
+        let fc = mm.create_file_content(&reg).unwrap();
+        mm.write_file(fc, 0, &[0u8; PAGE_SIZE]).unwrap();
+        let va = 0x7200_0000u64;
+        mm.mmap_file(
+            &reg,
+            as_h,
+            va,
+            PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+        let mut buf = [0u8; PAGE_SIZE];
+        mm.copy_in(as_h, va, &mut buf).unwrap();
+
+        let store: Arc<dyn BlobStore> = Arc::new(PwriteOnFirstPut {
+            inner: MemoryStore::new(),
+            mm: Arc::clone(&mm),
+            fc,
+            fired: AtomicBool::new(false),
+        });
+        let input = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: None,
+            mm: Some(&*mm),
+            address_spaces: &[(1, as_h)],
+            file_contents: &[],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let mut options = CaptureOptions::durable_full(JobId::new(1, 41), HostArch::Arm64);
+        options.discard_zero_pages = discard;
+        SnapshotEngine::capture_snapshot(
+            &input,
+            &store,
+            options,
+            &mut SnapshotLineage::new(),
+            |_| {},
+        )
+        .unwrap();
+
+        let mut live = [0u8; 9];
+        mm.read_file(fc, 0, &mut live).unwrap();
+        assert_eq!(
+            &live, b"LIVE DATA",
+            "discard_zero_pages={discard}: live file write lost"
+        );
+        mm.destroy_address_space(&reg, as_h).unwrap();
+    }
+}
