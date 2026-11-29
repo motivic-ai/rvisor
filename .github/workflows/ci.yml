@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main, step-0]
@@ -12,6 +15,7 @@ jobs:
   linux:
     name: Linux (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -47,14 +51,47 @@ jobs:
         if: matrix.arch == 'arm64'
         run: |
           set -euo pipefail
-          for bin in spinloop spinloop-raw-sigaction; do
+          verify_sigterm_exit0() {
+            local bin="$1"
             echo "Testing $bin"
-            "target/fixtures/aarch64-linux-musl/$bin" &
-            pid=$!
-            sleep 0.1
+            "$bin" &
+            local pid=$!
+            local ready=0
+            for _ in $(seq 1 200); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                echo "$bin exited prematurely before SIGTERM" >&2
+                exit 1
+              fi
+              local sigcgt
+              sigcgt=$(awk '/^SigCgt:/ { print $2 }' "/proc/$pid/status" 2>/dev/null || echo 0)
+              if (( (16#${sigcgt:-0} & 16#4000) != 0 )); then
+                ready=1
+                break
+              fi
+              sleep 0.02
+            done
+            if (( ready == 0 )); then
+              kill -KILL "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+              echo "$bin did not install SIGTERM handler within timeout" >&2
+              exit 1
+            fi
             kill -TERM "$pid"
-            wait "$pid"
-            echo "$bin exited 0 cleanly"
+            for _ in $(seq 1 250); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                wait "$pid"
+                echo "$bin exited 0 cleanly"
+                return 0
+              fi
+              sleep 0.02
+            done
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            echo "$bin did not exit after SIGTERM within timeout" >&2
+            exit 1
+          }
+          for bin in spinloop spinloop-raw-sigaction; do
+            verify_sigterm_exit0 "target/fixtures/aarch64-linux-musl/$bin"
           done
 
       - name: Verify x86_64 gate fixture handles SIGTERM and exits 0
@@ -65,7 +102,35 @@ jobs:
           echo "Testing $bin"
           "$bin" &
           pid=$!
-          sleep 0.1
+          ready=0
+          for _ in $(seq 1 200); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "$bin exited prematurely before SIGTERM" >&2
+              exit 1
+            fi
+            sigcgt=$(awk '/^SigCgt:/ { print $2 }' "/proc/$pid/status" 2>/dev/null || echo 0)
+            if (( (16#${sigcgt:-0} & 16#4000) != 0 )); then
+              ready=1
+              break
+            fi
+            sleep 0.02
+          done
+          if (( ready == 0 )); then
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            echo "$bin did not install SIGTERM handler within timeout" >&2
+            exit 1
+          fi
           kill -TERM "$pid"
-          wait "$pid"
-          echo "$bin exited 0 cleanly"
+          for _ in $(seq 1 250); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              wait "$pid"
+              echo "$bin exited 0 cleanly"
+              exit 0
+            fi
+            sleep 0.02
+          done
+          kill -KILL "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          echo "$bin did not exit after SIGTERM within timeout" >&2
+          exit 1
