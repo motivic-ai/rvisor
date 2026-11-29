@@ -21,8 +21,9 @@ use crate::abi::structs::{
     Nv0000CtrlSystemGetP2pCapsMatrixParams, Nv0000SyncGpuBoostGroupConfig,
     Nv0000SyncGpuBoostGroupInfoParams, Nv0041CtrlGetSurfaceInfoParams,
     Nv0080CtrlFifoGetChannellistParams, Nv0080CtrlGpuGetClasslistParams,
-    Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams, Nv2080CtrlGpuGetGidInfoParams,
-    Nv2080CtrlGrGetInfoParams, Nvos54Parameters, NvxxxxCtrlXxxInfo,
+    Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams, Nv2080CtrlFifoDisableChannelsParams,
+    Nv2080CtrlGpuGetGidInfoParams, Nv2080CtrlGpuGetIdParams, Nv2080CtrlGrGetInfoParams,
+    Nvos54Parameters, NvxxxxCtrlXxxInfo,
 };
 use crate::passthrough::{BrokerTransport, GuestMemory, PassthroughFd, StagedBlock};
 
@@ -145,6 +146,36 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             c::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => self.active_devices(&call, mem),
             c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX => self.p2p_matrix(&call, mem),
             c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS => self.nvlink_status(&call, mem),
+            // The subdevice's GPU id, shown virtual.
+            c::NV2080_CTRL_CMD_GPU_GET_ID => {
+                type P = Nv2080CtrlGpuGetIdParams;
+                let id = offset_of!(P, gpu_id);
+                self.control_params(&call, mem, P::C_NAME, P::SIZE)
+                    .and_then(|guest| {
+                        self.run_nested(&call, mem, Ok(guest), |out| {
+                            let Some(g) = self.find_by_host_gpu_id(u32_at(out, id)) else {
+                                return Ok(c::NV_ERR_OBJECT_NOT_FOUND);
+                            };
+                            put_u32(out, id, g.virtual_gpu_id);
+                            Ok(0)
+                        })
+                    })
+            }
+            // `pRunlistPreemptEvent` must be null (gVisor `ctrlSubdevFIFODisableChannels`,
+            // `subdeviceCtrlCmdFifoDisableChannels_IMPL`), so nothing needs staging.
+            c::NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS => {
+                type P = Nv2080CtrlFifoDisableChannelsParams;
+                let event = offset_of!(P, p_runlist_preempt_event);
+                self.control_params(&call, mem, P::C_NAME, P::SIZE)
+                    .and_then(|guest| {
+                        if read_u64(&guest, event) != 0 {
+                            return Err(invalid(
+                                "FIFO_DISABLE_CHANNELS: pRunlistPreemptEvent".into(),
+                            ));
+                        }
+                        self.run_nested(&call, mem, Ok(guest), |_| Ok(0))
+                    })
+            }
             c::NV2080_CTRL_CMD_GPU_GET_GID_INFO => {
                 type P = Nv2080CtrlGpuGetGidInfoParams;
                 let data = offset_of!(P, data);

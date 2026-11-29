@@ -753,3 +753,49 @@ fn guest_uuid_and_pci_location_replace_the_hosts_everywhere_the_driver_reports_t
         }
     }
 }
+
+#[test]
+fn subdevice_gpu_id_is_virtual_and_disable_channels_takes_no_event_pointer() {
+    use rvisor_warden_gpu::abi::structs::{
+        Nv2080CtrlFifoDisableChannelsParams, Nv2080CtrlGpuGetIdParams,
+    };
+    let rig = Rig::new();
+    let client = rig.client();
+    rig.hook(|req, buf| {
+        ((req & 0xFF) as u32 == c::NV_ESC_RM_CONTROL
+            && u32::from_le_bytes(buf[8..12].try_into().unwrap()) == c::NV2080_CTRL_CMD_GPU_GET_ID)
+            .then(|| {
+                buf[NESTED..NESTED + 4].copy_from_slice(&ASSIGNED.gpu_id.to_le_bytes());
+                0
+            })
+    });
+    let out = rig
+        .control(
+            client,
+            0x5D,
+            c::NV2080_CTRL_CMD_GPU_GET_ID,
+            &[0; Nv2080CtrlGpuGetIdParams::SIZE],
+        )
+        .ok();
+    assert_eq!(out, rig.virtual_gpu_id().to_le_bytes());
+
+    type F = Nv2080CtrlFifoDisableChannelsParams;
+    let mut q = F::default();
+    rig.control(
+        client,
+        0x5D,
+        c::NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS,
+        &q.to_bytes(),
+    )
+    .ok();
+    q.p_runlist_preempt_event = NvP64(C);
+    let before = rig.dispatched();
+    let r = rig.control(
+        client,
+        0x5D,
+        c::NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS,
+        &q.to_bytes(),
+    );
+    assert!(r.ret.is_err());
+    assert_eq!(rig.dispatched(), before);
+}
