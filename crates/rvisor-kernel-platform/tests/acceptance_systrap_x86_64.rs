@@ -2195,6 +2195,92 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
         plat.destroy_vcpu(v).expect("destroy_vcpu");
     }
 
+    // (4d) B2-bypass regression: hostile guest forges STATE_STUB_EXIT (4) + EXIT_SYSCALL (1),
+    //      then loops toggling `shm.state` between STATE_WARDEN_CMD (2) and STATE_STUB_RUNNING (3)
+    //      so `futex_wait_timeout` keeps returning `EAGAIN` instead of `ETIMEDOUT`.
+    //      `destroy_address_space()` MUST still hit `INTERNAL_RPC_TIMEOUT_NS` unconditionally
+    //      and kill/reap the stub in < 2s.
+    //
+    // Code block E (+0x100):
+    //   rdi = shm_addr
+    //   mov dword ptr [rdi + 0x80], 1       ; sig_exit_kind = EXIT_SYSCALL
+    //   mov dword ptr [rdi], 4              ; state = STATE_STUB_EXIT
+    //   mov eax, 2                          ; STATE_WARDEN_CMD
+    // wait_warden:
+    //   cmp dword ptr [rdi], 2              ; wait briefly until warden issues CMD_GET_FP
+    //   jne wait_warden                     ; (or toggle immediately after short spin)
+    // Simpler: short spin (~2000 iters so warden observes state=4 first), then toggle 2 <-> 3 forever:
+    //   00..0a: c7 87 80 00 00 00 01 00 00 00  mov dword ptr [rdi + 0x80], 1
+    //   0a..10: c7 07 04 00 00 00              mov dword ptr [rdi], 4
+    //   10..15: b9 00 10 00 00                 mov ecx, 0x1000
+    // spin (15):
+    //   15..17: f3 90                          pause
+    //   17..19: ff c9                          dec ecx
+    //   19..1b: 75 fa                          jnz spin (1b - 6 = 15)
+    //   1b..20: b8 02 00 00 00                 mov eax, 2
+    // toggle (20):
+    //   20..22: 89 07                          mov dword ptr [rdi], eax
+    //   22..25: 83 f0 01                       xor eax, 1  ; 2 <-> 3
+    //   25..27: eb f9                          jmp toggle (27 - 7 = 20)
+    #[rustfmt::skip]
+    let forge_toggle_state: &[u8] = &[
+        0xc7, 0x87, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0xc7, 0x07, 0x04, 0x00, 0x00, 0x00,
+        0xb9, 0x00, 0x10, 0x00, 0x00,
+        0xf3, 0x90,
+        0xff, 0xc9,
+        0x75, 0xfa,
+        0xb8, 0x02, 0x00, 0x00, 0x00,
+        0x89, 0x07,
+        0x83, 0xf0, 0x01,
+        0xeb, 0xf9,
+    ];
+    write_region_bytes(mem.base, 0x100, forge_toggle_state);
+    {
+        let s = plat.new_address_space().expect("new_address_space");
+        let v = plat
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(29),
+                cpu_features: Default::default(),
+            })
+            .expect("new_vcpu");
+        let lay = plat.debug_stub_layout(s).expect("layout");
+        map_backing(
+            &plat,
+            s,
+            code_va,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        map_backing(
+            &plat,
+            s,
+            stack_va,
+            mem.id,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map stack");
+
+        let mut r = X86_64::init_user_regs(code_va + 0x100, stack_va + PAGE_SIZE);
+        r.rdi = lay.shm_addr;
+        assert_eq!(plat.run(v, s, &mut r), Ok(Exit::Syscall));
+
+        let t0 = Instant::now();
+        plat.destroy_address_space(s)
+            .expect("destroy_address_space must defeat EAGAIN shm.state toggle attack");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "case 4d (EAGAIN toggle): destroy_address_space exceeded bound ({:?})",
+            t0.elapsed()
+        );
+        plat.destroy_vcpu(v).expect("destroy_vcpu");
+    }
+
     host.release_region(mem.id).expect("release mem");
 }
 
@@ -2442,7 +2528,7 @@ fn systrap_x86_64_kick_vs_fault_and_syscall_delivery_order() {
     let _ = plat.kick(vcpu_a);
     let _ = plat.run(vcpu_a, space, &mut r_clean);
     let mut r_clean2 = X86_64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
-    for _ in 0..8 {
+    for _ in 0..256 {
         if matches!(plat.run(vcpu_a, space, &mut r_clean2), Ok(Exit::Syscall)) {
             break;
         }

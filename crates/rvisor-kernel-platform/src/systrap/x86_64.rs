@@ -3217,33 +3217,47 @@ impl StubProcess {
 
             let err = futex_wait_timeout(state, s2, FUTEX_POLL_NS);
             warden_sleeping.store(0, Ordering::Release);
-            // m3: poll stub exit on BOTH `ETIMEDOUT` and `EINTR`.
-            if (err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw())
-                && self.poll_stub_exited()
-            {
-                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+
+            // Re-check completion immediately after wakeup so a healthy RPC returns
+            // without extra `clock_gettime` calls and cannot be falsely timed out.
+            let s3 = state.load(Ordering::Acquire);
+            if s3 == expected {
+                return Ok(());
             }
-            if err == Errno::ETIMEDOUT.raw() {
-                // Defeat hostile guest clearing `shm.stub_sleeping = 0`: if warden's command
-                // is still unconsumed, wake Thread 1 unconditionally.
-                if state.load(Ordering::Acquire) == STATE_WARDEN_CMD {
+            if s3 == STATE_STUB_DEAD {
+                let dead_err = self.stub_dead_error();
+                self.terminate_and_reap();
+                return Err(dead_err);
+            }
+
+            // m3 + B1: on `ETIMEDOUT` or `EINTR`, check stub exit and unconditionally
+            // wake Thread 1 if our command is still unconsumed (`stub_sleeping = 0` defense).
+            if err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw() {
+                if self.poll_stub_exited() {
+                    return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+                }
+                if s3 == STATE_WARDEN_CMD {
                     futex_wake_shared(state, 1);
                 }
-                if let (Some(limit_ns), Some(start_ns)) = (max_wait_ns, wait_start_ns)
-                    && monotonic_nanos().saturating_sub(start_ns) >= limit_ns
-                {
-                    self.terminate_and_reap();
-                    return Err(PlatformError::Backend(Errno::EIO.raw()));
-                }
+            }
+
+            // B2: unconditional deadline check regardless of `err` (`ETIMEDOUT`, `EINTR`,
+            // `EAGAIN` from hostile SHM state toggling, or `0` from `FUTEX_WAKE` spam).
+            if let (Some(limit_ns), Some(start_ns)) = (max_wait_ns, wait_start_ns)
+                && monotonic_nanos().saturating_sub(start_ns) >= limit_ns
+            {
+                self.terminate_and_reap();
+                return Err(PlatformError::Backend(Errno::EIO.raw()));
             }
         }
     }
 
     /// Bounded internal RPC wait for Thread 0 (MM) to publish `shm.mm_ack_seq == expected_seq`.
     ///
-    /// - On every 50 ms `ETIMEDOUT`, unconditionally re-issues `FUTEX_WAKE` on
+    /// - On every 50 ms `ETIMEDOUT` or `EINTR`, unconditionally re-issues `FUTEX_WAKE` on
     ///   `mm_req.mm_seq`, defeating hostile guest clearing of `shm.mm_sleeping = 0` (B1).
-    /// - Enforces [`INTERNAL_RPC_TIMEOUT_NS`]; if Thread 0 fails to reply in time, kills
+    /// - Unconditionally enforces [`INTERNAL_RPC_TIMEOUT_NS`] across all futex outcomes
+    ///   (`ETIMEDOUT`, `EINTR`, `EAGAIN` toggle, `FUTEX_WAKE` spam); on expiry, kills
     ///   and reaps the stub fail-closed and returns `Err(EIO)` (B2).
     fn wait_for_mm_ack(&self, expected_seq: u32) -> Result<(), PlatformError> {
         let ack = self.shm_mm_ack_seq();
@@ -3306,19 +3320,29 @@ impl StubProcess {
 
             let err = futex_wait_timeout(ack, cur2, FUTEX_POLL_NS);
             warden_sleeping.store(0, Ordering::Release);
-            if (err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw())
-                && self.poll_stub_exited()
-            {
-                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+
+            if ack.load(Ordering::Acquire) == expected_seq {
+                return Ok(());
             }
-            if err == Errno::ETIMEDOUT.raw() {
-                // B1: unconditionally wake Thread 0 on timeout even if a hostile guest
-                // cleared `shm.mm_sleeping` to 0 before exiting.
-                futex_wake_shared(self.mm_req_seq(), 1);
-                if monotonic_nanos().saturating_sub(wait_start_ns) >= INTERNAL_RPC_TIMEOUT_NS {
-                    self.terminate_and_reap();
-                    return Err(PlatformError::Backend(Errno::EIO.raw()));
+            if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
+                let dead_err = self.stub_dead_error();
+                self.terminate_and_reap();
+                return Err(dead_err);
+            }
+
+            if err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw() {
+                if self.poll_stub_exited() {
+                    return Err(PlatformError::Backend(Errno::ESRCH.raw()));
                 }
+                // B1: unconditionally wake Thread 0 even if a hostile guest cleared `mm_sleeping`.
+                futex_wake_shared(self.mm_req_seq(), 1);
+            }
+
+            // B2: unconditional deadline check regardless of `err` (`ETIMEDOUT`, `EINTR`,
+            // `EAGAIN` toggle, or `FUTEX_WAKE` spam).
+            if monotonic_nanos().saturating_sub(wait_start_ns) >= INTERNAL_RPC_TIMEOUT_NS {
+                self.terminate_and_reap();
+                return Err(PlatformError::Backend(Errno::EIO.raw()));
             }
         }
     }
