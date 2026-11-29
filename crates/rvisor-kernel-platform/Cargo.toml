@@ -26,3 +26,7 @@ harness = false
 [[bench]]
 name = "runsc_scoreboard"
 harness = false
+
+[[bench]]
+name = "k2_ring0"
+harness = false
