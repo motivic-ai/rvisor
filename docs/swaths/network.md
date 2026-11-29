@@ -3,16 +3,13 @@
 **Crates owned:** `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all strictly `#![forbid(unsafe_code)]` across every crate root, test, benchmark, and evaluation harness)
 **Permanent test suite on `main`:** 0 ignored tests across the 3 crates; counts and the command that proves each are in `docs/roadmap/network.md` section 1, which is the current source of truth for state, in-flight work and next steps. This handbook keeps the longer history.
 
-**Cross-swath tracking issues:**
-- `#11` (`[to:storage]` `rvisor-ring` NIC seam) — **Closed** (PR `#85`)
-- `#12` (`[to:control]` worker/log/API/membership seams) — Open: worker spawn must register the sandbox with the switch and pass the NIC to the warden
-- `#13` (`[to:kernel]` socket seams) — Parts 1 and 2 merged (PRs `#171`, `#183`); 4-layer live guest E2E merged (PR `#191`)
-- `#249` (`[to:kernel]`) — network is wiring `NetSubsystem` + the switch NIC into the `rvisor-warden` binary (smallest version, `[network][kernel]` PR)
-- `#55` (`[to:network]` forbid-unsafe on a test) — **Closed** (PR `#69`)
-- `#101` (`[to:network]` shared-address port-443 proxy tier) — **Decided & implemented** (PRs `#131`, `#228`)
-- `#105` (`[to:control]` `rvisor-infra-api` ingress endpoints) — endpoints live and verified cross-process (PR `#225`); the standalone binary still has no signing key (`503 signer_not_configured` on `/v1/internal/ingress/sign`)
-- `#192` (`[to:devex]` 3-column guest TCP benchmark for `rvisor-bench`) — Open; the benchmark is on `main` (`cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`, PR `#191`)
-- `#210` (`[to:all]`, still open) — PR `#235` merged service URLs, custom domains, multi-cert SNI and authenticated-by-default
+**Cross-swath tracking issues** (state at 2026-11-29 22:00Z; `docs/roadmap/network.md` section 6 is kept current):
+- `#12` (`[to:control]`) — open: the worker registers each sandbox with the switch and hands the warden its NIC (PR `#486`, in review); `export_sandbox_state` / `import_sandbox_state` from the worker; `egress_block_used` in the exit record
+- `#249` (`[to:kernel]`) — `NetSubsystem` and the switch NIC in the `rvisor-warden` binary: PR `#265`, ready, awaiting kernel's review (issue `#494`)
+- `#278` (`[to:network]`) — `ServiceRouter` consumes the API's service auth and domain state: PR `#349`; the scoped router credential is issue `#433` (`[to:control]`)
+- `#192` (`[to:devex]`) — `cargo xtask bench net` runs `guest_tcp_3col` (PR `#345`); warden rows wait on `#265`
+- `#356` (`[to:all]`) — `rvisor shell`: network's part is `eth0` through the real worker, internet egress (PR `#411`) and name resolution; none of it blocks the first prompt
+- Closed: `#11`, `#13`, `#55`, `#101`, `#105` (endpoints and signer live), `#319`, `#373`
 
 ## Merged Packages & Deliverables
 
