@@ -162,16 +162,25 @@ LinuxHost::dirty_pages (16 MiB / 4096 pages, 256 dirty, n=100): avg=17.12 us/sca
 
 ## Arm64 Three-Column Guest Scoreboard (`runsc_scoreboard`)
 
-The same freestanding static ELF64 (`benches/guests/scoreboard_guest.c`, 4,008 bytes on arm64) runs natively, under `runsc` when installed, and on each rvisor `Platform` backend through the minimal 6-syscall runner in `benches/runsc_scoreboard.rs` (not full `rvisor-warden`). Workloads: `syscall` (500 warmup + 20,000 `getpid`), `writeio` (500 warmup + 20,000 16-byte `write(2, ...)`; native and `runsc` send fd 2 to `/dev/null`, the rvisor runner discards it), `pagefault` (one store to each of 1,024 4 KiB pages of a fresh 4 MiB anonymous `mmap`; rvisor runs it lazily, one platform `#PF` per page, and eagerly, the whole backing mapped at `mmap`). The guest's `noop` start-up workload is not timed here; `cargo xtask bench runtime` in `rvisor-bench` times start-up with the full warden.
+The same freestanding static ELF64 (`benches/guests/scoreboard_guest.c`, 4,008 bytes on arm64) runs natively, under `runsc` when installed, and on each rvisor `Platform` backend through the minimal 6-syscall runner in `benches/runsc_scoreboard.rs` (not full `rvisor-warden`). Workloads:
+
+- `syscall`: 500 warmup + 20,000 `getpid`.
+- `writeio`: 500 warmup + 20,000 16-byte `write(2, ...)`. Every column makes a real host write to `/dev/null`: native and `runsc` get it as their stderr, and the rvisor runner writes the guest buffer to an open `/dev/null` file.
+- `pagefault`: one store to each of 1,024 4 KiB pages of a fresh 4 MiB anonymous `mmap`. rvisor runs it lazily (one platform `#PF` per page) and eagerly (the whole backing mapped at `mmap`). The table reports `mmap` + touch per page.
+
+The guest's `noop` start-up workload is not timed here; `cargo xtask bench runtime` in `rvisor-bench` times start-up with the full warden.
+
+The guest times each workload with two `clock_gettime` calls. On rvisor both trap, and the host reads the clock inside the trap handler, so each interval carries about one extra trap round trip. Spread over 20,000 calls this is negligible; over 1,024 pages it adds roughly one trap / 1,024 per page (about 0.08 µs/page on `PtracePlatform`, 0.03 on `spin_ns = 0`, under 0.01 on spin). Cross-backend eager differences smaller than that are not resolved.
 
 ### Environment
 
 - **Host hardware:** Apple M3 Pro (arm64, 11 cores, 18 GiB), macOS `25.1.0`
 - **Container:** Docker Desktop `rvisor-dev:arm64` (`--platform linux/arm64`, default Docker seccomp profile; no `--unconfined` or `--privileged`)
-- **Guest Linux kernel:** `Linux 6.12.54-linuxkit #1 SMP aarch64` (11 vCPUs, 7.7 GiB RAM, 4 KiB pages, `transparent_hugepage/enabled = [always]`, no `/dev/kvm`, no `CONFIG_USERFAULTFD`, no `runsc`)
+- **Guest Linux kernel:** `Linux 6.12.54-linuxkit #1 SMP aarch64` (11 vCPUs, 7.7 GiB RAM, 4 KiB pages, no `/dev/kvm`, no `CONFIG_USERFAULTFD`, no `runsc`)
+- **THP:** `transparent_hugepage/enabled = [always]`, `transparent_hugepage/shmem_enabled = [never]`
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (optimised)
-- **Measured commit:** `6473f15` (branch `platform-arm64-scoreboard`); `runsc_scoreboard` x5 then `dirty_pages` x5, back to back in one container
-- **Load:** VM `loadavg` (1 min) rose from 0.74 before run 1 to 3.58 by the `dirty_pages` runs: other agents share this Docker VM and were building. No core pinning.
+- **Measured commit:** `06e5555` (branch `platform-arm64-scoreboard`); `runsc_scoreboard` x5 then `dirty_pages` x5, back to back in one container
+- **Load:** VM `loadavg` (1 min) 1.16–1.29 across the ten runs; other agents share this Docker VM. No core pinning.
 
 ### Reproducible Command
 
@@ -185,34 +194,35 @@ docker run --rm --init --platform linux/arm64 \
 
 On native arm64 Linux drop the `docker run ...` prefix.
 
-### Five-Run Summary (`6473f15`, median and min–max)
+### Five-Run Summary (`06e5555`, median and min–max)
 
-| Row | `getpid` ns | `writeio` ns | lazy `#PF` µs/page | eager `mmap` µs/page |
+| Row | `getpid` ns | `writeio` ns | lazy `mmap` + `#PF` µs/page | eager `mmap` + touch µs/page |
 |---|---:|---:|---:|---:|
-| **native Linux** | **197.5** (196.2–203.3) | **222.0** (219.2–223.8) | **0.110** (0.080–0.435) native touch | — |
+| **native Linux** | **131.7** (129.0–162.2) | **149.8** (146.8–181.5) | — | **0.071** (0.067–0.076), THP-backed, not a 4 KiB baseline |
 | **`runsc`** | empty: `runsc` not installed in this VM | empty | empty | empty |
-| **rvisor `SeccompTrapPlatform` (`spin_ns = 50_000`, default)** | **1,203.8** (1,192.3–1,344.5) | **1,202.8** (1,174.2–1,309.2) | **6.311** (6.065–16.809) | **1.039** (0.860–2.664) |
-| **rvisor `SeccompTrapPlatform` (`spin_ns = 0`)** | **37,705** (26,664–50,355) | **35,320** (15,675–38,179) | **82.89** (65.16–180.65) | **1.559** (0.937–24.071) |
+| **rvisor `SeccompTrapPlatform` (`spin_ns = 50_000`, default)** | **821.8** (816.9–1,171.4) | **1,018.1** (1,002.7–1,310.4) | **5.686** (4.074–9.560) | **1.635** (0.741–2.691) |
+| **rvisor `SeccompTrapPlatform` (`spin_ns = 0`)** | **27,432** (23,115–27,867) | **28,237** (28,089–29,308) | **62.53** (40.11–65.03) | **1.243** (0.968–2.381) |
 | **rvisor `KvmPlatform`** | empty: no arm64 `KvmPlatform` yet (and no `/dev/kvm` here) | empty | empty | empty |
-| **rvisor `PtracePlatform`** | **102,273** (49,976–118,865) | **118,443** (101,679–145,680) | **197.73** (155.03–316.39) | **1.067** (0.909–19.586) |
+| **rvisor `PtracePlatform`** | **78,183** (76,252–79,433) | **78,935** (77,175–82,650) | **105.22** (96.49–108.12) | **1.783** (1.233–2.903) |
 
 Every run exited 0 and reported `faults=1024` lazy and `faults=0` eager for every backend.
 
 ### Decisions and Readings
 
-1. **Default `spin_ns = 50_000` stands.** Spin beats pure futex on `getpid` by about 31x at the medians (1.20 µs vs 37.7 µs) and on lazy faults by about 13x (6.3 µs vs 82.9 µs); the spreads do not overlap. This agrees with the K3 `trap_cost` decision above.
-2. **`writeio` is indistinguishable from `getpid` within the spread on every rvisor backend** (spin: 1,202.8 vs 1,203.8 ns medians). The runner discards fd 2, so this row measures the trap plus a guest-buffer bounds check, not a host write; native `writeio` is 222 ns vs 198 ns `getpid`.
-3. **Eager anonymous `mmap` beats lazy 4 KiB demand faults on every arm64 backend, with non-overlapping spreads** (spin 1.04 vs 6.31 µs/page, futex 1.56 vs 82.9, ptrace 1.07 vs 198 at the medians). Run 5 had eager outliers (24.1 µs futex, 19.6 µs ptrace) under rising VM load, still below every lazy sample of the same backend. This repeats the x86-64 reading below for `rvisor-kernel-mm`'s anonymous mapping policy on non-KVM platforms; nothing here decides that policy for the kernel swath.
-4. **Native page-fault touch (0.08–0.44 µs/page) benefits from `THP = always`** on this VM: 2 MiB of the 4 MiB mapping can fault as one huge page, so the native column is not a 4 KiB-fault baseline. The rvisor rows fault on `memfd` backings (`LinuxHost::alloc_backing`), which `transparent_hugepage/enabled` does not govern (shmem THP follows `shmem_enabled`, not recorded here).
-5. **`spin_ns = 0` and `PtracePlatform` spreads are wide** (`getpid` 26.7–50.4 µs and 50.0–118.9 µs): both sleep in the host scheduler on every trap, so VM load moves them. Only medians with spreads are reported; no `runsc` comparison is possible on this host. The `runsc` and native-hardware arm64 columns wait on a rented arm64 Linux host (roadmap step 4).
+1. **Default `spin_ns = 50_000` stands.** Spin beats pure futex on `getpid` by about 33x at the medians (0.82 µs vs 27.4 µs) and on lazy faults by about 11x (5.7 µs vs 62.5 µs); the spreads do not overlap. This agrees with the K3 `trap_cost` decision above.
+2. **`writeio` minus `getpid` is the host write.** On spin it adds about 196 ns at the medians (1,018 vs 822 ns), close to what one native `write(2)` to `/dev/null` costs here (150 ns); native's own `writeio` minus `getpid` is 18 ns. On `spin_ns = 0` (+805 ns) and `PtracePlatform` (+752 ns) the difference is small next to the trap itself, and the `PtracePlatform` spreads overlap.
+3. **Eager anonymous `mmap` beats lazy 4 KiB demand faults on every arm64 backend, with non-overlapping spreads** (`mmap` + touch: spin 1.64 vs 5.69 µs/page, futex 1.24 vs 62.5, ptrace 1.78 vs 105 at the medians). This repeats the x86-64 reading below for `rvisor-kernel-mm`'s anonymous mapping policy on non-KVM platforms; nothing here decides that policy for the kernel swath. The eager cells of the three backends overlap each other, and their gaps are within the clock-trap error above, so they are not ranked.
+4. **The native page-fault cell is THP-backed.** With `enabled = [always]` the 4 MiB mapping faults as two 2 MiB huge pages, which is why it reads 0.07 µs/page. The rvisor rows fault on `memfd` backings (`LinuxHost::alloc_backing`), and `shmem_enabled = [never]`, so they are 4 KiB faults. Native and rvisor page-fault cells are not like for like on this VM; a mapping under 2 MiB would remove the THP effect but also changes the x86-64 numbers, which is the platform-x86 lead's call.
+5. **Absolute numbers move by about a third between sessions on this VM, more than the five-run spread.** An earlier session at `6473f15` (same code except that the rvisor runner then discarded fd 2 without a host write) gave native `getpid` 197.5 ns (196.2–203.3) and spin `getpid` 1,203.8 ns (1,192.3–1,344.5) under `loadavg` 0.74–3.58. This session's medians are 33% and 32% lower, below that session's minima. The orderings behind readings 1 and 3 held in both sessions. Use ratios within one run, not absolute cells across sessions.
+6. **No `runsc` comparison is possible on this host.** The `runsc` and native-hardware arm64 columns wait on a native arm64 Linux host (roadmap step 4).
 
-<details><summary>Raw output, all five runs (`6473f15`)</summary>
+<details><summary>Raw output, all five runs (`06e5555`)</summary>
 
-Each run also prints the header lines below; they were identical across runs.
+Each run also prints these header lines; they were identical across runs.
 
 ```text
 === 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
-host: Linux 6.12.54-linuxkit | 11 CPUs | THP [always] madvise never
+host: Linux 6.12.54-linuxkit | 11 CPUs | page 4096 B | THP enabled [always] madvise never | shmem_enabled always within_size advise [never] deny force
 guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 4008 bytes)
 runsc comparator: NOT FOUND (`runsc --version` failed for /usr/local/bin/runsc and PATH; cells left empty)
 workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
@@ -220,60 +230,60 @@ noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask
 ```
 
 ```text
-##### runsc_scoreboard run 1 loadavg 0.74 0.31 0.22 1/321 71
+##### runsc_scoreboard run 1 loadavg 1.16 0.47 0.92 1/318 152
 --- Column 1: Native Linux ---
-native Linux                         | syscall=   197.14 ns ( 0.197 us) | writeio=   221.99 ns | page_fault=  0.138 us (mmap+fault=  0.141 us)
+native Linux                         | syscall=   130.23 ns ( 0.130 us) | writeio=   151.54 ns | page_fault=  0.069 us (mmap+fault=  0.071 us)
 --- Column 2: gVisor runsc ---
 runsc                                | empty (runsc not installed on this host)
 --- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
-rvisor SeccompTrap (spin_ns=50us)    | syscall=  1192.33 ns ( 1.192 us) | writeio=  1174.21 ns | lazy_pf=  6.065 us (mmap+pf=  6.074 us, faults=1024) | eager_mmap= 1.448 us (mmap+pf= 1.459 us, faults=0)
-rvisor SeccompTrap (spin_ns=0)       | syscall= 26663.92 ns (26.664 us) | writeio= 35319.92 ns | lazy_pf= 82.894 us (mmap+pf= 82.979 us, faults=1024) | eager_mmap= 1.559 us (mmap+pf= 1.683 us, faults=0)
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   835.05 ns ( 0.835 us) | writeio=  1018.08 ns | lazy_pf=  4.067 us (mmap+pf=  4.074 us, faults=1024) | eager_mmap= 0.749 us (mmap+pf= 0.757 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27466.34 ns (27.466 us) | writeio= 28210.29 ns | lazy_pf= 62.429 us (mmap+pf= 62.490 us, faults=1024) | eager_mmap= 0.877 us (mmap+pf= 0.968 us, faults=0)
 rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
-rvisor PtracePlatform                | syscall= 87253.12 ns (87.253 us) | writeio=101678.82 ns | lazy_pf=155.028 us (mmap+pf=155.251 us, faults=1024) | eager_mmap= 3.594 us (mmap+pf= 3.868 us, faults=0)
+rvisor PtracePlatform                | syscall= 78122.60 ns (78.123 us) | writeio= 77175.19 ns | lazy_pf= 96.385 us (mmap+pf= 96.490 us, faults=1024) | eager_mmap= 1.006 us (mmap+pf= 1.233 us, faults=0)
 ##### rc=0
-##### runsc_scoreboard run 2 loadavg 0.92 0.35 0.23 1/321 137
+##### runsc_scoreboard run 2 loadavg 1.23 0.50 0.93 1/318 221
 --- Column 1: Native Linux ---
-native Linux                         | syscall=   197.54 ns ( 0.198 us) | writeio=   221.96 ns | page_fault=  0.435 us (mmap+fault=  0.438 us)
+native Linux                         | syscall=   131.81 ns ( 0.132 us) | writeio=   149.78 ns | page_fault=  0.065 us (mmap+fault=  0.067 us)
 --- Column 2: gVisor runsc ---
 runsc                                | empty (runsc not installed on this host)
 --- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
-rvisor SeccompTrap (spin_ns=50us)    | syscall=  1201.99 ns ( 1.202 us) | writeio=  1191.81 ns | lazy_pf= 10.680 us (mmap+pf= 10.720 us, faults=1024) | eager_mmap= 2.664 us (mmap+pf= 2.678 us, faults=0)
-rvisor SeccompTrap (spin_ns=0)       | syscall= 37705.23 ns (37.705 us) | writeio= 38179.45 ns | lazy_pf= 86.509 us (mmap+pf= 86.593 us, faults=1024) | eager_mmap= 0.981 us (mmap+pf= 1.063 us, faults=0)
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  1171.37 ns ( 1.171 us) | writeio=  1310.36 ns | lazy_pf=  9.529 us (mmap+pf=  9.560 us, faults=1024) | eager_mmap= 2.649 us (mmap+pf= 2.691 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 23114.78 ns (23.115 us) | writeio= 29307.54 ns | lazy_pf= 40.044 us (mmap+pf= 40.109 us, faults=1024) | eager_mmap= 2.280 us (mmap+pf= 2.381 us, faults=0)
 rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
-rvisor PtracePlatform                | syscall=111249.98 ns (111.250 us) | writeio=145182.12 ns | lazy_pf=183.417 us (mmap+pf=183.750 us, faults=1024) | eager_mmap= 1.067 us (mmap+pf= 1.480 us, faults=0)
+rvisor PtracePlatform                | syscall= 79432.60 ns (79.433 us) | writeio= 80377.33 ns | lazy_pf=107.959 us (mmap+pf=108.123 us, faults=1024) | eager_mmap= 2.699 us (mmap+pf= 2.903 us, faults=0)
 ##### rc=0
-##### runsc_scoreboard run 3 loadavg 2.05 0.61 0.32 8/353 203
+##### runsc_scoreboard run 3 loadavg 1.29 0.52 0.93 1/318 290
 --- Column 1: Native Linux ---
-native Linux                         | syscall=   199.65 ns ( 0.200 us) | writeio=   219.73 ns | page_fault=  0.080 us (mmap+fault=  0.083 us)
+native Linux                         | syscall=   129.00 ns ( 0.129 us) | writeio=   148.55 ns | page_fault=  0.074 us (mmap+fault=  0.076 us)
 --- Column 2: gVisor runsc ---
 runsc                                | empty (runsc not installed on this host)
 --- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
-rvisor SeccompTrap (spin_ns=50us)    | syscall=  1223.26 ns ( 1.223 us) | writeio=  1227.16 ns | lazy_pf=  6.311 us (mmap+pf=  6.319 us, faults=1024) | eager_mmap= 1.039 us (mmap+pf= 1.087 us, faults=0)
-rvisor SeccompTrap (spin_ns=0)       | syscall= 39555.52 ns (39.556 us) | writeio= 37149.38 ns | lazy_pf= 78.227 us (mmap+pf= 78.318 us, faults=1024) | eager_mmap= 0.937 us (mmap+pf= 1.061 us, faults=0)
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   818.91 ns ( 0.819 us) | writeio=  1007.88 ns | lazy_pf=  5.680 us (mmap+pf=  5.686 us, faults=1024) | eager_mmap= 1.625 us (mmap+pf= 1.635 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27400.62 ns (27.401 us) | writeio= 28236.69 ns | lazy_pf= 64.966 us (mmap+pf= 65.025 us, faults=1024) | eager_mmap= 2.137 us (mmap+pf= 2.233 us, faults=0)
 rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
-rvisor PtracePlatform                | syscall=118864.79 ns (118.865 us) | writeio=110184.82 ns | lazy_pf=205.275 us (mmap+pf=205.477 us, faults=1024) | eager_mmap= 0.983 us (mmap+pf= 1.210 us, faults=0)
+rvisor PtracePlatform                | syscall= 76251.93 ns (76.252 us) | writeio= 82650.03 ns | lazy_pf=105.061 us (mmap+pf=105.217 us, faults=1024) | eager_mmap= 1.668 us (mmap+pf= 1.874 us, faults=0)
 ##### rc=0
-##### runsc_scoreboard run 4 loadavg 2.29 0.68 0.34 1/359 269
+##### runsc_scoreboard run 4 loadavg 1.27 0.53 0.93 1/318 359
 --- Column 1: Native Linux ---
-native Linux                         | syscall=   196.18 ns ( 0.196 us) | writeio=   219.23 ns | page_fault=  0.084 us (mmap+fault=  0.087 us)
+native Linux                         | syscall=   162.15 ns ( 0.162 us) | writeio=   181.49 ns | page_fault=  0.066 us (mmap+fault=  0.068 us)
 --- Column 2: gVisor runsc ---
 runsc                                | empty (runsc not installed on this host)
 --- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
-rvisor SeccompTrap (spin_ns=50us)    | syscall=  1203.82 ns ( 1.204 us) | writeio=  1202.80 ns | lazy_pf=  6.155 us (mmap+pf=  6.165 us, faults=1024) | eager_mmap= 0.926 us (mmap+pf= 0.939 us, faults=0)
-rvisor SeccompTrap (spin_ns=0)       | syscall= 35628.80 ns (35.629 us) | writeio= 15675.34 ns | lazy_pf=180.646 us (mmap+pf=180.905 us, faults=1024) | eager_mmap= 2.106 us (mmap+pf= 2.355 us, faults=0)
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   821.83 ns ( 0.822 us) | writeio=  1028.95 ns | lazy_pf=  6.917 us (mmap+pf=  6.923 us, faults=1024) | eager_mmap= 1.772 us (mmap+pf= 1.781 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27866.68 ns (27.867 us) | writeio= 28089.36 ns | lazy_pf= 62.478 us (mmap+pf= 62.534 us, faults=1024) | eager_mmap= 0.891 us (mmap+pf= 0.978 us, faults=0)
 rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
-rvisor PtracePlatform                | syscall=102272.57 ns (102.273 us) | writeio=145680.05 ns | lazy_pf=197.729 us (mmap+pf=197.968 us, faults=1024) | eager_mmap= 0.909 us (mmap+pf= 1.177 us, faults=0)
+rvisor PtracePlatform                | syscall= 78182.51 ns (78.183 us) | writeio= 77825.14 ns | lazy_pf=103.439 us (mmap+pf=103.594 us, faults=1024) | eager_mmap= 1.352 us (mmap+pf= 1.552 us, faults=0)
 ##### rc=0
-##### runsc_scoreboard run 5 loadavg 2.98 0.85 0.40 1/407 335
+##### runsc_scoreboard run 5 loadavg 1.25 0.54 0.93 1/318 428
 --- Column 1: Native Linux ---
-native Linux                         | syscall=   203.33 ns ( 0.203 us) | writeio=   223.76 ns | page_fault=  0.110 us (mmap+fault=  0.114 us)
+native Linux                         | syscall=   131.70 ns ( 0.132 us) | writeio=   146.77 ns | page_fault=  0.069 us (mmap+fault=  0.071 us)
 --- Column 2: gVisor runsc ---
 runsc                                | empty (runsc not installed on this host)
 --- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
-rvisor SeccompTrap (spin_ns=50us)    | syscall=  1344.49 ns ( 1.344 us) | writeio=  1309.18 ns | lazy_pf= 16.809 us (mmap+pf= 16.816 us, faults=1024) | eager_mmap= 0.860 us (mmap+pf= 0.871 us, faults=0)
-rvisor SeccompTrap (spin_ns=0)       | syscall= 50355.21 ns (50.355 us) | writeio= 18195.58 ns | lazy_pf= 65.156 us (mmap+pf= 65.186 us, faults=1024) | eager_mmap=24.071 us (mmap+pf=24.111 us, faults=0)
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   816.86 ns ( 0.817 us) | writeio=  1002.67 ns | lazy_pf=  4.547 us (mmap+pf=  4.553 us, faults=1024) | eager_mmap= 0.715 us (mmap+pf= 0.741 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27432.43 ns (27.432 us) | writeio= 28287.26 ns | lazy_pf= 62.914 us (mmap+pf= 62.972 us, faults=1024) | eager_mmap= 1.153 us (mmap+pf= 1.243 us, faults=0)
 rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
-rvisor PtracePlatform                | syscall= 49976.33 ns (49.976 us) | writeio=118442.90 ns | lazy_pf=316.390 us (mmap+pf=316.754 us, faults=1024) | eager_mmap=19.586 us (mmap+pf=20.053 us, faults=0)
+rvisor PtracePlatform                | syscall= 79202.62 ns (79.203 us) | writeio= 78934.87 ns | lazy_pf=106.150 us (mmap+pf=106.312 us, faults=1024) | eager_mmap= 1.561 us (mmap+pf= 1.783 us, faults=0)
 ##### rc=0
 ```
 
@@ -287,7 +297,7 @@ Same scans as the x86-64 section further down (`/proc/self/pagemap` `pread64` in
 
 ### Environment
 
-Same container, commit and runs as the scoreboard above (`6473f15`, runs 6–10 of the same container session).
+Same container, commit and session as the scoreboard above (`06e5555`, runs 6–10). `benches/dirty_pages.rs` and `LinuxHost::dirty_pages` are unchanged since `65bec7c`.
 
 ### Reproducible Command
 
@@ -301,210 +311,231 @@ docker run --rm --init --platform linux/arm64 \
 
 On native arm64 Linux drop the `docker run ...` prefix.
 
-### Five-Run Summary (`6473f15`, median and min–max, µs per scan)
+### Five-Run Summary (`06e5555`, all 30 rows, median and min–max, µs per scan)
 
-| Size | Backing | Pattern | `pread64` | `PAGEMAP_SCAN` | speed-up |
-|---|---|---|---:|---:|---:|
-| 64 MiB | `PrivateAnon` | 0% clean | 66.3 (64.2–68.5) | **0.7** (0.6–0.7) | **101.0x** (92.8–104.1) |
-| 64 MiB | `PrivateAnon` | 1% sparse | 69.6 (66.7–78.1) | **31.1** (30.7–34.9) | **2.20x** (2.16–2.25) |
-| 64 MiB | `PrivateAnon` | 25% contiguous | 75.2 (68.9–100.6) | **16.0** (15.7–17.1) | **4.67x** (4.35–5.88) |
-| 64 MiB | `PrivateAnon` | 100% dense | 93.7 (85.7–127.8) | **67.3** (63.7–71.8) | **1.43x** (1.27–1.78) |
-| 64 MiB | `SharedMemfd` | 0% clean | 60.4 (59.8–71.4) | **1.1** (0.7–1.4) | **55.8x** (52.2–82.1) |
-| 64 MiB | `SharedMemfd` | 1% sparse | 67.6 (62.8–77.5) | **33.1** (30.5–37.8) | **2.05x** (1.94–2.21) |
-| 64 MiB | `SharedMemfd` | 25% contiguous | 75.4 (64.9–117.9) | **17.8** (16.7–23.6) | **4.22x** (3.70–4.99) |
-| 64 MiB | `SharedMemfd` | 100% dense | 102.9 (80.4–133.5) | **64.2** (60.9–87.4) | **1.53x** (1.32–1.64) |
-| 64 MiB | `PrivateFile` | 0% clean | 107.1 (86.1–166.7) | 81.6 (80.8–305.7) | 1.19x (0.55–1.41) |
-| 64 MiB | `PrivateFile` | 25% strided | 119.9 (87.8–190.3) | 123.9 (104.2–175.6) | 0.97x (0.75–1.45) |
-| 64 MiB | `PrivateFile` | 100% dense | **102.7** (89.7–120.9) | 127.2 (98.7–149.9) | **0.90x** (0.69–0.95) |
-| 16 MiB | `PrivateFile` | 100% dense | **21.9** (19.4–31.0) | 25.9 (24.1–29.7) | **0.85x** (0.80–1.06) |
+"Faster in all 5?" compares `PAGEMAP_SCAN` with `pread64` run by run.
 
-All 30 rows of every run are in the raw output below. `UFFD_FEATURE_WP_ASYNC` was unavailable in all five runs (`errno 1`; this kernel has no `CONFIG_USERFAULTFD`), so the incremental write-protect rows stay empty here.
+| Size | Backing | Pattern | `pread64` | `PAGEMAP_SCAN` | speed-up | Faster in all 5? |
+|---|---|---|---:|---:|---:|---|
+| 16 MiB | `PrivateFile` | 0% clean | 13.7 (13.6–15.4) | 10.6 (10.4–11.7) | 1.30x (1.27–1.32) | yes |
+| 16 MiB | `PrivateFile` | 1% sparse | 14.7 (14.4–18.2) | 11.6 (11.5–13.5) | 1.27x (1.25–1.34) | yes |
+| 16 MiB | `PrivateFile` | 25% strided | 16.2 (15.7–17.3) | 17.8 (17.3–18.6) | 0.92x (0.91–0.93) | no, slower in all 5 |
+| 16 MiB | `PrivateFile` | 25% contiguous | 15.1 (14.5–15.6) | 12.9 (12.7–13.0) | 1.17x (1.12–1.22) | yes |
+| 16 MiB | `PrivateFile` | 100% dense | 14.5 (14.4–14.6) | 16.7 (16.6–17.2) | 0.87x (0.84–0.87) | no, slower in all 5 |
+| 16 MiB | `PrivateAnon` | 0% clean | 10.7 (10.6–10.9) | 0.3 (0.3–0.4) | 35.54x (27.43–36.20) | yes |
+| 16 MiB | `PrivateAnon` | 1% sparse | 11.2 (11.1–11.3) | 5.2 (5.2–5.3) | 2.14x (2.11–2.15) | yes |
+| 16 MiB | `PrivateAnon` | 25% strided | 11.2 (11.1–11.3) | 9.4 (9.3–9.5) | 1.19x (1.18–1.20) | yes |
+| 16 MiB | `PrivateAnon` | 25% contiguous | 11.5 (11.4–11.5) | 2.9 (2.8–2.9) | 3.97x (3.88–4.08) | yes |
+| 16 MiB | `PrivateAnon` | 100% dense | 14.4 (14.3–14.8) | 10.5 (10.4–11.5) | 1.36x (1.28–1.39) | yes |
+| 16 MiB | `SharedMemfd` | 0% clean | 10.2 (10.0–10.8) | 0.8 (0.4–0.8) | 13.71x (12.04–28.82) | yes |
+| 16 MiB | `SharedMemfd` | 1% sparse | 10.6 (10.6–10.8) | 5.3 (5.2–5.3) | 2.02x (1.99–2.05) | yes |
+| 16 MiB | `SharedMemfd` | 25% strided | 10.5 (10.5–10.7) | 9.4 (9.2–9.6) | 1.12x (1.11–1.14) | yes |
+| 16 MiB | `SharedMemfd` | 25% contiguous | 10.9 (10.9–11.3) | 3.4 (3.4–3.5) | 3.18x (3.08–3.32) | yes |
+| 16 MiB | `SharedMemfd` | 100% dense | 14.0 (13.9–14.0) | 10.5 (10.4–10.6) | 1.32x (1.32–1.35) | yes |
+| 64 MiB | `PrivateFile` | 0% clean | 63.6 (61.5–65.0) | 47.4 (46.5–48.5) | 1.34x (1.31–1.34) | yes |
+| 64 MiB | `PrivateFile` | 1% sparse | 69.0 (67.4–70.0) | 53.8 (52.3–55.1) | 1.29x (1.25–1.30) | yes |
+| 64 MiB | `PrivateFile` | 25% strided | 63.1 (59.6–64.1) | 70.6 (67.7–71.0) | 0.89x (0.88–0.91) | no, slower in all 5 |
+| 64 MiB | `PrivateFile` | 25% contiguous | 57.1 (55.4–61.5) | 49.4 (48.9–51.6) | 1.16x (1.12–1.19) | yes |
+| 64 MiB | `PrivateFile` | 100% dense | 61.4 (59.5–62.5) | 71.4 (68.0–72.2) | 0.87x (0.85–0.87) | no, slower in all 5 |
+| 64 MiB | `PrivateAnon` | 0% clean | 42.5 (41.9–42.6) | 0.4 (0.4–0.4) | 111.87x (96.61–120.51) | yes |
+| 64 MiB | `PrivateAnon` | 1% sparse | 44.1 (43.3–45.2) | 20.4 (20.0–21.6) | 2.14x (2.04–2.22) | yes |
+| 64 MiB | `PrivateAnon` | 25% strided | 44.4 (43.3–45.1) | 37.9 (37.4–38.5) | 1.17x (1.15–1.19) | yes |
+| 64 MiB | `PrivateAnon` | 25% contiguous | 45.6 (45.2–46.1) | 10.5 (10.5–10.7) | 4.31x (4.24–4.36) | yes |
+| 64 MiB | `PrivateAnon` | 100% dense | 60.8 (59.3–61.8) | 41.1 (41.1–41.8) | 1.48x (1.44–1.50) | yes |
+| 64 MiB | `SharedMemfd` | 0% clean | 39.9 (39.6–40.4) | 0.8 (0.4–0.9) | 48.48x (42.95–106.95) | yes |
+| 64 MiB | `SharedMemfd` | 1% sparse | 41.1 (41.0–41.4) | 20.3 (20.0–20.4) | 2.02x (2.02–2.07) | yes |
+| 64 MiB | `SharedMemfd` | 25% strided | 41.9 (41.5–42.6) | 37.4 (36.9–38.6) | 1.13x (1.08–1.14) | yes |
+| 64 MiB | `SharedMemfd` | 25% contiguous | 43.1 (42.8–43.3) | 11.1 (11.1–11.6) | 3.88x (3.70–3.90) | yes |
+| 64 MiB | `SharedMemfd` | 100% dense | 58.5 (57.8–58.6) | 41.0 (40.8–41.3) | 1.42x (1.41–1.44) | yes |
+
+`UFFD_FEATURE_WP_ASYNC` was unavailable in all five runs (`errno 1`; this kernel has no `CONFIG_USERFAULTFD`), so the incremental write-protect rows stay empty here.
 
 ### Decisions
 
-1. **Keep `PAGEMAP_SCAN` for `PrivateAnon` and `SharedMemfd`.** It wins every density on arm64 with non-overlapping spreads at 0%, 1% and 25% contiguous, and its 100%-dense minimum (1.27x / 1.32x) still beats `pread64`.
-2. **Keep batched `pread64` for `PrivateFile`.** `PAGEMAP_SCAN` is never clearly better there (the 0% and 25% spreads straddle 1.0x) and loses on dense rows (0.90x median at 64 MiB, maximum 0.95x). Same outcome as x86-64.
-3. **`UFFD_FEATURE_WP_ASYNC` on arm64 is still unmeasured**; it needs a native arm64 Linux >= 6.10 host with userfaultfd (roadmap step 4).
+1. **Keep `PAGEMAP_SCAN` for `PrivateAnon` and `SharedMemfd`.** It was faster in every run for all 20 rows of these two backings, with medians from 1.12x (25% strided `SharedMemfd`) up to 112x (clean 64 MiB `PrivateAnon`). The margin at 25% strided is thin. In an earlier session (`6473f15`, under higher load) one run at 16 MiB `PrivateAnon` 25% strided lost (0.88x) and the median still won (1.18x).
+2. **`PrivateFile` is density-dependent on arm64.** `PAGEMAP_SCAN` wins clean, 1% sparse and 25% contiguous (1.16–1.34x medians, faster in every run). It loses 25% strided and 100% dense (0.87–0.92x, slower in every run). x86-64 splits similarly (section below): scan wins clean and sparse, is at parity on 25% contiguous, and loses strided and dense.
+3. **`pread64` for `PrivateFile` stays as an interim choice, for simplicity.** Neither path wins across densities. Keeping `PrivateFile` on `pread64` keeps one code path for it, and keeps the `> 4 KiB` host page expansion trivial (`LinuxHost::dirty_pages`). The choice is not settled. It should be revisited with the dirty density the snapshot path actually sees on file-backed CoW mappings; a per-call choice by density is the alternative to measure.
+4. **`UFFD_FEATURE_WP_ASYNC` on arm64 is still unmeasured**; it needs a native arm64 Linux >= 6.10 host with userfaultfd (roadmap step 4).
 
-<details><summary>Raw output, all five runs (`6473f15`)</summary>
+<details><summary>Raw output, all five runs (`06e5555`)</summary>
 
 ```text
-##### dirty_pages run 1 loadavg 3.58 1.05 0.47 7/407 401
+##### dirty_pages run 1 loadavg 1.23 0.55 0.93 1/318 497
 === Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
-16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     35.4 us ( 115.7 Mp/s) | scan:     22.5 us ( 181.8 Mp/s) |  1.57x
-16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     22.9 us ( 178.7 Mp/s) | scan:     17.1 us ( 240.1 Mp/s) |  1.34x
-16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     23.5 us ( 174.0 Mp/s) | scan:     31.8 us ( 129.0 Mp/s) |  0.74x
-16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     19.6 us ( 208.8 Mp/s) | scan:     19.1 us ( 214.6 Mp/s) |  1.03x
-16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     20.2 us ( 202.4 Mp/s) | scan:     24.3 us ( 168.9 Mp/s) |  0.83x
-16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     16.2 us ( 252.8 Mp/s) | scan:      0.6 us (6350.4 Mp/s) | 25.12x
-16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     19.2 us ( 213.9 Mp/s) | scan:     11.0 us ( 372.1 Mp/s) |  1.74x
-16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     17.2 us ( 238.2 Mp/s) | scan:     14.5 us ( 281.6 Mp/s) |  1.18x
-16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     16.6 us ( 246.2 Mp/s) | scan:      4.4 us ( 933.4 Mp/s) |  3.79x
-16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     30.2 us ( 135.5 Mp/s) | scan:     15.6 us ( 262.4 Mp/s) |  1.94x
-16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     15.1 us ( 271.0 Mp/s) | scan:      0.7 us (6140.2 Mp/s) | 22.66x
-16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     16.0 us ( 256.8 Mp/s) | scan:      8.1 us ( 508.3 Mp/s) |  1.98x
-16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     16.0 us ( 256.4 Mp/s) | scan:     14.6 us ( 280.9 Mp/s) |  1.10x
-16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     16.6 us ( 246.3 Mp/s) | scan:      5.3 us ( 771.7 Mp/s) |  3.13x
-16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     20.1 us ( 203.3 Mp/s) | scan:     15.4 us ( 265.7 Mp/s) |  1.31x
-64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:    107.1 us ( 152.9 Mp/s) | scan:     81.1 us ( 202.0 Mp/s) |  1.32x
-64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:    127.0 us ( 129.0 Mp/s) | scan:     84.8 us ( 193.3 Mp/s) |  1.50x
-64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    119.9 us ( 136.6 Mp/s) | scan:    123.9 us ( 132.3 Mp/s) |  0.97x
-64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     83.3 us ( 196.7 Mp/s) | scan:    110.7 us ( 147.9 Mp/s) |  0.75x
-64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:    114.7 us ( 142.9 Mp/s) | scan:    127.2 us ( 128.8 Mp/s) |  0.90x
-64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     64.2 us ( 255.1 Mp/s) | scan:      0.7 us (24183.0 Mp/s) | 94.81x
-64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     66.7 us ( 245.5 Mp/s) | scan:     30.7 us ( 533.2 Mp/s) |  2.17x
-64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     69.7 us ( 235.2 Mp/s) | scan:     66.0 us ( 248.2 Mp/s) |  1.06x
-64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     78.7 us ( 208.3 Mp/s) | scan:     16.0 us (1027.1 Mp/s) |  4.93x
-64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     93.7 us ( 174.9 Mp/s) | scan:     65.7 us ( 249.2 Mp/s) |  1.43x
-64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     60.4 us ( 271.3 Mp/s) | scan:      0.7 us (22278.7 Mp/s) | 82.12x
-64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     65.2 us ( 251.3 Mp/s) | scan:     30.5 us ( 536.9 Mp/s) |  2.14x
-64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     69.1 us ( 237.2 Mp/s) | scan:     62.8 us ( 260.8 Mp/s) |  1.10x
-64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     75.4 us ( 217.2 Mp/s) | scan:     18.1 us ( 904.6 Mp/s) |  4.16x
-64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:    102.9 us ( 159.2 Mp/s) | scan:     64.2 us ( 255.1 Mp/s) |  1.60x
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     15.4 us ( 265.2 Mp/s) | scan:     11.7 us ( 348.8 Mp/s) |  1.32x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     18.2 us ( 225.1 Mp/s) | scan:     13.5 us ( 302.5 Mp/s) |  1.34x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     15.7 us ( 260.1 Mp/s) | scan:     17.3 us ( 236.7 Mp/s) |  0.91x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     14.5 us ( 282.6 Mp/s) | scan:     12.9 us ( 316.5 Mp/s) |  1.12x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     14.5 us ( 283.2 Mp/s) | scan:     17.2 us ( 237.7 Mp/s) |  0.84x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     10.9 us ( 375.8 Mp/s) | scan:      0.3 us (13606.2 Mp/s) | 36.20x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     11.2 us ( 364.7 Mp/s) | scan:      5.2 us ( 784.1 Mp/s) |  2.15x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     11.3 us ( 362.6 Mp/s) | scan:      9.5 us ( 431.5 Mp/s) |  1.19x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     11.4 us ( 358.3 Mp/s) | scan:      2.9 us (1420.6 Mp/s) |  3.96x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     14.3 us ( 285.7 Mp/s) | scan:     10.5 us ( 388.9 Mp/s) |  1.36x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     10.3 us ( 399.2 Mp/s) | scan:      0.4 us (11504.2 Mp/s) | 28.82x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     10.6 us ( 386.1 Mp/s) | scan:      5.3 us ( 768.6 Mp/s) |  1.99x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     10.5 us ( 390.4 Mp/s) | scan:      9.2 us ( 443.0 Mp/s) |  1.13x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     11.3 us ( 363.8 Mp/s) | scan:      3.4 us (1207.9 Mp/s) |  3.32x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     14.0 us ( 291.6 Mp/s) | scan:     10.4 us ( 393.0 Mp/s) |  1.35x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     65.0 us ( 252.2 Mp/s) | scan:     48.5 us ( 337.6 Mp/s) |  1.34x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     67.4 us ( 243.0 Mp/s) | scan:     52.3 us ( 313.5 Mp/s) |  1.29x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     59.6 us ( 275.0 Mp/s) | scan:     67.7 us ( 242.0 Mp/s) |  0.88x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     55.4 us ( 295.9 Mp/s) | scan:     49.4 us ( 331.9 Mp/s) |  1.12x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     61.4 us ( 266.8 Mp/s) | scan:     72.2 us ( 227.0 Mp/s) |  0.85x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     42.6 us ( 384.8 Mp/s) | scan:      0.4 us (42099.9 Mp/s) | 109.39x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     44.7 us ( 366.4 Mp/s) | scan:     20.9 us ( 783.6 Mp/s) |  2.14x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     44.4 us ( 369.1 Mp/s) | scan:     37.9 us ( 432.0 Mp/s) |  1.17x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     45.6 us ( 359.2 Mp/s) | scan:     10.5 us (1556.4 Mp/s) |  4.33x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     61.7 us ( 265.4 Mp/s) | scan:     41.8 us ( 392.4 Mp/s) |  1.48x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     40.4 us ( 405.8 Mp/s) | scan:      0.4 us (43401.3 Mp/s) | 106.95x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     41.0 us ( 399.2 Mp/s) | scan:     20.3 us ( 805.7 Mp/s) |  2.02x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     41.5 us ( 394.5 Mp/s) | scan:     37.8 us ( 433.1 Mp/s) |  1.10x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     43.1 us ( 380.4 Mp/s) | scan:     11.1 us (1475.2 Mp/s) |  3.88x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     58.6 us ( 279.8 Mp/s) | scan:     40.9 us ( 400.2 Mp/s) |  1.43x
 
 === Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
 UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)
 ##### rc=0
-##### dirty_pages run 2 loadavg 3.58 1.05 0.47 4/407 415
+##### dirty_pages run 2 loadavg 1.23 0.55 0.93 1/318 511
 === Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
-16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     42.6 us (  96.2 Mp/s) | scan:     24.8 us ( 164.9 Mp/s) |  1.71x
-16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     37.7 us ( 108.7 Mp/s) | scan:     28.8 us ( 142.2 Mp/s) |  1.31x
-16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     42.6 us (  96.1 Mp/s) | scan:     49.6 us (  82.5 Mp/s) |  0.86x
-16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     33.9 us ( 120.9 Mp/s) | scan:     23.3 us ( 176.1 Mp/s) |  1.46x
-16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     25.9 us ( 158.0 Mp/s) | scan:     29.7 us ( 138.1 Mp/s) |  0.87x
-16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     16.2 us ( 252.6 Mp/s) | scan:      0.6 us (7385.7 Mp/s) | 29.24x
-16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     20.2 us ( 202.7 Mp/s) | scan:      8.0 us ( 511.2 Mp/s) |  2.52x
-16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     17.6 us ( 232.5 Mp/s) | scan:     14.4 us ( 285.3 Mp/s) |  1.23x
-16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     21.1 us ( 193.8 Mp/s) | scan:      6.0 us ( 688.4 Mp/s) |  3.55x
-16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     23.0 us ( 178.5 Mp/s) | scan:     18.8 us ( 217.9 Mp/s) |  1.22x
-16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     16.7 us ( 244.6 Mp/s) | scan:      1.0 us (3957.5 Mp/s) | 16.18x
-16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     20.8 us ( 196.9 Mp/s) | scan:      8.4 us ( 486.9 Mp/s) |  2.47x
-16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     22.8 us ( 179.3 Mp/s) | scan:     19.7 us ( 208.0 Mp/s) |  1.16x
-16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     18.5 us ( 221.4 Mp/s) | scan:      5.4 us ( 760.0 Mp/s) |  3.43x
-16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     23.2 us ( 176.8 Mp/s) | scan:     16.0 us ( 256.5 Mp/s) |  1.45x
-64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     97.3 us ( 168.4 Mp/s) | scan:     81.9 us ( 200.1 Mp/s) |  1.19x
-64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     93.7 us ( 174.9 Mp/s) | scan:     68.6 us ( 238.9 Mp/s) |  1.37x
-64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     87.8 us ( 186.5 Mp/s) | scan:    108.5 us ( 150.9 Mp/s) |  0.81x
-64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     84.8 us ( 193.1 Mp/s) | scan:     72.5 us ( 225.9 Mp/s) |  1.17x
-64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     89.7 us ( 182.7 Mp/s) | scan:    111.0 us ( 147.6 Mp/s) |  0.81x
-64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     68.5 us ( 239.3 Mp/s) | scan:      0.7 us (24183.0 Mp/s) | 101.04x
-64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     68.3 us ( 239.8 Mp/s) | scan:     31.1 us ( 527.7 Mp/s) |  2.20x
-64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     87.8 us ( 186.5 Mp/s) | scan:     75.1 us ( 218.2 Mp/s) |  1.17x
-64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     75.2 us ( 217.9 Mp/s) | scan:     16.1 us (1018.4 Mp/s) |  4.67x
-64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:    100.8 us ( 162.5 Mp/s) | scan:     67.6 us ( 242.4 Mp/s) |  1.49x
-64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     60.7 us ( 270.1 Mp/s) | scan:      1.0 us (15984.4 Mp/s) | 59.19x
-64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     77.5 us ( 211.5 Mp/s) | scan:     37.8 us ( 433.2 Mp/s) |  2.05x
-64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     73.1 us ( 224.2 Mp/s) | scan:     61.3 us ( 267.2 Mp/s) |  1.19x
-64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     79.0 us ( 207.4 Mp/s) | scan:     17.8 us ( 918.0 Mp/s) |  4.43x
-64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:    105.1 us ( 155.8 Mp/s) | scan:     64.0 us ( 256.1 Mp/s) |  1.64x
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     13.7 us ( 299.1 Mp/s) | scan:     10.7 us ( 381.3 Mp/s) |  1.27x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     15.0 us ( 273.7 Mp/s) | scan:     11.7 us ( 351.5 Mp/s) |  1.28x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     17.3 us ( 236.1 Mp/s) | scan:     18.6 us ( 220.1 Mp/s) |  0.93x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     15.6 us ( 263.3 Mp/s) | scan:     12.7 us ( 322.2 Mp/s) |  1.22x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     14.6 us ( 281.0 Mp/s) | scan:     16.8 us ( 244.5 Mp/s) |  0.87x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     10.8 us ( 380.5 Mp/s) | scan:      0.4 us (10435.7 Mp/s) | 27.43x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     11.1 us ( 368.6 Mp/s) | scan:      5.2 us ( 785.6 Mp/s) |  2.13x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     11.2 us ( 364.9 Mp/s) | scan:      9.5 us ( 432.9 Mp/s) |  1.19x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     11.5 us ( 355.9 Mp/s) | scan:      2.9 us (1419.6 Mp/s) |  3.99x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     14.4 us ( 283.9 Mp/s) | scan:     10.4 us ( 393.7 Mp/s) |  1.39x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     10.2 us ( 402.1 Mp/s) | scan:      0.8 us (5349.9 Mp/s) | 13.31x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     10.6 us ( 386.9 Mp/s) | scan:      5.3 us ( 776.9 Mp/s) |  2.01x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     10.7 us ( 381.3 Mp/s) | scan:      9.4 us ( 436.1 Mp/s) |  1.14x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     10.9 us ( 374.9 Mp/s) | scan:      3.5 us (1168.9 Mp/s) |  3.12x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     14.0 us ( 293.1 Mp/s) | scan:     10.5 us ( 388.3 Mp/s) |  1.32x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     63.6 us ( 257.5 Mp/s) | scan:     47.4 us ( 345.6 Mp/s) |  1.34x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     70.0 us ( 234.2 Mp/s) | scan:     53.8 us ( 304.6 Mp/s) |  1.30x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     64.1 us ( 255.4 Mp/s) | scan:     70.6 us ( 232.1 Mp/s) |  0.91x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     56.9 us ( 287.9 Mp/s) | scan:     48.9 us ( 334.7 Mp/s) |  1.16x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     60.5 us ( 271.0 Mp/s) | scan:     69.7 us ( 235.0 Mp/s) |  0.87x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     41.9 us ( 390.8 Mp/s) | scan:      0.4 us (43836.8 Mp/s) | 112.18x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     43.3 us ( 378.2 Mp/s) | scan:     20.3 us ( 807.4 Mp/s) |  2.13x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     43.8 us ( 374.3 Mp/s) | scan:     37.4 us ( 437.8 Mp/s) |  1.17x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     45.3 us ( 362.0 Mp/s) | scan:     10.7 us (1535.0 Mp/s) |  4.24x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     61.8 us ( 265.2 Mp/s) | scan:     41.1 us ( 398.5 Mp/s) |  1.50x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     39.9 us ( 410.2 Mp/s) | scan:      0.8 us (19889.5 Mp/s) | 48.48x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     41.4 us ( 395.6 Mp/s) | scan:     20.0 us ( 819.3 Mp/s) |  2.07x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     41.7 us ( 392.6 Mp/s) | scan:     38.6 us ( 424.1 Mp/s) |  1.08x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     42.8 us ( 382.8 Mp/s) | scan:     11.6 us (1415.2 Mp/s) |  3.70x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     58.2 us ( 281.4 Mp/s) | scan:     41.3 us ( 397.0 Mp/s) |  1.41x
 
 === Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
 UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)
 ##### rc=0
-##### dirty_pages run 3 loadavg 3.58 1.05 0.47 5/407 429
+##### dirty_pages run 3 loadavg 1.23 0.55 0.93 1/318 525
 === Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
-16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     42.7 us (  95.9 Mp/s) | scan:     24.5 us ( 167.0 Mp/s) |  1.74x
-16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     25.6 us ( 160.0 Mp/s) | scan:     25.2 us ( 162.3 Mp/s) |  1.01x
-16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     25.2 us ( 162.3 Mp/s) | scan:     38.5 us ( 106.4 Mp/s) |  0.66x
-16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     20.9 us ( 195.9 Mp/s) | scan:     18.4 us ( 222.6 Mp/s) |  1.14x
-16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     19.4 us ( 211.3 Mp/s) | scan:     24.1 us ( 170.1 Mp/s) |  0.80x
-16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     15.4 us ( 266.1 Mp/s) | scan:      0.5 us (7795.7 Mp/s) | 29.29x
-16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     15.7 us ( 261.1 Mp/s) | scan:      7.6 us ( 540.3 Mp/s) |  2.07x
-16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     15.7 us ( 260.5 Mp/s) | scan:     14.0 us ( 292.9 Mp/s) |  1.12x
-16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     17.8 us ( 230.6 Mp/s) | scan:      5.4 us ( 753.1 Mp/s) |  3.27x
-16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     20.0 us ( 205.2 Mp/s) | scan:     15.1 us ( 270.4 Mp/s) |  1.32x
-16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     14.6 us ( 279.6 Mp/s) | scan:      1.2 us (3521.5 Mp/s) | 12.60x
-16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     15.7 us ( 260.3 Mp/s) | scan:      8.6 us ( 473.8 Mp/s) |  1.82x
-16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     16.2 us ( 252.7 Mp/s) | scan:     15.1 us ( 271.6 Mp/s) |  1.07x
-16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     19.5 us ( 210.2 Mp/s) | scan:      8.1 us ( 505.4 Mp/s) |  2.40x
-16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     23.6 us ( 173.7 Mp/s) | scan:     16.4 us ( 249.3 Mp/s) |  1.44x
-64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     86.1 us ( 190.2 Mp/s) | scan:     81.6 us ( 200.8 Mp/s) |  1.06x
-64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     97.3 us ( 168.4 Mp/s) | scan:     79.4 us ( 206.4 Mp/s) |  1.23x
-64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    113.3 us ( 144.6 Mp/s) | scan:    104.2 us ( 157.3 Mp/s) |  1.09x
-64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     90.1 us ( 181.9 Mp/s) | scan:     84.3 us ( 194.3 Mp/s) |  1.07x
-64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:    120.9 us ( 135.5 Mp/s) | scan:    133.7 us ( 122.5 Mp/s) |  0.90x
-64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     66.9 us ( 245.0 Mp/s) | scan:      0.7 us (24918.6 Mp/s) | 101.72x
-64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     69.6 us ( 235.4 Mp/s) | scan:     30.9 us ( 529.6 Mp/s) |  2.25x
-64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     76.2 us ( 215.0 Mp/s) | scan:     76.2 us ( 215.1 Mp/s) |  1.00x
-64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:    100.6 us ( 162.8 Mp/s) | scan:     17.1 us ( 956.7 Mp/s) |  5.88x
-64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:    127.8 us ( 128.3 Mp/s) | scan:     71.8 us ( 228.3 Mp/s) |  1.78x
-64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     71.4 us ( 229.4 Mp/s) | scan:      1.4 us (11984.7 Mp/s) | 52.23x
-64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     73.4 us ( 223.3 Mp/s) | scan:     33.1 us ( 494.5 Mp/s) |  2.21x
-64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     67.9 us ( 241.2 Mp/s) | scan:     57.8 us ( 283.4 Mp/s) |  1.18x
-64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     70.4 us ( 232.8 Mp/s) | scan:     16.7 us ( 982.5 Mp/s) |  4.22x
-64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:    133.5 us ( 122.8 Mp/s) | scan:     87.4 us ( 187.4 Mp/s) |  1.53x
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     13.7 us ( 298.9 Mp/s) | scan:     10.6 us ( 388.1 Mp/s) |  1.30x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     14.7 us ( 279.5 Mp/s) | scan:     11.6 us ( 354.0 Mp/s) |  1.27x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     16.8 us ( 243.7 Mp/s) | scan:     18.1 us ( 226.3 Mp/s) |  0.93x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     15.2 us ( 268.9 Mp/s) | scan:     13.0 us ( 314.0 Mp/s) |  1.17x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     14.5 us ( 281.7 Mp/s) | scan:     16.7 us ( 246.0 Mp/s) |  0.87x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     10.6 us ( 387.8 Mp/s) | scan:      0.3 us (13531.3 Mp/s) | 34.89x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     11.2 us ( 366.5 Mp/s) | scan:      5.2 us ( 784.3 Mp/s) |  2.14x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     11.2 us ( 365.8 Mp/s) | scan:      9.3 us ( 439.4 Mp/s) |  1.20x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     11.5 us ( 356.5 Mp/s) | scan:      2.8 us (1453.6 Mp/s) |  4.08x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     14.8 us ( 277.6 Mp/s) | scan:     11.5 us ( 355.5 Mp/s) |  1.28x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     10.8 us ( 380.3 Mp/s) | scan:      0.8 us (5215.0 Mp/s) | 13.71x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     10.6 us ( 386.8 Mp/s) | scan:      5.2 us ( 793.3 Mp/s) |  2.05x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     10.5 us ( 391.7 Mp/s) | scan:      9.3 us ( 440.1 Mp/s) |  1.12x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     10.9 us ( 374.1 Mp/s) | scan:      3.4 us (1191.0 Mp/s) |  3.18x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     14.0 us ( 292.1 Mp/s) | scan:     10.5 us ( 389.5 Mp/s) |  1.33x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     62.4 us ( 262.8 Mp/s) | scan:     46.5 us ( 352.2 Mp/s) |  1.34x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     69.0 us ( 237.3 Mp/s) | scan:     55.1 us ( 297.2 Mp/s) |  1.25x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     63.3 us ( 258.9 Mp/s) | scan:     71.0 us ( 230.7 Mp/s) |  0.89x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     57.2 us ( 286.4 Mp/s) | scan:     49.9 us ( 328.6 Mp/s) |  1.15x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     59.5 us ( 275.6 Mp/s) | scan:     68.0 us ( 240.8 Mp/s) |  0.87x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     42.1 us ( 389.2 Mp/s) | scan:      0.4 us (43545.5 Mp/s) | 111.87x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     43.4 us ( 377.9 Mp/s) | scan:     20.0 us ( 819.4 Mp/s) |  2.17x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     44.6 us ( 367.3 Mp/s) | scan:     38.5 us ( 425.9 Mp/s) |  1.16x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     45.7 us ( 358.7 Mp/s) | scan:     10.5 us (1562.1 Mp/s) |  4.36x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     59.3 us ( 276.4 Mp/s) | scan:     41.1 us ( 398.4 Mp/s) |  1.44x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     40.2 us ( 407.6 Mp/s) | scan:      0.9 us (18591.8 Mp/s) | 45.61x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     41.3 us ( 397.2 Mp/s) | scan:     20.4 us ( 803.6 Mp/s) |  2.02x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     42.6 us ( 384.8 Mp/s) | scan:     37.4 us ( 438.5 Mp/s) |  1.14x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     43.1 us ( 379.9 Mp/s) | scan:     11.4 us (1438.5 Mp/s) |  3.79x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     58.6 us ( 279.6 Mp/s) | scan:     40.8 us ( 401.3 Mp/s) |  1.44x
 
 === Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
 UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)
 ##### rc=0
-##### dirty_pages run 4 loadavg 3.58 1.05 0.47 7/400 443
+##### dirty_pages run 4 loadavg 1.23 0.55 0.93 1/318 539
 === Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
-16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     32.3 us ( 126.9 Mp/s) | scan:     26.1 us ( 156.8 Mp/s) |  1.24x
-16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     30.5 us ( 134.1 Mp/s) | scan:     22.4 us ( 183.0 Mp/s) |  1.36x
-16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     26.4 us ( 155.4 Mp/s) | scan:     30.2 us ( 135.8 Mp/s) |  0.87x
-16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     23.8 us ( 171.8 Mp/s) | scan:     23.6 us ( 173.3 Mp/s) |  1.01x
-16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     31.0 us ( 132.0 Mp/s) | scan:     29.1 us ( 140.6 Mp/s) |  1.06x
-16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     16.5 us ( 248.1 Mp/s) | scan:      0.5 us (7547.3 Mp/s) | 30.42x
-16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     20.1 us ( 204.0 Mp/s) | scan:      9.3 us ( 440.3 Mp/s) |  2.16x
-16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     20.4 us ( 200.4 Mp/s) | scan:     15.5 us ( 264.5 Mp/s) |  1.32x
-16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     21.2 us ( 193.6 Mp/s) | scan:      4.5 us ( 909.1 Mp/s) |  4.70x
-16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     41.1 us (  99.6 Mp/s) | scan:     19.4 us ( 210.8 Mp/s) |  2.12x
-16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     15.6 us ( 261.9 Mp/s) | scan:      1.1 us (3720.8 Mp/s) | 14.20x
-16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     17.2 us ( 238.7 Mp/s) | scan:      8.3 us ( 493.1 Mp/s) |  2.07x
-16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     19.0 us ( 216.1 Mp/s) | scan:     14.3 us ( 286.3 Mp/s) |  1.33x
-16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     17.1 us ( 239.3 Mp/s) | scan:      5.3 us ( 778.1 Mp/s) |  3.25x
-16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     23.4 us ( 174.9 Mp/s) | scan:     15.7 us ( 261.2 Mp/s) |  1.49x
-64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:    113.9 us ( 143.9 Mp/s) | scan:     80.8 us ( 202.9 Mp/s) |  1.41x
-64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:    109.6 us ( 149.5 Mp/s) | scan:     95.3 us ( 172.0 Mp/s) |  1.15x
-64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    131.2 us ( 124.9 Mp/s) | scan:    175.6 us (  93.3 Mp/s) |  0.75x
-64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     97.5 us ( 168.1 Mp/s) | scan:     94.5 us ( 173.4 Mp/s) |  1.03x
-64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:    102.7 us ( 159.5 Mp/s) | scan:    149.9 us ( 109.3 Mp/s) |  0.69x
-64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     66.3 us ( 247.1 Mp/s) | scan:      0.7 us (22914.7 Mp/s) | 92.75x
-64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     78.1 us ( 209.8 Mp/s) | scan:     34.9 us ( 470.0 Mp/s) |  2.24x
-64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     89.8 us ( 182.5 Mp/s) | scan:     65.6 us ( 249.8 Mp/s) |  1.37x
-64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     71.1 us ( 230.3 Mp/s) | scan:     15.7 us (1043.1 Mp/s) |  4.53x
-64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     86.4 us ( 189.6 Mp/s) | scan:     63.7 us ( 257.2 Mp/s) |  1.36x
-64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     59.8 us ( 273.9 Mp/s) | scan:      1.1 us (14743.8 Mp/s) | 53.83x
-64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     62.8 us ( 260.7 Mp/s) | scan:     30.8 us ( 531.7 Mp/s) |  2.04x
-64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     60.7 us ( 269.7 Mp/s) | scan:     58.0 us ( 282.6 Mp/s) |  1.05x
-64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     64.9 us ( 252.6 Mp/s) | scan:     17.5 us ( 933.6 Mp/s) |  3.70x
-64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     80.4 us ( 203.7 Mp/s) | scan:     60.9 us ( 268.8 Mp/s) |  1.32x
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     13.7 us ( 299.4 Mp/s) | scan:     10.4 us ( 392.9 Mp/s) |  1.31x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     14.4 us ( 283.8 Mp/s) | scan:     11.5 us ( 355.1 Mp/s) |  1.25x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     16.2 us ( 253.0 Mp/s) | scan:     17.6 us ( 232.1 Mp/s) |  0.92x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     15.1 us ( 271.9 Mp/s) | scan:     12.9 us ( 317.3 Mp/s) |  1.17x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     14.5 us ( 282.6 Mp/s) | scan:     16.6 us ( 247.2 Mp/s) |  0.87x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     10.6 us ( 384.8 Mp/s) | scan:      0.3 us (13914.2 Mp/s) | 36.16x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     11.3 us ( 363.4 Mp/s) | scan:      5.3 us ( 779.4 Mp/s) |  2.15x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     11.1 us ( 370.5 Mp/s) | scan:      9.4 us ( 435.7 Mp/s) |  1.18x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     11.4 us ( 358.2 Mp/s) | scan:      2.9 us (1391.3 Mp/s) |  3.88x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     14.3 us ( 286.3 Mp/s) | scan:     10.6 us ( 388.1 Mp/s) |  1.36x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     10.2 us ( 402.6 Mp/s) | scan:      0.8 us (4846.2 Mp/s) | 12.04x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     10.8 us ( 380.9 Mp/s) | scan:      5.3 us ( 769.5 Mp/s) |  2.02x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     10.6 us ( 386.1 Mp/s) | scan:      9.6 us ( 427.1 Mp/s) |  1.11x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     10.9 us ( 376.8 Mp/s) | scan:      3.4 us (1207.2 Mp/s) |  3.20x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     13.9 us ( 294.5 Mp/s) | scan:     10.5 us ( 390.2 Mp/s) |  1.32x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     61.5 us ( 266.6 Mp/s) | scan:     47.0 us ( 348.4 Mp/s) |  1.31x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     68.7 us ( 238.4 Mp/s) | scan:     53.2 us ( 308.1 Mp/s) |  1.29x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     63.1 us ( 259.7 Mp/s) | scan:     70.6 us ( 231.9 Mp/s) |  0.89x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     57.1 us ( 287.1 Mp/s) | scan:     49.2 us ( 332.8 Mp/s) |  1.16x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     62.5 us ( 262.0 Mp/s) | scan:     71.9 us ( 228.0 Mp/s) |  0.87x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     42.5 us ( 385.4 Mp/s) | scan:      0.4 us (37236.4 Mp/s) | 96.61x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     45.2 us ( 362.2 Mp/s) | scan:     20.4 us ( 803.8 Mp/s) |  2.22x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     43.3 us ( 378.5 Mp/s) | scan:     37.5 us ( 436.9 Mp/s) |  1.15x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     45.2 us ( 362.4 Mp/s) | scan:     10.5 us (1560.9 Mp/s) |  4.31x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     60.8 us ( 269.4 Mp/s) | scan:     41.3 us ( 397.0 Mp/s) |  1.47x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     39.9 us ( 410.7 Mp/s) | scan:      0.9 us (17640.9 Mp/s) | 42.95x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     41.0 us ( 399.3 Mp/s) | scan:     20.3 us ( 805.5 Mp/s) |  2.02x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     42.0 us ( 390.2 Mp/s) | scan:     36.9 us ( 443.5 Mp/s) |  1.14x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     43.2 us ( 379.6 Mp/s) | scan:     11.1 us (1475.8 Mp/s) |  3.89x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     58.5 us ( 280.0 Mp/s) | scan:     41.3 us ( 396.5 Mp/s) |  1.42x
 
 === Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
 UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)
 ##### rc=0
-##### dirty_pages run 5 loadavg 3.45 1.07 0.48 6/400 457
+##### dirty_pages run 5 loadavg 1.23 0.55 0.93 1/318 553
 === Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
-16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     22.9 us ( 178.6 Mp/s) | scan:     22.0 us ( 186.3 Mp/s) |  1.04x
-16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     21.4 us ( 191.8 Mp/s) | scan:     17.6 us ( 232.1 Mp/s) |  1.21x
-16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     23.9 us ( 171.5 Mp/s) | scan:     26.9 us ( 152.1 Mp/s) |  0.89x
-16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     23.6 us ( 173.3 Mp/s) | scan:     21.9 us ( 187.4 Mp/s) |  1.08x
-16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     21.9 us ( 187.3 Mp/s) | scan:     25.9 us ( 158.4 Mp/s) |  0.85x
-16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     16.4 us ( 250.0 Mp/s) | scan:      0.5 us (7481.3 Mp/s) | 29.92x
-16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     16.3 us ( 251.9 Mp/s) | scan:      7.9 us ( 515.3 Mp/s) |  2.05x
-16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     19.2 us ( 212.8 Mp/s) | scan:     21.9 us ( 186.7 Mp/s) |  0.88x
-16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     23.7 us ( 172.9 Mp/s) | scan:      6.5 us ( 629.9 Mp/s) |  3.64x
-16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     39.3 us ( 104.2 Mp/s) | scan:     24.6 us ( 166.6 Mp/s) |  1.60x
-16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     21.3 us ( 192.0 Mp/s) | scan:      1.2 us (3328.9 Mp/s) | 17.34x
-16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     18.7 us ( 218.6 Mp/s) | scan:     11.1 us ( 369.0 Mp/s) |  1.69x
-16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     27.0 us ( 151.8 Mp/s) | scan:     24.5 us ( 167.1 Mp/s) |  1.10x
-16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     21.6 us ( 189.6 Mp/s) | scan:      6.0 us ( 677.7 Mp/s) |  3.57x
-16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     23.2 us ( 176.3 Mp/s) | scan:     17.0 us ( 240.5 Mp/s) |  1.36x
-64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:    166.7 us (  98.3 Mp/s) | scan:    305.7 us (  53.6 Mp/s) |  0.55x
-64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:    250.6 us (  65.4 Mp/s) | scan:    148.3 us ( 110.5 Mp/s) |  1.69x
-64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    190.3 us (  86.1 Mp/s) | scan:    131.0 us ( 125.1 Mp/s) |  1.45x
-64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:    158.9 us ( 103.1 Mp/s) | scan:     83.4 us ( 196.4 Mp/s) |  1.90x
-64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     93.8 us ( 174.7 Mp/s) | scan:     98.7 us ( 166.0 Mp/s) |  0.95x
-64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     65.1 us ( 251.5 Mp/s) | scan:      0.6 us (26179.6 Mp/s) | 104.10x
-64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     70.5 us ( 232.4 Mp/s) | scan:     32.7 us ( 501.3 Mp/s) |  2.16x
-64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     73.5 us ( 222.8 Mp/s) | scan:     58.2 us ( 281.5 Mp/s) |  1.26x
-64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     68.9 us ( 237.8 Mp/s) | scan:     15.8 us (1034.8 Mp/s) |  4.35x
-64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     85.7 us ( 191.1 Mp/s) | scan:     67.3 us ( 243.6 Mp/s) |  1.27x
-64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     60.3 us ( 271.6 Mp/s) | scan:      1.1 us (15141.2 Mp/s) | 55.75x
-64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     67.6 us ( 242.3 Mp/s) | scan:     34.8 us ( 470.2 Mp/s) |  1.94x
-64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     76.2 us ( 215.1 Mp/s) | scan:     66.6 us ( 246.1 Mp/s) |  1.14x
-64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:    117.9 us ( 139.0 Mp/s) | scan:     23.6 us ( 694.0 Mp/s) |  4.99x
-64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     94.5 us ( 173.4 Mp/s) | scan:     69.7 us ( 235.0 Mp/s) |  1.36x
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     13.6 us ( 300.9 Mp/s) | scan:     10.5 us ( 388.9 Mp/s) |  1.29x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     14.6 us ( 280.3 Mp/s) | scan:     11.6 us ( 354.5 Mp/s) |  1.26x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     16.2 us ( 253.3 Mp/s) | scan:     17.8 us ( 230.1 Mp/s) |  0.91x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     15.1 us ( 271.3 Mp/s) | scan:     12.8 us ( 320.7 Mp/s) |  1.18x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     14.4 us ( 284.1 Mp/s) | scan:     16.7 us ( 244.8 Mp/s) |  0.86x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     10.7 us ( 383.6 Mp/s) | scan:      0.3 us (13634.2 Mp/s) | 35.54x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     11.2 us ( 365.8 Mp/s) | scan:      5.3 us ( 773.2 Mp/s) |  2.11x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     11.2 us ( 365.4 Mp/s) | scan:      9.4 us ( 434.9 Mp/s) |  1.19x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     11.5 us ( 357.2 Mp/s) | scan:      2.9 us (1417.0 Mp/s) |  3.97x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     14.4 us ( 283.6 Mp/s) | scan:     10.5 us ( 389.0 Mp/s) |  1.37x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     10.0 us ( 408.1 Mp/s) | scan:      0.6 us (6523.2 Mp/s) | 15.98x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     10.6 us ( 385.6 Mp/s) | scan:      5.2 us ( 785.6 Mp/s) |  2.04x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     10.5 us ( 388.9 Mp/s) | scan:      9.4 us ( 434.4 Mp/s) |  1.12x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     10.9 us ( 377.2 Mp/s) | scan:      3.5 us (1162.9 Mp/s) |  3.08x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     14.0 us ( 293.3 Mp/s) | scan:     10.6 us ( 386.9 Mp/s) |  1.32x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     63.7 us ( 257.2 Mp/s) | scan:     47.5 us ( 344.6 Mp/s) |  1.34x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     69.9 us ( 234.5 Mp/s) | scan:     54.6 us ( 300.3 Mp/s) |  1.28x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     62.1 us ( 263.9 Mp/s) | scan:     70.0 us ( 234.1 Mp/s) |  0.89x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     61.5 us ( 266.4 Mp/s) | scan:     51.6 us ( 317.5 Mp/s) |  1.19x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     61.9 us ( 264.7 Mp/s) | scan:     71.4 us ( 229.6 Mp/s) |  0.87x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     42.6 us ( 384.8 Mp/s) | scan:      0.4 us (46370.2 Mp/s) | 120.51x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     44.1 us ( 371.7 Mp/s) | scan:     21.6 us ( 759.5 Mp/s) |  2.04x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     45.1 us ( 363.0 Mp/s) | scan:     38.0 us ( 431.2 Mp/s) |  1.19x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     46.1 us ( 355.5 Mp/s) | scan:     10.7 us (1531.6 Mp/s) |  4.31x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     60.6 us ( 270.4 Mp/s) | scan:     41.1 us ( 399.0 Mp/s) |  1.48x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     39.6 us ( 414.0 Mp/s) | scan:      0.7 us (23918.2 Mp/s) | 57.77x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     41.1 us ( 398.7 Mp/s) | scan:     20.1 us ( 813.4 Mp/s) |  2.04x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     41.9 us ( 391.4 Mp/s) | scan:     36.9 us ( 444.0 Mp/s) |  1.13x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     43.3 us ( 378.3 Mp/s) | scan:     11.1 us (1474.1 Mp/s) |  3.90x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     57.8 us ( 283.7 Mp/s) | scan:     41.0 us ( 399.9 Mp/s) |  1.41x
 
 === Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
 UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)
