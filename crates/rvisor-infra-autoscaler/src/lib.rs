@@ -9,6 +9,7 @@ pub mod drain;
 pub mod error;
 pub mod host;
 pub mod json;
+pub mod membership_adapter;
 pub mod policy;
 pub mod rollout;
 pub mod signals;
@@ -30,6 +31,11 @@ pub use drain::{
 pub use error::AutoscalerError;
 pub use host::{AutoscalerHost, CloudEventOutcome, ReconcileOutcome};
 pub use json::{JsonValue, format_rfc3339_unix_ms, json_quote, parse_json, parse_rfc3339_unix_ms};
+pub use membership_adapter::{
+    MembershipAutoscalerClient, MembershipAutoscalerConfig, MembershipDrainBackend,
+    membership_event_to_rollout_event, unix_deadline_to_relative_drain_ms,
+    worker_record_to_drain_target, worker_record_to_rollout_state,
+};
 pub use policy::{
     ClassTraceEntry, MAX_PLUGIN_ACTIONS, MAX_PLUGIN_CLASSES, MAX_PLUGIN_FRAME_BYTES,
     MAX_PLUGIN_STRING_LEN, MAX_PLUGIN_TRACE_ENTRIES, SCALE_PLUGIN_ABI_VERSION, ScaleAction,
