@@ -1,8 +1,9 @@
-//! `madvise(2)` — `MADV_DONTNEED`/`MADV_FREE` drop pages; hints are accepted as no-ops (gVisor parity).
+//! `madvise(2)` — `MADV_DONTNEED`/`MADV_FREE` drop pages; hints only validate the range.
 
 use rvisor_kernel_arch::arm64::syscall::SYS_MADVISE as SYS_MADVISE_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_MADVISE as SYS_MADVISE_X86_64;
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_mm::{Madvise, MmError};
 
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -30,29 +31,29 @@ const MADV_HWPOISON: i32 = 100;
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let addr = args.args[0];
     let len = args.args[1];
-    let advice = args.args[2] as i32;
-    if !addr.is_multiple_of(ctx.mm.layout().page_size) {
-        return Errno::EINVAL.into();
-    }
-    match advice {
-        MADV_DONTNEED | MADV_FREE => {
-            if len == 0 {
-                return SyscallOutcome::Return(0);
-            }
-            match ctx
-                .mm
-                .madvise_dontneed(ctx.thread, ctx.address_space, addr, len)
-            {
-                Ok(()) => SyscallOutcome::Return(0),
-                Err(err) => err.to_errno().into(),
-            }
-        }
+    let op = match args.args[2] as i32 {
+        MADV_DONTNEED => Madvise::DontNeed,
+        MADV_FREE => Madvise::Free,
         MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTFORK
         | MADV_DOFORK | MADV_MERGEABLE | MADV_UNMERGEABLE | MADV_HUGEPAGE | MADV_NOHUGEPAGE
-        | MADV_DONTDUMP | MADV_DODUMP => SyscallOutcome::Return(0),
+        | MADV_DONTDUMP | MADV_DODUMP => Madvise::Check,
         // Application-visible side effects we cannot honour yet.
-        MADV_REMOVE => Errno::ENOSYS.into(),
-        MADV_HWPOISON => Errno::EPERM.into(),
-        _ => Errno::EINVAL.into(),
+        MADV_REMOVE => return Errno::ENOSYS.into(),
+        MADV_HWPOISON => return Errno::EPERM.into(),
+        _ => return Errno::EINVAL.into(),
+    };
+    let page = ctx.mm.layout().page_size;
+    if !addr.is_multiple_of(page)
+        || len
+            .checked_next_multiple_of(page)
+            .and_then(|l| addr.checked_add(l))
+            .is_none()
+    {
+        return Errno::EINVAL.into();
+    }
+    match ctx.mm.madvise(ctx.thread, ctx.address_space, addr, len, op) {
+        Ok(()) => SyscallOutcome::Return(0),
+        Err(MmError::RuleH2Violation) => Errno::ENOMEM.into(),
+        Err(err) => err.to_errno().into(),
     }
 }

@@ -1,9 +1,9 @@
 //! `mmap(2)` — anonymous and file-backed guest memory mapping enforcing Rule H2 and alignment.
 //!
 //! File mappings over an F3 `FileContent` (ExtentFs) are true `MAP_PRIVATE` / `MAP_SHARED`
-//! mappings. Files without one (TmpFs / MemFs) support `MAP_PRIVATE` and read-only
-//! `MAP_SHARED` as a snapshot copied into anonymous memory; writable `MAP_SHARED` on them
-//! is `ENODEV` until those filesystems are `FileContent`-backed.
+//! mappings. Files without one (TmpFs / MemFs) support `MAP_PRIVATE` as a snapshot copied
+//! into anonymous memory; `MAP_SHARED` on them is `ENODEV` until those filesystems are
+//! `FileContent`-backed.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
@@ -125,17 +125,18 @@ fn mmap_fd(
                 flags,
                 fc,
                 offset,
+                !shared || info.flags.is_writable(),
             )
             .map_err(|e| e.to_errno())
             .into();
     }
-    if shared && prot & PROT_WRITE != 0 {
+    if shared {
         return Errno::ENODEV.into();
     }
     mmap_snapshot(ctx, addr, len, prot, flags, fd, offset)
 }
 
-/// Map anonymous memory and fill it from the file at `offset` (bytes past EOF stay zero).
+/// Map a private snapshot and fill it from the file at `offset` (bytes past EOF stay zero).
 fn mmap_snapshot(
     ctx: &mut SyscallCtx<'_>,
     addr: u64,
@@ -146,16 +147,15 @@ fn mmap_snapshot(
     offset: u64,
 ) -> SyscallOutcome {
     let (vfs, fd_table) = tri!(require_vfs(ctx));
-    let anon_flags = (flags & !MAP_SHARED) | MAP_PRIVATE | MAP_ANONYMOUS;
     let va = tri!(
         ctx.mm
-            .mmap_anonymous_abi(
+            .mmap_file_snapshot_abi(
                 ctx.thread,
                 ctx.address_space,
                 addr,
                 len,
                 PROT_READ | PROT_WRITE,
-                anon_flags,
+                flags,
             )
             .map_err(|e| e.to_errno())
     );

@@ -281,14 +281,42 @@ impl FileOps for DirectoryFileOps {
             return Err(Errno::EBADF);
         }
         let fs = ctx.fs.ok_or(Errno::EBADF)?;
-        let all = fs.readdir(ctx.thread, ctx.dentry)?;
-        let cur = ctx.offset.load(Ordering::Acquire) as usize;
-        if cur >= all.len() || max_entries == 0 {
+        if max_entries == 0 {
             return Ok(Vec::new());
         }
-        let end = (cur + max_entries).min(all.len());
-        ctx.offset.store(end as u64, Ordering::Release);
-        Ok(all[cur..end].to_vec())
+        let cur = ctx.offset.load(Ordering::Acquire);
+        let mut rest: Vec<(u64, Dirent)> = fs
+            .readdir(ctx.thread, ctx.dentry)?
+            .into_iter()
+            .map(|e| (dir_cookie(&e.name), e))
+            .filter(|(c, _)| *c > cur)
+            .collect();
+        if rest.len() > max_entries {
+            rest.select_nth_unstable_by_key(max_entries - 1, |e| e.0);
+            rest.truncate(max_entries);
+        }
+        rest.sort_unstable_by_key(|e| e.0);
+        if let Some(&(last, _)) = rest.last() {
+            ctx.offset.store(last, Ordering::Release);
+        }
+        Ok(rest.into_iter().map(|(_, e)| e).collect())
+    }
+}
+
+/// Stable directory-offset cookie for an entry: `.` is 1, `..` is 2, other names hash into
+/// `[3, 2^62 + 2]`. Entries are returned in cookie order and a cursor resumes after its
+/// cookie, so unlinking during iteration never skips a surviving entry.
+pub fn dir_cookie(name: &[u8]) -> u64 {
+    match name {
+        b"." => 1,
+        b".." => 2,
+        _ => {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in name {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+            3 + (h >> 2)
+        }
     }
 }
 

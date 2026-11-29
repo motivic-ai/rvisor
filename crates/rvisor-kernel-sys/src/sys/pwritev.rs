@@ -16,7 +16,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let fd = tri!(fd_from_arg(args.args[0]));
     let iovs = tri!(read_iovecs(ctx, args.args[1], args.args[2]));
     let offset = tri!(offset_from_arg(args.args[3]));
-    tri!(check_pwrite(ctx, fd, offset, iov_total(&iovs)));
+    tri!(check_pwrite(ctx, fd, offset, iov_total(&iovs) as u64));
     let data = tri!(gather_iovecs(ctx, &iovs));
     vfs.pwrite(ctx.thread, fd_table, fd, offset, &data)
         .map(|n| n as u64)

@@ -1,8 +1,9 @@
-//! `getdents64(2)` — read `struct linux_dirent64` records, resuming from the directory offset.
+//! `getdents64(2)` — read `struct linux_dirent64` records; `d_off` is the stable [`dir_cookie`].
 
 use rvisor_kernel_arch::arm64::syscall::SYS_GETDENTS64 as SYS_GETDENTS64_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_GETDENTS64 as SYS_GETDENTS64_X86_64;
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_fs::dir_cookie;
 
 use crate::sys::_fs::tri;
 use crate::sys::_sock::{fd_from_arg, require_vfs};
@@ -31,16 +32,18 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         let start = start.ok_or(Errno::EBADF)?;
         let entries = vfs.readdir(ctx.thread, fd_table, fd, count / 24 + 1)?;
         let mut out = Vec::with_capacity(count.min(64 * 1024));
-        let mut consumed = 0u64;
+        let mut consumed = 0usize;
+        let mut resume = start;
         for ent in &entries {
             let reclen = (DIRENT64_HEADER + ent.name.len() + 1).next_multiple_of(8);
             if out.len() + reclen > count {
                 break;
             }
             consumed += 1;
+            resume = dir_cookie(&ent.name);
             let rec_start = out.len();
             out.extend_from_slice(&ent.ino.to_le_bytes());
-            out.extend_from_slice(&(start + consumed).to_le_bytes());
+            out.extend_from_slice(&resume.to_le_bytes());
             out.extend_from_slice(&(reclen as u16).to_le_bytes());
             out.push(ent.d_type);
             out.extend_from_slice(&ent.name);
@@ -54,7 +57,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         // `readdir` advanced past every returned entry; rewind to what the guest received.
         let pin = ctx.thread.pin();
         if let Some(off) = vfs.file_table().offset_atomic(&pin, file) {
-            let resume = if copied.is_ok() { start + consumed } else { start };
+            let resume = if copied.is_ok() { resume } else { start };
             off.store(resume, core::sync::atomic::Ordering::Release);
         }
         copied

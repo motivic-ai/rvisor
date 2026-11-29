@@ -58,7 +58,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             .into()
     };
     if path_ptr == 0 {
-        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        if dirfd != AT_FDCWD && flags != 0 {
             return Errno::EINVAL.into();
         }
         return on_fd(dirfd);

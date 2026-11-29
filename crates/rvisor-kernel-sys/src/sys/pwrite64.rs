@@ -17,7 +17,7 @@ pub(crate) fn check_pwrite(
     ctx: &SyscallCtx<'_>,
     fd: u32,
     offset: u64,
-    len: usize,
+    len: u64,
 ) -> Result<(), Errno> {
     let (vfs, fd_table) = require_vfs(ctx)?;
     let info = file_info(vfs, ctx.thread, fd_table, fd)?;
@@ -33,7 +33,7 @@ pub(crate) fn check_pwrite(
         | FileKind::EPOLL => return Err(Errno::ESPIPE),
         _ => {}
     }
-    match offset.checked_add(len as u64) {
+    match offset.checked_add(len) {
         Some(end) if end <= i64::MAX as u64 => Ok(()),
         _ => Err(Errno::EINVAL),
     }
@@ -47,7 +47,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         .unwrap_or(MAX_RW_COUNT)
         .min(MAX_RW_COUNT)
         .min(MAX_SOCK_IO);
-    tri!(check_pwrite(ctx, fd, offset, len));
+    tri!(check_pwrite(ctx, fd, offset, args.args[2]));
     let mut data = vec![0u8; len];
     tri!(ctx.copy_in(args.args[1], &mut data));
     vfs.pwrite(ctx.thread, fd_table, fd, offset, &data)

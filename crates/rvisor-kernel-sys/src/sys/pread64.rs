@@ -18,7 +18,7 @@ pub(crate) fn check_pread(
     ctx: &SyscallCtx<'_>,
     fd: u32,
     offset: u64,
-    len: usize,
+    len: u64,
 ) -> Result<(), Errno> {
     let (vfs, fd_table) = require_vfs(ctx)?;
     let info = file_info(vfs, ctx.thread, fd_table, fd)?;
@@ -35,7 +35,7 @@ pub(crate) fn check_pread(
         | FileKind::EPOLL => return Err(Errno::ESPIPE),
         _ => {}
     }
-    match offset.checked_add(len as u64) {
+    match offset.checked_add(len) {
         Some(end) if end <= i64::MAX as u64 => Ok(()),
         _ => Err(Errno::EINVAL),
     }
@@ -50,7 +50,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         .unwrap_or(MAX_RW_COUNT)
         .min(MAX_RW_COUNT)
         .min(MAX_SOCK_IO);
-    tri!(check_pread(ctx, fd, offset, len));
+    tri!(check_pread(ctx, fd, offset, args.args[2]));
     let mut buf = vec![0u8; len];
     let n = tri!(vfs.pread(ctx.thread, fd_table, fd, offset, &mut buf));
     tri!(ctx.copy_out(buf_ptr, &buf[..n]));

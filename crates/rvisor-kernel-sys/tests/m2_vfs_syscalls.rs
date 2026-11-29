@@ -833,6 +833,13 @@ fn lseek_pread_pwrite_semantics() {
             Errno::EINVAL
         );
         assert_eq!(env.err("pread64", &[fd, BAD, 4, 0]), Errno::EFAULT);
+        // The loff_t overflow check uses the full count, not the 4 MiB clamp.
+        let near_max = i64::MAX as u64 - (1 << 23);
+        assert_eq!(
+            env.err("pread64", &[fd, buf, 1 << 24, near_max]),
+            Errno::EINVAL
+        );
+        assert_eq!(env.err("pread64", &[fd, buf, u64::MAX, 0]), Errno::EINVAL);
 
         let data = env.put(b"XY");
         assert_eq!(env.ok("pwrite64", &[fd, data, 2, 0]), 2);
@@ -840,6 +847,10 @@ fn lseek_pread_pwrite_semantics() {
         assert_eq!(env.ok("pread64", &[fd, buf, 4, 0]), 4);
         assert_eq!(env.read(buf, 4), b"XY23");
         assert_eq!(env.err("pwrite64", &[fd, BAD, 2, 0]), Errno::EFAULT);
+        assert_eq!(
+            env.err("pwrite64", &[fd, data, 1 << 24, near_max]),
+            Errno::EINVAL
+        );
 
         // O_APPEND: pwrite appends regardless of offset (Linux behaviour).
         let afd = env.open("/tmp/p", O_WRONLY | O_APPEND, 0);
@@ -991,6 +1002,37 @@ fn getdents64_resumes_across_small_buffers() {
         let file = env.open("/tmp/dir/file0", O_RDONLY, 0);
         assert_eq!(env.err("getdents64", &[file, buf, 4096]), Errno::ENOTDIR);
         assert_eq!(env.err("getdents64", &[999, buf, 4096]), Errno::EBADF);
+    });
+}
+
+#[test]
+fn getdents64_unlink_while_iterating_returns_every_entry_once() {
+    each_arch(|env| {
+        let p = env.cstr("/tmp/gd");
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        for i in 0..20 {
+            env.create(&format!("/tmp/gd/f{i:02}"), b"");
+        }
+        let fd = env.open("/tmp/gd", O_RDONLY | env.o_directory(), 0);
+        let buf = env.alloc(96);
+        let mut seen = Vec::new();
+        loop {
+            let n = env.ok("getdents64", &[fd, buf, 96]) as usize;
+            if n == 0 {
+                break;
+            }
+            for (_, _, _, name) in parse_dirents(&env.read(buf, n)) {
+                if name != "." && name != ".." {
+                    let c = env.cstr(&name);
+                    env.ok("unlinkat", &[fd, c, 0]);
+                    seen.push(name);
+                }
+            }
+        }
+        seen.sort();
+        let want: Vec<String> = (0..20).map(|i| format!("f{i:02}")).collect();
+        assert_eq!(seen, want, "busybox rm -r pattern");
+        env.ok("unlinkat", &[AT_FDCWD, p, AT_REMOVEDIR]);
     });
 }
 
@@ -1446,6 +1488,10 @@ fn utimensat_times_omit_now_and_fd_forms() {
             env.err("utimensat", &[fd, 0, t, AT_SYMLINK_NOFOLLOW]),
             Errno::EINVAL
         );
+        assert_eq!(
+            env.err("utimensat", &[fd, 0, t, AT_EMPTY_PATH]),
+            Errno::EINVAL
+        );
         assert_eq!(env.err("utimensat", &[AT_FDCWD, p, BAD, 0]), Errno::EFAULT);
         let missing = env.cstr("/tmp/none");
         assert_eq!(
@@ -1570,6 +1616,19 @@ fn mmap_extentfs_file_private_and_shared() {
             mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0),
             SyscallOutcome::Error(Errno::EACCES)
         ));
+        let SyscallOutcome::Return(ro_shared) = mmap(env, PAGE, PROT_READ, MAP_SHARED, ro, 0)
+        else {
+            panic!("read-only shared mmap");
+        };
+        assert_eq!(
+            env.err("mprotect", &[ro_shared, PAGE, PROT_READ | PROT_WRITE]),
+            Errno::EACCES
+        );
+        let SyscallOutcome::Return(ro_private) = mmap(env, PAGE, PROT_READ, MAP_PRIVATE, ro, 0)
+        else {
+            panic!("read-only private mmap");
+        };
+        env.ok("mprotect", &[ro_private, PAGE, PROT_READ | PROT_WRITE]);
         assert!(matches!(
             mmap(env, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro, 0),
             SyscallOutcome::Return(_)
@@ -1606,7 +1665,7 @@ fn mmap_tmpfs_snapshot_devzero_and_errnos() {
         assert_eq!(env.read(off_va, 10), b"second-pg!");
         assert!(matches!(
             mmap(env, PAGE, PROT_READ, MAP_SHARED, fd, 0),
-            SyscallOutcome::Return(_)
+            SyscallOutcome::Error(Errno::ENODEV)
         ));
         let rw = env.open("/tmp/mapme", O_RDWR, 0);
         assert!(matches!(
@@ -1687,6 +1746,11 @@ fn madvise_dontneed_semantics_and_advice_validation() {
             panic!("private mmap");
         };
         env.write(private, &[0x99; 16]);
+        assert_eq!(env.err("madvise", &[private, PAGE, 8]), Errno::EINVAL);
+        assert!(
+            env.read(private, 16).iter().all(|&b| b == 0x99),
+            "MADV_FREE on a file mapping keeps the data"
+        );
         env.ok("madvise", &[private, PAGE, 4]);
         assert!(env.read(private, 16).iter().all(|&b| b == 0x11));
 
@@ -1713,6 +1777,47 @@ fn madvise_dontneed_semantics_and_advice_validation() {
             .munmap(&env.thread, env.as_handle, anon + PAGE, PAGE)
             .unwrap();
         assert_eq!(env.err("madvise", &[anon, 2 * PAGE, 4]), Errno::ENOMEM);
+        for hint in [0, 3, 10] {
+            assert_eq!(
+                env.err("madvise", &[anon, 2 * PAGE, hint]),
+                Errno::ENOMEM,
+                "advice {hint} over a hole"
+            );
+        }
+        assert_eq!(env.err("madvise", &[anon, -1i64 as u64, 0]), Errno::EINVAL);
+    });
+}
+
+#[test]
+fn tmpfs_snapshot_mapping_survives_madvise_and_mprotect() {
+    each_arch(|env| {
+        env.create("/tmp/snap", &[0x5a; PAGE as usize]);
+        let fd = env.open("/tmp/snap", O_RDWR, 0);
+        for prot in [PROT_READ, PROT_READ | PROT_WRITE] {
+            assert!(matches!(
+                mmap(env, PAGE, prot, MAP_SHARED, fd, 0),
+                SyscallOutcome::Error(Errno::ENODEV)
+            ));
+        }
+        let SyscallOutcome::Return(va) = mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, 0) else {
+            panic!("private snapshot mmap");
+        };
+        env.ok("madvise", &[va, PAGE, 4]);
+        assert!(
+            env.read(va, 16).iter().all(|&b| b == 0x5a),
+            "DONTNEED keeps the file bytes"
+        );
+        assert_eq!(env.err("madvise", &[va, PAGE, 8]), Errno::EINVAL);
+
+        env.ok("mprotect", &[va, PAGE, PROT_READ | PROT_WRITE]);
+        env.write(va, &[0x11; 16]);
+        let buf = env.alloc(16);
+        env.ok("pread64", &[fd, buf, 16, 0]);
+        assert!(
+            env.read(buf, 16).iter().all(|&b| b == 0x5a),
+            "private writes stay private"
+        );
+        assert!(env.read(va, 16).iter().all(|&b| b == 0x11));
     });
 }
 

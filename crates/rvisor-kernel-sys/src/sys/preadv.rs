@@ -17,7 +17,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let iovs = tri!(read_iovecs(ctx, args.args[1], args.args[2]));
     let offset = tri!(offset_from_arg(args.args[3]));
     let total = iov_total(&iovs);
-    tri!(check_pread(ctx, fd, offset, total));
+    tri!(check_pread(ctx, fd, offset, total as u64));
     let mut buf = vec![0u8; total];
     let n = tri!(vfs.pread(ctx.thread, fd_table, fd, offset, &mut buf));
     scatter_iovecs(ctx, &iovs, &buf[..n])
