@@ -1,0 +1,1728 @@
+//! Core per-machine virtual switch (`Switch`): worker-authoritative registration,
+//! same-worker GSO-preserving fast path, cross-worker & inter-region UDP tunnels
+//! with inner GSO/GRO, tenant isolation, control-endpoint prefix isolation,
+//! egress source validation & policy, DNS proxy, token-bucket rate limiting,
+//! inline monotonic lease fencing, and L4 live-migration cutover.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+
+use crate::address::{AddressConfig, TransportMeta, parse_ip_packet_with_gso};
+use crate::dns::{AliasDirectory, DnsProxy, TcpDnsTable, UpstreamResolver, build_udp_dns_reply};
+use crate::gso::{GroTable, segment_tcp_gso};
+use crate::location::{LocationCache, LocationEntry, LocationLookup};
+use crate::nic::{NicFrame, NicFrameFlags, NicPort, VirtNicFrameHeader};
+use crate::policy::{
+    DedicatedIngressIp, EgressBlock, EgressDecision, EgressPolicy, ExportedSandboxState,
+    SandboxPolicyEngine, StateTokenError, seal_sandbox_state, unseal_sandbox_state,
+    validate_egress_source,
+};
+use crate::ratelimit::{RateLimits, SandboxRateLimiter};
+use crate::tunnel::{
+    MovedControlPayload, NonceGenerator, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError,
+    TunnelFlags, TunnelHeader, TunnelTransport, decode_tunnel_datagram, encode_tunnel_datagram,
+};
+
+// ============================================================================
+// Monotonic Clock Abstraction
+// ============================================================================
+
+/// Monotonic millisecond clock used for lease fencing, DNS TTLs, rate limits,
+/// location-cache expiry, and cutover straggler grace periods.
+pub trait MonotonicClock: Send + Sync {
+    /// Current monotonic time in milliseconds.
+    fn now_ms(&self) -> u64;
+}
+
+/// Real monotonic clock backed by [`std::time::Instant`].
+pub struct SystemMonotonicClock {
+    epoch: Instant,
+}
+
+impl Default for SystemMonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemMonotonicClock {
+    pub fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+}
+
+impl MonotonicClock for SystemMonotonicClock {
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+}
+
+/// Deterministic manual monotonic clock for unit and acceptance tests.
+pub struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    pub const fn new(initial_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(initial_ms),
+        }
+    }
+
+    pub fn advance_ms(&self, delta_ms: u64) -> u64 {
+        self.now_ms.fetch_add(delta_ms, Ordering::AcqRel) + delta_ms
+    }
+
+    pub fn set_ms(&self, ms: u64) {
+        self.now_ms.store(ms, Ordering::Release);
+    }
+}
+
+impl MonotonicClock for ManualClock {
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::Acquire)
+    }
+}
+
+// ============================================================================
+// Optional Egress Sink (for observing or forwarding external packets in tests)
+// ============================================================================
+
+/// An outbound internet packet cleared by egress validation and egress policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EgressPacket {
+    pub job_id: JobId,
+    pub target_region_id: u16,
+    pub payload: Vec<u8>,
+}
+
+/// Optional observer/sink notified whenever an external egress packet passes
+/// validation and policy checks (in addition to UDP tunneling to configured edge nodes).
+pub trait EgressSink: Send + Sync {
+    fn on_egress(&self, pkt: EgressPacket);
+}
+
+/// In-memory capture sink for acceptance tests.
+#[derive(Default)]
+pub struct CaptureEgressSink {
+    packets: Mutex<Vec<EgressPacket>>,
+}
+
+impl CaptureEgressSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn take_all(&self) -> Vec<EgressPacket> {
+        let mut guard = self.packets.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn len(&self) -> usize {
+        self.packets.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl EgressSink for CaptureEgressSink {
+    fn on_egress(&self, pkt: EgressPacket) {
+        self.packets.lock().unwrap().push(pkt);
+    }
+}
+
+// ============================================================================
+// Switch Configuration, Registration & Errors
+// ============================================================================
+
+/// Configuration for a [`Switch`] instance.
+#[derive(Clone)]
+pub struct SwitchConfig {
+    pub worker_id: WorkerId,
+    pub region_id: u16,
+    pub address_config: AddressConfig,
+    pub tunnel_crypto: TunnelCrypto,
+    /// Cluster/switch HMAC secret for policy state tokens (never exposed to wardens).
+    pub policy_token_key: [u8; 32],
+    /// Backstop TTL for cached location entries (ms).
+    pub location_cache_ttl_ms: u64,
+    /// Grace period during which the source switch forwards stragglers after `begin_move_out` (ms).
+    pub straggler_grace_ms: u64,
+    /// Maximum buffered frames per moving-in sandbox before target attach.
+    pub target_move_buffer_cap: usize,
+    /// Maximum TX frames drained per sandbox per poll cycle.
+    pub tx_batch_size: usize,
+    /// Maximum UDP tunnel datagrams processed per poll cycle.
+    pub rx_batch_size: usize,
+    /// Region-id -> edge UDP tunnel address for outbound internet egress.
+    pub edge_addrs: HashMap<u16, SocketAddr>,
+    /// Fallback edge address when a region has no dedicated mapping.
+    pub default_edge_addr: Option<SocketAddr>,
+    /// Peer socket addresses authenticated as edge nodes permitted to send `CONTROL_ENDPOINT` frames.
+    pub authenticated_edges: HashSet<SocketAddr>,
+}
+
+impl SwitchConfig {
+    /// Construct a sensible default configuration for `worker_id` in `region_id`.
+    pub fn new(
+        worker_id: WorkerId,
+        region_id: u16,
+        inter_region_key: [u8; 32],
+        policy_token_key: [u8; 32],
+    ) -> Self {
+        Self {
+            worker_id,
+            region_id,
+            address_config: AddressConfig::default(),
+            tunnel_crypto: TunnelCrypto {
+                inter_region_key,
+                intra_region_key: None,
+            },
+            policy_token_key,
+            location_cache_ttl_ms: 30_000,
+            straggler_grace_ms: 10_000,
+            target_move_buffer_cap: 4096,
+            tx_batch_size: 64,
+            rx_batch_size: 256,
+            edge_addrs: HashMap::new(),
+            default_edge_addr: None,
+            authenticated_edges: HashSet::new(),
+        }
+    }
+}
+
+/// Optional switch-learned state passed by `rvisor-worker` during registration
+/// after a switch restart or sandbox migration.
+#[derive(Clone, Debug)]
+pub enum ImportedSandboxState {
+    /// Opaque HMAC-SHA256 authenticated token produced by [`Switch::export_sealed_sandbox_state`].
+    SealedToken(Vec<u8>),
+    /// Plain exported state held directly in memory by `rvisor-worker` across a switch restart.
+    WorkerHeld(ExportedSandboxState),
+}
+
+/// Worker-authoritative registration for one sandbox.
+///
+/// Constructed exclusively by `rvisor-worker` from the control-plane spawn push
+/// and spec blob; the warden supplies nothing the switch trusts.
+pub struct SandboxRegistration {
+    pub job_id: JobId,
+    pub tenant_id: TenantId,
+    pub network_id: u64,
+    pub epoch: PlacementEpoch,
+    /// Monotonic lease deadline in milliseconds; switch fences immediately once `now_ms >= deadline`.
+    pub lease_deadline_ms: u64,
+    pub egress_blocks: Vec<EgressBlock>,
+    pub dedicated_ingress_ips: Vec<DedicatedIngressIp>,
+    pub egress_policy: EgressPolicy,
+    pub rate_limits: RateLimits,
+    pub nic: Arc<dyn NicPort>,
+    pub imported_state: Option<ImportedSandboxState>,
+}
+
+/// Errors returned by [`Switch`] control operations.
+#[derive(Debug)]
+pub enum SwitchError {
+    InvalidConfig(&'static str),
+    SandboxAlreadyRegistered(JobId),
+    SandboxNotFound(JobId),
+    StaleEpoch {
+        current: PlacementEpoch,
+        requested: PlacementEpoch,
+    },
+    MoveInNotPrepared(JobId),
+    MoveInMismatch(&'static str),
+    InvalidStateToken(StateTokenError),
+    Tunnel(TunnelError),
+}
+
+impl core::fmt::Display for SwitchError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "invalid switch config: {msg}"),
+            Self::SandboxAlreadyRegistered(id) => {
+                write!(f, "sandbox {}-{} already registered", id.shard, id.sequence)
+            }
+            Self::SandboxNotFound(id) => {
+                write!(f, "sandbox {}-{} not registered", id.shard, id.sequence)
+            }
+            Self::StaleEpoch { current, requested } => {
+                write!(
+                    f,
+                    "stale placement epoch: requested {} <= current {}",
+                    requested.0, current.0
+                )
+            }
+            Self::MoveInNotPrepared(id) => {
+                write!(
+                    f,
+                    "move-in not prepared for sandbox {}-{}",
+                    id.shard, id.sequence
+                )
+            }
+            Self::MoveInMismatch(msg) => write!(f, "move-in registration mismatch: {msg}"),
+            Self::InvalidStateToken(e) => write!(f, "invalid policy state token: {e}"),
+            Self::Tunnel(e) => write!(f, "tunnel error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SwitchError {}
+
+/// Summary returned by [`Switch::begin_move_out`].
+#[derive(Clone, Debug)]
+pub struct MoveOutSummary {
+    pub drained_frames: usize,
+    pub exported_state: ExportedSandboxState,
+    pub sealed_state_token: Vec<u8>,
+}
+
+/// Summary returned by [`Switch::attach_moved_sandbox`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MoveInSummary {
+    pub sandbox_ipv6: Ipv6Addr,
+    pub delivered_buffered_frames: usize,
+}
+
+/// Snapshot of dataplane counters for observability and acceptance verification.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct SwitchStats {
+    pub local_forwarded_frames: u64,
+    pub tunnel_tx_datagrams: u64,
+    pub tunnel_rx_datagrams: u64,
+    pub gso_segments_emitted: u64,
+    pub gro_frames_delivered: u64,
+    pub egress_forwarded_datagrams: u64,
+    pub dns_queries_handled: u64,
+    pub control_endpoint_delivered: u64,
+    pub control_prefix_drops: u64,
+    pub unauthenticated_control_drops: u64,
+    pub cross_tenant_drops: u64,
+    pub spoofed_egress_drops: u64,
+    pub egress_policy_drops: u64,
+    pub stale_epoch_drops: u64,
+    pub lease_fenced_drops: u64,
+    pub rate_limited_drops: u64,
+    pub crypto_auth_drops: u64,
+    pub moved_control_sent: u64,
+    pub moved_control_received: u64,
+    pub move_out_drained_frames: u64,
+    pub move_out_stragglers_forwarded: u64,
+    pub move_in_buffered_frames: u64,
+    pub move_in_delivered_frames: u64,
+}
+
+// ============================================================================
+// Internal Switch State
+// ============================================================================
+
+struct LocalSandbox {
+    job_id: JobId,
+    tenant_id: TenantId,
+    network_id: u64,
+    epoch: PlacementEpoch,
+    ipv6: Ipv6Addr,
+    lease_deadline_ms: u64,
+    egress_blocks: Vec<EgressBlock>,
+    dedicated_ingress_ips: Vec<DedicatedIngressIp>,
+    policy_engine: SandboxPolicyEngine,
+    tx_limiter: SandboxRateLimiter,
+    rx_limiter: SandboxRateLimiter,
+    gro: GroTable,
+    tcp_dns: TcpDnsTable,
+    nic: Arc<dyn NicPort>,
+}
+
+struct MovingOutEntry {
+    network_id: u64,
+    target_worker_id: WorkerId,
+    target_addr: SocketAddr,
+    target_region_id: u16,
+    new_epoch: PlacementEpoch,
+    grace_until_ms: u64,
+}
+
+struct PendingMoveIn {
+    expected_epoch: PlacementEpoch,
+    network_id: u64,
+    authorized_source: Option<SocketAddr>,
+    buffered: VecDeque<NicFrame>,
+    cap: usize,
+}
+
+struct SwitchState {
+    sandboxes: HashMap<JobId, LocalSandbox>,
+    moving_out: HashMap<JobId, MovingOutEntry>,
+    pending_move_in: HashMap<JobId, PendingMoveIn>,
+    location_cache: LocationCache,
+    stats: SwitchStats,
+}
+
+// ============================================================================
+// Switch Public Engine
+// ============================================================================
+
+/// Per-machine virtual switch daemon/library (`rvisor-worker-switch`).
+pub struct Switch {
+    config: SwitchConfig,
+    transport: Arc<dyn TunnelTransport>,
+    locations: Arc<dyn LocationLookup>,
+    aliases: Arc<dyn AliasDirectory>,
+    upstream_dns: Arc<dyn UpstreamResolver>,
+    clock: Arc<dyn MonotonicClock>,
+    egress_sink: Option<Arc<dyn EgressSink>>,
+    nonce_gen: NonceGenerator,
+    state: Mutex<SwitchState>,
+}
+
+impl Switch {
+    /// Construct a new [`Switch`] wired to the given tunnel transport, location lookup,
+    /// alias directory, upstream DNS resolver, and monotonic clock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: SwitchConfig,
+        transport: Arc<dyn TunnelTransport>,
+        locations: Arc<dyn LocationLookup>,
+        aliases: Arc<dyn AliasDirectory>,
+        upstream_dns: Arc<dyn UpstreamResolver>,
+        clock: Arc<dyn MonotonicClock>,
+        egress_sink: Option<Arc<dyn EgressSink>>,
+    ) -> Result<Self, SwitchError> {
+        config
+            .address_config
+            .validate()
+            .map_err(SwitchError::InvalidConfig)?;
+        let ttl = config.location_cache_ttl_ms;
+        let nonce_gen = NonceGenerator::new(config.worker_id, config.region_id as u32);
+        Ok(Self {
+            config,
+            transport,
+            locations,
+            aliases,
+            upstream_dns,
+            clock,
+            egress_sink,
+            nonce_gen,
+            state: Mutex::new(SwitchState {
+                sandboxes: HashMap::new(),
+                moving_out: HashMap::new(),
+                pending_move_in: HashMap::new(),
+                location_cache: LocationCache::new(ttl),
+                stats: SwitchStats::default(),
+            }),
+        })
+    }
+
+    /// Local bound UDP tunnel address of this switch.
+    pub fn local_tunnel_addr(&self) -> SocketAddr {
+        self.transport.local_addr()
+    }
+
+    /// Worker ID of this switch.
+    pub const fn worker_id(&self) -> WorkerId {
+        self.config.worker_id
+    }
+
+    /// Region ID of this switch.
+    pub const fn region_id(&self) -> u16 {
+        self.config.region_id
+    }
+
+    /// Addressing configuration of this switch.
+    pub const fn address_config(&self) -> &AddressConfig {
+        &self.config.address_config
+    }
+
+    /// Return a point-in-time snapshot of dataplane statistics.
+    pub fn stats(&self) -> SwitchStats {
+        self.state.lock().unwrap().stats
+    }
+
+    /// Number of currently registered local sandboxes.
+    pub fn registered_sandbox_count(&self) -> usize {
+        self.state.lock().unwrap().sandboxes.len()
+    }
+
+    /// Return the currently cached location entry for `job_id`, if fresh.
+    pub fn cached_location(&self, job_id: JobId) -> Option<LocationEntry> {
+        let now = self.clock.now_ms();
+        self.state.lock().unwrap().location_cache.get(job_id, now)
+    }
+
+    // ------------------------------------------------------------------------
+    // Worker-Authoritative Registration & Lifecycle
+    // ------------------------------------------------------------------------
+
+    /// Register a sandbox on this switch (called ONLY by `rvisor-worker`).
+    ///
+    /// Performs zero host netns/veth setup and returns the sandbox's deterministic
+    /// bijective IPv6 address in O(1) time.
+    pub fn register_sandbox(&self, reg: SandboxRegistration) -> Result<Ipv6Addr, SwitchError> {
+        let now = self.clock.now_ms();
+        let ipv6 = self.config.address_config.sandbox_ipv6(reg.job_id);
+        let policy_digest = reg.egress_policy.digest();
+
+        let restored = match reg.imported_state {
+            Some(ImportedSandboxState::SealedToken(token)) => {
+                let state = unseal_sandbox_state(
+                    &token,
+                    reg.job_id,
+                    reg.network_id,
+                    &policy_digest,
+                    &self.config.policy_token_key,
+                )
+                .map_err(SwitchError::InvalidStateToken)?;
+                Some(state)
+            }
+            Some(ImportedSandboxState::WorkerHeld(state)) => {
+                if state.job_id != reg.job_id || state.network_id != reg.network_id {
+                    return Err(SwitchError::InvalidStateToken(
+                        StateTokenError::IdentityMismatch,
+                    ));
+                }
+                if state.policy_digest != policy_digest {
+                    return Err(SwitchError::InvalidStateToken(
+                        StateTokenError::PolicyMismatch,
+                    ));
+                }
+                Some(state)
+            }
+            None => None,
+        };
+
+        let mut policy_engine = SandboxPolicyEngine::new(reg.egress_policy);
+        if let Some(s) = restored {
+            policy_engine.import_state(s, now);
+        }
+
+        let sb = LocalSandbox {
+            job_id: reg.job_id,
+            tenant_id: reg.tenant_id,
+            network_id: reg.network_id,
+            epoch: reg.epoch,
+            ipv6,
+            lease_deadline_ms: reg.lease_deadline_ms,
+            egress_blocks: reg.egress_blocks,
+            dedicated_ingress_ips: reg.dedicated_ingress_ips,
+            policy_engine,
+            tx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
+            rx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
+            gro: GroTable::default(),
+            tcp_dns: TcpDnsTable::new(),
+            nic: reg.nic,
+        };
+
+        let mut st = self.state.lock().unwrap();
+        if st.sandboxes.contains_key(&reg.job_id) {
+            return Err(SwitchError::SandboxAlreadyRegistered(reg.job_id));
+        }
+        st.moving_out.remove(&reg.job_id);
+        st.sandboxes.insert(reg.job_id, sb);
+        Ok(ipv6)
+    }
+
+    /// Unregister a sandbox from this switch, returning its exported learned state.
+    pub fn unregister_sandbox(&self, job_id: JobId) -> Option<ExportedSandboxState> {
+        let now = self.clock.now_ms();
+        let mut st = self.state.lock().unwrap();
+        let sb = st.sandboxes.remove(&job_id)?;
+        Some(
+            sb.policy_engine
+                .export_state(sb.job_id, sb.tenant_id, sb.network_id, now),
+        )
+    }
+
+    /// Update a sandbox's monotonic lease deadline (called by `rvisor-worker` on lease renewal).
+    pub fn update_lease_deadline(
+        &self,
+        job_id: JobId,
+        new_deadline_ms: u64,
+    ) -> Result<(), SwitchError> {
+        let mut st = self.state.lock().unwrap();
+        let sb = st
+            .sandboxes
+            .get_mut(&job_id)
+            .ok_or(SwitchError::SandboxNotFound(job_id))?;
+        sb.lease_deadline_ms = new_deadline_ms;
+        Ok(())
+    }
+
+    /// Export a sandbox's learned DNS allowances and remembered flow verdicts.
+    pub fn export_sandbox_state(&self, job_id: JobId) -> Result<ExportedSandboxState, SwitchError> {
+        let now = self.clock.now_ms();
+        let st = self.state.lock().unwrap();
+        let sb = st
+            .sandboxes
+            .get(&job_id)
+            .ok_or(SwitchError::SandboxNotFound(job_id))?;
+        Ok(sb
+            .policy_engine
+            .export_state(sb.job_id, sb.tenant_id, sb.network_id, now))
+    }
+
+    /// Export and seal a sandbox's learned state into an HMAC-SHA256 authenticated opaque token.
+    pub fn export_sealed_sandbox_state(&self, job_id: JobId) -> Result<Vec<u8>, SwitchError> {
+        let state = self.export_sandbox_state(job_id)?;
+        Ok(seal_sandbox_state(&state, &self.config.policy_token_key))
+    }
+
+    /// Import worker-held exported state into an already registered sandbox.
+    pub fn import_sandbox_state(
+        &self,
+        job_id: JobId,
+        state: ExportedSandboxState,
+    ) -> Result<(), SwitchError> {
+        let now = self.clock.now_ms();
+        let mut st = self.state.lock().unwrap();
+        let sb = st
+            .sandboxes
+            .get_mut(&job_id)
+            .ok_or(SwitchError::SandboxNotFound(job_id))?;
+        if state.job_id != sb.job_id || state.network_id != sb.network_id {
+            return Err(SwitchError::InvalidStateToken(
+                StateTokenError::IdentityMismatch,
+            ));
+        }
+        if state.policy_digest != sb.policy_engine.policy.digest() {
+            return Err(SwitchError::InvalidStateToken(
+                StateTokenError::PolicyMismatch,
+            ));
+        }
+        sb.policy_engine.import_state(state, now);
+        Ok(())
+    }
+
+    /// Verify and import an HMAC-SHA256 sealed policy state token into a registered sandbox.
+    pub fn import_sealed_sandbox_state(
+        &self,
+        job_id: JobId,
+        token: &[u8],
+    ) -> Result<(), SwitchError> {
+        let now = self.clock.now_ms();
+        let mut st = self.state.lock().unwrap();
+        let sb = st
+            .sandboxes
+            .get_mut(&job_id)
+            .ok_or(SwitchError::SandboxNotFound(job_id))?;
+        let unsealed = unseal_sandbox_state(
+            token,
+            sb.job_id,
+            sb.network_id,
+            &sb.policy_engine.policy.digest(),
+            &self.config.policy_token_key,
+        )
+        .map_err(SwitchError::InvalidStateToken)?;
+        sb.policy_engine.import_state(unsealed, now);
+        Ok(())
+    }
+
+    /// Evict all cached location entries for a departed worker immediately.
+    pub fn on_worker_departed(&self, worker_id: WorkerId) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .location_cache
+            .on_worker_departed(worker_id)
+    }
+
+    // ------------------------------------------------------------------------
+    // Live Migration Cutover (Package L4)
+    // ------------------------------------------------------------------------
+
+    /// Source-side live-migration cutover:
+    ///
+    /// 1. Drains unconsumed RX frames from `rx_consumer_idx` onward (never re-sending
+    ///    frames `< rx_consumer_idx` that the freezing source warden already processed).
+    /// 2. Forwards drained frames over the tunnel to `target_addr` stamped with `new_epoch`.
+    /// 3. Exports switch-learned DNS allowances & flow verdicts (plus sealed HMAC token).
+    /// 4. Installs a bounded straggler-forwarding entry for `straggler_grace_ms` so late
+    ///    packets are forwarded to `target_addr` and trigger `Moved` replies to peers/edges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_move_out(
+        &self,
+        job_id: JobId,
+        rx_consumer_idx: u64,
+        target_worker_id: WorkerId,
+        target_addr: SocketAddr,
+        target_region_id: u16,
+        new_epoch: PlacementEpoch,
+    ) -> Result<MoveOutSummary, SwitchError> {
+        let now = self.clock.now_ms();
+
+        // Remove sandbox and extract its unconsumed RX frames + policy state under lock.
+        let (drained, exported_state, network_id) = {
+            let mut st = self.state.lock().unwrap();
+            let current_epoch = st
+                .sandboxes
+                .get(&job_id)
+                .ok_or(SwitchError::SandboxNotFound(job_id))?
+                .epoch;
+            if new_epoch <= current_epoch {
+                return Err(SwitchError::StaleEpoch {
+                    current: current_epoch,
+                    requested: new_epoch,
+                });
+            }
+
+            let mut sb = st.sandboxes.remove(&job_id).unwrap();
+
+            // Flush any pending GRO buckets into the RX ring first so they receive
+            // sequence numbers >= rx_consumer_idx and are not lost.
+            let mut gro_flushed = Vec::new();
+            sb.gro.flush_all(&mut gro_flushed);
+            if !gro_flushed.is_empty() {
+                sb.nic.rx_enqueue_batch(&gro_flushed);
+            }
+
+            let drained = sb.nic.drain_rx_from(rx_consumer_idx);
+            let exported =
+                sb.policy_engine
+                    .export_state(sb.job_id, sb.tenant_id, sb.network_id, now);
+            let net_id = sb.network_id;
+
+            st.moving_out.insert(
+                job_id,
+                MovingOutEntry {
+                    network_id: net_id,
+                    target_worker_id,
+                    target_addr,
+                    target_region_id,
+                    new_epoch,
+                    grace_until_ms: now.saturating_add(self.config.straggler_grace_ms),
+                },
+            );
+            st.location_cache.upsert(
+                LocationEntry {
+                    job_id,
+                    worker_id: target_worker_id,
+                    worker_addr: target_addr,
+                    region_id: target_region_id,
+                    epoch: new_epoch,
+                    network_id: net_id,
+                },
+                now,
+            );
+            st.stats.move_out_drained_frames += drained.len() as u64;
+
+            (drained, exported, net_id)
+        };
+
+        // Forward all drained frames to target switch stamped with `new_epoch`.
+        for frame in &drained {
+            let mut tunnel_flags = TunnelFlags::DATA;
+            if frame.header.flags.contains(NicFrameFlags::CONTROL_ENDPOINT) {
+                tunnel_flags = TunnelFlags::CONTROL_ENDPOINT;
+            } else if frame
+                .header
+                .flags
+                .contains(NicFrameFlags::DEDICATED_INGRESS)
+            {
+                tunnel_flags = TunnelFlags::DEDICATED_INGRESS;
+            }
+
+            let segments = if frame.header.flags.is_gso() || frame.header.gso_mss > 0 {
+                segment_tcp_gso(frame)
+            } else {
+                vec![frame.payload.clone()]
+            };
+
+            for seg in segments {
+                self.send_tunnel_packet(
+                    target_addr,
+                    tunnel_flags,
+                    network_id,
+                    job_id,
+                    target_region_id,
+                    new_epoch,
+                    &seg,
+                )?;
+            }
+        }
+
+        let sealed_state_token = seal_sandbox_state(&exported_state, &self.config.policy_token_key);
+
+        Ok(MoveOutSummary {
+            drained_frames: drained.len(),
+            exported_state,
+            sealed_state_token,
+        })
+    }
+
+    /// Target-side cutover preparation: starts buffering inbound frames for
+    /// `(job_id, expected_epoch)` before the target warden attaches.
+    pub fn prepare_move_in(
+        &self,
+        job_id: JobId,
+        expected_epoch: PlacementEpoch,
+        network_id: u64,
+        authorized_source: Option<SocketAddr>,
+    ) -> Result<(), SwitchError> {
+        let mut st = self.state.lock().unwrap();
+        if st.sandboxes.contains_key(&job_id) {
+            return Err(SwitchError::SandboxAlreadyRegistered(job_id));
+        }
+        st.pending_move_in.insert(
+            job_id,
+            PendingMoveIn {
+                expected_epoch,
+                network_id,
+                authorized_source,
+                buffered: VecDeque::new(),
+                cap: self.config.target_move_buffer_cap,
+            },
+        );
+        Ok(())
+    }
+
+    /// Target-side cutover attach: registers the moved sandbox atomically and
+    /// delivers all buffered frames in exact arrival order with zero double delivery.
+    pub fn attach_moved_sandbox(
+        &self,
+        reg: SandboxRegistration,
+    ) -> Result<MoveInSummary, SwitchError> {
+        let job_id = reg.job_id;
+        let now = self.clock.now_ms();
+        let ipv6 = self.config.address_config.sandbox_ipv6(job_id);
+        let policy_digest = reg.egress_policy.digest();
+
+        // Validate imported state before mutating pending buffer.
+        let restored = match reg.imported_state {
+            Some(ImportedSandboxState::SealedToken(token)) => {
+                let state = unseal_sandbox_state(
+                    &token,
+                    job_id,
+                    reg.network_id,
+                    &policy_digest,
+                    &self.config.policy_token_key,
+                )
+                .map_err(SwitchError::InvalidStateToken)?;
+                Some(state)
+            }
+            Some(ImportedSandboxState::WorkerHeld(state)) => {
+                if state.job_id != job_id || state.network_id != reg.network_id {
+                    return Err(SwitchError::InvalidStateToken(
+                        StateTokenError::IdentityMismatch,
+                    ));
+                }
+                if state.policy_digest != policy_digest {
+                    return Err(SwitchError::InvalidStateToken(
+                        StateTokenError::PolicyMismatch,
+                    ));
+                }
+                Some(state)
+            }
+            None => None,
+        };
+
+        let mut policy_engine = SandboxPolicyEngine::new(reg.egress_policy);
+        if let Some(s) = restored {
+            policy_engine.import_state(s, now);
+        }
+
+        let mut st = self.state.lock().unwrap();
+        let pending = st
+            .pending_move_in
+            .get(&job_id)
+            .ok_or(SwitchError::MoveInNotPrepared(job_id))?;
+        if pending.expected_epoch != reg.epoch {
+            return Err(SwitchError::MoveInMismatch(
+                "registration epoch does not match prepared move-in epoch",
+            ));
+        }
+        if pending.network_id != reg.network_id {
+            return Err(SwitchError::MoveInMismatch(
+                "registration network_id does not match prepared move-in network_id",
+            ));
+        }
+
+        let pending = st.pending_move_in.remove(&job_id).unwrap();
+        let buffered_vec: Vec<NicFrame> = pending.buffered.into_iter().collect();
+
+        let delivered = if now < reg.lease_deadline_ms && !buffered_vec.is_empty() {
+            reg.nic.rx_enqueue_batch(&buffered_vec)
+        } else {
+            if now >= reg.lease_deadline_ms {
+                st.stats.lease_fenced_drops += buffered_vec.len() as u64;
+            }
+            0
+        };
+        st.stats.move_in_delivered_frames += delivered as u64;
+
+        let sb = LocalSandbox {
+            job_id,
+            tenant_id: reg.tenant_id,
+            network_id: reg.network_id,
+            epoch: reg.epoch,
+            ipv6,
+            lease_deadline_ms: reg.lease_deadline_ms,
+            egress_blocks: reg.egress_blocks,
+            dedicated_ingress_ips: reg.dedicated_ingress_ips,
+            policy_engine,
+            tx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
+            rx_limiter: SandboxRateLimiter::new(reg.rate_limits, now),
+            gro: GroTable::default(),
+            tcp_dns: TcpDnsTable::new(),
+            nic: reg.nic,
+        };
+        st.sandboxes.insert(job_id, sb);
+
+        Ok(MoveInSummary {
+            sandbox_ipv6: ipv6,
+            delivered_buffered_frames: delivered,
+        })
+    }
+
+    // ------------------------------------------------------------------------
+    // Dataplane Poll & Forwarding Loops
+    // ------------------------------------------------------------------------
+
+    /// Poll all registered sandboxes' TX rings AND the inbound UDP tunnel once.
+    ///
+    /// Returns the total number of frames and datagrams processed.
+    pub fn poll_once(&self) -> usize {
+        let tx = self.poll_sandbox_tx();
+        let rx = self.poll_tunnel_rx();
+        tx + rx
+    }
+
+    /// Run the switch dataplane loop until `stop` becomes `true`.
+    pub fn run_until(&self, stop: &AtomicBool, idle_sleep: Duration) {
+        while !stop.load(Ordering::Relaxed) {
+            if self.poll_once() == 0 && !idle_sleep.is_zero() {
+                std::thread::sleep(idle_sleep);
+            }
+        }
+    }
+
+    /// Drain and process TX batches from all registered local sandboxes.
+    pub fn poll_sandbox_tx(&self) -> usize {
+        let now = self.clock.now_ms();
+        let tx_batch_size = self.config.tx_batch_size;
+
+        // Collect (job_id, nic) handles to drain without holding the switch lock
+        // across NIC ring operations, or drain directly while checking inline lease deadline.
+        let mut drained_batches: Vec<(JobId, Vec<NicFrame>)> = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            // Garbage-collect expired straggler entries periodically.
+            st.moving_out.retain(|_, m| now < m.grace_until_ms);
+
+            let mut fenced_drops = 0u64;
+            for (&id, sb) in &st.sandboxes {
+                let mut batch = Vec::new();
+                let n = sb.nic.tx_dequeue_batch(&mut batch, tx_batch_size);
+                if n == 0 {
+                    continue;
+                }
+                // Inline monotonic lease-deadline check per batch!
+                if now >= sb.lease_deadline_ms {
+                    fenced_drops += n as u64;
+                    continue;
+                }
+                drained_batches.push((id, batch));
+            }
+            st.stats.lease_fenced_drops += fenced_drops;
+        }
+
+        let mut processed = 0usize;
+        for (src_id, batch) in drained_batches {
+            for frame in batch {
+                processed += 1;
+                self.process_sandbox_tx_frame(src_id, frame, now);
+            }
+        }
+        processed
+    }
+
+    fn process_sandbox_tx_frame(&self, src_id: JobId, frame: NicFrame, now: u64) {
+        let is_gso = frame.header.flags.is_gso() || frame.header.gso_mss > 0;
+        let Some(parsed) = parse_ip_packet_with_gso(&frame.payload, is_gso) else {
+            return;
+        };
+
+        // 1. Control-endpoint prefix is NEVER reachable from any sandbox.
+        if let IpAddr::V6(dst_v6) = parsed.dst_ip
+            && self.config.address_config.is_control_ipv6(dst_v6)
+        {
+            self.state.lock().unwrap().stats.control_prefix_drops += 1;
+            return;
+        }
+
+        // Check TX rate limit and grab sender metadata under lock.
+        let (src_tenant, src_network, src_ipv6) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(sb) = st.sandboxes.get_mut(&src_id) else {
+                return;
+            };
+            if now >= sb.lease_deadline_ms {
+                st.stats.lease_fenced_drops += 1;
+                return;
+            }
+            if !sb.tx_limiter.allow(frame.payload.len() as u64, 1, now) {
+                st.stats.rate_limited_drops += 1;
+                return;
+            }
+            (sb.tenant_id, sb.network_id, sb.ipv6)
+        };
+
+        // 2. DNS proxy interception (UDP/53 & TCP/53 to configured switch DNS IP).
+        if self.config.address_config.is_dns_proxy_ip(parsed.dst_ip) {
+            match parsed.transport {
+                TransportMeta::Udp {
+                    src_port,
+                    dst_port: 53,
+                    payload_offset,
+                    payload_len,
+                } => {
+                    self.handle_udp_dns_query(
+                        src_id,
+                        src_tenant,
+                        src_network,
+                        parsed.dst_ip,
+                        parsed.src_ip,
+                        src_port,
+                        &frame.payload[payload_offset..payload_offset + payload_len],
+                        now,
+                    );
+                    return;
+                }
+                TransportMeta::Tcp { dst_port: 53, .. } => {
+                    self.handle_tcp_dns_packet(
+                        src_id,
+                        src_tenant,
+                        src_network,
+                        &parsed,
+                        &frame.payload,
+                        now,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Internal sandbox-to-sandbox IPv6 forwarding (`private_prefix`).
+        if let IpAddr::V6(dst_v6) = parsed.dst_ip
+            && let Some(dst_id) = self.config.address_config.decode_sandbox_ipv6(dst_v6)
+        {
+            // Prevent a compromised warden from spoofing another sandbox's private IPv6 source.
+            if parsed.src_ip != IpAddr::V6(src_ipv6) {
+                self.state.lock().unwrap().stats.spoofed_egress_drops += 1;
+                return;
+            }
+            self.forward_sandbox_to_sandbox(src_id, src_network, dst_id, frame, now);
+            return;
+        }
+
+        // 4. External egress (IPv4 or non-private IPv6): validate source block + policy!
+        self.handle_external_egress(src_id, src_network, &parsed, frame, now);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_udp_dns_query(
+        &self,
+        src_id: JobId,
+        tenant_id: TenantId,
+        network_id: u64,
+        dns_server_ip: IpAddr,
+        client_ip: IpAddr,
+        client_port: u16,
+        query_wire: &[u8],
+        now: u64,
+    ) {
+        let policy = {
+            let st = self.state.lock().unwrap();
+            let Some(sb) = st.sandboxes.get(&src_id) else {
+                return;
+            };
+            sb.policy_engine.policy.clone()
+        };
+
+        let proxy = DnsProxy {
+            address_config: &self.config.address_config,
+            aliases: self.aliases.as_ref(),
+            upstream: self.upstream_dns.as_ref(),
+        };
+
+        let outcome = proxy.handle_query(query_wire, tenant_id, network_id, &policy, now, |id| {
+            self.resolve_sandbox_network(id, now)
+        });
+
+        let reply_pkt = build_udp_dns_reply(
+            dns_server_ip,
+            client_ip,
+            client_port,
+            &outcome.response_wire,
+        );
+
+        let mut st = self.state.lock().unwrap();
+        st.stats.dns_queries_handled += 1;
+        let Some(sb) = st.sandboxes.get_mut(&src_id) else {
+            return;
+        };
+        for allowance in outcome.learned_allowances {
+            sb.policy_engine.record_learned_allowance(
+                allowance.dst_ip,
+                &allowance.domain,
+                allowance.expires_at_ms,
+            );
+        }
+        if let Some(pkt) = reply_pkt {
+            if now < sb.lease_deadline_ms {
+                let _ = sb.nic.rx_enqueue(NicFrame::new_ip(pkt));
+            } else {
+                st.stats.lease_fenced_drops += 1;
+            }
+        }
+    }
+
+    fn handle_tcp_dns_packet(
+        &self,
+        src_id: JobId,
+        tenant_id: TenantId,
+        network_id: u64,
+        parsed: &crate::address::ParsedIpPacket,
+        raw_pkt: &[u8],
+        now: u64,
+    ) {
+        let policy = {
+            let st = self.state.lock().unwrap();
+            let Some(sb) = st.sandboxes.get(&src_id) else {
+                return;
+            };
+            sb.policy_engine.policy.clone()
+        };
+
+        let proxy = DnsProxy {
+            address_config: &self.config.address_config,
+            aliases: self.aliases.as_ref(),
+            upstream: self.upstream_dns.as_ref(),
+        };
+
+        // Temporarily take tcp_dns table so `resolve_sandbox_network` can query switch state without deadlocking.
+        let mut tcp_dns = {
+            let mut st = self.state.lock().unwrap();
+            let Some(sb) = st.sandboxes.get_mut(&src_id) else {
+                return;
+            };
+            std::mem::take(&mut sb.tcp_dns)
+        };
+
+        let (replies, learned) = tcp_dns.handle_tcp_packet(
+            parsed,
+            raw_pkt,
+            &proxy,
+            tenant_id,
+            network_id,
+            &policy,
+            now,
+            |id| self.resolve_sandbox_network(id, now),
+        );
+
+        let mut st = self.state.lock().unwrap();
+        if !replies.is_empty() {
+            st.stats.dns_queries_handled += 1;
+        }
+        let Some(sb) = st.sandboxes.get_mut(&src_id) else {
+            return;
+        };
+        sb.tcp_dns = tcp_dns;
+        for allowance in learned {
+            sb.policy_engine.record_learned_allowance(
+                allowance.dst_ip,
+                &allowance.domain,
+                allowance.expires_at_ms,
+            );
+        }
+        if now < sb.lease_deadline_ms {
+            for pkt in replies {
+                let _ = sb.nic.rx_enqueue(NicFrame::new_ip(pkt));
+            }
+        } else if !replies.is_empty() {
+            st.stats.lease_fenced_drops += replies.len() as u64;
+        }
+    }
+
+    fn resolve_sandbox_network(&self, id: JobId, now: u64) -> Option<u64> {
+        {
+            let st = self.state.lock().unwrap();
+            if let Some(sb) = st.sandboxes.get(&id) {
+                return Some(sb.network_id);
+            }
+            if let Some(m) = st.moving_out.get(&id) {
+                return Some(m.network_id);
+            }
+            if let Some(cached) = st.location_cache.get(id, now) {
+                return Some(cached.network_id);
+            }
+        }
+        if let Some(loc) = self.locations.lookup(id) {
+            self.state.lock().unwrap().location_cache.upsert(loc, now);
+            return Some(loc.network_id);
+        }
+        None
+    }
+
+    fn forward_sandbox_to_sandbox(
+        &self,
+        src_id: JobId,
+        src_network: u64,
+        dst_id: JobId,
+        frame: NicFrame,
+        now: u64,
+    ) {
+        enum RouteDecision {
+            LocalDeliver(Arc<dyn NicPort>),
+            TunnelTo {
+                worker_addr: SocketAddr,
+                region_id: u16,
+                epoch: PlacementEpoch,
+            },
+            DropSilent,
+        }
+
+        let decision = {
+            let mut st = self.state.lock().unwrap();
+            let src_allows_peer = |peer_net: u64, st: &SwitchState| -> bool {
+                if src_network == peer_net {
+                    return true;
+                }
+                st.sandboxes
+                    .get(&src_id)
+                    .is_some_and(|s| s.policy_engine.policy.allows_cross_network(peer_net))
+            };
+
+            // Fast path: destination is a local sandbox on this worker!
+            if st.sandboxes.contains_key(&dst_id) {
+                let (dst_net, dst_deadline, dst_nic) = {
+                    let dst = &st.sandboxes[&dst_id];
+                    (dst.network_id, dst.lease_deadline_ms, Arc::clone(&dst.nic))
+                };
+                if !src_allows_peer(dst_net, &st) {
+                    st.stats.cross_tenant_drops += 1;
+                    RouteDecision::DropSilent
+                } else if now >= dst_deadline {
+                    st.stats.lease_fenced_drops += 1;
+                    RouteDecision::DropSilent
+                } else {
+                    let dst = st.sandboxes.get_mut(&dst_id).unwrap();
+                    if !dst.rx_limiter.allow(frame.payload.len() as u64, 1, now) {
+                        st.stats.rate_limited_drops += 1;
+                        RouteDecision::DropSilent
+                    } else {
+                        st.stats.local_forwarded_frames += 1;
+                        RouteDecision::LocalDeliver(dst_nic)
+                    }
+                }
+            } else if let Some(moving) = st.moving_out.get(&dst_id)
+                && now < moving.grace_until_ms
+            {
+                let (m_net, addr, reg, ep) = (
+                    moving.network_id,
+                    moving.target_addr,
+                    moving.target_region_id,
+                    moving.new_epoch,
+                );
+                if !src_allows_peer(m_net, &st) {
+                    st.stats.cross_tenant_drops += 1;
+                    RouteDecision::DropSilent
+                } else {
+                    st.stats.move_out_stragglers_forwarded += 1;
+                    RouteDecision::TunnelTo {
+                        worker_addr: addr,
+                        region_id: reg,
+                        epoch: ep,
+                    }
+                }
+            } else if let Some(cached) = st.location_cache.get(dst_id, now) {
+                if !src_allows_peer(cached.network_id, &st) {
+                    st.stats.cross_tenant_drops += 1;
+                    RouteDecision::DropSilent
+                } else {
+                    RouteDecision::TunnelTo {
+                        worker_addr: cached.worker_addr,
+                        region_id: cached.region_id,
+                        epoch: cached.epoch,
+                    }
+                }
+            } else {
+                // Drop lock to query LocationLookup
+                drop(st);
+                let Some(loc) = self.locations.lookup(dst_id) else {
+                    return;
+                };
+                let mut st = self.state.lock().unwrap();
+                st.location_cache.upsert(loc, now);
+                let allowed = src_network == loc.network_id
+                    || st.sandboxes.get(&src_id).is_some_and(|s| {
+                        s.policy_engine.policy.allows_cross_network(loc.network_id)
+                    });
+                if !allowed {
+                    st.stats.cross_tenant_drops += 1;
+                    RouteDecision::DropSilent
+                } else {
+                    RouteDecision::TunnelTo {
+                        worker_addr: loc.worker_addr,
+                        region_id: loc.region_id,
+                        epoch: loc.epoch,
+                    }
+                }
+            }
+        };
+
+        match decision {
+            RouteDecision::LocalDeliver(dst_nic) => {
+                // Same-worker fast path preserves 64 KiB GSO frames without segmenting!
+                let mut forwarded = frame;
+                forwarded.header.flags = forwarded
+                    .header
+                    .flags
+                    .union(NicFrameFlags::CSUM_RX_VERIFIED);
+                let _ = dst_nic.rx_enqueue(forwarded);
+            }
+            RouteDecision::TunnelTo {
+                worker_addr,
+                region_id,
+                epoch,
+            } => {
+                // Inner TCP GSO segmentation before UDP tunnel encapsulation!
+                let segments = segment_tcp_gso(&frame);
+                if segments.len() > 1 {
+                    self.state.lock().unwrap().stats.gso_segments_emitted += segments.len() as u64;
+                }
+                for seg in segments {
+                    let _ = self.send_tunnel_packet(
+                        worker_addr,
+                        TunnelFlags::DATA,
+                        src_network,
+                        dst_id,
+                        region_id,
+                        epoch,
+                        &seg,
+                    );
+                }
+            }
+            RouteDecision::DropSilent => {}
+        }
+    }
+
+    fn handle_external_egress(
+        &self,
+        src_id: JobId,
+        src_network: u64,
+        parsed: &crate::address::ParsedIpPacket,
+        frame: NicFrame,
+        now: u64,
+    ) {
+        // Validate worker-registered public source IP/port & evaluate egress policy.
+        let (target_region_id, sandbox_epoch, packets_to_send) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(sb) = st.sandboxes.get_mut(&src_id) else {
+                return;
+            };
+
+            let target_region = match validate_egress_source(
+                parsed,
+                &sb.egress_blocks,
+                &sb.dedicated_ingress_ips,
+            ) {
+                Ok(region) => region,
+                Err(_) => {
+                    st.stats.spoofed_egress_drops += 1;
+                    return;
+                }
+            };
+
+            let epoch = sb.epoch;
+            let decision = sb
+                .policy_engine
+                .evaluate_egress(parsed, frame.payload.clone(), now);
+            match decision {
+                EgressDecision::Allow(pkts) => (target_region, epoch, pkts),
+                EgressDecision::Hold => return,
+                EgressDecision::Deny(_) => {
+                    st.stats.egress_policy_drops += 1;
+                    return;
+                }
+            }
+        };
+
+        let edge_addr = self
+            .config
+            .edge_addrs
+            .get(&target_region_id)
+            .copied()
+            .or(self.config.default_edge_addr);
+
+        let is_gso = frame.header.flags.is_gso() || frame.header.gso_mss > 0;
+        for pkt in packets_to_send {
+            let segments = if is_gso {
+                let gso_frame = NicFrame {
+                    header: frame.header,
+                    payload: pkt,
+                };
+                let segs = segment_tcp_gso(&gso_frame);
+                if segs.len() > 1 {
+                    self.state.lock().unwrap().stats.gso_segments_emitted += segs.len() as u64;
+                }
+                segs
+            } else {
+                vec![pkt]
+            };
+
+            for seg in segments {
+                if let Some(edge) = edge_addr {
+                    let _ = self.send_tunnel_packet(
+                        edge,
+                        TunnelFlags::EGRESS_OUTBOUND,
+                        src_network,
+                        src_id,
+                        target_region_id,
+                        sandbox_epoch,
+                        &seg,
+                    );
+                }
+                if let Some(sink) = &self.egress_sink {
+                    sink.on_egress(EgressPacket {
+                        job_id: src_id,
+                        target_region_id,
+                        payload: seg,
+                    });
+                }
+                self.state.lock().unwrap().stats.egress_forwarded_datagrams += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Tunnel RX Path (Peer Switch / Edge -> Switch)
+    // ------------------------------------------------------------------------
+
+    /// Poll the inbound UDP tunnel socket, authenticate/decrypt packets, enforce
+    /// destination cross-tenant & epoch & lease checks, handle `Moved` control
+    /// frames, buffer move-in traffic, forward stragglers, and coalesce TCP RX via GRO.
+    pub fn poll_tunnel_rx(&self) -> usize {
+        let now = self.clock.now_ms();
+        let mut buf = vec![0u8; 65_536];
+        let mut received = 0usize;
+        let mut gro_touched: Vec<JobId> = Vec::new();
+
+        for _ in 0..self.config.rx_batch_size {
+            let Ok(Some((len, peer_addr))) = self.transport.try_recv_from(&mut buf) else {
+                break;
+            };
+            received += 1;
+            self.process_tunnel_datagram(&buf[..len], peer_addr, now, &mut gro_touched);
+        }
+
+        // Flush GRO buckets at end of RX batch so coalescing adds zero idle latency!
+        if !gro_touched.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            for id in gro_touched {
+                let mut flushed = Vec::new();
+                let delivered_nic = if let Some(sb) = st.sandboxes.get_mut(&id) {
+                    sb.gro.flush_all(&mut flushed);
+                    if flushed.is_empty() {
+                        None
+                    } else if now >= sb.lease_deadline_ms {
+                        st.stats.lease_fenced_drops += flushed.len() as u64;
+                        None
+                    } else {
+                        Some(Arc::clone(&sb.nic))
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(nic) = delivered_nic {
+                    let count = nic.rx_enqueue_batch(&flushed);
+                    st.stats.gro_frames_delivered += count as u64;
+                }
+            }
+        }
+
+        received
+    }
+
+    fn process_tunnel_datagram(
+        &self,
+        datagram: &[u8],
+        peer_addr: SocketAddr,
+        now: u64,
+        gro_touched: &mut Vec<JobId>,
+    ) {
+        let (header, payload) = match decode_tunnel_datagram(
+            datagram,
+            self.config.region_id,
+            &self.config.tunnel_crypto,
+        ) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                self.state.lock().unwrap().stats.crypto_auth_drops += 1;
+                return;
+            }
+        };
+
+        self.state.lock().unwrap().stats.tunnel_rx_datagrams += 1;
+
+        // 1. `MOVED_CONTROL` reply updating peer location cache.
+        if header.flags.contains(TunnelFlags::MOVED_CONTROL) {
+            if let Ok(moved) = MovedControlPayload::decode(&payload) {
+                let mut st = self.state.lock().unwrap();
+                st.stats.moved_control_received += 1;
+                st.location_cache.apply_moved(
+                    moved.job_id,
+                    moved.new_worker_id,
+                    moved.new_worker_addr,
+                    moved.new_region_id,
+                    moved.new_epoch,
+                    now,
+                );
+            }
+            return;
+        }
+
+        let dst_id = header.dst_job_id;
+        let is_control = header.flags.contains(TunnelFlags::CONTROL_ENDPOINT);
+        let is_dedicated_ingress = header.flags.contains(TunnelFlags::DEDICATED_INGRESS);
+        let is_egress_return = header.flags.contains(TunnelFlags::EGRESS_RETURN);
+
+        // 2. Control-endpoint traffic is accepted ONLY from authenticated edges
+        // (or from the authorized migrating source switch into a PendingMoveIn slot).
+        if is_control && !self.config.authenticated_edges.contains(&peer_addr) {
+            let authorized_migrating_source = {
+                let st = self.state.lock().unwrap();
+                st.pending_move_in
+                    .get(&dst_id)
+                    .is_some_and(|p| p.authorized_source == Some(peer_addr))
+            };
+            if !authorized_migrating_source {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .stats
+                    .unauthenticated_control_drops += 1;
+                return;
+            }
+        }
+
+        // Determine action under switch lock.
+        enum RxAction {
+            Handled,
+            ForwardStraggler {
+                target_addr: SocketAddr,
+                target_worker_id: WorkerId,
+                target_region_id: u16,
+                new_epoch: PlacementEpoch,
+                network_id: u64,
+                payload: Vec<u8>,
+            },
+        }
+
+        let action = {
+            let mut st = self.state.lock().unwrap();
+
+            // Case A: Local registered destination sandbox.
+            if let Some(sb) = st.sandboxes.get_mut(&dst_id) {
+                // Monotonic placement epoch check.
+                if header.epoch < sb.epoch {
+                    st.stats.stale_epoch_drops += 1;
+                    RxAction::Handled
+                } else if !is_control
+                    && !is_dedicated_ingress
+                    && !is_egress_return
+                    && header.src_network_id != sb.network_id
+                    && !sb
+                        .policy_engine
+                        .policy
+                        .allows_cross_network(header.src_network_id)
+                {
+                    // Destination switch ALWAYS re-validates src_network_id == dst.network_id!
+                    st.stats.cross_tenant_drops += 1;
+                    RxAction::Handled
+                } else if now >= sb.lease_deadline_ms {
+                    // Inline monotonic lease fence!
+                    st.stats.lease_fenced_drops += 1;
+                    RxAction::Handled
+                } else if !sb.rx_limiter.allow(payload.len() as u64, 1, now) {
+                    st.stats.rate_limited_drops += 1;
+                    RxAction::Handled
+                } else if is_control {
+                    let _ = sb.nic.rx_enqueue(NicFrame::new_control(payload));
+                    st.stats.control_endpoint_delivered += 1;
+                    RxAction::Handled
+                } else {
+                    let extra_flags = if is_dedicated_ingress {
+                        NicFrameFlags::DEDICATED_INGRESS
+                    } else {
+                        NicFrameFlags::NORMAL
+                    };
+                    let mut ready = Vec::new();
+                    sb.gro.push(payload, extra_flags, &mut ready);
+                    let delivered = if !ready.is_empty() {
+                        sb.nic.rx_enqueue_batch(&ready)
+                    } else {
+                        0
+                    };
+                    let has_pending_gro = sb.gro.pending_flows() > 0;
+                    st.stats.gro_frames_delivered += delivered as u64;
+                    if has_pending_gro && !gro_touched.contains(&dst_id) {
+                        gro_touched.push(dst_id);
+                    }
+                    RxAction::Handled
+                }
+            }
+            // Case B: Target switch buffering frames during L4 move-in before attach.
+            else if let Some(pending) = st.pending_move_in.get_mut(&dst_id) {
+                if header.epoch < pending.expected_epoch {
+                    st.stats.stale_epoch_drops += 1;
+                } else if !is_control
+                    && !is_dedicated_ingress
+                    && !is_egress_return
+                    && header.src_network_id != pending.network_id
+                {
+                    st.stats.cross_tenant_drops += 1;
+                } else if pending.buffered.len() < pending.cap {
+                    let frame_flags = if is_control {
+                        NicFrameFlags::CONTROL_ENDPOINT
+                    } else if is_dedicated_ingress {
+                        NicFrameFlags::DEDICATED_INGRESS
+                    } else {
+                        NicFrameFlags::NORMAL
+                    };
+                    let frame = NicFrame {
+                        header: VirtNicFrameHeader::new(frame_flags, payload.len() as u32, 0),
+                        payload,
+                    };
+                    pending.buffered.push_back(frame);
+                    st.stats.move_in_buffered_frames += 1;
+                }
+                RxAction::Handled
+            }
+            // Case C: Source switch straggler forwarding during bounded grace period (L4).
+            else if let Some(moving) = st.moving_out.get(&dst_id)
+                && now < moving.grace_until_ms
+            {
+                if !is_control
+                    && !is_dedicated_ingress
+                    && !is_egress_return
+                    && header.src_network_id != moving.network_id
+                {
+                    st.stats.cross_tenant_drops += 1;
+                    RxAction::Handled
+                } else {
+                    let act = RxAction::ForwardStraggler {
+                        target_addr: moving.target_addr,
+                        target_worker_id: moving.target_worker_id,
+                        target_region_id: moving.target_region_id,
+                        new_epoch: moving.new_epoch,
+                        network_id: moving.network_id,
+                        payload,
+                    };
+                    st.stats.move_out_stragglers_forwarded += 1;
+                    act
+                }
+            } else {
+                // Unknown sandbox: drop silently (no existence oracle).
+                RxAction::Handled
+            }
+        };
+
+        if let RxAction::ForwardStraggler {
+            target_addr,
+            target_worker_id,
+            target_region_id,
+            new_epoch,
+            network_id,
+            payload,
+        } = action
+        {
+            let fwd_flags = if is_control {
+                TunnelFlags::CONTROL_ENDPOINT
+            } else if is_dedicated_ingress {
+                TunnelFlags::DEDICATED_INGRESS
+            } else if is_egress_return {
+                TunnelFlags::EGRESS_RETURN
+            } else {
+                TunnelFlags::DATA
+            };
+
+            let _ = self.send_tunnel_packet(
+                target_addr,
+                fwd_flags,
+                network_id,
+                dst_id,
+                target_region_id,
+                new_epoch,
+                &payload,
+            );
+
+            // Notify peer/edge with `Moved` control frame so its cache advances!
+            let moved = MovedControlPayload {
+                job_id: dst_id,
+                new_worker_id: target_worker_id,
+                new_worker_addr: target_addr,
+                new_region_id: target_region_id,
+                new_epoch,
+            };
+            let moved_bytes = moved.encode();
+            if self
+                .send_tunnel_packet(
+                    peer_addr,
+                    TunnelFlags::MOVED_CONTROL,
+                    network_id,
+                    dst_id,
+                    header.src_region_id,
+                    new_epoch,
+                    &moved_bytes,
+                )
+                .is_ok()
+            {
+                self.state.lock().unwrap().stats.moved_control_sent += 1;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_tunnel_packet(
+        &self,
+        dst_addr: SocketAddr,
+        flags: TunnelFlags,
+        src_network_id: u64,
+        dst_job_id: JobId,
+        dst_region_id: u16,
+        epoch: PlacementEpoch,
+        payload: &[u8],
+    ) -> Result<(), SwitchError> {
+        let hdr = TunnelHeader {
+            version: TUNNEL_PROTOCOL_VERSION,
+            flags,
+            src_network_id,
+            dst_job_id,
+            src_region_id: self.config.region_id,
+            dst_region_id,
+            epoch,
+            nonce: [0u8; 12],
+            payload_len: payload.len() as u32,
+        };
+        let wire =
+            encode_tunnel_datagram(hdr, payload, &self.config.tunnel_crypto, &self.nonce_gen)
+                .map_err(SwitchError::Tunnel)?;
+        self.transport
+            .send_to(dst_addr, &wire)
+            .map_err(SwitchError::Tunnel)?;
+        self.state.lock().unwrap().stats.tunnel_tx_datagrams += 1;
+        Ok(())
+    }
+}

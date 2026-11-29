@@ -5,7 +5,9 @@ use crate::ids::{
     Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, WorkerId,
 };
 use crate::records::ExitRecord;
-use crate::{FRAME_MAGIC, PROTOCOL_VERSION, WireError, is_supported_version};
+use crate::{
+    FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
+};
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -44,10 +46,17 @@ impl FrameHeader {
         if !is_supported_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
+        let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if payload_len > MAX_FRAME_PAYLOAD_LEN {
+            return Err(WireError::FrameTooLarge {
+                len: payload_len,
+                max: MAX_FRAME_PAYLOAD_LEN,
+            });
+        }
         Ok(Self {
             version,
             msg_type: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
-            payload_len: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            payload_len,
             correlation_id: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
         })
     }
@@ -74,12 +83,18 @@ pub struct HostProbe {
     pub gpu_count: u16,
     pub kernel_major: u16,
     pub kernel_minor: u16,
+    /// Host page size in bytes (only 4096-byte hosts are eligible for placement).
+    pub page_size_bytes: u32,
+    /// Guest-usable virtual address width in bits (48 on arm64, 47 on x86-64).
+    pub user_va_bits: u8,
     pub warden_build_digest: Digest,
 }
 
 /// Worker join request (control plane answers in one round trip with [`JoinResponse`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinRequest {
+    pub min_protocol_version: u16,
+    pub max_protocol_version: u16,
     pub identity: String,
     pub listen_addr: String,
     pub probe: HostProbe,
@@ -90,6 +105,7 @@ pub struct JoinRequest {
 /// Leases are monotonic durations, never wall-clock timestamps.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinResponse {
+    pub negotiated_protocol_version: u16,
     pub worker_id: WorkerId,
     pub lease_term: LeaseTerm,
     pub lease_duration_ms: u64,
@@ -109,10 +125,11 @@ pub enum SpawnMode {
 /// Source image or snapshot for a `spawn` item.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SpawnSource {
-    /// Restore or clone from a snapshot manifest index blob.
-    Manifest(BlobId),
-    /// Cold-boot from a spec index blob and image blob (used in G1 and template builds).
-    ColdBoot { spec: BlobId, image: BlobId },
+    /// Restore or clone from a snapshot manifest index blob, plus an optional spec index blob
+    /// (`BlobId::ZERO` when none).
+    Manifest { manifest: BlobId, spec: BlobId },
+    /// Cold-boot from a spec index blob (the spec itself names the image blob; used in G1 and template builds).
+    ColdBoot { spec: BlobId },
 }
 
 /// Resource limits for a spawned job.
@@ -131,7 +148,6 @@ pub struct SpawnItem {
     pub epoch: PlacementEpoch,
     pub source: SpawnSource,
     pub mode: SpawnMode,
-    pub spec_digest: Digest,
     pub limits: JobLimits,
     pub deadline_unix_ms: u64,
 }
@@ -198,7 +214,7 @@ pub struct SpawnReadyEvent {
 
 /// Cancel a previously placed `(request_id, attempt)` on a worker.
 ///
-/// Leaves a tombstone on the worker until the request deadline so a delayed
+/// Leaves a tombstone on the worker until `deadline_unix_ms` so a delayed
 /// `spawn` for the same `(request_id, attempt)` is refused.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CancelRequest {
@@ -206,6 +222,8 @@ pub struct CancelRequest {
     pub lease_term: LeaseTerm,
     pub request_id: RequestId,
     pub attempt: Attempt,
+    /// Tombstone expiration timestamp (matching the original create/resume request deadline).
+    pub deadline_unix_ms: u64,
 }
 
 /// Outcome of [`CancelRequest`].
@@ -294,7 +312,11 @@ pub enum WorkerMessage {
     DrainRequest(DrainRequest),
     DrainResponse(DrainResponse),
     ExitReport(ExitReport),
-    ExitAck { job_id: JobId },
+    ExitAck {
+        job_id: JobId,
+        attempt: Attempt,
+        epoch: PlacementEpoch,
+    },
 }
 
 impl WorkerMessage {
@@ -312,11 +334,25 @@ impl WorkerMessage {
     const MSG_EXIT_REPORT: u16 = 12;
     const MSG_EXIT_ACK: u16 = 13;
 
-    /// Encode this message with a versioned [`FrameHeader`] into a byte vector.
+    /// Encode this message with a versioned [`FrameHeader`] at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
+        self.encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
+    }
+
+    /// Encode this message with an explicit supported wire protocol `version`.
+    pub fn encode_frame_with_version(
+        &self,
+        version: u16,
+        correlation_id: u64,
+    ) -> Result<Vec<u8>, WireError> {
+        if !is_supported_version(version) {
+            return Err(WireError::UnsupportedVersion(version));
+        }
         let mut payload = Vec::new();
         let msg_type = match self {
             Self::JoinRequest(m) => {
+                put_u16(&mut payload, m.min_protocol_version);
+                put_u16(&mut payload, m.max_protocol_version);
                 put_str(&mut payload, &m.identity)?;
                 put_str(&mut payload, &m.listen_addr)?;
                 payload.push(m.probe.arch as u8);
@@ -329,10 +365,13 @@ impl WorkerMessage {
                 put_u16(&mut payload, m.probe.gpu_count);
                 put_u16(&mut payload, m.probe.kernel_major);
                 put_u16(&mut payload, m.probe.kernel_minor);
+                put_u32(&mut payload, m.probe.page_size_bytes);
+                payload.push(m.probe.user_va_bits);
                 payload.extend_from_slice(&m.probe.warden_build_digest);
                 Self::MSG_JOIN_REQ
             }
             Self::JoinResponse(m) => {
+                put_u16(&mut payload, m.negotiated_protocol_version);
                 put_u64(&mut payload, m.worker_id);
                 put_u64(&mut payload, m.lease_term.0);
                 put_u64(&mut payload, m.lease_duration_ms);
@@ -353,18 +392,17 @@ impl WorkerMessage {
                     put_u32(&mut payload, item.attempt.0);
                     put_u64(&mut payload, item.epoch.0);
                     match item.source {
-                        SpawnSource::Manifest(id) => {
+                        SpawnSource::Manifest { manifest, spec } => {
                             payload.push(0);
-                            payload.extend_from_slice(&id.to_bytes());
+                            payload.extend_from_slice(&manifest.to_bytes());
+                            payload.extend_from_slice(&spec.to_bytes());
                         }
-                        SpawnSource::ColdBoot { spec, image } => {
+                        SpawnSource::ColdBoot { spec } => {
                             payload.push(1);
                             payload.extend_from_slice(&spec.to_bytes());
-                            payload.extend_from_slice(&image.to_bytes());
                         }
                     }
                     payload.push(item.mode as u8);
-                    payload.extend_from_slice(&item.spec_digest);
                     put_u32(&mut payload, item.limits.cpu_millis);
                     put_u32(&mut payload, item.limits.memory_mib);
                     put_u64(&mut payload, item.deadline_unix_ms);
@@ -410,6 +448,7 @@ impl WorkerMessage {
                 put_u64(&mut payload, m.lease_term.0);
                 payload.extend_from_slice(&m.request_id);
                 put_u32(&mut payload, m.attempt.0);
+                put_u64(&mut payload, m.deadline_unix_ms);
                 Self::MSG_CANCEL_REQ
             }
             Self::CancelResponse(m) => {
@@ -448,16 +487,28 @@ impl WorkerMessage {
                 payload.extend_from_slice(&m.record.encode()?);
                 Self::MSG_EXIT_REPORT
             }
-            Self::ExitAck { job_id } => {
+            Self::ExitAck {
+                job_id,
+                attempt,
+                epoch,
+            } => {
                 payload.extend_from_slice(&job_id.to_le_bytes());
+                put_u32(&mut payload, attempt.0);
+                put_u64(&mut payload, epoch.0);
                 Self::MSG_EXIT_ACK
             }
         };
 
         let payload_len =
             u32::try_from(payload.len()).map_err(|_| WireError::InvalidField("payload_len"))?;
+        if payload_len > MAX_FRAME_PAYLOAD_LEN {
+            return Err(WireError::FrameTooLarge {
+                len: payload_len,
+                max: MAX_FRAME_PAYLOAD_LEN,
+            });
+        }
         let header = FrameHeader {
-            version: PROTOCOL_VERSION,
+            version,
             msg_type,
             payload_len,
             correlation_id,
@@ -479,15 +530,20 @@ impl WorkerMessage {
             });
         }
         let payload = &bytes[FrameHeader::WIRE_LEN..expected_total];
-        let msg = Self::decode_payload(header.msg_type, payload)?;
+        let msg = Self::decode_payload(header.version, header.msg_type, payload)?;
         Ok((header, msg))
     }
 
-    /// Decode a message body given a parsed [`FrameHeader`]'s `msg_type`.
-    pub fn decode_payload(msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
+    /// Decode a message body given a parsed [`FrameHeader`]'s wire `version` and `msg_type`.
+    pub fn decode_payload(version: u16, msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
+        if !is_supported_version(version) {
+            return Err(WireError::UnsupportedVersion(version));
+        }
         let mut cur = Cursor::new(payload);
         let msg = match msg_type {
             Self::MSG_JOIN_REQ => {
+                let min_protocol_version = cur.get_u16()?;
+                let max_protocol_version = cur.get_u16()?;
                 let identity = cur.get_str("join_request.identity")?;
                 let listen_addr = cur.get_str("join_request.listen_addr")?;
                 let arch = match cur.get_u8()? {
@@ -509,8 +565,12 @@ impl WorkerMessage {
                 let gpu_count = cur.get_u16()?;
                 let kernel_major = cur.get_u16()?;
                 let kernel_minor = cur.get_u16()?;
+                let page_size_bytes = cur.get_u32()?;
+                let user_va_bits = cur.get_u8()?;
                 let warden_build_digest = cur.get_array::<32>()?;
                 Self::JoinRequest(JoinRequest {
+                    min_protocol_version,
+                    max_protocol_version,
                     identity,
                     listen_addr,
                     probe: HostProbe {
@@ -524,11 +584,14 @@ impl WorkerMessage {
                         gpu_count,
                         kernel_major,
                         kernel_minor,
+                        page_size_bytes,
+                        user_va_bits,
                         warden_build_digest,
                     },
                 })
             }
             Self::MSG_JOIN_RESP => Self::JoinResponse(JoinResponse {
+                negotiated_protocol_version: cur.get_u16()?,
                 worker_id: cur.get_u64()?,
                 lease_term: LeaseTerm(cur.get_u64()?),
                 lease_duration_ms: cur.get_u64()?,
@@ -547,11 +610,14 @@ impl WorkerMessage {
                     let attempt = Attempt(cur.get_u32()?);
                     let epoch = PlacementEpoch(cur.get_u64()?);
                     let source = match cur.get_u8()? {
-                        0 => SpawnSource::Manifest(BlobId::from_bytes(cur.get_array::<33>()?)),
+                        0 => {
+                            let manifest = BlobId::from_bytes(cur.get_array::<33>()?);
+                            let spec = BlobId::from_bytes(cur.get_array::<33>()?);
+                            SpawnSource::Manifest { manifest, spec }
+                        }
                         1 => {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
-                            let image = BlobId::from_bytes(cur.get_array::<33>()?);
-                            SpawnSource::ColdBoot { spec, image }
+                            SpawnSource::ColdBoot { spec }
                         }
                         v => {
                             return Err(WireError::InvalidDiscriminant {
@@ -570,7 +636,6 @@ impl WorkerMessage {
                             });
                         }
                     };
-                    let spec_digest = cur.get_array::<32>()?;
                     let limits = JobLimits {
                         cpu_millis: cur.get_u32()?,
                         memory_mib: cur.get_u32()?,
@@ -583,7 +648,6 @@ impl WorkerMessage {
                         epoch,
                         source,
                         mode,
-                        spec_digest,
                         limits,
                         deadline_unix_ms,
                     });
@@ -672,6 +736,7 @@ impl WorkerMessage {
                 lease_term: LeaseTerm(cur.get_u64()?),
                 request_id: cur.get_array::<16>()?,
                 attempt: Attempt(cur.get_u32()?),
+                deadline_unix_ms: cur.get_u64()?,
             }),
             Self::MSG_CANCEL_RESP => {
                 let request_id = cur.get_array::<16>()?;
@@ -734,6 +799,8 @@ impl WorkerMessage {
             }
             Self::MSG_EXIT_ACK => Self::ExitAck {
                 job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                attempt: Attempt(cur.get_u32()?),
+                epoch: PlacementEpoch(cur.get_u64()?),
             },
             v => {
                 return Err(WireError::InvalidDiscriminant {
