@@ -17,6 +17,8 @@
 //! - `async`: a second thread signals this one while it spins comparing its registers.
 //! - `noreturn`: a handler that never returns, after which signals still work.
 //!
+//! `xsave-signals bench <n>` instead times `n` signal round trips (`crates/rvisor-warden/benches/signal_cost.rs`).
+//!
 //! Prints `ok <check>` lines and ends with `xsave-signals: PASS` (exit 0) or
 //! `xsave-signals: FAIL <n>` (exit 1).
 
@@ -150,6 +152,8 @@ unsafe extern "C" {
     fn vx_spin_avx512(p: *const V, done: *const AtomicU32) -> u32;
     fn sig_entry();
     fn sig_restorer();
+    fn bench_entry();
+    fn clock_gettime(clock: c_int, ts: *mut i64) -> c_int;
 }
 
 fn host() -> &'static Host {
@@ -539,6 +543,39 @@ fn escape() -> ! {
     finish()
 }
 
+/// `bench <n>`: `n` self-signals, each delivered to an empty handler and returned from with
+/// the widest vector registers live; prints the mean round trip.
+fn bench(n: u64) -> ! {
+    let act: [u64; 4] = [
+        bench_entry as *const () as u64,
+        SA_RESTORER,
+        sig_restorer as *const () as u64,
+        0,
+    ];
+    assert_eq!(
+        unsafe { syscall(SYS_RT_SIGACTION, SIGUSR1, act.as_ptr(), 0usize, 8usize) },
+        0
+    );
+    let now = || {
+        let mut ts = [0i64; 2];
+        unsafe { clock_gettime(1, ts.as_mut_ptr()) };
+        ts[0] as u64 * 1_000_000_000 + ts[1] as u64
+    };
+    let a = pattern(7);
+    let mut o = V0;
+    for _ in 0..n / 10 + 1 {
+        sync_signal(&a, &mut o, SIGUSR1);
+    }
+    let t0 = now();
+    for _ in 0..n {
+        sync_signal(&a, &mut o, SIGUSR1);
+    }
+    let ns = (now() - t0) as f64 / n as f64;
+    say(&format!("signal_round_trip_ns: {ns:.1}\n"));
+    unsafe { syscall(SYS_EXIT_GROUP, 0i64) };
+    unreachable!()
+}
+
 fn finish() -> ! {
     let fails = FAILS.load(SeqCst);
     if fails == 0 {
@@ -551,9 +588,14 @@ fn finish() -> ! {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn main(_argc: c_int, _argv: *const *const u8) -> c_int {
+pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
     let h = detect();
     VX_KIND.store(h.vx as u32, SeqCst);
+    let arg = |i: usize| {
+        unsafe { std::ffi::CStr::from_ptr((*argv.add(i)).cast()) }
+            .to_str()
+            .unwrap()
+    };
     say(&format!(
         "vector: {} xsave: {} xstate_size: {} xfeatures: {:#x}\n",
         match h.vx {
@@ -573,6 +615,9 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const u8) -> c_int {
         TGID = syscall(SYS_GETPID) as u64;
         TID = syscall(SYS_GETTID) as u64;
     }
+    if argc >= 3 && arg(1) == "bench" {
+        bench(arg(2).parse().expect("bench <signals>"));
+    }
     sigaction(SIGUSR1, 0);
     sigaction(SIGUSR2, 0);
 
@@ -591,6 +636,9 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const u8) -> c_int {
 }
 
 global_asm!(
+    ".globl bench_entry", ".type bench_entry, @function", "bench_entry:",
+    "ret",
+
     ".globl sig_restorer", ".type sig_restorer, @function", "sig_restorer:",
     "mov eax, 15",
     "syscall",
