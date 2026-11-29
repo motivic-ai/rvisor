@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_blob::{BlobId, BlobStore};
-use rvisor_kernel_core::kind::AddressSpace;
-use rvisor_kernel_core::{Platform, VcpuId};
+use rvisor_kernel_core::Platform;
+use rvisor_kernel_core::kind::{AddressSpace, Task};
 use rvisor_kernel_mm::MmManager;
+use rvisor_kernel_sys::VcpuRegistry;
 use rvisor_kernel_table::{Handle, QuiescenceDomain};
 use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
@@ -80,13 +81,14 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
 /// runner thread retains sole strong ownership of `MmManager<P>` during teardown
 /// and `ExtentPool::live_frames()` deterministically reaches `0`.
 pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
-    pub(crate) platform: Arc<P>,
     pub(crate) tasks: Arc<TaskTables>,
     pub(crate) quiescence: Arc<QuiescenceDomain>,
     pub(crate) mm: Weak<MmManager<P>>,
     pub(crate) as_handle: Handle<AddressSpace>,
     pub(crate) as_raw_id: u64,
-    pub(crate) vcpu: VcpuId,
+    /// Init task; its current address space (it changes on `execve`) is captured.
+    pub(crate) init_task: Handle<Task>,
+    pub(crate) vcpus: Arc<VcpuRegistry>,
     pub(crate) stw: StopTheWorldCoordinator,
     pub(crate) exited: Arc<AtomicBool>,
     pub(crate) teardown_gate: Arc<RwLock<bool>>,
@@ -118,7 +120,13 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             let Some(mm) = self.mm.upgrade() else {
                 return Err(WardenError::SandboxExited);
             };
-            let spaces = [(self.as_raw_id, self.as_handle)];
+            let as_handle = {
+                let thread = self.quiescence.register();
+                self.tasks
+                    .task_handles(&thread, self.init_task)
+                    .map_or(self.as_handle, |h| h.address_space)
+            };
+            let spaces = [(self.as_raw_id, as_handle)];
             let input = CaptureInput {
                 tasks: &self.tasks,
                 stw: &self.stw,
@@ -130,11 +138,10 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
                 tables: &[],
                 secrets_provider: None,
             };
-            let platform = Arc::clone(&self.platform);
-            let vcpu = self.vcpu;
+            let vcpus = Arc::clone(&self.vcpus);
             let frozen =
-                SnapshotEngine::prepare_snapshot_stw(&input, options, &lineage_guard, |_task_h| {
-                    let _ = platform.kick(vcpu);
+                SnapshotEngine::prepare_snapshot_stw(&input, options, &lineage_guard, |task| {
+                    vcpus.kick_task(task)
                 })?;
             if frozen.live_tasks_count() == 0 {
                 return Err(WardenError::SandboxExited);

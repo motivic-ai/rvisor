@@ -12,6 +12,7 @@
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK unit tests and unified `e2e/run_e2e.py` suite
 //! - `fixtures [--arch arm64|x86_64|all]`: builds the musl-static gate test binaries under `target/fixtures/`
+//! - `busybox`: builds static musl busybox (pinned source, `fixtures/busybox/build.sh`) for the host arch
 
 use std::env;
 use std::fs;
@@ -67,6 +68,7 @@ fn main() {
         "local-stack" => cmd_local_stack(&root, &args[1..]),
         "e2e" => cmd_e2e(&root, &args[1..]),
         "fixtures" => cmd_fixtures(&root, &args[1..]),
+        "busybox" => cmd_busybox(&root),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -95,7 +97,8 @@ fn print_usage() {
          \x20 local-stack [up|smoke] [--no-build] [args...]\n\
          \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
-         \x20 fixtures [--arch arm64|x86_64|all]     Build musl-static gate test fixtures"
+         \x20 fixtures [--arch arm64|x86_64|all]     Build musl-static gate test fixtures\n\
+         \x20 busybox                                Build static musl busybox for the host arch (needs musl-gcc)"
     );
 }
 
@@ -570,6 +573,22 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Native static musl busybox at `target/fixtures/<arch>-linux-musl/busybox`.
+fn cmd_busybox(root: &Path) -> Result<(), String> {
+    let subdir = match std::env::consts::ARCH {
+        "x86_64" => "x86_64-linux-musl",
+        "aarch64" => "aarch64-linux-musl",
+        other => return Err(format!("busybox fixture: unsupported host arch `{other}`")),
+    };
+    let fixtures = root.join("target").join("fixtures");
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(root)
+        .arg(root.join("fixtures/busybox/build.sh"))
+        .arg(fixtures.join("src"))
+        .arg(fixtures.join(subdir).join("busybox"));
+    run_checked(&mut cmd, "build busybox fixture")
+}
+
 fn ensure_fixtures_if_needed(root: &Path, crate_name: &str) -> Result<Option<FixtureDirs>, String> {
     let needs_fixtures = matches!(
         crate_name,
@@ -645,6 +664,7 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/proc_model.rs", "proc-model"),
     ];
 
     if installed.iter().any(|t| t == MUSL_ARM64_TARGET) {
@@ -697,6 +717,7 @@ fn build_x86_64_fixtures_with_targets(
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/proc_model.rs", "proc-model"),
     ];
 
     if installed.iter().any(|t| t == MUSL_X86_64_TARGET) {

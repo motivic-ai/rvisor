@@ -21,7 +21,6 @@ use rvisor_kernel_fs::{
     SysFsConfig, TmpFs, TmpFsConfig, Vfs, makedev,
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
-use rvisor_kernel_sys::RunLoopServices;
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
@@ -442,14 +441,14 @@ impl SandboxFs {
         self.processes.upsert(tgid, info);
     }
 
-    /// Kernel services for `run_task_loop_with_services`.
-    pub fn services(&self) -> RunLoopServices<'_> {
-        RunLoopServices {
-            vfs: Some(&self.vfs),
-            fd_table: Some(&self.fd_table),
-            fs_ctx: Some(self.fs_ctx),
-            net: None,
-        }
+    /// The init task's FD table and a pin on the root `FsContext`; the task
+    /// releases its own references when it exits.
+    pub fn init_task_files(
+        &self,
+        thread: &RegisteredThread,
+    ) -> (Arc<FdTable>, Option<Handle<FsContext>>) {
+        let fs_ctx = self.vfs.fs_contexts().share(thread, self.fs_ctx).ok();
+        (Arc::clone(&self.fd_table), fs_ctx)
     }
 
     pub fn vfs(&self) -> &Arc<Vfs> {

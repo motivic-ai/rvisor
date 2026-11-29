@@ -18,8 +18,8 @@ use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
-    ElfLoadSpec, NoopHooks, RunLoopError, RunLoopStats, TaskControl, TaskExit, load_static_elf64,
-    run_task_loop_with_services,
+    ElfLoadSpec, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats, TaskControl,
+    TaskExit, TaskSpawner, load_static_elf64, run_guest_task,
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
@@ -34,6 +34,7 @@ use crate::error::WardenError;
 use crate::fs_mount::{SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
+use crate::tasks::WardenSpawner;
 
 /// Default 2 MiB (512 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
 /// regions so large multi-megabyte guest working sets avoid per-page `memfd` FD
@@ -107,7 +108,7 @@ pub struct SandboxCompletion {
 
 /// Allocate a process-wide unique [`VcpuId`] so multiple sandboxes or in-process
 /// tests never collide on a single platform instance.
-fn next_vcpu_id() -> VcpuId {
+pub(crate) fn next_vcpu_id() -> VcpuId {
     static NEXT_VCPU: AtomicU32 = AtomicU32::new(1);
     let raw = NEXT_VCPU.fetch_add(1, Ordering::Relaxed);
     VcpuId(if raw == 0 { 1 } else { raw })
@@ -795,36 +796,45 @@ impl RunningSandbox {
         profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
     ) -> Result<Self, WardenError> {
-        let pspace = match mm.platform_space(as_handle) {
-            Ok(ps) => ps,
-            Err(err) => {
-                teardown_task_and_mm(
-                    &tasks,
-                    mm.as_ref(),
-                    Some(owner),
-                    0,
-                    thread_group,
-                    as_handle,
-                    &lazy_backing_files,
-                    &restored_files,
-                    &setup_thread,
-                );
-                fs.teardown(&setup_thread);
-                drop(mm);
-                return Err(WardenError::Mm(err));
-            }
-        };
+        if let Err(err) = mm.platform_space(as_handle) {
+            teardown_task_and_mm(
+                &tasks,
+                mm.as_ref(),
+                Some(owner),
+                0,
+                thread_group,
+                as_handle,
+                &lazy_backing_files,
+                &restored_files,
+                &setup_thread,
+            );
+            fs.teardown(&setup_thread);
+            drop(mm);
+            return Err(WardenError::Mm(err));
+        }
+
+        let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
 
         // Release the setup thread's quiescence registration before spawning the runner
         // so the setup thread never pins reclamation epochs or STW safe points.
         drop(setup_thread);
 
         let vcpu_id = next_vcpu_id();
+        let init_task = owner.handle();
+        let spawner = WardenSpawner::new(Arc::clone(&platform), Arc::clone(&quiescence));
+        let kernel = Kernel::new(KernelConfig {
+            platform: Arc::clone(&platform) as Arc<dyn Platform>,
+            mm: Arc::clone(&mm) as Arc<dyn GuestMm>,
+            tasks: Arc::clone(&tasks),
+            vfs: Some(Arc::clone(fs.vfs())),
+            net: None,
+            spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
+        });
+        let vcpus = Arc::clone(kernel.vcpus());
         let exited = Arc::new(AtomicBool::new(false));
         let teardown_gate = Arc::new(RwLock::new(true));
-        let (vcpu_init_tx, vcpu_init_rx) = mpsc::sync_channel::<
-            Result<(VcpuId, TaskControl), rvisor_kernel_core::PlatformError>,
-        >(1);
+        let (vcpu_init_tx, vcpu_init_rx) =
+            mpsc::sync_channel::<Result<TaskControl, rvisor_kernel_core::PlatformError>>(1);
         let (done_tx, done_rx) = mpsc::channel();
 
         let runner_platform = Arc::clone(&platform);
@@ -839,6 +849,8 @@ impl RunningSandbox {
         // and MmManager) are cleanly torn down on drop.
         let mut spawn_guard = PreSpawnCleanupGuard {
             inner: Some(PreSpawnState {
+                kernel,
+                spawner,
                 quiescence: Arc::clone(&quiescence),
                 tasks: Arc::clone(&tasks),
                 mm,
@@ -859,6 +871,8 @@ impl RunningSandbox {
                 .name("warden-vcpu-0".into())
                 .spawn(move || {
                     let PreSpawnState {
+                        kernel,
+                        spawner,
                         quiescence: _,
                         tasks: _,
                         mm,
@@ -877,6 +891,7 @@ impl RunningSandbox {
                         Ok(v) => v,
                         Err(err) => {
                             runner_exited.store(true, Ordering::Release);
+                            drop(kernel);
                             teardown_task_and_mm(
                                 &runner_tasks,
                                 mm.as_ref(),
@@ -904,60 +919,39 @@ impl RunningSandbox {
                         Arc::clone(&runner_tasks),
                         thread_group,
                         vcpu,
-                    );
-                    let _ = vcpu_init_tx.send(Ok((vcpu, runner_control.clone())));
+                    )
+                    .with_vcpus(Arc::clone(kernel.vcpus()));
+                    let _ = vcpu_init_tx.send(Ok(runner_control.clone()));
                     let vcpu_guard = VcpuCleanupGuard::new(Arc::clone(&runner_platform), vcpu);
-                    let run_res = run_task_loop_with_services(
-                        runner_platform.as_ref(),
-                        mm.as_ref(),
-                        &runner_tasks,
-                        vcpu,
-                        pspace,
+                    let init = NewTask {
                         owner,
                         thread_group,
-                        as_handle,
-                        &mut thread,
-                        &mut NoopHooks,
-                        fs.services(),
-                    );
-                    drop(vcpu_guard);
-
-                    let (result, stats) = match run_res {
-                        Ok(outcome) => {
-                            runner_control.notify_exited(outcome.exit);
-                            runner_tasks.exit_task(
-                                outcome.owner,
-                                outcome.exit.code_or_signal(),
-                                &thread,
-                            );
-                            runner_exited.store(true, Ordering::Release);
-                            close_teardown_gate(&runner_gate, &mut thread);
-                            teardown_mm_and_files(
-                                &runner_tasks,
-                                mm.as_ref(),
-                                thread_group,
-                                as_handle,
-                                &lazy_backing_files,
-                                &restored_files,
-                                &thread,
-                            );
-                            (Ok(outcome.exit), Some(outcome.stats))
-                        }
-                        Err(err) => {
-                            runner_exited.store(true, Ordering::Release);
-                            close_teardown_gate(&runner_gate, &mut thread);
-                            teardown_mm_and_files(
-                                &runner_tasks,
-                                mm.as_ref(),
-                                thread_group,
-                                as_handle,
-                                &lazy_backing_files,
-                                &restored_files,
-                                &thread,
-                            );
-                            (Err(err), None)
-                        }
+                        address_space: as_handle,
+                        files: Some(init_files),
+                        fs_ctx: init_fs_ctx,
                     };
+                    let run_res = run_guest_task(&kernel, init, vcpu, &mut thread);
+                    drop(vcpu_guard);
+                    // Init's death SIGKILLs every other task; wait for them all.
+                    thread.while_offline(|| spawner.join_all());
+
+                    let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
+                    let stats = result.is_ok().then(|| kernel.stats());
+                    if let Ok(exit) = result {
+                        runner_control.notify_exited(exit);
+                    }
+                    runner_exited.store(true, Ordering::Release);
+                    close_teardown_gate(&runner_gate, &mut thread);
+                    reap_and_destroy_files(
+                        &runner_tasks,
+                        mm.as_ref(),
+                        thread_group,
+                        &lazy_backing_files,
+                        &restored_files,
+                        &thread,
+                    );
+                    drop(kernel);
+                    drop(spawner);
 
                     fs.teardown(&thread);
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
@@ -983,8 +977,8 @@ impl RunningSandbox {
                 }
             };
 
-        let (vcpu, control) = match vcpu_init_rx.recv() {
-            Ok(Ok(pair)) => pair,
+        let control = match vcpu_init_rx.recv() {
+            Ok(Ok(control)) => control,
             Ok(Err(err)) => {
                 let _ = runner_thread.join();
                 return Err(WardenError::Platform(err));
@@ -997,14 +991,15 @@ impl RunningSandbox {
             }
         };
 
+        drop(platform);
         let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
-            platform,
             tasks,
             quiescence: Arc::clone(&quiescence),
             mm: runner_mm_weak,
             as_handle,
             as_raw_id,
-            vcpu,
+            init_task,
+            vcpus,
             stw: StopTheWorldCoordinator::new(),
             exited,
             teardown_gate,
@@ -1195,6 +1190,21 @@ fn teardown_task_and_mm<P: Platform>(
     );
 }
 
+/// Teardown after the guest ran: every task already released its address space.
+fn reap_and_destroy_files<P: Platform>(
+    tasks: &TaskTables,
+    mm: &MmManager<P>,
+    thread_group: Handle<ThreadGroup>,
+    lazy_backing_files: &[Handle<FileContent>],
+    restored_files: &[(u64, Handle<FileContent>)],
+    thread: &RegisteredThread,
+) {
+    let mut deferred = DeferredList::new();
+    let _ = tasks.reap_thread_group(thread_group, thread, &mut deferred);
+    tasks.drain_deferred_list(&mut deferred, thread, |_| {});
+    destroy_file_contents(mm, lazy_backing_files, restored_files, thread);
+}
+
 fn teardown_mm_and_files<P: Platform>(
     tasks: &TaskTables,
     mm: &MmManager<P>,
@@ -1211,7 +1221,9 @@ fn teardown_mm_and_files<P: Platform>(
     destroy_file_contents(mm, lazy_backing_files, restored_files, thread);
 }
 
-struct PreSpawnState<P: Platform> {
+struct PreSpawnState<P: Platform + 'static> {
+    kernel: Arc<Kernel>,
+    spawner: Arc<WardenSpawner<P>>,
     quiescence: Arc<QuiescenceDomain>,
     tasks: Arc<TaskTables>,
     mm: Arc<MmManager<P>>,
@@ -1223,19 +1235,21 @@ struct PreSpawnState<P: Platform> {
     restored_files: Vec<(u64, Handle<FileContent>)>,
 }
 
-struct PreSpawnCleanupGuard<P: Platform> {
+struct PreSpawnCleanupGuard<P: Platform + 'static> {
     inner: Option<PreSpawnState<P>>,
 }
 
-impl<P: Platform> PreSpawnCleanupGuard<P> {
+impl<P: Platform + 'static> PreSpawnCleanupGuard<P> {
     fn take(&mut self) -> PreSpawnState<P> {
         self.inner.take().expect("PreSpawnCleanupGuard armed")
     }
 }
 
-impl<P: Platform> Drop for PreSpawnCleanupGuard<P> {
+impl<P: Platform + 'static> Drop for PreSpawnCleanupGuard<P> {
     fn drop(&mut self) {
         if let Some(state) = self.inner.take() {
+            drop(state.kernel);
+            drop(state.spawner);
             let thread = state.quiescence.register();
             teardown_task_and_mm(
                 &state.tasks,

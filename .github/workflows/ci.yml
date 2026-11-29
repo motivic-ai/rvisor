@@ -49,6 +49,13 @@ jobs:
       - name: Run repository checks (policies, fmt, check, clippy)
         run: cargo xtask check
 
+      - name: Build static musl busybox for the M2 acceptance (musl-gcc)
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          cargo xtask busybox
+
       - name: Run default workspace tests (main stays green)
         timeout-minutes: 10
         run: cargo test --workspace

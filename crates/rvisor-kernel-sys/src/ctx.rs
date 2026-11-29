@@ -12,13 +12,16 @@ use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
-use rvisor_kernel_core::{Access, Platform};
+use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager};
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
+
+use crate::elf::{ElfLoadError, ElfLoadSpec, LoadedElf};
+use crate::process::Kernel;
 
 /// Object-safe interface to guest virtual memory management (`rvisor-kernel-mm`).
 ///
@@ -102,6 +105,59 @@ pub trait GuestMm: Send + Sync {
         addr: u64,
         access: Access,
     ) -> Result<FaultResolution, FaultError>;
+
+    /// Platform address-space id backing `as_handle`.
+    fn platform_space(&self, as_handle: Handle<AddressSpace>) -> Result<SpaceId, MmError> {
+        let _ = as_handle;
+        Err(MmError::Unsupported)
+    }
+
+    /// Fresh address space holding only the Rule H2 trampoline (`execve`).
+    fn create_address_space(
+        &self,
+        thread: &RegisteredThread,
+    ) -> Result<Handle<AddressSpace>, MmError> {
+        let _ = thread;
+        Err(MmError::Unsupported)
+    }
+
+    /// Copy-on-write child of `parent` (`fork`).
+    fn fork_address_space(
+        &self,
+        thread: &RegisteredThread,
+        parent: Handle<AddressSpace>,
+    ) -> Result<Handle<AddressSpace>, MmError> {
+        let _ = (thread, parent);
+        Err(MmError::Unsupported)
+    }
+
+    /// Take a shared reference on `as_handle` (`CLONE_VM`).
+    fn get_address_space(&self, as_handle: Handle<AddressSpace>) -> Result<(), MmError> {
+        let _ = as_handle;
+        Err(MmError::Unsupported)
+    }
+
+    /// Drop a reference on `as_handle`, destroying it with the last one.
+    fn put_address_space(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+    ) -> Result<(), MmError> {
+        let _ = (thread, as_handle);
+        Err(MmError::Unsupported)
+    }
+
+    /// Load an executable image into a fresh `as_handle` (`execve`).
+    fn load_exec_image(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        image: &[u8],
+        spec: &ElfLoadSpec<'_>,
+    ) -> Result<LoadedElf, ElfLoadError> {
+        let _ = (thread, as_handle, image, spec);
+        Err(ElfLoadError::Mm(MmError::Unsupported))
+    }
 }
 
 impl<P: Platform> GuestMm for MmManager<P> {
@@ -205,6 +261,47 @@ impl<P: Platform> GuestMm for MmManager<P> {
     ) -> Result<FaultResolution, FaultError> {
         MmManager::handle_fault(self, as_handle, addr, access)
     }
+
+    fn platform_space(&self, as_handle: Handle<AddressSpace>) -> Result<SpaceId, MmError> {
+        MmManager::platform_space(self, as_handle)
+    }
+
+    fn create_address_space(
+        &self,
+        thread: &RegisteredThread,
+    ) -> Result<Handle<AddressSpace>, MmError> {
+        MmManager::create_address_space(self, thread)
+    }
+
+    fn fork_address_space(
+        &self,
+        thread: &RegisteredThread,
+        parent: Handle<AddressSpace>,
+    ) -> Result<Handle<AddressSpace>, MmError> {
+        MmManager::fork_cow(self, thread, parent)
+    }
+
+    fn get_address_space(&self, as_handle: Handle<AddressSpace>) -> Result<(), MmError> {
+        MmManager::inc_ref(self, as_handle).map(|_| ())
+    }
+
+    fn put_address_space(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+    ) -> Result<(), MmError> {
+        MmManager::dec_ref(self, thread, as_handle).map(|_| ())
+    }
+
+    fn load_exec_image(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        image: &[u8],
+        spec: &ElfLoadSpec<'_>,
+    ) -> Result<LoadedElf, ElfLoadError> {
+        crate::elf::load_static_elf64(self, thread, as_handle, image, spec)
+    }
 }
 
 /// Non-generic execution context passed to every syscall handler in `src/sys/`.
@@ -232,11 +329,13 @@ pub struct SyscallCtx<'a> {
     /// Optional Virtual Filesystem (`rvisor-kernel-fs`) attached to this sandbox.
     pub vfs: Option<&'a Vfs>,
     /// Optional per-process file descriptor table (`rvisor-kernel-fs`).
-    pub fd_table: Option<&'a FdTable>,
+    pub fd_table: Option<&'a Arc<FdTable>>,
     /// Optional process filesystem context (`root`, `cwd`, `umask`).
     pub fs_ctx: Option<Handle<FsContext>>,
     /// Optional networking subsystem (`rvisor-kernel-net`) attached to this sandbox.
     pub net: Option<&'a Arc<NetSubsystem>>,
+    /// Sandbox-wide process state (task spawning, vCPU kicks); `None` in single-task tests.
+    pub kernel: Option<&'a Arc<Kernel>>,
 }
 
 impl SyscallCtx<'_> {

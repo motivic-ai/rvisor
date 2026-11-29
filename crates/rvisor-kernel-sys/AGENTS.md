@@ -136,3 +136,17 @@ cargo xtask test rvisor-kernel-sys acceptance_r7d
 
 - **`nanosleep` must use `R4`'s interruptible wait:** Never call `std::thread::sleep` directly; `nanosleep` must wake on pending signals (writing remaining time to `rem` if non-null) and unwind cleanly on stop-the-world requests with its absolute deadline saved in the armed clock.
 - **Timespec validation:** Reject negative `tv_sec` or `tv_nsec` outside `0..1_000_000_000` with `-EINVAL`, and copy out through `rvisor-kernel-mm` so dirty pages are tracked.
+
+---
+
+## M2 process model (`src/process.rs`)
+
+- `Kernel` is the sandbox-wide state: a `TaskSpawner` (the warden or a test starts host threads; this crate never does), the `VcpuRegistry` used for kicks, vfork waits, and threads zapped by `execve`. Every task runs `run_guest_task` on its own host thread and vCPU. The task's exit path, not `exit.rs`, handles `CLONE_CHILD_CLEARTID` (write 0 + futex wake), the robust list, and the release of the address space, files, and fs context, before `exit_task_with_status` notifies the parent.
+- Kick a task through `ctx.kernel.vcpus()` whenever you queue a signal it must see while running guest code. `exit_group` and init's death already do this.
+- `execve` swaps the address space through `ctx.address_space`. The run loop picks the new space up after the syscall. ELF loading sits behind `process::load_image`, so the dynamic loader can replace that one call.
+- Traps:
+  - A vfork parent waits at the run-loop top, not inside the syscall, so stop-the-world can park it.
+  - `execve` kills sibling threads with a task-directed `SIGKILL` that the run loop must never deliver: it checks `is_zapped` before both signal-delivery sites.
+  - `SIGCHLD` with `SIG_DFL` is discarded, not queued.
+  - A thread exiting after `exit_group` reports the group's status, not its own.
+- `SeccompTrapPlatform` runs one vCPU per address space at a time with no preemption (#298). A spinning thread starves its siblings there.
