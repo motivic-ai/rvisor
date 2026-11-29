@@ -95,7 +95,7 @@ fn print_loadgen_usage() {
          \x20 --concurrency <c>            Concurrent worker threads (required)\n\
          \x20 --retries <r>                Deliberate duplicate retries (default: 0)\n\
          \x20 --terminate                  Also terminate each created sandbox\n\
-         \x20 --tier <general|spot>        Job tier (default: general)\n\
+         \x20 --tier <on-demand|spot>      Job tier (default: on-demand)\n\
          \x20 --json                       Emit compact JSON report"
     );
 }

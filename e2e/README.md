@@ -20,7 +20,7 @@ RVISOR_API_URL=http://127.0.0.1:<port> PYTHONPATH=python/src python3 e2e/run_e2e
 
 | Tier | Coverage | Behavior on G1-only server (`HTTP 501`) |
 |---|---|---|
-| `g1` | Health, workers, create, cold-boot spec/image digests, spot/general tiers, idempotent retry, get, list, terminate + wait (`exit_code == 0`, `exit_count == 1`), 404, context manager cleanup, `rvisor.App()` | Must pass |
+| `g1` | Health, workers, create, cold-boot spec/image digests, spot/on-demand tiers, idempotent retry, get, list, terminate + wait (`exit_code == 0`, `exit_count == 1`), 404, context manager cleanup, `rvisor.App()` | Must pass |
 | `m2` | `sb.exec(...)`, `sb.exec(..., snapshot=True)` | Clean `SKIP` unless `--strict` |
 | `m3` | `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, `rvisor.Sandbox.resume(...)` | Clean `SKIP` unless `--strict` |
 | `perf` | Create/terminate latency scoreboard (`p50`/`p95`/`p99`/`cycles/s`), `--save`/`--compare` diffs, optional 3-column `native \| runsc \| rvisor` comparison (`--runtime-bench`) | Must pass |

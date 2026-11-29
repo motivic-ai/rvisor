@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_sdk::{Client, ClientConfig, CreateSandboxRequest, JobTier};
 
-const CREATE_JSON: &str = r#"{"job_id":"0:1","state":"running","worker_id":1,"attempt":1,"epoch":1,"control_endpoint":"sim://worker-1/0:1","tier":"general","preemption_outcome":"move"}"#;
+const CREATE_JSON: &str = r#"{"job_id":"0:1","state":"running","worker_id":1,"attempt":1,"epoch":1,"control_endpoint":"sim://worker-1/0:1","tier":"on-demand","preemption_outcome":"move"}"#;
 const HEALTH_JSON: &str = r#"{"status":"ok"}"#;
 const NOT_FOUND_JSON: &str = r#"{"error":"not_found"}"#;
 
@@ -301,7 +301,7 @@ fn bench_seq_create(server: &BenchServer, keep_alive: bool, warmup: usize, iters
     let req = CreateSandboxRequest::new()
         .with_request_id([0x42; 16])
         .with_image("demo/spinloop:latest")
-        .with_tier(JobTier::General)
+        .with_tier(JobTier::OnDemand)
         .with_cpu_millis(1000)
         .with_memory_mib(256);
 

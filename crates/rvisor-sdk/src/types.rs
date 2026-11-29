@@ -166,7 +166,7 @@ pub fn parse_create_mode(s: &str) -> Result<CreateMode> {
 /// Convert [`JobTier`] to its wire string.
 pub const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
-        JobTier::General => "general",
+        JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
     }
 }
@@ -174,10 +174,10 @@ pub const fn job_tier_str(tier: JobTier) -> &'static str {
 /// Parse [`JobTier`] from its wire string.
 pub fn parse_job_tier(s: &str) -> Result<JobTier> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "general" => Ok(JobTier::General),
+        "on-demand" => Ok(JobTier::OnDemand),
         "spot" => Ok(JobTier::Spot),
         other => Err(Error::InvalidInput(format!(
-            "invalid tier `{other}`: expected `general` or `spot`"
+            "invalid tier `{other}`: expected `on-demand` or `spot`"
         ))),
     }
 }

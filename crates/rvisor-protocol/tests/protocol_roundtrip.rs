@@ -82,7 +82,7 @@ fn create_record_fixed_192_bytes_and_flags() {
     let mut resume = bad;
     resume.flags = CreateFlags::new(
         CreateMode::Resume,
-        JobTier::General,
+        JobTier::OnDemand,
         PreemptionOutcome::Move,
         false,
     );

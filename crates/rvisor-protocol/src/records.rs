@@ -51,7 +51,7 @@ pub enum CreateMode {
 pub enum JobTier {
     /// Runs only on non-reclaimable workers. Never rolled back or preempted for capacity.
     #[default]
-    General = 0,
+    OnDemand = 0,
     /// May run on any worker (reclaimable preferred) with the chosen [`PreemptionOutcome`].
     Spot = 1,
 }
@@ -133,7 +133,7 @@ impl CreateFlags {
     /// Decode the [`JobTier`].
     pub const fn tier(self) -> Result<JobTier, WireError> {
         match ((self.0 & Self::TIER_MASK) >> Self::TIER_SHIFT) as u8 {
-            0 => Ok(JobTier::General),
+            0 => Ok(JobTier::OnDemand),
             1 => Ok(JobTier::Spot),
             v => Err(WireError::InvalidDiscriminant {
                 field: "create_flags.tier",

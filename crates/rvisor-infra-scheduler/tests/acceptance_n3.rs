@@ -264,7 +264,7 @@ fn n3_one_round_trip_join_and_worker_table_registration() {
 #[test]
 fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     // Required black-box behaviour alongside one-round-trip join:
-    // (1) Place a JobTier::General create when only a reclaimable worker is joined ->
+    // (1) Place a JobTier::OnDemand create when only a reclaimable worker is joined ->
     //     not placed on the reclaimable worker; place a JobTier::Spot create -> placed.
     // (2) When worker A answers SpawnAdmitReply::Refused(NoCapacity), scheduler
     //     re-places onto worker B (excluding worker A) and accepts Admitted + Ready.
@@ -311,21 +311,21 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     let now = now_unix_ms();
     let deadline = now + 120_000;
 
-    // Submit a General-tier job -> MUST NOT be placed on the reclaimable worker.
-    let general_req = make_create_request([0x01; 16], JobTier::General, deadline);
+    // Submit a On-demand-tier job -> MUST NOT be placed on the reclaimable worker.
+    let on_demand_req = make_create_request([0x01; 16], JobTier::OnDemand, deadline);
     let general_create = log_client
-        .append_create(None, general_req, now)
-        .expect("append_create general rpc")
-        .expect("append_create general ok");
+        .append_create(None, on_demand_req, now)
+        .expect("append_create on-demand rpc")
+        .expect("append_create on-demand ok");
     let general_job_id = general_create.job_id;
 
     assert!(
         try_read_worker_frame(&mut reclaim_stream, Duration::from_millis(150)).is_none(),
-        "JobTier::General create MUST NEVER be placed onto a reclaimable worker"
+        "JobTier::OnDemand create MUST NEVER be placed onto a reclaimable worker"
     );
     let gen_status = log_client
         .query_job(general_job_id)
-        .expect("query_job general");
+        .expect("query_job on-demand");
     assert_eq!(gen_status.state, JobState::Pending);
     assert!(gen_status.placement.is_none());
 
@@ -382,16 +382,16 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
         reclaim_join.worker_id
     );
 
-    // General job is STILL pending until a non-reclaimable worker joins.
+    // On-demand job is STILL pending until a non-reclaimable worker joins.
     assert_eq!(
         log_client
             .query_job(general_job_id)
-            .expect("query general")
+            .expect("query on-demand")
             .state,
         JobState::Pending
     );
 
-    // Join non-reclaimable Worker A -> pending General job must place onto it IMMEDIATELY!
+    // Join non-reclaimable Worker A -> pending on-demand job must place onto it IMMEDIATELY!
     let join_start = Instant::now();
     let (mut worker_a_stream, worker_a_join) =
         join_mock_worker(sched_addr, "worker-steady-a", false);
@@ -406,7 +406,7 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     };
     assert!(
         join_start.elapsed() < Duration::from_secs(1),
-        "pending General create must place immediately on worker join, took {:?}",
+        "pending on-demand create must place immediately on worker join, took {:?}",
         join_start.elapsed()
     );
     send_worker_frame(
@@ -427,17 +427,17 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
             attempt: general_item.attempt,
             epoch: general_item.epoch,
             outcome: ReadyOutcome::Ready {
-                control_endpoint: "unix:///tmp/general-a.sock".into(),
+                control_endpoint: "unix:///tmp/on-demand-a.sock".into(),
             },
         }),
         21,
     );
     let gen_ready = log_client
         .wait_ready(general_job_id, 3_000)
-        .expect("wait_ready general");
+        .expect("wait_ready on-demand");
     assert!(gen_ready.ready);
     assert_eq!(
-        gen_ready.placement.expect("general placement").worker_id,
+        gen_ready.placement.expect("on-demand placement").worker_id,
         worker_a_join.worker_id
     );
 
@@ -474,7 +474,7 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
         join_mock_worker(sched_addr, "worker-steady-b", false);
     assert!(worker_a_join.worker_id < worker_b_join.worker_id);
 
-    let retry_req = make_create_request([0x03; 16], JobTier::General, deadline);
+    let retry_req = make_create_request([0x03; 16], JobTier::OnDemand, deadline);
     let retry_job_id = log_client
         .append_create(None, retry_req, now)
         .expect("append_create retry rpc")
