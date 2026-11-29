@@ -109,15 +109,15 @@ impl<T> ChunkedArray<T> {
         self.chunk_len
     }
 
-    /// Required backing byte length for one chunk, rounded up to the host page
-    /// size.
+    /// Required backing byte length for one chunk, rounded up to both the host
+    /// page size and the 4 KiB snapshot dirty-page granularity.
     #[inline]
     pub(crate) fn chunk_byte_len(&self) -> usize {
         let raw = self
             .chunk_len
             .checked_mul(core::mem::size_of::<T>())
             .expect("chunk byte length overflow");
-        let page = host().page_size().max(1);
+        let page = host().page_size().max(crate::persist::SNAPSHOT_PAGE_SIZE);
         let min_len = raw.max(page);
         let rem = min_len % page;
         if rem == 0 {
@@ -240,7 +240,10 @@ impl<T> ChunkedArray<T> {
             }
         }
 
-        self.publish_chunk_locked(&mut acc, chunk_idx, region, base)?;
+        if let Err(err) = self.publish_chunk_locked(&mut acc, chunk_idx, region, base) {
+            let _ = host().release_region(region.id);
+            return Err(err);
+        }
         Ok(base)
     }
 
@@ -268,7 +271,10 @@ impl<T> ChunkedArray<T> {
         assert!(region.len >= self.chunk_len * core::mem::size_of::<T>());
         assert!(region.base % core::mem::align_of::<T>() == 0);
         let base = region.base as *mut T;
-        self.publish_chunk_locked(&mut acc, chunk_idx, region, base)?;
+        if let Err(err) = self.publish_chunk_locked(&mut acc, chunk_idx, region, base) {
+            let _ = host().release_region(region.id);
+            return Err(err);
+        }
         Ok(region)
     }
 
@@ -398,6 +404,26 @@ impl<T> ChunkedArray<T> {
     /// Number of data chunks currently present.
     pub(crate) fn present_chunk_count(&self) -> usize {
         self.regions.lock().unwrap().chunks.len()
+    }
+
+    /// Sorted list of chunk indices currently present in this array.
+    pub(crate) fn present_chunk_indices(&self) -> Vec<usize> {
+        let acc = self.regions.lock().unwrap();
+        let mut indices: Vec<usize> = acc.chunks.keys().copied().collect();
+        indices.sort_unstable();
+        indices
+    }
+
+    /// Detach and release every data chunk currently attached to this array.
+    ///
+    /// Used exclusively to roll back a failed restore on a fresh, unshared table.
+    pub(crate) fn clear_all_chunks_for_rollback(&self) {
+        let indices = self.present_chunk_indices();
+        for chunk_idx in indices {
+            if let Some(region) = self.detach_chunk(chunk_idx) {
+                let _ = host().release_region(region.id);
+            }
+        }
     }
 }
 

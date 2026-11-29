@@ -24,6 +24,13 @@ pub trait Plain: Copy + Send + Sync + 'static {
     /// Exact serialized byte length of this row type.
     const PLAIN_SIZE: usize = core::mem::size_of::<Self>();
 
+    /// Whether placing [`Self::PLAIN_SIZE`] little-endian serialized bytes at
+    /// byte offset `0` of a zero-filled `size_of::<Self>()` slot matches the
+    /// exact in-memory layout of `Self` (required for zero-copy `MAP_PRIVATE`
+    /// base-mapped clone restore).
+    const DIRECT_MAP_COMPATIBLE: bool =
+        cfg!(target_endian = "little") && core::mem::size_of::<Self>() == Self::PLAIN_SIZE;
+
     /// Deterministic all-zero instance.
     fn zeroed() -> Self;
 
@@ -48,9 +55,16 @@ pub trait Plain: Copy + Send + Sync + 'static {
 /// Every field in an `AtomicRow` is an atomic primitive (or [`crate::AtomicHandle`]
 /// or [`crate::SeqLock`]). Writers never form `&mut` over an `AtomicColumn`; all
 /// updates go through shared `&self` atomic operations.
-pub trait AtomicRow: Send + Sync + 'static {
+pub trait AtomicRow: Sized + Send + Sync + 'static {
     /// Deterministic serialized byte width for snapshotting this row.
     const PLAIN_SIZE: usize;
+
+    /// Whether placing [`Self::PLAIN_SIZE`] little-endian serialized bytes at
+    /// byte offset `0` of a zero-filled `size_of::<Self>()` slot matches the
+    /// exact in-memory layout of `Self` (required for zero-copy `MAP_PRIVATE`
+    /// base-mapped clone restore).
+    const DIRECT_MAP_COMPATIBLE: bool =
+        cfg!(target_endian = "little") && core::mem::size_of::<Self>() == Self::PLAIN_SIZE;
 
     /// Create a freshly zero-initialized atomic row value (used when
     /// initializing a newly allocated chunk before publication).
@@ -121,6 +135,8 @@ impl Plain for () {
 
 impl<T: Plain, const N: usize> Plain for [T; N] {
     const PLAIN_SIZE: usize = T::PLAIN_SIZE * N;
+    const DIRECT_MAP_COMPATIBLE: bool =
+        T::DIRECT_MAP_COMPATIBLE && core::mem::size_of::<T>() == T::PLAIN_SIZE;
 
     #[inline]
     fn zeroed() -> Self {
@@ -185,6 +201,8 @@ impl_atomic_int!(
 
 impl<A: AtomicRow, const N: usize> AtomicRow for [A; N] {
     const PLAIN_SIZE: usize = A::PLAIN_SIZE * N;
+    const DIRECT_MAP_COMPATIBLE: bool =
+        A::DIRECT_MAP_COMPATIBLE && core::mem::size_of::<A>() == A::PLAIN_SIZE;
 
     #[inline]
     fn new_zeroed() -> Self {
@@ -263,6 +281,8 @@ impl<T> DerefMut for CachePadded<T> {
 
 impl<T: Plain> Plain for CachePadded<T> {
     const PLAIN_SIZE: usize = T::PLAIN_SIZE;
+    const DIRECT_MAP_COMPATIBLE: bool =
+        T::DIRECT_MAP_COMPATIBLE && core::mem::size_of::<T>() == T::PLAIN_SIZE;
 
     #[inline]
     fn zeroed() -> Self {
@@ -284,6 +304,8 @@ impl<T: Plain> Plain for CachePadded<T> {
 
 impl<A: AtomicRow> AtomicRow for CachePadded<A> {
     const PLAIN_SIZE: usize = A::PLAIN_SIZE;
+    const DIRECT_MAP_COMPATIBLE: bool =
+        A::DIRECT_MAP_COMPATIBLE && core::mem::size_of::<A>() == A::PLAIN_SIZE;
 
     #[inline]
     fn new_zeroed() -> Self {
@@ -374,6 +396,10 @@ macro_rules! define_plain {
                 sum
             };
 
+            const DIRECT_MAP_COMPATIBLE: bool = cfg!(target_endian = "little")
+                && ::core::mem::size_of::<Self>() == Self::PLAIN_SIZE
+                $( && <$fty as $crate::Plain>::DIRECT_MAP_COMPATIBLE )*;
+
             #[inline]
             fn zeroed() -> Self {
                 let _ = <Self as $crate::Plain>::PLAIN_SIZE;
@@ -440,6 +466,10 @@ macro_rules! define_atomic_row {
 
         impl $(< $($gen : $bound),+ >)? $crate::AtomicRow for $name $(< $($gen),+ >)? {
             const PLAIN_SIZE: usize = 0usize $( + <$fty as $crate::AtomicRow>::PLAIN_SIZE )*;
+
+            const DIRECT_MAP_COMPATIBLE: bool = cfg!(target_endian = "little")
+                && ::core::mem::size_of::<Self>() == Self::PLAIN_SIZE
+                $( && <$fty as $crate::AtomicRow>::DIRECT_MAP_COMPATIBLE )*;
 
             #[inline]
             fn new_zeroed() -> Self {
