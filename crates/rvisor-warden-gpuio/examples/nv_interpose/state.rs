@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering::R
 use std::time::Instant;
 
 use rvisor_warden_gpu::abi::constants as c;
-use rvisor_warden_gpu::abi::structs::{NvIoctlCardInfo, Nvos21Parameters, Nvos54Parameters};
+use rvisor_warden_gpu::abi::structs::{
+    NvIoctlCardInfo, Nvos21Parameters, Nvos54Parameters, Nvos64Parameters,
+};
 use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion};
 use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
 use rvisor_warden_gpu::inventory::{NvidiaGpu, host_gpu_inventory};
@@ -430,10 +432,10 @@ impl State {
             _ => Some((request >> 16 & 0x3FFF) as usize),
         };
         let observed = stats::enabled() || config().log.is_some();
-        let sub = if observed {
+        let (sub, nested) = if observed {
             sub_of(node, request, arg)
         } else {
-            0
+            (0, 0)
         };
         let t0 = Instant::now();
         let res = match len {
@@ -461,21 +463,13 @@ impl State {
             Ok(ret) => Err(-*ret),
             Err(e) => Err(errno_of(e)),
         };
+        let call = || format!("{} {request:#x} sub={sub:#x} nested={nested}", node.name());
         match &res {
-            Err(PassthroughError::BrokerErrno { op: "ioctl", errno }) => log(format_args!(
-                "errno {} {request:#x} sub={sub:#x} size={} errno={errno}",
-                node.name(),
-                len.unwrap_or(0)
-            )),
-            Err(e) => log(format_args!(
-                "refused {} {request:#x} sub={sub:#x} size={}: {e}",
-                node.name(),
-                len.map_or(-1, |l| l as i64)
-            )),
-            Ok(ret) if config().log_all => log(format_args!(
-                "ok {} {request:#x} sub={sub:#x} ret={ret} ns={ns}",
-                node.name()
-            )),
+            Err(PassthroughError::BrokerErrno { op: "ioctl", errno }) => {
+                log(format_args!("errno {} errno={errno}", call()));
+            }
+            Err(e) => log(format_args!("refused {}: {e}", call())),
+            Ok(ret) if config().log_all => log(format_args!("ok {} ret={ret} ns={ns}", call())),
             Ok(_) => {}
         }
         out
@@ -508,19 +502,37 @@ impl State {
     }
 }
 
-/// RM control command or allocation class of a frontend call, for the statistics and the log.
-fn sub_of(node: Node, request: u64, arg: u64) -> u32 {
-    let off = match (node, (request & 0xFF) as u32) {
-        (Node::Uvm, _) => return 0,
-        (_, c::NV_ESC_RM_CONTROL) => offset_of!(Nvos54Parameters, cmd),
-        (_, c::NV_ESC_RM_ALLOC) => offset_of!(Nvos21Parameters, h_class),
-        _ => return 0,
+/// RM control command or allocation class of a frontend call and the size of its nested
+/// parameters, for the statistics and the log.
+fn sub_of(node: Node, request: u64, arg: u64) -> (u32, u32) {
+    const HEAD: usize = size_of::<Nvos64Parameters>();
+    let size = (request >> 16 & 0x3FFF) as usize;
+    let (sub, nested) = match (node, (request & 0xFF) as u32, size) {
+        (Node::Uvm, ..) => return (0, 0),
+        (_, c::NV_ESC_RM_CONTROL, _) => (
+            offset_of!(Nvos54Parameters, cmd),
+            offset_of!(Nvos54Parameters, params_size),
+        ),
+        (_, c::NV_ESC_RM_ALLOC, HEAD) => (
+            offset_of!(Nvos64Parameters, h_class),
+            offset_of!(Nvos64Parameters, params_size),
+        ),
+        (_, c::NV_ESC_RM_ALLOC, _) => (
+            offset_of!(Nvos21Parameters, h_class),
+            offset_of!(Nvos21Parameters, params_size),
+        ),
+        _ => return (0, 0),
     };
-    let mut word = [0u8; 4];
-    match SelfMemory.read_bytes(arg + off as u64, &mut word) {
-        Ok(()) => u32::from_le_bytes(word),
-        Err(_) => 0,
+    let mut head = [0u8; HEAD];
+    if size < nested + 4
+        || SelfMemory
+            .read_bytes(arg, &mut head[..size.min(HEAD)])
+            .is_err()
+    {
+        return (0, 0);
     }
+    let word = |off: usize| u32::from_le_bytes(head[off..off + 4].try_into().unwrap());
+    (word(sub), word(nested))
 }
 
 /// Opens `node` in the proxy and returns an `O_PATH` placeholder for it.
