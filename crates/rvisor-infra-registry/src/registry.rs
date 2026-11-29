@@ -490,8 +490,18 @@ impl ManifestRegistry {
     /// Reserve `ids` for `ttl_ms` milliseconds so concurrent GC sweeps will not delete them
     /// before a manifest referencing them commits.
     ///
-    /// Acquires per-blob stripe locks in ascending index order so reservation creation is
-    /// strictly serialized against [`Self::delete_if_unreserved`] for the same `BlobId`.
+    /// # Reservation Invariant
+    /// - **Coverage:** Pins each `BlobId` in `ids` against deletion during GC sweep (via both
+    ///   `MarkResult::marked` and [`Self::delete_if_unreserved_for_mark`]). A reservation is a
+    ///   pre-upload / pre-commit deletion pin rather than a committed root, so callers may
+    ///   (and on unversioned stores must) reserve *before* calling `store.head` / `store.put`.
+    /// - **Lifetime:** Acquires per-blob stripe locks in ascending index order so reservation
+    ///   creation is mutually exclusive with [`Self::delete_if_unreserved`] and
+    ///   [`Self::delete_if_unreserved_for_mark`] for the same `BlobId`. Protection holds from
+    ///   before this method returns until either [`Self::release_reservation`] is called (which
+    ///   extends protection through any already-active [`MarkLease`] epochs) or
+    ///   `clock.now_unix_ms() >= expires_unix_ms`. Callers must complete root publication before
+    ///   `expires_unix_ms - clock_slack_ms`, or re-reserve and re-check `store.head` first.
     pub fn reserve_blobs(
         &self,
         ids: &[BlobId],
@@ -676,47 +686,52 @@ impl ManifestRegistry {
     // GC Root Enumeration
     // -------------------------------------------------------------------------
 
+    /// Atomically collect both committed GC roots and non-expired pre-upload reservation pins
+    /// under a single registry lock acquisition at `at_unix_ms`.
+    ///
+    /// Reading both sets atomically prevents a race where a registry-owned commit
+    /// (`register_template`, `register_snapshot`, `register_build`) and its subsequent
+    /// `release_reservation` interleave between reading committed roots and reading reservations.
+    pub fn collect_committed_and_reserved(&self, at_unix_ms: u64) -> (Vec<BlobId>, Vec<BlobId>) {
+        let inner = self.lock_inner();
+        let state = &inner.state;
+        let committed = collect_committed_roots_locked(state, at_unix_ms);
+        let reserved = collect_reserved_blobs_locked(state, at_unix_ms);
+        (committed, reserved)
+    }
+
+    /// Collect committed GC root [`BlobId`]s owned by this registry at `at_unix_ms`:
+    /// - Every template's `current_manifest` and `pinned_manifests`
+    /// - Every non-expired retained snapshot's `manifest`
+    /// - Every active warden build's `build_index`
+    ///
+    /// Excludes pre-upload blob reservations (see [`Self::collect_reserved_blobs`]), because
+    /// a reserved blob ID may not yet be uploaded to the store until the uploader finishes its
+    /// `head`/`put` check.
+    pub fn collect_committed_roots(&self, at_unix_ms: u64) -> Vec<BlobId> {
+        let inner = self.lock_inner();
+        collect_committed_roots_locked(&inner.state, at_unix_ms)
+    }
+
+    /// Collect all [`BlobId`]s currently pinned by non-expired blob reservations at `at_unix_ms`.
+    pub fn collect_reserved_blobs(&self, at_unix_ms: u64) -> Vec<BlobId> {
+        let inner = self.lock_inner();
+        collect_reserved_blobs_locked(&inner.state, at_unix_ms)
+    }
+
     /// Collect all GC root [`BlobId`]s owned by this registry at `at_unix_ms`:
     /// - Every template's `current_manifest` and `pinned_manifests`
     /// - Every non-expired retained snapshot's `manifest`
     /// - Every active warden build's `build_index`
     /// - Every blob pinned by a non-expired reservation
     pub fn collect_roots(&self, at_unix_ms: u64) -> Vec<BlobId> {
-        let inner = self.lock_inner();
-        let state = &inner.state;
-        let mut seen = HashSet::new();
-        let mut roots = Vec::new();
-
-        for tpl in state.templates.values() {
-            for id in tpl.all_manifests() {
-                if seen.insert(id) {
-                    roots.push(id);
-                }
+        let (mut roots, reserved) = self.collect_committed_and_reserved(at_unix_ms);
+        let mut seen: HashSet<BlobId> = roots.iter().copied().collect();
+        for id in reserved {
+            if seen.insert(id) {
+                roots.push(id);
             }
         }
-
-        for snap in state.snapshots.values() {
-            if !snap.is_expired(at_unix_ms) && seen.insert(snap.manifest) {
-                roots.push(snap.manifest);
-            }
-        }
-
-        for build in state.builds.values() {
-            if build.active && seen.insert(build.build_index) {
-                roots.push(build.build_index);
-            }
-        }
-
-        for res in state.reservations.values() {
-            if !res.is_expired(at_unix_ms) {
-                for &id in &res.blob_ids {
-                    if seen.insert(id) {
-                        roots.push(id);
-                    }
-                }
-            }
-        }
-
         roots
     }
 
@@ -746,6 +761,50 @@ impl ManifestRegistry {
             mutate(&mut guard.state)
         }
     }
+}
+
+fn collect_committed_roots_locked(state: &RegistryState, at_unix_ms: u64) -> Vec<BlobId> {
+    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+
+    for tpl in state.templates.values() {
+        for id in tpl.all_manifests() {
+            if seen.insert(id) {
+                roots.push(id);
+            }
+        }
+    }
+
+    for snap in state.snapshots.values() {
+        if !snap.is_expired(at_unix_ms) && seen.insert(snap.manifest) {
+            roots.push(snap.manifest);
+        }
+    }
+
+    for build in state.builds.values() {
+        if build.active && seen.insert(build.build_index) {
+            roots.push(build.build_index);
+        }
+    }
+
+    roots
+}
+
+fn collect_reserved_blobs_locked(state: &RegistryState, at_unix_ms: u64) -> Vec<BlobId> {
+    let mut seen = HashSet::new();
+    let mut reserved = Vec::new();
+
+    for res in state.reservations.values() {
+        if !res.is_expired(at_unix_ms) {
+            for &id in &res.blob_ids {
+                if seen.insert(id) {
+                    reserved.push(id);
+                }
+            }
+        }
+    }
+
+    reserved
 }
 
 fn stripe_index(id: &BlobId) -> usize {
