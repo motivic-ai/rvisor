@@ -724,7 +724,16 @@ impl Audit<'_> {
                 } else if t.get(client, object).is_some() {
                     false
                 } else {
-                    let kind = RmObjectKind::MiscNonRestorable { class_id: o.class };
+                    // One assigned GPU: whatever the trace attached is virtual GPU 0.
+                    let kind = match ClassId::new(o.class) {
+                        c::NV01_DEVICE_0 => RmObjectKind::Device {
+                            virtual_gpu_index: 0,
+                        },
+                        c::NV20_SUBDEVICE_0 => RmObjectKind::SubDevice {
+                            virtual_gpu_index: 0,
+                        },
+                        _ => RmObjectKind::MiscNonRestorable { class_id: o.class },
+                    };
                     t.alloc_object(client, RmObjectHandle(o.parent), object, kind)
                         .is_ok()
                 }
