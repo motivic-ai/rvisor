@@ -6,9 +6,9 @@
 //! function pointers (`fn(&mut SyscallCtx<'_>, &SyscallArgs) -> SyscallOutcome`).
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::signal::{KernelSigAction, SigSet};
+use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
 use rvisor_kernel_abi::time::Timespec;
-use rvisor_kernel_arch::AddressSpaceLayout;
+use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform};
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager};
@@ -19,6 +19,9 @@ use rvisor_kernel_task::TaskTables;
 ///
 /// Implemented automatically for [`MmManager<P>`] for every [`Platform`].
 pub trait GuestMm: Send + Sync {
+    /// Target guest ISA (`ArchKind::Arm64` or `ArchKind::X86_64`).
+    fn arch(&self) -> ArchKind;
+
     /// Fixed Rule H2 guest address-space layout.
     fn layout(&self) -> AddressSpaceLayout;
 
@@ -97,6 +100,11 @@ pub trait GuestMm: Send + Sync {
 }
 
 impl<P: Platform> GuestMm for MmManager<P> {
+    #[inline]
+    fn arch(&self) -> ArchKind {
+        MmManager::platform(self).caps().arch
+    }
+
     #[inline]
     fn layout(&self) -> AddressSpaceLayout {
         MmManager::layout(self)
@@ -286,5 +294,27 @@ impl SyscallCtx<'_> {
     /// Write a little-endian 8-byte Linux kernel `sigset_t` to guest memory.
     pub fn write_sigset(&self, guest_addr: u64, set: SigSet) -> Result<(), Errno> {
         self.copy_out(guest_addr, &set.0.to_le_bytes())
+    }
+
+    /// Read a little-endian 24-byte Linux `stack_t` (`SignalStack`) from guest memory.
+    pub fn read_sigaltstack(&self, guest_addr: u64) -> Result<SignalStack, Errno> {
+        let mut buf = [0u8; 24];
+        self.copy_in(guest_addr, &mut buf)?;
+        Ok(SignalStack {
+            sp: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            flags: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            _pad: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+            size: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+        })
+    }
+
+    /// Write a little-endian 24-byte Linux `stack_t` (`SignalStack`) to guest memory.
+    pub fn write_sigaltstack(&self, guest_addr: u64, ss: SignalStack) -> Result<(), Errno> {
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&ss.sp.to_le_bytes());
+        buf[8..12].copy_from_slice(&ss.flags.to_le_bytes());
+        buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        buf[16..24].copy_from_slice(&ss.size.to_le_bytes());
+        self.copy_out(guest_addr, &buf)
     }
 }
