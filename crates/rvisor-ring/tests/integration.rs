@@ -1262,9 +1262,22 @@ fn nic_64k_gso_frame_meta_and_batch_transfer() {
     // Reject invalid NicFrameMeta inputs cleanly.
     let bad_gso = NicFrameMeta::new(NIC_FLAG_GSO, 0, 100);
     assert!(bad_gso.encode().is_err());
+    let bad_mss_without_flag = NicFrameMeta::new(NIC_FLAG_EGRESS, 1448, 100);
+    assert!(bad_mss_without_flag.encode().is_err());
     let mut bad_reserved = meta.encode().unwrap();
     bad_reserved[6] = 1;
-    assert!(NicFrameMeta::decode(&bad_reserved).is_err());
+    assert!(matches!(
+        NicFrameMeta::decode(&bad_reserved),
+        Err(RingError::Protocol(_))
+    ));
+    // Unsupported future version with non-zero reserved bytes MUST report UnsupportedVersion.
+    let mut future_ver = meta.encode().unwrap();
+    future_ver[0..2].copy_from_slice(&2u16.to_le_bytes());
+    future_ver[6] = 1;
+    assert!(matches!(
+        NicFrameMeta::decode(&future_ver),
+        Err(RingError::UnsupportedVersion { found: 2, .. })
+    ));
 }
 
 #[test]
@@ -1309,13 +1322,19 @@ fn move_cutover_consumer_idx_and_drain_unconsumed_zero_duplicates() {
         "every packet delivered exactly once with zero duplicates and zero drops"
     );
 
-    // Invalid consumer_idx values are rejected cleanly.
+    // Invalid consumer_idx values are rejected cleanly (unaligned, past head, and behind last_tail).
     assert!(matches!(
         switch_tx.drain_unconsumed_from(frozen_consumer_idx + 1),
         Err(RingError::Corrupted(_))
     ));
     assert!(matches!(
         switch_tx.drain_unconsumed_from(switch_tx.producer_idx() + 8),
+        Err(RingError::Corrupted(_))
+    ));
+    // Force producer to observe the latest consumer tail, then verify stale consumer_idx < last_tail is rejected.
+    switch_tx.try_push(b"tail-sync").unwrap();
+    assert!(matches!(
+        switch_tx.drain_unconsumed_from(frozen_consumer_idx - 8),
         Err(RingError::Corrupted(_))
     ));
 }
@@ -1374,4 +1393,19 @@ fn standby_attach_rollback_leaves_ring_untouched_and_commit_hands_over_cleanly()
     new_tx.try_push(b"msg-5-from-new-tx").unwrap();
     new_rx.try_pop(&mut out).unwrap();
     assert_eq!(out, b"msg-5-from-new-tx");
+
+    // 4. Regression for critic finding #7: near-u32::MAX `max_fds` must return InvalidConfig,
+    // never wrap `CMSG_SPACE`.
+    let (sock_a, _sock_b) = UnixStream::pair().unwrap();
+    let mut buf = [0u8; 8];
+    assert!(matches!(
+        recv_fds(&sock_a, &mut buf, 1_073_741_821),
+        Err(RingError::InvalidConfig(_))
+    ));
+
+    // 5. Regression for critic finding #5: `arm_wakeup` rejects unreachable `min_free_bytes`.
+    assert!(matches!(
+        new_tx.arm_wakeup(new_tx.capacity() as usize + 1),
+        Err(RingError::InvalidConfig(_))
+    ));
 }

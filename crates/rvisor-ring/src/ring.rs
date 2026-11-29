@@ -352,9 +352,18 @@ impl Drop for ShmMapping {
 
 /// Validates a shared-memory ring file descriptor, maps it, reads and validates the header once
 /// into private memory, and returns the mapping plus validated metadata.
-fn attach_and_validate_shm(fd: OwnedFd) -> Result<(Arc<ShmMapping>, ValidatedHeader), RingError> {
-    let file_len = stat_regular_file_len(fd.as_fd())?;
+///
+/// When `validate_cursors` is `false` (used by `attach_standby` on a live ring), skips the
+/// unsynchronized `(head, tail)` snapshot check; `StandbyRing*::commit()` validates the cursors
+/// after handover quiescence.
+fn attach_and_validate_shm(
+    fd: OwnedFd,
+    validate_cursors: bool,
+) -> Result<(Arc<ShmMapping>, ValidatedHeader), RingError> {
+    // Verify `F_SEAL_SHRINK` BEFORE querying `fstat` so a malicious peer cannot race
+    // `ftruncate(0)` + `F_ADD_SEALS` between `fstat` and `verify_ring_size_sealed` (SIGBUS DoS).
     verify_ring_size_sealed(fd.as_fd())?;
+    let file_len = stat_regular_file_len(fd.as_fd())?;
 
     let min_total = DATA_OFFSET + (MIN_CAPACITY as usize);
     let max_total = DATA_OFFSET + (MAX_CAPACITY as usize);
@@ -420,19 +429,25 @@ fn attach_and_validate_shm(fd: OwnedFd) -> Result<(Arc<ShmMapping>, ValidatedHea
         ));
     }
 
-    // Validate initial head/tail invariants before exposing the ring.
-    let head = mapping.head().load(Ordering::Acquire);
-    let tail = mapping.tail().load(Ordering::Acquire);
-    if !head.is_multiple_of(FRAME_ALIGN as u64) || !tail.is_multiple_of(FRAME_ALIGN as u64) {
-        return Err(RingError::Corrupted(
-            "initial ring head or tail is not frame-aligned",
-        ));
-    }
-    if tail > head || (head - tail) > capacity as u64 {
-        return Err(RingError::Corrupted(
-            "initial ring head/tail indices are inconsistent with capacity",
-        ));
-    }
+    // Validate initial head/tail invariants when attaching directly (skipped on live-ring standby
+    // attach, where `commit()` re-reads and validates after quiescence).
+    let (head, tail) = if validate_cursors {
+        let head = mapping.head().load(Ordering::Acquire);
+        let tail = mapping.tail().load(Ordering::Acquire);
+        if !head.is_multiple_of(FRAME_ALIGN as u64) || !tail.is_multiple_of(FRAME_ALIGN as u64) {
+            return Err(RingError::Corrupted(
+                "initial ring head or tail is not frame-aligned",
+            ));
+        }
+        if tail > head || (head - tail) > capacity as u64 {
+            return Err(RingError::Corrupted(
+                "initial ring head/tail indices are inconsistent with capacity",
+            ));
+        }
+        (head, tail)
+    } else {
+        (0, 0)
+    };
 
     Ok((
         Arc::new(mapping),
@@ -639,7 +654,7 @@ impl RingProducer {
         cons_wake_tx_fd: OwnedFd,
         spin_iters: u32,
     ) -> Result<Self, RingError> {
-        let (shm, hdr) = attach_and_validate_shm(shm_fd)?;
+        let (shm, hdr) = attach_and_validate_shm(shm_fd, true)?;
         let prod_wake_rx = WakeReceiver::from_fd(prod_wake_rx_fd)?;
         let cons_wake_tx = WakeSender::from_fd(cons_wake_tx_fd)?;
         Ok(Self::from_parts(
@@ -848,18 +863,39 @@ impl RingProducer {
     /// closed) so the caller should wait on [`Self::wake_raw_fd`]; returns `Ok(false)` if space is
     /// already available or the ring is closed (automatically disarming).
     pub fn arm_wakeup(&self, min_free_bytes: usize) -> Result<bool, RingError> {
+        if min_free_bytes > self.capacity as usize {
+            return Err(RingError::InvalidConfig(
+                "min_free_bytes exceeds ring capacity",
+            ));
+        }
         self.shm
             .prod_state()
             .fetch_or(STATE_WAITING, Ordering::Release);
         atomic::fence(Ordering::SeqCst);
 
-        let closed = self.is_closed();
+        if self.shm.head().load(Ordering::Relaxed) != self.local_head {
+            self.shm
+                .prod_state()
+                .fetch_and(!STATE_WAITING, Ordering::Release);
+            return Err(RingError::Corrupted("peer tampered with producer head"));
+        }
+
         let tail = self.shm.tail().load(Ordering::Acquire);
-        let free = if tail <= self.local_head {
-            (self.capacity as u64).saturating_sub(self.local_head - tail)
-        } else {
-            0
-        };
+        if tail < self.last_tail
+            || tail > self.local_head
+            || !tail.is_multiple_of(FRAME_ALIGN as u64)
+            || (self.local_head - tail) > self.capacity as u64
+        {
+            self.shm
+                .prod_state()
+                .fetch_and(!STATE_WAITING, Ordering::Release);
+            return Err(RingError::Corrupted(
+                "corrupted consumer tail observed in arm_wakeup",
+            ));
+        }
+
+        let closed = self.is_closed();
+        let free = (self.capacity as u64) - (self.local_head - tail);
         if closed || free >= min_free_bytes as u64 {
             self.shm
                 .prod_state()
@@ -973,6 +1009,11 @@ impl RingProducer {
         if !consumer_idx.is_multiple_of(FRAME_ALIGN as u64) {
             return Err(RingError::Corrupted("consumer_idx is not frame-aligned"));
         }
+        if consumer_idx < self.last_tail {
+            return Err(RingError::Corrupted(
+                "consumer_idx is behind last observed consumer tail",
+            ));
+        }
         if consumer_idx > self.local_head {
             return Err(RingError::Corrupted("consumer_idx exceeds producer_idx"));
         }
@@ -1048,7 +1089,7 @@ impl RingProducer {
         cons_wake_tx_fd: OwnedFd,
         spin_iters: u32,
     ) -> Result<StandbyRingProducer, RingError> {
-        let (shm, hdr) = attach_and_validate_shm(shm_fd)?;
+        let (shm, hdr) = attach_and_validate_shm(shm_fd, false)?;
         let prod_wake_rx = WakeReceiver::from_fd(prod_wake_rx_fd)?;
         let cons_wake_tx = WakeSender::from_fd(cons_wake_tx_fd)?;
         Ok(StandbyRingProducer {
@@ -1095,7 +1136,7 @@ impl StandbyRingProducer {
         }
         self.shm
             .prod_state()
-            .fetch_and(!STATE_CLOSED, Ordering::Release);
+            .fetch_and(!(STATE_CLOSED | STATE_WAITING), Ordering::Release);
         Ok(RingProducer::from_parts(
             self.shm,
             self.capacity,
@@ -1184,7 +1225,7 @@ impl RingConsumer {
         prod_wake_tx_fd: OwnedFd,
         spin_iters: u32,
     ) -> Result<Self, RingError> {
-        let (shm, hdr) = attach_and_validate_shm(shm_fd)?;
+        let (shm, hdr) = attach_and_validate_shm(shm_fd, true)?;
         let cons_wake_rx = WakeReceiver::from_fd(cons_wake_rx_fd)?;
         let prod_wake_tx = WakeSender::from_fd(prod_wake_tx_fd)?;
         Ok(Self::from_parts(
@@ -1221,28 +1262,21 @@ impl RingConsumer {
 
         // Load and validate producer's head once into a local register.
         let head = self.shm.head().load(Ordering::Acquire);
-        if head < self.last_head {
-            return Err(RingError::Corrupted("producer head moved backwards"));
-        }
-        if head < self.local_tail {
-            return Err(RingError::Corrupted(
-                "producer head is behind consumer tail",
-            ));
-        }
-        if !head.is_multiple_of(FRAME_ALIGN as u64) {
-            return Err(RingError::Corrupted("producer head is not frame-aligned"));
-        }
-        let avail = head - self.local_tail;
-        if avail > self.capacity as u64 {
-            return Err(RingError::Corrupted("available bytes exceed ring capacity"));
-        }
-        self.last_head = head;
+        let mut avail = self.validate_head_and_avail(head)?;
 
         if avail == 0 {
             if (self.shm.prod_state().load(Ordering::Acquire) & STATE_CLOSED) != 0 {
-                return Err(RingError::Closed);
+                // Re-load `head` after observing `STATE_CLOSED` (Acquire synchronizes-with
+                // `close()`'s Release): any message published immediately before `close()` is
+                // now guaranteed visible and MUST be drained before reporting `Closed`.
+                let final_head = self.shm.head().load(Ordering::Acquire);
+                avail = self.validate_head_and_avail(final_head)?;
+                if avail == 0 {
+                    return Err(RingError::Closed);
+                }
+            } else {
+                return Err(RingError::Empty);
             }
-            return Err(RingError::Empty);
         }
         if avail < FRAME_HEADER_SIZE as u64 {
             return Err(RingError::Corrupted("truncated frame header in ring"));
@@ -1533,7 +1567,7 @@ impl RingConsumer {
         prod_wake_tx_fd: OwnedFd,
         spin_iters: u32,
     ) -> Result<StandbyRingConsumer, RingError> {
-        let (shm, hdr) = attach_and_validate_shm(shm_fd)?;
+        let (shm, hdr) = attach_and_validate_shm(shm_fd, false)?;
         let cons_wake_rx = WakeReceiver::from_fd(cons_wake_rx_fd)?;
         let prod_wake_tx = WakeSender::from_fd(prod_wake_tx_fd)?;
         Ok(StandbyRingConsumer {
@@ -1544,6 +1578,27 @@ impl RingConsumer {
             cons_wake_rx,
             prod_wake_tx,
         })
+    }
+
+    #[inline]
+    fn validate_head_and_avail(&mut self, head: u64) -> Result<u64, RingError> {
+        if head < self.last_head {
+            return Err(RingError::Corrupted("producer head moved backwards"));
+        }
+        if head < self.local_tail {
+            return Err(RingError::Corrupted(
+                "producer head is behind consumer tail",
+            ));
+        }
+        if !head.is_multiple_of(FRAME_ALIGN as u64) {
+            return Err(RingError::Corrupted("producer head is not frame-aligned"));
+        }
+        let avail = head - self.local_tail;
+        if avail > self.capacity as u64 {
+            return Err(RingError::Corrupted("available bytes exceed ring capacity"));
+        }
+        self.last_head = head;
+        Ok(avail)
     }
 }
 
@@ -1580,7 +1635,7 @@ impl StandbyRingConsumer {
         }
         self.shm
             .cons_state()
-            .fetch_and(!STATE_CLOSED, Ordering::Release);
+            .fetch_and(!(STATE_CLOSED | STATE_WAITING), Ordering::Release);
         Ok(RingConsumer::from_parts(
             self.shm,
             self.capacity,

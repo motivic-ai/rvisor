@@ -62,7 +62,8 @@ pub struct NicFrameMeta {
 }
 
 impl NicFrameMeta {
-    /// Constructs a validated [`NicFrameMeta`] at [`NIC_FRAME_META_VERSION`].
+    /// Constructs a [`NicFrameMeta`] at [`NIC_FRAME_META_VERSION`]. Call [`Self::validate`] or
+    /// [`Self::encode`] to validate flags, `gso_mss`, and `payload_len`.
     pub const fn new(flags: u16, gso_mss: u16, payload_len: u32) -> Self {
         Self {
             version: NIC_FRAME_META_VERSION,
@@ -86,6 +87,11 @@ impl NicFrameMeta {
         }
         if (self.flags & NIC_FLAG_GSO) != 0 && self.gso_mss == 0 {
             return Err(RingError::Protocol("NIC_FLAG_GSO set with gso_mss == 0"));
+        }
+        if (self.flags & NIC_FLAG_GSO) == 0 && self.gso_mss != 0 {
+            return Err(RingError::Protocol(
+                "non-zero gso_mss without NIC_FLAG_GSO flag",
+            ));
         }
         if self.payload_len > NIC_MAX_GSO_PAYLOAD_LEN {
             return Err(RingError::MessageTooLarge {
@@ -117,6 +123,13 @@ impl NicFrameMeta {
             ));
         }
         let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if !(MIN_NIC_FRAME_META_VERSION..=NIC_FRAME_META_VERSION).contains(&version) {
+            return Err(RingError::UnsupportedVersion {
+                found: version,
+                min: MIN_NIC_FRAME_META_VERSION,
+                max: NIC_FRAME_META_VERSION,
+            });
+        }
         let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
         let gso_mss = u16::from_le_bytes([bytes[4], bytes[5]]);
         let reserved1 = u16::from_le_bytes([bytes[6], bytes[7]]);

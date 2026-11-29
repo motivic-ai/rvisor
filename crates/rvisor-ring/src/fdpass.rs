@@ -193,8 +193,19 @@ pub fn recv_fds(
             .checked_mul(core::mem::size_of::<RawFd>())
             .and_then(|b| u32::try_from(b).ok())
             .ok_or(RingError::InvalidConfig("max_fds buffer size overflow"))?;
-        // SAFETY: `CMSG_SPACE` is a pure size computation.
+        // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure size calculations.
+        let hdr_space = unsafe { libc::CMSG_SPACE(0) } as usize;
+        // Guard against `u32` wraparound inside `CMSG_SPACE(fds_bytes)` when `fds_bytes` is near
+        // `u32::MAX`.
+        let max_safe_bytes = (u32::MAX as usize).saturating_sub(hdr_space + 16);
+        if (fds_bytes as usize) > max_safe_bytes {
+            return Err(RingError::InvalidConfig("max_fds CMSG_SPACE overflow"));
+        }
+        // SAFETY: `fds_bytes <= max_safe_bytes`, so `CMSG_SPACE` cannot wrap `c_uint`.
         cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes) } as usize;
+        if cmsg_space < (fds_bytes as usize) + hdr_space {
+            return Err(RingError::InvalidConfig("max_fds CMSG_SPACE overflow"));
+        }
         cmsg_buf.resize(cmsg_space.div_ceil(core::mem::size_of::<u64>()), 0u64);
 
         msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
@@ -230,7 +241,8 @@ pub fn recv_fds(
 
     if max_fds > 0 && (msg.msg_controllen as usize) > 0 {
         let buf_start = cmsg_buf.as_ptr().cast::<u8>() as usize;
-        let buf_end = buf_start + cmsg_space;
+        let actual_controllen = (msg.msg_controllen as usize).min(cmsg_space);
+        let buf_end = buf_start + actual_controllen;
         // SAFETY: `CMSG_LEN(0)` computes the constant offset from `cmsghdr` to `CMSG_DATA`.
         let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
 

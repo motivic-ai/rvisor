@@ -109,18 +109,20 @@ Measured on Linux 6.6.87 (`vm.max_map_count = 1,048,576`) mapping an 8 MiB spars
 
 ### 5. `rvisor-ring` Shared-Memory IPC & `SCM_RIGHTS` Benchmarks
 
-Measured via `cargo test --release -p rvisor-ring --test bench -- --ignored --nocapture` on `AMD Ryzen 9 9950X3D`, Linux `6.6.87.2-microsoft-standard-WSL2`:
+Reproducible benchmark: [`crates/rvisor-ring/tests/bench.rs`](../../crates/rvisor-ring/tests/bench.rs); full raw output and decisions in [`crates/rvisor-ring/BENCHMARKS.md`](../../crates/rvisor-ring/BENCHMARKS.md).
 
-| Benchmark | Result |
-|---|---|
-| SPSC throughput (1 MiB ring, 64 B payload) | **17.41 M msgs/s** (1.04 GiB/s) |
-| SPSC throughput (1 MiB ring, 1 KiB payload) | **15.17 M msgs/s** (14.46 GiB/s) |
-| SPSC throughput (1 MiB ring, 4 KiB payload) | **7.21 M msgs/s** (**27.49 GiB/s**) |
-| SPSC throughput (1 MiB ring, 16 KiB payload) | **0.70 M msgs/s** (10.62 GiB/s) |
-| Ping-pong RTT (64 B, adaptive spin=4096) | **545 ns p50 / 968 ns p99** (mean 587 ns) |
-| Ping-pong RTT (64 B, `eventfd` wakeup spin=0) | **53.1 µs p50 / 78.7 µs p99** (mean 53.9 µs) |
-| `SCM_RIGHTS` RTT (1 fd) | **47.9 µs p50 / 105.0 µs p99** (mean 44.1 µs) |
-| `SCM_RIGHTS` RTT (16 fds) | **56.1 µs p50 / 107.0 µs p99** (mean 55.0 µs) |
+Measured via `cargo test --release -p rvisor-ring --test bench -- --ignored --nocapture --test-threads=1` on `AMD Ryzen 9 9950X3D` (WSL2):
+
+| Benchmark | Linux `6.6.87.2` | Linux `6.18.58.1` (`--test-threads=1`) |
+|---|---:|---:|
+| SPSC throughput (1 MiB ring, 64 B payload) | 17.41 M msgs/s (1.04 GiB/s) | **13.97 M msgs/s** (0.83 GiB/s) |
+| SPSC throughput (1 MiB ring, 1 KiB payload) | 15.17 M msgs/s (14.46 GiB/s) | **12.36 M msgs/s** (11.79 GiB/s) |
+| SPSC throughput (1 MiB ring, 4 KiB payload) | 7.21 M msgs/s (27.49 GiB/s) | **6.97 M msgs/s** (26.57 GiB/s) |
+| SPSC throughput (1 MiB ring, 16 KiB payload) | 0.70 M msgs/s (10.62 GiB/s) | **2.36 M msgs/s** (**36.04 GiB/s**) |
+| Ping-pong RTT (64 B, adaptive spin=4096) | 545 ns p50 / 968 ns p99 | **561 ns p50 / 991 ns p99** (mean 609 ns) |
+| Ping-pong RTT (64 B, `eventfd` wakeup spin=0) | 53.1 µs p50 / 78.7 µs p99 | **50.4 µs p50 / 86.0 µs p99** (mean 52.3 µs) |
+| `SCM_RIGHTS` RTT (1 fd) | 47.9 µs p50 / 105.0 µs p99 | **38.6 µs p50 / 101.8 µs p99** (mean 44.9 µs) |
+| `SCM_RIGHTS` RTT (16 fds) | 56.1 µs p50 / 107.0 µs p99 | **86.3 µs p50 / 158.5 µs p99** (mean 84.7 µs) |
 
 ---
 
