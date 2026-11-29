@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code, unused_imports)
+)]
 
 //! Signal delivery + `rt_sigreturn` round trip with the widest vector registers live
 //! (`fixtures/xsave_signals.rs bench <n>`, x86-64): native, then this tree's warden on
