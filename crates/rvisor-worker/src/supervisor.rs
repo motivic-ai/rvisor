@@ -15,8 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    BlobId, ExitReason, ExitRecord, PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome, SpawnItem,
-    SpawnReadyEvent, WorkerId, WorkerMessage,
+    BlobId, ExitReason, ExitRecord, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent, WorkerId, WorkerMessage,
+    is_supported_version,
 };
 use rvisor_warden_control::{
     WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
@@ -29,11 +30,13 @@ use crate::worker::WorkerShared;
 
 const WARDEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WARDEN_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const FENCE_NOTIFY_WRITE_TIMEOUT: Duration = Duration::from_millis(25);
+const RENEW_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const REATTACH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXITED_FOLLOWUP_TIMEOUT: Duration = Duration::from_millis(200);
 const EXIT_JOURNAL_GRACE_WAIT: Duration = Duration::from_millis(200);
 const EXIT_JOURNAL_POLL_STEP: Duration = Duration::from_millis(10);
-const MONITOR_IDLE_POLL: Duration = Duration::from_millis(50);
+const MONITOR_IDLE_POLL: Duration = Duration::from_millis(25);
 const MONITOR_TERMINATING_POLL: Duration = Duration::from_millis(20);
 const CHILD_EXIT_GRACE_AFTER_MSG: Duration = Duration::from_millis(500);
 const TERMINATE_HARD_KILL_SLACK: Duration = Duration::from_millis(100);
@@ -45,11 +48,30 @@ pub enum TerminateDelivery {
     AlreadyGone,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct PendingLeaseRenew {
+    /// Monotonic lease fence deadline, or `None` only when `Instant + duration` overflowed.
+    deadline: Option<Instant>,
+    /// Fallback duration in milliseconds used exclusively when `deadline` is `None`.
+    fallback_ms: u64,
+}
+
+impl PendingLeaseRenew {
+    fn remaining_ms(&self, now: Instant) -> u64 {
+        match self.deadline {
+            Some(dl) => {
+                u64::try_from(dl.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
+            }
+            None => self.fallback_ms,
+        }
+    }
+}
+
 #[derive(Default)]
 struct SandboxControlInner {
     write_stream: Option<UnixStream>,
     pending_terminate: Option<u32>,
-    pending_renew_lease: Option<u64>,
+    pending_renew: Option<PendingLeaseRenew>,
     terminate_deadline: Option<Instant>,
     terminated: bool,
     closed: bool,
@@ -60,6 +82,7 @@ struct SandboxControlInner {
 /// blocking the worker's control-plane read loop.
 pub struct SandboxControl {
     warden_protocol_version: AtomicU16,
+    max_negotiable_version: AtomicU16,
     inner: Mutex<SandboxControlInner>,
     renew_acks: AtomicU64,
     force_fence_killed: AtomicBool,
@@ -80,6 +103,7 @@ impl SandboxControl {
     pub fn new_with_version(warden_protocol_version: u16) -> Self {
         Self {
             warden_protocol_version: AtomicU16::new(warden_protocol_version),
+            max_negotiable_version: AtomicU16::new(warden_protocol_version),
             inner: Mutex::new(SandboxControlInner::default()),
             renew_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
@@ -94,6 +118,7 @@ impl SandboxControl {
     pub fn with_stream_and_version(stream: UnixStream, warden_protocol_version: u16) -> Self {
         Self {
             warden_protocol_version: AtomicU16::new(warden_protocol_version),
+            max_negotiable_version: AtomicU16::new(warden_protocol_version),
             inner: Mutex::new(SandboxControlInner {
                 write_stream: Some(stream),
                 ..SandboxControlInner::default()
@@ -104,14 +129,43 @@ impl SandboxControl {
         }
     }
 
-    /// Update the negotiated protocol version used when framing outbound warden
-    /// control messages (called after `join` completes for re-attached wardens).
-    pub fn set_warden_protocol_version(&self, version: u16) {
-        self.warden_protocol_version
-            .store(version, Ordering::Release);
+    /// Initiate optional `Hello` protocol-version negotiation on a re-attached
+    /// warden (framed at v1 so older v1 wardens decode it cleanly and stay at v1
+    /// if they ignore or reject `Hello`, while v2 wardens upgrade upon `HelloAck`).
+    pub fn send_hello_negotiate(&self, max_version: u16) -> bool {
+        let clamped_max = max_version.clamp(MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        self.max_negotiable_version
+            .store(clamped_max, Ordering::Release);
+        if clamped_max < 2 {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.terminated {
+            return false;
+        }
+        let Some(ref mut stream) = guard.write_stream else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(RENEW_WRITE_TIMEOUT));
+        let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+        let msg = WardenControlMessage::Hello {
+            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: clamped_max,
+        };
+        write_warden_frame_with_version(stream, MIN_SUPPORTED_PROTOCOL_VERSION, &msg, corr).is_ok()
     }
 
-    fn protocol_version(&self) -> u16 {
+    /// Apply a warden-confirmed negotiated protocol version received via `HelloAck`.
+    pub fn apply_negotiated_version(&self, negotiated: u16) {
+        let cap = self.max_negotiable_version.load(Ordering::Acquire);
+        if is_supported_version(negotiated) && negotiated <= cap {
+            self.warden_protocol_version
+                .store(negotiated, Ordering::Release);
+        }
+    }
+
+    /// Currently active warden control protocol version.
+    pub fn protocol_version(&self) -> u16 {
         self.warden_protocol_version.load(Ordering::Acquire)
     }
 
@@ -124,11 +178,16 @@ impl SandboxControl {
             let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms });
             write_warden_frame_with_version(&mut stream, ver, &msg, 2)?;
         } else if ver >= 2
-            && let Some(lease_deadline_ms) = guard.pending_renew_lease.take()
+            && let Some(pending) = guard.pending_renew.take()
         {
-            let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
-            let msg = WardenControlMessage::RenewLease { lease_deadline_ms };
-            write_warden_frame_with_version(&mut stream, ver, &msg, corr)?;
+            let remaining_ms = pending.remaining_ms(Instant::now());
+            if remaining_ms > 0 {
+                let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+                let msg = WardenControlMessage::RenewLease {
+                    lease_deadline_ms: remaining_ms,
+                };
+                write_warden_frame_with_version(&mut stream, ver, &msg, corr)?;
+            }
         }
         guard.write_stream = Some(stream);
         Ok(())
@@ -153,6 +212,7 @@ impl SandboxControl {
         guard.terminated = true;
 
         if let Some(ref mut stream) = guard.write_stream {
+            let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
             let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms });
             match write_warden_frame_with_version(stream, ver, &msg, 2) {
                 Ok(()) => TerminateDelivery::Delivered,
@@ -167,11 +227,11 @@ impl SandboxControl {
         }
     }
 
-    /// Immediately stop and arm a zero-slack hard-kill deadline when the worker
-    /// self-fences due to lease expiry or renewal refusal.
-    pub fn force_fence_kill(&self) {
+    /// Phase 1 of self-fencing (zero blocking I/O): atomically mark this sandbox
+    /// as fence-killed and arm a zero-slack hard-kill deadline so its supervisor
+    /// thread immediately `SIGKILL`s the warden in parallel with all other sandboxes.
+    pub fn mark_force_fence_killed(&self) {
         self.force_fence_killed.store(true, Ordering::Release);
-        let ver = self.protocol_version();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return;
@@ -182,33 +242,63 @@ impl SandboxControl {
             None => now,
         });
         guard.terminated = true;
-        guard.pending_renew_lease = None;
-
-        if let Some(ref mut stream) = guard.write_stream {
-            let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-            let _ = write_warden_frame_with_version(stream, ver, &msg, 2);
-        } else {
+        guard.pending_renew = None;
+        if guard.write_stream.is_none() {
             guard.pending_terminate = Some(0);
         }
     }
 
-    /// Forward `WardenControlMessage::RenewLease` to this warden when running
-    /// on wire protocol v2+. Never emits v2 frames on v1 sessions.
-    pub fn send_renew_lease(&self, lease_deadline_ms: u64) -> bool {
+    /// Phase 2 of self-fencing: best-effort short-timeout `Terminate(grace_ms=0)`
+    /// notification over the control socket (handles re-attached wardens where
+    /// the worker does not own the child PID handle).
+    pub fn notify_fence_terminate(&self) {
+        let ver = self.protocol_version();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return;
+        }
+        if let Some(ref mut stream) = guard.write_stream {
+            let _ = stream.set_write_timeout(Some(FENCE_NOTIFY_WRITE_TIMEOUT));
+            let msg = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
+            let _ = write_warden_frame_with_version(stream, ver, &msg, 2);
+        }
+    }
+
+    /// Convenience wrapper invoking both phases of self-fencing.
+    pub fn force_fence_kill(&self) {
+        self.mark_force_fence_killed();
+        self.notify_fence_terminate();
+    }
+
+    /// Forward `WardenControlMessage::RenewLease` computing remaining monotonic
+    /// milliseconds from `deadline` right before writing to the warden socket.
+    /// Never emits v2 frames on v1 sessions.
+    pub fn send_renew_lease_deadline(&self, deadline: Option<Instant>, fallback_ms: u64) -> bool {
         let ver = self.protocol_version();
         if ver < 2 {
             return false;
         }
+        let pending = PendingLeaseRenew {
+            deadline,
+            fallback_ms,
+        };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed || guard.terminated {
             return false;
         }
         if let Some(ref mut stream) = guard.write_stream {
+            let remaining_ms = pending.remaining_ms(Instant::now());
+            if remaining_ms == 0 {
+                return false;
+            }
+            let _ = stream.set_write_timeout(Some(RENEW_WRITE_TIMEOUT));
             let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
-            let msg = WardenControlMessage::RenewLease { lease_deadline_ms };
+            let msg = WardenControlMessage::RenewLease {
+                lease_deadline_ms: remaining_ms,
+            };
             write_warden_frame_with_version(stream, ver, &msg, corr).is_ok()
         } else {
-            guard.pending_renew_lease = Some(lease_deadline_ms);
+            guard.pending_renew = Some(pending);
             true
         }
     }
@@ -417,6 +507,9 @@ pub struct FreshLaunchSpec {
     pub item: SpawnItem,
     pub spec_blob: BlobId,
     pub worker_id: WorkerId,
+    /// Monotonic lease fence deadline recomputed right before sending `StartColdBoot`.
+    pub lease_fence_deadline: Option<Instant>,
+    /// Fallback duration in milliseconds used only when `lease_fence_deadline` is `None`.
     pub lease_deadline_ms: u64,
     pub warden_protocol_version: u16,
     pub socket_path: PathBuf,
@@ -537,6 +630,20 @@ pub fn spawn_reattached_supervisor(
 }
 
 fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
+    // Fence check #1: abort immediately before launching or handing off a pre-started warden
+    // if the worker self-fenced while this supervisor thread was being scheduled.
+    if spec.control.was_force_fence_killed() {
+        drop(spec.prestarted.take());
+        fail_startup(
+            &shared,
+            &spec,
+            None,
+            -1,
+            "worker self-fenced before warden launch".into(),
+        );
+        return;
+    }
+
     let (mut child, mut stream) = if let Some(prestarted) = spec.prestarted.take() {
         let (child, stream, _sock, _ej) = prestarted.into_parts();
         (child, stream)
@@ -583,13 +690,43 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     };
     let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
 
+    // Fence check #2: abort before sending StartColdBoot and recompute monotonic
+    // remaining lease right at send time so startup delay never inflates warden fence.
+    if spec.control.was_force_fence_killed() {
+        fail_startup(
+            &shared,
+            &spec,
+            Some(child),
+            -1,
+            "worker self-fenced before StartColdBoot".into(),
+        );
+        return;
+    }
+    let effective_lease_ms = match spec.lease_fence_deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            u64::try_from(rem.as_millis()).unwrap_or(u64::MAX)
+        }
+        None => spec.lease_deadline_ms,
+    };
+    if effective_lease_ms == 0 {
+        fail_startup(
+            &shared,
+            &spec,
+            Some(child),
+            -1,
+            "lease fence expired before StartColdBoot".into(),
+        );
+        return;
+    }
+
     let start_msg = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
         job_id: spec.item.job_id,
         worker_id: spec.worker_id,
         attempt: spec.item.attempt,
         epoch: spec.item.epoch,
         spec_blob: spec.spec_blob,
-        lease_deadline_ms: spec.lease_deadline_ms,
+        lease_deadline_ms: effective_lease_ms,
     });
     if let Err(err) =
         write_warden_frame_with_version(&mut stream, spec.warden_protocol_version, &start_msg, 1)
@@ -632,18 +769,48 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     let _ = stream.set_read_timeout(Some(MONITOR_TERMINATING_POLL));
     let mut reader = WardenFrameReader::new();
 
-    // Wait for `Ready` (or `Error` / premature exit / termination).
+    // Wait for `Ready` (or `Error` / premature exit / termination / self-fence).
     loop {
+        if spec.control.was_force_fence_killed() {
+            fail_startup(
+                &shared,
+                &spec,
+                Some(child),
+                -1,
+                "worker self-fenced before warden became Ready".into(),
+            );
+            return;
+        }
         match reader.read_next(&mut stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Ready)) => {
+                // Fence check #3: never emit `Ready` if self-fenced concurrently!
+                if spec.control.was_force_fence_killed() {
+                    fail_startup(
+                        &shared,
+                        &spec,
+                        Some(child),
+                        -1,
+                        "worker self-fenced before emitting Ready".into(),
+                    );
+                    return;
+                }
                 let endpoint = spec.socket_path.to_string_lossy().into_owned();
-                shared.mark_sandbox_running(
+                if !shared.mark_sandbox_running_if_unfenced(
                     spec.item.job_id,
                     spec.item.request_id,
                     spec.item.attempt,
                     spec.item.epoch,
                     endpoint.clone(),
-                );
+                ) {
+                    fail_startup(
+                        &shared,
+                        &spec,
+                        Some(child),
+                        -1,
+                        "worker self-fenced while marking sandbox Running".into(),
+                    );
+                    return;
+                }
                 let ready_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
                     request_id: spec.item.request_id,
                     job_id: spec.item.job_id,
@@ -760,6 +927,12 @@ fn connect_warden_socket(
                 if let Ok(Some(status)) = child.try_wait() {
                     return Err(format_premature_exit(status));
                 }
+                if control.was_force_fence_killed() {
+                    return Err((
+                        -1,
+                        "worker self-fenced before warden bound control socket".into(),
+                    ));
+                }
                 if let Some(term_deadline) = control.terminate_deadline()
                     && Instant::now() >= term_deadline
                 {
@@ -863,6 +1036,15 @@ fn monitor_warden_until_exit(
                     EXITED_FOLLOWUP_TIMEOUT,
                 );
                 break;
+            }
+            Ok(FrameRead::Frame(
+                _,
+                WardenControlMessage::HelloAck {
+                    negotiated_protocol_version,
+                },
+            )) => {
+                control.apply_negotiated_version(negotiated_protocol_version);
+                continue;
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
                 control.record_renew_ack();

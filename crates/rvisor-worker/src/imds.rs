@@ -34,8 +34,10 @@ const IMDS_REBALANCE_PATH: &str = "/latest/meta-data/events/recommendations/reba
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_HTTP_TRAILER_BYTES: usize = 4 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Validated `http://host:port[/prefix]` endpoint for the IMDSv2 client.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,10 +59,7 @@ impl ImdsEndpoint {
         if rest.is_empty() {
             return Err("IMDS endpoint is missing host:port".into());
         }
-        if rest
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
-        {
+        if rest.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
             return Err("IMDS endpoint contains forbidden whitespace or control characters".into());
         }
 
@@ -159,6 +158,8 @@ pub struct ImdsConfig {
     pub token_ttl_secs: u64,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    /// Monotonic overall deadline covering connect, request write, and full response read.
+    pub total_timeout: Duration,
     /// Fallback reclaim budget (ms) from worker CLI (`--reclaim-notice-ms`), if non-zero.
     pub configured_reclaim_notice_ms: u32,
 }
@@ -171,6 +172,7 @@ impl ImdsConfig {
             token_ttl_secs: DEFAULT_IMDS_TOKEN_TTL_SECS,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
+            total_timeout: DEFAULT_TOTAL_TIMEOUT,
             configured_reclaim_notice_ms: reclaim_notice_ms,
         }
     }
@@ -248,6 +250,10 @@ impl ImdsClient {
 
     /// Execute one IMDS poll cycle for both reclaim action and rebalance
     /// recommendation notices.
+    ///
+    /// Once a `200 OK` reclaim notice is obtained, a subsequent failure on the
+    /// rebalance endpoint is treated as best-effort (`None`) so the critical
+    /// reclaim notice is never discarded.
     pub fn poll_once(&mut self) -> Result<ImdsPollOutcome, ImdsError> {
         let reclaim = match self.get_metadata(IMDS_RECLAIM_PATH)? {
             Some(body) => Some(parse_reclaim_notice(
@@ -256,9 +262,12 @@ impl ImdsClient {
             )),
             None => None,
         };
-        let rebalance = self
-            .get_metadata(IMDS_REBALANCE_PATH)?
-            .map(|body| parse_rebalance_notice(&body));
+        let rebalance = match self.get_metadata(IMDS_REBALANCE_PATH) {
+            Ok(Some(body)) => Some(parse_rebalance_notice(&body)),
+            Ok(None) => None,
+            Err(_) if reclaim.is_some() => None,
+            Err(err) => return Err(err),
+        };
         Ok(ImdsPollOutcome { rebalance, reclaim })
     }
 
@@ -267,7 +276,7 @@ impl ImdsClient {
     ///
     /// Returns `Ok(None)` on `404 Not Found`.
     pub fn get_metadata(&mut self, path: &str) -> Result<Option<String>, ImdsError> {
-        validate_header_safe(path, "request path")?;
+        validate_path_safe(path)?;
         let token = self.ensure_token()?;
         let resp = self.http_request(
             "GET",
@@ -342,8 +351,8 @@ impl ImdsClient {
         path: &str,
         headers: &[(&str, &str)],
     ) -> Result<HttpResponse, ImdsError> {
-        validate_header_safe(method, "HTTP method")?;
-        validate_header_safe(path, "HTTP path")?;
+        validate_token_safe(method, "HTTP method")?;
+        validate_path_safe(path)?;
 
         let mut req = Vec::with_capacity(256);
         req.extend_from_slice(method.as_bytes());
@@ -353,7 +362,7 @@ impl ImdsClient {
         req.extend_from_slice(self.config.endpoint.host_header().as_bytes());
         req.extend_from_slice(b"\r\nConnection: close\r\n");
         for &(k, v) in headers {
-            validate_header_safe(k, "header name")?;
+            validate_token_safe(k, "header name")?;
             validate_header_safe(v, "header value")?;
             req.extend_from_slice(k.as_bytes());
             req.extend_from_slice(b": ");
@@ -362,19 +371,20 @@ impl ImdsClient {
         }
         req.extend_from_slice(b"\r\n");
 
+        // Enforce a single monotonic end-to-end deadline across connect, write, and full read
+        // so Slowloris peers drip-feeding bytes cannot hang polling or worker shutdown.
+        let deadline = Instant::now() + self.config.total_timeout;
+        let connect_budget = remaining_budget(deadline)?.min(self.config.connect_timeout);
+
         let mut stream = self
             .config
             .endpoint
-            .connect(self.config.connect_timeout)
+            .connect(connect_budget)
             .map_err(|e| ImdsError::Io(e.to_string()))?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(self.config.io_timeout));
-        let _ = stream.set_write_timeout(Some(self.config.io_timeout));
 
-        stream
-            .write_all(&req)
-            .map_err(|e| ImdsError::Io(e.to_string()))?;
-        read_bounded_http_response(&mut stream)
+        write_all_with_deadline(&mut stream, &req, deadline, self.config.io_timeout)?;
+        read_bounded_http_response_stream(&mut stream, deadline, self.config.io_timeout)
     }
 }
 
@@ -383,43 +393,134 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
-fn validate_header_safe(value: &str, label: &str) -> Result<(), ImdsError> {
-    if value
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0 || b < 0x20 || b == 0x7F)
-    {
+fn remaining_budget(deadline: Instant) -> Result<Duration, ImdsError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(ImdsError::Io(
+            "IMDS HTTP request exceeded total timeout".into(),
+        ));
+    }
+    Ok(rem)
+}
+
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    deadline: Instant,
+    io_timeout: Duration,
+) -> Result<(), ImdsError> {
+    while !data.is_empty() {
+        let budget = remaining_budget(deadline)?.min(io_timeout);
+        let _ = stream.set_write_timeout(Some(budget));
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(ImdsError::Io("IMDS HTTP write returned zero bytes".into()));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ImdsError::Io(e.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn validate_path_safe(path: &str) -> Result<(), ImdsError> {
+    if !path.starts_with('/') {
+        return Err(ImdsError::Protocol(
+            "IMDS request path must start with `/`".into(),
+        ));
+    }
+    if path.bytes().any(|b| !(0x21..0x7F).contains(&b)) {
+        return Err(ImdsError::Protocol(
+            "IMDS request path contains forbidden whitespace, control, or non-ASCII bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_token_safe(value: &str, label: &str) -> Result<(), ImdsError> {
+    if value.is_empty() || value.bytes().any(|b| !(0x21..0x7F).contains(&b)) {
         return Err(ImdsError::Protocol(format!(
-            "{label} contains forbidden control or CRLF characters"
+            "{label} contains forbidden whitespace, control, or non-ASCII characters"
         )));
     }
     Ok(())
 }
 
+fn validate_header_safe(value: &str, label: &str) -> Result<(), ImdsError> {
+    if value.bytes().any(|b| !(0x20..0x7F).contains(&b)) {
+        return Err(ImdsError::Protocol(format!(
+            "{label} contains forbidden control, CRLF, or non-ASCII characters"
+        )));
+    }
+    Ok(())
+}
+
+fn read_bounded_http_response_stream(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    io_timeout: Duration,
+) -> Result<HttpResponse, ImdsError> {
+    read_bounded_http_response_with(|buf| {
+        let budget = remaining_budget(deadline)?.min(io_timeout);
+        let _ = stream.set_read_timeout(Some(budget));
+        loop {
+            match stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                    let b = remaining_budget(deadline)?.min(io_timeout);
+                    let _ = stream.set_read_timeout(Some(b));
+                }
+                Err(e) => return Err(ImdsError::Io(e.to_string())),
+            }
+        }
+    })
+}
+
+#[cfg(test)]
 fn read_bounded_http_response<R: Read>(reader: &mut R) -> Result<HttpResponse, ImdsError> {
+    read_bounded_http_response_with(|buf| {
+        loop {
+            match reader.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ImdsError::Io(e.to_string())),
+            }
+        }
+    })
+}
+
+fn read_bounded_http_response_with<F>(mut read_chunk: F) -> Result<HttpResponse, ImdsError>
+where
+    F: FnMut(&mut [u8]) -> Result<usize, ImdsError>,
+{
     let mut raw = Vec::with_capacity(512);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
         if let Some(pos) = find_crlf_crlf(&raw) {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err(ImdsError::Protocol(
+                    "HTTP response headers exceeded 16 KiB limit".into(),
+                ));
+            }
             break pos;
         }
-        if raw.len() >= MAX_HTTP_HEADER_BYTES {
+        // If we already have more than `MAX_HTTP_HEADER_BYTES + 3` bytes with no `\r\n\r\n`,
+        // the header section itself cannot fit within `MAX_HTTP_HEADER_BYTES`.
+        if raw.len() > MAX_HTTP_HEADER_BYTES + 3 {
             return Err(ImdsError::Protocol(
                 "HTTP response headers exceeded 16 KiB limit".into(),
             ));
         }
-        match reader.read(&mut chunk) {
-            Ok(0) => {
-                return Err(ImdsError::Protocol(
-                    "unexpected EOF before end of HTTP response headers".into(),
-                ));
-            }
-            Ok(n) => {
-                let take = n.min(MAX_HTTP_HEADER_BYTES + 4 - raw.len());
-                raw.extend_from_slice(&chunk[..take]);
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(ImdsError::Io(e.to_string())),
+        let n = read_chunk(&mut chunk)?;
+        if n == 0 {
+            return Err(ImdsError::Protocol(
+                "unexpected EOF before end of HTTP response headers".into(),
+            ));
         }
+        // Never truncate bytes from `chunk` past `\r\n\r\n`: body bytes that arrive in
+        // the same read as the end of a near-16 KiB header block must be preserved intact.
+        raw.extend_from_slice(&chunk[..n]);
     };
 
     let header_text = std::str::from_utf8(&raw[..header_end])
@@ -437,6 +538,9 @@ fn read_bounded_http_response<R: Read>(reader: &mut R) -> Result<HttpResponse, I
             let name = name.trim();
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ImdsError::Protocol("invalid Content-Length header".into()));
+                }
                 let len = value
                     .parse::<usize>()
                     .map_err(|_| ImdsError::Protocol("invalid Content-Length header".into()))?;
@@ -445,54 +549,66 @@ fn read_bounded_http_response<R: Read>(reader: &mut R) -> Result<HttpResponse, I
                         "HTTP Content-Length {len} exceeds {MAX_HTTP_BODY_BYTES} byte limit"
                     )));
                 }
+                if let Some(prev) = content_length
+                    && prev != len
+                {
+                    return Err(ImdsError::Protocol(
+                        "conflicting duplicate Content-Length headers".into(),
+                    ));
+                }
                 content_length = Some(len);
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if value
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                } else {
+                    return Err(ImdsError::Protocol(format!(
+                        "unsupported Transfer-Encoding `{value}`"
+                    )));
+                }
             }
         }
     }
 
-    let mut body = raw[header_end + 4..].to_vec();
-    if is_chunked {
-        while body.len() <= MAX_HTTP_BODY_BYTES + 1024 {
-            if let Some(decoded) = try_decode_chunked(&body)? {
-                return Ok(HttpResponse {
-                    status,
-                    body: decoded,
-                });
-            }
-            match reader.read(&mut chunk) {
-                Ok(0) => {
-                    return Err(ImdsError::Protocol(
-                        "unexpected EOF inside chunked HTTP body".into(),
-                    ));
-                }
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(ImdsError::Io(e.to_string())),
-            }
-        }
+    if is_chunked && content_length.is_some() {
         return Err(ImdsError::Protocol(
-            "chunked HTTP response exceeded body size limit".into(),
+            "HTTP response contains both Transfer-Encoding: chunked and Content-Length".into(),
         ));
     }
 
+    let initial_body = &raw[header_end + 4..];
+    if is_chunked {
+        let mut decoder = ChunkedDecoder::new();
+        decoder.push(initial_body)?;
+        while !decoder.is_done() {
+            let n = read_chunk(&mut chunk)?;
+            if n == 0 {
+                return Err(ImdsError::Protocol(
+                    "unexpected EOF inside chunked HTTP body".into(),
+                ));
+            }
+            decoder.push(&chunk[..n])?;
+        }
+        return Ok(HttpResponse {
+            status,
+            body: decoder.into_body(),
+        });
+    }
+
+    let mut body = initial_body.to_vec();
     if let Some(expected) = content_length {
         while body.len() < expected {
             let need = expected - body.len();
             let to_read = need.min(chunk.len());
-            match reader.read(&mut chunk[..to_read]) {
-                Ok(0) => {
-                    return Err(ImdsError::Protocol(
-                        "unexpected EOF before Content-Length satisfied".into(),
-                    ));
-                }
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(ImdsError::Io(e.to_string())),
+            let n = read_chunk(&mut chunk[..to_read])?;
+            if n == 0 {
+                return Err(ImdsError::Protocol(
+                    "unexpected EOF before Content-Length satisfied".into(),
+                ));
             }
+            body.extend_from_slice(&chunk[..n]);
         }
         body.truncate(expected);
         return Ok(HttpResponse { status, body });
@@ -505,12 +621,11 @@ fn read_bounded_http_response<R: Read>(reader: &mut R) -> Result<HttpResponse, I
                 "HTTP response body exceeded 64 KiB limit".into(),
             ));
         }
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(ImdsError::Io(e.to_string())),
+        let n = read_chunk(&mut chunk)?;
+        if n == 0 {
+            break;
         }
+        body.extend_from_slice(&chunk[..n]);
     }
     if body.len() > MAX_HTTP_BODY_BYTES {
         return Err(ImdsError::Protocol(
@@ -547,40 +662,145 @@ fn parse_status_code(status_line: &str) -> Result<u16, ImdsError> {
         .map_err(|_| ImdsError::Protocol(format!("invalid HTTP status code `{code_str}`")))
 }
 
-fn try_decode_chunked(buf: &[u8]) -> Result<Option<Vec<u8>>, ImdsError> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    loop {
-        let Some(rel_end) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
-        };
-        let line = std::str::from_utf8(&buf[pos..pos + rel_end])
-            .map_err(|_| ImdsError::Protocol("invalid UTF-8 in chunk header".into()))?;
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| ImdsError::Protocol(format!("invalid chunk size `{size_hex}`")))?;
-        pos += rel_end + 2;
-        if size == 0 {
-            if buf.len() < pos + 2 {
-                return Ok(None);
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ChunkState {
+    ReadingSize,
+    ReadingData { remaining: usize },
+    ReadingDataCrlf,
+    ReadingTrailers { total_trailer_bytes: usize },
+    Done,
+}
+
+/// Incremental O(N) HTTP/1.1 `Transfer-Encoding: chunked` decoder with strict
+/// CRLF/trailer validation and bounded body/trailer size limits.
+struct ChunkedDecoder {
+    state: ChunkState,
+    pending: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            state: ChunkState::ReadingSize,
+            pending: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.state == ChunkState::Done
+    }
+
+    fn into_body(self) -> Vec<u8> {
+        self.out
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), ImdsError> {
+        self.pending.extend_from_slice(bytes);
+        loop {
+            match self.state {
+                ChunkState::ReadingSize => {
+                    let Some(pos) = self.pending.windows(2).position(|w| w == b"\r\n") else {
+                        if self.pending.len() > 256 {
+                            return Err(ImdsError::Protocol("chunk size line too long".into()));
+                        }
+                        return Ok(());
+                    };
+                    let line = std::str::from_utf8(&self.pending[..pos])
+                        .map_err(|_| ImdsError::Protocol("invalid UTF-8 in chunk header".into()))?;
+                    let size_hex = line.split(';').next().unwrap_or("").trim();
+                    if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(ImdsError::Protocol(format!(
+                            "invalid chunk size `{size_hex}`"
+                        )));
+                    }
+                    let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                        ImdsError::Protocol(format!("invalid chunk size `{size_hex}`"))
+                    })?;
+                    self.pending.drain(..pos + 2);
+                    if size == 0 {
+                        self.state = ChunkState::ReadingTrailers {
+                            total_trailer_bytes: 0,
+                        };
+                    } else {
+                        if self.out.len().saturating_add(size) > MAX_HTTP_BODY_BYTES {
+                            return Err(ImdsError::Protocol(
+                                "decoded chunked HTTP body exceeded 64 KiB limit".into(),
+                            ));
+                        }
+                        self.state = ChunkState::ReadingData { remaining: size };
+                    }
+                }
+                ChunkState::ReadingData { remaining } => {
+                    if self.pending.is_empty() {
+                        return Ok(());
+                    }
+                    let take = remaining.min(self.pending.len());
+                    self.out.extend_from_slice(&self.pending[..take]);
+                    self.pending.drain(..take);
+                    if take == remaining {
+                        self.state = ChunkState::ReadingDataCrlf;
+                    } else {
+                        self.state = ChunkState::ReadingData {
+                            remaining: remaining - take,
+                        };
+                        return Ok(());
+                    }
+                }
+                ChunkState::ReadingDataCrlf => {
+                    if self.pending.len() < 2 {
+                        return Ok(());
+                    }
+                    if &self.pending[..2] != b"\r\n" {
+                        return Err(ImdsError::Protocol(
+                            "missing CRLF after HTTP chunk data".into(),
+                        ));
+                    }
+                    self.pending.drain(..2);
+                    self.state = ChunkState::ReadingSize;
+                }
+                ChunkState::ReadingTrailers {
+                    total_trailer_bytes,
+                } => {
+                    let Some(pos) = self.pending.windows(2).position(|w| w == b"\r\n") else {
+                        if total_trailer_bytes.saturating_add(self.pending.len())
+                            > MAX_HTTP_TRAILER_BYTES
+                        {
+                            return Err(ImdsError::Protocol(
+                                "HTTP chunked trailers exceeded limit".into(),
+                            ));
+                        }
+                        return Ok(());
+                    };
+                    if pos == 0 {
+                        // Empty line terminates chunked body (either `0\r\n\r\n` or end of trailers).
+                        self.pending.drain(..2);
+                        self.state = ChunkState::Done;
+                        return Ok(());
+                    }
+                    // Validate trailer line syntax (`name: value`) and bounded size.
+                    let line = std::str::from_utf8(&self.pending[..pos])
+                        .map_err(|_| ImdsError::Protocol("invalid UTF-8 in HTTP trailer".into()))?;
+                    if !line.contains(':') {
+                        return Err(ImdsError::Protocol(
+                            "malformed trailer line after final HTTP chunk".into(),
+                        ));
+                    }
+                    let next_total = total_trailer_bytes.saturating_add(pos + 2);
+                    if next_total > MAX_HTTP_TRAILER_BYTES {
+                        return Err(ImdsError::Protocol(
+                            "HTTP chunked trailers exceeded limit".into(),
+                        ));
+                    }
+                    self.pending.drain(..pos + 2);
+                    self.state = ChunkState::ReadingTrailers {
+                        total_trailer_bytes: next_total,
+                    };
+                }
+                ChunkState::Done => return Ok(()),
             }
-            return Ok(Some(out));
         }
-        if out.len().saturating_add(size) > MAX_HTTP_BODY_BYTES {
-            return Err(ImdsError::Protocol(
-                "decoded chunked HTTP body exceeded 64 KiB limit".into(),
-            ));
-        }
-        if buf.len() < pos + size + 2 {
-            return Ok(None);
-        }
-        out.extend_from_slice(&buf[pos..pos + size]);
-        if &buf[pos + size..pos + size + 2] != b"\r\n" {
-            return Err(ImdsError::Protocol(
-                "missing CRLF after HTTP chunk data".into(),
-            ));
-        }
-        pos += size + 2;
     }
 }
 
@@ -593,6 +813,20 @@ fn decode_utf8_body(body: &[u8]) -> Result<String, ImdsError> {
 /// Parse AWS `spot/instance-action` JSON (e.g. `{"action":"terminate","time":"..."}`)
 /// into a [`ReclaimNotice`].
 pub fn parse_reclaim_notice(body: &str, configured_notice_ms: u32) -> ReclaimNotice {
+    parse_reclaim_notice_at(body, configured_notice_ms, current_unix_ms())
+}
+
+/// Deterministic variant of [`parse_reclaim_notice`] using an explicit `now_unix_ms`.
+///
+/// When `time` parses cleanly as RFC 3339 UTC, computes `target_ms.saturating_sub(now_unix_ms)`
+/// so past or imminent deadlines report `0 ms` immediately instead of falling back
+/// to a full 120 s window. The fallback budget is used only when `time` is absent
+/// or unparseable.
+pub fn parse_reclaim_notice_at(
+    body: &str,
+    configured_notice_ms: u32,
+    now_unix_ms: u64,
+) -> ReclaimNotice {
     let action = extract_json_string_field(body, "action").unwrap_or_else(|| "terminate".into());
     let raw_time = extract_json_string_field(body, "time");
 
@@ -602,23 +836,17 @@ pub fn parse_reclaim_notice(body: &str, configured_notice_ms: u32) -> ReclaimNot
         DEFAULT_RECLAIM_FALLBACK_MS
     };
 
-    let deadline_ms = raw_time
-        .as_deref()
-        .and_then(parse_rfc3339_utc_unix_ms)
-        .and_then(|target_ms| {
-            let now_ms = current_unix_ms();
-            let delta = target_ms.checked_sub(now_ms)?;
-            if delta == 0 {
-                return None;
-            }
-            // Clamp to configured notice budget if the worker has an explicit bound.
+    let deadline_ms = match raw_time.as_deref().and_then(parse_rfc3339_utc_unix_ms) {
+        Some(target_ms) => {
+            let delta = target_ms.saturating_sub(now_unix_ms);
             if configured_notice_ms > 0 {
-                Some(delta.min(u64::from(configured_notice_ms)))
+                delta.min(u64::from(configured_notice_ms))
             } else {
-                Some(delta)
+                delta
             }
-        })
-        .unwrap_or(fallback_ms);
+        }
+        None => fallback_ms,
+    };
 
     ReclaimNotice {
         action,
@@ -665,33 +893,69 @@ fn extract_json_string_field(body: &str, key: &str) -> Option<String> {
 
 /// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or fractional
 /// seconds) into Unix milliseconds.
+///
+/// Strictly bounds years to `1970..=9999`, requires pure ASCII digits on all
+/// components including fractional seconds, and uses checked arithmetic so
+/// untrusted input can never panic or overflow.
 pub fn parse_rfc3339_utc_unix_ms(ts: &str) -> Option<u64> {
     let s = ts.trim().strip_suffix('Z')?;
     let (date, time) = s.split_once('T')?;
     let mut d = date.split('-');
-    let year: i64 = d.next()?.parse().ok()?;
-    let month: u32 = d.next()?.parse().ok()?;
-    let day: u32 = d.next()?.parse().ok()?;
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let year_s = d.next()?;
+    let month_s = d.next()?;
+    let day_s = d.next()?;
+    if d.next().is_some()
+        || year_s.len() != 4
+        || month_s.len() != 2
+        || day_s.len() != 2
+        || !year_s.bytes().all(|b| b.is_ascii_digit())
+        || !month_s.bytes().all(|b| b.is_ascii_digit())
+        || !day_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = year_s.parse().ok()?;
+    let month: u32 = month_s.parse().ok()?;
+    let day: u32 = day_s.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
         return None;
     }
 
     let (hms, frac_ms) = match time.split_once('.') {
         Some((hms, frac)) => {
-            let digits: String = frac.chars().take(3).collect();
-            let mut ms = digits.parse::<u64>().ok()?;
-            for _ in digits.len()..3 {
-                ms *= 10;
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
-            (hms, ms)
+            let bytes = frac.as_bytes();
+            let d0 = u64::from(bytes[0] - b'0');
+            let d1 = bytes.get(1).map_or(0, |&b| u64::from(b - b'0'));
+            let d2 = bytes.get(2).map_or(0, |&b| u64::from(b - b'0'));
+            (hms, d0 * 100 + d1 * 10 + d2)
         }
         None => (time, 0u64),
     };
     let mut t = hms.split(':');
-    let hour: u64 = t.next()?.parse().ok()?;
-    let min: u64 = t.next()?.parse().ok()?;
-    let sec: u64 = t.next()?.parse().ok()?;
-    if t.next().is_some() || hour >= 24 || min >= 60 || sec >= 60 {
+    let hour_s = t.next()?;
+    let min_s = t.next()?;
+    let sec_s = t.next()?;
+    if t.next().is_some()
+        || hour_s.len() != 2
+        || min_s.len() != 2
+        || sec_s.len() != 2
+        || !hour_s.bytes().all(|b| b.is_ascii_digit())
+        || !min_s.bytes().all(|b| b.is_ascii_digit())
+        || !sec_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: u64 = hour_s.parse().ok()?;
+    let min: u64 = min_s.parse().ok()?;
+    let sec: u64 = sec_s.parse().ok()?;
+    if hour >= 24 || min >= 60 || sec >= 60 {
         return None;
     }
 
@@ -705,16 +969,45 @@ pub fn parse_rfc3339_utc_unix_ms(ts: &str) -> Option<u64> {
     total_secs.checked_mul(1_000)?.checked_add(frac_ms)
 }
 
-/// Howard Hinnant's civil-from-days inverse (`1970-01-01` -> `0`).
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-from-days inverse (`1970-01-01` -> `0`), using checked
+/// arithmetic for years in `1970..=9999`.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let y = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
+    let era = y.div_euclid(400);
+    let yoe = u64::try_from(y.rem_euclid(400)).ok()?;
     let m = u64::from(month);
     let d = u64::from(day);
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe as i64 - 719_468)
+    era.checked_mul(146_097)?
+        .checked_add(i64::try_from(doe).ok()?)?
+        .checked_sub(719_468)
 }
 
 fn current_unix_ms() -> u64 {
@@ -881,5 +1174,226 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn rfc3339_rejects_overflow_years_and_bad_fractionals_and_past_reclaim_is_zero() {
+        // Extreme / out-of-range years must return None without panicking.
+        assert_eq!(
+            parse_rfc3339_utc_unix_ms("9999999999999999-01-01T00:00:00Z"),
+            None
+        );
+        assert_eq!(parse_rfc3339_utc_unix_ms("10000-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_utc_unix_ms("1969-12-31T23:59:59Z"), None);
+        assert_eq!(parse_rfc3339_utc_unix_ms("-2026-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_utc_unix_ms("+2026-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_utc_unix_ms("2025-02-29T00:00:00Z"), None);
+        assert!(parse_rfc3339_utc_unix_ms("2024-02-29T00:00:00Z").is_some());
+
+        // Malformed fractional seconds (`+5`, trailing garbage, empty) must be rejected.
+        assert_eq!(parse_rfc3339_utc_unix_ms("2026-11-29T00:00:00.+5Z"), None);
+        assert_eq!(parse_rfc3339_utc_unix_ms("2026-11-29T00:00:00.12xZ"), None);
+        assert_eq!(parse_rfc3339_utc_unix_ms("2026-11-29T00:00:00.Z"), None);
+        assert_eq!(
+            parse_rfc3339_utc_unix_ms("1970-01-01T00:00:01.5Z"),
+            Some(1_500)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_unix_ms("1970-01-01T00:00:01.050999Z"),
+            Some(1_050)
+        );
+
+        // Past or exact-now RFC 3339 reclaim timestamp MUST report 0ms (never 120s fallback!).
+        let now_ms = parse_rfc3339_utc_unix_ms("2026-11-29T12:00:00Z").unwrap();
+        let past = parse_reclaim_notice_at(
+            r#"{"action":"terminate","time":"2026-11-29T11:59:55Z"}"#,
+            120_000,
+            now_ms,
+        );
+        assert_eq!(past.deadline_ms, 0);
+
+        let imminent = parse_reclaim_notice_at(
+            r#"{"action":"terminate","time":"2026-11-29T12:00:00Z"}"#,
+            120_000,
+            now_ms,
+        );
+        assert_eq!(imminent.deadline_ms, 0);
+
+        // Missing or unparseable time falls back to configured budget.
+        let unparseable = parse_reclaim_notice_at(
+            r#"{"action":"terminate","time":"not-a-date"}"#,
+            90_000,
+            now_ms,
+        );
+        assert_eq!(unparseable.deadline_ms, 90_000);
+    }
+
+    #[test]
+    fn slowloris_peer_aborts_within_total_request_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop);
+
+        let srv = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            // Drip-feed 1 byte every 40ms (faster than io_timeout=500ms, exceeding total_timeout=200ms).
+            for b in b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" {
+                if srv_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if stream.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+
+        let ep = ImdsEndpoint::parse(&format!("http://{addr}")).unwrap();
+        let mut cfg = ImdsConfig::new(ep, 50, 120_000);
+        cfg.io_timeout = Duration::from_millis(500);
+        cfg.total_timeout = Duration::from_millis(200);
+        let mut client = ImdsClient::new(cfg);
+
+        let start = Instant::now();
+        let res = client.poll_once();
+        let elapsed = start.elapsed();
+
+        assert!(res.is_err(), "Slowloris peer must fail with timeout error");
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "Slowloris request must abort near total_timeout=200ms, took {elapsed:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn near_16k_header_preserves_body_in_same_chunk_and_rejects_oversized_headers() {
+        use std::io::Cursor;
+
+        // Header block of ~16,300 bytes + "\r\n\r\n" + body arriving cleanly across reads.
+        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nX-Pad: ".to_vec();
+        let pad_len = (MAX_HTTP_HEADER_BYTES - 16) - resp.len();
+        resp.resize(resp.len() + pad_len, b'a');
+        resp.extend_from_slice(b"\r\n\r\nhello-world!");
+
+        let mut cur = Cursor::new(resp);
+        let parsed = read_bounded_http_response(&mut cur).unwrap();
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.body, b"hello-world!");
+
+        // Header block strictly > 16 KiB must be rejected.
+        let mut too_big = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        too_big.resize(MAX_HTTP_HEADER_BYTES + 8, b'b');
+        too_big.extend_from_slice(b"\r\n\r\nok");
+        let mut cur_big = Cursor::new(too_big);
+        assert!(matches!(
+            read_bounded_http_response(&mut cur_big),
+            Err(ImdsError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn http_parser_rejects_smuggling_headers_and_decodes_chunked_incrementally() {
+        use std::io::Cursor;
+
+        // Conflicting Content-Length headers rejected.
+        let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcd";
+        assert!(matches!(
+            read_bounded_http_response(&mut Cursor::new(&dup_cl[..])),
+            Err(ImdsError::Protocol(_))
+        ));
+
+        // Simultaneous Transfer-Encoding: chunked + Content-Length rejected.
+        let both =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n4\r\nabcd\r\n0\r\n\r\n";
+        assert!(matches!(
+            read_bounded_http_response(&mut Cursor::new(&both[..])),
+            Err(ImdsError::Protocol(_))
+        ));
+
+        // Valid chunked response with trailers.
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let ok = read_bounded_http_response(&mut Cursor::new(&chunked[..])).unwrap();
+        assert_eq!(ok.body, b"hello world");
+
+        // Malformed final chunk without trailing CRLF / invalid trailer rejected.
+        let bad_term =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\ngarbage\r\n";
+        assert!(matches!(
+            read_bounded_http_response(&mut Cursor::new(&bad_term[..])),
+            Err(ImdsError::Protocol(_))
+        ));
+
+        // Path validation rejects spaces, non-ASCII, and missing leading slash.
+        assert!(validate_path_safe("/latest/meta-data/spot/instance-action").is_ok());
+        assert!(validate_path_safe("/latest/foo HTTP/1.1").is_err());
+        assert!(validate_path_safe("latest/no-leading-slash").is_err());
+        assert!(validate_path_safe("/latest/\u{00e9}").is_err());
+    }
+
+    #[test]
+    fn poll_once_preserves_reclaim_notice_when_rebalance_endpoint_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !srv_stop.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("PUT /latest/api/token ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\ntok-x",
+                    );
+                } else if first.starts_with("GET /latest/meta-data/spot/instance-action ") {
+                    let body = r#"{"action":"terminate","time":"2099-01-01T00:00:00Z"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    // Simulate 500 error on rebalance endpoint!
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let ep = ImdsEndpoint::parse(&format!("http://{addr}")).unwrap();
+        let mut client = ImdsClient::new(ImdsConfig::new(ep, 50, 120_000));
+        let outcome = client.poll_once().unwrap();
+        assert!(
+            outcome.reclaim.is_some(),
+            "200 OK reclaim notice must NEVER be discarded when rebalance poll fails"
+        );
+        assert!(outcome.rebalance.is_none());
+
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
     }
 }

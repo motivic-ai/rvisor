@@ -378,7 +378,11 @@ pub struct SnapshotTask<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotExecution {
     pub manifest: BlobId,
-    pub dirty_bytes: u64,
+    /// Dirty bytes captured and cleared by this snapshot (reported in `SnapshotResponse`).
+    pub cleared_dirty_bytes: u64,
+    /// Actual payload bytes transferred to remote durable storage (`0` for local
+    /// metadata-only manifests so EWMA `drain_rate_bps` is never poisoned).
+    pub uploaded_bytes: u64,
     pub elapsed: Duration,
     pub message: String,
 }
@@ -422,7 +426,10 @@ impl SnapshotBackend for LocalSnapshotBackend {
 
         Ok(SnapshotExecution {
             manifest,
-            dirty_bytes: task.dirty_bytes,
+            cleared_dirty_bytes: task.dirty_bytes,
+            // Local metadata-only manifest write performs no remote upload; keep
+            // `uploaded_bytes = 0` so EWMA `drain_rate_bps` is not inflated.
+            uploaded_bytes: 0,
             elapsed: start.elapsed().max(Duration::from_micros(1)),
             message: format!("committed {:?} snapshot", task.mode),
         })
@@ -542,21 +549,49 @@ mod tests {
     }
 
     #[test]
-    fn local_snapshot_backend_persists_valid_index_manifest_blob() {
+    fn local_snapshot_backend_persists_valid_index_manifest_blob_without_poisoning_ewma() {
         let tmp = TempDir::new("rvisor-worker-snap-backend");
+        let cfg =
+            ExposureConfig::from_worker_flags(true, 10_000, Some(2_000), Some(10 * 1024 * 1024));
+        let mut tracker = ExposureTracker::new(cfg);
+        let initial_rate = tracker.drain_rate_bps();
+        let initial_budget = tracker.budget_bytes();
+        let jid = JobId::new(2, 15);
+        let dirty = 64 * 1024 * 1024;
+        tracker.register_job(jid, dirty, PreemptionOutcome::Move, Instant::now());
+
         let backend = LocalSnapshotBackend;
         let exec = backend
             .execute_snapshot(SnapshotTask {
                 worker_id: 9,
-                job_id: JobId::new(2, 15),
+                job_id: jid,
                 epoch: PlacementEpoch(3),
                 mode: SnapshotMode::Pass,
-                dirty_bytes: 4096,
+                dirty_bytes: dirty,
                 blob_dir: &tmp.0,
             })
             .unwrap();
         assert!(!exec.manifest.is_zero());
-        assert_eq!(exec.dirty_bytes, 4096);
+        assert_eq!(exec.cleared_dirty_bytes, dirty);
+        assert_eq!(
+            exec.uploaded_bytes, 0,
+            "local metadata-only manifest must report uploaded_bytes=0"
+        );
+
+        tracker.record_snapshot_committed(
+            jid,
+            SnapshotMode::Pass,
+            exec.uploaded_bytes,
+            exec.elapsed,
+            Instant::now(),
+        );
+        assert_eq!(tracker.job_exposure_bytes(jid), 0);
+        assert_eq!(
+            tracker.drain_rate_bps(),
+            initial_rate,
+            "local metadata write must NOT inflate EWMA drain_rate_bps"
+        );
+        assert_eq!(tracker.budget_bytes(), initial_budget);
 
         let store = LocalDirStore::open(&tmp.0).unwrap();
         let raw = store.get(&exec.manifest).unwrap();

@@ -67,14 +67,28 @@ impl FrameWriter {
     }
 }
 
-/// Write a single [`WorkerMessage`] frame to `writer`.
+/// Write a single [`WorkerMessage`] frame to `writer` at the current
+/// [`PROTOCOL_VERSION`].
 pub fn write_worker_frame<W: Write>(
     writer: &mut W,
     msg: &WorkerMessage,
     correlation_id: u64,
 ) -> io::Result<()> {
+    write_worker_frame_with_version(writer, PROTOCOL_VERSION, msg, correlation_id)
+}
+
+/// Write a single [`WorkerMessage`] frame to `writer` at an explicit supported
+/// wire protocol `version` (used to frame `JoinRequest` at
+/// `MIN_SUPPORTED_PROTOCOL_VERSION` so both `N` and `N - 1` control planes
+/// decode it cleanly).
+pub fn write_worker_frame_with_version<W: Write>(
+    writer: &mut W,
+    version: u16,
+    msg: &WorkerMessage,
+    correlation_id: u64,
+) -> io::Result<()> {
     let bytes = msg
-        .encode_frame(correlation_id)
+        .encode_frame_with_version(version, correlation_id)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     write_all_retry(writer, &bytes)
 }

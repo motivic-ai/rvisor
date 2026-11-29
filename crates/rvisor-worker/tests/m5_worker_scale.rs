@@ -14,6 +14,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -28,7 +29,7 @@ use rvisor_protocol::{
     LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
     PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode,
     SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TelemetryBatch,
-    TerminateRequest, TerminateStatus, WorkerMessage,
+    TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus, WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer};
 use rvisor_worker::{WardenPool, WardenPoolConfig};
@@ -119,14 +120,20 @@ fn m5_warden_helper_mode() {
     let exit_journal = PathBuf::from(std::env::var("RVISOR_M5_WARDEN_EXIT").unwrap_or_default());
     let mode = std::env::var("RVISOR_M5_WARDEN_MODE").unwrap_or_else(|_| "standard".into());
 
+    if mode == "v1_only_reattach" {
+        run_v1_only_reattach_helper(&sock_path, &blob_dir, &exit_journal);
+        return;
+    }
+
+    let helper_start = Instant::now();
     let server = WardenControlServer::bind(&sock_path).expect("bind WardenControlServer");
 
     // Record pid on start so pool zero-leak tests can inspect process survival.
     let pid_log = blob_dir.join(format!("pid-{}.txt", std::process::id()));
     let _ = fs::write(&pid_log, format!("{}\n", std::process::id()));
 
-    let start = match server.recv_command() {
-        Ok(ControlCommand::StartColdBoot(s)) => s,
+    let start = match server.recv_command_timeout(Duration::from_secs(20)) {
+        Ok(Some(ControlCommand::StartColdBoot(s))) => s,
         _ => return,
     };
 
@@ -136,11 +143,27 @@ fn m5_warden_helper_mode() {
     ));
     let _ = fs::write(&job_pid_file, format!("{}\n", std::process::id()));
 
+    if mode == "slow_ready" {
+        thread::sleep(Duration::from_millis(350));
+    }
+
     let initial_deadline = server.lease_fence().and_then(|f| f.deadline());
     server.notify_ready().expect("notify_ready");
 
     let mut logged_renew = false;
     loop {
+        if helper_start.elapsed() >= Duration::from_secs(20) {
+            break;
+        }
+        // Honor monotonic lease fence on standard helpers so mid-test panics
+        // never orphan helper processes; `ignore_terminate` intentionally relies
+        // on the worker's hard-kill self-fence (still bounded by the 20s cap above).
+        if mode != "ignore_terminate"
+            && server.lease_fence().is_some_and(|fence| fence.is_expired())
+        {
+            break;
+        }
+
         if !logged_renew
             && let (Some(init), Some(cur)) = (
                 initial_deadline,
@@ -181,6 +204,126 @@ fn m5_warden_helper_mode() {
             Err(_) => break,
         }
     }
+}
+
+fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &Path) {
+    let _ = fs::remove_file(sock_path);
+    let listener = UnixListener::bind(sock_path).expect("bind v1 helper socket");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let start_wall = Instant::now();
+    let mut active_start: Option<rvisor_protocol::WardenStartColdBoot> = None;
+
+    while start_wall.elapsed() < Duration::from_secs(20) {
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(_) => break,
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+        while start_wall.elapsed() < Duration::from_secs(20) {
+            let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+            match stream.read(&mut hdr_buf) {
+                Ok(0) => break,
+                Ok(mut got) => {
+                    while got < hdr_buf.len() {
+                        match stream.read(&mut hdr_buf[got..]) {
+                            Ok(0) => return,
+                            Ok(n) => got += n,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return,
+                        }
+                    }
+                    let hdr = FrameHeader::decode(&hdr_buf).expect("decode warden hdr");
+                    let mut full =
+                        Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+                    full.extend_from_slice(&hdr_buf);
+                    let mut payload = vec![0u8; hdr.payload_len as usize];
+                    if stream.read_exact(&mut payload).is_err() {
+                        break;
+                    }
+                    full.extend_from_slice(&payload);
+                    let (_, msg) = WardenControlMessage::decode_frame(&full).expect("decode msg");
+
+                    // Record if a v2-only frame or v2 header version is ever sent after re-attach!
+                    if active_start.is_some()
+                        && (hdr.version >= 2
+                            || matches!(msg, WardenControlMessage::RenewLease { .. }))
+                    {
+                        let _ = fs::write(
+                            blob_dir.join("v1-unexpected-v2.txt"),
+                            format!("version={} msg={msg:?}\n", hdr.version),
+                        );
+                    }
+
+                    match msg {
+                        WardenControlMessage::StartColdBoot(s) => {
+                            let job_pid_file = blob_dir
+                                .join(format!("job-{}-{}.pid", s.job_id.shard, s.job_id.sequence));
+                            let _ = fs::write(&job_pid_file, format!("{}\n", std::process::id()));
+                            active_start = Some(s);
+                            let frame = WardenControlMessage::Ready
+                                .encode_frame_with_version(
+                                    MIN_SUPPORTED_PROTOCOL_VERSION,
+                                    hdr.correlation_id,
+                                )
+                                .unwrap();
+                            let _ = stream.write_all(&frame);
+                        }
+                        WardenControlMessage::QueryStatus => {
+                            let frame = WardenControlMessage::Status(WardenStatus::Running)
+                                .encode_frame_with_version(
+                                    MIN_SUPPORTED_PROTOCOL_VERSION,
+                                    hdr.correlation_id,
+                                )
+                                .unwrap();
+                            let _ = stream.write_all(&frame);
+                        }
+                        WardenControlMessage::Hello { .. } => {
+                            // Simulate a legacy v1-only warden that does not upgrade to v2
+                            // (ignores Hello without sending HelloAck(2)).
+                        }
+                        WardenControlMessage::Terminate(_) => {
+                            if let Some(s) = active_start {
+                                let rec = ExitRecord {
+                                    record_version: RECORD_VERSION,
+                                    job_id: s.job_id,
+                                    reason: ExitReason::Exited,
+                                    worker_id: s.worker_id,
+                                    epoch: s.epoch,
+                                    attempt: s.attempt,
+                                    exit_code: 0,
+                                    exited_at_unix_ms: now_unix_ms(),
+                                };
+                                write_exit_journal_atomic(exit_journal, &rec);
+                                let frame = WardenControlMessage::Exited(rec)
+                                    .encode_frame_with_version(
+                                        MIN_SUPPORTED_PROTOCOL_VERSION,
+                                        hdr.correlation_id,
+                                    )
+                                    .unwrap();
+                                let _ = stream.write_all(&frame);
+                                thread::sleep(Duration::from_millis(15));
+                            }
+                            let _ = fs::remove_file(sock_path);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = fs::remove_file(sock_path);
 }
 
 fn write_exit_journal_atomic(path: &Path, rec: &ExitRecord) {
@@ -302,6 +445,7 @@ fn wait_for_file(path: &Path, timeout: Duration) -> bool {
     path.is_file()
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     let proc_path = PathBuf::from(format!("/proc/{pid}"));
     let deadline = Instant::now() + timeout;
@@ -320,6 +464,29 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     !proc_path.exists()
 }
 
+#[cfg(not(target_os = "linux"))]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    !Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 #[test]
 fn v1_protocol_negotiation_emits_zero_v2_frames() {
     let tmp = TempDir::new("rvisor-m5-v1-compat");
@@ -336,6 +503,10 @@ fn v1_protocol_negotiation_emits_zero_v2_frames() {
     let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
 
     let (hdr, msg) = read_frame_raw(&mut conn).unwrap();
+    assert_eq!(
+        hdr.version, MIN_SUPPORTED_PROTOCOL_VERSION,
+        "JoinRequest MUST be framed with v1 header so real v1 control planes accept it"
+    );
     match msg {
         WorkerMessage::JoinRequest(req) => {
             assert_eq!(req.min_protocol_version, MIN_SUPPORTED_PROTOCOL_VERSION);
@@ -1200,6 +1371,22 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
     let env = IndexEnvelope::decode(&store.get(&pass_manifest).unwrap()).unwrap();
     assert_eq!(env.kind, IndexKind::Manifest);
 
+    // Confirm LocalSnapshotBackend did NOT poison EWMA `drain_rate_bps` (remains 10 MiB/s)
+    // and exposure dropped to 0 after the committed Pass.
+    let post_pass_tb = loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::TelemetryBatch(tb) = m
+            && tb.exposure_bytes == 0
+        {
+            break tb;
+        }
+    };
+    assert_eq!(
+        post_pass_tb.drain_rate_bps,
+        10 * 1024 * 1024,
+        "LocalSnapshotBackend metadata-only Pass must NOT inflate EWMA drain_rate_bps"
+    );
+
     // 5. With Job 1's exposure reset to 0, Job 2 (32 MiB) is now admitted!
     write_msg_ver(
         &mut conn,
@@ -1777,5 +1964,756 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
             remaining_pooled.is_empty(),
             "worker shutdown must reap all idle pooled wardens and sockets: {remaining_pooled:?}"
         );
+    }
+}
+
+#[test]
+fn lease_renew_rejects_inbound_peers_wrong_worker_unknown_corr_and_anchors_per_retry() {
+    let tmp = TempDir::new("rvisor-m5-lease-hardening");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    let addr_file = tmp.0.join("listen.addr");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let warden_bin = write_m5_warden_launcher(&tmp.0, "ignore_terminate");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let extra = vec![
+        "--addr-file".into(),
+        addr_file.to_string_lossy().into_owned(),
+    ];
+    let mut worker = spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &extra);
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr, _) = read_frame_raw(&mut conn).unwrap();
+
+    // Initial lease: 1600ms total / 200ms margin => 1400ms fenced window.
+    // Retry #1 fires at ~700ms, retry #2 at ~1050ms (retry_step = 350ms).
+    let join_start = Instant::now();
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: 2,
+            worker_id: 801,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 1_600,
+            fence_margin_ms: 200,
+            tunnel_key: [0x81; 32],
+            telemetry_interval_ms: 5_000,
+        }),
+        hdr.correlation_id,
+    );
+
+    // Spawn Job 1 (unresponsive to Terminate, so only worker self-fence kills it).
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![make_item(0x81, 1, 1, 100, 32)],
+        }),
+        700,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::SpawnReadyEvent(ev) = m {
+            assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+            break;
+        }
+    }
+    let warden_pid: u32 = fs::read_to_string(blob_dir.join("job-1-1.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // 1. Connect as an untrusted inbound `--listen` peer and send spoofed
+    //    `LeaseRenewResponse { accepted: false }` AND `{ accepted: true, lease_duration_ms: u64::MAX }`.
+    assert!(wait_for_file(&addr_file, Duration::from_secs(2)));
+    let listen_addr: SocketAddr = fs::read_to_string(&addr_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    {
+        let mut peer = TcpStream::connect(listen_addr).unwrap();
+        peer.set_nodelay(true).unwrap();
+        write_msg_ver(
+            &mut peer,
+            2,
+            &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: 801,
+                lease_term: LeaseTerm(1),
+                lease_duration_ms: 0,
+                fence_margin_ms: 0,
+                accepted: false,
+            }),
+            1_000_000,
+        );
+        write_msg_ver(
+            &mut peer,
+            2,
+            &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: 801,
+                lease_term: LeaseTerm(99),
+                lease_duration_ms: u64::MAX,
+                fence_margin_ms: 0,
+                accepted: true,
+            }),
+            1_000_001,
+        );
+    }
+
+    // 2. Wait for retry #1 (`corr1`) and send wrong `worker_id` + unknown `correlation_id` on CP:
+    //    ALL of these must be ignored without fencing or extending!
+    let corr1 = loop {
+        let (rhdr, m) = read_frame_raw(&mut conn).unwrap();
+        if matches!(m, WorkerMessage::LeaseRenewRequest(_)) {
+            break rhdr.correlation_id;
+        }
+    };
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+            worker_id: 999, // wrong worker_id with valid corr1
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 0,
+            fence_margin_ms: 0,
+            accepted: false,
+        }),
+        corr1,
+    );
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+            worker_id: 801,
+            lease_term: LeaseTerm(2),
+            lease_duration_ms: 60_000,
+            fence_margin_ms: 1_000,
+            accepted: true,
+        }),
+        0xDEAD_BEEF, // unknown correlation_id
+    );
+
+    // 3. Wait for retry #2 (`corr2`, ~350ms after `corr1`) -> proves worker was NOT
+    //    self-fenced by inbound peer / wrong worker_id AND was NOT extended by unknown corr / inbound peer!
+    let corr2 = loop {
+        let (rhdr, m) = read_frame_raw(&mut conn).unwrap();
+        if matches!(m, WorkerMessage::LeaseRenewRequest(_)) && rhdr.correlation_id != corr1 {
+            break rhdr.correlation_id;
+        }
+    };
+    assert_ne!(corr1, corr2);
+    assert!(
+        !wait_for_pid_exit(warden_pid, Duration::from_millis(20)),
+        "live warden must still be alive after spoofed inbound/wrong-worker/unknown-corr replies"
+    );
+
+    // 4. Sleep 60ms so `now - t1 >= 410ms` while `now - t2 ~ 60ms`, then reply to `corr1`
+    //    with a 350ms fenced window (`550ms - 200ms`):
+    //    - Anchoring to `corr1`'s `sent_at` (`t1`) immediately detects `remaining == 0` -> self-fence NOW!
+    //    - Erroneously anchoring to `corr2` (`t2`) or `Instant::now()` would leave >= 290ms!
+    thread::sleep(Duration::from_millis(60));
+    let reply_sent = Instant::now();
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+            worker_id: 801,
+            lease_term: LeaseTerm(2),
+            lease_duration_ms: 550,
+            fence_margin_ms: 200,
+            accepted: true,
+        }),
+        corr1,
+    );
+
+    assert!(
+        wait_for_pid_exit(warden_pid, Duration::from_millis(250)),
+        "delayed reply to retry #1 must anchor to retry #1's sent_at and self-fence immediately"
+    );
+    assert!(
+        reply_sent.elapsed() < Duration::from_millis(260)
+            && join_start.elapsed() < Duration::from_millis(1_380),
+        "self-fence must trigger immediately from retry #1 anchor rather than waiting for retry #2 or initial fence"
+    );
+
+    write_msg_ver(
+        &mut conn,
+        2,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(2),
+            items: vec![make_item(0x82, 1, 2, 100, 32)],
+        }),
+        701,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn).unwrap();
+        if let WorkerMessage::SpawnAdmitReply(r) = m {
+            assert_eq!(
+                r.decision,
+                AdmitDecision::Refused(RefusalReason::StaleLeaseTerm)
+            );
+            break;
+        }
+    }
+
+    drop(conn);
+    worker.kill_and_reap();
+}
+
+#[test]
+fn self_fence_aborts_in_flight_spawn_and_kills_multiple_wardens_in_parallel() {
+    let tmp = TempDir::new("rvisor-m5-fence-parallel");
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    // --- Part A: In-flight slow spawn cannot emit `Ready` once worker self-fences ---
+    {
+        let blob_dir = tmp.0.join("blobs-inflight");
+        let journal_dir = tmp.0.join("journal-inflight");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+        let warden_bin = write_m5_warden_launcher(&tmp.0, "slow_ready");
+
+        let mut worker = spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+        let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+        let (hdr, _) = read_frame_raw(&mut conn).unwrap();
+        // Renewal fires at ~150ms while `slow_ready` warden sleeps 350ms before Ready!
+        write_msg_ver(
+            &mut conn,
+            2,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: 2,
+                worker_id: 811,
+                lease_term: LeaseTerm(1),
+                lease_duration_ms: 450,
+                fence_margin_ms: 150,
+                tunnel_key: [0x82; 32],
+                telemetry_interval_ms: 5_000,
+            }),
+            hdr.correlation_id,
+        );
+
+        write_msg_ver(
+            &mut conn,
+            2,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![make_item(0x83, 1, 1, 100, 32)],
+            }),
+            710,
+        );
+        let mut admitted = false;
+        let mut refused_renew = false;
+        let mut failed_outcome = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !failed_outcome {
+            let (rhdr, m) = read_frame_raw(&mut conn).unwrap();
+            match m {
+                WorkerMessage::SpawnAdmitReply(r) => {
+                    assert_eq!(r.decision, AdmitDecision::Admitted);
+                    admitted = true;
+                }
+                WorkerMessage::LeaseRenewRequest(_) if !refused_renew => {
+                    refused_renew = true;
+                    write_msg_ver(
+                        &mut conn,
+                        2,
+                        &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                            worker_id: 811,
+                            lease_term: LeaseTerm(1),
+                            lease_duration_ms: 0,
+                            fence_margin_ms: 0,
+                            accepted: false,
+                        }),
+                        rhdr.correlation_id,
+                    );
+                }
+                WorkerMessage::SpawnReadyEvent(ev) => match ev.outcome {
+                    ReadyOutcome::Ready { .. } => {
+                        panic!("in-flight spawn must NEVER emit Ready after self-fence");
+                    }
+                    ReadyOutcome::Failed { .. } => {
+                        failed_outcome = true;
+                    }
+                },
+                _ => {}
+            }
+        }
+        assert!(admitted && refused_renew && failed_outcome);
+        if let Ok(pid_str) = fs::read_to_string(blob_dir.join("job-1-1.pid"))
+            && let Ok(pid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(
+                wait_for_pid_exit(pid, Duration::from_secs(2)),
+                "aborted in-flight warden pid {pid} must be killed and reaped"
+            );
+        }
+
+        drop(conn);
+        worker.kill_and_reap();
+    }
+
+    // --- Part B: Multiple unresponsive sandboxes are killed in parallel promptly ---
+    {
+        let blob_dir = tmp.0.join("blobs-multi");
+        let journal_dir = tmp.0.join("journal-multi");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+        let warden_bin = write_m5_warden_launcher(&tmp.0, "ignore_terminate");
+
+        let mut worker = spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+        let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+        let (hdr, _) = read_frame_raw(&mut conn).unwrap();
+        write_msg_ver(
+            &mut conn,
+            2,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: 2,
+                worker_id: 812,
+                lease_term: LeaseTerm(1),
+                lease_duration_ms: 800,
+                fence_margin_ms: 200,
+                tunnel_key: [0x83; 32],
+                telemetry_interval_ms: 5_000,
+            }),
+            hdr.correlation_id,
+        );
+
+        let items: Vec<SpawnItem> = (1..=4u64)
+            .map(|seq| make_item(0x84 + seq as u8, 1, seq, 100, 32))
+            .collect();
+        write_msg_ver(
+            &mut conn,
+            2,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items,
+            }),
+            720,
+        );
+
+        let mut ready_count = 0usize;
+        let mut renew_corr = None;
+        while ready_count < 4 {
+            let (rhdr, m) = read_frame_raw(&mut conn).unwrap();
+            match m {
+                WorkerMessage::SpawnReadyEvent(ev) => {
+                    assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+                    ready_count += 1;
+                }
+                WorkerMessage::LeaseRenewRequest(_) => {
+                    renew_corr = Some(rhdr.correlation_id);
+                }
+                _ => {}
+            }
+        }
+        let pids: Vec<u32> = (1..=4u64)
+            .map(|seq| {
+                fs::read_to_string(blob_dir.join(format!("job-1-{seq}.pid")))
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap()
+            })
+            .collect();
+
+        let corr = match renew_corr {
+            Some(c) => c,
+            None => loop {
+                let (rhdr, m) = read_frame_raw(&mut conn).unwrap();
+                if matches!(m, WorkerMessage::LeaseRenewRequest(_)) {
+                    break rhdr.correlation_id;
+                }
+            },
+        };
+        let fence_start = Instant::now();
+        write_msg_ver(
+            &mut conn,
+            2,
+            &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: 812,
+                lease_term: LeaseTerm(1),
+                lease_duration_ms: 0,
+                fence_margin_ms: 0,
+                accepted: false,
+            }),
+            corr,
+        );
+
+        for pid in pids {
+            assert!(
+                wait_for_pid_exit(pid, Duration::from_secs(2)),
+                "sandbox pid {pid} must be killed promptly on parallel self-fence"
+            );
+        }
+        assert!(
+            fence_start.elapsed() < Duration::from_millis(600),
+            "parallel self-fence across 4 unresponsive sandboxes took too long: {:?}",
+            fence_start.elapsed()
+        );
+
+        drop(conn);
+        worker.kill_and_reap();
+    }
+}
+
+#[test]
+fn reattach_on_expired_join_fences_surviving_warden() {
+    let tmp = TempDir::new("rvisor-m5-reattach-expired");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let warden_bin = write_m5_warden_launcher(&tmp.0, "standard");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    // 1. Start Worker #1, spawn Job 1, then shut Worker #1 down cleanly so Job 1 survives.
+    let mut worker1 = spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+    let mut conn1 = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr1, _) = read_frame_raw(&mut conn1).unwrap();
+    write_msg_ver(
+        &mut conn1,
+        2,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: 2,
+            worker_id: 821,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x85; 32],
+            telemetry_interval_ms: 5_000,
+        }),
+        hdr1.correlation_id,
+    );
+    write_msg_ver(
+        &mut conn1,
+        2,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![make_item(0x89, 1, 1, 100, 32)],
+        }),
+        730,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn1).unwrap();
+        if let WorkerMessage::SpawnReadyEvent(ev) = m {
+            assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+            break;
+        }
+    }
+    let warden_pid: u32 = fs::read_to_string(blob_dir.join("job-1-1.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    drop(conn1);
+    let status1 = worker1.0.take().unwrap().wait().unwrap();
+    assert!(status1.success());
+    assert!(
+        !wait_for_pid_exit(warden_pid, Duration::from_millis(20)),
+        "warden pid {warden_pid} must survive clean Worker #1 exit so Worker #2 re-attaches it"
+    );
+
+    // 2. Restart Worker #2 on the same `--journal-dir` and grant an already-expired lease window
+    //    (`lease_duration_ms <= fence_margin_ms`): Worker #2 MUST fence/stop the surviving warden!
+    let mut worker2 = spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+    let mut conn2 = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr2, _) = read_frame_raw(&mut conn2).unwrap();
+    write_msg_ver(
+        &mut conn2,
+        2,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: 2,
+            worker_id: 821,
+            lease_term: LeaseTerm(2),
+            lease_duration_ms: 100,
+            fence_margin_ms: 100,
+            tunnel_key: [0x86; 32],
+            telemetry_interval_ms: 5_000,
+        }),
+        hdr2.correlation_id,
+    );
+
+    assert!(
+        wait_for_pid_exit(warden_pid, Duration::from_secs(2)),
+        "re-attached surviving warden pid {warden_pid} must be fenced immediately on already-expired join"
+    );
+
+    // New spawns must also be refused with StaleLeaseTerm.
+    write_msg_ver(
+        &mut conn2,
+        2,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(2),
+            items: vec![make_item(0x8A, 1, 2, 100, 32)],
+        }),
+        731,
+    );
+    loop {
+        let (_, m) = read_frame_raw(&mut conn2).unwrap();
+        if let WorkerMessage::SpawnAdmitReply(r) = m {
+            assert_eq!(
+                r.decision,
+                AdmitDecision::Refused(RefusalReason::StaleLeaseTerm)
+            );
+            break;
+        }
+    }
+
+    drop(conn2);
+    worker2.kill_and_reap();
+}
+
+#[test]
+fn reattach_negotiates_v2_only_with_v2_warden_and_keeps_v1_warden_at_v1() {
+    let tmp = TempDir::new("rvisor-m5-reattach-proto");
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    // --- Part A: Real v2 WardenControlServer upgrades via Hello/HelloAck and receives RenewLease ---
+    {
+        let blob_dir = tmp.0.join("blobs-v2");
+        let journal_dir = tmp.0.join("journal-v2");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+        let warden_bin = write_m5_warden_launcher(&tmp.0, "standard");
+
+        let mut worker1 =
+            spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+        let mut conn1 = accept_with_timeout(&cp, Duration::from_secs(3));
+        let (hdr1, _) = read_frame_raw(&mut conn1).unwrap();
+        write_msg_ver(
+            &mut conn1,
+            2,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: 2,
+                worker_id: 831,
+                lease_term: LeaseTerm(1),
+                lease_duration_ms: 15_000,
+                fence_margin_ms: 5_000,
+                tunnel_key: [0x87; 32],
+                telemetry_interval_ms: 5_000,
+            }),
+            hdr1.correlation_id,
+        );
+        write_msg_ver(
+            &mut conn1,
+            2,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![make_item(0x91, 1, 1, 100, 32)],
+            }),
+            740,
+        );
+        loop {
+            let (_, m) = read_frame_raw(&mut conn1).unwrap();
+            if let WorkerMessage::SpawnReadyEvent(ev) = m {
+                assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+                break;
+            }
+        }
+        drop(conn1);
+        assert!(worker1.0.take().unwrap().wait().unwrap().success());
+
+        // Restart Worker #2 with a short lease that renews to 30s -> must negotiate v2
+        // with the re-attached v2 warden and extend its LeaseFence!
+        let mut worker2 =
+            spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+        let mut conn2 = accept_with_timeout(&cp, Duration::from_secs(3));
+        let (hdr2, _) = read_frame_raw(&mut conn2).unwrap();
+        write_msg_ver(
+            &mut conn2,
+            2,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: 2,
+                worker_id: 831,
+                lease_term: LeaseTerm(2),
+                lease_duration_ms: 600,
+                fence_margin_ms: 200,
+                tunnel_key: [0x88; 32],
+                telemetry_interval_ms: 5_000,
+            }),
+            hdr2.correlation_id,
+        );
+        loop {
+            let (rhdr, m) = read_frame_raw(&mut conn2).unwrap();
+            if matches!(m, WorkerMessage::LeaseRenewRequest(_)) {
+                write_msg_ver(
+                    &mut conn2,
+                    2,
+                    &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                        worker_id: 831,
+                        lease_term: LeaseTerm(3),
+                        lease_duration_ms: 30_000,
+                        fence_margin_ms: 5_000,
+                        accepted: true,
+                    }),
+                    rhdr.correlation_id,
+                );
+                break;
+            }
+        }
+        assert!(
+            wait_for_file(&blob_dir.join("renewed-1-1.txt"), Duration::from_secs(2)),
+            "re-attached real v2 warden must upgrade via Hello/HelloAck and receive RenewLease"
+        );
+
+        write_msg_ver(
+            &mut conn2,
+            2,
+            &WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                job_id: JobId::new(1, 1),
+                epoch: PlacementEpoch(1),
+                grace_ms: 1_000,
+            }),
+            741,
+        );
+        loop {
+            let (_, m) = read_frame_raw(&mut conn2).unwrap();
+            if let WorkerMessage::ExitReport(rep) = m
+                && rep.record.job_id == JobId::new(1, 1)
+            {
+                break;
+            }
+        }
+        drop(conn2);
+        worker2.kill_and_reap();
+    }
+
+    // --- Part B: Legacy v1-only warden stays at v1 and NEVER receives a v2 RenewLease frame ---
+    {
+        let blob_dir = tmp.0.join("blobs-v1");
+        let journal_dir = tmp.0.join("journal-v1");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+        let warden_bin = write_m5_warden_launcher(&tmp.0, "v1_only_reattach");
+
+        // Start Worker #1 under v1 so the initial cold boot is pure v1.
+        let mut worker1 =
+            spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+        let mut conn1 = accept_with_timeout(&cp, Duration::from_secs(3));
+        let (hdr1, _) = read_frame_raw(&mut conn1).unwrap();
+        write_msg_ver(
+            &mut conn1,
+            1,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: 1,
+                worker_id: 832,
+                lease_term: LeaseTerm(1),
+                lease_duration_ms: 30_000,
+                fence_margin_ms: 5_000,
+                tunnel_key: [0x89; 32],
+                telemetry_interval_ms: 5_000,
+            }),
+            hdr1.correlation_id,
+        );
+        write_msg_ver(
+            &mut conn1,
+            1,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![make_item(0x92, 1, 2, 100, 32)],
+            }),
+            750,
+        );
+        loop {
+            let (_, m) = read_frame_raw(&mut conn1).unwrap();
+            if let WorkerMessage::SpawnReadyEvent(ev) = m {
+                assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+                break;
+            }
+        }
+        drop(conn1);
+        assert!(worker1.0.take().unwrap().wait().unwrap().success());
+
+        // Rolling upgrade: Worker #2 joins a v2 control plane, re-attaches the surviving v1
+        // warden, renews its lease, and terminates cleanly — the v1 warden must NEVER see a v2 frame!
+        let mut worker2 =
+            spawn_worker_with_args(cp_addr, &blob_dir, &journal_dir, &warden_bin, &[]);
+        let mut conn2 = accept_with_timeout(&cp, Duration::from_secs(3));
+        let (hdr2, _) = read_frame_raw(&mut conn2).unwrap();
+        write_msg_ver(
+            &mut conn2,
+            2,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: 2,
+                worker_id: 832,
+                lease_term: LeaseTerm(2),
+                lease_duration_ms: 600,
+                fence_margin_ms: 200,
+                tunnel_key: [0x8A; 32],
+                telemetry_interval_ms: 5_000,
+            }),
+            hdr2.correlation_id,
+        );
+        loop {
+            let (rhdr, m) = read_frame_raw(&mut conn2).unwrap();
+            if matches!(m, WorkerMessage::LeaseRenewRequest(_)) {
+                write_msg_ver(
+                    &mut conn2,
+                    2,
+                    &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                        worker_id: 832,
+                        lease_term: LeaseTerm(3),
+                        lease_duration_ms: 30_000,
+                        fence_margin_ms: 5_000,
+                        accepted: true,
+                    }),
+                    rhdr.correlation_id,
+                );
+                break;
+            }
+        }
+        // Wait past renewal fan-out before cleanly terminating.
+        thread::sleep(Duration::from_millis(120));
+        write_msg_ver(
+            &mut conn2,
+            2,
+            &WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                job_id: JobId::new(1, 2),
+                epoch: PlacementEpoch(1),
+                grace_ms: 1_000,
+            }),
+            751,
+        );
+        loop {
+            let (_, m) = read_frame_raw(&mut conn2).unwrap();
+            if let WorkerMessage::ExitReport(rep) = m
+                && rep.record.job_id == JobId::new(1, 2)
+            {
+                break;
+            }
+        }
+
+        let unexpected_v2 = blob_dir.join("v1-unexpected-v2.txt");
+        assert!(
+            !unexpected_v2.exists(),
+            "re-attached v1-only warden must NEVER receive a v2 frame: {:?}",
+            fs::read_to_string(&unexpected_v2)
+        );
+
+        drop(conn2);
+        worker2.kill_and_reap();
     }
 }

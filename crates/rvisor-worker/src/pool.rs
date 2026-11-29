@@ -21,7 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(5);
@@ -114,10 +114,28 @@ struct PoolInner {
 
 struct PoolShared {
     config: WardenPoolConfig,
+    /// Per-pool-incarnation nonce preventing socket/exit-journal collisions if a
+    /// restarted worker reuses the same PID (e.g. PID 1 in containers).
+    incarnation_nonce: u32,
     inner: Mutex<PoolInner>,
     cv: Condvar,
     shutdown: AtomicBool,
+    paused: AtomicBool,
     next_seq: AtomicU64,
+}
+
+fn next_incarnation_nonce() -> u32 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(std::process::id());
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x as u32) ^ ((x >> 32) as u32)
 }
 
 /// Asynchronous pre-started idle warden pool.
@@ -137,6 +155,7 @@ impl WardenPool {
                 blob_dir: PathBuf::new(),
                 socket_dir: PathBuf::new(),
             },
+            incarnation_nonce: 0,
             inner: Mutex::new(PoolInner {
                 ready: VecDeque::new(),
                 shutdown: true,
@@ -147,6 +166,7 @@ impl WardenPool {
             }),
             cv: Condvar::new(),
             shutdown: AtomicBool::new(true),
+            paused: AtomicBool::new(true),
             next_seq: AtomicU64::new(0),
         });
         Self {
@@ -168,6 +188,7 @@ impl WardenPool {
 
         let shared = Arc::new(PoolShared {
             config,
+            incarnation_nonce: next_incarnation_nonce(),
             inner: Mutex::new(PoolInner {
                 ready: VecDeque::new(),
                 shutdown: false,
@@ -178,6 +199,7 @@ impl WardenPool {
             }),
             cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             next_seq: AtomicU64::new(1),
         });
 
@@ -269,6 +291,7 @@ impl WardenPool {
     /// Drain and kill all currently queued idle wardens and stop refilling
     /// (called on self-fencing or worker drain).
     pub fn drain_and_pause(&self) {
+        self.shared.paused.store(true, Ordering::Release);
         let drained: Vec<PrestartedWarden> = {
             let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.paused = true;
@@ -285,6 +308,7 @@ impl WardenPool {
     /// Idempotent and invoked automatically on [`Drop`].
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.paused.store(true, Ordering::Release);
         {
             let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.shutdown = true;
@@ -350,8 +374,10 @@ fn replenish_loop(shared: Arc<PoolShared>) {
                 }
             }
             Ok(None) => {
-                // Shutdown interrupted launch cleanly.
-                return;
+                // Shutdown or pause interrupted launch cleanly.
+                if shared.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
             }
             Err(_) => {
                 // Back off briefly if warden binary is unavailable or transient spawn error occurs.
@@ -369,15 +395,20 @@ fn replenish_loop(shared: Arc<PoolShared>) {
 }
 
 fn launch_idle_warden(shared: &PoolShared) -> io::Result<Option<PrestartedWarden>> {
+    if shared.shutdown.load(Ordering::Acquire) || shared.paused.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     let seq = shared.next_seq.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nonce = shared.incarnation_nonce;
     let socket_path = shared
         .config
         .socket_dir
-        .join(format!("p-{}-{seq:x}.sock", std::process::id()));
+        .join(format!("p-{pid:x}-{nonce:08x}-{seq:x}.sock"));
     let exit_journal_path = shared
         .config
         .socket_dir
-        .join(format!("p-{}-{seq:x}.exit", std::process::id()));
+        .join(format!("p-{pid:x}-{nonce:08x}-{seq:x}.exit"));
 
     let _ = fs::remove_file(&socket_path);
     let _ = fs::remove_file(&exit_journal_path);
@@ -397,7 +428,7 @@ fn launch_idle_warden(shared: &PoolShared) -> io::Result<Option<PrestartedWarden
     let start = Instant::now();
     let mut backoff = Duration::from_micros(250);
     loop {
-        if shared.shutdown.load(Ordering::Acquire) {
+        if shared.shutdown.load(Ordering::Acquire) || shared.paused.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_file(&socket_path);
@@ -446,5 +477,17 @@ mod tests {
         assert_eq!(pool.ready_count(), 0);
         assert!(pool.try_acquire().is_none());
         assert_eq!(pool.stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn incarnation_nonce_is_distinct_across_pools_on_same_pid() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let n = next_incarnation_nonce();
+            assert!(
+                seen.insert(n),
+                "expected unique incarnation nonce per pool start to avoid PID-reuse filename collisions"
+            );
+        }
     }
 }

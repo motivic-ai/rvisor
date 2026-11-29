@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -44,7 +44,7 @@ use crate::supervisor::{
 use crate::telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch, remaining_ms,
 };
-use crate::wire::{FrameWriter, read_worker_frame, write_worker_frame};
+use crate::wire::{FrameWriter, read_worker_frame, write_worker_frame_with_version};
 
 /// Retry cadence for unacknowledged `ExitReport` outbox entries.
 const EXIT_OUTBOX_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -71,6 +71,14 @@ const INBOUND_PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Poll interval for the non-blocking inbound listener when idle.
 const LISTENER_IDLE_POLL: Duration = Duration::from_millis(10);
+
+/// Maximum number of in-flight `LeaseRenewRequest` timestamps retained for
+/// exact `correlation_id -> sent_at` matching.
+const MAX_PENDING_LEASE_RENEWS: usize = 32;
+
+/// Maximum number of concurrent `SnapshotRequest` executions permitted off the
+/// control-plane read loop.
+const MAX_CONCURRENT_SNAPSHOTS: usize = 8;
 
 /// Measured phase timings for the one-round-trip worker `join` path.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -118,7 +126,7 @@ struct WorkerState {
     lease_duration_ms: u64,
     fence_margin_ms: u64,
     self_fenced: bool,
-    pending_lease_renew: Option<(u64, Instant)>,
+    pending_lease_renews: VecDeque<(u64, Instant)>,
     last_renew_sent_at: Option<Instant>,
     locality: WorkerLocality,
     total_cpu_millis: u32,
@@ -272,6 +280,23 @@ impl WorkerState {
         }
     }
 
+    fn fenced_lease_deadline(&self) -> Option<Instant> {
+        let fenced_window_ms = self.lease_duration_ms.saturating_sub(self.fence_margin_ms);
+        if fenced_window_ms == 0 {
+            return Some(self.lease_granted_at);
+        }
+        self.lease_granted_at
+            .checked_add(Duration::from_millis(fenced_window_ms))
+    }
+
+    fn push_pending_lease_renew(&mut self, correlation_id: u64, sent_at: Instant) {
+        while self.pending_lease_renews.len() >= MAX_PENDING_LEASE_RENEWS {
+            self.pending_lease_renews.pop_front();
+        }
+        self.pending_lease_renews
+            .push_back((correlation_id, sent_at));
+    }
+
     fn remaining_fenced_lease_ms(&self, now: Instant) -> u64 {
         let fenced_window_ms = self.lease_duration_ms.saturating_sub(self.fence_margin_ms);
         if fenced_window_ms == 0 {
@@ -320,9 +345,22 @@ struct LeaseWake {
     shutdown: bool,
 }
 
+struct WardenRenewJob {
+    deadline: Option<Instant>,
+    fallback_ms: u64,
+    controls: Vec<Arc<SandboxControl>>,
+}
+
+#[derive(Default)]
+struct WardenRenewQueue {
+    latest: Option<WardenRenewJob>,
+    shutdown: bool,
+}
+
 /// Shared runtime state accessed by the control-plane loop, inbound listener
 /// connections, per-sandbox supervisors, exit-outbox flusher, telemetry loop,
-/// monotonic lease monitor, IMDS poller, and pre-started warden pool.
+/// monotonic lease monitor, warden renewal fan-out worker, IMDS poller, and
+/// pre-started warden pool.
 pub struct WorkerShared {
     blob_dir: PathBuf,
     warden_bin: PathBuf,
@@ -338,9 +376,12 @@ pub struct WorkerShared {
     telemetry_cv: Condvar,
     lease_mu: Mutex<LeaseWake>,
     lease_cv: Condvar,
+    warden_renew_mu: Mutex<WardenRenewQueue>,
+    warden_renew_cv: Condvar,
     shutdown_mu: Mutex<bool>,
     shutdown_cv: Condvar,
     shutdown: AtomicBool,
+    in_flight_snapshots: AtomicUsize,
     next_corr_id: AtomicU64,
 }
 
@@ -379,16 +420,49 @@ impl WorkerShared {
         self.lease_cv.notify_all();
     }
 
-    /// Immediately self-fence the worker: mark `self_fenced = true`, stop/kill
-    /// all locally hosted wardens, drain pre-started idle wardens, revoke TLS
-    /// signing keys, and trigger GPU cleanup. Refuses all new spawns until a
-    /// fresh `join` establishes a higher `LeaseTerm`.
-    pub(crate) fn trigger_self_fence(&self, reason: &str) {
+    /// Enqueue a `WardenControlMessage::RenewLease` fan-out batch onto the
+    /// dedicated `"warden-renew"` worker so a slow or wedged warden socket
+    /// can never block the control-plane read loop.
+    fn enqueue_warden_renew(
+        &self,
+        deadline: Option<Instant>,
+        fallback_ms: u64,
+        controls: Vec<Arc<SandboxControl>>,
+    ) {
+        if self.negotiated_protocol_version < 2 || controls.is_empty() {
+            return;
+        }
+        {
+            let mut queue = self
+                .warden_renew_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if queue.shutdown {
+                return;
+            }
+            queue.latest = Some(WardenRenewJob {
+                deadline,
+                fallback_ms,
+                controls,
+            });
+        }
+        self.warden_renew_cv.notify_all();
+    }
+
+    /// Immediately self-fence the worker:
+    /// - Phase 1 (pure lock-only, zero I/O): mark `self_fenced = true`, arm
+    ///   `force_fence_killed` and a zero-slack hard-kill deadline across ALL
+    ///   active sandboxes so every supervisor thread `SIGKILL`s its warden in
+    ///   parallel, and revoke TLS signing keys.
+    /// - Phase 2 (off-critical-path background cleanup): send best-effort
+    ///   short-timeout `Terminate(0)` frames (for re-attached wardens), drain
+    ///   pre-started idle wardens, and trigger GPU cleanup hooks.
+    pub(crate) fn trigger_self_fence(self: &Arc<Self>, reason: &str) {
         let live_controls: Vec<(JobId, Arc<SandboxControl>)> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let already_fenced = state.self_fenced;
             state.self_fenced = true;
-            state.pending_lease_renew = None;
+            state.pending_lease_renews.clear();
             let controls: Vec<(JobId, Arc<SandboxControl>)> = state
                 .sandboxes
                 .iter()
@@ -404,17 +478,28 @@ impl WorkerShared {
             "rvisor-worker: self-fencing ({reason}); stopping {} active sandbox(es)",
             live_controls.len()
         );
-        self.pool.drain_and_pause();
-        self.hooks.tls_signer.revoke_all();
-        for (job_id, control) in live_controls {
-            control.force_fence_kill();
-            let _ = self
-                .hooks
-                .gpu_cleanup
-                .on_job_cleanup(job_id, GpuCleanupReason::SelfFenced);
+
+        // Phase 1: zero blocking I/O across all active sandboxes.
+        for (_, control) in &live_controls {
+            control.mark_force_fence_killed();
         }
-        let _ = self.hooks.gpu_cleanup.on_worker_drain();
+        self.hooks.tls_signer.revoke_all();
         self.notify_lease_updated();
+
+        // Phase 2: off-critical-path socket notification, pool drain, and GPU cleanup.
+        let cleanup_shared = Arc::clone(self);
+        let fallback_controls = live_controls.clone();
+        if thread::Builder::new()
+            .name("self-fence-cleanup".into())
+            .spawn(move || {
+                run_self_fence_cleanup(&cleanup_shared, live_controls);
+            })
+            .is_err()
+        {
+            // Every operation inside `run_self_fence_cleanup` is bounded
+            // (25ms write timeout / async GPU detach), so inline fallback stays safe.
+            run_self_fence_cleanup(self, fallback_controls);
+        }
     }
 
     fn build_telemetry_snapshot(&self, now: Instant) -> rvisor_protocol::TelemetryBatch {
@@ -440,25 +525,31 @@ impl WorkerShared {
         })
     }
 
-    pub(crate) fn mark_sandbox_running(
+    /// Atomically transition a starting sandbox to `RequestOutcome::Running`
+    /// ONLY if the worker has not self-fenced and the sandbox is still registered.
+    /// Returns `false` if the worker self-fenced concurrently, instructing the
+    /// supervisor to kill the child and suppress `SpawnReadyEvent::Ready`.
+    pub(crate) fn mark_sandbox_running_if_unfenced(
         &self,
         job_id: JobId,
         request_id: RequestId,
         attempt: Attempt,
         epoch: PlacementEpoch,
         control_endpoint: String,
-    ) {
+    ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sandboxes.contains_key(&job_id) {
-            state.request_index.insert(
-                (request_id, attempt),
-                RequestOutcome::Running {
-                    job_id,
-                    epoch,
-                    control_endpoint,
-                },
-            );
+        if state.self_fenced || !state.sandboxes.contains_key(&job_id) {
+            return false;
         }
+        state.request_index.insert(
+            (request_id, attempt),
+            RequestOutcome::Running {
+                job_id,
+                epoch,
+                control_endpoint,
+            },
+        );
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -805,7 +896,10 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         listen_addr: bound_addr.to_string(),
         probe: probe.clone(),
     });
-    write_worker_frame(&mut cp_stream, &join_req, 1)?;
+    // Always frame `JoinRequest` at `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) so
+    // real v1 (`N - 1`) control planes accept it cleanly while v2 control
+    // planes negotiate v2 from `JoinRequest::max_protocol_version`.
+    write_worker_frame_with_version(&mut cp_stream, MIN_SUPPORTED_PROTOCOL_VERSION, &join_req, 1)?;
 
     let join_resp = match read_worker_frame(&mut cp_stream)? {
         Some((_, WorkerMessage::JoinResponse(resp))) => resp,
@@ -855,14 +949,6 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         trace.total_us,
     );
 
-    // Align re-attached warden controls with the negotiated wire protocol version
-    // so v1 sessions never send v2 `RenewLease` frames.
-    for reattached in &reattached_wardens {
-        reattached
-            .control
-            .set_warden_protocol_version(negotiated_protocol_version);
-    }
-
     let locality = WorkerLocality {
         region_id: config.region_id,
         az_id: config.az_id,
@@ -877,7 +963,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         lease_duration_ms: join_resp.lease_duration_ms,
         fence_margin_ms: join_resp.fence_margin_ms,
         self_fenced: initially_expired,
-        pending_lease_renew: None,
+        pending_lease_renews: VecDeque::new(),
         last_renew_sent_at: None,
         locality,
         total_cpu_millis: probe.total_cpu_millis,
@@ -954,9 +1040,12 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         telemetry_cv: Condvar::new(),
         lease_mu: Mutex::new(LeaseWake::default()),
         lease_cv: Condvar::new(),
+        warden_renew_mu: Mutex::new(WardenRenewQueue::default()),
+        warden_renew_cv: Condvar::new(),
         shutdown_mu: Mutex::new(false),
         shutdown_cv: Condvar::new(),
         shutdown: AtomicBool::new(false),
+        in_flight_snapshots: AtomicUsize::new(0),
         next_corr_id: AtomicU64::new(1_000_000),
     });
 
@@ -966,12 +1055,30 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     ));
     let _ = cp_writer.set_write_timeout(Some(CP_WRITE_TIMEOUT));
 
+    let had_reattached = !reattached_wardens.is_empty();
+    let reattached_controls: Vec<Arc<SandboxControl>> = reattached_wardens
+        .iter()
+        .map(|r| Arc::clone(&r.control))
+        .collect();
+
     // Spawn re-attached warden supervisors recovered from `--journal-dir`.
     for reattached in reattached_wardens {
         spawn_reattached_supervisor(Arc::clone(&shared), reattached)?;
     }
 
-    let mut bg_threads: Vec<JoinHandle<()>> = Vec::with_capacity(6);
+    if initially_expired && had_reattached {
+        // Surviving wardens from before a restart must be fenced immediately
+        // when the control plane grants an already-expired lease window.
+        shared.trigger_self_fence("joined with already-expired lease window");
+    } else if !initially_expired && negotiated_protocol_version >= 2 {
+        // Negotiate v2 per-warden via v1-framed `Hello` so v2 wardens upgrade
+        // cleanly upon `HelloAck` while older v1 wardens stay safely at v1.
+        for control in &reattached_controls {
+            control.send_hello_negotiate(negotiated_protocol_version);
+        }
+    }
+
+    let mut bg_threads: Vec<JoinHandle<()>> = Vec::with_capacity(7);
 
     // Spawn the exit outbox flusher (flushes recovered exits immediately and retries until ExitAck).
     let flusher_shared = Arc::clone(&shared);
@@ -991,6 +1098,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         Ok(h) => bg_threads.push(h),
         Err(err) => {
             signal_shutdown(&shared, &cp_writer);
+            shared.pool.shutdown();
             for h in bg_threads {
                 let _ = h.join();
             }
@@ -998,7 +1106,8 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         }
     }
 
-    // Spawn periodic v2 telemetry emitter ONLY when wire protocol >= 2 was negotiated.
+    // Spawn periodic v2 telemetry emitter & warden lease renewal fan-out worker
+    // ONLY when wire protocol >= 2 was negotiated.
     if negotiated_protocol_version >= 2 {
         let tel_shared = Arc::clone(&shared);
         let tel_writer = Arc::clone(&cp_writer);
@@ -1008,17 +1117,41 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         {
             bg_threads.push(h);
         }
+
+        let renew_shared = Arc::clone(&shared);
+        match thread::Builder::new()
+            .name("warden-renew".into())
+            .spawn(move || run_warden_renew_loop(renew_shared))
+        {
+            Ok(h) => bg_threads.push(h),
+            Err(err) => {
+                signal_shutdown(&shared, &cp_writer);
+                shared.pool.shutdown();
+                for h in bg_threads {
+                    let _ = h.join();
+                }
+                return Err(err);
+            }
+        }
     }
 
-    // Spawn monotonic lease renewal & self-fencing monitor.
+    // Spawn monotonic lease renewal & self-fencing monitor (mandatory for safety).
     {
         let lease_shared = Arc::clone(&shared);
         let lease_writer = Arc::clone(&cp_writer);
-        if let Ok(h) = thread::Builder::new()
+        match thread::Builder::new()
             .name("lease-monitor".into())
             .spawn(move || run_lease_monitor(lease_shared, lease_writer))
         {
-            bg_threads.push(h);
+            Ok(h) => bg_threads.push(h),
+            Err(err) => {
+                signal_shutdown(&shared, &cp_writer);
+                shared.pool.shutdown();
+                for h in bg_threads {
+                    let _ = h.join();
+                }
+                return Err(err);
+            }
         }
     }
 
@@ -1085,10 +1218,19 @@ fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
         let mut wake = shared.lease_mu.lock().unwrap_or_else(|e| e.into_inner());
         wake.shutdown = true;
     }
+    {
+        let mut queue = shared
+            .warden_renew_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        queue.shutdown = true;
+        queue.latest = None;
+    }
     shared.outbox_cv.notify_all();
     shared.shutdown_cv.notify_all();
     shared.telemetry_cv.notify_all();
     shared.lease_cv.notify_all();
+    shared.warden_renew_cv.notify_all();
     cp_writer.shutdown();
 }
 
@@ -1257,7 +1399,9 @@ fn run_connection_loop(
                 handle_exit_ack(&shared, job_id, attempt, epoch);
             }
             WorkerMessage::LeaseRenewResponse(resp) => {
-                if shared.negotiated_protocol_version >= 2 {
+                // Accept lease renewal replies ONLY from the outbound control-plane
+                // session; inbound `--listen` peers must never extend or revoke the lease.
+                if !is_inbound_peer && shared.negotiated_protocol_version >= 2 {
                     handle_lease_renew_response(&shared, hdr.correlation_id, resp);
                 }
             }
@@ -1509,6 +1653,7 @@ fn admit_fresh_item(
         shared.sandbox_paths(item.job_id, item.attempt, item.epoch)
     };
     let now = Instant::now();
+    let lease_fence_deadline = state.fenced_lease_deadline();
     let lease_deadline_ms = state.remaining_fenced_lease_ms(now);
     let control = Arc::new(SandboxControl::new_with_version(
         shared.negotiated_protocol_version,
@@ -1565,6 +1710,7 @@ fn admit_fresh_item(
         item,
         spec_blob,
         worker_id: state.worker_id,
+        lease_fence_deadline,
         lease_deadline_ms,
         warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
@@ -1774,61 +1920,118 @@ fn handle_drain_request(
     }
 }
 
+fn run_self_fence_cleanup(shared: &WorkerShared, live_controls: Vec<(JobId, Arc<SandboxControl>)>) {
+    shared.pool.drain_and_pause();
+    for (job_id, control) in live_controls {
+        control.notify_fence_terminate();
+        let _ = shared
+            .hooks
+            .gpu_cleanup
+            .on_job_cleanup(job_id, GpuCleanupReason::SelfFenced);
+    }
+    let _ = shared.hooks.gpu_cleanup.on_worker_drain();
+}
+
+fn run_warden_renew_loop(shared: Arc<WorkerShared>) {
+    loop {
+        let job = {
+            let mut queue = shared
+                .warden_renew_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if queue.shutdown {
+                    return;
+                }
+                if let Some(job) = queue.latest.take() {
+                    break job;
+                }
+                queue = shared
+                    .warden_renew_cv
+                    .wait(queue)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        for control in job.controls {
+            if shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if control.was_force_fence_killed() {
+                continue;
+            }
+            let _ = control.send_renew_lease_deadline(job.deadline, job.fallback_ms);
+        }
+    }
+}
+
 fn handle_lease_renew_response(
-    shared: &WorkerShared,
+    shared: &Arc<WorkerShared>,
     correlation_id: u64,
     resp: LeaseRenewResponse,
 ) {
-    if !resp.accepted {
-        shared.trigger_self_fence("lease renewal refused by control plane");
-        return;
-    }
-
     enum RenewOutcome {
         IgnoreStale,
         SelfFence(&'static str),
         Extend {
-            warden_lease_ms: u64,
+            deadline: Option<Instant>,
+            fallback_ms: u64,
             controls: Vec<Arc<SandboxControl>>,
         },
     }
 
     let outcome = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.self_fenced {
-            // Once self-fenced, only a fresh `join` with a higher `LeaseTerm` may resume.
+        if resp.worker_id != state.worker_id || state.self_fenced {
+            // Ignore responses addressed to a different worker or arriving
+            // after self-fencing (only a fresh `join` with a higher `LeaseTerm`
+            // may resume).
             RenewOutcome::IgnoreStale
-        } else if resp.lease_term < state.lease_term {
-            RenewOutcome::IgnoreStale
-        } else if resp.lease_duration_ms <= resp.fence_margin_ms {
-            RenewOutcome::SelfFence("accepted lease renewal had zero fenced window")
-        } else {
-            let now = Instant::now();
-            let anchor = match state.pending_lease_renew.take() {
-                Some((corr, sent_at)) if corr == correlation_id => sent_at,
-                Some((_, sent_at)) => sent_at,
-                None => now,
-            };
-            state.lease_term = resp.lease_term;
-            state.lease_granted_at = anchor;
-            state.lease_duration_ms = resp.lease_duration_ms;
-            state.fence_margin_ms = resp.fence_margin_ms;
-            state.last_renew_sent_at = None;
+        } else if let Some(idx) = state
+            .pending_lease_renews
+            .iter()
+            .position(|(corr, _)| *corr == correlation_id)
+        {
+            let sent_at = state.pending_lease_renews[idx].1;
+            // Prune the matched request and all older superseded retries so
+            // delayed responses to earlier retries can never overwrite a newer anchor.
+            state.pending_lease_renews.drain(..=idx);
 
-            let warden_lease_ms = state.remaining_fenced_lease_ms(now);
-            if warden_lease_ms == 0 {
-                RenewOutcome::SelfFence("lease renewal response arrived past monotonic fence")
+            if !resp.accepted {
+                RenewOutcome::SelfFence("lease renewal refused by control plane")
+            } else if resp.lease_term < state.lease_term {
+                RenewOutcome::IgnoreStale
+            } else if resp.lease_duration_ms <= resp.fence_margin_ms {
+                RenewOutcome::SelfFence("accepted lease renewal had zero fenced window")
             } else {
-                let controls = state
-                    .sandboxes
-                    .values()
-                    .map(|e| Arc::clone(&e.control))
-                    .collect();
-                RenewOutcome::Extend {
-                    warden_lease_ms,
-                    controls,
+                let now = Instant::now();
+                state.lease_term = resp.lease_term;
+                state.lease_granted_at = sent_at;
+                state.lease_duration_ms = resp.lease_duration_ms;
+                state.fence_margin_ms = resp.fence_margin_ms;
+                state.last_renew_sent_at = None;
+
+                let fallback_ms = state.remaining_fenced_lease_ms(now);
+                if fallback_ms == 0 {
+                    RenewOutcome::SelfFence("lease renewal response arrived past monotonic fence")
+                } else {
+                    let deadline = state.fenced_lease_deadline();
+                    let controls = state
+                        .sandboxes
+                        .values()
+                        .map(|e| Arc::clone(&e.control))
+                        .collect();
+                    RenewOutcome::Extend {
+                        deadline,
+                        fallback_ms,
+                        controls,
+                    }
                 }
             }
+        } else {
+            // Never fall back to `Instant::now()` or another retry's `sent_at`
+            // when `correlation_id` is unknown or already superseded.
+            RenewOutcome::IgnoreStale
         }
     };
 
@@ -1836,20 +2039,43 @@ fn handle_lease_renew_response(
         RenewOutcome::IgnoreStale => {}
         RenewOutcome::SelfFence(reason) => shared.trigger_self_fence(reason),
         RenewOutcome::Extend {
-            warden_lease_ms,
+            deadline,
+            fallback_ms,
             controls,
         } => {
             shared.notify_lease_updated();
-            for control in controls {
-                let _ = control.send_renew_lease(warden_lease_ms);
-            }
+            shared.enqueue_warden_renew(deadline, fallback_ms, controls);
         }
     }
 }
 
+struct SnapshotSlotGuard(Arc<WorkerShared>);
+
+impl Drop for SnapshotSlotGuard {
+    fn drop(&mut self) {
+        self.0.in_flight_snapshots.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_snapshot_slot(shared: &Arc<WorkerShared>) -> Option<SnapshotSlotGuard> {
+    let mut cur = shared.in_flight_snapshots.load(Ordering::Acquire);
+    while cur < MAX_CONCURRENT_SNAPSHOTS {
+        match shared.in_flight_snapshots.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(SnapshotSlotGuard(Arc::clone(shared))),
+            Err(observed) => cur = observed,
+        }
+    }
+    None
+}
+
 fn handle_snapshot_request(
-    shared: &WorkerShared,
-    writer: &FrameWriter,
+    shared: &Arc<WorkerShared>,
+    writer: &Arc<FrameWriter>,
     correlation_id: u64,
     req: SnapshotRequest,
 ) -> io::Result<()> {
@@ -1915,76 +2141,177 @@ fn handle_snapshot_request(
         }
     };
 
-    let resp = match lookup {
-        Lookup::Immediate(status, message) => SnapshotResponse {
-            job_id: req.job_id,
-            epoch: req.epoch,
-            status,
-            manifest: BlobId::ZERO,
-            dirty_bytes: 0,
-            message,
-        },
+    match lookup {
+        Lookup::Immediate(status, message) => {
+            let resp = SnapshotResponse {
+                job_id: req.job_id,
+                epoch: req.epoch,
+                status,
+                manifest: BlobId::ZERO,
+                dirty_bytes: 0,
+                message,
+            };
+            let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+        }
         Lookup::Execute {
             worker_id,
             dirty_bytes,
             control,
         } => {
-            if !control.is_alive() {
-                SnapshotResponse {
+            let Some(slot_guard) = try_acquire_snapshot_slot(shared) else {
+                let resp = SnapshotResponse {
                     job_id: req.job_id,
                     epoch: req.epoch,
-                    status: SnapshotStatus::AlreadyExited,
+                    status: SnapshotStatus::Failed,
                     manifest: BlobId::ZERO,
                     dirty_bytes: 0,
-                    message: "sandbox exited before snapshot started".into(),
-                }
-            } else {
-                match shared.snapshot_backend.execute_snapshot(SnapshotTask {
-                    worker_id,
+                    message: "too many concurrent snapshots".into(),
+                };
+                let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+                return Ok(());
+            };
+
+            // Execute snapshot I/O off the control-plane read loop so lease
+            // renewals, terminates, and cancellations remain non-blocking.
+            let exec_shared = Arc::clone(shared);
+            let exec_writer = Arc::clone(writer);
+            let thread_name = format!("snap-{}-{}", req.job_id.shard, req.job_id.sequence);
+            if let Err(err) = thread::Builder::new().name(thread_name).spawn(move || {
+                let _slot = slot_guard;
+                let resp =
+                    execute_snapshot_fenced(&exec_shared, worker_id, req, dirty_bytes, &control);
+                let _ = exec_writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+            }) {
+                let resp = SnapshotResponse {
                     job_id: req.job_id,
                     epoch: req.epoch,
-                    mode: req.mode,
-                    dirty_bytes,
-                    blob_dir: &shared.blob_dir,
-                }) {
-                    Ok(exec) => {
-                        {
-                            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                            state.exposure.record_snapshot_committed(
-                                req.job_id,
-                                req.mode,
-                                exec.dirty_bytes,
-                                exec.elapsed,
-                                Instant::now(),
-                            );
-                        }
-                        if matches!(req.mode, SnapshotMode::Stop) {
-                            let _ = control.request_terminate(1_000);
-                        }
-                        SnapshotResponse {
-                            job_id: req.job_id,
-                            epoch: req.epoch,
-                            status: SnapshotStatus::Committed,
-                            manifest: exec.manifest,
-                            dirty_bytes: exec.dirty_bytes,
-                            message: exec.message,
-                        }
-                    }
-                    Err(err) => SnapshotResponse {
-                        job_id: req.job_id,
-                        epoch: req.epoch,
-                        status: SnapshotStatus::Failed,
-                        manifest: BlobId::ZERO,
-                        dirty_bytes: 0,
-                        message: err,
-                    },
-                }
+                    status: SnapshotStatus::Failed,
+                    manifest: BlobId::ZERO,
+                    dirty_bytes: 0,
+                    message: format!("failed to spawn snapshot executor: {err}"),
+                };
+                let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
             }
         }
-    };
-
-    let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+    }
     Ok(())
+}
+
+fn execute_snapshot_fenced(
+    shared: &WorkerShared,
+    worker_id: WorkerId,
+    req: SnapshotRequest,
+    dirty_bytes: u64,
+    control: &SandboxControl,
+) -> SnapshotResponse {
+    if !control.is_alive() {
+        return SnapshotResponse {
+            job_id: req.job_id,
+            epoch: req.epoch,
+            status: SnapshotStatus::AlreadyExited,
+            manifest: BlobId::ZERO,
+            dirty_bytes: 0,
+            message: "sandbox exited before snapshot started".into(),
+        };
+    }
+
+    match shared.snapshot_backend.execute_snapshot(SnapshotTask {
+        worker_id,
+        job_id: req.job_id,
+        epoch: req.epoch,
+        mode: req.mode,
+        dirty_bytes,
+        blob_dir: &shared.blob_dir,
+    }) {
+        Ok(exec) => {
+            // Re-verify worker fencing, lease/leader terms, and sandbox liveness
+            // after snapshot execution before mutating exposure or stopping the sandbox.
+            let post_check = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if state.self_fenced
+                    || req.lease_term != state.lease_term
+                    || state.lease_expired(now)
+                    || req.leader_term < state.highest_leader_term
+                {
+                    Err((
+                        SnapshotStatus::StaleTerm,
+                        "worker fenced while snapshot was in flight".into(),
+                    ))
+                } else if let Some(entry) = state.sandboxes.get(&req.job_id) {
+                    if entry.record.epoch != req.epoch {
+                        Err((
+                            SnapshotStatus::StaleTerm,
+                            "placement epoch changed while snapshot was in flight".into(),
+                        ))
+                    } else if !entry.control.is_alive() {
+                        Err((
+                            SnapshotStatus::AlreadyExited,
+                            "sandbox exited while snapshot was in flight".into(),
+                        ))
+                    } else {
+                        state.exposure.record_snapshot_committed(
+                            req.job_id,
+                            req.mode,
+                            exec.uploaded_bytes,
+                            exec.elapsed,
+                            now,
+                        );
+                        Ok(())
+                    }
+                } else if let Some(&exited_epoch) = state.exited_sandboxes.get(&req.job_id) {
+                    if exited_epoch == req.epoch {
+                        Err((
+                            SnapshotStatus::AlreadyExited,
+                            "sandbox exited while snapshot was in flight".into(),
+                        ))
+                    } else {
+                        Err((
+                            SnapshotStatus::StaleTerm,
+                            "placement epoch changed while snapshot was in flight".into(),
+                        ))
+                    }
+                } else {
+                    Err((
+                        SnapshotStatus::NotFound,
+                        "sandbox removed while snapshot was in flight".into(),
+                    ))
+                }
+            };
+
+            match post_check {
+                Ok(()) => {
+                    if matches!(req.mode, SnapshotMode::Stop) {
+                        let _ = control.request_terminate(1_000);
+                    }
+                    SnapshotResponse {
+                        job_id: req.job_id,
+                        epoch: req.epoch,
+                        status: SnapshotStatus::Committed,
+                        manifest: exec.manifest,
+                        dirty_bytes: exec.cleared_dirty_bytes,
+                        message: exec.message,
+                    }
+                }
+                Err((status, message)) => SnapshotResponse {
+                    job_id: req.job_id,
+                    epoch: req.epoch,
+                    status,
+                    manifest: BlobId::ZERO,
+                    dirty_bytes: 0,
+                    message,
+                },
+            }
+        }
+        Err(err) => SnapshotResponse {
+            job_id: req.job_id,
+            epoch: req.epoch,
+            status: SnapshotStatus::Failed,
+            manifest: BlobId::ZERO,
+            dirty_bytes: 0,
+            message: err,
+        },
+    }
 }
 
 fn run_telemetry_loop(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
@@ -2094,7 +2421,7 @@ fn run_lease_monitor(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
 
                     if due_for_renew {
                         let corr = shared.next_correlation_id();
-                        state.pending_lease_renew = Some((corr, now));
+                        state.push_pending_lease_renew(corr, now);
                         state.last_renew_sent_at = Some(now);
                         let req = LeaseRenewRequest {
                             worker_id: state.worker_id,
@@ -2296,8 +2623,11 @@ fn run_pass_scheduler(shared: Arc<WorkerShared>, base_interval: Duration) {
         };
 
         for (worker_id, job_id, epoch, dirty_bytes, control) in targets {
-            if shared.shutdown.load(Ordering::Acquire) || !control.is_alive() {
+            if shared.shutdown.load(Ordering::Acquire) {
                 break;
+            }
+            if !control.is_alive() {
+                continue;
             }
             if let Ok(exec) = shared.snapshot_backend.execute_snapshot(SnapshotTask {
                 worker_id,
@@ -2308,13 +2638,21 @@ fn run_pass_scheduler(shared: Arc<WorkerShared>, base_interval: Duration) {
                 blob_dir: &shared.blob_dir,
             }) {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.exposure.record_snapshot_committed(
-                    job_id,
-                    SnapshotMode::Pass,
-                    exec.dirty_bytes,
-                    exec.elapsed,
-                    Instant::now(),
-                );
+                let now = Instant::now();
+                if !state.self_fenced
+                    && !state.lease_expired(now)
+                    && state.sandboxes.get(&job_id).is_some_and(|entry| {
+                        entry.record.epoch == epoch && entry.control.is_alive()
+                    })
+                {
+                    state.exposure.record_snapshot_committed(
+                        job_id,
+                        SnapshotMode::Pass,
+                        exec.uploaded_bytes,
+                        exec.elapsed,
+                        now,
+                    );
+                }
             }
         }
     }
@@ -2435,7 +2773,7 @@ mod tests {
             lease_duration_ms,
             fence_margin_ms,
             self_fenced: false,
-            pending_lease_renew: None,
+            pending_lease_renews: VecDeque::new(),
             last_renew_sent_at: None,
             locality: WorkerLocality::default(),
             total_cpu_millis: 4000,
@@ -2547,5 +2885,179 @@ mod tests {
 
         // Second prune at same timestamp is a no-op.
         assert!(!state.prune_expired_entries(200));
+    }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct MidFlightFencingBackend {
+        on_execute: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl SnapshotBackend for MidFlightFencingBackend {
+        fn execute_snapshot(
+            &self,
+            task: SnapshotTask<'_>,
+        ) -> Result<crate::exposure::SnapshotExecution, String> {
+            if let Some(cb) = self
+                .on_execute
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                cb();
+            }
+            LocalSnapshotBackend.execute_snapshot(task)
+        }
+    }
+
+    fn make_test_shared(
+        tmp: &TestTempDir,
+        state: WorkerState,
+        backend: Arc<dyn SnapshotBackend>,
+    ) -> Arc<WorkerShared> {
+        let blob_dir = tmp.0.join("blobs");
+        let journal_dir = tmp.0.join("journal");
+        fs::create_dir_all(&blob_dir).unwrap();
+        let journal = JournalStore::open(journal_dir).unwrap();
+        Arc::new(WorkerShared {
+            blob_dir,
+            warden_bin: PathBuf::from("/nonexistent/warden"),
+            journal,
+            negotiated_protocol_version: PROTOCOL_VERSION,
+            telemetry_interval_ms: 1_000,
+            pool: WardenPool::disabled(),
+            snapshot_backend: backend,
+            hooks: WorkerHooks::default_for_gpu_count(0),
+            state: Mutex::new(state),
+            outbox_cv: Condvar::new(),
+            telemetry_mu: Mutex::new(TelemetryWake::default()),
+            telemetry_cv: Condvar::new(),
+            lease_mu: Mutex::new(LeaseWake::default()),
+            lease_cv: Condvar::new(),
+            warden_renew_mu: Mutex::new(WardenRenewQueue::default()),
+            warden_renew_cv: Condvar::new(),
+            shutdown_mu: Mutex::new(false),
+            shutdown_cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            in_flight_snapshots: AtomicUsize::new(0),
+            next_corr_id: AtomicU64::new(1),
+        })
+    }
+
+    #[test]
+    fn snapshot_concurrency_cap_enforced_and_released_on_drop() {
+        let tmp = TestTempDir::new("rvisor-unit-snap-cap");
+        let shared = make_test_shared(
+            &tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+        );
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SNAPSHOTS {
+            guards.push(
+                try_acquire_snapshot_slot(&shared).expect("slot below cap should be granted"),
+            );
+        }
+        assert!(
+            try_acquire_snapshot_slot(&shared).is_none(),
+            "slot acquisition must fail once MAX_CONCURRENT_SNAPSHOTS are in flight"
+        );
+        drop(guards.pop());
+        assert!(
+            try_acquire_snapshot_slot(&shared).is_some(),
+            "dropping SnapshotSlotGuard must release concurrency slot immediately"
+        );
+    }
+
+    #[test]
+    fn execute_snapshot_fenced_rejects_commit_if_worker_fences_mid_flight() {
+        let tmp = TestTempDir::new("rvisor-unit-snap-fence");
+        let job_id = JobId::new(1, 42);
+        let epoch = PlacementEpoch(3);
+        let control = Arc::new(SandboxControl::new());
+
+        let mut state = test_worker_state(30_000, 5_000);
+        state.sandboxes.insert(
+            job_id,
+            ActiveSandboxEntry {
+                record: ActiveSandboxRecord {
+                    job_id,
+                    request_id: [0xAB; 16],
+                    attempt: Attempt(1),
+                    epoch,
+                    worker_id: 1,
+                    limits: JobLimits {
+                        cpu_millis: 100,
+                        memory_mib: 64,
+                    },
+                    deadline_unix_ms: 4_000_000_000_000,
+                    control_socket_path: tmp.0.join("s.sock"),
+                    exit_journal_path: tmp.0.join("s.exit"),
+                },
+                control: Arc::clone(&control),
+            },
+        );
+        let initial_dirty = 64 * 1024 * 1024;
+        state.exposure.register_job(
+            job_id,
+            initial_dirty,
+            PreemptionOutcome::Move,
+            Instant::now(),
+        );
+
+        let backend = Arc::new(MidFlightFencingBackend {
+            on_execute: Mutex::new(None),
+        });
+        let shared = make_test_shared(&tmp, state, backend.clone());
+
+        // Arm callback that self-fences the worker while snapshot execution is in flight.
+        let fence_shared = Arc::clone(&shared);
+        *backend.on_execute.lock().unwrap() = Some(Box::new(move || {
+            let mut st = fence_shared.state.lock().unwrap();
+            st.self_fenced = true;
+        }));
+
+        let resp = execute_snapshot_fenced(
+            &shared,
+            1,
+            SnapshotRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                job_id,
+                epoch,
+                mode: SnapshotMode::Stop,
+            },
+            initial_dirty,
+            &control,
+        );
+        assert_eq!(resp.status, SnapshotStatus::StaleTerm);
+        assert_eq!(resp.manifest, BlobId::ZERO);
+        assert_eq!(resp.dirty_bytes, 0);
+        assert!(
+            !control.was_terminated(),
+            "fenced SnapshotMode::Stop must NOT send Terminate after mid-flight self-fence"
+        );
+        let st = shared.state.lock().unwrap();
+        assert_eq!(
+            st.exposure.job_exposure_bytes(job_id),
+            initial_dirty,
+            "fenced snapshot must NOT mutate exposure accounting"
+        );
     }
 }

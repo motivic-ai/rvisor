@@ -69,8 +69,8 @@ impl TlsSignatureScheme {
 /// Private key bytes owned exclusively by the worker.
 ///
 /// Redacts all key material from [`fmt::Debug`] and scrubs the underlying
-/// buffer on drop without using `unsafe`.
-#[derive(Clone, Eq, PartialEq)]
+/// buffer on drop without using `unsafe`. Deliberately does not derive
+/// `PartialEq`/`Eq` to prevent accidental non-constant-time secret comparisons.
 pub struct RedactedKeyMaterial(Vec<u8>);
 
 impl RedactedKeyMaterial {
@@ -104,7 +104,7 @@ impl fmt::Debug for RedactedKeyMaterial {
 impl Drop for RedactedKeyMaterial {
     fn drop(&mut self) {
         self.0.fill(0);
-        std::hint::black_box(&self.0);
+        let _ = std::hint::black_box(self.0.as_mut_slice());
     }
 }
 
@@ -208,7 +208,7 @@ impl TlsSignerBackend for UnconfiguredTlsSignerBackend {
 
 struct CachedKeyEntry {
     scheme: TlsSignatureScheme,
-    material: RedactedKeyMaterial,
+    material: Arc<RedactedKeyMaterial>,
 }
 
 struct TokenBucket {
@@ -305,7 +305,7 @@ impl TlsSignerHook {
             (job_id, key_id),
             CachedKeyEntry {
                 scheme,
-                material: key_material,
+                material: Arc::new(key_material),
             },
         );
     }
@@ -375,7 +375,7 @@ impl TlsSignerHook {
             if entry.scheme != scheme {
                 return Err(TlsSignError::SchemeMismatch);
             }
-            let mat = entry.material.clone();
+            let mat = Arc::clone(&entry.material);
             let bucket = guard
                 .buckets
                 .entry(job_id)
@@ -608,15 +608,22 @@ impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
 
         let mut brokers_detached = 0usize;
         if let Some(socket_path) = broker_path {
-            // Probe broker socket best-effort using `rvisor-warden-gpuio` on Linux;
-            // the broker automatically tears down host descriptors once the last
-            // attached warden disconnects.
+            // Probe broker socket asynchronously off the critical exit/fence path so a
+            // wedged `rvisor-warden-gpuio` Unix socket can never block self-fencing or
+            // sandbox cleanup; the broker automatically tears down host descriptors once
+            // the last attached warden disconnects.
             #[cfg(target_os = "linux")]
-            {
-                if let Ok(client) = rvisor_warden_gpuio::BrokerClient::connect(&socket_path) {
-                    let _ = client.ping(1);
-                }
+            if socket_path.exists() {
+                let path = socket_path;
+                let _ = std::thread::Builder::new()
+                    .name("gpuio-detach".into())
+                    .spawn(move || {
+                        if let Ok(client) = rvisor_warden_gpuio::BrokerClient::connect(&path) {
+                            let _ = client.ping(1);
+                        }
+                    });
             }
+            #[cfg(not(target_os = "linux"))]
             let _ = &socket_path;
             brokers_detached = 1;
         }

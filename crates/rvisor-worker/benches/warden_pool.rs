@@ -244,13 +244,94 @@ fn run_warden_child(sock_path: &str) {
     }
 }
 
+/// RAII guard owning a benchmark warden child process, optional connected
+/// control socket, and temp files so a panic mid-iteration can never leak
+/// child processes or sockets.
+struct BenchWardenGuard {
+    child: Option<Child>,
+    stream: Option<UnixStream>,
+    sock_path: PathBuf,
+    ej_path: PathBuf,
+}
+
+impl BenchWardenGuard {
+    fn new(child: Child, sock_path: PathBuf, ej_path: PathBuf) -> Self {
+        Self {
+            child: Some(child),
+            stream: None,
+            sock_path,
+            ej_path,
+        }
+    }
+
+    fn with_stream(child: Child, stream: UnixStream, sock_path: PathBuf, ej_path: PathBuf) -> Self {
+        Self {
+            child: Some(child),
+            stream: Some(stream),
+            sock_path,
+            ej_path,
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("bench child already reaped")
+    }
+
+    fn set_stream(&mut self, stream: UnixStream) {
+        self.stream = Some(stream);
+    }
+
+    fn stream_mut(&mut self) -> &mut UnixStream {
+        self.stream.as_mut().expect("bench stream not attached")
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            let _ = write_warden_frame(
+                &mut stream,
+                &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+                2,
+            );
+            drop(stream);
+        }
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        if !self.sock_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.sock_path);
+        }
+        if !self.ej_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.ej_path);
+        }
+    }
+}
+
+impl Drop for BenchWardenGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 fn run_fresh_once(exe: &Path, sock_dir: &Path, blob_dir: &Path, seq: u64) -> u64 {
     let sock_path = sock_dir.join(format!("f-{seq:x}.sock"));
     let ej_path = sock_dir.join(format!("f-{seq:x}.exit"));
     let _ = fs::remove_file(&sock_path);
 
     let start = Instant::now();
-    let mut child = Command::new(exe)
+    let child = Command::new(exe)
         .arg("--control-socket")
         .arg(&sock_path)
         .arg("--blob-dir")
@@ -262,12 +343,14 @@ fn run_fresh_once(exe: &Path, sock_dir: &Path, blob_dir: &Path, seq: u64) -> u64
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn fresh bench warden");
+    let mut guard = BenchWardenGuard::new(child, sock_path.clone(), ej_path);
 
-    let mut stream = connect_with_backoff(&sock_path, &mut child);
-    send_start_and_wait_ready(&mut stream, seq);
+    let stream = connect_with_backoff(&sock_path, guard.child_mut());
+    guard.set_stream(stream);
+    send_start_and_wait_ready(guard.stream_mut(), seq);
     let elapsed_us = start.elapsed().as_micros() as u64;
 
-    cleanup_warden(child, stream, &sock_path, &ej_path);
+    drop(guard);
     elapsed_us
 }
 
@@ -276,11 +359,12 @@ fn run_pooled_once(pool: &WardenPool, seq: u64) -> u64 {
     let prestarted = pool
         .try_acquire()
         .expect("expected ready prestarted warden");
-    let (child, mut stream, sock_path, ej_path) = prestarted.into_parts();
-    send_start_and_wait_ready(&mut stream, seq);
+    let (child, stream, sock_path, ej_path) = prestarted.into_parts();
+    let mut guard = BenchWardenGuard::with_stream(child, stream, sock_path, ej_path);
+    send_start_and_wait_ready(guard.stream_mut(), seq);
     let elapsed_us = start.elapsed().as_micros() as u64;
 
-    cleanup_warden(child, stream, &sock_path, &ej_path);
+    drop(guard);
     elapsed_us
 }
 
@@ -297,7 +381,7 @@ fn run_fresh_burst(exe: &Path, sock_dir: &Path, blob_dir: &Path, round: u64) -> 
             let ej_path = sock_dir.join(format!("fb-{seq:x}.exit"));
             let _ = fs::remove_file(&sock_path);
             let t0 = Instant::now();
-            let mut child = Command::new(&exe)
+            let child = Command::new(&exe)
                 .arg("--control-socket")
                 .arg(&sock_path)
                 .arg("--blob-dir")
@@ -309,10 +393,12 @@ fn run_fresh_burst(exe: &Path, sock_dir: &Path, blob_dir: &Path, round: u64) -> 
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("spawn fresh burst warden");
-            let mut stream = connect_with_backoff(&sock_path, &mut child);
-            send_start_and_wait_ready(&mut stream, seq);
+            let mut guard = BenchWardenGuard::new(child, sock_path.clone(), ej_path);
+            let stream = connect_with_backoff(&sock_path, guard.child_mut());
+            guard.set_stream(stream);
+            send_start_and_wait_ready(guard.stream_mut(), seq);
             let item_us = t0.elapsed().as_micros() as u64;
-            (item_us, child, stream, sock_path, ej_path)
+            (item_us, guard)
         }));
     }
     let mut results = Vec::with_capacity(BURST_SIZE);
@@ -321,9 +407,9 @@ fn run_fresh_burst(exe: &Path, sock_dir: &Path, blob_dir: &Path, round: u64) -> 
     }
     let wall_us = start.elapsed().as_micros() as u64;
     let mut item_us = Vec::with_capacity(BURST_SIZE);
-    for (us, child, stream, sock_path, ej_path) in results {
+    for (us, guard) in results {
         item_us.push(us);
-        cleanup_warden(child, stream, &sock_path, &ej_path);
+        drop(guard);
     }
     (wall_us, item_us)
 }
@@ -339,10 +425,11 @@ fn run_pooled_burst(pool: &Arc<WardenPool>, round: u64) -> (u64, Vec<u64>) {
             let pre = pool
                 .try_acquire()
                 .expect("expected prestarted warden in burst");
-            let (child, mut stream, sock_path, ej_path) = pre.into_parts();
-            send_start_and_wait_ready(&mut stream, seq);
+            let (child, stream, sock_path, ej_path) = pre.into_parts();
+            let mut guard = BenchWardenGuard::with_stream(child, stream, sock_path, ej_path);
+            send_start_and_wait_ready(guard.stream_mut(), seq);
             let item_us = t0.elapsed().as_micros() as u64;
-            (item_us, child, stream, sock_path, ej_path)
+            (item_us, guard)
         }));
     }
     let mut results = Vec::with_capacity(BURST_SIZE);
@@ -351,9 +438,9 @@ fn run_pooled_burst(pool: &Arc<WardenPool>, round: u64) -> (u64, Vec<u64>) {
     }
     let wall_us = start.elapsed().as_micros() as u64;
     let mut item_us = Vec::with_capacity(BURST_SIZE);
-    for (us, child, stream, sock_path, ej_path) in results {
+    for (us, guard) in results {
         item_us.push(us);
-        cleanup_warden(child, stream, &sock_path, &ej_path);
+        drop(guard);
     }
     (wall_us, item_us)
 }
@@ -401,29 +488,6 @@ fn send_start_and_wait_ready(stream: &mut UnixStream, seq: u64) {
         FrameRead::Frame(_, WardenControlMessage::Ready) => {}
         other => panic!("expected Ready, got {other:?}"),
     }
-}
-
-fn cleanup_warden(mut child: Child, mut stream: UnixStream, sock_path: &Path, ej_path: &Path) {
-    let _ = write_warden_frame(
-        &mut stream,
-        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
-        2,
-    );
-    drop(stream);
-    let deadline = Instant::now() + Duration::from_millis(200);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-    }
-    let _ = fs::remove_file(sock_path);
-    let _ = fs::remove_file(ej_path);
 }
 
 struct Stats {
