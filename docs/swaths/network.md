@@ -12,7 +12,7 @@
 - `#101` (`[to:network]` shared-address port-443 proxy tier) — **Decided & implemented** (PRs `#131`, `#228`)
 - `#105` (`[to:control]` `rvisor-infra-api` ingress endpoints) — endpoints live and verified cross-process (PR `#225`); the standalone binary still has no signing key (`503 signer_not_configured` on `/v1/internal/ingress/sign`)
 - `#192` (`[to:devex]` 3-column guest TCP benchmark for `rvisor-bench`) — Open; the benchmark is on `main` (`cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`, PR `#191`)
-- `#210` (`[to:all]`) — service URLs, custom domains, multi-cert SNI and authenticated-by-default merged (PR `#235`)
+- `#210` (`[to:all]`, still open) — PR `#235` merged service URLs, custom domains, multi-cert SNI and authenticated-by-default
 
 ## Merged Packages & Deliverables
 
