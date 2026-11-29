@@ -129,7 +129,7 @@ fn systrap_x86_64_syscall_trap_regs_tls_and_thread_movability() {
         .expect("new_vcpu");
 
     // Verify stub process starts with ZERO mappings below X86_64_LAYOUT.stub_reserved.start
-    // and ONLY fd 3 (STUB_SOCK_FD) open (no leaked fds 0, 1, 2 or parent fds).
+    // and ONLY fds 3 (STUB_SOCK_FD) and 4 (MM reply memfd) open (no leaked fds 0, 1, 2 or parent fds).
     let stub_pid = plat.stub_pid(space).expect("stub pid");
     let maps = fs::read_to_string(format!("/proc/{stub_pid}/maps")).expect("read stub maps");
     for line in maps.lines() {
@@ -152,8 +152,8 @@ fn systrap_x86_64_syscall_trap_regs_tls_and_thread_movability() {
     open_fds.sort();
     assert_eq!(
         open_fds,
-        vec!["3".to_owned()],
-        "stub must close fds 0, 1, 2 and all inherited warden fds"
+        vec!["3".to_owned(), "4".to_owned()],
+        "stub must close fds 0, 1, 2 and all inherited warden fds (3 = socket, 4 = MM reply memfd)"
     );
 
     // Allocate 3 guest pages: code (0x10_0000), stack (0x11_0000), TLS (0x12_0000).
@@ -2614,6 +2614,12 @@ mod mt {
     pub const WRITE_PROBE: u64 = 0x100;
     /// `mov eax, 39; syscall`
     pub const GETPID: u64 = 0x180;
+    /// `mov rbx, [rdi]; mov eax, 39; syscall`
+    pub const READ_ONE: u64 = 0x1c0;
+    /// Forges MM completions: `.l: mov eax, [rdi]; mov rdx, [rdi + 0x18];
+    /// mov [rsi + 0x50], rdx; mov [rsi + 0x40], eax; jmp .l` with rdi = RO MM page and
+    /// rsi = process-wide page (ack hint at +0x40, result at +0x50).
+    pub const FORGER: u64 = 0x200;
 
     #[rustfmt::skip]
     const CODE: &[(u64, &[u8])] = &[
@@ -2637,6 +2643,14 @@ mod mt {
         (READ_PROBE, &[0x48, 0x8b, 0x06, 0x48, 0xff, 0x07, 0xeb, 0xf8]),
         (WRITE_PROBE, &[0x48, 0x89, 0x06, 0x48, 0xff, 0x07, 0xeb, 0xf8]),
         (GETPID, &[0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05]),
+        (READ_ONE, &[0x48, 0x8b, 0x1f, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05]),
+        (FORGER, &[
+            0x8b, 0x07,
+            0x48, 0x8b, 0x57, 0x18,
+            0x48, 0x89, 0x56, 0x50,
+            0x89, 0x46, 0x40,
+            0xeb, 0xf1,
+        ]),
     ];
 
     /// One space with code at `CODE_VA` (RX), data at `DATA_VA` (RW), a probe page at
@@ -2847,7 +2861,7 @@ mod mt {
 
     /// Start `entry` with rsi = `PROBE_VA` and a counter at data `+off`, wait until it runs,
     /// apply `revoke`, and require a fault on the probe page with at most one more access.
-    fn revoke_running<P: Platform + 'static>(
+    pub fn revoke_running<P: Platform + 'static>(
         env: &Env<P>,
         entry: u64,
         off: u64,
@@ -3144,7 +3158,7 @@ fn kvm_x86_64_mt_mm_ops_complete_while_a_vcpu_spins() {
 }
 
 #[test]
-#[ignore = "KvmPlatform bug: protect(READ) racing a running writer vCPU sometimes returns Fault { addr: 0, access: READ } (1 in ~20 full-suite runs); see docs/roadmap/platform-x86.md Traps"]
+#[ignore = "KvmPlatform bug: protect(READ) racing a running writer vCPU sometimes returns Fault { addr: 0, access: READ } (1 in ~20 full-suite runs); issue #333"]
 fn kvm_x86_64_mt_protect_and_unmap_revoke_a_running_vcpu() {
     if let Some(k) = kvm_or_skip() {
         mt::protect_unmap_revoke_running_vcpu(k);
@@ -3917,4 +3931,67 @@ fn systrap_x86_64_ut_patching_off_never_patches() {
     assert_eq!(st.patched_sites, 0);
     assert_eq!(st.sigsys_exits, 200);
     assert!(!env.code_mapping().contains("rvisor-usertrap"));
+}
+
+/// Regression for forged MM completions: while another vCPU of the space keeps copying
+/// `mm_seq` into the RW ack hint and `mm_arg0` into the RW result, `protect` must still
+/// revoke access before returning, and back-to-back maps must never skip or mix requests.
+#[test]
+fn systrap_x86_64_mt_forged_mm_completions_do_not_skip_or_mix_requests() {
+    let plat = systrap_mt();
+    let env = mt::Env::new(Arc::clone(&plat));
+    let layout = plat.debug_stub_layout(env.space).expect("layout");
+    let mut r = env.regs(mt::FORGER);
+    r.rdi = layout.mm_req_addr;
+    r.rsi = layout.proc_shm_addr;
+    let forger = env.start(r);
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(forger.still_running());
+
+    let probe = GuestRange::new(mt::PROBE_VA, PAGE_SIZE);
+    let rw = Prot::READ.union(Prot::WRITE);
+    for round in 0..3u64 {
+        mt::revoke_running(
+            &env,
+            mt::READ_PROBE,
+            0x240 + 8 * round,
+            Access::READ,
+            || {
+                plat.protect(env.space, probe, Prot::NONE)
+                    .expect("protect NONE")
+            },
+        );
+        plat.protect(env.space, probe, rw).expect("restore probe");
+    }
+
+    let (x, y) = (0x00d5_0000u64, 0x00d6_0000u64);
+    for round in 0..20u64 {
+        let a = env
+            .host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("backing A");
+        let b = env
+            .host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("backing B");
+        write_region_u64(a.base, 0, 0xaaaa_0000 + round);
+        write_region_u64(b.base, 0, 0xbbbb_0000 + round);
+        map_backing(plat.as_ref(), env.space, x, a.id, 0, PAGE_SIZE, Prot::READ).expect("map A");
+        map_backing(plat.as_ref(), env.space, y, b.id, 0, PAGE_SIZE, Prot::READ).expect("map B");
+        for (va, want) in [(x, 0xaaaa_0000 + round), (y, 0xbbbb_0000 + round)] {
+            let mut r = env.regs(mt::READ_ONE);
+            r.rdi = va;
+            let (exit, out) = env.start(r).wait();
+            assert_eq!(exit, Ok(Exit::Syscall));
+            assert_eq!(out.rbx, want, "round {round}: wrong backing at {va:#x}");
+        }
+        plat.unmap(env.space, GuestRange::new(x, PAGE_SIZE))
+            .expect("unmap X");
+        plat.unmap(env.space, GuestRange::new(y, PAGE_SIZE))
+            .expect("unmap Y");
+        env.host.release_region(a.id).expect("release A");
+        env.host.release_region(b.id).expect("release B");
+    }
+    assert!(forger.still_running());
+    assert_eq!(forger.kick_and_wait(plat.as_ref()), Ok(Exit::Kicked));
 }
