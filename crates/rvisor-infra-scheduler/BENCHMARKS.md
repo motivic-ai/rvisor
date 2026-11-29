@@ -220,3 +220,49 @@ Determinism check: PASS (Native == Wasmtime pack & spread bit-for-bit, W=1000, B
 - Native `arm64` Linux Cranelift JIT execution and cache-line behavior (this host is `x86_64` WSL2).
 - Bare-metal Linux minor page-fault latency (WSL2 virtualizes memory management; pre-growing and pre-touching linear memory off the hot path mitigates page-fault jitter regardless).
 - Multi-shard scaling on server CPUs with smaller per-socket L3 caches (this CPU has a 96 MiB shared L3 cache; on smaller L3 caches with >32 concurrent shards at `W=20,000`, full `1.28 MiB` copies may become DRAM-bandwidth-bound).
+
+---
+
+# Lease renewal round trip under a create burst (issue #393)
+
+```sh
+cargo bench -p rvisor-infra-scheduler --bench lease_renew
+```
+
+Source: [`benches/lease_renew.rs`](benches/lease_renew.rs). An in-process scheduler with a durable embedded log (`SyncMode::Always`, one fsync per append) and one scripted v2 worker that sends a `LeaseRenewRequest` every 10 ms and measures each round trip to its `LeaseRenewResponse`. Arms: idle for 500 ms; a burst of 500 creates whose spawns the worker admits and readies at once; the same burst with an exit report for every job right after ready. A burst arm ends when every renewal sent during it has been answered. Three trials per invocation.
+
+The two invocations ran back to back, one per commit, since the alternatives cannot share a binary:
+
+- `eee98554`: the scheduler answers renewals on the session's read thread, in order with every other frame (spawn replies, ready events and exit reports each cause a log append on that thread).
+- `0fc01860`: the read thread answers renewals itself and hands every other frame, in order, to one thread per session through a bounded channel.
+
+Toolchain `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile. Machine: x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, shared with other builds; the one-minute load average was 186 at the start of the first invocation and 122 at the start of the second.
+
+```text
+=== tree at eee98554
+lease_renew: renewal every 10ms, burst 500 creates, 3 trials
+trial 1 idle                             n=49    p50=   134.6 us p99=  3140.2 us max=  3140.2 us window=  500.1 ms
+trial 1 create burst, admit+ready        n=799   p50=   134.1 us p99=220065.8 us max=295496.3 us window= 8492.4 ms
+trial 1 create burst, admit+ready+exit   n=1175  p50=3703762.7 us p99=5832493.1 us max=5955471.3 us window=12219.2 ms
+trial 2 idle                             n=49    p50=   129.7 us p99=  4050.6 us max=  4050.6 us window=  500.2 ms
+trial 2 create burst, admit+ready        n=637   p50=   125.1 us p99=108636.6 us max=169355.4 us window= 6677.3 ms
+thread 'main' (2556284) panicked at crates/rvisor-infra-scheduler/benches/lease_renew.rs:242:13:
+burst did not finish: 233 of 500 spawned, appends took 18.670843092s
+=== tree at 0fc01860
+lease_renew: renewal every 10ms, burst 500 creates, 3 trials
+trial 1 idle                             n=49    p50=   107.6 us p99=  3080.8 us max=  3080.8 us window=  500.1 ms
+trial 1 create burst, admit+ready        n=596   p50=   120.2 us p99=  3380.2 us max= 27216.0 us window= 6147.4 ms
+trial 1 create burst, admit+ready+exit   n=683   p50=   113.8 us p99=   623.4 us max=  4057.0 us window= 7122.8 ms
+trial 2 idle                             n=45    p50=   117.8 us p99=  9870.9 us max=  9870.9 us window=  500.1 ms
+trial 2 create burst, admit+ready        n=548   p50=   119.2 us p99= 29474.2 us max= 80282.3 us window= 5704.5 ms
+trial 2 create burst, admit+ready+exit   n=543   p50=   267.4 us p99= 58032.7 us max= 83992.1 us window= 9523.8 ms
+trial 3 idle                             n=47    p50=   114.3 us p99= 18246.1 us max= 18246.1 us window=  502.4 ms
+trial 3 create burst, admit+ready        n=482   p50=   126.9 us p99= 21936.1 us max= 35638.2 us window= 6951.0 ms
+trial 3 create burst, admit+ready+exit   n=784   p50=   121.1 us p99= 12042.2 us max= 27675.7 us window=10594.8 ms
+```
+
+At `eee98554` the second exit-arm trial stopped: the scripted worker's connection ended after 233 of 500 spawns, and the run did not record why. An earlier back-to-back pair of the same two designs on uncommitted trees, on the same machine at load 70–120, showed the same shape (exit arm p50 0.79–2.18 s and max 1.38–3.42 s inline, against p50 121–150 µs and max 16–84 ms on a session thread).
+
+**Decided:** renewals are answered on the read thread and every other frame goes to a session thread (`0fc01860`). With exits in the burst, a renewal waited a median of 3.7 s behind the exit appends when handled in line, and 114–267 µs with the split; the gap is far wider than the spread. Without exits, the medians are equal (120–134 µs) and the tails overlap (p99 3–220 ms inline, 3–29 ms split), which decides nothing about that arm on its own. The default lease is 30 s with a 5 s margin and the worker renews halfway through its 25 s window, so a renewal several seconds late still fits by default, but not on a short lease or behind a few thousand exits.
+
+**Not measured:** a real worker (this bench scripts one), more than one worker session, a remote log (`--log`), bare-metal Linux, arm64. The bench does not isolate `WorkerOutbound::enqueue_urgent` (the reply goes ahead of queued spawn batches): it is kept because it costs one branch, not because a number showed it.

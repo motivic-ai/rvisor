@@ -39,3 +39,4 @@ cargo xtask test rvisor-infra-scheduler acceptance_n3
 - **Strict job-tier filter:** On-demand-tier jobs accept zero rollback risk and must never be placed on workers with `probe.reclaimable == true`.
 - **No head-of-line blocking in batches:** Handle per-item `SpawnAdmitReply` and `SpawnReadyEvent` asynchronously as they arrive; one slow job in a batch must not stall readiness for the rest.
 - **Safe re-placement:** Never re-place a job whose first worker did not refuse it unless a `CancelRequest` returned `CancelStatus::Cancelled` or the worker's lease expired.
+- **Lease renewal:** The scheduler answers `LeaseRenewRequest` itself (issue #393). Renewals are answered on the session's read thread and never wait behind the log appends other worker frames cause (`benches/lease_renew.rs`). A session's lease is read from `session_leases`, which outlives the connection, never from a copy taken at placement time.
