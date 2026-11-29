@@ -30,9 +30,9 @@
 //!   even under concurrent `fork`/`clone`) and sealed with
 //!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` before any stub
 //!   maps it `MAP_SHARED | PROT_READ | PROT_EXEC` (`VM_MAYWRITE` cleared).
-//!   The per-space [`MmReqPage`] (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_arg0..5`,
-//!   spawn request, stub pid, no-clone filter) and the per-slot [`SlotRo`]
-//!   (`USER_NOTIF` handoff `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`)
+//!   The per-space [`MmReqPage`] (`mm_seq`, `mm_cmd`, `spin_ticks`, `mm_spin_hint`,
+//!   `mm_arg0..5`, spawn request, stub pid, no-clone filter) and the per-slot [`SlotRo`]
+//!   (`USER_NOTIF` handoff `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`, `spin_hint`)
 //!   are likewise mapped `PROT_READ` only in the stub via an `O_RDONLY`
 //!   `/proc/self/fd/<fd>` (`VM_MAYWRITE` cleared) and RW in the warden.
 //! - Trust: every vCPU of a space can run guest code while the warden waits on any other
@@ -50,6 +50,10 @@
 //!   `mm_warden_sleeping`) are RW: a guest that rewrites them can make its own space's MM
 //!   RPCs wait out the 50 ms futex poll once the warden's spin phase has ended (every RPC
 //!   with `spin_ns = 0`), never complete one early.
+//! - With `SeccompTrapConfig::adaptive` the warden decides every spin from warden memory
+//!   ([`SpinBackoff`]) and tells each stub thread per request, in stub-RO memory
+//!   (`spin_hint` / `mm_spin_hint`), whether to spin on its next wait, so a guest can
+//!   neither change the hint nor make any wait spin past `spin_ticks`.
 //! - The PIC stub text is partitioned into three strictly ordered regions, each
 //!   terminated with `udf #0` (`0x0000_0000`):
 //!   1. Bootstrap-only (`[__rvisor_arm64_stub_code_start .. __rvisor_arm64_stub_mm_start)`):
@@ -335,6 +339,10 @@ const FUTEX_POLL_NS: i64 = 50_000_000;
 /// `mm_ack_seq`). Internal RPCs normally finish in ~2 µs; exceeding 500 ms
 /// indicates a compromised or wedged stub, which warden kills and reaps fail-closed.
 const INTERNAL_RPC_TIMEOUT_NS: u64 = 500_000_000;
+
+/// Adaptive spin: after `n` consecutive timed-out spins a waiter skips spinning for
+/// its next `2^min(n, SPIN_MAX_LEVEL) - 1` waits.
+const SPIN_MAX_LEVEL: u32 = 10;
 /// A running vCPU that has not stopped this long after a kick is killed with its space.
 const KICK_DEADLINE_NS: u64 = 2_000_000_000;
 
@@ -575,7 +583,9 @@ struct MmReqPage {
     // Cache line 0 (0x000..0x080, 128-byte aligned for Apple Silicon / ARMv8): MM RPC inputs
     mm_seq: AtomicU32,
     mm_cmd: u32,
-    _pad0: u64,
+    /// Non-zero: the MM thread spins (up to `spin_ticks`) before sleeping for the next request.
+    mm_spin_hint: AtomicU32,
+    _pad0: u32,
     spin_ticks: u64,
     mm_arg0: u64,
     mm_arg1: u64,
@@ -604,7 +614,9 @@ struct SlotRo {
     notif_gen: AtomicU64,
     notif_x0: u64,
     notif_pc: u64,
-    _pad: [u8; 0x60],
+    /// Like `MmReqPage::mm_spin_hint`, for this slot's wait after its next exit.
+    spin_hint: AtomicU32,
+    _pad: [u8; 0x5c],
 }
 
 /// Command/handshake header shared by the global [`ShmControl`] and every [`VcpuShm`].
@@ -714,6 +726,7 @@ const _: () = {
 
     assert!(offset_of!(MmReqPage, mm_seq) == 0x000);
     assert!(offset_of!(MmReqPage, mm_cmd) == 0x004);
+    assert!(offset_of!(MmReqPage, mm_spin_hint) == 0x008);
     assert!(offset_of!(MmReqPage, spin_ticks) == 0x010);
     assert!(offset_of!(MmReqPage, mm_arg0) == 0x018);
     assert!(offset_of!(MmReqPage, mm_arg1) == 0x020);
@@ -730,6 +743,7 @@ const _: () = {
     assert!(offset_of!(SlotRo, notif_gen) == 0x08);
     assert!(offset_of!(SlotRo, notif_x0) == 0x10);
     assert!(offset_of!(SlotRo, notif_pc) == 0x18);
+    assert!(offset_of!(SlotRo, spin_hint) == 0x20);
 
     assert!(core::mem::size_of::<ShmHeader>() == 0x28);
     assert!(offset_of!(ShmHeader, state) == 0x000);
@@ -1115,9 +1129,11 @@ global_asm!(
     "cmp w9, w23",
     "b.ne .Lst_arm64_mm_dispatch",
 
-    // Spin phase (reads immutable spin_ticks from stub-RO MmReqPage).
+    // Spin phase (spin_ticks and the warden's spin hint, both from stub-RO MmReqPage).
     "ldr x12, [x21, #{OFF_MM_SPIN_TICKS}]",
     "cbz x12, .Lst_arm64_mm_futex_loop",
+    "ldr w13, [x21, #{OFF_MM_SPIN_HINT}]",
+    "cbz w13, .Lst_arm64_mm_futex_loop",
     "mrs x10, cntvct_el0",
     ".Lst_arm64_mm_spin_outer:",
     "mov w13, #16",
@@ -1719,7 +1735,8 @@ global_asm!(
     // -----------------------------------------------------------------------
     // vCPU command loop: .Lst_arm64_stub_cmd_loop
     // (x19 = stub_base, x20 = slot shm, x21 = slot RO, x22 = ucontext_t*)
-    // Spins briefly (`spin_ticks` from RO MmReqPage) then sleeps on `FUTEX_WAIT`.
+    // Spins briefly (`spin_ticks` from RO MmReqPage, when RO `SlotRo::spin_hint` says so)
+    // then sleeps on `FUTEX_WAIT`.
     // Executes ONLY vCPU commands (RESUME, GET_FP, SET_FP, DRAIN_KICK).
     // -----------------------------------------------------------------------
     ".balign 16",
@@ -1731,10 +1748,12 @@ global_asm!(
     "cmp w9, #{STATE_WARDEN_CMD}",
     "b.eq .Lst_arm64_cmd_dispatch",
 
-    // Spin phase (reads immutable spin_ticks from RO MmReqPage).
+    // Spin phase (spin_ticks from RO MmReqPage, the warden's spin hint from RO SlotRo).
     "add x12, x19, #{MM_REQ_OFFSET}",
     "ldr x12, [x12, #{OFF_MM_SPIN_TICKS}]",
     "cbz x12, .Lst_arm64_cmd_futex_loop",
+    "ldr w13, [x21, #{OFF_SLOT_SPIN_HINT}]",
+    "cbz w13, .Lst_arm64_cmd_futex_loop",
     "mrs x10, cntvct_el0",
     ".Lst_arm64_cmd_spin_outer:",
     "mov w13, #16",
@@ -2297,6 +2316,7 @@ global_asm!(
 
     OFF_MM_CMD = const offset_of!(MmReqPage, mm_cmd),
     OFF_MM_SPIN_TICKS = const offset_of!(MmReqPage, spin_ticks),
+    OFF_MM_SPIN_HINT = const offset_of!(MmReqPage, mm_spin_hint),
     OFF_MM_ARG0 = const offset_of!(MmReqPage, mm_arg0),
     OFF_MM_ARG1 = const offset_of!(MmReqPage, mm_arg1),
     OFF_MM_ARG2 = const offset_of!(MmReqPage, mm_arg2),
@@ -2309,6 +2329,7 @@ global_asm!(
     OFF_MM_NOCLONE_FPROG = const offset_of!(MmReqPage, noclone_fprog),
     OFF_SLOT_RUN_GEN = const offset_of!(SlotRo, run_gen),
     OFF_SLOT_NOTIF_GEN = const offset_of!(SlotRo, notif_gen),
+    OFF_SLOT_SPIN_HINT = const offset_of!(SlotRo, spin_hint),
 
     OFF_STUB_SLEEPING = const offset_of!(ShmHeader, stub_sleeping),
     OFF_WARDEN_SLEEPING = const offset_of!(ShmHeader, warden_sleeping),
@@ -3887,6 +3908,56 @@ struct Slot {
     /// Serializes `run_gen` transitions against `NotifWatcher` so late notifications
     /// can never send a stray `KICK_SIG (64)` after `run()` exits.
     notif_mu: Mutex<()>,
+    /// Warden waits on this slot's thread; touched only under `run` (or before the slot
+    /// is shared).
+    backoff: SpinBackoff,
+}
+
+/// Adaptive-spin state of one warden waiter, in warden memory (`SeccompTrapConfig::adaptive`).
+///
+/// After `n` consecutive timed-out spins the next `2^min(n, SPIN_MAX_LEVEL) - 1` waits
+/// sleep without spinning. The warden also decides the stub side's spin for the wait
+/// that mirrors this one (stub-RO `spin_hint` / `mm_spin_hint`): the stub spins only while
+/// the warden does and the warden's last turnaround (wait end to next request) fit in the
+/// spin window.
+#[derive(Default)]
+struct SpinBackoff {
+    skip: AtomicU32,
+    level: AtomicU32,
+    done_ticks: AtomicU64,
+}
+
+impl SpinBackoff {
+    /// Record the end of a wait (the start of the warden's turnaround).
+    fn done(&self) {
+        self.done_ticks.store(read_cntvct(), Ordering::Relaxed);
+    }
+
+    /// Whether the stub should spin for the request that follows this one.
+    fn peer_spins(&self, spin_ticks: u64) -> bool {
+        self.skip.load(Ordering::Relaxed) == 0
+            && read_cntvct().wrapping_sub(self.done_ticks.load(Ordering::Relaxed)) < spin_ticks
+    }
+
+    /// Whether this wait spins; a wait that does not counts down `skip`.
+    fn try_spin(&self) -> bool {
+        let skip = self.skip.load(Ordering::Relaxed);
+        if skip == 0 {
+            return true;
+        }
+        self.skip.store(skip - 1, Ordering::Relaxed);
+        false
+    }
+
+    fn hit(&self) {
+        self.level.store(0, Ordering::Relaxed);
+    }
+
+    fn miss(&self) {
+        let level = (self.level.load(Ordering::Relaxed) + 1).min(SPIN_MAX_LEVEL);
+        self.level.store(level, Ordering::Relaxed);
+        self.skip.store((1 << level) - 1, Ordering::Relaxed);
+    }
 }
 
 impl Slot {
@@ -3985,6 +4056,9 @@ struct StubProcess {
     /// Monotonic token registered with `NotifWatcherShared` (`NOTIF_TOKEN_NONE = 0` when unregistered).
     notif_token: AtomicU64,
     spin_ticks: u64,
+    spin_adaptive: bool,
+    /// MM RPC waits; touched only under `mm_lock` (or before the stub is shared).
+    mm_backoff: SpinBackoff,
     parent_sock: OwnedFd,
     _ro_fd: OwnedFd,
     ro_ptr: *mut u8,
@@ -4088,6 +4162,8 @@ impl StubProcess {
         // SAFETY: Both pages are uniquely accessed by warden before `clone`.
         unsafe {
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).spin_ticks, spin_ticks);
+            raw_atomic(&raw const (*mm_req_ptr).mm_spin_hint)
+                .store(u32::from(!config.adaptive), Ordering::Relaxed);
             raw_atomic(&raw const (*shm_ptr).hdr.state).store(STATE_BOOTING, Ordering::Relaxed);
             raw_atomic(&raw const (*shm_ptr).boot_notif_fd)
                 .store(BOOT_NOTIF_FD_PENDING, Ordering::Relaxed);
@@ -4126,6 +4202,8 @@ impl StubProcess {
             notif_watcher,
             notif_token: AtomicU64::new(NOTIF_TOKEN_NONE),
             spin_ticks,
+            spin_adaptive: config.adaptive,
+            mm_backoff: SpinBackoff::default(),
             parent_sock,
             _ro_fd: ro_fd,
             ro_ptr: ro_raw as *mut u8,
@@ -4282,6 +4360,12 @@ impl StubProcess {
     }
 
     #[inline]
+    fn slot_spin_hint(&self, index: u32) -> &AtomicU32 {
+        // SAFETY: `index < MAX_VCPU_SLOTS` lies inside the RO mapping owned by `self`.
+        unsafe { raw_atomic(&raw const (*self.slot_ro(index)).spin_hint) }
+    }
+
+    #[inline]
     fn slot_notif_gen(&self, index: u32) -> &AtomicU64 {
         // SAFETY: `index < MAX_VCPU_SLOTS` lies inside the RO mapping owned by `self`.
         unsafe { raw_atomic_u64(&raw const (*self.slot_ro(index)).notif_gen) }
@@ -4305,9 +4389,15 @@ impl StubProcess {
         unsafe { raw_atomic(&raw const (*self.shm()).mm_sleeping) }
     }
 
-    /// Publish `STATE_WARDEN_CMD` (SeqCst) on `hdr` and wake its thread via `FUTEX_WAKE` only if sleeping.
+    /// Publish `STATE_WARDEN_CMD` (SeqCst) on slot `index` and wake its thread via
+    /// `FUTEX_WAKE` only if sleeping. Caller holds the slot's `run`.
     #[inline]
-    fn signal_cmd_to_stub(&self, hdr: *mut ShmHeader) {
+    fn signal_cmd_to_stub(&self, index: u32, slot: Option<&Slot>) {
+        self.slot_spin_hint(index).store(
+            self.peer_spins(slot.map(|s| &s.backoff)),
+            Ordering::Relaxed,
+        );
+        let hdr = self.slot_hdr(index);
         // SAFETY: `hdr` is a header page inside `shm_ptr`, mapped for the lifetime of `self`.
         let (state, stub_sleeping) = unsafe {
             (
@@ -4324,10 +4414,44 @@ impl StubProcess {
     /// Publish `next_seq` in RO `MmReqPage::mm_seq` (SeqCst) and wake MM thread only if sleeping.
     #[inline]
     fn signal_mm_to_stub(&self, next_seq: u32) {
+        // SAFETY: `ro_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
+        unsafe { raw_atomic(&raw const (*self.mm_req()).mm_spin_hint) }
+            .store(self.peer_spins(Some(&self.mm_backoff)), Ordering::Relaxed);
         let seq = self.mm_req_seq();
         seq.store(next_seq, Ordering::SeqCst);
         if self.shm_mm_sleeping().load(Ordering::SeqCst) != 0 {
             futex_wake_shared(seq, 1);
+        }
+    }
+
+    /// Stub-RO spin hint for the stub wait that mirrors the warden waiter `backoff`.
+    fn peer_spins(&self, backoff: Option<&SpinBackoff>) -> u32 {
+        u32::from(!self.spin_adaptive || backoff.is_some_and(|b| b.peer_spins(self.spin_ticks)))
+    }
+
+    /// Spin for up to `spin_ticks` until `done()`, unless `backoff` skips this wait.
+    /// Only warden memory decides whether and how long the warden spins.
+    fn spin_until(&self, backoff: Option<&SpinBackoff>, mut done: impl FnMut() -> bool) {
+        if self.spin_ticks == 0 || backoff.is_some_and(|b| !b.try_spin()) {
+            return;
+        }
+        let t0 = read_cntvct();
+        loop {
+            for _ in 0..16 {
+                core::hint::spin_loop();
+                if done() {
+                    if let Some(b) = backoff {
+                        b.hit();
+                    }
+                    return;
+                }
+            }
+            if read_cntvct().wrapping_sub(t0) >= self.spin_ticks {
+                break;
+            }
+        }
+        if let (true, Some(b)) = (self.spin_adaptive, backoff) {
+            b.miss();
         }
     }
 
@@ -4358,27 +4482,10 @@ impl StubProcess {
             return Err(err);
         }
 
-        // Spin phase (skipped immediately when `spin_ticks == 0`).
-        if self.spin_ticks != 0 {
-            let t0 = read_cntvct();
-            loop {
-                for _ in 0..16 {
-                    core::hint::spin_loop();
-                    let s = state.load(Ordering::Acquire);
-                    if s == expected {
-                        return Ok(());
-                    }
-                    if s == STATE_STUB_DEAD {
-                        let err = self.stub_dead_error(hdr);
-                        self.terminate_and_reap();
-                        return Err(err);
-                    }
-                }
-                if read_cntvct().wrapping_sub(t0) >= self.spin_ticks {
-                    break;
-                }
-            }
-        }
+        self.spin_until(slot.map(|s| &s.backoff), || {
+            let s = state.load(Ordering::Acquire);
+            s == expected || s == STATE_STUB_DEAD
+        });
 
         // Futex sleep phase (Dekker-ordered against stub's stlr + dmb ish + ldr).
         let wait_start_ns = max_wait_ns.map(|_| monotonic_nanos());
@@ -4487,25 +4594,10 @@ impl StubProcess {
             return Err(err);
         }
 
-        if self.spin_ticks != 0 {
-            let t0 = read_cntvct();
-            loop {
-                for _ in 0..16 {
-                    core::hint::spin_loop();
-                    if ack.load(Ordering::Acquire) == expected_seq {
-                        return Ok(());
-                    }
-                    if state.load(Ordering::Acquire) == STATE_STUB_DEAD {
-                        let err = self.stub_dead_error(hdr);
-                        self.terminate_and_reap();
-                        return Err(err);
-                    }
-                }
-                if read_cntvct().wrapping_sub(t0) >= self.spin_ticks {
-                    break;
-                }
-            }
-        }
+        self.spin_until(None, || {
+            ack.load(Ordering::Acquire) == expected_seq
+                || state.load(Ordering::Acquire) == STATE_STUB_DEAD
+        });
 
         let wait_start_ns = monotonic_nanos();
         loop {
@@ -4619,7 +4711,9 @@ impl StubProcess {
         mm.mm_seq = next_seq;
         self.mm_reply().store(0, Ordering::SeqCst);
         self.signal_mm_to_stub(next_seq);
-        match self.wait_for_mm_reply()? {
+        let reply = self.wait_for_mm_reply();
+        self.mm_backoff.done();
+        match reply? {
             0 => Ok(()),
             errno => Err(errno_to_platform_error(i32::from(errno))),
         }
@@ -4641,16 +4735,9 @@ impl StubProcess {
             0 => None,
             b => Some((b - 1) as u8),
         };
-        if self.spin_ticks != 0 {
-            let t0 = read_cntvct();
-            while read_cntvct().wrapping_sub(t0) < self.spin_ticks {
-                for _ in 0..16 {
-                    core::hint::spin_loop();
-                    if let Some(status) = done() {
-                        return Ok(status);
-                    }
-                }
-            }
+        self.spin_until(Some(&self.mm_backoff), || done().is_some());
+        if let Some(status) = done() {
+            return Ok(status);
         }
         let ack = self.shm_mm_ack_seq();
         // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
@@ -4825,14 +4912,18 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*hdr).cmd, cmd);
             core::ptr::write_volatile(&raw mut (*hdr).rpc_ret, 0);
         }
-        self.signal_cmd_to_stub(hdr);
         let s = self.slot_at(slot);
-        self.wait_for_state_inner(
+        self.signal_cmd_to_stub(slot, s.as_deref());
+        let r = self.wait_for_state_inner(
             hdr,
             STATE_STUB_READY,
             Some(INTERNAL_RPC_TIMEOUT_NS),
             s.as_deref(),
-        )?;
+        );
+        if let Some(s) = &s {
+            s.backoff.done();
+        }
+        r?;
         // SAFETY: The vCPU thread published `STATE_STUB_READY` after writing `rpc_ret`.
         Ok(unsafe { core::ptr::read_volatile(&raw const (*hdr).rpc_ret) })
     }
@@ -4921,6 +5012,8 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*hdr).stub_err, 0);
             self.slot_run_gen(index).store(0, Ordering::Relaxed);
             self.slot_notif_gen(index).store(0, Ordering::Relaxed);
+            self.slot_spin_hint(index)
+                .store(u32::from(!self.spin_adaptive), Ordering::Relaxed);
             core::ptr::write_volatile(&raw mut (*shm).spawn_ret, -(Errno::EIO.raw() as i64));
             core::ptr::write_volatile(&raw mut (*self.mm_req()).spawn_slot, index);
             let ack = raw_atomic(&raw const (*shm).spawn_ack_seq);
@@ -4974,6 +5067,7 @@ impl StubProcess {
                 run_gen: 0,
             }),
             notif_mu: Mutex::new(()),
+            backoff: SpinBackoff::default(),
         });
         self.wait_for_state_inner(
             self.slot_hdr(index),
@@ -5217,7 +5311,7 @@ pub struct SeccompTrapPlatform {
 
 impl SeccompTrapPlatform {
     /// Create a new arm64 [`SeccompTrapPlatform`] with the global
-    /// [`BackingRegistry`] and default [`SeccompTrapConfig`] (`spin_ns = 50_000`).
+    /// [`BackingRegistry`] and default [`SeccompTrapConfig`] (adaptive, `spin_ns = 50_000`).
     pub fn new() -> Result<Self, PlatformError> {
         Self::with_registry_and_config(BackingRegistry::global(), SeccompTrapConfig::default())
     }
@@ -5899,8 +5993,9 @@ impl SeccompTrapPlatform {
 
         let hdr = stub.slot_hdr(slot.index);
         stub.write_resume_cmd(slot.index, regs);
-        stub.signal_cmd_to_stub(hdr);
+        stub.signal_cmd_to_stub(slot.index, Some(slot));
         let wait_res = stub.wait_for_state_inner(hdr, STATE_STUB_EXIT, None, Some(slot));
+        slot.backoff.done();
         slot.kicked_at.store(0, Ordering::Release);
 
         // Transition `run_gen` to even under `notif_mu` so `NotifWatcher` cannot send a late

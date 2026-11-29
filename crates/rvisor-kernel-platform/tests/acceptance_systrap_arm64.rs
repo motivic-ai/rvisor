@@ -278,6 +278,7 @@ fn assert_pid_fully_reaped(pid: i32) {
 fn systrap_arm64_syscall_trap_regs_tls_and_thread_movability() {
     for config in [
         SeccompTrapConfig::default(),
+        SeccompTrapConfig::with_spin_ns(SeccompTrapConfig::DEFAULT_SPIN_NS),
         SeccompTrapConfig::pure_futex(),
     ] {
         let registry = Arc::new(BackingRegistry::new());
@@ -2081,13 +2082,14 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
         plat.debug_vcpu_slot(space, vcpu).expect("slot").tid,
     );
 
-    // 4. RO write faults: MM RPC header, spawn request, no-clone filter, AND this vCPU's
-    //    (and another slot's) USER_NOTIF `run_gen`/`notif_gen`/`notif_x0`/`notif_pc`.
+    // 4. RO write faults: MM RPC header (spin hint included), spawn request, no-clone
+    //    filter, AND this vCPU's (and another slot's) USER_NOTIF `run_gen`/`notif_gen`/
+    //    `notif_x0`/`notif_pc` and spin hint.
     let slot_ro = |k: u64| layout.slot_ro_addr + k * layout.slot_ro_stride;
-    for addr in [0x00u64, 0x04, 0x10, 0x18, 0x80, 0x84, 0x100, 0x110, 0x188]
+    for addr in [0x00u64, 0x04, 0x08, 0x10, 0x18, 0x80, 0x84, 0x100, 0x110, 0x188]
         .map(|off| layout.mm_req_addr + off)
         .into_iter()
-        .chain([0x00u64, 0x08, 0x10, 0x18].map(|off| slot_ro(0) + off))
+        .chain([0x00u64, 0x08, 0x10, 0x18, 0x20].map(|off| slot_ro(0) + off))
         .chain([slot_ro(1), slot_ro(1023) + 0x18])
     {
         let mut r = Arm64::init_user_regs(code_va + 0x0c0, stack_va + PAGE_SIZE);
@@ -2833,6 +2835,7 @@ fn join_or_kick<T>(
 fn systrap_arm64_smp_vcpus_in_one_space_run_concurrently_without_kick() {
     for config in [
         SeccompTrapConfig::default(),
+        SeccompTrapConfig::with_spin_ns(SeccompTrapConfig::DEFAULT_SPIN_NS),
         SeccompTrapConfig::pure_futex(),
     ] {
         let host = LinuxHost::new();
