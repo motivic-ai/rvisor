@@ -1,18 +1,59 @@
 //! CLI parser and library entry point (`run_broker`) for the standalone broker binary
 //! and `rvisor-worker --personality gpuio`.
 
+#[cfg(target_os = "linux")]
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
 
 use rvisor_protocol::JobId;
 
+#[cfg(not(target_os = "linux"))]
+use crate::error::BrokerError;
 use crate::error::Result;
 use crate::protocol::{
     DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN, DEFAULT_WORKER_COUNT,
 };
-use crate::server::{BrokerConfig, BrokerServer};
+#[cfg(target_os = "linux")]
+use crate::server::BrokerServer;
+#[cfg(target_os = "linux")]
 use crate::sys;
+
+/// Configuration for the GPU device broker server.
+#[derive(Clone, Debug)]
+pub struct BrokerConfig {
+    /// Listening Unix domain socket path.
+    pub socket_path: PathBuf,
+    /// Owning sandbox/job identifier reported by `GetState` (defaults to [`JobId::ZERO`]).
+    pub job_id: JobId,
+    /// Fixed virtual address at which both broker and wardens map the shared arena.
+    pub arena_base: u64,
+    /// Size of the shared parameter arena in bytes (page-aligned, `>= 64 KiB`).
+    pub arena_size: usize,
+    /// Number of threads in the bounded blocking-ioctl worker pool.
+    pub workers: usize,
+    /// Maximum allowed ioctl parameter block length in bytes (default 1 MiB).
+    pub max_ioctl_param_len: u32,
+    /// Allowed absolute directory prefixes for `OpenDevice` (default `["/dev"]`).
+    pub allowed_prefixes: Vec<PathBuf>,
+}
+
+impl BrokerConfig {
+    /// Creates a [`BrokerConfig`] with sensible production defaults for `socket_path`.
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            job_id: JobId::ZERO,
+            arena_base: DEFAULT_ARENA_BASE,
+            arena_size: DEFAULT_ARENA_SIZE,
+            workers: DEFAULT_WORKER_COUNT,
+            max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
+            allowed_prefixes: vec![PathBuf::from("/dev")],
+        }
+    }
+}
 
 /// Parsed command-line options for running the GPU device broker.
 #[derive(Clone, Debug)]
@@ -36,7 +77,7 @@ Options:
   --ready-fd <fd>            Write readiness line to inherited FD and close it (default: stdout)
   -h, --help                 Show this help message and exit";
 
-/// Parses CLI arguments (excluding argv[0]).
+/// Parses CLI arguments (excluding `argv[0]`).
 ///
 /// Returns `Ok(None)` if `--help` / `-h` was requested.
 pub fn parse_cli_args<I, S>(args: I) -> std::result::Result<Option<CliOptions>, String>
@@ -173,6 +214,9 @@ fn parse_u64_flexible(s: &str) -> std::result::Result<u64, String> {
 ///
 /// Takes an [`OwnedFd`] when `ready_fd` is provided so readiness signaling and closing
 /// require zero `unsafe` code for library callers (such as `rvisor-worker --personality gpuio`).
+///
+/// On non-Linux hosts, returns [`crate::BrokerError::Os`] with `ENOSYS`.
+#[cfg(target_os = "linux")]
 pub fn run_broker(config: BrokerConfig, ready_fd: Option<OwnedFd>) -> Result<()> {
     let server = BrokerServer::bind(config)?;
     let ready_line = format!(
@@ -195,8 +239,17 @@ pub fn run_broker(config: BrokerConfig, ready_fd: Option<OwnedFd>) -> Result<()>
     server.run()
 }
 
+/// Non-Linux stub for [`run_broker`]; always returns `ENOSYS`.
+#[cfg(not(target_os = "linux"))]
+pub fn run_broker(_config: BrokerConfig, _ready_fd: Option<OwnedFd>) -> Result<()> {
+    Err(BrokerError::Os {
+        errno: libc::ENOSYS,
+        detail: "rvisor-warden-gpuio device broker is only supported on Linux".to_owned(),
+    })
+}
+
 /// Full CLI driver returning a POSIX exit status (`0` on clean exit, `2` on usage error,
-/// `1` on runtime failure).
+/// `1` on runtime failure or unsupported OS).
 pub fn run_broker_cli<I, S>(args: I) -> i32
 where
     I: IntoIterator<Item = S>,
@@ -214,6 +267,7 @@ where
         }
     };
 
+    #[cfg(target_os = "linux")]
     let ready_owned = match opts.ready_fd {
         None => None,
         Some(fd) if fd <= 2 => match sys::dup_cloexec(fd) {
@@ -234,6 +288,9 @@ where
             Some(unsafe { OwnedFd::from_raw_fd(fd) })
         }
     };
+
+    #[cfg(not(target_os = "linux"))]
+    let ready_owned: Option<OwnedFd> = None;
 
     match run_broker(opts.config, ready_owned) {
         Ok(()) => 0,
@@ -293,5 +350,16 @@ mod tests {
 
         assert!(parse_cli_args(["--help"]).unwrap().is_none());
         assert!(parse_cli_args(Vec::<&str>::new()).is_err());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_stubs_fail_with_enosys_and_exit_code() {
+        let err = run_broker(BrokerConfig::new("/tmp/non_linux.sock"), None)
+            .expect_err("run_broker must fail on non-Linux");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSYS));
+        assert_eq!(run_broker_cli(["--help"]), 0);
+        assert_eq!(run_broker_cli(Vec::<&str>::new()), 2);
+        assert_eq!(run_broker_cli(["--socket", "/tmp/non_linux.sock"]), 1);
     }
 }

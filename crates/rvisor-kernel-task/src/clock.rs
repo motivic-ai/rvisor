@@ -7,12 +7,17 @@
 //! so restarts across signals, stop-the-world pauses, or wall-clock jumps never
 //! drift.
 
+use core::sync::atomic::{AtomicI64, Ordering};
+
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME,
     CLOCK_REALTIME_COARSE, NANOS_PER_SEC, Timespec,
 };
 use rvisor_kernel_core::host;
+use rvisor_kernel_table::define_plain;
+
+use crate::restart::RestartRecord;
 
 /// Supported Linux guest clock identifiers.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -185,5 +190,296 @@ impl Deadline {
     #[inline]
     pub fn is_expired(self) -> bool {
         self.remaining_nanos() == 0
+    }
+}
+
+/// Apply a signed nanosecond offset to an unsigned base timestamp with
+/// saturation at `0` and `u64::MAX`.
+#[inline]
+pub const fn apply_signed_offset(base_ns: u64, offset_ns: i64) -> u64 {
+    if offset_ns >= 0 {
+        base_ns.saturating_add(offset_ns as u64)
+    } else {
+        base_ns.saturating_sub(offset_ns.unsigned_abs())
+    }
+}
+
+define_plain! {
+    /// Per-sandbox signed nanosecond offsets applied on top of host clocks for
+    /// S5a snapshot/restore clock rebase (24 bytes, zero padding).
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    pub struct ClockOffsets {
+        /// Signed offset added to host monotonic time (`CLOCK_MONOTONIC*`).
+        pub monotonic_offset_ns: i64,
+        /// Signed offset added to host realtime (`CLOCK_REALTIME*`; normally `0`
+        /// on restore so wall clock jumps to current host time).
+        pub realtime_offset_ns: i64,
+        /// Signed offset added to host monotonic time for `CLOCK_BOOTTIME`.
+        pub boottime_offset_ns: i64,
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ClockOffsets>() == 24);
+};
+
+impl ClockOffsets {
+    /// Zero offsets (guest clocks match raw host clocks).
+    pub const ZERO: Self = Self {
+        monotonic_offset_ns: 0,
+        realtime_offset_ns: 0,
+        boottime_offset_ns: 0,
+    };
+
+    /// Compute the [`ClockOffsets`] needed so a restored sandbox's monotonic
+    /// and boottime clocks continue seamlessly from `saved_monotonic_ns` /
+    /// `saved_boottime_ns` given the target host's current `host_monotonic_ns`,
+    /// without monotonic time ever jumping backwards.
+    #[inline]
+    pub const fn for_restore(
+        saved_monotonic_ns: u64,
+        saved_boottime_ns: u64,
+        host_monotonic_ns: u64,
+        realtime_offset_ns: i64,
+    ) -> Self {
+        let mono_diff = (saved_monotonic_ns as i128) - (host_monotonic_ns as i128);
+        let boot_diff = (saved_boottime_ns as i128) - (host_monotonic_ns as i128);
+        let monotonic_offset_ns = if mono_diff > i64::MAX as i128 {
+            i64::MAX
+        } else if mono_diff < i64::MIN as i128 {
+            i64::MIN
+        } else {
+            mono_diff as i64
+        };
+        let boottime_offset_ns = if boot_diff > i64::MAX as i128 {
+            i64::MAX
+        } else if boot_diff < i64::MIN as i128 {
+            i64::MIN
+        } else {
+            boot_diff as i64
+        };
+        Self {
+            monotonic_offset_ns,
+            realtime_offset_ns,
+            boottime_offset_ns,
+        }
+    }
+
+    /// Return the signed offset applicable to `clock`.
+    #[inline]
+    pub const fn offset_for(self, clock: ClockId) -> i64 {
+        match clock {
+            ClockId::Realtime | ClockId::RealtimeCoarse => self.realtime_offset_ns,
+            ClockId::Monotonic | ClockId::MonotonicRaw | ClockId::MonotonicCoarse => {
+                self.monotonic_offset_ns
+            }
+            ClockId::Boottime => self.boottime_offset_ns,
+        }
+    }
+}
+
+define_plain! {
+    /// Guest clock snapshot captured during a stop-the-world safe point (24 bytes).
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    pub struct SnapshotClocks {
+        pub monotonic_ns: u64,
+        pub realtime_ns: u64,
+        pub boottime_ns: u64,
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SnapshotClocks>() == 24);
+};
+
+/// Per-sandbox lock-free clock rebase state (Package S5a).
+///
+/// Computes guest monotonic/boottime/realtime timestamps as
+/// `host_clock + offset` strictly through [`rvisor_kernel_core::host()`]
+/// (Rule H1), ensuring monotonic clocks continue forward seamlessly across
+/// snapshot/restore without ever jumping backwards, while wall clocks jump to
+/// host realtime.
+#[derive(Debug)]
+pub struct ClockRebase {
+    monotonic_offset_ns: AtomicI64,
+    realtime_offset_ns: AtomicI64,
+    boottime_offset_ns: AtomicI64,
+}
+
+impl Default for ClockRebase {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClockRebase {
+    /// Create a zero-offset [`ClockRebase`].
+    pub const fn new() -> Self {
+        Self::from_offsets(ClockOffsets::ZERO)
+    }
+
+    /// Create a [`ClockRebase`] initialized with explicit [`ClockOffsets`].
+    pub const fn from_offsets(offsets: ClockOffsets) -> Self {
+        Self {
+            monotonic_offset_ns: AtomicI64::new(offsets.monotonic_offset_ns),
+            realtime_offset_ns: AtomicI64::new(offsets.realtime_offset_ns),
+            boottime_offset_ns: AtomicI64::new(offsets.boottime_offset_ns),
+        }
+    }
+
+    /// Read the currently active [`ClockOffsets`].
+    #[inline]
+    pub fn offsets(&self) -> ClockOffsets {
+        ClockOffsets {
+            monotonic_offset_ns: self.monotonic_offset_ns.load(Ordering::Acquire),
+            realtime_offset_ns: self.realtime_offset_ns.load(Ordering::Acquire),
+            boottime_offset_ns: self.boottime_offset_ns.load(Ordering::Acquire),
+        }
+    }
+
+    /// Install explicit [`ClockOffsets`].
+    #[inline]
+    pub fn set_offsets(&self, offsets: ClockOffsets) {
+        self.monotonic_offset_ns
+            .store(offsets.monotonic_offset_ns, Ordering::Release);
+        self.realtime_offset_ns
+            .store(offsets.realtime_offset_ns, Ordering::Release);
+        self.boottime_offset_ns
+            .store(offsets.boottime_offset_ns, Ordering::Release);
+    }
+
+    /// Capture current guest clocks at a snapshot safe point.
+    #[inline]
+    pub fn capture_snapshot_clocks(&self) -> SnapshotClocks {
+        SnapshotClocks {
+            monotonic_ns: self.now_nanos(ClockId::Monotonic),
+            realtime_ns: self.now_nanos(ClockId::Realtime),
+            boottime_ns: self.now_nanos(ClockId::Boottime),
+        }
+    }
+
+    /// Compute and install restore offsets so `CLOCK_MONOTONIC` continues from
+    /// `saved.monotonic_ns`, `CLOCK_BOOTTIME` continues from `saved.boottime_ns`,
+    /// and `CLOCK_REALTIME` jumps to the host's current wall clock
+    /// (`realtime_offset_ns = 0`).
+    ///
+    /// Returns the newly installed [`ClockOffsets`].
+    pub fn rebase_from_snapshot(&self, saved: SnapshotClocks) -> ClockOffsets {
+        let host_mono = host().monotonic_nanos();
+        let offsets =
+            ClockOffsets::for_restore(saved.monotonic_ns, saved.boottime_ns, host_mono, 0);
+        self.set_offsets(offsets);
+        offsets
+    }
+
+    /// Compute and install restore offsets using an explicit `host_monotonic_ns`
+    /// reading (useful for deterministic restore tests and snapshot loaders).
+    pub fn rebase_for_restore_at(
+        &self,
+        saved_monotonic_ns: u64,
+        saved_boottime_ns: u64,
+        host_monotonic_ns: u64,
+        realtime_offset_ns: i64,
+    ) -> ClockOffsets {
+        let offsets = ClockOffsets::for_restore(
+            saved_monotonic_ns,
+            saved_boottime_ns,
+            host_monotonic_ns,
+            realtime_offset_ns,
+        );
+        self.set_offsets(offsets);
+        offsets
+    }
+
+    /// Read the rebased guest timestamp in nanoseconds for `clock` strictly
+    /// through [`rvisor_kernel_core::host()`] (Rule H1).
+    #[inline]
+    pub fn now_nanos(&self, clock: ClockId) -> u64 {
+        let h = host();
+        match clock {
+            ClockId::Realtime | ClockId::RealtimeCoarse => {
+                let off = self.realtime_offset_ns.load(Ordering::Acquire);
+                apply_signed_offset(h.realtime_nanos(), off)
+            }
+            ClockId::Monotonic | ClockId::MonotonicRaw | ClockId::MonotonicCoarse => {
+                let off = self.monotonic_offset_ns.load(Ordering::Acquire);
+                apply_signed_offset(h.monotonic_nanos(), off)
+            }
+            ClockId::Boottime => {
+                let off = self.boottime_offset_ns.load(Ordering::Acquire);
+                apply_signed_offset(h.monotonic_nanos(), off)
+            }
+        }
+    }
+
+    /// Read the rebased guest timestamp as a Linux [`Timespec`].
+    #[inline]
+    pub fn now_timespec(&self, clock: ClockId) -> Timespec {
+        Timespec::from_nanos(self.now_nanos(clock))
+    }
+
+    /// Compute an absolute [`Deadline`] `duration_nanos` from rebased now in `clock`.
+    #[inline]
+    pub fn deadline_after(&self, clock: ClockId, duration_nanos: u64) -> Deadline {
+        let now = self.now_nanos(clock);
+        Deadline {
+            clock,
+            expiry_nanos: now.saturating_add(duration_nanos),
+        }
+    }
+
+    /// Validate a relative [`Timespec`] and compute an absolute [`Deadline`] in
+    /// the rebased `clock`.
+    #[inline]
+    pub fn deadline_after_timespec(
+        &self,
+        clock: ClockId,
+        duration: Timespec,
+    ) -> Result<Deadline, Errno> {
+        let nanos = timespec_to_nanos(duration)?;
+        Ok(self.deadline_after(clock, nanos))
+    }
+
+    /// Remaining nanoseconds until `deadline` expires under the rebased guest clock.
+    #[inline]
+    pub fn remaining_nanos(&self, deadline: Deadline) -> u64 {
+        deadline
+            .expiry_nanos
+            .saturating_sub(self.now_nanos(deadline.clock))
+    }
+
+    /// Remaining time until `deadline` as a Linux [`Timespec`].
+    #[inline]
+    pub fn remaining_timespec(&self, deadline: Deadline) -> Timespec {
+        Timespec::from_nanos(self.remaining_nanos(deadline))
+    }
+
+    /// Returns `true` if `deadline` has expired under the rebased guest clock.
+    #[inline]
+    pub fn is_expired(&self, deadline: Deadline) -> bool {
+        self.remaining_nanos(deadline) == 0
+    }
+
+    /// Shift a [`Deadline`] by the signed offset matching `deadline.clock`.
+    #[inline]
+    pub const fn adjust_deadline(deadline: Deadline, delta: ClockOffsets) -> Deadline {
+        let off = delta.offset_for(deadline.clock);
+        Deadline {
+            clock: deadline.clock,
+            expiry_nanos: apply_signed_offset(deadline.expiry_nanos, off),
+        }
+    }
+
+    /// Adjust an armed deadline inside `rec` by `delta` (no-op if no deadline is armed).
+    ///
+    /// Returns `true` if `rec` had an armed deadline that was adjusted.
+    #[inline]
+    pub fn adjust_restart_record(rec: &mut RestartRecord, delta: ClockOffsets) -> bool {
+        let Some(dl) = rec.deadline() else {
+            return false;
+        };
+        let adjusted = Self::adjust_deadline(dl, delta);
+        rec.set_deadline(adjusted);
+        true
     }
 }

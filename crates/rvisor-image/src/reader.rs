@@ -46,7 +46,7 @@ pub struct ImageReader {
 
 impl ImageReader {
     /// Load, hash-verify, decode, and validate an `ImageIndex` blob from `store`.
-    pub fn load<S: BlobStore>(store: &S, image_id: &BlobId) -> Result<Self, ImageError> {
+    pub fn load<S: BlobStore + ?Sized>(store: &S, image_id: &BlobId) -> Result<Self, ImageError> {
         let env = store.get_index(image_id)?;
         let index = ImageIndex::from_envelope(&env)?;
         Ok(Self {
@@ -275,7 +275,7 @@ impl ImageReader {
 
     /// Read up to `len` bytes from regular file `ino` starting at `offset`, clamping at EOF
     /// and zero-filling any sparse holes not covered by an extent.
-    pub fn read_file_range<S: BlobStore>(
+    pub fn read_file_range<S: BlobStore + ?Sized>(
         &self,
         store: &S,
         ino: ImageInodeId,
@@ -329,7 +329,7 @@ impl ImageReader {
     }
 
     /// Read the complete contents of regular file `ino` (zero-filling any sparse holes).
-    pub fn read_file<S: BlobStore>(
+    pub fn read_file<S: BlobStore + ?Sized>(
         &self,
         store: &S,
         ino: ImageInodeId,
