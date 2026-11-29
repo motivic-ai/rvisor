@@ -30,3 +30,7 @@ harness = false
 [[bench]]
 name = "k2_ring0"
 harness = false
+
+[[bench]]
+name = "systrap_smp"
+harness = false
