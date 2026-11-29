@@ -1,0 +1,1984 @@
+//! `procfs` (`/proc`) virtual filesystem (Package W2), built on F1's [`Filesystem`],
+//! [`FsBacking`], and [`AttrFileStore`] / [`AttrOps`] framework.
+//!
+//! # Features
+//! - **System-wide attribute files:** `/proc/cpuinfo` (arch-aware `aarch64` / `x86_64`),
+//!   `/proc/meminfo` (live [`ProcSystemStats`] + [`TableMemoryTracker`]), `/proc/uptime`
+//!   (Rule H1 [`rvisor_kernel_core::host()`] monotonic clock), `/proc/version`,
+//!   `/proc/stat`, `/proc/loadavg`, `/proc/mounts` (live [`crate::MountTable`]),
+//!   and `/proc/filesystems`.
+//! - **Dynamic per-process hierarchy:** `/proc/self` (dynamic symlink to caller's live
+//!   TGID) and `/proc/<pid>/{stat,status,comm,cmdline,exe,maps,fd/<n>,limits,mounts,cgroup,oom_score_adj}`
+//!   backed by live [`TaskTables`] + [`ProcProcessProvider`].
+//! - **Bounded cache & clean stale-PID invalidation:** dynamic `/proc/<pid>/*` entries
+//!   revalidate against live [`TaskTables`] on every lookup (`-ENOENT` for stale/reaped
+//!   PIDs and closed FDs), carry `evictable = true` under a configurable `FsBudget`, and
+//!   cleanly unregister [`AttrFileStore`] nodes on eviction so high-churn process workloads
+//!   never leak dentries or attribute nodes.
+
+use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::host;
+use rvisor_kernel_core::kind::ThreadGroup;
+use rvisor_kernel_frames::PAGE_SIZE;
+use rvisor_kernel_mm::VmaInfo;
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_task::TaskTables;
+
+use crate::abi::{DT_DIR, DT_LNK, DT_REG, Dirent, MountFlags, S_IFDIR, S_IFLNK, S_IFREG};
+use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAttr};
+use crate::fd_table::FdTable;
+use crate::fs::{
+    BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_DEAD, DENTRY_FLAG_UNLINKED,
+    Filesystem, FilesystemConfig, FsBacking, FsBudget, TableMemoryTracker,
+};
+use crate::mount::MountInfo;
+use crate::name::host_to_errno;
+use crate::ops::FileKind;
+use crate::vfs::Vfs;
+
+/// Default maximum cached dentries in `procfs` before automatic unpinned eviction runs.
+pub const DEFAULT_PROCFS_MAX_CACHED_DENTRIES: usize = 256;
+
+/// Default Linux-compatible kernel banner returned by `/proc/version`.
+pub const DEFAULT_PROC_VERSION: &str =
+    "Linux version 6.6.0-rvisor (rvisor@sandbox) (rustc) #1 SMP PREEMPT_DYNAMIC\n";
+
+// Static inode IDs in `procfs` root (1..1024 are never dynamically revalidated or evicted).
+const PROC_ROOT_INO: u64 = 1;
+const PROC_SELF_INO: u64 = 2;
+const STATIC_INO_FIRST: u64 = 16;
+
+// High-byte tag encoding for deterministic dynamic per-PID inodes.
+const INO_TAG_SHIFT: u32 = 56;
+const TAG_PID_DIR: u8 = 1;
+const TAG_PID_FILE: u8 = 2;
+const TAG_PID_FD_LINK: u8 = 3;
+
+/// Maximum FD number representable without aliasing in `/proc/<pid>/fd/<n>` inode encoding.
+pub const MAX_PROC_FD: u32 = (1 << 24) - 1;
+
+const PID_FILE_STAT: u16 = 1;
+const PID_FILE_STATUS: u16 = 2;
+const PID_FILE_COMM: u16 = 3;
+const PID_FILE_CMDLINE: u16 = 4;
+const PID_FILE_EXE: u16 = 5;
+const PID_FILE_MAPS: u16 = 6;
+const PID_FILE_FD_DIR: u16 = 7;
+const PID_FILE_LIMITS: u16 = 8;
+const PID_FILE_MOUNTS: u16 = 9;
+const PID_FILE_CGROUP: u16 = 10;
+const PID_FILE_OOM_SCORE_ADJ: u16 = 11;
+const PID_FILE_KIND_COUNT: usize = 12;
+
+#[inline]
+const fn encode_pid_dir(pid: u32) -> u64 {
+    ((TAG_PID_DIR as u64) << INO_TAG_SHIFT) | (pid as u64)
+}
+
+#[inline]
+const fn encode_pid_file(pid: u32, kind: u16) -> u64 {
+    ((TAG_PID_FILE as u64) << INO_TAG_SHIFT) | ((pid as u64) << 16) | (kind as u64)
+}
+
+#[inline]
+const fn encode_pid_fd_link(pid: u32, fd: u32) -> u64 {
+    debug_assert!(fd <= MAX_PROC_FD);
+    ((TAG_PID_FD_LINK as u64) << INO_TAG_SHIFT) | ((pid as u64) << 24) | ((fd as u64) & 0xFF_FFFF)
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DecodedProcIno {
+    Static,
+    PidDir(u32),
+    PidFile(u32, u16),
+    PidFdLink(u32, u32),
+}
+
+#[inline]
+const fn decode_proc_ino(ino: u64) -> DecodedProcIno {
+    let tag = (ino >> INO_TAG_SHIFT) as u8;
+    match tag {
+        TAG_PID_DIR => DecodedProcIno::PidDir((ino & 0xFFFF_FFFF) as u32),
+        TAG_PID_FILE => {
+            let pid = ((ino >> 16) & 0xFFFF_FFFF) as u32;
+            let kind = (ino & 0xFFFF) as u16;
+            DecodedProcIno::PidFile(pid, kind)
+        }
+        TAG_PID_FD_LINK => {
+            let pid = ((ino >> 24) & 0xFFFF_FFFF) as u32;
+            let fd = (ino & 0xFF_FFFF) as u32;
+            DecodedProcIno::PidFdLink(pid, fd)
+        }
+        _ => DecodedProcIno::Static,
+    }
+}
+
+fn parse_decimal_u32(name: &[u8]) -> Option<u32> {
+    if name.is_empty() || name.len() > 10 {
+        return None;
+    }
+    if name.len() > 1 && name[0] == b'0' {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in name {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + (b - b'0') as u64;
+    }
+    u32::try_from(val).ok()
+}
+
+fn parse_pid(name: &[u8]) -> Option<u32> {
+    parse_decimal_u32(name).filter(|&p| p > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Thread-local current TGID context for `/proc/self`
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static CURRENT_PROC_TGID: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// RAII guard restoring the previous thread-local `/proc/self` TGID on drop.
+pub struct ProcTgidGuard {
+    prev: Option<u32>,
+}
+
+impl Drop for ProcTgidGuard {
+    fn drop(&mut self) {
+        CURRENT_PROC_TGID.with(|c| c.set(self.prev));
+    }
+}
+
+/// Set the calling thread's current TGID for `/proc/self` resolution until the returned
+/// [`ProcTgidGuard`] is dropped.
+pub fn enter_proc_tgid(tgid: u32) -> ProcTgidGuard {
+    let prev = CURRENT_PROC_TGID.with(|c| c.replace(Some(tgid)));
+    ProcTgidGuard { prev }
+}
+
+/// Execute `f` with the calling thread's `/proc/self` TGID bound to `tgid`.
+pub fn with_proc_tgid<R>(tgid: u32, f: impl FnOnce() -> R) -> R {
+    let _guard = enter_proc_tgid(tgid);
+    f()
+}
+
+/// Return the calling thread's currently bound `/proc/self` TGID, if any.
+pub fn current_proc_tgid() -> Option<u32> {
+    CURRENT_PROC_TGID.with(Cell::get)
+}
+
+// ---------------------------------------------------------------------------
+// Architecture, system stats, mounts, and per-process metadata seams
+// ---------------------------------------------------------------------------
+
+/// Guest CPU architecture reported by `/proc/cpuinfo`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum ProcArch {
+    #[cfg_attr(target_arch = "aarch64", default)]
+    Aarch64,
+    #[cfg_attr(not(target_arch = "aarch64"), default)]
+    X86_64,
+}
+
+/// Live memory accounting snapshot formatted into `/proc/meminfo`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProcMemorySnapshot {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub available_bytes: u64,
+    pub buffers_bytes: u64,
+    pub cached_bytes: u64,
+    pub slab_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_free_bytes: u64,
+}
+
+/// Provider trait for live sandbox-wide memory and scheduler counters (`/proc/meminfo`, `/proc/stat`).
+pub trait ProcSystemStats: Send + Sync {
+    fn memory_snapshot(&self) -> ProcMemorySnapshot;
+
+    fn total_forks(&self) -> u64 {
+        0
+    }
+
+    fn context_switches(&self) -> u64 {
+        0
+    }
+}
+
+/// Default atomic [`ProcSystemStats`] implementation integrating an optional
+/// [`TableMemoryTracker`] for live kernel filesystem slab accounting.
+pub struct DefaultProcSystemStats {
+    total_memory_bytes: AtomicU64,
+    used_memory_bytes: AtomicU64,
+    cached_bytes: AtomicU64,
+    buffers_bytes: AtomicU64,
+    total_forks: AtomicU64,
+    context_switches: AtomicU64,
+    memory_tracker: Option<Arc<TableMemoryTracker>>,
+}
+
+impl DefaultProcSystemStats {
+    /// Construct a new stats provider with `total_memory_bytes` (e.g. `512 * 1024 * 1024`).
+    pub fn new(
+        total_memory_bytes: u64,
+        memory_tracker: Option<Arc<TableMemoryTracker>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            total_memory_bytes: AtomicU64::new(total_memory_bytes),
+            used_memory_bytes: AtomicU64::new(0),
+            cached_bytes: AtomicU64::new(0),
+            buffers_bytes: AtomicU64::new(0),
+            total_forks: AtomicU64::new(0),
+            context_switches: AtomicU64::new(0),
+            memory_tracker,
+        })
+    }
+
+    pub fn set_total_memory_bytes(&self, bytes: u64) {
+        self.total_memory_bytes.store(bytes, Ordering::Release);
+    }
+
+    pub fn set_used_memory_bytes(&self, bytes: u64) {
+        self.used_memory_bytes.store(bytes, Ordering::Release);
+    }
+
+    pub fn set_cached_bytes(&self, bytes: u64) {
+        self.cached_bytes.store(bytes, Ordering::Release);
+    }
+
+    pub fn set_buffers_bytes(&self, bytes: u64) {
+        self.buffers_bytes.store(bytes, Ordering::Release);
+    }
+
+    pub fn inc_forks(&self, delta: u64) {
+        self.total_forks.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub fn inc_context_switches(&self, delta: u64) {
+        self.context_switches.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
+impl ProcSystemStats for DefaultProcSystemStats {
+    fn memory_snapshot(&self) -> ProcMemorySnapshot {
+        let total = self.total_memory_bytes.load(Ordering::Acquire);
+        let used = self.used_memory_bytes.load(Ordering::Acquire);
+        let cached = self.cached_bytes.load(Ordering::Acquire);
+        let buffers = self.buffers_bytes.load(Ordering::Acquire);
+        let slab = self
+            .memory_tracker
+            .as_ref()
+            .map_or(0, |t| t.total_stats().total_bytes() as u64);
+        let accounted = used
+            .saturating_add(slab)
+            .saturating_add(cached)
+            .saturating_add(buffers);
+        let free = total.saturating_sub(accounted);
+        let available = free
+            .saturating_add(cached)
+            .saturating_add(buffers)
+            .min(total);
+        ProcMemorySnapshot {
+            total_bytes: total,
+            free_bytes: free,
+            available_bytes: available,
+            buffers_bytes: buffers,
+            cached_bytes: cached,
+            slab_bytes: slab,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        }
+    }
+
+    fn total_forks(&self) -> u64 {
+        self.total_forks.load(Ordering::Acquire)
+    }
+
+    fn context_switches(&self) -> u64 {
+        self.context_switches.load(Ordering::Acquire)
+    }
+}
+
+/// Provider trait enumerating live mounts for `/proc/mounts` and `/proc/<pid>/mounts`.
+pub trait ProcMountsProvider: Send + Sync {
+    fn list_mounts(&self, thread: &RegisteredThread) -> Vec<MountInfo>;
+}
+
+/// Weak-referenced [`ProcMountsProvider`] backed by a live [`Vfs`]'s [`crate::MountTable`].
+pub struct VfsMountsProvider {
+    vfs: Weak<Vfs>,
+}
+
+impl VfsMountsProvider {
+    pub fn new(vfs: &Arc<Vfs>) -> Arc<Self> {
+        Arc::new(Self {
+            vfs: Arc::downgrade(vfs),
+        })
+    }
+}
+
+impl ProcMountsProvider for VfsMountsProvider {
+    fn list_mounts(&self, thread: &RegisteredThread) -> Vec<MountInfo> {
+        self.vfs
+            .upgrade()
+            .map_or_else(Vec::new, |v| v.mounts().list_mounts(thread))
+    }
+}
+
+/// Single VMA entry formatted into `/proc/<pid>/maps`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcVmaInfo {
+    pub start: u64,
+    pub end: u64,
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+    pub shared: bool,
+    pub offset: u64,
+    pub dev_major: u32,
+    pub dev_minor: u32,
+    pub ino: u64,
+    pub pathname: Option<String>,
+}
+
+impl ProcVmaInfo {
+    /// Convert a live `rvisor-kernel-mm` [`VmaInfo`] snapshot into a [`ProcVmaInfo`] line.
+    pub fn from_vma_info(
+        vma: &VmaInfo,
+        dev_major: u32,
+        dev_minor: u32,
+        ino: u64,
+        pathname: Option<String>,
+    ) -> Self {
+        Self {
+            start: vma.start,
+            end: vma.end,
+            read: vma.prot.read(),
+            write: vma.prot.write(),
+            exec: vma.prot.exec(),
+            shared: vma.flags.is_shared(),
+            offset: vma.file_offset,
+            dev_major,
+            dev_minor,
+            ino,
+            pathname,
+        }
+    }
+}
+
+/// Soft/hard resource limit pair (`None` represents `unlimited` / `RLIM_INFINITY`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ProcRlimit {
+    pub soft: Option<u64>,
+    pub hard: Option<u64>,
+}
+
+impl ProcRlimit {
+    pub const UNLIMITED: Self = Self {
+        soft: None,
+        hard: None,
+    };
+
+    pub const fn new(soft: Option<u64>, hard: Option<u64>) -> Self {
+        Self { soft, hard }
+    }
+}
+
+/// Standard 16 Linux resource limits displayed by `/proc/<pid>/limits`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcLimits {
+    pub cpu: ProcRlimit,
+    pub fsize: ProcRlimit,
+    pub data: ProcRlimit,
+    pub stack: ProcRlimit,
+    pub core: ProcRlimit,
+    pub rss: ProcRlimit,
+    pub nproc: ProcRlimit,
+    pub nofile: ProcRlimit,
+    pub memlock: ProcRlimit,
+    pub as_limit: ProcRlimit,
+    pub locks: ProcRlimit,
+    pub sigpending: ProcRlimit,
+    pub msgqueue: ProcRlimit,
+    pub nice: ProcRlimit,
+    pub rtprio: ProcRlimit,
+    pub rttime: ProcRlimit,
+}
+
+impl Default for ProcLimits {
+    fn default() -> Self {
+        Self {
+            cpu: ProcRlimit::UNLIMITED,
+            fsize: ProcRlimit::UNLIMITED,
+            data: ProcRlimit::UNLIMITED,
+            stack: ProcRlimit::new(Some(8 * 1024 * 1024), None),
+            core: ProcRlimit::new(Some(0), None),
+            rss: ProcRlimit::UNLIMITED,
+            nproc: ProcRlimit::new(Some(4096), Some(4096)),
+            nofile: ProcRlimit::new(Some(1024), Some(1_048_576)),
+            memlock: ProcRlimit::new(Some(65536), Some(65536)),
+            as_limit: ProcRlimit::UNLIMITED,
+            locks: ProcRlimit::UNLIMITED,
+            sigpending: ProcRlimit::new(Some(65536), Some(65536)),
+            msgqueue: ProcRlimit::new(Some(819_200), Some(819_200)),
+            nice: ProcRlimit::new(Some(0), Some(0)),
+            rtprio: ProcRlimit::new(Some(0), Some(0)),
+            rttime: ProcRlimit::UNLIMITED,
+        }
+    }
+}
+
+/// Optional rich per-process metadata supplementing [`TaskTables`] for `/proc/<pid>/*`.
+#[derive(Clone)]
+pub struct ProcProcessInfo {
+    /// Short task name (up to 15 chars, displayed in `comm`, `stat`, and `status`).
+    pub comm: String,
+    /// Command-line arguments (emitted NUL-separated in `/proc/<pid>/cmdline`).
+    pub cmdline: Vec<String>,
+    /// Executable path returned by `readlink("/proc/<pid>/exe")`.
+    pub exe: Option<String>,
+    /// Virtual memory mappings formatted in `/proc/<pid>/maps`.
+    pub vmas: Vec<ProcVmaInfo>,
+    /// Optional live [`FdTable`] inspected for `/proc/<pid>/fd/<n>`.
+    pub fd_table: Option<Arc<FdTable>>,
+    /// Explicit FD symlink overrides (`fd -> target string`, e.g. `"/dev/pts/0"` or `"pipe:[7]"`).
+    pub custom_fds: BTreeMap<u32, String>,
+    /// Resource limits displayed by `/proc/<pid>/limits`.
+    pub limits: ProcLimits,
+    /// OOM score adjustment (`-1000..=1000`, default `0`).
+    pub oom_score_adj: i32,
+    /// Credentials `[ruid, euid, suid, fsuid]`.
+    pub uid: [u32; 4],
+    /// Credentials `[rgid, egid, sgid, fsgid]`.
+    pub gid: [u32; 4],
+    /// Virtual memory size in bytes (`0` auto-derives sum of `vmas`).
+    pub vm_size_bytes: u64,
+    /// Resident set size in bytes.
+    pub vm_rss_bytes: u64,
+    /// Signal masks reported in `/proc/<pid>/status`.
+    pub sig_pending: u64,
+    pub sig_shared_pending: u64,
+    pub sig_blocked: u64,
+    pub sig_ignored: u64,
+    pub sig_caught: u64,
+    /// Process start time in clock ticks (field 22 of `/proc/<pid>/stat`).
+    pub starttime_ticks: u64,
+}
+
+impl Default for ProcProcessInfo {
+    fn default() -> Self {
+        Self {
+            comm: "rvisor".to_string(),
+            cmdline: Vec::new(),
+            exe: None,
+            vmas: Vec::new(),
+            fd_table: None,
+            custom_fds: BTreeMap::new(),
+            limits: ProcLimits::default(),
+            oom_score_adj: 0,
+            uid: [0; 4],
+            gid: [0; 4],
+            vm_size_bytes: 0,
+            vm_rss_bytes: 0,
+            sig_pending: 0,
+            sig_shared_pending: 0,
+            sig_blocked: 0,
+            sig_ignored: 0,
+            sig_caught: 0,
+            starttime_ticks: 0,
+        }
+    }
+}
+
+impl ProcProcessInfo {
+    fn effective_vm_size_bytes(&self) -> u64 {
+        if self.vm_size_bytes != 0 {
+            return self.vm_size_bytes;
+        }
+        self.vmas.iter().fold(0u64, |acc, v| {
+            acc.saturating_add(v.end.saturating_sub(v.start))
+        })
+    }
+}
+
+/// Provider trait supplying optional per-process metadata (`cmdline`, `exe`, `maps`, `fd`,
+/// `limits`, `oom_score_adj`) for `/proc/<pid>/*`.
+pub trait ProcProcessProvider: Send + Sync {
+    fn process_info(&self, pid: u32) -> Option<ProcProcessInfo>;
+
+    fn set_comm(&self, _pid: u32, _comm: String) -> Result<(), Errno> {
+        Err(Errno::EACCES)
+    }
+
+    fn set_oom_score_adj(&self, _pid: u32, _value: i32) -> Result<(), Errno> {
+        Err(Errno::EACCES)
+    }
+}
+
+/// Thread-safe in-memory [`ProcProcessProvider`] registry ready for warden/syscall layers.
+#[derive(Default)]
+pub struct ProcProcessRegistry {
+    entries: RwLock<HashMap<u32, ProcProcessInfo>>,
+}
+
+impl ProcProcessRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn upsert(&self, pid: u32, info: ProcProcessInfo) {
+        self.entries.write().unwrap().insert(pid, info);
+    }
+
+    pub fn update(&self, pid: u32, f: impl FnOnce(&mut ProcProcessInfo)) {
+        let mut guard = self.entries.write().unwrap();
+        let entry = guard.entry(pid).or_default();
+        f(entry);
+    }
+
+    pub fn set_comm(&self, pid: u32, comm: impl Into<String>) {
+        self.update(pid, |e| e.comm = truncate_comm(&comm.into()));
+    }
+
+    pub fn set_cmdline(&self, pid: u32, cmdline: Vec<String>) {
+        self.update(pid, |e| e.cmdline = cmdline);
+    }
+
+    pub fn set_exe(&self, pid: u32, exe: impl Into<String>) {
+        self.update(pid, |e| e.exe = Some(exe.into()));
+    }
+
+    pub fn set_vmas(&self, pid: u32, vmas: Vec<ProcVmaInfo>) {
+        self.update(pid, |e| e.vmas = vmas);
+    }
+
+    pub fn set_fd_table(&self, pid: u32, fd_table: Arc<FdTable>) {
+        self.update(pid, |e| e.fd_table = Some(fd_table));
+    }
+
+    pub fn set_custom_fd(&self, pid: u32, fd: u32, target: impl Into<String>) -> Result<(), Errno> {
+        if fd > MAX_PROC_FD {
+            return Err(Errno::EINVAL);
+        }
+        self.update(pid, |e| {
+            e.custom_fds.insert(fd, target.into());
+        });
+        Ok(())
+    }
+
+    pub fn remove_custom_fd(&self, pid: u32, fd: u32) {
+        if let Some(entry) = self.entries.write().unwrap().get_mut(&pid) {
+            entry.custom_fds.remove(&fd);
+        }
+    }
+
+    pub fn set_limits(&self, pid: u32, limits: ProcLimits) {
+        self.update(pid, |e| e.limits = limits);
+    }
+
+    pub fn set_vm_stats(&self, pid: u32, vm_size_bytes: u64, vm_rss_bytes: u64) {
+        self.update(pid, |e| {
+            e.vm_size_bytes = vm_size_bytes;
+            e.vm_rss_bytes = vm_rss_bytes;
+        });
+    }
+
+    pub fn set_ids(&self, pid: u32, uid: [u32; 4], gid: [u32; 4]) {
+        self.update(pid, |e| {
+            e.uid = uid;
+            e.gid = gid;
+        });
+    }
+
+    pub fn set_sig_masks(
+        &self,
+        pid: u32,
+        pending: u64,
+        shared_pending: u64,
+        blocked: u64,
+        ignored: u64,
+        caught: u64,
+    ) {
+        self.update(pid, |e| {
+            e.sig_pending = pending;
+            e.sig_shared_pending = shared_pending;
+            e.sig_blocked = blocked;
+            e.sig_ignored = ignored;
+            e.sig_caught = caught;
+        });
+    }
+
+    pub fn remove(&self, pid: u32) {
+        self.entries.write().unwrap().remove(&pid);
+    }
+}
+
+impl ProcProcessProvider for ProcProcessRegistry {
+    fn process_info(&self, pid: u32) -> Option<ProcProcessInfo> {
+        self.entries.read().unwrap().get(&pid).cloned()
+    }
+
+    fn set_comm(&self, pid: u32, comm: String) -> Result<(), Errno> {
+        self.update(pid, |e| e.comm = truncate_comm(&comm));
+        Ok(())
+    }
+
+    fn set_oom_score_adj(&self, pid: u32, value: i32) -> Result<(), Errno> {
+        if !(-1000..=1000).contains(&value) {
+            return Err(Errno::EINVAL);
+        }
+        self.update(pid, |e| e.oom_score_adj = value);
+        Ok(())
+    }
+}
+
+fn truncate_comm(raw: &str) -> String {
+    // Truncate at any embedded newline/CR/NUL so `/proc/<pid>/stat` and `/proc/<pid>/status`
+    // can never be injected with forged lines or fields.
+    let first_line = raw.split(['\n', '\r', '\0']).next().unwrap_or("");
+    let mut out = String::new();
+    for ch in first_line.chars() {
+        if out.len() + ch.len_utf8() > 15 {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "rvisor".to_string()
+    } else {
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Callback returning the calling task's current TGID for `/proc/self`.
+pub type CurrentTgidFn = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
+
+/// Configuration for constructing a [`ProcFs`] mount.
+#[derive(Clone)]
+pub struct ProcFsConfig {
+    /// Configured vCPU count reported in `/proc/cpuinfo` and `/proc/stat` (clamped `>= 1`).
+    pub num_cpus: u32,
+    /// Guest architecture reported in `/proc/cpuinfo`.
+    pub arch: ProcArch,
+    /// Total guest memory bytes (used when `system_stats` is `None`).
+    pub total_memory_bytes: u64,
+    /// Kernel banner reported by `/proc/version`.
+    pub kernel_version: String,
+    /// Optional monotonic boot timestamp override (`None` captures `host().monotonic_nanos()`).
+    pub boot_monotonic_ns: Option<u64>,
+    /// Optional realtime boot timestamp override (`None` captures `host().realtime_nanos()`).
+    pub boot_realtime_ns: Option<u64>,
+    /// Maximum cached dentries in `procfs` before automatic unpinned eviction runs.
+    pub max_cached_dentries: usize,
+    /// Optional live [`ProcSystemStats`] provider (defaults to [`DefaultProcSystemStats`]).
+    pub system_stats: Option<Arc<dyn ProcSystemStats>>,
+    /// Optional [`TableMemoryTracker`] used by default [`DefaultProcSystemStats`].
+    pub memory_tracker: Option<Arc<TableMemoryTracker>>,
+    /// Optional live [`ProcMountsProvider`] (auto-wired by [`Vfs::mount_procfs`]).
+    pub mounts_provider: Option<Arc<dyn ProcMountsProvider>>,
+    /// Optional [`ProcProcessProvider`] supplying per-PID `cmdline`, `exe`, `maps`, `fd`, `limits`.
+    pub process_provider: Option<Arc<dyn ProcProcessProvider>>,
+    /// Optional weak handle to [`Vfs`] for resolving mounted file paths in `/proc/<pid>/fd/<n>`.
+    pub vfs: Option<Weak<Vfs>>,
+    /// Optional callback overriding thread-local [`current_proc_tgid`] for `/proc/self`.
+    pub current_tgid_fn: Option<CurrentTgidFn>,
+}
+
+impl Default for ProcFsConfig {
+    fn default() -> Self {
+        Self {
+            num_cpus: 1,
+            arch: ProcArch::default(),
+            total_memory_bytes: 512 * 1024 * 1024,
+            kernel_version: DEFAULT_PROC_VERSION.to_string(),
+            boot_monotonic_ns: None,
+            boot_realtime_ns: None,
+            max_cached_dentries: DEFAULT_PROCFS_MAX_CACHED_DENTRIES,
+            system_stats: None,
+            memory_tracker: None,
+            mounts_provider: None,
+            process_provider: None,
+            vfs: None,
+            current_tgid_fn: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal shared `ProcContext` & formatting helpers
+// ---------------------------------------------------------------------------
+
+struct ProcContext {
+    num_cpus: u32,
+    arch: ProcArch,
+    kernel_version: String,
+    boot_monotonic_ns: u64,
+    boot_realtime_secs: u64,
+    tasks: Arc<TaskTables>,
+    stats: Arc<dyn ProcSystemStats>,
+    mounts: Option<Arc<dyn ProcMountsProvider>>,
+    processes: Arc<dyn ProcProcessProvider>,
+    vfs: Option<Weak<Vfs>>,
+    current_tgid_fn: Option<CurrentTgidFn>,
+}
+
+impl ProcContext {
+    fn is_pid_live(&self, pid: u32) -> bool {
+        pid > 0 && self.tasks.find_thread_group_by_pid(pid).is_some()
+    }
+
+    fn live_tgids(
+        &self,
+        thread: &RegisteredThread,
+    ) -> Vec<(u32, rvisor_kernel_table::Handle<ThreadGroup>)> {
+        let mut out = Vec::new();
+        self.tasks.thread_groups_table().for_each_live(|tg| {
+            if let Some(meta) = self.tasks.thread_group_meta(thread, tg)
+                && meta.tgid != 0
+            {
+                out.push((meta.tgid, tg));
+            }
+        });
+        out.sort_by_key(|&(tgid, _)| tgid);
+        out.dedup_by_key(|&mut (tgid, _)| tgid);
+        out
+    }
+
+    fn resolve_self_tgid(&self, thread: &RegisteredThread) -> u32 {
+        if let Some(cb) = &self.current_tgid_fn
+            && let Some(pid) = cb()
+            && pid > 0
+        {
+            return pid;
+        }
+        if let Some(pid) = current_proc_tgid()
+            && pid > 0
+        {
+            return pid;
+        }
+        let init_tg = self.tasks.init_thread_group();
+        if init_tg.is_valid()
+            && let Some(meta) = self.tasks.thread_group_meta(thread, init_tg)
+            && meta.tgid > 0
+        {
+            return meta.tgid;
+        }
+        if let Some(&(first, _)) = self.live_tgids(thread).first() {
+            return first;
+        }
+        1
+    }
+
+    fn proc_info(&self, pid: u32) -> ProcProcessInfo {
+        self.processes.process_info(pid).unwrap_or_default()
+    }
+
+    fn list_open_fds(&self, thread: &RegisteredThread, pid: u32) -> Vec<(u32, String)> {
+        let info = self.proc_info(pid);
+        let mut map: BTreeMap<u32, String> = BTreeMap::new();
+        if let Some(fd_table) = &info.fd_table {
+            let vfs_opt = self.vfs.as_ref().and_then(Weak::upgrade);
+            for (fd, file_h) in fd_table.list_open_fds() {
+                if fd > MAX_PROC_FD {
+                    continue;
+                }
+                let target = match &vfs_opt {
+                    Some(vfs) => describe_file_description(vfs, thread, file_h)
+                        .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
+                    None => format!("anon_inode:[fd-{fd}]"),
+                };
+                map.insert(fd, target);
+            }
+        }
+        for (fd, target) in info.custom_fds {
+            if fd <= MAX_PROC_FD {
+                map.insert(fd, target);
+            }
+        }
+        map.into_iter().collect()
+    }
+
+    fn resolve_fd_target(&self, thread: &RegisteredThread, pid: u32, fd: u32) -> Option<String> {
+        if fd > MAX_PROC_FD {
+            return None;
+        }
+        let info = self.proc_info(pid);
+        if let Some(custom) = info.custom_fds.get(&fd) {
+            return Some(custom.clone());
+        }
+        if let Some(fd_table) = &info.fd_table {
+            for (open_fd, file_h) in fd_table.list_open_fds() {
+                if open_fd == fd {
+                    let vfs_opt = self.vfs.as_ref().and_then(Weak::upgrade);
+                    return Some(match &vfs_opt {
+                        Some(vfs) => describe_file_description(vfs, thread, file_h)
+                            .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
+                        None => format!("anon_inode:[fd-{fd}]"),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn format_mounts(&self, thread: &RegisteredThread, out: &mut Vec<u8>) {
+        let Some(provider) = &self.mounts else {
+            return;
+        };
+        for m in provider.list_mounts(thread) {
+            let source = match m.fs_type {
+                "proc" => "proc",
+                "sysfs" => "sysfs",
+                "cgroup2" => "cgroup2",
+                "tmpfs" => "tmpfs",
+                "devfs" => "devtmpfs",
+                "devpts" => "devpts",
+                other => other,
+            };
+            let mut opts = Vec::new();
+            if m.flags.contains(MountFlags::RDONLY) {
+                opts.push("ro");
+            } else {
+                opts.push("rw");
+            }
+            if m.flags.contains(MountFlags::NOSUID) {
+                opts.push("nosuid");
+            }
+            if m.flags.contains(MountFlags::NODEV) {
+                opts.push("nodev");
+            }
+            if m.flags.contains(MountFlags::NOEXEC) {
+                opts.push("noexec");
+            }
+            opts.push("relatime");
+            let _ = writeln!(
+                out,
+                "{} {} {} {} 0 0",
+                source,
+                m.mountpoint,
+                m.fs_type,
+                opts.join(",")
+            );
+        }
+    }
+
+    fn format_cpuinfo(&self, out: &mut Vec<u8>) {
+        match self.arch {
+            ProcArch::Aarch64 => {
+                for cpu in 0..self.num_cpus {
+                    let _ = writeln!(out, "processor\t: {cpu}");
+                    let _ = writeln!(out, "BogoMIPS\t: 100.00");
+                    let _ = writeln!(
+                        out,
+                        "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics"
+                    );
+                    let _ = writeln!(out, "CPU implementer\t: 0x41");
+                    let _ = writeln!(out, "CPU architecture: 8");
+                    let _ = writeln!(out, "CPU variant\t: 0x0");
+                    let _ = writeln!(out, "CPU part\t: 0xd0c");
+                    let _ = writeln!(out, "CPU revision\t: 0");
+                    let _ = writeln!(out);
+                }
+            }
+            ProcArch::X86_64 => {
+                for cpu in 0..self.num_cpus {
+                    let _ = writeln!(out, "processor\t: {cpu}");
+                    let _ = writeln!(out, "vendor_id\t: GenuineIntel");
+                    let _ = writeln!(out, "cpu family\t: 6");
+                    let _ = writeln!(out, "model\t\t: 85");
+                    let _ = writeln!(out, "model name\t: rvisor Virtual CPU");
+                    let _ = writeln!(out, "stepping\t: 7");
+                    let _ = writeln!(out, "cpu MHz\t\t: 2400.000");
+                    let _ = writeln!(out, "cache size\t: 16384 KB");
+                    let _ = writeln!(out, "physical id\t: 0");
+                    let _ = writeln!(out, "siblings\t: {}", self.num_cpus);
+                    let _ = writeln!(out, "core id\t\t: {cpu}");
+                    let _ = writeln!(out, "cpu cores\t: {}", self.num_cpus);
+                    let _ = writeln!(
+                        out,
+                        "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand"
+                    );
+                    let _ = writeln!(out);
+                }
+            }
+        }
+    }
+
+    fn format_meminfo(&self, out: &mut Vec<u8>) {
+        let snap = self.stats.memory_snapshot();
+        let kb = |bytes: u64| bytes / 1024;
+        let mem_total = kb(snap.total_bytes);
+        let mem_free = kb(snap.free_bytes);
+        let mem_avail = kb(snap.available_bytes);
+        let buffers = kb(snap.buffers_bytes);
+        let cached = kb(snap.cached_bytes);
+        let slab = kb(snap.slab_bytes);
+        let swap_total = kb(snap.swap_total_bytes);
+        let swap_free = kb(snap.swap_free_bytes);
+        let active = mem_total.saturating_sub(mem_free);
+
+        let _ = writeln!(out, "MemTotal:       {mem_total:>8} kB");
+        let _ = writeln!(out, "MemFree:        {mem_free:>8} kB");
+        let _ = writeln!(out, "MemAvailable:   {mem_avail:>8} kB");
+        let _ = writeln!(out, "Buffers:        {buffers:>8} kB");
+        let _ = writeln!(out, "Cached:         {cached:>8} kB");
+        let _ = writeln!(out, "SwapCached:     {:>8} kB", 0);
+        let _ = writeln!(out, "Active:         {active:>8} kB");
+        let _ = writeln!(out, "Inactive:       {:>8} kB", 0);
+        let _ = writeln!(out, "SwapTotal:      {swap_total:>8} kB");
+        let _ = writeln!(out, "SwapFree:       {swap_free:>8} kB");
+        let _ = writeln!(out, "Dirty:          {:>8} kB", 0);
+        let _ = writeln!(out, "Writeback:      {:>8} kB", 0);
+        let _ = writeln!(
+            out,
+            "AnonPages:      {:>8} kB",
+            active.saturating_sub(cached.saturating_add(buffers).saturating_add(slab))
+        );
+        let _ = writeln!(out, "Mapped:         {:>8} kB", 0);
+        let _ = writeln!(out, "Shmem:          {:>8} kB", 0);
+        let _ = writeln!(out, "Slab:           {slab:>8} kB");
+        let _ = writeln!(out, "SReclaimable:   {slab:>8} kB");
+        let _ = writeln!(out, "SUnreclaim:     {:>8} kB", 0);
+        let _ = writeln!(out, "CommitLimit:    {mem_total:>8} kB");
+        let _ = writeln!(out, "Committed_AS:   {active:>8} kB");
+    }
+
+    fn format_uptime(&self, out: &mut Vec<u8>) {
+        let now_ns = host().monotonic_nanos();
+        let elapsed_ns = now_ns.saturating_sub(self.boot_monotonic_ns);
+        let total_cs = elapsed_ns / 10_000_000;
+        let secs = total_cs / 100;
+        let cs = total_cs % 100;
+        let idle_cs = total_cs.saturating_mul(self.num_cpus as u64);
+        let idle_secs = idle_cs / 100;
+        let idle_rem = idle_cs % 100;
+        let _ = writeln!(out, "{secs}.{cs:02} {idle_secs}.{idle_rem:02}");
+    }
+
+    fn format_stat(&self, thread: &RegisteredThread, out: &mut Vec<u8>) {
+        let now_ns = host().monotonic_nanos();
+        let elapsed_ticks = now_ns.saturating_sub(self.boot_monotonic_ns) / 10_000_000;
+        let total_idle = elapsed_ticks.saturating_mul(self.num_cpus as u64);
+        let _ = writeln!(out, "cpu  0 0 0 {total_idle} 0 0 0 0 0 0");
+        for cpu in 0..self.num_cpus {
+            let _ = writeln!(out, "cpu{cpu} 0 0 0 {elapsed_ticks} 0 0 0 0 0 0");
+        }
+        let _ = writeln!(out, "intr 0");
+        let _ = writeln!(out, "ctxt {}", self.stats.context_switches());
+        let _ = writeln!(out, "btime {}", self.boot_realtime_secs);
+        let live_procs = self.live_tgids(thread).len() as u64;
+        let processes = self.stats.total_forks().max(live_procs).max(1);
+        let procs_running = (self.tasks.alive_tasks().len() as u64).max(1);
+        let _ = writeln!(out, "processes {processes}");
+        let _ = writeln!(out, "procs_running {procs_running}");
+        let _ = writeln!(out, "procs_blocked 0");
+    }
+
+    fn format_loadavg(&self, thread: &RegisteredThread, out: &mut Vec<u8>) {
+        let running = self.tasks.alive_tasks().len().max(1);
+        let total_entities = running;
+        let last_pid = self.live_tgids(thread).last().map_or(1, |&(pid, _)| pid);
+        let _ = writeln!(out, "0.00 0.00 0.00 {running}/{total_entities} {last_pid}");
+    }
+
+    fn task_state_char_and_desc(
+        &self,
+        tg: rvisor_kernel_table::Handle<ThreadGroup>,
+    ) -> (char, &'static str) {
+        if self.tasks.thread_group_is_zombie(tg).unwrap_or(false) {
+            return ('Z', "zombie");
+        }
+        let live = self.tasks.thread_group_live_tasks(tg).unwrap_or(0);
+        if live == 0 {
+            ('Z', "zombie")
+        } else {
+            ('R', "running")
+        }
+    }
+
+    /// Standard 52-field Linux `/proc/<pid>/stat` formatter.
+    fn format_pid_stat(
+        &self,
+        thread: &RegisteredThread,
+        pid: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        let tg = self
+            .tasks
+            .find_thread_group_by_pid(pid)
+            .ok_or(Errno::ESRCH)?;
+        let info = self.proc_info(pid);
+        let comm = truncate_comm(&info.comm);
+        let (state_ch, _) = self.task_state_char_and_desc(tg);
+        let ppid = self.tasks.thread_group_ppid(tg, thread).unwrap_or(0);
+        let (pgid, sid) = self.tasks.thread_group_pgid_sid(tg).unwrap_or((pid, pid));
+        let num_threads = self.tasks.thread_group_live_tasks(tg).unwrap_or(1).max(1);
+        let exit_code = self.tasks.thread_group_wait_status(tg).unwrap_or(0);
+        let vsize = info.effective_vm_size_bytes();
+        let rss_pages = info.vm_rss_bytes / PAGE_SIZE as u64;
+
+        // Exact 52 space-separated Linux fields (fields 1..=52).
+        let _ = writeln!(
+            out,
+            "{pid} ({comm}) {state_ch} {ppid} {pgid} {sid} \
+             0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {num_threads} \
+             0 {starttime} {vsize} {rss_pages} {rsslim} \
+             0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 {exit_code}",
+            starttime = info.starttime_ticks,
+            rsslim = u64::MAX,
+        );
+        Ok(())
+    }
+
+    fn format_pid_status(
+        &self,
+        thread: &RegisteredThread,
+        pid: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        let tg = self
+            .tasks
+            .find_thread_group_by_pid(pid)
+            .ok_or(Errno::ESRCH)?;
+        let info = self.proc_info(pid);
+        let comm = truncate_comm(&info.comm);
+        let (state_ch, state_desc) = self.task_state_char_and_desc(tg);
+        let ppid = self.tasks.thread_group_ppid(tg, thread).unwrap_or(0);
+        let num_threads = self.tasks.thread_group_live_tasks(tg).unwrap_or(1).max(1);
+        let fd_size = self.list_open_fds(thread, pid).len().max(64);
+        let vm_size_kb = info.effective_vm_size_bytes() / 1024;
+        let vm_rss_kb = info.vm_rss_bytes / 1024;
+
+        let _ = writeln!(out, "Name:\t{comm}");
+        let _ = writeln!(out, "Umask:\t0022");
+        let _ = writeln!(out, "State:\t{state_ch} ({state_desc})");
+        let _ = writeln!(out, "Tgid:\t{pid}");
+        let _ = writeln!(out, "Ngid:\t0");
+        let _ = writeln!(out, "Pid:\t{pid}");
+        let _ = writeln!(out, "PPid:\t{ppid}");
+        let _ = writeln!(out, "TracerPid:\t0");
+        let _ = writeln!(
+            out,
+            "Uid:\t{}\t{}\t{}\t{}",
+            info.uid[0], info.uid[1], info.uid[2], info.uid[3]
+        );
+        let _ = writeln!(
+            out,
+            "Gid:\t{}\t{}\t{}\t{}",
+            info.gid[0], info.gid[1], info.gid[2], info.gid[3]
+        );
+        let _ = writeln!(out, "FDSize:\t{fd_size}");
+        let _ = writeln!(out, "VmSize:\t{vm_size_kb:>8} kB");
+        let _ = writeln!(out, "VmRSS:\t{vm_rss_kb:>8} kB");
+        let _ = writeln!(out, "Threads:\t{num_threads}");
+        let _ = writeln!(out, "SigQ:\t0/65536");
+        let _ = writeln!(out, "SigPnd:\t{:016x}", info.sig_pending);
+        let _ = writeln!(out, "ShdPnd:\t{:016x}", info.sig_shared_pending);
+        let _ = writeln!(out, "SigBlk:\t{:016x}", info.sig_blocked);
+        let _ = writeln!(out, "SigIgn:\t{:016x}", info.sig_ignored);
+        let _ = writeln!(out, "SigCgt:\t{:016x}", info.sig_caught);
+        let _ = writeln!(out, "CapInh:\t0000000000000000");
+        let _ = writeln!(out, "CapPrm:\t0000000000000000");
+        let _ = writeln!(out, "CapEff:\t0000000000000000");
+        let _ = writeln!(out, "CapBnd:\t0000000000000000");
+        let _ = writeln!(out, "CapAmb:\t0000000000000000");
+        let _ = writeln!(out, "Seccomp:\t0");
+        Ok(())
+    }
+
+    fn format_pid_maps(&self, pid: u32, out: &mut Vec<u8>) -> Result<(), Errno> {
+        if !self.is_pid_live(pid) {
+            return Err(Errno::ESRCH);
+        }
+        let info = self.proc_info(pid);
+        for v in &info.vmas {
+            let r = if v.read { 'r' } else { '-' };
+            let w = if v.write { 'w' } else { '-' };
+            let x = if v.exec { 'x' } else { '-' };
+            let s = if v.shared { 's' } else { 'p' };
+            match &v.pathname {
+                Some(path) if !path.is_empty() => {
+                    let prefix = format!(
+                        "{:08x}-{:08x} {r}{w}{x}{s} {:08x} {:02x}:{:02x} {}",
+                        v.start, v.end, v.offset, v.dev_major, v.dev_minor, v.ino
+                    );
+                    let pad = 73usize.saturating_sub(prefix.len()).max(1);
+                    let _ = write!(out, "{prefix}");
+                    for _ in 0..pad {
+                        out.push(b' ');
+                    }
+                    let _ = writeln!(out, "{path}");
+                }
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "{:08x}-{:08x} {r}{w}{x}{s} {:08x} {:02x}:{:02x} {}",
+                        v.start, v.end, v.offset, v.dev_major, v.dev_minor, v.ino
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn format_pid_limits(&self, pid: u32, out: &mut Vec<u8>) -> Result<(), Errno> {
+        if !self.is_pid_live(pid) {
+            return Err(Errno::ESRCH);
+        }
+        let lim = self.proc_info(pid).limits;
+        let _ = writeln!(
+            out,
+            "{:<25} {:<20} {:<20} Units",
+            "Limit", "Soft Limit", "Hard Limit"
+        );
+        let rows: [(&str, ProcRlimit, &str); 16] = [
+            ("Max cpu time", lim.cpu, "seconds"),
+            ("Max file size", lim.fsize, "bytes"),
+            ("Max data size", lim.data, "bytes"),
+            ("Max stack size", lim.stack, "bytes"),
+            ("Max core file size", lim.core, "bytes"),
+            ("Max resident set", lim.rss, "bytes"),
+            ("Max processes", lim.nproc, "processes"),
+            ("Max open files", lim.nofile, "files"),
+            ("Max locked memory", lim.memlock, "bytes"),
+            ("Max address space", lim.as_limit, "bytes"),
+            ("Max file locks", lim.locks, "locks"),
+            ("Max pending signals", lim.sigpending, "signals"),
+            ("Max msgqueue size", lim.msgqueue, "bytes"),
+            ("Max nice priority", lim.nice, ""),
+            ("Max realtime priority", lim.rtprio, ""),
+            ("Max realtime timeout", lim.rttime, "us"),
+        ];
+        for (name, r, units) in rows {
+            let soft = match r.soft {
+                Some(v) => v.to_string(),
+                None => "unlimited".to_string(),
+            };
+            let hard = match r.hard {
+                Some(v) => v.to_string(),
+                None => "unlimited".to_string(),
+            };
+            if units.is_empty() {
+                let _ = writeln!(out, "{name:<25} {soft:<20} {hard:<20}");
+            } else {
+                let _ = writeln!(out, "{name:<25} {soft:<20} {hard:<20} {units}");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn describe_file_description(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    file_h: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FileDescription>,
+) -> Option<String> {
+    let meta = {
+        let pin = thread.pin();
+        vfs.file_table().meta_lockfree(&pin, file_h)?
+    };
+    let kind = FileKind::from_raw(meta.kind);
+    if kind == FileKind::PTY_MASTER {
+        return Some("/dev/ptmx".to_string());
+    }
+    if kind == FileKind::PTY_SLAVE {
+        return Some(format!("/dev/pts/{}", meta.backend_aux));
+    }
+    if meta.mount.is_valid()
+        && meta.dentry.is_valid()
+        && let Some(mut path) = vfs
+            .mounts()
+            .resolve_dentry_path(thread, meta.mount, meta.dentry)
+    {
+        let is_deleted = vfs
+            .mounts()
+            .get_fs_for_thread(thread, meta.mount)
+            .is_some_and(|fs| {
+                let pin = thread.pin();
+                fs.dentry_pin_word(&pin, meta.dentry)
+                    .is_some_and(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
+            });
+        if is_deleted {
+            path.push_str(" (deleted)");
+        }
+        return Some(path);
+    }
+    Some(match kind {
+        FileKind::PIPE => format!("pipe:[{}]", meta.backend_id),
+        FileKind::EVENTFD => "anon_inode:[eventfd]".to_string(),
+        FileKind::EPOLL => "anon_inode:[eventpoll]".to_string(),
+        FileKind::TIMERFD => "anon_inode:[timerfd]".to_string(),
+        FileKind::SIGNALFD => "anon_inode:[signalfd]".to_string(),
+        FileKind::MEMFD => format!("/memfd:anon-{}", meta.backend_id),
+        FileKind::UNIX_SOCKET | FileKind::INET_SOCKET | FileKind::NETLINK_SOCKET => {
+            format!("socket:[{}]", meta.backend_id)
+        }
+        _ => format!("anon_inode:[kind-{}]", meta.kind),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `AttrOps` implementations for system & per-PID virtual files
+// ---------------------------------------------------------------------------
+
+struct ThreadAwareReadOnlyAttr<F> {
+    mode: u32,
+    show_fn: F,
+}
+
+impl<F> ThreadAwareReadOnlyAttr<F>
+where
+    F: Fn(&RegisteredThread, &AttrContext, &mut Vec<u8>) -> Result<(), Errno>
+        + Send
+        + Sync
+        + 'static,
+{
+    fn new(show_fn: F) -> Arc<Self> {
+        Arc::new(Self {
+            mode: 0o444,
+            show_fn,
+        })
+    }
+}
+
+impl<F> AttrOps for ThreadAwareReadOnlyAttr<F>
+where
+    F: Fn(&RegisteredThread, &AttrContext, &mut Vec<u8>) -> Result<(), Errno>
+        + Send
+        + Sync
+        + 'static,
+{
+    fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    fn read_mode(&self) -> AttrReadMode {
+        AttrReadMode::FreshOnOffsetZero
+    }
+
+    fn show_with_thread(
+        &self,
+        thread: &RegisteredThread,
+        ctx: &AttrContext,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        (self.show_fn)(thread, ctx, out)
+    }
+}
+
+struct PidAttrNode {
+    ctx: Arc<ProcContext>,
+    kind: u16,
+}
+
+impl AttrOps for PidAttrNode {
+    fn mode(&self) -> u32 {
+        match self.kind {
+            PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
+            _ => 0o444,
+        }
+    }
+
+    fn read_mode(&self) -> AttrReadMode {
+        AttrReadMode::FreshOnOffsetZero
+    }
+
+    fn show_with_thread(
+        &self,
+        thread: &RegisteredThread,
+        attr_ctx: &AttrContext,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        let DecodedProcIno::PidFile(pid, kind) = decode_proc_ino(attr_ctx.ino) else {
+            return Err(Errno::ENOENT);
+        };
+        debug_assert_eq!(kind, self.kind);
+        if !self.ctx.is_pid_live(pid) {
+            return Err(Errno::ESRCH);
+        }
+        match self.kind {
+            PID_FILE_STAT => self.ctx.format_pid_stat(thread, pid, out),
+            PID_FILE_STATUS => self.ctx.format_pid_status(thread, pid, out),
+            PID_FILE_COMM => {
+                let comm = truncate_comm(&self.ctx.proc_info(pid).comm);
+                let _ = writeln!(out, "{comm}");
+                Ok(())
+            }
+            PID_FILE_CMDLINE => {
+                let cmdline = self.ctx.proc_info(pid).cmdline;
+                for arg in cmdline {
+                    out.extend_from_slice(arg.as_bytes());
+                    out.push(0);
+                }
+                Ok(())
+            }
+            PID_FILE_MAPS => self.ctx.format_pid_maps(pid, out),
+            PID_FILE_LIMITS => self.ctx.format_pid_limits(pid, out),
+            PID_FILE_MOUNTS => {
+                self.ctx.format_mounts(thread, out);
+                Ok(())
+            }
+            PID_FILE_CGROUP => {
+                out.extend_from_slice(b"0::/\n");
+                Ok(())
+            }
+            PID_FILE_OOM_SCORE_ADJ => {
+                let adj = self.ctx.proc_info(pid).oom_score_adj;
+                let _ = writeln!(out, "{adj}");
+                Ok(())
+            }
+            _ => Err(Errno::ENOENT),
+        }
+    }
+
+    fn store(&self, attr_ctx: &AttrContext, data: &[u8]) -> Result<usize, Errno> {
+        let DecodedProcIno::PidFile(pid, kind) = decode_proc_ino(attr_ctx.ino) else {
+            return Err(Errno::ENOENT);
+        };
+        debug_assert_eq!(kind, self.kind);
+        if !self.ctx.is_pid_live(pid) {
+            return Err(Errno::ESRCH);
+        }
+        match self.kind {
+            PID_FILE_COMM => {
+                let s = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+                self.ctx.processes.set_comm(pid, truncate_comm(s))?;
+                Ok(data.len())
+            }
+            PID_FILE_OOM_SCORE_ADJ => {
+                let s = core::str::from_utf8(data)
+                    .map_err(|_| Errno::EINVAL)?
+                    .trim();
+                let val = s.parse::<i32>().map_err(|_| Errno::EINVAL)?;
+                if !(-1000..=1000).contains(&val) {
+                    return Err(Errno::EINVAL);
+                }
+                self.ctx.processes.set_oom_score_adj(pid, val)?;
+                Ok(data.len())
+            }
+            _ => Err(Errno::EACCES),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `FsBacking` implementation for dynamic `ProcFs`
+// ---------------------------------------------------------------------------
+
+struct ProcFsBacking {
+    ctx: Arc<ProcContext>,
+    store: Arc<AttrFileStore>,
+    /// Static per-kind `AttrFileStore` node IDs registered ONCE for the 9 `/proc/<pid>/*`
+    /// attribute files (indexed by `PID_FILE_*`), bounding `AttrFileStore` to O(1) and
+    /// eliminating dynamic node registration races and leaks by construction.
+    pid_attr_node_ids: [u64; PID_FILE_KIND_COUNT],
+    /// All static `AttrFileStore` node IDs owned by this `ProcFs` (system-wide + 9 per-PID
+    /// kind handlers) for clean unregistration on `Drop`.
+    static_nodes: Mutex<Vec<u64>>,
+}
+
+impl ProcFsBacking {
+    fn register_static_node(&self, attr: Arc<dyn AttrOps>) -> u64 {
+        let id = self.store.register_node(attr);
+        self.static_nodes.lock().unwrap().push(id);
+        id
+    }
+}
+
+impl Drop for ProcFsBacking {
+    fn drop(&mut self) {
+        let static_ids: Vec<u64> = core::mem::take(&mut *self.static_nodes.lock().unwrap());
+        for id in static_ids {
+            self.store.unregister_node(id);
+        }
+    }
+}
+
+const PID_ATTR_KINDS: &[u16] = &[
+    PID_FILE_STAT,
+    PID_FILE_STATUS,
+    PID_FILE_COMM,
+    PID_FILE_CMDLINE,
+    PID_FILE_MAPS,
+    PID_FILE_LIMITS,
+    PID_FILE_MOUNTS,
+    PID_FILE_CGROUP,
+    PID_FILE_OOM_SCORE_ADJ,
+];
+
+const PID_DIR_ENTRIES: &[(&[u8], u16, u8)] = &[
+    (b"stat", PID_FILE_STAT, DT_REG),
+    (b"status", PID_FILE_STATUS, DT_REG),
+    (b"comm", PID_FILE_COMM, DT_REG),
+    (b"cmdline", PID_FILE_CMDLINE, DT_REG),
+    (b"exe", PID_FILE_EXE, DT_LNK),
+    (b"maps", PID_FILE_MAPS, DT_REG),
+    (b"fd", PID_FILE_FD_DIR, DT_DIR),
+    (b"limits", PID_FILE_LIMITS, DT_REG),
+    (b"mounts", PID_FILE_MOUNTS, DT_REG),
+    (b"cgroup", PID_FILE_CGROUP, DT_REG),
+    (b"oom_score_adj", PID_FILE_OOM_SCORE_ADJ, DT_REG),
+];
+
+impl FsBacking for ProcFsBacking {
+    fn supports_lookup_miss(&self) -> bool {
+        true
+    }
+
+    fn allows_namespace_mutations(&self) -> bool {
+        false
+    }
+
+    fn needs_revalidate(&self) -> bool {
+        true
+    }
+
+    fn revalidate(&self, thread: &RegisteredThread, ino: u64) -> bool {
+        match decode_proc_ino(ino) {
+            DecodedProcIno::Static => true,
+            DecodedProcIno::PidDir(pid) | DecodedProcIno::PidFile(pid, _) => {
+                self.ctx.is_pid_live(pid)
+            }
+            DecodedProcIno::PidFdLink(pid, fd) => {
+                self.ctx.is_pid_live(pid) && self.ctx.resolve_fd_target(thread, pid, fd).is_some()
+            }
+        }
+    }
+
+    fn has_dynamic_symlinks(&self) -> bool {
+        true
+    }
+
+    fn dynamic_readlink(
+        &self,
+        thread: &RegisteredThread,
+        ino: u64,
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        if ino == PROC_SELF_INO {
+            let tgid = self.ctx.resolve_self_tgid(thread);
+            return Ok(Some(tgid.to_string().into_bytes()));
+        }
+        match decode_proc_ino(ino) {
+            DecodedProcIno::PidFile(pid, PID_FILE_EXE) => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Err(Errno::ENOENT);
+                }
+                let target = self
+                    .ctx
+                    .proc_info(pid)
+                    .exe
+                    .unwrap_or_else(|| "/init".to_string());
+                Ok(Some(target.into_bytes()))
+            }
+            DecodedProcIno::PidFdLink(pid, fd) => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Err(Errno::ENOENT);
+                }
+                let target = self
+                    .ctx
+                    .resolve_fd_target(thread, pid, fd)
+                    .ok_or(Errno::ENOENT)?;
+                Ok(Some(target.into_bytes()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn lookup_with_thread(
+        &self,
+        thread: &RegisteredThread,
+        parent_ino: u64,
+        name: &[u8],
+    ) -> Result<Option<(BackingEntry, BackingMetaExtra)>, Errno> {
+        // Case 1: `/proc/<pid>`
+        if parent_ino == PROC_ROOT_INO {
+            let Some(pid) = parse_pid(name) else {
+                return Ok(None);
+            };
+            if !self.ctx.is_pid_live(pid) {
+                return Ok(None);
+            }
+            let entry = BackingEntry {
+                ino: encode_pid_dir(pid),
+                mode: S_IFDIR | 0o555,
+                uid: 0,
+                gid: 0,
+                nlink: 2,
+                size: 0,
+                rdev: 0,
+                file_kind: FileKind::DIRECTORY,
+                backend_id: 0,
+                symlink_target: None,
+            };
+            return Ok(Some((
+                entry,
+                BackingMetaExtra {
+                    evictable: Some(true),
+                    ..BackingMetaExtra::default()
+                },
+            )));
+        }
+
+        match decode_proc_ino(parent_ino) {
+            // Case 2: `/proc/<pid>/<file>`
+            DecodedProcIno::PidDir(pid) => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Ok(None);
+                }
+                let Some(&(_, kind, _)) = PID_DIR_ENTRIES.iter().find(|&&(n, _, _)| n == name)
+                else {
+                    return Ok(None);
+                };
+                let ino = encode_pid_file(pid, kind);
+                let entry = match kind {
+                    PID_FILE_FD_DIR => BackingEntry {
+                        ino,
+                        mode: S_IFDIR | 0o500,
+                        uid: 0,
+                        gid: 0,
+                        nlink: 2,
+                        size: 0,
+                        rdev: 0,
+                        file_kind: FileKind::DIRECTORY,
+                        backend_id: 0,
+                        symlink_target: None,
+                    },
+                    PID_FILE_EXE => {
+                        let target = self
+                            .ctx
+                            .proc_info(pid)
+                            .exe
+                            .unwrap_or_else(|| "/init".to_string());
+                        BackingEntry {
+                            ino,
+                            mode: S_IFLNK | 0o777,
+                            uid: 0,
+                            gid: 0,
+                            nlink: 1,
+                            size: target.len() as u64,
+                            rdev: 0,
+                            file_kind: FileKind::SYMLINK,
+                            backend_id: 0,
+                            symlink_target: Some(target.into_bytes()),
+                        }
+                    }
+                    _ => {
+                        let node_id = self
+                            .pid_attr_node_ids
+                            .get(kind as usize)
+                            .copied()
+                            .unwrap_or(0);
+                        if node_id == 0 {
+                            return Ok(None);
+                        }
+                        let perms = match kind {
+                            PID_FILE_COMM | PID_FILE_OOM_SCORE_ADJ => 0o644,
+                            _ => 0o444,
+                        };
+                        BackingEntry {
+                            ino,
+                            mode: S_IFREG | perms,
+                            uid: 0,
+                            gid: 0,
+                            nlink: 1,
+                            size: 0,
+                            rdev: 0,
+                            file_kind: FileKind::ATTR,
+                            backend_id: node_id,
+                            symlink_target: None,
+                        }
+                    }
+                };
+                Ok(Some((
+                    entry,
+                    BackingMetaExtra {
+                        evictable: Some(true),
+                        ..BackingMetaExtra::default()
+                    },
+                )))
+            }
+            // Case 3: `/proc/<pid>/fd/<n>`
+            DecodedProcIno::PidFile(pid, PID_FILE_FD_DIR) => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Ok(None);
+                }
+                let Some(fd) = parse_decimal_u32(name) else {
+                    return Ok(None);
+                };
+                if fd > MAX_PROC_FD {
+                    return Ok(None);
+                }
+                let Some(target) = self.ctx.resolve_fd_target(thread, pid, fd) else {
+                    return Ok(None);
+                };
+                let entry = BackingEntry {
+                    ino: encode_pid_fd_link(pid, fd),
+                    mode: S_IFLNK | 0o700,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    size: target.len() as u64,
+                    rdev: 0,
+                    file_kind: FileKind::SYMLINK,
+                    backend_id: 0,
+                    symlink_target: Some(target.into_bytes()),
+                };
+                Ok(Some((
+                    entry,
+                    BackingMetaExtra {
+                        evictable: Some(true),
+                        ..BackingMetaExtra::default()
+                    },
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn readdir_entries(
+        &self,
+        thread: &RegisteredThread,
+        dir_ino: u64,
+        cached: &[Dirent],
+    ) -> Result<Option<Vec<Dirent>>, Errno> {
+        if dir_ino == PROC_ROOT_INO {
+            // Keep static entries only (skip stale cached PID dirs) and append live PIDs.
+            let mut out: Vec<Dirent> = cached
+                .iter()
+                .filter(|d| matches!(decode_proc_ino(d.ino), DecodedProcIno::Static))
+                .cloned()
+                .collect();
+            let mut seen: HashSet<Vec<u8>> = out.iter().map(|d| d.name.clone()).collect();
+            for (pid, _) in self.ctx.live_tgids(thread) {
+                let name = pid.to_string().into_bytes();
+                if seen.insert(name.clone()) {
+                    out.push(Dirent {
+                        ino: encode_pid_dir(pid),
+                        d_type: DT_DIR,
+                        name,
+                    });
+                }
+            }
+            return Ok(Some(out));
+        }
+
+        match decode_proc_ino(dir_ino) {
+            DecodedProcIno::PidDir(pid) => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Err(Errno::ENOENT);
+                }
+                let entries = PID_DIR_ENTRIES
+                    .iter()
+                    .map(|&(name, kind, d_type)| Dirent {
+                        ino: encode_pid_file(pid, kind),
+                        d_type,
+                        name: name.to_vec(),
+                    })
+                    .collect();
+                Ok(Some(entries))
+            }
+            DecodedProcIno::PidFile(pid, PID_FILE_FD_DIR) => {
+                if !self.ctx.is_pid_live(pid) {
+                    return Err(Errno::ENOENT);
+                }
+                let entries = self
+                    .ctx
+                    .list_open_fds(thread, pid)
+                    .into_iter()
+                    .map(|(fd, _)| Dirent {
+                        ino: encode_pid_fd_link(pid, fd),
+                        d_type: DT_LNK,
+                        name: fd.to_string().into_bytes(),
+                    })
+                    .collect();
+                Ok(Some(entries))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `ProcFs` mountable filesystem façade
+// ---------------------------------------------------------------------------
+
+/// Mountable `procfs` (`/proc`) virtual filesystem.
+pub struct ProcFs {
+    fs: Arc<Filesystem>,
+    default_stats: Option<Arc<DefaultProcSystemStats>>,
+    default_registry: Option<Arc<ProcProcessRegistry>>,
+}
+
+impl ProcFs {
+    /// Construct a new [`ProcFs`] wired to `tasks` and `store` (typically `vfs.tasks()` and `vfs.attr_store()`).
+    pub fn new(
+        quiescence: Arc<QuiescenceDomain>,
+        thread: &RegisteredThread,
+        tasks: Arc<TaskTables>,
+        store: Arc<AttrFileStore>,
+        config: ProcFsConfig,
+    ) -> Result<Self, Errno> {
+        let num_cpus = config.num_cpus.max(1);
+        let boot_monotonic_ns = config
+            .boot_monotonic_ns
+            .unwrap_or_else(|| host().monotonic_nanos());
+        let boot_realtime_secs = config
+            .boot_realtime_ns
+            .unwrap_or_else(|| host().realtime_nanos())
+            / 1_000_000_000;
+
+        let (stats, default_stats): (
+            Arc<dyn ProcSystemStats>,
+            Option<Arc<DefaultProcSystemStats>>,
+        ) = match config.system_stats {
+            Some(custom) => (custom, None),
+            None => {
+                let def =
+                    DefaultProcSystemStats::new(config.total_memory_bytes, config.memory_tracker);
+                (Arc::clone(&def) as Arc<dyn ProcSystemStats>, Some(def))
+            }
+        };
+
+        let (processes, default_registry): (
+            Arc<dyn ProcProcessProvider>,
+            Option<Arc<ProcProcessRegistry>>,
+        ) = match config.process_provider {
+            Some(custom) => (custom, None),
+            None => {
+                let reg = ProcProcessRegistry::new();
+                (Arc::clone(&reg) as Arc<dyn ProcProcessProvider>, Some(reg))
+            }
+        };
+
+        let mut kernel_version = config.kernel_version;
+        if !kernel_version.ends_with('\n') {
+            kernel_version.push('\n');
+        }
+
+        let ctx = Arc::new(ProcContext {
+            num_cpus,
+            arch: config.arch,
+            kernel_version,
+            boot_monotonic_ns,
+            boot_realtime_secs,
+            tasks,
+            stats,
+            mounts: config.mounts_provider,
+            processes,
+            vfs: config.vfs,
+            current_tgid_fn: config.current_tgid_fn,
+        });
+
+        let mut pid_attr_node_ids = [0u64; PID_FILE_KIND_COUNT];
+        let mut initial_static_nodes = Vec::with_capacity(PID_ATTR_KINDS.len() + 8);
+        for &kind in PID_ATTR_KINDS {
+            let node: Arc<dyn AttrOps> = Arc::new(PidAttrNode {
+                ctx: Arc::clone(&ctx),
+                kind,
+            });
+            let id = store.register_node(node);
+            pid_attr_node_ids[kind as usize] = id;
+            initial_static_nodes.push(id);
+        }
+
+        let backing = Arc::new(ProcFsBacking {
+            ctx: Arc::clone(&ctx),
+            store,
+            pid_attr_node_ids,
+            static_nodes: Mutex::new(initial_static_nodes),
+        });
+
+        let mut fs_cfg = FilesystemConfig::compact("proc");
+        fs_cfg.budget = FsBudget {
+            max_dentries: Some(config.max_cached_dentries.max(32)),
+            max_bytes: None,
+        };
+        fs_cfg.default_evictable = false;
+
+        let fs = Filesystem::new(
+            quiescence,
+            thread,
+            fs_cfg,
+            Some(Arc::clone(&backing) as Arc<dyn FsBacking>),
+        )
+        .map_err(host_to_errno)?;
+        fs.ensure_next_ino_at_least(STATIC_INO_FIRST);
+
+        let root = fs.root_dentry();
+
+        // Install static `/proc/self` dynamic symlink.
+        let self_spec = CreateInodeSpec {
+            mode: S_IFLNK | 0o777,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            file_kind: FileKind::SYMLINK,
+            backend_id: 0,
+            size: 1,
+            symlink_target: Some(b"1".to_vec()),
+            evictable: Some(false),
+            explicit_ino: Some(PROC_SELF_INO),
+            content: Handle::INVALID,
+        };
+        let _ = fs.create_entry(thread, root, b"self", &self_spec, false)?;
+
+        // Install static system-wide `/proc/*` attribute files.
+        let add_static = |name: &[u8], attr: Arc<dyn AttrOps>| -> Result<(), Errno> {
+            let node_id = backing.register_static_node(Arc::clone(&attr));
+            let spec = CreateInodeSpec {
+                mode: S_IFREG | (attr.mode() & 0o777),
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                file_kind: FileKind::ATTR,
+                backend_id: node_id,
+                size: 0,
+                symlink_target: None,
+                evictable: Some(false),
+                explicit_ino: None,
+                content: Handle::INVALID,
+            };
+            let _ = fs.create_entry(thread, root, name, &spec, false)?;
+            Ok(())
+        };
+
+        {
+            let c = Arc::clone(&ctx);
+            add_static(
+                b"cpuinfo",
+                ReadOnlyAttr::new(move |_ac, out| {
+                    c.format_cpuinfo(out);
+                    Ok(())
+                }),
+            )?;
+        }
+        {
+            let c = Arc::clone(&ctx);
+            add_static(
+                b"meminfo",
+                ReadOnlyAttr::new(move |_ac, out| {
+                    c.format_meminfo(out);
+                    Ok(())
+                }),
+            )?;
+        }
+        {
+            let c = Arc::clone(&ctx);
+            add_static(
+                b"uptime",
+                ReadOnlyAttr::new(move |_ac, out| {
+                    c.format_uptime(out);
+                    Ok(())
+                }),
+            )?;
+        }
+        {
+            let c = Arc::clone(&ctx);
+            add_static(
+                b"version",
+                ReadOnlyAttr::new(move |_ac, out| {
+                    out.extend_from_slice(c.kernel_version.as_bytes());
+                    Ok(())
+                }),
+            )?;
+        }
+        {
+            let c = Arc::clone(&ctx);
+            add_static(
+                b"stat",
+                ThreadAwareReadOnlyAttr::new(move |t, _ac, out| {
+                    c.format_stat(t, out);
+                    Ok(())
+                }),
+            )?;
+        }
+        {
+            let c = Arc::clone(&ctx);
+            add_static(
+                b"loadavg",
+                ThreadAwareReadOnlyAttr::new(move |t, _ac, out| {
+                    c.format_loadavg(t, out);
+                    Ok(())
+                }),
+            )?;
+        }
+        {
+            let c = Arc::clone(&ctx);
+            add_static(
+                b"mounts",
+                ThreadAwareReadOnlyAttr::new(move |t, _ac, out| {
+                    c.format_mounts(t, out);
+                    Ok(())
+                }),
+            )?;
+        }
+        add_static(
+            b"filesystems",
+            ReadOnlyAttr::new(|_ac, out| {
+                out.extend_from_slice(
+                    b"nodev\ttmpfs\n\
+                      nodev\tproc\n\
+                      nodev\tsysfs\n\
+                      nodev\tcgroup2\n\
+                      nodev\tdevfs\n\
+                      nodev\tdevpts\n\
+                      nodev\tmemfs\n\
+                      \textentfs\n",
+                );
+                Ok(())
+            }),
+        )?;
+
+        Ok(Self {
+            fs,
+            default_stats,
+            default_registry,
+        })
+    }
+
+    /// Underlying per-FS [`Filesystem`] to mount at `/proc` in [`crate::Vfs`].
+    #[inline]
+    pub fn filesystem(&self) -> Arc<Filesystem> {
+        Arc::clone(&self.fs)
+    }
+
+    /// Default [`DefaultProcSystemStats`] handle if no custom `system_stats` was supplied.
+    #[inline]
+    pub fn default_stats(&self) -> Option<&Arc<DefaultProcSystemStats>> {
+        self.default_stats.as_ref()
+    }
+
+    /// Default [`ProcProcessRegistry`] handle if no custom `process_provider` was supplied.
+    #[inline]
+    pub fn process_registry(&self) -> Option<&Arc<ProcProcessRegistry>> {
+        self.default_registry.as_ref()
+    }
+
+    /// Number of currently registered dynamic per-PID `AttrFileStore` nodes (always `0`,
+    /// since the 9 per-PID attribute kinds are statically registered once per `ProcFs`
+    /// and decode `pid` from `AttrContext::ino`).
+    #[inline]
+    pub fn dynamic_attr_node_count(&self) -> usize {
+        0
+    }
+
+    /// Explicitly run dentry eviction and memory reclamation on `procfs`.
+    pub fn reclaim_stale(&self, thread: &mut RegisteredThread) {
+        let _ = self.fs.evict_to_budget(thread);
+    }
+}

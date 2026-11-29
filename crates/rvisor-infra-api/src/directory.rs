@@ -254,6 +254,48 @@ impl TenantAliasDirectory {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard.by_network.get(&(network_id, alias)).copied()
     }
+
+    /// Return the first lexicographic alias bound to `(tenant_id, job_id)`, if any.
+    pub(crate) fn alias_for_job(&self, tenant_id: TenantId, job_id: JobId) -> Option<String> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        for ((tid, alias), binding) in guard.by_tenant.range((tenant_id, String::new())..) {
+            if *tid != tenant_id {
+                break;
+            }
+            if binding.job_id == job_id {
+                return Some(alias.clone());
+            }
+        }
+        None
+    }
+
+    /// Build a `(TenantId, JobId) -> alias` map for all aliases (or one tenant when filtered).
+    pub(crate) fn aliases_by_job(
+        &self,
+        tenant_filter: Option<TenantId>,
+    ) -> HashMap<(TenantId, JobId), String> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = HashMap::new();
+        match tenant_filter {
+            Some(target_tid) => {
+                for ((tid, alias), binding) in guard.by_tenant.range((target_tid, String::new())..)
+                {
+                    if *tid != target_tid {
+                        break;
+                    }
+                    out.entry((*tid, binding.job_id))
+                        .or_insert_with(|| alias.clone());
+                }
+            }
+            None => {
+                for ((tid, alias), binding) in &guard.by_tenant {
+                    out.entry((*tid, binding.job_id))
+                        .or_insert_with(|| alias.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 // ============================================================================
