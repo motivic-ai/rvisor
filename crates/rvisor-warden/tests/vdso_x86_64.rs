@@ -8,6 +8,7 @@
 //! dead-time-free across a live snapshot and a start from its manifest (resume and
 //! clone, the `RunningSandbox::restore_*` entry that `StartFromManifest` uses), where
 //! the fresh `vvar` page follows the rebased clocks and carries the new sandbox epoch.
+//! A relative `nanosleep` after a resume or clone does not include the time spent dead.
 
 #[path = "support/guest.rs"]
 mod guest;
@@ -94,6 +95,13 @@ fn vdso_x86_64_100k_clock_gettime_calls_never_trap_on_any_backend() {
     }
 }
 
+fn wait_ready(guard: &ConsoleGuard, backend: PlatformBackend, sb: &mut RunningSandbox) {
+    if !guard.console.wait_for("ready\n", WAIT) {
+        let comp = sb.recv_completion_timeout(Duration::from_millis(500));
+        panic!("{backend:?}: no ready: {:?} {comp:?}", guard.console.text());
+    }
+}
+
 /// Far above the 10 ms a vDSO clock may run ahead of or behind the syscall clock
 /// before tracking falls back, far below the 1.5 s the snapshot spends dead.
 const MAX_SKEW_NS: u64 = 100_000_000;
@@ -147,10 +155,7 @@ fn vdso_x86_64_clock_stays_fast_and_monotonic_across_snapshot_restore_and_clone(
         // The guest reads its clock until it has advanced 1 s (guest time).
         let mut orig = RunningSandbox::launch_on_backend(backend, boot(&elf, &["watch", "1000"]))
             .expect("launch");
-        if !guard.console.wait_for("ready\n", WAIT) {
-            let comp = orig.recv_completion_timeout(Duration::from_millis(500));
-            panic!("{backend:?}: no ready: {:?} {comp:?}", guard.console.text());
-        }
+        wait_ready(&guard, backend, &mut orig);
         thread::sleep(Duration::from_millis(200));
         let snap = orig
             .snapshot_live(
@@ -209,6 +214,69 @@ fn vdso_x86_64_clock_stays_fast_and_monotonic_across_snapshot_restore_and_clone(
             } else {
                 assert_eq!(epoch, src_epoch, "{backend:?}: resume changed the epoch");
             }
+        }
+    }
+}
+
+/// Wait for a `nap` guest to finish and return how long its `nanosleep` took on its clock.
+fn finish_nap(guard: &ConsoleGuard, backend: PlatformBackend, mut sb: RunningSandbox) -> u64 {
+    let comp = sb.recv_completion_timeout(WAIT).expect("guest exits");
+    let out = guard.console.text();
+    assert_eq!(
+        comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "{backend:?}: {out:?}"
+    );
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("ok "))
+        .unwrap_or_else(|| panic!("{backend:?}: no result line: {out:?}"));
+    field(line, "slept_ns")
+}
+
+#[test]
+fn vdso_x86_64_relative_sleep_after_restore_and_clone_excludes_the_time_spent_dead() {
+    let guard = ConsoleGuard::install();
+    let elf = vdso_clock_elf();
+    // A deadline on the raw host clock instead of the rebased one sleeps 1.5 s longer.
+    let in_bounds = |ns: u64| (100_000_000..1_100_000_000).contains(&ns);
+    for backend in backends() {
+        let dir = TempDir::new("rvisor-vdso-x86-nap");
+        let store: Arc<dyn BlobStore> =
+            Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("blob store"));
+
+        guard.console.clear();
+        // The guest spins for 500 ms of guest time, then calls nanosleep(100 ms).
+        let mut orig = RunningSandbox::launch_on_backend(backend, boot(&elf, &["nap", "100"]))
+            .expect("launch");
+        wait_ready(&guard, backend, &mut orig);
+        thread::sleep(Duration::from_millis(200));
+        let snap = orig
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_full(JobId::new(8, 3), HostArch::X86_64),
+            )
+            .expect("snapshot");
+        let slept = finish_nap(&guard, backend, orig);
+        assert!(in_bounds(slept), "{backend:?}: source slept {slept} ns");
+
+        thread::sleep(Duration::from_millis(1500));
+        for (name, opts) in [
+            ("resume", RestoreOptions::resume(1)),
+            (
+                "clone",
+                RestoreOptions::clone_sandbox(1, JobId::new(8, 4), None),
+            ),
+        ] {
+            guard.console.clear();
+            let (restored, _) =
+                RunningSandbox::restore_on_backend(backend, &store, &snap.manifest_id, opts)
+                    .expect("restore");
+            let slept = finish_nap(&guard, backend, restored);
+            assert!(
+                in_bounds(slept),
+                "{backend:?} {name}: nanosleep(100 ms) took {slept} ns"
+            );
         }
     }
 }
