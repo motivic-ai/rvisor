@@ -80,6 +80,10 @@ socket2 = "0.6"
 # module. Control swath: safe kill(2) and PR_SET_PDEATHSIG for the worker's bare runtime, its
 # `process` module.)
 rustix = { version = "1.1", default-features = false, features = ["std", "net", "process"] }
+# External dependencies (network swath: safe UDP_SEGMENT / UDP_GRO socket options and their control
+# messages for the RVTN tunnel sockets, which rustix and socket2 do not expose; pulls in libc,
+# bitflags, cfg-if, memoffset and the cfg_aliases build script, 0 proc-macros)
+nix = { version = "0.32", default-features = false, features = ["socket", "uio", "net"] }
 
 # External dependencies (network swath: production L7 ServiceRouter HTTP/1.1+HTTP/2+TLS 1.3; 0 proc-macros, no CMake)
 bytes = "1"

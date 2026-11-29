@@ -185,6 +185,10 @@ pub struct EdgeRouterConfig {
     /// join the group and take a share of worker flows, so only raise this when the edge runs
     /// under a uid of its own.
     pub tunnel_rx_threads: usize,
+    /// Turn on `UDP_GRO` on the tunnel sockets (Linux; default off): the kernel hands a reactor
+    /// several datagrams of one flow and one size per receive, and each is still verified on
+    /// its own. Where the kernel refuses the option the reactor receives one datagram at a time.
+    pub tunnel_rx_gro: bool,
 }
 
 impl Default for EdgeRouterConfig {
@@ -206,6 +210,7 @@ impl Default for EdgeRouterConfig {
             udp_send_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
             tunnel_rx_batch: DEFAULT_TUNNEL_RX_BATCH,
             tunnel_rx_threads: DEFAULT_TUNNEL_RX_THREADS,
+            tunnel_rx_gro: false,
         }
     }
 }
@@ -1621,6 +1626,7 @@ impl EdgeUdpNode {
         let (req_recv_buf, req_send_buf) = router.udp_socket_buffer_sizes();
         let tunnel_batch = router.tunnel_rx_batch();
         let tunnel_threads = router.config.tunnel_rx_threads.max(1);
+        let tunnel_gro = router.config.tunnel_rx_gro;
         let tunnel_key = router.config.intra_region_key;
 
         let internet_sock = UdpSocket::bind(internet_bind)?;
@@ -1646,7 +1652,10 @@ impl EdgeUdpNode {
         let internet_sock = Arc::new(internet_sock);
         let tunnel_sock = Arc::new(tunnel_sock);
         let inter_region_sock = Arc::new(inter_region_sock);
-        let mut tunnel_rx_socks = vec![Arc::clone(&tunnel_sock)];
+        let mut tunnel_rx_socks = vec![(
+            Arc::clone(&tunnel_sock),
+            tunnel_gro && enable_udp_gro(&tunnel_sock),
+        )];
         if tunnel_threads > 1 {
             rustix::net::sockopt::set_socket_reuseport(&*tunnel_sock, true)?;
         }
@@ -1654,7 +1663,8 @@ impl EdgeUdpNode {
             let s = bind_reuseport_udp(tunnel_addr)?;
             configure_udp_socket_buffers(&s, req_recv_buf, req_send_buf);
             s.set_read_timeout(read_timeout)?;
-            tunnel_rx_socks.push(Arc::new(s));
+            let gro = tunnel_gro && enable_udp_gro(&s);
+            tunnel_rx_socks.push((Arc::new(s), gro));
         }
 
         let router = Arc::new(Mutex::new(router));
@@ -1724,7 +1734,7 @@ impl EdgeUdpNode {
         }
 
         // 2. Worker switch tunnel socket reactors (Moved, UnknownSandbox, outbound Data).
-        for tun_rx in tunnel_rx_socks {
+        for (tun_rx, gro) in tunnel_rx_socks {
             let router_bg = Arc::clone(&node.router);
             let stop_bg = Arc::clone(&node.stop);
             let inet_tx = Arc::clone(&node.internet_sock);
@@ -1736,8 +1746,14 @@ impl EdgeUdpNode {
                     let mut rx = vec![[0u8; RX_SLOT]; tunnel_batch];
                     let mut lens = Vec::with_capacity(tunnel_batch);
                     let mut emits = Vec::with_capacity(tunnel_batch);
+                    let mut cmsg = gro_cmsg_space();
                     while !stop_bg.load(Ordering::Acquire) {
-                        match recv_batch(&tun_rx, &mut rx, &mut lens) {
+                        let got = if gro {
+                            recv_batch_gro(&tun_rx, &mut rx, &mut lens, &mut cmsg, tunnel_batch)
+                        } else {
+                            recv_batch(&tun_rx, &mut rx, &mut lens)
+                        };
+                        match got {
                             Ok(()) => {}
                             Err(e) if is_retryable_recv_err(&e) => continue,
                             Err(_) => break,
@@ -1746,12 +1762,12 @@ impl EdgeUdpNode {
                             break;
                         }
                         let now = Instant::now();
-                        for (slot, &n) in rx.iter().zip(&lens) {
-                            if n == 0 {
-                                continue;
-                            }
-                            let action = match verify_worker_frame(&slot[..n], tunnel_key.as_ref())
-                            {
+                        let datagrams = rx
+                            .iter()
+                            .zip(&lens)
+                            .flat_map(|(slot, &(n, seg))| slot[..n].chunks(seg.max(1)));
+                        for datagram in datagrams {
+                            let action = match verify_worker_frame(datagram, tunnel_key.as_ref()) {
                                 Ok((hdr, payload)) => router_bg
                                     .lock()
                                     .unwrap()
@@ -2047,20 +2063,119 @@ fn is_retryable_recv_err(err: &io::Error) -> bool {
 }
 
 /// Block for one datagram into `rx[0]`, then take more without blocking, one per slot,
-/// until the socket is empty or every slot is used; `lens` gets their sizes.
-fn recv_batch(sock: &UdpSocket, rx: &mut [[u8; RX_SLOT]], lens: &mut Vec<usize>) -> io::Result<()> {
+/// until the socket is empty or every slot is used; `lens` gets `(size, size)` for each.
+fn recv_batch(
+    sock: &UdpSocket,
+    rx: &mut [[u8; RX_SLOT]],
+    lens: &mut Vec<(usize, usize)>,
+) -> io::Result<()> {
     lens.clear();
     let mut slots = rx.iter_mut();
     if let Some(first) = slots.next() {
-        lens.push(sock.recv(first)?);
+        let n = sock.recv(first)?;
+        lens.push((n, n));
     }
     for slot in slots {
         match rustix::net::recv(sock, slot, RecvFlags::DONTWAIT) {
-            Ok((n, _)) => lens.push(n),
+            Ok((n, _)) => lens.push((n, n)),
             Err(_) => break,
         }
     }
     Ok(())
+}
+
+/// [`recv_batch`] on a socket with `UDP_GRO`: a slot may hold several datagrams laid end to
+/// end, each `seg` bytes except a shorter last one, and `lens` gets `(bytes, seg)` per slot.
+/// Stops once `max` datagrams are in hand.
+#[cfg(target_os = "linux")]
+fn recv_batch_gro(
+    sock: &UdpSocket,
+    rx: &mut [[u8; RX_SLOT]],
+    lens: &mut Vec<(usize, usize)>,
+    cmsg: &mut [u8],
+    max: usize,
+) -> io::Result<()> {
+    use nix::sys::socket::MsgFlags;
+    lens.clear();
+    let mut held = 0;
+    for (i, slot) in rx.iter_mut().enumerate() {
+        let flags = if i == 0 {
+            MsgFlags::empty()
+        } else {
+            MsgFlags::MSG_DONTWAIT
+        };
+        let (n, seg) = match recv_gro(sock, slot, cmsg, flags) {
+            Ok(got) => got,
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => break,
+        };
+        lens.push((n, seg));
+        held += n.div_ceil(seg.max(1)).max(1);
+        if held >= max {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recv_batch_gro(
+    sock: &UdpSocket,
+    rx: &mut [[u8; RX_SLOT]],
+    lens: &mut Vec<(usize, usize)>,
+    _: &mut [u8],
+    _: usize,
+) -> io::Result<()> {
+    recv_batch(sock, rx, lens)
+}
+
+/// One receive on a `UDP_GRO` socket: `(bytes, segment size)`, the size being `bytes` when
+/// the kernel did not coalesce.
+#[cfg(target_os = "linux")]
+fn recv_gro(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+    cmsg: &mut [u8],
+    flags: nix::sys::socket::MsgFlags,
+) -> io::Result<(usize, usize)> {
+    use nix::sys::socket::{ControlMessageOwned, recvmsg};
+    use std::os::fd::AsRawFd;
+    let mut iov = [io::IoSliceMut::new(buf)];
+    let msg = recvmsg::<()>(sock.as_raw_fd(), &mut iov, Some(cmsg), flags)?;
+    let seg = msg
+        .cmsgs()
+        .ok()
+        .into_iter()
+        .flatten()
+        .find_map(|c| match c {
+            ControlMessageOwned::UdpGroSegments(s) => usize::try_from(s).ok(),
+            _ => None,
+        })
+        .filter(|&s| s > 0)
+        .unwrap_or(msg.bytes);
+    Ok((msg.bytes, seg))
+}
+
+#[cfg(target_os = "linux")]
+fn gro_cmsg_space() -> Vec<u8> {
+    nix::cmsg_space!(i32)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gro_cmsg_space() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Ask the kernel for `UDP_GRO` on `sock`; `false` where it refuses.
+#[cfg(target_os = "linux")]
+pub fn enable_udp_gro(sock: &UdpSocket) -> bool {
+    nix::sys::socket::setsockopt(sock, nix::sys::socket::sockopt::UdpGroSegment, &true).is_ok()
+}
+
+/// Ask the kernel for `UDP_GRO` on `sock`; `false` where it refuses.
+#[cfg(not(target_os = "linux"))]
+pub fn enable_udp_gro(_: &UdpSocket) -> bool {
+    false
 }
 
 /// Join the `SO_REUSEPORT` group already bound at `addr`. The first socket binds without the
