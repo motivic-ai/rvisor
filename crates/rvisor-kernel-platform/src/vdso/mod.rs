@@ -1105,6 +1105,15 @@ impl VvarUpdater {
         self.set_fallback_required()
     }
 
+    /// Restart the seqlock at `seed` (made even) on a page no reader runs on yet.
+    ///
+    /// A thread snapshotted in the middle of a vDSO read resumes on the restored
+    /// sandbox's fresh page holding the old page's `seq`; distinct seeds make it retry
+    /// instead of mixing the two pages' fields.
+    pub fn seed_seq(&mut self, seed: u32) {
+        self.slot().seq.store(seed & !1, Ordering::Release);
+    }
+
     /// Publish `generation` (for example the sandbox epoch after a restore or clone)
     /// as `clone_generation` under the seqlock.
     pub fn set_clone_generation(&mut self, generation: u64) {
