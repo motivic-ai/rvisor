@@ -943,24 +943,27 @@ fn systrap_x86_64_clean_stub_reap_on_destroy_and_drop() {
             .is_some_and(|ppid| ppid == std::process::id())
     }
 
-    /// Whether our child `pid` has exited and can be reaped, without reaping it.
-    fn reapable(pid: i32) -> bool {
+    /// Whether our child `pid` has exited (reapable, or already reaped), without reaping it.
+    fn exited(pid: i32) -> bool {
         let mut info = [0u64; 16];
         // SAFETY: `waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT)` only reads the
         // child's state into the 128-byte `siginfo_t` buffer.
         let rc = unsafe { waitid(1, pid as u32, &raw mut info, 4 | 1 | 0x0100_0000) };
-        // `si_pid` is the `i32` at byte offset 16; it stays 0 while the child runs.
-        rc == 0 && info[2] as u32 as i32 == pid
+        // `si_pid` is the `i32` at byte offset 16; it stays 0 while the child runs. ECHILD:
+        // the destroy's own sweep already reaped it.
+        let err = std::io::Error::last_os_error().raw_os_error();
+        (rc == 0 && info[2] as u32 as i32 == pid) || (rc == -1 && err == Some(Errno::ECHILD.raw()))
     }
 
-    // 1. destroy_address_space kills the stub at once; the next space creation reaps it.
+    // 1. destroy_address_space kills the stub at once; the next space creation reaps it
+    //    (if the destroy's own sweep did not already).
     let plat = SeccompTrapPlatform::new().expect("create plat 1");
     let space1 = plat.new_address_space().expect("space 1");
     let pid1 = plat.stub_pid(space1).expect("pid 1");
     assert!(std::path::Path::new(&format!("/proc/{pid1}")).exists());
     plat.destroy_address_space(space1).expect("destroy space 1");
     let start = std::time::Instant::now();
-    while !reapable(pid1) {
+    while !exited(pid1) {
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
             "stub pid {pid1} still alive 2 s after destroy"
