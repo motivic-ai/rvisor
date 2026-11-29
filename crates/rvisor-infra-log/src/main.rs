@@ -15,6 +15,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
+use std::time::Duration;
 
 use rvisor_infra_log::{LogServer, ShardLog, ShardLogConfig, SharedShardLog, SyncMode};
 use rvisor_protocol::{LeaderTerm, ShardId};
@@ -29,7 +30,8 @@ struct CliArgs {
 }
 
 fn usage() -> &'static str {
-    "Usage: rvisor-infra-log --listen <host:port> --state-dir <dir> [--addr-file <path>] [--shard-id <u16>] [--sync-mode <always|buffered>] [--leader-term <u64>]"
+    "Usage: rvisor-infra-log --listen <host:port> --state-dir <dir> [--addr-file <path>] [--shard-id <u16>] [--sync-mode <always|buffered>] [--leader-term <u64>]\n\
+     Note: --sync-mode always (default) fsyncs every record; --sync-mode buffered flushes every 25ms to page cache (non-fsynced, for benchmarks)."
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -151,7 +153,7 @@ fn run() -> Result<(), String> {
     let log =
         ShardLog::open_with_config(cfg).map_err(|e| format!("failed to open shard log: {e}"))?;
     let shared = SharedShardLog::new(log);
-    let server = LogServer::bind(&cli.listen, shared)
+    let server = LogServer::bind(&cli.listen, shared.clone())
         .map_err(|e| format!("failed to bind {}: {e}", cli.listen))?;
     let bound = server.local_addr();
 
@@ -163,8 +165,15 @@ fn run() -> Result<(), String> {
     println!("listening={bound}");
     let _ = io::stdout().flush();
 
-    loop {
-        thread::park();
+    if cli.sync_mode == SyncMode::Buffered {
+        loop {
+            thread::sleep(Duration::from_millis(25));
+            let _ = shared.flush();
+        }
+    } else {
+        loop {
+            thread::park();
+        }
     }
 }
 

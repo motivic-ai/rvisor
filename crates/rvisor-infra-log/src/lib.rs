@@ -16,8 +16,9 @@ pub use log::{
     PlacementOutcome, ShardLog, ShardLogConfig, route_shard,
 };
 pub use server::{
-    JobQueryStatus, JobReadyStatus, LogClient, LogServer, PendingCreatesBatch, ReadyReport,
-    SharedShardLog, handle_control_stream,
+    JobQueryStatus, JobReadyStatus, LogClient, LogServer, MAX_LONG_POLL_WAIT_MS,
+    MAX_POLL_PENDING_BATCH, PendingCreatesBatch, ReadyReport, SharedShardLog,
+    handle_control_stream,
 };
 pub use util::{FastBuildHasher, FastHasher};
 pub use wal::SyncMode;

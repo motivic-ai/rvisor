@@ -509,3 +509,109 @@ fn standalone_binary_serves_ephemeral_port_writes_addr_file_and_persists() {
     assert_eq!(reopened.job_count(), 1);
     assert_eq!(reopened.job(out.job_id).unwrap().create_request, req);
 }
+
+#[test]
+fn poll_pending_creates_paginates_large_backlog_without_frame_overflow() {
+    let shared = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let total = rvisor_infra_log::MAX_POLL_PENDING_BATCH + 404;
+    for i in 0..total {
+        let mut req_id = [0u8; 16];
+        req_id[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        let req = make_create(req_id, [0x11; 32], [0x22; 32], 100_000);
+        shared.append_create(None, req, 1_000).unwrap();
+    }
+
+    let mut server = LogServer::bind("127.0.0.1:0", shared).expect("bind LogServer");
+    let mut client =
+        LogClient::connect(server.local_addr(), Duration::from_secs(5)).expect("connect");
+
+    let page1 = client.poll_pending_creates(0, 0).expect("page 1 over TCP");
+    assert_eq!(page1.items.len(), rvisor_infra_log::MAX_POLL_PENDING_BATCH);
+    assert_eq!(
+        page1.log_index,
+        page1.items.last().unwrap().log_index,
+        "truncated page must return last item's log_index as pagination cursor"
+    );
+
+    let page2 = client
+        .poll_pending_creates(page1.log_index, 0)
+        .expect("page 2 over TCP");
+    assert_eq!(page2.items.len(), 404);
+    assert!(
+        page2.items.first().unwrap().log_index > page1.log_index,
+        "page 2 must resume strictly after page 1 cursor"
+    );
+
+    let page3 = client
+        .poll_pending_creates(page2.log_index, 0)
+        .expect("page 3 empty");
+    assert!(page3.items.is_empty());
+
+    // Verify every single sequence 1..=total appeared exactly once in order.
+    let mut seen_seqs: Vec<u64> = page1
+        .items
+        .iter()
+        .chain(page2.items.iter())
+        .map(|item| item.job_id.sequence)
+        .collect();
+    seen_seqs.sort_unstable();
+    let expected: Vec<u64> = (1..=(total as u64)).collect();
+    assert_eq!(seen_seqs, expected);
+
+    server.shutdown();
+}
+
+#[test]
+fn truncated_max_frame_header_fails_with_eof_without_oom() {
+    use rvisor_infra_log::rpc::{
+        CONTROL_PROTOCOL_VERSION, ControlFrameHeader, MAX_CONTROL_FRAME_PAYLOAD, RpcError,
+        read_control_frame,
+    };
+
+    let hdr = ControlFrameHeader {
+        version: CONTROL_PROTOCOL_VERSION,
+        msg_type: 1,
+        payload_len: MAX_CONTROL_FRAME_PAYLOAD,
+        correlation_id: 42,
+    };
+    let mut raw = Vec::from(hdr.encode());
+    raw.extend_from_slice(&[0xAB; 12]); // far short of 16 MiB
+    let mut cursor = std::io::Cursor::new(raw);
+    let err = read_control_frame(&mut cursor).expect_err("truncated 16 MiB frame must fail");
+    match err {
+        RpcError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::UnexpectedEof),
+        other => panic!("expected UnexpectedEof, got {other:?}"),
+    }
+}
+
+#[test]
+fn u64_max_wait_ms_blocks_and_wakes_instead_of_returning_immediately() {
+    let shared = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let mut server = LogServer::bind("127.0.0.1:0", shared.clone()).expect("bind LogServer");
+    let addr = server.local_addr();
+
+    let poller = thread::spawn(move || {
+        let mut client = LogClient::connect(addr, Duration::from_secs(5)).unwrap();
+        let t0 = Instant::now();
+        let batch = client.poll_pending_creates(0, u64::MAX).unwrap();
+        (batch, t0.elapsed())
+    });
+
+    thread::sleep(Duration::from_millis(60));
+    let req = make_create([0xEE; 16], [0x11; 32], [0x22; 32], 100_000);
+    let created = shared.append_create(None, req, 1_000).unwrap();
+
+    let (batch, elapsed) = poller.join().unwrap();
+    assert_eq!(
+        batch.items.len(),
+        1,
+        "u64::MAX wait_ms must clamp and wait for Condvar wakeup instead of returning empty"
+    );
+    assert_eq!(batch.items[0].job_id, created.job_id);
+    assert!(
+        elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(3),
+        "expected wakeup after ~60ms, got {elapsed:?}"
+    );
+
+    server.shutdown();
+}

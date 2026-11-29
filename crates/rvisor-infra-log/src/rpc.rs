@@ -316,9 +316,20 @@ impl ControlMessage {
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
-    /// Rejects payloads exceeding [`MAX_CONTROL_FRAME_PAYLOAD`].
+    /// Rejects payloads exceeding [`MAX_CONTROL_FRAME_PAYLOAD`] without double-allocating.
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
-        let mut payload = Vec::new();
+        let mut payload = vec![0u8; ControlFrameHeader::WIRE_LEN];
+        let check_frame_cap = |buf: &[u8]| -> Result<(), WireError> {
+            let cur = buf.len().saturating_sub(ControlFrameHeader::WIRE_LEN);
+            if cur > MAX_CONTROL_FRAME_PAYLOAD as usize {
+                let len = u32::try_from(cur).unwrap_or(u32::MAX);
+                return Err(WireError::FrameTooLarge {
+                    len,
+                    max: MAX_CONTROL_FRAME_PAYLOAD,
+                });
+            }
+            Ok(())
+        };
         let msg_type = match self {
             Self::Ping => Self::MSG_PING,
             Self::Pong {
@@ -439,6 +450,7 @@ impl ControlMessage {
                     put_u64(&mut payload, item.log_index);
                     payload.extend_from_slice(&item.request.encode()?);
                     put_u64(&mut payload, item.next_epoch.0);
+                    check_frame_cap(&payload)?;
                 }
                 Self::MSG_POLL_PENDING_CREATES_REPLY
             }
@@ -576,6 +588,7 @@ impl ControlMessage {
                             payload.push(reason as u8);
                         }
                     }
+                    check_frame_cap(&payload)?;
                 }
                 Self::MSG_LIST_JOBS_REPLY
             }
@@ -594,6 +607,7 @@ impl ControlMessage {
                 put_u32(&mut payload, count);
                 for w in workers {
                     encode_worker_summary(&mut payload, w)?;
+                    check_frame_cap(&payload)?;
                 }
                 Self::MSG_LIST_WORKERS_REPLY
             }
@@ -606,31 +620,28 @@ impl ControlMessage {
                     payload.extend_from_slice(&r.job_id.to_le_bytes());
                     put_opt_blob_id(&mut payload, r.manifest_blob);
                     put_opt_blob_id(&mut payload, r.spec_blob);
+                    check_frame_cap(&payload)?;
                 }
                 Self::MSG_LIVE_JOB_ROOTS_REPLY
             }
         };
 
-        let payload_len = u32::try_from(payload.len()).map_err(|_| WireError::FrameTooLarge {
-            len: u32::MAX,
-            max: MAX_CONTROL_FRAME_PAYLOAD,
-        })?;
-        if payload_len > MAX_CONTROL_FRAME_PAYLOAD {
-            return Err(WireError::FrameTooLarge {
-                len: payload_len,
-                max: MAX_CONTROL_FRAME_PAYLOAD,
-            });
-        }
+        check_frame_cap(&payload)?;
+        let payload_len =
+            u32::try_from(payload.len() - ControlFrameHeader::WIRE_LEN).map_err(|_| {
+                WireError::FrameTooLarge {
+                    len: u32::MAX,
+                    max: MAX_CONTROL_FRAME_PAYLOAD,
+                }
+            })?;
         let header = ControlFrameHeader {
             version: CONTROL_PROTOCOL_VERSION,
             msg_type,
             payload_len,
             correlation_id,
         };
-        let mut frame = Vec::with_capacity(ControlFrameHeader::WIRE_LEN + payload.len());
-        frame.extend_from_slice(&header.encode());
-        frame.extend_from_slice(&payload);
-        Ok(frame)
+        payload[0..ControlFrameHeader::WIRE_LEN].copy_from_slice(&header.encode());
+        Ok(payload)
     }
 
     /// Decode a complete frame (`ControlFrameHeader` + payload) into `(header, message)`.
@@ -1084,9 +1095,17 @@ pub fn read_frame_after_magic<R: Read>(
             max: MAX_CONTROL_FRAME_PAYLOAD,
         });
     }
-    let mut payload = vec![0u8; header.payload_len as usize];
-    if !payload.is_empty() {
-        reader.read_exact(&mut payload)?;
+    let expected_len = header.payload_len as usize;
+    let mut payload = Vec::with_capacity(expected_len.min(64 * 1024));
+    if expected_len > 0 {
+        let mut limited = reader.take(u64::from(header.payload_len));
+        limited.read_to_end(&mut payload)?;
+        if payload.len() != expected_len {
+            return Err(RpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated control RPC frame payload",
+            )));
+        }
     }
     let msg = ControlMessage::decode_payload(header.msg_type, &payload)?;
     Ok((header, msg))

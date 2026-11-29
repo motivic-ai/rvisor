@@ -38,6 +38,21 @@ const IDLE_READ_POLL: Duration = Duration::from_millis(50);
 const ACTIVE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of pending creates returned in a single [`PendingCreatesBatch`].
+///
+/// Each encoded [`PendingCreate`] is 218 bytes, so 4,096 items serialize to
+/// ~893 KiB — safely below `MAX_CONTROL_FRAME_PAYLOAD` (16 MiB). When more
+/// pending items exist, `PendingCreatesBatch::log_index` is set to the last
+/// returned item's `log_index` so callers paginate through the backlog without
+/// skipping entries.
+pub const MAX_POLL_PENDING_BATCH: usize = 4096;
+
+/// Server-side upper bound on client-supplied `wait_ms` for long-poll RPCs
+/// (`PollPendingCreates` and `WaitReady`). Prevents dead peers from pinning
+/// handler threads indefinitely and prevents `u64::MAX` from overflowing
+/// `Instant::checked_add` into an unintended 0 ms poll.
+pub const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
+
 /// Ephemeral readiness or spawn failure report passed to [`SharedShardLog::report_ready`]
 /// and [`LogClient::report_ready`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -261,29 +276,33 @@ impl SharedShardLog {
 
     /// Long-poll for pending create/resume items committed with `log_index > after_log_index`.
     ///
-    /// Returns immediately if matching pending items already exist, otherwise
-    /// blocks on a condition variable for up to `wait_ms` milliseconds until a
-    /// new create/resume commits or shutdown is signaled.
+    /// Returns immediately if matching pending items already exist (capped at
+    /// [`MAX_POLL_PENDING_BATCH`] items with a pagination cursor in `log_index`),
+    /// otherwise blocks on a condition variable for up to
+    /// `wait_ms.min(MAX_LONG_POLL_WAIT_MS)` milliseconds until a new create/resume
+    /// commits or shutdown is signaled.
     pub fn poll_pending_creates(&self, after_log_index: u64, wait_ms: u64) -> PendingCreatesBatch {
         let mut guard = self.lock_state();
-        let deadline = if wait_ms == 0 {
+        let clamped_wait_ms = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        let deadline = if clamped_wait_ms == 0 {
             None
         } else {
-            Instant::now().checked_add(Duration::from_millis(wait_ms))
+            Instant::now().checked_add(Duration::from_millis(clamped_wait_ms))
         };
 
         loop {
-            let items = collect_pending_creates(&guard.log, after_log_index);
+            let (items, cursor) =
+                collect_pending_creates(&guard.log, after_log_index, MAX_POLL_PENDING_BATCH);
             if !items.is_empty() || guard.shutdown {
                 return PendingCreatesBatch {
-                    log_index: guard.log.log_index(),
+                    log_index: cursor,
                     leader_term: guard.log.leader_term(),
                     items,
                 };
             }
             let Some(dl) = deadline else {
                 return PendingCreatesBatch {
-                    log_index: guard.log.log_index(),
+                    log_index: cursor,
                     leader_term: guard.log.leader_term(),
                     items,
                 };
@@ -291,7 +310,7 @@ impl SharedShardLog {
             let now = Instant::now();
             if now >= dl {
                 return PendingCreatesBatch {
-                    log_index: guard.log.log_index(),
+                    log_index: cursor,
                     leader_term: guard.log.leader_term(),
                     items,
                 };
@@ -303,9 +322,10 @@ impl SharedShardLog {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard = next_guard;
             if wait_res.timed_out() {
-                let items = collect_pending_creates(&guard.log, after_log_index);
+                let (items, cursor) =
+                    collect_pending_creates(&guard.log, after_log_index, MAX_POLL_PENDING_BATCH);
                 return PendingCreatesBatch {
-                    log_index: guard.log.log_index(),
+                    log_index: cursor,
                     leader_term: guard.log.leader_term(),
                     items,
                 };
@@ -338,14 +358,15 @@ impl SharedShardLog {
         }
     }
 
-    /// Wait up to `wait_ms` milliseconds until `job_id` reports ready, reports
-    /// a spawn failure, or records a terminal exit.
+    /// Wait up to `wait_ms.min(MAX_LONG_POLL_WAIT_MS)` milliseconds until
+    /// `job_id` reports ready, reports a spawn failure, or records a terminal exit.
     pub fn wait_ready(&self, job_id: JobId, wait_ms: u64) -> JobReadyStatus {
         let mut guard = self.lock_state();
-        let deadline = if wait_ms == 0 {
+        let clamped_wait_ms = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        let deadline = if clamped_wait_ms == 0 {
             None
         } else {
-            Instant::now().checked_add(Duration::from_millis(wait_ms))
+            Instant::now().checked_add(Duration::from_millis(clamped_wait_ms))
         };
 
         loop {
@@ -597,7 +618,11 @@ impl SharedShardLog {
     }
 }
 
-fn collect_pending_creates(log: &ShardLog, after_log_index: u64) -> Vec<PendingCreate> {
+fn collect_pending_creates(
+    log: &ShardLog,
+    after_log_index: u64,
+    max_items: usize,
+) -> (Vec<PendingCreate>, u64) {
     let mut items = Vec::new();
     for entry in log.jobs() {
         if entry.state == JobState::Pending && entry.updated_log_index > after_log_index {
@@ -610,7 +635,13 @@ fn collect_pending_creates(log: &ShardLog, after_log_index: u64) -> Vec<PendingC
         }
     }
     items.sort_unstable_by_key(|item| (item.log_index, item.job_id));
-    items
+    if items.len() > max_items && max_items > 0 {
+        items.truncate(max_items);
+        let cursor = items.last().map_or(log.log_index(), |item| item.log_index);
+        (items, cursor)
+    } else {
+        (items, log.log_index())
+    }
 }
 
 fn effective_state_and_endpoint(
@@ -970,7 +1001,10 @@ impl LogClient {
         msg: &ControlMessage,
         wait_ms: u64,
     ) -> Result<ControlMessage, RpcError> {
-        let extended = self.timeout.saturating_add(Duration::from_millis(wait_ms));
+        let clamped_wait_ms = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        let extended = self
+            .timeout
+            .saturating_add(Duration::from_millis(clamped_wait_ms));
         self.stream.set_read_timeout(Some(extended))?;
         let res = self.round_trip(msg);
         let _ = self.stream.set_read_timeout(Some(self.timeout));
