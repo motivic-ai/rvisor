@@ -37,7 +37,8 @@ use rvisor_infra_edge::port_blocks::{
     AllocatorPortBlockLookup, PoolConfig, PoolId, PortBlockAllocator,
 };
 use rvisor_infra_edge::router::{
-    EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LookupResult, SandboxLocation,
+    DEFAULT_UDP_SOCKET_BUF_BYTES, EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory,
+    LookupResult, SandboxLocation, configure_udp_socket_buffers,
 };
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::ArchKind;
@@ -1590,6 +1591,11 @@ fn run_4layer_live_guest<P: Platform + 'static>(platform: Arc<P>, platform_label
 
     // 2. Spawn external peer UDP socket + live EdgeUdpNode (blocking RX + RVTN v2 HMAC-SHA256).
     let peer_udp = UdpSocket::bind("127.0.0.1:0").expect("bind internet peer udp");
+    let _ = configure_udp_socket_buffers(
+        &peer_udp,
+        DEFAULT_UDP_SOCKET_BUF_BYTES,
+        DEFAULT_UDP_SOCKET_BUF_BYTES,
+    );
     let peer_udp_addr = peer_udp.local_addr().expect("peer_udp local_addr");
 
     let edge_dir = Arc::new(InMemoryDirectory::new(1024, 64));
@@ -1758,14 +1764,7 @@ fn run_4layer_live_guest<P: Platform + 'static>(platform: Arc<P>, platform_label
         peer_ip,
         SandboxEpoch::INITIAL,
     );
-    let peer_stack = Arc::new(NetStack::new(
-        peer_ident,
-        4,
-        TcpConfig {
-            enable_delayed_ack: false,
-            ..Default::default()
-        },
-    ));
+    let peer_stack = Arc::new(NetStack::new(peer_ident, 4, TcpConfig::default()));
     let peer_listener = peer_stack.tcp_socket(AF_INET).expect("peer tcp_socket");
     peer_stack
         .tcp_bind(
