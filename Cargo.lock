@@ -272,6 +272,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-infra-data"
+version = "0.1.0"
+dependencies = [
+ "rvisor-lease",
+ "rvisor-protocol",
+]
+
+[[package]]
 name = "rvisor-infra-edge"
 version = "0.1.0"
 dependencies = [
@@ -429,6 +437,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-lease"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
 name = "rvisor-protocol"
 version = "0.1.0"
 
@@ -476,6 +491,15 @@ version = "0.1.0"
 dependencies = [
  "rvisor-kernel-core",
  "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-warden-data"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-data",
+ "rvisor-lease",
+ "rvisor-ring",
 ]
 
 [[package]]
@@ -533,6 +557,15 @@ dependencies = [
  "rvisor-warden-gpuio",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+]
+
+[[package]]
+name = "rvisor-worker-data"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-data",
+ "rvisor-lease",
+ "rvisor-ring",
 ]
 
 [[package]]
