@@ -65,3 +65,46 @@ Threads  |     Option B Nested (ns) |     Option A Single (ns) |      A/B
 === BENCH 5: WaitTable Notify (1 deferred Epoll entry) + Drain (1T) ===
 1T notify+drain: median 87.38 ns/op [85.95 .. 94.42] (11.44 M ops/s)
 ```
+
+
+## Native arm64 run (issue 252, commit `7e57eda`)
+
+Machine: Rented arm64 virtual machine, 4 vCPUs (Arm Neoverse-V1, one thread per core), 16 GiB, network block storage, Ubuntu 24.04, kernel 7.0 (cloud-vendor build), not in a container, `vm.unprivileged_userfaultfd=1`, THP `madvise`. Unprivileged user, clean checkout of `main` at `7e57eda`, `rustc 1.100.0`, nothing else running. Run by the orchestrator on request (issue 252).
+
+Command: `timeout 900 cargo bench -p rvisor-kernel-task --bench signal_lock`
+
+What it shows: at 4 threads on a shared `CLONE_SIGHAND` group, Option B (nested locks, the chosen design) is 2.76x-2.80x faster than Option A, and 1.47x on disjoint groups, consistent with x86-64. At 1 thread Option B costs 2.3x more than Option A on this core (about 250 ns vs 108 ns per delivery). The decision stands because signal delivery is not a single-thread hot path, but the single-thread cost of the nested path is worth trimming. Not measured: more than 4 cores.
+
+Raw output:
+
+```text
+   Compiling rvisor-kernel-task v0.1.0 (<checkout>/crates/rvisor-kernel-task)
+    Finished `bench` profile [optimized] target(s) in 7.98s
+     Running benches/signal_lock.rs (target/release/build/rvisor-kernel-task/a7d922cd56bc1aef/out/signal_lock-a7d922cd56bc1aef)
+rvisor-kernel-task R4/R6 Benchmarks
+Host OS/arch: linux / aarch64, available_parallelism=4
+Trials per config: 5 (reporting median [min..max] ns/op wall-time per total ops)
+
+=== BENCH 1: Lock-Free Syscall-Exit Signal Check (has_deliverable_signal, 0 pending) ===
+Threads  |  Median (ns)           [Min .. Max] |      M ops/s
+1        |         6.80 [    6.71 ..     6.88] |       147.11
+4        |         0.06 [    0.02 ..     3.31] |     15557.85
+
+=== BENCH 2: Shared CLONE_SIGHAND (100% delivery, 0% sigaction) ===
+Threads  |     Option B Nested (ns) |     Option A Single (ns) |      A/B
+1        |  252.9 [251.2..253.8] |  108.5 [108.5..109.5] |    0.43x
+4        |  138.0 [131.0..146.5] |  386.9 [384.5..389.3] |    2.80x
+
+=== BENCH 3: Shared CLONE_SIGHAND (99% delivery, 1% sigaction) ===
+Threads  |     Option B Nested (ns) |     Option A Single (ns) |      A/B
+1        |  245.3 [238.9..250.9] |  108.5 [107.1..109.0] |    0.44x
+4        |  135.9 [132.4..152.0] |  375.0 [361.3..383.4] |    2.76x
+
+=== BENCH 4: Disjoint ThreadGroups (independent SignalHandlers, 99% deliv / 1% sigaction) ===
+Threads  |     Option B Nested (ns) |     Option A Single (ns) |      A/B
+1        |  251.7 [238.2..257.3] |  108.9 [107.7..109.6] |    0.43x
+4        |   83.3 [ 63.1..119.2] |  122.3 [122.1..126.3] |    1.47x
+
+=== BENCH 5: WaitTable Notify (1 deferred Epoll entry) + Drain (1T) ===
+1T notify+drain: median 176.47 ns/op [174.04 .. 177.70] (5.67 M ops/s)
+```
