@@ -128,3 +128,59 @@ fn vdso_clock_stays_monotonic_across_snapshot_restore_and_clone() {
         );
     }
 }
+
+/// Wait for a `nap` guest to finish and return how long its `nanosleep` took on its clock.
+fn finish_nap(guard: &ConsoleGuard, mut sb: RunningSandbox) -> u64 {
+    let comp = sb.recv_completion_timeout(WAIT).expect("guest exits");
+    let out = guard.console.text();
+    assert_eq!(comp.result, Ok(TaskExit::GroupExited(0)), "{out:?}");
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("ok "))
+        .unwrap_or_else(|| panic!("no result line: {out:?}"));
+    field(line, "slept_ns")
+}
+
+#[test]
+fn relative_sleep_after_restore_and_clone_excludes_the_time_spent_dead() {
+    let guard = ConsoleGuard::install();
+    let elf = vdso_clock_elf();
+    let dir = TempDir::new("rvisor-vdso-nap");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("blob store"));
+    let in_bounds = |ns: u64| (100_000_000..1_100_000_000).contains(&ns);
+
+    guard.console.clear();
+    // The guest spins for 500 ms of guest time, then calls nanosleep(100 ms).
+    let mut orig = RunningSandbox::launch_native(boot(&elf, &["nap", "100"])).expect("launch");
+    wait_ready(&guard, &mut orig);
+    thread::sleep(Duration::from_millis(200));
+    let snap = orig
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(9, 1), HostArch::Arm64),
+        )
+        .expect("snapshot");
+    let slept = finish_nap(&guard, orig);
+    eprintln!("source: nanosleep(100 ms) took {slept} ns");
+    assert!(in_bounds(slept), "source slept {slept} ns");
+
+    thread::sleep(Duration::from_millis(1500));
+    for (opts_name, opts) in [
+        ("resume", RestoreOptions::resume(1)),
+        (
+            "clone",
+            RestoreOptions::clone_sandbox(1, JobId::new(9, 2), None),
+        ),
+    ] {
+        guard.console.clear();
+        let (restored, _) =
+            RunningSandbox::restore_native(&store, &snap.manifest_id, opts).expect("restore");
+        let slept = finish_nap(&guard, restored);
+        eprintln!("{opts_name}: nanosleep(100 ms) took {slept} ns");
+        assert!(
+            in_bounds(slept),
+            "{opts_name}: nanosleep(100 ms) took {slept} ns: its deadline is not on the rebased clock"
+        );
+    }
+}

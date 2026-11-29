@@ -46,7 +46,11 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             };
             match timespec_to_nanos(ts) {
                 Ok(0) => Some(Deadline::new(ClockId::Monotonic, 0)),
-                Ok(ns) => Some(ClockId::Monotonic.deadline_after(ns)),
+                Ok(ns) => Some(
+                    ctx.tasks
+                        .clock_rebase()
+                        .deadline_after(ClockId::Monotonic, ns),
+                ),
                 Err(err) => return err.into(),
             }
         }
