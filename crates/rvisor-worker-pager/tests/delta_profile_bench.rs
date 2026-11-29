@@ -756,7 +756,7 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
     };
 
     let tmp = TempDir::new("b3");
-    let mock_s3 = MockS3Server::start_with_bucket("bench", false).unwrap();
+    let mock_s3 = MockS3Server::start_with_bucket("fn", false).unwrap();
     let s3_setup = S3Store::with_transport(
         S3Config::new(
             mock_s3.endpoint(),
