@@ -317,11 +317,14 @@ pub trait RpcHandler: Send + Sync + 'static {
     /// `thread_local!`: every inline call and this hook run on the connection's own thread.
     ///
     /// A chunk is also cut, and the hook run, before a `PING(ACK)`, an oversize-frame
-    /// error, a streaming `OPEN` and a connection-closing protocol error, so nothing
-    /// overtakes the replies of the calls before it.
+    /// error, a streaming or non-inline `OPEN` and a connection-closing protocol error,
+    /// so nothing overtakes the replies of the calls before it.
     ///
     /// Returning `Err(e)` turns the chunk's `Ready` `FLAG_DURABLE` `Ok` replies into
     /// `Err(e)`. Parked calls are not touched: their responders belong to the handler.
+    ///
+    /// A `FLAG_DURABLE` unary call whose `OPEN` lacks `FLAG_HALF_CLOSE` is not inline: it
+    /// runs on its own thread, which calls this hook once after `handle_unary_into`.
     fn flush_durable_batch(&self) -> Result<(), RpcError> {
         Ok(())
     }
