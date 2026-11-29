@@ -47,8 +47,8 @@ use rvisor_infra_edge::packet::{
     build_ipv4_tcp_packet as edge_build_ipv4_tcp, build_ipv4_udp_packet as edge_build_ipv4_udp,
 };
 use rvisor_infra_edge::port_blocks::{
-    AllocatorError, PoolConfig, PoolId, PortBlockAllocator, PortBlockStateMachine,
-    ReplicatedAllocatorError, ReplicatedPortBlockGroup, SlotOwner,
+    AllocatorCommand, AllocatorError, PoolConfig, PoolId, PortBlockAllocator,
+    PortBlockStateMachine, ReplicatedAllocatorError, ReplicatedPortBlockGroup, SlotOwner,
 };
 use rvisor_infra_edge::proxy_tier::{
     AcmeChallengeLookup, AcmeHttp01Server, BalancingPolicy, ExposureMode, HashKeySource,
@@ -59,8 +59,10 @@ use rvisor_infra_edge::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LookupResult, SandboxLocation,
 };
 use rvisor_infra_edge::sni_proxy::{ProxyV2Header, build_tls_client_hello};
-use rvisor_infra_log::raft::{BoundRaftNode, ClusterConfig, NodeId, RaftConfig, WalDurability};
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_infra_log::raft::{
+    BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftError, WalDurability,
+};
+use rvisor_protocol::{JobId, PlacementEpoch, RequestId, TenantId};
 use rvisor_worker_switch::{
     AliasDirectory, DNS_TYPE_AAAA, DnsMessage, EgressBlock as SwitchEgressBlock, EgressPolicy,
     InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock,
@@ -298,19 +300,24 @@ impl PortBlockCluster {
         (addr, learner)
     }
 
+    /// Run `f` on the leader, retrying with the same request id: a proposal that timed out
+    /// or lost its leader may still commit, so a retry must not apply it twice.
     fn with_leader<T>(
         &self,
-        mut f: impl FnMut(&ReplicatedPortBlockGroup) -> Result<T, ReplicatedAllocatorError>,
+        mut f: impl FnMut(&ReplicatedPortBlockGroup, RequestId) -> Result<T, ReplicatedAllocatorError>,
     ) -> Result<T, AllocatorError> {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        let mut request_id: RequestId = [0; 16];
+        request_id[..8]
+            .copy_from_slice(&NEXT_REQUEST.fetch_add(1, Ordering::Relaxed).to_le_bytes());
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if let Some(leader) = self.wait_for_leader(Duration::from_secs(2), None) {
-                match f(&leader) {
+                match f(&leader, request_id) {
                     Ok(val) => return Ok(val),
                     Err(ReplicatedAllocatorError::Allocator(err)) => return Err(err),
                     Err(ReplicatedAllocatorError::Raft(
-                        rvisor_infra_log::raft::RaftError::NotLeader { .. }
-                        | rvisor_infra_log::raft::RaftError::Timeout,
+                        RaftError::NotLeader { .. } | RaftError::Timeout,
                     )) => {
                         thread::sleep(Duration::from_millis(10));
                         continue;
@@ -354,12 +361,14 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
 
     // 1. Add BOTH a SharedRegion pool and a TenantReserved(7) static egress IP pool via Raft.
     let shared_added = cluster
-        .with_leader(|l| l.add_pool(PoolId::shared_region(), &[shared_ip], region_id))
+        .with_leader(|l, rid| l.add_pool(rid, PoolId::shared_region(), &[shared_ip], region_id))
         .expect("add shared pool");
     assert_eq!(shared_added, 8);
 
     let t7_added = cluster
-        .with_leader(|l| l.add_pool(PoolId::tenant_reserved(7), &[tenant_7_ip], region_id))
+        .with_leader(|l, rid| {
+            l.add_pool(rid, PoolId::tenant_reserved(7), &[tenant_7_ip], region_id)
+        })
         .expect("add tenant 7 reserved pool");
     assert_eq!(t7_added, 8);
 
@@ -370,7 +379,7 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
 
     // Lease a 4-block chunk to Worker A at t = 1_000.
     let chunk = cluster
-        .with_leader(|l| l.allocate_chunk(WORKER_A, PoolId::shared_region(), 4, 1_000))
+        .with_leader(|l, rid| l.allocate_chunk(rid, WORKER_A, PoolId::shared_region(), 4, 1_000))
         .expect("lease chunk to Worker A");
     assert_eq!(chunk.len(), 4);
     let moved_block = chunk[1];
@@ -398,7 +407,7 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
 
     // S_move moves from Worker A -> Worker B at t = 2_000: detach moved_block into owning group!
     let detached = cluster
-        .with_leader(|l| l.detach_block(s_move, moved_block, WORKER_A, 2_000))
+        .with_leader(|l, rid| l.detach_block(rid, s_move, moved_block, WORKER_A, 2_000))
         .expect("detach moving sandbox block");
     assert_eq!(detached, moved_block);
 
@@ -422,8 +431,15 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
     let chunk_refs: Vec<(Ipv4Addr, u16)> =
         chunk.iter().map(|b| (b.public_ip, b.block_index)).collect();
     let evicted = cluster
-        .with_leader(|l| {
-            l.release_worker_chunk(WORKER_A, PoolId::shared_region(), &chunk_refs, true, 3_000)
+        .with_leader(|l, rid| {
+            l.release_worker_chunk(
+                rid,
+                WORKER_A,
+                PoolId::shared_region(),
+                &chunk_refs,
+                true,
+                3_000,
+            )
         })
         .expect("evict Worker A chunk");
     assert_eq!(
@@ -444,14 +460,15 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
     for seq in 100..104u64 {
         let jid = JobId::new(1, seq);
         let b = cluster
-            .with_leader(|l| l.assign_placement(jid, PoolId::shared_region(), 3_500))
+            .with_leader(|l, rid| l.assign_placement(rid, jid, PoolId::shared_region(), 3_500))
             .expect("allocate remaining shared free block");
         assert_ne!(b.block_index, moved_block.block_index);
         assert!(!evicted.iter().any(|q| q.block_index == b.block_index));
         shared_fillers.push((jid, b));
     }
     assert_eq!(
-        cluster.with_leader(|l| l.assign_placement(
+        cluster.with_leader(|l, rid| l.assign_placement(
+            rid,
             JobId::new(1, 199),
             PoolId::shared_region(),
             3_501
@@ -465,13 +482,13 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
     let s_t7_b = JobId::new(2, 2); // on Worker B
 
     let t7_b_a = cluster
-        .with_leader(|l| l.assign_placement(s_t7_a, PoolId::tenant_reserved(7), 4_000))
+        .with_leader(|l, rid| l.assign_placement(rid, s_t7_a, PoolId::tenant_reserved(7), 4_000))
         .expect("tenant 7 block on Worker A");
     let t7_b_b1 = cluster
-        .with_leader(|l| l.assign_placement(s_t7_b, PoolId::tenant_reserved(7), 4_001))
+        .with_leader(|l, rid| l.assign_placement(rid, s_t7_b, PoolId::tenant_reserved(7), 4_001))
         .expect("tenant 7 block on Worker B");
     let t7_b_b2 = cluster
-        .with_leader(|l| l.grow_block(s_t7_b, PoolId::tenant_reserved(7), 4_002))
+        .with_leader(|l, rid| l.grow_block(rid, s_t7_b, PoolId::tenant_reserved(7), 4_002))
         .expect("tenant 7 growth block for s_t7_b");
 
     assert_eq!(t7_b_a.public_ip, tenant_7_ip);
@@ -482,15 +499,15 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
 
     // Release s_t7_a with was_used = true at t = 5_000 -> enters 60s TIME_WAIT quarantine (expires 65_000).
     let rel_t7_a = cluster
-        .with_leader(|l| l.release_sandbox(s_t7_a, true, 5_000))
+        .with_leader(|l, rid| l.release_sandbox(rid, s_t7_a, true, 5_000))
         .expect("release s_t7_a into quarantine");
     assert_eq!(rel_t7_a, vec![t7_b_a]);
 
     // Exhaust the remaining 5 free blocks of Tenant(7) so ONLY t7_b_a's quarantined block remains.
     for seq in 200..205u64 {
         let b = cluster
-            .with_leader(|l| {
-                l.assign_placement(JobId::new(2, seq), PoolId::tenant_reserved(7), 5_100)
+            .with_leader(|l, rid| {
+                l.assign_placement(rid, JobId::new(2, seq), PoolId::tenant_reserved(7), 5_100)
             })
             .expect("fill remaining tenant 7 free block");
         assert_ne!(b.block_index, t7_b_a.block_index);
@@ -545,7 +562,8 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
 
     // Quarantined block t7_b_a MUST NOT be assignable at t = 64_999 (1 ms before expiry)!
     assert_eq!(
-        cluster.with_leader(|l| l.assign_placement(
+        cluster.with_leader(|l, rid| l.assign_placement(
+            rid,
             JobId::new(2, 999),
             PoolId::tenant_reserved(7),
             64_999
@@ -556,7 +574,7 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
     // advance_time(64_999) reclaims Worker A's 3 expired chunk blocks (expired at 63_000 ->
     // proves zero stranding of evicted worker chunks!) while keeping t7_b_a quarantined!
     let reaped_at_64999 = cluster
-        .with_leader(|l| l.advance_time(64_999))
+        .with_leader(|l, rid| l.advance_time(rid, 64_999))
         .expect("advance_time 64_999");
     assert_eq!(reaped_at_64999, 3);
     let shared_stats = new_leader.pool_stats(PoolId::Shared).unwrap();
@@ -567,13 +585,13 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
 
     // At t = 65_000, t7_b_a's quarantine expires cleanly!
     let reaped_at_65000 = cluster
-        .with_leader(|l| l.advance_time(65_000))
+        .with_leader(|l, rid| l.advance_time(rid, 65_000))
         .expect("advance_time 65_000");
     assert_eq!(reaped_at_65000, 1);
 
     let s_t7_c = JobId::new(2, 99);
     let reused_t7 = cluster
-        .with_leader(|l| l.assign_placement(s_t7_c, PoolId::tenant_reserved(7), 65_000))
+        .with_leader(|l, rid| l.assign_placement(rid, s_t7_c, PoolId::tenant_reserved(7), 65_000))
         .expect("assign after quarantine expiry");
     assert_eq!(
         reused_t7.block_index, t7_b_a.block_index,
@@ -584,7 +602,7 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
     // BOTH active assignments AND active quarantines survive compaction & restore!
     let (filler_jid, filler_block) = shared_fillers[0];
     let filler_rel = cluster
-        .with_leader(|l| l.release_sandbox(filler_jid, true, 66_000))
+        .with_leader(|l, rid| l.release_sandbox(rid, filler_jid, true, 66_000))
         .expect("quarantine filler_jid");
     assert_eq!(filler_rel, vec![filler_block]);
 
@@ -859,6 +877,67 @@ fn replicated_port_block_raft_failover_move_eviction_tenant_reserved_and_spoof_d
     assert_eq!(rx_t7.len(), 1);
     assert_eq!(rx_t7[0].payload, t7_ret);
     assert_eq!(edge.metrics().egress_returns_routed, 2);
+}
+
+#[test]
+fn replicated_port_block_retry_after_timeout_applies_once() {
+    let cluster = PortBlockCluster::start_3node(
+        "t10-retry",
+        PoolConfig {
+            port_start: 1024,
+            port_end: 1536,
+            block_size: 64,
+            quarantine_ms: 60_000,
+        },
+        WalDurability::Fdatasync,
+    );
+    let ip = Ipv4Addr::new(198, 51, 100, 10);
+    let worker = 101;
+    cluster
+        .with_leader(|l, rid| l.add_pool(rid, PoolId::shared_region(), &[ip], 1))
+        .expect("add shared pool");
+
+    // Give up on the proposal before it can commit, as a caller under load would.
+    let request_id: RequestId = [0xC5; 16];
+    let cmd = AllocatorCommand::AllocateChunk {
+        worker_id: worker,
+        pool: PoolId::Shared,
+        chunk_size: 4,
+    };
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let first = leader.node().propose_with_timeout(
+        cmd.encode_request(1_000, request_id).unwrap(),
+        None,
+        Duration::ZERO,
+    );
+    assert!(
+        matches!(first, Err(RaftError::Timeout) | Ok(_)),
+        "unexpected propose result {first:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while leader.worker_chunk_blocks(worker).len() < 4 {
+        assert!(
+            Instant::now() < deadline,
+            "timed-out proposal never committed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let committed = leader.worker_chunk_blocks(worker);
+
+    // The retry carries the same request id and gets the original chunk back.
+    let retried = cluster
+        .with_leader(|l, _| l.allocate_chunk(request_id, worker, PoolId::Shared, 4, 1_000))
+        .expect("retry allocate_chunk");
+    let mut retried_sorted = retried.clone();
+    retried_sorted.sort_by_key(|b| b.block_index);
+    let mut committed_sorted = committed;
+    committed_sorted.sort_by_key(|b| b.block_index);
+    assert_eq!(retried_sorted, committed_sorted);
+    let stats = leader.pool_stats(PoolId::Shared).unwrap();
+    assert_eq!(stats.leased_chunk_blocks, 4, "the chunk was leased twice");
+    assert_eq!(stats.free_blocks, 4);
 }
 
 // ===========================================================================
@@ -2025,20 +2104,20 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         Some("invalid_signing_payload")
     );
 
-    // Valid token + valid RFC 8446 prefix on standalone `rvisor-infra-api` binary (which has no
-    // built-in KMS/HSM signer plugin attached in main.rs) MUST fail closed with `503 signer_not_configured`.
-    let live_sign_503 = raw_http_request(
+    // Valid token + valid RFC 8446 prefix: the standalone binary signs in-process with `ring`.
+    let live_sign_200 = raw_http_request(
         api_addr,
         "POST",
         "/v1/internal/ingress/sign",
         &[("Authorization", signer_auth.as_str())],
         &valid_sign_body,
     );
-    assert_eq!(live_sign_503.status, 503, "body={}", live_sign_503.body);
-    assert_eq!(
-        extract_json_str(&live_sign_503.body, "error").as_deref(),
-        Some("signer_not_configured")
-    );
+    assert_eq!(live_sign_200.status, 200, "body={}", live_sign_200.body);
+    let live_sig = base64_decode(&extract_json_str(&live_sign_200.body, "signature_b64").unwrap())
+        .expect("signature_b64");
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &p256_pub_bytes)
+        .verify(&valid_sha256_payload, &live_sig)
+        .expect("in-process API signature MUST verify");
 
     // 5c. End-to-End Real Cryptographic TLS 1.3 `CertificateVerify` Signing via
     //     `AsyncRemoteSignerPool` + `HttpRemoteSignBackend` + Live Key Fetch from `rvisor-infra-api`

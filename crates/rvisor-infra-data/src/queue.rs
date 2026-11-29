@@ -409,7 +409,7 @@ impl QueueObject {
     /// `single_reader == true || auto_ack == true`, and encode directly into `out`.
     ///
     /// Resolves any spilled blobs BEFORE popping or claiming entries so a blob read error never
-    /// loses messages.
+    /// loses messages. Returns the delivery IDs left in flight (none on the fast path).
     #[allow(clippy::too_many_arguments)]
     pub fn get_into_writer(
         &self,
@@ -438,7 +438,7 @@ impl QueueObject {
         };
 
         loop {
-            let mut delivered_seqs = Vec::new();
+            let mut delivery_ids = Vec::new();
             let peeked_spilled: Option<(bool, Vec<(u64, StoredValue)>)>;
 
             {
@@ -485,7 +485,7 @@ impl QueueObject {
 
                 if g.ready.is_empty() {
                     out.write_u32(0);
-                    return Ok(delivered_seqs);
+                    return Ok(delivery_ids);
                 }
 
                 let mut wire_bytes = 4usize;
@@ -518,7 +518,6 @@ impl QueueObject {
                         for _ in 0..count {
                             let item = g.ready.pop_front().unwrap();
                             g.total_acked += 1;
-                            delivered_seqs.push(item.seq);
                             out.write_u64(0);
                             out.write_u64(item.seq);
                             out.write_u32(item.attempts + 1);
@@ -526,7 +525,7 @@ impl QueueObject {
                                 out.write_bytes(slice);
                             }
                         }
-                        return Ok(delivered_seqs);
+                        return Ok(delivery_ids);
                     }
 
                     let now_ms = clock.now_ms();
@@ -545,7 +544,7 @@ impl QueueObject {
                         g.next_delivery_id += 1;
                         let seq = item.seq;
                         let attempts = item.attempts;
-                        delivered_seqs.push(seq);
+                        delivery_ids.push(did);
                         out.write_u64(did);
                         out.write_u64(seq);
                         out.write_u32(attempts);
@@ -563,7 +562,7 @@ impl QueueObject {
                             },
                         );
                     }
-                    return Ok(delivered_seqs);
+                    return Ok(delivery_ids);
                 }
 
                 // Spilled path: peek without popping or claiming so a blob read error never loses
@@ -614,14 +613,13 @@ impl QueueObject {
                         let bytes = resolved_map.remove(&seq).unwrap();
                         if fast_path {
                             g.total_acked += 1;
-                            delivered_seqs.push(seq);
                             claimed.push((0, seq, item.attempts + 1, bytes));
                         } else {
                             item.attempts += 1;
                             let did = g.next_delivery_id;
                             g.next_delivery_id += 1;
                             let attempts = item.attempts;
-                            delivered_seqs.push(seq);
+                            delivery_ids.push(did);
                             g.expirations.insert((expires_at_ms, did), ());
                             g.in_flight.insert(
                                 did,
@@ -649,7 +647,7 @@ impl QueueObject {
                     out.write_u32(attempts);
                     out.write_bytes(&bytes);
                 }
-                return Ok(delivered_seqs);
+                return Ok(delivery_ids);
             }
         }
     }
