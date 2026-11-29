@@ -2104,20 +2104,20 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         Some("invalid_signing_payload")
     );
 
-    // Valid token + valid RFC 8446 prefix on standalone `rvisor-infra-api` binary (which has no
-    // built-in KMS/HSM signer plugin attached in main.rs) MUST fail closed with `503 signer_not_configured`.
-    let live_sign_503 = raw_http_request(
+    // Valid token + valid RFC 8446 prefix: the standalone binary signs in-process with `ring`.
+    let live_sign_200 = raw_http_request(
         api_addr,
         "POST",
         "/v1/internal/ingress/sign",
         &[("Authorization", signer_auth.as_str())],
         &valid_sign_body,
     );
-    assert_eq!(live_sign_503.status, 503, "body={}", live_sign_503.body);
-    assert_eq!(
-        extract_json_str(&live_sign_503.body, "error").as_deref(),
-        Some("signer_not_configured")
-    );
+    assert_eq!(live_sign_200.status, 200, "body={}", live_sign_200.body);
+    let live_sig = base64_decode(&extract_json_str(&live_sign_200.body, "signature_b64").unwrap())
+        .expect("signature_b64");
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &p256_pub_bytes)
+        .verify(&valid_sha256_payload, &live_sig)
+        .expect("in-process API signature MUST verify");
 
     // 5c. End-to-End Real Cryptographic TLS 1.3 `CertificateVerify` Signing via
     //     `AsyncRemoteSignerPool` + `HttpRemoteSignBackend` + Live Key Fetch from `rvisor-infra-api`
