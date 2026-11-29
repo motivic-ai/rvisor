@@ -490,8 +490,18 @@ impl ManifestRegistry {
     /// Reserve `ids` for `ttl_ms` milliseconds so concurrent GC sweeps will not delete them
     /// before a manifest referencing them commits.
     ///
-    /// Acquires per-blob stripe locks in ascending index order so reservation creation is
-    /// strictly serialized against [`Self::delete_if_unreserved`] for the same `BlobId`.
+    /// # Reservation Invariant
+    /// - **Coverage:** Pins each `BlobId` in `ids` against deletion during GC sweep (via both
+    ///   `MarkResult::marked` and [`Self::delete_if_unreserved_for_mark`]). A reservation is a
+    ///   pre-upload / pre-commit deletion pin rather than a committed root, so callers may
+    ///   (and on unversioned stores must) reserve *before* calling `store.head` / `store.put`.
+    /// - **Lifetime:** Acquires per-blob stripe locks in ascending index order so reservation
+    ///   creation is mutually exclusive with [`Self::delete_if_unreserved`] and
+    ///   [`Self::delete_if_unreserved_for_mark`] for the same `BlobId`. Protection holds from
+    ///   before this method returns until either [`Self::release_reservation`] is called (which
+    ///   extends protection through any already-active [`MarkLease`] epochs) or
+    ///   `clock.now_unix_ms() >= expires_unix_ms`. Callers must complete root publication before
+    ///   `expires_unix_ms - clock_slack_ms`, or re-reserve and re-check `store.head` first.
     pub fn reserve_blobs(
         &self,
         ids: &[BlobId],

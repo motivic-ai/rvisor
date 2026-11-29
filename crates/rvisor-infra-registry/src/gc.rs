@@ -14,6 +14,15 @@ use crate::roots::{LiveRootSource, VolumeRootSource};
 ///
 /// Enforces the dedupe-vs-GC safety invariant (`A:F12`):
 /// `grace_period_g_ms > freshness_window_f_ms + max_commit_time_ms + clock_slack_ms`.
+///
+/// # Clock and Stall Assumptions
+/// - `clock_slack_ms` bounds the maximum difference between store write timestamps
+///   (`BlobMeta::last_written_unix_ms`, including filesystem `mtime` quantization) and the
+///   collector's [`Clock::now_unix_ms`] captured as `mark_start_ms` before root enumeration.
+/// - `max_commit_time_ms` bounds the maximum stall between an uploader's blob write or
+///   freshness-checked existence lookup (at most `freshness_window_f_ms` old) and durable
+///   publication of the referencing root. An uploader that stalls longer than
+///   `max_commit_time_ms` must revalidate or rewrite before committing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GcConfig {
     /// Maximum age `F` (ms) an existence-cache entry or store `head` result may be trusted
