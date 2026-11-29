@@ -26,6 +26,7 @@ use rvisor_warden_control::{
 
 use crate::console::{self, Console};
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
+use crate::net;
 use crate::pool::PrestartedWarden;
 use crate::stage_trace;
 use crate::wire::{FrameRead, FrameWriter, WardenFrameReader, write_warden_frame_with_version};
@@ -851,6 +852,10 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             .arg(&spec.blob_dir)
             .arg("--exit-journal")
             .arg(&spec.exit_journal_path)
+            .args(net::warden_nic_args(
+                job_net(&shared, &spec).is_some(),
+                &spec.socket_path,
+            ))
             .stdin(console::warden_stdin(shared.consoles()))
             .stdout(console::warden_stdout(
                 shared.consoles(),
@@ -913,6 +918,18 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             "lease fence expired before StartColdBoot".into(),
         );
         return;
+    }
+    if let Some(net) = job_net(&shared, &spec) {
+        let lease = spec
+            .lease_fence_deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_millis(effective_lease_ms));
+        let nic_socket = net::nic_socket_path(&spec.socket_path);
+        stage_trace::emit("nic_attach", spec.item.job_id);
+        if let Err(msg) = net.attach(spec.item.job_id, spec.item.epoch, lease, &nic_socket) {
+            fail_startup(&shared, &spec, Some(child), -1, msg);
+            return;
+        }
+        stage_trace::emit("nic_attached", spec.item.job_id);
     }
 
     let start_msg = match spec.item.source {
@@ -1146,6 +1163,11 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         reader,
         spec.control,
     );
+}
+
+/// The worker's switch, for a job that gets a NIC: every warden job, no bare job.
+fn job_net<'a>(shared: &'a WorkerShared, spec: &FreshLaunchSpec) -> Option<&'a net::WorkerNet> {
+    shared.net().filter(|_| spec.bare_job_dir.is_none())
 }
 
 fn connect_warden_socket(

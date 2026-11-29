@@ -43,6 +43,8 @@ pub struct WardenPoolConfig {
     pub socket_dir: PathBuf,
     /// Forward pooled warden stdout (guest console) to the worker's stdout.
     pub inherit_stdout: bool,
+    /// Start pooled wardens with `--nic-socket`, so a job's NIC can be handed over at start.
+    pub nic_socket: bool,
 }
 
 /// One pre-started idle warden already bound and connected on its control socket.
@@ -100,6 +102,7 @@ impl PrestartedWarden {
         }
         if !self.socket_path.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.socket_path);
+            let _ = fs::remove_file(crate::net::nic_socket_path(&self.socket_path));
         }
         if !self.exit_journal_path.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.exit_journal_path);
@@ -166,6 +169,7 @@ impl WardenPool {
                 blob_dir: PathBuf::new(),
                 socket_dir: PathBuf::new(),
                 inherit_stdout: false,
+                nic_socket: false,
             },
             consoles: None,
             incarnation_nonce: 0,
@@ -443,6 +447,10 @@ fn launch_idle_warden(shared: &PoolShared) -> io::Result<Option<PrestartedWarden
         .arg(&shared.config.blob_dir)
         .arg("--exit-journal")
         .arg(&exit_journal_path)
+        .args(crate::net::warden_nic_args(
+            shared.config.nic_socket,
+            &socket_path,
+        ))
         .stdin(console::warden_stdin(shared.consoles.as_ref()))
         .stdout(console::warden_stdout(
             shared.consoles.as_ref(),
