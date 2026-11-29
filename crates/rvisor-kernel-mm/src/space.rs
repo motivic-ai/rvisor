@@ -3,14 +3,14 @@
 //! Columnar address-space manager (`MmManager<P>`), mapping syscalls, page-fault
 //! resolution, copy-on-write fork, and virtual-address guest copy.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, MAP_STACK,
 };
 use rvisor_kernel_arch::AddressSpaceLayout;
-use rvisor_kernel_core::kind::{AddressSpace, Mapping};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, Mapping};
 use rvisor_kernel_core::{Access, GuestRange, LockLevel, Platform, Prot};
 use rvisor_kernel_frames::{ExtentPool, ExtentSlice, GuestAccessError, PAGE_SIZE};
 use rvisor_kernel_table::{
@@ -21,17 +21,18 @@ use rvisor_kernel_table::{
 
 use crate::active::{ActiveRun, ActiveState};
 use crate::error::{FaultError, FaultResolution, MmError};
+use crate::file_content::{FileContentSlot, RmapEntry, valid_file_pages};
 use crate::platform_ops::PlatformOps;
 use crate::trampoline::{TrampolineConfig, resolve_and_validate_trampoline};
 use crate::types::{
-    AddressSpaceActiveMeta, AddressSpaceMappingMeta, MappingFlags, MappingKind, MappingRow,
-    VmaInfo, align_down, align_up, prot_from_abi,
+    AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, MappingFlags, MappingKind,
+    MappingRow, VmaInfo, align_down, align_up, prot_from_abi,
 };
 use crate::vma::{VmaEntry, VmaIndex, validate_and_align_len, validate_user_range};
 
-const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
-const ZERO_PAGE: [u8; PAGE_SIZE] = [0u8; PAGE_SIZE];
-const MAX_COW_BATCH_PAGES: u32 = 64;
+pub(crate) const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+pub(crate) const ZERO_PAGE: [u8; PAGE_SIZE] = [0u8; PAGE_SIZE];
+pub(crate) const MAX_COW_BATCH_PAGES: u32 = 64;
 
 /// Configuration for creating an [`MmManager`].
 #[derive(Clone, Debug)]
@@ -40,6 +41,8 @@ pub struct MmConfig {
     pub as_table_config: TableConfig,
     /// Table configuration for `Table<Mapping>`.
     pub mapping_table_config: TableConfig,
+    /// Table configuration for `Table<FileContent>`.
+    pub file_content_table_config: TableConfig,
     /// Signal-return trampoline byte source.
     pub trampoline: TrampolineConfig,
 }
@@ -49,6 +52,7 @@ impl Default for MmConfig {
         Self {
             as_table_config: TableConfig::small(),
             mapping_table_config: TableConfig::default(),
+            file_content_table_config: TableConfig::default(),
             trampoline: TrampolineConfig::DefaultForArch,
         }
     }
@@ -60,38 +64,44 @@ impl Default for MmConfig {
 /// - `vma_index` is accessed ONLY while holding `AddressSpace`'s `mapping_lock` (Level 40).
 /// - `active` is accessed ONLY while holding `AddressSpace`'s `active_lock` (Level 100).
 /// - Neither inner `RwLock` is ever held across external `Platform::*` or `ExtentPool::*` calls.
-struct SpaceSlot<P: Platform> {
-    generation: u32,
-    platform_space: Arc<P::AddressSpace>,
-    vma_index: RwLock<VmaIndex>,
-    active: RwLock<ActiveState>,
+pub(crate) struct SpaceSlot<P: Platform> {
+    pub(crate) generation: u32,
+    pub(crate) platform_space: Arc<P::AddressSpace>,
+    pub(crate) vma_index: RwLock<VmaIndex>,
+    pub(crate) active: RwLock<ActiveState>,
 }
 
-/// Manager owning the columnar `AddressSpace` and `Mapping` tables, shared
-/// signal-return trampoline extent, `ExtentPool`, and `Platform` boundary.
+/// Manager owning the columnar `AddressSpace`, `Mapping`, and `FileContent` tables,
+/// shared signal-return trampoline extent, `ExtentPool`, and `Platform` boundary.
 pub struct MmManager<P: Platform> {
-    quiescence: Arc<QuiescenceDomain>,
-    table_set_id: TableSetId,
+    pub(crate) quiescence: Arc<QuiescenceDomain>,
+    pub(crate) table_set_id: TableSetId,
 
-    as_table: Table<AddressSpace>,
-    mapping_lock: LockColumn<AddressSpace>,
-    active_lock: LockColumn<AddressSpace>,
-    refcount: AtomicColumn<AddressSpace, AtomicU32>,
-    mapping_meta: GuardedColumn<AddressSpace, AddressSpaceMappingMeta>,
-    active_meta: GuardedColumn<AddressSpace, AddressSpaceActiveMeta>,
+    pub(crate) as_table: Table<AddressSpace>,
+    pub(crate) mapping_lock: LockColumn<AddressSpace>,
+    pub(crate) active_lock: LockColumn<AddressSpace>,
+    pub(crate) refcount: AtomicColumn<AddressSpace, AtomicU32>,
+    pub(crate) mapping_meta: GuardedColumn<AddressSpace, AddressSpaceMappingMeta>,
+    pub(crate) active_meta: GuardedColumn<AddressSpace, AddressSpaceActiveMeta>,
 
-    mapping_table: Table<Mapping>,
-    mapping_owner: OwnerColumn<Mapping, AddressSpace>,
-    mapping_links: ContainerGuardedColumn<AddressSpace, Mapping, ListLinks<Mapping>>,
-    mapping_row: ContainerGuardedColumn<AddressSpace, Mapping, MappingRow>,
+    pub(crate) mapping_table: Table<Mapping>,
+    pub(crate) mapping_owner: OwnerColumn<Mapping, AddressSpace>,
+    pub(crate) mapping_links: ContainerGuardedColumn<AddressSpace, Mapping, ListLinks<Mapping>>,
+    pub(crate) mapping_row: ContainerGuardedColumn<AddressSpace, Mapping, MappingRow>,
 
-    slots: RwLock<Vec<Option<Arc<SpaceSlot<P>>>>>,
+    pub(crate) fc_table: Table<FileContent>,
+    pub(crate) fc_lock: LockColumn<FileContent>,
+    pub(crate) fc_size: AtomicColumn<FileContent, AtomicU64>,
+    pub(crate) fc_meta: GuardedColumn<FileContent, FileContentMeta>,
 
-    pool: Arc<ExtentPool>,
-    platform: PlatformOps<P>,
-    layout: AddressSpaceLayout,
-    trampoline_bytes: Vec<u8>,
-    trampoline_slice: ExtentSlice,
+    pub(crate) slots: RwLock<Vec<Option<Arc<SpaceSlot<P>>>>>,
+    pub(crate) fc_slots: RwLock<Vec<Option<Arc<FileContentSlot>>>>,
+
+    pub(crate) pool: Arc<ExtentPool>,
+    pub(crate) platform: PlatformOps<P>,
+    pub(crate) layout: AddressSpaceLayout,
+    pub(crate) trampoline_bytes: Vec<u8>,
+    pub(crate) trampoline_slice: ExtentSlice,
 }
 
 impl<P: Platform> MmManager<P> {
@@ -190,6 +200,29 @@ impl<P: Platform> MmManager<P> {
             }
         };
 
+        let fc_table = table_set.create_table::<FileContent>(config.file_content_table_config);
+        let fc_lock = match fc_table.add_padded_lock_column(LockLevel::FileContent) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+        let fc_size = match fc_table.add_atomic_column::<AtomicU64>() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+        let fc_meta = match fc_table.add_guarded_column::<FileContentMeta>(fc_lock.domain()) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = pool.release_range(trampoline_slice);
+                return Err(MmError::from(e));
+            }
+        };
+
         Ok(Self {
             quiescence: Arc::clone(table_set.quiescence()),
             table_set_id: table_set.id(),
@@ -203,7 +236,12 @@ impl<P: Platform> MmManager<P> {
             mapping_owner,
             mapping_links,
             mapping_row,
+            fc_table,
+            fc_lock,
+            fc_size,
+            fc_meta,
             slots: RwLock::new(Vec::new()),
+            fc_slots: RwLock::new(Vec::new()),
             pool,
             platform: platform_ops,
             layout,
@@ -262,6 +300,16 @@ impl<P: Platform> MmManager<P> {
     #[inline]
     pub fn active_lock(&self) -> &LockColumn<AddressSpace> {
         &self.active_lock
+    }
+
+    #[inline]
+    pub fn file_content_table(&self) -> &Table<FileContent> {
+        &self.fc_table
+    }
+
+    #[inline]
+    pub fn file_content_lock(&self) -> &LockColumn<FileContent> {
+        &self.fc_lock
     }
 
     #[inline]
@@ -461,6 +509,14 @@ impl<P: Platform> MmManager<P> {
             };
             let mut head = map_w.read(&self.mapping_meta).mappings;
             for entry in entries {
+                if entry.is_file_backed() {
+                    self.rmap_remove_under_mapping_lock(
+                        entry.file_content,
+                        entry.file_offset / PAGE_SIZE_U64,
+                        as_handle,
+                        entry.handle,
+                    );
+                }
                 head.remove_container(
                     &mut map_w,
                     &self.mapping_owner,
@@ -663,7 +719,14 @@ impl<P: Platform> MmManager<P> {
 
         // Case 3: Shrinking the break — unmap [new_mapped_end, old_mapped_end).
         if self
-            .unmap_vmas_locked(thread, &mut map_w, &slot, new_mapped_end, old_mapped_end)
+            .unmap_vmas_locked(
+                thread,
+                as_handle,
+                &mut map_w,
+                &slot,
+                new_mapped_end,
+                old_mapped_end,
+            )
             .is_err()
         {
             return Ok(brk_current);
@@ -774,7 +837,7 @@ impl<P: Platform> MmManager<P> {
                 .expect("mapping_lock guarantees exclusivity")
                 .overlaps_any(start, end);
             if had_overlap {
-                self.unmap_vmas_locked(thread, &mut map_w, &slot, start, end)?;
+                self.unmap_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end)?;
             }
             self.insert_vma_locked(
                 thread,
@@ -889,7 +952,7 @@ impl<P: Platform> MmManager<P> {
             .write(&self.as_table, as_handle)
             .ok_or(MmError::InvalidAddressSpace)?;
 
-        let changed = self.unmap_vmas_locked(thread, &mut map_w, &slot, start, end)?;
+        let changed = self.unmap_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end)?;
         if !changed {
             return Ok(());
         }
@@ -940,7 +1003,7 @@ impl<P: Platform> MmManager<P> {
             .write(&self.as_table, as_handle)
             .ok_or(MmError::InvalidAddressSpace)?;
 
-        self.protect_vmas_locked(thread, &mut map_w, &slot, start, end, new_prot)?;
+        self.protect_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end, new_prot)?;
         map_w.write(&self.mapping_meta).mapping_seq =
             map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
 
@@ -963,7 +1026,7 @@ impl<P: Platform> MmManager<P> {
             for i in range.clone() {
                 let run = active.runs()[i];
                 if let Some(cur_inst) = run.installed_prot {
-                    let safe_prot = self.safe_installed_prot(new_prot, run.flags, run.slice);
+                    let safe_prot = self.safe_mprotect_installed_prot(new_prot, cur_inst, run);
                     if safe_prot != cur_inst {
                         ops.push((i, run.guest_range(), safe_prot));
                     }
@@ -1293,7 +1356,9 @@ impl<P: Platform> MmManager<P> {
                 for &e in idx.entries() {
                     if !e.flags.is_immutable() {
                         user_vmas.push(e);
-                        if e.flags.is_shared() {
+                        // Only anonymous MAP_SHARED VMAs need eager zero-frame materialization;
+                        // file-backed MAP_SHARED VMAs share backing directly through FileContent.
+                        if e.flags.is_shared() && !e.is_file_backed() {
                             shared_vmas.push(e);
                         }
                     }
@@ -1356,14 +1421,22 @@ impl<P: Platform> MmManager<P> {
         let mut protect_ops: Vec<(GuestRange, Prot)> = Vec::new();
 
         for run in &parent_user_runs {
+            // File-backed MAP_SHARED runs and clean (unmodified) MAP_PRIVATE file runs are
+            // faulted lazily by the child directly from `FileContent`; only anonymous runs
+            // and already-CoW-broken `MAP_PRIVATE` file runs are shared via `ActiveState`.
+            if run.file_content.is_valid() && !run.is_cow_private {
+                continue;
+            }
             match self.pool.share_range(run.slice) {
                 Ok(shared_slice) => {
-                    child_runs.push(ActiveRun::new(
+                    child_runs.push(ActiveRun::new_file(
                         run.start_va,
                         shared_slice,
                         run.vma_prot,
                         None,
                         run.flags,
+                        run.file_content,
+                        run.is_cow_private,
                     ));
                     if run.flags.is_private()
                         && let Some(cur_prot) = run.installed_prot
@@ -1409,6 +1482,7 @@ impl<P: Platform> MmManager<P> {
             for run in active.runs_mut() {
                 if !run.flags.is_immutable()
                     && run.flags.is_private()
+                    && (!run.file_content.is_valid() || run.is_cow_private)
                     && let Some(cur_prot) = run.installed_prot
                     && cur_prot.write()
                 {
@@ -1426,7 +1500,9 @@ impl<P: Platform> MmManager<P> {
         }
         drop(parent_active_w);
 
-        // Step 3: Populate child's VMAs and ActiveState (no parent locks held!).
+        // Step 3: Populate child's VMAs, FileContent rmap entries, and ActiveState
+        // (no parent locks held!).
+        let mut discarded_slices: Vec<ExtentSlice> = Vec::new();
         {
             let mut child_map_w = match self.mapping_lock.write(&self.as_table, child) {
                 Some(g) => g,
@@ -1444,23 +1520,56 @@ impl<P: Platform> MmManager<P> {
                 cmeta.brk_mapped_end = parent_meta_snap.brk_mapped_end;
                 cmeta.mmap_cursor = parent_meta_snap.mmap_cursor;
             }
+
+            let mut file_vmas_inserted: Vec<VmaEntry> = Vec::new();
             for e in user_vmas {
-                if let Err(err) = self.insert_vma_locked(
-                    thread,
-                    &mut child_map_w,
-                    &child_slot,
-                    e.start,
-                    e.end,
-                    e.prot,
-                    e.kind,
-                    e.flags,
-                ) {
-                    drop(child_map_w);
-                    for cr in child_runs {
-                        let _ = self.pool.release_range(cr.slice);
+                let inserted = if e.is_file_backed() {
+                    self.insert_file_vma_locked(
+                        thread,
+                        &mut child_map_w,
+                        &child_slot,
+                        e.start,
+                        e.end,
+                        e.prot,
+                        e.flags,
+                        e.file_content,
+                        e.file_offset,
+                    )
+                } else {
+                    self.insert_vma_locked(
+                        thread,
+                        &mut child_map_w,
+                        &child_slot,
+                        e.start,
+                        e.end,
+                        e.prot,
+                        e.kind,
+                        e.flags,
+                    )
+                };
+                match inserted {
+                    Ok(child_vma_h) => {
+                        if e.is_file_backed() {
+                            file_vmas_inserted.push(VmaEntry::new_file(
+                                e.start,
+                                e.end,
+                                child_vma_h,
+                                e.prot,
+                                e.kind,
+                                e.flags,
+                                e.file_content,
+                                e.file_offset,
+                            ));
+                        }
                     }
-                    let _ = self.destroy_address_space(thread, child);
-                    return Err(err);
+                    Err(err) => {
+                        drop(child_map_w);
+                        for cr in child_runs {
+                            let _ = self.pool.release_range(cr.slice);
+                        }
+                        let _ = self.destroy_address_space(thread, child);
+                        return Err(err);
+                    }
                 }
             }
             child_map_w.write(&self.mapping_meta).mapping_seq = child_map_w
@@ -1468,27 +1577,125 @@ impl<P: Platform> MmManager<P> {
                 .mapping_seq
                 .wrapping_add(1);
 
+            // Partition child runs: file-backed CoW-broken runs vs non-file runs.
+            let mut non_file_runs = Vec::with_capacity(child_runs.len());
+            let mut file_cow_runs = Vec::new();
+            for cr in child_runs {
+                if cr.file_content.is_valid() {
+                    file_cow_runs.push(cr);
+                } else {
+                    non_file_runs.push(cr);
+                }
+            }
+
+            // Register every cloned file VMA in its FileContent's rmap under
+            // `child.AddressSpaceMapping (40)` -> `FileContent (50)`.
+            // For any VMA carrying inherited CoW-broken private runs, ALSO install
+            // the in-bounds runs under `40 -> 50 -> child.AddressSpaceActive (100)`
+            // (zero Platform calls!) so a concurrent `truncate_file` cannot race past them.
+            for fvma in file_vmas_inserted {
+                let matching: Vec<ActiveRun> = {
+                    let mut matched = Vec::new();
+                    let mut rest = Vec::with_capacity(file_cow_runs.len());
+                    for cr in file_cow_runs {
+                        if cr.start_va >= fvma.start && cr.end_va() <= fvma.end {
+                            matched.push(cr);
+                        } else {
+                            rest.push(cr);
+                        }
+                    }
+                    file_cow_runs = rest;
+                    matched
+                };
+
+                let Ok(fc_slot) = self.get_fc_slot(fvma.file_content) else {
+                    for cr in matching {
+                        discarded_slices.push(cr.slice);
+                    }
+                    continue;
+                };
+                let Some(mut fc_w) = self.fc_lock.write(&self.fc_table, fvma.file_content) else {
+                    for cr in matching {
+                        discarded_slices.push(cr.slice);
+                    }
+                    continue;
+                };
+
+                let (valid_pages, rmap_len) = {
+                    let mut fc_state = fc_slot
+                        .state
+                        .try_write()
+                        .expect("fc_lock guarantees exclusivity");
+                    fc_state.rmap.insert(RmapEntry::new(
+                        child,
+                        fvma.handle,
+                        fvma.start,
+                        fvma.len(),
+                        fvma.file_offset,
+                        fvma.flags.is_shared(),
+                    ));
+                    (valid_file_pages(fc_state.size), fc_state.rmap.len())
+                };
+                fc_w.write(&self.fc_meta).rmap_count = rmap_len as u32;
+
+                if !matching.is_empty() {
+                    let mut child_active_w = self
+                        .active_lock
+                        .write(&self.as_table, child)
+                        .ok_or(MmError::InvalidAddressSpace)?;
+                    let (c_backed, c_installed) = {
+                        let mut active = child_slot
+                            .active
+                            .try_write()
+                            .expect("active_lock guarantees exclusivity");
+                        for cr in matching {
+                            let run_file_start = fvma.file_offset_at(cr.start_va) / PAGE_SIZE_U64;
+                            let run_file_end = run_file_start + (cr.page_count as u64);
+                            if run_file_start >= valid_pages {
+                                discarded_slices.push(cr.slice);
+                            } else if run_file_end <= valid_pages {
+                                active.insert(cr);
+                            } else {
+                                let keep = (valid_pages - run_file_start) as u32;
+                                let (kept_run, dropped_run) = cr.split_at_page(keep);
+                                active.insert(kept_run);
+                                discarded_slices.push(dropped_run.slice);
+                            }
+                        }
+                        (active.backed_pages(), active.installed_pages())
+                    };
+                    self.bump_active_meta(&mut child_active_w, c_backed, c_installed);
+                    drop(child_active_w);
+                }
+                drop(fc_w);
+            }
+
+            // Release any unmatched leftover file_cow_runs defensively.
+            for cr in file_cow_runs {
+                discarded_slices.push(cr.slice);
+            }
+
             let mut child_active_w = self
                 .active_lock
                 .write(&self.as_table, child)
                 .ok_or(MmError::InvalidAddressSpace)?;
             drop(child_map_w);
 
-            let (c_backed, c_installed) = {
-                let mut active = child_slot
-                    .active
-                    .try_write()
-                    .expect("active_lock guarantees exclusivity");
-                for cr in child_runs {
-                    active.insert(cr);
-                }
-                (active.backed_pages(), active.installed_pages())
-            };
-            let cmeta = child_active_w.write(&self.active_meta);
-            cmeta.backed_pages = c_backed;
-            cmeta.installed_pages = c_installed;
-            cmeta.active_seq = cmeta.active_seq.wrapping_add(1);
+            if !non_file_runs.is_empty() {
+                let (c_backed, c_installed) = {
+                    let mut active = child_slot
+                        .active
+                        .try_write()
+                        .expect("active_lock guarantees exclusivity");
+                    for cr in non_file_runs {
+                        active.insert(cr);
+                    }
+                    (active.backed_pages(), active.installed_pages())
+                };
+                self.bump_active_meta(&mut child_active_w, c_backed, c_installed);
+            }
         }
+        self.release_slices(discarded_slices);
 
         Ok(child)
     }
@@ -1554,6 +1761,10 @@ impl<P: Platform> MmManager<P> {
             }
             if access == Access::EXEC && !vma.prot.exec() {
                 return Err(FaultError::access_error(addr));
+            }
+
+            if vma.is_file_backed() {
+                return self.handle_file_fault(as_handle, &slot, addr, page_va, access, map_r, vma);
             }
 
             // Step 2: Acquire AddressSpaceActive (exclusive, Level 100) strictly AFTER Level 40.
@@ -1963,11 +2174,22 @@ impl<P: Platform> MmManager<P> {
 
                     let mut scan_va = cur_va;
                     let mut any_shared = false;
+                    let mut need_shared_file_fault: Option<u64> = None;
                     while scan_va < target_end {
                         let Some(run) = active.find(scan_va) else {
                             break;
                         };
                         if !run.vma_prot.write() {
+                            break;
+                        }
+                        if run.file_content.is_valid()
+                            && run.flags.is_shared()
+                            && !run.installed_prot.is_some_and(|p| p.write())
+                        {
+                            if scan_va == cur_va {
+                                need_shared_file_fault =
+                                    Some(align_down(scan_va, self.layout.page_size));
+                            }
                             break;
                         }
                         let sub_end = run.end_va().min(target_end);
@@ -1980,10 +2202,18 @@ impl<P: Platform> MmManager<P> {
                             .slice
                             .subrange(rel_start_page, page_count)
                             .map_err(MmError::from)?;
-                        if run.flags.is_private() && self.pool.is_shared(target_slice) {
+                        if run.flags.is_private()
+                            && ((run.file_content.is_valid() && !run.is_cow_private)
+                                || self.pool.is_shared(target_slice))
+                        {
                             any_shared = true;
                         }
                         scan_va = sub_end;
+                    }
+
+                    if let Some(fault_va) = need_shared_file_fault {
+                        outcome = Step::NeedFault(fault_va);
+                        break;
                     }
 
                     let span_len = (scan_va - cur_va) as usize;
@@ -2101,6 +2331,12 @@ impl<P: Platform> MmManager<P> {
                 Ok(()) => offset += chunk,
                 Err(MmError::Fault { addr, copied }) => {
                     return Err(MmError::Fault {
+                        addr,
+                        copied: offset + copied,
+                    });
+                }
+                Err(MmError::BusError { addr, copied }) => {
+                    return Err(MmError::BusError {
                         addr,
                         copied: offset + copied,
                     });
@@ -2242,7 +2478,10 @@ impl<P: Platform> MmManager<P> {
     // Internal helpers
     // =========================================================================
 
-    fn get_slot(&self, as_handle: Handle<AddressSpace>) -> Result<Arc<SpaceSlot<P>>, MmError> {
+    pub(crate) fn get_slot(
+        &self,
+        as_handle: Handle<AddressSpace>,
+    ) -> Result<Arc<SpaceSlot<P>>, MmError> {
         if !as_handle.is_valid() {
             return Err(MmError::InvalidAddressSpace);
         }
@@ -2279,7 +2518,12 @@ impl<P: Platform> MmManager<P> {
     }
 
     #[inline]
-    fn safe_installed_prot(&self, vma_prot: Prot, flags: MappingFlags, slice: ExtentSlice) -> Prot {
+    pub(crate) fn safe_installed_prot(
+        &self,
+        vma_prot: Prot,
+        flags: MappingFlags,
+        slice: ExtentSlice,
+    ) -> Prot {
         if vma_prot.write() && flags.is_private() && self.pool.is_shared(slice) {
             Prot(vma_prot.0 & !Prot::WRITE.0)
         } else {
@@ -2288,7 +2532,25 @@ impl<P: Platform> MmManager<P> {
     }
 
     #[inline]
-    fn bump_active_meta(
+    fn safe_mprotect_installed_prot(&self, new_prot: Prot, cur_inst: Prot, run: ActiveRun) -> Prot {
+        if run.file_content.is_valid() && !run.is_cow_private {
+            if run.flags.is_private() {
+                // Clean MAP_PRIVATE file page must never gain WRITE without a CoW break.
+                Prot(new_prot.0 & !Prot::WRITE.0)
+            } else if run.flags.is_shared() && new_prot.write() && !cur_inst.write() {
+                // Do not bypass cow_on_write on a write-protected MAP_SHARED file page;
+                // let the next write trap through handle_fault under LockLevel::FileContent.
+                Prot(new_prot.0 & !Prot::WRITE.0)
+            } else {
+                new_prot
+            }
+        } else {
+            self.safe_installed_prot(new_prot, run.flags, run.slice)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bump_active_meta(
         &self,
         active_w: &mut RowWriteGuard<'_, AddressSpace>,
         backed_pages: u64,
@@ -2300,7 +2562,7 @@ impl<P: Platform> MmManager<P> {
         meta.active_seq = meta.active_seq.wrapping_add(1);
     }
 
-    fn alloc_cow_copy(
+    pub(crate) fn alloc_cow_copy(
         &self,
         page_slice: ExtentSlice,
     ) -> Result<(ExtentSlice, rvisor_kernel_core::ExtentRun), FaultError> {
@@ -2350,6 +2612,10 @@ impl<P: Platform> MmManager<P> {
         match self.handle_fault(as_handle, page_va, access) {
             Ok(_) => Ok(()),
             Err(FaultError::SigSegv { .. }) => Err(MmError::Fault {
+                addr: fault_addr,
+                copied,
+            }),
+            Err(FaultError::SigBus { .. }) => Err(MmError::BusError {
                 addr: fault_addr,
                 copied,
             }),
@@ -2415,7 +2681,8 @@ impl<P: Platform> MmManager<P> {
             active_w
         };
 
-        // Split ActiveRun boundaries and find all private sub-runs still shared.
+        // Split ActiveRun boundaries and find all private sub-runs still shared
+        // (including clean MAP_PRIVATE file runs that have not yet broken CoW).
         let shared_subs: Vec<ActiveRun> = {
             let mut active = slot
                 .active
@@ -2425,7 +2692,11 @@ impl<P: Platform> MmManager<P> {
             active.runs()[range]
                 .iter()
                 .copied()
-                .filter(|r| r.flags.is_private() && self.pool.is_shared(r.slice))
+                .filter(|r| {
+                    r.flags.is_private()
+                        && ((r.file_content.is_valid() && !r.is_cow_private)
+                            || self.pool.is_shared(r.slice))
+                })
                 .collect()
         };
 
@@ -2482,12 +2753,14 @@ impl<P: Platform> MmManager<P> {
                     .active
                     .try_write()
                     .expect("active_lock guarantees exclusivity");
-                active.replace_range(ActiveRun::new(
+                active.replace_range(ActiveRun::new_file(
                     sub.start_va,
                     new_slice,
                     sub.vma_prot,
                     new_installed,
                     sub.flags,
+                    sub.file_content,
+                    sub.file_content.is_valid(),
                 ))
             };
             for d in displaced {
@@ -2530,6 +2803,12 @@ impl<P: Platform> MmManager<P> {
                         copied: copied_so_far + local_written,
                     });
                 }
+                if run.file_content.is_valid()
+                    && run.flags.is_shared()
+                    && !run.installed_prot.is_some_and(|p| p.write())
+                {
+                    break;
+                }
                 let n = rem.min((run.end_va() - va) as usize);
                 let extent_off = run.slice.byte_offset() + (va - run.start_va);
                 match self.pool.copy_to_guest(
@@ -2555,7 +2834,7 @@ impl<P: Platform> MmManager<P> {
     /// Unmap all `ActiveRun`s overlapping `[start, end)` while holding `active_w` exclusive
     /// (with `AddressSpaceMapping` already released!), calling `Platform::unmap` on installed
     /// runs, dropping `active_w`, and returning displaced `ExtentSlice`s for lock-free release.
-    fn unmap_active_range_locked(
+    pub(crate) fn unmap_active_range_locked(
         &self,
         mut active_w: RowWriteGuard<'_, AddressSpace>,
         slot: &SpaceSlot<P>,
@@ -2595,7 +2874,7 @@ impl<P: Platform> MmManager<P> {
         Ok(slices)
     }
 
-    fn release_slices(&self, slices: Vec<ExtentSlice>) {
+    pub(crate) fn release_slices(&self, slices: Vec<ExtentSlice>) {
         for slice in slices {
             let _ = self.pool.release_range(slice);
         }
@@ -2606,7 +2885,7 @@ impl<P: Platform> MmManager<P> {
     // -------------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_vma_locked(
+    pub(crate) fn insert_vma_locked(
         &self,
         thread: &RegisteredThread,
         map_w: &mut RowWriteGuard<'_, AddressSpace>,
@@ -2616,6 +2895,61 @@ impl<P: Platform> MmManager<P> {
         prot: Prot,
         kind: MappingKind,
         flags: MappingFlags,
+    ) -> Result<Handle<Mapping>, MmError> {
+        self.insert_vma_inner_locked(
+            thread,
+            map_w,
+            slot,
+            start,
+            end,
+            prot,
+            kind,
+            flags,
+            Handle::INVALID,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_file_vma_locked(
+        &self,
+        thread: &RegisteredThread,
+        map_w: &mut RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot<P>,
+        start: u64,
+        end: u64,
+        prot: Prot,
+        flags: MappingFlags,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+    ) -> Result<Handle<Mapping>, MmError> {
+        self.insert_vma_inner_locked(
+            thread,
+            map_w,
+            slot,
+            start,
+            end,
+            prot,
+            MappingKind::File,
+            flags,
+            file_content,
+            file_offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_vma_inner_locked(
+        &self,
+        thread: &RegisteredThread,
+        map_w: &mut RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot<P>,
+        start: u64,
+        end: u64,
+        prot: Prot,
+        kind: MappingKind,
+        flags: MappingFlags,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
     ) -> Result<Handle<Mapping>, MmError> {
         let (pos, prev_handle, next_handle) = {
             let idx = slot
@@ -2632,7 +2966,11 @@ impl<P: Platform> MmManager<P> {
             (pos, prev, next)
         };
 
-        let row = MappingRow::new(start, end - start, prot, kind, flags);
+        let row = if file_content.is_valid() {
+            MappingRow::new_file(start, end - start, prot, flags, file_content, file_offset)
+        } else {
+            MappingRow::new(start, end - start, prot, kind, flags)
+        };
         let mut draft = self.mapping_table.alloc_draft(thread)?;
         self.mapping_links.init(&mut draft, ListLinks::unlinked());
         self.mapping_row.init(&mut draft, row);
@@ -2672,15 +3010,29 @@ impl<P: Platform> MmManager<P> {
             .vma_index
             .try_write()
             .expect("mapping_lock guarantees exclusivity");
-        idx.insert_at(pos, VmaEntry::new(start, end, handle, prot, kind, flags));
+        idx.insert_at(
+            pos,
+            VmaEntry::new_file(
+                start,
+                end,
+                handle,
+                prot,
+                kind,
+                flags,
+                file_content,
+                file_offset,
+            ),
+        );
         Ok(handle)
     }
 
-    /// Remove, trim, or split all VMAs overlapping `[start, end)` in both `Table<Mapping>`
-    /// and `VmaIndex`. Returns `Ok(true)` if any VMA was modified or removed.
-    fn unmap_vmas_locked(
+    /// Remove, trim, or split all VMAs overlapping `[start, end)` in `Table<Mapping>`,
+    /// `VmaIndex`, and any affected `FileContent` reverse maps (strictly `40 -> 50`).
+    /// Returns `Ok(true)` if any VMA was modified or removed.
+    pub(crate) fn unmap_vmas_locked(
         &self,
         thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
         map_w: &mut RowWriteGuard<'_, AddressSpace>,
         slot: &SpaceSlot<P>,
         start: u64,
@@ -2706,25 +3058,20 @@ impl<P: Platform> MmManager<P> {
         if overlaps.len() == 1 && overlaps[0].start < start && overlaps[0].end > end {
             let orig = overlaps[0];
             // Pre-allocate right half row before mutating left half so OOM is atomic.
-            let right_row = MappingRow::new(end, orig.end - end, orig.prot, orig.kind, orig.flags);
+            let right_draft_entry = orig.trimmed(end, orig.end, Handle::INVALID);
             let mut right_draft = self.mapping_table.alloc_draft(thread)?;
             self.mapping_links
                 .init(&mut right_draft, ListLinks::unlinked());
-            self.mapping_row.init(&mut right_draft, right_row);
+            self.mapping_row
+                .init(&mut right_draft, right_draft_entry.to_row());
             let right_handle = right_draft.publish();
             self.mapping_owner
                 .attach(map_w, &self.mapping_table, right_handle)
                 .expect("freshly allocated Mapping row cannot already have an owner");
 
             // Shrink left half in Table<Mapping>.
-            let left_entry = VmaEntry::new(
-                orig.start,
-                start,
-                orig.handle,
-                orig.prot,
-                orig.kind,
-                orig.flags,
-            );
+            let left_entry = orig.trimmed(orig.start, start, orig.handle);
+            let right_entry = orig.trimmed(end, orig.end, right_handle);
             *self
                 .mapping_row
                 .write(map_w, &self.mapping_owner, &self.mapping_table, orig.handle) =
@@ -2760,15 +3107,18 @@ impl<P: Platform> MmManager<P> {
             head.len += 1;
             map_w.write(&self.mapping_meta).mappings = head;
 
+            // Update FileContent reverse map under AddressSpaceMapping (40) -> FileContent (50).
+            if orig.is_file_backed() {
+                self.rmap_split_under_mapping_lock(
+                    orig.file_content,
+                    orig.file_offset / PAGE_SIZE_U64,
+                    as_handle,
+                    left_entry,
+                    right_entry,
+                );
+            }
+
             // Update VmaIndex.
-            let right_entry = VmaEntry::new(
-                end,
-                orig.end,
-                right_handle,
-                orig.prot,
-                orig.kind,
-                orig.flags,
-            );
             let mut idx = slot
                 .vma_index
                 .try_write()
@@ -2785,40 +3135,50 @@ impl<P: Platform> MmManager<P> {
         for entry in overlaps {
             if entry.start < start {
                 // Trim right tail of left boundary VMA: keep [entry.start, start).
-                let trimmed = VmaEntry::new(
-                    entry.start,
-                    start,
-                    entry.handle,
-                    entry.prot,
-                    entry.kind,
-                    entry.flags,
-                );
+                let trimmed = entry.trimmed(entry.start, start, entry.handle);
                 *self.mapping_row.write(
                     map_w,
                     &self.mapping_owner,
                     &self.mapping_table,
                     entry.handle,
                 ) = trimmed.to_row();
+                if entry.is_file_backed() {
+                    self.rmap_update_under_mapping_lock(
+                        entry.file_content,
+                        entry.file_offset / PAGE_SIZE_U64,
+                        as_handle,
+                        trimmed,
+                    );
+                }
                 replacement.push(trimmed);
             } else if entry.end > end {
-                // Trim left head of right boundary VMA: keep [end, entry.end).
-                let trimmed = VmaEntry::new(
-                    end,
-                    entry.end,
-                    entry.handle,
-                    entry.prot,
-                    entry.kind,
-                    entry.flags,
-                );
+                // Trim left head of right boundary VMA: keep [end, entry.end) (advances file_offset!).
+                let trimmed = entry.trimmed(end, entry.end, entry.handle);
                 *self.mapping_row.write(
                     map_w,
                     &self.mapping_owner,
                     &self.mapping_table,
                     entry.handle,
                 ) = trimmed.to_row();
+                if entry.is_file_backed() {
+                    self.rmap_update_under_mapping_lock(
+                        entry.file_content,
+                        entry.file_offset / PAGE_SIZE_U64,
+                        as_handle,
+                        trimmed,
+                    );
+                }
                 replacement.push(trimmed);
             } else {
-                // Completely covered: unlink from intrusive list and free row.
+                // Completely covered: remove rmap entry, unlink from intrusive list, and free row.
+                if entry.is_file_backed() {
+                    self.rmap_remove_under_mapping_lock(
+                        entry.file_content,
+                        entry.file_offset / PAGE_SIZE_U64,
+                        as_handle,
+                        entry.handle,
+                    );
+                }
                 head.remove_container(
                     map_w,
                     &self.mapping_owner,
@@ -2840,9 +3200,11 @@ impl<P: Platform> MmManager<P> {
     }
 
     /// Split boundary VMAs as needed and update `prot` to `new_prot` across `[start, end)`.
+    #[allow(clippy::too_many_arguments)]
     fn protect_vmas_locked(
         &self,
         thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
         map_w: &mut RowWriteGuard<'_, AddressSpace>,
         slot: &SpaceSlot<P>,
         start: u64,
@@ -2863,8 +3225,8 @@ impl<P: Platform> MmManager<P> {
         }
 
         // Split any VMA strictly straddling `start`, then any VMA strictly straddling `end`.
-        self.split_vma_at_boundary(thread, map_w, slot, start)?;
-        self.split_vma_at_boundary(thread, map_w, slot, end)?;
+        self.split_vma_at_boundary(thread, as_handle, map_w, slot, start)?;
+        self.split_vma_at_boundary(thread, as_handle, map_w, slot, end)?;
 
         // Update prot on every VMA strictly within `[start, end)`.
         let targets: Vec<VmaEntry> = {
@@ -2898,6 +3260,7 @@ impl<P: Platform> MmManager<P> {
     fn split_vma_at_boundary(
         &self,
         thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
         map_w: &mut RowWriteGuard<'_, AddressSpace>,
         slot: &SpaceSlot<P>,
         boundary: u64,
@@ -2921,30 +3284,19 @@ impl<P: Platform> MmManager<P> {
             return Ok(());
         };
 
-        let right_row = MappingRow::new(
-            boundary,
-            orig.end - boundary,
-            orig.prot,
-            orig.kind,
-            orig.flags,
-        );
+        let right_draft_entry = orig.trimmed(boundary, orig.end, Handle::INVALID);
         let mut right_draft = self.mapping_table.alloc_draft(thread)?;
         self.mapping_links
             .init(&mut right_draft, ListLinks::unlinked());
-        self.mapping_row.init(&mut right_draft, right_row);
+        self.mapping_row
+            .init(&mut right_draft, right_draft_entry.to_row());
         let right_handle = right_draft.publish();
         self.mapping_owner
             .attach(map_w, &self.mapping_table, right_handle)
             .expect("freshly allocated Mapping row cannot already have an owner");
 
-        let left_entry = VmaEntry::new(
-            orig.start,
-            boundary,
-            orig.handle,
-            orig.prot,
-            orig.kind,
-            orig.flags,
-        );
+        let left_entry = orig.trimmed(orig.start, boundary, orig.handle);
+        let right_entry = orig.trimmed(boundary, orig.end, right_handle);
         *self
             .mapping_row
             .write(map_w, &self.mapping_owner, &self.mapping_table, orig.handle) =
@@ -2979,14 +3331,16 @@ impl<P: Platform> MmManager<P> {
         head.len += 1;
         map_w.write(&self.mapping_meta).mappings = head;
 
-        let right_entry = VmaEntry::new(
-            boundary,
-            orig.end,
-            right_handle,
-            orig.prot,
-            orig.kind,
-            orig.flags,
-        );
+        if orig.is_file_backed() {
+            self.rmap_split_under_mapping_lock(
+                orig.file_content,
+                orig.file_offset / PAGE_SIZE_U64,
+                as_handle,
+                left_entry,
+                right_entry,
+            );
+        }
+
         let mut idx = slot
             .vma_index
             .try_write()
@@ -3015,12 +3369,25 @@ impl<P: Platform> Drop for MmManager<P> {
                 let _ = self.pool.release_range(run.slice);
             }
         }
+        let fc_slots = match self.fc_slots.get_mut() {
+            Ok(s) => core::mem::take(s),
+            Err(poisoned) => core::mem::take(poisoned.into_inner()),
+        };
+        for fc_slot in fc_slots.into_iter().flatten() {
+            let slices = match fc_slot.state.write() {
+                Ok(mut st) => st.extents.drain_all(),
+                Err(poisoned) => poisoned.into_inner().extents.drain_all(),
+            };
+            for slice in slices {
+                let _ = self.pool.release_range(slice);
+            }
+        }
         let _ = self.pool.release_range(self.trampoline_slice);
     }
 }
 
 #[inline]
-const fn prot_satisfies_access(prot: Prot, access: Access) -> bool {
+pub(crate) const fn prot_satisfies_access(prot: Prot, access: Access) -> bool {
     if access.0 == Access::READ.0 {
         prot.read()
     } else if access.0 == Access::WRITE.0 {

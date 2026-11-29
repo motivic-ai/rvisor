@@ -5,15 +5,21 @@
 use core::fmt;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::signal::{SEGV_ACCERR, SEGV_MAPERR, SIGSEGV, SigInfo};
+use rvisor_kernel_abi::signal::{
+    BUS_ADRALN, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR, SIGBUS, SIGSEGV, SigInfo,
+};
 use rvisor_kernel_core::{HostError, PlatformError, Prot};
 use rvisor_kernel_frames::FrameError;
 
-/// Errors returned by address-space mapping and virtual-address guest copy operations.
+/// Errors returned by address-space mapping, file content, and virtual-address guest copy operations.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MmError {
     /// Target `Handle<AddressSpace>` is invalid or stale.
     InvalidAddressSpace,
+    /// Target `Handle<FileContent>` is invalid or stale.
+    InvalidFileContent,
+    /// Target `FileContent` still has active mappings in its reverse map and cannot be destroyed.
+    Busy,
     /// Invalid syscall/API argument (zero length, unaligned address, invalid prot/flags, overflow).
     InvalidArgument,
     /// Requested virtual range violates Rule H2 (`low_reserved`, `vdso_reserved`, `stub_reserved`,
@@ -29,7 +35,11 @@ pub enum MmError {
     OutOfMemory,
     /// Virtual-address guest copy encountered an unmapped or non-accessible page (`EFAULT`).
     Fault { addr: u64, copied: usize },
-    /// Operation or flag combination is not yet supported in v0 (e.g., non-anonymous `mmap`).
+    /// Virtual-address guest copy encountered a file-backed page beyond current EOF (`SIGBUS`/`EFAULT`).
+    BusError { addr: u64, copied: usize },
+    /// Underlying lazy file backing failed during page-in (`EIO`).
+    BackingIo,
+    /// Operation or flag combination is not supported.
     Unsupported,
     /// Platform reported an invalid Rule H2 `AddressSpaceLayout` or trampoline configuration.
     InvalidLayout,
@@ -45,20 +55,29 @@ impl MmError {
     /// Map this error onto the corresponding Linux syscall [`Errno`].
     pub const fn to_errno(self) -> Errno {
         match self {
-            Self::InvalidAddressSpace | Self::InvalidArgument | Self::InvalidLayout => {
-                Errno::EINVAL
-            }
+            Self::InvalidAddressSpace
+            | Self::InvalidFileContent
+            | Self::InvalidArgument
+            | Self::InvalidLayout => Errno::EINVAL,
+            Self::Busy => Errno::EBUSY,
             Self::RuleH2Violation => Errno::EINVAL,
             Self::ImmutableMapping => Errno::EACCES,
             Self::NotMapped | Self::OutOfMemory => Errno::ENOMEM,
             Self::Exists => Errno::EEXIST,
-            Self::Fault { .. } => Errno::EFAULT,
+            Self::Fault { .. } | Self::BusError { .. } => Errno::EFAULT,
+            Self::BackingIo => Errno::EIO,
             Self::Unsupported => Errno::EINVAL,
             Self::Host(HostError::OutOfMemory)
             | Self::Frame(FrameError::Host(HostError::OutOfMemory))
             | Self::Platform(PlatformError::OutOfMemory) => Errno::ENOMEM,
             Self::Host(_) | Self::Frame(_) | Self::Platform(_) => Errno::EINVAL,
         }
+    }
+
+    /// Returns `true` if this error represents a guest memory fault (`Fault` or `BusError`).
+    #[inline]
+    pub const fn is_fault(self) -> bool {
+        matches!(self, Self::Fault { .. } | Self::BusError { .. })
     }
 }
 
@@ -94,6 +113,8 @@ impl fmt::Display for MmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidAddressSpace => write!(f, "invalid or stale address-space handle"),
+            Self::InvalidFileContent => write!(f, "invalid or stale file-content handle"),
+            Self::Busy => write!(f, "file content still has active mappings"),
             Self::InvalidArgument => write!(f, "invalid memory-management argument"),
             Self::RuleH2Violation => {
                 write!(
@@ -111,6 +132,13 @@ impl fmt::Display for MmError {
                     "guest memory fault at {addr:#x} after copying {copied} bytes"
                 )
             }
+            Self::BusError { addr, copied } => {
+                write!(
+                    f,
+                    "guest bus error (past EOF) at {addr:#x} after copying {copied} bytes"
+                )
+            }
+            Self::BackingIo => write!(f, "file backing I/O error during page-in"),
             Self::Unsupported => write!(f, "unsupported memory-management operation"),
             Self::InvalidLayout => write!(f, "invalid platform layout or trampoline configuration"),
             Self::Host(e) => write!(f, "host error: {e}"),
@@ -173,6 +201,9 @@ pub enum FaultError {
     /// Guest access is not permitted by any mapping; deliver `SIGSEGV` with `code`
     /// (`SEGV_MAPERR` for unmapped address, `SEGV_ACCERR` for permission violation).
     SigSegv { code: i32, addr: u64 },
+    /// Guest access targeted a file-backed page completely beyond current file EOF
+    /// (or failed backing I/O); deliver `SIGBUS` with `code` (`BUS_ADRERR`).
+    SigBus { code: i32, addr: u64 },
     /// Out of host memory while allocating a demand-zero or CoW page.
     OutOfMemory,
     /// Underlying [`rvisor_kernel_frames::ExtentPool`] error.
@@ -200,10 +231,20 @@ impl FaultError {
         }
     }
 
-    /// Convert a `SigSegv` fault error into a Linux [`SigInfo`] ready for signal delivery.
+    /// Construct a `SIGBUS` (`BUS_ADRERR`) error for a file-backed fault past EOF or I/O failure.
+    #[inline]
+    pub const fn bus_error(addr: u64) -> Self {
+        Self::SigBus {
+            code: BUS_ADRERR,
+            addr,
+        }
+    }
+
+    /// Convert a `SigSegv` or `SigBus` fault error into a Linux [`SigInfo`] ready for signal delivery.
     pub fn to_siginfo(self) -> Option<SigInfo> {
         match self {
             Self::SigSegv { code, addr } => Some(SigInfo::fault(SIGSEGV, code, addr)),
+            Self::SigBus { code, addr } => Some(SigInfo::fault(SIGBUS, code, addr)),
             _ => None,
         }
     }
@@ -238,6 +279,16 @@ impl fmt::Display for FaultError {
                     "SEGV_ACCERR"
                 } else {
                     "SIGSEGV"
+                };
+                write!(f, "guest fault {kind} at {addr:#x}")
+            }
+            Self::SigBus { code, addr } => {
+                let kind = if *code == BUS_ADRERR {
+                    "BUS_ADRERR"
+                } else if *code == BUS_ADRALN {
+                    "BUS_ADRALN"
+                } else {
+                    "SIGBUS"
                 };
                 write!(f, "guest fault {kind} at {addr:#x}")
             }

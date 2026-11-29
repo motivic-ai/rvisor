@@ -17,15 +17,17 @@
 
 use core::ops::Range;
 
+use rvisor_kernel_core::kind::FileContent;
 use rvisor_kernel_core::{GuestRange, Prot};
 use rvisor_kernel_frames::{ExtentSlice, PAGE_SIZE};
+use rvisor_kernel_table::Handle;
 
 use crate::types::MappingFlags;
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 
 /// Contiguous run of resident guest virtual pages sharing uniform backing contiguity,
-/// VMA permissions, installed platform protection, and mapping flags.
+/// VMA permissions, installed platform protection, mapping flags, and file backing tag.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ActiveRun {
     /// Page-aligned guest virtual start address.
@@ -38,8 +40,14 @@ pub(crate) struct ActiveRun {
     pub vma_prot: Prot,
     /// Protection currently installed in `Platform`, or `None` if not yet mapped in `Platform`.
     pub installed_prot: Option<Prot>,
-    /// Mapping flags (`PRIVATE`, `SHARED`, `IMMUTABLE`, etc.).
+    /// Mapping flags (`PRIVATE`, `SHARED`, `FILE`, `IMMUTABLE`, etc.).
     pub flags: MappingFlags,
+    /// Owning `FileContent` handle (`Handle::INVALID` for non-file mappings).
+    pub file_content: Handle<FileContent>,
+    /// `true` if this run belongs to a `MAP_PRIVATE` file VMA that has already broken
+    /// copy-on-write into a private anonymous extent (immune to file-cache `replace_extent`
+    /// invalidation, still invalidated by `truncate` past EOF).
+    pub is_cow_private: bool,
 }
 
 impl ActiveRun {
@@ -51,6 +59,27 @@ impl ActiveRun {
         installed_prot: Option<Prot>,
         flags: MappingFlags,
     ) -> Self {
+        Self::new_file(
+            start_va,
+            slice,
+            vma_prot,
+            installed_prot,
+            flags,
+            Handle::INVALID,
+            false,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn new_file(
+        start_va: u64,
+        slice: ExtentSlice,
+        vma_prot: Prot,
+        installed_prot: Option<Prot>,
+        flags: MappingFlags,
+        file_content: Handle<FileContent>,
+        is_cow_private: bool,
+    ) -> Self {
         debug_assert!(start_va.is_multiple_of(PAGE_SIZE_U64));
         debug_assert!(slice.page_count > 0);
         Self {
@@ -60,6 +89,8 @@ impl ActiveRun {
             vma_prot,
             installed_prot,
             flags,
+            file_content,
+            is_cow_private,
         }
     }
 
@@ -105,6 +136,8 @@ impl ActiveRun {
             vma_prot: self.vma_prot,
             installed_prot: self.installed_prot,
             flags: self.flags,
+            file_content: self.file_content,
+            is_cow_private: self.is_cow_private,
         };
         let right = Self {
             start_va: mid_va,
@@ -113,6 +146,8 @@ impl ActiveRun {
             vma_prot: self.vma_prot,
             installed_prot: self.installed_prot,
             flags: self.flags,
+            file_content: self.file_content,
+            is_cow_private: self.is_cow_private,
         };
         (left, right)
     }
@@ -128,6 +163,8 @@ impl ActiveRun {
             && self.vma_prot == next.vma_prot
             && self.installed_prot == next.installed_prot
             && self.flags == next.flags
+            && self.file_content == next.file_content
+            && self.is_cow_private == next.is_cow_private
     }
 }
 
@@ -285,6 +322,43 @@ impl ActiveState {
             if run.installed_prot.is_some() {
                 self.installed_pages = self.installed_pages.saturating_sub(pages);
             }
+        }
+        removed
+    }
+
+    /// Remove and return all sub-runs strictly within `[start_va, end_va)` that satisfy
+    /// `pred`, leaving non-matching runs in place and preserving exact page accounting.
+    pub(crate) fn extract_range_matching<F>(
+        &mut self,
+        start_va: u64,
+        end_va: u64,
+        pred: F,
+    ) -> Vec<ActiveRun>
+    where
+        F: Fn(&ActiveRun) -> bool,
+    {
+        let range = self.split_boundaries(start_va, end_va);
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(range.len());
+        for run in self.runs.drain(range.clone()) {
+            if pred(&run) {
+                let pages = run.page_count as u64;
+                self.backed_pages = self.backed_pages.saturating_sub(pages);
+                if run.installed_prot.is_some() {
+                    self.installed_pages = self.installed_pages.saturating_sub(pages);
+                }
+                removed.push(run);
+            } else {
+                kept.push(run);
+            }
+        }
+        let kept_len = kept.len();
+        if kept_len > 0 {
+            self.runs.splice(range.start..range.start, kept);
+            self.coalesce_around(range.start..range.start + kept_len);
         }
         removed
     }
