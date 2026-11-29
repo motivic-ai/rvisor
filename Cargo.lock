@@ -250,6 +250,7 @@ dependencies = [
  "flate2",
  "rvisor-blob",
  "rvisor-protocol",
+ "rvisor-worker-pager",
  "tar",
 ]
 
@@ -268,6 +269,14 @@ version = "0.1.0"
 dependencies = [
  "rvisor-infra-membership",
  "rvisor-infra-scheduler",
+ "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-infra-data"
+version = "0.1.0"
+dependencies = [
+ "rvisor-lease",
  "rvisor-protocol",
 ]
 
@@ -320,6 +329,9 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-protocol",
+ "rvisor-ring",
+ "rvisor-warden-volume",
+ "rvisor-worker-pager",
 ]
 
 [[package]]
@@ -429,6 +441,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-lease"
+version = "0.1.0"
+dependencies = [
+ "rvisor-protocol",
+]
+
+[[package]]
 name = "rvisor-protocol"
 version = "0.1.0"
 
@@ -476,6 +495,15 @@ version = "0.1.0"
 dependencies = [
  "rvisor-kernel-core",
  "rvisor-protocol",
+]
+
+[[package]]
+name = "rvisor-warden-data"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-data",
+ "rvisor-lease",
+ "rvisor-ring",
 ]
 
 [[package]]
@@ -536,12 +564,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-worker-data"
+version = "0.1.0"
+dependencies = [
+ "rvisor-infra-data",
+ "rvisor-lease",
+ "rvisor-ring",
+]
+
+[[package]]
 name = "rvisor-worker-pager"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
  "rvisor-protocol",
  "rvisor-ring",
+ "rvisor-warden-volume",
 ]
 
 [[package]]

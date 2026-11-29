@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rvisor_kernel_arch::AddressSpaceLayout;
 use rvisor_kernel_core::{
-    ExtentRun, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
+    ExtentRun, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot, SpaceId,
 };
 
 /// Thin wrapper over a [`Platform`] implementation exposing only the
@@ -51,14 +51,19 @@ impl<P: Platform> PlatformOps<P> {
     }
 
     #[inline]
-    pub(crate) fn new_address_space(&self) -> Result<P::AddressSpace, PlatformError> {
+    pub(crate) fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
         self.inner.new_address_space()
+    }
+
+    #[inline]
+    pub(crate) fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        self.inner.destroy_address_space(space)
     }
 
     #[inline]
     pub(crate) fn map_extent(
         &self,
-        space: &P::AddressSpace,
+        space: SpaceId,
         at: GuestRange,
         run: ExtentRun,
         prot: Prot,
@@ -69,7 +74,7 @@ impl<P: Platform> PlatformOps<P> {
     #[inline]
     pub(crate) fn protect(
         &self,
-        space: &P::AddressSpace,
+        space: SpaceId,
         at: GuestRange,
         prot: Prot,
     ) -> Result<(), PlatformError> {
@@ -77,11 +82,7 @@ impl<P: Platform> PlatformOps<P> {
     }
 
     #[inline]
-    pub(crate) fn unmap(
-        &self,
-        space: &P::AddressSpace,
-        at: GuestRange,
-    ) -> Result<(), PlatformError> {
+    pub(crate) fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
         self.inner.unmap(space, at)
     }
 }

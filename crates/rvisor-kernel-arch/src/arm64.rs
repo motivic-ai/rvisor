@@ -1,12 +1,12 @@
 //! arm64 (`aarch64`) Linux architecture definitions.
 //!
 //! Defines the arm64 register containers (`Regs`, `GeneralRegs`, `FpState`,
-//! `UserPtRegs`), verified Linux arm64 syscall numbers, the Rule H2
+//! `UserPtRegs`), `CpuFeatures`, verified Linux arm64 syscall numbers, the Rule H2
 //! [`ARM64_LAYOUT`], the fixed signal-return trampoline (`trampoline`), and
 //! Linux 6.12 `rt_sigframe` build/parse helpers (`signal`).
 
 use crate::layout::{AddressRange, AddressSpaceLayout};
-use crate::{Arch, ArchKind};
+use crate::{Arch, ArchKind, FpStateLayout};
 use rvisor_kernel_abi::elf::EM_AARCH64;
 
 pub mod signal;
@@ -29,6 +29,110 @@ pub const PAGE_SIZE: u64 = 4096;
 
 /// Width in bytes of an AArch64 `svc #0` instruction.
 pub const SYSCALL_INSN_LEN: u64 = 4;
+
+/// `AT_PLATFORM` string on Linux arm64.
+pub const PLATFORM_NAME: &str = "aarch64";
+
+/// AArch64 has no ABI red zone below `sp`.
+pub const RED_ZONE_SIZE: u64 = 0;
+
+/// Machine code bytes mapped at `ARM64_LAYOUT.sigreturn_trampoline_addr`:
+/// `mov x8, #139` (`0xd2801168`); `svc #0` (`0xd4000001`).
+pub const SIGRETURN_TRAMPOLINE: &[u8] = &trampoline::SIGRETURN_TRAMPOLINE_BYTES;
+
+/// Feature mask bit indicating standard 528-byte AArch64 FPSIMD/NEON state.
+pub const FP_FEATURE_FPSIMD: u64 = 1 << 0;
+
+/// Default arm64 FP/SIMD buffer layout (`struct user_fpsimd_state`: 528 bytes, 16-byte aligned).
+pub const DEFAULT_FP_LAYOUT: FpStateLayout = FpStateLayout {
+    size: 528,
+    align: 16,
+    feature_mask: FP_FEATURE_FPSIMD,
+};
+
+/// Guest-observable arm64 CPU feature descriptor recorded in scheduling shape classes and snapshots.
+///
+/// Zero implicit padding bytes (72 bytes total) for deterministic snapshot hashing.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct CpuFeatures {
+    pub hwcap: u64,
+    pub hwcap2: u64,
+    pub id_aa64isar0: u64,
+    pub id_aa64isar1: u64,
+    pub id_aa64pfr0: u64,
+    pub id_aa64pfr1: u64,
+    pub id_aa64mmfr0: u64,
+    pub id_aa64mmfr1: u64,
+    /// `DCZID_EL0` data-cache zero block size descriptor.
+    pub dczid_el0: u32,
+    /// `CTR_EL0` cache-type register (I/D cache line sizes).
+    pub ctr_el0: u32,
+}
+
+impl CpuFeatures {
+    /// Compare 16 4-bit unsigned ARMv8 ID register fields (`self_nib >= base_nib`).
+    ///
+    /// A zero `baseline` register imposes no constraint (permissive default for
+    /// unpopulated feature descriptors).
+    const fn unsigned_id_reg_superset(host: u64, baseline: u64) -> bool {
+        if baseline == 0 {
+            return true;
+        }
+        let mut shift = 0u32;
+        while shift < 64 {
+            let h = (host >> shift) & 0xF;
+            let b = (baseline >> shift) & 0xF;
+            if h < b {
+                return false;
+            }
+            shift += 4;
+        }
+        true
+    }
+
+    /// Compare `ID_AA64PFR0_EL1` 4-bit fields, handling signed fields `FP` (`[19:16]`)
+    /// and `AdvSIMD` (`[23:20]`) where `0xF` (`-1`) means absent while `0x0..=0x7`
+    /// encode ascending implemented versions (`0xF < 0x0 < 0x1 < ...`).
+    const fn pfr0_superset(host: u64, baseline: u64) -> bool {
+        if baseline == 0 {
+            return true;
+        }
+        let mut shift = 0u32;
+        while shift < 64 {
+            let h = ((host >> shift) & 0xF) as u8;
+            let b = ((baseline >> shift) & 0xF) as u8;
+            if shift == 16 || shift == 20 {
+                // Signed 4-bit nibble: sign-extend 4-bit two's complement to i8 (`0xF => -1`).
+                let hs = ((h << 4) as i8) >> 4;
+                let bs = ((b << 4) as i8) >> 4;
+                if hs < bs {
+                    return false;
+                }
+            } else if h < b {
+                return false;
+            }
+            shift += 4;
+        }
+        true
+    }
+
+    /// Returns `true` if a host exposing `self` can safely run or restore a guest
+    /// expecting `baseline` feature bits, `ID_AA64*` nibble capabilities, and matching
+    /// cache-line geometry (when non-zero).
+    pub const fn is_superset_of(&self, baseline: &Self) -> bool {
+        (self.hwcap & baseline.hwcap) == baseline.hwcap
+            && (self.hwcap2 & baseline.hwcap2) == baseline.hwcap2
+            && Self::unsigned_id_reg_superset(self.id_aa64isar0, baseline.id_aa64isar0)
+            && Self::unsigned_id_reg_superset(self.id_aa64isar1, baseline.id_aa64isar1)
+            && Self::pfr0_superset(self.id_aa64pfr0, baseline.id_aa64pfr0)
+            && Self::unsigned_id_reg_superset(self.id_aa64pfr1, baseline.id_aa64pfr1)
+            && Self::unsigned_id_reg_superset(self.id_aa64mmfr0, baseline.id_aa64mmfr0)
+            && Self::unsigned_id_reg_superset(self.id_aa64mmfr1, baseline.id_aa64mmfr1)
+            && (baseline.dczid_el0 == 0 || self.dczid_el0 == baseline.dczid_el0)
+            && (baseline.ctr_el0 == 0 || self.ctr_el0 == baseline.ctr_el0)
+    }
+}
 
 /// AArch64 `PSTATE` / `SPSR_EL1` mode and interrupt mask bits.
 pub mod pstate {
@@ -94,22 +198,30 @@ pub struct UserPtRegs {
 
 /// arm64 general-purpose registers plus EL0 thread pointer (`TPIDR_EL0`) and saved `orig_x0`.
 ///
+/// Passed across `Platform::run` (288 bytes, zero implicit padding). Floating-point /
+/// NEON state ([`FpState`]) is stored separately and transferred via
+/// `Platform::get_fp_state` / `Platform::set_fp_state` rather than copied on every trap.
+///
 /// On arm64 the thread pointer is a user-writable system register carried as
 /// per-task state (`NT_ARM_TLS` under ptrace). `orig_x0` preserves the first
 /// syscall argument across syscall return / restart.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[repr(C)]
-pub struct GeneralRegs {
+pub struct Regs {
     pub pt: UserPtRegs,
     pub tpidr_el0: u64,
     pub orig_x0: u64,
 }
 
+/// Alias for [`Regs`] kept for readability alongside [`UserPtRegs`].
+pub type GeneralRegs = Regs;
+
 /// arm64 floating-point / NEON SIMD register container (`struct user_fpsimd_state`, 528 bytes).
 ///
 /// Matches the exact layout transferred by `PTRACE_GETREGSET(NT_PRFPREG)` and
-/// carried inside `struct fpsimd_context` of an arm64 signal frame. Explicit
-/// `_reserved` zero fields eliminate implicit struct padding.
+/// carried inside `struct fpsimd_context` of an arm64 signal frame. Stored
+/// separately from [`Regs`]. Explicit `_reserved` zero fields eliminate
+/// implicit struct padding.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[repr(C, align(16))]
 pub struct FpState {
@@ -123,30 +235,60 @@ pub struct FpState {
     pub _reserved: [u32; 2],
 }
 
-/// Complete arm64 guest CPU register state passed across [`rvisor_kernel_core::Platform::run`].
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-#[repr(C)]
-pub struct Regs {
-    pub general: GeneralRegs,
-    pub fp: FpState,
+impl FpState {
+    /// Exact byte size of `struct user_fpsimd_state` (528 bytes).
+    pub const SIZE: usize = 528;
+
+    /// Serialize into its exact 528-byte little-endian `user_fpsimd_state` image.
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        for (i, vreg) in self.vregs.iter().enumerate() {
+            let off = i * 16;
+            out[off..off + 8].copy_from_slice(&vreg[0].to_le_bytes());
+            out[off + 8..off + 16].copy_from_slice(&vreg[1].to_le_bytes());
+        }
+        out[512..516].copy_from_slice(&self.fpsr.to_le_bytes());
+        out[516..520].copy_from_slice(&self.fpcr.to_le_bytes());
+        out[520..524].copy_from_slice(&self._reserved[0].to_le_bytes());
+        out[524..528].copy_from_slice(&self._reserved[1].to_le_bytes());
+        out
+    }
+
+    /// Deserialize from its exact 528-byte little-endian `user_fpsimd_state` image.
+    pub fn from_le_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+        let mut vregs = [[0u64; 2]; 32];
+        for (i, slot) in vregs.iter_mut().enumerate() {
+            let off = i * 16;
+            slot[0] = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            slot[1] = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+        }
+        let fpsr = u32::from_le_bytes(bytes[512..516].try_into().unwrap());
+        let fpcr = u32::from_le_bytes(bytes[516..520].try_into().unwrap());
+        Self {
+            vregs,
+            fpsr,
+            fpcr,
+            _reserved: [0; 2],
+        }
+    }
 }
 
 impl Regs {
     /// Snapshot `x0` into `orig_x0` upon syscall entry for potential restart.
     pub fn save_orig_x0(&mut self) {
-        self.general.orig_x0 = self.general.pt.x[0];
+        self.orig_x0 = self.pt.x[0];
     }
 
     /// Rewind `pc` by one `svc #0` instruction and restore `x0` from `orig_x0`.
     pub fn prepare_syscall_restart(&mut self) {
-        self.general.pt.pc = self.general.pt.pc.wrapping_sub(SYSCALL_INSN_LEN);
-        self.general.pt.x[0] = self.general.orig_x0;
+        self.pt.pc = self.pt.pc.wrapping_sub(SYSCALL_INSN_LEN);
+        self.pt.x[0] = self.orig_x0;
     }
 
     /// Rewind `pc` and redirect `x8` to `SYS_RESTART_SYSCALL` (128).
     pub fn prepare_restart_syscall_block(&mut self) {
         self.prepare_syscall_restart();
-        self.general.pt.x[8] = syscall::SYS_RESTART_SYSCALL;
+        self.pt.x[8] = syscall::SYS_RESTART_SYSCALL;
     }
 }
 
@@ -156,46 +298,48 @@ pub struct Arm64;
 
 impl Arch for Arm64 {
     const KIND: ArchKind = ArchKind::Arm64;
-    const PLATFORM_NAME: &'static str = "aarch64";
+    const PLATFORM_NAME: &'static str = PLATFORM_NAME;
     const ELF_MACHINE: u16 = EM_AARCH64;
     const PAGE_SIZE: u64 = PAGE_SIZE;
     const SYSCALL_INSN_LEN: u64 = SYSCALL_INSN_LEN;
-    const RED_ZONE_SIZE: u64 = 0;
+    const RED_ZONE_SIZE: u64 = RED_ZONE_SIZE;
     const SIGRETURN_TRAMPOLINE: &'static [u8] = &trampoline::SIGRETURN_TRAMPOLINE_BYTES;
     const LAYOUT: AddressSpaceLayout = ARM64_LAYOUT;
+    const DEFAULT_FP_LAYOUT: FpStateLayout = DEFAULT_FP_LAYOUT;
 
     type Regs = Regs;
     type FpState = FpState;
+    type CpuFeatures = CpuFeatures;
 
     fn init_user_regs(entry: u64, sp: u64) -> Self::Regs {
         let mut regs = Regs::default();
-        regs.general.pt.pc = entry;
-        regs.general.pt.sp = sp;
-        regs.general.pt.pstate = pstate::MODE_EL0T;
+        regs.pt.pc = entry;
+        regs.pt.sp = sp;
+        regs.pt.pstate = pstate::MODE_EL0T;
         regs
     }
 
     fn syscall_nr(regs: &Self::Regs) -> u64 {
-        regs.general.pt.x[8]
+        regs.pt.x[8]
     }
 
     fn syscall_args(regs: &Self::Regs) -> [u64; 6] {
         [
-            regs.general.pt.x[0],
-            regs.general.pt.x[1],
-            regs.general.pt.x[2],
-            regs.general.pt.x[3],
-            regs.general.pt.x[4],
-            regs.general.pt.x[5],
+            regs.pt.x[0],
+            regs.pt.x[1],
+            regs.pt.x[2],
+            regs.pt.x[3],
+            regs.pt.x[4],
+            regs.pt.x[5],
         ]
     }
 
     fn syscall_ret(regs: &Self::Regs) -> u64 {
-        regs.general.pt.x[0]
+        regs.pt.x[0]
     }
 
     fn set_syscall_ret(regs: &mut Self::Regs, value: u64) {
-        regs.general.pt.x[0] = value;
+        regs.pt.x[0] = value;
     }
 
     fn save_syscall_restart_state(regs: &mut Self::Regs) {
@@ -211,35 +355,27 @@ impl Arch for Arm64 {
     }
 
     fn ip(regs: &Self::Regs) -> u64 {
-        regs.general.pt.pc
+        regs.pt.pc
     }
 
     fn set_ip(regs: &mut Self::Regs, value: u64) {
-        regs.general.pt.pc = value;
+        regs.pt.pc = value;
     }
 
     fn sp(regs: &Self::Regs) -> u64 {
-        regs.general.pt.sp
+        regs.pt.sp
     }
 
     fn set_sp(regs: &mut Self::Regs, value: u64) {
-        regs.general.pt.sp = value;
+        regs.pt.sp = value;
     }
 
     fn tls(regs: &Self::Regs) -> u64 {
-        regs.general.tpidr_el0
+        regs.tpidr_el0
     }
 
     fn set_tls(regs: &mut Self::Regs, value: u64) {
-        regs.general.tpidr_el0 = value;
-    }
-
-    fn fp_state(regs: &Self::Regs) -> &Self::FpState {
-        &regs.fp
-    }
-
-    fn fp_state_mut(regs: &mut Self::Regs) -> &mut Self::FpState {
-        &mut regs.fp
+        regs.tpidr_el0 = value;
     }
 }
 
@@ -320,4 +456,43 @@ pub mod syscall {
     pub const SYS_GETRANDOM: u64 = 278;
     pub const SYS_RSEQ: u64 = 293;
     pub const SYS_CLONE3: u64 = 435;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arm64_cpu_features_is_superset_checks_id_regs_and_signed_pfr0() {
+        let base = CpuFeatures {
+            hwcap: 0x3,
+            hwcap2: 0x1,
+            id_aa64isar0: 0x0010_0020,
+            id_aa64isar1: 0x0000_0001,
+            // FP=0x0 (present), AdvSIMD=0x1 (FP16), EL0=0x1
+            id_aa64pfr0: (0x1 << 20) | 0x1,
+            id_aa64pfr1: 0x1,
+            id_aa64mmfr0: 0x2,
+            id_aa64mmfr1: 0x1,
+            dczid_el0: 4,
+            ctr_el0: 0x8444_c004,
+        };
+        assert!(base.is_superset_of(&base));
+
+        // Lower nibble in id_aa64isar0 must fail.
+        let mut weaker = base;
+        weaker.id_aa64isar0 = 0x0010_0010;
+        assert!(!weaker.is_superset_of(&base));
+
+        // Higher nibble in id_aa64isar0 succeeds.
+        let mut stronger = base;
+        stronger.id_aa64isar0 = 0x0020_0020;
+        assert!(stronger.is_superset_of(&base));
+
+        // Signed FP nibble: 0xF (absent) is strictly LESS than 0x0 (present).
+        let mut no_fp = base;
+        no_fp.id_aa64pfr0 = (0x1 << 20) | (0xF << 16) | 0x1;
+        assert!(!no_fp.is_superset_of(&base));
+        assert!(base.is_superset_of(&no_fp));
+    }
 }
