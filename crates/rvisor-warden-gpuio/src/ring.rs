@@ -1,0 +1,769 @@
+//! Per-epoch decoupled-slot lock-free Vyukov SHM ioctl ring with cross-process Linux `futex`.
+//!
+//! Architecture:
+//! - **Decoupled submission queue and completion slots:** Clients allocate a free slot index
+//!   (`0..64`) from an atomic 64-bit `free_bitmap` (returning [`BrokerError::Busy`] if all 64
+//!   slots are simultaneously occupied) and enqueue only `slot_idx` through a 64-entry Vyukov
+//!   bounded MPMC submission ring (`QueueCell`). Broker workers release the submission cell
+//!   immediately upon popping `slot_idx` — **before** executing the potentially blocking host
+//!   `ioctl` — eliminating head-of-line blocking even when multiple slow ioctls remain in flight
+//!   while thousands of fast ioctls stream through the remaining slots.
+//! - **Authoritative broker-local revocation:** `local_revoked: AtomicBool` lives in broker-private
+//!   RAM (outside client-writable SHM). Even if a hostile demoted warden clears `hdr.revoked` in
+//!   SHM after `CommitActive`, the broker refuses all further work on the retired ring.
+//! - **ARM64-safe Dekker `SeqCst` futex wake/wait:** Both `submit_seq`/`server_sleepers` and
+//!   `done_futex`/`slot.state` use `Ordering::SeqCst` fences to prevent lost wakeups on weakly
+//!   ordered architectures.
+//! - **Sealed `memfd` backing:** Created via [`crate::sys::create_memfd`] with
+//!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` so no peer can shrink the ring to induce `SIGBUS`.
+
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
+use std::thread;
+
+use crate::error::{BrokerError, BrokerErrorCode, Result};
+use crate::protocol::{BrokerFd, IoctlResult};
+use crate::sys;
+
+/// Number of decoupled completion slots and submission queue cells (must be power of two `<= 64`).
+pub const IOCTL_RING_CAPACITY: usize = 64;
+const RING_MASK: usize = IOCTL_RING_CAPACITY - 1;
+
+/// Magic number stored in the ring header (`"RVGI"` little-endian).
+const RING_MAGIC: u32 = u32::from_le_bytes(*b"RVGI");
+/// Ring ABI version 2 (decoupled submission queue + 64-bit completion slot bitmap).
+const RING_VERSION: u32 = 2;
+
+/// Bounded adaptive spin iterations before entering cross-process `FUTEX_WAIT`
+/// (0% idle CPU when quiescent; eliminates kernel wakeup latency under bursts).
+const SPIN_ITERS: u32 = 256;
+
+const SLOT_IDLE: u32 = 0;
+const SLOT_SUBMITTED: u32 = 1;
+const SLOT_WORKER_CLAIMED: u32 = 2;
+const SLOT_DONE: u32 = 3;
+const SLOT_CANCELLED: u32 = 4;
+
+const WAIT_NONE: u32 = 0;
+const WAIT_SLEEPING: u32 = 1;
+const WAIT_DONE: u32 = 2;
+const WAIT_REVOKED: u32 = 3;
+
+/// One cache-line-aligned Vyukov MPMC submission queue cell holding only a slot index.
+///
+/// Freed back to producers immediately when a broker worker pops `slot_idx`.
+#[repr(C, align(64))]
+struct QueueCell {
+    seq: AtomicU64,
+    slot_idx: AtomicU32,
+    _pad: [u32; 13],
+}
+
+const _: () = assert!(mem::size_of::<QueueCell>() == 64);
+
+/// One cache-line-aligned per-request parameter and completion slot (`0..64`).
+#[repr(C, align(64))]
+struct IoctlSlot {
+    state: AtomicU32,
+    done_futex: AtomicU32,
+    fd: AtomicU32,
+    arena_len: AtomicU32,
+    request: AtomicU64,
+    arena_offset: AtomicU64,
+    flags: AtomicU32,
+    error_code: AtomicU32,
+    errno: AtomicI32,
+    ret: AtomicI32,
+    _pad: [u32; 4],
+}
+
+const _: () = assert!(mem::size_of::<IoctlSlot>() == 64);
+
+#[repr(C, align(64))]
+struct IoctlRingHeader {
+    magic: AtomicU32,
+    version: AtomicU32,
+    /// Advisory SHM revocation word written by broker to unblock sleeping clients.
+    /// Broker workers ALWAYS consult their process-private `local_revoked` instead.
+    revoked: AtomicU32,
+    submit_seq: AtomicU32,
+    server_sleepers: AtomicU32,
+    _pad0: [u32; 11],
+    /// Client-side atomic 64-bit free-slot bitmap (`1` = free, `0` = allocated).
+    free_bitmap: AtomicU64,
+    _pad_bm: [u64; 7],
+    prod_tail: AtomicU64,
+    _pad1: [u64; 7],
+    cons_head: AtomicU64,
+    _pad2: [u64; 7],
+    queue: [QueueCell; IOCTL_RING_CAPACITY],
+    slots: [IoctlSlot; IOCTL_RING_CAPACITY],
+}
+
+/// Raw ioctl arguments submitted through the SHM ring or UDS fallback.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct IoctlJobRequest {
+    pub fd: BrokerFd,
+    pub request: u64,
+    pub arena_offset: u64,
+    pub arena_len: u32,
+    pub flags: u32,
+}
+
+/// Shared-memory lock-free ioctl ring mapped in both broker and active warden.
+pub struct IoctlRing {
+    fd: OwnedFd,
+    ptr: *mut u8,
+    map_len: usize,
+    /// Authoritative process-private revocation flag (never writable by peer processes).
+    local_revoked: AtomicBool,
+}
+
+// SAFETY: Cross-thread and cross-process access goes strictly through atomic fields.
+unsafe impl Send for IoctlRing {}
+// SAFETY: Concurrent submission and consumption are synchronized via Vyukov sequences and atomics.
+unsafe impl Sync for IoctlRing {}
+
+impl IoctlRing {
+    fn map_size() -> usize {
+        let raw = mem::size_of::<IoctlRingHeader>();
+        let page = sys::page_size();
+        raw.div_ceil(page) * page
+    }
+
+    /// Creates and initializes a fresh sealed per-epoch `IoctlRing` backed by `memfd_create`.
+    pub fn create() -> Result<Self> {
+        let map_len = Self::map_size();
+        let fd = sys::create_memfd("rvisor-gpuio-ring", map_len)?;
+        let ptr = sys::mmap_shared(
+            fd.as_raw_fd(),
+            0,
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )?;
+        let ring = Self {
+            fd,
+            ptr,
+            map_len,
+            local_revoked: AtomicBool::new(false),
+        };
+        let hdr = ring.header();
+        hdr.magic.store(RING_MAGIC, Ordering::Relaxed);
+        hdr.version.store(RING_VERSION, Ordering::Relaxed);
+        hdr.revoked.store(0, Ordering::Relaxed);
+        hdr.submit_seq.store(0, Ordering::Relaxed);
+        hdr.server_sleepers.store(0, Ordering::Relaxed);
+        hdr.free_bitmap.store(u64::MAX, Ordering::Relaxed);
+        hdr.prod_tail.store(0, Ordering::Relaxed);
+        hdr.cons_head.store(0, Ordering::Relaxed);
+        for (i, cell) in hdr.queue.iter().enumerate() {
+            cell.seq.store(i as u64, Ordering::Relaxed);
+            cell.slot_idx.store(0, Ordering::Relaxed);
+        }
+        for slot in &hdr.slots {
+            slot.state.store(SLOT_IDLE, Ordering::Relaxed);
+            slot.done_futex.store(WAIT_NONE, Ordering::Relaxed);
+        }
+        fence(Ordering::Release);
+        Ok(ring)
+    }
+
+    /// Maps an existing broker-created `IoctlRing` received over `SCM_RIGHTS`.
+    pub fn from_fd(fd: OwnedFd) -> Result<Self> {
+        let map_len = Self::map_size();
+        let (_, _, actual_size) = sys::fstat_identity(fd.as_raw_fd())?;
+        if (actual_size as usize) < map_len {
+            return Err(BrokerError::Protocol(format!(
+                "ioctl ring memfd too small: {actual_size} < {map_len}"
+            )));
+        }
+        let ptr = sys::mmap_shared(
+            fd.as_raw_fd(),
+            0,
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )?;
+        let ring = Self {
+            fd,
+            ptr,
+            map_len,
+            local_revoked: AtomicBool::new(false),
+        };
+        let hdr = ring.header();
+        let magic = hdr.magic.load(Ordering::Acquire);
+        let ver = hdr.version.load(Ordering::Acquire);
+        if magic != RING_MAGIC || ver != RING_VERSION {
+            return Err(BrokerError::Protocol(format!(
+                "invalid ioctl ring header: magic={magic:#x} version={ver}"
+            )));
+        }
+        Ok(ring)
+    }
+
+    /// Borrows the underlying sealed `memfd` for `SCM_RIGHTS` passing.
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    #[inline]
+    fn header(&self) -> &IoctlRingHeader {
+        // SAFETY: `self.ptr` is page-aligned (`>= 64`-byte aligned) and mapped for at least
+        // `size_of::<IoctlRingHeader>()` bytes over a size-sealed `memfd`.
+        unsafe { &*(self.ptr as *const IoctlRingHeader) }
+    }
+
+    /// Authoritative broker-side revocation check (reads process-private `local_revoked` only).
+    #[inline]
+    pub fn is_revoked(&self) -> bool {
+        self.local_revoked.load(Ordering::SeqCst)
+    }
+
+    /// Client-side revocation check (observes either local flag or broker's SHM notification).
+    #[inline]
+    fn is_revoked_client(&self) -> bool {
+        self.local_revoked.load(Ordering::SeqCst)
+            || self.header().revoked.load(Ordering::SeqCst) != 0
+    }
+
+    /// Atomically revokes this ring (called on `CommitActive`, active crash, or broker teardown).
+    ///
+    /// Sets process-private `local_revoked` first (so broker workers never process another job
+    /// on this ring even if a hostile client overwrites SHM), then writes advisory `hdr.revoked`,
+    /// wakes all workers, and cancels/wakes any unclaimed client slots.
+    pub fn revoke(&self) {
+        self.local_revoked.store(true, Ordering::SeqCst);
+        let hdr = self.header();
+        hdr.revoked.store(1, Ordering::SeqCst);
+
+        // Wake every broker worker waiting for new submissions.
+        hdr.submit_seq.fetch_add(1, Ordering::SeqCst);
+        sys::futex_wake(&hdr.submit_seq, i32::MAX);
+
+        // Cancel any unclaimed slots and wake sleeping producers so they observe revocation.
+        for slot in &hdr.slots {
+            let cancelled = slot
+                .state
+                .compare_exchange(
+                    SLOT_SUBMITTED,
+                    SLOT_CANCELLED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+                || slot.state.load(Ordering::SeqCst) == SLOT_CANCELLED;
+            if cancelled {
+                slot.done_futex.store(WAIT_REVOKED, Ordering::SeqCst);
+                sys::futex_wake(&slot.done_futex, i32::MAX);
+            }
+        }
+    }
+
+    /// Wakes one sleeping broker worker (used when a UDS fallback job arrives while workers
+    /// are parked on this ring). Uses `SeqCst` Dekker ordering for ARM64 safety.
+    pub fn wake_one_worker(&self) {
+        let hdr = self.header();
+        hdr.submit_seq.fetch_add(1, Ordering::SeqCst);
+        if hdr.server_sleepers.load(Ordering::SeqCst) > 0 {
+            sys::futex_wake(&hdr.submit_seq, 1);
+        }
+    }
+
+    /// Submits an ioctl request from a warden thread and waits for its completion.
+    pub fn submit_and_wait(&self, req: IoctlJobRequest) -> Result<IoctlResult> {
+        let hdr = self.header();
+
+        // 1. Allocate a free completion slot (`0..64`) from the atomic bitmap.
+        let slot_idx = loop {
+            if self.is_revoked_client() {
+                return Err(BrokerError::NotActive);
+            }
+            let bm = hdr.free_bitmap.load(Ordering::Acquire);
+            if bm == 0 {
+                return Err(BrokerError::Busy);
+            }
+            let idx = bm.trailing_zeros() as usize;
+            let mask = 1u64 << idx;
+            if hdr
+                .free_bitmap
+                .compare_exchange_weak(bm, bm & !mask, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                break idx;
+            }
+        };
+
+        let slot = &hdr.slots[slot_idx];
+        let slot_mask = 1u64 << slot_idx;
+
+        // 2. Populate request fields before enqueueing `slot_idx`.
+        slot.fd.store(req.fd.0, Ordering::Relaxed);
+        slot.request.store(req.request, Ordering::Relaxed);
+        slot.arena_offset.store(req.arena_offset, Ordering::Relaxed);
+        slot.arena_len.store(req.arena_len, Ordering::Relaxed);
+        slot.flags.store(req.flags, Ordering::Relaxed);
+        slot.done_futex.store(WAIT_NONE, Ordering::Relaxed);
+        slot.state.store(SLOT_SUBMITTED, Ordering::Release);
+
+        // 3. Push `slot_idx` into the decoupled Vyukov MPMC submission queue.
+        let mut enq_spins = 0u32;
+        loop {
+            if self.is_revoked_client() {
+                slot.state.store(SLOT_IDLE, Ordering::Release);
+                hdr.free_bitmap.fetch_or(slot_mask, Ordering::Release);
+                return Err(BrokerError::NotActive);
+            }
+            let pos = hdr.prod_tail.load(Ordering::Relaxed);
+            let cell = &hdr.queue[(pos as usize) & RING_MASK];
+            let seq = cell.seq.load(Ordering::Acquire);
+            let diff = (seq as i64).wrapping_sub(pos as i64);
+            if diff == 0 {
+                if hdr
+                    .prod_tail
+                    .compare_exchange_weak(
+                        pos,
+                        pos.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    cell.slot_idx.store(slot_idx as u32, Ordering::Relaxed);
+                    cell.seq.store(pos.wrapping_add(1), Ordering::Release);
+                    break;
+                }
+            } else if diff < 0 {
+                if enq_spins < 64 {
+                    std::hint::spin_loop();
+                    enq_spins += 1;
+                } else {
+                    thread::yield_now();
+                }
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+
+        // 4. Notify broker workers (Dekker `SeqCst` pair with `wait_for_work`).
+        hdr.submit_seq.fetch_add(1, Ordering::SeqCst);
+        if hdr.server_sleepers.load(Ordering::SeqCst) > 0 {
+            sys::futex_wake(&hdr.submit_seq, 1);
+        }
+
+        // 5. Short adaptive spin before entering `FUTEX_WAIT`.
+        for _ in 0..SPIN_ITERS {
+            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+                return Self::consume_completion(hdr, slot, slot_mask);
+            }
+            if self.is_revoked_client() {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+
+        // 6. Slow path: Dekker `SeqCst` per-slot futex wait + safe revocation cancellation.
+        loop {
+            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+                return Self::consume_completion(hdr, slot, slot_mask);
+            }
+
+            if self.is_revoked_client() {
+                match slot.state.compare_exchange(
+                    SLOT_SUBMITTED,
+                    SLOT_CANCELLED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) | Err(SLOT_CANCELLED) => {
+                        return Err(BrokerError::NotActive);
+                    }
+                    Err(SLOT_DONE) => {
+                        return Self::consume_completion(hdr, slot, slot_mask);
+                    }
+                    Err(_) => {
+                        // A broker worker already claimed this slot (`SLOT_WORKER_CLAIMED`) and
+                        // is executing the host ioctl; wait for it to publish `SLOT_DONE`.
+                    }
+                }
+            }
+
+            if slot.done_futex.load(Ordering::SeqCst) == WAIT_NONE {
+                let _ = slot.done_futex.compare_exchange(
+                    WAIT_NONE,
+                    WAIT_SLEEPING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+
+            let cur_state = slot.state.load(Ordering::SeqCst);
+            if cur_state == SLOT_DONE {
+                return Self::consume_completion(hdr, slot, slot_mask);
+            }
+            if self.is_revoked_client() && cur_state != SLOT_WORKER_CLAIMED {
+                continue;
+            }
+            if slot.done_futex.load(Ordering::SeqCst) == WAIT_SLEEPING {
+                sys::futex_wait(&slot.done_futex, WAIT_SLEEPING);
+            }
+        }
+    }
+
+    fn consume_completion(
+        hdr: &IoctlRingHeader,
+        slot: &IoctlSlot,
+        slot_mask: u64,
+    ) -> Result<IoctlResult> {
+        let code_raw = slot.error_code.load(Ordering::Relaxed);
+        let errno = slot.errno.load(Ordering::Relaxed);
+        let ret = slot.ret.load(Ordering::Relaxed);
+        // Reset slot state and return slot index to the free bitmap.
+        slot.state.store(SLOT_IDLE, Ordering::Release);
+        hdr.free_bitmap.fetch_or(slot_mask, Ordering::Release);
+
+        let code = BrokerErrorCode::from_u32(code_raw).unwrap_or(BrokerErrorCode::Internal);
+        if code == BrokerErrorCode::Ok {
+            Ok(IoctlResult { ret })
+        } else {
+            let detail = if code == BrokerErrorCode::OsError {
+                std::io::Error::from_raw_os_error(errno).to_string()
+            } else {
+                format!("{code:?}")
+            };
+            Err(BrokerError::from_wire(code, errno, detail))
+        }
+    }
+
+    /// Attempts to dequeue the next submitted slot index for execution by a broker worker.
+    ///
+    /// Immediately releases the Vyukov submission cell back to producers before returning
+    /// [`ClaimedRingJob`], preventing any head-of-line blocking when ioctls block.
+    /// Hardened against hostile SHM mutations (wrapping arithmetic, bounds checks, bounded retries).
+    pub fn try_claim(&self) -> Option<ClaimedRingJob<'_>> {
+        let hdr = self.header();
+        let mut retries = 0u32;
+        loop {
+            if self.local_revoked.load(Ordering::SeqCst) {
+                return None;
+            }
+            let pos = hdr.cons_head.load(Ordering::Relaxed);
+            let cell = &hdr.queue[(pos as usize) & RING_MASK];
+            let seq = cell.seq.load(Ordering::Acquire);
+            let diff = (seq as i64).wrapping_sub(pos.wrapping_add(1) as i64);
+
+            if diff == 0 {
+                if hdr
+                    .cons_head
+                    .compare_exchange_weak(
+                        pos,
+                        pos.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    let raw_idx = cell.slot_idx.load(Ordering::Relaxed) as usize;
+                    // Immediately free this submission queue cell so other fast ioctls
+                    // can proceed even if this job blocks for a long time.
+                    cell.seq.store(
+                        pos.wrapping_add(IOCTL_RING_CAPACITY as u64),
+                        Ordering::Release,
+                    );
+
+                    if raw_idx >= IOCTL_RING_CAPACITY {
+                        // Ignore corrupted slot index from hostile SHM peer.
+                        continue;
+                    }
+                    let slot = &hdr.slots[raw_idx];
+                    if self.local_revoked.load(Ordering::SeqCst) {
+                        let _ = slot.state.compare_exchange(
+                            SLOT_SUBMITTED,
+                            SLOT_CANCELLED,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        slot.done_futex.store(WAIT_REVOKED, Ordering::SeqCst);
+                        sys::futex_wake(&slot.done_futex, i32::MAX);
+                        return None;
+                    }
+                    if slot
+                        .state
+                        .compare_exchange(
+                            SLOT_SUBMITTED,
+                            SLOT_WORKER_CLAIMED,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_err()
+                    {
+                        // Slot was cancelled during revocation or duplicated by a hostile peer.
+                        continue;
+                    }
+
+                    let req = IoctlJobRequest {
+                        fd: BrokerFd(slot.fd.load(Ordering::Relaxed)),
+                        request: slot.request.load(Ordering::Relaxed),
+                        arena_offset: slot.arena_offset.load(Ordering::Relaxed),
+                        arena_len: slot.arena_len.load(Ordering::Relaxed),
+                        flags: slot.flags.load(Ordering::Relaxed),
+                    };
+                    return Some(ClaimedRingJob { slot, req });
+                }
+            } else if diff < 0 {
+                return None;
+            } else {
+                retries += 1;
+                if retries >= 1024 {
+                    // Bound retries so hostile SHM corruption cannot livelock a broker worker.
+                    return None;
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    fn has_queued_work(hdr: &IoctlRingHeader) -> bool {
+        for _ in 0..8 {
+            let pos = hdr.cons_head.load(Ordering::SeqCst);
+            let cell = &hdr.queue[(pos as usize) & RING_MASK];
+            let seq = cell.seq.load(Ordering::SeqCst);
+            let diff = (seq as i64).wrapping_sub(pos.wrapping_add(1) as i64);
+            if diff == 0 {
+                return true;
+            }
+            if diff < 0 {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Parks a broker worker thread using brief adaptive spin then `FUTEX_WAIT` until new
+    /// work arrives, `local_revoked` is set, or `should_wake()` returns `true`.
+    ///
+    /// Uses full `SeqCst` Dekker synchronization on `server_sleepers` vs `submit_seq`
+    /// so wakeups are never lost on weakly ordered ARM64.
+    pub fn wait_for_work<F>(&self, should_wake: F)
+    where
+        F: Fn() -> bool,
+    {
+        let hdr = self.header();
+        for _ in 0..SPIN_ITERS {
+            if Self::has_queued_work(hdr)
+                || self.local_revoked.load(Ordering::SeqCst)
+                || should_wake()
+            {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+
+        let seq = hdr.submit_seq.load(Ordering::SeqCst);
+        if Self::has_queued_work(hdr) || self.local_revoked.load(Ordering::SeqCst) || should_wake()
+        {
+            return;
+        }
+        hdr.server_sleepers.fetch_add(1, Ordering::SeqCst);
+        if !Self::has_queued_work(hdr)
+            && !self.local_revoked.load(Ordering::SeqCst)
+            && !should_wake()
+            && hdr.submit_seq.load(Ordering::SeqCst) == seq
+        {
+            sys::futex_wait(&hdr.submit_seq, seq);
+        }
+        hdr.server_sleepers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn write_completion(slot: &IoctlSlot, res: Result<IoctlResult>) {
+        match res {
+            Ok(IoctlResult { ret }) => {
+                slot.error_code
+                    .store(BrokerErrorCode::Ok as u32, Ordering::Relaxed);
+                slot.errno.store(0, Ordering::Relaxed);
+                slot.ret.store(ret, Ordering::Relaxed);
+            }
+            Err(err) => {
+                let (code, errno, _) = err.to_wire();
+                slot.error_code.store(code as u32, Ordering::Relaxed);
+                slot.errno.store(errno, Ordering::Relaxed);
+                slot.ret.store(-1, Ordering::Relaxed);
+            }
+        }
+        slot.state.store(SLOT_DONE, Ordering::SeqCst);
+        let prev = slot.done_futex.swap(WAIT_DONE, Ordering::SeqCst);
+        if prev == WAIT_SLEEPING {
+            sys::futex_wake(&slot.done_futex, 1);
+        }
+    }
+}
+
+impl Drop for IoctlRing {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was mapped with `mmap_shared` of size `self.map_len`.
+        let _ = unsafe { sys::munmap_region(self.ptr, self.map_len) };
+    }
+}
+
+/// Exclusive handle to a claimed ioctl completion slot held by a broker worker thread.
+pub struct ClaimedRingJob<'a> {
+    slot: &'a IoctlSlot,
+    req: IoctlJobRequest,
+}
+
+impl ClaimedRingJob<'_> {
+    /// Returns the decoded ioctl job parameters.
+    pub const fn request(&self) -> IoctlJobRequest {
+        self.req
+    }
+
+    /// Publishes the execution result into shared memory and wakes the submitting warden thread.
+    pub fn complete(self, res: Result<IoctlResult>) {
+        IoctlRing::write_completion(self.slot, res);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn ring_roundtrip_and_hostile_revoked_clear_cannot_revive_broker() {
+        let server_ring = Arc::new(IoctlRing::create().unwrap());
+        let dup = sys::dup_cloexec(server_ring.fd().as_raw_fd()).unwrap();
+        let client_ring = Arc::new(IoctlRing::from_fd(dup).unwrap());
+
+        // Sealed memfd must reject truncation with EPERM.
+        // SAFETY: Testing host kernel seal enforcement on valid open memfd.
+        let trunc_rc = unsafe { libc::ftruncate(client_ring.fd().as_raw_fd(), 0) };
+        assert_eq!(trunc_rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+
+        let sr = Arc::clone(&server_ring);
+        let worker = thread::spawn(move || {
+            for expected_req in 1..=8u64 {
+                loop {
+                    if let Some(job) = sr.try_claim() {
+                        assert_eq!(job.request().request, expected_req);
+                        job.complete(Ok(IoctlResult {
+                            ret: expected_req as i32 * 10,
+                        }));
+                        break;
+                    }
+                    sr.wait_for_work(|| false);
+                }
+            }
+        });
+
+        for i in 1..=8u64 {
+            let res = client_ring
+                .submit_and_wait(IoctlJobRequest {
+                    fd: BrokerFd(5),
+                    request: i,
+                    arena_offset: 0,
+                    arena_len: 64,
+                    flags: 0,
+                })
+                .unwrap();
+            assert_eq!(res.ret, i as i32 * 10);
+        }
+        worker.join().unwrap();
+
+        // Broker revokes ring; even if hostile client overwrites `hdr.revoked` back to 0 in SHM,
+        // broker's process-private `local_revoked` remains true and `try_claim` refuses work.
+        server_ring.revoke();
+        assert!(server_ring.is_revoked());
+        client_ring.header().revoked.store(0, Ordering::SeqCst);
+        assert!(server_ring.is_revoked());
+        assert!(server_ring.try_claim().is_none());
+    }
+
+    #[test]
+    fn decoupled_slots_prevent_head_of_line_blocking_across_192_fast_ioctls() {
+        let server_ring = Arc::new(IoctlRing::create().unwrap());
+        let dup = sys::dup_cloexec(server_ring.fd().as_raw_fd()).unwrap();
+        let client_ring = Arc::new(IoctlRing::from_fd(dup).unwrap());
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let slow_entered = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let sr = Arc::clone(&server_ring);
+            let g = Arc::clone(&gate);
+            let se = Arc::clone(&slow_entered);
+            let st = Arc::clone(&stop);
+            workers.push(thread::spawn(move || {
+                while !st.load(Ordering::Acquire) {
+                    if let Some(job) = sr.try_claim() {
+                        if job.request().request == 9999 {
+                            se.store(true, Ordering::Release);
+                            let (lock, cv) = &*g;
+                            let mut released = lock.lock().unwrap();
+                            while !*released {
+                                released = cv.wait(released).unwrap();
+                            }
+                            job.complete(Ok(IoctlResult { ret: 9999 }));
+                        } else {
+                            let ret = job.request().request as i32;
+                            job.complete(Ok(IoctlResult { ret }));
+                        }
+                        continue;
+                    }
+                    sr.wait_for_work(|| st.load(Ordering::Acquire));
+                }
+            }));
+        }
+
+        // Launch 1 slow blocking request (occupying slot 0).
+        let cr_slow = Arc::clone(&client_ring);
+        let slow_thread = thread::spawn(move || {
+            cr_slow
+                .submit_and_wait(IoctlJobRequest {
+                    fd: BrokerFd(1),
+                    request: 9999,
+                    arena_offset: 0,
+                    arena_len: 0,
+                    flags: 0,
+                })
+                .unwrap()
+                .ret
+        });
+
+        while !slow_entered.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+
+        // Stream 192 fast ioctls (3x ring capacity!) while slot 0 remains blocked!
+        for i in 1..=192u64 {
+            let res = client_ring
+                .submit_and_wait(IoctlJobRequest {
+                    fd: BrokerFd(1),
+                    request: i,
+                    arena_offset: 0,
+                    arena_len: 0,
+                    flags: 0,
+                })
+                .unwrap();
+            assert_eq!(res.ret, i as i32);
+        }
+
+        // Release slow request and verify clean completion.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(slow_thread.join().unwrap(), 9999);
+
+        stop.store(true, Ordering::Release);
+        server_ring.revoke();
+        for w in workers {
+            w.join().unwrap();
+        }
+    }
+}
