@@ -18,9 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HostArch, HostProbe,
-    JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION, ReadyOutcome,
-    RefusalReason, RequestId, SandboxId, SandboxLimits, SpawnAdmitReply, SpawnBatch, SpawnItem,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HostArch, HostProbe, JobId,
+    JobLimits, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION,
+    ReadyOutcome, RefusalReason, RequestId, SpawnAdmitReply, SpawnBatch, SpawnItem,
     SpawnReadyEvent, TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
 };
 
@@ -116,10 +116,10 @@ pub struct OutboundFrame {
 #[derive(Clone, Debug)]
 struct ActiveSandbox {
     request_id: RequestId,
-    sandbox_id: SandboxId,
+    job_id: JobId,
     attempt: Attempt,
     epoch: PlacementEpoch,
-    limits: SandboxLimits,
+    limits: JobLimits,
     control_endpoint: String,
     ready: bool,
 }
@@ -128,7 +128,7 @@ struct ActiveSandbox {
 struct PendingReady {
     ready_at: Instant,
     seq: u64,
-    sandbox_id: SandboxId,
+    job_id: JobId,
     epoch: PlacementEpoch,
     correlation_id: u64,
 }
@@ -161,16 +161,16 @@ pub struct NullWorkerState {
     draining: bool,
     used_cpu_millis: u64,
     used_memory_mib: u64,
-    active: HashMap<SandboxId, ActiveSandbox>,
-    active_by_attempt: HashMap<(RequestId, Attempt), SandboxId>,
-    exited_sandboxes: HashMap<SandboxId, ExitedSandbox>,
-    exited_attempts: HashMap<(RequestId, Attempt), SandboxId>,
-    exited_order: VecDeque<SandboxId>,
+    active: HashMap<JobId, ActiveSandbox>,
+    active_by_attempt: HashMap<(RequestId, Attempt), JobId>,
+    exited_sandboxes: HashMap<JobId, ExitedSandbox>,
+    exited_attempts: HashMap<(RequestId, Attempt), JobId>,
+    exited_order: VecDeque<JobId>,
     tombstones: HashMap<(RequestId, Attempt), Instant>,
     pending_ready: BinaryHeap<Reverse<PendingReady>>,
     ready_seq: u64,
-    exit_outbox: HashMap<SandboxId, OutboxEntry>,
-    exit_retry_heap: BinaryHeap<Reverse<(Instant, SandboxId)>>,
+    exit_outbox: HashMap<JobId, OutboxEntry>,
+    exit_retry_heap: BinaryHeap<Reverse<(Instant, JobId)>>,
     next_worker_corr_id: u64,
 }
 
@@ -252,7 +252,7 @@ impl NullWorkerState {
                 break;
             }
             let Reverse(item) = self.pending_ready.pop().unwrap();
-            if let Some(sb) = self.active.get_mut(&item.sandbox_id)
+            if let Some(sb) = self.active.get_mut(&item.job_id)
                 && sb.epoch == item.epoch
                 && !sb.ready
             {
@@ -261,7 +261,7 @@ impl NullWorkerState {
                     correlation_id: item.correlation_id,
                     message: WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
                         request_id: sb.request_id,
-                        sandbox_id: sb.sandbox_id,
+                        job_id: sb.job_id,
                         attempt: sb.attempt,
                         epoch: sb.epoch,
                         outcome: ReadyOutcome::Ready {
@@ -313,8 +313,8 @@ impl NullWorkerState {
             WorkerMessage::DrainRequest(req) => {
                 self.handle_drain(hdr.correlation_id, req, now, out);
             }
-            WorkerMessage::ExitAck { sandbox_id } => {
-                self.exit_outbox.remove(&sandbox_id);
+            WorkerMessage::ExitAck { job_id } => {
+                self.exit_outbox.remove(&job_id);
             }
             // Control-plane should not send worker-originated or duplicate join frames
             // after handshake; ignore safely without mutating state.
@@ -343,7 +343,7 @@ impl NullWorkerState {
                     correlation_id,
                     message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                         request_id: item.request_id,
-                        sandbox_id: item.sandbox_id,
+                        job_id: item.job_id,
                         attempt: item.attempt,
                         decision: AdmitDecision::Refused(RefusalReason::StaleLeaseTerm),
                     }),
@@ -359,7 +359,7 @@ impl NullWorkerState {
                     correlation_id,
                     message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                         request_id: item.request_id,
-                        sandbox_id: item.sandbox_id,
+                        job_id: item.job_id,
                         attempt: item.attempt,
                         decision: AdmitDecision::Refused(RefusalReason::StaleLeaderTerm),
                     }),
@@ -391,7 +391,7 @@ impl NullWorkerState {
                     correlation_id,
                     message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                         request_id: item.request_id,
-                        sandbox_id: item.sandbox_id,
+                        job_id: item.job_id,
                         attempt: item.attempt,
                         decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
                     }),
@@ -408,7 +408,7 @@ impl NullWorkerState {
                 correlation_id,
                 message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                     request_id: item.request_id,
-                    sandbox_id: existing_sid,
+                    job_id: existing_sid,
                     attempt: item.attempt,
                     decision: AdmitDecision::Admitted,
                 }),
@@ -420,7 +420,7 @@ impl NullWorkerState {
                     correlation_id,
                     message: WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
                         request_id: sb.request_id,
-                        sandbox_id: sb.sandbox_id,
+                        job_id: sb.job_id,
                         attempt: sb.attempt,
                         epoch: sb.epoch,
                         outcome: ReadyOutcome::Ready {
@@ -439,7 +439,7 @@ impl NullWorkerState {
                 correlation_id,
                 message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                     request_id: item.request_id,
-                    sandbox_id: item.sandbox_id,
+                    job_id: item.job_id,
                     attempt: item.attempt,
                     decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
                 }),
@@ -453,7 +453,7 @@ impl NullWorkerState {
                 correlation_id,
                 message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                     request_id: item.request_id,
-                    sandbox_id: item.sandbox_id,
+                    job_id: item.job_id,
                     attempt: item.attempt,
                     decision: AdmitDecision::Refused(RefusalReason::Draining),
                 }),
@@ -467,7 +467,7 @@ impl NullWorkerState {
                 correlation_id,
                 message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                     request_id: item.request_id,
-                    sandbox_id: item.sandbox_id,
+                    job_id: item.job_id,
                     attempt: item.attempt,
                     decision: AdmitDecision::Refused(RefusalReason::NoCapacity),
                 }),
@@ -475,13 +475,13 @@ impl NullWorkerState {
             return;
         }
 
-        // Guard against duplicate active sandbox_id under a different attempt key.
-        if self.active.contains_key(&item.sandbox_id) {
+        // Guard against duplicate active job_id under a different attempt key.
+        if self.active.contains_key(&item.job_id) {
             out.push(OutboundFrame {
                 correlation_id,
                 message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                     request_id: item.request_id,
-                    sandbox_id: item.sandbox_id,
+                    job_id: item.job_id,
                     attempt: item.attempt,
                     decision: AdmitDecision::Refused(RefusalReason::InvalidSpec),
                 }),
@@ -492,7 +492,7 @@ impl NullWorkerState {
         // Admit and reserve capacity.
         let control_endpoint = format!(
             "null://{}/sandboxes/{}:{}",
-            self.advertised_listen_addr, item.sandbox_id.shard, item.sandbox_id.sequence
+            self.advertised_listen_addr, item.job_id.shard, item.job_id.sequence
         );
         let immediate_ready = self.config.startup_delay.is_zero();
 
@@ -503,10 +503,10 @@ impl NullWorkerState {
             .used_memory_mib
             .saturating_add(u64::from(item.limits.memory_mib));
         self.active.insert(
-            item.sandbox_id,
+            item.job_id,
             ActiveSandbox {
                 request_id: item.request_id,
-                sandbox_id: item.sandbox_id,
+                job_id: item.job_id,
                 attempt: item.attempt,
                 epoch: item.epoch,
                 limits: item.limits,
@@ -514,14 +514,14 @@ impl NullWorkerState {
                 ready: immediate_ready,
             },
         );
-        self.active_by_attempt.insert(attempt_key, item.sandbox_id);
+        self.active_by_attempt.insert(attempt_key, item.job_id);
 
         // Emit immediate SpawnAdmitReply for this item.
         out.push(OutboundFrame {
             correlation_id,
             message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
                 request_id: item.request_id,
-                sandbox_id: item.sandbox_id,
+                job_id: item.job_id,
                 attempt: item.attempt,
                 decision: AdmitDecision::Admitted,
             }),
@@ -533,7 +533,7 @@ impl NullWorkerState {
                 correlation_id,
                 message: WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
                     request_id: item.request_id,
-                    sandbox_id: item.sandbox_id,
+                    job_id: item.job_id,
                     attempt: item.attempt,
                     epoch: item.epoch,
                     outcome: ReadyOutcome::Ready { control_endpoint },
@@ -544,14 +544,14 @@ impl NullWorkerState {
             self.pending_ready.push(Reverse(PendingReady {
                 ready_at: now + self.config.startup_delay,
                 seq: self.ready_seq,
-                sandbox_id: item.sandbox_id,
+                job_id: item.job_id,
                 epoch: item.epoch,
                 correlation_id,
             }));
         }
     }
 
-    fn has_capacity(&self, limits: SandboxLimits) -> bool {
+    fn has_capacity(&self, limits: JobLimits) -> bool {
         if self.active.len() >= self.config.capacity as usize {
             return false;
         }
@@ -636,7 +636,7 @@ impl NullWorkerState {
             out.push(OutboundFrame {
                 correlation_id,
                 message: WorkerMessage::TerminateResponse(TerminateResponse {
-                    sandbox_id: req.sandbox_id,
+                    job_id: req.job_id,
                     status: TerminateStatus::StaleTerm,
                 }),
             });
@@ -645,18 +645,18 @@ impl NullWorkerState {
         self.highest_leader_term = req.leader_term;
 
         // 2. Active sandbox check (with PlacementEpoch fencing).
-        if let Some(sb) = self.active.get(&req.sandbox_id) {
+        if let Some(sb) = self.active.get(&req.job_id) {
             if req.epoch != sb.epoch {
                 out.push(OutboundFrame {
                     correlation_id,
                     message: WorkerMessage::TerminateResponse(TerminateResponse {
-                        sandbox_id: req.sandbox_id,
+                        job_id: req.job_id,
                         status: TerminateStatus::StaleTerm,
                     }),
                 });
                 return;
             }
-            let sb = self.active.remove(&req.sandbox_id).unwrap();
+            let sb = self.active.remove(&req.job_id).unwrap();
             let attempt_key = (sb.request_id, sb.attempt);
             self.active_by_attempt.remove(&attempt_key);
             self.used_cpu_millis = self
@@ -667,7 +667,7 @@ impl NullWorkerState {
                 .saturating_sub(u64::from(sb.limits.memory_mib));
 
             self.record_exited(
-                sb.sandbox_id,
+                sb.job_id,
                 ExitedSandbox {
                     epoch: sb.epoch,
                     attempt_key,
@@ -678,7 +678,7 @@ impl NullWorkerState {
             out.push(OutboundFrame {
                 correlation_id,
                 message: WorkerMessage::TerminateResponse(TerminateResponse {
-                    sandbox_id: req.sandbox_id,
+                    job_id: req.job_id,
                     status: TerminateStatus::Delivered,
                 }),
             });
@@ -693,7 +693,7 @@ impl NullWorkerState {
                 lease_term: self.lease_term,
                 record: ExitRecord {
                     record_version: RECORD_VERSION,
-                    sandbox_id: sb.sandbox_id,
+                    job_id: sb.job_id,
                     reason,
                     worker_id: self.worker_id,
                     epoch: sb.epoch,
@@ -705,15 +705,14 @@ impl NullWorkerState {
             let report_corr = self.alloc_worker_corr_id();
             let next_retry = now + self.config.exit_retry_interval;
             self.exit_outbox.insert(
-                sb.sandbox_id,
+                sb.job_id,
                 OutboxEntry {
                     correlation_id: report_corr,
                     report,
                     next_retry_at: next_retry,
                 },
             );
-            self.exit_retry_heap
-                .push(Reverse((next_retry, sb.sandbox_id)));
+            self.exit_retry_heap.push(Reverse((next_retry, sb.job_id)));
             out.push(OutboundFrame {
                 correlation_id: report_corr,
                 message: WorkerMessage::ExitReport(report),
@@ -722,7 +721,7 @@ impl NullWorkerState {
         }
 
         // 3. Already exited check.
-        if let Some(exited) = self.exited_sandboxes.get(&req.sandbox_id) {
+        if let Some(exited) = self.exited_sandboxes.get(&req.job_id) {
             let status = if req.epoch < exited.epoch {
                 TerminateStatus::StaleTerm
             } else {
@@ -731,7 +730,7 @@ impl NullWorkerState {
             out.push(OutboundFrame {
                 correlation_id,
                 message: WorkerMessage::TerminateResponse(TerminateResponse {
-                    sandbox_id: req.sandbox_id,
+                    job_id: req.job_id,
                     status,
                 }),
             });
@@ -742,7 +741,7 @@ impl NullWorkerState {
         out.push(OutboundFrame {
             correlation_id,
             message: WorkerMessage::TerminateResponse(TerminateResponse {
-                sandbox_id: req.sandbox_id,
+                job_id: req.job_id,
                 status: TerminateStatus::NotFound,
             }),
         });
@@ -760,7 +759,7 @@ impl NullWorkerState {
                 correlation_id,
                 message: WorkerMessage::DrainResponse(DrainResponse {
                     worker_id: self.worker_id,
-                    active_sandboxes: self.active.len() as u32,
+                    active_jobs: self.active.len() as u32,
                     pending_exits: self.exit_outbox.len() as u32,
                     accepted: false,
                 }),
@@ -791,18 +790,18 @@ impl NullWorkerState {
             correlation_id,
             message: WorkerMessage::DrainResponse(DrainResponse {
                 worker_id: self.worker_id,
-                active_sandboxes: self.active.len() as u32,
+                active_jobs: self.active.len() as u32,
                 pending_exits: self.exit_outbox.len() as u32,
                 accepted: true,
             }),
         });
     }
 
-    fn record_exited(&mut self, sandbox_id: SandboxId, entry: ExitedSandbox) {
-        if self.exited_sandboxes.insert(sandbox_id, entry).is_none() {
-            self.exited_order.push_back(sandbox_id);
+    fn record_exited(&mut self, job_id: JobId, entry: ExitedSandbox) {
+        if self.exited_sandboxes.insert(job_id, entry).is_none() {
+            self.exited_order.push_back(job_id);
         }
-        self.exited_attempts.insert(entry.attempt_key, sandbox_id);
+        self.exited_attempts.insert(entry.attempt_key, job_id);
         while self.exited_order.len() > MAX_EXITED_HISTORY {
             if let Some(old_sid) = self.exited_order.pop_front()
                 && let Some(old) = self.exited_sandboxes.remove(&old_sid)
@@ -1050,13 +1049,13 @@ mod tests {
     fn sample_item(req_byte: u8, seq: u64, attempt: u32, cpu: u32, mem: u32) -> SpawnItem {
         SpawnItem {
             request_id: [req_byte; 16],
-            sandbox_id: SandboxId::new(0, seq),
+            job_id: JobId::new(0, seq),
             attempt: Attempt(attempt),
             epoch: PlacementEpoch(1),
             source: SpawnSource::Manifest(BlobId::ZERO),
             mode: SpawnMode::Clone,
             spec_digest: [0; 32],
-            limits: SandboxLimits {
+            limits: JobLimits {
                 cpu_millis: cpu,
                 memory_mib: mem,
             },
@@ -1351,7 +1350,7 @@ mod tests {
             WorkerMessage::TerminateRequest(TerminateRequest {
                 leader_term: LeaderTerm(1),
                 lease_term: LeaseTerm(3),
-                sandbox_id: SandboxId::new(0, 1),
+                job_id: JobId::new(0, 1),
                 epoch: PlacementEpoch(1),
                 grace_ms: 500,
             }),
@@ -1365,7 +1364,7 @@ mod tests {
         ));
         assert!(matches!(
             out[1].message,
-            WorkerMessage::ExitReport(r) if r.record.sandbox_id == SandboxId::new(0, 1)
+            WorkerMessage::ExitReport(r) if r.record.job_id == JobId::new(0, 1)
         ));
         assert_eq!(st.pending_exits_count(), 1);
         out.clear();
@@ -1376,7 +1375,7 @@ mod tests {
         assert!(matches!(
             out[0].message,
             WorkerMessage::SpawnReadyEvent(ref r)
-                if r.sandbox_id == SandboxId::new(0, 2)
+                if r.job_id == JobId::new(0, 2)
                     && matches!(r.outcome, ReadyOutcome::Ready { .. })
         ));
         out.clear();
@@ -1386,7 +1385,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(matches!(
             out[0].message,
-            WorkerMessage::ExitReport(r) if r.record.sandbox_id == SandboxId::new(0, 1)
+            WorkerMessage::ExitReport(r) if r.record.job_id == JobId::new(0, 1)
         ));
         out.clear();
 
@@ -1394,7 +1393,7 @@ mod tests {
         st.handle_message(
             hdr(3),
             WorkerMessage::ExitAck {
-                sandbox_id: SandboxId::new(0, 1),
+                job_id: JobId::new(0, 1),
             },
             t0 + Duration::from_millis(70),
             &mut out,

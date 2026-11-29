@@ -632,26 +632,32 @@ fn write_request_id_hex(dst: &mut [u8], hi: u64, lo: u64) {
     }
 }
 
-/// Extract `sandbox_id` from a `key=value` or JSON HTTP response body.
+/// Extract `job_id` (or legacy `sandbox_id`) from a `key=value` or JSON HTTP response body.
 pub fn parse_sandbox_id(body: &str) -> Option<String> {
     for line in body.lines() {
         let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("sandbox_id=") {
-            let val = val.trim();
-            if !val.is_empty() {
-                return Some(val.to_owned());
+        for prefix in ["job_id=", "sandbox_id="] {
+            if let Some(val) = trimmed.strip_prefix(prefix) {
+                let val = val.trim();
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
             }
         }
     }
-    // Fallback for JSON responses like {"sandbox_id":"0:1"}.
-    if let Some(pos) = body.find("\"sandbox_id\"") {
-        let after_key = &body[pos + "\"sandbox_id\"".len()..];
-        let after_colon = after_key.trim_start().strip_prefix(':')?;
-        let after_quote = after_colon.trim_start().strip_prefix('"')?;
-        let end_quote = after_quote.find('"')?;
-        let val = after_quote[..end_quote].trim();
-        if !val.is_empty() {
-            return Some(val.to_owned());
+    // Fallback for JSON responses like {"job_id":"0:1"} or {"sandbox_id":"0:1"}.
+    for key in ["\"job_id\"", "\"sandbox_id\""] {
+        if let Some(pos) = body.find(key) {
+            let after_key = &body[pos + key.len()..];
+            if let Some(after_colon) = after_key.trim_start().strip_prefix(':')
+                && let Some(after_quote) = after_colon.trim_start().strip_prefix('"')
+                && let Some(end_quote) = after_quote.find('"')
+            {
+                let val = after_quote[..end_quote].trim();
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            }
         }
     }
     None

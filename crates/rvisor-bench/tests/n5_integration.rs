@@ -12,10 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, CancelRequest, CancelStatus, DrainRequest, FrameHeader,
-    JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason, SandboxId,
-    SandboxLimits, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
-    TerminateStatus, WorkerMessage,
+    AdmitDecision, Attempt, BlobId, CancelRequest, CancelStatus, DrainRequest, FrameHeader, JobId,
+    JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason,
+    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus,
+    WorkerMessage,
 };
 
 struct ChildGuard(Option<Child>);
@@ -94,13 +94,13 @@ fn read_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
 fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: u32) -> SpawnItem {
     SpawnItem {
         request_id: [req_byte; 16],
-        sandbox_id: SandboxId::new(0, seq),
+        job_id: JobId::new(0, seq),
         attempt: Attempt(attempt),
         epoch: PlacementEpoch(1),
         source: SpawnSource::Manifest(BlobId::ZERO),
         mode: SpawnMode::Clone,
         spec_digest: [0; 32],
-        limits: SandboxLimits {
+        limits: JobLimits {
             cpu_millis,
             memory_mib,
         },
@@ -213,7 +213,7 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
     ));
     assert!(matches!(
         read_frame(&mut conn).1,
-        WorkerMessage::SpawnReadyEvent(x) if x.sandbox_id == SandboxId::new(0, 1)
+        WorkerMessage::SpawnReadyEvent(x) if x.job_id == JobId::new(0, 1)
     ));
 
     // 5. Over CPU budget (600 + 500 > 1000) -> NoCapacity.
@@ -274,7 +274,7 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
     let stale_term_req = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(10),
         lease_term: LeaseTerm(5),
-        sandbox_id: SandboxId::new(0, 1),
+        job_id: JobId::new(0, 1),
         epoch: PlacementEpoch(99),
         grace_ms: 500,
     });
@@ -289,7 +289,7 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
     let term_req = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(10),
         lease_term: LeaseTerm(5),
-        sandbox_id: SandboxId::new(0, 1),
+        job_id: JobId::new(0, 1),
         epoch: PlacementEpoch(1),
         grace_ms: 500,
     });
@@ -301,17 +301,17 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
     // Initial ExitReport.
     assert!(matches!(
         read_frame(&mut conn).1,
-        WorkerMessage::ExitReport(x) if x.record.sandbox_id == SandboxId::new(0, 1)
+        WorkerMessage::ExitReport(x) if x.record.job_id == JobId::new(0, 1)
     ));
     // Retried ExitReport (fires after ~40ms without ExitAck).
     assert!(matches!(
         read_frame(&mut conn).1,
-        WorkerMessage::ExitReport(x) if x.record.sandbox_id == SandboxId::new(0, 1)
+        WorkerMessage::ExitReport(x) if x.record.job_id == JobId::new(0, 1)
     ));
 
     // Acknowledge ExitReport -> DrainResponse must report pending_exits == 0.
     let ack = WorkerMessage::ExitAck {
-        sandbox_id: SandboxId::new(0, 1),
+        job_id: JobId::new(0, 1),
     };
     conn.write_all(&ack.encode_frame(20).unwrap()).unwrap();
 
@@ -346,7 +346,7 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
     assert!(matches!(
         read_frame(&mut conn).1,
         WorkerMessage::DrainResponse(r)
-            if r.accepted && r.active_sandboxes == 0 && r.pending_exits == 0
+            if r.accepted && r.active_jobs == 0 && r.pending_exits == 0
     ));
 
     // Close connection -> null-worker exits cleanly with exit status 0.
@@ -402,7 +402,7 @@ fn null_worker_async_startup_delay_does_not_block_batch_admission() {
         assert!(matches!(
             msg,
             WorkerMessage::SpawnAdmitReply(r)
-                if r.sandbox_id == SandboxId::new(0, expected_seq)
+                if r.job_id == JobId::new(0, expected_seq)
                     && r.decision == AdmitDecision::Admitted
         ));
     }
@@ -419,7 +419,7 @@ fn null_worker_async_startup_delay_does_not_block_batch_admission() {
         match msg {
             WorkerMessage::SpawnReadyEvent(r) => {
                 assert!(matches!(r.outcome, ReadyOutcome::Ready { .. }));
-                ready_ids.insert(r.sandbox_id);
+                ready_ids.insert(r.job_id);
             }
             other => panic!("expected SpawnReadyEvent, got {other:?}"),
         }
@@ -441,7 +441,7 @@ fn null_worker_async_startup_delay_does_not_block_batch_admission() {
 
 #[test]
 fn loadgen_cli_detects_broken_server_duplicates_and_losses() {
-    // Server 1: returns two different sandbox_ids for the same request_id (broken idempotency).
+    // Server 1: returns two different job_ids for the same request_id (broken idempotency).
     let broken_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let broken_addr = broken_listener.local_addr().unwrap();
     let srv1 = thread::spawn(move || {
@@ -451,7 +451,7 @@ fn loadgen_cli_detects_broken_server_duplicates_and_losses() {
             let mut buf = [0u8; 2048];
             let _ = s.read(&mut buf);
             seq += 1;
-            let body = format!("sandbox_id=0:{seq}\n");
+            let body = format!("job_id=0:{seq}\n");
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -489,7 +489,7 @@ fn loadgen_cli_detects_broken_server_duplicates_and_losses() {
         "expected 0 losses: {stdout1}"
     );
 
-    // Server 2: returns the SAME sandbox_id for distinct request_ids AND 500 on every 4th request.
+    // Server 2: returns the SAME job_id for distinct request_ids AND 500 on every 4th request.
     let colliding_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let colliding_addr = colliding_listener.local_addr().unwrap();
     let srv2 = thread::spawn(move || {
@@ -500,7 +500,7 @@ fn loadgen_cli_detects_broken_server_duplicates_and_losses() {
             let resp = if i % 4 == 3 {
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror".to_owned()
             } else {
-                let body = "sandbox_id=0:1\n";
+                let body = "job_id=0:1\n";
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -595,7 +595,7 @@ fn loadgen_cli_idempotent_server_with_retries_terminate_and_spot_tier() {
                                             sid
                                         }
                                     };
-                                    let body = format!("sandbox_id={sid}\n");
+                                    let body = format!("job_id={sid}\n");
                                     format!(
                                         "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                                         body.len()
