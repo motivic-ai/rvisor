@@ -2032,8 +2032,11 @@ mod tests {
     }
 
     fn write_and_wait(gc: &Committer, records: usize) {
-        let seq = (0..records).map(|_| gc.enqueue(b"x").unwrap()).last();
-        gc.wait_synced(seq.unwrap()).unwrap();
+        let mut seq = 0;
+        for _ in 0..records {
+            seq = gc.enqueue(b"x").unwrap();
+        }
+        gc.wait_synced(seq).unwrap();
     }
 
     /// Not for `Thread`: its committer wakes on the first record of a burst and may sync the
