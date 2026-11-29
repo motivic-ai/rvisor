@@ -4048,7 +4048,11 @@ mod tests {
                 &ts,
                 Arc::new(ExtentPool::new()),
                 UnitPlatform::new(),
-                MmConfig::default(),
+                MmConfig {
+                    fault_around_pages: 1,
+                    fault_around_max_pages: 1,
+                    ..MmConfig::default()
+                },
             )
             .unwrap();
             let reg = q.register();
