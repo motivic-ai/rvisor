@@ -995,7 +995,8 @@ polls. The bench now runs the production loop, `Switch::run` (epoll, no spin; se
 Switch::run`). `GUEST_TCP_3COL_SWITCH_LOOP=spin` restores the old pump, so before and after are one
 binary.
 
-- **Commit**: `80e0ee6`. **Command**: `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+- **Commit**: `80e0ee6`, before this branch merged PR `#311` (`ring::hmac` RVTN MAC); Layer 4
+  goodput here is the pure-Rust HMAC one. **Command**: `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
   --no-run` once, then the bench executable run alternately `GUEST_TCP_3COL_SWITCH_LOOP=spin`
   (before) / unset (after), 12 pairs, each run `3` interleaved trials (`timeout 900` each), all 24
   runs exit `0`.
@@ -1031,8 +1032,8 @@ binary.
 - Layer 2-4 rows were flattered by a switch spinning at up to 100% of a core, which production
   never did (it slept 1 ms, `~2.2 ms` per local round trip in `switch_loop_bench`). These numbers
   are what the shipped loop delivers. The roadmap targets (L2 `< 150 us`, L4 `< 230 us`) are
-  further away under it; `SwitchConfig::idle_spin` recovers the spinning pump's RTT at a CPU
-  cost measured in the switch crate.
+  further away under it; `SwitchConfig::idle_spin` recovers most of the spinning pump's RTT at a
+  CPU cost measured in the switch crate (not run through `guest_tcp_3col`).
 - p99 medians move `+30` to `+120 us` on Layers 2-4, inside spreads that run to several ms;
   goodput is within spread on every row (2 MiB goodput L2 `1,578` vs `1,531 Mbps`, L4 `318` vs
   `339 Mbps`).
