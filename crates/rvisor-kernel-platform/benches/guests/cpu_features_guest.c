@@ -136,6 +136,7 @@ int main(void) {
 
     uint32_t c_hw = 0, c_sw = 0;
     double ch = has_crc ? crc(crc32c_hw, 2000, &c_hw) : 0, cs = crc(crc32c_sw, 200, &c_sw);
+    if (has_crc) c_hw = crc32c_hw(0, buf, sizeof buf), c_sw = crc32c_sw(0, buf, sizeof buf);
     printf("crc32c 64KiB      %-9s  %7.3f ns/B   %7.3f ns/B   %s\n", hw & HWCAP_CRC32 ? "crc32cx" : "table",
            ch, cs, !has_crc || c_hw == c_sw ? "same" : "MISMATCH");
 

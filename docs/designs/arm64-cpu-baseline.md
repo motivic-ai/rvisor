@@ -24,7 +24,7 @@ Static glibc 2.36 and static musl start and run with `AT_HWCAP = 0`. glibc then 
 | event | GPRs, `pc`, `pstate`, `TPIDR_EL0` | FPSIMD (V0-V31, FPSR, FPCR) | SVE beyond FPSIMD (Z above 128 bits, P0-P15, FFR) | pointer-auth keys |
 |---|---|---|---|---|
 | syscall trap | carried in `Regs` | systrap: stays live in the stub thread; ptrace: read and rewritten | discarded by the host at the syscall, as Linux's ABI allows | stub process's, until this change; now off in every stub |
-| fault, kick, no FP reload | carried | systrap: stays live; ptrace: rewritten from the platform's copy on every resume | systrap: the host keeps it (the host signal frame's `sve_context`); ptrace: lost on every resume, since writing `NT_PRFPREG` makes Linux zero-pad Z, P and FFR (seen on CI's SVE runner) | host process |
+| fault, kick, no FP reload | carried | systrap: stays live; ptrace: rewritten from the platform's copy on every resume | systrap: the host keeps it (the host signal frame's `sve_context`); ptrace: lost on every resume, since writing `NT_PRFPREG` makes Linux zero-pad Z, P and FFR (seen on CI's SVE runner) | off |
 | guest signal delivery and `rt_sigreturn` | in the guest frame | 528-byte `fpsimd_context` | lost: the frame has no `sve_context`, and `set_fp_state` loads FPSIMD only, zeroing the rest | off (as above) |
 | stop-the-world park, or any other `set_fp_state` | carried | reloaded | lost | off |
 | vCPU moved to another systrap stub thread | carried | `CMD_GET_FP` / `CMD_SET_FP` | lost | off; before this change the stubs, cloned (never exec'd) from the warden, shared its keys, so this case was already safe |

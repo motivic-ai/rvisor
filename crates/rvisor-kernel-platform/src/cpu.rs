@@ -57,6 +57,6 @@ pub fn guest_pac_keys_disabled() -> bool {
     // SAFETY: getauxval only reads the auxv; PR_PAC_GET_ENABLED_KEYS only reads this thread's state.
     unsafe {
         getauxval(AT_HWCAP) & HWCAP_PACA == 0
-            || sys::syscall4(sys::SYS_PRCTL, PR_PAC_GET_ENABLED_KEYS, 0, 0, 0) >= 0
+            || sys::syscall6(sys::SYS_PRCTL, PR_PAC_GET_ENABLED_KEYS, 0, 0, 0, 0, 0) >= 0
     }
 }
