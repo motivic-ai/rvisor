@@ -150,6 +150,47 @@ impl BlobProfileRecorder {
         self.record(LogicalSpace::Memory, guest_offset, len)
     }
 
+    /// Record a filesystem mount logical range touch.
+    pub fn record_filesystem(&mut self, mount_idx: u32, offset: u64, len: u64) -> bool {
+        self.record(LogicalSpace::Filesystem(mount_idx), offset, len)
+    }
+
+    /// Return the profile lookup key associated with this recorder.
+    pub fn key(&self) -> &BlobProfileKey {
+        &self.key
+    }
+
+    /// Return the lifecycle [`ProfileTrigger`] for this recorder.
+    pub const fn trigger(&self) -> ProfileTrigger {
+        self.trigger
+    }
+
+    /// Return the number of unique logical ranges recorded so far.
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// Return `true` if no ranges have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Borrow the recorded logical ranges in strict first-touch order.
+    pub fn ranges(&self) -> &[LogicalRange] {
+        &self.ranges
+    }
+
+    /// Snapshot the currently recorded ranges into a [`BlobProfile`] without consuming the
+    /// recorder.
+    pub fn snapshot(&self) -> BlobProfile {
+        BlobProfile {
+            key: self.key.clone(),
+            trigger: self.trigger,
+            generation: self.generation,
+            ranges: self.ranges.clone(),
+        }
+    }
+
     /// Consume the recorder and produce a [`BlobProfile`].
     pub fn finish(self) -> BlobProfile {
         BlobProfile {
@@ -538,6 +579,8 @@ pub struct HotSetHintIndex {
 impl HotSetHintIndex {
     /// Materialize the working set described by `profile` from `(tree, source_store)` into one
     /// contiguous packed data blob + one [`HotSetHintIndex`] index blob in `hint_store`.
+    ///
+    /// Returns `None` (and writes nothing) when no memory range fits within `max_bytes`.
     pub fn build_and_store<S: BlobStore + ?Sized, H: PagerBlobStore + ?Sized>(
         source_store: &S,
         hint_store: &H,
@@ -545,7 +588,7 @@ impl HotSetHintIndex {
         tree: &ExtentTree,
         profile: &BlobProfile,
         max_bytes: usize,
-    ) -> Result<(BlobId, Self), PagerError> {
+    ) -> Result<Option<(BlobId, Self)>, PagerError> {
         let mut packed = Vec::new();
         let mut mappings = Vec::new();
         // Track covered non-overlapping `[start, end)` guest intervals so overlapping profile
@@ -597,6 +640,9 @@ impl HotSetHintIndex {
             }
         }
 
+        if mappings.is_empty() {
+            return Ok(None);
+        }
         let total_hint_bytes = u32::try_from(packed.len()).map_err(|_| {
             PagerError::InvalidRequest("HotSetHintBlob total size exceeds u32::MAX".into())
         })?;
@@ -618,7 +664,7 @@ impl HotSetHintIndex {
             LeafManifest::compute(BlobClass::Index, &env_bytes, DEFAULT_LEAF_SIZE)?;
         hint_store.put(&idx_id, &env_bytes)?;
         hint_store.put_leaf_manifest_sidecar(&idx_id, &idx_manifest)?;
-        Ok((idx_id, idx))
+        Ok(Some((idx_id, idx)))
     }
 
     /// Encode this hint index into an [`IndexEnvelope`] (`IndexKind::WorkingSetList`) with

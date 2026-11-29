@@ -19,3 +19,7 @@ workspace = true
 [[bench]]
 name = "spike1"
 harness = false
+
+[[bench]]
+name = "table_setup"
+harness = false
