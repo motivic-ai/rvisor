@@ -6,14 +6,19 @@ usage: ci-plan.py <base-rev> <head-rev>   the files that differ between two comm
        ci-plan.py --all                   everything, as a push to main runs
 
 Prints three lines in $GITHUB_OUTPUT form:
-  tests   arguments for `cargo test`: `--workspace`, `-p <crate> ...`, or nothing
+  tests   arguments for `cargo test`: `--workspace`, `-p <crate> ...`, or `none`
   stack   true when the control-plane steps run (join scoreboard, Python SDK, local stack smoke)
   warden  true when the sandbox steps run (gate fixtures, Gate G1 suite, runtime scoreboard)
 
 A changed crate selects itself and every workspace crate that depends on it, directly or through
-others, dev- and build-dependencies included. A step runs when a crate it builds is selected: when
-you add a step that builds another crate, add that crate to STACK or WARDEN. Markdown and docs/
-select nothing. A path this script does not recognise selects everything.
+others, dev- and build-dependencies included. Cargo does not know about a test that builds or
+starts another crate's binary, or includes another crate's source: RUNS lists those, and a crate
+there is selected when one of the crates it runs is. A step runs when a crate it builds or starts
+is selected: STACK and WARDEN list those.
+
+When you add such a test, add it to RUNS. When you add a workflow step, give it an `if:` on
+`stack` or `warden` and add the crates it builds or starts to that set. Markdown and docs/ select
+nothing. A path this script does not recognise selects everything.
 """
 
 import json
@@ -24,8 +29,15 @@ import sys
 NOTHING = ("docs/", "LICENSE", ".gitignore")
 EVERYTHING = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", ".github/", "docker/", "fixtures/", "crates/xtask/")
 PYTHON = ("python/", "e2e/")
+RUNS = {
+    "rvisor": {"rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler"},
+    "rvisor-conformance": {"rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
+    "rvisor-infra-autoscaler": {"rvisor-infra-api"},
+    "rvisor-infra-edge": {"rvisor-infra-api"},
+    "rvisor-worker-data": {"rvisor-warden-data"},
+}
 STACK = {"rvisor", "rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-infra-data"}
-WARDEN = {"rvisor-warden", "rvisor-conformance", "rvisor-bench"}
+WARDEN = {"rvisor-warden", "rvisor-conformance", "rvisor-bench", "rvisor-worker", "rvisor-infra-api", "rvisor-infra-scheduler"}
 
 
 def workspace():
@@ -59,8 +71,9 @@ def plan(files):
         if crate not in selected:
             selected.add(crate)
             todo.extend(users[crate])
+    selected |= {crate for crate, runs in RUNS.items() if runs & selected}
     tests = "--workspace" if len(selected) == len(users) else " ".join(f"-p {c}" for c in sorted(selected))
-    return tests, python or bool(selected & STACK), bool(selected & WARDEN)
+    return tests or "none", python or bool(selected & STACK), bool(selected & WARDEN)
 
 
 def main(argv):
@@ -69,7 +82,7 @@ def main(argv):
     elif argv[:1] == ["--files"]:
         tests, stack, warden = plan(argv[1:])
     else:
-        diff = subprocess.check_output(["git", "diff", "--name-only", argv[0], argv[1]], text=True)
+        diff = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", argv[0], argv[1]], text=True)
         tests, stack, warden = plan(diff.splitlines())
     print(f"tests={tests}\nstack={str(stack).lower()}\nwarden={str(warden).lower()}")
 
