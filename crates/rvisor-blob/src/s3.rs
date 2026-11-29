@@ -8,12 +8,14 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{BlobClass, BlobId};
 
 use crate::DEFAULT_LEAF_SIZE;
 use crate::error::BlobError;
+use crate::external::validate_key_within_prefix;
 use crate::frame::{FRAMED_MAGIC, decode_framed_header};
 use crate::hash::LeafManifest;
 use crate::key::{format_key, hex_encode, parse_key};
@@ -31,7 +33,9 @@ pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Outgoing HTTP/1.1 request passed to an [`HttpTransport`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// [`fmt::Debug`] redacts the `Authorization` and `x-amz-security-token` header values.
+#[derive(Clone, Eq, PartialEq)]
 pub struct HttpRequest {
     /// URI scheme (`"http"` or `"https"`).
     pub scheme: String,
@@ -47,6 +51,29 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// Request body bytes.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let secret = k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("x-amz-security-token");
+                (k.as_str(), if secret { "[REDACTED]" } else { v.as_str() })
+            })
+            .collect();
+        f.debug_struct("HttpRequest")
+            .field("scheme", &self.scheme)
+            .field("method", &self.method)
+            .field("url_host", &self.url_host)
+            .field("host_header", &self.host_header)
+            .field("target", &self.target)
+            .field("headers", &headers)
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 /// Incoming HTTP/1.1 response returned by an [`HttpTransport`].
@@ -664,7 +691,7 @@ pub(crate) fn parse_content_range_total(header: &str) -> Option<u64> {
 
 /// Configuration for [`S3Store`].
 ///
-/// [`fmt::Debug`] redacts `secret_access_key` and `session_token`.
+/// [`fmt::Debug`] redacts `access_key_id`, `secret_access_key` and `session_token`.
 #[derive(Clone)]
 pub struct S3Config {
     /// Endpoint base URL (e.g. `"http://127.0.0.1:9000"`).
@@ -698,7 +725,7 @@ impl fmt::Debug for S3Config {
             .field("region", &self.region)
             .field("bucket", &self.bucket)
             .field("prefix", &self.prefix)
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &"[REDACTED]")
             .field("secret_access_key", &"[REDACTED]")
             .field(
                 "session_token",
@@ -734,6 +761,30 @@ impl S3Config {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             io_timeout: DEFAULT_IO_TIMEOUT,
         }
+    }
+
+    /// AWS S3 in `region` at the regional endpoint `https://s3.<region>.amazonaws.com`,
+    /// virtual-hosted-style (`<bucket>.s3.<region>.amazonaws.com`), falling back to path-style
+    /// for bucket names containing `.` (which the `*.s3.<region>.amazonaws.com` TLS wildcard
+    /// certificate does not cover). Needs an HTTPS [`HttpTransport`] such as
+    /// [`crate::RustlsHttpTransport`].
+    pub fn aws(
+        region: impl Into<String>,
+        bucket: impl Into<String>,
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+    ) -> Self {
+        let region = region.into();
+        let bucket = bucket.into();
+        let mut cfg = Self::new(
+            format!("https://s3.{region}.amazonaws.com"),
+            region,
+            bucket,
+            access_key_id,
+            secret_access_key,
+        );
+        cfg.path_style = cfg.bucket.contains('.');
+        cfg
     }
 
     fn credentials(&self) -> S3Credentials {
@@ -788,12 +839,134 @@ pub struct ListPageStats {
     pub xml_bytes: u64,
 }
 
+/// Maximum keys per `DeleteObjects` request (AWS limit).
+pub const DELETE_OBJECTS_MAX: usize = 1000;
+
+/// S3 API operation issued by [`S3Store`], for per-API request accounting.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum S3Api {
+    PutObject,
+    CopyObject,
+    GetObject,
+    HeadObject,
+    DeleteObject,
+    DeleteObjects,
+    ListObjectsV2,
+    ListObjectVersions,
+    PutBucketLifecycle,
+    GetBucketLifecycle,
+    PutBucketVersioning,
+    CreateBucket,
+}
+
+impl S3Api {
+    /// Every variant, in declaration order.
+    pub const ALL: [S3Api; 12] = [
+        S3Api::PutObject,
+        S3Api::CopyObject,
+        S3Api::GetObject,
+        S3Api::HeadObject,
+        S3Api::DeleteObject,
+        S3Api::DeleteObjects,
+        S3Api::ListObjectsV2,
+        S3Api::ListObjectVersions,
+        S3Api::PutBucketLifecycle,
+        S3Api::GetBucketLifecycle,
+        S3Api::PutBucketVersioning,
+        S3Api::CreateBucket,
+    ];
+
+    /// AWS API name (e.g. `"ListObjectsV2"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            S3Api::PutObject => "PutObject",
+            S3Api::CopyObject => "CopyObject",
+            S3Api::GetObject => "GetObject",
+            S3Api::HeadObject => "HeadObject",
+            S3Api::DeleteObject => "DeleteObject",
+            S3Api::DeleteObjects => "DeleteObjects",
+            S3Api::ListObjectsV2 => "ListObjectsV2",
+            S3Api::ListObjectVersions => "ListObjectVersions",
+            S3Api::PutBucketLifecycle => "PutBucketLifecycle",
+            S3Api::GetBucketLifecycle => "GetBucketLifecycle",
+            S3Api::PutBucketVersioning => "PutBucketVersioning",
+            S3Api::CreateBucket => "CreateBucket",
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            S3Api::GetObject
+            | S3Api::ListObjectsV2
+            | S3Api::ListObjectVersions
+            | S3Api::GetBucketLifecycle => "GET",
+            S3Api::HeadObject => "HEAD",
+            S3Api::DeleteObject => "DELETE",
+            S3Api::DeleteObjects => "POST",
+            S3Api::PutObject
+            | S3Api::CopyObject
+            | S3Api::PutBucketLifecycle
+            | S3Api::PutBucketVersioning
+            | S3Api::CreateBucket => "PUT",
+        }
+    }
+}
+
+/// Lock-free per-[`S3Api`] count of requests sent, shareable across [`S3Store`]s.
+#[derive(Debug, Default)]
+pub struct S3RequestCounter {
+    counts: [AtomicU64; S3Api::ALL.len()],
+}
+
+impl S3RequestCounter {
+    fn record(&self, api: S3Api) {
+        self.counts[api as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current counts.
+    pub fn snapshot(&self) -> S3RequestCounts {
+        S3RequestCounts(self.counts.each_ref().map(|c| c.load(Ordering::Relaxed)))
+    }
+}
+
+/// Point-in-time copy of an [`S3RequestCounter`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct S3RequestCounts([u64; S3Api::ALL.len()]);
+
+impl S3RequestCounts {
+    /// Requests sent for `api`.
+    pub fn get(&self, api: S3Api) -> u64 {
+        self.0[api as usize]
+    }
+
+    /// Requests sent across every API.
+    pub fn total(&self) -> u64 {
+        self.0.iter().sum()
+    }
+
+    /// Requests sent since the `earlier` snapshot.
+    pub fn since(&self, earlier: &S3RequestCounts) -> S3RequestCounts {
+        S3RequestCounts(std::array::from_fn(|i| {
+            self.0[i].saturating_sub(earlier.0[i])
+        }))
+    }
+}
+
+impl std::ops::Add for S3RequestCounts {
+    type Output = S3RequestCounts;
+
+    fn add(self, other: S3RequestCounts) -> S3RequestCounts {
+        S3RequestCounts(std::array::from_fn(|i| self.0[i] + other.0[i]))
+    }
+}
+
 /// S3-compatible [`BlobStore`] using AWS SigV4 signing and a pluggable [`HttpTransport`].
 pub struct S3Store {
     config: S3Config,
     endpoint: ParsedEndpoint,
     normalized_prefix: String,
     transport: Arc<dyn HttpTransport>,
+    requests: Arc<S3RequestCounter>,
 }
 
 impl fmt::Debug for S3Store {
@@ -838,7 +1011,19 @@ impl S3Store {
             endpoint,
             normalized_prefix,
             transport,
+            requests: Arc::default(),
         })
+    }
+
+    /// Count this store's requests in `counter` (e.g. one counter shared by several stores).
+    pub fn with_request_counter(mut self, counter: Arc<S3RequestCounter>) -> Self {
+        self.requests = counter;
+        self
+    }
+
+    /// Per-API count of the requests this store has sent.
+    pub fn request_counter(&self) -> &Arc<S3RequestCounter> {
+        &self.requests
     }
 
     /// Return the store's configuration.
@@ -856,7 +1041,7 @@ impl S3Store {
     /// Treats HTTP `200`, `201`, `204`, and `409` with S3 error code `BucketAlreadyOwnedByYou`
     /// as idempotent success.
     pub fn create_bucket(&self) -> Result<(), BlobError> {
-        let resp = self.send_signed("PUT", "", &[], &[], Vec::new())?;
+        let resp = self.send_signed(S3Api::CreateBucket, "", &[], &[], Vec::new())?;
         if matches!(resp.status, 200 | 201 | 204) {
             return Ok(());
         }
@@ -877,7 +1062,13 @@ impl S3Store {
         );
         let query = vec![("versioning".into(), String::new())];
         let headers = vec![("content-type".into(), "application/xml".into())];
-        let resp = self.send_signed("PUT", "", &query, &headers, xml.into_bytes())?;
+        let resp = self.send_signed(
+            S3Api::PutBucketVersioning,
+            "",
+            &query,
+            &headers,
+            xml.into_bytes(),
+        )?;
         if matches!(resp.status, 200 | 204) {
             Ok(())
         } else {
@@ -896,7 +1087,13 @@ impl S3Store {
             ("content-type".into(), "application/xml".into()),
             ("content-md5".into(), content_md5),
         ];
-        let resp = self.send_signed("PUT", "", &query, &headers, xml.as_bytes().to_vec())?;
+        let resp = self.send_signed(
+            S3Api::PutBucketLifecycle,
+            "",
+            &query,
+            &headers,
+            xml.as_bytes().to_vec(),
+        )?;
         if matches!(resp.status, 200 | 204) {
             Ok(())
         } else {
@@ -910,7 +1107,7 @@ impl S3Store {
     /// (and propagates `404 NoSuchBucket` or other errors).
     pub fn get_bucket_lifecycle(&self) -> Result<Option<String>, BlobError> {
         let query = vec![("lifecycle".into(), String::new())];
-        let resp = self.send_signed("GET", "", &query, &[], Vec::new())?;
+        let resp = self.send_signed(S3Api::GetBucketLifecycle, "", &query, &[], Vec::new())?;
         match resp.status {
             200 => {
                 let xml = String::from_utf8(resp.body).map_err(|e| {
@@ -950,7 +1147,7 @@ impl S3Store {
             uri_encode(src_key.trim_start_matches('/'), false)
         );
         let resp = self.send_signed(
-            "PUT",
+            S3Api::CopyObject,
             &dst_key,
             &[],
             &[("x-amz-copy-source".into(), copy_source)],
@@ -1028,7 +1225,7 @@ impl S3Store {
     /// headers (useful for inspecting S3 headers such as `x-amz-expiration`).
     pub fn head_with_headers(&self, id: &BlobId) -> Result<Option<HeadObjectResponse>, BlobError> {
         let key = self.object_key(id)?;
-        let resp = self.send_signed("HEAD", &key, &[], &[], Vec::new())?;
+        let resp = self.send_signed(S3Api::HeadObject, &key, &[], &[], Vec::new())?;
         match resp.status {
             200 => {
                 let size = resp
@@ -1086,7 +1283,7 @@ impl S3Store {
                 query.push(("continuation-token".into(), tok.clone()));
             }
 
-            let resp = self.send_signed("GET", "", &query, &[], Vec::new())?;
+            let resp = self.send_signed(S3Api::ListObjectsV2, "", &query, &[], Vec::new())?;
             if resp.status != 200 {
                 return Err(http_status_err(&resp));
             }
@@ -1175,7 +1372,7 @@ impl S3Store {
                 query.push(("version-id-marker".into(), vm.clone()));
             }
 
-            let resp = self.send_signed("GET", "", &query, &[], Vec::new())?;
+            let resp = self.send_signed(S3Api::ListObjectVersions, "", &query, &[], Vec::new())?;
             if resp.status != 200 {
                 return Err(http_status_err(&resp));
             }
@@ -1263,7 +1460,7 @@ impl S3Store {
         let key = self.leaf_manifest_key(id)?;
         let encoded = manifest.encode();
         let resp = self.send_signed(
-            "PUT",
+            S3Api::PutObject,
             &key,
             &[],
             &[("content-type".into(), "application/octet-stream".into())],
@@ -1284,7 +1481,7 @@ impl S3Store {
     pub fn get_leaf_manifest(&self, id: &BlobId) -> Result<LeafManifest, BlobError> {
         let _alg = id.tag.algorithm()?;
         let key = self.leaf_manifest_key(id)?;
-        let resp = self.send_signed("GET", &key, &[], &[], Vec::new())?;
+        let resp = self.send_signed(S3Api::GetObject, &key, &[], &[], Vec::new())?;
         if resp.status == 200 {
             let manifest = LeafManifest::decode(&resp.body)?;
             manifest.verify_id(id)?;
@@ -1337,7 +1534,8 @@ impl S3Store {
                     query.push(("version-id-marker".into(), vm.clone()));
                 }
 
-                let resp = self.send_signed("GET", "", &query, &[], Vec::new())?;
+                let resp =
+                    self.send_signed(S3Api::ListObjectVersions, "", &query, &[], Vec::new())?;
                 if resp.status != 200 {
                     return Err(http_status_err(&resp));
                 }
@@ -1406,20 +1604,150 @@ impl S3Store {
         Ok(out)
     }
 
+    /// Batch-delete `(key, version_id)` objects with `DeleteObjects` (`POST /?delete`, quiet
+    /// mode, `Content-MD5`), at most 1000 per request. Keys are relative to the store prefix,
+    /// as in [`BlobStore::put`]; a key with an empty, `.` or `..` segment is refused before
+    /// anything is sent. A `Some(version_id)` removes that exact version (or delete marker)
+    /// permanently. Fails if S3 reports any per-key error.
+    pub fn delete_objects(&self, objects: &[(String, Option<String>)]) -> Result<(), BlobError> {
+        let full = objects
+            .iter()
+            .map(|(k, v)| Ok((self.scoped_key(k)?, v.clone())))
+            .collect::<Result<Vec<_>, BlobError>>()?;
+        self.delete_full_keys(&full)
+    }
+
+    fn scoped_key(&self, relative: &str) -> Result<String, BlobError> {
+        let full = format!("{}{relative}", self.normalized_prefix);
+        validate_key_within_prefix(&self.normalized_prefix, &full)?;
+        Ok(full)
+    }
+
+    fn delete_full_keys(&self, objects: &[(String, Option<String>)]) -> Result<(), BlobError> {
+        for batch in objects.chunks(DELETE_OBJECTS_MAX) {
+            let mut xml = String::from(
+                "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>",
+            );
+            for (key, version_id) in batch {
+                xml.push_str("<Object><Key>");
+                xml.push_str(&xml_escape(key));
+                xml.push_str("</Key>");
+                if let Some(v) = version_id {
+                    xml.push_str("<VersionId>");
+                    xml.push_str(&xml_escape(v));
+                    xml.push_str("</VersionId>");
+                }
+                xml.push_str("</Object>");
+            }
+            xml.push_str("</Delete>");
+            let headers = vec![
+                ("content-type".into(), "application/xml".into()),
+                ("content-md5".into(), base64_encode(&md5(xml.as_bytes()))),
+            ];
+            let query = vec![("delete".into(), String::new())];
+            let resp =
+                self.send_signed(S3Api::DeleteObjects, "", &query, &headers, xml.into_bytes())?;
+            if resp.status != 200 {
+                return Err(http_status_err(&resp));
+            }
+            let body = String::from_utf8_lossy(&resp.body);
+            let errors = iter_xml_blocks(&body, "Error");
+            if let Some(first) = errors.first() {
+                return Err(BlobError::HttpStatus {
+                    status: resp.status,
+                    message: format!(
+                        "DeleteObjects failed for {} of {} objects ({})",
+                        errors.len(),
+                        batch.len(),
+                        parse_xml_tag(first, "Code").unwrap_or_default()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Permanently delete every object version and delete marker under `prefix`, which is
+    /// relative to the store prefix (`""` purges the whole store prefix). `prefix` is a plain
+    /// string prefix: `"x1"` also matches `x10/...`, so end it in `/` to purge one directory
+    /// (the match never leaves the store prefix). A store without a
+    /// prefix is refused, so a purge can never reach outside a configured prefix. Lists via
+    /// `ListObjectVersions` even on an unversioned bucket (versions there are `null`), so a
+    /// bucket that turns out to be versioned is still emptied. Lists one page of up to 1000,
+    /// `DeleteObjects` it, repeats until empty; returns how many entries were deleted.
+    pub fn purge_prefix(&self, prefix: &str) -> Result<u64, BlobError> {
+        if self.normalized_prefix.is_empty() {
+            return Err(BlobError::InvalidConfig(
+                "purge_prefix needs a store with a key prefix".into(),
+            ));
+        }
+        if !prefix.is_empty() {
+            self.scoped_key(prefix.strip_suffix('/').unwrap_or(prefix))?;
+        }
+        let full_prefix = format!("{}{prefix}", self.normalized_prefix);
+        let mut purged = 0u64;
+        let mut previous_first: Option<(String, Option<String>)> = None;
+        loop {
+            let batch = self.first_versions_page(&full_prefix)?;
+            let Some(first) = batch.first() else {
+                return Ok(purged);
+            };
+            if previous_first.as_ref() == Some(first) {
+                return Err(BlobError::InvalidFormat(
+                    "purge_prefix: listing did not shrink after DeleteObjects".into(),
+                ));
+            }
+            previous_first = Some(first.clone());
+            if batch.iter().any(|(key, _)| !key.starts_with(&full_prefix)) {
+                return Err(BlobError::InvalidFormat(
+                    "purge_prefix: listing returned a key outside the prefix".into(),
+                ));
+            }
+            self.delete_full_keys(&batch)?;
+            purged += batch.len() as u64;
+        }
+    }
+
+    fn first_versions_page(
+        &self,
+        full_prefix: &str,
+    ) -> Result<Vec<(String, Option<String>)>, BlobError> {
+        let query = vec![
+            ("versions".into(), String::new()),
+            ("prefix".into(), full_prefix.to_owned()),
+            ("max-keys".into(), DELETE_OBJECTS_MAX.to_string()),
+        ];
+        let resp = self.send_signed(S3Api::ListObjectVersions, "", &query, &[], Vec::new())?;
+        if resp.status != 200 {
+            return Err(http_status_err(&resp));
+        }
+        let xml = String::from_utf8_lossy(&resp.body);
+        let mut out = Vec::new();
+        for tag in ["Version", "DeleteMarker"] {
+            for block in iter_xml_blocks(&xml, tag) {
+                if let Some(key) = parse_xml_tag(block, "Key") {
+                    out.push((key, parse_xml_tag(block, "VersionId")));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn send_signed(
         &self,
-        method: &str,
+        api: S3Api,
         key: &str,
         query: &[(String, String)],
         extra_headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<HttpResponse, BlobError> {
+        self.requests.record(api);
         let creds = self.config.credentials();
         let req = self.endpoint.build_signed_request(
             &self.config.bucket,
             self.config.path_style,
             key,
-            method,
+            api.method(),
             query,
             extra_headers,
             body,
@@ -1452,7 +1780,7 @@ impl BlobStore for S3Store {
     fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
         let key = self.object_key(id)?;
         let resp = self.send_signed(
-            "PUT",
+            S3Api::PutObject,
             &key,
             &[],
             &[("content-type".into(), "application/octet-stream".into())],
@@ -1478,7 +1806,7 @@ impl BlobStore for S3Store {
 
     fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
         let key = self.object_key(id)?;
-        let resp = self.send_signed("GET", &key, &[], &[], Vec::new())?;
+        let resp = self.send_signed(S3Api::GetObject, &key, &[], &[], Vec::new())?;
         match resp.status {
             200 => Ok(resp.body),
             404 => Err(BlobError::NotFound(*id)),
@@ -1521,8 +1849,13 @@ impl BlobStore for S3Store {
         };
 
         let range_val = format!("bytes={offset}-{end_inclusive}");
-        let resp =
-            self.send_signed("GET", &key, &[], &[("range".into(), range_val)], Vec::new())?;
+        let resp = self.send_signed(
+            S3Api::GetObject,
+            &key,
+            &[],
+            &[("range".into(), range_val)],
+            Vec::new(),
+        )?;
         match resp.status {
             206 => {
                 if resp.body.len() != len {
@@ -1583,7 +1916,7 @@ impl BlobStore for S3Store {
                 // Versioned bucket GC serialisation point: DELETE ?versionId=<v> removes ONLY
                 // that exact version; a concurrent rewrite creating a newer version stays intact.
                 let query = vec![("versionId".into(), expected.to_owned())];
-                let resp = self.send_signed("DELETE", &key, &query, &[], Vec::new())?;
+                let resp = self.send_signed(S3Api::DeleteObject, &key, &query, &[], Vec::new())?;
                 match resp.status {
                     200 | 204 => {
                         // Real S3 / RustFS returns 204 with `x-amz-version-id` when the target
@@ -1623,11 +1956,17 @@ impl BlobStore for S3Store {
                         actual: meta.version_id,
                     });
                 }
-                let resp = self.send_signed("DELETE", &key, &[], &[], Vec::new())?;
+                let resp = self.send_signed(S3Api::DeleteObject, &key, &[], &[], Vec::new())?;
                 match resp.status {
                     200 | 204 => {
                         if let Ok(lm_key) = self.leaf_manifest_key(id) {
-                            let _ = self.send_signed("DELETE", &lm_key, &[], &[], Vec::new());
+                            let _ = self.send_signed(
+                                S3Api::DeleteObject,
+                                &lm_key,
+                                &[],
+                                &[],
+                                Vec::new(),
+                            );
                         }
                         Ok(true)
                     }
@@ -1639,11 +1978,17 @@ impl BlobStore for S3Store {
                 if self.head(id)?.is_none() {
                     return Ok(false);
                 }
-                let resp = self.send_signed("DELETE", &key, &[], &[], Vec::new())?;
+                let resp = self.send_signed(S3Api::DeleteObject, &key, &[], &[], Vec::new())?;
                 match resp.status {
                     200 | 204 => {
                         if let Ok(lm_key) = self.leaf_manifest_key(id) {
-                            let _ = self.send_signed("DELETE", &lm_key, &[], &[], Vec::new());
+                            let _ = self.send_signed(
+                                S3Api::DeleteObject,
+                                &lm_key,
+                                &[],
+                                &[],
+                                Vec::new(),
+                            );
                         }
                         Ok(true)
                     }
@@ -1690,7 +2035,7 @@ impl BlobStore for S3Store {
                     query.push(("continuation-token".into(), tok.clone()));
                 }
 
-                let resp = self.send_signed("GET", "", &query, &[], Vec::new())?;
+                let resp = self.send_signed(S3Api::ListObjectsV2, "", &query, &[], Vec::new())?;
                 if resp.status != 200 {
                     return Err(http_status_err(&resp));
                 }
@@ -1760,16 +2105,13 @@ fn now_unix_ms() -> u64 {
     u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
+/// Keeps only the reason phrase and the S3 `<Code>`: the rest of an S3 error body can carry the
+/// bucket, key, access key id, endpoint and request ids.
 pub(crate) fn http_status_err(resp: &HttpResponse) -> BlobError {
-    let body_snippet = String::from_utf8_lossy(&resp.body);
-    let trimmed = body_snippet.trim();
-    let message = if trimmed.is_empty() {
-        resp.reason.clone()
-    } else if trimmed.len() > 256 {
-        let truncated: String = trimmed.chars().take(256).collect();
-        format!("{} ({truncated}...)", resp.reason)
-    } else {
-        format!("{} ({trimmed})", resp.reason)
+    let body = String::from_utf8_lossy(&resp.body);
+    let message = match parse_xml_tag(&body, "Code") {
+        Some(code) => format!("{} ({})", resp.reason, code.trim()),
+        None => resp.reason.clone(),
     };
     BlobError::HttpStatus {
         status: resp.status,
@@ -1781,7 +2123,7 @@ pub(crate) fn http_status_err(resp: &HttpResponse) -> BlobError {
 // Minimal, zero-dependency XML tag extraction for S3 ListObjectsV2/Versions
 // ---------------------------------------------------------------------------
 
-fn iter_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+pub(crate) fn iter_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     let open_prefix = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut blocks = Vec::new();
