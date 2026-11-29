@@ -134,7 +134,10 @@ pub struct RunningSandbox {
 
 impl RunningSandbox {
     /// Launch a resolved cold-boot ELF binary on the host's native guest [`Platform`]
-    /// backend (`PtracePlatform` on Linux `aarch64`).
+    /// backend:
+    /// - Linux `x86_64`: defaults to `SeccompTrapPlatform`, overridable via
+    ///   `RVISOR_PLATFORM=systrap|kvm|ptrace`.
+    /// - Linux `aarch64`: `PtracePlatform` (or `RVISOR_PLATFORM=ptrace`).
     ///
     /// Returns [`WardenError::UnsupportedPlatform`] on host OS/architectures without
     /// a supported native guest execution backend.
@@ -150,11 +153,55 @@ impl RunningSandbox {
     ) -> Result<Self, WardenError> {
         use rvisor_kernel_platform::PtracePlatform;
 
-        let platform = Arc::new(PtracePlatform::with_registry(registry)?);
-        Self::launch_with_platform(platform, boot)
+        let selected = std::env::var("RVISOR_PLATFORM")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match selected.as_str() {
+            "" | "ptrace" => {
+                let platform = Arc::new(PtracePlatform::with_registry(registry)?);
+                Self::launch_with_platform(platform, boot)
+            }
+            other => Err(WardenError::Cli(format!(
+                "unsupported RVISOR_PLATFORM={other:?} on linux/aarch64 (expected `ptrace`)"
+            ))),
+        }
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn launch_native_with_registry(
+        registry: Arc<BackingRegistry>,
+        boot: ResolvedColdBoot,
+    ) -> Result<Self, WardenError> {
+        use rvisor_kernel_platform::{KvmPlatform, PtracePlatform, SeccompTrapPlatform};
+
+        let selected = std::env::var("RVISOR_PLATFORM")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match selected.as_str() {
+            "" | "systrap" | "seccomp-trap" => {
+                let platform = Arc::new(SeccompTrapPlatform::with_registry(registry)?);
+                Self::launch_with_platform(platform, boot)
+            }
+            "kvm" => {
+                let platform = Arc::new(KvmPlatform::with_registry(registry)?);
+                Self::launch_with_platform(platform, boot)
+            }
+            "ptrace" => {
+                let platform = Arc::new(PtracePlatform::with_registry(registry)?);
+                Self::launch_with_platform(platform, boot)
+            }
+            other => Err(WardenError::Cli(format!(
+                "unsupported RVISOR_PLATFORM={other:?} on linux/x86_64 (expected one of: systrap, kvm, ptrace)"
+            ))),
+        }
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     fn launch_native_with_registry(
         _registry: Arc<BackingRegistry>,
         _boot: ResolvedColdBoot,
@@ -162,7 +209,7 @@ impl RunningSandbox {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
-            detail: "Gate G1 native ELF execution currently requires linux/aarch64 (`PtracePlatform` + arm64 `rvisor-kernel-sys`)",
+            detail: "Gate G1 native ELF execution currently requires linux/aarch64 or linux/x86_64",
         })
     }
 
@@ -241,7 +288,7 @@ impl RunningSandbox {
                 }
             };
 
-        tasks.store_general_regs(&mut owner, loaded.initial_regs);
+        loaded.install_into_task(&tasks, &mut owner);
 
         let pspace = match mm.platform_space(as_handle) {
             Ok(ps) => ps,
@@ -260,47 +307,75 @@ impl RunningSandbox {
             }
         };
 
-        let vcpu_id = next_vcpu_id();
-        let vcpu = match platform.new_vcpu(&VcpuConfig {
-            id: vcpu_id,
-            cpu_features: Default::default(),
-        }) {
-            Ok(v) => v,
-            Err(err) => {
-                teardown_task_and_mm(
-                    &tasks,
-                    &mm,
-                    Some(owner),
-                    0,
-                    thread_group,
-                    as_handle,
-                    &setup_thread,
-                );
-                drop(mm);
-                return Err(WardenError::Platform(err));
-            }
-        };
-
         // Release the setup thread's quiescence registration before spawning the runner
         // so the setup thread never pins reclamation epochs.
         drop(setup_thread);
 
-        let control = TaskControl::new(
-            Arc::clone(&platform) as Arc<dyn Platform>,
-            Arc::clone(&tasks),
-            thread_group,
-            vcpu,
-        );
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<TaskControl, WardenError>>(1);
         let (done_tx, done_rx) = mpsc::channel();
 
         let runner_quiescence = Arc::clone(&quiescence);
-        let runner_control = control.clone();
-        let vcpu_guard = VcpuCleanupGuard::new(Arc::clone(&platform), vcpu);
         let runner_thread =
             match thread::Builder::new()
                 .name("warden-vcpu-0".into())
                 .spawn(move || {
                     let mut thread = runner_quiescence.register();
+                    // Create and destroy the vCPU on the exact OS thread that executes
+                    // `run_task_loop`, satisfying platforms with `vcpu_thread_movable == false`
+                    // (such as x86-64 `PtracePlatform`) as well as movable platforms.
+                    let vcpu_id = next_vcpu_id();
+                    let vcpu = match platform.new_vcpu(&VcpuConfig {
+                        id: vcpu_id,
+                        cpu_features: Default::default(),
+                    }) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            teardown_task_and_mm(
+                                &tasks,
+                                &mm,
+                                Some(owner),
+                                0,
+                                thread_group,
+                                as_handle,
+                                &thread,
+                            );
+                            drop(mm);
+                            drop(tasks);
+                            drop(thread);
+                            drop(pool);
+                            drop(platform);
+                            let _ = init_tx.send(Err(WardenError::Platform(err)));
+                            return;
+                        }
+                    };
+
+                    let control = TaskControl::new(
+                        Arc::clone(&platform) as Arc<dyn Platform>,
+                        Arc::clone(&tasks),
+                        thread_group,
+                        vcpu,
+                    );
+                    let runner_control = control.clone();
+                    let vcpu_guard = VcpuCleanupGuard::new(Arc::clone(&platform), vcpu);
+                    if init_tx.send(Ok(control)).is_err() {
+                        drop(vcpu_guard);
+                        teardown_task_and_mm(
+                            &tasks,
+                            &mm,
+                            Some(owner),
+                            0,
+                            thread_group,
+                            as_handle,
+                            &thread,
+                        );
+                        drop(mm);
+                        drop(tasks);
+                        drop(thread);
+                        drop(pool);
+                        drop(platform);
+                        return;
+                    }
+
                     let run_res = run_task_loop(
                         platform.as_ref(),
                         &mm,
@@ -364,6 +439,20 @@ impl RunningSandbox {
                     return Err(WardenError::ThreadSpawn(err));
                 }
             };
+
+        let control = match init_rx.recv() {
+            Ok(Ok(ctrl)) => ctrl,
+            Ok(Err(err)) => {
+                let _ = runner_thread.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = runner_thread.join();
+                return Err(WardenError::Internal(
+                    "warden-vcpu-0 terminated during vCPU initialization".into(),
+                ));
+            }
+        };
 
         Ok(Self {
             quiescence,
