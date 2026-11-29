@@ -460,6 +460,7 @@ pub struct Switch {
     next_token: AtomicUsize,
     tunnel_polled: bool,
     tunnel_tx: Mutex<TunnelTxRun>,
+    tunnel_rx_buf: Mutex<Vec<u8>>,
 }
 
 impl Switch {
@@ -516,6 +517,7 @@ impl Switch {
             next_token: AtomicUsize::new(FIRST_SANDBOX_TOKEN),
             tunnel_polled: tunnel_fd.is_none(),
             tunnel_tx: Mutex::new(TunnelTxRun::default()),
+            tunnel_rx_buf: Mutex::new(vec![0u8; 65_536]),
         })
     }
 
@@ -1671,7 +1673,7 @@ impl Switch {
     /// [`Self::poll_tunnel_rx`], also returning whether the socket reported it would block.
     fn drain_tunnel_rx(&self) -> (usize, bool) {
         let now = self.clock.now_ms();
-        let mut buf = vec![0u8; 65_536];
+        let mut buf = self.tunnel_rx_buf.lock().unwrap();
         let mut received = 0usize;
         let mut gro_touched: Vec<JobId> = Vec::new();
         let mut drained = false;
