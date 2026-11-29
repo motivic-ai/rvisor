@@ -3,11 +3,71 @@
 //! Black-box CLI integration tests for the `rvisor-guest` binary.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn inner_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already taken")
+    }
+
+    fn wait_with_output(mut self) -> Output {
+        self.0
+            .take()
+            .expect("child already taken")
+            .wait_with_output()
+            .expect("wait_with_output")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Wait until a spawned child process has opened `target_path` (checked via `/proc/<pid>/fd` on Linux).
+fn wait_until_child_opens(pid: u32, target_path: &Path, timeout: Duration) {
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = Instant::now() + timeout;
+        let canonical = fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+        while Instant::now() < deadline {
+            if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
+                for entry in entries.flatten() {
+                    if let Ok(link) = fs::read_link(entry.path())
+                        && (link == target_path || link == canonical)
+                    {
+                        return;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "child {pid} did not open {} within {timeout:?}",
+            target_path.display()
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, target_path, timeout);
+        thread::sleep(Duration::from_millis(150));
+    }
+}
 
 static NEXT_CLI_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -46,17 +106,9 @@ impl CliFixture {
         .unwrap();
         fs::write(guest_dir.join("hold"), "").unwrap();
         fs::write(guest_dir.join("lifetime"), "7200\n").unwrap();
-        fs::write(
-            guest_dir.join("snapshot"),
-            "role parent\nsnapshot_id snap-cli-1\nmanifest_digest sha256:aaaabbbb\n",
-        )
-        .unwrap();
-        fs::write(
-            guest_dir.join("fork"),
-            "role clone\nmanifest_digest sha256:ccccdddd\n",
-        )
-        .unwrap();
-        fs::write(guest_dir.join("meta/sandbox_id"), "1:99\n").unwrap();
+        fs::write(guest_dir.join("snapshot"), "").unwrap();
+        fs::write(guest_dir.join("fork"), "").unwrap();
+        fs::write(guest_dir.join("meta/job_id"), "1:99\n").unwrap();
         fs::write(guest_dir.join("meta/template"), "python-3.12\n").unwrap();
         fs::write(guest_dir.join("meta/region"), "eu-west-1\n").unwrap();
         fs::write(guest_dir.join("meta/tier"), "general\n").unwrap();
@@ -195,23 +247,37 @@ fn cli_events_snapshot_watch_streaming_and_timeout() {
     let bad_flags = fx.run_cli(&["events", "--timeout-ms", "100"]);
     assert_eq!(bad_flags.status.code(), Some(2));
 
-    // Watch with concurrent writer bumping `cloned` and `maintenance`.
+    // Watch with synchronized writer (waits until child opens `events` before writing).
     let events_path = fx.guest_dir.join("events");
-    let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(40));
-        fs::write(&events_path, "cloned 2\nresumed 0\nmaintenance 1\n").unwrap();
-    });
-
-    let watch_out = fx.run_cli(&[
-        "events",
-        "--watch",
-        "--interval-ms",
-        "10",
-        "--timeout-ms",
-        "3000",
-        "--json",
-    ]);
-    writer.join().unwrap();
+    let mut watch_child = ChildGuard::new(
+        Command::new(bin_path())
+            .env_remove("RVISOR_GUEST_DIR")
+            .env_remove("RVISOR_CGROUP_DIR")
+            .arg("--root")
+            .arg(&fx.guest_dir)
+            .arg("--cgroup-root")
+            .arg(&fx.cgroup_dir)
+            .args([
+                "events",
+                "--watch",
+                "--interval-ms",
+                "10",
+                "--timeout-ms",
+                "5000",
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor-guest watch"),
+    );
+    wait_until_child_opens(
+        watch_child.inner_mut().id(),
+        &events_path,
+        Duration::from_secs(3),
+    );
+    fs::write(&events_path, "cloned 2\nresumed 0\nmaintenance 1\n").unwrap();
+    let watch_out = watch_child.wait_with_output();
     assert!(
         watch_out.status.success(),
         "stderr: {}",
@@ -222,37 +288,57 @@ fn cli_events_snapshot_watch_streaming_and_timeout() {
     assert!(watch_json.contains("\"current\": 2"));
     assert!(watch_json.contains("\"key\": \"maintenance\""));
 
-    // Watch with `--count 2` emits two NDJSON lines.
-    let events_path2 = fx.guest_dir.join("events");
-    let writer2 = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
-        fs::write(&events_path2, "cloned 3\nresumed 0\nmaintenance 1\n").unwrap();
-        thread::sleep(Duration::from_millis(40));
-        fs::write(&events_path2, "cloned 3\nresumed 1\nmaintenance 1\n").unwrap();
-    });
-
-    let stream_out = fx.run_cli(&[
-        "events",
-        "--watch",
-        "--count",
-        "2",
-        "--interval-ms",
-        "10",
-        "--timeout-ms",
-        "3000",
-        "--json",
-    ]);
-    writer2.join().unwrap();
-    assert!(
-        stream_out.status.success(),
-        "stderr: {}",
-        stderr_str(&stream_out)
+    // Watch with `--count 2` emits two NDJSON lines; trigger update #2 only after line #1 arrives.
+    let mut stream_child = ChildGuard::new(
+        Command::new(bin_path())
+            .env_remove("RVISOR_GUEST_DIR")
+            .env_remove("RVISOR_CGROUP_DIR")
+            .arg("--root")
+            .arg(&fx.guest_dir)
+            .arg("--cgroup-root")
+            .arg(&fx.cgroup_dir)
+            .args([
+                "events",
+                "--watch",
+                "--count",
+                "2",
+                "--interval-ms",
+                "10",
+                "--timeout-ms",
+                "5000",
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor-guest stream watch"),
     );
-    let stream_stdout = stdout_str(&stream_out);
-    let lines: Vec<&str> = stream_stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "expected 2 NDJSON lines, got {lines:?}");
-    assert!(lines[0].contains("\"key\":\"cloned\""));
-    assert!(lines[1].contains("\"key\":\"resumed\""));
+    wait_until_child_opens(
+        stream_child.inner_mut().id(),
+        &events_path,
+        Duration::from_secs(3),
+    );
+    let child_stdout = stream_child.inner_mut().stdout.take().unwrap();
+    let mut reader = BufReader::new(child_stdout);
+
+    fs::write(&events_path, "cloned 3\nresumed 0\nmaintenance 1\n").unwrap();
+    let mut line1 = String::new();
+    reader.read_line(&mut line1).expect("read NDJSON line 1");
+    assert!(
+        line1.contains("\"key\":\"cloned\""),
+        "unexpected line 1: {line1}"
+    );
+
+    fs::write(&events_path, "cloned 3\nresumed 1\nmaintenance 1\n").unwrap();
+    let mut line2 = String::new();
+    reader.read_line(&mut line2).expect("read NDJSON line 2");
+    assert!(
+        line2.contains("\"key\":\"resumed\""),
+        "unexpected line 2: {line2}"
+    );
+
+    let stream_status = stream_child.inner_mut().wait().expect("wait stream child");
+    assert!(stream_status.success());
 
     // Watch timeout when nothing changes.
     let timed_out = fx.run_cli(&[
@@ -307,24 +393,33 @@ fn cli_maintenance_hold_snapshot_fork_lifetime_and_limits() {
         "terminate 3000\nack m-10\n"
     );
 
-    // `snapshot`
-    let snap = fx.run_cli(&["snapshot", "--mode", "durable", "--json"]);
-    assert!(snap.status.success(), "stderr: {}", stderr_str(&snap));
-    let snap_out = stdout_str(&snap);
-    assert!(snap_out.contains("\"role\": \"parent\""));
-    assert!(snap_out.contains("\"snapshot_id\": \"snap-cli-1\""));
-    assert!(
-        fs::read_to_string(fx.guest_dir.join("snapshot"))
-            .unwrap()
-            .contains("action snapshot\nmode durable\n")
+    // `snapshot` writes at offset 0 over `O_RDWR` (on a passive regular file with no kernel
+    // responder, reading back yields a parse error after the exact wire request is written).
+    let snap = fx.run_cli(&["snapshot", "--mode", "durable", "--option", "tag=v2"]);
+    assert_eq!(snap.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(fx.guest_dir.join("snapshot")).unwrap(),
+        "action snapshot\nmode durable\ntag v2\n"
     );
 
-    // `fork`
+    // Reserved option keys fail validation with usage/error before writing.
+    let snap_bad = fx.run_cli(&["snapshot", "--option", "action=other"]);
+    assert_eq!(snap_bad.status.code(), Some(1));
+
+    // `fork` writes at offset 0 over `O_RDWR`.
     let fork = fx.run_cli(&["fork"]);
-    assert!(fork.status.success(), "stderr: {}", stderr_str(&fork));
-    let fork_out = stdout_str(&fork);
-    assert!(fork_out.contains("role: clone"));
-    assert!(fork_out.contains("manifest_digest: sha256:ccccdddd"));
+    assert_eq!(fork.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(fx.guest_dir.join("fork")).unwrap(),
+        "action fork\n"
+    );
+
+    // Empty `--root ""` is rejected as a usage error.
+    let empty_root = Command::new(bin_path())
+        .args(["--root", "", "info"])
+        .output()
+        .expect("run empty root");
+    assert_eq!(empty_root.status.code(), Some(2));
 
     // `lifetime` read & update
     let lt_read = fx.run_cli(&["lifetime"]);

@@ -6,12 +6,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_guest::{
     CpuMax, ForkRequest, GuestError, GuestInterface, HoldRequest, Limit, MaintenanceEvent,
-    MaintenanceKind, Role, SnapshotRequest,
+    MaintenanceKind, SnapshotRequest,
 };
 use rvisor_protocol::{JobId, JobTier};
 
@@ -49,15 +50,9 @@ impl FakeSandbox {
         self.write_guest("maintenance", "");
         self.write_guest("hold", "");
         self.write_guest("lifetime", "3600\n");
-        self.write_guest(
-            "snapshot",
-            "role parent\nsnapshot_id snap-001\nmanifest_digest sha256:abcdef0123456789\n",
-        );
-        self.write_guest(
-            "fork",
-            "role clone\nsnapshot_id snap-002\nmanifest_digest sha256:1122334455667788\n",
-        );
-        self.write_meta("sandbox_id", "3:42\n");
+        self.write_guest("snapshot", "");
+        self.write_guest("fork", "");
+        self.write_meta("job_id", "3:42\n");
         self.write_meta("template", "ubuntu-slim\n");
         self.write_meta("region", "us-east-1\n");
         self.write_meta("tier", "spot\n");
@@ -145,6 +140,19 @@ fn sandbox_info_reads_meta_events_and_maintenance() {
     let info = guest.sandbox_info().expect("sandbox_info");
     assert_eq!(info.job_id.as_deref(), Some("3:42"));
     assert_eq!(info.parsed_job_id(), Some(JobId::new(3, 42)));
+
+    // Verify canonical `meta/job_id` takes precedence when legacy `meta/sandbox_id` is also present.
+    sb.write_meta("sandbox_id", "9:999\n");
+    let info_both = guest.sandbox_info().expect("sandbox_info with both keys");
+    assert_eq!(info_both.job_id.as_deref(), Some("3:42"));
+    // Removing `meta/job_id` falls back to legacy `meta/sandbox_id`.
+    fs::remove_file(sb.guest_dir.join("meta").join("job_id")).unwrap();
+    let info_legacy = guest.sandbox_info().expect("sandbox_info legacy fallback");
+    assert_eq!(info_legacy.job_id.as_deref(), Some("9:999"));
+    assert_eq!(info_legacy.parsed_job_id(), Some(JobId::new(9, 999)));
+    // Restore canonical `meta/job_id`.
+    sb.write_meta("job_id", "3:42\n");
+    fs::remove_file(sb.guest_dir.join("meta").join("sandbox_id")).unwrap();
     assert_eq!(info.template.as_deref(), Some("ubuntu-slim"));
     assert_eq!(info.region.as_deref(), Some("us-east-1"));
     assert_eq!(info.tier.as_deref(), Some("spot"));
@@ -184,10 +192,11 @@ fn event_watcher_detects_concurrent_in_place_updates_via_seek_zero() {
     assert_eq!(watcher.poll_changes().unwrap(), None);
 
     let events_path = sb.guest_path("events");
+    let (next_tx, next_rx) = mpsc::channel::<()>();
     let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(25));
         fs::write(&events_path, "cloned 1\nresumed 0\nmaintenance 0\n").unwrap();
-        thread::sleep(Duration::from_millis(35));
+        // Wait until the reader observes the first delta before applying the second update.
+        next_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         fs::write(
             &events_path,
             "cloned 1\nresumed 0\nmaintenance 2\ncustom_event 5\n",
@@ -196,14 +205,16 @@ fn event_watcher_detects_concurrent_in_place_updates_via_seek_zero() {
     });
 
     let first = watcher
-        .wait_for_change(Duration::from_secs(2), Duration::from_millis(5))
+        .wait_for_change(Duration::from_secs(5), Duration::from_millis(5))
         .expect("first change observed");
     assert_eq!(first.cloned_delta(), 1);
     assert_eq!(first.maintenance_delta(), 0);
     assert_eq!(watcher.last_seen().cloned(), 1);
 
+    next_tx.send(()).unwrap();
+
     let second = watcher
-        .wait_for_change(Duration::from_secs(2), Duration::from_millis(5))
+        .wait_for_change(Duration::from_secs(5), Duration::from_millis(5))
         .expect("second change observed");
     assert_eq!(second.maintenance_delta(), 2);
     assert_eq!(second.get("custom_event").map(|c| c.delta()), Some(5));
@@ -330,34 +341,50 @@ fn hold_guard_raii_lifecycle_and_ack() {
 }
 
 #[test]
-fn snapshot_and_fork_transaction_files_round_trip() {
+fn snapshot_and_fork_transaction_files_open_rdwr_and_write_at_offset_zero() {
     let sb = FakeSandbox::new("transactions");
     sb.populate_defaults();
     let guest = sb.guest_interface();
 
-    let snap_res = guest
+    // Seed with prior bytes to prove `O_RDWR` writes from offset 0 (never `O_APPEND`).
+    sb.write_guest("snapshot", "STALE\n");
+    let err = guest
         .trigger_snapshot(SnapshotRequest::with_mode("stop").option("tag", "v1"))
-        .expect("snapshot transaction");
-    assert_eq!(snap_res.role, Role::Parent);
-    assert_eq!(snap_res.snapshot_id.as_deref(), Some("snap-001"));
-    assert_eq!(
-        snap_res.manifest_digest.as_deref(),
-        Some("sha256:abcdef0123456789")
-    );
+        .unwrap_err();
+    // On a passive regular file (no warden kernel handler), reading back from offset 0
+    // reads the written request lines (no `role` field) -> ParseError.
+    assert!(err.is_parse_error(), "expected ParseError, got {err:?}");
     let snap_file = fs::read_to_string(sb.guest_path("snapshot")).unwrap();
-    assert!(snap_file.contains("action snapshot\nmode stop\ntag v1\n"));
+    assert_eq!(snap_file, "action snapshot\nmode stop\ntag v1\n");
 
-    let fork_res = guest
-        .trigger_fork(ForkRequest::new())
-        .expect("fork transaction");
-    assert_eq!(fork_res.role, Role::Clone);
-    assert_eq!(fork_res.snapshot_id.as_deref(), Some("snap-002"));
-    assert_eq!(
-        fork_res.manifest_digest.as_deref(),
-        Some("sha256:1122334455667788")
+    sb.write_guest("fork", "STALE\n");
+    let fork_err = guest.trigger_fork(ForkRequest::new()).unwrap_err();
+    assert!(
+        fork_err.is_parse_error(),
+        "expected ParseError, got {fork_err:?}"
     );
     let fork_file = fs::read_to_string(sb.guest_path("fork")).unwrap();
-    assert!(fork_file.contains("action fork\n"));
+    assert_eq!(fork_file, "action fork\n");
+
+    // Reserved keys (`action`, `mode`) must be rejected before touching the file.
+    assert!(matches!(
+        guest
+            .trigger_snapshot(SnapshotRequest::new().option("action", "other"))
+            .unwrap_err(),
+        GuestError::InvalidInput { .. }
+    ));
+    assert!(matches!(
+        guest
+            .trigger_snapshot(SnapshotRequest::new().option("mode", "stop"))
+            .unwrap_err(),
+        GuestError::InvalidInput { .. }
+    ));
+    assert!(matches!(
+        guest
+            .trigger_fork(ForkRequest::new().option("action", "other"))
+            .unwrap_err(),
+        GuestError::InvalidInput { .. }
+    ));
 }
 
 #[test]

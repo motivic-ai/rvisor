@@ -91,7 +91,7 @@ impl GuestError {
 
     pub(crate) fn from_guest_io(guest_dir: &Path, path: PathBuf, err: io::Error) -> Self {
         match err.kind() {
-            io::ErrorKind::NotFound => {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
                 if !guest_dir.is_dir() {
                     Self::NotInsideSandbox {
                         path: guest_dir.to_path_buf(),

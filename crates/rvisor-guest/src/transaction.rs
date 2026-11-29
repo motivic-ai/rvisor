@@ -98,7 +98,7 @@ impl SnapshotRequest {
             out.push_str(mode);
             out.push('\n');
         }
-        format_extra_options(&self.options, &mut out)?;
+        format_extra_options(&self.options, &["action", "mode"], &mut out)?;
         Ok(out)
     }
 }
@@ -125,13 +125,14 @@ impl ForkRequest {
     /// Validate and encode the request into flat `<key> <value>` wire lines.
     pub fn format_wire(&self) -> Result<String, GuestError> {
         let mut out = String::from("action fork\n");
-        format_extra_options(&self.options, &mut out)?;
+        format_extra_options(&self.options, &["action"], &mut out)?;
         Ok(out)
     }
 }
 
 fn format_extra_options(
     options: &BTreeMap<String, String>,
+    reserved_keys: &[&str],
     out: &mut String,
 ) -> Result<(), GuestError> {
     for (k, v) in options {
@@ -139,6 +140,11 @@ fn format_extra_options(
         if k.contains('=') {
             return Err(GuestError::invalid_input(format!(
                 "transaction option key `{k}` must not contain `=`"
+            )));
+        }
+        if reserved_keys.contains(&k.as_str()) {
+            return Err(GuestError::invalid_input(format!(
+                "transaction option key `{k}` is reserved"
             )));
         }
         validate_single_token(v, "transaction option value")?;
@@ -301,7 +307,7 @@ fn parse_tx_line<'a>(
     ))
 }
 
-/// Execute a single-fd read-write transaction against `path`.
+/// Execute a single-fd read-write (`O_RDWR`) transaction against `path`.
 pub(crate) fn run_transaction_file(
     guest_dir: &Path,
     path: &Path,
@@ -309,7 +315,7 @@ pub(crate) fn run_transaction_file(
 ) -> Result<TransactionResult, GuestError> {
     let mut file = OpenOptions::new()
         .read(true)
-        .append(true)
+        .write(true)
         .open(path)
         .map_err(|e| GuestError::from_guest_io(guest_dir, path.to_path_buf(), e))?;
 

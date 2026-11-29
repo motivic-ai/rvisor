@@ -123,8 +123,12 @@ impl CpuMax {
         })
     }
 
-    /// Effective CPU core quota (`quota_us / period_us`), or `None` when unthrottled.
+    /// Effective CPU core quota (`quota_us / period_us`), or `None` when unthrottled
+    /// or when `period_us == 0`.
     pub fn cpu_cores(&self) -> Option<f64> {
+        if self.period_us == 0 {
+            return None;
+        }
         self.quota_us
             .value()
             .map(|q| (q as f64) / (self.period_us as f64))

@@ -136,6 +136,9 @@ fn parse_global_args(
                 let Some(val) = args.get(i) else {
                     return Err(CliError::Usage("--root requires a directory path".into()));
                 };
+                if val.is_empty() {
+                    return Err(CliError::Usage("--root requires a non-empty path".into()));
+                }
                 global.root = Some(PathBuf::from(val));
             }
             "--cgroup-root" => {
@@ -145,6 +148,11 @@ fn parse_global_args(
                         "--cgroup-root requires a directory path".into(),
                     ));
                 };
+                if val.is_empty() {
+                    return Err(CliError::Usage(
+                        "--cgroup-root requires a non-empty path".into(),
+                    ));
+                }
                 global.cgroup_root = Some(PathBuf::from(val));
             }
             s if s.starts_with("--root=") => {
@@ -359,7 +367,7 @@ fn cmd_events(guest: &GuestInterface, args: &[String], json: bool) -> Result<(),
 
     let interval = Duration::from_millis(interval_ms.unwrap_or(DEFAULT_WATCH_INTERVAL_MS));
     let target_count = count.unwrap_or(1);
-    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let mut watcher = guest.watch_events()?;
 
     let mut emitted = 0usize;
@@ -369,26 +377,35 @@ fn cmd_events(guest: &GuestInterface, args: &[String], json: bool) -> Result<(),
         let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
         match watcher.wait_for_change_optional(remaining, interval) {
             Ok(delta) => {
-                if json {
+                let write_res: io::Result<()> = if json {
                     let rendered = if target_count == 1 {
                         delta.to_json().to_pretty_string()
                     } else {
                         delta.to_json().to_compact_string()
                     };
-                    let _ = writeln!(stdout, "{rendered}");
+                    writeln!(stdout, "{rendered}")
                 } else {
-                    for change in &delta.changes {
-                        let _ = writeln!(
+                    delta.changes.iter().try_for_each(|change| {
+                        writeln!(
                             stdout,
                             "{} {} -> {} (+{})",
                             change.key,
                             change.previous,
                             change.current,
                             change.delta()
-                        );
+                        )
+                    })
+                };
+                match write_res.and_then(|()| stdout.flush()) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                    Err(err) => {
+                        return Err(CliError::Guest(GuestError::Io {
+                            path: None,
+                            source: err,
+                        }));
                     }
                 }
-                let _ = stdout.flush();
                 emitted += 1;
                 if target_count > 0 && emitted >= target_count {
                     return Ok(());
@@ -583,6 +600,9 @@ fn print_transaction_result(result: &TransactionResult, json: bool) {
     }
     if let Some(digest) = &result.manifest_digest {
         println!("manifest_digest: {digest}");
+    }
+    for (k, v) in &result.extra {
+        println!("{k}: {v}");
     }
 }
 

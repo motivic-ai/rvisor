@@ -246,7 +246,7 @@ impl EventWatcher {
         poll_interval: Duration,
     ) -> Result<EventDelta, GuestError> {
         let start = Instant::now();
-        let deadline = timeout.map(|t| start + t);
+        let deadline = timeout.and_then(|t| start.checked_add(t));
         let interval = if poll_interval.is_zero() {
             MIN_POLL_INTERVAL
         } else {
@@ -276,20 +276,22 @@ impl EventWatcher {
     }
 
     fn read_current(&mut self) -> Result<Events, GuestError> {
-        self.reopen_if_replaced()?;
-        match self.file.seek(SeekFrom::Start(0)) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotSeekable => {
-                self.file = File::open(&self.path).map_err(|e| {
-                    GuestError::from_guest_io(&self.guest_dir, self.path.clone(), e)
-                })?;
-            }
-            Err(err) => {
-                return Err(GuestError::from_guest_io(
-                    &self.guest_dir,
-                    self.path.clone(),
-                    err,
-                ));
+        let reopened = self.reopen_if_replaced()?;
+        if !reopened {
+            match self.file.seek(SeekFrom::Start(0)) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotSeekable => {
+                    self.file = File::open(&self.path).map_err(|e| {
+                        GuestError::from_guest_io(&self.guest_dir, self.path.clone(), e)
+                    })?;
+                }
+                Err(err) => {
+                    return Err(GuestError::from_guest_io(
+                        &self.guest_dir,
+                        self.path.clone(),
+                        err,
+                    ));
+                }
             }
         }
         let mut content = String::new();
@@ -300,7 +302,7 @@ impl EventWatcher {
     }
 
     #[cfg(unix)]
-    fn reopen_if_replaced(&mut self) -> Result<(), GuestError> {
+    fn reopen_if_replaced(&mut self) -> Result<bool, GuestError> {
         use std::os::unix::fs::MetadataExt;
 
         let path_meta = fs::metadata(&self.path)
@@ -313,15 +315,16 @@ impl EventWatcher {
         if path_meta.dev() != open_meta.dev() || path_meta.ino() != open_meta.ino() {
             self.file = File::open(&self.path)
                 .map_err(|e| GuestError::from_guest_io(&self.guest_dir, self.path.clone(), e))?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     #[cfg(not(unix))]
-    fn reopen_if_replaced(&mut self) -> Result<(), GuestError> {
+    fn reopen_if_replaced(&mut self) -> Result<bool, GuestError> {
         self.file = File::open(&self.path)
             .map_err(|e| GuestError::from_guest_io(&self.guest_dir, self.path.clone(), e))?;
-        Ok(())
+        Ok(true)
     }
 }
 
