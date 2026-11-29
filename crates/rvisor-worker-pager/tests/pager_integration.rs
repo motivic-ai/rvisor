@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobStore, BucketMountGrant, Codec, DEFAULT_LEAF_SIZE,
@@ -1091,6 +1092,319 @@ fn a_job_locking_its_descriptor_stalls_no_other_job() {
     daemon.unregister_sandbox(victim);
     daemon.cache().evict_to_budget();
     assert!(!daemon.cache().contains_blob(&blob));
+}
+
+/// A `python3` child that holds `file` as its fd 1 and either tries a lease on it (`w` or `r`)
+/// or checks what reading it does (`read`). The lease lasts until the child is dropped.
+const LEASE_HOLDER: &str = r#"
+import fcntl, mmap, os, signal, sys
+signal.signal(signal.SIGIO, signal.SIG_IGN)
+if sys.argv[1] == "read":
+    n = os.fstat(1).st_size
+    nonblock = fcntl.fcntl(1, fcntl.F_GETFL) & os.O_NONBLOCK != 0
+    os.fsync(1)
+    os.posix_fadvise(1, 0, 0, os.POSIX_FADV_DONTNEED)
+    a = os.pread(1, n, 0)
+    os.posix_fadvise(1, 0, 0, os.POSIX_FADV_DONTNEED)
+    b = mmap.mmap(1, n, prot=mmap.PROT_READ)[:]
+    c = open(sys.argv[2], "rb").read()
+    os.write(2, b"%d %d\n" % (nonblock, len(a) == n and a == b == c))
+    sys.exit(0)
+try:
+    fcntl.fcntl(1, fcntl.F_SETLEASE, fcntl.F_WRLCK if sys.argv[1] == "w" else fcntl.F_RDLCK)
+    os.write(2, b"0\n")
+except OSError as e:
+    os.write(2, b"%d\n" % e.errno)
+sys.stdin.readline()
+"#;
+
+struct LeaseHolder {
+    child: Child,
+}
+
+impl LeaseHolder {
+    fn spawn(file: File, args: &[&str]) -> (Self, String) {
+        let mut child = Command::new("python3")
+            .args(["-I", "-c", LEASE_HOLDER])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3");
+        let mut line = String::new();
+        BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (Self { child }, line.trim().to_owned())
+    }
+
+    /// Take a write (`w`) or read (`r`) lease through `file`: the holder, or the errno.
+    fn take(file: File, kind: &str) -> Result<Self, i32> {
+        let (holder, line) = Self::spawn(file, &[kind]);
+        match line.parse().expect("lease holder reply") {
+            0 => Ok(holder),
+            errno => Err(errno),
+        }
+    }
+
+    /// Whether `file` (opened from `path`) is `O_NONBLOCK`, and whether `pread` and `mmap` of all
+    /// of it, with its pages dropped from the page cache first, read what a plain `read` does.
+    fn read_check(file: File, path: &Path) -> String {
+        Self::spawn(file, &["read", path.to_str().unwrap()]).1
+    }
+}
+
+impl Drop for LeaseHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Run `f` on its own thread and return what it returns, or `None` if that takes over 10 s.
+fn within_10s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(10)).ok()
+}
+
+#[test]
+fn lease_facts_the_pager_relies_on() {
+    let tmp = TempDir::new("lease-facts");
+    let path = tmp.path().join("f");
+    let data = deterministic_bytes(1 << 20, 0xE1);
+    fs::write(&path, &data).unwrap();
+    let nonblocking = |write: bool| {
+        OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+    };
+    let break_time = fs::read_to_string("/proc/sys/fs/lease-break-time").unwrap();
+    println!("lease-break-time: {} s", break_time.trim());
+
+    // The file's owner takes a write lease through a read-only descriptor when that is the file's
+    // only open file description. Every other open then waits for the lease to go (at most
+    // lease-break-time), unless it is O_NONBLOCK: that one fails at once.
+    let lease = LeaseHolder::take(File::open(&path).unwrap(), "w").unwrap();
+    let start = Instant::now();
+    assert_eq!(nonblocking(false).unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let (tx, rx) = mpsc::channel();
+    let p = path.clone();
+    let waiter = thread::spawn(move || tx.send(File::open(&p).map(drop)).unwrap());
+    assert!(
+        rx.recv_timeout(Duration::from_secs(2)).is_err(),
+        "a blocking open went through a write lease"
+    );
+    drop(lease);
+    rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    waiter.join().unwrap();
+
+    // Neither `stat` nor `unlink` waits for a lease.
+    let lease = LeaseHolder::take(File::open(&path).unwrap(), "w").unwrap();
+    let start = Instant::now();
+    fs::metadata(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(lease);
+    fs::write(&path, &data).unwrap();
+
+    // A write lease is refused while another description is open, a read lease while one is open
+    // for writing.
+    let other = File::open(&path).unwrap();
+    assert_eq!(
+        LeaseHolder::take(File::open(&path).unwrap(), "w").err(),
+        Some(libc::EAGAIN)
+    );
+    drop(other);
+    let writer = OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(
+        LeaseHolder::take(File::open(&path).unwrap(), "r").err(),
+        Some(libc::EAGAIN)
+    );
+    drop(writer);
+
+    // A read lease, which any number of readers can hold, lets read-only opens through and stops
+    // opens for writing.
+    let lease = LeaseHolder::take(File::open(&path).unwrap(), "r").unwrap();
+    let _reader = File::open(&path).unwrap();
+    nonblocking(false).unwrap();
+    assert_eq!(nonblocking(true).unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(lease);
+
+    // Only the file's owner (or a holder of CAP_LEASE) takes a lease.
+    let mine = fs::metadata(&path).unwrap().uid();
+    if mine != 0
+        && let Ok(theirs) = fs::metadata("/etc/passwd")
+        && theirs.uid() != mine
+    {
+        assert_eq!(
+            LeaseHolder::take(File::open("/etc/passwd").unwrap(), "r").err(),
+            Some(libc::EACCES)
+        );
+    }
+
+    // O_NONBLOCK stays on the description, and changes nothing for `pread` or `mmap` of a regular
+    // file, even with its pages dropped from the page cache.
+    assert_eq!(
+        LeaseHolder::read_check(nonblocking(false).unwrap(), &path),
+        "1 1"
+    );
+}
+
+#[test]
+fn a_job_lease_on_its_descriptor_stalls_no_other_job() {
+    let tmp = TempDir::new("lease");
+    let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
+    let data: Vec<Vec<u8>> = (0..3)
+        .map(|i| deterministic_bytes(HALF_MIB as usize, 0x64 + i))
+        .collect();
+    let blobs: [BlobId; 3] =
+        std::array::from_fn(|i| seed_blob_with_sidecar(store.as_ref(), &data[i]));
+    let daemon =
+        PagerDaemon::new(quota_cfg(&tmp.path().join("cache"), HALF_MIB, 8 << 20), store).unwrap();
+    let cache = Arc::clone(daemon.cache());
+    let (attacker, victim) = (JobId::new(7, 4), JobId::new(7, 5));
+    let unit = 256 * 1024;
+
+    // The only holder of blob 0's file, the attacker takes a write lease on it. The victim then
+    // takes the cache past its budget, so the attacker's unpin probes the leased file for
+    // eviction under the state lock.
+    let held = cache.resolve(attacker, blobs[0], 0, 4096).unwrap().file;
+    let attackers = held.try_clone().unwrap();
+    let lease = LeaseHolder::take(held, "w").unwrap();
+    drop(cache.resolve(victim, blobs[1], 0, HALF_MIB).unwrap());
+    let c = Arc::clone(&cache);
+    let unpinned = within_10s(move || c.unpin_blob(attacker, blobs[0]));
+    assert!(unpinned.is_some(), "the eviction probe waits on the lease");
+    assert!(cache.contains_blob(&blobs[0]));
+
+    // A warm resolve of the leased file gets a copy of its own, and the attacker keeps reading
+    // the file it leased.
+    let c = Arc::clone(&cache);
+    let Some(resolved) = within_10s(move || c.resolve(victim, blobs[0], 0, 4096)) else {
+        panic!("a warm resolve waits on another job's write lease");
+    };
+    let copy = resolved.unwrap().file;
+    assert_ne!(
+        copy.metadata().unwrap().ino(),
+        attackers.metadata().unwrap().ino()
+    );
+    assert_eq!(read_at_exact(&copy, 0, unit), data[0][..unit]);
+    assert_eq!(read_at_exact(&attackers, 0, unit), data[0][..unit]);
+    drop(lease);
+
+    // A read lease stops the writes of a cold unit into the file, which is then fetched afresh.
+    let held = cache.resolve(attacker, blobs[2], 0, 4096).unwrap().file;
+    let lease = LeaseHolder::take(held, "r").unwrap();
+    let c = Arc::clone(&cache);
+    let Some(resolved) = within_10s(move || c.resolve(victim, blobs[2], unit as u64, 4096)) else {
+        panic!("a cold resolve waits on another job's read lease");
+    };
+    let copy = resolved.unwrap().file;
+    assert_eq!(read_at_exact(&copy, unit as u64, unit), data[2][unit..]);
+    drop(lease);
+
+    // Each of the victim's blobs is charged once, and what it was handed reads as plain files.
+    assert_eq!(cache.job_charged_bytes(victim), 3 * cost(HALF_MIB));
+    let path = cache.blob_file_path(&blobs[2]).unwrap();
+    assert_eq!(LeaseHolder::read_check(copy, &path), "1 1");
+}
+
+#[test]
+fn failed_resolves_reach_upstream_at_a_bounded_rate_per_job() {
+    let tmp = TempDir::new("failed-rate");
+    let store = Arc::new(CountingStore::new(MemoryStore::new()));
+    let blob = half_mib_blobs(store.as_ref(), 1, 0x68)[0];
+    let daemon = PagerDaemon::new(
+        quota_cfg(&tmp.path().join("cache"), 8 << 20, 8 << 20),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    let cache = daemon.cache();
+    let (job, other) = (JobId::new(7, 6), JobId::new(7, 7));
+    let requests = || {
+        store.sidecar_get_calls.load(Ordering::Relaxed)
+            + store.head_calls.load(Ordering::Relaxed)
+            + store.get_calls()
+            + store.get_range_calls()
+    };
+    store.reset_counters();
+
+    // Past the end of a blob nobody caches: each attempt that loads its manifest asks upstream
+    // twice (sidecar and head). Eight failures go through at once, then one a second.
+    let start = Instant::now();
+    let refused = (0..64)
+        .filter(|_| {
+            matches!(
+                cache.resolve(job, blob, HALF_MIB, 1),
+                Err(PagerError::QuotaExceeded(_))
+            )
+        })
+        .count() as u64;
+    let allowed = 8 + start.elapsed().as_secs() + 1;
+    assert!(
+        requests() <= 2 * allowed,
+        "{} upstream requests",
+        requests()
+    );
+    assert!(refused >= 64 - allowed, "{refused} refused");
+
+    // Another job is not held back, nor is a resolve the first job's failures do not reach.
+    cache.resolve(other, blob, 0, 4096).unwrap();
+    cache.resolve(job, blob, 0, 4096).unwrap();
+}
+
+/// A store whose `head` claims every blob is far larger than a file can be.
+struct HugeHeadStore(MemoryStore);
+
+impl BlobStore for HugeHeadStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.0.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.0.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.0.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        Ok(self.0.head(id)?.map(|m| BlobMeta { size: u64::MAX, ..m }))
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.0.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.0.list(class)
+    }
+}
+
+impl PagerBlobStore for HugeHeadStore {}
+
+#[test]
+fn a_first_unit_that_cannot_be_written_leaves_no_blob_file() {
+    let tmp = TempDir::new("orphan");
+    let cache_dir = tmp.path().join("cache");
+    let store = HugeHeadStore(MemoryStore::new());
+    let blob = seed_blob_with_sidecar(&store, &deterministic_bytes(HALF_MIB as usize, 0x6C));
+    let mut cfg = budget_cfg(&cache_dir, 8 << 20);
+    cfg.verify_mode = VerifyMode::SkipTrusted;
+    let daemon = PagerDaemon::new(cfg, Arc::new(store)).unwrap();
+
+    // The cache file is created, then cannot be sized to the length the store claims.
+    assert!(daemon.cache().prefetch_range(blob, 0, 4096).is_err());
+    assert!(!daemon.cache().contains_blob(&blob));
+    assert_eq!(fs::read_dir(cache_dir.join("blobs")).unwrap().count(), 0);
 }
 
 #[test]
