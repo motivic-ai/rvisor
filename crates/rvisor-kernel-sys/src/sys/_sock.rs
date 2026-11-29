@@ -12,7 +12,7 @@ use rvisor_kernel_abi::fcntl::{
 use rvisor_kernel_abi::signal::{SIGPIPE, SigInfo};
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_core::HostError;
-use rvisor_kernel_core::kind::{FileDescription, WaitEntry, WaitQueue};
+use rvisor_kernel_core::kind::{FileDescription, FsContext, WaitEntry, WaitQueue};
 use rvisor_kernel_fs::{
     EpollEvent, EpollWaitOutcome, FdTable, FileKind, OpenFlags, PATH_MAX, PathHandle, PinnedFile,
     PollEvents, PollFd, PollOutcome, S_ALLPERMS, Vfs,
@@ -606,7 +606,36 @@ pub(crate) fn translate_open_flags(arch: ArchKind, raw: u32) -> OpenFlags {
     if (raw & arch_nofollow) != 0 {
         bits |= rvisor_kernel_fs::O_NOFOLLOW;
     }
+    let arch_direct = match arch {
+        ArchKind::Arm64 => rvisor_kernel_abi::arm64::O_DIRECT,
+        ArchKind::X86_64 => rvisor_kernel_abi::x86_64::O_DIRECT,
+    };
+    if (raw & arch_direct) != 0 {
+        bits |= rvisor_kernel_fs::O_DIRECT;
+    }
+    // 64-bit Linux opens every file `O_LARGEFILE` (`force_o_largefile`), except `O_PATH`.
+    if bits & O_PATH == 0 {
+        bits |= rvisor_kernel_fs::O_LARGEFILE;
+    }
     OpenFlags::from_bits(bits)
+}
+
+/// [`Vfs::open_waiting`] for the calling task, mapping an interrupted FIFO open to a restart.
+fn open_for_task(
+    ctx: &mut SyscallCtx<'_>,
+    vfs: &Vfs,
+    fs_ctx: Handle<FsContext>,
+    fd_table: &FdTable,
+    path: &[u8],
+    flags: OpenFlags,
+    perms: u32,
+) -> SyscallOutcome {
+    match vfs.open_waiting(ctx.thread, ctx.owner, fs_ctx, fd_table, path, flags, perms) {
+        Ok(fd) => SyscallOutcome::Return(u64::from(fd)),
+        Err(Errno::EINTR) => SyscallOutcome::Restart(RestartKind::Sys),
+        Err(Errno::ERESTARTNOINTR) => SyscallOutcome::Restart(RestartKind::StopTheWorld),
+        Err(err) => err.into(),
+    }
 }
 
 /// Shared implementation for `openat(2)` and legacy x86-64 `open(2)`.
@@ -635,10 +664,7 @@ pub(crate) fn openat_impl(
     let perms = mode & S_ALLPERMS;
 
     if path[0] == b'/' || dirfd == AT_FDCWD {
-        return match vfs.open(ctx.thread, fs_ctx, fd_table, &path, flags, perms) {
-            Ok(fd) => SyscallOutcome::Return(u64::from(fd)),
-            Err(err) => err.into(),
-        };
+        return open_for_task(ctx, vfs, fs_ctx, fd_table, &path, flags, perms);
     }
 
     let Ok(dirfd_u32) = u32::try_from(dirfd) else {
@@ -698,12 +724,9 @@ pub(crate) fn openat_impl(
     if let Some(pty_id) = ctty {
         let _ = vfs.set_controlling_tty(tmp_fs_ctx, Some(pty_id));
     }
-    let res = vfs.open(ctx.thread, tmp_fs_ctx, fd_table, &path, flags, perms);
+    let res = open_for_task(ctx, vfs, tmp_fs_ctx, fd_table, &path, flags, perms);
     vfs.unpin_fs_context(ctx.thread, tmp_fs_ctx);
-    match res {
-        Ok(fd) => SyscallOutcome::Return(u64::from(fd)),
-        Err(err) => err.into(),
-    }
+    res
 }
 
 /// Convert a Linux millisecond `timeout` (`< 0` infinite, `== 0` immediate, `> 0` relative)

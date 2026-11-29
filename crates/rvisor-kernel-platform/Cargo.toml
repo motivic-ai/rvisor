@@ -37,6 +37,10 @@ name = "k2_ring0"
 harness = false
 
 [[bench]]
+name = "systrap_smp"
+harness = false
+
+[[bench]]
 name = "k3_patch_and_k4"
 harness = false
 

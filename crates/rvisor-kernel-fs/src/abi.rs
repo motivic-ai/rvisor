@@ -63,6 +63,11 @@ pub const fn is_fifo(mode: u32) -> bool {
 }
 
 #[inline]
+pub const fn is_blk(mode: u32) -> bool {
+    file_type(mode) == S_IFBLK
+}
+
+#[inline]
 pub const fn is_sock(mode: u32) -> bool {
     file_type(mode) == S_IFSOCK
 }
@@ -106,6 +111,8 @@ pub const O_NOCTTY: u32 = 0o000_0400;
 pub const O_TRUNC: u32 = 0o000_1000;
 pub const O_APPEND: u32 = 0o000_2000;
 pub const O_NONBLOCK: u32 = 0o000_4000;
+pub const O_DIRECT: u32 = 0o004_0000;
+pub const O_LARGEFILE: u32 = 0o010_0000;
 pub const O_DIRECTORY: u32 = 0o020_0000;
 pub const O_NOFOLLOW: u32 = 0o040_0000;
 pub const O_CLOEXEC: u32 = 0o200_0000;
@@ -146,6 +153,8 @@ impl OpenFlags {
     pub const TRUNC: Self = Self(O_TRUNC);
     pub const APPEND: Self = Self(O_APPEND);
     pub const NONBLOCK: Self = Self(O_NONBLOCK);
+    pub const DIRECT: Self = Self(O_DIRECT);
+    pub const LARGEFILE: Self = Self(O_LARGEFILE);
     pub const DIRECTORY: Self = Self(O_DIRECTORY);
     pub const NOFOLLOW: Self = Self(O_NOFOLLOW);
     pub const CLOEXEC: Self = Self(O_CLOEXEC);

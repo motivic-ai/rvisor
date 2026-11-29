@@ -26,6 +26,7 @@ use rvisor_warden_snapshot::{
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
 use crate::error::WardenError;
+use crate::fs_mount::FsSnapshotGuard;
 use crate::vdso::GuestVdso;
 
 /// Connect to a host `PagerDaemon` over its Unix socket (`rvisor-ring` shared-memory
@@ -99,6 +100,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) vdso: Option<Arc<GuestVdso>>,
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
+    pub(crate) fs_guard: FsSnapshotGuard,
 }
 
 impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
@@ -155,10 +157,13 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             if let Some(vdso) = &self.vdso {
                 vdso.freeze_for_snapshot();
             }
-            let frozen =
-                SnapshotEngine::prepare_snapshot_stw(&input, options, &lineage_guard, |task| {
-                    vcpus.kick_task(task)
-                });
+            let frozen = SnapshotEngine::prepare_snapshot_stw_checked(
+                &input,
+                options,
+                &lineage_guard,
+                |task| vcpus.kick_task(task),
+                || self.fs_guard.check(),
+            );
             if let Some(vdso) = &self.vdso {
                 vdso.thaw();
             }
@@ -409,6 +414,7 @@ mod tests {
                 vdso: None,
                 profile_recorder: None,
                 backings: Vec::new(),
+                fs_guard: FsSnapshotGuard::detached(),
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
