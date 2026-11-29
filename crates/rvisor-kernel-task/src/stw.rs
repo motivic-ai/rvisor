@@ -4,8 +4,12 @@
 //! # Guarantees
 //! - Concurrent stop requests are serialized via an internal coordinator mutex
 //!   (at most one STW pause active at any time).
-//! - Every alive task receives `TASK_FLAG_STOP_REQUESTED` and global park
-//!   broadcast (`QuiescenceDomain::request_park_all`).
+//! - Two-phase stop ordering: Phase 1 sets global stop-requested state and
+//!   `TASK_FLAG_STOP_REQUESTED` on every alive task and waits for all tasks
+//!   (including in-flight `WaitKind::Short` waits) to park while non-task
+//!   service threads keep running; Phase 2 (for `stop_the_world_with_caller`)
+//!   then broadcasts `QuiescenceDomain::request_park_all`, parks all service
+//!   threads, and re-verifies no new task appeared before they parked.
 //! - Tasks blocked in [`WaitKind::Interruptible`](crate::WaitKind::Interruptible)
 //!   are woken immediately so they unwind cleanly (preserving their
 //!   [`RestartRecord`](crate::RestartRecord)) and park at their safe point.
@@ -308,8 +312,13 @@ impl StopTheWorldCoordinator {
                     // A non-task thread spawned a new task before parking: unpark
                     // service threads so the new task cannot deadlock on a Short
                     // wait while we loop back through Phase 1 to stop it.
-                    rollback.quiescence_parked = false;
                     quiescence.unpark_all();
+                    rollback.quiescence_parked = false;
+                    if host().monotonic_nanos() >= deadline_ns {
+                        drop(rollback);
+                        drop(stw_guard);
+                        return Err(StopWorldError::TimedOut);
+                    }
                     continue;
                 }
                 break alive;

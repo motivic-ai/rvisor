@@ -1804,7 +1804,11 @@ impl TaskTables {
             WaitKind::Interruptible,
             Some(deadline),
             &self.clock_rebase,
-            || domain.is_park_requested() || self.is_task_stop_requested(task),
+            || {
+                domain.is_park_requested()
+                    || self.is_stw_active()
+                    || self.is_task_stop_requested(task)
+            },
             || self.has_deliverable_signal_fast(task, tg, blocked) || self.is_group_exiting(tg),
         );
 

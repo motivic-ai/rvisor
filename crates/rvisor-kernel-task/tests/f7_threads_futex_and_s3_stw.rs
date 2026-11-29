@@ -2608,16 +2608,23 @@ fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
                 }
                 let _ = reg.park_if_requested(|| {});
                 reg.quiesce();
+                thread::yield_now();
             }
         })
     };
 
     for _ in 0..10 {
         let guard = stw
-            .stop_the_world(&tasks, &domain, Duration::from_secs(2), |_| {
-                kick_flag.store(true, Ordering::Release);
-                leader_kick.store(true, Ordering::Release);
-            })
+            .stop_the_world_with_caller(
+                &tasks,
+                &domain,
+                Some(&coord_reg),
+                Duration::from_secs(2),
+                |_| {
+                    kick_flag.store(true, Ordering::Release);
+                    leader_kick.store(true, Ordering::Release);
+                },
+            )
             .expect("STW must cleanly wait for any exiting_in_flight task");
         // While WorldStoppedGuard is held (and churn_thread parked or quiescent),
         // every parked task must be cleanly Parked and claimable!
