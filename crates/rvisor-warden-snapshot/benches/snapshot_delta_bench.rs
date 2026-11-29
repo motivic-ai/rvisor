@@ -973,8 +973,10 @@ fn run_live_task_bench(label: &str, signal_state: bool) {
             tasks
                 .queue_task_signal(spawned.task, SIGUSR1, SigInfo::default(), &reg)
                 .unwrap();
-            let mut info = SigInfo::default();
-            info.code = -1;
+            let info = SigInfo {
+                code: -1,
+                ..SigInfo::default()
+            };
             tasks.queue_group_signal(tg, SIGUSR2, info, &reg).unwrap();
             for _ in 0..8 {
                 tasks.queue_group_signal(tg, 40, info, &reg).unwrap();
