@@ -35,7 +35,6 @@ use crate::runtime::{
     LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
     now_unix_ms,
 };
-use crate::tty::HostTerminal;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
 /// `LeaseFence` renewals and host termination signals.
@@ -144,11 +143,6 @@ where
     let _ = ensure_host_initialized();
 
     let host_signals = HostStopSignals::install();
-    let host_tty = args.tty.and_then(|_| HostTerminal::enter());
-    let tty = host_tty.as_ref().and_then(HostTerminal::size).or(args.tty);
-    let mut launcher = |boot: ResolvedColdBoot, fs: SandboxFsConfig| {
-        launcher(boot, SandboxFsConfig { tty, ..fs })
-    };
 
     // Phase 1: Wait in `Idle` until a valid `StartColdBoot` or `StartFromManifest`
     // starts a sandbox, or a `Terminate` / host stop signal ends the idle warden cleanly.
@@ -329,10 +323,6 @@ where
         if !host_signal_forwarded && host_signals.is_triggered() {
             host_signal_forwarded = true;
             term_state.apply_terminate(&sandbox, HOST_SIGNAL_GRACE_MS);
-        }
-
-        if let Some(size) = host_tty.as_ref().and_then(HostTerminal::take_resize) {
-            sandbox.resize_tty(size);
         }
 
         // Check monotonic grace-period expiration for `Terminate { grace_ms }`.

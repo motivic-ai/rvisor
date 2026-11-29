@@ -325,6 +325,12 @@ where
     };
 
     let _ = io::stdout().flush();
+    if completion.live_frames_after_teardown != 0 {
+        eprintln!(
+            "rvisor-warden: {} guest frames still live after teardown",
+            completion.live_frames_after_teardown
+        );
+    }
     let _ = io::stderr().flush();
 
     match completion.result {

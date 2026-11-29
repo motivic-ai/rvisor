@@ -929,7 +929,6 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
         platform: PlatformBackend::Auto,
-        tty: None,
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1038,7 +1037,6 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
         platform: PlatformBackend::Auto,
-        tty: None,
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1138,7 +1136,6 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
             platform: PlatformBackend::Auto,
-            tty: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1224,7 +1221,6 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
             platform: PlatformBackend::Auto,
-            tty: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1287,7 +1283,6 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
             platform: PlatformBackend::Auto,
-            tty: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1473,7 +1468,6 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
         platform: PlatformBackend::Auto,
-        tty: None,
     };
     let server_thread = thread::spawn(move || {
         run_control_socket_with_launcher(&args, |_| {

@@ -7,7 +7,6 @@
 //! side: when the warden's own stdin is a terminal it is put in raw mode for the
 //! life of the sandbox and its window size is copied into the guest pty.
 
-use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -15,8 +14,7 @@ use std::thread::{self, JoinHandle};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::host;
 use rvisor_kernel_fs::{
-    FdTable, ICANON, OpenFlags, PollEvents, PtyIoctl, PtyIoctlResult, ReadinessListener, VEOF, Vfs,
-    Winsize,
+    FdTable, OpenFlags, PollEvents, PtyIoctl, PtyIoctlResult, ReadinessListener, Vfs, Winsize,
 };
 use rvisor_kernel_table::RegisteredThread;
 
@@ -46,7 +44,9 @@ impl TtySize {
         });
         match parsed {
             Some(size) if size.rows > 0 && size.cols > 0 => Ok(size),
-            _ => Err(format!("expected <rows>x<cols> (for example 24x80), got `{s}`")),
+            _ => Err(format!(
+                "expected <rows>x<cols> (for example 24x80), got `{s}`"
+            )),
         }
     }
 
@@ -162,7 +162,14 @@ impl TtyConsole {
             };
             let slave = format!("/dev/pts/{index}");
             let fds = fs.fd_table();
-            vfs.open(thread, fs.fs_ctx(), fds, slave.as_bytes(), OpenFlags::RDWR, 0)?;
+            vfs.open(
+                thread,
+                fs.fs_ctx(),
+                fds,
+                slave.as_bytes(),
+                OpenFlags::RDWR,
+                0,
+            )?;
             vfs.dup(thread, fds, 0)?;
             vfs.dup(thread, fds, 0)?;
             vfs.set_controlling_tty(fs.fs_ctx(), Some(pty_id))?;
@@ -171,16 +178,18 @@ impl TtyConsole {
                 .set_master_listener(pty_id, Some(listener))?;
             Ok(pty_id)
         })();
-        let pump = opened.map_err(err("open the guest terminal")).and_then(|pty_id| {
-            stdin_subscribe(Arc::downgrade(&wake) as _);
-            wake.poke(|_| {});
-            let (vfs, master, wake) = (Arc::clone(vfs), Arc::clone(&master), Arc::clone(&wake));
-            thread::Builder::new()
-                .name("warden-tty".into())
-                .spawn(move || pump(&vfs, &master, &wake))
-                .map(|pump| (pty_id, pump))
-                .map_err(WardenError::ThreadSpawn)
-        });
+        let pump = opened
+            .map_err(err("open the guest terminal"))
+            .and_then(|pty_id| {
+                stdin_subscribe(Arc::downgrade(&wake) as _);
+                wake.poke(|_| {});
+                let (vfs, master, wake) = (Arc::clone(vfs), Arc::clone(&master), Arc::clone(&wake));
+                thread::Builder::new()
+                    .name("warden-tty".into())
+                    .spawn(move || pump(&vfs, &master, &wake))
+                    .map(|pump| (pty_id, pump))
+                    .map_err(WardenError::ThreadSpawn)
+            });
         match pump {
             Ok((pty_id, pump)) => Ok(Self {
                 pty_id,
@@ -226,7 +235,6 @@ impl TtyConsole {
 /// while it waits or writes to the host.
 fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
     let mut thread = vfs.quiescence().register();
-    let stdin_is_terminal = std::io::stdin().is_terminal();
     let mut chunk = vec![0u8; 4096];
     let mut input: Vec<u8> = Vec::new();
     let mut input_open = true;
@@ -236,14 +244,21 @@ fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
             return;
         }
         if let Some(size) = resize {
-            let _ = vfs.pty_ioctl(&thread, master, MASTER, PtyIoctl::TiocSWinsz(size.winsize()));
+            let _ = vfs.pty_ioctl(
+                &thread,
+                master,
+                MASTER,
+                PtyIoctl::TiocSWinsz(size.winsize()),
+            );
         }
         loop {
             if input.is_empty() && input_open {
                 match stdin_read(&mut chunk) {
                     Ok(0) => {
+                        // The other end of the warden's stdin is gone: hang up, as a
+                        // closed terminal does (`SIGHUP`/`SIGCONT` to the session).
                         input_open = false;
-                        end_of_input(vfs, &thread, master, stdin_is_terminal, &mut input);
+                        let _ = vfs.close(&thread, master, MASTER);
                     }
                     Ok(n) => input.extend_from_slice(&chunk[..n]),
                     Err(_) => {}
@@ -272,30 +287,6 @@ fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
             wake.poke(|_| {});
         }
         thread.quiesce();
-    }
-}
-
-/// The warden's stdin ended. A terminal that went away hangs up the guest pty
-/// (`SIGHUP`/`SIGCONT` to the session, readers see end of file). End of a pipe
-/// or file is what `^D` is on a terminal: the guest reads everything sent
-/// before it, then end of file.
-fn end_of_input(
-    vfs: &Vfs,
-    thread: &RegisteredThread,
-    master: &FdTable,
-    hang_up: bool,
-    input: &mut Vec<u8>,
-) {
-    if hang_up {
-        let _ = vfs.close(thread, master, MASTER);
-        return;
-    }
-    if let Ok(PtyIoctlResult::Termios(t)) = vfs.pty_ioctl(thread, master, MASTER, PtyIoctl::TcGets)
-    {
-        // In canonical mode the first `VEOF` ends a partial line, the second is the
-        // end of file.
-        let ends = if (t.c_lflag & ICANON) != 0 { 2 } else { 1 };
-        input.extend([t.c_cc[VEOF]; 2].iter().take(ends));
     }
 }
 

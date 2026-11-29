@@ -6,8 +6,8 @@
 //! 2. Direct local execution mode (Issue #6 conformance/benchmark contract):
 //!    `rvisor-warden [--rootfs <dir>] --run <elf-path> [-- <guest-args...>]`
 //!
-//! Both modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`)
-//! and `--tty [--tty-size <rows>x<cols>]` (the guest console is a terminal).
+//! Both modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`);
+//! `--run` also takes `--tty [--tty-size <rows>x<cols>]` (the guest console is a terminal).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -25,8 +25,6 @@ pub struct ControlSocketArgs {
     pub exit_journal: PathBuf,
     /// `--platform`; [`PlatformBackend::Auto`] when absent (falls back to `RVISOR_PLATFORM`).
     pub platform: PlatformBackend,
-    /// `--tty`: see [`DirectRunArgs::tty`].
-    pub tty: Option<TtySize>,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -207,6 +205,10 @@ where
         return Err("`--rootfs <dir>` is only valid with `--run <elf-path>`".into());
     }
 
+    if tty.is_some() {
+        return Err("`--tty` is only valid with `--run <elf-path>`".into());
+    }
+
     if snapshot_roundtrip_dir.is_some() {
         return Err("`--snapshot-roundtrip <dir>` is only valid with `--run <elf-path>`".into());
     }
@@ -244,7 +246,6 @@ where
         blob_dir: blob_dir.expect("checked"),
         exit_journal: exit_journal.expect("checked"),
         platform,
-        tty,
     }))
 }
 
@@ -291,7 +292,7 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [--tty [--tty-size <rows>x<cols>]] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
+     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
      rvisor-warden [--platform <p>] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
@@ -332,7 +333,6 @@ mod tests {
                 blob_dir: PathBuf::from("/tmp/blobs"),
                 exit_journal: PathBuf::from("/tmp/exit.journal"),
                 platform: PlatformBackend::Auto,
-                tty: None,
             })
         );
     }
@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_tty_in_both_modes() {
+    fn parses_tty_for_run_only() {
         let run = |extra: &[&str]| {
             let args = [&["--run", "/bin/sh"], extra].concat();
             match parse_args(args)? {
@@ -450,8 +450,7 @@ mod tests {
         assert!(run(&["--tty", "--tty-size", "50"]).is_err());
         assert!(run(&["--tty", "--tty-size", "0x80"]).is_err());
         assert!(run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]).is_err());
-
-        let control = parse_args([
+        let control = [
             "--tty",
             "--control-socket",
             "/tmp/w.sock",
@@ -459,11 +458,8 @@ mod tests {
             "/tmp/b",
             "--exit-journal",
             "/tmp/j",
-        ]);
-        match control.unwrap() {
-            WardenCommand::ControlSocket(a) => assert_eq!(a.tty, Some(TtySize::default())),
-            other => panic!("expected ControlSocket, got {other:?}"),
-        }
+        ];
+        assert!(parse_args(control).is_err());
     }
 
     #[test]
