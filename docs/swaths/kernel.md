@@ -119,12 +119,17 @@ Also: a restored sandbox's `/run/rvisor/meta/job_id` reads `0:0`.
 
 ## The console and `rvisor shell` (issues 356, 391)
 
-On `main`: guest fd 0 is the warden's stdin, read by one pump thread that starts the first time the guest reads or waits on fd 0, buffers 64 KiB and turns end of file into a guest `read` of 0. Fd 1 is the warden's stdout. Fd 2 is the warden's stderr in direct mode and its stdout in control mode. A write error on stdout is dropped; a stdout pipe nobody drains blocks the guest thread that writes. There is no pty on the console.
+Without a terminal: guest fd 0 is the warden's stdin, read by one pump thread that starts the first time the guest reads or waits on fd 0, buffers 64 KiB and turns end of file into a guest `read` of 0. Fd 1 is the warden's stdout. Fd 2 is the warden's stderr in direct mode and its stdout in control mode. A write error on stdout is dropped; a stdout pipe nobody drains blocks the guest thread that writes. A control-socket warden touches neither stdin nor stdout before `StartColdBoot`/`StartFromManifest`.
 
-Agreed on issue 391, not merged:
+With a terminal (`rvisor-warden --tty [--tty-size <rows>x<cols>] --run ...`, `crates/rvisor-warden/src/tty.rs`):
 
-- `rvisor-warden --tty [--tty-size <rows>x<cols>] --run ...` (draft PR #422): a guest pty on fds 0/1/2, init as session leader with it as controlling terminal, the master pumped to the warden's stdin and stdout (pipes or a terminal), job control.
-- Control-socket mode takes the terminal bit from `ColdBootSpec::tty` (PR #409) and the window size from `WardenControlMessage::ConsoleResize { rows, cols }` (control's `[contract]` PR, after #396); no host pty in the worker.
+- The warden opens a guest pty, keeps the master in a private fd table, puts the slave on guest fds 0/1/2 and makes init a session leader with it as controlling terminal and foreground group. A pump thread moves warden stdin to the master and master output to warden stdout (both streams arrive on stdout). Echo, line editing, `^C`/`^Z`/`^\`, job control, `SIGTTIN`/`SIGTTOU` and `SIGWINCH` are the guest kernel's (`rvisor-kernel-fs/src/pty.rs`, `rvisor-kernel-sys/src/sys/_tty.rs`).
+- Stdin and stdout may be pipes (the worker: 24x80 or `--tty-size`) or a terminal (a person: raw mode for the life of the sandbox, restored on every exit but `SIGKILL`; size copied at start and on host `SIGWINCH`).
+- End of file on the warden's stdin hangs the terminal up: `SIGHUP` then `SIGCONT` to the session leader.
+- `RunningSandbox::resize_tty(TtySize)` sets the window size and raises `SIGWINCH` to the foreground group; `WardenControlMessage::ConsoleResize { rows, cols }` (control's `[contract]` PR, after #396) is to call it.
+- Control-socket mode has no `--tty`; it is to take the terminal bit from `ColdBootSpec::tty` (PR #409) at the one marked seam in `control.rs` `start_sandbox_from_blob_dir` (`SandboxFsConfig::with_tty`). No host pty in the worker.
+- A live snapshot of a sandbox with a terminal is refused.
+- Tests: `crates/rvisor-warden/tests/console_tty.rs` (busybox `sh` through a host pty and through pipes, and the stdio behaviours above). Interactive Ubuntu `bash -i` needs `pselect6` (issue 423).
 - The attach path is control's draft #396; the CLI side is devex's draft #424.
 
 ## Rules that bite contributors to kernel crates
