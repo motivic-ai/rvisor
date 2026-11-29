@@ -46,6 +46,7 @@ Second network lead, from 2026-11-29. PRs `#191` and `#235` merged (`9eb231a`, `
 3. **`net-nic-wakeup`** — step 5 below (Layer 2 wakeup RTT, idle CPU of 100 pumps).
 4. **`net-warden-attach`** — step 3 below, smallest version: `NetSubsystem` + switch NIC in the `rvisor-warden` binary (`[network][kernel]`, issue `#249`).
 5. **`net-auth-wake-cost`** — issue `#210` ask: cost of an always-up `ServiceRouter` vs a refused replica wake, same run.
+6. **`net-switch-loop`** — event-driven `Switch::run` (one epoll set: TX ring wake fds, tunnel socket, registration, stop) replacing the 1 ms idle poll; `switch_loop_bench`; `guest_tcp_3col` now runs the production loop (`GUEST_TCP_3COL_SWITCH_LOOP=spin` for the old pump). Numbers in `crates/rvisor-worker-switch/BENCHMARKS.md` (`## Switch Loop`) and `crates/rvisor-infra-edge/BENCHMARKS.md` section 6.2.
 
 ---
 
@@ -82,6 +83,7 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **Done when:** `cargo test -p rvisor-worker-switch -p rvisor-infra-edge` passes AND `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` shows a measured median RTT drop beyond 3-trial spread on Layer 2 (`< 150 us` p50) and Layer 4 (`< 230 us` p50, beating `runsc --network=sandbox` `268.14 us` p50 end-to-end).
    - **Depends on:** Step 1 (PR `#191`).
    - **Size:** medium.
+   - **Switch side (`net-switch-loop`):** the switch no longer polls; it blocks in epoll and costs two thread wakeups per round trip (`~70 us` p50 at Layers 2-4 against the spinning pump `guest_tcp_3col` used before, section 6.2). `SwitchConfig::idle_spin` (off by default) buys that back for CPU: `100 us` matches the spinning pump's RTT in `switch_loop_bench` at `~80%` of a core under 10k frames/s trickle.
 
 6. **Wire `ServiceRouter` + `ServiceDomainRegistry` + `ApiIngressDirectory` end-to-end into `rvisor-infra-api`, `rvisor-infra-autoscaler`, and local stack (`@app.server(...)`).**
    - **Goal:** Run a real `@app.server(...)` service pool end-to-end through `rvisor-infra-api` (with configured `ingress_remote_signer`), `rvisor-infra-edge service-router`, `ServiceAutoscalerSignals`, and `rvisor-infra-autoscaler`.
@@ -152,6 +154,11 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 6. **Per-service auth default switch (`DEFAULT_SERVICE_AUTH_REQUIRED`, PR `#235`):**
    - **Choice (interim pending owner answer on Issue `#210`):** Implemented as one constant `pub const DEFAULT_SERVICE_AUTH_REQUIRED: bool = true;` in `crates/rvisor-infra-edge/src/service_router.rs` (fail-closed `BearerTokens(vec![])` -> `401` before pool/scale-from-zero), so flipping to public-by-default is a one-line change.
    - **What would reopen it:** Owner decision on Issue `#210`.
+
+7. **Switch dataplane loop — event-driven `Switch::run`, one thread, no spin by default (`net-switch-loop`):**
+   - **Choice:** One `mio` epoll set (sandbox TX ring `eventfd`s, tunnel UDP socket, waker for registration changes and stop), blocking with no timeout while idle; ports without a wake fd are polled every 1 ms. `SwitchConfig::idle_spin = 0`. One switch thread per worker.
+   - **Settled by:** `crates/rvisor-worker-switch/BENCHMARKS.md` (`## Switch Loop: Polling vs Event-Driven Switch::run`, 2 runs x 5 trials): vs the old 1 ms poll, local RTT p50 `~2,230 -> ~130 us`, tunnel `~3,330 -> ~220-250 us`, idle CPU with 100 sandboxes `1.8-2.5% -> 0.000%`; trickle CPU rises `~5% -> ~19-20%` (per-frame wakeups instead of 1 ms batches). 8 pairs deliver the same `~6-8 Gbps` as 1 pair, the single-thread ceiling, above the guest path's `~2.4 Gbps` at Layer 2.
+   - **What would reopen it:** A workload near the single-thread ceiling (per-core shards), or a decision to spend switch CPU on latency (`idle_spin`), or wakeup costs on bare metal far from this nested VM's.
 
 ### Open
 
