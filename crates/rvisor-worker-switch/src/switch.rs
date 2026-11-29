@@ -180,7 +180,7 @@ pub struct SwitchConfig {
     /// ([`TunnelTransport::send_segments`]: one `UDP_SEGMENT` send on `UdpTunnelTransport`).
     /// They are queued only within one TX batch, tunnel RX batch or move-out, and sent at its
     /// end, so nothing waits for later traffic. Default on (`rvisor-infra-edge`
-    /// `BENCHMARKS.md` section 13).
+    /// `BENCHMARKS.md` section 14).
     pub tunnel_tx_gso: bool,
 }
 

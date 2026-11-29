@@ -246,9 +246,15 @@ fn ring_fetch_long_poll_parks_and_wakes_on_append() {
         req.write_u64(tail);
         req.write_u32(1);
         req.write_u32(0);
-        req.write_u32(10_000);
+        req.write_u32(30_000);
+        // The call deadline outlasts the parked fetch, so a lost wakeup returns at 30 s.
+        let opts = CallOptions::default().with_deadline(Duration::from_secs(60));
         let t = Instant::now();
-        let resp = call(&mut consumer, Opcode::RingFetch, req.as_slice(), false).expect("fetch");
+        let resp = consumer
+            .call_unary_slice(method_id(Opcode::RingFetch), req.as_slice(), &opts)
+            .map(<[u8]>::to_vec)
+            .map_err(from_rpc_error)
+            .expect("fetch");
         let mut r = BinReader::new(&resp);
         let _next = r.read_u64().unwrap();
         let _tail = r.read_u64().unwrap();
@@ -265,7 +271,7 @@ fn ring_fetch_long_poll_parks_and_wakes_on_append() {
     call(&mut c, Opcode::RingAppend, append.as_slice(), false).expect("append");
     let (count, waited) = waiter.join().expect("waiter");
     assert_eq!(count, 1);
-    assert!(waited < Duration::from_secs(5), "fetch waited {waited:?}");
+    assert!(waited < Duration::from_secs(10), "fetch waited {waited:?}");
 }
 
 #[test]

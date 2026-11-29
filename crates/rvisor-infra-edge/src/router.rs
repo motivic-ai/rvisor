@@ -185,12 +185,12 @@ pub struct EdgeRouterConfig {
     /// join the group and take a share of worker flows, so only raise this when the edge runs
     /// under a uid of its own.
     pub tunnel_rx_threads: usize,
-    /// Turn on `UDP_GRO` on the tunnel sockets (Linux; default on, `BENCHMARKS.md` section 13): the kernel hands a reactor
+    /// Turn on `UDP_GRO` on the tunnel sockets (Linux; default on, `BENCHMARKS.md` section 14): the kernel hands a reactor
     /// several datagrams of one flow and one size per receive, and each is still verified on
     /// its own. Where the kernel refuses the option the reactor receives one datagram at a time.
     pub tunnel_rx_gro: bool,
     /// Send each batch's internet-bound packets to the internet egress peer as runs of equal
-    /// size with `UDP_SEGMENT` (Linux; default on, `BENCHMARKS.md` section 13), one `sendmsg` per run instead of one per
+    /// size with `UDP_SEGMENT` (Linux; default on, `BENCHMARKS.md` section 14), one `sendmsg` per run instead of one per
     /// packet; where the kernel refuses, one send per packet.
     pub internet_tx_gso: bool,
 }
