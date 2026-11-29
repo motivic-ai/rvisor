@@ -44,8 +44,8 @@ const ERR_TIMEOUT: u8 = 3;
 const ERR_OTHER: u8 = 4;
 
 const MAX_FRAME: usize = 64 << 20;
-const CONNECT_WAIT: Duration = Duration::from_secs(600);
-const RENDEZVOUS_WAIT: Duration = Duration::from_secs(900);
+const CONNECT_WAIT: Duration = Duration::from_secs(1200);
+const RENDEZVOUS_WAIT: Duration = Duration::from_secs(1800);
 const NODE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const ACKED_LEN: usize = 16 + JobId::WIRE_LEN;
@@ -446,10 +446,15 @@ impl RemoteBackend {
             .collect();
         entries.sort_unstable_by_key(|e| e.0);
         assert_eq!(entries.len(), 3, "RVISOR_RAFT_PEERS must name 3 nodes");
+        // Reach every node before greeting any, so no greeted session idles out.
+        let deadline = Instant::now() + CONNECT_WAIT;
+        for &(id, addr) in &entries {
+            drop(connect_with_retry(id, addr, deadline));
+        }
         let nodes = entries
             .into_iter()
             .map(|(id, addr)| {
-                let mut conn = connect_with_retry(id, addr);
+                let mut conn = connect_with_retry(id, addr, Instant::now() + IO_TIMEOUT);
                 let hello = conn.call(OP_HELLO, &[]).expect("hello");
                 let got = Cur(hello).u64().expect("hello reply");
                 assert_eq!(got, id, "RVISOR_RAFT_PEERS entry {id} reached node {got}");
@@ -493,8 +498,7 @@ impl RemoteBackend {
     }
 }
 
-fn connect_with_retry(id: NodeId, addr: SocketAddr) -> Conn {
-    let deadline = Instant::now() + CONNECT_WAIT;
+fn connect_with_retry(id: NodeId, addr: SocketAddr, deadline: Instant) -> Conn {
     let mut said = false;
     loop {
         match Conn::connect(addr) {

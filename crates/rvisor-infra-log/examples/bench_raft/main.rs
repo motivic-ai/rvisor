@@ -21,7 +21,7 @@
 //! every trial's clusters over the wire, runs the load against the leaders and
 //! asks the leader to kill its replica for failover. A node-only process exits 0
 //! when the driver finishes, 1 if the driver's session ends early or no driver
-//! connects within 15 minutes.
+//! connects within 30 minutes.
 //! `examples/bench_raft/loopback.sh` runs the same commands on 127.0.0.1.
 
 mod remote;

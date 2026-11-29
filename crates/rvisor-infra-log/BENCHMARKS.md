@@ -189,7 +189,7 @@ Benchmark source: [`examples/bench_raft/main.rs`](examples/bench_raft/main.rs) (
 
 ## Multi-Host Mode: 3-Process Loopback Verification
 
-`bench_raft` can run as one process per machine. Each process serves one replica of every shard, and a process given `RVISOR_RAFT_PEERS` drives, with or without serving a node itself. For each trial the driver sets up the clusters over a small length-prefixed TCP protocol. First, prepare: each node binds its Raft listeners on its own IP with port 0 and reports the ports. Then, start: each node spawns its replicas with the full peer list. The driver sends the same create batches to the shard leaders over TCP. For failover it asks the leader's process to hard-kill its replica with `ReplicatedShardLog::kill`, the same call the in-process run makes; this is not a process or machine crash. A node-only process exits 0 once the driver says the run is done. It exits 1 if the driver's session ends before that (including when the driver dies), if no driver connects within 15 minutes, or if a connection sits idle for 5 minutes. The in-process and multi-host runs share the trial code through a backend trait, so the output lines have the same shape.
+`bench_raft` can run as one process per machine. Each process serves one replica of every shard, and a process given `RVISOR_RAFT_PEERS` drives, with or without serving a node itself. For each trial the driver sets up the clusters over a small length-prefixed TCP protocol. First, prepare: each node binds its Raft listeners on its own IP with port 0 and reports the ports. Then, start: each node spawns its replicas with the full peer list. The driver sends the same create batches to the shard leaders over TCP. For failover it asks the leader's process to hard-kill its replica with `ReplicatedShardLog::kill`, the same call the in-process run makes; this is not a process or machine crash. A node-only process exits 0 once the driver says the run is done. It exits 1 if the driver's session ends before that (including when the driver dies), if no driver connects within 30 minutes, or if a connection sits idle for 5 minutes. The driver reaches every node (up to 20 minutes in total) before it greets any of them, so the nodes can start in any order and at different times (after commit `d40b9f3`; see the round-2 review on PR 266). The in-process and multi-host runs share the trial code through a backend trait, so the output lines have the same shape.
 
 ### Commands
 
@@ -209,6 +209,8 @@ The same shape on 127.0.0.1, with free ports picked by the launcher (node 1 also
 ```sh
 crates/rvisor-infra-log/examples/bench_raft/loopback.sh
 ```
+
+`LATE_NODE_S=330 crates/rvisor-infra-log/examples/bench_raft/loopback.sh` starts node 3 330 s late. This checks the start-order fix: run once at its commit, exit 0 with all nodes exiting 0. With the driver-only process and nodes 2-3 started 330 s after node 1, every process also exited 0. Before the fix, node 1 exited 1 and the driver 101.
 
 ### How the multi-host numbers differ from the in-process ones
 
@@ -317,11 +319,11 @@ The two columns use different resources. Multi-host spreads one replica of each 
 
 ### Observations
 
-1. **Real network and NVMe are not the bottleneck at `B=1024`.** One shard replicated over three machines sustained 886k-894k durable creates/s, with p50 8.5-8.7 ms and 331-340 leader `fdatasync`s per 1.5 s trial. The trials were tight (under 1% spread).
-2. **On 4 vCPU, the in-process run is CPU-bound.** Its 48 replicas, plus the driver, share 4 vCPUs. The 16-shard trials therefore reach 0.74M-1.02M creates/s on one machine, against 2.89M-3.82M across three. The earlier 16-shard numbers from the 32-thread development host (1.2M-2.6M) do not transfer to small machines.
-3. **Failover:** the multi-host range (156-211 ms) and the in-process range (134-173 ms) overlap, so no difference is claimed. Both sit inside the 120-240 ms election timeout. The multi-host `failover_ms` also carries the few-RTT status-poll bias noted above. In all 6 trials, `duplicates=0 losses=0 quorum_match=true`.
+1. **One shard over three machines sustained 886k-894k durable creates/s** (p50 8.5-8.7 ms, 331-340 leader `fdatasync`s per 1.5 s trial, under 1% spread). Inference, not measured: the network and the NVMe disk are probably not what limits this. At `c=8` the clients are latency-bound (8 / 868 batches/s is about 9.2 ms), and that is about 40x one 0.14-0.20 ms RTT plus one `B=1024` group-commit sync (0.69 ms in `bench_log`). What sets the 8.5 ms was not identified. Candidates are node 1's CPU, which it shares with the driver, and where the leader sat; the output does not show the throughput trials' leader.
+2. **The 16-shard trials reach 0.74M-1.02M creates/s in-process on one machine, against 2.89M-3.82M across three.** The in-process run is probably CPU-bound: 48 replicas and 128 appender threads share 4 vCPUs. Neither CPU utilisation nor a profile was taken.
+3. **Failover:** the multi-host range (156-211 ms) and the in-process range (134-173 ms) overlap, so no difference is claimed. Both sit inside the 120-240 ms election timeout. The multi-host `failover_ms` also carries the few-RTT status-poll bias noted above. In all 6 trials, `duplicates=0 losses=0 quorum_match=true`. Unlike loopback, this run shows a gap in `acked`: 99,488-100,352 multi-host against 173,856-184,640 in-process, tight within each mode. The cause is not established (candidates: the extra TCP hop and the status polls).
 4. **Local NVMe `fdatasync` costs about 110 us** (`bench_log`, `B=1`), and the WAL scales to 1.49M ops/s at `B=1024`. These are single-node numbers from one run on one machine.
-5. **Decided:** nothing among alternatives; no mechanism changed. These numbers replace the "not measured" entries for cross-machine replication and NVMe `fdatasync` on x86-64.
+5. **Decided:** nothing among alternatives; no mechanism changed. These numbers partly answer the earlier "not measured" entries: replication across hosts in one zone, and `fdatasync` on a VM's local instance NVMe, are now measured on x86-64. Cross-zone RTT and bare-metal NVMe are still unmeasured.
 6. **Not measured:** arm64, bare metal, the driver on a separate machine (the corrected request in issue 267), cross-zone RTT, and the membership join benchmark.
 
 ### Raw Output: multi-host driver (node 1)

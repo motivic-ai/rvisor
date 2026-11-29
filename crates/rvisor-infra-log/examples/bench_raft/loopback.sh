@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the multi-host bench_raft commands as 3 processes on 127.0.0.1:
 # nodes 2 and 3 serve, node 1 serves and drives. Ports are picked free here.
+# LATE_NODE_S=<secs> starts node 3 that much later (start-order check).
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 
@@ -26,9 +27,12 @@ peers="1=127.0.0.1:$p1,2=127.0.0.1:$p2,3=127.0.0.1:$p3"
 
 RVISOR_NODE_ID=2 RVISOR_LISTEN="127.0.0.1:$p2" RVISOR_DATA_DIR="$work/n2" "$bin" &
 pids+=($!)
-RVISOR_NODE_ID=3 RVISOR_LISTEN="127.0.0.1:$p3" RVISOR_DATA_DIR="$work/n3" "$bin" &
+(sleep "${LATE_NODE_S:-0}"; RVISOR_NODE_ID=3 RVISOR_LISTEN="127.0.0.1:$p3" \
+    RVISOR_DATA_DIR="$work/n3" exec "$bin") &
 pids+=($!)
 RVISOR_NODE_ID=1 RVISOR_LISTEN="127.0.0.1:$p1" RVISOR_DATA_DIR="$work/n1" \
     RVISOR_RAFT_PEERS="$peers" "$bin"
-for pid in "${pids[@]}"; do wait "$pid"; done
+rc=0
+for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
 pids=()
+exit "$rc"
