@@ -299,11 +299,24 @@ pub trait RpcHandler: Send + Sync + 'static {
 
     /// End-of-read-chunk durability hook for pipelined `FLAG_DURABLE` bursts.
     ///
-    /// Called once per connection read tick before flushing buffered unary replies whenever
-    /// at least one inline unary call in that tick carried `FLAG_DURABLE` and returned
-    /// `Ok(UnaryAction::Ready)`. Services such as `rvisor-infra-data` can coalesce N
-    /// durable appends from one read chunk into a single group-commit `fdatasync`.
-    /// Returning `Err(e)` turns all staged `FLAG_DURABLE` `Ok` replies in the chunk into `Err(e)`.
+    /// Called on the connection thread, once per read chunk, before the chunk's buffered
+    /// unary replies are sent, whenever at least one inline unary call in it carried
+    /// `FLAG_DURABLE` and either returned `Ok(UnaryAction::Ready)` or was parked with
+    /// [`LazyResponder::park`]. Services such as `rvisor-infra-data` can coalesce N durable
+    /// appends from one read chunk into a single group-commit `fdatasync`.
+    ///
+    /// A handler that must commit before it can build a reply parks its durable calls,
+    /// commits them here and finishes their [`UnaryResponder`]s before returning. Those
+    /// replies are sent in the order they were finished, ahead of the chunk's `Ready`
+    /// replies, with no hop to another thread. Per-connection state can live in a
+    /// `thread_local!`: every inline call and this hook run on the connection's own thread.
+    ///
+    /// A chunk is also cut, and the hook run, before a `PING(ACK)`, an oversize-frame
+    /// error, a streaming `OPEN` and a connection-closing protocol error, so nothing
+    /// overtakes the replies of the calls before it.
+    ///
+    /// Returning `Err(e)` turns the chunk's `Ready` `FLAG_DURABLE` `Ok` replies into
+    /// `Err(e)`. Parked calls are not touched: their responders belong to the handler.
     fn flush_durable_batch(&self) -> Result<(), RpcError> {
         Ok(())
     }
@@ -1101,17 +1114,16 @@ fn flush_staged_unary_replies(
     state: &mut ConnParseState,
     saw_durable: &mut bool,
 ) {
-    if state.staged.is_empty() {
-        *saw_durable = false;
-        state.staged_stream_ids.clear();
-        return;
-    }
     let durable_flush_err = if *saw_durable {
         handler.flush_durable_batch().err()
     } else {
         None
     };
     *saw_durable = false;
+    if state.staged.is_empty() {
+        state.staged_stream_ids.clear();
+        return;
+    }
 
     let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
     let lim = g.max_message_bytes;
@@ -1150,7 +1162,7 @@ fn flush_staged_unary_replies(
 
 enum OpenOutcome {
     Continue,
-    StagedDurable,
+    Durable,
     ProtocolViolation,
 }
 
@@ -1295,7 +1307,7 @@ fn parse_server_frames(
                     &mut saw_durable,
                 ) {
                     OpenOutcome::Continue => {}
-                    OpenOutcome::StagedDurable => saw_durable = true,
+                    OpenOutcome::Durable => saw_durable = true,
                     OpenOutcome::ProtocolViolation => {
                         flush_staged_unary_replies(shared, handler, state, &mut saw_durable);
                         return false;
@@ -1542,7 +1554,7 @@ fn handle_open_frame(
         let start = state.reply_slab.len();
         let res = handler.handle_unary_async(&ctx, payload, &mut state.reply_slab, &responder);
         return if record_inline_unary_outcome(&ctx, res, &responder, start, state) {
-            OpenOutcome::StagedDurable
+            OpenOutcome::Durable
         } else {
             OpenOutcome::Continue
         };
@@ -1582,7 +1594,7 @@ fn handle_open_frame(
         let start = state.reply_slab.len();
         let res = handler.handle_unary_async(&ctx, body, &mut state.reply_slab, &responder);
         return if record_inline_unary_outcome(&ctx, res, &responder, start, state) {
-            OpenOutcome::StagedDurable
+            OpenOutcome::Durable
         } else {
             OpenOutcome::Continue
         };
@@ -1708,7 +1720,7 @@ fn record_inline_unary_outcome(
     if responder.is_parked() {
         // The parked UnaryResponder owns completing this stream asynchronously.
         state.reply_slab.truncate(start);
-        return false;
+        return ctx.is_durable();
     }
     state.staged_stream_ids.insert(ctx.stream_id);
     match res {
