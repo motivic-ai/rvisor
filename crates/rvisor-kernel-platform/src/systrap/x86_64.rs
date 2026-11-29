@@ -3380,17 +3380,16 @@ struct UtMem {
 
 /// Platform-wide index of patched pages by backing page, so a writable mapping of a
 /// backing page in any space drops every stub-private copy of it.
+type UtIndexMap = std::collections::BTreeMap<(RegionId, u64), Vec<(SpaceId, u64)>>;
+
 #[derive(Default)]
 struct UtIndex {
-    pages: Mutex<std::collections::BTreeMap<(RegionId, u64), Vec<(SpaceId, u64)>>>,
+    pages: Mutex<UtIndexMap>,
     len: AtomicUsize,
 }
 
 impl UtIndex {
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<(RegionId, u64), Vec<(SpaceId, u64)>>>
-    {
+    fn lock(&self) -> std::sync::MutexGuard<'_, UtIndexMap> {
         self.pages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
