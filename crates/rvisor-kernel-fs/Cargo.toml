@@ -20,3 +20,7 @@ rvisor-kernel-arch = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "file_locks"
+harness = false

@@ -1,6 +1,8 @@
 //! `fcntl(2)` — descriptor and open file status flag manipulation
 //! (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`,
-//! `F_GETPIPE_SZ`, `F_SETPIPE_SZ`).
+//! `F_GETPIPE_SZ`, `F_SETPIPE_SZ`) and record locks (`F_GETLK`, `F_SETLK`,
+//! `F_SETLKW`, `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW`). `struct flock` is the
+//! same 32 bytes on x86-64 and arm64, and neither 64-bit ABI has `F_GETLK64`.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{
@@ -10,10 +12,13 @@ use rvisor_kernel_abi::fcntl::{
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_arch::arm64::syscall::SYS_FCNTL as SYS_FCNTL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_FCNTL as SYS_FCNTL_X86_64;
-use rvisor_kernel_fs::{F_GETPIPE_SZ, F_SETPIPE_SZ, OpenFlags};
+use rvisor_kernel_fs::{
+    F_GETLK, F_GETPIPE_SZ, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW,
+    F_SETPIPE_SZ, FLOCK_LEN, FdTable, Flock, OpenFlags, Vfs,
+};
 
-use crate::sys::_sock::{fd_from_arg, require_vfs};
-use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
+use crate::sys::_sock::{fd_exists, fd_from_arg, require_vfs};
+use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "fcntl";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_FCNTL_ARM64 as usize);
@@ -116,6 +121,43 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 Err(err) => err.into(),
             }
         }
+        F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
+            record_lock(ctx, vfs, fd_table, fd, cmd, arg)
+        }
         _ => Errno::EINVAL.into(),
     }
+}
+
+fn record_lock(
+    ctx: &mut SyscallCtx<'_>,
+    vfs: &Vfs,
+    fd_table: &FdTable,
+    fd: u32,
+    cmd: i32,
+    addr: u64,
+) -> SyscallOutcome {
+    if !fd_exists(fd_table, fd) {
+        return Errno::EBADF.into();
+    }
+    let mut raw = [0u8; FLOCK_LEN];
+    if let Err(err) = ctx.copy_in(addr, &mut raw) {
+        return err.into();
+    }
+    let mut fl = Flock::decode(&raw);
+    let pid = ctx
+        .tasks
+        .task_meta(ctx.thread, ctx.owner.handle())
+        .map_or(0, |m| m.tgid as i32);
+    match vfs.fcntl_lock(fd_table, fd, cmd, &mut fl, pid, ctx.owner, ctx.thread) {
+        Ok(()) => {}
+        Err(Errno::EINTR) => return RestartKind::Sys.into(),
+        Err(Errno::ERESTARTNOINTR) => return RestartKind::StopTheWorld.into(),
+        Err(err) => return err.into(),
+    }
+    if matches!(cmd, F_GETLK | F_OFD_GETLK)
+        && let Err(err) = ctx.copy_out(addr, &fl.encode())
+    {
+        return err.into();
+    }
+    SyscallOutcome::Return(0)
 }
