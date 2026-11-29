@@ -61,10 +61,12 @@ jobs:
       - name: Run Python SDK unit tests and e2e self-test
         run: cargo xtask e2e
 
-      - name: Verify local stack smoke (sim and strict-g1 modes)
+      - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
         run: |
-          cargo run -p rvisor -- local smoke --mode sim
-          cargo run -p rvisor -- local smoke --mode sim --strict-g1
+          cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench
+          target/debug/rvisor local smoke --mode sim
+          target/debug/rvisor local smoke --mode sim --strict-g1
+          target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
 
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
         if: matrix.arch == 'arm64'
