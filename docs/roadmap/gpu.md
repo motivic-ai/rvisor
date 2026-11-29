@@ -61,10 +61,10 @@ Ordered to reach a real CUDA guest workload (`nvidia-smi` -> CUDA kernel -> PyTo
    - **Depends on:** branches `gpu-interposer`, `gpu-nv-trace`, `gpu-rm-alloc` (in flight); the machine staying up (issue #134). Still to run when an R615+ driver with a 13.4 toolkit is available: the probe's Custom Storage rows.
 
 2. **Wire the GPU device files into `rvisor-warden`** *(size: medium; no hardware needed; the seam itself is on `main`, the wiring is PR #489, blocking `poll` is PR #335)*
-   - **Goal:** PR #279 (seam + GPU device files) and PR #335 (blocking `poll` / `epoll`) merged; then the warden registers the GPU device files in its `/dev` when a sandbox has GPUs, taking the broker socket from the worker.
-   - **Crates / files:** `crates/rvisor-kernel-fs/src/{ops.rs,vfs.rs,epoll.rs}`, `crates/rvisor-kernel-sys/src/sys/ioctl.rs`, `crates/rvisor-warden-gpu/src/chardev.rs`; then `crates/rvisor-warden/src/fs_mount.rs` (added by kernel PR #299), `crates/rvisor-warden/src/cli.rs`, `crates/rvisor-warden/Cargo.toml`, `crates/rvisor-warden/tests/` (new `gpu_chardev` test under the warden binary).
-   - **Done when:** `cargo xtask check` exits `0` and `cargo xtask test rvisor-warden gpu_chardev` passes a guest binary issuing `NV_ESC_CARD_INFO` (mock driver) and `LX_DXQUERYADAPTERINFO` (live `/dev/dxg` when present) under the `rvisor-warden` binary. The call the warden makes is in PR #279's body (`rvisor_warden_gpu::chardev::install_nvidia_devices` / `install_dxg_device`).
-   - **Depends on:** the kernel lead's sign-off on #279 (issue #250) and the warden VFS (kernel PR #299).
+   - **Goal:** the warden registers the GPU device files in its `/dev` when, and only when, a sandbox has GPUs, taking the broker socket and the GPU list from the worker; and a guest can block in `poll` / `epoll` on them (PR #335).
+   - **Crates / files:** `crates/rvisor-warden/src/{fs_mount.rs,cli.rs}`, `crates/rvisor-warden/Cargo.toml`, `crates/rvisor-warden/tests/gpu_chardev.rs`, `crates/rvisor-warden-gpu/src/sandbox.rs` (new in PR #489), `crates/rvisor-kernel-fs/src/epoll.rs` (PR #335).
+   - **Done when:** `cargo xtask check` exits `0` and `cargo xtask test rvisor-warden gpu_chardev` passes on `main`: a guest issuing `NV_ESC_CARD_INFO` in the driver's layout through a broker process with a scripted driver, and `LX_DXQUERYADAPTERINFO` on the live `/dev/dxg` when present, both under the `rvisor-warden` binary; a sandbox without GPUs has no GPU device file.
+   - **Depends on:** the kernel lead's sign-off of the warden hunks (issue #478). Then the worker passes the flags (issue #331).
 
 3. **Resolve embedded descriptors through the calling task's descriptor table**: done, PR #375 (see "State on `main`").
 
