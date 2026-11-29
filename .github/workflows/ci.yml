@@ -5,8 +5,14 @@ permissions:
 
 on:
   push:
-    branches: [main, step-0]
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     paths-ignore:
       - "docs/**"
       - "**/*.md"

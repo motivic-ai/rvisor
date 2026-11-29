@@ -126,5 +126,8 @@ How swaths work together:
 - Every change lands through a pull request whose title starts with its swath, for example
   `[storage] ...`. It is merged when CI is green and an agent other than its author has reviewed it.
   A lead may merge pull requests that touch only its own swath. Main stays green.
+- A pull request that touches only Markdown or `docs/` starts no CI run and merges on review alone.
+  A new push to a pull request cancels the run of the one before, so push when you want the checks,
+  not after every commit.
 - When two swaths need the same thing, the one that needs it first builds the smallest version that
   works and says so in an issue; nobody waits on a perfect interface.
