@@ -146,6 +146,8 @@ struct AuxConnState {
     last_ack_sent_us: u64,
     last_data_recv_us: u64,
     last_ack_recv_us: u64,
+    plpmtu_probe_end_seq: Option<u32>,
+    plpmtu_ceiling_mss: u16,
 }
 
 /// Snapshot output produced by one [`TcpShard`] during a stop-the-world pause.
@@ -1458,16 +1460,19 @@ impl TcpShard {
                 warm.warm_flags &= !WARM_FLAG_TLP_IN_FLIGHT;
                 self.aux[idx].sent.tlp_probe_seq = None;
 
-                // Confirm PLPMTUD probe if active.
+                // Confirm PLPMTUD probe ONLY if the full probe segment was actually acknowledged!
                 if self.config.enable_plpmtud
                     && warm.plpmtu_probe_size > 0
-                    && let Some(new_mss) = rack::on_plpmtu_probe_acked(
-                        &mut warm,
-                        tuple.ip_version,
-                        tuple.local_mss.min(tuple.remote_mss),
-                    )
+                    && let Some(probe_end) = self.aux[idx].plpmtu_probe_end_seq
+                    && seq_ge(hot.snd_una, probe_end)
                 {
-                    let _ = new_mss;
+                    self.aux[idx].plpmtu_probe_end_seq = None;
+                    let ceil = if self.aux[idx].plpmtu_ceiling_mss > 0 {
+                        self.aux[idx].plpmtu_ceiling_mss
+                    } else {
+                        tuple.local_mss.min(tuple.remote_mss)
+                    };
+                    let _ = rack::on_plpmtu_probe_acked(&mut warm, tuple.ip_version, ceil);
                 }
 
                 // Consume acknowledged payload bytes from tx_buf (excluding FIN seq if present).
@@ -2814,11 +2819,23 @@ impl TcpShard {
                         // RFC 4821 PLPMTUD black-hole check!
                         let eff_mss = self.effective_mss(&tuple, &warm, &opts);
                         if self.config.enable_plpmtud {
-                            let _ = rack::on_rto_blackhole_check(
+                            if warm.plpmtu_probe_size > 0 {
+                                // Active PLPMTUD probe timed out -> lower search ceiling below failed probe!
+                                self.aux[idx].plpmtu_ceiling_mss =
+                                    warm.plpmtu_probe_size.saturating_sub(1);
+                                warm.plpmtu_probe_size = 0;
+                                self.aux[idx].plpmtu_probe_end_seq = None;
+                            }
+                            if rack::on_rto_blackhole_check(
                                 &mut warm,
                                 tuple.ip_version,
                                 eff_mss as u16,
-                            );
+                            )
+                            .is_some()
+                            {
+                                self.aux[idx].plpmtu_ceiling_mss =
+                                    (eff_mss as u16).saturating_sub(1);
+                            }
                         }
                         let new_eff_mss = self.effective_mss(&tuple, &warm, &opts);
                         self.aux[idx].scoreboard.reset();
@@ -3138,18 +3155,32 @@ impl TcpShard {
                 let max_multi = (max_gso / (eff_mss as usize)).max(1) * (eff_mss as usize);
                 to_send.min(max_multi)
             } else {
-                // PLPMTUD probe sizing if searching and enough data is buffered!
-                let seg_mss = if self.config.enable_plpmtud
+                // PLPMTUD probe sizing ONLY when no probe is in flight AND enough data exists!
+                let mut seg_len = to_send.min(eff_mss as usize);
+                if self.config.enable_plpmtud
                     && warm.plpmtu_state == rack::PLPMTUD_STATE_SEARCHING
+                    && warm.plpmtu_probe_size == 0
                 {
-                    let max_mss = tuple.local_mss.min(tuple.remote_mss);
-                    rack::next_plpmtu_probe_mss(warm, eff_mss as u16, max_mss)
-                        .map(|p| p as usize)
-                        .unwrap_or(eff_mss as usize)
-                } else {
-                    eff_mss as usize
-                };
-                to_send.min(seg_mss)
+                    let max_mss = if self.aux[idx].plpmtu_ceiling_mss > 0 {
+                        self.aux[idx]
+                            .plpmtu_ceiling_mss
+                            .min(tuple.local_mss.min(tuple.remote_mss))
+                    } else {
+                        tuple.local_mss.min(tuple.remote_mss)
+                    };
+                    if let Some(probe) = rack::next_plpmtu_probe_mss(warm, eff_mss as u16, max_mss)
+                    {
+                        if to_send >= (probe as usize) {
+                            seg_len = probe as usize;
+                            self.aux[idx].plpmtu_probe_end_seq =
+                                Some(hot.snd_nxt.wrapping_add(probe as u32));
+                        } else {
+                            // Not enough data to send a full probe yet -> cancel probe mark.
+                            warm.plpmtu_probe_size = 0;
+                        }
+                    }
+                }
+                seg_len
             };
 
             let seq = hot.snd_nxt;
