@@ -486,6 +486,71 @@ fn k5_vvar_tracking_follows_off_nominal_clock_without_drift_or_backward_steps() 
 }
 
 #[test]
+fn k5_vvar_tracking_gives_back_a_lead_and_adopts_a_far_off_rate_smoothly() {
+    // The nominal frequency is an estimate 2000 ppm low (beyond `TRACKING_MAX_PPM`), so
+    // the first interval runs the guest fast and builds a ~2 ms lead. Tracking must adopt
+    // the measured rate, slew the lead away, and never step monotonic or realtime back.
+    let true_hz = 2_500_000_000u64;
+    let nominal = true_hz - true_hz / 500;
+    let (c0, m0, wall) = (1u64 << 40, 9_000_000_000u64, 1_700_000_000_000_000_000u64);
+    let host_at = |c: u64| m0 + (u128::from(c - c0) * 1_000_000_000 / u128::from(true_hz)) as u64;
+    let page = VvarPage::new();
+    // SAFETY: `page` stays alive and exclusively written by `updater`.
+    let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+    let mut prev = updater
+        .recalibrate_tracking(m0, wall, c0, nominal, || c0)
+        .expect("first");
+    let mut leads = Vec::new();
+    for step in 1..=60u64 {
+        let c = c0 + step * true_hz;
+        let published = c + 20_000;
+        let next = updater
+            .recalibrate_tracking(host_at(c), wall + host_at(c) - m0, c, nominal, || published)
+            .expect("recalibrate");
+        assert!(
+            next.monotonic_at(published) >= prev.monotonic_at(published),
+            "step {step}: monotonic stepped back"
+        );
+        assert!(
+            next.realtime_at(published) >= prev.realtime_at(published),
+            "step {step}: realtime stepped back"
+        );
+        leads.push(i128::from(next.monotonic_at(published)) - i128::from(host_at(published)));
+        prev = next;
+    }
+    assert!(
+        leads[0] > 1_000_000,
+        "expected a first-interval lead: {leads:?}"
+    );
+    let last = *leads.last().unwrap();
+    assert!(last.abs() < 20_000, "lead not given back: {leads:?}");
+    let real_lead = i128::from(prev.realtime_at(c0 + 61 * true_hz))
+        - i128::from(wall + host_at(c0 + 61 * true_hz) - m0);
+    assert!(real_lead.abs() < 20_000, "realtime lead {real_lead} ns");
+}
+
+#[test]
+fn k5_vvar_tracking_falls_back_when_the_counter_rate_is_far_from_nominal() {
+    let nominal = 24_000_000u64;
+    let true_hz = nominal + nominal * 3 / 100;
+    let page = VvarPage::new();
+    // SAFETY: `page` stays alive and exclusively written by `updater`.
+    let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+    updater
+        .recalibrate_tracking(1_000_000_000, 0, 100, nominal, || 100)
+        .expect("first");
+    let c = 100 + 2 * true_hz;
+    assert_eq!(
+        updater.recalibrate_tracking(3_000_000_000, 0, c, nominal, || c),
+        Err(VvarError::InvalidFrequency)
+    );
+    assert!(
+        !page.snapshot().is_calibrated(),
+        "page must trap after a 3% rate error"
+    );
+}
+
+#[test]
 fn k5_pooled_vvar_writes_into_its_extent_and_keeps_it_resident() {
     // Any working host will do if another test in this binary installed one first.
     let _ = rvisor_kernel_core::init_host(Box::leak(Box::new(

@@ -36,6 +36,7 @@ pub(crate) fn mm_config() -> MmConfig {
 /// Sole writer of one sandbox's `vvar` page plus its recalibration thread.
 pub(crate) struct GuestVdso {
     tasks: Arc<TaskTables>,
+    fast_path: bool,
     vvar: Mutex<Option<PooledVvar>>,
     stopped: Mutex<bool>,
     wake: Condvar,
@@ -48,10 +49,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl GuestVdso {
     /// Take over `mm`'s `vvar` page, calibrate it, and start recalibrating it.
-    /// Returns `None` when `mm` maps no vDSO.
+    /// Returns `None` when `mm` maps no vDSO. With `fast_path == false` (the guest's
+    /// counter is not the host's) the page is never calibrated, so guest reads trap.
     pub(crate) fn start<P: Platform>(
         mm: &MmManager<P>,
         tasks: Arc<TaskTables>,
+        fast_path: bool,
     ) -> Result<Option<Arc<Self>>, WardenError> {
         let Some(slice) = mm.vvar_slice() else {
             return Ok(None);
@@ -62,6 +65,7 @@ impl GuestVdso {
             .set_clone_generation(tasks.sandbox_epoch());
         let this = Arc::new(Self {
             tasks,
+            fast_path,
             vvar: Mutex::new(Some(vvar)),
             stopped: Mutex::new(false),
             wake: Condvar::new(),
@@ -93,6 +97,9 @@ impl GuestVdso {
 
     /// Publish the sandbox's current clocks to the guest (fast path on).
     pub(crate) fn calibrate(&self) {
+        if !self.fast_path {
+            return;
+        }
         let rebase = self.tasks.clock_rebase();
         if let Some(vvar) = lock(&self.vvar).as_mut() {
             let _ = vvar.updater_mut().calibrate_with_clocks(|| {

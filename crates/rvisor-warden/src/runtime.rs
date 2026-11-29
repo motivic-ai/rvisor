@@ -296,7 +296,8 @@ impl RunningSandbox {
         use rvisor_kernel_platform::KvmPlatform;
 
         let platform = Arc::new(KvmPlatform::with_registry(registry)?);
-        Self::launch_with_platform(platform, boot)
+        let vdso_fast_path = platform.guest_tsc_is_host_tsc();
+        Self::launch_with_vdso(platform, boot, vdso_fast_path)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -416,7 +417,8 @@ impl RunningSandbox {
         use rvisor_kernel_platform::KvmPlatform;
 
         let platform = Arc::new(KvmPlatform::with_registry(registry)?);
-        Self::restore_with_platform(platform, store, manifest_id, options)
+        let vdso_fast_path = platform.guest_tsc_is_host_tsc();
+        Self::restore_with_vdso(platform, store, manifest_id, options, vdso_fast_path)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -469,6 +471,16 @@ impl RunningSandbox {
     pub fn launch_with_platform<P: Platform + 'static>(
         platform: Arc<P>,
         boot: ResolvedColdBoot,
+    ) -> Result<Self, WardenError> {
+        Self::launch_with_vdso(platform, boot, true)
+    }
+
+    /// [`Self::launch_with_platform`]; `vdso_fast_path == false` keeps the guest's vDSO
+    /// on the syscall path (its counter is not the host's).
+    fn launch_with_vdso<P: Platform + 'static>(
+        platform: Arc<P>,
+        boot: ResolvedColdBoot,
+        vdso_fast_path: bool,
     ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
 
@@ -560,6 +572,7 @@ impl RunningSandbox {
             SnapshotLineage::default(),
             None,
             Vec::new(),
+            vdso_fast_path,
         )
     }
 
@@ -575,6 +588,18 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Self::restore_with_vdso(platform, store, manifest_id, options, true)
+    }
+
+    /// [`Self::restore_with_platform`] with the vDSO fast path chosen as in
+    /// [`Self::launch_with_vdso`].
+    fn restore_with_vdso<P: Platform + 'static>(
+        platform: Arc<P>,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+        vdso_fast_path: bool,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         let _ = ensure_host_initialized();
 
@@ -714,6 +739,7 @@ impl RunningSandbox {
             restored.lineage,
             restored.profile_recorder,
             restored.backings,
+            vdso_fast_path,
         )?;
 
         Ok((sandbox, info))
@@ -736,6 +762,7 @@ impl RunningSandbox {
         lineage: SnapshotLineage,
         profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
+        vdso_fast_path: bool,
     ) -> Result<Self, WardenError> {
         let pspace = match mm.platform_space(as_handle) {
             Ok(ps) => ps,
@@ -755,7 +782,7 @@ impl RunningSandbox {
                 return Err(WardenError::Mm(err));
             }
         };
-        let vdso = match GuestVdso::start(mm.as_ref(), Arc::clone(&tasks)) {
+        let vdso = match GuestVdso::start(mm.as_ref(), Arc::clone(&tasks), vdso_fast_path) {
             Ok(v) => v,
             Err(err) => {
                 teardown_task_and_mm(

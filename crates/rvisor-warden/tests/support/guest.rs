@@ -1,4 +1,4 @@
-//! Shared by `tests/vdso_arm64.rs` and `benches/vdso_clock.rs`: musl fixture
+//! Shared by `tests/vdso_{arm64,x86_64}.rs` and `benches/vdso_clock.rs`: musl fixture
 //! loading and guest console capture for in-process `RunningSandbox` runs.
 
 #![allow(dead_code)]
@@ -39,11 +39,25 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Bytes of the `vdso-clock` aarch64 musl fixture: `$RVISOR_FIXTURES_DIR`, else a
+#[cfg(target_arch = "aarch64")]
+const FIXTURE: (&str, &str, &str) = (
+    "RVISOR_FIXTURES_DIR",
+    "aarch64-linux-musl",
+    "aarch64-unknown-linux-musl",
+);
+#[cfg(target_arch = "x86_64")]
+const FIXTURE: (&str, &str, &str) = (
+    "RVISOR_X86_64_FIXTURES_DIR",
+    "x86_64-linux-musl",
+    "x86_64-unknown-linux-musl",
+);
+
+/// Bytes of the host-arch `vdso-clock` musl fixture: the fixtures-dir env var, else a
 /// fresh `target/fixtures` build, else compiled on demand.
 pub fn vdso_clock_elf() -> Vec<u8> {
     let name = "vdso-clock";
-    if let Some(dir) = std::env::var_os("RVISOR_FIXTURES_DIR") {
+    let (env_var, subdir, triple) = FIXTURE;
+    if let Some(dir) = std::env::var_os(env_var) {
         let p = PathBuf::from(dir).join(name);
         if p.is_file() {
             return fs::read(&p).expect("read fixture");
@@ -51,7 +65,7 @@ pub fn vdso_clock_elf() -> Vec<u8> {
     }
     let root = workspace_root();
     let src = root.join("fixtures/vdso_clock.rs");
-    let built = root.join("target/fixtures/aarch64-linux-musl").join(name);
+    let built = root.join("target/fixtures").join(subdir).join(name);
     let fresh = match (
         fs::metadata(&built).and_then(|m| m.modified()),
         fs::metadata(&src).and_then(|m| m.modified()),
@@ -68,7 +82,7 @@ pub fn vdso_clock_elf() -> Vec<u8> {
         .args([
             "--edition=2024",
             "--target",
-            "aarch64-unknown-linux-musl",
+            triple,
             "-C",
             "linker=rust-lld",
             "-C",

@@ -6,7 +6,8 @@
 //!
 //! - `vdso_clock libc <n>` / `vdso_clock syscall <n>`: `n` reads through musl's
 //!   `clock_gettime` or the raw syscall, then prints
-//!   `ok calls=<n> total_ns=<t> vdso=<0|1>` (exit 0), or `backward` (exit 3).
+//!   `ok calls=<n> total_ns=<t> vdso=<0|1> first_ns=<ns> last_ns=<ns>` (exit 0), or
+//!   `backward` (exit 3).
 //! - `vdso_clock watch <ms>`: prints `ready`, reads through musl until its own
 //!   clock has advanced `ms` milliseconds, then prints
 //!   `ok reads=<n> max_gap_ns=<g>` (exit 0), or `backward` (exit 3).
@@ -81,7 +82,8 @@ fn arg(argv: *const *const c_char, i: usize) -> &'static [u8] {
 
 fn timed(n: u64, read: fn() -> u64) -> c_int {
     let start = libc_now();
-    let mut prev = read();
+    let first = read();
+    let mut prev = first;
     for _ in 1..n {
         let t = read();
         if t < prev {
@@ -92,7 +94,9 @@ fn timed(n: u64, read: fn() -> u64) -> c_int {
     }
     let total = libc_now() - start;
     let vdso = (unsafe { getauxval(AT_SYSINFO_EHDR) } != 0) as u8;
-    emit(format_args!("ok calls={n} total_ns={total} vdso={vdso}\n"));
+    emit(format_args!(
+        "ok calls={n} total_ns={total} vdso={vdso} first_ns={first} last_ns={prev}\n"
+    ));
     0
 }
 
