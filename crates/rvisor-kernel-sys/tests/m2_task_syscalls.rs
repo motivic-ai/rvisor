@@ -2127,3 +2127,94 @@ fn fixed_root_identity() {
         env.teardown();
     }
 }
+
+/// gVisor `MMapTest.{MapLocked,NoReserve,MprotectHugeLength}`, `MMapNoFixtureTest.Map32Bit`;
+/// Linux `do_mmap` flag rules.
+#[test]
+fn mmap_flags_follow_linux_do_mmap() {
+    const MAP_SHARED: u64 = 0x01;
+    const MAP_SHARED_VALIDATE: u64 = 0x03;
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_32BIT: u64 = 0x40;
+    const MAP_GROWSDOWN: u64 = 0x100;
+    const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+    const MAP_SYNC: u64 = 0x8_0000;
+    let private = u64::from(MAP_PRIVATE | MAP_ANONYMOUS);
+    let rw = u64::from(PROT_READ | PROT_WRITE);
+    for arch in ARCHES {
+        let mut env = new_env(arch);
+        let mmap = |env: &mut Env, addr: u64, len: u64, flags: u64, off: u64| {
+            call(env, "mmap", a(&[addr, len, rw, flags, u64::MAX, off]))
+        };
+        for (flags, what) in [
+            (0x2000, "MAP_LOCKED"),
+            (0x4000, "MAP_NORESERVE"),
+            (0x8000, "MAP_POPULATE"),
+            (0x1_0000, "MAP_NONBLOCK"),
+            (0x0800 | 0x1000, "MAP_DENYWRITE | MAP_EXECUTABLE"),
+            (0x80, "an unknown flag"),
+            (MAP_GROWSDOWN, "MAP_GROWSDOWN"),
+        ] {
+            let SyscallOutcome::Return(va) = mmap(&mut env, 0, PAGE_U64, private | flags, 0) else {
+                panic!("{arch:?} {what} refused");
+            };
+            assert_eq!(
+                call(&mut env, "munmap", a(&[va, PAGE_U64])),
+                SyscallOutcome::Return(0)
+            );
+        }
+        let anon = u64::from(MAP_ANONYMOUS);
+        let SyscallOutcome::Return(va) = mmap(
+            &mut env,
+            0,
+            PAGE_U64,
+            MAP_SHARED_VALIDATE | anon | 0x2000,
+            0,
+        ) else {
+            panic!("{arch:?} MAP_SHARED_VALIDATE with a known flag refused");
+        };
+        assert_eq!(
+            mmap(&mut env, va, PAGE_U64, private | MAP_FIXED_NOREPLACE, 0),
+            err(Errno::EEXIST)
+        );
+        assert_eq!(
+            call(&mut env, "munmap", a(&[va, PAGE_U64])),
+            SyscallOutcome::Return(0)
+        );
+        for (flags, off, want) in [
+            (MAP_SHARED_VALIDATE | anon | MAP_SYNC, 0, Errno::EOPNOTSUPP),
+            (MAP_SHARED_VALIDATE | anon | 0x80, 0, Errno::EOPNOTSUPP),
+            (anon, 0, Errno::EINVAL),
+            (MAP_SHARED | anon | MAP_GROWSDOWN, 0, Errno::EINVAL),
+        ] {
+            assert_eq!(
+                mmap(&mut env, 0, PAGE_U64, flags, off),
+                err(want),
+                "{arch:?} flags {flags:#x} offset {off:#x}"
+            );
+        }
+
+        let SyscallOutcome::Return(va) = mmap(&mut env, 0, PAGE_U64, private | MAP_32BIT, 0) else {
+            panic!("{arch:?} MAP_32BIT refused");
+        };
+        if arch == ArchKind::X86_64 {
+            assert!(
+                va + PAGE_U64 <= 1 << 31,
+                "MAP_32BIT maps below 2 GiB: {va:#x}"
+            );
+        }
+        assert_eq!(
+            call(
+                &mut env,
+                "mprotect",
+                a(&[va, u64::MAX, u64::from(PROT_READ)])
+            ),
+            err(Errno::ENOMEM)
+        );
+        assert_eq!(
+            call(&mut env, "munmap", a(&[va, PAGE_U64])),
+            SyscallOutcome::Return(0)
+        );
+        env.teardown();
+    }
+}

@@ -1665,6 +1665,19 @@ fn mmap_tmpfs_snapshot_devzero_and_errnos() {
             panic!("offset mmap");
         };
         assert_eq!(env.read(off_va, 10), b"second-pg!");
+        // gVisor `MMapFileTest.Map*Page`: the end must fit in `MAX_LFS_FILESIZE`.
+        let last = i64::MAX as u64 & !(PAGE - 1);
+        for off in [last, i64::MIN as u64, -(2 * PAGE as i64) as u64] {
+            assert_eq!(
+                mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, off),
+                SyscallOutcome::Error(Errno(75)),
+                "offset {off:#x}"
+            );
+        }
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, last - PAGE),
+            SyscallOutcome::Return(_)
+        ));
         assert!(matches!(
             mmap(env, PAGE, PROT_READ, MAP_SHARED, fd, 0),
             SyscallOutcome::Error(Errno::ENODEV)
