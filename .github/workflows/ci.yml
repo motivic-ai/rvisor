@@ -58,6 +58,14 @@ jobs:
       - name: Run join scoreboard
         run: cargo xtask bench join
 
+      - name: Run Python SDK unit tests and e2e self-test
+        run: cargo xtask e2e
+
+      - name: Verify local stack smoke (sim and strict-g1 modes)
+        run: |
+          cargo run -p rvisor -- local smoke --mode sim
+          cargo run -p rvisor -- local smoke --mode sim --strict-g1
+
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
         if: matrix.arch == 'arm64'
         run: |

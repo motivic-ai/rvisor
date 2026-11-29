@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
-    CaptureEgressSink, CidrRule, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_HTTPS,
-    DNS_TYPE_SVCB, DedicatedIngressIp, DnsMessage, DnsRecord, EDNS0_UDP_PAYLOAD_SIZE, EgressBlock,
-    EgressPolicy, ExportedVerdict, FlowKey, ImportedSandboxState, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, InMemoryNicPort, IpCidr, LocationEntry, ManualClock,
-    MockUpstreamResolver, NIC_PROTOCOL_VERSION, NicFrame, NicFrameFlags, NicHello, NicPort,
-    NonceGenerator, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RateLimits, SandboxRegistration,
-    StateTokenError, Switch, SwitchConfig, SwitchError, TUNNEL_PROTOCOL_VERSION, TransportMeta,
-    TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport, UnixNicConnection,
+    AEAD_ENVELOPE_PREFIX_LEN, CaptureEgressSink, CidrRule, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA,
+    DNS_TYPE_HTTPS, DNS_TYPE_SVCB, DedicatedIngressIp, DnsMessage, DnsRecord,
+    EDNS0_UDP_PAYLOAD_SIZE, EgressBlock, EgressPolicy, ExportedVerdict, FlowKey,
+    ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
+    IpCidr, LocationEntry, ManualClock, MockUpstreamResolver, NIC_PROTOCOL_VERSION, NicFrame,
+    NicFrameFlags, NicHello, NicPort, NonceGenerator, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED,
+    RateLimits, SandboxRegistration, StateTokenError, Switch, SwitchConfig, SwitchError,
+    TransportMeta, TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport, UnixNicConnection,
     UnixNicListener, VirtNicFrameHeader, WardenNicHandle, aead_open, aead_seal, build_dns_query,
     build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet,
     build_svcb_rdata, build_tls_client_hello, chacha20_block, chacha20_xor_in_place,
@@ -610,22 +610,21 @@ fn t6_inter_region_encrypted_tunnel_and_tamper_rejection() {
     let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
     let crypto = TunnelCrypto {
         inter_region_key: cluster.inter_region_key,
+        inter_region_key_id: 0,
         intra_region_key: Some(intra_key),
     };
     let nonce_gen = NonceGenerator::new(999, 1);
 
     // (a) Unencrypted inter-region datagram (src_region=1 -> dst_region=2 without ENCRYPTED flag)
-    let raw_unenc_hdr = TunnelHeader {
-        version: TUNNEL_PROTOCOL_VERSION,
-        flags: TunnelFlags::DATA,
-        src_network_id: 42,
-        dst_job_id: id_b,
-        src_region_id: 1,
-        dst_region_id: 2,
-        epoch: PlacementEpoch(1),
-        nonce: [0u8; 12],
-        payload_len: msg.len() as u32,
-    };
+    let raw_unenc_hdr = TunnelHeader::data(
+        id_b,
+        42,
+        PlacementEpoch(1),
+        1,
+        2,
+        TunnelFlags::NONE,
+        msg.len() as u32,
+    );
     let mut unenc_wire = raw_unenc_hdr.encode().unwrap().to_vec();
     unenc_wire.extend_from_slice(&msg);
     attacker
@@ -635,30 +634,28 @@ fn t6_inter_region_encrypted_tunnel_and_tamper_rejection() {
     // (b) Ciphertext-tampered encrypted inter-region datagram
     let valid_enc = encode_tunnel_datagram(raw_unenc_hdr, &msg, &crypto, &nonce_gen).unwrap();
     let mut bad_ct = valid_enc.clone();
-    bad_ct[TunnelHeader::WIRE_LEN + 2] ^= 0xff;
+    bad_ct[TunnelHeader::WIRE_LEN + AEAD_ENVELOPE_PREFIX_LEN + 2] ^= 0xff;
     attacker
         .send_to(&bad_ct, sw_eu_west.local_tunnel_addr())
         .unwrap();
 
-    // (c) AAD-tampered (flipped src_network_id bit in header)
+    // (c) AAD-tampered (flipped network_id bit at offset 24 in header)
     let mut bad_aad = valid_enc;
-    bad_aad[8] ^= 0x01;
+    bad_aad[24] ^= 0x01;
     attacker
         .send_to(&bad_aad, sw_eu_west.local_tunnel_addr())
         .unwrap();
 
     // (d) Unauthenticated intra-region datagram when intra_region_key is required
-    let intra_unauth_hdr = TunnelHeader {
-        version: TUNNEL_PROTOCOL_VERSION,
-        flags: TunnelFlags::DATA,
-        src_network_id: 42,
-        dst_job_id: id_b,
-        src_region_id: 2,
-        dst_region_id: 2,
-        epoch: PlacementEpoch(1),
-        nonce: [0u8; 12],
-        payload_len: msg.len() as u32,
-    };
+    let intra_unauth_hdr = TunnelHeader::data(
+        id_b,
+        42,
+        PlacementEpoch(1),
+        2,
+        2,
+        TunnelFlags::NONE,
+        msg.len() as u32,
+    );
     let mut intra_unauth = intra_unauth_hdr.encode().unwrap().to_vec();
     intra_unauth.extend_from_slice(&msg);
     attacker
@@ -1699,25 +1696,24 @@ fn t6_demo7_cross_tenant_silent_drop_forged_tunnel_and_control_prefix() {
     assert_eq!(dns_resp.rcode(), RCODE_NXDOMAIN);
     assert!(dns_resp.answers.is_empty());
 
-    // 5. Forged tunnel packet with mismatched `src_network_id` directly targeting sw2 -> REJECTED at destination!
+    // 5. Forged tunnel packet with mismatched `network_id` directly targeting sw2 -> REJECTED at destination!
     let crypto_plain = TunnelCrypto {
         inter_region_key: cluster.inter_region_key,
+        inter_region_key_id: 0,
         intra_region_key: None,
     };
     let nonce_gen = NonceGenerator::new(88, 1);
     let forged_payload =
         build_ipv6_udp_packet(ip_t1_a, ip_t2_remote, 5000, 5000, b"forged-cross-tenant");
-    let forged_hdr = TunnelHeader {
-        version: TUNNEL_PROTOCOL_VERSION,
-        flags: TunnelFlags::DATA,
-        src_network_id: 100, // Tenant 1 trying to reach Tenant 2 (network 200)!
-        dst_job_id: id_t2_remote,
-        src_region_id: 1,
-        dst_region_id: 1,
-        epoch: PlacementEpoch(1),
-        nonce: [0u8; 12],
-        payload_len: forged_payload.len() as u32,
-    };
+    let forged_hdr = TunnelHeader::data(
+        id_t2_remote,
+        100, // Tenant 1 trying to reach Tenant 2 (network 200)!
+        PlacementEpoch(1),
+        1,
+        1,
+        TunnelFlags::NONE,
+        forged_payload.len() as u32,
+    );
     let forged_wire =
         encode_tunnel_datagram(forged_hdr, &forged_payload, &crypto_plain, &nonce_gen).unwrap();
     unauth_peer
@@ -1736,17 +1732,15 @@ fn t6_demo7_cross_tenant_silent_drop_forged_tunnel_and_control_prefix() {
         65535,
         b"exec-pty-hello",
     );
-    let ctrl_hdr = TunnelHeader {
-        version: TUNNEL_PROTOCOL_VERSION,
-        flags: TunnelFlags::CONTROL_ENDPOINT,
-        src_network_id: 0,
-        dst_job_id: id_t2_remote,
-        src_region_id: 1,
-        dst_region_id: 1,
-        epoch: PlacementEpoch(1),
-        nonce: [0u8; 12],
-        payload_len: ctrl_payload.len() as u32,
-    };
+    let ctrl_hdr = TunnelHeader::data(
+        id_t2_remote,
+        0,
+        PlacementEpoch(1),
+        1,
+        1,
+        TunnelFlags::CONTROL_ENDPOINT,
+        ctrl_payload.len() as u32,
+    );
     let ctrl_wire =
         encode_tunnel_datagram(ctrl_hdr, &ctrl_payload, &crypto_plain, &nonce_gen).unwrap();
     unauth_peer
@@ -1945,21 +1939,20 @@ fn l4_live_migration_cutover_zero_double_delivery_and_worker_eviction() {
     let stale_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
     let crypto_plain = TunnelCrypto {
         inter_region_key: cluster.inter_region_key,
+        inter_region_key_id: 0,
         intra_region_key: None,
     };
     let nonce_gen = NonceGenerator::new(77, 1);
     let stale_pkt = make_pkt(99);
-    let stale_hdr = TunnelHeader {
-        version: TUNNEL_PROTOCOL_VERSION,
-        flags: TunnelFlags::DATA,
-        src_network_id: 55,
-        dst_job_id: moving_id,
-        src_region_id: 1,
-        dst_region_id: 1,
-        epoch: PlacementEpoch(1),
-        nonce: [0u8; 12],
-        payload_len: stale_pkt.len() as u32,
-    };
+    let stale_hdr = TunnelHeader::data(
+        moving_id,
+        55,
+        PlacementEpoch(1),
+        1,
+        1,
+        TunnelFlags::NONE,
+        stale_pkt.len() as u32,
+    );
     let stale_wire =
         encode_tunnel_datagram(stale_hdr, &stale_pkt, &crypto_plain, &nonce_gen).unwrap();
     stale_sender

@@ -1,7 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Benchmark harness, null worker, load generator, and join/drain scoreboards.
+//! Benchmark harness, null worker, load generator, and join/drain/runtime scoreboards.
 
+pub mod drain;
 pub mod join;
+pub mod loadgen;
+pub mod null_worker;
+pub mod runtime;
 
+pub use drain::{DrainConfig, DrainReport, run_drain_scoreboard};
 pub use join::{JoinPhase, JoinReport, JoinTarget, PhaseStatus};
+pub use loadgen::{LoadgenConfig, LoadgenReport, LoadgenTier, run_loadgen};
+pub use null_worker::{NullWorkerConfig, NullWorkerState, OutboundFrame, run_null_worker};
+pub use runtime::{
+    MetricCell, RuntimeBenchConfig, RuntimeBenchReport, RuntimeColumn, run_runtime_scoreboard,
+};

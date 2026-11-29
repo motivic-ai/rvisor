@@ -1,0 +1,341 @@
+//! Manifest snapshot serialization and resume/clone state representation (`A:F9.4`).
+//!
+//! [`VolumeMountSnapshot`] captures everything needed to embed a mounted shared volume's
+//! state inside a sandbox manifest:
+//! - Volume reference, owning [`JobId`], and [`PlacementEpoch`].
+//! - Held file and directory lease epochs.
+//! - Unpublished dirty extents carrying their original `base_extent_version`s.
+//! - Active local advisory locks held under exclusive leases and open file handles.
+//!
+//! Restore semantics:
+//! - **Resume (`SharedVolumeMount::restore_resume`):** preserves identity, leases, local
+//!   locks, and dirty deltas, reconnects the session at `new_epoch`, and re-presents leases.
+//! - **Clone (`SharedVolumeMount::restore_clone`):** assigns `new_job_id`, **strips ALL
+//!   inherited leases and locks**, and turns unpublished dirty deltas into ordinary unleased
+//!   local dirty data preserving `base_extent_version` with strict conditional version checks
+//!   so any subsequent publish must acquire a fresh lease and fails cleanly if the underlying
+//!   extent changed (`A:F9.4`).
+
+use rvisor_protocol::{JobId, PlacementEpoch, WireError};
+
+use crate::cache::PAGE_SIZE;
+use crate::dir_lease::SnapshotDirLease;
+use crate::proto::{
+    BinReader, BinWriter, ByteRangeLock, ExtentVersion, HeldLease, InodeAttr, InodeId, LeaseEpoch,
+    LeaseMode, OpenFlags, OpenHandle, VolumeFsyncMode, VolumeId, decode_byte_range_lock,
+    decode_dir_batch_op, decode_inode_attr, encode_byte_range_lock, encode_dir_batch_op,
+    encode_inode_attr,
+};
+
+/// Magic header for serialized [`VolumeMountSnapshot`] blobs (`"RVVS"`).
+pub const VOLUME_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVS";
+
+/// Current [`VolumeMountSnapshot`] binary schema version.
+pub const VOLUME_SNAPSHOT_VERSION: u16 = 1;
+
+/// Snapshot record of an active file lease held at checkpoint time.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotFileLease {
+    pub inode: InodeId,
+    pub mode: LeaseMode,
+    pub epoch: LeaseEpoch,
+}
+
+/// Snapshot record of one unpublished 4 KiB-aligned dirty extent carrying its base version.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotDirtyExtent {
+    pub file_offset: u64,
+    pub data: Vec<u8>,
+    pub valid_len: u32,
+    pub base_extent_version: ExtentVersion,
+    pub strict_version_check: bool,
+}
+
+/// Snapshot record of all unpublished dirty data for one inode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotDirtyInode {
+    pub inode: InodeId,
+    pub attr: InodeAttr,
+    pub local_size: u64,
+    pub dirty_mtime_unix_ms: Option<u64>,
+    pub dirty_extents: Vec<SnapshotDirtyExtent>,
+}
+
+/// Snapshot record of local advisory byte-range locks held under an exclusive lease.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotInodeLocks {
+    pub inode: InodeId,
+    pub locks: Vec<ByteRangeLock>,
+}
+
+/// Snapshot record of an open file handle.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotOpenHandle {
+    pub handle: OpenHandle,
+    pub inode: InodeId,
+    pub flags: OpenFlags,
+    pub has_writable_shared_mmap: bool,
+}
+
+/// Portable, deterministic snapshot of a [`crate::SharedVolumeMount`] for inclusion in a
+/// sandbox manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeMountSnapshot {
+    pub version: u16,
+    pub volume_id: VolumeId,
+    pub job_id: JobId,
+    pub placement_epoch: PlacementEpoch,
+    pub next_seq: u64,
+    pub fsync_mode: VolumeFsyncMode,
+    pub held_file_leases: Vec<SnapshotFileLease>,
+    pub held_dir_leases: Vec<SnapshotDirLease>,
+    pub dirty_inodes: Vec<SnapshotDirtyInode>,
+    pub local_locks: Vec<SnapshotInodeLocks>,
+    pub open_handles: Vec<SnapshotOpenHandle>,
+    pub next_handle: OpenHandle,
+}
+
+impl VolumeMountSnapshot {
+    /// Collect all held file and directory leases to re-present on `restore_resume`.
+    pub fn held_leases(&self) -> Vec<HeldLease> {
+        let mut out = Vec::with_capacity(self.held_file_leases.len() + self.held_dir_leases.len());
+        for fl in &self.held_file_leases {
+            out.push(HeldLease::File {
+                inode: fl.inode,
+                mode: fl.mode,
+                epoch: fl.epoch,
+            });
+        }
+        for dl in &self.held_dir_leases {
+            out.push(HeldLease::Dir {
+                dir_inode: dl.root_dir,
+                epoch: dl.epoch,
+            });
+        }
+        out
+    }
+
+    /// Encode this snapshot into a deterministic little-endian binary buffer.
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut w = BinWriter::new();
+        for b in VOLUME_SNAPSHOT_MAGIC {
+            w.put_u8(b);
+        }
+        w.put_u16(self.version);
+        w.put_u64(self.volume_id);
+        w.put_job_id(self.job_id);
+        w.put_u64(self.placement_epoch.0);
+        w.put_u64(self.next_seq);
+        w.put_u8(self.fsync_mode as u8);
+        w.put_u64(self.next_handle);
+
+        w.put_len(self.held_file_leases.len())?;
+        for fl in &self.held_file_leases {
+            w.put_u64(fl.inode);
+            w.put_u8(fl.mode as u8);
+            w.put_u64(fl.epoch);
+        }
+
+        w.put_len(self.held_dir_leases.len())?;
+        for dl in &self.held_dir_leases {
+            w.put_u64(dl.root_dir);
+            w.put_u64(dl.epoch);
+            w.put_u64(dl.next_ino);
+            w.put_u64(dl.ino_end);
+            w.put_len(dl.nested_dirs.len())?;
+            for &nd in &dl.nested_dirs {
+                w.put_u64(nd);
+            }
+            w.put_len(dl.pending_ops.len())?;
+            for op in &dl.pending_ops {
+                encode_dir_batch_op(&mut w, op)?;
+            }
+        }
+
+        w.put_len(self.dirty_inodes.len())?;
+        for di in &self.dirty_inodes {
+            w.put_u64(di.inode);
+            encode_inode_attr(&mut w, &di.attr);
+            w.put_u64(di.local_size);
+            w.put_opt_u64(di.dirty_mtime_unix_ms);
+            w.put_len(di.dirty_extents.len())?;
+            for de in &di.dirty_extents {
+                w.put_u64(de.file_offset);
+                w.put_bytes(&de.data)?;
+                w.put_u32(de.valid_len);
+                w.put_u64(de.base_extent_version);
+                w.put_bool(de.strict_version_check);
+            }
+        }
+
+        w.put_len(self.local_locks.len())?;
+        for ll in &self.local_locks {
+            w.put_u64(ll.inode);
+            w.put_len(ll.locks.len())?;
+            for lock in &ll.locks {
+                encode_byte_range_lock(&mut w, lock);
+            }
+        }
+
+        w.put_len(self.open_handles.len())?;
+        for oh in &self.open_handles {
+            w.put_u64(oh.handle);
+            w.put_u64(oh.inode);
+            w.put_bool(oh.flags.read);
+            w.put_bool(oh.flags.write);
+            w.put_bool(oh.flags.truncate);
+            w.put_bool(oh.flags.append);
+            match oh.flags.requested_lease {
+                None => w.put_u8(0),
+                Some(mode) => w.put_u8(mode as u8),
+            }
+            w.put_bool(oh.has_writable_shared_mmap);
+        }
+
+        Ok(w.into_vec())
+    }
+
+    /// Decode a [`VolumeMountSnapshot`] from its binary manifest representation.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = BinReader::new(bytes);
+        let magic: [u8; 4] = r.take(4)?.try_into().expect("4 bytes");
+        if magic != VOLUME_SNAPSHOT_MAGIC {
+            return Err(WireError::InvalidMagic(magic));
+        }
+        let version = r.get_u16()?;
+        if version != VOLUME_SNAPSHOT_VERSION {
+            return Err(WireError::UnsupportedVersion(version));
+        }
+        let volume_id = r.get_u64()?;
+        let job_id = r.get_job_id()?;
+        let placement_epoch = PlacementEpoch(r.get_u64()?);
+        let next_seq = r.get_u64()?;
+        let fsync_mode = VolumeFsyncMode::from_u8(r.get_u8()?)?;
+        let next_handle = r.get_u64()?;
+
+        let n_fl = r.get_len(17)?;
+        let mut held_file_leases = Vec::with_capacity(n_fl);
+        for _ in 0..n_fl {
+            held_file_leases.push(SnapshotFileLease {
+                inode: r.get_u64()?,
+                mode: LeaseMode::from_u8(r.get_u8()?)?,
+                epoch: r.get_u64()?,
+            });
+        }
+
+        let n_dl = r.get_len(40)?;
+        let mut held_dir_leases = Vec::with_capacity(n_dl);
+        for _ in 0..n_dl {
+            let root_dir = r.get_u64()?;
+            let epoch = r.get_u64()?;
+            let next_ino = r.get_u64()?;
+            let ino_end = r.get_u64()?;
+            let n_nested = r.get_len(8)?;
+            let mut nested_dirs = Vec::with_capacity(n_nested);
+            for _ in 0..n_nested {
+                nested_dirs.push(r.get_u64()?);
+            }
+            let n_ops = r.get_len(9)?;
+            let mut pending_ops = Vec::with_capacity(n_ops);
+            for _ in 0..n_ops {
+                pending_ops.push(decode_dir_batch_op(&mut r)?);
+            }
+            held_dir_leases.push(SnapshotDirLease {
+                root_dir,
+                epoch,
+                next_ino,
+                ino_end,
+                nested_dirs,
+                pending_ops,
+            });
+        }
+
+        let n_di = r.get_len(16)?;
+        let mut dirty_inodes = Vec::with_capacity(n_di);
+        for _ in 0..n_di {
+            let inode = r.get_u64()?;
+            let attr = decode_inode_attr(&mut r)?;
+            let local_size = r.get_u64()?;
+            let dirty_mtime_unix_ms = r.get_opt_u64()?;
+            let n_de = r.get_len(25)?;
+            let mut dirty_extents = Vec::with_capacity(n_de);
+            for _ in 0..n_de {
+                let file_offset = r.get_u64()?;
+                let data = r.get_bytes(PAGE_SIZE)?;
+                let valid_len = r.get_u32()?;
+                let base_extent_version = r.get_u64()?;
+                let strict_version_check = r.get_bool()?;
+                dirty_extents.push(SnapshotDirtyExtent {
+                    file_offset,
+                    data,
+                    valid_len,
+                    base_extent_version,
+                    strict_version_check,
+                });
+            }
+            dirty_inodes.push(SnapshotDirtyInode {
+                inode,
+                attr,
+                local_size,
+                dirty_mtime_unix_ms,
+                dirty_extents,
+            });
+        }
+
+        let n_ll = r.get_len(12)?;
+        let mut local_locks = Vec::with_capacity(n_ll);
+        for _ in 0..n_ll {
+            let inode = r.get_u64()?;
+            let n_l = r.get_len(25)?;
+            let mut locks = Vec::with_capacity(n_l);
+            for _ in 0..n_l {
+                locks.push(decode_byte_range_lock(&mut r)?);
+            }
+            local_locks.push(SnapshotInodeLocks { inode, locks });
+        }
+
+        let n_oh = r.get_len(22)?;
+        let mut open_handles = Vec::with_capacity(n_oh);
+        for _ in 0..n_oh {
+            let handle = r.get_u64()?;
+            let inode = r.get_u64()?;
+            let read = r.get_bool()?;
+            let write = r.get_bool()?;
+            let truncate = r.get_bool()?;
+            let append = r.get_bool()?;
+            let requested_lease = match r.get_u8()? {
+                0 => None,
+                v => Some(LeaseMode::from_u8(v)?),
+            };
+            let has_writable_shared_mmap = r.get_bool()?;
+            open_handles.push(SnapshotOpenHandle {
+                handle,
+                inode,
+                flags: OpenFlags {
+                    read,
+                    write,
+                    truncate,
+                    append,
+                    requested_lease,
+                },
+                has_writable_shared_mmap,
+            });
+        }
+
+        r.finish()?;
+        Ok(Self {
+            version,
+            volume_id,
+            job_id,
+            placement_epoch,
+            next_seq,
+            fsync_mode,
+            held_file_leases,
+            held_dir_leases,
+            dirty_inodes,
+            local_locks,
+            open_handles,
+            next_handle,
+        })
+    }
+}
