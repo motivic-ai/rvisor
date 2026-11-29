@@ -63,6 +63,16 @@ jobs:
       - name: Build musl-static arm64 and x86_64 gate fixtures
         run: cargo xtask fixtures --arch all
 
+      - name: Verify static busybox fixture runs natively
+        run: |
+          set -euo pipefail
+          case "${{ matrix.arch }}" in
+            x86_64) dir=x86_64-linux-musl ;;
+            arm64) dir=aarch64-linux-musl ;;
+          esac
+          out=$(timeout 30 "target/fixtures/$dir/busybox" sh -c 'sleep 1; echo ok')
+          test "$out" = ok
+
       - name: Run join scoreboard
         run: cargo xtask bench join
 

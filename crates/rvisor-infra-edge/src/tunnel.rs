@@ -379,17 +379,6 @@ impl AeadEnvelopePrefix {
     /// Fixed wire size in bytes.
     pub const WIRE_LEN: usize = AEAD_ENVELOPE_PREFIX_LEN;
 
-    /// Construct the canonical L10 hairpin envelope prefix from `(src_region_id, key_id, seq)`.
-    #[inline]
-    pub const fn for_hairpin(src_region_id: u16, key_id: u16, seq: u64) -> Self {
-        let nonce_salt = (src_region_id as u32) | ((key_id as u32) << 16);
-        Self {
-            key_id,
-            nonce_salt,
-            seq,
-        }
-    }
-
     /// Derive the 12-byte RFC 8439 ChaCha20-Poly1305 nonce (`nonce_salt LE || seq LE`).
     #[inline]
     pub const fn nonce(&self) -> [u8; 12] {
@@ -701,12 +690,12 @@ impl From<CryptoError> for HairpinError {
 ///
 /// Layout: `TunnelHeader (48B) || AeadEnvelopePrefix (16B) || ciphertext (N) || Poly1305 tag (16B)`.
 /// The 64-byte prefix (`TunnelHeader || AeadEnvelopePrefix`) is authenticated as RFC 8439 AEAD AAD,
-/// and bytes `52..64` (`nonce_salt || seq`) form the 96-bit nonce.
+/// and bytes `52..64` (`nonce_salt || seq`) form the 96-bit nonce. The caller owns nonce
+/// uniqueness: `prefix` must never repeat under `key`.
 pub fn seal_hairpin_frame(
     header: &TunnelHeader,
     key: &[u8; 32],
-    key_id: u16,
-    seq: u64,
+    prefix: AeadEnvelopePrefix,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, HairpinError> {
     if plaintext.len() > MAX_TUNNEL_PAYLOAD_LEN {
@@ -724,7 +713,6 @@ pub fn seal_hairpin_frame(
     hdr.payload_len = plaintext.len() as u32;
     let raw_hdr = hdr.encode()?;
 
-    let prefix = AeadEnvelopePrefix::for_hairpin(hdr.src_region_id, key_id, seq);
     let raw_prefix = prefix.encode();
     let nonce = prefix.nonce();
 
@@ -905,7 +893,17 @@ mod tests {
             0,
         );
         let payload = b"raw-ipv4-packet-payload-bytes";
-        let mut sealed = seal_hairpin_frame(&hdr, &key, 9, 12345, payload).unwrap();
+        let mut sealed = seal_hairpin_frame(
+            &hdr,
+            &key,
+            AeadEnvelopePrefix {
+                key_id: 9,
+                nonce_salt: 0xA1B2_C3D4,
+                seq: 12345,
+            },
+            payload,
+        )
+        .unwrap();
         assert_eq!(
             sealed.len(),
             TunnelHeader::WIRE_LEN + AEAD_ENVELOPE_OVERHEAD + payload.len()
