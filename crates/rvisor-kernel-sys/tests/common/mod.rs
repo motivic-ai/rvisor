@@ -1,0 +1,913 @@
+#![forbid(unsafe_code)]
+#![allow(dead_code, unused_imports)]
+
+//! Shared `#![forbid(unsafe_code)]` test harness for `rvisor-kernel-sys` acceptance tests.
+//!
+//! - On `Linux (aarch64)`, installs a single process-wide [`LinuxHost`] sharing
+//!   one [`BackingRegistry`] with [`PtracePlatform`] so both live arm64 `ptrace`
+//!   tests and unit/syscall tests coexist in the same test binary with zero
+//!   `init_host` conflicts.
+//! - On all other targets (`x86_64`, macOS, etc.), installs a page-aligned
+//!   `MockHost` with live `AtomicPage` backing, real advancing monotonic/realtime
+//!   clocks, console sink capture, and an arm64 instruction-fetching `MockPlatform`.
+
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use rvisor_kernel_abi::elf::{
+    ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, EM_AARCH64, ET_EXEC, EV_CURRENT, PF_R, PF_X, PT_LOAD,
+};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, SVC_0_INSN};
+use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
+use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
+use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
+use rvisor_kernel_core::{
+    Access, BackingId, DirtyFrames, Exit, GuestRange, Host, HostError, HostRegion, MapSource,
+    Platform, PlatformCaps, PlatformError, Prot, RegionId, VcpuConfig, VcpuId, init_host,
+};
+use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
+use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
+
+pub const PAGE_U64: u64 = PAGE_SIZE as u64;
+
+/// AArch64 `movz x<rd>, #imm16`.
+pub const fn aarch64_movz(rd: u32, imm16: u16) -> u32 {
+    0xD280_0000 | ((imm16 as u32) << 5) | (rd & 0x1F)
+}
+
+/// AArch64 `mov x0, sp` (`add x0, sp, #0`).
+pub const AARCH64_MOV_X0_SP: u32 = 0x9100_03E0;
+
+/// AArch64 `ret` (`ret x30`).
+pub const AARCH64_RET: u32 = 0xD65F_03C0;
+
+/// Console sink callback type.
+pub type TestConsoleSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// RAII guard that serializes console capture across parallel tests in one binary
+/// and clears the installed console sink on drop.
+pub struct ConsoleCaptureGuard {
+    _lock: MutexGuard<'static, ()>,
+    clear_fn: fn(),
+}
+
+impl Drop for ConsoleCaptureGuard {
+    fn drop(&mut self) {
+        (self.clear_fn)();
+    }
+}
+
+fn console_capture_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+// ============================================================================
+// Host initialization (LinuxHost on Linux aarch64, MockHost everywhere else)
+// ============================================================================
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod host_impl {
+    use super::*;
+    use rvisor_kernel_platform::{BackingRegistry, LinuxHost, PtracePlatform};
+
+    struct Arm64HostState {
+        host: &'static LinuxHost,
+        platform: Arc<PtracePlatform>,
+    }
+
+    fn state() -> &'static Arm64HostState {
+        static STATE: OnceLock<Arm64HostState> = OnceLock::new();
+        STATE.get_or_init(|| {
+            let registry = Arc::new(BackingRegistry::new());
+            let host: &'static LinuxHost =
+                Box::leak(Box::new(LinuxHost::with_registry(Arc::clone(&registry))));
+            let _ = init_host(host);
+            let platform = Arc::new(
+                PtracePlatform::with_registry(registry).expect("PtracePlatform::with_registry"),
+            );
+            Arm64HostState { host, platform }
+        })
+    }
+
+    pub fn ensure_test_host() {
+        let _ = state();
+    }
+
+    pub fn ptrace_platform() -> Arc<PtracePlatform> {
+        Arc::clone(&state().platform)
+    }
+
+    pub fn install_console_sink(sink: TestConsoleSink) -> ConsoleCaptureGuard {
+        let lock = console_capture_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state().host.set_console_sink(Some(sink));
+        ConsoleCaptureGuard {
+            _lock: lock,
+            clear_fn: || state().host.set_console_sink(None),
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+mod host_impl {
+    use super::*;
+
+    #[repr(C, align(4096))]
+    struct AtomicPage([AtomicU8; PAGE_SIZE]);
+
+    impl AtomicPage {
+        fn new_zeroed() -> Self {
+            Self([const { AtomicU8::new(0) }; PAGE_SIZE])
+        }
+    }
+
+    pub struct MockHost {
+        next_region_id: AtomicU64,
+        regions: Mutex<HashMap<RegionId, Arc<Vec<AtomicPage>>>>,
+        start_instant: Instant,
+        mono_base_nanos: u64,
+        console_sink: RwLock<Option<TestConsoleSink>>,
+    }
+
+    impl MockHost {
+        fn new() -> Self {
+            Self {
+                next_region_id: AtomicU64::new(1),
+                regions: Mutex::new(HashMap::new()),
+                start_instant: Instant::now(),
+                mono_base_nanos: 10_000_000_000,
+                console_sink: RwLock::new(None),
+            }
+        }
+
+        pub fn set_console_sink(&self, sink: Option<TestConsoleSink>) {
+            *self.console_sink.write().unwrap_or_else(|e| e.into_inner()) = sink;
+        }
+
+        pub fn read_backing(&self, backing: BackingId, offset: u64, dst: &mut [u8]) -> Option<()> {
+            let pages = {
+                let guard = self.regions.lock().unwrap();
+                Arc::clone(guard.get(&RegionId(backing.0))?)
+            };
+            let total_len = pages.len() * PAGE_SIZE;
+            let off = usize::try_from(offset).ok()?;
+            let end = off.checked_add(dst.len())?;
+            if end > total_len {
+                return None;
+            }
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let abs = off + i;
+                let p = abs / PAGE_SIZE;
+                let p_off = abs % PAGE_SIZE;
+                *slot = pages[p].0[p_off].load(Ordering::Acquire);
+            }
+            Some(())
+        }
+    }
+
+    impl Host for MockHost {
+        fn page_size(&self) -> usize {
+            PAGE_SIZE
+        }
+
+        fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+            if len == 0 {
+                return Err(HostError::InvalidArgument);
+            }
+            let page_count = len.div_ceil(PAGE_SIZE);
+            let actual_len = page_count
+                .checked_mul(PAGE_SIZE)
+                .ok_or(HostError::OutOfMemory)?;
+            let mut pages = Vec::with_capacity(page_count);
+            for _ in 0..page_count {
+                pages.push(AtomicPage::new_zeroed());
+            }
+            let arc = Arc::new(pages);
+            let base = arc.as_ptr().expose_provenance();
+            let id = RegionId(self.next_region_id.fetch_add(1, Ordering::Relaxed));
+            self.regions.lock().unwrap().insert(id, arc);
+            Ok(HostRegion {
+                id,
+                base,
+                len: actual_len,
+            })
+        }
+
+        fn map_readonly_private(
+            &self,
+            _source_id: u64,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+
+        fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+            self.regions
+                .lock()
+                .unwrap()
+                .remove(&region)
+                .map(|_| ())
+                .ok_or(HostError::NotFound)
+        }
+
+        fn dirty_pages(
+            &self,
+            _region: RegionId,
+            _page_offset: usize,
+            _page_count: usize,
+            bitmap_out: &mut [u64],
+        ) -> Result<usize, HostError> {
+            bitmap_out.fill(0);
+            Ok(0)
+        }
+
+        fn monotonic_nanos(&self) -> u64 {
+            let elapsed = self.start_instant.elapsed();
+            let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            self.mono_base_nanos.saturating_add(nanos)
+        }
+
+        fn realtime_nanos(&self) -> u64 {
+            let dur = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX)
+        }
+
+        fn write_console(&self, bytes: &[u8]) {
+            if let Some(sink) = self
+                .console_sink
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+            {
+                sink(bytes);
+            }
+        }
+    }
+
+    pub fn mock_host() -> &'static MockHost {
+        static HOST: OnceLock<MockHost> = OnceLock::new();
+        let h = HOST.get_or_init(MockHost::new);
+        let _ = init_host(h);
+        h
+    }
+
+    pub fn ensure_test_host() {
+        let _ = mock_host();
+    }
+
+    pub fn install_console_sink(sink: TestConsoleSink) -> ConsoleCaptureGuard {
+        let lock = console_capture_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        mock_host().set_console_sink(Some(sink));
+        ConsoleCaptureGuard {
+            _lock: lock,
+            clear_fn: || mock_host().set_console_sink(None),
+        }
+    }
+}
+
+pub use host_impl::{ensure_test_host, install_console_sink};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use host_impl::ptrace_platform;
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub use host_impl::mock_host;
+
+// ============================================================================
+// Portable StubPlatform & ScriptedPlatform (works with BOTH LinuxHost & MockHost)
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MappedPageMeta {
+    pub backing: BackingId,
+    pub offset: u64,
+    pub prot: Prot,
+}
+
+pub struct StubAddressSpace {
+    pages: RwLock<BTreeMap<u64, MappedPageMeta>>,
+}
+
+impl StubAddressSpace {
+    fn new() -> Self {
+        Self {
+            pages: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn lookup_page(&self, page_va: u64) -> Option<MappedPageMeta> {
+        self.pages.read().unwrap().get(&page_va).copied()
+    }
+}
+
+pub type ScriptStep = Box<dyn FnMut(&StubAddressSpace, &mut Regs) -> Exit + Send>;
+
+pub struct StubVcpu {
+    pub id: VcpuId,
+    steps: VecDeque<ScriptStep>,
+}
+
+impl StubVcpu {
+    pub fn push_step<F>(&mut self, f: F)
+    where
+        F: FnMut(&StubAddressSpace, &mut Regs) -> Exit + Send + 'static,
+    {
+        self.steps.push_back(Box::new(f));
+    }
+}
+
+struct KickSlot {
+    kicked: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl KickSlot {
+    fn new() -> Self {
+        Self {
+            kicked: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn latch(&self) {
+        let mut g = self.kicked.lock().unwrap();
+        *g = true;
+        self.cv.notify_all();
+    }
+
+    fn take(&self) -> bool {
+        let mut g = self.kicked.lock().unwrap();
+        let was = *g;
+        *g = false;
+        was
+    }
+
+    fn wait_kicked(&self) {
+        let mut g = self.kicked.lock().unwrap();
+        while !*g {
+            g = self.cv.wait(g).unwrap();
+        }
+        *g = false;
+    }
+}
+
+/// Host-agnostic arm64 [`Platform`] for unit, syscall, and scripted run-loop tests.
+///
+/// Works cleanly alongside BOTH `LinuxHost` (on arm64 Linux) and `MockHost`
+/// (on x86-64 / macOS).
+pub struct StubPlatform {
+    layout: AddressSpaceLayout,
+    kicks: RwLock<HashMap<VcpuId, Arc<KickSlot>>>,
+    wait_on_empty_script: AtomicBool,
+}
+
+impl StubPlatform {
+    pub fn new_arm64() -> Arc<Self> {
+        Arc::new(Self {
+            layout: ARM64_LAYOUT,
+            kicks: RwLock::new(HashMap::new()),
+            wait_on_empty_script: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set_wait_on_empty_script(&self, wait: bool) {
+        self.wait_on_empty_script.store(wait, Ordering::Release);
+    }
+
+    fn kick_slot(&self, id: VcpuId) -> Arc<KickSlot> {
+        let mut guard = self.kicks.write().unwrap();
+        Arc::clone(guard.entry(id).or_insert_with(|| Arc::new(KickSlot::new())))
+    }
+
+    fn validate_range(&self, at: GuestRange, allow_trampoline: bool) -> Result<(), PlatformError> {
+        if at.len == 0 || !at.is_page_aligned(self.layout.page_size) || at.end().is_none() {
+            return Err(PlatformError::InvalidAddress);
+        }
+        if allow_trampoline
+            && at.start == self.layout.sigreturn_trampoline_page
+            && at.len == self.layout.page_size
+        {
+            return Ok(());
+        }
+        if self.layout.is_user_mappable(at.start, at.len) {
+            Ok(())
+        } else {
+            Err(PlatformError::InvalidAddress)
+        }
+    }
+}
+
+impl Platform for StubPlatform {
+    type AddressSpace = StubAddressSpace;
+    type Vcpu = StubVcpu;
+
+    fn caps(&self) -> PlatformCaps {
+        PlatformCaps {
+            arch: ArchKind::Arm64,
+            cpu_feature_masking: false,
+            native_dirty_tracking: false,
+            precise_fault_access: false,
+        }
+    }
+
+    fn layout(&self) -> AddressSpaceLayout {
+        self.layout
+    }
+
+    fn new_address_space(&self) -> Result<Self::AddressSpace, PlatformError> {
+        Ok(StubAddressSpace::new())
+    }
+
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<Self::Vcpu, PlatformError> {
+        let _ = self.kick_slot(cfg.id);
+        Ok(StubVcpu {
+            id: cfg.id,
+            steps: VecDeque::new(),
+        })
+    }
+
+    fn map(
+        &self,
+        space: &Self::AddressSpace,
+        at: GuestRange,
+        src: MapSource,
+        prot: Prot,
+    ) -> Result<(), PlatformError> {
+        self.validate_range(at, true)?;
+        let MapSource::Extents(run) = src else {
+            return Err(PlatformError::Unsupported);
+        };
+        let mut pages = space.pages.write().unwrap();
+        let page_count = at.len / self.layout.page_size;
+        for p in 0..page_count {
+            let va = at.start + p * self.layout.page_size;
+            pages.insert(
+                va,
+                MappedPageMeta {
+                    backing: run.backing,
+                    offset: run.offset + p * self.layout.page_size,
+                    prot,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn protect(
+        &self,
+        space: &Self::AddressSpace,
+        at: GuestRange,
+        prot: Prot,
+    ) -> Result<(), PlatformError> {
+        self.validate_range(at, false)?;
+        let mut pages = space.pages.write().unwrap();
+        let page_count = at.len / self.layout.page_size;
+        for p in 0..page_count {
+            let va = at.start + p * self.layout.page_size;
+            if let Some(entry) = pages.get_mut(&va) {
+                entry.prot = prot;
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap(&self, space: &Self::AddressSpace, at: GuestRange) -> Result<(), PlatformError> {
+        self.validate_range(at, true)?;
+        let mut pages = space.pages.write().unwrap();
+        let page_count = at.len / self.layout.page_size;
+        for p in 0..page_count {
+            let va = at.start + p * self.layout.page_size;
+            pages.remove(&va);
+        }
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        vcpu: &mut Self::Vcpu,
+        space: &Self::AddressSpace,
+        regs: &mut Regs,
+    ) -> Result<Exit, PlatformError> {
+        let slot = self.kick_slot(vcpu.id);
+        if slot.take() {
+            return Ok(Exit::Kicked);
+        }
+        if let Some(mut step) = vcpu.steps.pop_front() {
+            return Ok(step(space, regs));
+        }
+        if self.wait_on_empty_script.load(Ordering::Acquire) {
+            slot.wait_kicked();
+            return Ok(Exit::Kicked);
+        }
+        Ok(Exit::Kicked)
+    }
+
+    fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        self.kick_slot(vcpu).latch();
+        Ok(())
+    }
+
+    fn take_dirty(&self) -> Option<DirtyFrames> {
+        None
+    }
+}
+
+// ============================================================================
+// Instruction-fetching Arm64MockPlatform for non-arm64 hosts (x86_64 / macOS)
+// ============================================================================
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub struct Arm64MockPlatform {
+    host: &'static host_impl::MockHost,
+    layout: AddressSpaceLayout,
+    kicks: RwLock<HashMap<VcpuId, Arc<KickSlot>>>,
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub struct Arm64MockVcpu {
+    pub id: VcpuId,
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+impl Arm64MockPlatform {
+    pub fn new(host: &'static host_impl::MockHost) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            layout: ARM64_LAYOUT,
+            kicks: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn kick_slot(&self, id: VcpuId) -> Arc<KickSlot> {
+        let mut guard = self.kicks.write().unwrap();
+        Arc::clone(guard.entry(id).or_insert_with(|| Arc::new(KickSlot::new())))
+    }
+
+    /// Read a little-endian 32-bit AArch64 instruction from a mapped `Prot::EXEC` page.
+    pub fn fetch_insn(&self, space: &StubAddressSpace, pc: u64) -> Result<u32, Exit> {
+        let page_va = pc & !(self.layout.page_size - 1);
+        let page_off = pc - page_va;
+        let Some(meta) = space.lookup_page(page_va) else {
+            return Err(Exit::Fault {
+                addr: pc,
+                access: Access::EXEC,
+            });
+        };
+        if !meta.prot.exec() {
+            return Err(Exit::Fault {
+                addr: pc,
+                access: Access::EXEC,
+            });
+        }
+        let mut bytes = [0u8; 4];
+        self.host
+            .read_backing(meta.backing, meta.offset + page_off, &mut bytes)
+            .ok_or(Exit::Fault {
+                addr: pc,
+                access: Access::EXEC,
+            })?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+impl Platform for Arm64MockPlatform {
+    type AddressSpace = StubAddressSpace;
+    type Vcpu = Arm64MockVcpu;
+
+    fn caps(&self) -> PlatformCaps {
+        PlatformCaps {
+            arch: ArchKind::Arm64,
+            cpu_feature_masking: false,
+            native_dirty_tracking: false,
+            precise_fault_access: false,
+        }
+    }
+
+    fn layout(&self) -> AddressSpaceLayout {
+        self.layout
+    }
+
+    fn new_address_space(&self) -> Result<Self::AddressSpace, PlatformError> {
+        Ok(StubAddressSpace::new())
+    }
+
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<Self::Vcpu, PlatformError> {
+        let _ = self.kick_slot(cfg.id);
+        Ok(Arm64MockVcpu { id: cfg.id })
+    }
+
+    fn map(
+        &self,
+        space: &Self::AddressSpace,
+        at: GuestRange,
+        src: MapSource,
+        prot: Prot,
+    ) -> Result<(), PlatformError> {
+        let MapSource::Extents(run) = src else {
+            return Err(PlatformError::Unsupported);
+        };
+        let mut pages = space.pages.write().unwrap();
+        let page_count = at.len / self.layout.page_size;
+        for p in 0..page_count {
+            let va = at.start + p * self.layout.page_size;
+            pages.insert(
+                va,
+                MappedPageMeta {
+                    backing: run.backing,
+                    offset: run.offset + p * self.layout.page_size,
+                    prot,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn protect(
+        &self,
+        space: &Self::AddressSpace,
+        at: GuestRange,
+        prot: Prot,
+    ) -> Result<(), PlatformError> {
+        let mut pages = space.pages.write().unwrap();
+        let page_count = at.len / self.layout.page_size;
+        for p in 0..page_count {
+            let va = at.start + p * self.layout.page_size;
+            if let Some(entry) = pages.get_mut(&va) {
+                entry.prot = prot;
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap(&self, space: &Self::AddressSpace, at: GuestRange) -> Result<(), PlatformError> {
+        let mut pages = space.pages.write().unwrap();
+        let page_count = at.len / self.layout.page_size;
+        for p in 0..page_count {
+            let va = at.start + p * self.layout.page_size;
+            pages.remove(&va);
+        }
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        vcpu: &mut Self::Vcpu,
+        space: &Self::AddressSpace,
+        regs: &mut Regs,
+    ) -> Result<Exit, PlatformError> {
+        let slot = self.kick_slot(vcpu.id);
+        loop {
+            if slot.take() {
+                return Ok(Exit::Kicked);
+            }
+            let pc = regs.general.pt.pc;
+            let insn = match self.fetch_insn(space, pc) {
+                Ok(w) => w,
+                Err(fault) => return Ok(fault),
+            };
+            regs.general.pt.pc = pc.wrapping_add(4);
+
+            if insn == SVC_0_INSN {
+                return Ok(Exit::Syscall);
+            }
+            if insn == AARCH64_MOV_X0_SP {
+                regs.general.pt.x[0] = regs.general.pt.sp;
+                continue;
+            }
+            if insn == AARCH64_RET {
+                regs.general.pt.pc = regs.general.pt.x[30];
+                continue;
+            }
+            // Decode `movz Xd, #imm16` (hw=00): top 11 bits == 0b1101_0010_100
+            if (insn & 0xFFE0_0000) == 0xD280_0000 {
+                let rd = (insn & 0x1F) as usize;
+                let imm16 = ((insn >> 5) & 0xFFFF) as u64;
+                if rd < 31 {
+                    regs.general.pt.x[rd] = imm16;
+                }
+                continue;
+            }
+            return Err(PlatformError::Unsupported);
+        }
+    }
+
+    fn kick(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        self.kick_slot(vcpu).latch();
+        Ok(())
+    }
+
+    fn take_dirty(&self) -> Option<DirtyFrames> {
+        None
+    }
+}
+
+// ============================================================================
+// Fixture & ELF builders + KernelTestEnv helper
+// ============================================================================
+
+/// Locate and read a built musl-static arm64 gate fixture (`spinloop` or `spinloop-raw-sigaction`).
+pub fn load_arm64_fixture(name: &str) -> Vec<u8> {
+    if let Some(dir) = std::env::var_os("RVISOR_FIXTURES_DIR") {
+        let p = PathBuf::from(dir).join(name);
+        if p.is_file() {
+            return fs::read(&p)
+                .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", p.display()));
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fallback = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("target")
+        .join("fixtures")
+        .join("aarch64-linux-musl")
+        .join(name);
+    fs::read(&fallback).unwrap_or_else(|e| {
+        panic!(
+            "failed to read arm64 fixture `{name}` from {}: {e} (run `cargo xtask fixtures`)",
+            fallback.display()
+        )
+    })
+}
+
+/// Build a valid static `ET_EXEC` arm64 ELF64 binary containing `code` at `entry_vaddr`.
+pub fn build_minimal_arm64_elf(code: &[u32], entry_vaddr: u64) -> Vec<u8> {
+    let page_base = entry_vaddr & !(PAGE_U64 - 1);
+    let code_off = (entry_vaddr - page_base) as usize;
+    assert!(
+        code_off >= ELF64_EHDR_SIZE + ELF64_PHDR_SIZE,
+        "entry_vaddr page offset must sit after ELF64 header + 1 phdr"
+    );
+    let total_len = code_off + code.len() * 4;
+    let mut img = vec![0u8; total_len];
+
+    let mut e_ident = [0u8; 16];
+    e_ident[0..4].copy_from_slice(&ELF_MAGIC);
+    e_ident[4] = ELFCLASS64;
+    e_ident[5] = ELFDATA2LSB;
+    e_ident[6] = EV_CURRENT;
+
+    let ehdr = Elf64Ehdr {
+        e_ident,
+        e_type: ET_EXEC,
+        e_machine: EM_AARCH64,
+        e_version: u32::from(EV_CURRENT),
+        e_entry: entry_vaddr,
+        e_phoff: ELF64_EHDR_SIZE as u64,
+        e_shoff: 0,
+        e_flags: 0,
+        e_ehsize: ELF64_EHDR_SIZE as u16,
+        e_phentsize: ELF64_PHDR_SIZE as u16,
+        e_phnum: 1,
+        e_shentsize: 0,
+        e_shnum: 0,
+        e_shstrndx: 0,
+    };
+    img[0..ELF64_EHDR_SIZE].copy_from_slice(&ehdr.to_bytes());
+
+    let phdr = Elf64Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R | PF_X,
+        p_offset: 0,
+        p_vaddr: page_base,
+        p_paddr: page_base,
+        p_filesz: total_len as u64,
+        p_memsz: total_len as u64,
+        p_align: PAGE_U64,
+    };
+    img[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ELF64_PHDR_SIZE].copy_from_slice(&phdr.to_bytes());
+
+    for (i, &insn) in code.iter().enumerate() {
+        let off = code_off + i * 4;
+        img[off..off + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+    img
+}
+
+/// Complete single-task kernel test environment (`ExtentPool` + `TaskTables` + `MmManager`).
+pub struct TestKernelEnv<P: Platform> {
+    pub quiescence: Arc<QuiescenceDomain>,
+    pub pool: Arc<ExtentPool>,
+    pub platform: Arc<P>,
+    pub tasks: Arc<TaskTables>,
+    pub mm: MmManager<P>,
+    pub thread: RegisteredThread,
+    pub as_handle: Handle<AddressSpace>,
+    pub task: Handle<Task>,
+    pub thread_group: Handle<ThreadGroup>,
+    pub owner: Option<PrivateOwner<Task>>,
+    pub tid: u32,
+    pub tgid: u32,
+    pub deferred: DeferredList,
+}
+
+impl TestKernelEnv<StubPlatform> {
+    pub fn new_stub() -> Self {
+        ensure_test_host();
+        Self::with_platform(StubPlatform::new_arm64())
+    }
+}
+
+impl<P: Platform> TestKernelEnv<P> {
+    pub fn with_platform(platform: Arc<P>) -> Self {
+        ensure_test_host();
+        let quiescence = QuiescenceDomain::new();
+        let pool = Arc::new(ExtentPool::new());
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).expect("TaskTables::new"));
+        let mm = MmManager::new(
+            tasks.table_set(),
+            Arc::clone(&pool),
+            Arc::clone(&platform),
+            MmConfig::default(),
+        )
+        .expect("MmManager::new");
+        let thread = quiescence.register();
+        let as_handle = mm
+            .create_address_space(&thread)
+            .expect("create_address_space");
+
+        let SpawnedTask {
+            task,
+            thread_group,
+            owner,
+            tid,
+            tgid,
+        } = tasks
+            .spawn_init_process(
+                &thread,
+                TaskHandleSet {
+                    address_space: as_handle,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .expect("spawn_init_process");
+
+        Self {
+            quiescence,
+            pool,
+            platform,
+            tasks,
+            mm,
+            thread,
+            as_handle,
+            task,
+            thread_group,
+            owner: Some(owner),
+            tid,
+            tgid,
+            deferred: DeferredList::new(),
+        }
+    }
+
+    pub fn owner_ref(&self) -> &PrivateOwner<Task> {
+        self.owner.as_ref().expect("owner active")
+    }
+
+    pub fn owner_mut(&mut self) -> &mut PrivateOwner<Task> {
+        self.owner.as_mut().expect("owner active")
+    }
+
+    pub fn make_ctx(&mut self) -> rvisor_kernel_sys::SyscallCtx<'_> {
+        rvisor_kernel_sys::SyscallCtx {
+            mm: &self.mm,
+            tasks: &self.tasks,
+            owner: self.owner.as_mut().expect("owner active"),
+            thread_group: self.thread_group,
+            address_space: self.as_handle,
+            thread: &mut self.thread,
+            deferred: &mut self.deferred,
+            syscall_nr: 0,
+            orig_arg0: 0,
+        }
+    }
+
+    pub fn teardown(mut self) {
+        if let Some(owner) = self.owner.take() {
+            self.tasks.exit_task(owner, 0, &self.thread);
+        }
+        let _ = self
+            .tasks
+            .reap_thread_group(self.thread_group, &self.thread, &mut self.deferred);
+        self.tasks
+            .drain_deferred_list(&mut self.deferred, &self.thread, |_| {});
+        let _ = self.mm.destroy_address_space(&self.thread, self.as_handle);
+        drop(self.mm);
+        assert_eq!(self.pool.live_frames(), 0, "no ExtentPool frames leaked");
+    }
+}
