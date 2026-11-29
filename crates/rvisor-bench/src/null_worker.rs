@@ -390,7 +390,12 @@ impl NullWorkerState {
             | WorkerMessage::CancelResponse(_)
             | WorkerMessage::TerminateResponse(_)
             | WorkerMessage::DrainResponse(_)
-            | WorkerMessage::ExitReport(_) => {}
+            | WorkerMessage::ExitReport(_)
+            | WorkerMessage::TelemetryBatch(_)
+            | WorkerMessage::LeaseRenewRequest(_)
+            | WorkerMessage::LeaseRenewResponse(_)
+            | WorkerMessage::SnapshotRequest(_)
+            | WorkerMessage::SnapshotResponse(_) => {}
         }
     }
 
