@@ -2132,3 +2132,67 @@ fn critic_10_unsupported_record_versions_rejected_by_log_mutations() {
     bad_exit.record_version = RECORD_VERSION;
     assert!(log.append_exit(term, bad_exit).is_ok());
 }
+
+#[test]
+fn image_build_job_kind_create_and_cross_kind_resume_mismatch() {
+    let mut log = ShardLog::in_memory(0, LeaderTerm(1));
+    let term = LeaderTerm(1);
+
+    let mut build_req = make_create([0xB1; 16], 10_000);
+    build_req.kind = JobKind::ImageBuild;
+    let out = log.append_create(term, build_req, 1_000).unwrap();
+    assert!(!out.deduplicated);
+    let jid = out.job_id;
+    assert_eq!(
+        log.job(jid).unwrap().create_request.kind,
+        JobKind::ImageBuild
+    );
+
+    // Place and exit the image-build job so a subsequent Resume is eligible.
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(jid, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+    log.append_exit(
+        term,
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: jid,
+            reason: ExitReason::Exited,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    // Resuming an ImageBuild job as JobKind::Sandbox must fail with JobKindMismatch.
+    let mut wrong_resume = make_create([0xB2; 16], 20_000);
+    wrong_resume.job_id = jid;
+    wrong_resume.kind = JobKind::Sandbox;
+    wrong_resume.flags = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::OnDemand,
+        PreemptionOutcome::Terminate,
+        false,
+    );
+    assert!(matches!(
+        log.append_create(term, wrong_resume, 3_000).unwrap_err(),
+        LogError::JobKindMismatch {
+            job_id,
+            expected: JobKind::ImageBuild,
+            got: JobKind::Sandbox,
+        } if job_id == jid
+    ));
+
+    // Resuming with matching JobKind::ImageBuild succeeds cleanly.
+    let mut ok_resume = wrong_resume;
+    ok_resume.request_id = [0xB3; 16];
+    ok_resume.kind = JobKind::ImageBuild;
+    let resumed = log.append_create(term, ok_resume, 3_100).unwrap();
+    assert_eq!(resumed.job_id, jid);
+    assert!(!resumed.deduplicated);
+}

@@ -24,9 +24,460 @@ use crate::drain::{
     ChildGuard, escape_json, extract_json_f64, extract_json_object, percentile, write_atomic,
 };
 
-/// Tiny, self-contained C workload compiled statically (`-O2 -static`) so the exact
-/// same static ELF binary runs under native Linux, `runsc`, and `rvisor-warden --run`.
-const PROBE_WORKLOAD_C: &str = r#"
+/// Freestanding zero-libc multi-arch (`x86_64` and `aarch64`) static ELF64 probe
+/// inspired by `crates/rvisor-kernel-platform/benches/guests/scoreboard_guest.c` (Issue #200).
+///
+/// Uses ONLY Gate-G1 raw Linux syscalls on its hot paths (`write`, `mmap`, `munmap`,
+/// `getpid`, `clock_gettime`, `nanosleep`, `exit_group`), with optional best-effort
+/// `/proc/self/status` inspection (`openat`/`read`/`close`, returning `-1` cleanly
+/// on `-ENOSYS`). Zero libc startup noise (~9.5 KiB static binary), so the exact
+/// same binary runs across native Linux, gVisor `runsc`, and `rvisor-warden --run`.
+const PROBE_WORKLOAD_FREESTANDING_C: &str = r#"
+typedef __UINT64_TYPE__ uint64_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+
+#if defined(__linux__) && defined(__x86_64__)
+#define SYS_READ          0L
+#define SYS_WRITE         1L
+#define SYS_CLOSE         3L
+#define SYS_MMAP          9L
+#define SYS_MUNMAP        11L
+#define SYS_NANOSLEEP     35L
+#define SYS_GETPID        39L
+#define SYS_CLOCK_GETTIME 228L
+#define SYS_EXIT_GROUP    231L
+#define SYS_OPENAT        257L
+
+static inline int64_t raw_syscall0(int64_t nr) {
+    int64_t ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static inline int64_t raw_syscall1(int64_t nr, int64_t a0) {
+    int64_t ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static inline int64_t raw_syscall2(int64_t nr, int64_t a0, int64_t a1) {
+    int64_t ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static inline int64_t raw_syscall3(int64_t nr, int64_t a0, int64_t a1, int64_t a2) {
+    int64_t ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static inline int64_t raw_syscall4(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
+    int64_t ret;
+    register int64_t r10 __asm__("r10") = a3;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static inline int64_t raw_syscall6(
+    int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5
+) {
+    int64_t ret;
+    register int64_t r10 __asm__("r10") = a3;
+    register int64_t r8 __asm__("r8") = a4;
+    register int64_t r9 __asm__("r9") = a5;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+#elif defined(__linux__) && defined(__aarch64__)
+#define SYS_OPENAT        56L
+#define SYS_CLOSE         57L
+#define SYS_READ          63L
+#define SYS_WRITE         64L
+#define SYS_EXIT_GROUP    94L
+#define SYS_NANOSLEEP     101L
+#define SYS_CLOCK_GETTIME 113L
+#define SYS_GETPID        172L
+#define SYS_MUNMAP        215L
+#define SYS_MMAP          222L
+
+static inline int64_t raw_syscall0(int64_t nr) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0");
+    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+    return x0;
+}
+
+static inline int64_t raw_syscall1(int64_t nr, int64_t a0) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return x0;
+}
+
+static inline int64_t raw_syscall2(int64_t nr, int64_t a0, int64_t a1) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    register int64_t x1 __asm__("x1") = a1;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory");
+    return x0;
+}
+
+static inline int64_t raw_syscall3(int64_t nr, int64_t a0, int64_t a1, int64_t a2) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    register int64_t x1 __asm__("x1") = a1;
+    register int64_t x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    return x0;
+}
+
+static inline int64_t raw_syscall4(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    register int64_t x1 __asm__("x1") = a1;
+    register int64_t x2 __asm__("x2") = a2;
+    register int64_t x3 __asm__("x3") = a3;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0;
+}
+
+static inline int64_t raw_syscall6(
+    int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5
+) {
+    register int64_t x8 __asm__("x8") = nr;
+    register int64_t x0 __asm__("x0") = a0;
+    register int64_t x1 __asm__("x1") = a1;
+    register int64_t x2 __asm__("x2") = a2;
+    register int64_t x3 __asm__("x3") = a3;
+    register int64_t x4 __asm__("x4") = a4;
+    register int64_t x5 __asm__("x5") = a5;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+        : "memory"
+    );
+    return x0;
+}
+
+#else
+#error "freestanding probe requires Linux x86_64 or aarch64"
+#endif
+
+#define CLOCK_MONOTONIC 1L
+#define PROT_READ       1L
+#define PROT_WRITE      2L
+#define MAP_PRIVATE     0x02L
+#define MAP_ANONYMOUS   0x20L
+#define AT_FDCWD        -100L
+#define O_RDONLY        0L
+
+struct timespec_k {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+
+void *memset(void *dst, int c, unsigned long n) {
+    volatile unsigned char *p = (volatile unsigned char *)dst;
+    for (unsigned long i = 0; i < n; i++) p[i] = (unsigned char)c;
+    return dst;
+}
+
+void *memcpy(void *dst, const void *src, unsigned long n) {
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    const volatile unsigned char *s = (const volatile unsigned char *)src;
+    for (unsigned long i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+
+static uint64_t mono_ns(void) {
+    struct timespec_k ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    raw_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (int64_t)&ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int str_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static uint64_t parse_u64(const char *s, uint64_t fallback) {
+    if (!s || !*s) return fallback;
+    uint64_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10ULL + (uint64_t)(*s - '0');
+        s++;
+    }
+    return v > 0 ? v : fallback;
+}
+
+static char *append_str(char *p, const char *s) {
+    while (*s) *p++ = *s++;
+    return p;
+}
+
+static char *append_u64(char *p, uint64_t v) {
+    char tmp[32];
+    int n = 0;
+    if (v == 0) {
+        *p++ = '0';
+        return p;
+    }
+    while (v > 0) {
+        tmp[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    }
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+
+static char *append_i64(char *p, int64_t v) {
+    if (v < 0) {
+        *p++ = '-';
+        uint64_t uv = (uint64_t)(-(v + 1)) + 1ULL;
+        return append_u64(p, uv);
+    }
+    return append_u64(p, (uint64_t)v);
+}
+
+static char *append_fixed_pair(char *p, uint64_t whole, uint64_t frac, int frac_digits) {
+    p = append_u64(p, whole);
+    *p++ = '.';
+    for (int i = frac_digits - 1; i >= 0; i--) {
+        uint64_t div = 1;
+        for (int j = 0; j < i; j++) div *= 10ULL;
+        *p++ = (char)('0' + ((frac / div) % 10ULL));
+    }
+    return p;
+}
+
+static void write_stdout(const char *buf, uint64_t len) {
+    uint64_t off = 0;
+    while (off < len) {
+        int64_t n = raw_syscall3(SYS_WRITE, 1, (int64_t)(buf + off), (int64_t)(len - off));
+        if (n <= 0) break;
+        off += (uint64_t)n;
+    }
+}
+
+static int64_t read_vmrss_kib(void) {
+    int64_t fd = raw_syscall4(SYS_OPENAT, AT_FDCWD, (int64_t)"/proc/self/status", O_RDONLY, 0);
+    if (fd < 0) return -1;
+    char buf[4096];
+    int64_t total = 0;
+    while (total < (int64_t)(sizeof(buf) - 1)) {
+        int64_t n = raw_syscall3(
+            SYS_READ, fd, (int64_t)(buf + total), (int64_t)(sizeof(buf) - 1) - total
+        );
+        if (n <= 0) break;
+        total += n;
+    }
+    raw_syscall1(SYS_CLOSE, fd);
+    buf[total] = '\0';
+    const char *p = buf;
+    while (*p) {
+        if (p[0] == 'V' && p[1] == 'm' && p[2] == 'R' && p[3] == 'S' && p[4] == 'S' && p[5] == ':') {
+            p += 6;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p >= '0' && *p <= '9') {
+                int64_t val = 0;
+                while (*p >= '0' && *p <= '9') {
+                    val = val * 10 + (int64_t)(*p - '0');
+                    p++;
+                }
+                return val;
+            }
+            return -1;
+        }
+        while (*p && *p != '\n') p++;
+        if (*p == '\n') p++;
+    }
+    return -1;
+}
+
+static int run_main(int argc, char **argv) {
+    char out[256];
+    char *p = out;
+
+    if (argc < 2 || str_eq(argv[1], "noop")) {
+        return 0;
+    }
+
+    if (str_eq(argv[1], "syscall")) {
+        uint64_t iters = (argc >= 3) ? parse_u64(argv[2], 200000ULL) : 200000ULL;
+        uint64_t sink = 0;
+        for (uint64_t i = 0; i < 500ULL; i++) {
+            sink += (uint64_t)raw_syscall0(SYS_GETPID);
+        }
+        uint64_t t0 = mono_ns();
+        for (uint64_t i = 0; i < iters; i++) {
+            sink += (uint64_t)raw_syscall0(SYS_GETPID);
+        }
+        uint64_t dt = mono_ns() - t0;
+        if (sink == 0xffffffffffffffffULL) return 99;
+        uint64_t whole = dt / iters;
+        uint64_t rem = dt % iters;
+        uint64_t frac = (rem * 100ULL + (iters / 2ULL)) / iters;
+        if (frac >= 100ULL) {
+            whole += 1ULL;
+            frac -= 100ULL;
+        }
+        p = append_str(p, "syscall_ns=");
+        p = append_fixed_pair(p, whole, frac, 2);
+        p = append_str(p, " iters=");
+        p = append_u64(p, iters);
+        p = append_str(p, " total_ns=");
+        p = append_u64(p, dt);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+        return 0;
+    }
+
+    if (str_eq(argv[1], "pagefault")) {
+        uint64_t pages = (argc >= 3) ? parse_u64(argv[2], 1024ULL) : 1024ULL;
+        uint64_t len = pages * 4096ULL;
+        uint64_t t_mmap0 = mono_ns();
+        int64_t mapped = raw_syscall6(
+            SYS_MMAP, 0, (int64_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
+        );
+        if ((uint64_t)mapped >= (uint64_t)-4095LL) return 2;
+        uint64_t t_touch0 = mono_ns();
+        volatile uint8_t *buf = (volatile uint8_t *)(uintptr_t)mapped;
+        for (uint64_t i = 0; i < pages; i++) {
+            buf[i * 4096ULL] = (uint8_t)(i & 0xffU);
+        }
+        uint64_t t_end = mono_ns();
+        raw_syscall2(SYS_MUNMAP, mapped, (int64_t)len);
+
+        uint64_t dt_touch = t_end - t_touch0;
+        uint64_t dt_total = t_end - t_mmap0;
+        uint64_t touch_x1000 = (dt_touch + (pages / 2ULL)) / pages;
+        uint64_t total_x1000 = (dt_total + (pages / 2ULL)) / pages;
+
+        p = append_str(p, "page_fault_us=");
+        p = append_fixed_pair(p, touch_x1000 / 1000ULL, touch_x1000 % 1000ULL, 3);
+        p = append_str(p, " mmap_and_fault_us=");
+        p = append_fixed_pair(p, total_x1000 / 1000ULL, total_x1000 % 1000ULL, 3);
+        p = append_str(p, " pages=");
+        p = append_u64(p, pages);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+        return 0;
+    }
+
+    if (str_eq(argv[1], "memory")) {
+        int64_t rss = read_vmrss_kib();
+        p = append_str(p, "rss_kib=");
+        p = append_i64(p, rss);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+        return 0;
+    }
+
+    if (str_eq(argv[1], "hold")) {
+        int64_t rss = read_vmrss_kib();
+        p = append_str(p, "ready rss_kib=");
+        p = append_i64(p, rss);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+        char buf[16];
+        int64_t n = raw_syscall3(SYS_READ, 0, (int64_t)buf, (int64_t)sizeof(buf));
+        if (n < 0) {
+            /* Gate G1 warden has no stdin pipe yet (`-ENOSYS`); sleep cleanly until SIGTERM. */
+            struct timespec_k req;
+            req.tv_sec = 0;
+            req.tv_nsec = 50000000L;
+            for (int i = 0; i < 100; i++) {
+                int64_t sr = raw_syscall2(SYS_NANOSLEEP, (int64_t)&req, 0);
+                if (sr < 0) break;
+            }
+        }
+        return 0;
+    }
+
+    return 1;
+}
+
+__attribute__((used, noreturn))
+void c_start(uint64_t *sp) {
+    int argc = (int)sp[0];
+    char **argv = (char **)(sp + 1);
+    int code = run_main(argc, argv);
+    raw_syscall1(SYS_EXIT_GROUP, code);
+    __builtin_unreachable();
+}
+
+#if defined(__x86_64__)
+__asm__(
+    ".text\n"
+    ".global _start\n"
+    ".type _start, @function\n"
+    "_start:\n"
+    "  xor %rbp, %rbp\n"
+    "  mov %rsp, %rdi\n"
+    "  and $-16, %rsp\n"
+    "  call c_start\n"
+    "  ud2\n"
+    ".size _start, .-_start\n"
+);
+#elif defined(__aarch64__)
+__asm__(
+    ".text\n"
+    ".global _start\n"
+    ".type _start, @function\n"
+    "_start:\n"
+    "  mov x29, #0\n"
+    "  mov x0, sp\n"
+    "  and sp, x0, #-16\n"
+    "  bl c_start\n"
+    "  brk #0\n"
+    ".size _start, .-_start\n"
+);
+#endif
+"#;
+
+/// Portable libc fallback C probe for non-Linux or unsupported-architecture hosts.
+const PROBE_WORKLOAD_LIBC_C: &str = r#"
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdint.h>
@@ -480,7 +931,7 @@ impl Drop for TempDirGuard {
 }
 
 enum ProbeArtifact {
-    FullStatic(PathBuf),
+    FullStatic { path: PathBuf, freestanding: bool },
     NoopOnly(PathBuf),
 }
 
@@ -499,9 +950,14 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
     let tmp = TempDirGuard::new("rvisor-runtime-bench")?;
     let probe = prepare_probe_binary(cfg, tmp.path())?;
     let workload_kind = match &probe {
-        ProbeArtifact::FullStatic(_) => {
-            "static-elf-probe (noop, getpid, mmap-fault, VmRSS)".to_owned()
-        }
+        ProbeArtifact::FullStatic {
+            freestanding: true, ..
+        } => "freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS)"
+            .to_owned(),
+        ProbeArtifact::FullStatic {
+            freestanding: false,
+            ..
+        } => "static-elf-probe (libc: noop, getpid, mmap-fault, VmRSS)".to_owned(),
         ProbeArtifact::NoopOnly(p) => format!("fallback-binary ({})", p.display()),
     };
 
@@ -605,7 +1061,7 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
             "rvisor",
             None,
             None,
-            "rvisor-warden not supplied (pass --warden-bin once R8 lands)",
+            "rvisor-warden not supplied (pass --warden-bin <path>)",
         )
     };
 
@@ -630,34 +1086,77 @@ fn prepare_probe_binary(cfg: &RuntimeBenchConfig, tmp_dir: &Path) -> Result<Prob
         if !explicit.is_file() {
             return Err(format!("probe binary not found: {}", explicit.display()));
         }
-        return Ok(ProbeArtifact::FullStatic(
-            fs::canonicalize(explicit).unwrap_or_else(|_| explicit.clone()),
-        ));
+        return Ok(ProbeArtifact::FullStatic {
+            path: fs::canonicalize(explicit).unwrap_or_else(|_| explicit.clone()),
+            freestanding: false,
+        });
     }
 
-    // Try compiling the self-contained C probe statically so the exact same ELF runs
-    // on native Linux, `runsc`, and `rvisor-warden`.
-    let src_path = tmp_dir.join("probe.c");
     let out_bin = tmp_dir.join("rvisor_runtime_probe");
-    fs::write(&src_path, PROBE_WORKLOAD_C)
+
+    // 1. Prefer the freestanding zero-libc static ELF64 probe on Linux x86_64/aarch64
+    // so the exact same ~9.5 KiB binary runs under native Linux, `runsc`, and Gate-G1
+    // `rvisor-warden --run` without glibc CRT startup syscalls (Issue #200).
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        let free_src = tmp_dir.join("probe_freestanding.c");
+        fs::write(&free_src, PROBE_WORKLOAD_FREESTANDING_C)
+            .map_err(|e| format!("failed to write freestanding probe source: {e}"))?;
+        for cc in ["gcc", "cc", "clang"] {
+            let status = Command::new(cc)
+                .args([
+                    "-O2",
+                    "-ffreestanding",
+                    "-static",
+                    "-nostdlib",
+                    "-no-pie",
+                    "-fno-stack-protector",
+                    "-fno-builtin",
+                    "-o",
+                ])
+                .arg(&out_bin)
+                .arg(&free_src)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) && out_bin.is_file() {
+                return Ok(ProbeArtifact::FullStatic {
+                    path: fs::canonicalize(&out_bin).unwrap_or(out_bin),
+                    freestanding: true,
+                });
+            }
+        }
+    }
+
+    // 2. Fallback: compile the portable libc C probe statically (or dynamically on non-Linux).
+    let src_path = tmp_dir.join("probe.c");
+    fs::write(&src_path, PROBE_WORKLOAD_LIBC_C)
         .map_err(|e| format!("failed to write probe source: {e}"))?;
 
     for cc in ["gcc", "cc", "clang"] {
-        let status = Command::new(cc)
-            .args(["-O2", "-static", "-o"])
+        let mut cmd = Command::new(cc);
+        cmd.arg("-O2");
+        if cfg!(target_os = "linux") {
+            cmd.arg("-static");
+        }
+        let status = cmd
+            .arg("-o")
             .arg(&out_bin)
             .arg(&src_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         if status.is_ok_and(|s| s.success()) && out_bin.is_file() {
-            return Ok(ProbeArtifact::FullStatic(
-                fs::canonicalize(&out_bin).unwrap_or(out_bin),
-            ));
+            return Ok(ProbeArtifact::FullStatic {
+                path: fs::canonicalize(&out_bin).unwrap_or(out_bin),
+                freestanding: false,
+            });
         }
     }
 
-    // Graceful fallback if no static C compiler is installed on the host.
+    // 3. Graceful fallback if no C compiler is installed on the host.
     for candidate in ["/bin/true", "/usr/bin/true"] {
         let p = PathBuf::from(candidate);
         if p.is_file() {
@@ -830,22 +1329,46 @@ where
         None
     };
 
-    // Closing stdin lets `probe hold` exit cleanly; kill if it does not exit quickly.
+    // Closing stdin lets native/`runsc` `probe hold` exit immediately; if the runner
+    // (such as Gate-G1 `rvisor-warden` without stdin pipe) is still waiting in `nanosleep`,
+    // forward SIGTERM so it can tear down its stub cleanly before falling back to SIGKILL.
     drop(stdin_pipe);
-    let wait_deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    let eof_deadline = Instant::now() + Duration::from_millis(200);
+    let mut reaped = false;
+    while Instant::now() < eof_deadline {
         match child_guard.inner_mut().try_wait() {
             Ok(Some(_)) => {
                 child_guard.mark_reaped();
+                reaped = true;
                 break;
             }
-            Ok(None) if Instant::now() < wait_deadline => {
-                std::thread::sleep(Duration::from_millis(5));
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => break,
+        }
+    }
+    if !reaped {
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &root_pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let term_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < term_deadline {
+                match child_guard.inner_mut().try_wait() {
+                    Ok(Some(_)) => {
+                        child_guard.mark_reaped();
+                        reaped = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
             }
-            _ => {
-                child_guard.kill_and_wait();
-                break;
-            }
+        }
+        if !reaped {
+            child_guard.kill_and_wait();
         }
     }
     if reader_finished {
@@ -977,7 +1500,7 @@ where
     F: Fn(&Path, &[&str]) -> Command,
 {
     let (bin_path, has_full_probe) = match probe {
-        ProbeArtifact::FullStatic(p) => (p.as_path(), true),
+        ProbeArtifact::FullStatic { path, .. } => (path.as_path(), true),
         ProbeArtifact::NoopOnly(p) => (p.as_path(), false),
     };
 
@@ -1035,7 +1558,11 @@ where
             Duration::from_secs(30),
         ) {
             Ok((out, _)) => match parse_kv_f64(&out, "page_fault_us=") {
-                Some(v) => MetricCell::measured(v, "us/4KiB", None),
+                Some(v) => {
+                    let detail = parse_kv_f64(&out, "mmap_and_fault_us=")
+                        .map(|tot| format!("mmap+fault={tot:.2} us/4KiB"));
+                    MetricCell::measured(v, "us/4KiB", detail)
+                }
                 None => MetricCell::empty(format!("unexpected probe output: {}", out.trim())),
             },
             Err(e) => MetricCell::empty(e),
@@ -1085,8 +1612,12 @@ where
 
 fn parse_kv_f64(stdout: &str, prefix: &str) -> Option<f64> {
     for line in stdout.lines() {
-        if let Some(val) = line.trim().strip_prefix(prefix) {
-            return val.trim().parse::<f64>().ok();
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok.strip_prefix(prefix)
+                && let Ok(parsed) = val.parse::<f64>()
+            {
+                return Some(parsed);
+            }
         }
     }
     None

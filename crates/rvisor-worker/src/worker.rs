@@ -20,9 +20,9 @@ use rvisor_protocol::{
     DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm,
     LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
     PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
-    SnapshotMode, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
-    WorkerId, WorkerMessage, is_supported_version,
+    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest,
+    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
 };
 
 use crate::cli::WorkerConfig;
@@ -2147,6 +2147,7 @@ fn handle_snapshot_request(
                 job_id: req.job_id,
                 epoch: req.epoch,
                 status,
+                captured_parts: SnapshotParts::NONE,
                 manifest: BlobId::ZERO,
                 dirty_bytes: 0,
                 message,
@@ -2163,6 +2164,7 @@ fn handle_snapshot_request(
                     job_id: req.job_id,
                     epoch: req.epoch,
                     status: SnapshotStatus::Failed,
+                    captured_parts: SnapshotParts::NONE,
                     manifest: BlobId::ZERO,
                     dirty_bytes: 0,
                     message: "too many concurrent snapshots".into(),
@@ -2186,6 +2188,7 @@ fn handle_snapshot_request(
                     job_id: req.job_id,
                     epoch: req.epoch,
                     status: SnapshotStatus::Failed,
+                    captured_parts: SnapshotParts::NONE,
                     manifest: BlobId::ZERO,
                     dirty_bytes: 0,
                     message: format!("failed to spawn snapshot executor: {err}"),
@@ -2209,6 +2212,7 @@ fn execute_snapshot_fenced(
             job_id: req.job_id,
             epoch: req.epoch,
             status: SnapshotStatus::AlreadyExited,
+            captured_parts: SnapshotParts::NONE,
             manifest: BlobId::ZERO,
             dirty_bytes: 0,
             message: "sandbox exited before snapshot started".into(),
@@ -2220,6 +2224,7 @@ fn execute_snapshot_fenced(
         job_id: req.job_id,
         epoch: req.epoch,
         mode: req.mode,
+        parts: req.parts,
         dirty_bytes,
         blob_dir: &shared.blob_dir,
     }) {
@@ -2288,6 +2293,7 @@ fn execute_snapshot_fenced(
                         job_id: req.job_id,
                         epoch: req.epoch,
                         status: SnapshotStatus::Committed,
+                        captured_parts: exec.captured_parts,
                         manifest: exec.manifest,
                         dirty_bytes: exec.cleared_dirty_bytes,
                         message: exec.message,
@@ -2297,6 +2303,7 @@ fn execute_snapshot_fenced(
                     job_id: req.job_id,
                     epoch: req.epoch,
                     status,
+                    captured_parts: SnapshotParts::NONE,
                     manifest: BlobId::ZERO,
                     dirty_bytes: 0,
                     message,
@@ -2307,6 +2314,7 @@ fn execute_snapshot_fenced(
             job_id: req.job_id,
             epoch: req.epoch,
             status: SnapshotStatus::Failed,
+            captured_parts: SnapshotParts::NONE,
             manifest: BlobId::ZERO,
             dirty_bytes: 0,
             message: err,
@@ -2634,6 +2642,7 @@ fn run_pass_scheduler(shared: Arc<WorkerShared>, base_interval: Duration) {
                 job_id,
                 epoch,
                 mode: SnapshotMode::Pass,
+                parts: SnapshotParts::FS_AND_MEMORY,
                 dirty_bytes,
                 blob_dir: &shared.blob_dir,
             }) {
@@ -3042,11 +3051,13 @@ mod tests {
                 job_id,
                 epoch,
                 mode: SnapshotMode::Stop,
+                parts: SnapshotParts::FS_AND_MEMORY,
             },
             initial_dirty,
             &control,
         );
         assert_eq!(resp.status, SnapshotStatus::StaleTerm);
+        assert_eq!(resp.captured_parts, SnapshotParts::NONE);
         assert_eq!(resp.manifest, BlobId::ZERO);
         assert_eq!(resp.dirty_bytes, 0);
         assert!(
