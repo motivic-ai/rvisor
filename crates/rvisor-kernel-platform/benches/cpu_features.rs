@@ -58,7 +58,7 @@ fn main() {
     let guest = dir.join("cpu_features_guest");
     let src = root.join("crates/rvisor-kernel-platform/benches/guests/cpu_features_guest.c");
     run(Command::new("cc")
-        .args(["-O2", "-static", "-o"])
+        .args(["-O2", "-static", "-moutline-atomics", "-o"])
         .arg(&guest)
         .arg(&src));
 

@@ -19,7 +19,7 @@ pub use systrap::SeccompTrapConfig;
 pub use host::LinuxHost;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use cpu::host_cpu_features;
+pub use cpu::{guest_pac_keys_disabled, host_cpu_features};
 
 #[cfg(all(
     target_os = "linux",

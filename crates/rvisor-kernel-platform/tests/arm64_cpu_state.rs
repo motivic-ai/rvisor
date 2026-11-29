@@ -1,6 +1,7 @@
 //! What CPU state an arm64 guest keeps on both backends: pointer-authentication keys, and SVE
 //! state beyond FPSIMD across a fault and across an FP reload (signal delivery, `rt_sigreturn`,
-//! stop-the-world and a vCPU move all reload FP through `set_fp_state`).
+//! stop-the-world and a vCPU move all reload FP through `set_fp_state`; `PtracePlatform` also
+//! writes FP on every resume).
 
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
@@ -9,7 +10,9 @@ use rvisor_kernel_arch::arm64::{Arm64, FpState, PAGE_SIZE};
 use rvisor_kernel_core::{
     Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, SpaceId, VcpuConfig,
 };
-use rvisor_kernel_platform::{LinuxHost, PtracePlatform, SeccompTrapPlatform, host_cpu_features};
+use rvisor_kernel_platform::{
+    LinuxHost, PtracePlatform, SeccompTrapPlatform, guest_pac_keys_disabled, host_cpu_features,
+};
 
 const HWCAP_FP: u64 = 1 << 0;
 const HWCAP_ASIMD: u64 = 1 << 1;
@@ -22,8 +25,16 @@ const STACK_VA: u64 = 0x0021_0000;
 const FAULT_A: u64 = 0x0030_0000;
 const FAULT_B: u64 = 0x0031_0000;
 
-// pacia1716; svc #0
-const PAC_GUEST: [u32; 2] = [0xD503_211F, 0xD400_0001];
+// pacia1716; mov x13, x17; mov x17, x12; pacib1716; svc #0  (hint space: NOPs without PAC)
+const PAC_HINT_GUEST: [u32; 5] = [
+    0xD503_211F,
+    0xAA11_03ED,
+    0xAA0C_03F1,
+    0xD503_215F,
+    0xD400_0001,
+];
+// pacda x0, x1; pacdb x2, x3; svc #0  (undefined without PAC)
+const PAC_DATA_GUEST: [u32; 3] = [0xDAC1_0820, 0xDAC1_0C62, 0xD400_0001];
 
 // ptrue p1.b; mov z0.b, #7
 // ldr x2, [x1]                       (fault 1: the page is mapped, FP is not touched)
@@ -115,6 +126,7 @@ fn arm64_host_cpu_features_describe_this_host() {
 
 /// A pointer signed in one stub process must authenticate in another (a vCPU moved to another
 /// process, a snapshot restored into another warden): no guest PAC signature may depend on keys.
+/// Several pointers and all four address keys, so a key that is still on cannot pass by chance.
 #[test]
 fn arm64_guest_pointer_authentication_does_not_depend_on_the_host_process() {
     let host = LinuxHost::new();
@@ -122,31 +134,64 @@ fn arm64_guest_pointer_authentication_does_not_depend_on_the_host_process() {
     if !pac {
         println!("NOT EXERCISED: this host has no pointer authentication (pacia1716 is a NOP)");
     }
+    assert!(
+        guest_pac_keys_disabled(),
+        "host has PAC but its kernel cannot turn keys off"
+    );
+    let ptrs = [
+        (0x0000_aaaa_bbbb_cccc, 0x1234),
+        (0x0000_7efe_0000_1000, 0x0000_7eff_ff00_0000),
+        (0x0000_5555_5555_0040, 0),
+    ];
     for (name, plat) in backends() {
         let space = plat.new_address_space().expect("space");
         let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
-        let mem = load(&host, plat.as_ref(), space, &PAC_GUEST);
-        let mut regs = Arm64::init_user_regs(CODE_VA, STACK_VA + PAGE_SIZE);
-        regs.pt.x[17] = 0x0000_aaaa_bbbb_cccc;
-        regs.pt.x[16] = 0x1234;
-        assert_eq!(
-            plat.run(vcpu, space, &mut regs),
-            Ok(Exit::Syscall),
-            "{name}"
-        );
-        assert_eq!(
-            regs.pt.x[17], 0x0000_aaaa_bbbb_cccc,
-            "{name}: guest pacia1716 signed with this process's key (host PAC: {pac})"
-        );
-        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        let hint = load(&host, plat.as_ref(), space, &PAC_HINT_GUEST);
+        for &(ptr, modifier) in &ptrs {
+            let mut regs = Arm64::init_user_regs(CODE_VA, STACK_VA + PAGE_SIZE);
+            (regs.pt.x[17], regs.pt.x[16], regs.pt.x[12]) = (ptr, modifier, ptr ^ 0x10);
+            assert_eq!(
+                plat.run(vcpu, space, &mut regs),
+                Ok(Exit::Syscall),
+                "{name}"
+            );
+            assert_eq!(
+                (regs.pt.x[13], regs.pt.x[17]),
+                (ptr, ptr ^ 0x10),
+                "{name}: guest pacia1716/pacib1716 signed with this process's keys"
+            );
+        }
         plat.destroy_address_space(space).expect("destroy space");
-        host.release_region(mem).expect("release");
+        host.release_region(hint).expect("release");
+        if pac {
+            let space = plat.new_address_space().expect("space");
+            let data = load(&host, plat.as_ref(), space, &PAC_DATA_GUEST);
+            for &(ptr, modifier) in &ptrs {
+                let mut regs = Arm64::init_user_regs(CODE_VA, STACK_VA + PAGE_SIZE);
+                (regs.pt.x[0], regs.pt.x[1]) = (ptr, modifier);
+                (regs.pt.x[2], regs.pt.x[3]) = (ptr, modifier);
+                assert_eq!(
+                    plat.run(vcpu, space, &mut regs),
+                    Ok(Exit::Syscall),
+                    "{name}"
+                );
+                assert_eq!(
+                    (regs.pt.x[0], regs.pt.x[2]),
+                    (ptr, ptr),
+                    "{name}: guest pacda/pacdb signed with this process's keys"
+                );
+            }
+            plat.destroy_address_space(space).expect("destroy space");
+            host.release_region(data).expect("release");
+        }
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
     }
 }
 
-/// On a host with SVE a guest can execute SVE whatever its auxv says. The host kernel keeps the
-/// state while the guest stays in one host thread and the platform does not reload FP; any FP
-/// reload carries FPSIMD only and drops the rest (Z beyond 128 bits, P, FFR).
+/// On a host with SVE a guest can execute SVE whatever its auxv says. `SeccompTrapPlatform`
+/// keeps it across a fault (the host signal frame carries it) and drops all but FPSIMD on an FP
+/// reload. `PtracePlatform` drops it on every resume: it writes `NT_PRFPREG` each time, and Linux
+/// zero-pads Z, P and FFR behind it. At a 128-bit vector length only `p1` tells kept from dropped.
 #[test]
 fn arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload() {
     if host_cpu_features().hwcap & HWCAP_SVE == 0 {
@@ -213,10 +258,11 @@ fn arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload() {
             "{name}: VL {vl} bytes; after a fault z0 {}/{vl} p1 {}/{vl}; after an FP reload z0 {}/{vl} p1 {}/{vl}",
             x[10], x[11], x[12], x[13]
         );
+        let after_fault = if name == "ptrace" { (16, 0) } else { (vl, vl) };
         assert_eq!(
             (x[10], x[11]),
-            (vl, vl),
-            "{name}: SVE state lost across a fault"
+            after_fault,
+            "{name}: SVE state across a fault"
         );
         assert_eq!(
             (x[12], x[13]),

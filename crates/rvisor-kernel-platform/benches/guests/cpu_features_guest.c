@@ -1,6 +1,6 @@
 // What the AT_HWCAP bits a guest is shown buy it. Each row runs the routine software picks when
 // the bit is set and the one it falls back to when it is not, and says which one this process's
-// auxv selects. Build: cc -O2 -static. Runs natively and under rvisor-warden --run.
+// auxv selects. Build: cc -O2 -static -moutline-atomics. Runs natively and under rvisor-warden --run.
 #include <arm_acle.h>
 #include <arm_neon.h>
 #include <stdint.h>
@@ -105,7 +105,9 @@ static double sha(sha_fn *fn, int reps, uint32_t out[8]) {
 typedef uint32_t crc_fn(uint32_t, const uint8_t *, size_t);
 static double crc(crc_fn *fn, int reps, uint32_t *out) {
     double t = now_ns();
-    for (int r = 0; r < reps; r++) *out = fn(0, buf, sizeof buf);
+    uint32_t c = 0;
+    for (int r = 0; r < reps; r++) c = fn(c, buf, sizeof buf);
+    *out = c;
     return (now_ns() - t) / reps / sizeof buf;
 }
 

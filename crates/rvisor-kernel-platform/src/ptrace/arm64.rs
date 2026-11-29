@@ -96,6 +96,8 @@ global_asm!(
     "mov x0, #60",
     "mov x1, #15",
     "mov x2, #0",
+    "mov x3, #0",
+    "mov x4, #0",
     "mov x8, #167",
     "svc #0",
     // 2. Verify parent did not exit before PR_SET_PDEATHSIG took effect.
