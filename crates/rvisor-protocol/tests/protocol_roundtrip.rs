@@ -3,18 +3,18 @@
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
-    ExitRecord, ExitReport, HashAlgorithm, HostArch, HostProbe, JobTier, JoinRequest, JoinResponse,
-    LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
-    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SandboxCreateRequest,
-    SandboxId, SandboxLimits, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
-    SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus, WardenControlMessage,
-    WardenStartColdBoot, WardenStatus, WardenTerminate, WireError, WorkerMessage,
-    is_supported_version,
+    ExitRecord, ExitReport, HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind,
+    JobLimits, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
+    PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
+    ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
+    WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate, WireError,
+    WorkerMessage, is_supported_version,
 };
 
 #[test]
 fn create_record_fixed_192_bytes_and_flags() {
-    assert_eq!(SandboxCreateRequest::WIRE_LEN, 192);
+    assert_eq!(JobCreateRequest::WIRE_LEN, 192);
     assert!(is_supported_version(PROTOCOL_VERSION));
     assert!(!is_supported_version(0));
     assert!(!is_supported_version(PROTOCOL_VERSION + 1));
@@ -30,9 +30,10 @@ fn create_record_fixed_192_bytes_and_flags() {
     assert_eq!(flags.preemption_outcome().unwrap(), PreemptionOutcome::Stop);
     assert!(flags.region_pinned());
 
-    let req = SandboxCreateRequest {
+    let req = JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
         shape_class: 7,
         tenant_id: 42,
         request_id: [0xAB; 16],
@@ -49,16 +50,16 @@ fn create_record_fixed_192_bytes_and_flags() {
             region_id: 2,
             flags: 1,
         },
-        sandbox_id: SandboxId::ZERO,
+        job_id: JobId::ZERO,
     };
 
     let bytes = req.encode().unwrap();
     assert_eq!(bytes.len(), 192);
-    assert_eq!(SandboxCreateRequest::decode(&bytes).unwrap(), req);
+    assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
 
-    // Resume record must carry a non-zero SandboxId; Create must carry zero.
+    // Resume record must carry a non-zero JobId; Create must carry zero.
     let mut bad = req;
-    bad.sandbox_id = SandboxId::new(1, 5);
+    bad.job_id = JobId::new(1, 5);
     assert!(matches!(bad.encode(), Err(WireError::InvalidField(_))));
 
     let mut resume = bad;
@@ -69,13 +70,13 @@ fn create_record_fixed_192_bytes_and_flags() {
         false,
     );
     let rbytes = resume.encode().unwrap();
-    assert_eq!(SandboxCreateRequest::decode(&rbytes).unwrap(), resume);
+    assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
     // Reserved bytes must be zero.
     let mut dirty = rbytes;
     dirty[191] = 1;
     assert_eq!(
-        SandboxCreateRequest::decode(&dirty),
+        JobCreateRequest::decode(&dirty),
         Err(WireError::NonZeroReserved("create_record.reserved"))
     );
 }
@@ -88,7 +89,7 @@ fn placement_and_exit_records_fixed_64_bytes() {
     let p = PlacementRecord {
         record_version: RECORD_VERSION,
         kind: PlacementKind::MoveIntent,
-        sandbox_id: SandboxId::new(3, 987_654_321),
+        job_id: JobId::new(3, 987_654_321),
         worker_id: 55,
         epoch: PlacementEpoch(9),
         network_id: 0xDEAD_BEEF,
@@ -100,7 +101,7 @@ fn placement_and_exit_records_fixed_64_bytes() {
 
     let e = ExitRecord {
         record_version: RECORD_VERSION,
-        sandbox_id: p.sandbox_id,
+        job_id: p.job_id,
         reason: ExitReason::Exited,
         worker_id: p.worker_id,
         epoch: p.epoch,
@@ -116,7 +117,7 @@ fn placement_and_exit_records_fixed_64_bytes() {
 fn worker_and_warden_messages_roundtrip() {
     let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     let data_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data);
-    let sid = SandboxId::new(2, 100);
+    let sid = JobId::new(2, 100);
 
     let messages = vec![
         WorkerMessage::JoinRequest(JoinRequest {
@@ -150,7 +151,7 @@ fn worker_and_warden_messages_roundtrip() {
             items: vec![
                 SpawnItem {
                     request_id: [1; 16],
-                    sandbox_id: sid,
+                    job_id: sid,
                     attempt: Attempt(1),
                     epoch: PlacementEpoch(1),
                     source: SpawnSource::ColdBoot {
@@ -159,7 +160,7 @@ fn worker_and_warden_messages_roundtrip() {
                     },
                     mode: SpawnMode::Clone,
                     spec_digest: [0xAA; 32],
-                    limits: SandboxLimits {
+                    limits: JobLimits {
                         cpu_millis: 1000,
                         memory_mib: 256,
                     },
@@ -167,13 +168,13 @@ fn worker_and_warden_messages_roundtrip() {
                 },
                 SpawnItem {
                     request_id: [2; 16],
-                    sandbox_id: SandboxId::new(2, 101),
+                    job_id: JobId::new(2, 101),
                     attempt: Attempt(2),
                     epoch: PlacementEpoch(4),
                     source: SpawnSource::Manifest(BlobId::new(idx_tag, [0xCC; 32])),
                     mode: SpawnMode::Resume,
                     spec_digest: [0; 32],
-                    limits: SandboxLimits {
+                    limits: JobLimits {
                         cpu_millis: 2000,
                         memory_mib: 1024,
                     },
@@ -183,19 +184,19 @@ fn worker_and_warden_messages_roundtrip() {
         }),
         WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
             request_id: [1; 16],
-            sandbox_id: sid,
+            job_id: sid,
             attempt: Attempt(1),
             decision: AdmitDecision::Admitted,
         }),
         WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
             request_id: [2; 16],
-            sandbox_id: SandboxId::new(2, 101),
+            job_id: JobId::new(2, 101),
             attempt: Attempt(2),
             decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
         }),
         WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
             request_id: [1; 16],
-            sandbox_id: sid,
+            job_id: sid,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
             outcome: ReadyOutcome::Ready {
@@ -204,7 +205,7 @@ fn worker_and_warden_messages_roundtrip() {
         }),
         WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
             request_id: [2; 16],
-            sandbox_id: SandboxId::new(2, 101),
+            job_id: JobId::new(2, 101),
             attempt: Attempt(2),
             epoch: PlacementEpoch(4),
             outcome: ReadyOutcome::Failed {
@@ -226,12 +227,12 @@ fn worker_and_warden_messages_roundtrip() {
         WorkerMessage::TerminateRequest(TerminateRequest {
             leader_term: LeaderTerm(3),
             lease_term: LeaseTerm(5),
-            sandbox_id: sid,
+            job_id: sid,
             epoch: PlacementEpoch(1),
             grace_ms: 5000,
         }),
         WorkerMessage::TerminateResponse(TerminateResponse {
-            sandbox_id: sid,
+            job_id: sid,
             status: TerminateStatus::Delivered,
         }),
         WorkerMessage::DrainRequest(DrainRequest {
@@ -240,7 +241,7 @@ fn worker_and_warden_messages_roundtrip() {
         }),
         WorkerMessage::DrainResponse(DrainResponse {
             worker_id: 77,
-            active_sandboxes: 3,
+            active_jobs: 3,
             pending_exits: 1,
             accepted: true,
         }),
@@ -248,7 +249,7 @@ fn worker_and_warden_messages_roundtrip() {
             lease_term: LeaseTerm(5),
             record: ExitRecord {
                 record_version: RECORD_VERSION,
-                sandbox_id: sid,
+                job_id: sid,
                 reason: ExitReason::Exited,
                 worker_id: 77,
                 epoch: PlacementEpoch(1),
@@ -257,7 +258,7 @@ fn worker_and_warden_messages_roundtrip() {
                 exited_at_unix_ms: 1_900_000_010_000,
             },
         }),
-        WorkerMessage::ExitAck { sandbox_id: sid },
+        WorkerMessage::ExitAck { job_id: sid },
     ];
 
     for (i, msg) in messages.iter().enumerate() {
@@ -270,7 +271,7 @@ fn worker_and_warden_messages_roundtrip() {
 
     let warden_msgs = [
         WardenControlMessage::StartColdBoot(WardenStartColdBoot {
-            sandbox_id: sid,
+            job_id: sid,
             worker_id: 77,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
@@ -284,7 +285,7 @@ fn worker_and_warden_messages_roundtrip() {
         WardenControlMessage::Status(WardenStatus::Running),
         WardenControlMessage::Exited(ExitRecord {
             record_version: RECORD_VERSION,
-            sandbox_id: sid,
+            job_id: sid,
             reason: ExitReason::Exited,
             worker_id: 77,
             epoch: PlacementEpoch(1),

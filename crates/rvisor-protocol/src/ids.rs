@@ -3,7 +3,7 @@
 //! Three counters are kept distinct by type so callers cannot confuse them:
 //! - [`LeaderTerm`]: log shard consensus leader term.
 //! - [`LeaseTerm`]: worker membership lease term.
-//! - [`PlacementEpoch`]: per-sandbox placement epoch.
+//! - [`PlacementEpoch`]: per-job placement epoch.
 
 use crate::WireError;
 
@@ -25,7 +25,7 @@ pub type ShapeClassId = u32;
 /// Network/egress/security policy identifier.
 pub type PolicyId = u32;
 
-/// Log shard identifier (16 bits of [`SandboxId`]).
+/// Log shard identifier (16 bits of [`JobId`]).
 pub type ShardId = u16;
 
 /// Log shard leader term (fences stale leaders).
@@ -38,7 +38,7 @@ pub struct LeaderTerm(pub u64);
 #[repr(transparent)]
 pub struct LeaseTerm(pub u64);
 
-/// Per-sandbox placement epoch (advances on every move or re-placement).
+/// Per-job placement epoch (advances on every move or re-placement).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 #[repr(transparent)]
 pub struct PlacementEpoch(pub u64);
@@ -173,19 +173,22 @@ impl BlobId {
     }
 }
 
-/// 80-bit globally unique sandbox identifier: `(shard, sequence)`.
+/// 80-bit globally unique job identifier: `(shard, sequence)`.
+///
+/// A job is the unit the control plane creates, places and terminates; a sandbox is one kind of job
+/// (see `JobKind`).
 ///
 /// Assigned by the shard log state machine's own counter on create commit
 /// (never by the API front and never from the consensus batch index). Kept
 /// across resume, move, and warden upgrade. Fits in the host bits of a
 /// private IPv6 address.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct SandboxId {
+pub struct JobId {
     pub shard: ShardId,
     pub sequence: u64,
 }
 
-impl SandboxId {
+impl JobId {
     /// Fixed wire size in bytes (`u16` shard + `u64` sequence = 10 bytes = 80 bits).
     pub const WIRE_LEN: usize = 10;
 
@@ -195,7 +198,7 @@ impl SandboxId {
         sequence: 0,
     };
 
-    /// Construct a new [`SandboxId`].
+    /// Construct a new [`JobId`].
     pub const fn new(shard: ShardId, sequence: u64) -> Self {
         Self { shard, sequence }
     }

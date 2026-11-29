@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
-    FrameHeader, HashAlgorithm, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, ReadyOutcome,
-    RefusalReason, SandboxId, SandboxLimits, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
+    FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm,
+    PlacementEpoch, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     TerminateRequest, TerminateStatus, WorkerMessage,
 };
 
@@ -107,13 +107,13 @@ fn n5_null_worker_full_protocol_lifecycle() {
         .unwrap();
 
     // Spawn item -> immediate Admitted + Ready.
-    let sid = SandboxId::new(0, 1);
+    let sid = JobId::new(0, 1);
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
             request_id: [1; 16],
-            sandbox_id: sid,
+            job_id: sid,
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
             source: SpawnSource::Manifest(BlobId::new(
@@ -122,7 +122,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
             )),
             mode: SpawnMode::Clone,
             spec_digest: [0; 32],
-            limits: SandboxLimits {
+            limits: JobLimits {
                 cpu_millis: 500,
                 memory_mib: 128,
             },
@@ -146,7 +146,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
     let term = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
-        sandbox_id: sid,
+        job_id: sid,
         epoch: PlacementEpoch(1),
         grace_ms: 1000,
     });
@@ -159,7 +159,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
     let (_, exit_rep) = read_frame(&mut conn);
     assert!(matches!(
         exit_rep,
-        WorkerMessage::ExitReport(r) if r.record.sandbox_id == sid
+        WorkerMessage::ExitReport(r) if r.record.job_id == sid
     ));
 
     // Cancel tombstones unknown (request_id, attempt).
@@ -193,13 +193,13 @@ fn n5_null_worker_full_protocol_lifecycle() {
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
             request_id: [3; 16],
-            sandbox_id: SandboxId::new(0, 2),
+            job_id: JobId::new(0, 2),
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
             source: SpawnSource::Manifest(BlobId::ZERO),
             mode: SpawnMode::Clone,
             spec_digest: [0; 32],
-            limits: SandboxLimits::default(),
+            limits: JobLimits::default(),
             deadline_unix_ms: 4_000_000_000_000,
         }],
     });
@@ -215,7 +215,7 @@ fn n5_null_worker_full_protocol_lifecycle() {
 #[test]
 #[ignore = "acceptance: G1 N5"]
 fn n5_loadgen_reports_throughput_latency_duplicates_and_losses() {
-    // Minimal mock HTTP server returning a unique sandbox_id per distinct request.
+    // Minimal mock HTTP server returning a unique job_id per distinct request.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -225,7 +225,7 @@ fn n5_loadgen_reports_throughput_latency_duplicates_and_losses() {
             let mut buf = [0u8; 2048];
             let _ = s.read(&mut buf);
             seq += 1;
-            let body = format!("sandbox_id=0:{seq}\n");
+            let body = format!("job_id=0:{seq}\n");
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()

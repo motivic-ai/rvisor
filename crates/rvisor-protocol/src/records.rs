@@ -1,23 +1,49 @@
 //! Fixed-layout, versioned log records: create/resume, placement, and exit.
 
 use crate::ids::{
-    Attempt, BlobTag, Digest, PlacementEpoch, PolicyId, RequestId, SandboxId, ShapeClassId,
-    TenantId, WorkerId,
+    Attempt, BlobTag, Digest, JobId, PlacementEpoch, PolicyId, RequestId, ShapeClassId, TenantId,
+    WorkerId,
 };
 use crate::{RECORD_VERSION, WireError, is_supported_version};
 
-/// Whether a [`SandboxCreateRequest`] creates a fresh sandbox or resumes an existing one.
+/// What a job is.
+///
+/// A job is the unit the control plane creates, places, moves, snapshots, resumes and terminates.
+/// Every kind runs as one sandbox under one warden, so the worker and the log treat all kinds alike;
+/// the kind says what the control plane does around that sandbox. Anything specific to a kind lives
+/// in the spec blob, not in the fixed records.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum JobKind {
+    /// A sandbox the user drives directly; it lives until terminated or its deadline.
+    #[default]
+    Sandbox = 0,
+}
+
+impl JobKind {
+    pub const fn from_u8(value: u8) -> Result<Self, WireError> {
+        match value {
+            0 => Ok(Self::Sandbox),
+            _ => Err(WireError::InvalidDiscriminant {
+                field: "create_record.kind",
+                value: value as u64,
+            }),
+        }
+    }
+}
+
+/// Whether a [`JobCreateRequest`] creates a fresh job or resumes an existing one.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum CreateMode {
-    /// Allocate a fresh [`SandboxId`] in the target shard.
+    /// Allocate a fresh [`JobId`] in the target shard.
     #[default]
     Create = 0,
-    /// Resume the existing [`SandboxId`] named in the record (routed to `sandbox_id.shard`).
+    /// Resume the existing [`JobId`] named in the record (routed to `job_id.shard`).
     Resume = 1,
 }
 
-/// Scheduling and reclaimability tier of a sandbox.
+/// Scheduling and reclaimability tier of a job.
 ///
 /// Stored as a full byte inside [`CreateFlags`] so additional tiers can be added later.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -30,7 +56,7 @@ pub enum JobTier {
     Spot = 1,
 }
 
-/// Behaviour requested by a [`JobTier::Spot`] sandbox on reclaim or preemption.
+/// Behaviour requested by a [`JobTier::Spot`] job on reclaim or preemption.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum PreemptionOutcome {
@@ -43,7 +69,7 @@ pub enum PreemptionOutcome {
     Terminate = 2,
 }
 
-/// Bit-packed 32-bit flags field carried in [`SandboxCreateRequest`].
+/// Bit-packed 32-bit flags field carried in [`JobCreateRequest`].
 ///
 /// Bit layout:
 /// - bit `0`: mode (`0` = [`CreateMode::Create`], `1` = [`CreateMode::Resume`])
@@ -175,12 +201,12 @@ impl AffinityHint {
     }
 }
 
-/// Fixed 192-byte (3 cache-line) request-log record for creating or resuming a sandbox.
+/// Fixed 192-byte (3 cache-line) request-log record for creating or resuming a job.
 ///
 /// Wire layout (little-endian, naturally aligned, zero implicit padding):
 /// - `0..2`: `record_version: u16`
 /// - `2..3`: `blob_tag: u8` (hash algorithm and class; both digests name index blobs)
-/// - `3..4`: reserved zero byte
+/// - `3..4`: `kind: u8` ([`JobKind`])
 /// - `4..8`: `shape_class: u32`
 /// - `8..16`: `tenant_id: u64`
 /// - `16..32`: `request_id: [u8; 16]`
@@ -192,12 +218,13 @@ impl AffinityHint {
 /// - `112..116`: `flags: u32` ([`CreateFlags`])
 /// - `116..120`: `policy_id: u32`
 /// - `120..136`: `affinity_hint: [u8; 16]` ([`AffinityHint`])
-/// - `136..146`: `sandbox_id: [u8; 10]` (zero for Create; existing target ID for Resume)
+/// - `136..146`: `job_id: [u8; 10]` (zero for Create; existing target ID for Resume)
 /// - `146..192`: `reserved: [u8; 46]` (must be zero)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct SandboxCreateRequest {
+pub struct JobCreateRequest {
     pub record_version: u16,
     pub blob_tag: BlobTag,
+    pub kind: JobKind,
     pub shape_class: ShapeClassId,
     pub tenant_id: TenantId,
     pub request_id: RequestId,
@@ -209,10 +236,10 @@ pub struct SandboxCreateRequest {
     pub flags: CreateFlags,
     pub policy_id: PolicyId,
     pub affinity_hint: AffinityHint,
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
 }
 
-impl SandboxCreateRequest {
+impl JobCreateRequest {
     /// Fixed wire size: 192 bytes (three 64-byte cache lines).
     pub const WIRE_LEN: usize = 192;
 
@@ -223,14 +250,14 @@ impl SandboxCreateRequest {
         }
         self.flags.validate()?;
         match self.flags.mode() {
-            CreateMode::Create if !self.sandbox_id.is_zero() => {
+            CreateMode::Create if !self.job_id.is_zero() => {
                 return Err(WireError::InvalidField(
-                    "sandbox_id must be zero for CreateMode::Create",
+                    "job_id must be zero for CreateMode::Create",
                 ));
             }
-            CreateMode::Resume if self.sandbox_id.is_zero() => {
+            CreateMode::Resume if self.job_id.is_zero() => {
                 return Err(WireError::InvalidField(
-                    "sandbox_id must be non-zero for CreateMode::Resume",
+                    "job_id must be non-zero for CreateMode::Resume",
                 ));
             }
             _ => {}
@@ -239,7 +266,7 @@ impl SandboxCreateRequest {
         let mut buf = [0u8; Self::WIRE_LEN];
         buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
         buf[2] = self.blob_tag.0;
-        buf[3] = 0;
+        buf[3] = self.kind as u8;
         buf[4..8].copy_from_slice(&self.shape_class.to_le_bytes());
         buf[8..16].copy_from_slice(&self.tenant_id.to_le_bytes());
         buf[16..32].copy_from_slice(&self.request_id);
@@ -251,7 +278,7 @@ impl SandboxCreateRequest {
         buf[112..116].copy_from_slice(&self.flags.0.to_le_bytes());
         buf[116..120].copy_from_slice(&self.policy_id.to_le_bytes());
         buf[120..136].copy_from_slice(&self.affinity_hint.to_le_bytes());
-        buf[136..146].copy_from_slice(&self.sandbox_id.to_le_bytes());
+        buf[136..146].copy_from_slice(&self.job_id.to_le_bytes());
         // buf[146..192] stays zeroed.
         Ok(buf)
     }
@@ -268,9 +295,7 @@ impl SandboxCreateRequest {
         if !is_supported_version(record_version) {
             return Err(WireError::UnsupportedVersion(record_version));
         }
-        if bytes[3] != 0 {
-            return Err(WireError::NonZeroReserved("create_record.pad0"));
-        }
+        let kind = JobKind::from_u8(bytes[3])?;
         if bytes[146..192].iter().any(|&b| b != 0) {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
         }
@@ -278,16 +303,16 @@ impl SandboxCreateRequest {
         let flags = CreateFlags(u32::from_le_bytes(bytes[112..116].try_into().unwrap()));
         flags.validate()?;
 
-        let sandbox_id = SandboxId::from_le_bytes(bytes[136..146].try_into().unwrap());
+        let job_id = JobId::from_le_bytes(bytes[136..146].try_into().unwrap());
         match flags.mode() {
-            CreateMode::Create if !sandbox_id.is_zero() => {
+            CreateMode::Create if !job_id.is_zero() => {
                 return Err(WireError::InvalidField(
-                    "sandbox_id must be zero for CreateMode::Create",
+                    "job_id must be zero for CreateMode::Create",
                 ));
             }
-            CreateMode::Resume if sandbox_id.is_zero() => {
+            CreateMode::Resume if job_id.is_zero() => {
                 return Err(WireError::InvalidField(
-                    "sandbox_id must be non-zero for CreateMode::Resume",
+                    "job_id must be non-zero for CreateMode::Resume",
                 ));
             }
             _ => {}
@@ -296,6 +321,7 @@ impl SandboxCreateRequest {
         Ok(Self {
             record_version,
             blob_tag: BlobTag(bytes[2]),
+            kind,
             shape_class: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             tenant_id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             request_id: bytes[16..32].try_into().unwrap(),
@@ -307,7 +333,7 @@ impl SandboxCreateRequest {
             flags,
             policy_id: u32::from_le_bytes(bytes[116..120].try_into().unwrap()),
             affinity_hint: AffinityHint::from_le_bytes(bytes[120..136].try_into().unwrap()),
-            sandbox_id,
+            job_id,
         })
     }
 }
@@ -316,7 +342,7 @@ impl SandboxCreateRequest {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum PlacementKind {
-    /// Authoritative placement of a sandbox onto a worker.
+    /// Authoritative placement of a job onto a worker.
     #[default]
     Assigned = 0,
     /// Two-phase live-move intent reserving the next placement epoch on the target worker.
@@ -327,13 +353,13 @@ pub enum PlacementKind {
 
 /// Fixed 64-byte (1 cache-line) placement record committed before pushing `spawn`.
 ///
-/// Maps `sandbox_id -> (worker_id, attempt, epoch, network_id, egress_block)` and
+/// Maps `job_id -> (worker_id, attempt, epoch, network_id, egress_block)` and
 /// routes `terminate`, `snapshot`, and edge lookups.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PlacementRecord {
     pub record_version: u16,
     pub kind: PlacementKind,
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub worker_id: WorkerId,
     pub epoch: PlacementEpoch,
     pub network_id: u64,
@@ -347,7 +373,7 @@ impl PlacementRecord {
 
     /// Construct a new `Assigned` placement record at the current record version.
     pub const fn assigned(
-        sandbox_id: SandboxId,
+        job_id: JobId,
         worker_id: WorkerId,
         attempt: Attempt,
         epoch: PlacementEpoch,
@@ -357,7 +383,7 @@ impl PlacementRecord {
         Self {
             record_version: RECORD_VERSION,
             kind: PlacementKind::Assigned,
-            sandbox_id,
+            job_id,
             worker_id,
             epoch,
             network_id,
@@ -372,10 +398,10 @@ impl PlacementRecord {
         }
         let mut buf = [0u8; Self::WIRE_LEN];
         buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
-        buf[2..4].copy_from_slice(&self.sandbox_id.shard.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.job_id.shard.to_le_bytes());
         buf[4] = self.kind as u8;
         // buf[5..8] reserved zero
-        buf[8..16].copy_from_slice(&self.sandbox_id.sequence.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.job_id.sequence.to_le_bytes());
         buf[16..24].copy_from_slice(&self.worker_id.to_le_bytes());
         buf[24..32].copy_from_slice(&self.epoch.0.to_le_bytes());
         buf[32..40].copy_from_slice(&self.network_id.to_le_bytes());
@@ -415,7 +441,7 @@ impl PlacementRecord {
         Ok(Self {
             record_version,
             kind,
-            sandbox_id: SandboxId::new(shard, sequence),
+            job_id: JobId::new(shard, sequence),
             worker_id: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
             epoch: PlacementEpoch(u64::from_le_bytes(bytes[24..32].try_into().unwrap())),
             network_id: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
@@ -425,7 +451,7 @@ impl PlacementRecord {
     }
 }
 
-/// Reason a sandbox instance ended on a worker.
+/// Reason a job ended on a worker.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum ExitReason {
@@ -434,7 +460,7 @@ pub enum ExitReason {
     Exited = 0,
     /// Guest terminated by an uncaught signal (`exit_code` holds the signal number).
     Signaled = 1,
-    /// Warden stopped because the sandbox moved to another worker (not a terminal exit).
+    /// Warden stopped because the job moved to another worker (not a terminal exit).
     Moved = 2,
     /// Killed by host/worker fence or grace-period expiration.
     Killed = 3,
@@ -444,12 +470,12 @@ pub enum ExitReason {
 
 /// Fixed 64-byte (1 cache-line) exit record committed to the shard log.
 ///
-/// Deduplicated in the shard log by [`SandboxId`] and accepted only when
-/// `(worker_id, attempt, epoch)` matches the sandbox's current placement.
+/// Deduplicated in the shard log by [`JobId`] and accepted only when
+/// `(worker_id, attempt, epoch)` matches the job's current placement.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ExitRecord {
     pub record_version: u16,
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub reason: ExitReason,
     pub worker_id: WorkerId,
     pub epoch: PlacementEpoch,
@@ -468,10 +494,10 @@ impl ExitRecord {
         }
         let mut buf = [0u8; Self::WIRE_LEN];
         buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
-        buf[2..4].copy_from_slice(&self.sandbox_id.shard.to_le_bytes());
+        buf[2..4].copy_from_slice(&self.job_id.shard.to_le_bytes());
         buf[4] = self.reason as u8;
         // buf[5..8] reserved zero
-        buf[8..16].copy_from_slice(&self.sandbox_id.sequence.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.job_id.sequence.to_le_bytes());
         buf[16..24].copy_from_slice(&self.worker_id.to_le_bytes());
         buf[24..32].copy_from_slice(&self.epoch.0.to_le_bytes());
         buf[32..36].copy_from_slice(&self.attempt.0.to_le_bytes());
@@ -512,7 +538,7 @@ impl ExitRecord {
         let sequence = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         Ok(Self {
             record_version,
-            sandbox_id: SandboxId::new(shard, sequence),
+            job_id: JobId::new(shard, sequence),
             reason,
             worker_id: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
             epoch: PlacementEpoch(u64::from_le_bytes(bytes[24..32].try_into().unwrap())),
