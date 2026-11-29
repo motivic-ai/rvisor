@@ -2190,6 +2190,13 @@ fn create_memfd(name_nul: &[u8], flags: usize, size: usize) -> Result<OwnedFd, P
 /// `mprotect(..., PROT_WRITE)` (returns `EACCES`) or cross-space code injection (B1).
 fn stub_code_memfd() -> Result<&'static OwnedFd, PlatformError> {
     static CODE_FD: OnceLock<OwnedFd> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+    if let Some(fd) = CODE_FD.get() {
+        return Ok(fd);
+    }
+    let _guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(fd) = CODE_FD.get() {
         return Ok(fd);
     }
@@ -2204,39 +2211,30 @@ fn stub_code_memfd() -> Result<&'static OwnedFd, PlatformError> {
         "stub code blob ({len} bytes) must leave room for trailing ud2 within STUB_CODE_SIZE ({STUB_CODE_SIZE})"
     );
 
+    // Populate a private buffer and write(2) it into the memfd instead of creating a
+    // temporary `MAP_SHARED | PROT_WRITE` mapping. A concurrent `fork()`/`clone()` in
+    // another thread (e.g., another stub spawn or test process) can inherit a live shared
+    // writable VMA and cause `F_ADD_SEALS(F_SEAL_WRITE)` to fail with `EBUSY` (errno 16).
+    let mut image = vec![0xccu8; STUB_CODE_SIZE as usize];
+    // SAFETY: `start..end` is immutable `.text` embedded in this binary (`len + 2 <= STUB_CODE_SIZE`).
+    unsafe {
+        core::ptr::copy_nonoverlapping(start as *const u8, image.as_mut_ptr(), len);
+    }
+    image[len] = 0x0f;
+    image[len + 1] = 0x0b; // trailing `ud2`
+
     let fd = create_memfd(
         b"rvisor-systrap-code\0",
         sys::MFD_CLOEXEC | MFD_ALLOW_SEALING,
         STUB_CODE_SIZE as usize,
     )?;
+    sys::write_all(fd.as_raw_fd(), &image).map_err(errno_to_platform_error)?;
 
-    // SAFETY: Temporarily map `fd` RW in warden, populate PIC code + `int3`/`ud2` trap fill,
-    // and unmap BEFORE applying `F_SEAL_WRITE` (required so Linux does not return `EBUSY`).
-    let ptr = unsafe {
-        sys::mmap(
-            0,
-            STUB_CODE_SIZE as usize,
-            (PROT_READ | PROT_WRITE) as usize,
-            MAP_SHARED as usize,
-            fd.as_raw_fd(),
-            0,
-        )
-    }
-    .map_err(errno_to_platform_error)?;
-
-    // SAFETY: `ptr` points to `STUB_CODE_SIZE` writable bytes; `start..end` is immutable `.text`.
-    unsafe {
-        let dst = ptr as *mut u8;
-        core::ptr::write_bytes(dst, 0xcc, STUB_CODE_SIZE as usize);
-        core::ptr::copy_nonoverlapping(start as *const u8, dst, len);
-        *dst.add(len) = 0x0f;
-        *dst.add(len + 1) = 0x0b; // trailing `ud2`
-        let _ = sys::munmap(ptr, STUB_CODE_SIZE as usize);
-    }
-
-    // Seal permanently before exposing `fd` to any stub process.
+    // Seal permanently before exposing `fd` to any stub process. Because `fd` has never
+    // been mapped `MAP_SHARED | PROT_WRITE`, `i_mmap_writable == 0` is guaranteed even
+    // under concurrent `fork()`/`clone()` in other threads.
     let seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
-    // SAFETY: `fd` is a live `MFD_ALLOW_SEALING` memfd with zero active writable mappings.
+    // SAFETY: `fd` is a live `MFD_ALLOW_SEALING` memfd with zero writable mappings.
     sys::decode_ret(unsafe {
         sys::syscall3(
             sys::SYS_FCNTL,

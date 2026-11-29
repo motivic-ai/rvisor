@@ -623,6 +623,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mio"
+version = "1.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
+dependencies = [
+ "libc",
+ "log",
+ "wasi",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "object"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -818,8 +830,10 @@ version = "0.1.0"
 dependencies = [
  "lz4_flex",
  "rotary-sha256",
+ "rustls",
  "rvisor-protocol",
  "sha2 0.11.2",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -864,6 +878,7 @@ dependencies = [
 name = "rvisor-infra-autoscaler"
 version = "0.1.0"
 dependencies = [
+ "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-scheduler",
  "rvisor-protocol",
@@ -1057,6 +1072,16 @@ name = "rvisor-ring"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rvisor-rpc"
+version = "0.1.0"
+dependencies = [
+ "mio",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
