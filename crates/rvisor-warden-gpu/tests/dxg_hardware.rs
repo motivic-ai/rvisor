@@ -2107,12 +2107,13 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         }
         .encode(&mut ctrl_buf[..NvRmControlHeader::WIRE_LEN]);
         mem.write_bytes(0x55_1800, &ctrl_buf).unwrap();
+        let ctrl_iowr = nv_iowr(nv_abi_const::NV_ESC_RM_CONTROL, ctrl_buf.len() as u32);
         assert!(
             matches!(
                 proxy.ioctl(
                     IoctlCaller::Guest,
                     ctl.guest_fd,
-                    rm_ctrl_iowr,
+                    ctrl_iowr,
                     0x55_1800,
                     ctrl_buf.len(),
                     mem.as_ref(),
@@ -2237,6 +2238,10 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
     });
 
     // Also spawn a thread issuing `_IOWR('F', NV_ESC_RM_ALLOC, 40)` for RootClient!
+    let rm_alloc_40_iowr = nv_iowr(
+        nv_abi_const::NV_ESC_RM_ALLOC,
+        NvRmAllocParams::WIRE_LEN as u32,
+    );
     let alloc_root = NvRmAllocParams {
         h_root: 0x9000,
         h_object_parent: 0x9000,
@@ -2254,7 +2259,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
             .ioctl(
                 IoctlCaller::Guest,
                 ctl.guest_fd,
-                rm_alloc_iowr,
+                rm_alloc_40_iowr,
                 0x55_3100,
                 NvRmAllocParams::WIRE_LEN,
                 m_alloc.as_ref(),
@@ -2298,7 +2303,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         .ioctl(
             IoctlCaller::Guest,
             ctl.guest_fd,
-            rm_alloc_iowr,
+            rm_alloc_40_iowr,
             0x55_3200,
             NvRmAllocParams::WIRE_LEN,
             mem.as_ref(),
@@ -2328,7 +2333,7 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
             .ioctl(
                 IoctlCaller::Guest,
                 ctl.guest_fd,
-                rm_alloc_iowr,
+                rm_alloc_40_iowr,
                 0x55_3300,
                 NvRmAllocParams::WIRE_LEN,
                 mem.as_ref(),
@@ -2544,6 +2549,183 @@ fn nvidia_proxy_wired_to_generated_driver_abi_versions() {
             &mem,
         )
         .unwrap();
+}
+
+#[test]
+fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
+    use rvisor_warden_gpu::nvidia::MigSliceAssignment;
+
+    let host_uuid = GpuUuid([0xAA; 16]);
+    let mig_uuid = GpuUuid([0xBB; 16]);
+    let foreign_uuid = GpuUuid([0xCC; 16]);
+
+    let gpu = HostGpuConfig {
+        host_minor: 0,
+        host_gpu_id: 0x0000_0100,
+        pci_domain: 0,
+        pci_bus: 1,
+        pci_slot: 0,
+        pci_function: 0,
+        pci_vendor_id: 0x10DE,
+        pci_device_id: 0x2B85,
+        model_name: "NVIDIA GeForce RTX 5090".into(),
+        driver_version: "620.70.10".into(),
+        uuid: host_uuid,
+        total_vram_bytes: 32 * 1024 * 1024 * 1024,
+        mig_slice: Some(MigSliceAssignment {
+            gi_id: 1,
+            ci_id: 0,
+            gi_cap_minor: 20,
+            ci_cap_minor: 21,
+            slice_profile: "1g.16gb".into(),
+            mig_uuid,
+            memory_bytes: 16 * 1024 * 1024 * 1024,
+        }),
+    };
+
+    let proxy = NvidiaProxy::with_driver_version_str(
+        MockNvidiaBroker::new(vec![gpu.clone()]),
+        vec![gpu.clone()],
+        CapabilityMask::DEFAULT_COMPUTE,
+        "620.70.10",
+        false,
+    )
+    .unwrap();
+    let uvm = proxy.open_uvm(2).unwrap();
+    let ctl = proxy.open_ctl(2).unwrap();
+    let mem = AtomicGuestMemory::new(0x56_0000, 16 * 1024);
+
+    // 1. `UVM_REGISTER_GPU` (0x25) with unassigned UUID -> DeviceNotAssigned.
+    let mut reg = [0u8; 40];
+    reg[0..16].copy_from_slice(foreign_uuid.as_bytes());
+    reg[24..28].copy_from_slice(&(-1i32).to_le_bytes());
+    mem.write_bytes(0x56_0000, &reg).unwrap();
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            uvm.guest_fd,
+            u64::from(nv_abi_const::UVM_REGISTER_GPU),
+            0x56_0000,
+            40,
+            &mem,
+        ),
+        Err(PassthroughError::DeviceNotAssigned(_))
+    ));
+
+    // Raw physical `host_uuid` on a MIG-assigned GPU must also be rejected.
+    reg[0..16].copy_from_slice(host_uuid.as_bytes());
+    mem.write_bytes(0x56_0000, &reg).unwrap();
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            uvm.guest_fd,
+            u64::from(nv_abi_const::UVM_REGISTER_GPU),
+            0x56_0000,
+            40,
+            &mem,
+        ),
+        Err(PassthroughError::DeviceNotAssigned(_))
+    ));
+
+    // 2. Non-negative `rmCtrlFd` (0 or 42) must fail closed so untrusted FD numbers
+    // never reach `nvidia-uvm`'s `fget(params->rmCtrlFd)` in the broker process.
+    for bad_fd in [0i32, 42i32] {
+        reg[0..16].copy_from_slice(mig_uuid.as_bytes());
+        reg[24..28].copy_from_slice(&bad_fd.to_le_bytes());
+        mem.write_bytes(0x56_0000, &reg).unwrap();
+        assert!(
+            matches!(
+                proxy.ioctl(
+                    IoctlCaller::Guest,
+                    uvm.guest_fd,
+                    u64::from(nv_abi_const::UVM_REGISTER_GPU),
+                    0x56_0000,
+                    40,
+                    &mem,
+                ),
+                Err(PassthroughError::ValidationFailed(_))
+            ),
+            "UVM_REGISTER_GPU must reject rmCtrlFd={bad_fd} fail-closed"
+        );
+    }
+
+    // Truncated `rmCtrlFd` (26 B) must also fail closed.
+    mem.write_bytes(0x56_0000, &reg[..26]).unwrap();
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            uvm.guest_fd,
+            u64::from(nv_abi_const::UVM_REGISTER_GPU),
+            0x56_0000,
+            26,
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
+
+    // 3. Assigned `mig_uuid` + `rmCtrlFd == -1` succeeds and keeps `WRITE_ONLY`
+    // (guest buffer still contains `mig_uuid`, never overwritten with `host_uuid`).
+    reg[0..16].copy_from_slice(mig_uuid.as_bytes());
+    reg[24..28].copy_from_slice(&(-1i32).to_le_bytes());
+    mem.write_bytes(0x56_0000, &reg).unwrap();
+    proxy
+        .ioctl(
+            IoctlCaller::Guest,
+            uvm.guest_fd,
+            u64::from(nv_abi_const::UVM_REGISTER_GPU),
+            0x56_0000,
+            40,
+            &mem,
+        )
+        .unwrap();
+    let mut after = [0u8; 40];
+    mem.read_bytes(0x56_0000, &mut after).unwrap();
+    assert_eq!(
+        &after[0..16],
+        mig_uuid.as_bytes(),
+        "WRITE_ONLY must not copy translated host_uuid back into guest memory"
+    );
+
+    // 4. `UVM_UNREGISTER_CHANNEL` is excluded from `is_safe_uvm_simple` (R550..R580
+    // carries untranslated `gpu_uuid`), so it fails closed on R550.
+    let proxy_550 = NvidiaProxy::with_driver_version_str(
+        MockNvidiaBroker::new(vec![gpu.clone()]),
+        vec![gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+        "550.54.15",
+        false,
+    )
+    .unwrap();
+    let uvm_550 = proxy_550.open_uvm(2).unwrap();
+    assert!(matches!(
+        proxy_550.ioctl(
+            IoctlCaller::Guest,
+            uvm_550.guest_fd,
+            u64::from(nv_abi_const::UVM_UNREGISTER_CHANNEL),
+            0x56_1000,
+            28,
+            &mem,
+        ),
+        Err(PassthroughError::IoctlDenied { .. })
+    ));
+
+    // 5. `_IOC`-encoded frontend request whose `_IOC_SIZE` exceeds `param_len`
+    // is rejected before broker dispatch.
+    let oversized_ioc = (3u64 << 30)
+        | (2048u64 << 16)
+        | (u64::from(nv_abi_const::NV_IOCTL_MAGIC) << 8)
+        | NV_ESC_CARD_INFO;
+    assert!(matches!(
+        proxy.ioctl(
+            IoctlCaller::Guest,
+            ctl.guest_fd,
+            oversized_ioc,
+            0x56_2000,
+            1024,
+            &mem,
+        ),
+        Err(PassthroughError::ValidationFailed(_))
+    ));
 }
 
 #[cfg(target_os = "linux")]

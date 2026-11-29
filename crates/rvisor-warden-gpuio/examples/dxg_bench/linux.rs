@@ -204,8 +204,9 @@ fn open_direct_dxg() -> OwnedFd {
 ///
 /// # Safety
 ///
-/// `arg` must point to a valid, properly aligned, writable parameter struct
-/// matching the Linux kernel ABI for `request`. Any nested user pointers
+/// `arg` must point to a valid, writable byte buffer whose size and layout
+/// match the Linux kernel ABI for `request` (Linux `copy_from_user` /
+/// `copy_to_user` operates on byte buffers). Any nested user pointers
 /// embedded inside `*arg` must remain valid, writable (where written by the
 /// kernel), and free of aliasing/provenance invalidation across the syscall
 /// (and across loop iterations if reused).

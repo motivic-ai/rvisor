@@ -76,7 +76,7 @@ pub const D3DKMT_ADAPTERS_MAX: usize = 64;
 pub const MAX_DXG_NESTED_BYTES: usize = MAX_IOCTL_PARAM_BYTES;
 
 /// Alignment overhead reserved inside a contiguous `[primary | nested]` arena
-/// lease (matches [`crate::broker_transport::NESTED_ARENA_ALIGN`]).
+/// lease (matches `crate::broker_transport::NESTED_ARENA_ALIGN`).
 const NESTED_ARENA_HEADER_RESERVE: usize = 64;
 
 // Allowlisted control/query/lifecycle/escape ioctls:
@@ -1660,8 +1660,8 @@ impl<B: BrokerTransport> DxgProxy<B> {
             }
             other => {
                 let (luid, child_devs) = removed_state;
+                let mut table = self.handles.write().unwrap_or_else(|e| e.into_inner());
                 if self.broker_fd() == Some(broker_fd) {
-                    let mut table = self.handles.write().unwrap_or_else(|e| e.into_inner());
                     // Increment refcount by 1 rather than overwriting with a stale
                     // `orig_rc` so concurrent opens/closes are preserved accurately.
                     table
@@ -1673,6 +1673,7 @@ impl<B: BrokerTransport> DxgProxy<B> {
                         table.devices.insert(d, req.adapter_handle);
                     }
                 }
+                drop(table);
                 Ok(other?)
             }
         }

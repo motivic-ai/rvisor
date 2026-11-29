@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use rvisor_kernel_core::{BackingId, ExtentRun, Prot};
+use rvisor_kernel_core::{ExtentRun, Prot, RegionId};
 use rvisor_warden_gpuio::{
     ARENA_SLOT_ALIGN, ArenaLease, BrokerClient, BrokerError, BrokerFd, BrokerStateSnapshot,
     TransientMappingId, WardenRole,
@@ -45,7 +45,7 @@ pub struct GpuioBrokerTransport {
     client: BrokerClient,
     local_fds: Mutex<BTreeMap<u32, OwnedFd>>,
     next_local_fd_token: AtomicU32,
-    backing_fds: RwLock<BTreeMap<BackingId, BrokerFdId>>,
+    region_fds: RwLock<BTreeMap<RegionId, BrokerFdId>>,
 }
 
 impl GpuioBrokerTransport {
@@ -71,7 +71,7 @@ impl GpuioBrokerTransport {
             client,
             local_fds: Mutex::new(BTreeMap::new()),
             next_local_fd_token: AtomicU32::new(1),
-            backing_fds: RwLock::new(BTreeMap::new()),
+            region_fds: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -169,21 +169,21 @@ impl GpuioBrokerTransport {
             .map_err(|e| map_broker_error("export_fd", e, self.arena_capacity()))
     }
 
-    /// Associates a kernel [`BackingId`] with a broker-imported descriptor for
+    /// Associates a kernel [`RegionId`] with a broker-imported descriptor for
     /// [`BrokerTransport::map_transient`].
-    pub fn register_backing_fd(&self, backing: BackingId, fd: BrokerFdId) {
-        self.backing_fds
+    pub fn register_region_fd(&self, region: RegionId, fd: BrokerFdId) {
+        self.region_fds
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(backing, fd);
+            .insert(region, fd);
     }
 
-    /// Removes a [`BackingId`] mapping registered with [`Self::register_backing_fd`].
-    pub fn unregister_backing_fd(&self, backing: BackingId) -> Option<BrokerFdId> {
-        self.backing_fds
+    /// Removes a [`RegionId`] mapping registered with [`Self::register_region_fd`].
+    pub fn unregister_region_fd(&self, region: RegionId) -> Option<BrokerFdId> {
+        self.region_fds
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&backing)
+            .remove(&region)
     }
 
     /// Allocates an exclusive, cache-line-aligned [`ArenaLease`] from the
@@ -407,19 +407,19 @@ impl GpuioBrokerTransport {
         self.alloc_arena_lease(len)
     }
 
-    fn resolve_backing_fd(&self, backing: BackingId) -> Result<BrokerFdId, PassthroughError> {
+    fn resolve_region_fd(&self, region: RegionId) -> Result<BrokerFdId, PassthroughError> {
         if let Some(&bfd) = self
-            .backing_fds
+            .region_fds
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&backing)
+            .get(&region)
         {
             return Ok(bfd);
         }
-        let raw = u32::try_from(backing.0).map_err(|_| {
+        let raw = u32::try_from(region.0).map_err(|_| {
             PassthroughError::InvalidArgument(format!(
-                "unregistered backing id {} exceeds BrokerFd u32 range",
-                backing.0
+                "unregistered region id {} exceeds BrokerFd u32 range",
+                region.0
             ))
         })?;
         Ok(BrokerFdId(raw))
@@ -522,7 +522,7 @@ impl BrokerTransport for GpuioBrokerTransport {
             ));
         }
 
-        let bfd = self.resolve_backing_fd(extent.backing)?;
+        let bfd = self.resolve_region_fd(extent.region)?;
         let info = self
             .client
             .map_transient(BrokerFd(bfd.0), extent.offset, extent.len, linux_prot)

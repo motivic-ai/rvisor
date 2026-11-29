@@ -978,6 +978,21 @@ fn extract_frontend_nr(request: u64) -> Option<u32> {
     None
 }
 
+/// Validates that any Linux `_IOC`-encoded frontend request's `_IOC_SIZE`
+/// (`(request >> 16) & 0x3FFF`) does not exceed the staged `param_len`, so
+/// `nvidia.ko` can never read or write past the broker's staged arena slice.
+fn validate_frontend_ioc_size(request: u64, param_len: usize) -> Result<(), PassthroughError> {
+    if request > 0xFF {
+        let ioc_size = ((request >> 16) & 0x3FFF) as usize;
+        if ioc_size > param_len {
+            return Err(PassthroughError::ValidationFailed(format!(
+                "frontend ioctl 0x{request:08x} _IOC_SIZE ({ioc_size}) exceeds staged param_len ({param_len})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Returns `true` ONLY for `IoctlKind::Custom` frontend escapes that
 /// `NvidiaTranslator` explicitly validates and translates. All other `Custom`
 /// frontend escapes (such as `NV_ESC_IOCTL_XFER_CMD`, `NV_ESC_RM_VID_HEAP_CONTROL`,
@@ -1080,11 +1095,13 @@ const fn is_implemented_uvm_custom(cmd: u32) -> bool {
 /// untracked UVM ranges outside `RmObjectTree`/`SnapshotGate`.
 const fn is_safe_uvm_simple(cmd: u32) -> bool {
     use crate::abi::constants as c;
+    // Note: `UVM_UNREGISTER_CHANNEL` is intentionally excluded because its
+    // R550..R580 `UvmUnregisterChannelParams` (28 B) carries an untranslated
+    // `gpu_uuid: NvUuid` field.
     matches!(
         cmd,
         c::UVM_PAGEABLE_MEM_ACCESS
             | c::UVM_VALIDATE_VA_RANGE
-            | c::UVM_UNREGISTER_CHANNEL
             | c::UVM_FREE
             | c::UVM_UNSET_PREFERRED_LOCATION
             | c::UVM_ENABLE_READ_DUPLICATION
@@ -1935,6 +1952,7 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                         request,
                         required: CapabilityMask::NONE,
                     })?;
+                    validate_frontend_ioc_size(request, param_len)?;
                     let spec = if nr == crate::abi::constants::NV_ESC_RM_CONTROL {
                         // `NV_ESC_RM_CONTROL` carries an inline `[NvRmControlHeader | payload]`
                         // parameter block (already capped at `MAX_IOCTL_PARAM_BYTES` above);
@@ -2016,6 +2034,7 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                     request,
                     required: CapabilityMask::NONE,
                 })?;
+                validate_frontend_ioc_size(request, param_len)?;
                 self.proxy.filter.check(normalized, fd.capabilities)
             }
             VirtualDeviceKind::NvidiaUvm => {
@@ -2271,6 +2290,30 @@ impl<B: BrokerTransport> IoctlTranslator for NvidiaTranslator<'_, B> {
                         return Err(PassthroughError::ValidationFailed(
                             "UVM_REGISTER_GPU param too short".into(),
                         ));
+                    }
+                    // In `UvmRegisterGpuParams` (R550..R620, 40 B), bytes `24..28`
+                    // carry `rmCtrlFd: i32`, which `nvidia-uvm` passes to `fget()`
+                    // inside the ioctl caller's FD table. Fail closed on truncated
+                    // `rmCtrlFd` fields or any non-negative `rmCtrlFd` (only `< 0`
+                    // sentinels such as `-1` are permitted until broker-side
+                    // struct-embedded FD translation is supported).
+                    if param_buf.len() > 24 && param_buf.len() < 28 {
+                        return Err(PassthroughError::ValidationFailed(
+                            "UVM_REGISTER_GPU truncated rmCtrlFd field".into(),
+                        ));
+                    }
+                    if param_buf.len() >= 28 {
+                        let rm_ctrl_fd = i32::from_le_bytes([
+                            param_buf[24],
+                            param_buf[25],
+                            param_buf[26],
+                            param_buf[27],
+                        ]);
+                        if rm_ctrl_fd >= 0 {
+                            return Err(PassthroughError::ValidationFailed(format!(
+                                "UVM_REGISTER_GPU non-negative rmCtrlFd ({rm_ctrl_fd}) denied fail-closed"
+                            )));
+                        }
                     }
                     let mut uuid_bytes = [0u8; 16];
                     uuid_bytes.copy_from_slice(&param_buf[0..16]);
