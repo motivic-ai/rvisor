@@ -1942,7 +1942,7 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
     write_region_bytes(mem.base, 0, write_ro_code);
 
     // Code block B (+0x40): corrupt RW ShmControl fields while guest executes:
-    //   rdi = shm_addr
+    //   rdi = proc_shm_addr or vcpu_shm_addr
     //   - pre-write mm_ack_seq (+0x40) = 0x0000_0003 (attempting to pre-ack next MM RPC)
     //   - write mm_ret (+0x50) = i64::MIN (0x8000_0000_0000_0000)
     //   - write rpc_ret (+0x28) = i64::MIN
@@ -1998,10 +1998,14 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
     // 2. Hostile guest corruption of RW `ShmControl` (`mm_ack_seq`, `mm_ret=i64::MIN`,
     //    `rpc_ret=i64::MIN`, `sig_exit_kind=0xdeadbeef`) must not panic, cause UB,
     //    or break subsequent MM RPCs.
-    let mut regs = X86_64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
-    regs.rdi = layout.shm_addr;
-    assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
-    assert_eq!(X86_64::syscall_nr(&regs), syscall::SYS_GETPID);
+    //    The MM fields live in the process-wide page, the rest in the vCPU thread's page:
+    //    corrupt both with the same block (the other page's offsets hit padding).
+    for base in [layout.proc_shm_addr, layout.vcpu_shm_addr] {
+        let mut regs = X86_64::init_user_regs(code_va + 0x40, stack_va + PAGE_SIZE);
+        regs.rdi = base;
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(X86_64::syscall_nr(&regs), syscall::SYS_GETPID);
+    }
 
     // Subsequent map -> protect -> unmap MUST execute cleanly on Thread 0 despite pre-written mm_ack_seq = 3!
     map_backing(
@@ -2025,7 +2029,7 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
 
     // 3. B1 regression (zero-race `mm_sleeping = 0` deadlock under pure futex mode):
     //    Thread 0 sleeps immediately in `FUTEX_WAIT` (`spin_ns = 0`, `mm_sleeping == 1`).
-    //    Hostile guest clears `shm.mm_sleeping` (`shm_addr + 0x44 = 0`) and traps cleanly.
+    //    Hostile guest clears `mm_sleeping` (`proc_shm_addr + 0x44 = 0`) and traps cleanly.
     //    The next `map` -> `protect` -> `unmap` MUST recover via timeout `FUTEX_WAKE`
     //    and succeed cleanly rather than hanging forever.
     {
@@ -2076,7 +2080,7 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
         std::thread::sleep(Duration::from_millis(10));
 
         let mut r = X86_64::init_user_regs(code_va + 0x80, stack_va + PAGE_SIZE);
-        r.rdi = lay.shm_addr;
+        r.rdi = lay.proc_shm_addr;
         assert_eq!(pf_plat.run(v, s, &mut r), Ok(Exit::Syscall));
 
         let t0 = Instant::now();
@@ -2113,7 +2117,7 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
     //    in `jmp .` MUST NOT deadlock `run()` or `destroy_address_space()`.
     //
     // Code block D (+0xc0):
-    //   rdi = shm_addr, esi = forged state (4 or 5), edx = forged sig_exit_kind, rcx = forged stub_err
+    //   rdi = vcpu_shm_addr, esi = forged state (4 or 5), edx = forged sig_exit_kind, rcx = forged stub_err
     //   mov qword ptr [rdi + 0x30], rcx    ; stub_err
     //   mov dword ptr [rdi + 0x80], edx    ; sig_exit_kind
     //   mov dword ptr [rdi + 0x00], esi    ; state
@@ -2169,7 +2173,7 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
         .expect("map stack");
 
         let mut r = X86_64::init_user_regs(code_va + 0xc0, stack_va + PAGE_SIZE);
-        r.rdi = lay.shm_addr;
+        r.rdi = lay.vcpu_shm_addr;
         r.rsi = forged_state;
         r.rdx = forged_kind;
         r.rcx = forged_err;
@@ -2204,7 +2208,7 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
     //      and kill/reap the stub in < 2s.
     //
     // Code block E (+0x100):
-    //   rdi = shm_addr
+    //   rdi = vcpu_shm_addr
     //   00..0a: c7 87 80 00 00 00 01 00 00 00  mov dword ptr [rdi + 0x80], 1  ; sig_exit_kind = EXIT_SYSCALL
     //   0a..10: c7 07 04 00 00 00              mov dword ptr [rdi], 4         ; state = STATE_STUB_EXIT
     // wait_warden (0x10):
@@ -2260,7 +2264,7 @@ fn systrap_x86_64_ro_mm_req_page_and_hostile_shm_corruption_safety() {
         .expect("map stack");
 
         let mut r = X86_64::init_user_regs(code_va + 0x100, stack_va + PAGE_SIZE);
-        r.rdi = lay.shm_addr;
+        r.rdi = lay.vcpu_shm_addr;
         assert_eq!(plat.run(v, s, &mut r), Ok(Exit::Syscall));
 
         let t0 = Instant::now();
