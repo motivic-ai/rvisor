@@ -128,16 +128,26 @@ struct Warden {
 
 impl Warden {
     fn spawn(dir: &Path, name: &str, blob_dir: &Path) -> Self {
+        Self::spawn_on(dir, name, blob_dir, None)
+    }
+
+    /// With `Some(platform)`, the warden gets `--platform <platform>` and a bogus
+    /// `RVISOR_PLATFORM`, so only the flag can pick a working backend.
+    fn spawn_on(dir: &Path, name: &str, blob_dir: &Path, platform: Option<&str>) -> Self {
         let sock = dir.join(format!("{name}.sock"));
         let stdout = dir.join(format!("{name}.out"));
-        let child = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+        match platform {
+            Some(p) => cmd.args(["--platform", p]).env("RVISOR_PLATFORM", "bogus"),
+            None => cmd.env_remove("RVISOR_PLATFORM"),
+        };
+        let child = cmd
             .arg("--control-socket")
             .arg(&sock)
             .arg("--blob-dir")
             .arg(blob_dir)
             .arg("--exit-journal")
             .arg(dir.join(format!("{name}.exit")))
-            .env_remove("RVISOR_PLATFORM")
             .stdin(Stdio::null())
             .stdout(fs::File::create(&stdout).expect("create warden stdout"))
             .stderr(Stdio::inherit())
@@ -502,7 +512,8 @@ fn warden_stop_snapshot_ends_the_sandbox_as_moved() {
 
     for (n, job, manifest) in manifests {
         let e2 = PlacementEpoch(2);
-        let mut b = Warden::spawn(&tmp.0, &format!("resume{n}"), &blob_dir);
+        // The restore follows `--platform` like a cold boot does.
+        let mut b = Warden::spawn_on(&tmp.0, &format!("resume{n}"), &blob_dir, Some("ptrace"));
         b.send(
             &manifest_start(job, e2, manifest, SpawnMode::Resume, 60_000),
             1,

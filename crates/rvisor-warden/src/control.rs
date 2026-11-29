@@ -34,8 +34,8 @@ use crate::error::{WardenError, warden_error_codes};
 use crate::fs_mount::SandboxFsConfig;
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
-    LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
-    now_unix_ms,
+    LiveSnapshotter, PlatformBackend, RunningSandbox, SandboxCompletion, ensure_host_initialized,
+    monotonic_nanos, now_unix_ms,
 };
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
@@ -173,7 +173,12 @@ where
                 }
             }
             Ok(Some(ControlCommand::StartFromManifest(req))) => {
-                match start_sandbox_from_manifest(&args.blob_dir, &req, server.lease_fence()) {
+                match start_sandbox_from_manifest(
+                    args.platform,
+                    &args.blob_dir,
+                    &req,
+                    server.lease_fence(),
+                ) {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: start from manifest failed: {err}");
@@ -439,6 +444,7 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
 }
 
 fn start_sandbox_from_manifest(
+    platform: PlatformBackend,
     blob_dir: &Path,
     req: &WardenStartFromManifest,
     fence: Option<LeaseFence>,
@@ -461,7 +467,8 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
-    let (sandbox, _info) = RunningSandbox::restore_native(&store, &req.manifest, options)?;
+    let (sandbox, _info) =
+        RunningSandbox::restore_on_backend(platform, &store, &req.manifest, options)?;
     Ok(sandbox)
 }
 

@@ -97,21 +97,19 @@ Both lists include `placeholder.rs`, a test entry on a number no Linux syscall u
 
 ## Snapshot and restore today
 
-`RunningSandbox::snapshot_live` (`crates/rvisor-warden/src/snapshot.rs`) stops the world, captures the init task's registers, FP state, restart record, signal mask, alternate signal stack and robust-list and tid pointers, and freezes its address space; the guest resumes before hashing and upload. In control mode, `Snapshot` always takes a durable Full snapshot into `--blob-dir`, whatever mode was asked for.
+`RunningSandbox::snapshot_live` (`crates/rvisor-warden/src/snapshot.rs`) stops the world, captures the init task's registers, FP state, restart record, signal mask, alternate signal stack and robust-list and tid pointers, its process's dispositions, pending signals (with siginfo), rlimits, comm, dumpable, pdeathsig and subreaper flag (`ProcessSnapshotState`, manifest version 2), and freezes its address space and every file it maps; the guest resumes before hashing and upload. `RunningSandbox::snapshot_and_end` keeps the guest stopped through the commit and kills it before it can resume. In control mode, `Snapshot` always takes a durable Full snapshot into `--blob-dir`; `Stop` and `Move` use `snapshot_and_end`, reply with the guest stopped, hold it until the worker's `Terminate` (or 5 s) and record the exit as `Moved`. The manifest's parts say `MEMORY` (no filesystem state is carried); the wire's `captured_parts` adds `FILESYSTEM`, which protocol v2 requires.
 
 It refuses, rather than lose state:
 
 - parts without `MEMORY` (`FS_ONLY`), and `GPU` in control mode;
 - more than one live task: capture freezes one address space and restore resumes one task;
+- task state the record cannot describe: child processes, a changed process group or session, a job-control stop, an exiting or killed process;
 - anything `FsSnapshotGuard` sees has changed since boot: a root other than `Empty`, the init task's fd table or fd flags, its cwd, root, umask or controlling tty, the used bytes or inodes of any TmpFs (`/`, `/tmp`, `/dev/shm`), or any TmpFs file having been mapped. It does not see a same-size overwrite in a TmpFs, status flags set on the console fds, or writes under `/run/rvisor`.
 
-Restore (`RestoreOptions::resume` / `clone_sandbox`, modes `RestoreMode::{Resume, Clone}`) brings back that one task onto a fresh empty root with the console on fds 0/1/2, lazily paging memory from the store. A clone gets a new job id, a reseeded RNG and a new sandbox epoch; over the control socket, `SpawnMode::Resume` must keep the manifest's job id and `Clone` must name a new one. Known losses, so nobody builds on them:
+Restore (`RestoreOptions::resume` / `clone_sandbox`, modes `RestoreMode::{Resume, Clone}`; in control mode on the `--platform` backend) brings back that one task, with its signal state, onto a fresh empty root with the console on fds 0/1/2, lazily paging memory from the store. A clone gets a new job id, a reseeded RNG and a new sandbox epoch; over the control socket, `SpawnMode::Resume` must keep the manifest's job id and `Clone` must name a new one. Known losses, so nobody builds on them:
 
 | issue | what is lost or wrong |
 |---|---|
-| 268 | signal handlers (`sigaction` table) are not captured |
-| 347 | clean `MAP_PRIVATE` file pages are not point-in-time |
-| 257 | `Stop`/`Move` let the guest run between capture and commit; `captured_parts` echoes the request (it claims `FILESYSTEM`) |
 | 449 | anonymous `MAP_SHARED` memory is not kept shared across address spaces |
 | 417 | a `Platform::run` return does not prove the guest stopped |
 
