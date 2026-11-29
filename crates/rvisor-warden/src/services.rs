@@ -4,14 +4,14 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rvisor_kernel_fs::MountFlags;
 use rvisor_kernel_fs::attr::AttrTree;
 use rvisor_kernel_net::addr::JobId as NetJobId;
-use rvisor_kernel_net::vfs_seam::{NetSubsystem, register_proc_net_attrs};
+use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_net::wire::nic::{NicFrameMeta as NetMeta, TxFrameSink};
 use rvisor_kernel_table::RegisteredThread;
 use rvisor_protocol::JobId;
@@ -37,28 +37,33 @@ impl NetServices {
     /// `eth0`'s addresses derive from `job_id` exactly as `Switch::register_sandbox`
     /// derives them. With `nic_socket`, connect there and receive the switch's
     /// shared-memory NIC (`SCM_RIGHTS`, sent by `SharedMemNicPort::send_to_peer`).
+    /// With no NIC, `eth0` has no routes, so off-box destinations get `ENETUNREACH`.
     pub(crate) fn attach(
         fs: &SandboxFs,
-        thread: &RegisteredThread,
+        thread: &mut RegisteredThread,
         job_id: JobId,
         nic_socket: Option<&Path>,
     ) -> Result<Self, WardenError> {
         let net = NetSubsystem::new_default(NetJobId::new(job_id.shard, job_id.sequence));
         net.register_with_vfs(fs.vfs());
-        let proc_net = mount_proc_net(&net, fs, thread)?;
+        let fs_err = |errno| WardenError::Fs {
+            context: "mount /proc/net".into(),
+            errno,
+        };
+        let proc_net = net
+            .mount_proc_net(fs.vfs(), thread, fs.fs_ctx())
+            .map_err(fs_err)?;
 
         let pump = match nic_socket {
-            None => None,
+            None => {
+                net.stack().remove_eth0_routes();
+                None
+            }
             Some(path) => {
-                let io = |context| move |source| WardenError::Io { context, source };
-                let sock =
-                    UnixStream::connect(path).map_err(io("failed to connect --nic-socket"))?;
-                sock.set_read_timeout(Some(NIC_HANDSHAKE_TIMEOUT))
-                    .and_then(|()| sock.set_write_timeout(Some(NIC_HANDSHAKE_TIMEOUT)))
-                    .map_err(io("failed to set --nic-socket timeout"))?;
-                let handle = WardenShmNicHandle::attach_from_peer_default(&sock).map_err(shm)?;
+                let handle = thread.while_offline(|| receive_nic(path))?;
                 let driver = Arc::new(NetNicDriver {
                     net: Arc::clone(&net),
+                    closed: AtomicBool::new(false),
                 });
                 let pump = WardenShmNicPump::spawn(handle, driver, WardenNicPumpConfig::default())
                     .map_err(shm)?;
@@ -90,39 +95,14 @@ impl NetServices {
     }
 }
 
-/// `/proc/net` and `/proc/sys/net` over the mountpoints `fs_mount` leaves in `/proc`.
-fn mount_proc_net(
-    net: &Arc<NetSubsystem>,
-    fs: &SandboxFs,
-    thread: &RegisteredThread,
-) -> Result<(AttrTree, AttrTree), WardenError> {
-    let vfs = fs.vfs();
-    let fs_err = |context: &'static str| {
-        move |errno| WardenError::Fs {
-            context: context.into(),
-            errno,
-        }
-    };
-    let tree = |name| {
-        AttrTree::new(
-            Arc::clone(vfs.quiescence()),
-            thread,
-            name,
-            Arc::clone(vfs.attr_store()),
-        )
-    };
-    let proc_net = tree("proc_net").map_err(fs_err("create /proc/net"))?;
-    let proc_sys_net = tree("proc_sys_net").map_err(fs_err("create /proc/sys/net"))?;
-    register_proc_net_attrs(net, thread, &proc_net, &proc_sys_net)
-        .map_err(fs_err("populate /proc/net"))?;
-    for (path, t) in [
-        (&b"/proc/net"[..], &proc_net),
-        (b"/proc/sys/net", &proc_sys_net),
-    ] {
-        vfs.mount_at(thread, fs.fs_ctx(), path, t.filesystem(), MountFlags::EMPTY)
-            .map_err(fs_err("mount /proc/net"))?;
-    }
-    Ok((proc_net, proc_sys_net))
+/// Connect to `path` and receive the switch's shared-memory NIC over it.
+fn receive_nic(path: &Path) -> Result<WardenShmNicHandle, WardenError> {
+    let io = |context| move |source| WardenError::Io { context, source };
+    let sock = UnixStream::connect(path).map_err(io("failed to connect --nic-socket"))?;
+    sock.set_read_timeout(Some(NIC_HANDSHAKE_TIMEOUT))
+        .and_then(|()| sock.set_write_timeout(Some(NIC_HANDSHAKE_TIMEOUT)))
+        .map_err(io("failed to set --nic-socket timeout"))?;
+    WardenShmNicHandle::attach_from_peer_default(&sock).map_err(shm)
 }
 
 fn shm(e: ShmNicError) -> WardenError {
@@ -133,6 +113,7 @@ fn shm(e: ShmNicError) -> WardenError {
 /// stack's TX queue. Timers run on [`TimerThread`], so the pump's TX thread only wakes for TX.
 struct NetNicDriver {
     net: Arc<NetSubsystem>,
+    closed: AtomicBool,
 }
 
 type RingEmit<'a> = dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError> + 'a;
@@ -140,6 +121,7 @@ type RingEmit<'a> = dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError> + 'a;
 struct RingSink<'a> {
     emit: &'a mut RingEmit<'a>,
     scratch: Vec<u8>,
+    closed: &'a AtomicBool,
 }
 
 impl TxFrameSink for RingSink<'_> {
@@ -152,7 +134,17 @@ impl TxFrameSink for RingSink<'_> {
         self.scratch.resize(len, 0);
         writer(&mut self.scratch);
         let meta = RingMeta::new(meta.flags, meta.gso_mss, meta.payload_len);
-        (self.emit)(meta, &self.scratch).is_ok()
+        match (self.emit)(meta, &self.scratch) {
+            Ok(()) => true,
+            Err(e) => {
+                if e.is_closed() && !self.closed.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "rvisor-warden: the switch closed eth0's NIC rings; eth0 sends nothing from now on"
+                    );
+                }
+                false
+            }
+        }
     }
 }
 
@@ -172,6 +164,7 @@ impl WardenNicDriver for NetNicDriver {
         let mut sink = RingSink {
             emit,
             scratch: Vec::new(),
+            closed: &self.closed,
         };
         self.net.drain_nic_tx(&mut sink)
     }

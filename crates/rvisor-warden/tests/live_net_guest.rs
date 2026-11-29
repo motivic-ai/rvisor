@@ -96,6 +96,8 @@ use std::ffi::{CStr, c_int, c_void};
 const AF_INET: c_int = 2;
 const AF_INET6: c_int = 10;
 const SOCK_STREAM: c_int = 1;
+const SOCK_DGRAM: c_int = 2;
+const ENETUNREACH: c_int = 101;
 const SOCK_NONBLOCK: c_int = 0o4000;
 const SOL_SOCKET: c_int = 1;
 const SO_ERROR: c_int = 4;
@@ -136,6 +138,7 @@ unsafe extern "C" {
     fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int;
     fn listen(fd: c_int, backlog: c_int) -> c_int;
     fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int;
+    fn sendto(fd: c_int, buf: *const c_void, n: usize, flags: c_int, addr: *const c_void, len: u32) -> isize;
     fn accept4(fd: c_int, addr: *mut c_void, len: *mut u32, flags: c_int) -> c_int;
     fn getsockname(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int;
     fn getsockopt(fd: c_int, level: c_int, name: c_int, val: *mut c_void, len: *mut u32) -> c_int;
@@ -281,6 +284,21 @@ fn eth0(peer: &str, port: &str, local: &str) -> c_int {
     0
 }
 
+/// With no NIC, an off-box TCP connect and UDP send fail at once with `ENETUNREACH`.
+fn unreachable() -> c_int {
+    let addr = SockAddrIn { family: AF_INET as u16, port: 80u16.to_be(), addr: [10, 1, 2, 3], zero: [0; 8] };
+    let p = (&raw const addr).cast::<c_void>();
+    let t = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+    if t < 3 || unsafe { connect(t, p, 16) } == 0 || errno() != ENETUNREACH {
+        return 60;
+    }
+    let u = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
+    if u < 3 || unsafe { sendto(u, b"x".as_ptr().cast(), 1, 0, p, 16) } >= 0 || errno() != ENETUNREACH {
+        return 61;
+    }
+    0
+}
+
 /// Keep an fd a snapshot cannot capture open, print `ready`, then idle for up to 10 s.
 fn hold(what: &str) -> c_int {
     match what {
@@ -313,6 +331,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
         .collect();
     let code = match args.get(1..) {
         Some(["loopback"]) => loopback(),
+        Some(["unreachable"]) => unreachable(),
         Some(["eth0", peer, port, local]) => eth0(peer, port, local),
         Some(["hold", what]) => hold(what),
         _ => 2,
@@ -406,6 +425,16 @@ fn warden_runs_guest_tcp_over_in_sandbox_loopback() {
     let elf = write_guest(&tmp.0);
     for platform in PLATFORMS {
         let mut warden = spawn_warden(platform, &elf, &[], &["loopback".into()]);
+        assert_pass(platform, &warden.wait_output(GUEST_TIMEOUT));
+    }
+}
+
+#[test]
+fn warden_without_a_nic_refuses_off_box_destinations() {
+    let tmp = TempDir::new("rvisor-warden-net-unreach");
+    let elf = write_guest(&tmp.0);
+    for platform in PLATFORMS {
+        let mut warden = spawn_warden(platform, &elf, &[], &["unreachable".into()]);
         assert_pass(platform, &warden.wait_output(GUEST_TIMEOUT));
     }
 }

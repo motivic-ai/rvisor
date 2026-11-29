@@ -153,8 +153,10 @@ where
                     let val = take_path_value("--image", iter.next())?;
                     set_once(&mut image, "--image", val)?;
                 "--job-id" => {
-                    let val = take_path_value("--job-id", iter.next())?;
-                    set_once(&mut job_id, "--job-id", val)?;
+                    let Some(val) = iter.next() else {
+                        return Err("`--job-id` requires a <shard>:<seq> value".into());
+                    };
+                    set_once(&mut job_id, "--job-id", PathBuf::from(val))?;
                     continue;
                 }
                 "--nic-socket" => {

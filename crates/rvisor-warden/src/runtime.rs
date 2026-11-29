@@ -836,7 +836,7 @@ impl RunningSandbox {
         tasks: Arc<TaskTables>,
         mm: Arc<MmManager<P>>,
         fs: SandboxFs,
-        setup_thread: RegisteredThread,
+        mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
         thread_group: Handle<ThreadGroup>,
@@ -852,8 +852,9 @@ impl RunningSandbox {
         let net = match mm
             .platform_space(as_handle)
             .map_err(WardenError::Mm)
-            .and_then(|_| NetServices::attach(&fs, &setup_thread, job_id, nic_socket.as_deref()))
-        {
+            .and_then(|_| {
+                NetServices::attach(&fs, &mut setup_thread, job_id, nic_socket.as_deref())
+            }) {
             Ok(net) => net,
             Err(err) => {
                 teardown_task_and_mm(
@@ -962,7 +963,7 @@ impl RunningSandbox {
                         Err(err) => {
                             runner_exited.store(true, Ordering::Release);
                             drop(kernel);
-                            net.shutdown();
+                            thread.while_offline(|| net.shutdown());
                             teardown_task_and_mm(
                                 &runner_tasks,
                                 mm.as_ref(),
@@ -1005,7 +1006,7 @@ impl RunningSandbox {
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
                     join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
-                    net.shutdown();
+                    thread.while_offline(|| net.shutdown());
 
                     let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
                     let stats = result.is_ok().then(|| kernel.stats());
