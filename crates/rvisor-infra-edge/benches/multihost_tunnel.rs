@@ -34,7 +34,8 @@ use rvisor_infra_edge::port_blocks::{
     AllocatorPortBlockLookup, PoolConfig, PoolId, PortBlockAllocator,
 };
 use rvisor_infra_edge::router::{
-    EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LookupResult, SandboxLocation,
+    DEFAULT_TUNNEL_RX_BATCH, DEFAULT_TUNNEL_RX_THREADS, EdgeRouter, EdgeRouterConfig, EdgeUdpNode,
+    InMemoryDirectory, LookupResult, SandboxLocation,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::NicFrameMeta;
@@ -341,7 +342,12 @@ fn serve_switch(listener: TcpListener) -> Res<()> {
     thread::scope(|s| {
         let stop = &stop;
         let switch = &switch;
-        s.spawn(move || switch.run_until(stop, Duration::ZERO));
+        // Busy poll, as `run_until(stop, Duration::ZERO)` did when these numbers were recorded.
+        s.spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                switch.poll_once();
+            }
+        });
         s.spawn(move || guest_loop(guest_nic, port_base, guest_rx, stop));
         s.spawn(|| udp_echo_loop(&udp_echo, stop));
         s.spawn(|| tcp_loop(&tcp, stop));
@@ -670,11 +676,22 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
         .ctx("allocate block")?;
     let lookup = Arc::new(AllocatorPortBlockLookup(Arc::new(RwLock::new(alloc))));
     let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+    let tunnel_rx_batch = env_num(
+        "RVISOR_EDGE_TUNNEL_RX_BATCH",
+        DEFAULT_TUNNEL_RX_BATCH as u64,
+    )? as usize;
+    let tunnel_rx_threads = env_num(
+        "RVISOR_EDGE_TUNNEL_RX_THREADS",
+        DEFAULT_TUNNEL_RX_THREADS as u64,
+    )? as usize;
+    println!("edge tunnel_rx_batch={tunnel_rx_batch} tunnel_rx_threads={tunnel_rx_threads}");
     let router = EdgeRouter::new(
         EdgeRouterConfig {
             local_region_id: REGION,
             shared_egress_ips: HashSet::from([SHARED_IP]),
             intra_region_key: Some(INTRA_KEY),
+            tunnel_rx_batch,
+            tunnel_rx_threads,
             ..EdgeRouterConfig::default()
         },
         dir.clone(),

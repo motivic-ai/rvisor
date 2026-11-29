@@ -10,9 +10,11 @@
 pub mod build;
 pub mod dockerfile;
 pub mod error;
+pub mod executor;
 pub mod format;
 pub mod ingest;
 pub mod json;
+pub mod overlay;
 pub mod reader;
 pub mod registry;
 pub mod spec;
@@ -29,6 +31,11 @@ pub use dockerfile::{
     Stage, StageBase, expand_vars, expand_word,
 };
 pub use error::ImageError;
+pub use executor::{
+    BaseImageResolver, DefaultBaseImageResolver, ExecutedStepRecord, ImageBuildExecutor,
+    ImageBuildResult, RejectRunStepRunner, ResolvedBaseImage, RunStepContext, RunStepOutput,
+    StepRunner,
+};
 pub use format::{
     DIRENT_RECORD_LEN, EXTENT_RECORD_LEN, IMAGE_HEADER_LEN, IMAGE_MAGIC, IMAGE_VERSION,
     INODE_RECORD_LEN, ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId,
@@ -36,7 +43,11 @@ pub use format::{
 };
 pub use ingest::{
     DEFAULT_SMALL_FILE_THRESHOLD, IngestOptions, IngestResult, IngestStats, ingest_dir,
-    ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_single_binary,
+    ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_rootfs_tar, ingest_single_binary,
+};
+pub use overlay::{
+    ImageOverlay, OverlayCommitResult, OverlayExtentPatch, OverlayMetadataPatch, OverlayNodeMeta,
+    OverlayPatchData, apply_overlay_to_image,
 };
 pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
 pub use registry::{
