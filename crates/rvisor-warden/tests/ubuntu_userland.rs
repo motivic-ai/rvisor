@@ -6,9 +6,11 @@
 //! prints what the same script prints in `docker run ubuntu:24.04`
 //! (`ubuntu/expected.txt`, checked against docker by the second test).
 //!
-//! The root is `RVISOR_UBUNTU_ROOTFS`, else devex's `cargo xtask fixtures --ubuntu`
-//! tree (`RVISOR_UBUNTU_FIXTURE_DIR`), else `IMAGE` exported once with docker into
-//! `target/fixtures/`. Without any of them the tests print `SKIP` and pass.
+//! The root is `RVISOR_UBUNTU_ROOTFS` (an export of `IMAGE`), else `IMAGE` exported
+//! once with docker into `target/fixtures/`. Without either the tests print `SKIP`
+//! and pass. Devex's `cargo xtask fixtures --ubuntu` tree is Canonical's
+//! `ubuntu-base` tarball, a different image (apt 2.8.3, no `/etc/mtab`, setuid
+//! bits dropped by the unprivileged unpack), so `expected.txt` does not describe it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -99,9 +101,6 @@ fn ubuntu_root() -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os("RVISOR_UBUNTU_ROOTFS") {
             return Some(PathBuf::from(dir));
         }
-        if let Some(dir) = std::env::var_os("RVISOR_UBUNTU_FIXTURE_DIR") {
-            return Some(PathBuf::from(dir).join("ubuntu-rootfs"));
-        }
         let digest = &IMAGE[IMAGE.len() - 64..][..12];
         let dest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/fixtures")
@@ -111,7 +110,7 @@ fn ubuntu_root() -> Option<PathBuf> {
         }
         if !docker_usable() {
             eprintln!(
-                "SKIP: no Ubuntu root: set RVISOR_UBUNTU_ROOTFS, run `cargo xtask fixtures --ubuntu`, or make docker usable"
+                "SKIP: no Ubuntu root: set RVISOR_UBUNTU_ROOTFS to an export of {IMAGE} or make docker usable"
             );
             return None;
         }
