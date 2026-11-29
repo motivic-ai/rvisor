@@ -2615,26 +2615,49 @@ fn handle_worker_connection(
                 }
             })
     };
-    if let Ok(session) = session {
-        while !shared.is_shutdown() {
-            let Ok(Some((frame_hdr, msg))) = read_worker_frame_polling(&mut stream, &shared.stop)
-            else {
-                break;
-            };
-            let corr = frame_hdr.correlation_id;
-            if let WorkerMessage::LeaseRenewRequest(req) = msg {
-                handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
-            } else if tx.send((corr, msg)).is_err() {
-                break;
-            }
+    let session = session.ok();
+    while session.is_some() && !shared.is_shutdown() {
+        let Ok(Some((frame_hdr, msg))) = read_worker_frame_polling(&mut stream, &shared.stop)
+        else {
+            break;
+        };
+        let corr = frame_hdr.correlation_id;
+        if let WorkerMessage::LeaseRenewRequest(req) = msg {
+            handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
+        } else if tx.send((corr, msg)).is_err() {
+            break;
         }
-        drop(tx);
-        let _ = session.join();
     }
 
+    // Stop placing on this session before its queued frames drain; their RPC waiters fail after.
+    let removed = retire_worker_session(&shared, worker_id, lease_term);
     outbound.shutdown();
+    drop(tx);
+    if let Some(session) = session {
+        let _ = session.join();
+    }
     let _ = writer_handle.join();
-    cleanup_worker_disconnect(&shared, worker_id, lease_term);
+    cleanup_worker_disconnect(&shared, worker_id, lease_term, removed);
+}
+
+/// Removes `(worker_id, lease_term)` from the worker set if it is still the current session.
+fn retire_worker_session(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+) -> bool {
+    let mut state = shared.lock_state();
+    if state
+        .workers
+        .get(&worker_id)
+        .is_some_and(|w| w.lease_term == lease_term)
+    {
+        state.workers.remove(&worker_id);
+        state.worker_table.remove(worker_id);
+        true
+    } else {
+        false
+    }
 }
 
 fn handle_worker_message(
@@ -2684,10 +2707,10 @@ fn handle_lease_renew_request(
     correlation_id: u64,
     req: LeaseRenewRequest,
 ) {
-    let now = Instant::now();
-    let expires_at = now.checked_add(Duration::from_millis(shared.lease_duration_ms));
     let renewed = {
         let mut state = shared.lock_state();
+        let now = Instant::now();
+        let expires_at = now.checked_add(Duration::from_millis(shared.lease_duration_ms));
         let worker = state.workers.get_mut(&worker_id).filter(|w| {
             req.worker_id == worker_id
                 && req.current_lease_term == lease_term
@@ -2728,26 +2751,17 @@ fn handle_lease_renew_request(
     }
 }
 
-fn cleanup_worker_disconnect(shared: &SchedulerShared, worker_id: WorkerId, lease_term: LeaseTerm) {
-    let (removed, rpcs) = {
-        let mut state = shared.lock_state();
-        // Always fail pending RPCs bound to THIS `(worker_id, lease_term)` session,
-        // even if a newer re-join has already superseded `state.workers[worker_id]`.
-        let rpcs = state.drain_rpcs_for_session(worker_id, lease_term);
-        let removed = if state
-            .workers
-            .get(&worker_id)
-            .is_some_and(|w| w.lease_term == lease_term)
-        {
-            state.workers.remove(&worker_id);
-            state.worker_table.remove(worker_id);
-            true
-        } else {
-            false
-        };
-        (removed, rpcs)
-    };
-
+fn cleanup_worker_disconnect(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+    removed: bool,
+) {
+    // Always fail pending RPCs bound to THIS `(worker_id, lease_term)` session,
+    // even if a newer re-join has already superseded `state.workers[worker_id]`.
+    let rpcs = shared
+        .lock_state()
+        .drain_rpcs_for_session(worker_id, lease_term);
     rpcs.notify_all();
 
     if removed && !shared.is_shutdown() {

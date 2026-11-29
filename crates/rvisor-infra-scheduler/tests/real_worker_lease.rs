@@ -13,6 +13,7 @@ use std::fs::{self, File};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,8 +25,11 @@ use rvisor_protocol::{
     JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome, RECORD_VERSION,
 };
 
-const LEASE_MS: u64 = 2_000;
-const MARGIN_MS: u64 = 500;
+const LEASE_MS: u64 = 6_000;
+const MARGIN_MS: u64 = 1_500;
+
+/// The two stacks run one at a time so their spinning guests do not slow each other's renewals.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 const FIXTURE_SUBDIR: &str = if cfg!(target_arch = "aarch64") {
     "aarch64-linux-musl"
@@ -308,6 +312,7 @@ fn wait_for_addr_file(path: &Path) -> SocketAddr {
 
 #[test]
 fn real_worker_keeps_its_lease_across_several_periods() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut stack) = Stack::start("renew") else {
         return;
     };
@@ -330,11 +335,12 @@ fn real_worker_keeps_its_lease_across_several_periods() {
 
 #[test]
 fn real_worker_fences_on_time_when_the_scheduler_stops_answering() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut stack) = Stack::start("fence") else {
         return;
     };
     let job = stack.create_running(1);
-    thread::sleep(Duration::from_millis(2 * LEASE_MS));
+    thread::sleep(Duration::from_millis(LEASE_MS));
     stack.assert_running(job, "sandbox before the partition");
     let wardens = stack.live_wardens();
     assert!(!wardens.is_empty(), "no warden to watch");
@@ -342,7 +348,7 @@ fn real_worker_fences_on_time_when_the_scheduler_stops_answering() {
     stack.sched.signal("-STOP");
     let stopped = Instant::now();
     // The worker's last grant was sent before `stopped`, so it fences by `stopped + LEASE - MARGIN`.
-    let deadline = stopped + Duration::from_millis(LEASE_MS - MARGIN_MS + 2_000);
+    let deadline = stopped + Duration::from_millis(LEASE_MS - MARGIN_MS + 1_000);
     while wardens.iter().any(|&pid| is_alive(pid)) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
