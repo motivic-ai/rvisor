@@ -16,6 +16,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -555,6 +556,41 @@ fn build_x86_64_fixtures_with_targets(
     ))
 }
 
+fn fixture_is_up_to_date(src: &Path, dst: &Path) -> bool {
+    let Ok(dst_meta) = fs::metadata(dst) else {
+        return false;
+    };
+    if !dst_meta.is_file() || dst_meta.len() == 0 {
+        return false;
+    }
+    let Ok(dst_mtime) = dst_meta.modified() else {
+        return false;
+    };
+    let Ok(src_mtime) = fs::metadata(src).and_then(|m| m.modified()) else {
+        return false;
+    };
+    if dst_mtime < src_mtime {
+        return false;
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Ok(exe_mtime) = fs::metadata(exe).and_then(|m| m.modified())
+        && dst_mtime < exe_mtime
+    {
+        return false;
+    }
+    true
+}
+
+fn unique_tmp_path(dst: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("fixture");
+    dst.with_file_name(format!(".{name}.tmp-{}-{n}", std::process::id()))
+}
+
 fn compile_musl_fixture_in_docker(
     root: &Path,
     target: &str,
@@ -562,6 +598,20 @@ fn compile_musl_fixture_in_docker(
     src_rel: &str,
     bin_name: &str,
 ) -> Result<(), String> {
+    let src = root.join(src_rel);
+    let dst = root
+        .join("target")
+        .join("fixtures")
+        .join(out_subdir)
+        .join(bin_name);
+    if fixture_is_up_to_date(&src, &dst) {
+        return Ok(());
+    }
+    let tmp_host = unique_tmp_path(&dst);
+    let tmp_name = tmp_host
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid temp fixture filename".to_owned())?;
     let mut docker = Command::new("docker");
     docker.current_dir(root).args([
         "run",
@@ -585,13 +635,25 @@ fn compile_musl_fixture_in_docker(
         "relocation-model=static",
         "-O",
         "-o",
-        &format!("/work/target/fixtures/{out_subdir}/{bin_name}"),
+        &format!("/work/target/fixtures/{out_subdir}/{tmp_name}"),
         src_rel,
     ]);
-    run_checked(
+    let res = run_checked(
         &mut docker,
         &format!("docker build fixture {target}/{bin_name}"),
-    )
+    );
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_host);
+        return res;
+    }
+    fs::rename(&tmp_host, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp_host);
+        format!(
+            "failed to atomically rename {} -> {}: {e}",
+            tmp_host.display(),
+            dst.display()
+        )
+    })
 }
 
 fn compile_musl_fixture(
@@ -601,6 +663,10 @@ fn compile_musl_fixture(
     dst: &Path,
 ) -> Result<(), String> {
     let src = root.join(src_rel);
+    if fixture_is_up_to_date(&src, dst) {
+        return Ok(());
+    }
+    let tmp = unique_tmp_path(dst);
     let mut cmd = Command::new("rustc");
     cmd.current_dir(root).args([
         "--edition=2024",
@@ -615,12 +681,24 @@ fn compile_musl_fixture(
         "-O",
         "-o",
     ]);
-    cmd.arg(dst).arg(&src);
+    cmd.arg(&tmp).arg(&src);
     let label = dst
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("fixture");
-    run_checked(&mut cmd, &format!("build fixture {target}/{label}"))
+    let res = run_checked(&mut cmd, &format!("build fixture {target}/{label}"));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return res;
+    }
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "failed to atomically rename {} -> {}: {e}",
+            tmp.display(),
+            dst.display()
+        )
+    })
 }
 
 fn installed_rust_targets() -> Vec<String> {
@@ -668,8 +746,11 @@ fn ensure_dev_image(root: &Path, force_rebuild: bool) -> Result<(), String> {
     run_checked(&mut build, "docker build dev container")
 }
 
-/// Verify repo rule 5 (`#![forbid(unsafe_code)]` outside allowlist) and Rule H1
-/// (no kernel crate `abi..sys` depends on `rvisor-kernel-platform`).
+/// Verify repository policies:
+/// - Rule 1 & Rule H1: strict kernel tier DAG (`abi..sys`) and no dep on `rvisor-kernel-platform`
+/// - Rule 4: `#![forbid(unsafe_code)]` across every crate root outside the allowlist
+/// - Rule 5: dependencies in crate manifests reference `[workspace.dependencies]` via `workspace = true`
+/// - Toolchain consistency: `docker/dev.Dockerfile` matches `rust-toolchain.toml` when present
 fn verify_repo_policies(root: &Path) -> Result<(), String> {
     let crates_dir = root.join("crates");
     let mut entries: Vec<PathBuf> = fs::read_dir(&crates_dir)
@@ -684,34 +765,253 @@ fn verify_repo_policies(root: &Path) -> Result<(), String> {
             continue;
         };
 
-        // Rule 4: check `#![forbid(unsafe_code)]` in every root source file outside allowlist.
+        // Rule 4: check `#![forbid(unsafe_code)]` in every crate root outside allowlist.
         if !UNSAFE_ALLOWLIST.contains(&name) {
-            for rel in ["src/lib.rs", "src/main.rs", "build.rs"] {
-                let path = crate_dir.join(rel);
-                if path.is_file() {
-                    let text = fs::read_to_string(&path)
-                        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-                    if !has_forbid_unsafe_attr(&text) {
-                        return Err(format!(
-                            "repo rule 4 violation: {} must contain `#![forbid(unsafe_code)]`",
-                            path.display()
-                        ));
-                    }
+            for path in collect_crate_roots(&crate_dir)? {
+                let text = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                if !has_forbid_unsafe_attr(&text) {
+                    return Err(format!(
+                        "repo rule 4 violation: {} must contain `#![forbid(unsafe_code)]`",
+                        path.display()
+                    ));
                 }
             }
         }
 
-        // Rule 1 & Rule H1: kernel crates abi..sys must follow strict top-down DAG order
-        // and must never depend on rvisor-kernel-platform.
-        if let Some(pos) = KERNEL_H1_CRATES.iter().position(|&k| k == name) {
-            let cargo_toml = crate_dir.join("Cargo.toml");
+        let cargo_toml = crate_dir.join("Cargo.toml");
+        if cargo_toml.is_file() {
             let text = fs::read_to_string(&cargo_toml)
                 .map_err(|e| format!("failed to read {}: {e}", cargo_toml.display()))?;
-            check_kernel_dag_toml(&cargo_toml, pos, &text)?;
+
+            // Rule 5: crate dependencies must be declared via `[workspace.dependencies]`.
+            check_workspace_deps_toml(&cargo_toml, &text)?;
+
+            // Rule 1 & Rule H1: kernel crates abi..sys must follow strict top-down DAG order
+            // and must never depend on rvisor-kernel-platform.
+            if let Some(pos) = KERNEL_H1_CRATES.iter().position(|&k| k == name) {
+                check_kernel_dag_toml(&cargo_toml, pos, &text)?;
+            }
         }
     }
 
+    verify_toolchain_alignment(root)?;
+
     Ok(())
+}
+
+/// Collect every Rust crate root file inside `crate_dir`:
+/// `src/lib.rs`, `src/main.rs`, `build.rs`, and top-level `*.rs` files under
+/// `src/bin/`, `tests/`, `benches/`, and `examples/`.
+fn collect_crate_roots(crate_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut roots = Vec::new();
+    for rel in ["src/lib.rs", "src/main.rs", "build.rs"] {
+        let path = crate_dir.join(rel);
+        if path.is_file() {
+            roots.push(path);
+        }
+    }
+    for subdir in ["src/bin", "tests", "benches", "examples"] {
+        let dir = crate_dir.join(subdir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs"))
+            .collect();
+        files.sort();
+        roots.extend(files);
+    }
+    Ok(roots)
+}
+
+fn verify_toolchain_alignment(root: &Path) -> Result<(), String> {
+    let toolchain_toml = root.join("rust-toolchain.toml");
+    let dockerfile = root.join(DEV_DOCKERFILE);
+    if !toolchain_toml.is_file() || !dockerfile.is_file() {
+        return Ok(());
+    }
+    let tc_text = fs::read_to_string(&toolchain_toml)
+        .map_err(|e| format!("failed to read {}: {e}", toolchain_toml.display()))?;
+    let df_text = fs::read_to_string(&dockerfile)
+        .map_err(|e| format!("failed to read {}: {e}", dockerfile.display()))?;
+    check_toolchain_dockerfile_match(&tc_text, &df_text)
+}
+
+fn check_toolchain_dockerfile_match(toolchain_toml: &str, dockerfile: &str) -> Result<(), String> {
+    let channel = toolchain_toml.lines().find_map(|raw| {
+        let line = strip_toml_comment(raw).trim();
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == "channel").then(|| unquote_toml_str(v).to_owned())
+    });
+    let Some(channel) = channel else {
+        return Err("rust-toolchain.toml is missing `channel = \"...\"`".into());
+    };
+    let expected_prefix = format!("FROM rust:{channel}-");
+    let exact_match = format!("FROM rust:{channel}");
+    let matched = dockerfile.lines().any(|raw| {
+        let line = raw.trim();
+        line.starts_with(&expected_prefix) || line == exact_match
+    });
+    if !matched {
+        return Err(format!(
+            "toolchain drift: {DEV_DOCKERFILE} `FROM rust:...` does not match rust-toolchain.toml channel `{channel}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Rule 5: ensure every dependency in a workspace crate's `Cargo.toml` references
+/// `[workspace.dependencies]` (`workspace = true`) rather than specifying an inline
+/// `version`, `git`, or `path`.
+fn check_workspace_deps_toml(cargo_toml: &Path, text: &str) -> Result<(), String> {
+    let mut section = DepSection::None;
+    let mut bracket_depth: i32 = 0;
+
+    for raw in text.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if bracket_depth == 0 && line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with("[[") {
+                section = DepSection::None;
+                continue;
+            }
+            let header = &line[1..line.len() - 1];
+            section = classify_any_dep_header(header);
+            continue;
+        }
+
+        if section != DepSection::None
+            && bracket_depth == 0
+            && let Some((lhs, rhs)) = line.split_once('=')
+        {
+            let key_parts = split_toml_path(lhs);
+            let rhs_trim = rhs.trim();
+            match section {
+                DepSection::DepTable => {
+                    if let Some(dep_key) = key_parts.first() {
+                        // Direct string version: `foo = "1.0"`
+                        if rhs_trim.starts_with('"') || rhs_trim.starts_with('\'') {
+                            if key_parts.len() == 1
+                                || matches!(
+                                    key_parts.get(1).map(String::as_str),
+                                    Some("version" | "git" | "path")
+                                )
+                            {
+                                return Err(format!(
+                                    "repo rule 5 violation: {} declares `{dep_key}` inline instead of `{{ workspace = true }}`",
+                                    cargo_toml.display()
+                                ));
+                            }
+                        } else if rhs_trim.starts_with('{') {
+                            let has_ws = inline_table_has_workspace_true(rhs_trim);
+                            if !has_ws {
+                                return Err(format!(
+                                    "repo rule 5 violation: {} declares `{dep_key}` without `workspace = true`",
+                                    cargo_toml.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+                DepSection::DepSubtable => {
+                    if matches!(
+                        key_parts.as_slice(),
+                        [k] if matches!(k.as_str(), "version" | "git" | "path")
+                    ) {
+                        return Err(format!(
+                            "repo rule 5 violation: {} declares `{}` in a dependency subtable instead of `workspace = true`",
+                            cargo_toml.display(),
+                            key_parts[0]
+                        ));
+                    }
+                }
+                DepSection::None => {}
+            }
+        }
+
+        update_bracket_depth(line, &mut bracket_depth);
+    }
+
+    Ok(())
+}
+
+fn classify_any_dep_header(header: &str) -> DepSection {
+    let segments = split_toml_path(header);
+    let slices: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match slices.as_slice() {
+        ["dependencies"]
+        | ["dev-dependencies"]
+        | ["build-dependencies"]
+        | ["target", _, "dependencies"]
+        | ["target", _, "dev-dependencies"]
+        | ["target", _, "build-dependencies"] => DepSection::DepTable,
+        ["dependencies", _]
+        | ["dev-dependencies", _]
+        | ["build-dependencies", _]
+        | ["target", _, "dependencies", _]
+        | ["target", _, "dev-dependencies", _]
+        | ["target", _, "build-dependencies", _] => DepSection::DepSubtable,
+        _ => DepSection::None,
+    }
+}
+
+fn inline_table_has_workspace_true(rhs: &str) -> bool {
+    let Some(start) = rhs.find('{') else {
+        return false;
+    };
+    let Some(end) = rhs.rfind('}') else {
+        return false;
+    };
+    if end <= start {
+        return false;
+    }
+    for entry in rhs[start + 1..end].split(',') {
+        if let Some((k, v)) = entry.split_once('=')
+            && unquote_toml_str(k) == "workspace"
+            && v.trim() == "true"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn update_bracket_depth(line: &str, bracket_depth: &mut i32) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' | '{' => *bracket_depth += 1,
+            ']' | '}' => *bracket_depth = (*bracket_depth - 1).max(0),
+            _ => {}
+        }
+    }
 }
 
 fn check_kernel_dag_toml(cargo_toml: &Path, pos: usize, text: &str) -> Result<(), String> {
@@ -733,11 +1033,76 @@ fn check_kernel_dag_toml(cargo_toml: &Path, pos: usize, text: &str) -> Result<()
     Ok(())
 }
 
+/// Scan crate-level inner attributes at the top of a Rust source file (skipping
+/// arbitrarily long license/doc headers and block comments) for `#![forbid(unsafe_code)]`.
 fn has_forbid_unsafe_attr(source: &str) -> bool {
-    source
-        .lines()
-        .take(10)
-        .any(|line| line.trim() == "#![forbid(unsafe_code)]")
+    let bytes = source.as_bytes();
+    let mut i = 0;
+
+    // Skip UTF-8 BOM if present.
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+
+    while i < bytes.len() {
+        // Skip whitespace.
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Skip line comments (`//`, `//!`, `///`).
+        if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip nested block comments (`/* ... */`, `/*! ... */`).
+        if bytes[i..].starts_with(b"/*") {
+            let mut depth = 1usize;
+            i += 2;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Parse an inner crate attribute `#![ ... ]`.
+        if bytes[i..].starts_with(b"#![") {
+            let start = i;
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'[' {
+                    depth += 1;
+                } else if bytes[i] == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let attr = &source[start..i];
+            let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact == "#![forbid(unsafe_code)]" {
+                return true;
+            }
+            continue;
+        }
+        // First non-comment, non-inner-attribute token: crate-level attributes are done.
+        break;
+    }
+    false
 }
 
 /// Strip an inline TOML `#` comment outside single or double quotes.
@@ -896,11 +1261,11 @@ fn depends_on_crate(cargo_toml: &str, dep_name: &str) -> bool {
         }
 
         // Only treat `[...]` as a table header when not inside a multi-line value.
-        if bracket_depth == 0
-            && line.starts_with('[')
-            && line.ends_with(']')
-            && !line.starts_with("[[")
-        {
+        if bracket_depth == 0 && line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with("[[") {
+                section = DepSection::None;
+                continue;
+            }
             let header = &line[1..line.len() - 1];
             let (new_section, subtable_alias) = classify_toml_header(header);
             if subtable_alias.as_deref() == Some(dep_name) {
@@ -938,37 +1303,7 @@ fn depends_on_crate(cargo_toml: &str, dep_name: &str) -> bool {
             }
         }
 
-        // Track unbalanced `[` / `]` / `{` / `}` outside quotes across multi-line values.
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut escaped = false;
-        for ch in line.chars() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if in_double {
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_double = false;
-                }
-                continue;
-            }
-            if in_single {
-                if ch == '\'' {
-                    in_single = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '[' | '{' => bracket_depth += 1,
-                ']' | '}' => bracket_depth = (bracket_depth - 1).max(0),
-                _ => {}
-            }
-        }
+        update_bracket_depth(line, &mut bracket_depth);
     }
     false
 }
@@ -1135,6 +1470,61 @@ mod tests {
             metadata_false_positive,
             "rvisor-kernel-platform"
         ));
+
+        let after_array_table = "[dependencies]\nfoo = { workspace = true }\n[[bin]]\nname = \"rvisor-kernel-mm\"\npackage = \"rvisor-kernel-platform\"\n";
+        assert!(!depends_on_crate(
+            after_array_table,
+            "rvisor-kernel-platform"
+        ));
+    }
+
+    #[test]
+    fn forbid_unsafe_scanner_handles_long_headers_and_comments() {
+        let mut long_header = String::new();
+        for i in 0..25 {
+            long_header.push_str(&format!("// Copyright line {i}\n"));
+        }
+        long_header.push_str("/* outer /* nested */ comment */\n");
+        long_header.push_str("//! crate doc\n");
+        long_header.push_str("#![allow(dead_code)]\n");
+        long_header.push_str("#![forbid(unsafe_code)]\nfn main() {}\n");
+        assert!(has_forbid_unsafe_attr(&long_header));
+
+        assert!(!has_forbid_unsafe_attr(
+            "// #![forbid(unsafe_code)]\nfn main() {}\n"
+        ));
+        assert!(!has_forbid_unsafe_attr(
+            "fn main() {}\n#![forbid(unsafe_code)]\n"
+        ));
+    }
+
+    #[test]
+    fn workspace_dependency_rule_5_enforced() {
+        let ok = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\nfoo = { workspace = true, features = [\"a\"] }\nbar.workspace = true\n[dev-dependencies.baz]\nworkspace = true\n";
+        assert!(check_workspace_deps_toml(Path::new("Cargo.toml"), ok).is_ok());
+
+        for bad in [
+            "[dependencies]\nserde = \"1.0\"\n",
+            "[dependencies]\nserde = { version = \"1.0\" }\n",
+            "[dev-dependencies]\nfoo = { path = \"../foo\" }\n",
+            "[build-dependencies]\nbar = { git = \"https://example.com/bar\" }\n",
+            "[dependencies.baz]\nversion = \"0.1\"\n",
+            "[target.'cfg(unix)'.dependencies]\nlibc.version = \"0.2\"\n",
+        ] {
+            assert!(
+                check_workspace_deps_toml(Path::new("Cargo.toml"), bad).is_err(),
+                "expected Rule 5 violation for:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn toolchain_dockerfile_alignment_check_works() {
+        let tc = "[toolchain]\nchannel = \"1.100.0\"\ncomponents = [\"rustfmt\"]\n";
+        let df_ok = "FROM rust:1.100.0-slim-bookworm\nWORKDIR /work\n";
+        let df_bad = "FROM rust:1.96-slim-bookworm\nWORKDIR /work\n";
+        assert!(check_toolchain_dockerfile_match(tc, df_ok).is_ok());
+        assert!(check_toolchain_dockerfile_match(tc, df_bad).is_err());
     }
 
     #[test]
