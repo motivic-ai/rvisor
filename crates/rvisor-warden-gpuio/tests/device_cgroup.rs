@@ -275,3 +275,20 @@ fn cgroup_is_removed_on_drop_and_kill_empties_it() {
     drop(cg);
     assert!(!path.exists(), "cgroup {} left behind", path.display());
 }
+
+#[test]
+fn assigned_gpu_node_opens_and_others_are_denied() {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(meta) = fs::metadata("/dev/dxg") else {
+        eprintln!("skipping: /dev/dxg absent on this host");
+        return;
+    };
+    let rdev = meta.rdev();
+    let dxg = DeviceRule::char(libc::major(rdev), libc::minor(rdev), RW);
+    let Some(cg) = confined(&[dxg]) else {
+        return;
+    };
+    let got = probe(&cg, &[open("rw", "/dev/dxg"), open("r", "/dev/null")]);
+    assert_eq!(got, [0, libc::EPERM]);
+}

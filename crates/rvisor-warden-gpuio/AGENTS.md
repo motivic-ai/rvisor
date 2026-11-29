@@ -35,12 +35,35 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
     `RealIoctlExecutor`, and two-phase `Standby`/`CommitActive` upgrade state (`BrokerServer`,
     `BrokerShutdownHandle`).
   - `client` — warden-side broker client (`BrokerClient`).
+  - `devcgroup` — host device-cgroup confinement (`DeviceCgroup`, `DeviceRule`): see below.
   - `sys` and `uds` — internal Linux syscall and `SCM_RIGHTS` UDS helpers.
   - `tests/broker_acceptance.rs` — multi-process acceptance suite (`#![cfg(target_os = "linux")]`).
+  - `tests/device_cgroup.rs` — confinement tests; they need root and print `skipping: ...` and
+    pass without it (CI is not root).
   - `examples/ipc_bench` — cross-process IPC transport benchmark (`examples/ipc_bench/linux.rs`;
     non-Linux stub exits `1`).
   - `examples/dxg_bench` — live `/dev/dxg` direct vs. broker benchmark (`examples/dxg_bench/linux.rs`;
     non-Linux stub exits `1`).
+
+## Device cgroup confinement
+
+`DeviceCgroup::create(parent, name, rules)` makes a fresh cgroup v2 directory and attaches a
+hand-assembled `BPF_PROG_TYPE_CGROUP_DEVICE` allowlist (`BPF_F_ALLOW_MULTI`, so programs on
+ancestors such as systemd's still apply: every program must allow). Default deny; block devices
+are always denied; a request passes a rule only if every access bit it asks for (`ACCESS_READ`,
+`ACCESS_WRITE`, `ACCESS_MKNOD`) is granted. `confine(&mut Command)` joins the child to the cgroup
+in a `pre_exec` hook (one `write(2)` of `0` to `cgroup.procs`), so nothing runs unconfined after
+`fork`. Dropping the handle removes the directory; reap or `kill()` its processes first.
+
+- cgroup v2 only. A v1 `devices` fallback is not implemented: current distributions, systemd and
+  Kubernetes default to v2, and on v1 `create` returns `Unsupported` so the caller can refuse to
+  hand out GPUs instead of running a broker unconfined.
+- The kernel checks device access at `open(2)` and `mknod(2)` only; descriptors inherited across
+  `exec` are not re-checked.
+- Confinement holds only while the confined process cannot write cgroupfs (run the broker as a
+  non-root user or in a cgroup namespace with cgroupfs read-only); root could migrate out.
+- Run the tests as root without building as root (x86-64 host shown):
+  `cargo test -p rvisor-warden-gpuio --test device_cgroup --config 'target.x86_64-unknown-linux-gnu.runner="sudo -n"'`.
 
 ## Commands
 
