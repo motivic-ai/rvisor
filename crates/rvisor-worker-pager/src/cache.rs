@@ -193,13 +193,17 @@ pub struct CacheConfig {
     pub cache_dir: PathBuf,
     /// Strict byte budget for committed fetch units across unpinned + cached blobs.
     pub max_cache_bytes: u64,
-    /// Most bytes of cache files one job may pin or be handed descriptors for, each file counted
-    /// once at its blob's full length (default [`DEFAULT_MAX_JOB_BYTES`]).
+    /// Most bytes of cache files one job may be handed over its whole life (`None`: as much as
+    /// `max_cache_bytes`, so each job can add at most one budget's worth of disk past it).
     ///
-    /// A descriptor keeps its whole file on disk whatever the budget says, and the pager cannot
-    /// see one being closed (the `flock` is advisory), so the charge stays until
-    /// [`PagerCache::release_job`]. Jobs sharing a blob are each charged all of it.
-    pub max_job_bytes: u64,
+    /// Each distinct cache file a job pins or is handed a descriptor for costs [`file_charge`] of
+    /// its blob's full length, however little of it is read. A descriptor keeps its whole file on
+    /// disk whatever the budget says, and the pager cannot see one being closed (the `flock` is
+    /// advisory), so nothing is refunded until [`PagerCache::release_job`]. A blob larger than
+    /// the bound, or a job whose distinct blobs over its life (a file evicted and fetched again
+    /// counts again) add up to more, is refused: size the bound, or the budget, for the largest
+    /// guest the worker places. Jobs sharing a blob are each charged all of it.
+    pub max_job_bytes: Option<u64>,
     /// Fetch-unit granularity in bytes (default [`DEFAULT_FETCH_UNIT`] = 256 KiB).
     /// Must be a non-zero multiple of each fetched blob's `LeafManifest.leaf_size`.
     pub fetch_unit_bytes: usize,
@@ -228,18 +232,34 @@ impl fmt::Debug for CacheConfig {
     }
 }
 
-/// Default [`CacheConfig::max_job_bytes`]: 256 GiB, four times a 64 GiB guest, so its snapshot,
-/// image and delta chain fit; an operator lowers it to what the cache disk can lose to one job.
-pub const DEFAULT_MAX_JOB_BYTES: u64 = 256 << 30;
+/// Two filesystem blocks, for the `.pres` and `.lm` sidecars every cached blob has. Past one
+/// block they grow with the blob by under 0.06% (32 bytes per 64 KiB leaf, one bit per unit).
+const SIDECAR_CHARGE: u64 = 8 * 1024;
+
+/// What one cache file of a `total_len` blob costs a job against [`CacheConfig::max_job_bytes`]:
+/// its length rounded up to whole fetch units, at least one, plus [`SIDECAR_CHARGE`], so tiny
+/// blobs cannot pin files, inodes and map entries for free.
+pub fn file_charge(total_len: u64, fetch_unit_bytes: u64) -> u64 {
+    total_len
+        .div_ceil(fetch_unit_bytes)
+        .max(1)
+        .saturating_mul(fetch_unit_bytes)
+        .saturating_add(SIDECAR_CHARGE)
+}
 
 impl CacheConfig {
+    /// The effective [`CacheConfig::max_job_bytes`].
+    pub fn job_limit(&self) -> u64 {
+        self.max_job_bytes.unwrap_or(self.max_cache_bytes)
+    }
+
     /// Create a default [`CacheConfig`] under `cache_dir` (256 MiB budget, 256 KiB fetch units,
     /// [`VerifyMode::Eager`]).
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         Self {
             cache_dir: cache_dir.into(),
             max_cache_bytes: 256 * 1024 * 1024,
-            max_job_bytes: DEFAULT_MAX_JOB_BYTES,
+            max_job_bytes: None,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
             verify_mode: VerifyMode::Eager,
             boot_id_override: None,
@@ -428,7 +448,7 @@ impl CacheState {
 
     /// A pin is charged like a resolve, so only cached blobs that fit under `limit` are pinned:
     /// one that is not cached has nothing to protect, and pinning it would make it free later.
-    fn redeclare_pins(&mut self, job_id: JobId, new_blobs: &[BlobId], limit: u64) {
+    fn redeclare_pins(&mut self, job_id: JobId, new_blobs: &[BlobId], unit: u64, limit: u64) {
         self.release_all_pins(job_id);
         for &blob_id in new_blobs {
             let Some(entry) = self.entries.get_mut(&blob_id) else {
@@ -436,25 +456,32 @@ impl CacheState {
             };
             entry.last_access = self.lru_clock.wrapping_add(1);
             self.lru_clock = entry.last_access;
-            let total_len = entry.presence.total_len;
-            if self.charge(job_id, blob_id, total_len, limit) {
+            let cost = file_charge(entry.presence.total_len, unit);
+            if self.charge(job_id, blob_id, cost, limit) {
                 self.pin_blob(job_id, blob_id);
             }
         }
     }
 
-    /// Charge `blob_id`'s cache file to `job_id` unless it already is, refusing (`false`) when
-    /// that would take the job past `limit`.
-    fn charge(&mut self, job_id: JobId, blob_id: BlobId, total_len: u64, limit: u64) -> bool {
+    /// Charge `cost` for `blob_id`'s cache file to `job_id` unless it already is, refusing
+    /// (`false`) when that would take the job past `limit`.
+    fn charge(&mut self, job_id: JobId, blob_id: BlobId, cost: u64, limit: u64) -> bool {
         let charge = self.charges.entry(job_id).or_default();
         if charge.blobs.contains(&blob_id) {
             return true;
         }
-        let Some(bytes) = charge.bytes.checked_add(total_len).filter(|b| *b <= limit) else {
+        let Some(bytes) = charge.bytes.checked_add(cost).filter(|b| *b <= limit) else {
             return false;
         };
         charge.bytes = bytes;
         charge.blobs.insert(blob_id)
+    }
+
+    /// Whether [`Self::charge`] could take `cost` for `blob_id`, without taking it.
+    fn fits(&self, job_id: JobId, blob_id: &BlobId, cost: u64, limit: u64) -> bool {
+        self.charges.get(&job_id).map_or(cost <= limit, |c| {
+            c.blobs.contains(blob_id) || c.bytes.checked_add(cost).is_some_and(|b| b <= limit)
+        })
     }
 
     /// `blob_id`'s cache file is gone: whoever was handed it may still hold it, so they stay
@@ -871,10 +898,16 @@ impl PagerCache {
                 if let Some(entry) = guard.entries.get_mut(&blob_id) {
                     entry.last_access = tick;
                 }
+                // Opened under the lock, so the descriptor is the file just charged even if
+                // another session unpins and an eviction replaces it right after.
+                let file = File::open(&hit.path)?;
+                let locked = file.try_lock_shared().is_ok();
                 drop(guard);
+                if !locked {
+                    file.lock_shared()?;
+                }
 
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                let file = open_shared(&hit.path)?;
                 let (present_offset, present_len) =
                     compute_present_span(hit.unit_range, unit_bytes, hit.total_len);
                 return Ok(ResolvedBlobRange {
@@ -883,6 +916,14 @@ impl PagerCache {
                     present_len,
                     total_len: hit.total_len,
                 });
+            }
+            // A job that cannot afford even the smallest file is refused before any upstream
+            // metadata fetch.
+            if let Some(job_id) = pin_for {
+                let cost = file_charge(0, unit_bytes);
+                if !guard.fits(job_id, &blob_id, cost, self.config.job_limit()) {
+                    return Err(self.quota_exceeded(&guard, job_id, cost));
+                }
             }
         }
 
@@ -908,8 +949,17 @@ impl PagerCache {
         // while we fetch units. Automatically cleaned up on error/panic via RAII guard.
         let already_pinned = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = pin_for {
-                self.charge_job(&mut guard, job, blob_id, total_len)?;
+            if let Some(job) = pin_for
+                && let Err(err) = self.charge_job(&mut guard, job, blob_id, total_len)
+            {
+                // Leave no manifest behind for a blob nobody caches.
+                if !guard.entries.contains_key(&blob_id) && !guard.is_fetching(&blob_id) {
+                    guard.metadata.remove(&blob_id);
+                    if let Ok(lm_path) = self.manifest_file_path(&blob_id) {
+                        let _ = fs::remove_file(lm_path);
+                    }
+                }
+                return Err(err);
             }
             let prev_pinned = pin_for
                 .is_some_and(|job| guard.pins.get(&blob_id).is_some_and(|s| s.contains(&job)));
@@ -930,8 +980,8 @@ impl PagerCache {
         // Handle zero-length blobs cleanly.
         if total_len == 0 {
             self.ensure_empty_blob_entry(&blob_id, &blob_path, &presence_path)?;
-            fetch_hold.commit();
             let file = open_shared(&blob_path)?;
+            fetch_hold.commit();
             return Ok(ResolvedBlobRange {
                 file,
                 present_offset: 0,
@@ -972,9 +1022,9 @@ impl PagerCache {
                 entry.last_access = tick;
             }
         }
-        fetch_hold.commit();
-
+        // Opened while the fetch hold still keeps eviction off this file, the one just charged.
         let file = open_shared(&blob_path)?;
+        fetch_hold.commit();
         let (present_offset, present_len) = compute_present_span(unit_range, unit_bytes, total_len);
         Ok(ResolvedBlobRange {
             file,
@@ -1029,22 +1079,32 @@ impl PagerCache {
         blob_id: BlobId,
         total_len: u64,
     ) -> Result<(), PagerError> {
-        let limit = self.config.max_job_bytes;
-        if state.charge(job_id, blob_id, total_len, limit) {
+        let cost = file_charge(total_len, self.config.fetch_unit_bytes as u64);
+        if state.charge(job_id, blob_id, cost, self.config.job_limit()) {
             return Ok(());
         }
+        Err(self.quota_exceeded(state, job_id, cost))
+    }
+
+    fn quota_exceeded(&self, state: &CacheState, job_id: JobId, cost: u64) -> PagerError {
         self.quota_denials.fetch_add(1, Ordering::Relaxed);
-        Err(PagerError::QuotaExceeded(format!(
-            "job {job_id:?} was handed {} of {limit} bytes and asked for a blob of {total_len}",
-            state.charges[&job_id].bytes
-        )))
+        let charged = state.charges.get(&job_id).map_or(0, |c| c.bytes);
+        PagerError::QuotaExceeded(format!(
+            "job {job_id:?} was charged {charged} of {} bytes for its life and asked for {cost} more",
+            self.config.job_limit()
+        ))
     }
 
     /// Replace `job_id`'s pin set with those of `blobs` that are cached and fit under its
     /// `max_job_bytes` (called after a pager daemon restart).
     pub fn redeclare_pins(&self, job_id: JobId, blobs: &[BlobId]) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.redeclare_pins(job_id, blobs, self.config.max_job_bytes);
+        guard.redeclare_pins(
+            job_id,
+            blobs,
+            self.config.fetch_unit_bytes as u64,
+            self.config.job_limit(),
+        );
         let evicted = self.select_evictions_locked(&mut guard, true);
         drop(guard);
         drop(evicted);

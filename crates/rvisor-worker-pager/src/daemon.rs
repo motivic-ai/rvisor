@@ -22,8 +22,7 @@ use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 use rvisor_ring::{DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig};
 
 use crate::cache::{
-    CacheConfig, CacheStats, DEFAULT_MAX_JOB_BYTES, LazyVerifyFailureHook, PagerBlobStore,
-    PagerCache, VerifyMode,
+    CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore, PagerCache, VerifyMode,
 };
 use crate::client::default_pager_ring_config;
 use crate::error::{ErrorCode, PagerError};
@@ -55,9 +54,9 @@ pub struct PagerConfig {
     pub cache_dir: PathBuf,
     /// Strict byte budget for cached committed fetch units (default 256 MiB).
     pub max_cache_bytes: u64,
-    /// Most bytes of cache files one job may be handed (default [`DEFAULT_MAX_JOB_BYTES`]); see
-    /// [`CacheConfig::max_job_bytes`].
-    pub max_job_bytes: u64,
+    /// Most bytes of cache files one job may be handed over its life (default `None`:
+    /// `max_cache_bytes`); see [`CacheConfig::max_job_bytes`].
+    pub max_job_bytes: Option<u64>,
     /// Runtime fetch unit in bytes (default [`DEFAULT_FETCH_UNIT`] = 256 KiB).
     pub fetch_unit_bytes: usize,
     /// Cryptographic leaf verification mode (default [`VerifyMode::Eager`]).
@@ -109,7 +108,7 @@ impl PagerConfig {
         Self {
             cache_dir: cache_dir.into(),
             max_cache_bytes: 256 * 1024 * 1024,
-            max_job_bytes: DEFAULT_MAX_JOB_BYTES,
+            max_job_bytes: None,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
             verify_mode: VerifyMode::Eager,
             freshness_window_f_ms: DEFAULT_FRESHNESS_WINDOW_F_MS,
@@ -1004,7 +1003,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut s3_access_key: String = String::new();
     let mut s3_secret_key: String = String::new();
     let mut max_cache_bytes: u64 = 256 * 1024 * 1024;
-    let mut max_job_bytes: u64 = DEFAULT_MAX_JOB_BYTES;
+    let mut max_job_bytes: Option<u64> = None;
     let mut fetch_unit_bytes: usize = DEFAULT_FETCH_UNIT;
     let mut verify_mode = VerifyMode::Eager;
     let mut freshness_window_f_ms: u64 = DEFAULT_FRESHNESS_WINDOW_F_MS;
@@ -1022,7 +1021,11 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT|unix:///PATH>]\n                      \
                      [--s3-endpoint <URL> --s3-bucket <NAME> --s3-region <REG> --s3-access-key <ID> --s3-secret-key <KEY>]\n                      \
                      [--max-cache-bytes <N>] [--max-job-bytes <N>] [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
-                     [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]",
+                     [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]\n\n\
+                     --max-job-bytes <N>  bytes of cache files one job may be handed over its whole life\n\
+                     (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
+                     up to whole fetch units, plus 8 KiB; nothing is refunded until the job is unregistered,\n\
+                     and a resolve past the bound fails.",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -1073,9 +1076,9 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
             }
             "--max-job-bytes" => {
                 let raw = next_arg(args, &mut i, "--max-job-bytes")?;
-                max_job_bytes = raw.parse().map_err(|e| {
+                max_job_bytes = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --max-job-bytes {raw:?}: {e}"))
-                })?;
+                })?);
             }
             "--fetch-unit-bytes" => {
                 let raw = next_arg(args, &mut i, "--fetch-unit-bytes")?;

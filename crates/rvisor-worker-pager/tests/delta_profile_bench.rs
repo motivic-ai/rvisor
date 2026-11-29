@@ -274,7 +274,7 @@ fn blob_profile_survives_repack_inherits_to_child_and_isolates_tenants() {
         CacheConfig {
             cache_dir: tmp.path().join("worker2-cache"),
             max_cache_bytes: 32 * 1024 * 1024,
-            max_job_bytes: rvisor_worker_pager::DEFAULT_MAX_JOB_BYTES,
+            max_job_bytes: None,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
             verify_mode: VerifyMode::Eager,
             boot_id_override: None,
@@ -689,7 +689,7 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                         CacheConfig {
                             cache_dir: warm_dir.path().to_path_buf(),
                             max_cache_bytes: 64 * 1024 * 1024,
-                            max_job_bytes: rvisor_worker_pager::DEFAULT_MAX_JOB_BYTES,
+                            max_job_bytes: None,
                             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
                             verify_mode: VerifyMode::Eager,
                             boot_id_override: None,
@@ -759,7 +759,7 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                                 CacheConfig {
                                     cache_dir: cdir.path().to_path_buf(),
                                     max_cache_bytes: 64 * 1024 * 1024,
-                                    max_job_bytes: rvisor_worker_pager::DEFAULT_MAX_JOB_BYTES,
+                                    max_job_bytes: None,
                                     fetch_unit_bytes: DEFAULT_FETCH_UNIT,
                                     verify_mode: VerifyMode::Eager,
                                     boot_id_override: None,
@@ -953,7 +953,7 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
                     CacheConfig {
                         cache_dir: w2_dir.path().to_path_buf(),
                         max_cache_bytes: 64 * 1024 * 1024,
-                        max_job_bytes: rvisor_worker_pager::DEFAULT_MAX_JOB_BYTES,
+                        max_job_bytes: None,
                         fetch_unit_bytes: DEFAULT_FETCH_UNIT,
                         verify_mode: VerifyMode::Eager,
                         boot_id_override: None,

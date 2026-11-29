@@ -385,7 +385,7 @@ fn function_boot_recording_profile_persistence_tenant_isolation_and_zero_miss_wa
         CacheConfig {
             cache_dir: tmp.path().join("worker3-cache"),
             max_cache_bytes: 32 * 1024 * 1024,
-            max_job_bytes: rvisor_worker_pager::DEFAULT_MAX_JOB_BYTES,
+            max_job_bytes: None,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
             verify_mode: VerifyMode::Eager,
             boot_id_override: None,
