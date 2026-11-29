@@ -1,6 +1,7 @@
 exec 2>&1
 echo "== os-release"; cat /etc/os-release
 echo "== ls -la /"; ls -la / | awk 'NR > 1 { print $1, $3, $4, $NF }'
+echo "== ls -l"; ls -l / | awk 'NR > 1 { print $1, $3, $4, $NF }'; ls -la /etc | awk 'NR > 1 { print $1, $3, $NF }'
 echo "== id"; id
 echo "== uname"; uname -s -o; uname -m | grep -qxE 'x86_64|aarch64' && echo machine-ok; uname -a | awk '{ print $1, ($3 != "") }'
 echo "== pipelines"

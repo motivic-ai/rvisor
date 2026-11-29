@@ -8,5 +8,5 @@ pub const SYSCALL_NR_ARM64: Option<usize> = Some(9);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(192);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
-    xattr_impl(ctx, XattrTarget::Path { follow: false }, XattrOp::Other, args)
+    xattr_impl(ctx, XattrTarget::Path { follow: false }, XattrOp::Get, args)
 }

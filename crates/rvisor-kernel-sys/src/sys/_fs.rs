@@ -487,14 +487,19 @@ pub(crate) enum XattrTarget {
     Fd,
 }
 
+/// Linux `ENODATA` (61 on both architectures), not yet in `rvisor-kernel-abi`.
+const ENODATA: Errno = Errno(61);
+
 pub(crate) enum XattrOp {
     List,
-    Other,
+    Get,
+    Change,
 }
 
 /// `*xattr(2)`: no filesystem here stores extended attributes, so once the target
-/// resolves, listing is empty and get/set/remove are `EOPNOTSUPP`, as on a Linux
-/// filesystem without xattr handlers.
+/// resolves, listing is empty, every name reads as absent (`ENODATA`, which
+/// coreutils `ls -l` and `cp -a` take as "no ACL, no label") and set/remove are
+/// `EOPNOTSUPP`.
 pub(crate) fn xattr_impl(
     ctx: &mut SyscallCtx<'_>,
     target: XattrTarget,
@@ -524,6 +529,7 @@ pub(crate) fn xattr_impl(
     }
     match op {
         XattrOp::List => SyscallOutcome::Return(0),
-        XattrOp::Other => Errno::EOPNOTSUPP.into(),
+        XattrOp::Get => ENODATA.into(),
+        XattrOp::Change => Errno::EOPNOTSUPP.into(),
     }
 }

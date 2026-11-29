@@ -34,6 +34,96 @@ dr-xr-xr-x root root sys
 drwxrwxrwt root root tmp
 drwxr-xr-x root root usr
 drwxr-xr-x root root var
+== ls -l
+lrwxrwxrwx root root usr/bin
+drwxr-xr-x root root boot
+drwxr-xr-x root root dev
+drwxr-xr-x root root etc
+drwxr-xr-x root root home
+lrwxrwxrwx root root usr/lib
+lrwxrwxrwx root root usr/lib64
+drwxr-xr-x root root media
+drwxr-xr-x root root mnt
+drwxr-xr-x root root opt
+dr-xr-xr-x root root proc
+drwx------ root root root
+drwxr-xr-x root root run
+lrwxrwxrwx root root usr/sbin
+drwxr-xr-x root root srv
+dr-xr-xr-x root root sys
+drwxrwxrwt root root tmp
+drwxr-xr-x root root usr
+drwxr-xr-x root root var
+drwxr-xr-x root .
+drwxr-xr-x root ..
+-rw------- root .pwd.lock
+drwxr-xr-x root alternatives
+drwxr-xr-x root apt
+-rw-r--r-- root bash.bashrc
+-rw-r--r-- root bindresvport.blacklist
+drwxr-xr-x root cloud
+drwxr-xr-x root cron.d
+drwxr-xr-x root cron.daily
+-rw-r--r-- root debconf.conf
+-rw-r--r-- root debian_version
+drwxr-xr-x root default
+drwxr-xr-x root dpkg
+-rw-r--r-- root e2scrub.conf
+-rw-r--r-- root environment
+-rw-r--r-- root fstab
+-rw-r--r-- root gai.conf
+drwxr-xr-x root gnutls
+-rw-r--r-- root group
+-rw-r----- root gshadow
+-rw-r--r-- root host.conf
+-rw-r--r-- root hostname
+-rw-r--r-- root hosts
+drwxr-xr-x root init.d
+-rw-r--r-- root issue
+-rw-r--r-- root issue.net
+drwxr-xr-x root kernel
+-rw-r--r-- root ld.so.cache
+-rw-r--r-- root ld.so.conf
+drwxr-xr-x root ld.so.conf.d
+-rw-r--r-- root legal
+-rw-r--r-- root libaudit.conf
+-rw-r--r-- root login.defs
+drwxr-xr-x root logrotate.d
+-rw-r--r-- root lsb-release
+-rw-r--r-- root machine-id
+-rw-r--r-- root mke2fs.conf
+-rw-r--r-- root networks
+-rw-r--r-- root nsswitch.conf
+drwxr-xr-x root opt
+lrwxrwxrwx root ../usr/lib/os-release
+-rw-r--r-- root pam.conf
+drwxr-xr-x root pam.d
+-rw-r--r-- root passwd
+-rw-r--r-- root profile
+drwxr-xr-x root profile.d
+drwxr-xr-x root rc0.d
+drwxr-xr-x root rc1.d
+drwxr-xr-x root rc2.d
+drwxr-xr-x root rc3.d
+drwxr-xr-x root rc4.d
+drwxr-xr-x root rc5.d
+drwxr-xr-x root rc6.d
+drwxr-xr-x root rcS.d
+-rw-r--r-- root resolv.conf
+lrwxrwxrwx root /usr/sbin/rmt
+drwxr-xr-x root security
+drwxr-xr-x root selinux
+-rw-r----- root shadow
+-rw-r--r-- root shells
+drwxr-xr-x root skel
+-rw-r--r-- root subgid
+-rw-r--r-- root subuid
+-rw-r--r-- root sysctl.conf
+drwxr-xr-x root sysctl.d
+drwxr-xr-x root systemd
+drwxr-xr-x root terminfo
+drwxr-xr-x root update-motd.d
+-rw-r--r-- root xattr.conf
 == id
 uid=0(root) gid=0(root) groups=0(root)
 == uname

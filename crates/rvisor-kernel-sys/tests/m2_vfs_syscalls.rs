@@ -1727,6 +1727,41 @@ fn mmap_tmpfs_file_private_shared_devzero_and_errnos() {
     });
 }
 
+/// No filesystem stores extended attributes: names read as absent, lists are
+/// empty, changes are refused, and the target must still resolve.
+#[test]
+fn xattr_calls_report_no_attributes() {
+    const ENODATA: Errno = Errno(61);
+    each_arch(|env| {
+        env.create("/tmp/x", b"x");
+        let (path, name, buf) = (env.cstr("/tmp/x"), env.cstr("user.a"), env.alloc(64));
+        let fd = env.open("/tmp/x", O_RDONLY, 0);
+        for get in ["getxattr", "lgetxattr"] {
+            assert_eq!(env.err(get, &[path, name, buf, 64]), ENODATA);
+        }
+        assert_eq!(env.err("fgetxattr", &[fd, name, buf, 64]), ENODATA);
+        for list in ["listxattr", "llistxattr"] {
+            assert_eq!(env.ok(list, &[path, buf, 64]), 0);
+        }
+        assert_eq!(env.ok("flistxattr", &[fd, buf, 64]), 0);
+        for change in ["setxattr", "lsetxattr"] {
+            assert_eq!(env.err(change, &[path, name, buf, 1, 0]), Errno::EOPNOTSUPP);
+        }
+        assert_eq!(
+            env.err("fsetxattr", &[fd, name, buf, 1, 0]),
+            Errno::EOPNOTSUPP
+        );
+        assert_eq!(env.err("removexattr", &[path, name]), Errno::EOPNOTSUPP);
+        assert_eq!(env.err("fremovexattr", &[fd, name]), Errno::EOPNOTSUPP);
+        let missing = env.cstr("/tmp/none");
+        assert_eq!(
+            env.err("getxattr", &[missing, name, buf, 64]),
+            Errno::ENOENT
+        );
+        assert_eq!(env.err("fgetxattr", &[999, name, buf, 64]), Errno::EBADF);
+    });
+}
+
 // ============================================================================
 // select and pselect6
 // ============================================================================
