@@ -10,7 +10,7 @@
 //!    [`OverlayFileData::Extents`] with zero re-hashing/re-uploading, metadata instructions update
 //!    [`ImageConfig`] with zero data bytes written, and `RUN` steps commit dirty rootfs overlays.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rvisor_blob::{BlobClass, BlobError, BlobId, BlobSlice, BlobStore, ExtentPacker, split_fixed};
 
@@ -304,21 +304,11 @@ impl ImageOverlay {
     /// Record a whiteout deleting `path` (and its entire subtree if it was a directory).
     ///
     /// Clears any previously queued overlay entries, metadata patches, or hardlinks at or beneath
-    /// `path`.
+    /// `path`. The whiteout stays in place when `path` is created again: commits apply every
+    /// whiteout first, so a re-created path never sees the deleted lower-layer entry.
     pub fn whiteout(&mut self, path: impl AsRef<str>) -> Result<&mut Self, ImageError> {
-        let norm = normalize_overlay_path(path.as_ref())?;
-        if norm == "/" {
-            return Err(ImageError::InvalidPath(
-                "cannot whiteout root directory `/`".into(),
-            ));
-        }
-        let prefix = format!("{norm}/");
-        self.entries
-            .retain(|k, _| k != &norm && !k.starts_with(&prefix));
-        self.metadata_patches
-            .retain(|k, _| k != &norm && !k.starts_with(&prefix));
-        self.hardlinks
-            .retain(|k, _| k != &norm && !k.starts_with(&prefix));
+        let norm = normalize_non_root_path(path.as_ref(), "whiteout")?;
+        self.clear_subtree(&norm);
         self.whiteouts.insert(norm);
         Ok(self)
     }
@@ -345,17 +335,15 @@ impl ImageOverlay {
         meta: OverlayNodeMeta,
         bytes: impl Into<Vec<u8>>,
     ) -> Result<&mut Self, ImageError> {
-        meta.validate()?;
-        let norm = normalize_non_root_path(path.as_ref(), "regular file")?;
-        self.prepare_create_at(&norm);
-        self.entries.insert(
-            norm,
+        let data = OverlayFileData::Bytes(bytes.into());
+        self.create(
+            path.as_ref(),
+            "regular file",
             OverlayEntry::Regular {
                 meta: Some(meta),
-                data: OverlayFileData::Bytes(bytes.into()),
+                data,
             },
-        );
-        Ok(self)
+        )
     }
 
     /// Create or replace a regular file at `path` reusing already-stored [`ResolvedExtent`]s
@@ -367,41 +355,33 @@ impl ImageOverlay {
         size: u64,
         extents: Vec<ResolvedExtent>,
     ) -> Result<&mut Self, ImageError> {
-        meta.validate()?;
-        let norm = normalize_non_root_path(path.as_ref(), "regular file")?;
-        self.prepare_create_at(&norm);
-        self.entries.insert(
-            norm,
+        let data = OverlayFileData::Extents { size, extents };
+        self.create(
+            path.as_ref(),
+            "regular file",
             OverlayEntry::Regular {
                 meta: Some(meta),
-                data: OverlayFileData::Extents { size, extents },
+                data,
             },
-        );
-        Ok(self)
+        )
     }
 
-    /// Splice extent-level byte patches onto an existing regular file at `path`, preserving its
-    /// base metadata and 100% of untouched base extents.
+    /// Splice extent-level byte patches onto the regular file at `path`, preserving its
+    /// metadata and 100% of untouched extents.
+    ///
+    /// Patches queued earlier for `path` (or a file written earlier with [`Self::write_file`] /
+    /// [`Self::put_file_extents`]) are kept and patched further, as sequential `pwrite` /
+    /// `ftruncate` calls would.
     pub fn patch_file_extents(
         &mut self,
         path: impl AsRef<str>,
         new_size: u64,
         patches: Vec<OverlayExtentPatch>,
     ) -> Result<&mut Self, ImageError> {
-        let norm = normalize_non_root_path(path.as_ref(), "regular file")?;
-        self.prepare_create_at(&norm);
-        self.entries.insert(
-            norm,
-            OverlayEntry::Regular {
-                meta: None,
-                data: OverlayFileData::ExtentPatches { new_size, patches },
-            },
-        );
-        Ok(self)
+        self.patch(path.as_ref(), None, new_size, patches)
     }
 
-    /// Splice extent-level byte patches onto an existing regular file at `path` with explicit
-    /// replacement metadata.
+    /// [`Self::patch_file_extents`] with explicit replacement metadata.
     pub fn patch_file_extents_with_meta(
         &mut self,
         path: impl AsRef<str>,
@@ -410,22 +390,10 @@ impl ImageOverlay {
         patches: Vec<OverlayExtentPatch>,
     ) -> Result<&mut Self, ImageError> {
         meta.validate()?;
-        let norm = normalize_non_root_path(path.as_ref(), "regular file")?;
-        self.prepare_create_at(&norm);
-        self.entries.insert(
-            norm,
-            OverlayEntry::Regular {
-                meta: Some(meta),
-                data: OverlayFileData::ExtentPatches { new_size, patches },
-            },
-        );
-        Ok(self)
+        self.patch(path.as_ref(), Some(meta), new_size, patches)
     }
 
     /// Create (or update metadata of) a directory at `path`.
-    ///
-    /// If `path` previously had a pending whiteout, the whiteout is cleared and the directory is
-    /// marked `opaque: true` so lower-layer children are still removed on commit.
     pub fn mkdir(
         &mut self,
         path: impl AsRef<str>,
@@ -433,23 +401,19 @@ impl ImageOverlay {
     ) -> Result<&mut Self, ImageError> {
         meta.validate()?;
         let norm = normalize_overlay_path(path.as_ref())?;
-        let was_whiteout = self.clear_whiteouts_for_path(&norm);
         self.hardlinks.remove(&norm);
-        let prev_opaque = matches!(
+        self.metadata_patches.remove(&norm);
+        let opaque = matches!(
             self.entries.get(&norm),
             Some(OverlayEntry::Directory { opaque: true, .. })
         );
-        self.entries.insert(
-            norm,
-            OverlayEntry::Directory {
-                meta,
-                opaque: was_whiteout || prev_opaque,
-            },
-        );
+        self.entries
+            .insert(norm, OverlayEntry::Directory { meta, opaque });
         Ok(self)
     }
 
-    /// Create an opaque directory at `path`, discarding any lower-layer children beneath it.
+    /// Create an opaque directory at `path`, discarding any lower-layer children and any
+    /// previously queued entries beneath it.
     pub fn mkdir_opaque(
         &mut self,
         path: impl AsRef<str>,
@@ -457,8 +421,7 @@ impl ImageOverlay {
     ) -> Result<&mut Self, ImageError> {
         meta.validate()?;
         let norm = normalize_overlay_path(path.as_ref())?;
-        let _ = self.clear_whiteouts_for_path(&norm);
-        self.hardlinks.remove(&norm);
+        self.clear_subtree(&norm);
         self.entries
             .insert(norm, OverlayEntry::Directory { meta, opaque: true });
         Ok(self)
@@ -481,23 +444,13 @@ impl ImageOverlay {
         meta: OverlayNodeMeta,
         target: impl Into<Vec<u8>>,
     ) -> Result<&mut Self, ImageError> {
-        meta.validate()?;
-        let norm = normalize_non_root_path(path.as_ref(), "symlink")?;
-        let target_bytes = target.into();
-        if target_bytes.contains(&0) {
-            return Err(ImageError::InvalidPath(
-                "symlink target contains NUL byte".into(),
-            ));
-        }
-        self.prepare_create_at(&norm);
-        self.entries.insert(
-            norm,
-            OverlayEntry::Symlink {
-                meta,
-                target: target_bytes,
-            },
-        );
-        Ok(self)
+        let target = target.into();
+        validate_symlink_target(&target)?;
+        self.create(
+            path.as_ref(),
+            "symlink",
+            OverlayEntry::Symlink { meta, target },
+        )
     }
 
     /// Create or replace a character device node at `path`.
@@ -508,12 +461,8 @@ impl ImageOverlay {
         major: u32,
         minor: u32,
     ) -> Result<&mut Self, ImageError> {
-        meta.validate()?;
-        let norm = normalize_non_root_path(path.as_ref(), "character device")?;
-        self.prepare_create_at(&norm);
-        self.entries
-            .insert(norm, OverlayEntry::CharDevice { meta, major, minor });
-        Ok(self)
+        let entry = OverlayEntry::CharDevice { meta, major, minor };
+        self.create(path.as_ref(), "character device", entry)
     }
 
     /// Create or replace a block device node at `path`.
@@ -524,12 +473,8 @@ impl ImageOverlay {
         major: u32,
         minor: u32,
     ) -> Result<&mut Self, ImageError> {
-        meta.validate()?;
-        let norm = normalize_non_root_path(path.as_ref(), "block device")?;
-        self.prepare_create_at(&norm);
-        self.entries
-            .insert(norm, OverlayEntry::BlockDevice { meta, major, minor });
-        Ok(self)
+        let entry = OverlayEntry::BlockDevice { meta, major, minor };
+        self.create(path.as_ref(), "block device", entry)
     }
 
     /// Create or replace a named pipe (FIFO) node at `path`.
@@ -538,11 +483,7 @@ impl ImageOverlay {
         path: impl AsRef<str>,
         meta: OverlayNodeMeta,
     ) -> Result<&mut Self, ImageError> {
-        meta.validate()?;
-        let norm = normalize_non_root_path(path.as_ref(), "FIFO")?;
-        self.prepare_create_at(&norm);
-        self.entries.insert(norm, OverlayEntry::Fifo { meta });
-        Ok(self)
+        self.create(path.as_ref(), "FIFO", OverlayEntry::Fifo { meta })
     }
 
     /// Create a hardlink at `link_path` pointing to the non-directory inode at `target_path`.
@@ -553,8 +494,7 @@ impl ImageOverlay {
     ) -> Result<&mut Self, ImageError> {
         let norm_link = normalize_non_root_path(link_path.as_ref(), "hardlink")?;
         let norm_target = normalize_non_root_path(target_path.as_ref(), "hardlink target")?;
-        self.prepare_create_at(&norm_link);
-        self.entries.remove(&norm_link);
+        self.clear_subtree(&norm_link);
         self.hardlinks.insert(norm_link, norm_target);
         Ok(self)
     }
@@ -611,47 +551,186 @@ impl ImageOverlay {
         self
     }
 
-    /// Clear any whiteout at `norm` (and convert any whiteout ancestor directory into an opaque
-    /// directory entry), and remove any conflicting hardlink/subtree entries when creating a
-    /// non-directory entry at `norm`.
-    fn prepare_create_at(&mut self, norm: &str) {
-        let _ = self.clear_whiteouts_for_path(norm);
-        self.hardlinks.remove(norm);
-        let prefix = format!("{norm}/");
-        self.entries.retain(|k, _| !k.starts_with(&prefix));
-        self.hardlinks.retain(|k, _| !k.starts_with(&prefix));
-        self.metadata_patches.retain(|k, _| !k.starts_with(&prefix));
+    fn create(
+        &mut self,
+        path: &str,
+        label: &str,
+        entry: OverlayEntry,
+    ) -> Result<&mut Self, ImageError> {
+        entry_meta(&entry).validate()?;
+        let norm = normalize_non_root_path(path, label)?;
+        self.clear_subtree(&norm);
+        self.entries.insert(norm, entry);
+        Ok(self)
     }
 
-    /// Remove `norm` from `self.whiteouts` and convert any whiteout ancestor into an opaque
-    /// directory entry so recreated subtrees still hide lower-layer siblings.
-    ///
-    /// Returns `true` iff `norm` itself was directly present in `self.whiteouts`.
-    fn clear_whiteouts_for_path(&mut self, norm: &str) -> bool {
-        let direct = self.whiteouts.remove(norm);
-        if norm != "/" {
-            let mut ancestor = String::new();
-            let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-            for part in &parts[..parts.len().saturating_sub(1)] {
-                ancestor.push('/');
-                ancestor.push_str(part);
-                if self.whiteouts.remove(&ancestor) {
-                    self.entries
-                        .entry(ancestor.clone())
-                        .and_modify(|e| {
-                            if let OverlayEntry::Directory { opaque, .. } = e {
-                                *opaque = true;
-                            }
-                        })
-                        .or_insert(OverlayEntry::Directory {
-                            meta: OverlayNodeMeta::default_dir(),
-                            opaque: true,
-                        });
-                }
+    fn patch(
+        &mut self,
+        path: &str,
+        meta: Option<OverlayNodeMeta>,
+        new_size: u64,
+        patches: Vec<OverlayExtentPatch>,
+    ) -> Result<&mut Self, ImageError> {
+        let norm = normalize_non_root_path(path, "regular file")?;
+        if self.hardlinks.contains_key(&norm) {
+            return Err(ImageError::InvalidPath(format!(
+                "cannot patch pending hardlink {norm:?}"
+            )));
+        }
+        // A file replaced earlier in this overlay is whited out underneath so the lower file
+        // never shows through unpatched holes.
+        let (meta, patches) = match self.entries.remove(&norm) {
+            None => (meta, patches),
+            Some(OverlayEntry::Regular {
+                meta: prev_meta,
+                data,
+            }) => {
+                let (prev_size, prev) = match data {
+                    OverlayFileData::ExtentPatches { new_size, patches } => (new_size, patches),
+                    OverlayFileData::Bytes(b) => {
+                        self.whiteouts.insert(norm.clone());
+                        (b.len() as u64, vec![OverlayExtentPatch::bytes(0, b)])
+                    }
+                    OverlayFileData::Extents { size, extents } => {
+                        self.whiteouts.insert(norm.clone());
+                        let prev = extents.into_iter().map(OverlayExtentPatch::extent);
+                        (size, prev.collect())
+                    }
+                };
+                (
+                    meta.or(prev_meta),
+                    merge_patches(prev_size, prev, new_size, patches),
+                )
+            }
+            Some(other) => {
+                self.entries.insert(norm.clone(), other);
+                return Err(ImageError::InvalidPath(format!(
+                    "cannot patch non-regular entry {norm:?}"
+                )));
+            }
+        };
+        self.entries.insert(
+            norm,
+            OverlayEntry::Regular {
+                meta,
+                data: OverlayFileData::ExtentPatches { new_size, patches },
+            },
+        );
+        Ok(self)
+    }
+
+    fn clear_subtree(&mut self, norm: &str) {
+        self.entries.retain(|k, _| !is_at_or_under(k, norm));
+        self.hardlinks.retain(|k, _| !is_at_or_under(k, norm));
+        self.metadata_patches
+            .retain(|k, _| !is_at_or_under(k, norm));
+    }
+}
+
+fn is_at_or_under(path: &str, dir: &str) -> bool {
+    dir == "/"
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn entry_meta(entry: &OverlayEntry) -> OverlayNodeMeta {
+    match entry {
+        OverlayEntry::Regular { meta, .. } => meta.unwrap_or_default(),
+        OverlayEntry::Directory { meta, .. }
+        | OverlayEntry::Symlink { meta, .. }
+        | OverlayEntry::CharDevice { meta, .. }
+        | OverlayEntry::BlockDevice { meta, .. }
+        | OverlayEntry::Fifo { meta } => *meta,
+    }
+}
+
+fn validate_symlink_target(target: &[u8]) -> Result<(), ImageError> {
+    if target.is_empty() || target.contains(&0) {
+        return Err(ImageError::InvalidPath(
+            "symlink target must be non-empty and NUL-free".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Patches applying `next` after `prev` once the file is resized from `prev_size` to `next_size`.
+fn merge_patches(
+    prev_size: u64,
+    prev: Vec<OverlayExtentPatch>,
+    next_size: u64,
+    next: Vec<OverlayExtentPatch>,
+) -> Vec<OverlayExtentPatch> {
+    let mut out: Vec<OverlayExtentPatch> = prev
+        .into_iter()
+        .filter(|p| p.file_offset < next_size)
+        .map(|p| {
+            let end = p.file_offset.saturating_add(p.len());
+            if end > next_size {
+                slice_patch(&p, p.file_offset, next_size)
+            } else {
+                p
+            }
+        })
+        .collect();
+    if next_size > prev_size {
+        out.push(OverlayExtentPatch::zero(prev_size, next_size - prev_size));
+    }
+    out.extend(next);
+    out
+}
+
+fn slice_patch(p: &OverlayExtentPatch, from: u64, to: u64) -> OverlayExtentPatch {
+    let skip = from - p.file_offset;
+    let len = to - from;
+    let data = match &p.data {
+        OverlayPatchData::Bytes(b) => {
+            OverlayPatchData::Bytes(b[skip as usize..(skip + len) as usize].to_vec())
+        }
+        OverlayPatchData::Extent {
+            blob_id,
+            blob_offset,
+            ..
+        } => OverlayPatchData::Extent {
+            blob_id: *blob_id,
+            blob_offset: blob_offset + skip as u32,
+            len: len as u32,
+        },
+        OverlayPatchData::Zero(_) => OverlayPatchData::Zero(len),
+    };
+    OverlayExtentPatch {
+        file_offset: from,
+        data,
+    }
+}
+
+/// Sorted, non-overlapping patches where later patches win, so overwritten bytes are never stored.
+fn flatten_patches(patches: Vec<OverlayExtentPatch>) -> Vec<OverlayExtentPatch> {
+    let mut map: BTreeMap<u64, OverlayExtentPatch> = BTreeMap::new();
+    for p in patches {
+        if p.is_empty() {
+            continue;
+        }
+        let (start, end) = (p.file_offset, p.file_offset + p.len());
+        let first = map
+            .range(..start)
+            .next_back()
+            .filter(|(_, q)| q.file_offset + q.len() > start)
+            .map_or(start, |(&k, _)| k);
+        let hit: Vec<u64> = map.range(first..end).map(|(&k, _)| k).collect();
+        for k in hit {
+            let q = map.remove(&k).expect("key from range");
+            let q_end = q.file_offset + q.len();
+            if q.file_offset < start {
+                map.insert(q.file_offset, slice_patch(&q, q.file_offset, start));
+            }
+            if q_end > end {
+                map.insert(end, slice_patch(&q, end, q_end));
             }
         }
-        direct
+        map.insert(start, p);
     }
+    map.into_values().collect()
 }
 
 /// Result returned by [`apply_overlay_to_image`].
@@ -693,345 +772,169 @@ pub fn apply_overlay_to_image<S: BlobStore + ?Sized>(
         Some(reader) => OverlayTree::from_base(reader)?,
         None => OverlayTree::empty_scratch(),
     };
-    let mut external_blobs_to_verify: HashSet<BlobId> = HashSet::new();
+    let mut external_extents: HashMap<BlobId, u64> = HashMap::new();
 
-    // Phase 1: Apply whiteouts (deletes files, symlinks, special nodes, or entire subtrees).
+    // Phase 1: whiteouts go first, so every path created afterwards starts from nothing.
     for raw_path in &overlay.whiteouts {
-        let norm = normalize_overlay_path(raw_path)?;
-        if norm == "/" {
-            return Err(ImageError::InvalidPath(
-                "cannot whiteout root directory `/`".into(),
-            ));
-        }
-        let comps = split_components(&norm);
-        tree.remove_path(&comps)?;
+        let norm = normalize_non_root_path(raw_path, "whiteout")?;
+        tree.remove_path(&split_components(&norm))?;
     }
 
-    // Phase 2: Apply entries in deterministic parent-before-child order `(depth, path)`.
-    let mut ordered_entries: Vec<(String, &OverlayEntry)> =
-        Vec::with_capacity(overlay.entries.len());
-    for (raw_path, entry) in &overlay.entries {
-        let norm = normalize_overlay_path(raw_path)?;
-        ordered_entries.push((norm, entry));
-    }
+    // Phase 2: entries in deterministic parent-before-child order `(depth, path)`.
+    let mut ordered_entries: Vec<_> = normalized_keys(&overlay.entries, "entry")?
+        .into_iter()
+        .collect();
     ordered_entries.sort_by(|(a, _), (b, _)| {
-        let depth_a = component_count(a);
-        let depth_b = component_count(b);
-        depth_a.cmp(&depth_b).then_with(|| a.cmp(b))
+        component_count(a)
+            .cmp(&component_count(b))
+            .then_with(|| a.cmp(b))
     });
 
     for (norm, entry) in ordered_entries {
+        entry_meta(entry).validate()?;
         let comps = split_components(&norm);
-        match entry {
+        let Some((name, parents)) = comps.split_last() else {
+            let OverlayEntry::Directory { meta, opaque } = entry else {
+                return Err(ImageError::InvalidPath(
+                    "cannot replace root directory `/` with a non-directory".into(),
+                ));
+            };
+            let root = &mut tree.nodes[ROOT_NODE_IDX];
+            apply_meta(root, *meta);
+            if *opaque && let OverlayBody::Directory(children) = &mut root.body {
+                children.clear();
+            }
+            continue;
+        };
+        let parent_dir = tree.ensure_parent_dir(parents)?;
+        let existing = tree.lookup_child(parent_dir, name);
+
+        let (kind, meta, rdev, body) = match entry {
             OverlayEntry::Directory { meta, opaque } => {
-                meta.validate()?;
-                if comps.is_empty() {
-                    let root = &mut tree.nodes[ROOT_NODE_IDX];
-                    apply_meta(root, *meta);
-                    if *opaque && let OverlayBody::Directory(children) = &mut root.body {
+                if let Some(dir) = existing.filter(|&i| tree.nodes[i].kind.is_dir()) {
+                    let node = &mut tree.nodes[dir];
+                    apply_meta(node, *meta);
+                    if *opaque && let OverlayBody::Directory(children) = &mut node.body {
                         children.clear();
                     }
                     continue;
                 }
-                let (name, parents) = comps.split_last().expect("non-empty");
-                let parent_dir = tree.ensure_parent_dir(parents)?;
-                let existing_dir = tree.lookup_child_dir(parent_dir, name);
-                if let Some(dir_node) = existing_dir {
-                    apply_meta(&mut tree.nodes[dir_node], *meta);
-                    if *opaque
-                        && let OverlayBody::Directory(children) = &mut tree.nodes[dir_node].body
-                    {
-                        children.clear();
-                    }
-                } else {
-                    let dir_node = tree.alloc_node(OverlayNode {
-                        kind: InodeKind::Directory,
-                        mode: meta.mode & MODE_PERM_MASK,
-                        uid: meta.uid,
-                        gid: meta.gid,
-                        mtime_sec: meta.mtime_sec,
-                        mtime_nsec: meta.mtime_nsec,
-                        rdev_major: 0,
-                        rdev_minor: 0,
-                        body: OverlayBody::Directory(BTreeMap::new()),
-                    });
-                    tree.insert_child(parent_dir, name.clone(), dir_node);
-                }
+                let body = OverlayBody::Directory(BTreeMap::new());
+                (InodeKind::Directory, *meta, (0, 0), body)
             }
             OverlayEntry::Regular { meta, data } => {
-                if comps.is_empty() {
-                    return Err(ImageError::InvalidPath(
-                        "cannot replace root directory `/` with a regular file".into(),
-                    ));
-                }
-                if let Some(m) = meta {
-                    m.validate()?;
-                }
-                let (name, parents) = comps.split_last().expect("non-empty");
-                let parent_dir = tree.ensure_parent_dir(parents)?;
-                let existing_node = tree.lookup_child(parent_dir, name);
-
-                let (resolved_meta, file_body) = match data {
+                let inherited = || {
+                    meta.or_else(|| existing.map(|i| tree.nodes[i].meta()))
+                        .unwrap_or_default()
+                };
+                let (meta, body) = match data {
                     OverlayFileData::Bytes(bytes) => {
-                        let m = meta.unwrap_or_else(|| {
-                            existing_node
-                                .map(|idx| tree.nodes[idx].meta())
-                                .unwrap_or_else(OverlayNodeMeta::default_file)
-                        });
-                        (m, OverlayFileBody::NewBytes(bytes.clone()))
+                        (inherited(), OverlayFileBody::NewBytes(bytes.clone()))
                     }
                     OverlayFileData::Extents { size, extents } => {
-                        let validated = validate_and_sort_extents(
-                            *size,
+                        let extents =
+                            validate_and_sort_extents(*size, extents, &mut external_extents)?
+                                .into_iter()
+                                .map(|ext| TaggedExtent {
+                                    ext,
+                                    from_base: false,
+                                })
+                                .collect();
+                        let body = OverlayFileBody::Resolved {
+                            size: *size,
                             extents,
-                            &mut external_blobs_to_verify,
-                        )?;
-                        let tagged: Vec<TaggedExtent> = validated
-                            .into_iter()
-                            .map(|ext| TaggedExtent {
-                                ext,
-                                from_base: false,
-                            })
-                            .collect();
-                        let m = meta.unwrap_or_else(|| {
-                            existing_node
-                                .map(|idx| tree.nodes[idx].meta())
-                                .unwrap_or_else(OverlayNodeMeta::default_file)
-                        });
-                        (
-                            m,
-                            OverlayFileBody::Resolved {
-                                size: *size,
-                                extents: tagged,
-                            },
-                        )
+                        };
+                        (inherited(), body)
                     }
                     OverlayFileData::ExtentPatches { new_size, patches } => {
-                        validate_patches(*new_size, patches, &mut external_blobs_to_verify)?;
-                        let (base_meta, base_extents) = match existing_node {
-                            Some(idx) if tree.nodes[idx].kind == InodeKind::Regular => {
-                                let node = &tree.nodes[idx];
-                                let exts = match &node.body {
-                                    OverlayBody::Regular(OverlayFileBody::Resolved {
-                                        extents,
-                                        ..
-                                    }) => extents.clone(),
-                                    OverlayBody::Regular(OverlayFileBody::NewBytes(prev)) => {
-                                        // Patch applied on top of newly written bytes in same overlay
-                                        // (unlikely via builder, handled seamlessly by converting).
-                                        let mut merged_patches =
-                                            Vec::with_capacity(patches.len() + 1);
-                                        if !prev.is_empty() {
-                                            let keep = (prev.len() as u64).min(*new_size) as usize;
-                                            if keep > 0 {
-                                                merged_patches.push(OverlayExtentPatch::bytes(
-                                                    0,
-                                                    prev[..keep].to_vec(),
-                                                ));
-                                            }
-                                        }
-                                        merged_patches.extend(patches.iter().cloned());
-                                        let m = meta.unwrap_or_else(|| node.meta());
-                                        let new_node = tree.alloc_node(OverlayNode {
-                                            kind: InodeKind::Regular,
-                                            mode: m.mode & MODE_PERM_MASK,
-                                            uid: m.uid,
-                                            gid: m.gid,
-                                            mtime_sec: m.mtime_sec,
-                                            mtime_nsec: m.mtime_nsec,
-                                            rdev_major: 0,
-                                            rdev_minor: 0,
-                                            body: OverlayBody::Regular(OverlayFileBody::Patched {
-                                                base_extents: Vec::new(),
-                                                new_size: *new_size,
-                                                patches: merged_patches,
-                                            }),
-                                        });
-                                        tree.insert_child(parent_dir, name.clone(), new_node);
-                                        continue;
-                                    }
-                                    OverlayBody::Regular(OverlayFileBody::Patched {
-                                        base_extents: prev_base,
-                                        patches: prev_patches,
-                                        ..
-                                    }) => {
-                                        let mut combined = prev_patches.clone();
-                                        combined.extend(patches.iter().cloned());
-                                        let m = meta.unwrap_or_else(|| node.meta());
-                                        let new_node = tree.alloc_node(OverlayNode {
-                                            kind: InodeKind::Regular,
-                                            mode: m.mode & MODE_PERM_MASK,
-                                            uid: m.uid,
-                                            gid: m.gid,
-                                            mtime_sec: m.mtime_sec,
-                                            mtime_nsec: m.mtime_nsec,
-                                            rdev_major: 0,
-                                            rdev_minor: 0,
-                                            body: OverlayBody::Regular(OverlayFileBody::Patched {
-                                                base_extents: prev_base.clone(),
-                                                new_size: *new_size,
-                                                patches: combined,
-                                            }),
-                                        });
-                                        tree.insert_child(parent_dir, name.clone(), new_node);
-                                        continue;
-                                    }
-                                    _ => Vec::new(),
-                                };
-                                (Some(node.meta()), exts)
+                        validate_patches(*new_size, patches, &mut external_extents)?;
+                        let patches = patches.clone();
+                        if let Some(idx) =
+                            existing.filter(|&i| tree.nodes[i].kind == InodeKind::Regular)
+                        {
+                            // In place, so every hardlink to this inode sees the patch.
+                            let node = &mut tree.nodes[idx];
+                            if let Some(m) = meta {
+                                apply_meta(node, *m);
                             }
-                            _ => (None, Vec::new()),
-                        };
-                        let m = meta
-                            .or(base_meta)
-                            .unwrap_or_else(OverlayNodeMeta::default_file);
+                            let OverlayBody::Regular(prev) =
+                                std::mem::replace(&mut node.body, OverlayBody::Special)
+                            else {
+                                unreachable!("regular inode has a regular body");
+                            };
+                            node.body = OverlayBody::Regular(prev.patched(*new_size, patches));
+                            continue;
+                        }
                         (
-                            m,
-                            OverlayFileBody::Patched {
-                                base_extents,
-                                new_size: *new_size,
-                                patches: patches.clone(),
-                            },
+                            meta.unwrap_or_default(),
+                            OverlayFileBody::EMPTY.patched(*new_size, patches),
                         )
                     }
                 };
-
-                let node_idx = tree.alloc_node(OverlayNode {
-                    kind: InodeKind::Regular,
-                    mode: resolved_meta.mode & MODE_PERM_MASK,
-                    uid: resolved_meta.uid,
-                    gid: resolved_meta.gid,
-                    mtime_sec: resolved_meta.mtime_sec,
-                    mtime_nsec: resolved_meta.mtime_nsec,
-                    rdev_major: 0,
-                    rdev_minor: 0,
-                    body: OverlayBody::Regular(file_body),
-                });
-                tree.insert_child(parent_dir, name.clone(), node_idx);
+                (InodeKind::Regular, meta, (0, 0), OverlayBody::Regular(body))
             }
             OverlayEntry::Symlink { meta, target } => {
-                if comps.is_empty() {
-                    return Err(ImageError::InvalidPath(
-                        "cannot replace root directory `/` with a symlink".into(),
-                    ));
-                }
-                meta.validate()?;
-                if target.contains(&0) {
-                    return Err(ImageError::InvalidPath(
-                        "symlink target contains NUL byte".into(),
-                    ));
-                }
-                let (name, parents) = comps.split_last().expect("non-empty");
-                let parent_dir = tree.ensure_parent_dir(parents)?;
-                let node_idx = tree.alloc_node(OverlayNode {
-                    kind: InodeKind::Symlink,
-                    mode: meta.mode & MODE_PERM_MASK,
-                    uid: meta.uid,
-                    gid: meta.gid,
-                    mtime_sec: meta.mtime_sec,
-                    mtime_nsec: meta.mtime_nsec,
-                    rdev_major: 0,
-                    rdev_minor: 0,
-                    body: OverlayBody::Symlink(target.clone()),
-                });
-                tree.insert_child(parent_dir, name.clone(), node_idx);
+                validate_symlink_target(target)?;
+                let body = OverlayBody::Symlink(target.clone());
+                (InodeKind::Symlink, *meta, (0, 0), body)
             }
-            OverlayEntry::CharDevice { meta, major, minor } => {
-                if comps.is_empty() {
-                    return Err(ImageError::InvalidPath(
-                        "cannot replace root directory `/` with a character device".into(),
-                    ));
-                }
-                meta.validate()?;
-                let (name, parents) = comps.split_last().expect("non-empty");
-                let parent_dir = tree.ensure_parent_dir(parents)?;
-                let node_idx = tree.alloc_node(OverlayNode {
-                    kind: InodeKind::CharDevice,
-                    mode: meta.mode & MODE_PERM_MASK,
-                    uid: meta.uid,
-                    gid: meta.gid,
-                    mtime_sec: meta.mtime_sec,
-                    mtime_nsec: meta.mtime_nsec,
-                    rdev_major: *major,
-                    rdev_minor: *minor,
-                    body: OverlayBody::Special,
-                });
-                tree.insert_child(parent_dir, name.clone(), node_idx);
-            }
-            OverlayEntry::BlockDevice { meta, major, minor } => {
-                if comps.is_empty() {
-                    return Err(ImageError::InvalidPath(
-                        "cannot replace root directory `/` with a block device".into(),
-                    ));
-                }
-                meta.validate()?;
-                let (name, parents) = comps.split_last().expect("non-empty");
-                let parent_dir = tree.ensure_parent_dir(parents)?;
-                let node_idx = tree.alloc_node(OverlayNode {
-                    kind: InodeKind::BlockDevice,
-                    mode: meta.mode & MODE_PERM_MASK,
-                    uid: meta.uid,
-                    gid: meta.gid,
-                    mtime_sec: meta.mtime_sec,
-                    mtime_nsec: meta.mtime_nsec,
-                    rdev_major: *major,
-                    rdev_minor: *minor,
-                    body: OverlayBody::Special,
-                });
-                tree.insert_child(parent_dir, name.clone(), node_idx);
-            }
-            OverlayEntry::Fifo { meta } => {
-                if comps.is_empty() {
-                    return Err(ImageError::InvalidPath(
-                        "cannot replace root directory `/` with a FIFO".into(),
-                    ));
-                }
-                meta.validate()?;
-                let (name, parents) = comps.split_last().expect("non-empty");
-                let parent_dir = tree.ensure_parent_dir(parents)?;
-                let node_idx = tree.alloc_node(OverlayNode {
-                    kind: InodeKind::Fifo,
-                    mode: meta.mode & MODE_PERM_MASK,
-                    uid: meta.uid,
-                    gid: meta.gid,
-                    mtime_sec: meta.mtime_sec,
-                    mtime_nsec: meta.mtime_nsec,
-                    rdev_major: 0,
-                    rdev_minor: 0,
-                    body: OverlayBody::Special,
-                });
-                tree.insert_child(parent_dir, name.clone(), node_idx);
-            }
-        }
+            OverlayEntry::CharDevice { meta, major, minor } => (
+                InodeKind::CharDevice,
+                *meta,
+                (*major, *minor),
+                OverlayBody::Special,
+            ),
+            OverlayEntry::BlockDevice { meta, major, minor } => (
+                InodeKind::BlockDevice,
+                *meta,
+                (*major, *minor),
+                OverlayBody::Special,
+            ),
+            OverlayEntry::Fifo { meta } => (InodeKind::Fifo, *meta, (0, 0), OverlayBody::Special),
+        };
+        let node = tree.alloc_node(OverlayNode::new(kind, meta, rdev, body));
+        tree.insert_child(parent_dir, name.clone(), node);
     }
 
-    // Phase 3: Apply hardlinks (may target either base nodes or newly created overlay nodes).
-    for (raw_link, raw_target) in &overlay.hardlinks {
-        let norm_link = normalize_non_root_path(raw_link, "hardlink")?;
-        let norm_target = normalize_non_root_path(raw_target, "hardlink target")?;
-        let target_comps = split_components(&norm_target);
-        let Some(target_node) = tree.lookup_node_nofollow(&target_comps)? else {
+    // Phase 3: hardlinks, following pending link chains so key order never matters.
+    let links = normalized_keys(&overlay.hardlinks, "hardlink")?;
+    for (link, raw_target) in &links {
+        let link_comps = split_components(link);
+        let Some((name, parents)) = link_comps.split_last() else {
+            return Err(ImageError::InvalidPath(
+                "hardlink path cannot be root `/`".into(),
+            ));
+        };
+        let mut target = normalize_non_root_path(raw_target, "hardlink target")?;
+        for _ in 0..=links.len() {
+            let Some(next) = links.get(&target) else {
+                break;
+            };
+            target = normalize_non_root_path(next, "hardlink target")?;
+        }
+        if links.contains_key(&target) {
             return Err(ImageError::InvalidPath(format!(
-                "hardlink target {norm_target:?} does not exist"
+                "hardlink cycle through {link:?}"
+            )));
+        }
+        let Some(target_node) = tree.lookup_node_nofollow(&split_components(&target))? else {
+            return Err(ImageError::InvalidPath(format!(
+                "hardlink target {target:?} does not exist"
             )));
         };
         if tree.nodes[target_node].kind.is_dir() {
             return Err(ImageError::InvalidPath(format!(
-                "hardlink target {norm_target:?} cannot be a directory"
+                "hardlink target {target:?} cannot be a directory"
             )));
         }
-        let link_comps = split_components(&norm_link);
-        let (name, parents) = link_comps.split_last().expect("non-empty");
         let parent_dir = tree.ensure_parent_dir(parents)?;
         tree.insert_child(parent_dir, name.clone(), target_node);
     }
 
-    // Phase 4: Apply metadata-only patches (updates ONLY inode attributes, zero extents touched!).
-    for (raw_path, patch) in &overlay.metadata_patches {
+    // Phase 4: metadata-only patches (inode attributes only, zero extents touched).
+    for (norm, patch) in normalized_keys(&overlay.metadata_patches, "metadata patch")? {
         patch.validate()?;
-        let norm = normalize_overlay_path(raw_path)?;
-        let comps = split_components(&norm);
-        let Some(node_idx) = tree.lookup_node_nofollow(&comps)? else {
+        let Some(node_idx) = tree.lookup_node_nofollow(&split_components(&norm))? else {
             return Err(ImageError::InvalidPath(format!(
                 "metadata patch target {norm:?} does not exist"
             )));
@@ -1054,20 +957,56 @@ pub fn apply_overlay_to_image<S: BlobStore + ?Sized>(
         }
     }
 
-    // Phase 5: Verify any caller-supplied external data blobs exist in `store` (once per unique ID).
-    for blob_id in &external_blobs_to_verify {
-        if store.head(blob_id)?.is_none() {
-            return Err(ImageError::Blob(BlobError::NotFound(*blob_id)));
-        }
-    }
+    // Phase 5: caller-supplied extents must lie inside blobs present in `store`.
+    verify_extent_bounds(store, &external_extents)?;
 
-    // Phase 6: Finalize reachable graph into a canonical `RVIM` ImageIndex.
+    // Phase 6: finalize the reachable graph into a canonical `RVIM` ImageIndex.
     let config = overlay
         .config
         .clone()
         .unwrap_or_else(|| base.map(|r| r.config().clone()).unwrap_or_default());
 
     tree.finalize(store, config, opts)
+}
+
+/// Fail unless every `blob_id -> end` lies within a blob present in `store`.
+pub(crate) fn verify_extent_bounds<S: BlobStore + ?Sized>(
+    store: &S,
+    ends: &HashMap<BlobId, u64>,
+) -> Result<(), ImageError> {
+    for (id, &end) in ends {
+        let meta = store
+            .head(id)?
+            .ok_or(ImageError::Blob(BlobError::NotFound(*id)))?;
+        if end > meta.size {
+            return Err(ImageError::InvalidFormat(format!(
+                "extent end {end} exceeds blob {id:?} size {}",
+                meta.size
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn note_extent_end(ends: &mut HashMap<BlobId, u64>, id: BlobId, end: u64) {
+    ends.entry(id)
+        .and_modify(|m| *m = (*m).max(end))
+        .or_insert(end);
+}
+
+fn normalized_keys<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    label: &str,
+) -> Result<BTreeMap<String, &'a V>, ImageError> {
+    let mut out = BTreeMap::new();
+    for (raw, v) in map {
+        if out.insert(normalize_overlay_path(raw)?, v).is_some() {
+            return Err(ImageError::InvalidPath(format!(
+                "duplicate {label} path {raw:?} after normalization"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,6 +1032,40 @@ enum OverlayFileBody {
     },
 }
 
+impl OverlayFileBody {
+    const EMPTY: Self = Self::Resolved {
+        size: 0,
+        extents: Vec::new(),
+    };
+
+    fn patched(self, new_size: u64, patches: Vec<OverlayExtentPatch>) -> Self {
+        let (base_extents, patches) = match self {
+            Self::Resolved { extents, .. } => (extents, patches),
+            Self::Patched {
+                base_extents,
+                new_size: prev_size,
+                patches: prev,
+            } => (
+                base_extents,
+                merge_patches(prev_size, prev, new_size, patches),
+            ),
+            Self::NewBytes(b) => {
+                let prev_size = b.len() as u64;
+                let prev = vec![OverlayExtentPatch::bytes(0, b)];
+                (
+                    Vec::new(),
+                    merge_patches(prev_size, prev, new_size, patches),
+                )
+            }
+        };
+        Self::Patched {
+            base_extents,
+            new_size,
+            patches: flatten_patches(patches),
+        }
+    }
+}
+
 enum OverlayBody {
     Directory(BTreeMap<Vec<u8>, usize>),
     Regular(OverlayFileBody),
@@ -1113,6 +1086,30 @@ struct OverlayNode {
 }
 
 impl OverlayNode {
+    fn new(kind: InodeKind, meta: OverlayNodeMeta, rdev: (u32, u32), body: OverlayBody) -> Self {
+        Self {
+            kind,
+            mode: meta.mode & MODE_PERM_MASK,
+            uid: meta.uid,
+            gid: meta.gid,
+            mtime_sec: meta.mtime_sec,
+            mtime_nsec: meta.mtime_nsec,
+            rdev_major: rdev.0,
+            rdev_minor: rdev.1,
+            body,
+        }
+    }
+
+    fn default_dir() -> Self {
+        let body = OverlayBody::Directory(BTreeMap::new());
+        Self::new(
+            InodeKind::Directory,
+            OverlayNodeMeta::default_dir(),
+            (0, 0),
+            body,
+        )
+    }
+
     fn meta(&self) -> OverlayNodeMeta {
         OverlayNodeMeta {
             mode: self.mode,
@@ -1139,17 +1136,7 @@ struct OverlayTree {
 impl OverlayTree {
     fn empty_scratch() -> Self {
         Self {
-            nodes: vec![OverlayNode {
-                kind: InodeKind::Directory,
-                mode: 0o755,
-                uid: 0,
-                gid: 0,
-                mtime_sec: 0,
-                mtime_nsec: 0,
-                rdev_major: 0,
-                rdev_minor: 0,
-                body: OverlayBody::Directory(BTreeMap::new()),
-            }],
+            nodes: vec![OverlayNode::default_dir()],
         }
     }
 
@@ -1226,20 +1213,6 @@ impl OverlayTree {
         idx
     }
 
-    fn alloc_default_dir(&mut self) -> usize {
-        self.alloc_node(OverlayNode {
-            kind: InodeKind::Directory,
-            mode: 0o755,
-            uid: 0,
-            gid: 0,
-            mtime_sec: 0,
-            mtime_nsec: 0,
-            rdev_major: 0,
-            rdev_minor: 0,
-            body: OverlayBody::Directory(BTreeMap::new()),
-        })
-    }
-
     fn insert_child(&mut self, dir_idx: usize, name: Vec<u8>, child: usize) {
         if let OverlayBody::Directory(children) = &mut self.nodes[dir_idx].body {
             children.insert(name, child);
@@ -1255,39 +1228,28 @@ impl OverlayTree {
         }
     }
 
-    fn lookup_child_dir(&self, dir_idx: usize, name: &[u8]) -> Option<usize> {
-        self.lookup_child(dir_idx, name)
-            .filter(|&idx| self.nodes[idx].kind.is_dir())
-    }
-
+    /// Walk to the directory at `components`, creating missing directories; a file or a symlink
+    /// that does not resolve to a directory is an error, never silently replaced.
     fn ensure_parent_dir(&mut self, components: &[Vec<u8>]) -> Result<usize, ImageError> {
         let mut stack: Vec<usize> = vec![ROOT_NODE_IDX];
         for comp in components {
             let cur = *stack.last().expect("stack non-empty");
-            let existing = self.lookup_child(cur, comp);
-            match existing {
-                Some(child) => match self.nodes[child].kind {
-                    InodeKind::Directory => stack.push(child),
-                    InodeKind::Symlink => {
-                        if let Some(resolved) = self.resolve_symlink_dir(&stack, child)? {
-                            stack = resolved;
-                        } else {
-                            let new_dir = self.alloc_default_dir();
-                            self.insert_child(cur, comp.clone(), new_dir);
-                            stack.push(new_dir);
-                        }
-                    }
-                    _ => {
-                        let new_dir = self.alloc_default_dir();
-                        self.insert_child(cur, comp.clone(), new_dir);
-                        stack.push(new_dir);
-                    }
-                },
+            match self.lookup_child(cur, comp) {
                 None => {
-                    let new_dir = self.alloc_default_dir();
+                    let new_dir = self.alloc_node(OverlayNode::default_dir());
                     self.insert_child(cur, comp.clone(), new_dir);
                     stack.push(new_dir);
                 }
+                Some(child) if self.nodes[child].kind.is_dir() => stack.push(child),
+                Some(child) => match self.resolve_symlink_dir(&stack, child)? {
+                    Some(resolved) => stack = resolved,
+                    None => {
+                        return Err(ImageError::InvalidPath(format!(
+                            "parent component {:?} is not a directory",
+                            String::from_utf8_lossy(comp)
+                        )));
+                    }
+                },
             }
         }
         Ok(*stack.last().expect("stack non-empty"))
@@ -1399,44 +1361,44 @@ impl OverlayTree {
         Ok(Some(stack))
     }
 
-    fn assign_inodes_dfs(
+    /// Pre-order DFS (iterative, so tree depth never touches the call stack) assigning canonical
+    /// image-local inode IDs `1..=N` and exact nlinks.
+    #[allow(clippy::type_complexity)]
+    fn assign_inodes(
         &self,
-        dir_node: usize,
-        dir_ino: ImageInodeId,
-        node_to_ino: &mut HashMap<usize, ImageInodeId>,
-        ordered_nodes: &mut Vec<usize>,
-        nlinks: &mut Vec<u32>,
-    ) -> Result<(), ImageError> {
-        let OverlayBody::Directory(children) = &self.nodes[dir_node].body else {
-            return Ok(());
+    ) -> Result<(HashMap<usize, ImageInodeId>, Vec<usize>, Vec<u32>), ImageError> {
+        let mut node_to_ino = HashMap::from([(ROOT_NODE_IDX, ROOT_INODE_ID)]);
+        let mut ordered_nodes = vec![ROOT_NODE_IDX];
+        let mut nlinks = vec![2u32];
+        let OverlayBody::Directory(root_children) = &self.nodes[ROOT_NODE_IDX].body else {
+            unreachable!("root is a directory");
         };
-        for &child in children.values() {
-            if let Some(&existing_ino) = node_to_ino.get(&child) {
-                let idx = (existing_ino.0 - 1) as usize;
-                nlinks[idx] = nlinks[idx]
-                    .checked_add(1)
-                    .ok_or_else(|| ImageError::InvalidFormat("nlink overflow".into()))?;
+        let mut stack = vec![(0usize, root_children.values())];
+        while let Some((dir_pos, children)) = stack.last_mut() {
+            let dir_pos = *dir_pos;
+            let Some(&child) = children.next() else {
+                stack.pop();
+                continue;
+            };
+            let overflow = || ImageError::InvalidFormat("nlink overflow".into());
+            if let Some(&ino) = node_to_ino.get(&child) {
+                let n = &mut nlinks[(ino.0 - 1) as usize];
+                *n = n.checked_add(1).ok_or_else(overflow)?;
                 continue;
             }
-
             let next_raw = u32::try_from(ordered_nodes.len() + 1)
                 .map_err(|_| ImageError::InvalidFormat("inode count exceeds u32".into()))?;
-            let child_ino = ImageInodeId(next_raw);
-            node_to_ino.insert(child, child_ino);
+            node_to_ino.insert(child, ImageInodeId(next_raw));
             ordered_nodes.push(child);
-
-            if self.nodes[child].kind.is_dir() {
+            if let OverlayBody::Directory(grandchildren) = &self.nodes[child].body {
                 nlinks.push(2);
-                let parent_idx = (dir_ino.0 - 1) as usize;
-                nlinks[parent_idx] = nlinks[parent_idx]
-                    .checked_add(1)
-                    .ok_or_else(|| ImageError::InvalidFormat("directory nlink overflow".into()))?;
-                self.assign_inodes_dfs(child, child_ino, node_to_ino, ordered_nodes, nlinks)?;
+                nlinks[dir_pos] = nlinks[dir_pos].checked_add(1).ok_or_else(overflow)?;
+                stack.push((ordered_nodes.len() - 1, grandchildren.values()));
             } else {
                 nlinks.push(1);
             }
         }
-        Ok(())
+        Ok((node_to_ino, ordered_nodes, nlinks))
     }
 
     fn finalize<S: BlobStore + ?Sized>(
@@ -1445,21 +1407,8 @@ impl OverlayTree {
         config: ImageConfig,
         opts: &IngestOptions,
     ) -> Result<OverlayCommitResult, ImageError> {
-        // 1. Deterministic DFS assigning canonical image-local inode IDs `1..=N` and exact nlinks.
-        let mut node_to_ino: HashMap<usize, ImageInodeId> = HashMap::new();
-        let mut ordered_nodes: Vec<usize> = Vec::with_capacity(self.nodes.len());
-        let mut nlinks: Vec<u32> = Vec::with_capacity(self.nodes.len());
-
-        node_to_ino.insert(ROOT_NODE_IDX, ROOT_INODE_ID);
-        ordered_nodes.push(ROOT_NODE_IDX);
-        nlinks.push(2);
-        self.assign_inodes_dfs(
-            ROOT_NODE_IDX,
-            ROOT_INODE_ID,
-            &mut node_to_ino,
-            &mut ordered_nodes,
-            &mut nlinks,
-        )?;
+        // 1. Canonical inode IDs and nlinks.
+        let (node_to_ino, ordered_nodes, nlinks) = self.assign_inodes()?;
 
         // 2. Pack / store ONLY newly written bytes (both `NewBytes` files and `Bytes` patches).
         let store_ref = StoreRef(store);
@@ -1743,11 +1692,11 @@ enum PendingSliceSource {
 }
 
 fn record_written_slice(written_blob_sizes: &mut HashMap<BlobId, u64>, s: BlobSlice) {
-    let end = u64::from(s.offset) + u64::from(s.len);
-    written_blob_sizes
-        .entry(s.blob_id)
-        .and_modify(|m| *m = (*m).max(end))
-        .or_insert(end);
+    note_extent_end(
+        written_blob_sizes,
+        s.blob_id,
+        u64::from(s.offset) + u64::from(s.len),
+    );
 }
 
 fn slices_to_tagged_extents(base_file_offset: u64, slices: &[BlobSlice]) -> Vec<TaggedExtent> {
@@ -1891,7 +1840,7 @@ fn validate_data_blob_id(id: &BlobId, label: &str) -> Result<(), ImageError> {
 fn validate_and_sort_extents(
     size: u64,
     extents: &[ResolvedExtent],
-    external_blobs: &mut HashSet<BlobId>,
+    external_extents: &mut HashMap<BlobId, u64>,
 ) -> Result<Vec<ResolvedExtent>, ImageError> {
     let mut sorted = extents.to_vec();
     sorted.sort_by_key(|e| e.file_offset);
@@ -1929,7 +1878,8 @@ fn validate_and_sort_extents(
             )));
         }
         prev_end = end;
-        external_blobs.insert(ext.blob_id);
+        let blob_end = u64::from(ext.blob_offset) + u64::from(ext.len);
+        note_extent_end(external_extents, ext.blob_id, blob_end);
     }
     Ok(sorted)
 }
@@ -1937,7 +1887,7 @@ fn validate_and_sort_extents(
 fn validate_patches(
     new_size: u64,
     patches: &[OverlayExtentPatch],
-    external_blobs: &mut HashSet<BlobId>,
+    external_extents: &mut HashMap<BlobId, u64>,
 ) -> Result<(), ImageError> {
     for (i, patch) in patches.iter().enumerate() {
         let len = patch.len();
@@ -1964,7 +1914,8 @@ fn validate_patches(
                     "overlay patch[{i}] blob_offset + len overflows u32"
                 )));
             }
-            external_blobs.insert(blob_id);
+            let blob_end = u64::from(blob_offset) + u64::from(len);
+            note_extent_end(external_extents, blob_id, blob_end);
         }
     }
     Ok(())

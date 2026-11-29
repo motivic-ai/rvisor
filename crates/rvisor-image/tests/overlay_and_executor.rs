@@ -365,7 +365,7 @@ fn overlay_whiteouts_recreation_subtree_removal_symlinks_specials_hardlinks_and_
 
     // 3. Apply whiteouts + re-creations:
     //    - Delete `/var/cache` entire subtree
-    //    - Delete `/etc/motd`, then re-create `/etc/motd` (whiteout cleanly cleared!)
+    //    - Delete `/etc/motd`, then re-create `/etc/motd` (the whiteout stays underneath)
     //    - Delete `/opt/app`, then re-create `/opt/app/new.txt` (old sibling `old.txt` MUST be gone!)
     //    - Delete `/bin/tool-hard` (tool's nlink drops 2 -> 1!)
     //    - Replace `/bin/tool-sym` symlink target
@@ -377,17 +377,14 @@ fn overlay_whiteouts_recreation_subtree_removal_symlinks_specials_hardlinks_and_
     assert!(ov.is_whiteout("/etc/motd"));
     ov.write_file("/etc/motd", b"reborn-motd").unwrap();
     assert!(
-        !ov.is_whiteout("/etc/motd"),
-        "re-creation at same path must clear whiteout"
+        ov.is_whiteout("/etc/motd"),
+        "re-creation keeps the lower entry deleted"
     );
 
     ov.whiteout("/opt/app").unwrap();
     assert!(ov.is_whiteout("/opt/app"));
     ov.write_file("/opt/app/new.txt", b"fresh-opt").unwrap();
-    assert!(
-        !ov.is_whiteout("/opt/app"),
-        "creating child under whiteout dir converts ancestor to opaque dir"
-    );
+    assert!(ov.is_whiteout("/opt/app"));
 
     ov.whiteout("/bin/tool-hard")
         .unwrap()
@@ -1252,4 +1249,710 @@ COPY --from=scratch_stage /ran.txt /srv/ran.txt
     );
     let ran_ino = reader.resolve_path("/srv/ran.txt").unwrap().unwrap();
     assert_eq!(reader.read_file(&mem, ran_ino).unwrap(), b"touch-scratch");
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions (PR #232)
+// ---------------------------------------------------------------------------
+
+use rvisor_blob::{BlobClass, MemoryStore};
+use rvisor_image::{OverlayEntry, ResolvedExtent};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+fn commit(store: &MemoryStore, base: Option<&ImageReader>, ov: &ImageOverlay) -> ImageReader {
+    apply_overlay_to_image(store, base, ov, &IngestOptions::default())
+        .expect("commit")
+        .reader
+}
+
+fn read_path(reader: &ImageReader, store: &MemoryStore, path: &str) -> Vec<u8> {
+    let ino = reader.resolve_path(path).unwrap().expect(path);
+    reader.read_file(store, ino).unwrap()
+}
+
+fn attr<'a>(reader: &'a ImageReader, path: &str) -> &'a ImageInode {
+    let ino = reader.resolve_path(path).unwrap().expect(path);
+    reader.getattr(ino).unwrap()
+}
+
+fn base_with(store: &MemoryStore, files: &[(&str, &[u8])]) -> ImageReader {
+    let mut ov = ImageOverlay::new();
+    for (path, bytes) in files {
+        ov.write_file(path, *bytes).unwrap();
+    }
+    commit(store, None, &ov)
+}
+
+#[derive(Default)]
+struct RecordingRunner {
+    seen: Mutex<Vec<(String, BTreeMap<String, String>)>>,
+}
+
+impl StepRunner for RecordingRunner {
+    fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((ctx.workdir.to_owned(), ctx.env.clone()));
+        Ok(RunStepOutput::Overlay(ImageOverlay::new()))
+    }
+}
+
+fn build_spec_in(
+    store: &MemoryStore,
+    dockerfile: &str,
+    ctx_ov: ImageOverlay,
+    bases: &[(&str, BlobId)],
+    base_override: Option<BlobId>,
+    runner: &dyn StepRunner,
+) -> Result<ImageReader, ImageError> {
+    let mut ctx_ov = ctx_ov;
+    ctx_ov.write_file("/Dockerfile", dockerfile)?;
+    let ctx = apply_overlay_to_image(store, None, &ctx_ov, &IngestOptions::default())?;
+    let mut spec = ImageBuildSpec::new(ctx.image_id);
+    for (r, id) in bases {
+        spec = spec.with_stage_base_blob(*r, *id);
+    }
+    if let Some(id) = base_override {
+        spec = spec.with_base_image(ImageBuildBase::ImageBlob(id));
+    }
+    let res = ImageBuildExecutor::new(store)
+        .with_step_runner(runner)
+        .execute_spec(&spec)?;
+    ImageReader::load(store, &res.final_image_id)
+}
+
+fn build_in(
+    store: &MemoryStore,
+    dockerfile: &str,
+    files: &[(&str, &[u8])],
+    bases: &[(&str, BlobId)],
+) -> Result<ImageReader, ImageError> {
+    let mut ctx_ov = ImageOverlay::new();
+    for (path, bytes) in files {
+        ctx_ov.write_file(path, *bytes)?;
+    }
+    build_spec_in(
+        store,
+        dockerfile,
+        ctx_ov,
+        bases,
+        None,
+        &RecordingRunner::default(),
+    )
+}
+
+fn assert_closure_resident(store: &dyn BlobStore, root: &BlobId) {
+    let mut stack = vec![*root];
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        assert!(
+            store.head(&id).unwrap().is_some(),
+            "ref {id:?} reachable from {root:?} is not resident"
+        );
+        if id.tag.class() == BlobClass::Index {
+            stack.extend(store.get_index(&id).unwrap().refs);
+        }
+    }
+}
+
+#[test]
+fn p0_build_index_refs_resident_in_shared_store_after_family_purge() {
+    let tmp = TempDir::new("p0-gc");
+    let arena = FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena");
+    let shared: Arc<LocalDirStore> = arena.shared_store();
+    let family_id = FamilyId(0xB01D_0002);
+    let step_overlay = arena.overlay_store(family_id).expect("overlay store");
+    let opts = IngestOptions::default();
+
+    let base_img = ingest_single_binary(
+        shared.as_ref(),
+        "/bin/sh",
+        b"sh",
+        ImageConfig::default(),
+        &opts,
+    )
+    .expect("base img");
+    let ctx_dir = tmp.path().join("ctx");
+    fs::create_dir_all(ctx_dir.join("src")).unwrap();
+    fs::write(
+        ctx_dir.join("Dockerfile"),
+        "FROM base:1 AS builder\nCOPY src/input.txt /src/input.txt\nRUN heavy-build\n\nFROM scratch\nCOPY --from=builder /out/app /bin/app\n",
+    )
+    .unwrap();
+    fs::write(ctx_dir.join("src/input.txt"), b"seed").unwrap();
+    let ctx = ingest_build_context(shared.as_ref(), &ctx_dir, &opts).expect("ctx");
+    let spec = ImageBuildSpec::new(ctx.image_id).with_stage_base_blob("base:1", base_img.image_id);
+
+    let runner = MockBuildRunner::new();
+    let result = ImageBuildExecutor::new(shared.as_ref())
+        .with_step_store(step_overlay.as_ref())
+        .with_step_runner(&runner)
+        .execute_spec(&spec)
+        .expect("isolated build");
+    arena.delete_family_prefix(family_id).expect("purge");
+
+    assert_closure_resident(shared.as_ref(), &result.build_index_id);
+    let index = BuildIndex::load(shared.as_ref(), &result.build_index_id).unwrap();
+    assert!(
+        index
+            .step_snapshots
+            .values()
+            .any(|id| *id == result.final_image_id),
+        "the final step stays cached"
+    );
+}
+
+#[test]
+fn p1_whiteout_then_patch_does_not_resurrect_base_extents_or_meta() {
+    let mem = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov
+        .write_file_with_meta(
+            "/f",
+            OverlayNodeMeta {
+                mode: 0o600,
+                uid: 7,
+                ..OverlayNodeMeta::default_file()
+            },
+            b"ABCDEFGH".to_vec(),
+        )
+        .unwrap();
+    let base = commit(&mem, None, &base_ov);
+
+    let mut ov = ImageOverlay::new();
+    ov.whiteout("/f")
+        .unwrap()
+        .patch_file_extents("/f", 8, vec![OverlayExtentPatch::bytes(0, b"ab".to_vec())])
+        .unwrap();
+    let next = commit(&mem, Some(&base), &ov);
+    assert_eq!(read_path(&next, &mem, "/f"), b"ab\0\0\0\0\0\0");
+    assert_eq!(attr(&next, "/f").mode, 0o644);
+    assert_eq!(attr(&next, "/f").uid, 0);
+}
+
+#[test]
+fn p1_repeated_patch_file_extents_accumulates() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/f", b"0123456789")]);
+    let mut ov = ImageOverlay::new();
+    ov.patch_file_extents("/f", 10, vec![OverlayExtentPatch::bytes(0, b"A".to_vec())])
+        .unwrap()
+        .patch_file_extents("/f", 10, vec![OverlayExtentPatch::bytes(5, b"B".to_vec())])
+        .unwrap();
+    let next = commit(&mem, Some(&base), &ov);
+    assert_eq!(read_path(&next, &mem, "/f"), b"A1234B6789");
+}
+
+#[test]
+fn p1_write_file_then_patch_file_extents_patches_written_bytes() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/f", b"0123456789")]);
+    let mut ov = ImageOverlay::new();
+    ov.write_file("/f", b"hello")
+        .unwrap()
+        .patch_file_extents("/f", 8, vec![OverlayExtentPatch::bytes(6, b"Z".to_vec())])
+        .unwrap();
+    let next = commit(&mem, Some(&base), &ov);
+    assert_eq!(read_path(&next, &mem, "/f"), b"hello\0Z\0");
+}
+
+#[test]
+fn p1_create_clears_queued_metadata_patch() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/f", b"x")]);
+    let mut ov = ImageOverlay::new();
+    ov.chmod("/f", 0o700)
+        .unwrap()
+        .write_file_with_meta(
+            "/f",
+            OverlayNodeMeta {
+                mode: 0o640,
+                ..OverlayNodeMeta::default_file()
+            },
+            b"y".to_vec(),
+        )
+        .unwrap();
+    let next = commit(&mem, Some(&base), &ov);
+    assert_eq!(attr(&next, "/f").mode, 0o640);
+}
+
+#[test]
+fn p1_mkdir_opaque_clears_queued_children() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/d/old", b"old"), ("/f", b"f")]);
+    let mut ov = ImageOverlay::new();
+    ov.write_file("/d/x", b"x")
+        .unwrap()
+        .link("/d/h", "/f")
+        .unwrap()
+        .chmod("/d/old", 0o600)
+        .unwrap()
+        .mkdir_opaque("/d", OverlayNodeMeta::default_dir())
+        .unwrap();
+    let next = commit(&mem, Some(&base), &ov);
+    let d = next.resolve_path("/d").unwrap().unwrap();
+    assert!(next.readdir(d).unwrap().is_empty());
+}
+
+#[test]
+fn p1_external_extent_bounds_checked_against_blob_size() {
+    let mem = MemoryStore::new();
+    let (blob, _) = mem.put_data(&[1u8; 100]).unwrap();
+    let ext = ResolvedExtent {
+        file_offset: 0,
+        blob_id: blob,
+        blob_offset: 50,
+        len: 100,
+    };
+    let mut ov = ImageOverlay::new();
+    ov.put_file_extents("/f", OverlayNodeMeta::default_file(), 100, vec![ext])
+        .unwrap();
+    assert!(apply_overlay_to_image(&mem, None, &ov, &IngestOptions::default()).is_err());
+
+    let base = base_with(&mem, &[("/g", &[0u8; 200])]);
+    let mut ov = ImageOverlay::new();
+    ov.patch_file_extents(
+        "/g",
+        200,
+        vec![OverlayExtentPatch {
+            file_offset: 0,
+            data: OverlayPatchData::Extent {
+                blob_id: blob,
+                blob_offset: 90,
+                len: 20,
+            },
+        }],
+    )
+    .unwrap();
+    assert!(apply_overlay_to_image(&mem, Some(&base), &ov, &IngestOptions::default()).is_err());
+}
+
+struct DanglingCommittedRunner;
+
+impl StepRunner for DanglingCommittedRunner {
+    fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        let private = MemoryStore::new();
+        let mut ov = ImageOverlay::new();
+        ov.write_file("/big", vec![7u8; 64 * 1024])?;
+        let img = apply_overlay_to_image(&private, None, &ov, &IngestOptions::default())?;
+        ctx.store.put(&img.image_id, &private.get(&img.image_id)?)?;
+        Ok(RunStepOutput::CommittedImage {
+            image_id: img.image_id,
+            snapshot_manifest: None,
+        })
+    }
+}
+
+#[test]
+fn p1_committed_image_refs_verified() {
+    let mem = MemoryStore::new();
+    let res = build_spec_in(
+        &mem,
+        "FROM scratch\nRUN commit\n",
+        ImageOverlay::new(),
+        &[],
+        None,
+        &DanglingCommittedRunner,
+    );
+    assert!(res.is_err(), "dangling data ref must be rejected");
+}
+
+#[test]
+fn p2_patch_merge_clips_by_prev_new_size() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/f", b"0123456789")]);
+    let mut ov = ImageOverlay::new();
+    ov.patch_file_extents("/f", 10, vec![OverlayExtentPatch::bytes(8, b"XY".to_vec())])
+        .unwrap()
+        .patch_file_extents("/f", 4, Vec::new())
+        .unwrap()
+        .patch_file_extents("/f", 10, Vec::new())
+        .unwrap();
+    let next = commit(&mem, Some(&base), &ov);
+    assert_eq!(read_path(&next, &mem, "/f"), b"0123\0\0\0\0\0\0");
+}
+
+#[test]
+fn p2_duplicate_normalized_keys_rejected() {
+    let mem = MemoryStore::new();
+    let mut ov = ImageOverlay::new();
+    for (key, bytes) in [("/f", b"a"), ("f/", b"b")] {
+        ov.entries.insert(
+            key.into(),
+            OverlayEntry::Regular {
+                meta: None,
+                data: OverlayFileData::Bytes(bytes.to_vec()),
+            },
+        );
+    }
+    assert!(apply_overlay_to_image(&mem, None, &ov, &IngestOptions::default()).is_err());
+}
+
+#[test]
+fn p2_ensure_parent_dir_does_not_clobber_files_or_symlinks() {
+    let mem = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov
+        .write_file("/f", b"f")
+        .unwrap()
+        .symlink("/s", "/nowhere")
+        .unwrap();
+    let base = commit(&mem, None, &base_ov);
+    for path in ["/f/x", "/s/x"] {
+        let mut ov = ImageOverlay::new();
+        ov.write_file(path, b"x").unwrap();
+        assert!(
+            apply_overlay_to_image(&mem, Some(&base), &ov, &IngestOptions::default()).is_err(),
+            "{path} must not replace a non-directory parent"
+        );
+    }
+}
+
+#[test]
+fn p2_empty_symlink_target_rejected() {
+    let mem = MemoryStore::new();
+    assert!(ImageOverlay::new().symlink("/s", "").is_err());
+    let mut ov = ImageOverlay::new();
+    ov.entries.insert(
+        "/s".into(),
+        OverlayEntry::Symlink {
+            meta: OverlayNodeMeta::default_symlink(),
+            target: Vec::new(),
+        },
+    );
+    assert!(apply_overlay_to_image(&mem, None, &ov, &IngestOptions::default()).is_err());
+}
+
+#[test]
+fn p2_chained_hardlinks_resolve_regardless_of_order() {
+    let mem = MemoryStore::new();
+    let mut ov = ImageOverlay::new();
+    ov.write_file("/z", b"z")
+        .unwrap()
+        .link("/m", "/z")
+        .unwrap()
+        .link("/a", "/m")
+        .unwrap();
+    let r = commit(&mem, None, &ov);
+    let z = r.resolve_path("/z").unwrap();
+    assert_eq!(r.resolve_path("/a").unwrap(), z);
+    assert_eq!(r.resolve_path("/m").unwrap(), z);
+    assert_eq!(attr(&r, "/z").nlink, 3);
+}
+
+#[test]
+fn p2_patching_hardlinked_file_updates_all_links() {
+    let mem = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov
+        .write_file("/a", b"0123")
+        .unwrap()
+        .link("/b", "/a")
+        .unwrap();
+    let base = commit(&mem, None, &base_ov);
+    let mut ov = ImageOverlay::new();
+    ov.patch_file_extents("/a", 4, vec![OverlayExtentPatch::bytes(0, b"X".to_vec())])
+        .unwrap();
+    let next = commit(&mem, Some(&base), &ov);
+    assert_eq!(read_path(&next, &mem, "/b"), b"X123");
+    assert_eq!(
+        next.resolve_path("/a").unwrap(),
+        next.resolve_path("/b").unwrap()
+    );
+    assert_eq!(attr(&next, "/a").nlink, 2);
+}
+
+#[test]
+fn p2_overlapping_byte_patches_store_only_visible_bytes() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/f", &[0u8; 8192])]);
+    let mut ov = ImageOverlay::new();
+    ov.patch_file_extents(
+        "/f",
+        8192,
+        vec![
+            OverlayExtentPatch::bytes(0, vec![1u8; 4096]),
+            OverlayExtentPatch::bytes(0, vec![2u8; 4096]),
+        ],
+    )
+    .unwrap();
+    let res = apply_overlay_to_image(&mem, Some(&base), &ov, &IngestOptions::default()).unwrap();
+    assert_eq!(res.data_bytes_written, 4096);
+    let bytes = read_path(&res.reader, &mem, "/f");
+    assert!(bytes[..4096].iter().all(|&b| b == 2));
+}
+
+#[test]
+fn p3_deep_directory_tree_commits_without_recursion() {
+    let mem = MemoryStore::new();
+    let depth = 50_000;
+    let path = format!("{}/f", "/d".repeat(depth));
+    let mut ov = ImageOverlay::new();
+    ov.write_file(&path, b"deep").unwrap();
+    let r = commit(&mem, None, &ov);
+    assert_eq!(r.inode_count(), depth + 2);
+}
+
+#[test]
+fn p1_copy_cache_key_matches_existing_dir_dest() {
+    let mem = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov
+        .mkdir("/etc/conf.d", OverlayNodeMeta::default_dir())
+        .unwrap();
+    let base = commit(&mem, None, &base_ov);
+    let r = build_in(
+        &mem,
+        "FROM base:1\nCOPY *.txt /etc/conf.d\n",
+        &[("/a.txt", b"a"), ("/b.txt", b"b")],
+        &[("base:1", base.image_id())],
+    )
+    .expect("glob into existing dir without trailing slash");
+    assert_eq!(read_path(&r, &mem, "/etc/conf.d/a.txt"), b"a");
+    assert_eq!(read_path(&r, &mem, "/etc/conf.d/b.txt"), b"b");
+}
+
+#[test]
+fn p1_heredoc_name_cannot_traverse() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/etc/passwd", b"root:x:0:0::/:/bin/sh\n")]);
+    let res = build_in(
+        &mem,
+        "FROM base:1\nCOPY <<.. /etc/x/\nhello\n..\n",
+        &[],
+        &[("base:1", base.image_id())],
+    );
+    if let Ok(r) = res {
+        assert!(attr(&r, "/etc").kind.is_dir(), "heredoc `..` replaced /etc");
+    }
+}
+
+#[test]
+fn p1_dest_is_dir_for_root_dot_variants() {
+    let mem = MemoryStore::new();
+    let r = build_in(
+        &mem,
+        "FROM scratch\nCOPY a.txt /.\nCOPY b.txt /..\n",
+        &[("/a.txt", b"a"), ("/b.txt", b"b")],
+        &[],
+    )
+    .expect("COPY into /. and /..");
+    assert_eq!(read_path(&r, &mem, "/a.txt"), b"a");
+    assert_eq!(read_path(&r, &mem, "/b.txt"), b"b");
+}
+
+#[test]
+fn p1_copy_empty_dir_without_trailing_slash_creates_dest() {
+    let mem = MemoryStore::new();
+    let mut ctx_ov = ImageOverlay::new();
+    ctx_ov
+        .mkdir("/empty", OverlayNodeMeta::default_dir())
+        .unwrap();
+    let r = build_spec_in(
+        &mem,
+        "FROM scratch\nCOPY empty /newdir\n",
+        ctx_ov,
+        &[],
+        None,
+        &RecordingRunner::default(),
+    )
+    .expect("copy empty dir");
+    assert!(attr(&r, "/newdir").kind.is_dir());
+}
+
+#[test]
+fn p1_inherited_base_workdir_consistent_between_copy_and_run() {
+    let mem = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov
+        .mkdir("/srv", OverlayNodeMeta::default_dir())
+        .unwrap()
+        .set_config(ImageConfig {
+            working_dir: "/srv".into(),
+            ..ImageConfig::default()
+        });
+    let base = commit(&mem, None, &base_ov);
+    let mut ctx_ov = ImageOverlay::new();
+    ctx_ov.write_file("/a.txt", b"a").unwrap();
+    let runner = RecordingRunner::default();
+    let r = build_spec_in(
+        &mem,
+        "FROM base:1\nCOPY a.txt rel.txt\nWORKDIR sub\nCOPY a.txt rel2.txt\nRUN probe\n",
+        ctx_ov,
+        &[("base:1", base.image_id())],
+        None,
+        &runner,
+    )
+    .expect("build");
+    assert_eq!(read_path(&r, &mem, "/srv/rel.txt"), b"a");
+    assert_eq!(read_path(&r, &mem, "/srv/sub/rel2.txt"), b"a");
+    assert_eq!(runner.seen.lock().unwrap()[0].0, "/srv/sub");
+    assert_eq!(r.config().working_dir, "/srv/sub");
+}
+
+#[test]
+fn p1_run_env_precedence_arg_below_base_env() {
+    let mem = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov.set_config(ImageConfig {
+        env: vec!["A=base".into()],
+        ..ImageConfig::default()
+    });
+    let base = commit(&mem, None, &base_ov);
+    let runner = RecordingRunner::default();
+    build_spec_in(
+        &mem,
+        "FROM base:1\nARG A=arg\nARG B=argb\nRUN probe1\nENV A=step\nRUN probe2\n",
+        ImageOverlay::new(),
+        &[("base:1", base.image_id())],
+        None,
+        &runner,
+    )
+    .expect("build");
+    let seen = runner.seen.lock().unwrap();
+    assert_eq!(seen[0].1["A"], "base");
+    assert_eq!(seen[0].1["B"], "argb");
+    assert_eq!(seen[1].1["A"], "step");
+}
+
+#[test]
+fn p1_set_env_var_updates_all_duplicates() {
+    let mem = MemoryStore::new();
+    let mut base_ov = ImageOverlay::new();
+    base_ov.set_config(ImageConfig {
+        env: vec!["A=1".into(), "B=x".into(), "A=2".into()],
+        ..ImageConfig::default()
+    });
+    let base = commit(&mem, None, &base_ov);
+    let r = build_in(
+        &mem,
+        "FROM base:1\nENV A=3\n",
+        &[],
+        &[("base:1", base.image_id())],
+    )
+    .expect("build");
+    assert_eq!(r.config().env, vec!["A=3".to_owned(), "B=x".to_owned()]);
+}
+
+#[test]
+fn p1_workdir_onto_existing_file_errors() {
+    let mem = MemoryStore::new();
+    let base = base_with(&mem, &[("/etc/passwd", b"root:x:0:0::/:/bin/sh\n")]);
+    assert!(
+        build_in(
+            &mem,
+            "FROM base:1\nWORKDIR /etc/passwd\n",
+            &[],
+            &[("base:1", base.image_id())],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn p2_chown_user_uses_passwd_primary_gid_and_rejects_bare_colon() {
+    let mem = MemoryStore::new();
+    let base = base_with(
+        &mem,
+        &[("/etc/passwd", b"app:x:1001:1002::/home/app:/bin/sh\n")],
+    );
+    let bases = [("base:1", base.image_id())];
+    let r = build_in(
+        &mem,
+        "FROM base:1\nCOPY --chown=app a.txt /a.txt\nCOPY --chown=1005 a.txt /n.txt\n",
+        &[("/a.txt", b"a")],
+        &bases,
+    )
+    .expect("build");
+    assert_eq!(
+        (attr(&r, "/a.txt").uid, attr(&r, "/a.txt").gid),
+        (1001, 1002)
+    );
+    assert_eq!(
+        (attr(&r, "/n.txt").uid, attr(&r, "/n.txt").gid),
+        (1005, 1005)
+    );
+    assert!(
+        build_in(
+            &mem,
+            "FROM base:1\nCOPY --chown=: a.txt /a.txt\n",
+            &[("/a.txt", b"a")],
+            &bases,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn p2_chmod_symbolic_comma_equals_and_special_bits() {
+    let mem = MemoryStore::new();
+    let r = build_in(
+        &mem,
+        "FROM scratch\nCOPY --chmod=u=rwx,g=rx,o= a.txt /a.txt\nCOPY --chmod=a+X a.txt /b.txt\nCOPY --chmod=u+s,o+t a.txt /c.txt\nCOPY --chmod=a+X d /d\n",
+        &[("/a.txt", b"a"), ("/d/x", b"x")],
+        &[],
+    )
+    .expect("build");
+    assert_eq!(attr(&r, "/a.txt").mode, 0o750);
+    assert_eq!(attr(&r, "/b.txt").mode, 0o644);
+    assert_eq!(attr(&r, "/c.txt").mode, 0o5644);
+    assert_eq!(attr(&r, "/d/x").mode, 0o644);
+}
+
+#[test]
+fn p2_base_image_override_scoped_to_primary_stage() {
+    let mem = MemoryStore::new();
+    let over = base_with(&mem, &[("/x", b"override")]);
+    let helper = base_with(&mem, &[("/h", b"helper")]);
+    let r = build_spec_in(
+        &mem,
+        "FROM helper:1 AS h\nFROM app:1\nCOPY --from=h /h /h\n",
+        ImageOverlay::new(),
+        &[("helper:1", helper.image_id())],
+        Some(over.image_id()),
+        &RecordingRunner::default(),
+    )
+    .expect("build");
+    assert_eq!(read_path(&r, &mem, "/x"), b"override");
+    assert_eq!(read_path(&r, &mem, "/h"), b"helper");
+
+    let res = build_spec_in(
+        &mem,
+        "FROM tools:1 AS t\nFROM app:1\nCOPY --from=t /x /y\n",
+        ImageOverlay::new(),
+        &[],
+        Some(over.image_id()),
+        &RecordingRunner::default(),
+    );
+    assert!(
+        res.is_err(),
+        "the override must not stand in for an unpinned non-primary stage"
+    );
+}
+
+#[test]
+fn p2_oversized_dockerfile_and_passwd_reads_capped() {
+    let mem = MemoryStore::new();
+    let mut huge = "FROM scratch\n".to_owned();
+    huge.push_str(&"#".repeat(4 * 1024 * 1024));
+    huge.push('\n');
+    assert!(build_in(&mem, &huge, &[], &[]).is_err());
+
+    let mut passwd = "x:x:9:9::/:/bin/sh\n".repeat(4 * 1024 * 1024 / 19 + 1);
+    passwd.push_str("app:x:1001:1002::/:/bin/sh\n");
+    let base = base_with(&mem, &[("/etc/passwd", passwd.as_bytes())]);
+    assert!(
+        build_in(
+            &mem,
+            "FROM base:1\nCOPY --chown=app a.txt /a.txt\n",
+            &[("/a.txt", b"a")],
+            &[("base:1", base.image_id())],
+        )
+        .is_err()
+    );
 }
