@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main, step-0]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-unknown-linux-musl
+
+      - name: Run repository checks (policies, fmt, check, clippy)
+        run: cargo xtask check
+
+      - name: Run default workspace tests (main stays green)
+        run: cargo test --workspace
+
+      - name: Build musl-static arm64 gate fixtures
+        run: cargo xtask fixtures
+
+      - name: Run join scoreboard
+        run: cargo xtask bench join
+
+      - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          for bin in spinloop spinloop-raw-sigaction; do
+            echo "Testing $bin"
+            "target/fixtures/aarch64-linux-musl/$bin" &
+            pid=$!
+            sleep 0.1
+            kill -TERM "$pid"
+            wait "$pid"
+            echo "$bin exited 0 cleanly"
+          done
