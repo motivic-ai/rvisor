@@ -467,6 +467,7 @@ impl ControlWarden {
                 image,
                 argv,
                 env: vec![],
+                tty: false,
             })
             .unwrap();
 

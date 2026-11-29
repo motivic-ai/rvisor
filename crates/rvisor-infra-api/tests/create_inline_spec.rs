@@ -66,12 +66,21 @@ impl Resp {
 }
 
 fn post(addr: SocketAddr, body: &str) -> Resp {
+    post_as(addr, "", body)
+}
+
+fn post_as(addr: SocketAddr, key: &str, body: &str) -> Resp {
     let mut stream = TcpStream::connect(addr).expect("connect to API");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let auth = if key.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {key}\r\n")
+    };
     let req = format!(
-        "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\n{auth}Accept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).expect("write request");
@@ -156,6 +165,10 @@ struct Stack {
 
 impl Stack {
     fn start(with_store: bool) -> Self {
+        Self::start_with_key(with_store, None)
+    }
+
+    fn start_with_key(with_store: bool, admin_key: Option<&str>) -> Self {
         let dir = TempDir::new("rvisor-api-inline-spec");
         let store = Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open blob dir"));
         let (image, _) = store.put_data(b"\x7fELF not really").expect("put image");
@@ -166,7 +179,8 @@ impl Stack {
         let mut cfg = ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
             ApiBackend::EmbeddedLog(log.clone()),
-        );
+        )
+        .with_api_key(admin_key.map(str::to_owned));
         if with_store {
             let specs = SpecStore::new(store.clone())
                 .with_image_alias("ubuntu", image)
@@ -443,6 +457,21 @@ fn without_a_blob_store_inline_fields_are_refused() {
     assert_eq!(r.status, 501, "{}", r.body);
     assert_eq!(r.error(), Some("inline_spec_unavailable"));
     assert!(stack.log.list_jobs().is_empty());
+}
+
+#[test]
+fn inline_fields_never_make_a_bare_job() {
+    let body = r#"{"runtime":"bare","image":"ubuntu","argv":["/bin/sh"]}"#;
+    let open = Stack::start(true);
+    let r = post(open.addr(), body);
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.error(), Some("forbidden_runtime"));
+
+    let keyed = Stack::start_with_key(true, Some("admin-key"));
+    let r = post_as(keyed.addr(), "admin-key", body);
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("spec_digest"), "{}", r.body);
+    assert!(open.log.list_jobs().is_empty() && keyed.log.list_jobs().is_empty());
 }
 
 fn wait_for_addr_file(path: &Path) -> SocketAddr {
