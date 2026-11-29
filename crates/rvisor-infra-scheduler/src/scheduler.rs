@@ -3472,6 +3472,7 @@ pub fn build_spawn_item(
             memory_mib: req.memory_mib,
         },
         deadline_unix_ms: req.deadline_unix_ms,
+        tenant_id: req.tenant_id,
     })
 }
 
@@ -3525,6 +3526,17 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
         }
+    }
+
+    #[test]
+    fn build_spawn_item_carries_the_create_requests_tenant() {
+        let req = JobCreateRequest {
+            tenant_id: 0x7E57,
+            ..sample_create_request(JobKind::Sandbox)
+        };
+        let item = build_spawn_item(JobId::new(0, 1), &req, Attempt(1), PlacementEpoch(1))
+            .expect("sandbox spawn item");
+        assert_eq!(item.tenant_id, 0x7E57);
     }
 
     #[test]

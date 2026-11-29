@@ -1039,7 +1039,7 @@ fn run_server_conn(
             match transport.drive_read_bounded(&mut read_buf, read_cap) {
                 Ok((eof, capped)) => {
                     hit_read_cap = capped;
-                    if !parse_server_frames(
+                    let parsed = parse_server_frames(
                         &shared,
                         &cfg,
                         &handler,
@@ -1047,7 +1047,8 @@ fn run_server_conn(
                         &mut read_pos,
                         &mut handler_threads,
                         &mut parse_state,
-                    ) {
+                    );
+                    if !parsed || eof {
                         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = transport.drive_write(&mut g.outbound);
                         break;
@@ -1060,9 +1061,6 @@ fn run_server_conn(
                             read_buf.drain(..read_pos);
                             read_pos = 0;
                         }
-                    }
-                    if eof {
-                        break;
                     }
                 }
                 Err(_) => break,
