@@ -10,7 +10,7 @@ use rvisor_blob::BlobId;
 
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
-use crate::proto::{FutureAwaitResp, FutureSubscribeResp};
+use crate::proto::{BinReader, BinWriter, FutureAwaitResp, FutureSubscribeResp};
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
 use crate::util::FastBuildHasher;
 
@@ -441,5 +441,88 @@ impl FutureObject {
             return true;
         }
         false
+    }
+
+    /// Encode canonical self-contained binary state for Raft snapshotting.
+    pub fn encode_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        w: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        w.write_u128(g.read_token);
+        w.write_u128(g.write_token);
+        w.write_u64(g.next_delivery_id);
+        match &g.resolution {
+            Some(res) => {
+                w.write_u8(1);
+                w.write_u64(res.resolved_at_ms);
+                w.write_u8(u8::from(res.is_error));
+                w.write_u32(res.error_code);
+                spiller.encode_wal_value(&res.payload, true, w)?;
+            }
+            None => {
+                w.write_u8(0);
+            }
+        }
+        let mut subs: Vec<(&str, &SubscriberState)> =
+            g.subscribers.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        subs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        w.write_u32(subs.len() as u32);
+        for (sub_id, st) in subs {
+            w.write_str(sub_id);
+            w.write_u64(st.delivery_id);
+            w.write_u8(u8::from(st.acked));
+        }
+        Ok(())
+    }
+
+    /// Restore future state from a snapshot produced by [`Self::encode_snapshot`].
+    pub fn restore_snapshot(
+        &self,
+        spiller: &BlobSpiller,
+        r: &mut BinReader<'_>,
+    ) -> Result<(), DataError> {
+        let read_token = r.read_u128()?;
+        let write_token = r.read_u128()?;
+        let next_delivery_id = r.read_u64()?;
+        let resolved = r.read_bool_u8("resolved")?;
+        let resolution = if resolved {
+            let resolved_at_ms = r.read_u64()?;
+            let is_error = r.read_bool_u8("is_error")?;
+            let error_code = r.read_u32()?;
+            let payload = spiller.decode_wal_value(r)?;
+            Some(Resolution {
+                resolved_at_ms,
+                is_error,
+                error_code,
+                payload,
+            })
+        } else {
+            None
+        };
+        let sub_count = r.read_checked_count(13)?;
+        let mut subscribers = HashMap::with_capacity_and_hasher(sub_count, FastBuildHasher::new());
+        let mut delivery_to_sub =
+            HashMap::with_capacity_and_hasher(sub_count, FastBuildHasher::new());
+        for _ in 0..sub_count {
+            let sub_id = r.read_string()?;
+            let delivery_id = r.read_u64()?;
+            let acked = r.read_bool_u8("acked")?;
+            delivery_to_sub.insert(delivery_id, sub_id.clone());
+            subscribers.insert(sub_id, SubscriberState { delivery_id, acked });
+        }
+
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.read_token = read_token;
+        g.write_token = write_token;
+        g.next_delivery_id = next_delivery_id;
+        g.resolution = resolution;
+        g.subscribers = subscribers;
+        g.delivery_to_sub = delivery_to_sub;
+        if g.resolution.is_some() && g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        Ok(())
     }
 }

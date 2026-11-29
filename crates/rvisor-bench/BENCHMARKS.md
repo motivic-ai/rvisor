@@ -4,7 +4,8 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
-- **Freestanding runtime + `runsc` `unshare -Urm` checkpoint/restore commit (current):** `35910e6f881c380e8f0193264d979949a39c3be3` (`storage-bench-snapshot-row`, Issue #140)
+- **First x86-64 `rvisor` column, platform matrix (current):** `f5133cf` (`devex-bench-platform-matrix`, PR #251, on `main` `61f006a` with #217 and #236)
+- **Freestanding runtime + `runsc` `unshare -Urm` checkpoint/restore commit:** `35910e6f881c380e8f0193264d979949a39c3be3` (`storage-bench-snapshot-row`, Issue #140)
 - **Prior freestanding runtime scoreboard commit:** `8819dc8120e3e7a4db93940c3b43284490d7ce90` (`devex-bench-freestanding-probe`, Issue #200)
 - **Prior glibc runtime + `join --live` + `drain --sim` commit:** `1b90afcce5d86dd623c273596eac4ff26148e569` (`devex-bench-scoreboards`)
 - **Toolchain & profile:** `rustc 1.100.0` (pinned in `rust-toolchain.toml`), `cargo xtask bench` (`--release` profile); freestanding zero-libc static ELF64 probe (`~9.8 KiB`) compiled on the fly with `gcc 13.3.0` (`-O2 -ffreestanding -static -nostdlib -no-pie -fno-stack-protector -fno-builtin`); prior `1b90afc` runtime runs used glibc 2.39 `-O2 -static`
@@ -13,6 +14,58 @@ This document records reproducible optimised (`--release`) baseline measurements
 - **gVisor comparator:** `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap` (`--rootless --ignore-cgroups --network=none do -quiet` for startup/syscall/fault/memory; unprivileged `unshare -Urm` OCI `create`/`start`/`checkpoint`/`restore --background=true --detach` for snapshot/restore)
 
 ## Summary Tables
+
+### 0. First x86-64 `rvisor` Column, One Column per Warden Platform (`f5133cf`, 3 Back-to-Back Runs)
+
+Command (same machine and toolchain as below; load average 30-33 on 32 threads from other agents' builds at the start of each run, so read spreads, not single values):
+
+```bash
+cargo build --release --bin rvisor-warden
+for i in 1 2 3; do
+  cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 \
+    --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace
+done
+```
+
+3-run ranges (`/dev/kvm` here is nested virtualisation under WSL2, so the `kvm` column is not representative of bare-metal KVM):
+
+| Metric | `native` | `runsc` `release-20261123.2` systrap | `rvisor` systrap | `rvisor` kvm (nested) | `rvisor` ptrace |
+|---|---|---|---|---|---|
+| Start-up (p50) | `0.34–0.36 ms` | `59.15–106.31 ms` | `4.84–6.09 ms` | `47.49–72.35 ms` | `4.40–6.81 ms` |
+| Syscall (`getpid`) | `95–114 ns` | `3,573–11,823 ns` | `1,942–2,414 ns` | `9,672–13,646 ns` | `14,999–22,844 ns` |
+| Page fault (4 KiB anon) | `1.19–1.72 us` | `2.51–3.25 us` | `14.83–248.15 us` | `23.80–40.91 us` | `43.83–136.78 us` |
+| Host PSS | `20–24 KiB` | `25,342–50,705 KiB` | `4,514–4,716 KiB` | `4,444–4,565 KiB` | `4,396–4,566 KiB` |
+| Snapshot (4 MiB dirty) | n/a | `15.07–29.14 ms` | `23.69–47.75 ms` (stw `8.0–12.6 ms`) | `10.95–28.18 ms` (stw `0.29–0.56 ms`) | `59.19–105.16 ms` (stw `38–93 ms`) |
+| Restore | n/a | `42.99–54.45 ms` (background) | `2.62–4.88 ms` (lazy) | `2.72–3.79 ms` (lazy) | `1.88–2.55 ms` (lazy) |
+
+What the spreads settle (gap wider than spread, all three runs):
+
+- `rvisor` start-up (systrap or ptrace) is roughly 9–24x faster than `runsc`, host PSS 5–11x lower, and lazy restore roughly 9–29x faster than `runsc`'s background restore. The direction is settled; the magnitude is not, on this loaded host.
+- On x86-64, systrap is the fastest warden platform for syscalls (`1.9–2.4 us` vs `9.7–13.6 us` nested KVM and `15–23 us` ptrace), which supports the warden's `auto` -> SeccompTrap default on this host. Not settled for bare-metal KVM (not available, issue 229).
+- Page faults under `rvisor` are 5–80x slower than under `runsc` on every platform: the clearest gap in the table, reported to the kernel and platform swaths.
+
+Not settled: snapshot (`runsc` and `rvisor` ranges overlap), `getpid` against `runsc` (no overlap, but `runsc`'s own spread is 3x). The quiet-machine rerun is §0a.
+
+### 0a. Quiet Rented x86-64 Machine, Same Command (`07a05b5`, 3 Runs, Issue 272)
+
+Run by the orchestrator, unattended, on one rented x86-64 VM: 8 vCPUs (Intel Xeon Platinum 8488C, 4 cores x 2 threads), 32 GiB, network block storage, Ubuntu 24.04, Linux 7.0, nothing else running, unprivileged user, `rustc 1.100.0`, `runsc release-20261123.2` (gVisor package repository), no `/dev/kvm` (so the `kvm` column is empty: `platform operation unsupported`). Command as in §0 with `--rvisor-platforms systrap,ptrace,kvm`, at commit `07a05b55bfd58bc1c59b4a1c85ac2e797cde5bb4`.
+
+| Metric | `native` | `runsc` systrap | `rvisor` systrap | `rvisor` ptrace |
+|---|---|---|---|---|
+| Start-up (p50) | `0.09 ms` | `18.77–27.29 ms` | `2.60–2.64 ms` | `2.46–2.48 ms` |
+| Syscall (`getpid`) | `85–86 ns` | `3,378–3,502 ns` | `1,744–1,808 ns` | `10,787–11,105 ns` |
+| Page fault (4 KiB anon) | `0.96–1.24 us` | `1.49–1.65 us` | `9.97–10.42 us` | `35.97–137.22 us` |
+| Host PSS | `16–24 KiB` | `47,184–47,592 KiB` | `4,797–4,882 KiB` | `4,770–4,834 KiB` |
+| Snapshot (4 MiB dirty) | n/a | `10.88–52.75 ms` | `7.59–7.80 ms` (stw `1.41–1.48 ms`) | `15.12–17.66 ms` (stw `8.3–8.7 ms`) |
+| Restore | n/a | `20.74–30.19 ms` (background) | `1.45–1.66 ms` (lazy) | `1.50–1.61 ms` (lazy) |
+
+Settled on this machine (no overlap across the three runs). Most spreads are much tighter than on the shared host; `runsc` snapshot (`10.88–52.75 ms`) and ptrace page faults (`36–137 us`) stay wide, so for those two rows only the direction is settled, not the ratio:
+
+- `rvisor` systrap against `runsc` systrap: start-up 7–10x faster, `getpid` 1.9–2.0x faster, host PSS 9.7–9.9x lower, snapshot 1.4–7x faster, lazy restore 12–21x faster.
+- Page faults are 6–7x slower than `runsc` (`~10.2 us` vs `~1.55 us`), the one row where `rvisor` loses (issue 277).
+- Systrap is the x86-64 default for a reason: ptrace starts 0.1–0.2 ms sooner but its syscalls are 6x and its faults 3.5–14x slower.
+
+Not measured: KVM (no `/dev/kvm` on the rented VM; nested KVM only on the shared host, §0).
 
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
@@ -145,10 +198,92 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 
 ## Not Measured Here
 
-- **x86-64 `rvisor` column (`rvisor-warden`):** `rvisor-warden` on `main` awaits PR #217 (x86-64 `--run` support) and `--snapshot-roundtrip` CLI wiring; once both land, run `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` to populate all six rows of the `rvisor` column in the same invocation alongside `native` and `runsc`.
+- **Bare-metal KVM:** the `rvisor` kvm column in §0 is nested KVM under WSL2; the quiet rented VM in §0a has no `/dev/kvm`; bare metal is not available (issue 229).
 - **KVM platform (`runsc --platform=kvm`):** This WSL2 host exposes `/dev/kvm` only via nested virtualisation, which yields unrealistic KVM exit timings.
 - **Live control-plane join (`membership_commit`, `scheduler_push`) and live M5 spot drain:** Measured here against an in-process mock / `NullWorkerState`; live N1+N2+N3+N4 join and M5 C6 drain will be recorded once those daemons are wired end-to-end.
 - **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI.
+
+## Verbatim Raw Output — Quiet Rented x86-64 Machine (Commit `07a05b5`, Issue 272)
+
+```text
+### run 1
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.09, max=0.14) | 27.29 ms (min=24.06, max=52.71) | 2.64 ms (min=2.50, max=2.83) | 2.46 ms (min=2.37, max=2.49) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 86.12 ns/call | 3377.65 ns/call | 1743.92 ns/call | 10786.88 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 1.24 us/4KiB (mmap+fault=1.24 us/4KiB) | 1.65 us/4KiB (mmap+fault=1.70 us/4KiB) | 10.35 us/4KiB (mmap+fault=10.37 us/4KiB) | 118.03 us/4KiB (mmap+fault=118.08 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 47250.00 KiB (procs=8, anon=11124 KiB, rss=65492 KiB, guest_rss=600 KiB) | 4882.00 KiB (procs=2, anon=1636 KiB, rss=6624 KiB) | 4834.00 KiB (procs=2, anon=1636 KiB, rss=6572 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 52.75 ms (min=39.78, max=208.64, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.69 ms (min=7.39, max=8.01, pages=1024, stw=1.46 ms, data=4112 KiB) | 15.12 ms (min=14.43, max=17.69, pages=1024, stw=8.54 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 30.19 ms (min=28.34, max=34.89, background=true, unshare -Urm) | 1.66 ms (min=1.60, max=1.89, lazy) | 1.55 ms (min=1.46, max=1.64, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+### run 2
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.08, max=0.14) | 19.89 ms (min=19.53, max=20.64) | 2.60 ms (min=2.50, max=2.77) | 2.48 ms (min=2.36, max=2.58) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 86.46 ns/call | 3431.36 ns/call | 1807.62 ns/call | 10977.94 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 1.18 us/4KiB (mmap+fault=1.18 us/4KiB) | 1.52 us/4KiB (mmap+fault=1.56 us/4KiB) | 10.42 us/4KiB (mmap+fault=10.44 us/4KiB) | 137.22 us/4KiB (mmap+fault=137.26 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 47184.00 KiB (procs=8, anon=11504 KiB, rss=65420 KiB, guest_rss=228 KiB) | 4797.00 KiB (procs=2, anon=1636 KiB, rss=6536 KiB) | 4770.00 KiB (procs=2, anon=1636 KiB, rss=6508 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 11.29 ms (min=10.96, max=12.35, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.59 ms (min=7.31, max=8.05, pages=1024, stw=1.48 ms, data=4112 KiB) | 17.36 ms (min=15.17, max=17.51, pages=1024, stw=8.67 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 20.99 ms (min=20.64, max=22.02, background=true, unshare -Urm) | 1.56 ms (min=1.54, max=1.60, lazy) | 1.50 ms (min=1.35, max=1.56, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+### run 3
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (8 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=ptrace) | rvisor (RVISOR_PLATFORM=kvm) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.09 ms (min=0.08, max=0.26) | 18.77 ms (min=18.14, max=19.81) | 2.60 ms (min=2.49, max=2.77) | 2.48 ms (min=2.26, max=2.57) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Syscall (`getpid`) | 85.39 ns/call | 3502.33 ns/call | 1796.46 ns/call | 11104.78 ns/call | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Page fault (4 KiB anon) | 0.96 us/4KiB (mmap+fault=0.96 us/4KiB) | 1.49 us/4KiB (mmap+fault=1.53 us/4KiB) | 9.97 us/4KiB (mmap+fault=9.99 us/4KiB) | 35.97 us/4KiB (mmap+fault=36.02 us/4KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Memory per sandbox (host PSS) | 16.00 KiB (procs=1, anon=8 KiB, rss=16 KiB, guest_rss=12 KiB) | 47592.00 KiB (procs=8, anon=11464 KiB, rss=65964 KiB, guest_rss=1496 KiB) | 4866.00 KiB (procs=2, anon=1636 KiB, rss=6608 KiB) | 4786.00 KiB (procs=2, anon=1636 KiB, rss=6524 KiB) | (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported) |
+| Snapshot | (no meaning for native host process) | 10.88 ms (min=10.68, max=11.03, pages=1024, ckpt=4159 KiB, unshare -Urm) | 7.80 ms (min=7.48, max=7.98, pages=1024, stw=1.41 ms, data=4112 KiB) | 17.66 ms (min=14.81, max=18.43, pages=1024, stw=8.28 ms, data=4112 KiB) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+| Restore | (no meaning for native host process) | 20.74 ms (min=20.70, max=21.16, background=true, unshare -Urm) | 1.45 ms (min=1.40, max=1.78, lazy) | 1.61 ms (min=1.45, max=1.74, lazy) | (warden snapshot CLI unavailable (exited with exit status: 1: rvisor-warden: platform error: platform operation unsupported)) |
+```
+
+## Verbatim Raw Output — First x86-64 `rvisor` Column, Platform Matrix (Commit `f5133cf`)
+
+```text
+### run 1 loadavg: 30.13 52.53 36.43 22/1190 464616
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.36 ms (min=0.32, max=0.46) | 106.31 ms (min=52.35, max=1510.59) | 4.84 ms (min=4.05, max=5.28) | 56.12 ms (min=43.87, max=71.32) | 6.81 ms (min=5.28, max=11.86) |
+| Syscall (`getpid`) | 114.27 ns/call | 11823.06 ns/call | 1941.91 ns/call | 13428.09 ns/call | 22722.93 ns/call |
+| Page fault (4 KiB anon) | 1.72 us/4KiB (mmap+fault=1.73 us/4KiB) | 2.90 us/4KiB (mmap+fault=3.09 us/4KiB) | 24.16 us/4KiB (mmap+fault=24.17 us/4KiB) | 40.91 us/4KiB (mmap+fault=40.95 us/4KiB) | 108.25 us/4KiB (mmap+fault=108.29 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 25513.00 KiB (procs=8, anon=13256 KiB, rss=67004 KiB, guest_rss=108 KiB) | 4716.00 KiB (procs=2, anon=1640 KiB, rss=6512 KiB) | 4444.00 KiB (procs=1, anon=1688 KiB, rss=6244 KiB) | 4566.00 KiB (procs=2, anon=1636 KiB, rss=6328 KiB) |
+| Snapshot | (no meaning for native host process) | 17.19 ms (min=17.13, max=19.21, pages=1024, ckpt=4158 KiB, unshare -Urm) | 34.98 ms (min=30.61, max=37.32, pages=1024, stw=8.03 ms, data=4116 KiB) | 28.18 ms (min=19.38, max=30.20, pages=1024, stw=0.56 ms, data=4116 KiB) | 59.26 ms (min=44.44, max=89.17, pages=1024, stw=38.10 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 48.03 ms (min=46.90, max=52.61, background=true, unshare -Urm) | 3.26 ms (min=2.46, max=3.38, lazy) | 3.79 ms (min=3.77, max=5.29, lazy) | 2.55 ms (min=2.34, max=2.99, lazy) |
+### run 2 loadavg: 30.94 51.25 36.35 37/1340 484608
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.35 ms (min=0.27, max=0.39) | 59.15 ms (min=47.23, max=63.79) | 6.09 ms (min=5.24, max=8.34) | 47.49 ms (min=39.28, max=63.27) | 4.40 ms (min=4.18, max=4.72) |
+| Syscall (`getpid`) | 95.31 ns/call | 3572.71 ns/call | 2200.86 ns/call | 9672.03 ns/call | 14998.56 ns/call |
+| Page fault (4 KiB anon) | 1.19 us/4KiB (mmap+fault=1.19 us/4KiB) | 2.51 us/4KiB (mmap+fault=2.73 us/4KiB) | 14.83 us/4KiB (mmap+fault=14.84 us/4KiB) | 23.80 us/4KiB (mmap+fault=23.83 us/4KiB) | 43.83 us/4KiB (mmap+fault=43.86 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=16 KiB, rss=24 KiB, guest_rss=20 KiB) | 25342.00 KiB (procs=8, anon=13276 KiB, rss=67204 KiB, guest_rss=1912 KiB) | 4715.00 KiB (procs=2, anon=1640 KiB, rss=6512 KiB) | 4565.00 KiB (procs=1, anon=1688 KiB, rss=6360 KiB) | 4396.00 KiB (procs=2, anon=1640 KiB, rss=6192 KiB) |
+| Snapshot | (no meaning for native host process) | 15.07 ms (min=15.04, max=16.37, pages=1024, ckpt=4158 KiB, unshare -Urm) | 23.69 ms (min=17.46, max=30.53, pages=1024, stw=8.77 ms, data=4116 KiB) | 10.95 ms (min=10.85, max=13.88, pages=1024, stw=0.29 ms, data=4116 KiB) | 59.19 ms (min=48.14, max=96.60, pages=1024, stw=43.84 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 42.99 ms (min=42.57, max=50.19, background=true, unshare -Urm) | 2.62 ms (min=2.17, max=4.60, lazy) | 2.90 ms (min=2.85, max=13.07, lazy) | 2.53 ms (min=2.18, max=2.98, lazy) |
+### run 3 loadavg: 32.94 50.98 36.42 31/1304 494076
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero-libc: noop, getpid, mmap-fault, VmRSS) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.34 ms (min=0.27, max=0.37) | 60.93 ms (min=54.07, max=92.58) | 5.98 ms (min=5.22, max=6.58) | 72.35 ms (min=51.27, max=115.56) | 5.13 ms (min=4.85, max=5.29) |
+| Syscall (`getpid`) | 111.54 ns/call | 5652.16 ns/call | 2413.80 ns/call | 13646.11 ns/call | 22843.84 ns/call |
+| Page fault (4 KiB anon) | 1.48 us/4KiB (mmap+fault=1.48 us/4KiB) | 3.25 us/4KiB (mmap+fault=3.43 us/4KiB) | 248.15 us/4KiB (mmap+fault=248.38 us/4KiB) | 33.61 us/4KiB (mmap+fault=33.63 us/4KiB) | 136.78 us/4KiB (mmap+fault=136.81 us/4KiB) |
+| Memory per sandbox (host PSS) | 20.00 KiB (procs=1, anon=12 KiB, rss=20 KiB, guest_rss=16 KiB) | 50705.00 KiB (procs=8, anon=14408 KiB, rss=69228 KiB, guest_rss=440 KiB) | 4514.00 KiB (procs=2, anon=1640 KiB, rss=6312 KiB) | 4541.00 KiB (procs=1, anon=1688 KiB, rss=6340 KiB) | 4485.00 KiB (procs=2, anon=1640 KiB, rss=6276 KiB) |
+| Snapshot | (no meaning for native host process) | 29.14 ms (min=18.65, max=39.11, pages=1024, ckpt=4158 KiB, unshare -Urm) | 47.75 ms (min=29.78, max=55.21, pages=1024, stw=12.56 ms, data=4116 KiB) | 14.06 ms (min=12.57, max=21.26, pages=1024, stw=0.38 ms, data=4116 KiB) | 105.16 ms (min=93.13, max=145.45, pages=1024, stw=92.89 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 54.45 ms (min=50.35, max=62.94, background=true, unshare -Urm) | 4.88 ms (min=2.72, max=5.17, lazy) | 2.72 ms (min=2.70, max=3.17, lazy) | 1.88 ms (min=1.76, max=2.23, lazy) |
+```
 
 ## Verbatim Raw Output — Freestanding Runtime + `runsc` OCI Checkpoint/Restore (Commit `35910e6f881c380e8f0193264d979949a39c3be3`)
 

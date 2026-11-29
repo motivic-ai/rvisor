@@ -1327,7 +1327,7 @@ impl Drop for SwitchPollThreadGuard {
 
 /// Echo driver that swaps IPv6 src/dst addresses on incoming packets and queues them on TX
 /// (preserving `NIC_FLAG_GSO` and `gso_mss`) without manually calling any waker, proving the
-/// RX thread automatically wakes the TX thread after `process_rx_batch`.
+/// pump flushes TX after `process_rx_batch` on its own.
 struct EchoPumpDriver {
     tx_queue: Mutex<VecDeque<(NicFrameMeta, Vec<u8>)>>,
 }
@@ -1455,6 +1455,20 @@ impl WardenNicDriver for ClientPumpDriver {
 
 #[test]
 fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
+    pump_ping_pong_and_64k_gso(WardenNicPumpConfig::default());
+}
+
+/// Same traffic through the TX-thread handoff path (`inline_tx = false`) with the RX spin window on.
+#[test]
+fn shm_nic_pump_tx_thread_handoff_and_rx_spin_ping_pong_and_64k_gso() {
+    pump_ping_pong_and_64k_gso(WardenNicPumpConfig {
+        inline_tx: false,
+        rx_spin: Duration::from_micros(50),
+        ..WardenNicPumpConfig::default()
+    });
+}
+
+fn pump_ping_pong_and_64k_gso(base_cfg: WardenNicPumpConfig) {
     let cluster = ShmCluster::new();
     let sw = Arc::new(cluster.spawn_switch(1, 1));
 
@@ -1524,6 +1538,7 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
         rx_batch_size: 32,
         rx_poll_timeout: Duration::from_millis(120),
         default_timer_interval: None,
+        ..base_cfg
     };
 
     let mut pump_a = WardenShmNicPump::spawn(
@@ -1675,14 +1690,22 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
     assert_eq!(stats_a.tx_frames, expected_frames);
     assert_eq!(stats_a.tx_bytes, expected_bytes);
     assert_eq!(stats_a.timer_polls, 0);
-    assert!(stats_a.tx_wakeups >= expected_frames);
+    // Inline TX: replies leave on the RX / waker thread, so the TX thread is rarely woken.
+    let tx_thread_woken_per_frame = |wakeups: u64| {
+        if pump_cfg.inline_tx {
+            wakeups < expected_frames
+        } else {
+            wakeups >= expected_frames
+        }
+    };
+    assert!(tx_thread_woken_per_frame(stats_a.tx_wakeups));
 
     assert_eq!(stats_b.rx_frames, expected_frames);
     assert_eq!(stats_b.rx_bytes, expected_bytes);
     assert_eq!(stats_b.tx_frames, expected_frames);
     assert_eq!(stats_b.tx_bytes, expected_bytes);
     assert_eq!(stats_b.timer_polls, 0);
-    assert!(stats_b.tx_wakeups >= expected_frames);
+    assert!(tx_thread_woken_per_frame(stats_b.tx_wakeups));
 
     assert_eq!(pump_a.rx_consumer_idx(), port_a.rx_producer_idx());
     assert_eq!(pump_b.rx_consumer_idx(), port_b.rx_producer_idx());
@@ -1709,6 +1732,7 @@ fn shm_nic_pump_bidirectional_low_latency_wakeup_ping_pong_and_64k_gso() {
             rx_batch_size: 8,
             rx_poll_timeout: Duration::from_millis(20),
             default_timer_interval: None,
+            ..WardenNicPumpConfig::default()
         },
     )
     .expect("spawn backpressure pump");
@@ -1826,6 +1850,7 @@ fn shm_nic_pump_timer_wheel_wakeup_and_immediate_shutdown() {
         rx_batch_size: 16,
         rx_poll_timeout: Duration::from_millis(25),
         default_timer_interval: None,
+        ..WardenNicPumpConfig::default()
     };
     let mut pump = WardenShmNicPump::spawn(
         warden,
@@ -1900,6 +1925,55 @@ fn shm_nic_pump_timer_wheel_wakeup_and_immediate_shutdown() {
     assert_eq!(driver.fired_count(), 3);
 
     // Idempotent second shutdown is instant.
+    pump.shutdown();
+}
+
+#[test]
+fn shm_nic_pump_earlier_timer_wakes_tx_parked_on_later_deadline() {
+    let cfg = default_shm_nic_ring_config().with_spin_iters(0);
+    let (port, warden) = SharedMemNicPort::pair_with_ring_config(cfg).expect("pair");
+    let driver = Arc::new(TimerWheelPumpDriver::new());
+    let mut pump = WardenShmNicPump::spawn(
+        warden,
+        Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .expect("spawn");
+    driver.schedule(Instant::now() + Duration::from_secs(5), b"late".to_vec());
+    pump.wake_tx();
+    thread::sleep(Duration::from_millis(30));
+    let armed = Instant::now();
+    driver.schedule(armed + Duration::from_millis(10), b"early".to_vec());
+    pump.wake_tx();
+    let frame = port
+        .recv_blocking(Some(Duration::from_secs(2)))
+        .expect("early timer frame");
+    assert_eq!(frame.payload.as_slice(), b"early");
+    assert!(
+        armed.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        armed.elapsed()
+    );
+    pump.shutdown();
+}
+
+#[test]
+fn shm_nic_pump_pause_on_open_idle_ring_is_prompt_with_default_poll_timeout() {
+    let cfg = default_shm_nic_ring_config().with_spin_iters(0);
+    let (port, warden) = SharedMemNicPort::pair_with_ring_config(cfg).expect("pair");
+    let driver = Arc::new(TimerWheelPumpDriver::new());
+    let mut pump = WardenShmNicPump::spawn(
+        warden,
+        Arc::clone(&driver) as Arc<dyn WardenNicDriver>,
+        WardenNicPumpConfig::default(),
+    )
+    .expect("spawn");
+    thread::sleep(Duration::from_millis(30));
+    let t = Instant::now();
+    let _ = pump.pause_for_snapshot();
+    let paused = t.elapsed();
+    assert!(paused < Duration::from_millis(300), "pause took {paused:?}");
+    drop(port);
     pump.shutdown();
 }
 
@@ -2036,6 +2110,7 @@ fn shm_nic_pump_pause_for_snapshot_exact_cursor_drain_zero_loss_zero_dup() {
         rx_batch_size: 4,
         rx_poll_timeout: Duration::from_millis(20),
         default_timer_interval: None,
+        ..WardenNicPumpConfig::default()
     };
     let mut pump = WardenShmNicPump::spawn(
         warden,
