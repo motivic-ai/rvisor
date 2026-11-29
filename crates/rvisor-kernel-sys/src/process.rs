@@ -16,9 +16,7 @@ use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
-use rvisor_kernel_fs::{
-    FdTable, LookupFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs,
-};
+use rvisor_kernel_fs::{FdTable, LookupFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
