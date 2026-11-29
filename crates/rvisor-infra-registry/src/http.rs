@@ -12,6 +12,7 @@
 //! - `GET /v1/families`
 //! - `POST /v1/families/<id>/snapshots`
 //! - `DELETE /v1/families/<id>/snapshots/<blob_id>`
+//! - `DELETE /v1/families/<id>/base_image`
 //! - `PUT /v1/profiles`
 //! - `GET /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
 //! - `DELETE /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
@@ -586,6 +587,17 @@ impl RegistryHttpHandler {
             Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
         };
 
+        if after_id == "base_image" {
+            return match method {
+                "DELETE" => self.handle_delete_base_image(family_id),
+                _ => HttpResponse::json_error(
+                    405,
+                    "Method Not Allowed",
+                    "unsupported method for /v1/families/<id>/base_image",
+                ),
+            };
+        }
+
         if after_id == "snapshots" {
             return match method {
                 "POST" => self.handle_post_family_snapshot(family_id, body),
@@ -737,6 +749,22 @@ impl RegistryHttpHandler {
                     json_escape(&key_str)
                 ),
             ),
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_delete_base_image(&self, family_id: FamilyId) -> HttpResponse {
+        let families = match self.require_families() {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        match families.try_clear_base_image(family_id) {
+            Ok(true) => HttpResponse::json(
+                200,
+                "OK",
+                format!("{{\"family_id\":{},\"base_image\":null}}\n", family_id.0),
+            ),
+            Ok(false) => HttpResponse::json_error(404, "Not Found", "family not found"),
             Err(err) => map_registry_error(err),
         }
     }
@@ -903,7 +931,14 @@ impl RegistryHttpHandler {
             Err(resp) => return resp,
         };
         match collector.collect_direct() {
-            Ok(report) => HttpResponse::json(200, "OK", format_family_gc_report_json(&report)),
+            Ok(report) if report.failed_families.is_empty() => {
+                HttpResponse::json(200, "OK", format_family_gc_report_json(&report))
+            }
+            Ok(report) => HttpResponse::json(
+                500,
+                "Internal Server Error",
+                format_family_gc_report_json(&report),
+            ),
             Err(err) => map_registry_error(err),
         }
     }
@@ -1254,7 +1289,10 @@ fn map_registry_error(err: RegistryError) -> HttpResponse {
             HttpResponse::json_error(400, "Bad Request", &msg)
         }
         RegistryError::NotFound(msg) => HttpResponse::json_error(404, "Not Found", &msg),
-        RegistryError::MarkAborted { .. } | RegistryError::BlobNotUploaded(_) => {
+        RegistryError::MarkAborted { .. }
+        | RegistryError::BlobNotUploaded(_)
+        | RegistryError::LeaseLapsed(_)
+        | RegistryError::BaseImageInUse(_) => {
             HttpResponse::json_error(409, "Conflict", &err.to_string())
         }
         other => HttpResponse::json_error(500, "Internal Server Error", &other.to_string()),
