@@ -397,11 +397,18 @@ fn bench_storage(root: &Path, args: &[String]) -> Result<(), String> {
         build.current_dir(root).args(target).arg("--no-run");
         let mut run = Command::new("timeout");
         run.current_dir(root)
-            .args(["-k", "30", "1800", "cargo"])
+            .args(["1800", "cargo"])
             .args(target)
             .args(["--", "--ignored", "--nocapture", "--test-threads=1"]);
-        let result = run_checked(&mut build, &format!("build {test} (--release)"))
-            .and_then(|()| run_checked(&mut run, &format!("{test} (--release, timeout 1800 s)")));
+        let result =
+            run_checked(&mut build, &format!("build {test} (--release)")).and_then(|()| match run
+                .status()
+            {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) if s.code() == Some(124) => Err(format!("{test} timed out after 1800 s")),
+                Ok(s) => Err(format!("{test} failed ({s})")),
+                Err(e) => Err(format!("failed to spawn `timeout` for {test}: {e}")),
+            });
         if let Err(e) = result {
             eprintln!("{e}");
             failed.push(test);
