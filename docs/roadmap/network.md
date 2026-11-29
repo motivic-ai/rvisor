@@ -47,6 +47,7 @@ Second network lead, from 2026-11-29. PRs `#191` and `#235` merged (`9eb231a`, `
 4. **`net-warden-attach`** — step 3 below, smallest version: `NetSubsystem` + switch NIC in the `rvisor-warden` binary (`[network][kernel]`, issue `#249`).
 5. **`net-auth-wake-cost`** — issue `#210` ask: cost of an always-up `ServiceRouter` vs a refused replica wake, same run.
 6. **`net-tcp-wscale`** (PR `#357`) — step 2 follow-ups from PR `#303` review: receive window scale sized for autotuning, RACK-TLP on every ACK with the reorder timer, no duplicate resend after an RTO.
+7. **`net-edge-rx-scale`** — edge tunnel receive ceiling from section 10 of `crates/rvisor-infra-edge/BENCHMARKS.md`; decision 7 below.
 
 ---
 
@@ -166,6 +167,11 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **Measurement that settles memory:** a full refused wake's memory-time, with TLS terminated and the token checked in the warden, from placement through the replica's linger until scale-down (once a replica scale-down window exists), in the same run as this router.
    - **What would reopen it:** That measurement showing a full refused wake still cheaper in memory-time than a standing router at the stranger rates servers actually see, or routers shared across servers changing the per-server cost.
 
+7. **Edge tunnel reactor: batched receive, MAC verified before the router lock, opt-in `SO_REUSEPORT` reactors (PR `#348`):**
+   - **Choice:** `EdgeUdpNode` takes up to `tunnel_rx_batch = 32` datagrams per wake-up (`recv(MSG_DONTWAIT)` via `rustix`) and sends their internet-bound packets back to back; frames carrying a hairpin `seq` are sent as soon as they are routed. `verify_worker_frame` checks the HMAC before the router lock. `tunnel_rx_threads` (default `1`, the port stays exclusive) puts N reactors in one `SO_REUSEPORT` group, so each worker's flow stays on one reactor and in order; any same-uid process could join that group, so raise it only when the edge runs under a uid of its own. `sendmmsg` was measured and dropped (spreads overlapped).
+   - **Settled by:** `cargo bench -p rvisor-infra-edge --bench edge_tunnel_rx` and `multihost_tunnel` before/after (`crates/rvisor-infra-edge/BENCHMARKS.md` section 11), loopback on one WSL2 host only. Shipped default (one reactor), one worker, end to end: 0.53-0.61 -> 0.77-0.84 Gbit/s medians. With 4 reactors and 8 workers: 47-79k -> 235-412k datagrams/s medians.
+   - **What would reopen it:** a real-NIC run (section 10's rented machines) where the single-flow ceiling or the reactor count behaves differently; `UDP_SEGMENT` / `sendmmsg` re-measured with `ring::hmac`; a safe way to lock the reuseport group (`SO_ATTACH_REUSEPORT_CBPF`), which would let multi-reactor be the default.
+
 ### Open
 
 1. **Cross-worker `RVTN` v2 tunnel transport & MAC algorithm at 10–25 Gbps (`UDP_SEGMENT`/`UDP_GRO` vs `io_uring` vs `AF_XDP`; AES-128-GCM vs `ring::hmac`):**
@@ -252,6 +258,7 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 2. **One small native arm64 Linux VM (4 vCPUs, ~10 min):**
    - **What it verifies (currently NOT verified; WSL2 is x86-64):** Native arm64 `t2_tcp_bench`, `tls_split` (NEON/AES-CE), `nic_ring_bench`, `m6_e2e_bench`, and `service_router_bench` on 16 KiB / 4 KiB pages and arm64 cache lines.
    - **One command (already works from clean checkout of `main`):** `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench && cargo bench -p rvisor-kernel-net --bench tls_split && cargo bench -p rvisor-worker-switch --bench nic_ring_bench && cargo bench -p rvisor-infra-edge --bench m6_e2e_bench` (takes ~5 min).
+   - **Run once (issue `#373`):** `t2_tcp_bench`, `tls_split`, `nic_ring_bench`, `tunnel_mac_bench`, `l2_wakeup_bench` and `m6_e2e_bench`, five of them at `3cd2f55` on one rented Neoverse-V1 machine (8 vCPUs, 4 KiB pages), one invocation each; `l2_wakeup_bench` exited `101` there (open-file limit) and ran once at `c41fb73` on a second machine of the same shape with the limit raised. All are recorded in the three crates' `BENCHMARKS.md` under "Native arm64 Run". Left: `service_router_bench`, 16 KiB and 64 KiB pages, a second invocation for run-to-run spread, and whether the 25 us RX spin window is worth its CPU (it halved the Layer 2 RTT p50 there; `crates/rvisor-worker-switch/BENCHMARKS.md`).
 3. **One bare-metal Linux x86-64 host with non-nested `/dev/kvm` (once quota granted, ~15 min):**
    - **What it verifies (currently NOT verified; WSL2 `/dev/kvm` is nested):** Real bare-metal `KvmPlatform` vs `SeccompTrapPlatform` vs `runsc --platform=systrap --network=sandbox` vs `runsc --platform=kvm --network=sandbox` vs `native Linux (veth mtu 1500)` in the same 3-trial invocation.
    - **One command (once PR `#191` merges to `main`):** `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (takes ~3 min; requires `rustc 1.100.0`, `x86_64-unknown-linux-musl`, `runsc`, `iproute2`, unprivileged `unshare -Urn`).
