@@ -1,0 +1,267 @@
+#![forbid(unsafe_code)]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
+//! A sandbox booted from an image whose blobs come only through the worker pager: a
+//! `MockS3Server` holds the published image, an in-process `PagerDaemon` with an empty cache
+//! fronts it, and `rvisor-warden --image --pager-socket --job-id` boots static busybox from it.
+
+#[path = "image_pager/mod.rs"]
+mod image_pager;
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::sync::Arc;
+use std::time::Duration;
+
+use image_pager::{
+    ChildGuard, Pager, TempDir, busybox, publish, s3_store, warden_via_dir, warden_via_pager,
+};
+use rvisor_blob::{BlobId, LocalDirStore, MockS3Server};
+use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
+use rvisor_kernel_sys::TaskExit;
+use rvisor_protocol::JobId;
+use rvisor_warden::image::resolve_image_boot;
+use rvisor_warden::runtime::RunningSandbox;
+use rvisor_warden::snapshot::connect_pager_blob_store;
+
+const TIMEOUT: Duration = Duration::from_secs(120);
+const BIG_LEN: usize = 3 * 1024 * 1024 + 4321;
+const HELLO: &[u8] = b"hello through the pager\n";
+const MIB: u64 = 1024 * 1024;
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3])
+        .collect()
+}
+
+struct Fixture {
+    tmp: TempDir,
+    s3: MockS3Server,
+    image: BlobId,
+    local: std::path::PathBuf,
+}
+
+/// `/bin/busybox`, `/bin/sh -> busybox`, `/etc/hello`, a 3 MiB `/data/big`, ingested into a
+/// local blob directory and published (with leaf manifests) to a mock S3 bucket.
+fn fixture() -> Option<Fixture> {
+    let busybox = busybox()?;
+    let tmp = TempDir::new("test");
+    let root = tmp.path().join("root");
+    for dir in ["bin", "etc", "data", "proc", "dev", "tmp"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::copy(&busybox, root.join("bin/busybox")).unwrap();
+    fs::set_permissions(root.join("bin/busybox"), fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("busybox", root.join("bin/sh")).unwrap();
+    fs::write(root.join("etc/hello"), HELLO).unwrap();
+    fs::write(root.join("data/big"), pattern(BIG_LEN)).unwrap();
+
+    let local = tmp.path().join("local");
+    let store = LocalDirStore::open(&local).unwrap();
+    let config = ImageConfig {
+        env: vec!["PATH=/bin".into()],
+        ..ImageConfig::default()
+    };
+    let image = ingest_dir(&store, &root, config, &IngestOptions::default())
+        .unwrap()
+        .image_id;
+    let s3 = MockS3Server::start_with_bucket(image_pager::BUCKET, false).unwrap();
+    publish(&store, &s3_store(&s3));
+    Some(Fixture {
+        tmp,
+        s3,
+        image,
+        local,
+    })
+}
+
+const ARGV: [&str; 3] = [
+    "/bin/sh",
+    "-c",
+    "/bin/busybox cat /data/big /etc/hello && echo done",
+];
+
+fn expected_stdout() -> Vec<u8> {
+    [pattern(BIG_LEN).as_slice(), HELLO, b"done\n"].concat()
+}
+
+fn start_pager(fx: &Fixture, name: &str) -> Pager {
+    let dir = fx.tmp.path().join(name);
+    fs::create_dir_all(&dir).unwrap();
+    Pager::start(&dir, Arc::new(s3_store(&fx.s3)), 64 * MIB, 32 * MIB)
+}
+
+fn boot(pager: &Pager, fx: &Fixture, job: JobId) -> std::process::Output {
+    ChildGuard::spawn(warden_via_pager(None, &fx.image, &pager.sock, job, &ARGV))
+        .wait_output(TIMEOUT)
+}
+
+fn assert_booted(out: &std::process::Output) {
+    assert!(
+        out.status.success(),
+        "status={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout == expected_stdout(),
+        "stdout differs ({} bytes, expected {}); stderr={}",
+        out.stdout.len(),
+        expected_stdout().len(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The warden reads every byte through the pager from S3; a second job's boot is served from
+/// the pager's cache with no request to S3; an unregistered job and a job whose `SO_PEERCRED`
+/// expectation does not match are refused; the pins go with the session and the charge with
+/// the unregistration.
+#[test]
+fn warden_boots_an_image_through_the_pager() {
+    let Some(fx) = fixture() else { return };
+    let pager = start_pager(&fx, "pager");
+    let uid = fx.tmp.uid();
+
+    let unregistered = boot(&pager, &fx, JobId::new(7, 9));
+    assert!(!unregistered.status.success());
+    assert!(
+        String::from_utf8_lossy(&unregistered.stderr).contains("not registered"),
+        "{}",
+        String::from_utf8_lossy(&unregistered.stderr)
+    );
+    for (seq, peer_uid, peer_pid) in [(3, Some(uid + 1), None), (4, Some(uid), Some(1))] {
+        let job = JobId::new(7, seq);
+        pager.register(job, peer_uid, peer_pid);
+        let refused = boot(&pager, &fx, job);
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("SO_PEERCRED"),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
+    let before = pager.daemon.cache_stats();
+    assert_eq!(before.upstream_fetches, 0, "a refused job fetched nothing");
+    assert_eq!(before.cached_blobs, 0);
+
+    let first = JobId::new(7, 1);
+    pager.register(first, Some(uid), None);
+    let s3_before = fx.s3.request_count();
+    assert_booted(&boot(&pager, &fx, first));
+    let cold = pager.daemon.cache_stats();
+    let cold_requests = fx.s3.request_count() - s3_before;
+    assert!(
+        cold.cache_misses > 0 && cold.upstream_fetches > 0,
+        "{cold:?}"
+    );
+    assert!(
+        cold.upstream_bytes_fetched >= BIG_LEN as u64,
+        "the file's bytes came from S3 through the pager: {cold:?}"
+    );
+    assert!(
+        cold_requests >= cold.upstream_fetches,
+        "{cold_requests} {cold:?}"
+    );
+    assert!(pager.daemon.cache().job_charged_bytes(first) > 0);
+
+    pager.wait_unpinned(Duration::from_secs(10));
+    pager.admin().unregister_sandbox(first).unwrap();
+    assert_eq!(pager.daemon.cache().job_charged_bytes(first), 0);
+
+    let second = JobId::new(7, 2);
+    pager.register(second, Some(uid), None);
+    let s3_before = fx.s3.request_count();
+    assert_booted(&boot(&pager, &fx, second));
+    let warm = pager.daemon.cache_stats();
+    assert_eq!(
+        fx.s3.request_count(),
+        s3_before,
+        "second boot made no S3 request"
+    );
+    assert_eq!(warm.upstream_fetches, cold.upstream_fetches);
+    assert_eq!(warm.cache_misses, cold.cache_misses);
+    assert!(warm.cache_hits > cold.cache_hits);
+    pager.wait_unpinned(Duration::from_secs(10));
+    pager.admin().unregister_sandbox(second).unwrap();
+    assert_eq!(pager.daemon.cache().job_charged_bytes(second), 0);
+
+    let local = ChildGuard::spawn(warden_via_dir(None, &fx.image, &fx.local, &ARGV));
+    assert_booted(&local.wait_output(TIMEOUT));
+}
+
+/// The ranges the first boot resolved, saved through the admin socket, prefetched into a
+/// second worker's empty cache make that worker's boot of the image need no S3 request.
+#[test]
+fn recorded_working_set_prefetches_a_cold_boot() {
+    let Some(fx) = fixture() else { return };
+    let uid = fx.tmp.uid();
+    let recorder = start_pager(&fx, "recorder");
+    let job = JobId::new(8, 1);
+    recorder.register(job, Some(uid), None);
+    recorder.admin().start_recording(job).unwrap();
+    assert_booted(&boot(&recorder, &fx, job));
+    let (ws, ranges) = recorder.admin().save_recording(job).unwrap();
+    assert!(ranges > 0);
+    let recorded = recorder.daemon.cache_stats();
+    drop(recorder);
+
+    let fresh = start_pager(&fx, "fresh");
+    assert_eq!(fresh.admin().prefetch_working_set(&ws).unwrap(), ranges);
+    fresh.daemon.wait_prefetch_idle();
+    let prefetched = fresh.daemon.cache_stats();
+    assert_eq!(prefetched.upstream_fetches, recorded.upstream_fetches);
+    assert_eq!(
+        prefetched.upstream_bytes_fetched,
+        recorded.upstream_bytes_fetched
+    );
+
+    let job = JobId::new(8, 2);
+    fresh.register(job, Some(uid), None);
+    let s3_before = fx.s3.request_count();
+    assert_booted(&boot(&fresh, &fx, job));
+    assert_eq!(
+        fx.s3.request_count(),
+        s3_before,
+        "prefetched boot made no S3 request"
+    );
+    assert_eq!(
+        fresh.daemon.cache_stats().upstream_fetches,
+        prefetched.upstream_fetches
+    );
+}
+
+/// In process: a pager session whose `SO_PEERCRED` pid and uid are this process boots the
+/// image; teardown leaves no frames; the job's pins go when its store is dropped and its
+/// charge when it is unregistered.
+#[test]
+fn in_process_boot_tears_down_clean() {
+    let Some(fx) = fixture() else { return };
+    let pager = start_pager(&fx, "inproc");
+    let job = JobId::new(9, 1);
+    pager.register(job, Some(fx.tmp.uid()), Some(std::process::id() as i32));
+
+    let store = connect_pager_blob_store(job, &pager.sock).expect("connect as this pid");
+    let store: Arc<dyn rvisor_blob::BlobStore> = store;
+    let argv = ["/bin/sh", "-c", "/bin/busybox cat /data/big > /dev/null"]
+        .map(String::from)
+        .to_vec();
+    let boot = resolve_image_boot(&store, &fx.image, argv, &[]).unwrap();
+    let mut sandbox = RunningSandbox::launch_native(boot).expect("launch");
+    let done = sandbox
+        .recv_completion_timeout(TIMEOUT)
+        .expect("guest finished");
+    assert_eq!(done.result.ok(), Some(TaskExit::GroupExited(0)));
+    assert_eq!(done.live_frames_after_teardown, 0);
+    assert!(pager.daemon.cache_stats().pinned_blobs > 0);
+
+    drop(sandbox);
+    drop(store);
+    pager.wait_unpinned(Duration::from_secs(10));
+    assert!(pager.daemon.cache().job_charged_bytes(job) > 0);
+    pager.admin().unregister_sandbox(job).unwrap();
+    assert_eq!(pager.daemon.cache().job_charged_bytes(job), 0);
+}
