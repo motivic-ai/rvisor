@@ -84,6 +84,7 @@ impl Personality {
                    --exposure-reserve-ms <ms>    Safety reserve subtracted from reclaim notice budget\n\
                    --initial-drain-rate-bps <n>  Initial EWMA drain-rate seed in bytes/sec\n\
                    --pass-interval-ms <ms>       Optional background pass snapshot interval (0 = disabled)\n\
+                   --inherit-warden-stdout       Forward guest console output to the worker's stdout\n\
                    -h, --help                    Print this help message and exit\n"
             }
             Self::Pager => {
@@ -153,6 +154,8 @@ pub struct WorkerConfig {
     pub exposure_reserve_ms: Option<u64>,
     pub initial_drain_rate_bps: Option<u64>,
     pub pass_interval_ms: u64,
+    /// Forward warden (guest console) stdout to the worker's stdout instead of discarding it.
+    pub inherit_warden_stdout: bool,
     /// Optional admission-time spec validator invoked before reserving capacity
     /// or spawning a warden. When `None`, `worker::run` installs a read-only
     /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
@@ -184,6 +187,7 @@ impl fmt::Debug for WorkerConfig {
             .field("exposure_reserve_ms", &self.exposure_reserve_ms)
             .field("initial_drain_rate_bps", &self.initial_drain_rate_bps)
             .field("pass_interval_ms", &self.pass_interval_ms)
+            .field("inherit_warden_stdout", &self.inherit_warden_stdout)
             .field(
                 "spec_validator",
                 &self.spec_validator.as_ref().map(|_| CustomHookDebug),
@@ -219,6 +223,7 @@ impl PartialEq for WorkerConfig {
             && self.exposure_reserve_ms == other.exposure_reserve_ms
             && self.initial_drain_rate_bps == other.initial_drain_rate_bps
             && self.pass_interval_ms == other.pass_interval_ms
+            && self.inherit_warden_stdout == other.inherit_warden_stdout
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
                 &self.snapshot_committed_hook,
@@ -355,6 +360,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut exposure_reserve_ms: Option<u64> = None;
     let mut initial_drain_rate_bps: Option<u64> = None;
     let mut pass_interval_ms: u64 = 0;
+    let mut inherit_warden_stdout = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -386,6 +392,12 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                     return Err("--reclaimable does not take a value".into());
                 }
                 reclaimable = true;
+            }
+            "--inherit-warden-stdout" => {
+                if inline_val.is_some() {
+                    return Err("--inherit-warden-stdout does not take a value".into());
+                }
+                inherit_warden_stdout = true;
             }
             "--reclaim-notice-ms" => {
                 let raw = next_val("--reclaim-notice-ms")?;
@@ -481,6 +493,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         exposure_reserve_ms,
         initial_drain_rate_bps,
         pass_interval_ms,
+        inherit_warden_stdout,
         spec_validator: None,
         snapshot_committed_hook: None,
     })
@@ -653,6 +666,7 @@ mod tests {
                 exposure_reserve_ms: None,
                 initial_drain_rate_bps: None,
                 pass_interval_ms: 0,
+                inherit_warden_stdout: false,
                 spec_validator: None,
                 snapshot_committed_hook: None,
             })
@@ -714,6 +728,7 @@ mod tests {
                 exposure_reserve_ms: Some(5_000),
                 initial_drain_rate_bps: Some(52_428_800),
                 pass_interval_ms: 10_000,
+                inherit_warden_stdout: false,
                 spec_validator: None,
                 snapshot_committed_hook: None,
             })

@@ -793,6 +793,18 @@ impl SnapshotEngine {
         lineage: &SnapshotLineage,
         kick_vcpu: impl Fn(Handle<Task>),
     ) -> Result<FrozenSnapshot, SnapshotError> {
+        Self::prepare_snapshot_stw_checked(input, options, lineage, kick_vcpu, || Ok(()))
+    }
+
+    /// [`Self::prepare_snapshot_stw`], calling `stopped_check` once every guest task is
+    /// paused; if it fails the world resumes and nothing is captured.
+    pub fn prepare_snapshot_stw_checked<P: Platform>(
+        input: &CaptureInput<'_, P>,
+        options: CaptureOptions,
+        lineage: &SnapshotLineage,
+        kick_vcpu: impl Fn(Handle<Task>),
+        stopped_check: impl FnOnce() -> Result<(), SnapshotError>,
+    ) -> Result<FrozenSnapshot, SnapshotError> {
         options.parts.validate()?;
         options.tree_config.validate()?;
         if options.parts.contains(SnapshotParts::GPU) && options.gpu_meta.is_none() {
@@ -829,6 +841,7 @@ impl SnapshotEngine {
             options.stw_timeout,
             kick_vcpu,
         )?;
+        stopped_check()?;
         let pause_start_ns = host().monotonic_nanos();
 
         // 2. Capture guest clocks via ClockRebase or raw host clocks (Rule H1).

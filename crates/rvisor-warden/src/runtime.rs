@@ -31,7 +31,7 @@ use rvisor_warden_snapshot::{
 };
 
 use crate::error::WardenError;
-use crate::fs_mount::{FsSnapshotGuard, SandboxFs, SandboxFsConfig, WeakMmHost};
+use crate::fs_mount::{SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
@@ -202,6 +202,21 @@ pub fn now_unix_ms() -> u64 {
     u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Live snapshot handle detached from [`RunningSandbox`] (see [`RunningSandbox::live_snapshotter`]).
+#[derive(Clone)]
+pub struct LiveSnapshotter(Arc<dyn LiveSnapshotOps>);
+
+impl LiveSnapshotter {
+    /// Same as [`RunningSandbox::snapshot_live`].
+    pub fn snapshot_live(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+    ) -> Result<CommittedSnapshot, WardenError> {
+        self.0.snapshot_live(store, options)
+    }
+}
+
 /// Handle to a live guest sandbox running `run_task_loop` on a dedicated OS thread.
 ///
 /// Supports live stop-the-world snapshots ([`Self::snapshot_live`]), lazy restore
@@ -215,7 +230,6 @@ pub struct RunningSandbox {
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
-    fs_guard: FsSnapshotGuard,
     tty: Option<TtyHandle>,
 }
 
@@ -1052,6 +1066,7 @@ impl RunningSandbox {
             clock_rebase,
             profile_recorder,
             backings,
+            fs_guard,
         });
         Ok(Self {
             quiescence,
@@ -1060,7 +1075,6 @@ impl RunningSandbox {
             runner_thread: Some(runner_thread),
             completed: false,
             live_snapshot,
-            fs_guard,
             tty,
         })
     }
@@ -1085,8 +1099,12 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
-        self.fs_guard.check()?;
         self.live_snapshot.snapshot_live(store, options)
+    }
+
+    /// Cloneable [`Self::snapshot_live`] handle that can run on another thread.
+    pub fn live_snapshotter(&self) -> LiveSnapshotter {
+        LiveSnapshotter(Arc::clone(&self.live_snapshot))
     }
 
     /// Aggregate lazy demand-paging / warm-cache statistics across every restored

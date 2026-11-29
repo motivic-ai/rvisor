@@ -1,6 +1,6 @@
 //! Per-sandbox VFS: the root filesystem ([`RootSource`]), the standard mounts
 //! (`/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/tmp`,
-//! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin/stdout/stderr,
+//! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console,
 //! or to a guest terminal ([`crate::tty`]) when the config asks for one.
 
 use std::collections::VecDeque;
@@ -13,11 +13,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::{FileContent, FsContext, WaitQueue};
+use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, WaitQueue};
 use rvisor_kernel_core::{Platform, host};
 use rvisor_kernel_fs::{
     CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
-    ExtentFsStats, ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps,
+    ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps, FsContextState,
     MountFlags, OpenFlags, PollEvents, ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR,
     Stat, SysFsConfig, TmpFs, TmpFsConfig, Vfs, makedev,
 };
@@ -59,6 +59,10 @@ impl fmt::Debug for RootSource {
 /// Everything the warden needs to assemble one sandbox's VFS.
 #[derive(Clone, Debug)]
 pub struct SandboxFsConfig {
+    /// Guest fd 2 goes to the warden's own stderr (direct `--run`). Otherwise it
+    /// shares the console sink with fd 1, so a supervised warden's stderr carries
+    /// the warden's diagnostics and nothing a tenant wrote.
+    pub stderr_passthrough: bool,
     pub root: RootSource,
     /// Identity served under `/run/rvisor/meta/*`.
     pub guest: GuestFsConfig,
@@ -70,6 +74,7 @@ pub struct SandboxFsConfig {
 impl Default for SandboxFsConfig {
     fn default() -> Self {
         Self {
+            stderr_passthrough: false,
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
             tty: None,
@@ -106,6 +111,7 @@ pub struct SandboxFs {
     fd_table: Arc<FdTable>,
     fs_ctx: Handle<FsContext>,
     stdin_queue: Handle<WaitQueue>,
+    root_empty: bool,
     extent_root: Option<Arc<ExtentFs>>,
     tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
@@ -176,6 +182,7 @@ impl SandboxFs {
             fd_table,
             fs_ctx,
             stdin_queue,
+            root_empty: matches!(config.root, RootSource::Empty),
             extent_root,
             tmpfs: tmpfs_root.into_iter().collect(),
             processes,
@@ -190,7 +197,7 @@ impl SandboxFs {
         sandbox.mount_standard(thread)?;
         match config.tty {
             Some(size) => sandbox.tty = Some(TtyConsole::install(&sandbox, thread, size)?),
-            None => sandbox.install_console(thread, tasks)?,
+            None => sandbox.install_console(thread, tasks, config.stderr_passthrough)?,
         }
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)
@@ -276,6 +283,7 @@ impl SandboxFs {
         &mut self,
         thread: &RegisteredThread,
         tasks: &Arc<TaskTables>,
+        stderr_passthrough: bool,
     ) -> Result<(), WardenError> {
         let waker = Arc::new(StdinWaker {
             tasks: Arc::clone(tasks),
@@ -283,8 +291,11 @@ impl SandboxFs {
             queue: self.stdin_queue,
             subscribed: AtomicBool::new(false),
         });
-        self.vfs
-            .register_file_ops(CONSOLE_KIND, Arc::new(ConsoleOps { waker }));
+        let ops = ConsoleOps {
+            waker,
+            stderr_passthrough,
+        };
+        self.vfs.register_file_ops(CONSOLE_KIND, Arc::new(ops));
         for (stream, flags) in [
             (STDIN, OpenFlags::RDONLY),
             (STDOUT, OpenFlags::WRONLY),
@@ -501,24 +512,19 @@ impl SandboxFs {
     /// Baseline of the guest-visible file state as of now (call once the boot
     /// image is in place); see [`FsSnapshotGuard::check`].
     pub fn snapshot_guard(&self) -> FsSnapshotGuard {
-        let tmpfs = self
-            .tmpfs
-            .iter()
-            .map(|t| {
-                let s = t.stats();
-                (Arc::clone(t), (s.used_bytes, s.used_inodes))
-            })
-            .collect();
-        let extent = self.extent_root.as_ref().map(|e| {
-            let s = e.stats();
-            (Arc::clone(e), extent_writes(&s))
-        });
         FsSnapshotGuard {
             tty: self.tty.is_some(),
-            base_fds: self.fd_table.open_count(),
-            fds: Arc::clone(&self.fd_table),
-            tmpfs,
-            extent,
+            root_empty: self.root_empty,
+            vfs: Arc::downgrade(&self.vfs),
+            fs_ctx: self.fs_ctx,
+            base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
+            fds: Arc::downgrade(&self.fd_table),
+            base_fds: fd_state(&self.fd_table),
+            tmpfs: self
+                .tmpfs
+                .iter()
+                .map(|t| (Arc::downgrade(t), tmpfs_usage(t)))
+                .collect(),
         }
     }
 
@@ -566,55 +572,85 @@ impl Drop for SandboxFs {
     }
 }
 
-/// Snapshots capture memory and registers, not the VFS, so a live snapshot is
-/// refused once the guest holds more fds than it booted with or has changed a
-/// tmpfs (`/`, `/tmp`, `/dev/shm`) or the `ExtentFs` overlay. Not caught: a tmpfs
-/// overwrite that keeps its size, and new files in an `ExtentFs` overlay.
+/// Snapshots capture memory and registers, not the VFS, and a restore boots an
+/// empty root with the console on fds 0/1/2. A live snapshot is therefore refused
+/// unless the root is [`RootSource::Empty`] and the init task's fd table (which
+/// description and fd flags each fd has), its cwd, root, umask and controlling
+/// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot.
+/// Not caught: a tmpfs overwrite that keeps its size, status flags set on the
+/// console fds, and writes under `/run/rvisor`.
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
-    fds: Arc<FdTable>,
-    base_fds: usize,
     tty: bool,
-    tmpfs: Vec<(Arc<TmpFs>, (u64, u64))>,
-    extent: Option<(Arc<ExtentFs>, u64)>,
+    root_empty: bool,
+    vfs: Weak<Vfs>,
+    fs_ctx: Handle<FsContext>,
+    base_ctx: Option<FsContextState>,
+    fds: Weak<FdTable>,
+    base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
+    tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
 }
 
 impl FsSnapshotGuard {
-    pub fn check(&self) -> Result<(), WardenError> {
-        let refuse = |why: String| {
-            Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
-                format!(
-                    "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
-                ),
-            )))
-        };
+    /// Call with the guest stopped, so the answer still holds at capture.
+    pub fn check(&self) -> Result<(), SnapshotError> {
+        match self.uncaptured_state() {
+            None => Ok(()),
+            Some(why) => Err(SnapshotError::InvalidArgument(format!(
+                "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
+            ))),
+        }
+    }
+
+    fn uncaptured_state(&self) -> Option<&'static str> {
         if self.tty {
-            return refuse("the sandbox has a terminal".into());
+            return Some("the sandbox has a terminal");
         }
-        let open = self.fds.open_count();
-        if open > self.base_fds {
-            return refuse(format!(
-                "guest has {open} open fds (booted with {})",
-                self.base_fds
-            ));
+        if !self.root_empty {
+            return Some("the root filesystem is not captured");
         }
-        for (t, base) in &self.tmpfs {
-            let s = t.stats();
-            if (s.used_bytes, s.used_inodes) != *base {
-                return refuse("guest changed a tmpfs".into());
-            }
+        let (Some(vfs), Some(fds)) = (self.vfs.upgrade(), self.fds.upgrade()) else {
+            return Some("the sandbox filesystem is gone");
+        };
+        if fd_state(&fds) != self.base_fds {
+            return Some("guest changed its open fds");
         }
-        if let Some((e, base)) = &self.extent
-            && extent_writes(&e.stats()) != *base
-        {
-            return refuse("guest wrote to the image root".into());
+        if vfs.fs_contexts().snapshot(self.fs_ctx).ok() != self.base_ctx {
+            return Some("guest changed its cwd, root, umask or controlling tty");
         }
-        Ok(())
+        let unchanged =
+            |(t, base): &(Weak<TmpFs>, _)| t.upgrade().is_some_and(|t| tmpfs_usage(&t) == *base);
+        if !self.tmpfs.iter().all(unchanged) {
+            return Some("guest changed a tmpfs");
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            tty: false,
+            root_empty: true,
+            vfs: Weak::new(),
+            fs_ctx: Handle::INVALID,
+            base_ctx: None,
+            fds: Weak::new(),
+            base_fds: Vec::new(),
+            tmpfs: Vec::new(),
+        }
     }
 }
 
-fn extent_writes(s: &ExtentFsStats) -> u64 {
-    s.metadata_copyups + s.data_extents_copied_up + s.whiteouts_created
+fn fd_state(fds: &FdTable) -> Vec<(u32, Handle<FileDescription>, u32)> {
+    fds.list_open_fds()
+        .into_iter()
+        .map(|(fd, file)| (fd, file, fds.get_fd_flags(fd).unwrap_or(0)))
+        .collect()
+}
+
+fn tmpfs_usage(t: &TmpFs) -> (u64, u64) {
+    let s = t.stats();
+    (s.used_bytes, s.used_inodes)
 }
 
 fn fs_error(context: String, errno: Errno) -> WardenError {
@@ -723,9 +759,11 @@ impl<P: Platform + 'static> FileContentHost for WeakMmHost<P> {
 }
 
 /// Guest console: fd 0 reads the warden's stdin through [`StdinPump`], fd 1 goes
-/// to the `Host` console sink (warden stdout, flushed per write), fd 2 to stderr.
+/// to the `Host` console sink (warden stdout, flushed per write), fd 2 to the
+/// same sink or, with [`SandboxFsConfig::stderr_passthrough`], to stderr.
 struct ConsoleOps {
     waker: Arc<StdinWaker>,
+    stderr_passthrough: bool,
 }
 
 impl FileOps for ConsoleOps {
@@ -739,12 +777,12 @@ impl FileOps for ConsoleOps {
 
     fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
         match ctx.backend_id {
-            STDOUT => host().write_console(data),
-            STDERR => {
+            STDERR if self.stderr_passthrough => {
                 let mut err = io::stderr().lock();
                 let _ = err.write_all(data);
                 let _ = err.flush();
             }
+            STDOUT | STDERR => host().write_console(data),
             _ => return Err(Errno::EBADF),
         }
         Ok(data.len())

@@ -46,6 +46,7 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
     };
     let host_tty = args.tty.and_then(|_| HostTerminal::enter());
     let fs = SandboxFsConfig {
+        stderr_passthrough: true,
         tty: host_tty.as_ref().and_then(HostTerminal::size).or(args.tty),
         ..SandboxFsConfig::with_root(root)
     };
