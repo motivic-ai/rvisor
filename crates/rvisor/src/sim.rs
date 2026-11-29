@@ -6,7 +6,7 @@
 //! and optional `--strict-g1` mode returning `501 Not Implemented` for M2/M3
 //! endpoints (`exec`, `snapshot`, `fork`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -29,6 +29,8 @@ const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+mod console;
 
 /// Configuration for the in-process Issue #4 simulator server.
 #[derive(Clone, Debug)]
@@ -56,6 +58,7 @@ impl Default for SimConfig {
 pub struct SimServer {
     addr: SocketAddr,
     strict_g1: bool,
+    state: Arc<Mutex<SimState>>,
     shutdown: Arc<AtomicBool>,
     accept_handle: Option<JoinHandle<()>>,
 }
@@ -85,8 +88,10 @@ impl SimServer {
         )));
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
+        let accept_state = Arc::clone(&state);
 
         let accept_handle = thread::spawn(move || {
+            let state = accept_state;
             let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
             for incoming in listener.incoming() {
                 if stop.load(Ordering::Acquire) {
@@ -109,6 +114,7 @@ impl SimServer {
         Ok(Self {
             addr,
             strict_g1: config.strict_g1,
+            state,
             shutdown,
             accept_handle: Some(accept_handle),
         })
@@ -124,6 +130,18 @@ impl SimServer {
 
     pub fn strict_g1(&self) -> bool {
         self.strict_g1
+    }
+
+    /// How many `POST /v1/sandboxes/<id>/terminate` requests have arrived.
+    pub fn terminate_requests(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.terminate_requests
+    }
+
+    /// How many sandboxes a `kill_on_close=1` attach has ended.
+    pub fn kill_on_close_kills(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.kill_on_close_kills
     }
 
     pub fn shutdown(&mut self) {
@@ -163,6 +181,10 @@ struct SimState {
     sandbox_resources: BTreeMap<JobId, (u32, u32)>,
     snapshots: BTreeMap<String, String>,
     worker_endpoint: String,
+    consoles: BTreeMap<JobId, console::OutputRing>,
+    unplaced: BTreeSet<JobId>,
+    terminate_requests: u64,
+    kill_on_close_kills: u64,
 }
 
 impl SimState {
@@ -177,6 +199,10 @@ impl SimState {
             sandbox_resources: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             worker_endpoint: format!("sim://{bind_addr}"),
+            consoles: BTreeMap::new(),
+            unplaced: BTreeSet::new(),
+            terminate_requests: 0,
+            kill_on_close_kills: 0,
         }
     }
 
@@ -292,8 +318,9 @@ struct RawResponse {
     status: u16,
     reason: &'static str,
     content_type: &'static str,
-    extra_headers: Vec<(&'static str, &'static str)>,
-    body: String,
+    extra_headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+    attach: Option<console::Attach>,
 }
 
 impl RawResponse {
@@ -303,7 +330,8 @@ impl RawResponse {
             reason,
             content_type: "application/json",
             extra_headers: Vec::new(),
-            body: val.to_json_string(),
+            body: val.to_json_string().into_bytes(),
+            attach: None,
         }
     }
 
@@ -313,12 +341,13 @@ impl RawResponse {
             reason,
             content_type: "text/plain; charset=utf-8",
             extra_headers: Vec::new(),
-            body,
+            body: body.into_bytes(),
+            attach: None,
         }
     }
 
     fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
-        self.extra_headers.push((name, value));
+        self.extra_headers.push((name, value.to_owned()));
         self
     }
 
@@ -358,7 +387,11 @@ fn handle_connection(stream: TcpStream, state: &Arc<Mutex<SimState>>, shutdown: 
 
         let close = req.wants_close();
         let omit_body = req.method.eq_ignore_ascii_case("HEAD");
-        let resp = dispatch_request(&req, state);
+        let mut resp = dispatch_request(&req, state);
+        if let Some(attach) = resp.attach.take() {
+            console::run_session(&mut reader, attach, state, shutdown);
+            break;
+        }
         if write_http_response(reader.get_mut(), &resp, close, omit_body).is_err() {
             break;
         }
@@ -390,7 +423,7 @@ fn write_http_response(
     }
     buf.extend_from_slice(b"\r\n");
     if !omit_body {
-        buf.extend_from_slice(resp.body.as_bytes());
+        buf.extend_from_slice(&resp.body);
     }
     stream.write_all(&buf)
 }
@@ -1035,6 +1068,15 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
                     }
                     handle_fork(id_str, req, &mut state, wants_json)
                 }
+                "attach" | "output" if req.method != "GET" => RawResponse::error(
+                    wants_json,
+                    405,
+                    "Method Not Allowed",
+                    "method_not_allowed",
+                    "use GET",
+                ),
+                "attach" => console::handle_attach(id_str, req, &mut state, wants_json),
+                "output" => console::handle_output(id_str, req, &state, wants_json),
                 _ => RawResponse::error(
                     wants_json,
                     404,
@@ -1075,6 +1117,7 @@ struct CreateFields {
     memory_mib: Option<u32>,
     shape_class: Option<u32>,
     deadline_unix_ms: Option<u64>,
+    wait_ready: bool,
 }
 
 fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
@@ -1137,6 +1180,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         fields.deadline_unix_ms = obj.get("deadline_unix_ms").and_then(JsonValue::as_u64);
+        fields.wait_ready = obj.get("wait_ready").and_then(JsonValue::as_bool) == Some(true);
     } else if !body_str.is_empty() {
         let kv = parse_kv_lines(body_str);
         if let Some(s) = kv.get("request_id") {
@@ -1273,6 +1317,9 @@ fn handle_create_sandbox(
             };
             state.idempotency.insert(req_key, id);
             state.sandboxes.insert(id, info.clone());
+            if !fields.wait_ready {
+                state.unplaced.insert(id);
+            }
             state.sandbox_resources.insert(
                 id,
                 (
@@ -1623,6 +1670,7 @@ fn handle_terminate(
     state: &mut SimState,
     wants_json: bool,
 ) -> RawResponse {
+    state.terminate_requests += 1;
     let Ok(id) = parse_job_id(id_str) else {
         return RawResponse::error(
             wants_json,

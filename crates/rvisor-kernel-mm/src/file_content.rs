@@ -661,6 +661,8 @@ pub(crate) struct FileContentState {
     /// Tombstone set under `fc_lock` write by `destroy_file_content` before releasing `fc_lock`
     /// so concurrent callers that already cloned `Arc<FileContentSlot>` never mutate a dead file.
     pub destroyed: bool,
+    /// Set by `release_file_content` while mapped: the last rmap removal destroys the row.
+    pub orphaned: bool,
     pub extents: FileExtentMap,
     pub rmap: ReverseMap,
 }
@@ -673,6 +675,7 @@ impl FileContentState {
             truncate_shrink_seq: 0,
             shrink_history: VecDeque::new(),
             destroyed: false,
+            orphaned: false,
             extents: FileExtentMap::new(),
             rmap: ReverseMap::new(),
         }
