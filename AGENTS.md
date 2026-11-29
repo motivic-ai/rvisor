@@ -81,6 +81,19 @@ When reporting your results (in PR descriptions or summaries):
 - Explicitly state anything that was **not run** or could **not be verified** on your machine (for example: macOS has 128-byte cache lines and 16 KiB pages, and the Mac Docker VM has no KVM or `userfaultfd`, so 64-thread Linux scaling and Linux 6.10 dirty-page numbers cannot be verified there).
 - Never fabricate, estimate, or extrapolate test runs or benchmark numbers.
 
+## Benchmarks
+
+A number that decides something has to be one anyone can get again.
+
+- The benchmark lives in the repo: a `benches/` target, a test, or a `cargo xtask bench <name>`. A measurement made with code that was never committed is a claim, and a decision resting on it is not settled.
+- Beside the code (`BENCHMARKS.md` in the crate), record the command, the commit it ran at, the machine (CPU, cores, memory, kernel, whether virtualised), the raw output, and what was decided from it. Tables in a swath doc or a pull request point there.
+- Alternatives are compared in the same run on the same machine, never against a number remembered from another day or another host.
+- A reviewer re-runs the command instead of reading the table, and says so.
+
+### gVisor is the reference
+
+gVisor's `runsc` is the yardstick for the runtime. Wherever rvisor can run a workload that `runsc` can, the benchmark and the end-to-end scoreboard report three columns from the same machine and the same run: native Linux, `runsc`, rvisor. That covers start-up, syscall and page-fault cost, memory per sandbox, snapshot and restore, and the pass rate on gVisor's own syscall tests. Record the `runsc` version and platform with the numbers. `runsc` is a comparator only: nothing in rvisor runs on it or falls back to it.
+
 ## Swaths and Leads
 
 The work is split into swaths. Each swath has a lead agent that designs, implements and reviews within
