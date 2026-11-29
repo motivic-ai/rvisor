@@ -31,14 +31,33 @@
 - `cargo xtask e2e [args...]` / `cargo xtask local-stack [args...]`: auto-builds the local control-plane binaries (`rvisor`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-bench`, `rvisor-infra-data`), runs Python SDK unit tests (`python/tests/`) + `e2e/run_e2e.py`, or launches the local stack via `rvisor local up`.
 
 ### 2. Local Stack & SDK Environment Contract
-- **Control-plane URL:** `RVISOR_API_URL` (fallbacks `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`) and optional `RVISOR_API_KEY` (`Authorization: Bearer <key>`).
+- **Control-plane URL:** `RVISOR_API_URL` (fallbacks `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`) and optional `RVISOR_API_KEY` (`Authorization: Bearer <key>`), or `RVISOR_API_KEY_FILE` naming a file that holds it (Rust SDK, CLI, Python SDK; `RVISOR_API_KEY` wins when both are set).
 - **Data-service URL:** `RVISOR_DATA_URL` (`host:port`, `tcp://`, `rvdt://`, or `unix://`) — emitted automatically by `rvisor local up` when `rvisor-infra-data` is built and available, while remaining strictly optional for control-plane-only apps.
 - **Job tiers & runtimes:** `on-demand` (`JobTier::OnDemand`, Python `JobTier.ON_DEMAND`), `spot` (`JobTier::Spot`, Python `JobTier.SPOT`), and `batch` (Python `JobTier.BATCH` + start-time bound `within`); `"general"` is rejected everywhere. Python `JobRuntime` exposes `rvisor`, `vm`, and `bare`.
 - **Frontend & M5 control-plane surfaces:** `/v1/frontend/*`, `/v1/aliases*`, `/v1/tenants*`, and `/v1/ingress/*` are exposed across `rvisor-sdk`, `rvisor` CLI (`frontend`, `alias`, `tenant`, `ingress`), and `python/` (`Client.*` and `rvisor.frontend.*`, `rvisor.aliases.*`, `rvisor.tenants.*`, `rvisor.ingress.*`, `Sandbox.bind_alias()`), verified live in CI via `e2e/run_e2e.py --tier g1,frontend,m5,data,compute,perf` (including fail-closed `401` + issued tenant key + `403` admin boundary checks) and the Rust real-stack CLI test.
 - **Real local stack smoke (wired in CI):** `rvisor local smoke --mode real --worker null --strict-g1` exercises real `rvisor-infra-log` + `rvisor-infra-api` + `rvisor-infra-scheduler` + `rvisor-bench null-worker` end-to-end and cleans up all child processes cleanly on `SIGTERM`/`SIGINT`.
 - **Live arm64 Gate G1 Package I1 suite (wired in CI):** `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` boots real `rvisor-infra-scheduler` + `rvisor-infra-api` + `rvisor-worker` + `rvisor-warden` against both arm64 musl fixtures (`spinloop` and `spinloop-raw-sigaction`) on `ubuntu-24.04-arm`.
 
-### 3. Conformance & Scoreboard Seams for Other Swaths
+### 3. Remote client to a local stack (issue 356)
+The control plane, worker and warden run on one Linux machine; the SDK or CLI runs on a second machine on the same private network. Only the API's listener faces the network; scheduler, log, worker, warden and data service stay on loopback. `--listen` without a key on a non-loopback address is refused unless `--insecure-no-auth`. The key is read from the file and handed to `rvisor-infra-api` in its environment, never on a command line; the env file names the key file, never the key. `192.0.2.10` stands for the server's private address.
+
+Server (x86-64 Linux, clean checkout, Rust toolchain from `rust-toolchain.toml` with the musl targets):
+
+```sh
+cargo xtask fixtures --arch x86_64 && cargo build --release --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-worker --bin rvisor-warden && (umask 077; [ -s ~/.rvisor-api.key ] || od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > ~/.rvisor-api.key) && target/release/rvisor local up --worker real --listen 192.0.2.10 --api-key-file ~/.rvisor-api.key --env-file ~/rvisor-stack.env
+```
+
+It prints and writes `RVISOR_API_URL=http://192.0.2.10:<port>`, `RVISOR_API_KEY_FILE=<path>`, and the seeded guest's `RVISOR_SPEC_DIGEST` / `RVISOR_IMAGE_DIGEST`. Copy `~/rvisor-stack.env` and `~/.rvisor-api.key` to the client over a channel you trust.
+
+Client (any OS, clean checkout, Python 3.10+ and no packages): with the env file sourced and `RVISOR_API_KEY_FILE` pointing at the client's copy of the key,
+
+```sh
+set -a && . ./rvisor-stack.env && set +a && export RVISOR_API_KEY_FILE=$PWD/rvisor-api.key && PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --api-url "$RVISOR_API_URL" --api-key-file "$RVISOR_API_KEY_FILE" --tier remote
+```
+
+The `remote` tier checks that an unauthenticated `GET /v1/sandboxes` gets `401`, boots the seeded `spinloop` five times (`--remote-iters`), SIGTERMs it and reads exit code `0` through the API, and prints one `remote_summary=<json>` line with create->ready, terminate->exit and `GET /v1/sandboxes/<id>` round-trip timings. The guest's own output is not readable through the API yet, so the tier checks exit status only and says so. The Rust CLI takes the same environment: `cargo run -p rvisor -- create --wait --spec-digest "$RVISOR_SPEC_DIGEST" --image-digest "$RVISOR_IMAGE_DIGEST"`.
+
+### 4. Conformance & Scoreboard Seams for Other Swaths
 - **Kernel (`#6`, `#172`):** `cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --warden-bin target/release/rvisor-warden` populates the `rvisor` column side-by-side with `native` and `runsc` once x86-64 `rvisor-warden` lands on `main`.
 - **Storage (`#140`):** Both `crates/rvisor-image/tests/storage_runsc_bench.rs` (rootfs/volume VFS workloads, pending VFS syscalls + mount flags) and `crates/rvisor-warden/tests/snapshot_runsc_bench.rs` (PR #187, live 3-column cold-start + 16 MiB full/delta snapshot + lazy `PagerClientBlobStore` restore: `24.73 ms` `rvisor KVM` vs `35.38 ms` `runsc systrap`, `0.84 ms` delta STW pause, `3.02 ms` lazy restore) are tracked for unified `rvisor-bench` integration once merged to `main`.
 - **Network (`#192`):** `crates/rvisor-infra-edge/benches/guest_tcp_3col.rs` (PR #191, live 3-column guest TCP: `23.24 us` 64 B loopback RTT on `SeccompTrap` vs `151.47 us` `runsc`, `1,809 Mbps` bulk vs `135 Mbps` `runsc`) is tracked for unified `rvisor-bench` integration once PR #183 & PR #191 merge to `main`.

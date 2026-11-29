@@ -5,7 +5,8 @@
 //! # Environment Configuration
 //!
 //! - `RVISOR_API_URL` (fallbacks: `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`)
-//! - `RVISOR_API_KEY` (optional; sent as `Authorization: Bearer <key>`)
+//! - `RVISOR_API_KEY` (optional; sent as `Authorization: Bearer <key>`), or `RVISOR_API_KEY_FILE`
+//!   naming a file that holds it
 //!
 //! # Transport
 //!
@@ -20,8 +21,8 @@ pub mod json;
 pub mod types;
 
 pub use client::{
-    Client, ClientConfig, resolve_api_key_from_env, resolve_api_key_with, resolve_api_url_from_env,
-    resolve_api_url_with,
+    Client, ClientConfig, read_api_key_file, resolve_api_key_from_env, resolve_api_key_with,
+    resolve_api_url_from_env, resolve_api_url_with,
 };
 pub use error::{Error, Result};
 pub use json::{JsonNumber, JsonObject, JsonValue, parse_json, write_escaped_string};
@@ -31,16 +32,16 @@ pub use rvisor_protocol::{
 };
 pub use types::{
     AliasBinding, AliasListResponse, ApiKeyMetadata, CreateSandboxRequest, CreateTenantRequest,
-    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY, ENV_API_URL,
-    ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ExecRequest, ExecResponse, ForkRequest,
-    FrontendQuotasResponse, FrontendSandboxItem, FrontendSandboxResponse,
-    FrontendSandboxesResponse, FrontendSandboxesSummary, FrontendWorkersResponse,
-    FrontendWorkersSummary, HealthResponse, IngressLookupResponse, IngressRouteRecord,
-    IssuedApiKey, SandboxExit, SandboxInfo, ShardQuotaUsage, SnapshotMode, SnapshotRequest,
-    SnapshotResponse, TenantQuotaSnapshot, TenantRecord, TerminateOutcome, TerminateResponse,
-    TierQuotaConfig, TierQuotaUsage, UpsertIngressRouteRequest, WaitOptions, WorkerInfo,
-    create_mode_str, decode_hex, encode_hex, exit_reason_str, format_job_id, generate_request_id,
-    job_tier_str, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_tier,
-    parse_kv_lines, parse_preemption_outcome, parse_request_id, preemption_outcome_str,
-    validate_path_segment,
+    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY,
+    ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ExecRequest,
+    ExecResponse, ForkRequest, FrontendQuotasResponse, FrontendSandboxItem,
+    FrontendSandboxResponse, FrontendSandboxesResponse, FrontendSandboxesSummary,
+    FrontendWorkersResponse, FrontendWorkersSummary, HealthResponse, IngressLookupResponse,
+    IngressRouteRecord, IssuedApiKey, SandboxExit, SandboxInfo, ShardQuotaUsage, SnapshotMode,
+    SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord, TerminateOutcome,
+    TerminateResponse, TierQuotaConfig, TierQuotaUsage, UpsertIngressRouteRequest, WaitOptions,
+    WorkerInfo, create_mode_str, decode_hex, encode_hex, exit_reason_str, format_job_id,
+    generate_request_id, job_tier_str, parse_create_mode, parse_digest, parse_exit_reason,
+    parse_job_id, parse_job_tier, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    preemption_outcome_str, validate_path_segment,
 };

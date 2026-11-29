@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,14 +9,14 @@ use crate::http::{HttpResponse, HttpTransport, ParsedBaseUrl};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::types::{
     AliasBinding, AliasListResponse, ApiKeyMetadata, CreateSandboxRequest, CreateTenantRequest,
-    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY, ENV_API_URL,
-    ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ExecRequest, ExecResponse, ForkRequest,
-    FrontendQuotasResponse, FrontendSandboxResponse, FrontendSandboxesResponse,
-    FrontendWorkersResponse, HealthResponse, IngressLookupResponse, IngressRouteRecord,
-    IssuedApiKey, SandboxInfo, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot,
-    TenantRecord, TerminateOutcome, TerminateResponse, UpsertIngressRouteRequest, WaitOptions,
-    WorkerInfo, encode_hex, format_job_id, generate_request_id, parse_kv_lines,
-    validate_path_segment,
+    CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse, ENV_API_KEY,
+    ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ExecRequest,
+    ExecResponse, ForkRequest, FrontendQuotasResponse, FrontendSandboxResponse,
+    FrontendSandboxesResponse, FrontendWorkersResponse, HealthResponse, IngressLookupResponse,
+    IngressRouteRecord, IssuedApiKey, SandboxInfo, SnapshotRequest, SnapshotResponse,
+    TenantQuotaSnapshot, TenantRecord, TerminateOutcome, TerminateResponse,
+    UpsertIngressRouteRequest, WaitOptions, WorkerInfo, encode_hex, format_job_id,
+    generate_request_id, parse_kv_lines, validate_path_segment,
 };
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,6 +54,24 @@ where
     })
 }
 
+/// Read an API key file: one key, surrounding whitespace trimmed.
+pub fn read_api_key_file(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        Error::InvalidConfig(format!(
+            "cannot read API key file `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    let key = text.trim();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return Err(Error::InvalidConfig(format!(
+            "API key file `{}` must hold one key without whitespace",
+            path.display()
+        )));
+    }
+    Ok(key.to_owned())
+}
+
 /// Resolve the API base URL from the current process environment.
 pub fn resolve_api_url_from_env() -> Option<String> {
     resolve_api_url_with(|k| std::env::var(k).ok())
@@ -87,7 +106,7 @@ impl ClientConfig {
 
     /// Construct configuration from canonical environment variables:
     /// `RVISOR_API_URL` (fallback `RVISOR_GATEWAY_URL`, `RVISOR_PLATFORM_GATEWAY_URL`)
-    /// and optional `RVISOR_API_KEY`.
+    /// and optional `RVISOR_API_KEY` (or `RVISOR_API_KEY_FILE`).
     pub fn from_env() -> Result<Self> {
         Self::from_env_with(|k| std::env::var(k).ok(), None, None)
     }
@@ -119,7 +138,13 @@ impl ClientConfig {
         };
         let api_key = match api_key_override.map(str::trim).filter(|s| !s.is_empty()) {
             Some(k) => Some(k.to_owned()),
-            None => resolve_api_key_with(&mut get_var),
+            None => match resolve_api_key_with(&mut get_var) {
+                Some(k) => Some(k),
+                None => get_var(ENV_API_KEY_FILE)
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| read_api_key_file(Path::new(p.trim())))
+                    .transpose()?,
+            },
         };
         Ok(Self {
             base_url,

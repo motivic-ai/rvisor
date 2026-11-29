@@ -21,6 +21,8 @@ pub const ENV_GATEWAY_URL: &str = "RVISOR_GATEWAY_URL";
 pub const ENV_PLATFORM_GATEWAY_URL: &str = "RVISOR_PLATFORM_GATEWAY_URL";
 /// Optional API key environment variable sent as `Authorization: Bearer <key>`.
 pub const ENV_API_KEY: &str = "RVISOR_API_KEY";
+/// File holding the API key, read when `RVISOR_API_KEY` is unset.
+pub const ENV_API_KEY_FILE: &str = "RVISOR_API_KEY_FILE";
 
 /// Format a [`JobId`] in canonical `<shard>:<sequence>` form.
 pub fn format_job_id(id: JobId) -> String {

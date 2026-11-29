@@ -26,6 +26,11 @@ Tiers:
   - `perf`:     Create + terminate latency scoreboard (`p50`/`p95`/`p99`/`req/s`) with `--save`/`--compare`
                 regression tracking, plus optional 3-column (`native | runsc | rvisor`) runtime comparison
                 (`--runtime-bench`) per `AGENTS.md` Benchmarks policy.
+  - `remote`:   Only when named (not in `all`). Against a stack this run did not start (`--api-url`,
+                `--api-key-file`; guest digests from `RVISOR_SPEC_DIGEST` / `RVISOR_IMAGE_DIGEST`):
+                unauthenticated GET -> 401, boot the seeded fixture, SIGTERM it, read exit status,
+                with create->ready, terminate->exit and GET round-trip timings in a one-line
+                `remote_summary=<json>`. Guest output is not readable through the API yet.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import asdict, dataclass
+import http.client
 import json
 import os
 import platform
@@ -46,6 +52,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 
 # Allow running directly as `python3 e2e/run_e2e.py` without requiring `pip install -e python`.
@@ -54,7 +61,7 @@ _SDK_SRC = os.path.join(_REPO_ROOT, "python", "src")
 if _SDK_SRC not in sys.path and os.path.isdir(_SDK_SRC):
     sys.path.insert(0, _SDK_SRC)
 
-from rvisor import resolve_api_url, resolve_data_url, rvisor  # noqa: E402
+from rvisor import resolve_api_key, resolve_api_url, resolve_data_url, rvisor  # noqa: E402
 
 
 @dataclass
@@ -1302,6 +1309,123 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
+_REMOTE_GUEST_OUTPUT = "not readable through the API yet (issue 356): exit status only"
+
+
+def _ms_stats(vals: list[float]) -> dict[str, float]:
+    s = sorted(vals)
+    if not s:
+        return {"n": 0}
+    return {"n": len(s), "min": round(s[0], 3), "p50": round(_percentile(s, 50), 3), "max": round(s[-1], 3)}
+
+
+def _unauthenticated_status(url: str) -> int:
+    parts = urlsplit(url)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10.0)
+    try:
+        conn.request("GET", "/v1/sandboxes")
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def run_remote_tier(
+    *, guest: rvisor.Image | None, iterations: int
+) -> tuple[list[CaseResult], dict[str, Any]]:
+    """Against a stack this run did not start: boot the seeded fixture, SIGTERM it, read its exit."""
+    ready_ms: list[float] = []
+    exit_ms: list[float] = []
+    get_ms: list[float] = []
+    exit_codes: list[int] = []
+    sigterm_retries = 0
+
+    def case_auth_enforced() -> str:
+        if resolve_api_key() is None:
+            return "no key configured; not checked"
+        status = _unauthenticated_status(resolve_api_url())
+        if status != 401:
+            raise AssertionError(f"GET /v1/sandboxes without a key returned {status}, expected 401")
+        return "GET without a key -> 401"
+
+    def case_health_and_workers() -> str:
+        if not rvisor.health().ok:
+            raise AssertionError("/healthz not ok")
+        workers = rvisor.workers()
+        if not workers:
+            raise AssertionError("no worker joined the stack")
+        return f"workers={len(workers)}"
+
+    def boot_and_exit() -> int:
+        nonlocal sigterm_retries
+        assert guest is not None
+        t0 = time.perf_counter()
+        sb = rvisor.Sandbox.create(image=guest, wait_ready=True)
+        ready = (time.perf_counter() - t0) * 1000.0
+        try:
+            for _ in range(10):
+                t0 = time.perf_counter()
+                if sb.status().is_exited:
+                    raise AssertionError(f"guest {sb.id} exited before SIGTERM: {sb.info}")
+                get_ms.append((time.perf_counter() - t0) * 1000.0)
+            time.sleep(_GUEST_SIGTERM_SETTLE_S)
+            t0 = time.perf_counter()
+            sb.terminate()
+            final = sb.wait(timeout=10.0, poll_interval=0.005)
+            done = (time.perf_counter() - t0) * 1000.0
+        except BaseException:
+            try:
+                sb.terminate()
+            except rvisor.RvisorError:
+                pass
+            raise
+        if final.exit is None:
+            raise AssertionError(f"guest {sb.id} has no exit record")
+        if final.exit.exit_code == _SIGTERM_DEFAULT_EXIT and sigterm_retries == 0:
+            sigterm_retries += 1
+            return boot_and_exit()
+        ready_ms.append(ready)
+        exit_ms.append(done)
+        exit_codes.append(final.exit.exit_code)
+        if final.exit.exit_code != 0 or final.exit.exit_count != 1:
+            raise AssertionError(f"expected exit_code=0 exit_count=1, got {final.exit}")
+        return final.exit.exit_code
+
+    def case_guest_lifecycle() -> str:
+        if guest is None:
+            raise RuntimeError(
+                "no guest: set RVISOR_SPEC_DIGEST and RVISOR_IMAGE_DIGEST (source the env file "
+                "`rvisor local up --worker real --env-file` wrote)"
+            )
+        for _ in range(iterations):
+            boot_and_exit()
+        r, e = _ms_stats(ready_ms), _ms_stats(exit_ms)
+        return (
+            f"iters={iterations} create_to_ready_p50_ms={r['p50']:.2f} "
+            f"terminate_to_exit_p50_ms={e['p50']:.2f} exit_code=0; guest output {_REMOTE_GUEST_OUTPUT}"
+        )
+
+    results = [
+        _run_case("remote", name, fn, strict=True)
+        for name, fn in (
+            ("auth_enforced", case_auth_enforced),
+            ("health_and_workers", case_health_and_workers),
+            ("guest_lifecycle", case_guest_lifecycle),
+        )
+    ]
+    summary = {
+        "api_url": _safe_api_url(),
+        "iterations": iterations,
+        "create_to_ready_ms": _ms_stats(ready_ms),
+        "terminate_to_exit_ms": _ms_stats(exit_ms),
+        "get_sandbox_rtt_ms": _ms_stats(get_ms),
+        "exit_codes": exit_codes,
+        "sigterm_retries": sigterm_retries,
+        "guest_output": _REMOTE_GUEST_OUTPUT,
+        "ok": all(r.status == "pass" for r in results),
+    }
+    return results, summary
+
+
 def run_perf_tier(
     *,
     iterations: int,
@@ -1741,6 +1865,7 @@ def _format_runtime_table(rc: dict[str, Any]) -> str:
 
 
 _ALL_TIERS = ("g1", "frontend", "m2", "m3", "m5", "data", "compute", "perf")
+_NAMED_ONLY_TIERS = ("remote",)
 
 
 def _positive_int(raw: str) -> int:
@@ -1766,9 +1891,9 @@ def _parse_tiers(raw: str) -> list[str]:
         return list(_ALL_TIERS)
     out: list[str] = []
     for p in parts:
-        if p not in _ALL_TIERS:
+        if p not in _ALL_TIERS + _NAMED_ONLY_TIERS:
             raise argparse.ArgumentTypeError(
-                f"invalid tier {p!r} (expected one of {', '.join(_ALL_TIERS)}, all)"
+                f"invalid tier {p!r} (expected one of {', '.join(_ALL_TIERS + _NAMED_ONLY_TIERS)}, all)"
             )
         if p not in out:
             out.append(p)
@@ -1783,7 +1908,8 @@ def main(argv: list[str] | None = None) -> int:
         dest="tiers",
         type=_parse_tiers,
         default=list(_ALL_TIERS),
-        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,m5,data,compute,perf; default: all)",
+        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,m5,data,compute,perf; "
+        "default: all), or 'remote' (named only)",
     )
     parser.add_argument(
         "--strict",
@@ -1856,11 +1982,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Worker passed to `rvisor local up` when `--local-stack` is set: `real` (alias `warden`) boots "
         "seeded musl guests on rvisor-worker + rvisor-warden (default: null)",
     )
+    parser.add_argument("--api-url", metavar="URL", help="API of a stack this run did not start (sets RVISOR_API_URL)")
+    parser.add_argument(
+        "--api-key-file",
+        metavar="PATH",
+        help="File holding that API's key (sets RVISOR_API_KEY_FILE; RVISOR_API_KEY is ignored)",
+    )
+    parser.add_argument(
+        "--remote-iters",
+        type=_positive_int,
+        default=5,
+        help="Guest boot/SIGTERM/exit iterations for the remote tier (default: 5)",
+    )
     args = parser.parse_args(argv)
     if args.self_test and args.local_stack:
         parser.error("--self-test and --local-stack are mutually exclusive")
+    if (args.api_url or args.api_key_file) and (args.self_test or args.local_stack):
+        parser.error("--api-url/--api-key-file target an existing stack; not with --self-test or --local-stack")
     tiers: list[str] = args.tiers
-    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "m5", "perf"))
+    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "m5", "perf", "remote"))
     needs_data = any(t in tiers for t in ("data", "compute"))
 
     mock_srv = None
@@ -1868,10 +2008,20 @@ def main(argv: list[str] | None = None) -> int:
     local_stack: _ManagedLocalStack | None = None
     old_url = os.environ.get("RVISOR_API_URL")
     old_key = os.environ.get("RVISOR_API_KEY")
+    old_key_file = os.environ.get("RVISOR_API_KEY_FILE")
     old_data_url = os.environ.get("RVISOR_DATA_URL")
-    managed_env = args.self_test or args.local_stack
+    managed_env = bool(args.self_test or args.local_stack or args.api_url or args.api_key_file)
+    remote_summary: dict[str, Any] | None = None
 
     try:
+        if args.self_test or args.local_stack:
+            os.environ.pop("RVISOR_API_KEY_FILE", None)
+        if args.api_url:
+            os.environ["RVISOR_API_URL"] = args.api_url
+        if args.api_key_file:
+            os.environ.pop("RVISOR_API_KEY", None)
+            os.environ["RVISOR_API_KEY_FILE"] = os.path.abspath(args.api_key_file)
+        rvisor.reset_default_client()
         if args.self_test:
             if needs_api:
                 sys.path.insert(0, os.path.join(_REPO_ROOT, "python"))
@@ -1956,6 +2106,9 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_pagefault_pages=args.runtime_pagefault_pages,
             )
             all_results.extend(perf_res)
+        if "remote" in tiers:
+            remote_res, remote_summary = run_remote_tier(guest=guest, iterations=args.remote_iters)
+            all_results.extend(remote_res)
 
         if args.save and scoreboard is not None:
             with open(args.save, "w", encoding="utf-8") as fh:
@@ -1997,6 +2150,8 @@ def main(argv: list[str] | None = None) -> int:
             report["scoreboard"] = scoreboard
         if comparison_lines:
             report["comparison"] = comparison_lines
+        if remote_summary is not None:
+            report["remote"] = remote_summary
 
         if args.json:
             print(json.dumps(report, indent=2))
@@ -2005,6 +2160,8 @@ def main(argv: list[str] | None = None) -> int:
             mode_tag = (
                 f"local_stack={args.local_mode}/{args.worker}"
                 if args.local_stack
+                else f"api_url={env['api_url']}"
+                if args.api_url
                 else f"self_test={args.self_test}"
             )
             print(
@@ -2021,6 +2178,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("\n--- Scoreboard Comparison vs Baseline ---")
                 for line in comparison_lines:
                     print(line)
+            if remote_summary is not None:
+                print(f"remote_summary={json.dumps(remote_summary, sort_keys=True)}")
             print(f"\nSummary: {passed} passed, {skipped} skipped, {failed} failed ({len(all_results)} total)")
 
         return 0 if failed == 0 else 1
@@ -2041,6 +2200,10 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.pop("RVISOR_API_KEY", None)
             else:
                 os.environ["RVISOR_API_KEY"] = old_key
+            if old_key_file is None:
+                os.environ.pop("RVISOR_API_KEY_FILE", None)
+            else:
+                os.environ["RVISOR_API_KEY_FILE"] = old_key_file
             if old_data_url is None:
                 os.environ.pop("RVISOR_DATA_URL", None)
             else:

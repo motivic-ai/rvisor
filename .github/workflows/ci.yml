@@ -109,6 +109,7 @@ jobs:
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
           cargo test -p rvisor --test cli_and_local_stack cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack
           cargo test -p rvisor --test local_stack_sigterm sigterm_reaps_real_control_plane_daemons_when_built
+          cargo test -p rvisor --test local_remote_listen
           PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,frontend,m5,data,compute,perf --perf-iters 15
 
       - name: Real-worker local stack (rvisor-worker + rvisor-warden) and live real-guest Python E2E
@@ -120,7 +121,7 @@ jobs:
           cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
           timeout 120 target/debug/rvisor local smoke --mode real --worker real --bin-dir target/debug
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
-          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1
+          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
         if: steps.plan.outputs.warden != 'false'

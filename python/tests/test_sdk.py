@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import socket
+import tempfile
 import threading
 import time
 from typing import Any
@@ -1044,6 +1045,23 @@ class TestTypesAndConfig(unittest.TestCase):
         env.pop("RVISOR_PLATFORM_GATEWAY_URL")
         with self.assertRaises(rvisor.ConfigurationError):
             resolve_api_url(None, env)
+
+    def test_api_key_file_after_api_key(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-sdk-key-") as tmp:
+            good = os.path.join(tmp, "good.key")
+            bad = os.path.join(tmp, "bad.key")
+            with open(good, "w", encoding="utf-8") as fh:
+                fh.write("file-key\n")
+            with open(bad, "w", encoding="utf-8") as fh:
+                fh.write("two keys\n")
+            self.assertEqual(resolve_api_key(None, {"RVISOR_API_KEY_FILE": good}), "file-key")
+            self.assertEqual(
+                resolve_api_key(None, {"RVISOR_API_KEY_FILE": good, "RVISOR_API_KEY": "env-key"}),
+                "env-key",
+            )
+            for path in (bad, os.path.join(tmp, "missing.key")):
+                with self.assertRaises(rvisor.ConfigurationError):
+                    resolve_api_key(None, {"RVISOR_API_KEY_FILE": path})
 
     def test_types_aliases_and_kv_parser(self) -> None:
         sb = SandboxInfo.from_dict({"sandbox_id": "2:99", "state": "running", "tier": "spot"})

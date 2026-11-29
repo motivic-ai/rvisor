@@ -115,6 +115,10 @@ pub struct LocalUpOptions {
     pub fixtures_dir: Option<PathBuf>,
     pub strict_g1: bool,
     pub api_key: Option<String>,
+    /// Where `api_key` was read from; the env file names it instead of holding the key.
+    pub api_key_file: Option<PathBuf>,
+    /// Serve a non-loopback `bind_host` without a key.
+    pub insecure_no_auth: bool,
     pub startup_timeout: Duration,
     pub null_worker_capacity: u32,
     pub exit_on_stdin_eof: bool,
@@ -134,6 +138,8 @@ impl Default for LocalUpOptions {
             fixtures_dir: None,
             strict_g1: false,
             api_key: None,
+            api_key_file: None,
+            insecure_no_auth: false,
             startup_timeout: Duration::from_secs(10),
             null_worker_capacity: 64,
             exit_on_stdin_eof: false,
@@ -345,6 +351,8 @@ pub fn build_macos_docker_spec(
         "0.0.0.0".to_owned(),
         "--port".to_owned(),
         actual_port.to_string(),
+        // Published only on the host's loopback (`-p 127.0.0.1:...` above).
+        "--insecure-no-auth".to_owned(),
     ];
 
     Ok(DockerCommandSpec {
@@ -385,6 +393,8 @@ pub struct LocalStack {
     data_addr: Option<SocketAddr>,
     data_url: Option<String>,
     guest: Option<LocalGuest>,
+    api_key_file: Option<PathBuf>,
+    exposed_without_auth: bool,
     backend: EffectiveBackend,
     strict_g1: bool,
     state_dir: PathBuf,
@@ -409,6 +419,12 @@ impl LocalStack {
     ) -> Result<Self, String> {
         if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
             return Err("interrupted by shutdown signal before startup".to_owned());
+        }
+        if !opts.bind_host.is_loopback() && opts.api_key.is_none() && !opts.insecure_no_auth {
+            return Err(format!(
+                "refusing to serve the API on {} beyond loopback without a key; pass --api-key-file <path> (or --insecure-no-auth)",
+                opts.bind_host
+            ));
         }
         let (state_dir, owned_temp_dir) = match &opts.state_dir {
             Some(dir) => {
@@ -435,6 +451,8 @@ impl LocalStack {
                     data_addr: None,
                     data_url: None,
                     guest: real_parts.guest,
+                    api_key_file: None,
+                    exposed_without_auth: false,
                     backend: real_parts.backend,
                     strict_g1: opts.strict_g1,
                     state_dir,
@@ -465,13 +483,21 @@ impl LocalStack {
             stack.children.push(data_child);
         }
 
+        stack.api_key_file = opts
+            .api_key_file
+            .as_deref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        stack.exposed_without_auth = !opts.bind_host.is_loopback() && opts.api_key.is_none();
+
         // Atomically write requested --addr-file and --env-file.
         if let Some(ref addr_file) = opts.addr_file {
             write_file_atomic(addr_file, &format!("{}\n", stack.api_addr))?;
         }
         if let Some(ref env_file) = opts.env_file {
             let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
-            if let Some(ref key) = opts.api_key {
+            if let Some(ref path) = stack.api_key_file {
+                content.push_str(&format!("RVISOR_API_KEY_FILE={}\n", path.display()));
+            } else if let Some(ref key) = opts.api_key {
                 content.push_str(&format!("RVISOR_API_KEY={key}\n"));
             }
             if let Some(ref data_url) = stack.data_url {
@@ -545,7 +571,16 @@ impl LocalStack {
         if let Some(ref data_url) = self.data_url {
             eprintln!("[rvisor local] data service (RVDT v1) at {data_url}");
         }
+        if self.exposed_without_auth {
+            eprintln!(
+                "[rvisor local] WARNING: API at {} beyond loopback WITHOUT a key (--insecure-no-auth)",
+                self.api_url
+            );
+        }
         println!("RVISOR_API_URL={}", self.api_url);
+        if let Some(ref path) = self.api_key_file {
+            println!("RVISOR_API_KEY_FILE={}", path.display());
+        }
         if let Some(ref data_url) = self.data_url {
             println!("RVISOR_DATA_URL={data_url}");
         }
@@ -651,6 +686,8 @@ impl LocalStack {
             data_addr: None,
             data_url: None,
             guest: None,
+            api_key_file: None,
+            exposed_without_auth: false,
             backend: EffectiveBackend::Sim,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -674,6 +711,8 @@ impl LocalStack {
             data_addr: None,
             data_url: None,
             guest: parts.guest,
+            api_key_file: None,
+            exposed_without_auth: false,
             backend: parts.backend,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -850,6 +889,7 @@ fn start_real_components(
 
     // 1. Prefer `rvisor-local-stack` binary when present (and using default warden worker).
     if opts.worker == WorkerKind::Warden
+        && opts.api_key.is_none()
         && let Some(local_stack_bin) = find_binary("rvisor-local-stack", opts.bin_dir.as_deref())
     {
         let internal_addr_file = state_dir.join("local-stack.addr");
@@ -960,9 +1000,10 @@ fn start_real_components(
         .arg(&api_state)
         .arg("--addr-file")
         .arg(&api_addr_file);
-    if let Some(ref key) = opts.api_key {
-        api_cmd.arg("--api-key").arg(key);
-    }
+    match opts.api_key {
+        Some(ref key) => api_cmd.env("RVISOR_API_KEY", key),
+        None => api_cmd.env_remove("RVISOR_API_KEY"),
+    };
     let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
     let bound_api_addr = wait_for_addr_or_stdout(
         &api_addr_file,
