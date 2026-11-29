@@ -1006,7 +1006,7 @@ impl VvarUpdater {
         &mut self,
         host: &dyn rvisor_kernel_core::Host,
     ) -> Result<VvarData, VvarError> {
-        self.calibrate_with_clocks(|| (host.monotonic_nanos(), host.realtime_nanos()))
+        self.calibrate_with_clocks(|| (host.monotonic_nanos(), host.realtime_nanos()), |_| {})
     }
 
     /// Track caller-supplied `(monotonic_ns, realtime_ns)` clocks (for example a
