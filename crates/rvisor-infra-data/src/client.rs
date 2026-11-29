@@ -717,7 +717,7 @@ impl DataClient {
     pub fn queue_stats(&mut self, object_id: u64) -> Result<QueueStatsResp, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
-        self.call_unary(Opcode::QueueStats, 0)?;
+        self.call_unary(Opcode::QueueStatsV2, 0)?;
         let mut r = BinReader::new(&self.resp_buf);
         let resp = QueueStatsResp {
             queued: r.read_u64()?,
@@ -726,6 +726,7 @@ impl DataClient {
             total_acked: r.read_u64()?,
             total_redelivered: r.read_u64()?,
             single_reader: r.read_bool_u8("single_reader")?,
+            oldest_queued_age: r.read_opt_u64()?.map(Duration::from_millis),
         };
         r.finish()?;
         Ok(resp)

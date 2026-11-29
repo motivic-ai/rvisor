@@ -1290,3 +1290,187 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
   Lock       16c       valkey appendfsync=always                     143 cyc/s     cycle p50=34464.9us  p99=2676831.5us
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 257.75s
 ```
+
+## Queue put stamp for `QueueStatsV2` (before/after, no regression visible; nothing decided)
+
+`QueueStatsV2` needs the time each queued message was put. Each `QueueEntry` keeps the low 32 bits
+of `Clock::now_ms` at put, in the 4 bytes of padding after `attempts` (`size_of::<QueueEntry>()` is
+unchanged, asserted by a unit test). A put batch reads the clock once. This measures whether that
+read and store show on the Queue rows of the TCP loopback scoreboard.
+
+- Command (one binary per side, built from a clean checkout of each commit, then run alternately,
+  8 trials each):
+  `cargo test --release -p rvisor-infra-data --test bench -- --ignored --nocapture --test-threads=1`
+- Before: `c468eec` (`main`). After: `ba711de` (this change; later commits on the branch touch
+  only tests and docs).
+- Toolchain: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `release` profile.
+- Machine: AMD Ryzen 9 9950X3D (16 cores, 32 threads), Ubuntu 24.04 on WSL2, Linux 6.18. The host
+  was shared: load average 71-96 during the run.
+
+| Row (64 B, batch 256) | before min-max (median) | after min-max (median) |
+|---|---|---|
+| Queue put+get single-reader | 1.68-3.77 M msgs/s (3.32) | 0.85-3.91 M msgs/s (3.54) |
+| Queue put+get+ack multi-reader | 1.21-2.48 M msgs/s (1.95) | 0.52-2.22 M msgs/s (1.84) |
+
+Decided: nothing. The spread on each side is wider than any gap between them, so a regression
+smaller than that spread can be neither seen nor excluded on this host. The put stamp is kept on
+cost grounds: zero bytes per message and one read per put batch of the clock the multi-reader `QueueGet`
+already reads for its visibility deadline. An earlier run of 5 trials each at load 106-116 spread
+wider still (single-reader 0.52-3.91 M msgs/s across both sides; 2 of its 10 trials stopped at the
+scoreboard's Ring threshold assertion before reaching the Queue rows). Before trial 3
+below exited 101 because its multi-reader row beat its single-reader row, which the scoreboard
+asserts against; its rows are printed before the assertion and are included.
+
+### Raw Output (Queue rows of each trial)
+
+```text
+=== before-c468eec trial 1 ===
+Queue put+get single-reader (64B, batch=256):    3492220 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1786220 msgs/s (single-reader speedup: 1.96x)
+exit 0
+=== after-ba711de trial 1 ===
+Queue put+get single-reader (64B, batch=256):    3757803 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1973772 msgs/s (single-reader speedup: 1.90x)
+exit 0
+=== before-c468eec trial 2 ===
+Queue put+get single-reader (64B, batch=256):    3766739 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2004721 msgs/s (single-reader speedup: 1.88x)
+exit 0
+=== after-ba711de trial 2 ===
+Queue put+get single-reader (64B, batch=256):     851485 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     523712 msgs/s (single-reader speedup: 1.63x)
+exit 0
+=== before-c468eec trial 3 ===
+Queue put+get single-reader (64B, batch=256):    1676247 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2478059 msgs/s (single-reader speedup: 0.68x)
+exit 101
+=== after-ba711de trial 3 ===
+Queue put+get single-reader (64B, batch=256):    3643635 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1505865 msgs/s (single-reader speedup: 2.42x)
+exit 0
+=== before-c468eec trial 4 ===
+Queue put+get single-reader (64B, batch=256):    3281914 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1974541 msgs/s (single-reader speedup: 1.66x)
+exit 0
+=== after-ba711de trial 4 ===
+Queue put+get single-reader (64B, batch=256):    3908812 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2224313 msgs/s (single-reader speedup: 1.76x)
+exit 0
+=== before-c468eec trial 5 ===
+Queue put+get single-reader (64B, batch=256):    3182607 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1933492 msgs/s (single-reader speedup: 1.65x)
+exit 0
+=== after-ba711de trial 5 ===
+Queue put+get single-reader (64B, batch=256):    2319653 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1815101 msgs/s (single-reader speedup: 1.28x)
+exit 0
+=== before-c468eec trial 6 ===
+Queue put+get single-reader (64B, batch=256):    3722278 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2078312 msgs/s (single-reader speedup: 1.79x)
+exit 0
+=== after-ba711de trial 6 ===
+Queue put+get single-reader (64B, batch=256):    3672365 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1861279 msgs/s (single-reader speedup: 1.97x)
+exit 0
+=== before-c468eec trial 7 ===
+Queue put+get single-reader (64B, batch=256):    2117401 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1208142 msgs/s (single-reader speedup: 1.75x)
+exit 0
+=== after-ba711de trial 7 ===
+Queue put+get single-reader (64B, batch=256):    2743334 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1734156 msgs/s (single-reader speedup: 1.58x)
+exit 0
+=== before-c468eec trial 8 ===
+Queue put+get single-reader (64B, batch=256):    3361182 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1726227 msgs/s (single-reader speedup: 1.95x)
+exit 0
+=== after-ba711de trial 8 ===
+Queue put+get single-reader (64B, batch=256):    3440397 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1972802 msgs/s (single-reader speedup: 1.74x)
+exit 0
+```
+
+### Clock read under the queue lock (1a598e1c vs its parent 40b008ac; no cost visible)
+
+A review found that reading the clock before taking the queue lock lets two concurrent puts land in
+queue order with their stamps in the opposite order, so the age could be short by the time between
+the read and the lock. `1a598e1c` reads the clock inside `put_batch`/`commit_put_batch` under the
+lock. Same command, machine and toolchain as above, binaries built from `40b008ac` (the branch after
+merging `main` at `2a775768`) and `1a598e1c`, run alternately, 8 trials each, load average 23-36.
+
+| Row (64 B, batch 256) | `40b008ac` min-max (median) | `1a598e1c` min-max (median) |
+|---|---|---|
+| Queue put+get single-reader | 0.87-1.80 M msgs/s (1.08) | 1.00-1.22 M msgs/s (1.12) |
+| Queue put+get+ack multi-reader | 0.56-2.24 M msgs/s (0.67) | 0.57-0.77 M msgs/s (0.70) |
+
+Decided: the read stays under the lock. The spreads overlap and the medians do not put it lower,
+so no cost is visible at this batch size; per request it is one clock read inside the critical
+section. `40b008ac` trial 5 exited 101 on the scoreboard's single-reader-beats-multi-reader
+assertion after printing its rows, which are included.
+
+```text
+=== merge-40b008ac trial 1 ===
+Queue put+get single-reader (64B, batch=256):    1169040 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     860387 msgs/s (single-reader speedup: 1.36x)
+exit 0
+=== lock-1a598e1c trial 1 ===
+Queue put+get single-reader (64B, batch=256):    1043282 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     572739 msgs/s (single-reader speedup: 1.82x)
+exit 0
+=== merge-40b008ac trial 2 ===
+Queue put+get single-reader (64B, batch=256):     868780 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     556843 msgs/s (single-reader speedup: 1.56x)
+exit 0
+=== lock-1a598e1c trial 2 ===
+Queue put+get single-reader (64B, batch=256):     997742 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     608418 msgs/s (single-reader speedup: 1.64x)
+exit 0
+=== merge-40b008ac trial 3 ===
+Queue put+get single-reader (64B, batch=256):    1011973 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     630885 msgs/s (single-reader speedup: 1.60x)
+exit 0
+=== lock-1a598e1c trial 3 ===
+Queue put+get single-reader (64B, batch=256):    1123294 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     699942 msgs/s (single-reader speedup: 1.60x)
+exit 0
+=== merge-40b008ac trial 4 ===
+Queue put+get single-reader (64B, batch=256):     977295 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     563298 msgs/s (single-reader speedup: 1.73x)
+exit 0
+=== lock-1a598e1c trial 4 ===
+Queue put+get single-reader (64B, batch=256):    1122433 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     706397 msgs/s (single-reader speedup: 1.59x)
+exit 0
+=== merge-40b008ac trial 5 ===
+Queue put+get single-reader (64B, batch=256):    1801975 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    2237318 msgs/s (single-reader speedup: 0.81x)
+exit 101
+=== lock-1a598e1c trial 5 ===
+Queue put+get single-reader (64B, batch=256):    1214453 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     774919 msgs/s (single-reader speedup: 1.57x)
+exit 0
+=== merge-40b008ac trial 6 ===
+Queue put+get single-reader (64B, batch=256):    1089188 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     690395 msgs/s (single-reader speedup: 1.58x)
+exit 0
+=== lock-1a598e1c trial 6 ===
+Queue put+get single-reader (64B, batch=256):    1145879 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     749290 msgs/s (single-reader speedup: 1.53x)
+exit 0
+=== merge-40b008ac trial 7 ===
+Queue put+get single-reader (64B, batch=256):    1067533 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     651255 msgs/s (single-reader speedup: 1.64x)
+exit 0
+=== lock-1a598e1c trial 7 ===
+Queue put+get single-reader (64B, batch=256):    1035166 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     670493 msgs/s (single-reader speedup: 1.54x)
+exit 0
+=== merge-40b008ac trial 8 ===
+Queue put+get single-reader (64B, batch=256):    1180141 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     745968 msgs/s (single-reader speedup: 1.58x)
+exit 0
+=== lock-1a598e1c trial 8 ===
+Queue put+get single-reader (64B, batch=256):    1221923 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     769702 msgs/s (single-reader speedup: 1.59x)
+exit 0
+```
