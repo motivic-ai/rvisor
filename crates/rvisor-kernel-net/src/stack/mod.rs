@@ -856,6 +856,7 @@ impl NetStack {
         let icmp = self.icmp.lock().unwrap().snapshot();
         let iface = self.iface.read().unwrap().snapshot();
         let nat = self.nat.lock().unwrap().snapshot();
+        let guardrail_policy = self.guardrail.lock().unwrap().policy().clone();
         let sysctl = *self.sysctl.read().unwrap();
         let (schema_version, v3_activated) = self.tcp.schema_version();
         NetStackSnapshot {
@@ -867,6 +868,7 @@ impl NetStack {
             rx_consumer_idx: self.rx_consumer_idx(),
             iface,
             nat,
+            guardrail_policy,
             sysctl,
             tcp,
             udp,
@@ -892,7 +894,7 @@ impl NetStack {
             icmp: Mutex::new(icmp),
             reasm: Mutex::new(Ipv4Reassembler::default()),
             nat: Mutex::new(nat),
-            guardrail: Mutex::new(DomainGuardrail::default()),
+            guardrail: Mutex::new(DomainGuardrail::new(snap.guardrail_policy.clone())),
             sysctl: RwLock::new(snap.sysctl),
             tx_queue: Mutex::new(VecDeque::new()),
             lo_queue: Mutex::new(VecDeque::new()),
@@ -920,10 +922,7 @@ impl NetStack {
             SandboxEpoch(next)
         };
         self.nat.lock().unwrap().reset_for_clone();
-        self.guardrail
-            .lock()
-            .unwrap()
-            .set_policy(DomainPolicy::default());
+        self.guardrail.lock().unwrap().clear_flows();
         self.tcp.on_clone(new_epoch)
     }
 

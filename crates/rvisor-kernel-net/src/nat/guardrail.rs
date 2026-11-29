@@ -133,6 +133,11 @@ impl DomainGuardrail {
         self.flows.remove(&h);
     }
 
+    /// Clear per-flow inspection buffers while preserving the configured [`DomainPolicy`].
+    pub fn clear_flows(&mut self) {
+        self.flows.clear();
+    }
+
     pub fn verdict(&self, h: ConnHandle) -> Option<&GuardrailVerdict> {
         self.flows.get(&h).map(|s| &s.verdict)
     }

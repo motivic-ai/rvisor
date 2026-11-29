@@ -722,11 +722,32 @@ fn t8_hazard_b_f5_4_clone_resets_active_tcp_preserves_listeners_and_wakes_epoll(
     let icmp = net.stack.icmp_socket(AF_INET).unwrap();
     net.stack.icmp_bind(icmp, net.local_v4(), 0x3333).unwrap();
 
+    // 6. Configured domain guardrail policy MUST survive snapshot/restore and clone!
+    net.stack
+        .set_domain_policy(DomainPolicy::allowlist_only(&["api.allowed.test"]));
+
     // Snapshot template & clone into new sandbox ID!
     let snap = net.stack.snapshot_durable();
     let clone = NetStack::restore_snapshot(&snap, net.stack.config()).unwrap();
     let new_id = SandboxId::new(2, 999);
     let (reset_count, clone_wakes) = clone.on_clone(new_id);
+    assert!(clone.guardrail().lock().unwrap().is_enabled());
+    assert!(
+        clone
+            .guardrail()
+            .lock()
+            .unwrap()
+            .policy()
+            .evaluate_host("api.allowed.test")
+    );
+    assert!(
+        !clone
+            .guardrail()
+            .lock()
+            .unwrap()
+            .policy()
+            .evaluate_host("evil.denied.test")
+    );
 
     // Identity renumbered: new IPv6 & MAC, same local IPv4, bumped sandbox_epoch!
     let new_identity = clone.identity();

@@ -4,7 +4,7 @@
 use crate::abi::{SandboxEpoch, SnapshotError};
 use crate::icmp::IcmpTableSnapshot;
 use crate::iface::InterfaceTableSnapshot;
-use crate::nat::NatTableSnapshot;
+use crate::nat::{DomainPolicy, NatTableSnapshot};
 use crate::procfs::SysctlConfig;
 use crate::tcp::{NetSchemaVersion, TcpEngineSnapshot};
 use crate::udp::UdpTableSnapshot;
@@ -34,6 +34,7 @@ pub struct NetStackSnapshot {
     pub rx_consumer_idx: u64,
     pub iface: InterfaceTableSnapshot,
     pub nat: NatTableSnapshot,
+    pub guardrail_policy: DomainPolicy,
     pub sysctl: SysctlConfig,
     pub tcp: TcpEngineSnapshot,
     pub udp: UdpTableSnapshot,
