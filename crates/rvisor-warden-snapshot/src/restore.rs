@@ -878,11 +878,12 @@ impl SnapshotEngine {
                             profile_recorder.clone(),
                         )
                         .with_max_file_pages(max_vma_pages);
-                        if let Some(fid) = vma.file_object_id
-                            && fc_by_oid.contains_key(&fid)
-                        {
-                            backing_raw = backing_raw
-                                .with_fallback_object(fid, vma.file_offset / PAGE_SIZE_U64);
+                        let file_link = vma
+                            .file_object_id
+                            .filter(|fid| fc_by_oid.contains_key(fid))
+                            .map(|fid| (fid, vma.file_offset / PAGE_SIZE_U64));
+                        if let Some((fid, file_page)) = file_link {
+                            backing_raw = backing_raw.with_fallback_object(fid, file_page);
                         }
                         let backing = Arc::new(backing_raw);
                         let lazy_fc = mm.create_file_content_with_backing(
@@ -900,6 +901,9 @@ impl SnapshotEngine {
                         )?;
                         lazy_backing_files.push(lazy_fc);
                         backings.push(backing);
+                        if let Some(link) = file_link {
+                            lineage.lazy_file_links.insert(lazy_fc, link);
+                        }
                         if max_vma_pages > 0 {
                             let page_end =
                                 base_page_offset.checked_add(max_vma_pages).ok_or_else(|| {

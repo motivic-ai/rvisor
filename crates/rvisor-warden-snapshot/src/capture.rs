@@ -234,6 +234,9 @@ pub struct SnapshotLineage {
     /// replacement, `brk` shrink, and `truncate_file` shrink+regrow invalidate the
     /// exact affected intervals cleanly.
     pub lazy_backed_ranges: HashMap<u64, Vec<LazyBackedRange>>,
+    /// Lazy restore backing of a `MAP_PRIVATE` file VMA -> `(file object_id, file page at
+    /// backing page 0)`, so the next capture keeps the VMA's link to its file.
+    pub lazy_file_links: HashMap<Handle<FileContent>, (u64, u64)>,
 }
 
 impl Default for SnapshotLineage {
@@ -258,6 +261,7 @@ impl SnapshotLineage {
             clean_pages: HashMap::new(),
             lazy_backed_objects: HashSet::new(),
             lazy_backed_ranges: HashMap::new(),
+            lazy_file_links: HashMap::new(),
         }
     }
 }
@@ -994,8 +998,19 @@ impl SnapshotEngine {
                         if vma.flags.is_immutable() {
                             continue;
                         }
-                        let file_oid = if vma.is_file_backed() {
-                            fc_handle_to_oid.get(&vma.file_content).copied()
+                        let mut file_offset = vma.file_offset;
+                        let file_oid = if !vma.is_file_backed() {
+                            None
+                        } else if let Some(&oid) = fc_handle_to_oid.get(&vma.file_content) {
+                            Some(oid)
+                        } else if let Some(&(oid, base_page)) =
+                            lineage.lazy_file_links.get(&vma.file_content)
+                            && seen_oids.contains(&oid)
+                        {
+                            file_offset = vma
+                                .file_offset
+                                .saturating_add(base_page.saturating_mul(PAGE_SIZE_U64));
+                            Some(oid)
                         } else {
                             None
                         };
@@ -1006,7 +1021,7 @@ impl SnapshotEngine {
                             kind: vma.kind as u8,
                             flags: vma.flags.0,
                             file_object_id: file_oid,
-                            file_offset: vma.file_offset,
+                            file_offset,
                         });
 
                         // Only capture private/anonymous pages per AddressSpace

@@ -4827,3 +4827,143 @@ fn hardening_blob_cap_table_cap_schema_profile_sparse_stw_and_exposure() {
         );
     }
 }
+
+#[test]
+fn lazy_restore_keeps_private_file_links_across_restore_capture_restore() {
+    use rvisor_warden_snapshot::file_content_object_id;
+
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va = 0x5000_0000u64;
+    let new_mm = |q: &Arc<QuiescenceDomain>| {
+        let ts = TableSet::new(Arc::clone(q));
+        MmManager::new(
+            &ts,
+            Arc::new(ExtentPool::new()),
+            MockPlatform::new(),
+            MmConfig::default(),
+        )
+        .unwrap()
+    };
+    let restore =
+        |mm: &MmManager<MockPlatform>, reg: &rvisor_kernel_table::RegisteredThread, id: &BlobId| {
+            let sr = SchemaRegistry::new();
+            let clk = ClockRebase::new();
+            let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+            let mut r_in = RestoreInput {
+                schema_registry: &sr,
+                clock_rebase: &clk,
+                tasks: None,
+                mm: Some(mm),
+                thread: Some(reg),
+                deferred: None,
+                tables: &mut empty_tables,
+                resource_rebuilders: &[],
+                identity_hook: None,
+                clone_hooks: &[],
+            };
+            let mut o = RestoreOptions::resume(1);
+            o.fetch_unit_pages = 1;
+            SnapshotEngine::restore_snapshot(&store, id, o, &mut r_in).unwrap()
+        };
+    let q1 = QuiescenceDomain::new();
+    let tasks1 = TaskTables::new(Arc::clone(&q1)).unwrap();
+    let stw1 = StopTheWorldCoordinator::new();
+    let mm1 = new_mm(&q1);
+    let reg1 = q1.register();
+    let as1 = mm1.create_address_space(&reg1).unwrap();
+    let fc1 = mm1.create_file_content(&reg1).unwrap();
+    for p in 0..4u64 {
+        mm1.write_file(fc1, p * PAGE_SIZE_U64, &page_pattern(44, p))
+            .unwrap();
+    }
+    // Map file pages 1..4 so the link must carry a non-zero file offset.
+    mm1.mmap_file(
+        &reg1,
+        as1,
+        va,
+        3 * PAGE_SIZE_U64,
+        Prot::READ,
+        MAP_PRIVATE | MAP_FIXED,
+        fc1,
+        PAGE_SIZE_U64,
+    )
+    .unwrap();
+    let mut lin = SnapshotLineage::new();
+    let cap = CaptureInput {
+        tasks: &tasks1,
+        stw: &stw1,
+        quiescence: &q1,
+        clock_rebase: None,
+        mm: Some(&mm1),
+        address_spaces: &[(1, as1)],
+        file_contents: &[(1, fc1)],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let s1 = SnapshotEngine::capture_snapshot(
+        &cap,
+        &store,
+        CaptureOptions::durable_full(JobId::new(1, 62), HostArch::Arm64),
+        &mut lin,
+        |_| {},
+    )
+    .unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let stw2 = StopTheWorldCoordinator::new();
+    let mm2 = new_mm(&q2);
+    let reg2 = q2.register();
+    let mut r2 = restore(&mm2, &reg2, &s1.manifest_id);
+    let (as2, fc2) = (r2.restored_spaces[0].1, r2.restored_files[0].1);
+    let cap2 = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw2,
+        quiescence: &q2,
+        clock_rebase: None,
+        mm: Some(&mm2),
+        address_spaces: &[(1, as2)],
+        file_contents: &[(1, fc2)],
+        tables: &[],
+        secrets_provider: None,
+    };
+    for (name, opts) in [
+        (
+            "delta",
+            CaptureOptions::durable_delta(JobId::new(1, 62), HostArch::Arm64),
+        ),
+        (
+            "full",
+            CaptureOptions::durable_full(JobId::new(1, 62), HostArch::Arm64),
+        ),
+    ] {
+        let s2 =
+            SnapshotEngine::capture_snapshot(&cap2, &store, opts, &mut r2.lineage, |_| {}).unwrap();
+        let q3 = QuiescenceDomain::new();
+        let mm3 = new_mm(&q3);
+        let reg3 = q3.register();
+        let r3 = restore(&mm3, &reg3, &s2.manifest_id);
+        let vma = s2.manifest.memory_spaces[0]
+            .vmas
+            .iter()
+            .find(|v| v.start == va)
+            .unwrap();
+        assert_eq!(
+            vma.file_object_id,
+            Some(file_content_object_id(1)),
+            "{name}: VMA lost its file"
+        );
+        assert_eq!(vma.file_offset, PAGE_SIZE_U64, "{name}");
+        let mut buf = [0u8; PAGE_SIZE];
+        for p in 0..3u64 {
+            mm3.copy_in(r3.restored_spaces[0].1, va + p * PAGE_SIZE_U64, &mut buf)
+                .unwrap();
+            assert_eq!(
+                buf,
+                page_pattern(44, p + 1),
+                "{name}: unfaulted private file page {p}"
+            );
+        }
+    }
+}
