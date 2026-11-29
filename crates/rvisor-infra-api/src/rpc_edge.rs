@@ -1150,6 +1150,7 @@ mod tests {
             terminate_wait_timeout: Duration::from_secs(1),
             default_wait_timeout_ms: 1000,
             stop: Arc::new(AtomicBool::new(false)),
+            attaches: crate::console::AttachSlots::new(1),
         }
     }
 

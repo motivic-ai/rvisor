@@ -85,7 +85,11 @@ pub(crate) fn open_console(
     req: ConsoleAttachRequest,
     timeout: Duration,
 ) -> Result<(ConsoleStatus, TcpStream), WorkerRpcError> {
-    match call(listen_addr, &WorkerMessage::ConsoleAttachRequest(req), timeout)? {
+    match call(
+        listen_addr,
+        &WorkerMessage::ConsoleAttachRequest(req),
+        timeout,
+    )? {
         (stream, WorkerMessage::ConsoleAttachResponse(resp)) if resp.job_id == req.job_id => {
             Ok((resp.status, stream))
         }
@@ -101,7 +105,13 @@ pub(crate) fn read_console(
     req: ConsoleReadRequest,
     timeout: Duration,
 ) -> Result<ConsoleReadResponse, WorkerRpcError> {
-    match call(listen_addr, &WorkerMessage::ConsoleReadRequest(req), timeout)?.1 {
+    match call(
+        listen_addr,
+        &WorkerMessage::ConsoleReadRequest(req),
+        timeout,
+    )?
+    .1
+    {
         WorkerMessage::ConsoleReadResponse(resp) if resp.job_id == req.job_id => Ok(resp),
         other => Err(WorkerRpcError::Protocol(format!(
             "unexpected worker reply to ConsoleReadRequest: {other:?}"
@@ -134,7 +144,9 @@ fn call(
             Ok(0) => return Err(WorkerRpcError::NoReply),
             Ok(_) => break,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => return Err(WorkerRpcError::NoReply),
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                return Err(WorkerRpcError::NoReply);
+            }
             Err(e) => return Err(WorkerRpcError::Io(e)),
         }
     }

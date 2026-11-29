@@ -16,6 +16,7 @@
 //! - Direct `WorkerMessage::TerminateRequest` (`RVSP` frame) routing to hosting workers.
 
 mod backend;
+mod console;
 pub mod directory;
 mod http;
 pub mod internal_ingress;
@@ -434,6 +435,7 @@ impl ApiServer {
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
             stop: Arc::clone(&stop),
+            attaches: console::AttachSlots::new((max_connections / 2).max(1)),
         });
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
@@ -499,12 +501,16 @@ impl ApiServer {
                                     let _slot = ClientSlotGuard {
                                         active_clients: client_slots,
                                     };
-                                    http::serve_connection(
-                                        stream,
-                                        &client_stop,
-                                        request_read_timeout,
-                                        |req| dispatch_request(req, &client_state),
-                                    );
+                                    if let Some((upgrade, stream, buffered)) =
+                                        http::serve_connection(
+                                            stream,
+                                            &client_stop,
+                                            request_read_timeout,
+                                            |req| dispatch_request(req, &client_state),
+                                        )
+                                    {
+                                        console::relay(*upgrade, stream, buffered, &client_state);
+                                    }
                                 });
                             if spawn_res.is_err() {
                                 let (lock, cv) = &*accept_clients;

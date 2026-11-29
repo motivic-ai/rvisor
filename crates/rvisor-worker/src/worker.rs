@@ -19,12 +19,13 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus,
     ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse,
-    ConsoleStatus, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JoinRequest, LeaderTerm,
-    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
+    ConsoleStatus, DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, JobId,
+    JobLimits, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
+    ReadyOutcome, RefusalReason, RequestId, SnapshotMode, SnapshotParts, SnapshotRequest,
+    SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent,
+    SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
+    is_supported_version,
 };
 
 use crate::cli::WorkerConfig;

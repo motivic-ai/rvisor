@@ -21,6 +21,7 @@ use rvisor_protocol::{
 };
 
 use crate::backend::{BackendError, LogBackend};
+use crate::console;
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
@@ -42,7 +43,7 @@ const DEFAULT_MAX_OPEN_FDS: u32 = 1024;
 const DEFAULT_EGRESS_KBPS: u32 = 0;
 pub(crate) const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
-const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
+pub(crate) const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 const TERMINATE_PLACE_SLICE_MS: u64 = 500;
 const TERMINATE_NOT_FOUND_RETRY_MS: u64 = 2_000;
 
@@ -84,6 +85,7 @@ pub(crate) struct ApiState {
     pub(crate) terminate_wait_timeout: Duration,
     pub(crate) default_wait_timeout_ms: u64,
     pub(crate) stop: std::sync::Arc<AtomicBool>,
+    pub(crate) attaches: console::AttachSlots,
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.
@@ -208,6 +210,22 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                         );
                     }
                     handle_terminate(id_str, req, auth, state, wants_json)
+                }
+                "attach" | "output" => {
+                    if req.method != "GET" {
+                        return HttpResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use GET",
+                        );
+                    }
+                    if action == "attach" {
+                        console::handle_attach(id_str, req, auth, state, wants_json)
+                    } else {
+                        console::handle_output(id_str, req, auth, state, wants_json)
+                    }
                 }
                 "exec" | "snapshot" | "fork" => {
                     if req.method != "POST" {
@@ -1512,7 +1530,7 @@ pub(crate) fn execute_terminate(
     finalize_terminate_outcome(job_id, outcome, state)
 }
 
-enum TerminateWait {
+pub(crate) enum TerminateWait {
     Placed(PlacementRecord, bool),
     AlreadyExited(i32),
     NotFound,
@@ -1520,7 +1538,7 @@ enum TerminateWait {
     DeadlineExceeded,
 }
 
-fn wait_for_placement_for_terminate(
+pub(crate) fn wait_for_placement_for_terminate(
     job_id: JobId,
     state: &ApiState,
     call_deadline: Option<Instant>,
@@ -1590,49 +1608,15 @@ fn deliver_terminate_to_worker(
         }
     };
 
-    let shard_workers = match state.backend.list_workers_for_shard(job_id.shard) {
+    let worker = match resolve_worker(job_id, &placement, state) {
         Ok(w) => w,
-        Err(err) => {
+        Err(WorkerLookupError::Backend(err)) => {
             return TerminateDeliveryOutcome::Done(Err(TerminateOpError::BackendUnavailable(err)));
         }
+        Err(WorkerLookupError::NotFound(msg)) => {
+            return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(msg)));
+        }
     };
-
-    let worker = shard_workers
-        .into_iter()
-        .find(|w| w.worker_id == placement.worker_id)
-        .or_else(|| {
-            state
-                .backend
-                .list_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-        })
-        .or_else(|| {
-            state
-                .membership
-                .as_ref()?
-                .list_membership_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-                .map(|w| w.to_worker_summary())
-        });
-
-    let Some(worker) = worker else {
-        return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(format!(
-            "hosting worker {} for sandbox {} is not registered",
-            placement.worker_id,
-            format_job_id(job_id)
-        ))));
-    };
-
-    if worker.listen_addr.trim().is_empty() {
-        return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(format!(
-            "worker {} has no listen_addr registered",
-            worker.worker_id
-        ))));
-    }
 
     let rpc_timeout = match deadline_at {
         Some(d) => {
@@ -1686,6 +1670,61 @@ fn deliver_terminate_to_worker(
             }
         }
     }
+}
+
+pub(crate) enum WorkerLookupError {
+    Backend(BackendError),
+    NotFound(String),
+}
+
+/// The registered worker hosting `placement`, with a non-empty `listen_addr`.
+pub(crate) fn resolve_worker(
+    job_id: JobId,
+    placement: &PlacementRecord,
+    state: &ApiState,
+) -> Result<WorkerSummary, WorkerLookupError> {
+    let shard_workers = state
+        .backend
+        .list_workers_for_shard(job_id.shard)
+        .map_err(WorkerLookupError::Backend)?;
+
+    let worker = shard_workers
+        .into_iter()
+        .find(|w| w.worker_id == placement.worker_id)
+        .or_else(|| {
+            state
+                .backend
+                .list_workers()
+                .ok()?
+                .into_iter()
+                .find(|w| w.worker_id == placement.worker_id)
+        })
+        .or_else(|| {
+            state
+                .membership
+                .as_ref()?
+                .list_membership_workers()
+                .ok()?
+                .into_iter()
+                .find(|w| w.worker_id == placement.worker_id)
+                .map(|w| w.to_worker_summary())
+        });
+
+    let Some(worker) = worker else {
+        return Err(WorkerLookupError::NotFound(format!(
+            "hosting worker {} for sandbox {} is not registered",
+            placement.worker_id,
+            format_job_id(job_id)
+        )));
+    };
+
+    if worker.listen_addr.trim().is_empty() {
+        return Err(WorkerLookupError::NotFound(format!(
+            "worker {} has no listen_addr registered",
+            worker.worker_id
+        )));
+    }
+    Ok(worker)
 }
 
 fn finalize_terminate_outcome(

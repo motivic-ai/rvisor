@@ -451,11 +451,7 @@ impl EventLoop {
                         self.gc(chan);
                         continue;
                     }
-                    self.chans
-                        .get_mut(&chan)
-                        .expect("chan")
-                        .sessions
-                        .push(id);
+                    self.chans.get_mut(&chan).expect("chan").sessions.push(id);
                     self.sessions.insert(
                         id,
                         Session {
@@ -544,11 +540,8 @@ impl EventLoop {
             self.read_stdout(id);
             self.close_pipes(id);
         }
-        self.draining.retain(|(_, id)| {
-            self.chans
-                .get(id)
-                .is_some_and(|chan| chan.stdout.is_some())
-        });
+        self.draining
+            .retain(|(_, id)| self.chans.get(id).is_some_and(|chan| chan.stdout.is_some()));
     }
 
     fn read_stdout(&mut self, id: usize) {
