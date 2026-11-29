@@ -438,14 +438,13 @@ fn r8_cold_boot_spinloop_sigterm_on_ptrace() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn r8_cold_boot_spinloop_sigterm_on_kvm() {
-    if std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .is_err()
-    {
-        eprintln!("skipping r8_cold_boot_spinloop_sigterm_on_kvm: /dev/kvm unavailable");
-        return;
+    match rvisor_kernel_platform::KvmPlatform::new() {
+        Ok(plat) => drop(plat),
+        Err(rvisor_kernel_core::PlatformError::Unsupported) => {
+            eprintln!("skipping r8_cold_boot_spinloop_sigterm_on_kvm: KvmPlatform unsupported");
+            return;
+        }
+        Err(err) => panic!("unexpected KvmPlatform probe failure: {err}"),
     }
     run_fixture_cold_boot_and_sigterm("spinloop", Some("kvm"));
 }

@@ -153,10 +153,16 @@ impl RunningSandbox {
     ) -> Result<Self, WardenError> {
         use rvisor_kernel_platform::PtracePlatform;
 
-        let selected = std::env::var("RVISOR_PLATFORM")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
+        let selected = match std::env::var("RVISOR_PLATFORM") {
+            Ok(v) => v.trim().to_ascii_lowercase(),
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(WardenError::Cli(
+                    "RVISOR_PLATFORM must be valid UTF-8 on linux/aarch64 (expected `ptrace`)"
+                        .into(),
+                ));
+            }
+        };
         match selected.as_str() {
             "" | "ptrace" => {
                 let platform = Arc::new(PtracePlatform::with_registry(registry)?);
@@ -175,10 +181,16 @@ impl RunningSandbox {
     ) -> Result<Self, WardenError> {
         use rvisor_kernel_platform::{KvmPlatform, PtracePlatform, SeccompTrapPlatform};
 
-        let selected = std::env::var("RVISOR_PLATFORM")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
+        let selected = match std::env::var("RVISOR_PLATFORM") {
+            Ok(v) => v.trim().to_ascii_lowercase(),
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(WardenError::Cli(
+                    "RVISOR_PLATFORM must be valid UTF-8 on linux/x86_64 (expected one of: systrap, kvm, ptrace)"
+                        .into(),
+                ));
+            }
+        };
         match selected.as_str() {
             "" | "systrap" | "seccomp-trap" => {
                 let platform = Arc::new(SeccompTrapPlatform::with_registry(registry)?);
@@ -368,6 +380,7 @@ impl RunningSandbox {
                             as_handle,
                             &thread,
                         );
+                        drop(runner_control);
                         drop(mm);
                         drop(tasks);
                         drop(thread);
