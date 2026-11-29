@@ -11,8 +11,8 @@
 //! restart-surviving atomic journal.
 
 // Link `rvisor-blob` and `rvisor-ring` into the worker bundle; daemon personality
-// crates (`rvisor-worker-pager`, `rvisor-worker-switch`, `rvisor-warden-gpuio`)
-// are invoked directly from `cli::main_entry`.
+// crates (`rvisor-worker-pager`, `rvisor-worker-switch`, `rvisor-worker-data`,
+// `rvisor-warden-gpuio`) are invoked directly from `cli::main_entry`.
 use rvisor_ring as _;
 
 pub mod cli;

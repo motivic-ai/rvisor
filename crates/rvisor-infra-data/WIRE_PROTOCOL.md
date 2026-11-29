@@ -1,0 +1,199 @@
+# `RVDT` v1 Binary Wire Protocol Specification
+
+Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker-data` / `rvisor-warden-data`, and `python/src/rvisor/` (pure-Python stdlib binary client). Zero JSON.
+
+## 1. Frame Header (24 bytes, little-endian)
+
+| Offset | Size | Type | Field | Description |
+|---:|---:|---|---|---|
+| 0 | 4 | `[u8; 4]` | `magic` | `*b"RVDT"` |
+| 4 | 2 | `u16` | `version` | `1` (`MIN_DATA_PROTO_VERSION = 1`, `DATA_PROTO_VERSION = 1`) |
+| 6 | 2 | `u16` | `flags` | Bitflags (unknown bits rejected with `InvalidFrame`) |
+| 8 | 2 | `u16` | `opcode` | Operation code |
+| 10 | 2 | `u16` | `status` | `0` on requests; `StatusCode` on responses (`0 = Ok`) |
+| 12 | 8 | `u64` | `stream_id` | Client-assigned correlation / multiplexed stream ID (`0` for connection-level) |
+| 20 | 4 | `u32` | `payload_len` | Payload length in bytes (`<= 16_777_216`, i.e., 16 MiB) |
+
+### Flags (`u16`)
+- `0x0001` `FLAG_RESPONSE`: `0` = request, `1` = response
+- `0x0002` `FLAG_DURABLE`: `1` = wait for WAL/quorum before ack
+- `0x0004` `FLAG_STALE_OK`: `1` = allow local possibly-stale read on `global` object
+- `0x0008` `FLAG_STREAM_END`: `1` = final frame for this `stream_id` (always set on unary responses)
+- `0x0010` `FLAG_CANCEL`: `1` = cancel in-flight `stream_id`
+
+## 2. Primitive Binary Encodings (all little-endian)
+- `u8`, `u16`, `u32`, `u64`, `i64`, `u128` (16 bytes LE)
+- `bytes`: `len: u32` + `[u8; len]`
+- `str`: `len: u32` + UTF-8 `[u8; len]`
+- `opt_bytes`: `tag: u8` (`0` = None, `1` = Some followed by `bytes`)
+- `opt_i64`: `tag: u8` (`0` = None, `1` = Some followed by `i64`)
+
+## 3. Status Codes (`u16`)
+- `0` `Ok`
+- `1` `InvalidFrame` (payload: `msg: str`)
+- `2` `InvalidArgument` (payload: `msg: str`)
+- `3` `NotFound` (payload: `msg: str`)
+- `4` `KindMismatch` (payload: `msg: str`)
+- `5` `AlreadyExists` (payload: `msg: str`)
+- `6` `RingLagged` (payload: `requested_seq: u64, earliest_seq: u64, tail_seq: u64, msg: str`)
+- `7` `LockContended` (payload: `current_token: u64, expires_at_ms: u64, msg: str`)
+- `8` `LockExpired` (payload: `expired_at_ms: u64, last_token: u64, msg: str`)
+- `9` `LockTaken` (payload: `current_token: u64, current_holder: str, msg: str`)
+- `10` `LockNotHeld` (payload: `msg: str`)
+- `11` `FutureAlreadyResolved` (payload: `msg: str`)
+- `12` `Unauthorized` (payload: `msg: str`)
+- `13` `CasMismatch` (payload: `msg: str`)
+- `14` `BoundViolated` (payload: `current_value: i64, min_val: opt_i64, max_val: opt_i64, msg: str`)
+- `15` `TxConflict` (payload: `msg: str`)
+- `16` `Timeout` (payload: `msg: str`)
+- `17` `Cancelled` (payload: `msg: str`)
+- `18` `NotLeader` (payload: `leader_addr: str, msg: str`)
+- `19` `InternalError` (payload: `msg: str`)
+- `20` `Draining` (payload: `msg: str`)
+
+## 4. Shared Enums (`u8`)
+- `ObjectKind`: `1 = Ring`, `2 = Queue`, `3 = Dict`, `4 = Counter`, `5 = Lock`, `6 = RLock`, `7 = RWLock`, `8 = Future`
+- `Consistency`: `0 = Regional`, `1 = Global`
+- `LockMode`: `1 = Exclusive`, `2 = Reentrant`, `3 = Shared`
+
+## 5. Opcodes (`u16`)
+
+### Control / Session / Catalog (`0x00xx`)
+- `0x0001` `Hello`:
+  - Req: `min_ver: u16, max_ver: u16, client_name: str`
+  - Resp: `negotiated_ver: u16, region_id: u32, region_name: str, server_id: u64, max_frame_bytes: u32`
+- `0x0002` `Ping`:
+  - Req: `nonce: u64`
+  - Resp: `nonce: u64, server_time_ms: u64`
+- `0x0003` `OpenSession`:
+  - Req: `ttl_ms: u64, label: str`
+  - Resp: `session_id: u64, expires_at_ms: u64`
+- `0x0004` `HeartbeatSession`:
+  - Req: `session_id: u64, ttl_ms: u64`
+  - Resp: `expires_at_ms: u64`
+- `0x0005` `CloseSession`:
+  - Req: `session_id: u64`
+  - Resp: `reaped_objects: u32`
+- `0x0006` `CreateOrOpenObject`:
+  - Req: `kind: u8, namespace: str, name: str` (empty `name` => ephemeral), `session_id: u64` (owner session if ephemeral; `0` allowed for standalone ephemeral with server default TTL), `consistency: u8, durable_default: u8, capacity: u64` (`0` = server default 65536), `max_bytes: u64` (`0` = server default 64 MiB), `ttl_ms: u64` (default lock/visibility TTL, `0` = server default 30_000), `obj_flags: u32` (bit 0 = `single_reader` for Queue), `min_val: opt_i64, max_val: opt_i64` (Counter bounds), `home_region: str` (empty = local region)
+  - Resp: `object_id: u64, created: u8, kind: u8, consistency: u8, read_token: u128, write_token: u128`
+- `0x0007` `DeleteObject`:
+  - Req: `object_id: u64`
+  - Resp: `deleted: u8`
+- `0x0008` `ListObjects`:
+  - Req: `namespace: str, kind_filter: u8` (`0` = all)
+  - Resp: `count: u32` + `count * (object_id: u64, kind: u8, ephemeral: u8, consistency: u8, namespace: str, name: str)`
+- `0x0009` `CancelStream`:
+  - Req: `target_stream_id: u64`
+  - Resp: `cancelled: u8`
+
+### Ring (`0x01xx`)
+- `0x0101` `RingAppend`:
+  - Req: `object_id: u64, count: u32` + `count * bytes`
+  - Resp: `first_seq: u64, last_seq: u64, tail_seq: u64` (if `count == 0`, `first_seq = tail_seq, last_seq = tail_seq`)
+- `0x0102` `RingFetch`:
+  - Req: `object_id: u64, reader_id: str, from_seq: u64` (`u64::MAX` = use server-stored reader cursor), `max_items: u32` (`0` = unlimited up to frame/byte budget), `max_bytes: u32` (`0` = default 4 MiB), `wait_ms: u32`
+  - Resp: `next_seq: u64, tail_seq: u64, count: u32` + `count * (seq: u64, payload: bytes)`
+  - Error `RingLagged` when requested cursor `< earliest_seq`
+- `0x0103` `RingSeek`:
+  - Req: `object_id: u64, reader_id: str, target_seq: u64` (`u64::MAX` = tail, `u64::MAX - 1` = earliest)
+  - Resp: `new_cursor: u64, earliest_seq: u64, tail_seq: u64`
+- `0x0104` `RingStats`:
+  - Req: `object_id: u64`
+  - Resp: `earliest_seq: u64, tail_seq: u64, len: u64, total_bytes: u64, capacity: u64`
+
+### Queue (`0x02xx`)
+- `0x0201` `QueuePut`:
+  - Req: `object_id: u64, count: u32` + `count * bytes`
+  - Resp: `first_seq: u64, last_seq: u64, backlog: u64`
+- `0x0202` `QueueGet`:
+  - Req: `object_id: u64, consumer_id: str, max_items: u32, wait_ms: u32, visibility_timeout_ms: u64` (`0` = queue default), `auto_ack: u8`
+  - Resp: `count: u32` + `count * (delivery_id: u64, seq: u64, attempts: u32, payload: bytes)` (`delivery_id == 0` when auto-acked or `single_reader` fast path)
+- `0x0203` `QueueAck`:
+  - Req: `object_id: u64, count: u32` + `count * delivery_id: u64`
+  - Resp: `acked: u32`
+- `0x0204` `QueueNack`:
+  - Req: `object_id: u64, count: u32` + `count * delivery_id: u64`
+  - Resp: `requeued: u32`
+- `0x0205` `QueueStats`:
+  - Req: `object_id: u64`
+  - Resp: `queued: u64, in_flight: u64, total_enqueued: u64, total_acked: u64, total_redelivered: u64, single_reader: u8`
+
+### Dict (`0x03xx`)
+- `0x0301` `DictGet`:
+  - Req: `object_id: u64, count: u32` + `count * key: bytes`
+  - Resp: `count: u32` + `count * (present: u8, [if present == 1: version: u64, value: bytes])`
+- `0x0302` `DictPut`:
+  - Req: `object_id: u64, count: u32` + `count * (key: bytes, value: bytes)`
+  - Resp: `version: u64, written: u32`
+- `0x0303` `DictDelete`:
+  - Req: `object_id: u64, count: u32` + `count * key: bytes`
+  - Resp: `deleted: u32, version: u64`
+- `0x0304` `DictCas`:
+  - Req: `object_id: u64, key: bytes, expected: opt_bytes, new_value: opt_bytes`
+  - Resp: `swapped: u8, version: u64, current: opt_bytes`
+- `0x0305` `DictKeys`:
+  - Req: `object_id: u64, prefix: bytes, cursor: u64, limit: u32`
+  - Resp: `next_cursor: u64, done: u8, total_len: u64, count: u32` + `count * key: bytes`
+- `0x0306` `DictTx`:
+  - Req: `object_id: u64, read_check_count: u32` + `read_check_count * (key: bytes, expected_version: u64)` (`0` = must be absent), `write_count: u32` + `write_count * (op: u8 /* 1=put, 2=del */, key: bytes, [if op==1: value: bytes])`
+  - Resp: `committed: u8, new_version: u64` (or `TxConflict`)
+- `0x0307` `DictLen`:
+  - Req: `object_id: u64`
+  - Resp: `len: u64`
+- `0x0308` `DictClear`:
+  - Req: `object_id: u64`
+  - Resp: `cleared: u64, version: u64`
+
+### Counter (`0x04xx`)
+- `0x0401` `CounterAdd`:
+  - Req: `object_id: u64, delta: i64`
+  - Resp: `value: i64` (or `BoundViolated`)
+- `0x0402` `CounterGet`:
+  - Req: `object_id: u64`
+  - Resp: `value: i64`
+- `0x0403` `CounterSet`:
+  - Req: `object_id: u64, value: i64`
+  - Resp: `prev_value: i64, value: i64`
+- `0x0404` `CounterCas`:
+  - Req: `object_id: u64, expected: i64, new_value: i64`
+  - Resp: `swapped: u8, current_value: i64`
+
+### Lock / RLock / RWLock (`0x05xx`)
+- `0x0501` `LockAcquire`:
+  - Req: `object_id: u64, holder_id: str, mode: u8, ttl_ms: u64` (`0` = object default), `wait_ms: u32`
+  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended` / `Timeout`)
+- `0x0502` `LockRelease`:
+  - Req: `object_id: u64, holder_id: str, fencing_token: u64`
+  - Resp: `remaining_depth: u32` (or `LockExpired` / `LockTaken` / `LockNotHeld`)
+- `0x0503` `LockRenew`:
+  - Req: `object_id: u64, holder_id: str, fencing_token: u64, ttl_ms: u64`
+  - Resp: `fencing_token: u64, expires_at_ms: u64` (or `LockExpired` / `LockTaken` / `LockNotHeld`)
+- `0x0504` `LockCheck`:
+  - Req: `object_id: u64, holder_id: str, fencing_token: u64`
+  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32, recall_pending: u8` (or `LockExpired` / `LockTaken` / `LockNotHeld`)
+
+### Future (`0x06xx`)
+- `0x0601` `FutureResolve`:
+  - Req: `object_id: u64, write_token: u128, is_error: u8, error_code: u32, payload: bytes`
+  - Resp: `resolved_at_ms: u64` (or `FutureAlreadyResolved` / `Unauthorized`)
+- `0x0602` `FutureAwait`:
+  - Req: `object_id: u64, read_token: u128, wait_ms: u32`
+  - Resp: `resolved: u8, is_error: u8, error_code: u32, payload: bytes`
+- `0x0603` `FutureSubscribe`:
+  - Req: `object_id: u64, read_token: u128, subscriber_id: str, wait_ms: u32`
+  - Resp: `delivered: u8, delivery_id: u64, is_error: u8, error_code: u32, payload: bytes`
+- `0x0604` `FutureAckNotification`:
+  - Req: `object_id: u64, delivery_id: u64`
+  - Resp: `acked: u8`
+
+### Replication & Cross-Region Sync (`0x07xx`)
+- `0x0701` `SyncDictDelta`:
+  - Req: `namespace: str, name: str, source_region_id: u32, entry_count: u32` + `entry_count * (key: bytes, deleted: u8, hlc_ms: u64, logical: u32, region_id: u32, value: bytes)`
+  - Resp: `merged_count: u32`
+- `0x0702` `SyncCounterDelta`:
+  - Req: `namespace: str, name: str, source_region_id: u32, slot_count: u32` + `slot_count * (region_id: u32, pos: u64, neg: u64)`
+  - Resp: `merged_value: i64`
+- `0x0703` `ReplicateLogBatch`:
+  - Req: `leader_term: u64, prev_log_index: u64, commit_index: u64, entry_count: u32` + `entry_count * (index: u64, term: u64, payload: bytes)`
+  - Resp: `success: u8, match_index: u64, current_term: u64`
