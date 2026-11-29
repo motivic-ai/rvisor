@@ -529,6 +529,8 @@ mod embedded_fds {
                 mig_uuid: GpuUuid::from_bytes(VISIBLE_UUID),
                 memory_bytes: 8 << 30,
             }),
+            guest_uuid: None,
+            guest_pci: None,
         };
         let proxy = NvidiaProxy::with_driver_version_str(
             RealLayoutDriver::default(),
