@@ -12,6 +12,8 @@ import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
+from .console import ConsoleSession, SandboxOutput
+from .console import interact as console_interact
 from .compute import (
     AuthMode,
     BalancingPolicy,
@@ -768,6 +770,31 @@ class Sandbox:
             timeout_ms=timeout_ms,
             snapshot=snapshot,
         )
+
+    def attach(self, *, offset: int = 0, kill_on_close: bool = False) -> ConsoleSession:
+        """Attach to this sandbox's console (`rvisor-console/1`); see `ConsoleSession`."""
+        return self._client.attach_console(self._info.job_id, offset=offset, kill_on_close=kill_on_close)
+
+    def interact(
+        self,
+        *,
+        kill_on_close: bool = False,
+        raw: bool | None = None,
+        stdin_fd: int = 0,
+        stdout_fd: int = 1,
+    ) -> int:
+        """Attach the local terminal to this sandbox's console until its main process exits,
+        and return the status to exit with (see `rvisor.console.interact`).
+
+        `with rvisor.Sandbox(spec_digest=...) as sb: sys.exit(sb.interact(kill_on_close=True))`
+        is `rvisor shell`: the sandbox is terminated on the way out.
+        """
+        with self.attach(kill_on_close=kill_on_close) as session:
+            return console_interact(session, raw=raw, stdin_fd=stdin_fd, stdout_fd=stdout_fd)
+
+    def output(self, *, offset: int = 0) -> SandboxOutput:
+        """What this sandbox has written to its console from byte `offset`."""
+        return self._client.sandbox_output(self._info.job_id, offset=offset)
 
     def snapshot(self, *, mode: str | SnapshotMode = SnapshotMode.STOP) -> Snapshot:
         """Capture a snapshot of this sandbox (M2+/M3+)."""

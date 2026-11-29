@@ -8,6 +8,7 @@ import secrets
 import time
 from typing import Any, Mapping, Sequence
 
+from .console import CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput
 from .errors import (
     ApiError,
     ConfigurationError,
@@ -373,6 +374,54 @@ class Client:
         if not text:
             return TerminateResponse(job_id=jid, status=TerminateOutcome.DELIVERED)
         return TerminateResponse.from_kv_text(text, fallback_job_id=jid)
+
+    def attach_console(
+        self,
+        job_id: str,
+        *,
+        offset: int = 0,
+        kill_on_close: bool = False,
+    ) -> ConsoleSession:
+        """`GET /v1/sandboxes/<id>/attach`, upgraded to `rvisor-console/1`, on its own connection.
+
+        `kill_on_close` asks the server to terminate the sandbox when the stream ends without
+        an exit. A sandbox without a console or not yet placed answers `409`.
+        """
+        jid = validate_job_id(job_id)
+        off = self._validate_u64(offset, "offset")
+        path = f"/v1/sandboxes/{jid}/attach?offset={off}&kill_on_close={int(bool(kill_on_close))}"
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key is not None else None
+        result = self._transport.upgrade(path, CONSOLE_PROTOCOL, headers=headers)
+        if isinstance(result, RawHttpResponse):
+            if 200 <= result.status < 300:
+                raise TransportError(f"HTTP {result.status} instead of switching protocols")
+            self._raise_api_error(result)
+        sock, rest = result  # type: ignore[misc]
+        return ConsoleSession(sock, rest)
+
+    def sandbox_output(self, job_id: str, *, offset: int = 0) -> SandboxOutput:
+        """`GET /v1/sandboxes/<id>/output`: what the sandbox wrote from `offset`, while it
+        runs and after it exits, for as long as the worker remembers it."""
+        jid = validate_job_id(job_id)
+        off = self._validate_u64(offset, "offset")
+        resp = self._request(
+            "GET",
+            f"/v1/sandboxes/{jid}/output?offset={off}",
+            extra_headers={"Accept": "application/octet-stream"},
+        )
+
+        def header_int(name: str, default: int) -> int:
+            try:
+                return int((resp.header(name) or "").strip())
+            except ValueError:
+                return default
+
+        start = header_int("x-rvisor-output-offset", off)
+        return SandboxOutput(
+            offset=start,
+            next=header_int("x-rvisor-output-next", start + len(resp.body)),
+            data=resp.body,
+        )
 
     def wait_for_exit(
         self,
