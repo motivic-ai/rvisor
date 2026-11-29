@@ -191,6 +191,12 @@ pub struct LoadedElf {
 /// `as_handle`, map all `PT_LOAD` segments with zero-filled BSS, initialize `brk`,
 /// map and populate the 16-byte-aligned initial stack (`argc`, `argv`, `envp`, `auxv`),
 /// and verify the fixed Rule H2 signal-return trampoline page.
+///
+/// # Error Cleanup
+/// Callers should pass a freshly created `AddressSpace` and destroy it via
+/// `MmManager::destroy_address_space` if loading returns `Err(_)`: segments or
+/// stack pages mapped before a later validation/mapping error remain in
+/// `as_handle` until the address space is destroyed.
 pub fn load_static_elf64<P: Platform>(
     mm: &MmManager<P>,
     thread: &RegisteredThread,

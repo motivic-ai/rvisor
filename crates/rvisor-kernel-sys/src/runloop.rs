@@ -18,16 +18,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::signal::{SIGKILL, SIGSEGV, SIGTERM, SigInfo};
-use rvisor_kernel_arch::arm64::Arm64;
+use rvisor_kernel_abi::signal::{
+    SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SigInfo, SigSet,
+};
+use rvisor_kernel_arch::arm64::{Arm64, SYSCALL_INSN_LEN};
 use rvisor_kernel_arch::{Arch, ArchKind, Regs, SignalFrameLayout};
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
 use rvisor_kernel_core::{Exit, Platform, PlatformError, VcpuId};
 use rvisor_kernel_mm::{FaultError, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread, held_lock_count};
-use rvisor_kernel_task::{DeferredAction, TaskTables, WaitKind};
+use rvisor_kernel_task::{DeferredAction, SignalDisposition, TaskTables, WaitKind, WaitResult};
 
-use crate::signal::{SignalDeliveryResult, arm_syscall_restart, deliver_pending_signals};
+use crate::signal::{
+    SignalDeliveryResult, arm_syscall_restart, decode_group_exit_status, deliver_pending_signals,
+    encode_signal_exit_status, restart_record_matches,
+};
 use crate::{
     RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome, dispatch_syscall_arm64,
     dispatch_syscall_x86_64,
@@ -177,21 +182,28 @@ impl ExitNotify {
     }
 
     fn wait_timeout(&self, timeout: Duration) -> Option<TaskExit> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(exit) = *guard {
                 return Some(exit);
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
+            match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return None;
+                    }
+                    let (new_guard, _) = self
+                        .cv
+                        .wait_timeout(guard, dl.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = new_guard;
+                }
+                None => {
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
             }
-            let (new_guard, _) = self
-                .cv
-                .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            guard = new_guard;
         }
     }
 }
@@ -361,43 +373,68 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
         // 2. Check if another thread or fatal signal initiated thread-group exit.
         if tasks.is_group_exiting(thread_group) {
             drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
-            let code = tasks
+            let exit = tasks
                 .thread_group_exit_status(thread_group)
-                .map_or(0, |(_, status)| status);
-            return Ok(RunLoopOutcome {
-                exit: TaskExit::GroupExited(code),
-                owner,
-                stats,
-            });
+                .map_or(TaskExit::GroupExited(0), |(_, raw)| {
+                    decode_group_exit_status(raw)
+                });
+            return Ok(RunLoopOutcome { exit, owner, stats });
         }
 
         // 3. Deliver any pending unblocked signal before entering guest execution.
-        match deliver_pending_signals(
-            mm,
-            tasks,
-            &mut owner,
-            thread_group,
-            address_space,
-            thread,
-            None,
-        ) {
-            SignalDeliveryResult::None => {}
-            SignalDeliveryResult::DeliveredHandler { signo, layout } => {
-                stats.signals_delivered += 1;
-                let handler_regs = tasks.load_regs(&owner);
-                hooks.on_signal_delivered(signo, &layout, &handler_regs);
-            }
-            SignalDeliveryResult::Terminated { signo, core_dump } => {
-                drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
-                return Ok(RunLoopOutcome {
-                    exit: TaskExit::Signaled { signo, core_dump },
-                    owner,
-                    stats,
-                });
-            }
-            SignalDeliveryResult::Stopped { .. } => {
-                wait_while_stopped(tasks, &owner, thread);
-                continue;
+        //
+        // When unparking from a transparent `RestartKind::StopTheWorld` unwind
+        // with the PC still positioned on the rewound `svc #0` instruction (and
+        // no uncatchable `SIGKILL` pending), let the rewound syscall re-enter
+        // BEFORE delivering non-fatal caught signals. That way a syscall like
+        // `nanosleep` immediately observes the pending signal, writes `rem`,
+        // and returns `-EINTR` cleanly per Linux `nanosleep(2)` instead of
+        // restarting after the handler returns.
+        let defer_signals_for_stw_restart = {
+            let rec = tasks.restart_record(&owner);
+            let cur_pc = tasks.general_regs(&owner).pc;
+            rec.is_active()
+                && rec.kind() == rvisor_kernel_task::RestartKind::StopTheWorld
+                && cur_pc == rec.pinned_aux.wrapping_sub(SYSCALL_INSN_LEN)
+                && !tasks.pending_signals(&owner, thread).contains(SIGKILL)
+        };
+        if !defer_signals_for_stw_restart {
+            match deliver_pending_signals(
+                mm,
+                tasks,
+                &mut owner,
+                thread_group,
+                address_space,
+                thread,
+                None,
+            ) {
+                SignalDeliveryResult::None => {}
+                SignalDeliveryResult::DeliveredHandler { signo, layout } => {
+                    stats.signals_delivered += 1;
+                    let handler_regs = tasks.load_regs(&owner);
+                    hooks.on_signal_delivered(signo, &layout, &handler_regs);
+                }
+                SignalDeliveryResult::Terminated { signo, core_dump } => {
+                    drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
+                    return Ok(RunLoopOutcome {
+                        exit: TaskExit::Signaled { signo, core_dump },
+                        owner,
+                        stats,
+                    });
+                }
+                SignalDeliveryResult::Stopped { .. } => {
+                    let (returned_owner, maybe_exit) =
+                        wait_while_stopped(tasks, owner, thread_group, thread, &mut stats);
+                    owner = returned_owner;
+                    if let Some(exit) = maybe_exit {
+                        drain_task_deferred_with_hooks(
+                            tasks, &mut owner, thread, hooks, &mut stats,
+                        );
+                        thread.quiesce();
+                        return Ok(RunLoopOutcome { exit, owner, stats });
+                    }
+                    continue;
+                }
             }
         }
 
@@ -426,10 +463,11 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                     args: Arm64::syscall_args(&regs),
                 };
                 let orig_arg0 = regs.general.pt.x[0];
+                let post_svc_pc = regs.general.pt.pc;
 
                 let bypass_seccomp = {
                     let rec = tasks.restart_record(&owner);
-                    rec.is_active() && rec.bypass_seccomp() && rec.syscall_nr == nr
+                    restart_record_matches(rec, nr, post_svc_pc) && rec.bypass_seccomp()
                 };
                 hooks.on_syscall_enter(nr, &args, &regs, bypass_seccomp);
 
@@ -467,14 +505,14 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                 match outcome {
                     SyscallOutcome::Return(val) => {
                         let rec = tasks.restart_record_mut(&mut owner);
-                        if rec.is_active() && rec.syscall_nr == nr {
+                        if restart_record_matches(rec, nr, post_svc_pc) {
                             rec.clear();
                         }
                         tasks.general_regs_mut(&mut owner).x[0] = val;
                     }
                     SyscallOutcome::Error(errno) => {
                         let rec = tasks.restart_record_mut(&mut owner);
-                        if rec.is_active() && rec.syscall_nr == nr {
+                        if restart_record_matches(rec, nr, post_svc_pc) {
                             rec.clear();
                         }
                         tasks.general_regs_mut(&mut owner).x[0] = errno.to_syscall_ret();
@@ -532,7 +570,21 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                                 });
                             }
                             SignalDeliveryResult::Stopped { .. } => {
-                                wait_while_stopped(tasks, &owner, thread);
+                                let (returned_owner, maybe_exit) = wait_while_stopped(
+                                    tasks,
+                                    owner,
+                                    thread_group,
+                                    thread,
+                                    &mut stats,
+                                );
+                                owner = returned_owner;
+                                if let Some(exit) = maybe_exit {
+                                    drain_task_deferred_with_hooks(
+                                        tasks, &mut owner, thread, hooks, &mut stats,
+                                    );
+                                    thread.quiesce();
+                                    return Ok(RunLoopOutcome { exit, owner, stats });
+                                }
                             }
                         }
                     }
@@ -545,6 +597,14 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
                 stats.faults += 1;
                 if let Err(err) = mm.handle_fault(address_space, addr, access) {
                     if let Some(siginfo) = err.to_siginfo() {
+                        // If a synchronous fault occurs while attempting to re-execute a
+                        // rewound `StopTheWorld` syscall instruction, clear the STW
+                        // restart record so `SIGSEGV` is delivered immediately.
+                        if tasks.restart_record(&owner).kind()
+                            == rvisor_kernel_task::RestartKind::StopTheWorld
+                        {
+                            tasks.restart_record_mut(&mut owner).clear();
+                        }
                         let _ = tasks.force_task_signal(&mut owner, SIGSEGV, siginfo, thread);
                     } else {
                         return Err(RunLoopError::Fault(err));
@@ -556,6 +616,11 @@ pub fn run_task_loop_with_hooks<P: Platform, H: RunLoopHooks>(
 
             Exit::Signal(siginfo) => {
                 stats.traps += 1;
+                if tasks.restart_record(&owner).kind()
+                    == rvisor_kernel_task::RestartKind::StopTheWorld
+                {
+                    tasks.restart_record_mut(&mut owner).clear();
+                }
                 let abi_info = SigInfo::fault(siginfo.signo, siginfo.code, siginfo.addr);
                 let _ = tasks.force_task_signal(&mut owner, siginfo.signo, abi_info, thread);
                 drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
@@ -613,11 +678,136 @@ fn drain_task_deferred_with_hooks<H: RunLoopHooks>(
     stats.deferred_drained += n as u64;
 }
 
+/// Keep a job-control-stopped (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) task
+/// stopped until `SIGCONT` (even if `SIGCONT` is blocked in the task's signal
+/// mask), `SIGKILL`, or thread-group exit arrives.
+///
+/// Stop-the-world pauses (`WaitResult::InterruptedByStop`) park the task at a
+/// clean safe point (with its real `blocked_mask` restored for inspection /
+/// snapshotting) and then RE-ENTER the stopped wait after unparking. Unrelated
+/// signals remain queued without resuming or busy-spinning the stopped task.
 fn wait_while_stopped(
     tasks: &TaskTables,
-    owner: &PrivateOwner<Task>,
+    mut owner: PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
     thread: &mut RegisteredThread,
-) {
-    let ticket = tasks.prepare_wait(owner.handle());
-    let _ = tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, None);
+    stats: &mut RunLoopStats,
+) -> (PrivateOwner<Task>, Option<TaskExit>) {
+    let saved_blocked = tasks.blocked_mask(&owner);
+    // Block all catchable signals EXCEPT `SIGCONT` while waiting in stopped state
+    // so unrelated unblocked signals do not wake/spin the waiter, while `SIGKILL`
+    // and `SIGCONT` (even if blocked in `saved_blocked`) wake immediately.
+    let stop_wait_mask = SigSet(!SigSet::of(SIGCONT).0).without_uncatchable();
+
+    loop {
+        // 1. Restore real blocked mask before parking at STW safe point so
+        //    snapshots / claims observe the guest's true signal mask.
+        tasks.set_blocked_mask(&mut owner, saved_blocked);
+        let (returned_owner, parked) = tasks.park_if_stop_requested(owner, thread);
+        owner = returned_owner;
+        if parked {
+            stats.stop_parks += 1;
+        }
+
+        // 2. Leave stopped state immediately on thread-group exit.
+        if tasks.is_group_exiting(thread_group) {
+            return (owner, None);
+        }
+
+        // 3. Install `stop_wait_mask` and capture wait ticket BEFORE re-checking
+        //    group exit / `SIGKILL` / `SIGCONT` to eliminate lost wakeups.
+        tasks.set_blocked_mask(&mut owner, stop_wait_mask);
+        let ticket = tasks.prepare_wait(owner.handle());
+
+        if tasks.is_group_exiting(thread_group) {
+            tasks.set_blocked_mask(&mut owner, saved_blocked);
+            return (owner, None);
+        }
+
+        let pending = tasks.pending_signals(&owner, thread);
+        if pending.contains(SIGKILL) {
+            tasks.set_blocked_mask(&mut owner, saved_blocked);
+            return (owner, None);
+        }
+        if pending.contains(SIGCONT) {
+            let maybe_exit = consume_uncaught_sigcont(tasks, &owner, thread_group, thread);
+            tasks.set_blocked_mask(&mut owner, saved_blocked);
+            return (owner, maybe_exit);
+        }
+        if pending.contains(SIGSTOP) {
+            // Discard redundant `SIGSTOP` while already stopped so `wait_with_ticket`
+            // does not immediately wake in a busy loop.
+            if let Some(sig) = tasks.dequeue_deliverable_signal(&owner, thread) {
+                if sig.signo == SIGKILL {
+                    tasks.set_blocked_mask(&mut owner, saved_blocked);
+                    tasks.initiate_group_exit(
+                        thread_group,
+                        encode_signal_exit_status(SIGKILL, false),
+                    );
+                    return (
+                        owner,
+                        Some(TaskExit::Signaled {
+                            signo: SIGKILL,
+                            core_dump: false,
+                        }),
+                    );
+                }
+                if sig.signo == SIGCONT {
+                    if sig.disposition == SignalDisposition::Caught {
+                        let _ = tasks.queue_task_signal(owner.handle(), SIGCONT, sig.info, thread);
+                    }
+                    tasks.set_blocked_mask(&mut owner, saved_blocked);
+                    return (owner, None);
+                }
+            }
+            continue;
+        }
+
+        match tasks.wait_with_ticket(&owner, thread, ticket, WaitKind::Interruptible, None) {
+            WaitResult::InterruptedByStop => {
+                // Park at STW safe point at Step 1 and re-enter the stopped wait.
+                continue;
+            }
+            WaitResult::InterruptedBySignal | WaitResult::Woken | WaitResult::TimedOut => {
+                continue;
+            }
+        }
+    }
+}
+
+/// Consume pending uncaught `SIGCONT` (and any coalesced pending `SIGSTOP`)
+/// when resuming from job-control stop, while leaving a caught `SIGCONT`
+/// handler pending for normal delivery (or deferred if blocked in the task's
+/// real signal mask). Returns `Some(TaskExit)` if a concurrent `SIGKILL` is
+/// dequeued so `SIGKILL` is never lost.
+fn consume_uncaught_sigcont(
+    tasks: &TaskTables,
+    owner: &PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
+    thread: &RegisteredThread,
+) -> Option<TaskExit> {
+    let sigcont_caught = tasks
+        .sigaction(thread_group, SIGCONT, None, thread)
+        .is_ok_and(|act| act.handler != SIG_DFL && act.handler != SIG_IGN);
+    if sigcont_caught {
+        return None;
+    }
+
+    while tasks.pending_signals(owner, thread).contains(SIGCONT) {
+        let Some(sig) = tasks.dequeue_deliverable_signal(owner, thread) else {
+            break;
+        };
+        if sig.signo == SIGKILL {
+            tasks.initiate_group_exit(thread_group, encode_signal_exit_status(SIGKILL, false));
+            return Some(TaskExit::Signaled {
+                signo: SIGKILL,
+                core_dump: false,
+            });
+        }
+        if sig.signo == SIGCONT && sig.disposition == SignalDisposition::Caught {
+            let _ = tasks.queue_task_signal(owner.handle(), SIGCONT, sig.info, thread);
+            break;
+        }
+    }
+    None
 }

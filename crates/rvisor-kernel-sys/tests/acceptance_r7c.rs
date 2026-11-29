@@ -13,7 +13,7 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_arch::Regs;
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, syscall};
-use rvisor_kernel_core::{Exit, Platform, VcpuConfig, VcpuId};
+use rvisor_kernel_core::{Exit, Platform, VcpuConfig};
 use rvisor_kernel_sys::{
     DEFAULT_STACK_SIZE, SyscallArgs, SyscallOutcome, TaskExit, deliver_pending_signals,
     dispatch_syscall_arm64, lookup_syscall_arm64, lookup_syscall_x86_64, run_task_loop,
@@ -454,7 +454,7 @@ fn r7c_rt_sigreturn_restores_context_without_clobbering_x0() {
     let mut vcpu = env
         .platform
         .new_vcpu(&VcpuConfig {
-            id: VcpuId(0),
+            id: common::next_vcpu_id(),
             cpu_feature_mask: [0; 4],
         })
         .unwrap();

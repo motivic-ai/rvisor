@@ -15,7 +15,7 @@ use rvisor_kernel_abi::elf::{
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64, SIGRETURN_TRAMPOLINE_BYTES, syscall};
 use rvisor_kernel_arch::stack::parse_elf64;
-use rvisor_kernel_core::{Platform, Prot, VcpuConfig, VcpuId};
+use rvisor_kernel_core::{Platform, Prot, VcpuConfig};
 use rvisor_kernel_mm::{MappingKind, align_down, align_up};
 use rvisor_kernel_sys::{
     ElfLoadSpec, RunLoopHooks, SyscallArgs, SyscallOutcome, TaskExit, dispatch_syscall_arm64,
@@ -392,7 +392,7 @@ fn r7a_run_loop_executes_arm64_guest_to_exit_group_on_linux() {
     let mut vcpu = env
         .platform
         .new_vcpu(&VcpuConfig {
-            id: VcpuId(0),
+            id: common::next_vcpu_id(),
             cpu_feature_mask: [0; 4],
         })
         .expect("new_vcpu");

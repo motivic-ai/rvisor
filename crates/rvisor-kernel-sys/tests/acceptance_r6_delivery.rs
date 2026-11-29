@@ -22,7 +22,7 @@ use rvisor_kernel_arch::arm64::{
     syscall,
 };
 use rvisor_kernel_arch::{Regs, SignalFrameLayout};
-use rvisor_kernel_core::{Exit, Platform, VcpuConfig, VcpuId};
+use rvisor_kernel_core::{Exit, Platform, VcpuConfig};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use rvisor_kernel_sys::TaskControl;
 use rvisor_kernel_sys::{
@@ -236,7 +236,7 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
             .mm
             .platform_space(env.as_handle)
             .expect("platform_space");
-        let vcpu_id = VcpuId(0);
+        let vcpu_id = common::next_vcpu_id();
         let mut vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
@@ -272,12 +272,19 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
             let mut buf = lock.lock().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !buf.windows(6).any(|w| w == b"ready\n") {
+                if let Some(exit) = ctrl_control.exit_status() {
+                    panic!(
+                        "spinloop-raw-sigaction exited early with {exit:?} before printing `ready\\n`"
+                    );
+                }
                 let rem = deadline.saturating_duration_since(std::time::Instant::now());
                 assert!(
                     !rem.is_zero(),
                     "timed out waiting for `ready\\n` from spinloop-raw-sigaction"
                 );
-                let (g, _) = cv.wait_timeout(buf, rem).unwrap();
+                let (g, _) = cv
+                    .wait_timeout(buf, rem.min(Duration::from_millis(50)))
+                    .unwrap();
                 buf = g;
             }
             drop(buf);
@@ -339,6 +346,7 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
         )
         .expect("run_task_loop_with_hooks on live arm64 PtracePlatform");
         control.notify_exited(outcome.exit);
+        ready_pair.1.notify_all();
         env.owner = Some(outcome.owner);
         sender.join().expect("controller thread join");
 
@@ -500,7 +508,7 @@ fn r6_deliver_handler_without_sa_restorer_uses_rule_h2_trampoline() {
         let mut vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
-                id: VcpuId(0),
+                id: common::next_vcpu_id(),
                 cpu_feature_mask: [0; 4],
             })
             .expect("new_vcpu");
@@ -771,7 +779,7 @@ fn r6_syscall_restart_preserves_args_saved_mask_and_reuses_for_stop() {
     let mut vcpu = env
         .platform
         .new_vcpu(&VcpuConfig {
-            id: VcpuId(0),
+            id: common::next_vcpu_id(),
             cpu_feature_mask: [0; 4],
         })
         .unwrap();

@@ -11,7 +11,7 @@
 //!   `MockHost` with live `AtomicPage` backing, real advancing monotonic/realtime
 //!   clocks, console sink capture, and an arm64 instruction-fetching `MockPlatform`.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
@@ -35,6 +35,13 @@ use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, 
 use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
 
 pub const PAGE_U64: u64 = PAGE_SIZE as u64;
+
+/// Process-wide unique [`VcpuId`] allocator so parallel tests sharing a single
+/// [`PtracePlatform`] never collide on hardcoded `VcpuId(0)`.
+pub fn next_vcpu_id() -> VcpuId {
+    static NEXT_VCPU_ID: AtomicU32 = AtomicU32::new(1);
+    VcpuId(NEXT_VCPU_ID.fetch_add(1, Ordering::Relaxed))
+}
 
 /// AArch64 `movz x<rd>, #imm16`.
 pub const fn aarch64_movz(rd: u32, imm16: u16) -> u32 {
@@ -319,6 +326,7 @@ pub type ScriptStep = Box<dyn FnMut(&StubAddressSpace, &mut Regs) -> Exit + Send
 pub struct StubVcpu {
     pub id: VcpuId,
     steps: VecDeque<ScriptStep>,
+    repeating_step: Option<ScriptStep>,
 }
 
 impl StubVcpu {
@@ -327,6 +335,14 @@ impl StubVcpu {
         F: FnMut(&StubAddressSpace, &mut Regs) -> Exit + Send + 'static,
     {
         self.steps.push_back(Box::new(f));
+    }
+
+    /// Install a repeating fallback step invoked whenever `steps` is empty.
+    pub fn set_repeating_step<F>(&mut self, f: F)
+    where
+        F: FnMut(&StubAddressSpace, &mut Regs) -> Exit + Send + 'static,
+    {
+        self.repeating_step = Some(Box::new(f));
     }
 }
 
@@ -388,6 +404,11 @@ impl StubPlatform {
         self.wait_on_empty_script.store(wait, Ordering::Release);
     }
 
+    /// Block until [`Platform::kick`] is called for `id` (consuming any latched kick).
+    pub fn wait_for_kick(&self, id: VcpuId) {
+        self.kick_slot(id).wait_kicked();
+    }
+
     fn kick_slot(&self, id: VcpuId) -> Arc<KickSlot> {
         let mut guard = self.kicks.write().unwrap();
         Arc::clone(guard.entry(id).or_insert_with(|| Arc::new(KickSlot::new())))
@@ -437,6 +458,7 @@ impl Platform for StubPlatform {
         Ok(StubVcpu {
             id: cfg.id,
             steps: VecDeque::new(),
+            repeating_step: None,
         })
     }
 
@@ -507,6 +529,9 @@ impl Platform for StubPlatform {
             return Ok(Exit::Kicked);
         }
         if let Some(mut step) = vcpu.steps.pop_front() {
+            return Ok(step(space, regs));
+        }
+        if let Some(step) = vcpu.repeating_step.as_mut() {
             return Ok(step(space, regs));
         }
         if self.wait_on_empty_script.load(Ordering::Acquire) {

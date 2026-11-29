@@ -11,6 +11,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -21,18 +22,22 @@ use rvisor_kernel_abi::elf::{
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIGILL, SIGKILL, SIGSEGV, SIGSTOP,
-    SIGTERM, SIGUSR1, SIGUSR2, SigInfo, SigSet,
+    KernelSigAction, SA_ONSTACK, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_IGN, SIGCONT,
+    SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2, SS_ONSTACK, SigInfo, SigSet,
+    SignalStack,
 };
+use rvisor_kernel_abi::time::{NANOS_PER_SEC, Timespec};
 use rvisor_kernel_arch::Regs;
-use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, syscall};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, RT_SIGFRAME_SIZE, parse_rt_sigframe_at, syscall};
 use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
-use rvisor_kernel_core::{Access, Exit, Platform, SignalInfo, VcpuConfig, VcpuId};
+use rvisor_kernel_core::{Access, Exit, Platform, SignalInfo, VcpuConfig};
+use rvisor_kernel_sys::signal::arm_syscall_restart;
 use rvisor_kernel_sys::{
-    DEFAULT_STACK_SIZE, ElfLoadError, ElfLoadSpec, RestartKind, SignalDeliveryResult, SyscallArgs,
-    SyscallOutcome, TaskControl, TaskExit, deliver_pending_signals, dispatch_syscall_arm64,
-    load_static_elf64, run_task_loop,
+    DEFAULT_STACK_SIZE, ElfLoadError, ElfLoadSpec, RestartKind, RunLoopHooks, SignalDeliveryResult,
+    SyscallArgs, SyscallOutcome, TaskControl, TaskExit, deliver_pending_signals,
+    dispatch_syscall_arm64, load_static_elf64, run_task_loop, run_task_loop_with_hooks,
 };
+use rvisor_kernel_task::ClockId;
 
 use common::{PAGE_U64, TestKernelEnv};
 
@@ -152,7 +157,7 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
         let mut vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
-                id: VcpuId(0),
+                id: common::next_vcpu_id(),
                 cpu_feature_mask: [0; 4],
             })
             .unwrap();
@@ -221,7 +226,7 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
         let mut vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
-                id: VcpuId(0),
+                id: common::next_vcpu_id(),
                 cpu_feature_mask: [0; 4],
             })
             .unwrap();
@@ -267,7 +272,7 @@ fn run_loop_fault_and_trap_deliver_sigsegv_and_sigill() {
         let mut vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
-                id: VcpuId(0),
+                id: common::next_vcpu_id(),
                 cpu_feature_mask: [0; 4],
             })
             .unwrap();
@@ -339,7 +344,7 @@ fn task_control_terminate_graceful_sigterm_and_sigkill_escalation() {
         env.tasks.store_regs(env.owner.as_mut().unwrap(), init_regs);
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let vcpu_id = VcpuId(0);
+        let vcpu_id = common::next_vcpu_id();
         let mut vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
@@ -364,42 +369,19 @@ fn task_control_terminate_graceful_sigterm_and_sigkill_escalation() {
             ctrl_bg.terminate_graceful(Duration::from_secs(2), &t)
         });
 
-        // When SIGTERM is delivered (after the kick from empty-script wait), the next
-        // run sees pc == handler_va -> exit_group(0).
-        // Push step AFTER kick by handling pc check directly in a custom loop step:
-        // Wait: `wait_on_empty_script` returns Kicked when empty, then signal delivery sets pc=handler_va,
-        // and we want the handler step to fire on pc == handler_va! Let's enqueue a single step that
-        // blocks until kicked if pc != handler_va, or better yet, run a simple 2-step script:
+        // Deterministic wait: keep blocking for a kick while `pc != handler_va`,
+        // then immediately call `exit_group(0)` once SIGTERM enters `handler_va`.
         let plat_ref = Arc::clone(&env.platform);
-        vcpu.push_step(move |_, regs| {
-            // Wait for control thread's kick while spinning at main pc.
-            if regs.general.pt.pc != handler_va && plat_ref.kick(VcpuId(999)).is_ok() {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Exit::Kicked
-        });
-        vcpu.push_step(move |_, regs| {
+        vcpu.set_repeating_step(move |_, regs| {
             if regs.general.pt.pc == handler_va {
                 regs.general.pt.x[0] = 0;
                 regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
                 Exit::Syscall
             } else {
+                plat_ref.wait_for_kick(vcpu_id);
                 Exit::Kicked
             }
         });
-        // Add a fallback step in case step 1 woke slightly before SIGTERM queued.
-        for _ in 0..20 {
-            vcpu.push_step(move |_, regs| {
-                if regs.general.pt.pc == handler_va {
-                    regs.general.pt.x[0] = 0;
-                    regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
-                    Exit::Syscall
-                } else {
-                    thread::sleep(Duration::from_millis(5));
-                    Exit::Kicked
-                }
-            });
-        }
 
         let owner = env.owner.take().unwrap();
         let out = run_task_loop(
@@ -431,7 +413,7 @@ fn task_control_terminate_graceful_sigterm_and_sigkill_escalation() {
             .set_blocked_mask(env.owner.as_mut().unwrap(), SigSet::of(SIGTERM));
 
         let pspace = env.mm.platform_space(env.as_handle).unwrap();
-        let vcpu_id = VcpuId(0);
+        let vcpu_id = common::next_vcpu_id();
         let mut vcpu = env
             .platform
             .new_vcpu(&VcpuConfig {
@@ -770,4 +752,1131 @@ fn signal_restart_matrix_and_rollback_edge_cases() {
     );
 
     env.teardown();
+}
+
+#[test]
+fn arm_syscall_restart_populates_syscall_nr_and_pc_without_prior_arm() {
+    let mut env = TestKernelEnv::new_stub();
+    env.mm
+        .map_stack(
+            &env.thread,
+            env.as_handle,
+            ARM64_LAYOUT.default_stack_top,
+            DEFAULT_STACK_SIZE,
+        )
+        .unwrap();
+
+    let handler_va = 0x0000_0000_0040_A000u64;
+    env.tasks
+        .sigaction(
+            env.thread_group,
+            SIGUSR1,
+            Some(KernelSigAction {
+                handler: handler_va,
+                flags: 0,
+                restorer: 0,
+                mask: SigSet::EMPTY,
+            }),
+            &env.thread,
+        )
+        .unwrap();
+
+    // 1. Direct `arm_syscall_restart` on an unarmed RestartRecord populates `syscall_nr`
+    //    and `pinned_aux` (post-`svc` PC) automatically from guest regs!
+    let mut r0 = Regs::default();
+    r0.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+    r0.general.pt.pc = 0x0000_0000_0040_1004;
+    r0.general.pt.x[0] = 0x1111;
+    r0.general.pt.x[8] = syscall::SYS_GETPID;
+    r0.general.orig_x0 = 0x1111;
+    env.tasks.store_regs(env.owner.as_mut().unwrap(), r0);
+    assert!(!env.tasks.restart_record(env.owner_ref()).is_active());
+
+    arm_syscall_restart(
+        &env.tasks,
+        env.owner.as_mut().unwrap(),
+        RestartKind::StopTheWorld,
+    );
+    {
+        let rec = env.tasks.restart_record(env.owner_ref());
+        assert!(rec.is_active());
+        assert!(rec.bypass_seccomp());
+        assert_eq!(rec.syscall_nr, syscall::SYS_GETPID);
+        assert_eq!(rec.pinned_aux, 0x0000_0000_0040_1004);
+        assert_eq!(
+            env.tasks.general_regs(env.owner_ref()).pc,
+            0x0000_0000_0040_1000
+        );
+    }
+    env.tasks
+        .restart_record_mut(env.owner.as_mut().unwrap())
+        .clear();
+
+    // 2. `deliver_pending_signals(..., Some(RestartKind::NoIntr))` without any prior
+    //    manual `rec.arm(...)` populates `syscall_nr` and `pinned_aux`, sets
+    //    `bypass_seccomp == true` on exact re-entry, and clears on completion!
+    let mut r1 = Regs::default();
+    r1.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+    r1.general.pt.pc = 0x0000_0000_0040_2004;
+    r1.general.pt.x[0] = 0x2222;
+    r1.general.pt.x[8] = syscall::SYS_GETPID;
+    r1.general.orig_x0 = 0x2222;
+    env.tasks.store_regs(env.owner.as_mut().unwrap(), r1);
+
+    env.tasks
+        .queue_task_signal(env.task, SIGUSR1, SigInfo::default(), &env.thread)
+        .unwrap();
+    let res = deliver_pending_signals(
+        &env.mm,
+        &env.tasks,
+        env.owner.as_mut().unwrap(),
+        env.thread_group,
+        env.as_handle,
+        &env.thread,
+        Some(RestartKind::NoIntr),
+    );
+    assert!(matches!(res, SignalDeliveryResult::DeliveredHandler { .. }));
+    {
+        let rec = env.tasks.restart_record(env.owner_ref());
+        assert!(rec.is_active());
+        assert!(rec.bypass_seccomp());
+        assert_eq!(rec.syscall_nr, syscall::SYS_GETPID);
+        assert_eq!(rec.pinned_aux, 0x0000_0000_0040_2004);
+    }
+
+    let pspace = env.mm.platform_space(env.as_handle).unwrap();
+    let mut vcpu = env
+        .platform
+        .new_vcpu(&VcpuConfig {
+            id: common::next_vcpu_id(),
+            cpu_feature_mask: [0; 4],
+        })
+        .unwrap();
+
+    // Step 1: inside handler -> rt_sigreturn.
+    vcpu.push_step(move |_, regs| {
+        assert_eq!(regs.general.pt.pc, handler_va);
+        regs.general.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+        Exit::Syscall
+    });
+    // Step 2: restarted SYS_GETPID at rewound PC 0x40_2000 -> post-svc PC 0x40_2004.
+    vcpu.push_step(|_, regs| {
+        assert_eq!(regs.general.pt.pc, 0x0000_0000_0040_2000);
+        assert_eq!(regs.general.pt.x[0], 0x2222);
+        regs.general.pt.pc += 4;
+        regs.general.pt.x[8] = syscall::SYS_GETPID;
+        Exit::Syscall
+    });
+    // Step 3: fresh SYS_GETPID at the same PC after restart cleared -> bypass_seccomp must be false!
+    vcpu.push_step(|_, regs| {
+        regs.general.pt.pc = 0x0000_0000_0040_2004;
+        regs.general.pt.x[8] = syscall::SYS_GETPID;
+        Exit::Syscall
+    });
+    // Step 4: exit_group(0).
+    vcpu.push_step(|_, regs| {
+        regs.general.pt.x[0] = 0;
+        regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        Exit::Syscall
+    });
+
+    #[derive(Default)]
+    struct SeccompHooks {
+        getpid_bypass: Vec<bool>,
+    }
+    impl RunLoopHooks for SeccompHooks {
+        fn on_syscall_enter(
+            &mut self,
+            nr: u64,
+            _args: &SyscallArgs,
+            _regs: &Regs,
+            bypass_seccomp: bool,
+        ) {
+            if nr == syscall::SYS_GETPID {
+                self.getpid_bypass.push(bypass_seccomp);
+            }
+        }
+    }
+
+    let mut hooks = SeccompHooks::default();
+    let owner = env.owner.take().unwrap();
+    let out = run_task_loop_with_hooks(
+        env.platform.as_ref(),
+        &env.mm,
+        &env.tasks,
+        &mut vcpu,
+        &pspace,
+        owner,
+        env.thread_group,
+        env.as_handle,
+        &mut env.thread,
+        &mut hooks,
+    )
+    .expect("run_task_loop_with_hooks");
+    env.owner = Some(out.owner);
+    assert_eq!(out.exit, TaskExit::GroupExited(0));
+    assert_eq!(hooks.getpid_bypass, vec![true, false]);
+    assert!(!env.tasks.restart_record(env.owner_ref()).is_active());
+
+    env.teardown();
+}
+
+#[test]
+fn restart_record_pc_matching_isolates_handler_and_siglongjmp_syscalls() {
+    // Part A: Signal handler calls `nanosleep` from a DIFFERENT PC while an outer
+    //         `RestartRecord` for `nanosleep` is active at `outer_post_pc`.
+    //         Verify handler's `nanosleep` gets `bypass_seccomp == false`, does NOT
+    //         reuse the outer deadline, does NOT clobber the outer `RestartRecord`,
+    //         and the outer `nanosleep` still resumes at `outer_post_pc` with
+    //         `bypass_seccomp == true` and its preserved outer deadline!
+    {
+        let mut env = TestKernelEnv::new_stub();
+        env.mm
+            .map_stack(
+                &env.thread,
+                env.as_handle,
+                ARM64_LAYOUT.default_stack_top,
+                DEFAULT_STACK_SIZE,
+            )
+            .unwrap();
+        let arg_page = env
+            .mm
+            .mmap_anonymous_abi(
+                &env.thread,
+                env.as_handle,
+                0,
+                PAGE_U64,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+            )
+            .unwrap();
+        let outer_req_va = arg_page;
+        let inner_req_va = arg_page + 64;
+
+        // Corrupt `outer_req_va` with negative timespec: if the outer restart
+        // failed to match or lost its RestartRecord, outer restart would fail with -EINVAL!
+        let mut bad_outer = [0u8; 16];
+        bad_outer[0..8].copy_from_slice(&(-99i64).to_le_bytes());
+        bad_outer[8..16].copy_from_slice(&(-1i64).to_le_bytes());
+        env.mm
+            .copy_out(env.as_handle, outer_req_va, &bad_outer)
+            .unwrap();
+
+        // Inner handler nanosleep: short 2 ms sleep.
+        let mut inner_ts = [0u8; 16];
+        inner_ts[0..8].copy_from_slice(&0i64.to_le_bytes());
+        inner_ts[8..16].copy_from_slice(&2_000_000i64.to_le_bytes());
+        env.mm
+            .copy_out(env.as_handle, inner_req_va, &inner_ts)
+            .unwrap();
+
+        let handler_va = 0x0000_0000_0040_8000u64;
+        let outer_svc_pc = 0x0000_0000_0040_2000u64;
+        let outer_post_pc = outer_svc_pc + 4;
+        let inner_post_pc = handler_va + 4;
+
+        env.tasks
+            .sigaction(
+                env.thread_group,
+                SIGUSR1,
+                Some(KernelSigAction {
+                    handler: handler_va,
+                    flags: SA_RESTART,
+                    restorer: 0,
+                    mask: SigSet::EMPTY,
+                }),
+                &env.thread,
+            )
+            .unwrap();
+
+        // Arm outer RestartRecord with a 60 ms deadline and sentinel arg.
+        let outer_deadline = ClockId::Monotonic.deadline_after(60_000_000);
+        {
+            let mut r = Regs::default();
+            r.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+            r.general.pt.pc = outer_post_pc;
+            r.general.pt.x[0] = outer_req_va;
+            r.general.pt.x[1] = 0;
+            r.general.pt.x[8] = syscall::SYS_NANOSLEEP;
+            r.general.orig_x0 = outer_req_va;
+            env.tasks.store_regs(env.owner.as_mut().unwrap(), r);
+
+            let rec = env.tasks.restart_record_mut(env.owner.as_mut().unwrap());
+            rec.arm(
+                syscall::SYS_NANOSLEEP,
+                rvisor_kernel_task::RestartKind::Sys,
+                1,
+            );
+            rec.pinned_aux = outer_post_pc;
+            rec.args[0] = 0xABCD_1234;
+            rec.args[2] = 0;
+            rec.set_deadline(outer_deadline);
+        }
+
+        env.tasks
+            .queue_task_signal(env.task, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+        let delivery = deliver_pending_signals(
+            &env.mm,
+            &env.tasks,
+            env.owner.as_mut().unwrap(),
+            env.thread_group,
+            env.as_handle,
+            &env.thread,
+            Some(RestartKind::Sys),
+        );
+        assert!(matches!(
+            delivery,
+            SignalDeliveryResult::DeliveredHandler { .. }
+        ));
+
+        let pspace = env.mm.platform_space(env.as_handle).unwrap();
+        let mut vcpu = env
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: common::next_vcpu_id(),
+                cpu_feature_mask: [0; 4],
+            })
+            .unwrap();
+
+        // Step 1: Signal handler calls `nanosleep(2ms)` from `inner_post_pc != outer_post_pc`.
+        vcpu.push_step(move |_, regs| {
+            assert_eq!(regs.general.pt.pc, handler_va);
+            regs.general.pt.pc = inner_post_pc;
+            regs.general.pt.x[0] = inner_req_va;
+            regs.general.pt.x[1] = 0;
+            regs.general.pt.x[8] = syscall::SYS_NANOSLEEP;
+            Exit::Syscall
+        });
+        // Step 2: Handler's `nanosleep` completed BEFORE `outer_deadline` expired!
+        //         Return from handler via `rt_sigreturn`.
+        vcpu.push_step(move |_, regs| {
+            assert_eq!(regs.general.pt.x[0], 0, "handler nanosleep must succeed");
+            assert!(
+                !outer_deadline.is_expired(),
+                "handler nanosleep must NOT have reused the 60ms outer deadline"
+            );
+            regs.general.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+            Exit::Syscall
+        });
+        // Step 3: Back at rewound `outer_svc_pc`! Re-execute `nanosleep` at `outer_post_pc`.
+        vcpu.push_step(move |_, regs| {
+            assert_eq!(regs.general.pt.pc, outer_svc_pc);
+            assert_eq!(regs.general.pt.x[0], outer_req_va);
+            regs.general.pt.pc = outer_post_pc;
+            regs.general.pt.x[8] = syscall::SYS_NANOSLEEP;
+            Exit::Syscall
+        });
+        // Step 4: Outer `nanosleep` completed reusing preserved `outer_deadline` (without
+        //         re-reading corrupted `outer_req_va`) -> exit_group(0).
+        vcpu.push_step(move |_, regs| {
+            assert_eq!(
+                regs.general.pt.x[0], 0,
+                "outer restarted nanosleep must reuse outer RestartRecord and return 0"
+            );
+            assert!(
+                outer_deadline.is_expired(),
+                "outer nanosleep must complete only after outer_deadline expires"
+            );
+            regs.general.pt.x[0] = 0;
+            regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+            Exit::Syscall
+        });
+
+        #[derive(Default)]
+        struct PcHooks {
+            entries: Vec<(u64, bool)>, // (post_svc_pc, bypass_seccomp)
+        }
+        impl RunLoopHooks for PcHooks {
+            fn on_syscall_enter(
+                &mut self,
+                nr: u64,
+                _args: &SyscallArgs,
+                regs: &Regs,
+                bypass_seccomp: bool,
+            ) {
+                if nr == syscall::SYS_NANOSLEEP {
+                    self.entries.push((regs.general.pt.pc, bypass_seccomp));
+                }
+            }
+        }
+
+        let mut hooks = PcHooks::default();
+        let owner = env.owner.take().unwrap();
+        let out = run_task_loop_with_hooks(
+            env.platform.as_ref(),
+            &env.mm,
+            &env.tasks,
+            &mut vcpu,
+            &pspace,
+            owner,
+            env.thread_group,
+            env.as_handle,
+            &mut env.thread,
+            &mut hooks,
+        )
+        .expect("run_task_loop_with_hooks");
+        env.owner = Some(out.owner);
+        assert_eq!(out.exit, TaskExit::GroupExited(0));
+        assert_eq!(
+            hooks.entries,
+            vec![(inner_post_pc, false), (outer_post_pc, true)],
+            "handler nanosleep at different PC must NOT bypass seccomp; outer restart MUST"
+        );
+        assert!(!env.tasks.restart_record(env.owner_ref()).is_active());
+        env.teardown();
+    }
+
+    // Part B: `siglongjmp` out of a signal handler to an unrelated PC invoking the SAME
+    //         syscall must NEVER inherit `bypass_seccomp = true` from the stale outer record.
+    {
+        let mut env = TestKernelEnv::new_stub();
+        {
+            let rec = env.tasks.restart_record_mut(env.owner.as_mut().unwrap());
+            rec.arm(syscall::SYS_GETPID, rvisor_kernel_task::RestartKind::Sys, 0);
+            rec.pinned_aux = 0x0000_0000_0040_3004;
+            rec.set_bypass_seccomp(true);
+        }
+
+        let pspace = env.mm.platform_space(env.as_handle).unwrap();
+        let mut vcpu = env
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: common::next_vcpu_id(),
+                cpu_feature_mask: [0; 4],
+            })
+            .unwrap();
+
+        // After siglongjmp, guest executes SYS_GETPID at a DIFFERENT PC (0x40_9004).
+        vcpu.push_step(|_, regs| {
+            regs.general.pt.pc = 0x0000_0000_0040_9004;
+            regs.general.pt.x[8] = syscall::SYS_GETPID;
+            Exit::Syscall
+        });
+        vcpu.push_step(|_, regs| {
+            regs.general.pt.x[0] = 0;
+            regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+            Exit::Syscall
+        });
+
+        #[derive(Default)]
+        struct JmpHooks {
+            getpid_bypass: Vec<bool>,
+        }
+        impl RunLoopHooks for JmpHooks {
+            fn on_syscall_enter(
+                &mut self,
+                nr: u64,
+                _args: &SyscallArgs,
+                _regs: &Regs,
+                bypass_seccomp: bool,
+            ) {
+                if nr == syscall::SYS_GETPID {
+                    self.getpid_bypass.push(bypass_seccomp);
+                }
+            }
+        }
+
+        let mut hooks = JmpHooks::default();
+        let owner = env.owner.take().unwrap();
+        let out = run_task_loop_with_hooks(
+            env.platform.as_ref(),
+            &env.mm,
+            &env.tasks,
+            &mut vcpu,
+            &pspace,
+            owner,
+            env.thread_group,
+            env.as_handle,
+            &mut env.thread,
+            &mut hooks,
+        )
+        .expect("run_task_loop_with_hooks");
+        env.owner = Some(out.owner);
+        assert_eq!(out.exit, TaskExit::GroupExited(0));
+        assert_eq!(hooks.getpid_bypass, vec![false]);
+        env.teardown();
+    }
+}
+
+#[test]
+fn stw_parked_nanosleep_with_pending_sigterm_writes_rem_and_returns_eintr() {
+    let mut env = TestKernelEnv::new_stub();
+    env.mm
+        .map_stack(
+            &env.thread,
+            env.as_handle,
+            ARM64_LAYOUT.default_stack_top,
+            DEFAULT_STACK_SIZE,
+        )
+        .unwrap();
+    let arg_page = env
+        .mm
+        .mmap_anonymous_abi(
+            &env.thread,
+            env.as_handle,
+            0,
+            PAGE_U64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    let req_va = arg_page;
+    let rem_va = arg_page + 64;
+
+    // Request a 500 ms sleep; zero `rem_va` so we prove `rem` is written on SIGTERM!
+    let mut req_bytes = [0u8; 16];
+    req_bytes[0..8].copy_from_slice(&0i64.to_le_bytes());
+    req_bytes[8..16].copy_from_slice(&500_000_000i64.to_le_bytes());
+    env.mm.copy_out(env.as_handle, req_va, &req_bytes).unwrap();
+    env.mm.copy_out(env.as_handle, rem_va, &[0u8; 16]).unwrap();
+
+    // Install caught SIGTERM handler WITH SA_RESTART: per Linux nanosleep(2),
+    // nanosleep MUST still return -EINTR and populate `rem`!
+    let handler_va = 0x0000_0000_0040_9000u64;
+    env.tasks
+        .sigaction(
+            env.thread_group,
+            SIGTERM,
+            Some(KernelSigAction {
+                handler: handler_va,
+                flags: SA_RESTART,
+                restorer: 0,
+                mask: SigSet::EMPTY,
+            }),
+            &env.thread,
+        )
+        .unwrap();
+
+    let svc_pc = 0x0000_0000_0040_2000u64;
+    let post_svc_pc = svc_pc + 4;
+    let mut init_regs = Regs::default();
+    init_regs.general.pt.pc = svc_pc;
+    init_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 128;
+    init_regs.general.pt.x[0] = req_va;
+    init_regs.general.pt.x[1] = rem_va;
+    init_regs.general.pt.x[8] = syscall::SYS_NANOSLEEP;
+    env.tasks.store_regs(env.owner.as_mut().unwrap(), init_regs);
+
+    let pspace = env.mm.platform_space(env.as_handle).unwrap();
+    let vcpu_id = common::next_vcpu_id();
+    let mut vcpu = env
+        .platform
+        .new_vcpu(&VcpuConfig {
+            id: vcpu_id,
+            cpu_feature_mask: [0; 4],
+        })
+        .unwrap();
+
+    // Step 1: Initial nanosleep `svc #0` at `svc_pc` -> advances pc to `post_svc_pc`.
+    vcpu.push_step(move |_, regs| {
+        assert_eq!(regs.general.pt.pc, svc_pc);
+        regs.general.pt.pc = post_svc_pc;
+        Exit::Syscall
+    });
+    // Step 2: Re-entry after STW unpark (BEFORE delivering SIGTERM!) at rewound `svc_pc`.
+    vcpu.push_step(move |_, regs| {
+        assert_eq!(
+            regs.general.pt.pc, svc_pc,
+            "STW unpark must re-enter rewound nanosleep before delivering SIGTERM"
+        );
+        assert_eq!(regs.general.pt.x[0], req_va);
+        regs.general.pt.pc = post_svc_pc;
+        Exit::Syscall
+    });
+    // Step 3: SIGTERM handler entered after nanosleep observed SIGTERM and wrote `rem`!
+    vcpu.push_step(move |_, regs| {
+        assert_eq!(regs.general.pt.pc, handler_va);
+        assert_eq!(regs.general.pt.x[0], SIGTERM as u64);
+        regs.general.pt.x[8] = syscall::SYS_RT_SIGRETURN;
+        Exit::Syscall
+    });
+    // Step 4: Returned from SIGTERM handler via rt_sigreturn -> MUST be at `post_svc_pc`
+    //         with `x[0] == -EINTR` (NOT rewound to restart nanosleep!).
+    vcpu.push_step(move |_, regs| {
+        assert_eq!(
+            regs.general.pt.pc, post_svc_pc,
+            "nanosleep interrupted by SIGTERM during STW must NOT rewind pc"
+        );
+        assert_eq!(
+            regs.general.pt.x[0],
+            Errno::EINTR.to_syscall_ret(),
+            "nanosleep interrupted by SIGTERM during STW must return -EINTR"
+        );
+        regs.general.pt.x[0] = 0;
+        regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+        Exit::Syscall
+    });
+
+    #[derive(Default)]
+    struct StwSigHooks {
+        nanosleep_entries: Vec<bool>,
+    }
+    impl RunLoopHooks for StwSigHooks {
+        fn on_syscall_enter(
+            &mut self,
+            nr: u64,
+            _args: &SyscallArgs,
+            _regs: &Regs,
+            bypass_seccomp: bool,
+        ) {
+            if nr == syscall::SYS_NANOSLEEP {
+                self.nanosleep_entries.push(bypass_seccomp);
+            }
+        }
+    }
+
+    let tasks_bg = Arc::clone(&env.tasks);
+    let plat_bg = Arc::clone(&env.platform);
+    let quiescence_bg = Arc::clone(&env.quiescence);
+    let task_h = env.task;
+    let tg_h = env.thread_group;
+
+    let mut hooks = StwSigHooks::default();
+    let owner = env.owner.take().unwrap();
+    let out = thread::scope(|s| {
+        let coord = s.spawn(move || {
+            let coord_thread = quiescence_bg.register();
+            let dl = std::time::Instant::now() + Duration::from_secs(5);
+            while !tasks_bg.waiters().is_in_interruptible_wait(task_h) {
+                assert!(std::time::Instant::now() < dl);
+                thread::yield_now();
+            }
+
+            // Park task in StopTheWorld while sleeping in nanosleep.
+            tasks_bg.request_stop_all();
+            assert!(tasks_bg.wait_all_parked(Some(&coord_thread), Duration::from_secs(5)));
+
+            // Deliver SIGTERM (and kick vCPU, matching TaskControl::send_sigterm) WHILE PARKED!
+            tasks_bg
+                .queue_group_signal(tg_h, SIGTERM, SigInfo::default(), &coord_thread)
+                .expect("queue SIGTERM while parked");
+            let _ = plat_bg.kick(vcpu_id);
+
+            tasks_bg.unpark_all();
+        });
+
+        let res = run_task_loop_with_hooks(
+            env.platform.as_ref(),
+            &env.mm,
+            &env.tasks,
+            &mut vcpu,
+            &pspace,
+            owner,
+            env.thread_group,
+            env.as_handle,
+            &mut env.thread,
+            &mut hooks,
+        )
+        .expect("run_task_loop_with_hooks");
+        coord.join().expect("coord join");
+        res
+    });
+
+    env.owner = Some(out.owner);
+    assert_eq!(out.exit, TaskExit::GroupExited(0));
+    assert_eq!(hooks.nanosleep_entries, vec![false, true]);
+    assert_eq!(out.stats.signals_delivered, 1);
+    assert!(out.stats.stop_parks >= 1);
+    assert!(!env.tasks.restart_record(env.owner_ref()).is_active());
+
+    // Verify `rem_va` was populated with a valid positive remaining duration!
+    let mut rem_raw = [0u8; 16];
+    env.mm.copy_in(env.as_handle, rem_va, &mut rem_raw).unwrap();
+    let rem_ts = Timespec {
+        tv_sec: i64::from_le_bytes(rem_raw[0..8].try_into().unwrap()),
+        tv_nsec: i64::from_le_bytes(rem_raw[8..16].try_into().unwrap()),
+    };
+    assert!(rem_ts.is_valid(), "rem must be a valid Timespec");
+    let rem_nanos = (rem_ts.tv_sec as u64) * (NANOS_PER_SEC as u64) + (rem_ts.tv_nsec as u64);
+    assert!(
+        rem_nanos > 0 && rem_nanos <= 500_000_000,
+        "rem_nanos {rem_nanos} must lie in (0, 500ms]"
+    );
+
+    env.teardown();
+}
+
+#[test]
+fn sigstop_stays_stopped_across_stw_and_unrelated_signal_until_sigcont() {
+    for block_sigcont in [false, true] {
+        let mut env = TestKernelEnv::new_stub();
+        env.mm
+            .map_stack(
+                &env.thread,
+                env.as_handle,
+                ARM64_LAYOUT.default_stack_top,
+                DEFAULT_STACK_SIZE,
+            )
+            .unwrap();
+
+        let initial_mask = if block_sigcont {
+            SigSet::of(SIGCONT)
+        } else {
+            SigSet::EMPTY
+        };
+        env.tasks
+            .set_blocked_mask(env.owner.as_mut().unwrap(), initial_mask);
+
+        // Install a caught SIGUSR1 handler so sending SIGUSR1 while stopped tests BOTH:
+        // (1) SIGUSR1 does NOT resume or spin the stopped task, and
+        // (2) SIGUSR1 stays pending and runs as soon as SIGCONT resumes the task!
+        let usr1_handler_va = 0x0000_0000_0040_7000u64;
+        env.tasks
+            .sigaction(
+                env.thread_group,
+                SIGUSR1,
+                Some(KernelSigAction {
+                    handler: usr1_handler_va,
+                    flags: 0,
+                    restorer: 0,
+                    mask: SigSet::EMPTY,
+                }),
+                &env.thread,
+            )
+            .unwrap();
+
+        let mut init_regs = Regs::default();
+        init_regs.general.pt.sp = ARM64_LAYOUT.default_stack_top - 64;
+        init_regs.general.pt.pc = 0x0000_0000_0040_1000;
+        env.tasks.store_regs(env.owner.as_mut().unwrap(), init_regs);
+
+        // Queue SIGSTOP before entering the run loop so task immediately stops.
+        env.tasks
+            .queue_group_signal(env.thread_group, SIGSTOP, SigInfo::default(), &env.thread)
+            .unwrap();
+
+        let pspace = env.mm.platform_space(env.as_handle).unwrap();
+        let mut vcpu = env
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: common::next_vcpu_id(),
+                cpu_feature_mask: [0; 4],
+            })
+            .unwrap();
+
+        let guest_resumed = Arc::new(AtomicBool::new(false));
+        let guest_resumed_vcpu = Arc::clone(&guest_resumed);
+        let sigcont_sent = Arc::new(AtomicBool::new(false));
+        let sigcont_sent_vcpu = Arc::clone(&sigcont_sent);
+
+        // Once resumed by SIGCONT, SIGUSR1 is delivered first so pc == usr1_handler_va.
+        vcpu.push_step(move |_, regs| {
+            assert!(
+                sigcont_sent_vcpu.load(Ordering::Acquire),
+                "guest MUST NOT resume before SIGCONT (block_sigcont={block_sigcont})"
+            );
+            guest_resumed_vcpu.store(true, Ordering::Release);
+            assert_eq!(regs.general.pt.pc, usr1_handler_va);
+            assert_eq!(regs.general.pt.x[0], SIGUSR1 as u64);
+            regs.general.pt.x[0] = 7;
+            regs.general.pt.x[8] = syscall::SYS_EXIT_GROUP;
+            Exit::Syscall
+        });
+
+        let tasks_bg = Arc::clone(&env.tasks);
+        let quiescence_bg = Arc::clone(&env.quiescence);
+        let task_h = env.task;
+        let tg_h = env.thread_group;
+        let guest_resumed_bg = Arc::clone(&guest_resumed);
+        let sigcont_sent_bg = Arc::clone(&sigcont_sent);
+
+        let owner = env.owner.take().unwrap();
+        let out = thread::scope(|s| {
+            let coord = s.spawn(move || {
+                let coord_thread = quiescence_bg.register();
+                let wait_stopped = || {
+                    let dl = std::time::Instant::now() + Duration::from_secs(5);
+                    while !tasks_bg.waiters().is_in_interruptible_wait(task_h) {
+                        assert!(
+                            std::time::Instant::now() < dl,
+                            "timed out waiting for task to enter stopped wait (block_sigcont={block_sigcont})"
+                        );
+                        thread::yield_now();
+                    }
+                };
+
+                // 1. Wait until task is blocked in `wait_while_stopped`.
+                wait_stopped();
+                assert!(!guest_resumed_bg.load(Ordering::Acquire));
+
+                // 2. Trigger stop-the-world while stopped, inspect real `blocked_mask`, and unpark!
+                tasks_bg.request_stop_all();
+                assert!(tasks_bg.wait_all_parked(Some(&coord_thread), Duration::from_secs(5)));
+                {
+                    let claim = tasks_bg
+                        .try_claim_task(task_h)
+                        .expect("stopped task must be claimable during STW");
+                    assert_eq!(
+                        tasks_bg.private_state_claimed(&claim).blocked_sigset(),
+                        initial_mask,
+                        "STW park during job-control stop must expose the task's real blocked_mask"
+                    );
+                }
+                tasks_bg.unpark_all();
+
+                // 3. Verify task RE-ENTERED stopped wait after STW unpark (did NOT resume)!
+                wait_stopped();
+                assert!(!guest_resumed_bg.load(Ordering::Acquire));
+
+                // 4. Send an unrelated unblocked signal (SIGUSR1) AND a redundant SIGSTOP
+                //    while stopped -> task MUST stay stopped!
+                tasks_bg
+                    .queue_group_signal(tg_h, SIGUSR1, SigInfo::default(), &coord_thread)
+                    .expect("queue SIGUSR1 while stopped");
+                tasks_bg
+                    .queue_group_signal(tg_h, SIGSTOP, SigInfo::default(), &coord_thread)
+                    .expect("queue redundant SIGSTOP while stopped");
+                thread::sleep(Duration::from_millis(15));
+                assert!(
+                    !guest_resumed_bg.load(Ordering::Acquire),
+                    "unrelated SIGUSR1 and redundant SIGSTOP must NOT resume a stopped task"
+                );
+                wait_stopped();
+
+                // 5. Finally send SIGCONT (even when SIGCONT is blocked!) -> task MUST resume!
+                sigcont_sent_bg.store(true, Ordering::Release);
+                tasks_bg
+                    .queue_group_signal(tg_h, SIGCONT, SigInfo::default(), &coord_thread)
+                    .expect("queue SIGCONT");
+            });
+
+            let res = run_task_loop(
+                env.platform.as_ref(),
+                &env.mm,
+                &env.tasks,
+                &mut vcpu,
+                &pspace,
+                owner,
+                env.thread_group,
+                env.as_handle,
+                &mut env.thread,
+            )
+            .expect("run_task_loop");
+            coord.join().expect("coord join");
+            res
+        });
+
+        env.owner = Some(out.owner);
+        assert_eq!(out.exit, TaskExit::GroupExited(7));
+        assert!(guest_resumed.load(Ordering::Acquire));
+        assert!(out.stats.stop_parks >= 1);
+        assert_eq!(out.stats.signals_delivered, 1);
+        // Verify original `SIGCONT` blocked bit is still preserved (and uncaught SIGCONT consumed).
+        assert_eq!(
+            env.tasks.blocked_mask(env.owner_ref()),
+            initial_mask.union(SigSet::of(SIGUSR1))
+        );
+        assert!(
+            !env.tasks
+                .pending_signals(env.owner_ref(), &env.thread)
+                .contains(SIGCONT),
+            "uncaught SIGCONT must be consumed when resuming from stop"
+        );
+        env.teardown();
+    }
+}
+
+#[test]
+fn audit_medium_and_minor_regressions_atomic_copyout_sigaction_ss_onstack_and_exit_status() {
+    // 1. MEDIUM #4: `deliver_pending_signals` stack-overflow `copy_out` failure does NOT
+    //    pre-mutate `owner` before invoking an `SA_ONSTACK` `SIGSEGV` handler!
+    {
+        let mut env = TestKernelEnv::new_stub();
+        let alt_base = env
+            .mm
+            .mmap_anonymous_abi(
+                &env.thread,
+                env.as_handle,
+                0,
+                4 * PAGE_U64,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+            )
+            .unwrap();
+        let alt_size = 4 * PAGE_U64;
+        env.tasks
+            .sigaltstack(
+                env.owner.as_mut().unwrap(),
+                Some(SignalStack {
+                    sp: alt_base,
+                    flags: 0,
+                    _pad: 0,
+                    size: alt_size,
+                }),
+                0x2000,
+            )
+            .unwrap();
+
+        // SIGUSR1 has SA_RESTART (WITHOUT SA_ONSTACK); SIGSEGV has SA_ONSTACK (WITHOUT SA_RESTART).
+        env.tasks
+            .sigaction(
+                env.thread_group,
+                SIGUSR1,
+                Some(KernelSigAction {
+                    handler: 0x40_5000,
+                    flags: SA_RESTART,
+                    restorer: 0,
+                    mask: SigSet::EMPTY,
+                }),
+                &env.thread,
+            )
+            .unwrap();
+        env.tasks
+            .sigaction(
+                env.thread_group,
+                SIGSEGV,
+                Some(KernelSigAction {
+                    handler: 0x40_6000,
+                    flags: SA_ONSTACK,
+                    restorer: 0,
+                    mask: SigSet::EMPTY,
+                }),
+                &env.thread,
+            )
+            .unwrap();
+
+        {
+            let mut r = Regs::default();
+            r.general.pt.sp = 0x2000; // unmapped main stack -> SIGUSR1 copy_out faults!
+            r.general.pt.pc = 0x0000_0000_0040_1004;
+            r.general.pt.x[0] = 0x5555;
+            r.general.pt.x[8] = syscall::SYS_GETPID;
+            r.general.orig_x0 = 0x5555;
+            env.tasks.store_regs(env.owner.as_mut().unwrap(), r);
+        }
+        env.tasks
+            .queue_task_signal(env.task, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+
+        let res = deliver_pending_signals(
+            &env.mm,
+            &env.tasks,
+            env.owner.as_mut().unwrap(),
+            env.thread_group,
+            env.as_handle,
+            &env.thread,
+            Some(RestartKind::Sys),
+        );
+        match res {
+            SignalDeliveryResult::DeliveredHandler { signo, layout } => {
+                assert_eq!(signo, SIGSEGV);
+                assert!(
+                    layout.frame_addr >= alt_base && layout.frame_addr < alt_base + alt_size,
+                    "SIGSEGV handler must land on SA_ONSTACK altstack"
+                );
+            }
+            other => panic!("expected DeliveredHandler(SIGSEGV), got {other:?}"),
+        }
+        // SIGSEGV did NOT have SA_RESTART: verify RestartRecord was cleared and saved
+        // frame has pc == 0x40_1004 (NOT rewound by failed SIGUSR1!) and x[0] == -EINTR!
+        assert!(!env.tasks.restart_record(env.owner_ref()).is_active());
+        {
+            let mut ctx = env.make_ctx();
+            assert_eq!(
+                dispatch_syscall_arm64(
+                    syscall::SYS_RT_SIGRETURN as usize,
+                    &mut ctx,
+                    &SyscallArgs::default()
+                ),
+                SyscallOutcome::NoWriteReturn
+            );
+        }
+        let restored = env.tasks.general_regs(env.owner_ref());
+        assert_eq!(restored.pc, 0x0000_0000_0040_1004);
+        assert_eq!(restored.x[0], Errno::EINTR.to_syscall_ret());
+
+        // MEDIUM #6: `SS_ONSTACK` boundary at exact `cur_sp == alt_base + alt_size`!
+        {
+            let g = env.tasks.general_regs_mut(env.owner.as_mut().unwrap());
+            g.sp = alt_base + alt_size;
+            g.pc = 0x0000_0000_0040_2000;
+        }
+        env.tasks
+            .queue_task_signal(env.task, SIGSEGV, SigInfo::default(), &env.thread)
+            .unwrap();
+        let res_boundary = deliver_pending_signals(
+            &env.mm,
+            &env.tasks,
+            env.owner.as_mut().unwrap(),
+            env.thread_group,
+            env.as_handle,
+            &env.thread,
+            None,
+        );
+        let frame_addr = match res_boundary {
+            SignalDeliveryResult::DeliveredHandler { signo, layout } => {
+                assert_eq!(signo, SIGSEGV);
+                layout.frame_addr
+            }
+            other => panic!("expected DeliveredHandler(SIGSEGV), got {other:?}"),
+        };
+        let mut frame = [0u8; RT_SIGFRAME_SIZE];
+        env.mm
+            .copy_in(env.as_handle, frame_addr, &mut frame)
+            .unwrap();
+        let parsed = parse_rt_sigframe_at(frame_addr, &frame, 0).expect("parse rt_sigframe");
+        assert_ne!(
+            parsed.altstack.flags & SS_ONSTACK,
+            0,
+            "cur_sp == altstack.sp + altstack.size must report SS_ONSTACK"
+        );
+        env.teardown();
+    }
+
+    // 2. MEDIUM #5: `rt_sigaction(SIG_IGN)` with faulting `oldact_ptr` returns `-EFAULT`
+    //    WITHOUT discarding pending signals!
+    {
+        let mut env = TestKernelEnv::new_stub();
+        let buf_va = env
+            .mm
+            .mmap_anonymous_abi(
+                &env.thread,
+                env.as_handle,
+                0,
+                PAGE_U64,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+            )
+            .unwrap();
+        let mut ign_act = [0u8; 32];
+        ign_act[0..8].copy_from_slice(&SIG_IGN.to_le_bytes());
+        env.mm.copy_out(env.as_handle, buf_va, &ign_act).unwrap();
+
+        env.tasks
+            .queue_task_signal(env.task, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert!(
+            env.tasks
+                .pending_signals(env.owner_ref(), &env.thread)
+                .contains(SIGUSR1)
+        );
+        {
+            let mut ctx = env.make_ctx();
+            assert_eq!(
+                dispatch_syscall_arm64(
+                    syscall::SYS_RT_SIGACTION as usize,
+                    &mut ctx,
+                    &SyscallArgs {
+                        args: [SIGUSR1 as u64, buf_va, 0x1000, 8, 0, 0]
+                    }
+                ),
+                SyscallOutcome::Error(Errno::EFAULT)
+            );
+        }
+        assert_eq!(
+            env.tasks
+                .sigaction(env.thread_group, SIGUSR1, None, &env.thread)
+                .unwrap()
+                .handler,
+            SIG_DFL
+        );
+        assert!(
+            env.tasks
+                .pending_signals(env.owner_ref(), &env.thread)
+                .contains(SIGUSR1),
+            "failed rt_sigaction(SIG_IGN) with bad oldact must NOT discard pending SIGUSR1"
+        );
+        env.teardown();
+    }
+
+    // 3. MINOR #8 & #9: `wait_exit(Duration::MAX)` does not panic, and fatal signal exit
+    //    does NOT collide with `exit_group(128 + signo)`!
+    {
+        let mut env = TestKernelEnv::new_stub();
+        let vcpu_id = common::next_vcpu_id();
+        let control = TaskControl::new(
+            Arc::clone(&env.platform),
+            Arc::clone(&env.tasks),
+            env.thread_group,
+            vcpu_id,
+        );
+        control.notify_exited(TaskExit::GroupExited(143));
+        assert_eq!(
+            control.wait_exit(Duration::MAX),
+            Some(TaskExit::GroupExited(143))
+        );
+
+        // Fatal SIGTERM initiates group exit with tagged status; a sibling hitting
+        // `is_group_exiting` in `run_task_loop` must observe `TaskExit::Signaled(SIGTERM)`.
+        env.tasks
+            .queue_group_signal(env.thread_group, SIGTERM, SigInfo::default(), &env.thread)
+            .unwrap();
+        let term = deliver_pending_signals(
+            &env.mm,
+            &env.tasks,
+            env.owner.as_mut().unwrap(),
+            env.thread_group,
+            env.as_handle,
+            &env.thread,
+            None,
+        );
+        assert_eq!(
+            term,
+            SignalDeliveryResult::Terminated {
+                signo: SIGTERM,
+                core_dump: false
+            }
+        );
+
+        let pspace = env.mm.platform_space(env.as_handle).unwrap();
+        let mut vcpu = env
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: vcpu_id,
+                cpu_feature_mask: [0; 4],
+            })
+            .unwrap();
+        let owner = env.owner.take().unwrap();
+        let out = run_task_loop(
+            env.platform.as_ref(),
+            &env.mm,
+            &env.tasks,
+            &mut vcpu,
+            &pspace,
+            owner,
+            env.thread_group,
+            env.as_handle,
+            &mut env.thread,
+        )
+        .expect("run_task_loop");
+        env.owner = Some(out.owner);
+        assert_eq!(
+            out.exit,
+            TaskExit::Signaled {
+                signo: SIGTERM,
+                core_dump: false
+            },
+            "group exit from fatal SIGTERM must decode as Signaled(SIGTERM), not GroupExited(143)"
+        );
+        env.teardown();
+
+        // Conversely, `exit_group(143)` (`128 + SIGTERM`) must decode as `GroupExited(143)`!
+        let mut env2 = TestKernelEnv::new_stub();
+        env2.tasks.initiate_group_exit(env2.thread_group, 143);
+        let pspace2 = env2.mm.platform_space(env2.as_handle).unwrap();
+        let mut vcpu2 = env2
+            .platform
+            .new_vcpu(&VcpuConfig {
+                id: common::next_vcpu_id(),
+                cpu_feature_mask: [0; 4],
+            })
+            .unwrap();
+        let owner2 = env2.owner.take().unwrap();
+        let out2 = run_task_loop(
+            env2.platform.as_ref(),
+            &env2.mm,
+            &env2.tasks,
+            &mut vcpu2,
+            &pspace2,
+            owner2,
+            env2.thread_group,
+            env2.as_handle,
+            &mut env2.thread,
+        )
+        .expect("run_task_loop");
+        env2.owner = Some(out2.owner);
+        assert_eq!(out2.exit, TaskExit::GroupExited(143));
+        env2.teardown();
+    }
 }

@@ -8,14 +8,71 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_arch::SignalFrameLayout;
 use rvisor_kernel_arch::arm64::{
-    RT_SIGFRAME_SIZE, build_rt_sigframe_into, parse_rt_sigframe_at, validate_frame_addr,
+    RT_SIGFRAME_SIZE, SYSCALL_INSN_LEN, build_rt_sigframe_into, parse_rt_sigframe_at,
+    validate_frame_addr,
 };
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
 use rvisor_kernel_mm::MmError;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
-use rvisor_kernel_task::{DefaultSignalAction, RESTART_FLAG_ACTIVE, SignalDisposition, TaskTables};
+use rvisor_kernel_task::{
+    DefaultSignalAction, RESTART_FLAG_ACTIVE, RestartRecord, SignalDisposition, TaskTables,
+};
 
-use crate::{GuestMm, RestartKind, SyscallCtx, SyscallOutcome};
+use crate::{GuestMm, RestartKind, SyscallCtx, SyscallOutcome, TaskExit};
+
+/// High-bit tag in `TaskTables::initiate_group_exit`'s `i32` status distinguishing
+/// fatal-signal group termination from normal `exit_group(0..=255)`.
+const GROUP_EXIT_SIGNAL_FLAG: i32 = 1 << 16;
+const GROUP_EXIT_COREDUMP_FLAG: i32 = 1 << 17;
+
+/// Encode a fatal-signal termination into `TaskTables::initiate_group_exit`'s
+/// `i32` status without colliding with normal `exit_group(0..=255)`.
+#[inline]
+pub(crate) const fn encode_signal_exit_status(signo: i32, core_dump: bool) -> i32 {
+    let mut raw = GROUP_EXIT_SIGNAL_FLAG | (signo & 0xFF);
+    if core_dump {
+        raw |= GROUP_EXIT_COREDUMP_FLAG;
+    }
+    raw
+}
+
+/// Decode a stored `TaskTables::thread_group_exit_status` value back into [`TaskExit`].
+#[inline]
+pub(crate) const fn decode_group_exit_status(raw: i32) -> TaskExit {
+    if (raw & GROUP_EXIT_SIGNAL_FLAG) != 0 {
+        TaskExit::Signaled {
+            signo: raw & 0xFF,
+            core_dump: (raw & GROUP_EXIT_COREDUMP_FLAG) != 0,
+        }
+    } else {
+        TaskExit::GroupExited(raw & 0xFF)
+    }
+}
+
+/// Returns `true` if `rec` is active and matches both the syscall number and
+/// the expected post-`svc` PC stored in `rec.pinned_aux`.
+///
+/// Matching `(syscall_nr, post_svc_pc)` guarantees that a signal handler (or a
+/// `siglongjmp` target) invoking the same syscall from a different call site
+/// never inherits a spurious `bypass_seccomp` flag, never reuses an outer
+/// deadline, and never clobbers the outer `RestartRecord`.
+#[inline]
+pub(crate) const fn restart_record_matches(
+    rec: &RestartRecord,
+    syscall_nr: u64,
+    post_svc_pc: u64,
+) -> bool {
+    rec.is_active() && rec.syscall_nr == syscall_nr && rec.pinned_aux == post_svc_pc
+}
+
+enum RestartCommit {
+    Arm {
+        kind: RestartKind,
+        syscall_nr: u64,
+        post_svc_pc: u64,
+    },
+    Clear,
+}
 
 /// Result of attempting to deliver pending signals (and resolve any pending
 /// syscall restart) before returning to guest execution.
@@ -90,7 +147,8 @@ pub fn deliver_pending_signals(
             }
             SignalDisposition::Default(DefaultSignalAction::Terminate) => {
                 tasks.restart_record_mut(owner).clear();
-                tasks.initiate_group_exit(thread_group, 128 + sig.signo);
+                tasks
+                    .initiate_group_exit(thread_group, encode_signal_exit_status(sig.signo, false));
                 return SignalDeliveryResult::Terminated {
                     signo: sig.signo,
                     core_dump: false,
@@ -98,7 +156,7 @@ pub fn deliver_pending_signals(
             }
             SignalDisposition::Default(DefaultSignalAction::CoreDump) => {
                 tasks.restart_record_mut(owner).clear();
-                tasks.initiate_group_exit(thread_group, 128 + sig.signo);
+                tasks.initiate_group_exit(thread_group, encode_signal_exit_status(sig.signo, true));
                 return SignalDeliveryResult::Terminated {
                     signo: sig.signo,
                     core_dump: true,
@@ -111,21 +169,35 @@ pub fn deliver_pending_signals(
                 return SignalDeliveryResult::Stopped { signo: sig.signo };
             }
             SignalDisposition::Caught => {
-                // Resolve pending syscall restart / -EINTR BEFORE saving interrupted
-                // registers into the guest `rt_sigframe`.
-                if let Some(kind) = restart.take() {
+                // Compute any syscall restart / -EINTR adjustment on a local copy of
+                // `interrupted` regs WITHOUT mutating `owner` yet, so a stack-overflow
+                // `copy_out` failure never leaves `owner` half-mutated for a forced
+                // `SA_ONSTACK` `SIGSEGV` handler.
+                let mut interrupted = tasks.load_regs(owner);
+                let restart_commit = if let Some(kind) = restart {
                     let should_restart = match kind {
                         RestartKind::NoIntr | RestartKind::StopTheWorld => true,
                         RestartKind::Sys => (sig.action.flags & SA_RESTART) != 0,
                         RestartKind::NoHand | RestartKind::RestartBlock => false,
                     };
                     if should_restart {
-                        arm_syscall_restart(tasks, owner, kind);
+                        let syscall_nr = interrupted.general.pt.x[8];
+                        let post_svc_pc = interrupted.general.pt.pc;
+                        interrupted.general.pt.pc =
+                            interrupted.general.pt.pc.wrapping_sub(SYSCALL_INSN_LEN);
+                        interrupted.general.pt.x[0] = interrupted.general.orig_x0;
+                        Some(RestartCommit::Arm {
+                            kind,
+                            syscall_nr,
+                            post_svc_pc,
+                        })
                     } else {
-                        tasks.general_regs_mut(owner).x[0] = Errno::EINTR.to_syscall_ret();
-                        tasks.restart_record_mut(owner).clear();
+                        interrupted.general.pt.x[0] = Errno::EINTR.to_syscall_ret();
+                        Some(RestartCommit::Clear)
                     }
-                }
+                } else {
+                    None
+                };
 
                 // Determine the signal mask saved into `ucontext.uc_sigmask`:
                 // if `rt_sigsuspend`/`ppoll` installed a temporary mask, save the
@@ -139,14 +211,17 @@ pub fn deliver_pending_signals(
                     }
                 };
 
-                let interrupted = tasks.load_regs(owner);
+                // Align `SS_ONSTACK` boundary with `rvisor-kernel-arch` (`select_sigframe_addr`):
+                // inclusive of `altstack.sp + altstack.size` (checked_add).
                 let mut altstack = tasks.private_state(owner).signal_stack();
                 let cur_sp = interrupted.general.pt.sp;
-                if (altstack.flags & SS_DISABLE) == 0
+                let on_sig_stack = (altstack.flags & SS_DISABLE) == 0
                     && altstack.size > 0
-                    && cur_sp >= altstack.sp
-                    && cur_sp < altstack.sp.saturating_add(altstack.size)
-                {
+                    && altstack
+                        .sp
+                        .checked_add(altstack.size)
+                        .is_some_and(|end| cur_sp >= altstack.sp && cur_sp <= end);
+                if on_sig_stack {
                     altstack.flags |= SS_ONSTACK;
                 }
 
@@ -163,7 +238,10 @@ pub fn deliver_pending_signals(
                     Err(_) => {
                         if sig.signo == SIGSEGV {
                             tasks.restart_record_mut(owner).clear();
-                            tasks.initiate_group_exit(thread_group, 128 + SIGSEGV);
+                            tasks.initiate_group_exit(
+                                thread_group,
+                                encode_signal_exit_status(SIGSEGV, true),
+                            );
                             return SignalDeliveryResult::Terminated {
                                 signo: SIGSEGV,
                                 core_dump: true,
@@ -184,7 +262,10 @@ pub fn deliver_pending_signals(
                 if let Err(err) = mm.copy_out(address_space, layout.frame_addr, &frame_buf) {
                     if sig.signo == SIGSEGV {
                         tasks.restart_record_mut(owner).clear();
-                        tasks.initiate_group_exit(thread_group, 128 + SIGSEGV);
+                        tasks.initiate_group_exit(
+                            thread_group,
+                            encode_signal_exit_status(SIGSEGV, true),
+                        );
                         return SignalDeliveryResult::Terminated {
                             signo: SIGSEGV,
                             core_dump: true,
@@ -203,8 +284,28 @@ pub fn deliver_pending_signals(
                     continue;
                 }
 
-                // Commit signal-handler entry registers (including cleared FP state)
-                // and updated blocked mask (`current_blocked | sa_mask | [signo]`).
+                // `copy_out` succeeded: atomically commit `RestartRecord`, handler entry
+                // registers (including cleared FP state), and updated blocked mask.
+                let _ = restart.take();
+                match restart_commit {
+                    Some(RestartCommit::Arm {
+                        kind,
+                        syscall_nr,
+                        post_svc_pc,
+                    }) => {
+                        let rec = tasks.restart_record_mut(owner);
+                        rec.syscall_nr = syscall_nr;
+                        rec.pinned_aux = post_svc_pc;
+                        rec.flags |= RESTART_FLAG_ACTIVE;
+                        rec.restart_kind = kind.to_task_kind().to_u32();
+                        rec.set_bypass_seccomp(true);
+                    }
+                    Some(RestartCommit::Clear) => {
+                        tasks.restart_record_mut(owner).clear();
+                    }
+                    None => {}
+                }
+
                 tasks.store_regs(owner, handler_regs);
                 let cur_blocked = tasks.blocked_mask(owner);
                 let mut handler_mask = cur_blocked.union(sig.action.mask);
@@ -229,11 +330,21 @@ pub fn deliver_pending_signals(
 }
 
 /// Rewind `pc` by one arm64 `svc #0` instruction (`4` bytes), restore `x0` from
-/// `orig_x0`, and ensure `RestartRecord` is marked active with seccomp bypass.
+/// `orig_x0`, and populate `RestartRecord` with the syscall number (`x[8]`),
+/// expected post-`svc` PC (`pinned_aux`), active flag, restart kind, and
+/// seccomp bypass.
 #[inline]
 pub fn arm_syscall_restart(tasks: &TaskTables, owner: &mut PrivateOwner<Task>, kind: RestartKind) {
-    tasks.general_regs_mut(owner).prepare_syscall_restart();
+    let (syscall_nr, post_svc_pc) = {
+        let g = tasks.general_regs_mut(owner);
+        let nr = g.x[8];
+        let post_pc = g.pc;
+        g.prepare_syscall_restart();
+        (nr, post_pc)
+    };
     let rec = tasks.restart_record_mut(owner);
+    rec.syscall_nr = syscall_nr;
+    rec.pinned_aux = post_svc_pc;
     rec.flags |= RESTART_FLAG_ACTIVE;
     rec.restart_kind = kind.to_task_kind().to_u32();
     rec.set_bypass_seccomp(true);

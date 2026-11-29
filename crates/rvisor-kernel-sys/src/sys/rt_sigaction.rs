@@ -36,23 +36,37 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         None
     };
 
-    let old_act = match ctx
-        .tasks
-        .sigaction(ctx.thread_group, signo, new_act, ctx.thread)
-    {
-        Ok(old) => old,
-        Err(err) => return err.into(),
-    };
-
-    if oldact_ptr != 0
-        && let Err(err) = ctx.write_sigaction(oldact_ptr, old_act)
-    {
-        if new_act.is_some() {
-            let _ = ctx
-                .tasks
-                .sigaction(ctx.thread_group, signo, Some(old_act), ctx.thread);
+    // When `oldact_ptr` is non-null, query and copy out the previous action
+    // BEFORE installing `new_act` so a faulting `oldact_ptr` returns `-EFAULT`
+    // without mutating handlers or discarding pending signals (e.g. `SIG_IGN`).
+    let mut prev_act = None;
+    if oldact_ptr != 0 {
+        let old_act = match ctx
+            .tasks
+            .sigaction(ctx.thread_group, signo, None, ctx.thread)
+        {
+            Ok(old) => old,
+            Err(err) => return err.into(),
+        };
+        if let Err(err) = ctx.write_sigaction(oldact_ptr, old_act) {
+            return err.into();
         }
-        return err.into();
+        prev_act = Some(old_act);
+    }
+
+    if new_act.is_some() {
+        let installed_old = match ctx
+            .tasks
+            .sigaction(ctx.thread_group, signo, new_act, ctx.thread)
+        {
+            Ok(old) => old,
+            Err(err) => return err.into(),
+        };
+        if let Some(prev) = prev_act
+            && installed_old != prev
+        {
+            let _ = ctx.write_sigaction(oldact_ptr, installed_old);
+        }
     }
 
     SyscallOutcome::Return(0)
