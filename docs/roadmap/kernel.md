@@ -1,7 +1,7 @@
 # Kernel Swath Roadmap for Handover
 
 Owns: `rvisor-kernel-table`, `rvisor-kernel-frames`, `rvisor-kernel-task`, `rvisor-kernel-mm`, `rvisor-kernel-fs`, `rvisor-kernel-sys`, `rvisor-warden`, `rvisor-warden-control`, `rvisor-warden-guestfs`, `rvisor-warden-snapshot`.
-Baseline `origin/main` at handover: `12ef452`.
+Baseline `origin/main` at handover: `12ef452`. Second lead started at `2a9273a`; this file is kept current by it.
 
 ---
 
@@ -18,110 +18,73 @@ Baseline `origin/main` at handover: `12ef452`.
 - **S8 (`rvisor-warden-guestfs`, PR #143):** `/run/rvisor` attribute files (`job_id`, `tier`, `deadline`, `events`, `notify`, `ready`) over F1 `AttrFileStore`. Proved by `cargo test -p rvisor-warden-guestfs` (all pass, 0 failed).
 - **R8 + Live M3 Warden (`rvisor-warden`, PR #163, #187):** `--control-socket`/`--blob-dir`/`--exit-journal` + `--run <elf>` CLI, Gate G1 **PASSED on arm64 Linux `PtracePlatform`** (CI run `46275590769` at `278e32c`: `cargo test --workspace` runs `acceptance_r8` 2/2 and `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` runs 2/2), live x86-64 `PlatformBackend::{Auto, Ptrace, Kvm, SeccompTrap}`, 2 MiB `ExtentPool` slabs, live STW `Full`/`Delta` snapshot + lazy/`BlobProfile`/`Clone` restore over `LocalDirStore`, `FamilyArenaStore`, and `PagerClientBlobStore`. Proved by `cargo test -p rvisor-warden` (18 passed, 1 ignored manual bench on x86-64; note `acceptance_r8` is `aarch64`-only on `main` until PR #217 merges) and `cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` (`crates/rvisor-warden/BENCHMARKS.md`).
 - **S1 + S4 + S5 + S9 (`rvisor-warden-snapshot`, PR #187):** Full/Delta STW snapshot engine, persistent CoW `ExtentTree` (Issue #100 parent-independent GC: `parent_manifest` inline outside `IndexEnvelope::refs`), distinct `RVWT`/`RVWP` magics, `BlobProfile` + contiguous `WarmPageCache` batching, `RestoreMode::{Resume, Clone}`, `SchemaRegistry`, `PassScheduler`. Proved by `cargo test -p rvisor-warden-snapshot` (13 passed on `main`; 18 in PR #237) and `cargo bench -p rvisor-warden-snapshot --bench snapshot_delta_bench` (`crates/rvisor-warden-snapshot/BENCHMARKS.md`).
+- **M2 `rvisor-kernel-fs` complete (PR #215, merged):** `ExtentFs` (F2), `ProcFs` + `SysFs` (W2), `CgroupFs` (W5). Proved by `cargo test -p rvisor-kernel-fs`.
+- **x86-64 Gate G1 through the warden (PR #217, merged):** `SeccompTrapPlatform` default on x86-64, `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`. Proved by `cargo test -p rvisor-warden --test acceptance_r8` (4 passed) and `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` (2 passed), both re-run at `d5c963a` on the x86-64 WSL2 host. `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` fills all four runtime rows (numbers on issue 172).
+- **arm64 `SeccompTrapPlatform` (platform PR #77, merged):** not yet wired into the warden's arm64 default (still `PtracePlatform`).
 - **Docs (`docs/swaths/kernel.md`, PR #220):** Up to date through `#187`.
 
 ---
 
 ## In flight
 
-- **PR #215 (`kernel-f2-w2-w5-fs`, head `c0ec7f4`, worktree `kernel-f2-w2-w5-fs`, clean & pushed):**
-  - Completes M2 `rvisor-kernel-fs`: `ExtentFs` (F2, image-local IDs, extent + metadata copy-up, whiteouts, F3 `FileContent` `mmap`/`SIGBUS`, eviction), `ProcFs` + `SysFs` (W2), `CgroupFs` (W5, wire-compatible with `rvisor-guest`), plus sticky `FileContentSlot::dirty` in `rvisor-kernel-mm`.
-  - Builds & passes locally: `cargo test -p rvisor-kernel-fs` (65/65 debug & `--release`), `cargo test -p rvisor-kernel-mm` (39/39), 20/20 `--release` repeats of `audit_residual_cold_lookup_vs_unlink_rename_no_resurrection_or_leak`, `cargo xtask check` (exit 0).
-  - Review: independent auditor verified all 20 findings fixed -> **`VERDICT: PASS`** on `c0ec7f4`.
-  - Left: wait for `CI/Linux (arm64)` & `CI/Linux (x86_64)` on `c0ec7f4` (in progress at handover) and squash-merge. Zero unanswered review findings.
-- **PR #217 (`platform-x86-gate-g1-warden`, head `8f1ad8a`, authored by `platform-x86`):**
-  - Wires x86-64 Gate G1 (`acceptance_r8` + `acceptance_i1`), multi-platform `linux_x86_64_ptrace` (`PtracePlatform`, `SeccompTrapPlatform`, `KvmPlatform`), `SeccompTrapPlatform` as Linux `x86_64` default (`RVISOR_PLATFORM=auto|systrap|kvm|ptrace`), `fixtures/spinloop_raw_sigaction.rs`, `xtask`, and CI.
-  - Author-verified locally after merging `#187` (`live_snapshot_restore` 3/3, `rvisor-warden` 19/19, `acceptance_i1` 2/2, `linux_x86_64_ptrace` 12/12, `cargo xtask check` exit 0; not independently re-run locally by kernel lead on `8f1ad8a`).
-  - Review: both `devex` (`+1 / APPROVED`) and `kernel` (**APPROVED**) signed off.
-  - Left: wait for `CI/Linux (arm64)` & `CI/Linux (x86_64)` on `8f1ad8a` (in progress at handover), merge, and post final verified x86-64 per-platform Gate G1 matrix on Issue `#172`.
-- **PR #237 (`kernel-snapshot-hardening`, head `14b1eb7`, worktree `kernel-snapshot-hardening`, clean & pushed):**
-  - Post-merge hardening of `rvisor-warden-snapshot` (O(resident) STW capture via 3 read-only `MmManager` queries, lazy restore without `tree.collect_all()`, RAII dirty rollback on aborted `FrozenSnapshot`, cross-sandbox `fork_in_memory` `MAP_SHARED` isolation, `LazyBackedRange` invalidation, `ExtentTree` `MAX_TREE_DEPTH=16`/cycle/height/overflow bounds + interval-map `normalize_updates`, `blob_cap`/`read_blob_slices`/`ChainedTableUpgrade`/`BlobProfile`/`ExposureTracker` bounds, refreshed `BENCHMARKS.md`), `FS_ONLY` check in `rvisor-warden/src/snapshot.rs`, `pool.rs`/`space.rs` unit tests, `TaskTables::sigaltstack` Linux boundary/`SS_ONSTACK` fix (Low #3 from `#167`), and deterministic fix for `rvisor-kernel-task`'s `regression_futex_unqueue_vs_concurrent_requeue_stress` CI flake.
-  - Builds & passes locally: `cargo test -p rvisor-kernel-frames -p rvisor-kernel-task -p rvisor-kernel-mm -p rvisor-kernel-sys -p rvisor-warden-snapshot -p rvisor-warden` (168 passed, 0 failed, 1 ignored manual bench), `cargo test --release -p rvisor-warden-snapshot` (18/18), 10/10 futex stress, `cargo xtask check` (exit 0).
-  - Left: **needs a fresh independent non-author audit** (prior auditor was cut off mid-review at stop), green `CI/Linux (arm64)` & `CI/Linux (x86_64)` (in progress at handover), and a clean merge of `crates/rvisor-kernel-mm/src/file_mm.rs` after PR #215 merges.
-- **PR #233 (`storage-runsc-ckpt-bench`, head `0c1b696`, authored by `storage`):**
-  - Adds unprivileged `unshare -Urm` `runsc` 16 MiB checkpoint/restore comparator cells in `crates/rvisor-warden/tests/snapshot_runsc_bench.rs` and `crates/rvisor-warden/BENCHMARKS.md`. CI green on `0c1b696`.
-  - Unanswered kernel-lead review findings (2 blocking, posted on `#233`):
-    1. Add explicit timeout guards on every `unshare`/`runsc` subprocess and pipe read (`probe_unshare_urm`, `UNSHARE_SH_DRIVER`, `runsc wait`, foreground `runsc restore`, `Drop` `delete -force`).
-    2. Fix `UnshareRunscSession::drop` deadlock on stalled/poisoned sessions and orphaned `runsc-sandbox`/`runsc-gofer` daemons via a `poisoned` flag + fresh timeout-bounded `unshare -Urm -- runsc --root=... delete -force <cid>`.
-    3. Minor: RAII stop+join guard on watcher thread, compute `r13` deadline before `"P1\n"`, re-measure `BENCHMARKS.md` after edits.
-- **Worktree `kernel-m2-sys-vfs-proc` (branch `kernel-m2-sys-vfs-proc`, head `d5581d0`):** Clean, zero commits ahead of `origin/main` (`12ef452`), zero uncommitted edits (worker stopped before editing). Reset to `origin/main` before starting Step 5 below.
-- **Worktree `lead-kernel` (branch `lead-kernel`, head `d5581d0`):** Clean, zero local commits ahead of `origin/main`.
-- **WIP summary:** Zero dirty or unpushed worktrees existed in the kernel swath at stop time.
+Kept current by the second kernel lead. Each line: PR, branch (same-name worktree beside this one), state.
+
+- **Not started**: exec-side conformance causes (`execveat`, `#!`, wait flags, `CLONE_SETTLS` EPERM, mmap flags, `RLIMIT_DATA`).
+- **PR #299** `kernel-warden-vfs`: per-sandbox VFS (`crates/rvisor-warden/src/fs_mount.rs`): `RootSource::{Empty, HostDir, Image(Arc<dyn ExtentImageSource>)}` root seam (issue 221), `/dev` `/proc` `/sys` `/sys/fs/cgroup` `/tmp` `/run/rvisor`, console stdio, `--platform`. Merged with main after #312 (`946cbfb`); not yet reviewed. Costs +1.6 to +2.1 ms start-up and ~+3 MiB host PSS (same-session alternated runs on a loaded host).
+- **PR #344** `kernel-table-lazy-alloc` (contract #343 merged; review CHANGES REQUESTED: gate the skip on a sealed marker, not safe `Plain`): lazy zero-fill of new table chunks, VFS table memory 1848 -> 1216 KiB per sandbox, start-up unchanged (`cargo bench -p rvisor-kernel-table --bench table_setup`).
+- **PR #332** `kernel-mm-fault-followup`: committed capture-cost measurement settling fault-around 16/512 against eager; discard of zero-folded pages after capture. Fix (anonymous-private pages only) verified by re-review; branch conflicts with main after #237 and must be rebased.
+- **PR #307** `[contract]` arm64 `sigaltstack` boundary in `rvisor-kernel-arch`; orchestrator merges.
+- **PR #265** (network swath) attaches `NetSubsystem`, `/proc/net` and the switch NIC to the warden; being rebased onto #299 so only one VFS builder exists. Kernel reviews and merges it, then network PR 334.
+- **PR #376** `kernel-conform-fs`: FIFOs/`mknodat`, SIGPIPE on partial writes, pipe `ESPIPE`, directory/unlink errnos, `statx` mount root, `RENAME_EXCHANGE` (not on ExtentFs). CI green, not yet reviewed.
+- **PR #378** `kernel-tmpfs-content`: TmpFs files backed by `FileContent` (`MAP_SHARED`, SIGBUS, truncate invalidation). Not yet reviewed.
+- **Branch `kernel-conform-proc`** (`dc276f3`, WIP, no PR): `capget`/`capset`, CPU-time clocks and rusage, `/proc` statm/fdinfo/fd links. Left: itimers/`alarm`, pipe reopen via `/proc/self/fd`, tests after the #312 merge, runtime-scoreboard cost of the CPU-time accounting.
+- **PR #313** `kernel-lead-2`: this roadmap + native arm64 benchmark records.
+
+Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`), #254 (arm64 warden defaults to `SeccompTrapPlatform`), #280 (anonymous fault-around: page fault ~26 -> ~4 us/page on systrap), #283 (deterministic teardown accounting), #294 (F5 dynamic ELF loader + vDSO stand-in), #237 (snapshot hardening, issue 302 fix), #290 (futex, signals, identity, system queries), #281 (file/VFS syscalls), #233 (storage's runsc checkpoint/restore cells), #312 (M2 process model: clone/fork/vfork/execve/wait4/waitid, one host thread + vCPU per task; live snapshot refuses multi-task sandboxes until M3).
 
 ---
 
 ## Next steps, in order
 
-1. **Merge PR #215 (`kernel-f2-w2-w5-fs`) and PR #217 (`platform-x86-gate-g1-warden`) and capture x86-64 3-column runtime baseline**
-   - Crates/files: PR #215 (`rvisor-kernel-fs`, `rvisor-kernel-mm`); PR #217 (`rvisor-warden`, `rvisor-kernel-sys`, `rvisor-conformance`, `xtask`, `fixtures`, `.github/workflows/ci.yml`); Issue `#172`.
-   - Done when: Both PRs are merged after CI turns green; `cargo test -p rvisor-warden --test acceptance_r8` exits 0 (`4 passed`); `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` exits 0 (`2 passed`); `cargo build --release --bin rvisor-warden && timeout 180 cargo xtask bench runtime --warden-bin target/release/rvisor-warden` exits 0 with all 4 rows (`Start-up`, `Syscall`, `Page fault`, `Host PSS`) measured in the `rvisor` column; verified x86-64 Gate G1 matrix posted on Issue `#172`.
-   - Depends on: CI completion on PR #215 (`c0ec7f4`) and PR #217 (`8f1ad8a`).
-   - Size: **small**.
+Ordered by what gets a real guest workload measured against `runsc` soonest.
 
-2. **Audit & merge PR #237 (`kernel-snapshot-hardening`) and re-review/merge PR #233 (`storage-runsc-ckpt-bench`)**
-   - Crates/files: PR #237 (`rvisor-warden-snapshot`, `rvisor-warden/src/snapshot.rs`, `rvisor-kernel-mm/src/{space,file_mm}.rs`, `rvisor-kernel-frames/src/pool.rs`, `rvisor-kernel-task`); PR #233 (`rvisor-warden/tests/snapshot_runsc_bench.rs`, `rvisor-warden/BENCHMARKS.md`).
-   - Done when: Fresh non-author audit gives `VERDICT: PASS` on PR #237 + clean merge with PR #215's `file_mm.rs` + green CI + merged (`cargo test -p rvisor-warden-snapshot` -> `18 passed`); PR #233's 2 blocking timeout/`Drop` findings are fixed, re-audited `VERDICT: PASS`, green CI, and merged (`cargo test --release -p rvisor-warden --test snapshot_runsc_bench -- --ignored --nocapture --test-threads=1` -> `1 passed`).
-   - Depends on: Step 1 (for `file_mm.rs` merge order); `storage` lead pushing PR #233 fixes.
-   - Size: **small**.
+1. **Land the rest of the M2 stack: #299, then network's #265 and storage's #273 on top of it.**
+   - Done when: on `main`, `cargo test -p rvisor-warden --test m2_busybox_acceptance` passes (busybox `sh -c 'sleep 1; echo ok'` prints `ok`, zero live frames), `cargo test -p rvisor-warden --test m2_rootfs_boot` passes, and `cargo test -p rvisor-kernel-sys --test linux_x86_64_dynamic_elf` runs the glibc dynamic hello un-ignored.
+   - Size: small (merge work and CI time; CI queue depth is the constraint, issue 314).
 
-3. **Add `--platform=auto|systrap|kvm|ptrace` CLI flag and fix `live_snapshot_restore` Phase-2 teardown race in `rvisor-warden`**
-   - Crates/files: `crates/rvisor-warden/src/{cli.rs,direct.rs,control.rs,runtime.rs,snapshot.rs}`, `crates/rvisor-warden/tests/{warden_cli_and_control.rs,live_snapshot_restore.rs}`.
-   - Done when: `cargo test -p rvisor-warden` exits 0 (including CLI tests for `--platform={auto,systrap,kvm,ptrace}` in both `--run` and `--control-socket` modes) AND `for i in $(seq 1 10); do cargo test -p rvisor-warden --test live_snapshot_restore || exit 1; done` exits 0 (`30/30 passed`) with `warden-vcpu-0` synchronizing against in-flight Phase-2 `FrozenSnapshot` holds before sampling `live_frames_after_teardown`.
-   - Depends on: Step 1 (PR #217 merged).
-   - Size: **small**.
+2. **gVisor conformance tier 0 -> 1 -> 2 in three columns (issue 6).**
+   - Measured on a local integration of #312 + #299 + #281 (tree `e23b19c`, x86-64 WSL2, systrap), harness as is: tier 0 native 200/201, runsc 200/201, rvisor 69/105 subtests (4/9 binaries); tier 1 native 373/410, runsc 400/410, rvisor 90/416 (0/11). Per case with the runner's guest-environment bugs worked around (issue 371, devex): rvisor passes 138 of 201 native-passing tier-0 cases and 300 of 521 tier-1 cases. Kernel causes, largest first: FIFOs/`mknodat` (49), TmpFs not `FileContent`-backed (45), `execveat` (19), `capget` (14 + 22 root-only), `/proc/<pid>/fd` links + `fdinfo` (14), `#!` scripts (11), CPU-time clocks (9), `statx` mount root (8), wait flags (8), `RENAME_EXCHANGE` (6), then small ones. Fix agents: `kernel-conform-fs`, `kernel-conform-proc`, `kernel-tmpfs-content`; exec-side causes (`execveat`, `#!`, `CLONE_SETTLS` non-canonical EPERM, wait flags, mmap flags, `RLIMIT_DATA`) follow #312.
+   - Crates/files: one file per missing syscall under `crates/rvisor-kernel-sys/src/sys/`; record pass matrices in `crates/rvisor-conformance` per its README.
+   - Done when: `cargo build --release --bin rvisor-warden && timeout 900 cargo xtask conform run --preset g1-adjacent --compare-runners native,runsc,rvisor --warden-bin target/release/rvisor-warden` reports a pass rate per column, then `--preset vfs-proc`, then `--preset threads-readiness-pty`. Fan out one agent per failing test binary.
+   - Size: medium per tier.
 
-4. **Benchmark and implement eager sparse anonymous `mmap` installation in `rvisor-kernel-mm` (Issue #200)**
-   - Crates/files: `crates/rvisor-kernel-mm/src/space.rs`, `crates/rvisor-kernel-mm/BENCHMARKS.md`, `crates/rvisor-warden/BENCHMARKS.md`.
-   - Done when: `cargo test -p rvisor-kernel-mm -p rvisor-warden` exits 0, `cargo xtask check` exits 0, and `timeout 180 cargo xtask bench runtime --warden-bin target/release/rvisor-warden` records `rvisor` (`SeccompTrapPlatform`) anonymous 4 KiB page-fault latency dropping toward `~2 µs/page` (matching `platform-x86`'s `1.979 µs/page` measurement in `#200`) while untouched `mmap` pages remain uncommitted in sparse `memfd` (`Host PSS` unchanged).
-   - Depends on: Step 1 (PR #217 merged).
-   - Size: **small**.
+3. **Real-workload rows in the end-to-end scoreboard (with devex).** Busybox shell start-up (`sh -c true`), a fork+exec loop, a file-heavy loop (`tar` of a tree in `/tmp`), and a dynamic glibc binary, each native | runsc | rvisor in one run. Needs a `[to:devex]` issue for the `rvisor-bench` rows; the kernel side supplies the fixtures (`cargo xtask busybox`).
+   - Done when: `cargo xtask bench runtime --warden-bin target/release/rvisor-warden` prints those rows in three columns.
 
-5. **Implement M2 Wave 1 syscalls in `rvisor-kernel-sys` (VFS, file I/O, file-backed `mmap`, `madvise`, `futex`, signals, system/process queries)**
-   - Crates/files: `crates/rvisor-kernel-sys/src/sys/*.rs` (Rule 6: one file per syscall — `pipe2`/`pipe`, `dup`/`dup2`/`dup3`, `lseek`, `pread64`/`pwrite64`, `readv`, `fstat`/`newfstatat`/`stat`/`lstat`/`statx` with exact 128 B arm64 & 144 B x86-64 `struct stat`, `getdents64`, `getcwd`/`chdir`/`fchdir`, `mkdirat`/`unlinkat`/`renameat2`/`symlinkat`/`readlinkat`/`linkat` + x86-64 legacy wrappers, `fchmodat`/`ftruncate`/`umask`/`faccessat`, `eventfd2`, file-backed `mmap` in `mmap.rs`, `madvise`, `futex`, `set_robust_list`/`get_robust_list`, `tkill`/`tgkill`/`kill`, `rt_sigpending`/`rt_sigsuspend`, `sched_yield`, `getrandom`, `uname`, `prlimit64`, `prctl`, `getpgid`/`setpgid`/`getsid`/`setsid`), `crates/rvisor-kernel-sys/tests/m2_vfs_futex_syscalls.rs` (plus `MmManager::madvise_dontneed` in `rvisor-kernel-mm/src/space.rs` if needed).
-   - Done when: `cargo test -p rvisor-kernel-sys` and `cargo xtask check` exit 0 with dual-arch (`Arm64` + `X86_64`) tests for every added syscall passing, AND `timeout 180 cargo xtask conform run --preset g1-adjacent --runners native,rvisor --warden-bin target/release/rvisor-warden` produces a reproducible Tier-0 pass matrix (Issue `#6`).
-   - Depends on: Step 1 (PR #217 for x86-64 warden; PR #183 already merged on `main`).
-   - Size: **large** (recommended split into 2 medium PRs: 5a VFS/file-I/O/file-`mmap`/`madvise`; 5b `futex`/robust-list/signals/`prlimit64`/`uname`/`getrandom`/`prctl`/pgid-sid).
+4. **Start-up cost of the VFS:** pack each table's columns into fewer host regions (23 regions per filesystem today, ~4.4 us each) in `rvisor-kernel-table`; persistence works per column region, so snapshot format is touched. Done when the runtime scoreboard's start-up row is back within ~0.5 ms of the pre-VFS 3.5 ms, measured same-session.
 
-6. **Implement M2 F10/F7 process & thread lifecycle syscalls (`clone`, `fork`/`vfork`, `wait4`, static `execve`) and multi-vCPU task spawning in `rvisor-warden`**
-   - Crates/files: `crates/rvisor-kernel-sys/src/sys/{clone.rs,clone3.rs,fork.rs,vfork.rs,wait4.rs,execve.rs}`, `crates/rvisor-kernel-sys/src/runloop.rs`, `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden/tests/m2_busybox_acceptance.rs`.
-   - Done when: `cargo test -p rvisor-kernel-sys -p rvisor-warden` exits 0, including an end-to-end test booting static musl `busybox` running `sh -c 'sleep 1; echo ok'` through `rvisor-warden` exiting 0 with stdout `"ok\n"` and `live_frames_after_teardown == 0`.
-   - Depends on: Step 5.
-   - Size: **large**.
+5. **Image root and the M2 demo:** storage's `RvimExtentImageSource` plugs into `RootSource::Image` (issue 221); then F9 exec/PTY attach over the control socket (a `[contract]` PR in `rvisor-protocol` for `Exec`/`Pty` frames) and `bash -lc 'ls /; cat /etc/os-release'` from an ingested ubuntu-slim image, plus the 4 KiB-in-100-MiB copy-up check. Warden cold boot should also go through the execve path (dynamic init) and map the platform vDSO once issue 291 gives a safe installer.
 
-7. **Wire M2 VFS root (`ExtentFs` + `rvisor-image::ImageReader` adapter, `TmpFs`, `DevFs`, `ProcFs`, `SysFs`, `CgroupFs`, `/run/rvisor`) into `rvisor-warden`**
-   - Crates/files: `crates/rvisor-warden/Cargo.toml`, `crates/rvisor-warden/src/{fs_mount.rs,runtime.rs,image.rs}`, `crates/rvisor-warden/tests/m2_rootfs_boot.rs`.
-   - Done when: `cargo test -p rvisor-warden --test m2_rootfs_boot` exits 0 — booting a sandbox with an `rvisor-image`-backed `ExtentFs` root + `/proc`, `/sys`, `/sys/fs/cgroup`, `/dev`, `/tmp`, `/run/rvisor`, verifying guest reads of `/proc/self/stat`, `/sys/devices/system/cpu/online`, `/sys/fs/cgroup/memory.max`, `/run/rvisor/job_id`, and proving a 4 KiB write inside a 100 MiB base file copies up one extent.
-   - Depends on: Step 1 (PR #215 merged), Step 6; `rvisor-image` on `main` (optional zero-copy overlay PR #232).
-   - Size: **medium**.
+6. **Multi-thread guests on SeccompTrapPlatform (issue 298, platform swath):** one vCPU per address space runs at a time with no preemption, so a spinning thread starves its siblings. Needed before threaded workloads (Python, JVM) and conformance tier 2. Kernel side: `kill`/`tgkill` kick a running vCPU (in #312).
 
-8. **Implement M2 F5 dynamic ELF64 (`PT_INTERP` loader) and F9 exec/PTY attach over `rvisor-warden-control`**
-   - Crates/files: `crates/rvisor-kernel-sys/src/elf.rs`, `crates/rvisor-kernel-sys/src/sys/execve.rs`, `crates/rvisor-warden-control/src/*.rs`, `crates/rvisor-warden/src/control.rs` (plus a `[contract]` PR in `rvisor-protocol` for `Exec`/`Pty` control frames).
-   - Done when: `cargo test -p rvisor-kernel-sys -p rvisor-warden-control -p rvisor-warden` exits 0, including dynamic `PT_INTERP` ELF execution and running `bash -lc 'ls /; cat /etc/os-release'` interactively over a PTY inside an ingested `ubuntu-slim` rootfs (M2 demo).
-   - Depends on: Step 7; `[contract]` PR for exec/PTY wire frames.
-   - Size: **large**.
+7. **M3 snapshot of what M2 added:** VFS (root + tmpfs contents, open files, cwd), several processes and address spaces, `MAP_SHARED` anonymous memory across spaces, clean private file pages point-in-time (issue from #332's review). Live snapshot refuses these today rather than losing them.
 
-9. **Drive gVisor conformance tiers (`g1-adjacent` -> `vfs-proc` -> `threads-readiness-pty`) and 3-column `rvisor-bench` (W3/W4, Issue #6)**
-   - Crates/files: `crates/rvisor-kernel-sys/src/sys/*.rs` (one file per missing syscall), `crates/rvisor-warden/BENCHMARKS.md`.
-   - Done when: `timeout 300 cargo xtask conform run --preset g1-adjacent --runners native,runsc,rvisor --warden-bin target/release/rvisor-warden` (then `--preset vfs-proc`, `--preset threads-readiness-pty`) exits 0 and 3-column pass rates are recorded alongside `native` and `runsc`.
-   - Depends on: Steps 5–8.
-   - Size: **medium** per tier (parallelizable one syscall per file).
-
-10. **Wire M3 S6/S8/S9 control-socket snapshot/restore/clone, `/run/rvisor` knobs, background passes, and X1/X2/X3 audits**
+8. **Wire M3 S6/S8/S9 control-socket snapshot/restore/clone, `/run/rvisor` knobs, background passes, and X1/X2/X3 audits**
     - Crates/files: `crates/rvisor-warden/src/{control.rs,runtime.rs,snapshot.rs}`, `crates/rvisor-warden-control/src/*.rs`, `crates/rvisor-warden-guestfs/src/*.rs`, `crates/rvisor-warden-snapshot/src/{schema.rs,capture.rs,restore.rs}`.
     - Done when: `cargo test -p rvisor-warden -p rvisor-warden-snapshot -p rvisor-warden-guestfs` exits 0 covering `StartFromManifest` (`Resume`/`Clone`), live `Snapshot`, `PassScheduler` timed passes under exposure bound, `/run/rvisor/{events,snapshot,fork}` transaction files, per-table schema round-trips (X1), host-resource rebuild hooks (X2), and blocking-syscall restart record audits (X3); M3 demos 1–5 measured against `runsc` checkpoint/restore.
-    - Depends on: Steps 2, 8; `rvisor-protocol` snapshot/restore control messages (PR #117/#231).
+    - Depends on: steps 5, 7; `rvisor-protocol` snapshot/restore control messages (PR #117/#231).
     - Size: **large**.
 
-11. **M6 network + M7 fast-platform kernel seams (arm64 `SeccompTrapPlatform`, bulk-mapped warm restore, `rvisor-kernel-net` + clone reset, vDSO K5)**
+9. **M6 network + M7 fast-platform kernel seams (arm64 `SeccompTrapPlatform`, bulk-mapped warm restore, `rvisor-kernel-net` + clone reset, vDSO K5)**
     - Crates/files: `crates/rvisor-warden/src/{runtime.rs,snapshot.rs}`, `crates/rvisor-warden-snapshot/src/restore.rs`, `crates/rvisor-kernel-mm/src/{file_mm.rs,space.rs}`, `crates/rvisor-kernel-sys/src/elf.rs`.
-    - Done when: arm64 `SeccompTrapPlatform` is wired in `rvisor-warden`/`rvisor-kernel-sys` after PR #77 merges; `rvisor-warden` attaches `rvisor-kernel-net` (`RunLoopServices`) and resets established TCP + wakes parked `epoll_wait` on clone; bulk-mapping contiguous preloaded `WarmPageCache` extents cuts 16 MiB post-restore verify from `~90 ms` toward `runsc`'s `~37 ms`; vDSO time/clone-gen page (K5) wired once platform exports it.
-    - Depends on: Steps 8–10; `platform-arm64` PR #77; `network` T8/T9; `platform` K2/K5.
+    - Done when: arm64 `SeccompTrapPlatform` is the warden default (#254, done); `rvisor-warden` attaches `rvisor-kernel-net` (`RunLoopServices`) and resets established TCP + wakes parked `epoll_wait` on clone; bulk-mapping contiguous preloaded `WarmPageCache` extents cuts 16 MiB post-restore verify from `~90 ms` toward `runsc`'s `~37 ms`; vDSO time/clone-gen page (K5) wired once platform exports it.
+    - Depends on: steps 7–8; `platform-arm64` PR #77; `network` T8/T9; `platform` K2/K5.
     - Size: **large**.
 
-12. **M8 live warden blue-green upgrade (U1–U4), M4 pager pin-set / mapping-budget integration (P4–P5), and G1 Decision 2 task-model spike**
+10. **M8 live warden blue-green upgrade (U1–U4), M4 pager pin-set / mapping-budget integration (P4–P5), and G1 Decision 2 task-model spike**
     - Crates/files: `crates/rvisor-warden/src/{control.rs,runtime.rs,snapshot.rs}`, `crates/rvisor-warden-snapshot/src/{schema.rs,capture.rs,restore.rs}`, `crates/rvisor-kernel-task/benches/`.
     - Done when: Blue-green warden handover (memfd table/extent/FD transfer + strict single-commit rule + crash injection at every phase) and multi-version schema-upgrade corpus pass in `rvisor-warden`/`rvisor-warden-snapshot`; pager restart pin-set re-declaration passes under cache budget; task-model benchmark (host OS threads vs green threads at 1 / 64 / 10k parked guest threads) is committed in `crates/rvisor-kernel-task/BENCHMARKS.md`.
-    - Depends on: Steps 10–11; `storage` P2/P5; `control` U5–U7.
+    - Depends on: steps 8–9; `storage` P2/P5; `control` U5–U7.
     - Size: **large**.
 
 ---
@@ -133,7 +96,7 @@ Baseline `origin/main` at handover: `12ef452`.
 - **Extent range refcounts -> `RangeMapVec`:** Settled by `crates/rvisor-kernel-frames/BENCHMARKS.md` (`## Selection Decision`, `cargo bench -p rvisor-kernel-frames --bench range_refcount` on Linux 6.6.87: `32 B` unfragmented 16 MiB vs `17,184 B` `SparseChunked`; `4.5 ns` vs `747.2 ns` fork; `0.20 ns` residency check). Reopen if adversarial single-page fragmentation on multi-GiB extents shows linear-scan degradation.
 - **Platform dispatch -> object-safe `&dyn Platform` with opaque `SpaceId`/`VcpuId`:** Settled by `crates/rvisor-warden/BENCHMARKS.md` (`## Platform Dispatch Strategy (platform_dispatch)`, commit `bcaa39b`: `+0.797 ns/call` over generics, `1.594 ns` vs `0.797 ns`, negligible vs `µs`-scale traps, preserves Rule H1). Reopen only if ring-0 K2 moves into an inline syscall path where sub-nanosecond dispatch matters.
 - **Columnar tables + per-FS `ChainedHashTable` + per-table column padding:** Settled by `crates/rvisor-kernel-table/BENCHMARKS.md` (`## Authoritative Run (Linux 6.18.58, Commit e80c7cd)` -> `### Decisions Settled`, `cargo bench -p rvisor-kernel-table --bench spike1`: columnar beats `Arc<RwLock>` by `76.7×–181.9×` at 32T; pad lock & hot active-pin columns `FileDescription`/`Task` for `15.9×–23.7×` speedup, keep base-image `DentryPin`/`Inode` dense). Reopen on 64-thread multi-socket or 128-byte-cache-line bare-metal arm64 measurements (not yet verified on this host).
-- **Table dirty-page tracking -> `MAP_PRIVATE` base + `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` (`vec_len <= 512`) with `/proc/self/pagemap` fallback:** Settled by `crates/rvisor-kernel-table/BENCHMARKS.md` (`### Decisions Settled` at `e80c7cd`: zero fault-handler threads, `3.2–39.6 µs` atomic scan+re-arm for 16 MiB on Linux 6.18.58 x86-64). Reopen if arm64 Linux 6.10+ shows regressions in `UFFD_FEATURE_WP_ASYNC` or `PAGEMAP_SCAN` (not yet verified on native arm64 Linux).
+- **Table dirty-page tracking -> `MAP_PRIVATE` base + `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` (`vec_len <= 512`) with `/proc/self/pagemap` fallback:** Settled by `crates/rvisor-kernel-table/BENCHMARKS.md` (`### Decisions Settled` at `e80c7cd`: zero fault-handler threads, `3.2–39.6 µs` atomic scan+re-arm for 16 MiB on Linux 6.18.58 x86-64). Verified on native arm64 Linux 7.0 (issue 252). Reopen on a kernel regression.
 - **R6 signal locking -> Option B nested `LockLevel::ThreadGroupSignal (80) -> LockLevel::SignalHandlers (90)` + bitset fast path for standard signals `1..=31`:** Settled by `crates/rvisor-kernel-task/BENCHMARKS.md` (`### Decisions Settled` at `4cee072`: `2.34×–3.37×` faster on shared `CLONE_SIGHAND` at 4–16T, `14.5×` 16T disjoint speedup from bitset fast path, `0.39 ns` 16T lock-free `has_deliverable_signal`). Reopen if arm64 `SeqCst` / acquire-release fence measurements on bare-metal arm64 invert the ranking.
 - **R5 VMA lookup -> derived `SortedVec` (`VmaIndex`); F3 reverse map -> `SortedPrunedVec` (`ReverseMap`):** Settled by `crates/rvisor-kernel-mm/BENCHMARKS.md` (`## Selection Decision` for `vma_lookup` at `55b6689`: `3.42–8.78 ns` hot lookup, `1.4×–2.0×` faster & `~45%` smaller than `BTreeMap`; `## Selection Decision` for `rmap_lookup` on `9f2836b`: `2.32 ns` at `N=1`, `55.86 ns` at `N=1024`, `5.5×` faster than `UnsortedVec`, `~50%` smaller than `BTreePrunedMap`). Reopen if real workloads exceed `>4096` VMAs per address space or `>4096` mappers per file with heavy insert/remove churn.
 - **2 MiB `ExtentPool` slabs (`with_min_slab_pages(512)`) + contiguous `WarmPageCache` batching (`fetch_unit_pages = 64`):** Settled by `crates/rvisor-warden/BENCHMARKS.md` (`### Benchmark-Driven Decisions & Findings` at `7896fd3`: eliminates `EMFILE` & KVM memslot exhaustion — 8 FDs vs 4,096 for 16 MiB — and speeds up warm 16 MiB restore `1.63×` on `Ptrace` and `1.15×` on `KVM` / `1.34×` faster than cold lazy). Reopen if slab fragmentation wastes excessive host RSS on sub-2 MiB sandboxes.
@@ -144,6 +107,7 @@ Baseline `origin/main` at handover: `12ef452`.
 ### Open
 
 - **Task model (G1 Decision 2): host OS thread per guest thread vs green threads:** Currently interim 1 host thread per guest thread behind R4's narrow `WaitTable` interface. Settle with a benchmark in `crates/rvisor-kernel-task/benches/` measuring wake latency, quiescence cost per syscall, and RSS per parked thread at `1`, `64`, and `10,000` guest threads (and note K2 ring-0 arrangement `(b)` would force green threads by construction).
+- **Fault-around window vs eager install (issue 200, after #280):** 16/512 fault-around is settled against one page per fault (`cargo bench -p rvisor-kernel-mm --bench fault_path`, `crates/rvisor-kernel-mm/BENCHMARKS.md`). Against eager install of the whole mapping it is interim: the reviewer's run had eager faster (2.34 vs 2.89 us/page), and the case against eager (snapshot capture commits and hashes untouched memfd pages) is not yet a committed measurement. Settle with the follow-up's committed capture-cost pass plus `snapshot_runsc_bench` dirty-page count and post-snapshot RSS, same run.
 - **Post-restore warm bulk-mapping vs demand faulting (`SnapshotExtentBacking`):** `rvisor` (`KVM`) currently verifies a 16 MiB warm-restored guest in `90.84 ms` vs `runsc` `37.12 ms` (`PR #233`) because preloaded `WarmPageCache` pages still fault page-by-page. Settle by measuring bulk-installing contiguous preloaded extents into guest page tables in `snapshot_runsc_bench` (comparing `time to RESUMED` vs `full 16 MiB verify` and RSS).
 - **Pre-started warden pool vs fresh warden spawn on clone (M3 Decision 2):** Settle by comparing create-to-first-exec latency (`rvisor-bench runtime` + M3 demo 2) with fresh `rvisor-warden` processes vs a warm idle pool.
 - **Blob cap (`2/4/8/16 MiB`) & fetch unit (`64 KiB..1 MiB`) for memory vs files (M3 Decision 3 / M4):** Provisional `DEFAULT_BLOB_CAP = 8 MiB`, `fetch_unit = 256 KiB` (64 pages). Settle with dedupe ratio, upload throughput, host `vm.max_map_count`, and cold-fault latency at `256 MiB`, `4 GiB`, and `64 GiB` over real S3 + local NVMe (`Issue #229`).
@@ -192,12 +156,10 @@ Baseline `origin/main` at handover: `12ef452`.
 
 ### Hardware requests (Issue #229)
 
-Nothing requested yet; the next kernel lead should request these three targeted runs on a `[to:orchestrator]` hardware issue once ready (exact commands from a clean checkout of `main` or the named branch, zero credentials/hostnames):
+1. **Native arm64 Linux — done (issue 252, run at `7e57eda`, 4-vCPU Neoverse-V1, kernel 7.0):** `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` verified on arm64; `spike1` and `signal_lock` raw output in `crates/rvisor-kernel-table/BENCHMARKS.md` and `crates/rvisor-kernel-task/BENCHMARKS.md`. Still open: 128-byte cache lines and >4-core scaling.
 
-1. **Native arm64 Linux (4+ vCPUs, kernel `>= 6.10`, `userfaultfd` enabled, no KVM needed — available now per #229, ~10 min):**
-   - Purpose: Verify arm64 `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` (`vec_len <= 512`), 128-byte-cache-line/weak-memory Spike 1 table padding, and arm64 `SeqCst` Dekker signal-lock timings (`rvisor-kernel-table`, `rvisor-kernel-task`).
-   - Needs: Rust toolchain from `rust-toolchain.toml`.
-   - Commands: `cargo test --release -p rvisor-kernel-table --test persistence_s2`, `cargo bench -p rvisor-kernel-table --bench spike1`, `cargo bench -p rvisor-kernel-task --bench signal_lock`.
+Still to request:
+
 2. **Real NVMe Linux x86-64 machine + S3 bucket (4+ vCPUs — available now per #229, ~15 min):**
    - Purpose: Measure `rvisor-warden-snapshot` `LocalDirStore` real NVMe `fsync` pause/commit and `BlobProfile` `WAN_PRELOAD_MAX_GAP_BYTES` (`0` vs `64 KiB`) + `blob_cap` (`2/4/8/16 MiB`) + `fetch_unit` (`64 KiB..1 MiB`) over real S3 RTT (M3 Decision 3 / M4).
    - Needs: Rust toolchain + `S3_*` bucket env vars (once S3-backed `BlobStore` harness is added to `snapshot_delta_bench`).
