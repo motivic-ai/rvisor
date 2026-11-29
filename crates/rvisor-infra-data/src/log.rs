@@ -390,13 +390,13 @@ impl GroupCommitHandle {
     }
 
     fn push(&self, len: usize, encode: impl FnOnce(&mut Vec<u8>)) -> Result<u64, DataError> {
+        let me = std::thread::current().id();
         let mut q = lock(&self.pending);
         if let Some(ref err) = q.poisoned {
             return Err(poisoned_err(err));
         }
         q.bytes.reserve(len);
         encode(&mut q.bytes);
-        let me = std::thread::current().id();
         if q.last_writer != Some(me) {
             q.last_writer = Some(me);
             q.writers += 1;
