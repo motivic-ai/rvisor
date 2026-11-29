@@ -14,10 +14,14 @@
 //!   `/dev/dxg` is absent so CI on non-WSL2 hosts stays green.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
 use std::mem::{align_of, offset_of, size_of};
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,23 +30,25 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{ExtentRun, Prot};
 use rvisor_warden_gpu::abi::{AbiError, ClassId, DriverVersion, constants as nv_abi_const};
+#[cfg(target_os = "linux")]
 use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
 use rvisor_warden_gpu::dxg::{
     D3DDDI_ESCAPE_FLAG_DRIVER_KNOWN_ESCAPE, D3DDDI_ESCAPE_FLAG_HARDWARE_ACCESS,
     D3DKMT_ADAPTERS_MAX, D3DKMT_ENUMADAPTERS_FILTER_INCLUDE_COMPUTE_ONLY,
     D3DKMT_ENUMADAPTERS_FILTER_INCLUDE_DISPLAY_ONLY, D3DKMT_ESCAPE_DRIVERPRIVATE,
-    D3DKMT_ESCAPE_DRT_TEST, D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, D3dkmtAdapterInfo,
-    D3dkmtAdapterType, D3dkmtCloseAdapter, D3dkmtCreateDevice, D3dkmtDestroyDevice,
-    D3dkmtEnumAdapters3, D3dkmtEscape, D3dkmtHandle, D3dkmtIsFeatureEnabled,
-    D3dkmtOpenAdapterFromLuid, D3dkmtQueryAdapterInfo, D3dkmtQueryVideoMemoryInfo, DXG_DEVICE_PATH,
-    DXGK_FEATURE_HWSCH, DxgError, DxgProxy, DxgUpgradeState, ERRNO_EACCES, ERRNO_EOPNOTSUPP,
-    ERRNO_EOVERFLOW, KMTQAITYPE_ADAPTERTYPE, KMTQAITYPE_DRIVERVERSION, LX_CREATENATIVEFENCE,
-    LX_DXCLOSEADAPTER, LX_DXCREATEALLOCATION, LX_DXCREATECONTEXTVIRTUAL, LX_DXCREATEDEVICE,
-    LX_DXCREATEHWQUEUE, LX_DXCREATEPAGINGQUEUE, LX_DXCREATESYNCHRONIZATIONOBJECT,
-    LX_DXDESTROYDEVICE, LX_DXENUMADAPTERS3, LX_DXESCAPE, LX_DXLOCK2, LX_DXOPENADAPTERFROMLUID,
-    LX_DXQUERYADAPTERINFO, LX_DXQUERYVIDEOMEMORYINFO, LX_DXSUBMITCOMMANDTOHWQUEUE,
-    LX_ISFEATUREENABLED, MAX_DXG_NESTED_BYTES, WinLuid, probe_host_adapters,
+    D3DKMT_ESCAPE_DRT_TEST, D3dkmtAdapterInfo, D3dkmtAdapterType, D3dkmtCloseAdapter,
+    D3dkmtCreateDevice, D3dkmtDestroyDevice, D3dkmtEnumAdapters3, D3dkmtEscape, D3dkmtHandle,
+    D3dkmtIsFeatureEnabled, D3dkmtOpenAdapterFromLuid, D3dkmtQueryAdapterInfo,
+    D3dkmtQueryVideoMemoryInfo, DXG_DEVICE_PATH, DXGK_FEATURE_HWSCH, DxgError, DxgProxy,
+    DxgUpgradeState, ERRNO_EACCES, ERRNO_EOPNOTSUPP, ERRNO_EOVERFLOW, KMTQAITYPE_ADAPTERTYPE,
+    KMTQAITYPE_DRIVERVERSION, LX_CREATENATIVEFENCE, LX_DXCLOSEADAPTER, LX_DXCREATEALLOCATION,
+    LX_DXCREATECONTEXTVIRTUAL, LX_DXCREATEDEVICE, LX_DXCREATEHWQUEUE, LX_DXCREATEPAGINGQUEUE,
+    LX_DXCREATESYNCHRONIZATIONOBJECT, LX_DXDESTROYDEVICE, LX_DXENUMADAPTERS3, LX_DXESCAPE,
+    LX_DXLOCK2, LX_DXOPENADAPTERFROMLUID, LX_DXQUERYADAPTERINFO, LX_DXQUERYVIDEOMEMORYINFO,
+    LX_DXSUBMITCOMMANDTOHWQUEUE, LX_ISFEATUREENABLED, MAX_DXG_NESTED_BYTES, WinLuid,
 };
+#[cfg(target_os = "linux")]
+use rvisor_warden_gpu::dxg::{D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, probe_host_adapters};
 use rvisor_warden_gpu::nvidia::{
     GpuUuid, HostGpuConfig, IoctlCaller, MockNvidiaBroker, NV_ESC_CARD_INFO, NV_ESC_RM_ALLOC,
     NV_ESC_RM_CONTROL, NV_MAX_DEVICES, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,
@@ -55,23 +61,29 @@ use rvisor_warden_gpu::passthrough::{
     AtomicGuestMemory, BrokerFdId, BrokerTransport, CapabilityMask, GuestMemory, PassthroughError,
     TransientMapId, TransientMapping,
 };
+#[cfg(target_os = "linux")]
 use rvisor_warden_gpuio::WardenRole;
 
+#[cfg(target_os = "linux")]
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "linux")]
 static ARENA_SLOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a unique page-aligned fixed arena base VA per test so parallel tests
 /// in the same process never collide on `MAP_FIXED_NOREPLACE`.
+#[cfg(target_os = "linux")]
 fn next_test_arena_base() -> u64 {
     let slot = ARENA_SLOT_COUNTER.fetch_add(1, Ordering::Relaxed);
     0x0000_3600_0000_0000 + slot * 0x1000_0000 // 256 MiB stride
 }
 
 /// Fresh unique temporary directory cleaned up automatically on drop.
+#[cfg(target_os = "linux")]
 struct TempDir {
     path: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -88,6 +100,7 @@ impl TempDir {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
@@ -96,6 +109,7 @@ impl Drop for TempDir {
 
 /// Subprocess entrypoint executing the real `rvisor-warden-gpuio` broker CLI
 /// inside a separate OS process (distinct PID/TGID and address space).
+#[cfg(target_os = "linux")]
 #[test]
 fn subproc_gpuio_broker_helper() {
     let Ok(socket) = std::env::var("RVISOR_DXG_TEST_BROKER_SOCKET") else {
@@ -123,11 +137,13 @@ fn subproc_gpuio_broker_helper() {
 }
 
 /// RAII guard owning a real `rvisor-warden-gpuio` child process.
+#[cfg(target_os = "linux")]
 struct BrokerChild {
     child: Option<Child>,
     socket_path: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl BrokerChild {
     fn spawn(dir: &TempDir, arena_base: u64, arena_size: usize, allow_prefix: &str) -> Self {
         let socket_path = dir.join("gpuio.sock");
@@ -208,6 +224,7 @@ impl BrokerChild {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for BrokerChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -2529,6 +2546,7 @@ fn nvidia_proxy_wired_to_generated_driver_abi_versions() {
         .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn gpuio_broker_transport_end_to_end_control_and_upgrade_on_dev_null() {
     let dir = TempDir::new("gpuio-transport");
@@ -2577,12 +2595,14 @@ fn gpuio_broker_transport_end_to_end_control_and_upgrade_on_dev_null() {
 // 2. Live RTX 5090 `/dev/dxg` Hardware Tests (auto-skip if `/dev/dxg` absent)
 // ===========================================================================
 
+#[cfg(target_os = "linux")]
 fn has_live_dxg() -> bool {
     Path::new(DXG_DEVICE_PATH).exists()
 }
 
 /// Discovers all host `/dev/dxg` adapters via a live broker, returning
 /// `(primary_discrete_or_best_luid, optional_unassigned_other_luid, total_host_count)`.
+#[cfg(target_os = "linux")]
 fn discover_live_rtx_and_other_luid(
     transport: &GpuioBrokerTransport,
 ) -> (WinLuid, Option<WinLuid>, usize) {
@@ -2619,6 +2639,7 @@ fn discover_live_rtx_and_other_luid(
 
 /// Test 1: Live RTX 5090 enumeration, multi-adapter LUID isolation, adapter/VRAM
 /// queries, feature query, and device create/destroy lifecycle.
+#[cfg(target_os = "linux")]
 #[test]
 fn live_rtx5090_dxg_enumeration_luid_isolation_and_lifecycle() {
     if !has_live_dxg() {
@@ -2869,6 +2890,7 @@ fn live_rtx5090_dxg_enumeration_luid_isolation_and_lifecycle() {
 /// `d3dkmt_queryadapterinfo` pointer, size, and handle bytes while executing
 /// 400 live `/dev/dxg` ioctls through `DxgProxy` + real `rvisor-warden-gpuio`
 /// broker -> 0 panics, 0 broker-VA leaks, 0 crashes.
+#[cfg(target_os = "linux")]
 #[test]
 fn live_rtx5090_dxg_toctou_concurrent_mutator_assault() {
     if !has_live_dxg() {
@@ -3036,6 +3058,7 @@ fn live_rtx5090_dxg_toctou_concurrent_mutator_assault() {
 /// Test 3: Live RTX 5090 zero-downtime warden upgrade
 /// (`AttachStandby` -> `CommitActive` -> `Detach`) preserving the exact live
 /// `/dev/dxg` descriptor and RTX 5090 adapter handle across wardens!
+#[cfg(target_os = "linux")]
 #[test]
 fn live_rtx5090_dxg_zero_downtime_warden_upgrade() {
     if !has_live_dxg() {
@@ -3190,6 +3213,7 @@ fn live_rtx5090_dxg_zero_downtime_warden_upgrade() {
 
 /// Test 4: Explicit `EOPNOTSUPP` fail-closed rejection of `current->mm`-binding
 /// compute/mapping ioctls against a live `/dev/dxg` broker.
+#[cfg(target_os = "linux")]
 #[test]
 fn live_rtx5090_dxg_mm_bound_compute_ioctls_rejected_eopnotsupp() {
     if !has_live_dxg() {

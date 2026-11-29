@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! End-to-end live RTX 5090 `/dev/dxg` proxy benchmark (`#![forbid(unsafe_code)]`).
 //!
 //! Measures full end-to-end latency through:
@@ -180,7 +178,7 @@ fn median_f64(mut vals: Vec<f64>) -> f64 {
     vals[vals.len() / 2]
 }
 
-fn main() {
+pub(crate) fn run() {
     if std::env::args().nth(1).as_deref() == Some("--broker-child") {
         let code = rvisor_warden_gpuio::run_broker_cli(std::env::args().skip(2));
         std::process::exit(code);

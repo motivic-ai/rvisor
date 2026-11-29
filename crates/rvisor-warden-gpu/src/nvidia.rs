@@ -761,7 +761,7 @@ impl SnapshotGate {
     ///
     /// Passing `locks_acquired == false` returns [`NvidiaError::GateArmedBeforeLocks`].
     /// If the gate is already [`GateState::Fenced`], fencing is sticky and this
-    /// returns [`NvidiaError::Passthrough(PassthroughError::Fenced)`].
+    /// returns `NvidiaError::Passthrough(PassthroughError::Fenced)`.
     pub fn arm_after_locks(&self, locks_acquired: bool) -> Result<(), NvidiaError> {
         if !locks_acquired {
             return Err(NvidiaError::GateArmedBeforeLocks);

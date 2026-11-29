@@ -513,7 +513,7 @@ fn bench_broker_query_vram(
     compute_stats(samples, t_all.elapsed().as_secs_f64())
 }
 
-fn main() {
+pub(crate) fn run() {
     if std::env::args().nth(1).as_deref() == Some("--broker-child") {
         let code = rvisor_warden_gpuio::run_broker_cli(std::env::args().skip(2));
         std::process::exit(code);
