@@ -1,7 +1,7 @@
 # Kernel Swath Roadmap for Handover
 
 Owns: `rvisor-kernel-table`, `rvisor-kernel-frames`, `rvisor-kernel-task`, `rvisor-kernel-mm`, `rvisor-kernel-fs`, `rvisor-kernel-sys`, `rvisor-warden`, `rvisor-warden-control`, `rvisor-warden-guestfs`, `rvisor-warden-snapshot`.
-Baseline `origin/main` at handover: `12ef452`. Second lead started at `2a9273a`; this file is kept current by it.
+Baseline `origin/main` at the first handover: `12ef452`. The second lead started at `2a9273a`, the third at `0b90c11` (19:50Z on 2026-11-29); this file is kept current by the lead.
 
 ---
 
@@ -27,20 +27,39 @@ Baseline `origin/main` at handover: `12ef452`. Second lead started at `2a9273a`;
 
 ## In flight
 
-Kept current by the second kernel lead. Each line: PR, branch (same-name worktree beside this one), state.
+Kept current by the third kernel lead (started 19:50Z on 2026-11-29). Each line: PR or branch (a same-name worktree sits beside the lead's), state, next action. The project target is issue 356: `rvisor shell`, an interactive shell in a stock Ubuntu image.
 
-- **Not started**: exec-side conformance causes (`execveat`, `#!`, wait flags, `CLONE_SETTLS` EPERM, mmap flags, `RLIMIT_DATA`).
-- **PR #299** `kernel-warden-vfs`: per-sandbox VFS (`crates/rvisor-warden/src/fs_mount.rs`): `RootSource::{Empty, HostDir, Image(Arc<dyn ExtentImageSource>)}` root seam (issue 221), `/dev` `/proc` `/sys` `/sys/fs/cgroup` `/tmp` `/run/rvisor`, console stdio, `--platform`. Merged with main after #312 (`946cbfb`); not yet reviewed. Costs +1.6 to +2.1 ms start-up and ~+3 MiB host PSS (same-session alternated runs on a loaded host).
-- **PR #344** `kernel-table-lazy-alloc` (contract #343 merged; review CHANGES REQUESTED: gate the skip on a sealed marker, not safe `Plain`): lazy zero-fill of new table chunks, VFS table memory 1848 -> 1216 KiB per sandbox, start-up unchanged (`cargo bench -p rvisor-kernel-table --bench table_setup`).
-- **PR #332** `kernel-mm-fault-followup`: committed capture-cost measurement settling fault-around 16/512 against eager; discard of zero-folded pages after capture. Fix (anonymous-private pages only) verified by re-review; branch conflicts with main after #237 and must be rebased.
-- **PR #307** `[contract]` arm64 `sigaltstack` boundary in `rvisor-kernel-arch`; orchestrator merges.
-- **PR #265** (network swath) attaches `NetSubsystem`, `/proc/net` and the switch NIC to the warden; being rebased onto #299 so only one VFS builder exists. Kernel reviews and merges it, then network PR 334.
-- **PR #376** `kernel-conform-fs`: FIFOs/`mknodat`, SIGPIPE on partial writes, pipe `ESPIPE`, directory/unlink errnos, `statx` mount root, `RENAME_EXCHANGE` (not on ExtentFs). CI green, not yet reviewed.
-- **PR #378** `kernel-tmpfs-content`: TmpFs files backed by `FileContent` (`MAP_SHARED`, SIGBUS, truncate invalidation). Not yet reviewed.
-- **Branch `kernel-conform-proc`** (`dc276f3`, WIP, no PR): `capget`/`capset`, CPU-time clocks and rusage, `/proc` statm/fdinfo/fd links. Left: itimers/`alarm`, pipe reopen via `/proc/self/fd`, tests after the #312 merge, runtime-scoreboard cost of the CPU-time accounting.
-- **PR #313** `kernel-lead-2`: this roadmap + native arm64 benchmark records.
+Towards `rvisor shell`:
 
-Merged this stretch: #215, #217 (step 1), #236 (storage's `--snapshot-roundtrip`), #254 (arm64 warden defaults to `SeccompTrapPlatform`), #280 (anonymous fault-around: page fault ~26 -> ~4 us/page on systrap), #283 (deterministic teardown accounting), #294 (F5 dynamic ELF loader + vDSO stand-in), #237 (snapshot hardening, issue 302 fix), #290 (futex, signals, identity, system queries), #281 (file/VFS syscalls), #233 (storage's runsc checkpoint/restore cells), #312 (M2 process model: clone/fork/vfork/execve/wait4/waitid, one host thread + vCPU per task; live snapshot refuses multi-task sandboxes until M3).
+- **PR #299** `kernel-warden-vfs`: per-sandbox VFS (`crates/rvisor-warden/src/fs_mount.rs`), `RootSource::{Empty, HostDir, Image}`, standard mounts, console stdio, `--platform`. Reviewed twice; the three blockers (snapshot refusal on every path, fd-set and non-empty-root holes in the guard, guest fd 2 off the worker's stderr) are fixed at `e8bce35`; verdict MERGE. Merged with main at `2d856e8`; merges when that CI run is green. Its start-up and PSS numbers are interim (not in a `BENCHMARKS.md`).
+- **Branch `kernel-ubuntu-userland`** (stacked on #299, no PR yet): stock `ubuntu:24.04` userland, non-interactive. Dynamic executables boot from the sandbox root (`e8d6a8e`); a syscall trace env var; procfs, devfs, statfs, `copy_file_range` work in progress. Done when a committed test runs a script of ordinary shell use from the Ubuntu root with the same output as native. Also owns what #299's review left: `/proc/self` for forked children, `/dev/stdin|stdout|stderr|fd`, host-directory population cost and ownership.
+- **Branch `kernel-console-tty`** (stacked on #299, no PR yet): `rvisor-warden --tty`: guest pty as the console, init as session leader with a controlling terminal, master pumped to the warden's stdin and stdout (pipes or a terminal), job control. Shape agreed with control on issue 391: the terminal bit is `ColdBootSpec::tty` in control-socket mode (control adds the field to `rvisor-blob`), the size arrives as `WardenControlMessage::ConsoleResize` (control's `[contract]` PR), no host pty in the worker.
+- **Storage PR #273** (image root through `RootSource::Image`) and **network PR #265** (`NetSubsystem`, `/proc/net`, switch NIC) are stacked on #299; kernel reviews and merges them after it.
+
+Conformance (next step 2):
+
+- **PR #376** `kernel-conform-fs`: FIFOs/`mknodat`, SIGPIPE on partial writes, pipe `ESPIPE`, directory errnos, `statx` mount root, `RENAME_EXCHANGE` (not on ExtentFs). Reviewed: MERGE. Merged with main after #279 (`7e8173c`); merges when CI is green. Follow-up from its review, taken by `kernel-conform-proc`: `PipeStore::open_end` can count an end on a pipe that is being destroyed.
+- **PR #378** `kernel-tmpfs-content`: TmpFs files backed by `FileContent` on first `mmap` (`MAP_SHARED`, SIGBUS, truncate invalidation). Reviewed: MERGE AFTER FIXES (two small ones); fix in progress.
+- **Branch `kernel-conform-proc`** (no PR yet): `capget`/`capset`, CPU-time clocks and rusage, `/proc` statm/fdinfo/fd links, itimers in progress, a committed benchmark of the CPU-time accounting cost in progress.
+- **Branch `kernel-conform-exec`** (no PR yet): `execveat` and `#!` scripts (`084328c`); then wait flags, `CLONE_SETTLS` EPERM, mmap flags, `RLIMIT_DATA`.
+
+Memory, tables, snapshots:
+
+- **PR #332** `kernel-mm-fault-followup`: capture-cost measurement settling fault-around 16/512 against eager; discard of never-written pages after capture. Reviewed: wording fixed as asked, merged with main (`f74a688`); merges after the reviewer's confirmation and CI.
+- **PR #344** `kernel-table-lazy-alloc`: lazy zero-fill of new table chunks (VFS table memory 1848 -> 1216 KiB per sandbox; time not decided). The soundness finding (skip reachable for a type whose all-zero pattern is invalid) is fixed by a sealed marker at `69d001c`; re-review in progress.
+- **Branch `kernel-snapshot-fidelity`** (no PR yet): signal state across snapshot/restore (issue 268), `Stop`/`Move` snapshots keep the world stopped through the commit and truthful captured parts (issue 257), clean `MAP_PRIVATE` file pages point-in-time (issue 347).
+
+Reviews owed to other swaths:
+
+- **Storage PR #372** (fcntl record locks, OFD locks, flock in `rvisor-kernel-fs`/`-sys`): kernel review posted, MERGE AFTER FIXES (does not compile on a merge with main: one line; spurious `EDEADLK` from a woken waiter's stale entry). Storage fixes; kernel merges.
+- **Platform PR #297** (guest vDSO on both architectures; touches `rvisor-kernel-mm`, `-sys`, `rvisor-warden`): kernel review in progress (issue 316).
+- **Platform fix for issue 384** (x86-64 AVX state lost across signal handlers; touches `rvisor-kernel-sys` signal delivery): review when the PR is up. It matters for the shell: glibc uses AVX string functions and a shell takes signals at arbitrary instructions.
+
+Merged since the third lead started: #279 (gpu's guest character-device seam: `GuestMemoryIo`, `ioctl_with_memory`, `on_open`/`abort_open`; kernel follow-ups below), contract #307 (arm64 `sigaltstack` boundary, merged by the orchestrator).
+
+Merged in the second lead's stretch: #215, #217, #236, #254, #280, #283, #294, #237, #290, #281, #233, #312.
+
+Kernel follow-ups owed after #279 (from its kernel review): a blocking ioctl entry that drops the epoch pin and goes offline for the host round trip (today a device ioctl holds a stop-the-world for as long as the host driver takes); no `release` for `O_PATH` descriptions (also wrong for pty slaves today); `FileOpsRegistry::register` must refuse an occupied custom kind; a snapshot rule for open device files.
 
 ---
 
