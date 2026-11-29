@@ -36,7 +36,7 @@ use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAtt
 use crate::fd_table::FdTable;
 use crate::fs::{
     BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_DEAD, DENTRY_FLAG_UNLINKED,
-    Filesystem, FilesystemConfig, FsBacking, FsBudget, TableMemoryTracker,
+    Filesystem, FilesystemConfig, FsBacking, FsBudget, MagicLink, TableMemoryTracker,
 };
 use crate::mount::MountInfo;
 use crate::name::host_to_errno;
@@ -1689,6 +1689,24 @@ impl FsBacking for ProcFsBacking {
             }
             _ => Ok(None),
         }
+    }
+
+    fn magic_link(&self, thread: &RegisteredThread, ino: u64) -> Option<MagicLink> {
+        let DecodedProcIno::PidFdLink(pid, fd) = decode_proc_ino(ino) else {
+            return None;
+        };
+        if self.ctx.proc_info(pid).custom_fds.contains_key(&fd) {
+            return None;
+        }
+        let file = self.ctx.fd_file(pid, fd)?;
+        let vfs = self.ctx.vfs.as_ref()?.upgrade()?;
+        let pin = thread.pin();
+        let meta = vfs.file_table().meta_lockfree(&pin, file)?;
+        Some(if meta.mount.is_valid() && meta.dentry.is_valid() {
+            MagicLink::Path(meta.mount, meta.dentry)
+        } else {
+            MagicLink::File(file)
+        })
     }
 
     fn lookup_with_thread(

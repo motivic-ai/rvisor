@@ -29,7 +29,7 @@ use crate::extentfs::{
 };
 use crate::fd_table::FdTable;
 use crate::file::{FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
-use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, TableMemoryTracker};
+use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, MagicLink, TableMemoryTracker};
 use crate::fs_context::FsContextTable;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
@@ -1027,6 +1027,19 @@ impl Vfs {
         }
     }
 
+    /// `open` of a magic link to a file without a path (`/proc/self/fd/<n>` of a pipe,
+    /// socket or anonymous inode). Sockets and anonymous inodes cannot be reopened (`ENXIO`).
+    fn reopen_pathless(
+        &self,
+        thread: &RegisteredThread,
+        file: Handle<FileDescription>,
+        _flags: OpenFlags,
+    ) -> Result<PinnedFile, Errno> {
+        let pin = thread.pin();
+        self.files.meta_lockfree(&pin, file).ok_or(Errno::ENOENT)?;
+        Err(Errno::ENXIO)
+    }
+
     /// Open `path` and return a [`PinnedFile`] (not yet installed in any `FdTable`).
     pub fn open_file_description(
         &self,
@@ -1105,6 +1118,13 @@ impl Vfs {
         {
             self.unpin_path(thread, target);
             return Err(Errno::ELOOP);
+        }
+        if is_symlink(meta.mode)
+            && !flags.contains(OpenFlags::PATH)
+            && let Some(MagicLink::File(file)) = fs.magic_link(thread, target.inode)
+        {
+            self.unpin_path(thread, target);
+            return self.reopen_pathless(thread, file, flags);
         }
         if flags.contains(OpenFlags::DIRECTORY) && !is_dir(meta.mode) {
             self.unpin_path(thread, target);

@@ -1033,3 +1033,101 @@ fn every_added_syscall_is_registered_on_both_tables() {
     }
     let _ = CLOCK_MONOTONIC;
 }
+
+// ============================================================================
+// /proc/<pid>/fd magic links
+// ============================================================================
+
+#[test]
+fn proc_fd_links_reopen_the_file_including_after_unlink() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let ro = env.open("/tmp/x", O_CREAT | O_RDONLY);
+        assert_eq!(
+            env.readlink(&format!("/proc/self/fd/{ro}")).unwrap(),
+            "/tmp/x"
+        );
+        let p = env.cstr("/tmp/x");
+        env.ok("unlinkat", &[AT_FDCWD, p, 0]);
+        let fresh = env.open("/tmp/x", O_CREAT | O_RDWR);
+        env.write_fd(fresh, b"bbb");
+        env.ok("close", &[fresh]);
+
+        // A new description on the same (deleted) inode, with its own access mode.
+        let rw = env.open(&format!("/proc/self/fd/{ro}"), O_RDWR);
+        assert_ne!(rw, ro);
+        let buf = env.put(b"ccc");
+        env.ok("pwrite64", &[rw, buf, 3, 0]);
+        assert_eq!(env.read_fd(ro, 16), b"ccc", "{arch:?}");
+        assert_eq!(env.contents("/tmp/x"), "bbb");
+        assert_eq!(
+            env.readlink(&format!("/proc/self/fd/{ro}")).unwrap(),
+            "/tmp/x (deleted)"
+        );
+
+        // Offsets are per description.
+        env.ok("lseek", &[rw, 1, 0]);
+        assert_eq!(env.read_fd(rw, 16), b"cc");
+
+        let nofollow = match arch {
+            ArchKind::Arm64 => 0o100000,
+            ArchKind::X86_64 => 0o400000,
+        };
+        assert_eq!(
+            env.open_err(&format!("/proc/self/fd/{ro}"), O_RDONLY | nofollow),
+            Errno::ELOOP
+        );
+        assert_eq!(
+            env.open_err(&format!("/proc/self/fd/{ro}/y"), O_RDONLY),
+            Errno::ENOTDIR
+        );
+        assert_eq!(
+            env.lstat_mode(&format!("/proc/self/fd/{ro}")).unwrap() & S_IFMT,
+            0o120000
+        );
+        env.ok("close", &[rw]);
+        env.ok("close", &[ro]);
+    }
+}
+
+#[test]
+fn proc_fd_link_to_a_deleted_directory_can_be_entered() {
+    let mut env = Env::new(ArchKind::X86_64);
+    for d in ["/tmp/outer", "/tmp/outer/inner"] {
+        let p = env.cstr(d);
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+    }
+    let dir = env.open("/tmp/outer/inner", O_RDONLY | 0o200000);
+    for d in ["/tmp/outer/inner", "/tmp/outer"] {
+        let p = env.cstr(d);
+        env.ok("unlinkat", &[AT_FDCWD, p, 0x200]);
+    }
+    let p = env.cstr(&format!("/proc/self/fd/{dir}"));
+    env.ok("chdir", &[p]);
+    let p = env.cstr("/tmp");
+    env.ok("chdir", &[p]);
+}
+
+#[test]
+fn proc_fd_links_to_pathless_files() {
+    let mut env = Env::new(ArchKind::X86_64);
+    let fds = env.alloc(8);
+    env.ok("pipe2", &[fds, 0]);
+    let (r, w) = (u64::from(env.u32_at(fds)), u64::from(env.u32_at(fds + 4)));
+    let target = env.readlink(&format!("/proc/self/fd/{r}")).unwrap();
+    assert!(
+        target.starts_with("pipe:[") && target.ends_with(']'),
+        "{target}"
+    );
+    assert_eq!(env.readlink(&format!("/proc/self/fd/{w}")).unwrap(), target);
+    assert_eq!(
+        env.open_err(&format!("/proc/self/fd/{r}/x"), O_RDONLY),
+        Errno::ENOTDIR
+    );
+    // lstat must not hold a reference: closing the writer still gives EOF.
+    env.lstat_mode(&format!("/proc/self/fd/{w}")).unwrap();
+    env.lstat_mode(&format!("/proc/self/fdinfo/{w}")).unwrap();
+    env.ok("close", &[w]);
+    assert_eq!(env.read_fd(r, 4), b"");
+    env.ok("close", &[r]);
+}
