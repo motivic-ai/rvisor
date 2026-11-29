@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -988,5 +989,379 @@ fn raft_3node_compaction_and_install_snapshot_catchup() {
         "post-snapshot token {} must exceed pre-snapshot token {}",
         post_grant.fencing_token,
         pre_grant.fencing_token
+    );
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn kill(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+struct CliNode {
+    child: ChildGuard,
+    client_addr: String,
+    stderr_path: PathBuf,
+}
+
+/// Three `rvisor-infra-data --node-id` processes on ephemeral ports that find each other through
+/// `@<addr-file>` peer specs.
+struct CliCluster {
+    nodes: Vec<CliNode>,
+    _temp_dir: TempDirGuard,
+}
+
+impl CliCluster {
+    fn start(label: &str) -> Self {
+        let temp_dir = TempDirGuard::new(label);
+        let dir = temp_dir.path();
+        let file = |id: u64, kind: &str| dir.join(format!("node-{id}.{kind}"));
+        let ids = [1u64, 2, 3];
+        let mut children = Vec::new();
+        for &id in &ids {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-data"));
+            cmd.arg("--node-id")
+                .arg(id.to_string())
+                .arg("--state-dir")
+                .arg(dir.join(format!("state-{id}")))
+                .arg("--durability")
+                .arg("fdatasync")
+                .arg("--region")
+                .arg("us-east")
+                .arg("--addr-file")
+                .arg(file(id, "addr"))
+                .arg("--raft-addr-file")
+                .arg(file(id, "raft"));
+            for &peer in ids.iter().filter(|&&p| p != id) {
+                cmd.arg("--raft-peer").arg(format!(
+                    "{peer}=@{},@{}",
+                    file(peer, "raft").display(),
+                    file(peer, "addr").display()
+                ));
+            }
+            let stderr_path = file(id, "stderr");
+            let stderr = fs::File::create(&stderr_path).expect("create stderr log");
+            let child = cmd
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .expect("spawn rvisor-infra-data --node-id");
+            children.push((ChildGuard(Some(child)), stderr_path));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut nodes = Vec::new();
+        for (id, (mut child, stderr_path)) in ids.into_iter().zip(children) {
+            let client_addr = loop {
+                if let Ok(s) = fs::read_to_string(file(id, "addr"))
+                    && !s.trim().is_empty()
+                {
+                    break s.trim().to_owned();
+                }
+                assert!(
+                    child.is_running() && Instant::now() < deadline,
+                    "node {id} did not publish its addr file: {}",
+                    fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            nodes.push(CliNode {
+                child,
+                client_addr,
+                stderr_path,
+            });
+        }
+        Self {
+            nodes,
+            _temp_dir: temp_dir,
+        }
+    }
+
+    fn addrs(&self) -> Vec<String> {
+        self.nodes.iter().map(|n| n.client_addr.clone()).collect()
+    }
+
+    fn stderr_dump(&self) -> String {
+        self.nodes
+            .iter()
+            .map(|n| fs::read_to_string(&n.stderr_path).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    }
+}
+
+/// Client that follows `NotLeader` redirects and walks the member list when a node is gone.
+///
+/// Only `NotLeader` (rejected before anything was applied) and connect failures are retried;
+/// any other error after a request was sent is returned, so non-idempotent ops are never resent.
+struct FailoverClient {
+    addrs: Vec<String>,
+    target: String,
+    conn: Option<DataClient>,
+}
+
+impl FailoverClient {
+    fn new(addrs: Vec<String>) -> Self {
+        let target = addrs[0].clone();
+        Self {
+            addrs,
+            target,
+            conn: None,
+        }
+    }
+
+    fn rotate(&mut self) {
+        let pos = self.addrs.iter().position(|a| *a == self.target);
+        let next = pos.map_or(0, |p| (p + 1) % self.addrs.len());
+        self.target = self.addrs[next].clone();
+        self.conn = None;
+    }
+
+    fn call<T>(
+        &mut self,
+        mut op: impl FnMut(&mut DataClient) -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < deadline, "no Raft leader reachable");
+            if self.conn.is_none() {
+                match DataClient::connect_str(&self.target) {
+                    Ok(c) => {
+                        c.set_timeouts(
+                            Some(Duration::from_secs(10)),
+                            Some(Duration::from_secs(10)),
+                        )
+                        .expect("set client timeouts");
+                        self.conn = Some(c);
+                    }
+                    Err(_) => {
+                        self.rotate();
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                }
+            }
+            match op(self.conn.as_mut().expect("connected")) {
+                Err(DataError::NotLeader { leader_addr, .. }) => {
+                    if leader_addr.is_empty() || leader_addr == self.target {
+                        self.rotate();
+                        thread::sleep(Duration::from_millis(20));
+                    } else {
+                        self.target = leader_addr;
+                        self.conn = None;
+                    }
+                }
+                Err(err) => {
+                    self.rotate();
+                    return Err(err);
+                }
+                Ok(v) => return Ok(v),
+            }
+        }
+    }
+
+    /// Retry an idempotent op through any error until it succeeds.
+    fn call_idempotent<T>(
+        &mut self,
+        mut op: impl FnMut(&mut DataClient) -> Result<T, DataError>,
+    ) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match self.call(&mut op) {
+                Ok(v) => return v,
+                Err(err) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "idempotent op kept failing: {err}"
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct WriterLog {
+    counter_sent: i64,
+    counter_acked: i64,
+    ring_sent: u64,
+    ring_acked: Vec<(u64, Vec<u8>)>,
+}
+
+#[test]
+fn raft_cli_three_process_leader_kill_failover() {
+    let mut cluster = CliCluster::start("cli-failover");
+    let mut cli = FailoverClient::new(cluster.addrs());
+
+    let ctr = cli.call_idempotent(|c| {
+        c.create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "app", "hits"))
+    });
+    let ring = cli.call_idempotent(|c| {
+        c.create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "app", "events"))
+    });
+    let lock = cli.call_idempotent(|c| {
+        c.create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "app", "mutex"))
+    });
+    let old_leader = cli.target.clone();
+    let old_idx = cluster
+        .nodes
+        .iter()
+        .position(|n| n.client_addr == old_leader)
+        .expect("leader is a cluster member");
+
+    // A follower rejects writes with NotLeader naming the leader's client address.
+    let follower = cluster
+        .addrs()
+        .into_iter()
+        .find(|a| *a != old_leader)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut fc = DataClient::connect_str(&follower).expect("connect follower");
+        match fc.counter_add(ctr.object_id, 1, true) {
+            Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == old_leader => break,
+            Err(DataError::NotLeader { .. }) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            other => panic!("expected NotLeader -> {old_leader} from follower, got {other:?}"),
+        }
+    }
+
+    let mut tokens = Vec::new();
+    let g1 = cli
+        .call(|c| c.lock_acquire(lock.object_id, "holder-1", LockMode::Exclusive, 30_000, 0))
+        .expect("holder-1 acquires");
+    tokens.push(g1.fencing_token);
+    cli.call(|c| c.lock_release(lock.object_id, "holder-1", g1.fencing_token))
+        .expect("holder-1 releases");
+    let g2 = cli
+        .call(|c| c.lock_acquire(lock.object_id, "holder-2", LockMode::Exclusive, 1_000, 0))
+        .expect("holder-2 acquires");
+    tokens.push(g2.fencing_token);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let log = Arc::new(std::sync::Mutex::new(WriterLog::default()));
+    let writer = {
+        let stop = Arc::clone(&stop);
+        let log = Arc::clone(&log);
+        let addrs = cluster.addrs();
+        let (ctr_id, ring_id) = (ctr.object_id, ring.object_id);
+        thread::spawn(move || {
+            let mut wc = FailoverClient::new(addrs);
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                log.lock().unwrap().counter_sent += 1;
+                if wc.call(|c| c.counter_add(ctr_id, 1, true)).is_ok() {
+                    log.lock().unwrap().counter_acked += 1;
+                }
+                let payload = format!("event-{n}").into_bytes();
+                n += 1;
+                log.lock().unwrap().ring_sent += 1;
+                if let Ok(r) = wc.call(|c| c.ring_append_batch(ring_id, &[&payload], true)) {
+                    log.lock().unwrap().ring_acked.push((r.first_seq, payload));
+                }
+            }
+        })
+    };
+
+    let wait_acked = |cluster: &CliCluster, at_least: i64, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while log.lock().unwrap().counter_acked < at_least {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: writer stalled\n{}",
+                cluster.stderr_dump()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_acked(&cluster, 50, "before kill");
+    cluster.nodes[old_idx].child.kill();
+    let acked_at_kill = log.lock().unwrap().counter_acked;
+    wait_acked(&cluster, acked_at_kill + 50, "after kill");
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("writer thread");
+    let log = std::mem::take(&mut *log.lock().unwrap());
+
+    let total = cli.call_idempotent(|c| c.counter_get(ctr.object_id, false));
+    eprintln!(
+        "counter: sent={} acked={} acked_at_kill={acked_at_kill} value={total}; ring: sent={} acked={}",
+        log.counter_sent,
+        log.counter_acked,
+        log.ring_sent,
+        log.ring_acked.len()
+    );
+    assert_ne!(cli.target, old_leader, "a new leader serves the cluster");
+    assert!(
+        log.counter_acked <= total && total <= log.counter_sent,
+        "counter {total} outside [acked {}, sent {}]",
+        log.counter_acked,
+        log.counter_sent
+    );
+
+    let mut items = HashMap::new();
+    let mut from = 0u64;
+    loop {
+        let resp = cli.call_idempotent(|c| c.ring_fetch(ring.object_id, "audit", from, 0, 0, 0));
+        for it in resp.items {
+            items.insert(it.seq, it.payload);
+        }
+        if resp.next_seq >= resp.tail_seq {
+            break;
+        }
+        from = resp.next_seq;
+    }
+    assert!(items.len() as u64 <= log.ring_sent);
+    for (seq, payload) in &log.ring_acked {
+        assert_eq!(
+            items.get(seq),
+            Some(payload),
+            "acknowledged ring append at seq {seq} lost"
+        );
+    }
+
+    // holder-2's lease survives the failover until it expires; the next grant is fenced above it.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let g3 = loop {
+        match cli
+            .call(|c| c.lock_acquire(lock.object_id, "holder-3", LockMode::Exclusive, 30_000, 0))
+        {
+            Ok(g) => break g,
+            Err(DataError::LockContended { current_token, .. }) => {
+                assert_eq!(current_token, g2.fencing_token);
+                assert!(Instant::now() < deadline, "holder-2 lease never expired");
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => panic!("lock acquire after failover: {err}"),
+        }
+    };
+    tokens.push(g3.fencing_token);
+    assert!(
+        tokens.windows(2).all(|w| w[0] < w[1]),
+        "fencing tokens not strictly monotonic: {tokens:?}"
+    );
+    let stale = cli
+        .call(|c| c.lock_check(lock.object_id, "holder-2", g2.fencing_token))
+        .unwrap_err();
+    assert!(
+        matches!(stale, DataError::LockTaken { current_token, .. } if current_token == g3.fencing_token)
     );
 }

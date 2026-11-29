@@ -44,6 +44,7 @@ pub use proto::{
 pub use raft_log::{DataRaftStateMachine, RaftDataLog};
 pub use server::{
     BoundAddress, DEFAULT_MAX_CONNECTIONS, DataServer, DataServerHandle, ListenEndpoint,
+    write_addr_file,
 };
 pub use service::{DataService, DataServiceConfig};
 pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};
