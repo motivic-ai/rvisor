@@ -21,8 +21,7 @@
 | **#168** (`[devex]`) | Allow 3 or 4 real daemons in `local_stack_sigterm.rs` when `rvisor-infra-data` is built | **Merged** | 3/3 `local_stack_sigterm` tests, CI green |
 | **#138** (`[data]`) | `crates/rvisor-infra-data` — all 7 primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`/`RLock`/`RWLock`, `Future`), `RVDT` v1 binary protocol (`WIRE_PROTOCOL.md`), group-commit `fdatasync` WAL, `rvisor-blob` spilling, 3-node regional quorum replication, 2-region CRDT (`regional`) & forwarding (`global` + `stale_ok`), standalone binary, `BENCHMARKS.md` | **Merged** | 32/32 tests + 20/20 replication stress + 18/18 live `cargo xtask e2e`, critic `APPROVE`, 2/2 CI green |
 | **#182** (`[contract]`, `control`) | `rvisor-worker --personality data` dispatching to `rvisor_worker_data::run_data_relay_main` | **Merged** | Data swath `+1`, 2/2 CI green |
-| **#185** (`[contract]`, `devex`) | Shared-tier `crates/rvisor-rpc` unifying `RVRP` v2 (16 B header) + `RVDT` opcodes/flags/status codes | **Merged** | Data swath reviewed & `+1` on wire contract (5 additive runtime follow-ups tracked below) |
-
+| **#185** (`[contract]`, `devex`) | Shared-tier `crates/rvisor-rpc` unifying `RVRP` v2 (16 B header) + `RVDT` opcodes/flags/status codes | **Merged** | Data swath reviewed & `+1` on wire contract (the runtime hooks followed in PR #231) |
 | **#248** (`[data]`) | Wave 3: locks on `rvisor_lease::LeaseEngine`, `rvisor_infra_log::raft` binding (`src/raft_log.rs`), pipelined durable bursts sharing one `fdatasync`, disk-backed WAL, slice-by-16 CRC32C, Valkey 7.2 / NATS 2.10 comparator suite (`tests/comparator_bench.rs`, `COMPARATOR_BENCHMARKS.md`) | **Merged** | non-author review, CI green |
 | **#296** (`[data]`) | Raft mode in the binary (`--node-id`, `--raft-listen`, `--raft-addr-file`, `--raft-peer`), 3-process leader-kill failover test; the hand-rolled `ReplicateLogBatch` replication removed | **Merged** | non-author review, CI green |
 | **#329** (`[data]`) | Sessions replicated through Raft, answers from local state confirmed by ReadIndex, WAL format v2 | **Merged** | non-author review, CI green |
@@ -38,7 +37,7 @@ Open pull requests and branches are listed in `docs/roadmap/data.md`, "In Flight
 | Crate | Tier | Stability & Interfaces |
 |---|---|---|
 | `rvisor-lease` | Shared | `LeaseEngine`, `Clock`/`SystemClock`/`ManualClock`, `FencingToken`, `LeaseMode::{Exclusive, Reentrant, Shared}`, `AcquireOutcome`, `LeaseCheckOk` / `LeaseCheckError::{Expired, Taken, NotHeld}`, two-part recall/progress/pause timers, `on_leader_change`, canonical `RVLC`/`RVLS` codecs, `VolumeLeaseAdapter`. |
-| `rvisor-infra-data` | Infra | Standalone binary `rvisor-infra-data --listen <tcp\|unix://...> --state-dir <dir> --addr-file <path> --durability <memory\|buffered\|fdatasync> [--region <name>] [--node-id <id> --raft-listen <addr> --raft-peer <id>=<raft>[,<client>]...] [--remote-region <name=addr>]`. With `--node-id` it is one member of a 3-node Raft group (every mutation goes through `rvisor_infra_log::raft`; linearizable reads pay one ReadIndex round, `FLAG_STALE_OK` reads answer locally; a client told `NotLeader` follows the leader hint). Exposes `DataService::live_blob_roots()` for `rvisor-infra-registry` GC pinning of >64 KiB spilled blobs. Speaks `RVDT` v1 (`WIRE_PROTOCOL.md`) on TCP and Unix sockets. It has no signal handling yet: SIGTERM stops it like a crash (acknowledged `fdatasync` writes survive; a clean stop is in progress). |
+| `rvisor-infra-data` | Infra | Standalone binary `rvisor-infra-data --listen <tcp\|unix://...> --state-dir <dir> --addr-file <path> --durability <memory\|buffered\|fdatasync> [--region <name>] [--node-id <id> --raft-listen <addr> [--raft-addr-file <path>] --raft-peer <id>=<raft>[,<client>]...] [--remote-region <name=addr>]`. With `--node-id` it is one member of a Raft group (tested with three; every mutation goes through `rvisor_infra_log::raft`; linearizable reads pay one ReadIndex round, `FLAG_STALE_OK` reads answer locally). A node that is not the leader answers `NotLeader` with the leader's client address; the shipped clients surface that (`DataError::NotLeader`, Python `NotLeaderError(leader_addr)`) and do not reconnect by themselves, so the caller does. Exposes `DataService::live_blob_roots()` for `rvisor-infra-registry` GC pinning of >64 KiB spilled blobs. Speaks `RVDT` v1 (`WIRE_PROTOCOL.md`) on TCP and Unix sockets. It has no signal handling yet: SIGTERM stops it like a crash (acknowledged `fdatasync` writes survive; a clean stop is in progress). |
 | `rvisor-worker-data` | Worker | `run_data_relay_main(&[String])` (wired into `rvisor-worker --personality data` via PR #182), `WorkerDataDaemon`, `LocalShmQueueProducer`/`LocalShmQueueConsumer` over `rvisor_ring::ShmRing`, `LocalMultiReaderQueue`, `LocalRing`. Zero dependency on `rvisor-infra-data`. |
 | `rvisor-warden-data` | Warden | `WardenDataClient` over `rvisor_ring::RingPair`, `LeaseGuardian` (monotonic local expiry guard for stopping guest before distributed lease expiry), `DataSessionSnapshot` (strips 100% of leases and queue claims on snapshot/clone so restored sandboxes cannot split-brain). Zero dependency on `rvisor-infra-data`. |
 | Python SDK (`devex`) | SDK | `rvisor.{Ring, Queue, Dict, Counter, Lock, RLock, RWLock, Future}`, `App.run()` ephemeral session lifecycle & automatic reaping, `RVISOR_DATA_URL` env var (`tcp://...`, `host:port`, `unix:///...`). Pure Python 3.10+ stdlib binary client (zero JSON, zero wheels). |
@@ -99,20 +98,7 @@ All benchmarks below ran in `--release` (`opt-level = 3`) on `rustc 1.100.0 (0ef
 
 Durable `Ring` appends on that machine were 14–305x NATS JetStream file storage with `sync_interval=always`, row by row. The single-client and 64-key-batch gaps are being worked on (roadmap step 3).
 
-**The rows below** are from the WSL2 development host at `5ac67e1`, before Wave 3. They are memory or buffered-WAL rows except the one durable `Ring` row, which that host's virtual disk dominates on both sides. Three durable rows that Wave 3 and the NVMe run above superseded are no longer listed:
-
-| Workload | `rvisor-infra-data` (3-trial spread) | Comparator (3-trial spread) | Median Ratio |
-|---|---:|---:|---:|
-| `DictGet` (`64 B, 16c, B=64`, mem) | **8.05–8.37 M keys/s** | Valkey 7.2 `MGET`: 1.87–1.90 M keys/s | **4.38×** |
-| `DictPut`/`DictGet` (`64 B, 16c, P=1`, mem) | **143–151 k ops/s** | Valkey 7.2: 32–35 k ops/s | **4.36×–4.59×** |
-| `CounterAdd` (`16c, P=16`, mem) | **2.16–2.95 M ops/s** | Valkey 7.2 `INCRBY`: 430–500 k ops/s | **4.94×** |
-| `BoundedCounter` (`16c, P=1`, mem) | **145–372 k ops/s** | Valkey 7.2 Lua `EVAL`: 29–31 k ops/s | **6.51×** |
-| `Lock` acq+chk+rel (`16c`, mem / WAL buf) | **48.0–88.7 k** / **38.6–55.9 k cyc/s** | Valkey 7.2 (`appendonly=no`): 10.4–10.8 k cyc/s | **4.66× / 3.65×** |
-| `Ring` append (`64 B, B=1024`, 1 batch/RTT) | **5.74–5.94 M msgs/s** (up to **20.8 M** @ `pipe=8`) | NATS Core: 2.71–3.08 M / NATS JS Mem: 875–965 k | **1.99× / 6.13×** |
-| `Ring` append durable `fdatasync` (`64 B, B=1024`) | **439–664 k msgs/s** | NATS JS File (`sync=always`): 780–883 msgs/s | **736×** |
-| `Ring` fetch (`64 B, B=1024`, mem) | **7.16–7.31 M msgs/s** | NATS JS Mem pull: 1.34–1.48 M msgs/s | **5.13×** |
-| `Queue` 1-reader `single_reader` (`64 B, B=256`, e2e) | **987 k–1.00 M msgs/s** | NATS JS Limits: 305–334 k / WorkQueue: 202–213 k | **3.04× / 4.76×** |
-| `Queue` 4 competing + ack (`64 B, B=256`, e2e) | **1.07–1.16 M msgs/s** | NATS JS WorkQueue 4r: 207–237 k msgs/s | **5.35×** |
+Memory and buffered-WAL rows (WSL2 development host, at `222bcdf`) are in the same file: multi-connection in-memory `Dict`/`Counter`/`BoundedCounter` run 1.21×–5.70× Valkey, `Ring` 2.12×–6.47× NATS JetStream memory storage. Read the cells there, with the spreads; durable rows from that host are dominated by its virtual disk on both sides.
 
 ### 5. Regional Replication and Reads (Raft)
 Source: `crates/rvisor-infra-data/BENCHMARKS.md`, sections "Regional Replication", "Raft Leader Reads" (WSL2 host, loaded; loopback).
@@ -122,7 +108,7 @@ Source: `crates/rvisor-infra-data/BENCHMARKS.md`, sections "Regional Replication
 
 ### 6. Wire Protocol (`RVDT` v1 served; `RVRP` v2 measured, not adopted)
 - The binary and every client (`DataClient`, `python/src/rvisor/data_client.py`) speak `RVDT` v1 (`WIRE_PROTOCOL.md`).
-- `rvisor-rpc`'s `RvrpServer` with the PR #231 hooks was measured against it in the same run (`BENCHMARKS.md`, "`RVDT` v1 server vs `RVRP` v2", `cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1`): long-poll wakes behind in 12 of 12 pairs (0.71–0.96), pipelined durable `CounterAdd` at P=16 not shown level, the rest level or undecided. Cause: parked calls cross threads twice and `flush_durable_batch` never runs for them (issue #321).
+- `rvisor-rpc`'s `RvrpServer` with the PR #231 hooks was measured against it in the same run (`BENCHMARKS.md`, "`RVDT` v1 server vs `RVRP` v2", `cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1`): long-poll wakes behind in 12 of 12 pairs (0.71–0.96); `DictGet` 1 client, `RingAppend` 64 B pipelined and durable `CounterAdd` at P=16 behind in 11 of 12 (probable small losses, the last not shown level); the other rows undecided. No row was shown level. Cause: parked calls cross threads twice and `flush_durable_batch` never runs for them (issue #321).
 - The service moves to `RVRP` when every row is level after that hook lands. Until then `python/src/rvisor/data.py` stays on `RVDT`.
 
 ---
