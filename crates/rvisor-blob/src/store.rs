@@ -1,0 +1,482 @@
+//! [`BlobStore`] abstraction and atomic [`LocalDirStore`] implementation.
+
+use std::fmt;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt};
+
+use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm};
+
+use crate::DEFAULT_LEAF_SIZE;
+use crate::envelope::{ColdBootSpec, IndexEnvelope};
+use crate::error::BlobError;
+use crate::frame::{FRAMED_MAGIC, decode_framed_header};
+use crate::hash::{LeafManifest, hash_blob_with_leaf_size, hash_data, hash_index};
+use crate::key::{format_key, hex_decode_32, hex_encode};
+
+const LOCK_STRIPES: usize = 64;
+
+/// Metadata reported for a stored blob.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobMeta {
+    /// Stored byte length.
+    pub size: u64,
+    /// Last write timestamp in milliseconds since Unix epoch.
+    pub last_written_unix_ms: u64,
+    /// Opaque storage version identifier used for conditional GC deletion.
+    pub version_id: Option<String>,
+}
+
+/// Content-addressed blob store abstraction.
+pub trait BlobStore: Send + Sync {
+    /// Store `data` under `id` atomically.
+    ///
+    /// Repeated puts of an existing blob are idempotent and refresh `last_written_unix_ms`
+    /// and `version_id` so concurrent garbage collection observes fresh writes.
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError>;
+
+    /// Read the full stored bytes for `id`.
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError>;
+
+    /// Read `len` bytes starting at `offset` from `id`, failing with [`BlobError::OutOfBounds`]
+    /// if `offset + len` exceeds the blob's size.
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError>;
+
+    /// Query metadata for `id`, returning `Ok(None)` if absent.
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError>;
+
+    /// Delete `id`, optionally conditioned on `expected_version`.
+    ///
+    /// Returns `Ok(true)` if deleted, `Ok(false)` if not found, or
+    /// `Err(BlobError::VersionMismatch)` if `expected_version` is `Some(v)` and does not
+    /// match the currently stored version.
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError>;
+
+    /// List blobs stored in `class` (or both classes when `class` is `None`).
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError>;
+
+    /// Hash `data` as a [`BlobClass::Data`] blob under [`DEFAULT_LEAF_SIZE`] and store it.
+    fn put_data(&self, data: &[u8]) -> Result<(BlobId, BlobMeta), BlobError> {
+        let id = hash_data(data);
+        let meta = self.put(&id, data)?;
+        Ok((id, meta))
+    }
+
+    /// Encode `env`, hash it as a [`BlobClass::Index`] blob under [`DEFAULT_LEAF_SIZE`],
+    /// and store it.
+    fn put_index(&self, env: &IndexEnvelope) -> Result<(BlobId, BlobMeta), BlobError> {
+        let bytes = env.encode()?;
+        let id = hash_index(&bytes);
+        let meta = self.put(&id, &bytes)?;
+        Ok((id, meta))
+    }
+
+    /// Fetch, verify, and decode an [`IndexEnvelope`] blob.
+    fn get_index(&self, id: &BlobId) -> Result<IndexEnvelope, BlobError> {
+        let _alg = id.tag.algorithm()?;
+        let actual_class = id.tag.class();
+        if actual_class != BlobClass::Index {
+            return Err(BlobError::InvalidBlobClass {
+                expected: BlobClass::Index,
+                actual: actual_class,
+            });
+        }
+        let bytes = self.get_verified(id)?;
+        IndexEnvelope::decode(&bytes)
+    }
+
+    /// Encode `spec` as an [`IndexKind::Spec`](crate::IndexKind::Spec) index blob and store it.
+    fn put_cold_boot_spec(&self, spec: &ColdBootSpec) -> Result<(BlobId, BlobMeta), BlobError> {
+        let env = spec.to_envelope()?;
+        self.put_index(&env)
+    }
+
+    /// Fetch, verify, and decode a [`ColdBootSpec`] index blob.
+    fn get_cold_boot_spec(&self, id: &BlobId) -> Result<ColdBootSpec, BlobError> {
+        let env = self.get_index(id)?;
+        ColdBootSpec::from_envelope(&env)
+    }
+
+    /// Read `id` and verify its bytes match `id` under [`DEFAULT_LEAF_SIZE`].
+    fn get_verified(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.get_verified_with_leaf_size(id, DEFAULT_LEAF_SIZE)
+    }
+
+    /// Read `id` and verify its bytes match `id` under an explicit `leaf_size`.
+    fn get_verified_with_leaf_size(
+        &self,
+        id: &BlobId,
+        leaf_size: u32,
+    ) -> Result<Vec<u8>, BlobError> {
+        let _alg = id.tag.algorithm()?;
+        let data = self.get(id)?;
+        let actual = hash_blob_with_leaf_size(id.tag.class(), &data, leaf_size)?;
+        if actual != *id {
+            return Err(BlobError::BlobIdMismatch {
+                expected: *id,
+                actual,
+            });
+        }
+        Ok(data)
+    }
+
+    /// Verify `data` hashes to `id` under `leaf_size` before storing it.
+    fn put_verified(
+        &self,
+        id: &BlobId,
+        data: &[u8],
+        leaf_size: u32,
+    ) -> Result<BlobMeta, BlobError> {
+        let _alg = id.tag.algorithm()?;
+        let actual = hash_blob_with_leaf_size(id.tag.class(), data, leaf_size)?;
+        if actual != *id {
+            return Err(BlobError::BlobIdMismatch {
+                expected: *id,
+                actual,
+            });
+        }
+        self.put(id, data)
+    }
+}
+
+/// RAII cleanup guard ensuring temporary staging files are removed on any error or panic.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Local filesystem [`BlobStore`] backed by `<root>/d/<64-hex>` and `<root>/i/<64-hex>`.
+///
+/// Writes go to unique `.tmp-<pid>-<seq>` files in the same subdirectory and are committed
+/// via atomic `rename(2)` so concurrent readers never observe truncated blobs. Per-stripe
+/// locks serialize conditional deletes against rewrites of the same [`BlobId`].
+pub struct LocalDirStore {
+    root: PathBuf,
+    locks: Box<[Mutex<()>; LOCK_STRIPES]>,
+}
+
+impl fmt::Debug for LocalDirStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalDirStore")
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+impl LocalDirStore {
+    /// Open (or initialize) a local directory blob store at `root`, creating `<root>/d` and
+    /// `<root>/i`.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, BlobError> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(root.join(BlobClass::Data.key_prefix()))?;
+        fs::create_dir_all(root.join(BlobClass::Index.key_prefix()))?;
+        let locks = Box::new(std::array::from_fn(|_| Mutex::new(())));
+        Ok(Self { root, locks })
+    }
+
+    /// Return the store's root directory path.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Return the on-disk path for `id` (`<root>/d/<64-hex>` or `<root>/i/<64-hex>`).
+    pub fn blob_path(&self, id: &BlobId) -> Result<PathBuf, BlobError> {
+        let key = format_key(id)?;
+        Ok(self.root.join(key))
+    }
+
+    /// Open the stored blob file for `id` read-only.
+    pub fn open_file(&self, id: &BlobId) -> Result<File, BlobError> {
+        let path = self.blob_path(id)?;
+        File::open(&path).map_err(|e| map_not_found(e, *id))
+    }
+
+    /// Store a verified [`LeafManifest`] sidecar under `<root>/lm/` atomically.
+    pub fn put_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        manifest.verify_id(id)?;
+        let lm_dir = self.root.join("lm");
+        fs::create_dir_all(&lm_dir)?;
+        let final_path = self.leaf_manifest_path(id)?;
+        let encoded = manifest.encode();
+        let _ = write_atomic(&lm_dir, &final_path, &encoded, None)?;
+        Ok(())
+    }
+
+    /// Load and verify the [`LeafManifest`] for `id`.
+    ///
+    /// Reads `<root>/lm/` when present; otherwise falls back to computing the manifest from
+    /// the stored blob file (supporting both raw [`DEFAULT_LEAF_SIZE`] blobs and `RVFB` framed
+    /// blobs) and verifying it against `id`.
+    pub fn get_leaf_manifest(&self, id: &BlobId) -> Result<LeafManifest, BlobError> {
+        let _alg = id.tag.algorithm()?;
+        let lm_path = self.leaf_manifest_path(id)?;
+        match fs::read(&lm_path) {
+            Ok(bytes) => {
+                let manifest = LeafManifest::decode(&bytes)?;
+                manifest.verify_id(id)?;
+                return Ok(manifest);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(BlobError::Io(err)),
+        }
+
+        let raw = self.get(id)?;
+        let (computed_id, manifest) =
+            LeafManifest::compute(id.tag.class(), &raw, DEFAULT_LEAF_SIZE)?;
+        if computed_id == *id {
+            return Ok(manifest);
+        }
+
+        if raw.starts_with(&FRAMED_MAGIC)
+            && let Ok(header) = decode_framed_header(&raw)
+            && header.manifest.verify_id(id).is_ok()
+        {
+            return Ok(header.manifest);
+        }
+
+        Err(BlobError::BlobIdMismatch {
+            expected: *id,
+            actual: computed_id,
+        })
+    }
+
+    fn leaf_manifest_path(&self, id: &BlobId) -> Result<PathBuf, BlobError> {
+        let _alg = id.tag.algorithm()?;
+        let name = format!(
+            "{}-{}.lm",
+            id.tag.class().key_prefix(),
+            hex_encode(&id.digest)
+        );
+        Ok(self.root.join("lm").join(name))
+    }
+
+    fn stripe_lock(&self, id: &BlobId) -> &Mutex<()> {
+        let idx = (id.digest[0] as usize) & (LOCK_STRIPES - 1);
+        &self.locks[idx]
+    }
+}
+
+impl BlobStore for LocalDirStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        let final_path = self.blob_path(id)?;
+        let parent = final_path
+            .parent()
+            .expect("blob_path always includes class subdirectory");
+        let lock = self.stripe_lock(id);
+        write_atomic(parent, &final_path, data, Some(lock))
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        let path = self.blob_path(id)?;
+        fs::read(&path).map_err(|e| map_not_found(e, *id))
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let file = self.open_file(id)?;
+        let total = file.metadata()?.len();
+        let len_u64 = len as u64;
+        let end = offset.checked_add(len_u64).ok_or(BlobError::OutOfBounds {
+            offset,
+            len: len_u64,
+            total,
+        })?;
+        if end > total {
+            return Err(BlobError::OutOfBounds {
+                offset,
+                len: len_u64,
+                total,
+            });
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut buf = vec![0u8; len];
+        read_exact_at_offset(&file, &mut buf, offset)?;
+        Ok(buf)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        let path = self.blob_path(id)?;
+        match fs::metadata(&path) {
+            Ok(meta) => Ok(Some(metadata_to_blob_meta(&meta)?)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(BlobError::Io(err)),
+        }
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        let final_path = self.blob_path(id)?;
+        let lm_path = self.leaf_manifest_path(id)?;
+        let _guard = self
+            .stripe_lock(id)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if let Some(expected) = expected_version {
+            let meta = match fs::metadata(&final_path) {
+                Ok(m) => metadata_to_blob_meta(&m)?,
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(BlobError::Io(err)),
+            };
+            if meta.version_id.as_deref() != Some(expected) {
+                return Err(BlobError::VersionMismatch {
+                    id: *id,
+                    expected: expected.to_owned(),
+                    actual: meta.version_id,
+                });
+            }
+        }
+
+        match fs::remove_file(&final_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&lm_path);
+                Ok(true)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(BlobError::Io(err)),
+        }
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        let classes: &[BlobClass] = match class {
+            Some(BlobClass::Data) => &[BlobClass::Data],
+            Some(BlobClass::Index) => &[BlobClass::Index],
+            None => &[BlobClass::Data, BlobClass::Index],
+        };
+
+        let mut out = Vec::new();
+        for &cls in classes {
+            let dir = self.root.join(cls.key_prefix());
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(BlobError::Io(err)),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if name.starts_with(".tmp-") {
+                    continue;
+                }
+                let Ok(digest) = hex_decode_32(name) else {
+                    continue;
+                };
+                let meta = match fs::metadata(entry.path()) {
+                    Ok(m) if m.is_file() => metadata_to_blob_meta(&m)?,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(BlobError::Io(err)),
+                };
+                let id = BlobId::new(BlobTag::new(HashAlgorithm::Sha256Leaf, cls), digest);
+                out.push((id, meta));
+            }
+        }
+
+        out.sort_by_key(|(id, _)| *id);
+        Ok(out)
+    }
+}
+
+fn write_atomic(
+    dir: &Path,
+    final_path: &Path,
+    data: &[u8],
+    rename_lock: Option<&Mutex<()>>,
+) -> Result<BlobMeta, BlobError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+
+    let (mut file, tmp_path, mut guard) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(".tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                let guard = TempFileGuard::new(tmp_path.clone());
+                break (file, tmp_path, guard);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(BlobError::Io(err)),
+        }
+    };
+
+    file.write_all(data)?;
+    file.flush()?;
+    let meta = metadata_to_blob_meta(&file.metadata()?)?;
+    drop(file);
+
+    let _lock_guard = rename_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    fs::rename(&tmp_path, final_path)?;
+    guard.disarm();
+    Ok(meta)
+}
+
+fn metadata_to_blob_meta(meta: &Metadata) -> Result<BlobMeta, BlobError> {
+    let size = meta.len();
+    let dur = meta
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let last_written_unix_ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
+    let mtime_ns = dur.as_nanos();
+    #[cfg(unix)]
+    let ino = meta.ino();
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Ok(BlobMeta {
+        size,
+        last_written_unix_ms,
+        version_id: Some(format!("{mtime_ns}-{ino}")),
+    })
+}
+
+#[cfg(unix)]
+fn read_exact_at_offset(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_offset(mut file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
+fn map_not_found(err: io::Error, id: BlobId) -> BlobError {
+    if err.kind() == ErrorKind::NotFound {
+        BlobError::NotFound(id)
+    } else {
+        BlobError::Io(err)
+    }
+}
