@@ -145,7 +145,7 @@ pub fn run_create_scoreboard(cfg: &CreateBenchConfig) -> Result<String, String> 
         out,
         "=== rvisor end-to-end create scoreboard (M5 demo 2) ===\n\
          host: {}/{} ({} CPUs) | guest: static freestanding probe `hello` (write + exit_group) | \
-         creates={} warmup={} trials={} | rvisor RVISOR_PLATFORM={} | runsc {} --platform={} | pool_size={}",
+         creates={} warmup={} (+1 join create per plane) trials={} | rvisor RVISOR_PLATFORM={} | runsc {} --platform={} | pool_size={}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         thread::available_parallelism().map_or(1, |n| n.get()),
@@ -408,6 +408,7 @@ impl Plane {
     }
 
     fn create(&mut self, body: &str, join_grace: bool) -> Result<CreateSample, String> {
+        while self.output.try_recv().is_ok() {}
         let deadline = Instant::now() + STEP_TIMEOUT;
         let (t0, rt0, resp) = loop {
             self.api.check_alive("rvisor-infra-api")?;
@@ -434,10 +435,11 @@ impl Plane {
             return Err(format!("create returned before ready: {}", resp.trim()));
         }
 
+        let deadline = Instant::now() + STEP_TIMEOUT;
         let output_ns = loop {
             let (line, at) = self
                 .output
-                .recv_timeout(STEP_TIMEOUT)
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|_| format!("no guest output for job {job}"))?;
             if line.trim() == "hello" {
                 break at;
@@ -516,24 +518,33 @@ fn run_plane_samples(
         hex_encode(&image.digest)
     );
 
+    // Create 0 also waits out the worker's join (503s), so it is always discarded.
     let mut samples = Vec::with_capacity(cfg.creates);
-    for i in 0..cfg.warmup.max(1) + cfg.creates {
+    for i in 0..1 + cfg.warmup + cfg.creates {
         let body = format!("request_id={}\n{digests}", next_request_id());
         let sample = plane
             .create(&body, i == 0)
             .map_err(|e| format!("{e}{}", plane.diagnostics()))?;
-        if i >= cfg.warmup.max(1) {
+        if i > cfg.warmup {
             samples.push(sample);
         }
     }
     let traces = plane.traces();
+    let mut missing = BTreeSet::new();
     for s in &mut samples {
         s.pool_hit = traces.contains_key(&("pool_hit".to_owned(), s.job.clone()));
         for (stage, _) in STAGES {
             if let Some(&ns) = traces.get(&((*stage).to_owned(), s.job.clone())) {
                 s.stages_ns.insert(stage, ns);
+            } else if !s.stages_ns.contains_key(stage) {
+                missing.insert(*stage);
             }
         }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "stage trace missing {missing:?} (binaries without {TRACE_ENV} support?)"
+        ));
     }
     Ok(samples)
 }
@@ -582,7 +593,7 @@ fn format_trial(n: usize, cfg: &CreateBenchConfig, trial: &Trial) -> String {
     for (label, col) in &trial.columns {
         let Column::Plane(Ok(s)) = col else { continue };
         let create: Vec<f64> = s.iter().map(|x| x.create_ms).collect();
-        let p99 = percentile(&create, 99.0);
+        let p99 = percentile(&create, 99);
         let _ = writeln!(
             out,
             "\n{label}: create p99 {p99:.2} ms vs {TARGET_MS:.0} ms target -> {} (n={}, pool hits {}/{})",
@@ -628,13 +639,13 @@ fn format_spread(trials: &[Trial]) -> String {
                 Column::Proc(Ok(s)) => {
                     let f: Vec<f64> = s.iter().map(|x| x.first_output_ms).collect();
                     let e: Vec<f64> = s.iter().map(|x| x.exit_ms).collect();
-                    vals.push((percentile(&f, 50.0), percentile(&e, 50.0)));
+                    vals.push((percentile(&f, 50), percentile(&e, 50)));
                 }
                 Column::Plane(Ok(s)) => {
                     let c: Vec<f64> = s.iter().map(|x| x.create_ms).collect();
                     vals.push((
-                        percentile(&c, 50.0),
-                        percentile(&offsets_ms(s, "exit_committed"), 50.0),
+                        percentile(&c, 50),
+                        percentile(&offsets_ms(s, "exit_committed"), 50),
                     ));
                 }
                 _ => {}
@@ -645,7 +656,10 @@ fn format_spread(trials: &[Trial]) -> String {
             continue;
         }
         let range = |f: fn(&(f64, f64)) -> f64| {
-            let xs: Vec<f64> = vals.iter().map(f).collect();
+            let xs: Vec<f64> = vals.iter().map(f).filter(|x| x.is_finite()).collect();
+            if xs.len() < vals.len() {
+                return "not measured".to_owned();
+            }
             let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
             let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             format!("{lo:.2} .. {hi:.2}")
@@ -676,13 +690,14 @@ fn offsets_ms(samples: &[CreateSample], stage: &str) -> Vec<f64> {
         .collect()
 }
 
-fn percentile(xs: &[f64], p: f64) -> f64 {
+/// Nearest-rank percentile for an integer percent `p`.
+fn percentile(xs: &[f64], p: usize) -> f64 {
     if xs.is_empty() {
         return f64::NAN;
     }
     let mut v = xs.to_vec();
     v.sort_by(f64::total_cmp);
-    let rank = ((p / 100.0) * v.len() as f64).ceil() as usize;
+    let rank = (p * v.len()).div_ceil(100);
     v[rank.clamp(1, v.len()) - 1]
 }
 
@@ -690,7 +705,7 @@ fn p50_p99(xs: &[f64]) -> String {
     if xs.is_empty() {
         return "(no samples)".into();
     }
-    format!("{:.2} / {:.2}", percentile(xs, 50.0), percentile(xs, 99.0))
+    format!("{:.2} / {:.2}", percentile(xs, 50), percentile(xs, 99))
 }
 
 fn ms(d: Duration) -> f64 {
@@ -820,8 +835,10 @@ impl Drop for TempDir {
     }
 }
 
-/// Owns one spawned child; on drop kills it and every descendant found through
-/// `/proc/<pid>/task/*/children` (never by name), checking start times against reuse.
+/// Owns one spawned child; on drop SIGSTOPs it and every descendant found through
+/// `/proc/<pid>/task/*/children` (never by name, each stopped before its children are
+/// read, so nothing forks past the walk), then SIGKILLs them, checking start times
+/// against pid reuse. A bench killed without unwinding (SIGTERM, SIGKILL) leaves the tree.
 struct ChildGuard(Option<Child>);
 
 impl ChildGuard {
@@ -842,15 +859,12 @@ impl Drop for ChildGuard {
         let Some(mut child) = self.0.take() else {
             return;
         };
-        let descendants = descendants(child.id());
+        signal(child.id(), "-STOP");
+        let descendants = frozen_descendants(child.id());
         let _ = child.kill();
         for (pid, start) in descendants.into_iter().rev() {
             if proc_starttime(pid) == Some(start) {
-                let _ = Command::new("kill")
-                    .args(["-9", &pid.to_string()])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                signal(pid, "-KILL");
             }
         }
         let _ = child.wait();
@@ -863,7 +877,15 @@ fn proc_starttime(pid: u32) -> Option<u64> {
     after.split_whitespace().nth(19)?.parse().ok()
 }
 
-fn descendants(root: u32) -> Vec<(u32, u64)> {
+fn signal(pid: u32, sig: &str) {
+    let _ = Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn frozen_descendants(root: u32) -> Vec<(u32, u64)> {
     let me = std::process::id();
     let mut seen = BTreeSet::new();
     let mut queue = vec![root];
@@ -886,6 +908,7 @@ fn descendants(root: u32) -> Vec<(u32, u64)> {
                     && seen.insert(child)
                     && let Some(start) = proc_starttime(child)
                 {
+                    signal(child, "-STOP");
                     out.push((child, start));
                     queue.push(child);
                 }
@@ -902,10 +925,11 @@ mod tests {
     #[test]
     fn percentile_is_nearest_rank() {
         let xs: Vec<f64> = (1..=100).map(f64::from).collect();
-        assert_eq!(percentile(&xs, 50.0), 50.0);
-        assert_eq!(percentile(&xs, 99.0), 99.0);
-        assert_eq!(percentile(&[3.0], 99.0), 3.0);
-        assert!(percentile(&[], 50.0).is_nan());
+        assert_eq!(percentile(&xs, 50), 50.0);
+        assert_eq!(percentile(&xs, 99), 99.0);
+        assert_eq!(percentile(&xs, 7), 7.0);
+        assert_eq!(percentile(&[3.0], 99), 3.0);
+        assert!(percentile(&[], 50).is_nan());
     }
 
     #[test]
