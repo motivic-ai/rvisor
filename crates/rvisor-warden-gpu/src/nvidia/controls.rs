@@ -6,7 +6,7 @@
 //! forwards the enumeration controls unexamined (`rmControlSimple`) and lets the
 //! sandbox see every host GPU; this proxy is stricter and filters them.
 
-use core::mem::offset_of;
+use core::mem::{offset_of, size_of_val};
 
 use crate::abi::RmControlSpec;
 use crate::abi::constants as c;
@@ -25,6 +25,7 @@ use crate::abi::structs::{
     Nv2080CtrlGpuGetGidInfoParams, Nv2080CtrlGpuGetIdParams, Nv2080CtrlGrGetInfoParams,
     Nvos54Parameters, NvxxxxCtrlXxxInfo,
 };
+use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use crate::passthrough::{BrokerTransport, GuestMemory, PassthroughFd, StagedBlock};
 
 use super::staged::{Result, check_layout, invalid, read_guest, read_u64};
@@ -181,8 +182,21 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 let data = offset_of!(P, data);
                 self.control_params(&call, mem, P::C_NAME, P::SIZE)
                     .and_then(|guest| {
+                        let gpu = self.with_object_tree(|t| {
+                            match t.get(RmClientHandle(p.h_client.0), RmObjectHandle(p.h_object.0))
+                            {
+                                Some(n) => match n.kind {
+                                    RmObjectKind::SubDevice { virtual_gpu_index } => {
+                                        Some(virtual_gpu_index)
+                                    }
+                                    _ => None,
+                                },
+                                None => None,
+                            }
+                        });
+                        let gpu = gpu.and_then(|i| self.assigned_gpus.get(i as usize));
                         self.run_nested(&call, mem, Ok(guest), |out| {
-                            Ok(self.guest_uuid_in(&mut out[data..]))
+                            Ok(self.guest_uuid_in(&mut out[data..], gpu))
                         })
                     })
             }
@@ -495,18 +509,26 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             c::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
                 type U = Nv0000CtrlGpuGetUuidFromGpuIdParams;
                 let at = offset_of!(U, gpu_uuid);
-                self.guest_uuid_in(&mut out[at..at + 256])
+                self.guest_uuid_in(
+                    &mut out[at..at + size_of_val(&U::default().gpu_uuid)],
+                    Some(gpu),
+                )
             }
             _ => 0,
         }
     }
 
-    /// Replaces every assigned GPU's host UUID (binary or `GPU-...` text) in `buf` with the
-    /// one the guest sees; `NV_ERR_NOT_SUPPORTED` when some GPU's differ and none was found.
-    pub(super) fn guest_uuid_in(&self, buf: &mut [u8]) -> u32 {
+    /// Replaces `gpu`'s host UUID (binary or `GPU-...` text) in `buf` with the one the guest
+    /// sees (every assigned GPU's when the queried one is unknown); `NV_ERR_NOT_SUPPORTED`
+    /// when one differs and was not found.
+    pub(super) fn guest_uuid_in(&self, buf: &mut [u8], gpu: Option<&AssignedGpu>) -> u32 {
         let mut hidden = false;
         let mut found = false;
-        for g in &self.assigned_gpus {
+        let gpus = match gpu {
+            Some(g) => core::slice::from_ref(g),
+            None => &self.assigned_gpus[..],
+        };
+        for g in gpus {
             let (host, seen) = (g.host_uuid, g.visible_uuid());
             if host == seen {
                 continue;
