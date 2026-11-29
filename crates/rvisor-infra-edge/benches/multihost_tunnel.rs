@@ -165,19 +165,28 @@ fn host_mtu(ip: IpAddr) -> usize {
         .unwrap_or(0)
 }
 
-// Cumulative kernel drop counter of the bound UDP socket on `port`, from /proc/net/udp{,6}.
+// Cumulative kernel drop counters of every UDP socket bound to `port` (all of a
+// `SO_REUSEPORT` group), summed over /proc/net/udp{,6}; `None` if no socket is found.
 fn udp_drops(port: u16) -> Option<u64> {
+    udp_drops_and_sockets(port).map(|(d, _)| d)
+}
+
+fn udp_drops_and_sockets(port: u16) -> Option<(u64, usize)> {
     let want = format!(":{port:04X}");
-    ["/proc/net/udp", "/proc/net/udp6"].iter().find_map(|path| {
-        std::fs::read_to_string(path)
-            .ok()?
-            .lines()
-            .skip(1)
-            .find_map(|l| {
-                let f: Vec<&str> = l.split_whitespace().collect();
-                (f.get(1)?.ends_with(&want)).then(|| f.last()?.parse().ok())?
-            })
-    })
+    let drops: Vec<u64> = ["/proc/net/udp", "/proc/net/udp6"]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|text| {
+            text.lines()
+                .skip(1)
+                .filter_map(|l| {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    f.get(1)?.ends_with(&want).then(|| f.last()?.parse().ok())?
+                })
+                .collect::<Vec<u64>>()
+        })
+        .collect();
+    (!drops.is_empty()).then(|| (drops.iter().sum(), drops.len()))
 }
 
 struct Ctl {
@@ -841,8 +850,9 @@ fn drive(switch_ctl: SocketAddr, mode: &str, p: &Params) -> Res<()> {
             (Some(a), Some(b)) => (b - a).to_string(),
             _ => "n/a".to_owned(),
         };
+        let tunnel_socks = udp_drops_and_sockets(tunnel_port).map_or(0, |(_, n)| n);
         println!(
-            "  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver {}, edge tunnel socket {}, tunnel peer socket {}",
+            "  kernel rcvbuf drops this trial (/proc/net/udp): native UDP receiver {}, edge tunnel socket {} (sum of {tunnel_socks} sockets), tunnel peer socket {}",
             d(0, native_port),
             d(1, tunnel_port),
             d(2, peer_port)
