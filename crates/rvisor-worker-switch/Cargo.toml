@@ -9,6 +9,7 @@ readme.workspace = true
 
 [dependencies]
 rvisor-protocol = { workspace = true }
+ring = { workspace = true }
 rvisor-ring = { workspace = true }
 socket2 = { workspace = true }
 
@@ -17,4 +18,8 @@ workspace = true
 
 [[bench]]
 name = "nic_ring_bench"
+harness = false
+
+[[bench]]
+name = "tunnel_mac_bench"
 harness = false
