@@ -244,6 +244,100 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; fini
   UnixNicPort      | n= 200 | p50=   1.67 us (  26.1 ns/frame) | p99=   2.53 us
 ```
 
+---
+
+## Intra-Region `RVTN` v2 Tunnel MAC: Encode + Verify Per Segment (`tunnel_mac_bench`)
+
+What one intra-region tunnel datagram costs to authenticate: the sender builds `TunnelHeader (48 B) || payload || tag`, the receiver recomputes and checks the tag and copies the payload out, one thread, every candidate in the same run. Payloads: one 1,500 B segment, one 65,000 B super-frame (`MAX_TUNNEL_PAYLOAD_LEN`), and the same 65,000 B cut into 44 segments of at most 1,500 B (one MAC per segment). The two `crate path` rows run the real `encode_tunnel_datagram` + `decode_tunnel_datagram`; the others reproduce the same framing around each primitive. `pure-Rust HMAC-SHA256 (old)` is the RFC 2104 construction over the crate's own `Sha256`, i.e. what `hmac_sha256_parts` was before this change. AEAD "MAC only" rows put `header || payload` in the AAD with an empty plaintext; "encrypt" rows encrypt the payload with the header as AAD.
+
+### Environment & Reproduction
+
+- **Commit**: `2623bf4` (branch `net-tunnel-mac`)
+- **Command**:
+  ```bash
+  cargo bench -p rvisor-worker-switch --bench tunnel_mac_bench
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `ring 0.17.14`
+- **Build Profile**: `bench` (optimized)
+- **OS / Kernel**: Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D (16 cores / 32 threads, `sha_ni` and `aes` CPU flags present), 78 GiB RAM
+- **Repetitions**: 5 interleaved rounds per invocation (median `[min-max]` printed), 3 back-to-back invocations. The host was shared with other agents' builds (load average 18-23 on 32 threads during the runs).
+
+### Summary (median ns per encode + verify; the three numbers are invocations 1 / 2 / 3)
+
+| MAC | 1 x 1,500 B | 1 x 65,000 B | 44 x <=1,500 B |
+|---|---:|---:|---:|
+| crate path, no MAC (Layer 3 baseline) | 79 / 66 / 71 | 1,333 / 1,208 / 1,309 | 3,498 / 2,854 / 3,628 |
+| pure-Rust HMAC-SHA256 (old) | **11,488 / 9,149 / 10,874** | 419,672 / 330,475 / 355,163 | 507,362 / 398,591 / 495,535 |
+| `ring::hmac`, key built per packet (shipped) | **1,790 / 1,644 / 1,741** | 58,692 / 54,498 / 58,370 | 79,653 / 71,971 / 80,033 |
+| crate path, HMAC-SHA256 (shipped, via `ring::hmac`) | 1,871 / 1,831 / 1,900 | 57,595 / 56,532 / 58,518 | 79,766 / 76,953 / 81,378 |
+| `ring::hmac`, cached key | 1,700 / 1,602 / 1,720 | 57,626 / 55,136 / 57,877 | 76,266 / 68,216 / 73,348 |
+| `ring` AES-128-GCM, MAC only | 1,815 / 1,745 / 1,984 | 70,027 / 69,723 / 82,589 | 78,501 / 75,711 / 87,722 |
+| `ring` AES-128-GCM, encrypt | 458 / 439 / 534 | 10,887 / 10,967 / 13,213 | 19,046 / 19,036 / 24,574 |
+| `ring` ChaCha20-Poly1305, MAC only | 995 / 975 / 1,134 | 28,697 / 27,698 / 31,558 | 46,002 / 43,015 / 49,975 |
+| `ring` ChaCha20-Poly1305, encrypt | 1,344 / 1,288 / 1,445 | 41,507 / 40,932 / 44,314 | 60,839 / 56,155 / 61,891 |
+
+### Decisions Guided by These Numbers
+
+1. **The attribution holds.** The old pure-Rust HMAC costs 9.1-11.5 us per 1,500 B segment against 66-79 ns with no MAC. As a consistency check only (not a measurement of the end-to-end bench): `guest_tcp_3col` Layer 4 moves 2 MiB each way, about 1,450 MSS segments per direction, each one MAC'd once and verified once, so about 2,900 x 9.1 us = 26 ms of MAC work, against the 29.2 ms gap between the median Layer 3 trial (12.36 ms) and the median Layer 4 trial (41.57 ms) of the run at `80a056d` in `crates/rvisor-infra-edge/BENCHMARKS.md` section 6.
+2. **Shipped: `ring::hmac` behind the existing `hmac_sha256_parts` / `verify_hmac_sha256_parts` in both `rvisor-worker-switch` and `rvisor-infra-edge`.** It is 5.6-6.4x faster per 1,500 B segment than the old code in every invocation, the gap is far wider than the spread, and the wire format, the tag, the key and the parity test are unchanged, so no version bump and no edge/switch lockstep risk. Policy state tokens and control-stream tokens, which go through the same functions, get the same speed-up.
+3. **Cached `hmac::Key` vs building it per packet: not decided.** Cached is 1-5% faster at 1,500 B and the per-round spreads overlap in every invocation. Building the key per packet keeps `TunnelCrypto` and `EdgeRouterConfig` as plain key bytes, so that is what shipped.
+4. **AES-128-GCM with the whole datagram as AAD (GMAC) is no faster than `ring::hmac`** (1,745-1,984 ns vs 1,644-1,790 ns): ring authenticates AAD on a slower path than ciphertext. ChaCha20-Poly1305 MAC-only is 1.5-1.8x faster than `ring::hmac`.
+5. **AES-128-GCM encrypt is the fastest option by 3.3-3.9x over `ring::hmac`** (439-534 ns per 1,500 B) and would also add confidentiality, but it is not adopted here. It needs a new wire version (a per-datagram nonce or sequence on every intra-region frame and a 16 B tag in place of the 32 B HMAC), and it makes the region-wide `tunnel_key` depend on every switch and edge never repeating a nonce, across restarts too. A repeated GCM nonce exposes the authentication key and allows forgeries; HMAC has no such failure mode. If the end-to-end MAC cost is still significant after this change, this is the next candidate, with per-sender nonce prefixes and a key that is new for every process lifetime.
+6. **One MAC per 65,000 B GSO super-frame is not adopted.** With `ring::hmac` it costs 54-59 us against 72-80 us for 44 per-segment MACs (about 25% less). But the tunnel never carries super-frames: `Switch` cuts inner TCP GSO frames into MSS segments (`segment_tcp_gso`) before UDP encapsulation, and each segment is its own datagram that the edge verifies and forwards on its own. A MAC over the super-frame would mean sending datagrams larger than the MTU (IP fragmentation on a real NIC), or the receiver putting the pieces back together before it can verify any of them.
+
+### What Was Not Measured Here
+
+- arm64 (ARMv8 SHA2 / AES instructions), and x86-64 CPUs without SHA-NI.
+- More than one thread, and any network I/O: the numbers are CPU cost only.
+- `UDP_SEGMENT` / `UDP_GRO` and the end-to-end effect, which is in `crates/rvisor-infra-edge/BENCHMARKS.md`.
+
+### Raw Output (Summary Tables of 3 Invocations at `2623bf4`)
+
+Each invocation also prints one line per round, case and payload; they are left out here.
+
+```text
+Invocation 1:
+=== Encode + verify, single thread, 5 interleaved rounds: median [min-max] ns/op (payload Gbps at median) ===
+| MAC | 1 x 1,500 B | 1 x 65,000 B | 44 x <=1,500 B |
+|---|---:|---:|---:|
+| crate path, no MAC (L3 baseline) | 79.3 [67.8-91.6] (151.34 Gbps) | 1332.8 [1214.9-1526.7] (390.17 Gbps) | 3498.1 [2746.2-4263.6] (148.65 Gbps) |
+| crate path, HMAC-SHA256 (shipped) | 1870.5 [1766.6-2052.6] (6.42 Gbps) | 57595.1 [54962.6-60506.8] (9.03 Gbps) | 79765.5 [78995.3-88076.5] (6.52 Gbps) |
+| pure-Rust HMAC-SHA256 (old) | 11487.7 [9570.9-12276.1] (1.04 Gbps) | 419672.4 [375610.5-435240.6] (1.24 Gbps) | 507362.2 [390892.8-548141.0] (1.02 Gbps) |
+| ring::hmac, key per packet | 1789.7 [1620.6-1951.7] (6.70 Gbps) | 58692.3 [55805.2-61736.7] (8.86 Gbps) | 79652.8 [71376.6-83643.9] (6.53 Gbps) |
+| ring::hmac, cached key | 1700.4 [1575.8-1822.6] (7.06 Gbps) | 57626.2 [54301.9-61195.3] (9.02 Gbps) | 76265.9 [67280.2-79801.2] (6.82 Gbps) |
+| ring AES-128-GCM, MAC only | 1815.4 [1712.6-2099.6] (6.61 Gbps) | 70026.5 [68218.0-85129.2] (7.43 Gbps) | 78501.3 [75053.6-91180.5] (6.62 Gbps) |
+| ring AES-128-GCM, encrypt | 458.3 [429.1-571.2] (26.18 Gbps) | 10887.1 [10659.6-14129.3] (47.76 Gbps) | 19046.3 [18735.3-25401.9] (27.30 Gbps) |
+| ring ChaCha20-Poly1305, MAC only | 995.1 [975.8-1213.6] (12.06 Gbps) | 28696.8 [27211.2-34347.9] (18.12 Gbps) | 46002.4 [42294.9-52585.6] (11.30 Gbps) |
+| ring ChaCha20-Poly1305, encrypt | 1344.1 [1273.4-1493.0] (8.93 Gbps) | 41506.7 [40355.2-49089.3] (12.53 Gbps) | 60838.7 [56296.4-66271.1] (8.55 Gbps) |
+Invocation 2:
+=== Encode + verify, single thread, 5 interleaved rounds: median [min-max] ns/op (payload Gbps at median) ===
+| MAC | 1 x 1,500 B | 1 x 65,000 B | 44 x <=1,500 B |
+|---|---:|---:|---:|
+| crate path, no MAC (L3 baseline) | 66.4 [63.6-78.5] (180.80 Gbps) | 1208.4 [1177.1-1399.2] (430.31 Gbps) | 2854.1 [2566.4-4438.1] (182.19 Gbps) |
+| crate path, HMAC-SHA256 (shipped) | 1830.5 [1739.0-1842.8] (6.56 Gbps) | 56531.5 [54997.1-56814.8] (9.20 Gbps) | 76952.7 [75922.7-78407.1] (6.76 Gbps) |
+| pure-Rust HMAC-SHA256 (old) | 9149.0 [8966.0-10541.4] (1.31 Gbps) | 330475.1 [323418.8-366122.5] (1.57 Gbps) | 398590.8 [390245.0-407487.0] (1.30 Gbps) |
+| ring::hmac, key per packet | 1643.9 [1624.0-1733.6] (7.30 Gbps) | 54497.7 [54332.4-55985.9] (9.54 Gbps) | 71971.0 [70502.4-75218.8] (7.23 Gbps) |
+| ring::hmac, cached key | 1602.0 [1546.2-1674.9] (7.49 Gbps) | 55135.5 [54382.8-57206.6] (9.43 Gbps) | 68215.5 [67245.0-71747.9] (7.62 Gbps) |
+| ring AES-128-GCM, MAC only | 1744.8 [1723.0-1850.6] (6.88 Gbps) | 69723.4 [68373.0-73169.8] (7.46 Gbps) | 75711.0 [75136.2-84427.6] (6.87 Gbps) |
+| ring AES-128-GCM, encrypt | 439.3 [429.0-574.8] (27.31 Gbps) | 10967.2 [10553.3-14697.2] (47.41 Gbps) | 19035.7 [18511.0-26464.9] (27.32 Gbps) |
+| ring ChaCha20-Poly1305, MAC only | 975.2 [954.1-1157.0] (12.30 Gbps) | 27697.9 [26757.5-32445.0] (18.77 Gbps) | 43015.0 [42101.6-50840.3] (12.09 Gbps) |
+| ring ChaCha20-Poly1305, encrypt | 1288.3 [1264.3-1446.4] (9.31 Gbps) | 40932.4 [40340.6-43199.9] (12.70 Gbps) | 56154.7 [55324.7-61429.9] (9.26 Gbps) |
+Invocation 3:
+=== Encode + verify, single thread, 5 interleaved rounds: median [min-max] ns/op (payload Gbps at median) ===
+| MAC | 1 x 1,500 B | 1 x 65,000 B | 44 x <=1,500 B |
+|---|---:|---:|---:|
+| crate path, no MAC (L3 baseline) | 70.8 [58.1-119.5] (169.38 Gbps) | 1308.8 [1161.4-1495.8] (397.30 Gbps) | 3628.0 [2538.6-5040.6] (143.33 Gbps) |
+| crate path, HMAC-SHA256 (shipped) | 1899.8 [1758.1-2037.2] (6.32 Gbps) | 58518.4 [54807.6-64450.5] (8.89 Gbps) | 81377.9 [76290.3-92898.2] (6.39 Gbps) |
+| pure-Rust HMAC-SHA256 (old) | 10873.6 [9023.3-12531.9] (1.10 Gbps) | 355163.1 [324747.3-468269.8] (1.46 Gbps) | 495534.7 [396367.8-570548.0] (1.05 Gbps) |
+| ring::hmac, key per packet | 1740.5 [1652.9-1971.3] (6.89 Gbps) | 58369.7 [54810.0-64340.2] (8.91 Gbps) | 80032.5 [73981.1-82559.7] (6.50 Gbps) |
+| ring::hmac, cached key | 1720.1 [1625.4-1795.1] (6.98 Gbps) | 57877.2 [54602.1-61037.2] (8.98 Gbps) | 73348.2 [67534.0-80113.4] (7.09 Gbps) |
+| ring AES-128-GCM, MAC only | 1984.2 [1738.9-2115.5] (6.05 Gbps) | 82589.4 [70811.9-96497.0] (6.30 Gbps) | 87721.7 [76048.1-100182.1] (5.93 Gbps) |
+| ring AES-128-GCM, encrypt | 533.8 [424.3-594.6] (22.48 Gbps) | 13213.1 [10574.3-15357.1] (39.35 Gbps) | 24574.3 [18404.5-26601.4] (21.16 Gbps) |
+| ring ChaCha20-Poly1305, MAC only | 1133.8 [951.6-1180.6] (10.58 Gbps) | 31558.1 [26902.7-32772.3] (16.48 Gbps) | 49975.0 [42134.9-51161.1] (10.41 Gbps) |
+| ring ChaCha20-Poly1305, encrypt | 1444.5 [1266.1-1558.2] (8.31 Gbps) | 44313.9 [40555.3-49647.1] (11.73 Gbps) | 61890.8 [55087.8-72189.7] (8.40 Gbps) |
+```
+
 ## Switch Loop: Polling vs Event-Driven `Switch::run`
 
 `Switch::run` replaces `run_until(stop, idle_sleep)`. One epoll set (`mio`) holds every
