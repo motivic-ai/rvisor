@@ -7,6 +7,8 @@
 //! guest never waits on a client; an attached stream that falls behind the ring is
 //! told so by a new `Start` frame. Input goes through a bounded per-job queue: when
 //! the guest does not read, the queue fills and only the stream that feeds it stalls.
+//! One thread rather than a reader per job: 0.36 KiB per idle job against about 12 KiB per
+//! thread; their wake-up latencies overlap (`BENCHMARKS.md`).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};

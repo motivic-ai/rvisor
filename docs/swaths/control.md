@@ -57,4 +57,5 @@ Each number is in the crate's `BENCHMARKS.md` with its command, commit, machine 
 | API (C2) | `cargo bench -p rvisor-infra-api --bench api_perf` | 4 shards c=8: HTTP/1.1 20.0k–24.8k creates/s, `RVRP` 18.7k–22.2k/s |
 | Worker pool (C6) | `cargo bench -p rvisor-worker --bench warden_pool` | pooled spawn→Ready p50 154–171 µs vs fresh 1,889–1,899 µs |
 | Multi-Raft on 3 machines | issue #267; three rented 4-vCPU x86-64 machines with local NVMe | 1 shard `wal-fdatasync` 886k–894k creates/s; 16 shards `wal-write` 2.89M–2.95M/s; failover 156–211 ms, 0 dup, 0 loss |
+| Console (#356) | `cargo bench -p rvisor-worker --bench console` | keystroke echo through API and worker p50 74.2-75.6 µs vs 12.4-12.8 µs over a bare pipe; bulk 587-721 MiB/s; one poll loop 0.36 KiB per idle job vs 11.8-14.1 KiB per reader thread |
 | Create through the control plane, against `runsc` | `cargo xtask bench create` (`crates/rvisor-bench/BENCHMARKS.md`) | cold create p50 16.7–20.3 ms, p99 26–37 ms; `runsc do` first output 38.4–49.7 ms; not equal work, see the file |
