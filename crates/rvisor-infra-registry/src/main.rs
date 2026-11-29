@@ -7,20 +7,24 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rvisor_blob::LocalDirStore;
+use rvisor_blob::{BlobStore, FamilyArenaStore, LocalDirStore};
 use rvisor_infra_registry::{
-    GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource,
-    LogClientLiveRootSource, ManifestRegistry, RegistryHttpServer, SystemClock,
+    FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, InMemoryLiveRootSource,
+    InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource, ManifestRegistry,
+    RegistryHttpServer, SystemClock,
 };
 
 struct CliArgs {
     listen: String,
     blob_dir: PathBuf,
+    family_arena_dir: Option<PathBuf>,
     state_dir: PathBuf,
     addr_file: Option<PathBuf>,
     log_addrs: Vec<String>,
     gc_config: GcConfig,
 }
+
+const DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD: f64 = 0.20;
 
 fn main() {
     let args = match parse_args(env::args().skip(1)) {
@@ -43,9 +47,19 @@ fn run(args: CliArgs) -> Result<(), String> {
 
     let clock = Arc::new(SystemClock);
     let store = Arc::new(LocalDirStore::open(&args.blob_dir).map_err(|e| e.to_string())?);
+    let arena_dir = args
+        .family_arena_dir
+        .clone()
+        .unwrap_or_else(|| args.blob_dir.clone());
+    let arena = Arc::new(FamilyArenaStore::open(&arena_dir).map_err(|e| e.to_string())?);
     let registry = Arc::new(
         ManifestRegistry::open_with_clock(&args.state_dir, clock.clone())
             .map_err(|e| e.to_string())?,
+    );
+    let families = Arc::new(
+        FamilyRegistry::open_or_create(&args.state_dir, clock.clone())
+            .map_err(|e| e.to_string())?
+            .with_root_stores(Arc::clone(&store) as Arc<dyn BlobStore>, Arc::clone(&arena)),
     );
     let live_roots: Arc<dyn LiveRootSource> = if args.log_addrs.is_empty() {
         Arc::new(InMemoryLiveRootSource::new())
@@ -59,17 +73,33 @@ fn run(args: CliArgs) -> Result<(), String> {
 
     let gc = Arc::new(
         GarbageCollector::new(
-            args.gc_config,
+            args.gc_config.clone(),
             Arc::clone(&registry),
-            store,
-            live_roots,
+            Arc::clone(&store) as Arc<dyn BlobStore>,
+            Arc::clone(&live_roots),
             volume_roots,
-            clock,
+            clock.clone(),
         )
-        .map_err(|e| e.to_string())?,
+        .map_err(|e| e.to_string())?
+        .with_family_registry(Arc::clone(&families), Arc::clone(&arena)),
     );
 
-    let server = RegistryHttpServer::bind(&args.listen, registry, gc).map_err(|e| e.to_string())?;
+    let family_collector = Arc::new(
+        FamilyCollector::new(
+            Arc::clone(&families),
+            arena,
+            clock,
+            args.gc_config.grace_period_g_ms,
+            DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD,
+        )
+        .map_err(|e| e.to_string())?
+        .with_live_roots(live_roots)
+        .with_shared_store(store),
+    );
+
+    let server = RegistryHttpServer::bind(&args.listen, registry, gc)
+        .map_err(|e| e.to_string())?
+        .with_families(families, family_collector);
     let bound = server.local_addr().map_err(|e| e.to_string())?;
 
     if let Some(addr_file) = &args.addr_file {
@@ -87,6 +117,7 @@ fn run(args: CliArgs) -> Result<(), String> {
 fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String> {
     let mut listen: Option<String> = None;
     let mut blob_dir: Option<PathBuf> = None;
+    let mut family_arena_dir: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
     let mut log_addrs: Vec<String> = Vec::new();
@@ -96,6 +127,9 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         match arg.as_str() {
             "--listen" => listen = Some(next_value(&mut iter, "--listen")?),
             "--blob-dir" => blob_dir = Some(PathBuf::from(next_value(&mut iter, "--blob-dir")?)),
+            "--family-arena-dir" => {
+                family_arena_dir = Some(PathBuf::from(next_value(&mut iter, "--family-arena-dir")?))
+            }
             "--state-dir" => state_dir = Some(PathBuf::from(next_value(&mut iter, "--state-dir")?)),
             "--addr-file" => addr_file = Some(PathBuf::from(next_value(&mut iter, "--addr-file")?)),
             "--log-addr" => log_addrs.push(next_value(&mut iter, "--log-addr")?),
@@ -132,6 +166,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     Ok(CliArgs {
         listen,
         blob_dir,
+        family_arena_dir,
         state_dir,
         addr_file,
         log_addrs,
@@ -156,6 +191,7 @@ fn print_usage() {
          Options:\n\
          \x20 --listen <host:port>             Address to bind (default: 127.0.0.1:0)\n\
          \x20 --blob-dir <dir>                 Local blob store directory\n\
+         \x20 --family-arena-dir <dir>         Optional family arena root (default: --blob-dir)\n\
          \x20 --state-dir <dir>                Durable registry state directory\n\
          \x20 --addr-file <path>               Atomically write bound host:port after bind\n\
          \x20 --log-addr <host:port>           Query live job roots from rvisor-infra-log (repeatable)\n\
