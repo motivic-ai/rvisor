@@ -1,5 +1,71 @@
 #![forbid(unsafe_code)]
 
-//! Live manifest registry and blob garbage collector.
+//! Live manifest registry, U8 template schema-upgrade mapping, and dedupe-safe blob
+//! garbage collector (`C7`, `U8`).
 //!
-//! Step 0 workspace stub.
+//! # Safety Guarantees & Dedupe-vs-GC Invariants
+//! - **Envelope-only traversal:** GC marks reachable blobs strictly by reading
+//!   [`IndexEnvelope::parse_refs`](rvisor_blob::IndexEnvelope::parse_refs) on
+//!   `BlobClass::Index` blobs without ever parsing opaque payloads.
+//! - **Fail-closed roots (`A:F18.1`, `B:F13`):** Live job roots and live volume roots
+//!   (tree roots + unflushed log tail) are pulled at mark time; any provider error aborts
+//!   the sweep and deletes zero blobs.
+//! - **Grace-period invariant (`A:F12`, versioned stores and freshly written blobs):**
+//!   `grace_period_g_ms > freshness_window_f_ms + max_commit_time_ms + clock_slack_ms`.
+//!   - *Clock assumption:* Store write timestamps (`BlobMeta::last_written_unix_ms`) and the
+//!     collector's [`Clock::now_unix_ms`] (captured as `mark_start_ms` strictly BEFORE
+//!     enumerating any roots or listing the store) may differ by at most `clock_slack_ms`
+//!     (covering NTP skew and coarse filesystem `mtime` quantization).
+//!   - *Stall assumption:* From the timestamp of a `put` or fresh existence check (at most `F`
+//!     old) until the referencing root is durably visible to GC root queries, an uploader must
+//!     not stall longer than `max_commit_time_ms`. If it stalls longer, it must revalidate
+//!     (and re-put / re-reserve) before committing. Under this bound, any GC whose
+//!     `mark_start_ms` precedes root publication skips the blob as fresh, and any GC starting
+//!     after root publication sees the root during mark.
+//! - **Reservation invariant (`A:F12`, unversioned stores):**
+//!   - *What a reservation covers:* [`ManifestRegistry::reserve_blobs`] pins a set of `BlobId`s
+//!     against deletion in both `MarkResult::marked` and
+//!     [`ManifestRegistry::delete_if_unreserved_for_mark`]. It is a **pre-upload / pre-commit
+//!     deletion pin**, not a committed root: the unversioned uploader protocol reserves a blob
+//!     *before* calling `store.head` / `store.put`, so a reserved blob need not exist in the
+//!     store yet. Mark transitively pins children of already-present reserved `Index` blobs,
+//!     but only blobs reachable from *committed* roots are checked for `DanglingRef` /
+//!     `MarkAborted`.
+//!   - *From when to when:* Protection begins before `reserve_blobs` returns (mutually
+//!     serialized against `delete_if_unreserved_for_mark` by per-blob stripe locks, so any
+//!     concurrent delete either finishes before `reserve_blobs` returns — forcing the uploader's
+//!     subsequent `head` to observe `None` and re-upload — or observes the reservation and
+//!     skips deletion). Protection lasts until either:
+//!     1. [`ManifestRegistry::release_reservation`] is called *after* the referencing root is
+//!        published (atomically transferring protection into `released_protection` for every
+//!        already-active `MarkLease` epoch, while any subsequent mark's `begin_mark` happens
+//!        after root publication), or
+//!     2. `now >= expires_unix_ms` (TTL expiry). Uploaders must never commit a root relying on
+//!        a reservation whose remaining TTL does not strictly exceed `clock_slack_ms`; if an
+//!        uploader stalls near expiry, it must re-reserve and re-check `store.head` first.
+
+pub mod clock;
+pub mod error;
+pub mod gc;
+pub mod http;
+pub mod registry;
+pub mod roots;
+pub mod state;
+pub mod uploader;
+
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use error::{DanglingReason, DanglingRef, RegistryError};
+pub use gc::{GarbageCollector, GcConfig, GcReport, MarkResult, verify_reachable_closure};
+pub use http::{HttpRequest, HttpResponse, RegistryHttpHandler, RegistryHttpServer};
+pub use registry::{ManifestRegistry, MarkLease};
+pub use roots::{
+    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, VolumeRootSource, VolumeRoots,
+};
+pub use state::{
+    BuildEntry, ManifestMetadata, RegistryState, ReservationEntry, ReservationId, STATE_FILE_NAME,
+    STATE_MAGIC, STATE_VERSION, SnapshotEntry, TemplateEntry,
+};
+pub use uploader::{
+    FreshnessExistenceCache, UploadOutcome, upload_data_with_dedupe, upload_index_with_dedupe,
+    upload_with_dedupe,
+};

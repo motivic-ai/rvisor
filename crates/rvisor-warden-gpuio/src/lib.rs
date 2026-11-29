@@ -1,3 +1,53 @@
-//! Per-sandbox GPU device broker binary holding device descriptors across warden upgrades.
+//! Per-sandbox GPU device broker (`rvisor-warden-gpuio`).
 //!
-//! Step 0 workspace stub.
+//! Holds host device descriptors, a fixed-address `memfd`-backed shared parameter arena,
+//! latched edge-triggered `epoll` readiness, and a bounded blocking-ioctl worker pool
+//! across zero-downtime warden upgrades.
+//!
+//! ## Design Highlights
+//!
+//! - **Zero driver ABI knowledge:** The broker contains no vendor struct layouts, ioctl
+//!   allowlists, or driver version tables. It executes only raw, versioned broker operations
+//!   on host descriptors and validated offsets inside the shared parameter arena.
+//! - **Benchmark-driven hybrid transport (see `BENCHMARKS.md`):**
+//!   - Hot-path `Ioctl`: Per-epoch lock-free Vyukov SHM ring (`memfd`) + cross-process
+//!     Linux `futex` + fixed-address shared `memfd` parameter arena (zero-copy payload).
+//!   - Control plane & FD passing: Fixed-layout versioned binary frames (`N` and `N - 1`)
+//!     over `AF_UNIX` `SOCK_STREAM` with `SCM_RIGHTS`.
+//! - **Two-phase live warden upgrade & last-detach teardown:**
+//!   - `Standby` wardens may inspect state (`GetState`, `Ping`, `ExportFd`), receive no
+//!     SHM ioctl ring before commit, and are rejected with [`BrokerError::StandbyRestricted`]
+//!     on any mutating call before `CommitActive`.
+//!   - `CommitActive` atomically increments the broker epoch, revokes the previous active
+//!     warden's SHM ring, demotes the old warden, and grants a fresh SHM ring to the newly
+//!     promoted `Active` warden. All open descriptors, arena contents, and latched poll
+//!     events survive intact.
+//!   - The broker exits cleanly and closes all host descriptors as soon as the last attached
+//!     warden (`Active` or `Standby`) detaches or disconnects abruptly.
+
+pub mod arena;
+pub mod cli;
+pub mod client;
+pub mod error;
+pub mod poll;
+pub mod protocol;
+pub mod ring;
+pub mod server;
+mod sys;
+mod uds;
+
+pub use arena::{ARENA_SLOT_ALIGN, ArenaLease, MIN_ARENA_SIZE, SharedArena};
+pub use cli::{CliOptions, USAGE, parse_cli_args, run_broker, run_broker_cli};
+pub use client::BrokerClient;
+pub use error::{BrokerError, BrokerErrorCode, Result};
+pub use protocol::{
+    AttachReply, AttachRole, BROKER_MAGIC, BrokerFd, BrokerFdInfo, BrokerStateSnapshot,
+    CommitReply, DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN,
+    DEFAULT_WORKER_COUNT, FdKind, FrameHeader, IoctlResult, MAX_CONTROL_PAYLOAD_LEN,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PollLatchResult, Request, Response,
+    TransientMapInfo, TransientMappingId, WardenRole, is_supported_version, negotiate_version,
+};
+pub use ring::{IOCTL_RING_CAPACITY, IoctlJobRequest, IoctlRing};
+pub use server::{
+    BrokerConfig, BrokerServer, BrokerShutdownHandle, IoctlExecutor, RealIoctlExecutor,
+};

@@ -1,0 +1,747 @@
+//! Durable write-ahead log (WAL) and crash-safe atomic snapshot storage.
+//!
+//! Layout inside a shard's state directory:
+//! - `snapshot.bin`: atomic compacted state snapshot (`RVSS` magic + CRC-32).
+//! - `wal.log`: append-only framed records (`RVWL` magic + per-record CRC-32).
+//!
+//! Compaction writes `snapshot.bin.tmp`, syncs it, atomically renames it over
+//! `snapshot.bin`, fsyncs the directory, then atomically rotates `wal.log`.
+//! If a crash occurs between snapshot rename and WAL rotation, replay skips any
+//! WAL record with `log_index <= snapshot_log_index`.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use rvisor_protocol::{ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId};
+
+use crate::error::LogError;
+use crate::util::crc32;
+
+pub(crate) const WAL_FILE_NAME: &str = "wal.log";
+pub(crate) const WAL_TMP_NAME: &str = "wal.log.tmp";
+pub(crate) const SNAPSHOT_FILE_NAME: &str = "snapshot.bin";
+pub(crate) const SNAPSHOT_TMP_NAME: &str = "snapshot.bin.tmp";
+
+pub(crate) const WAL_MAGIC: [u8; 4] = *b"RVWL";
+pub(crate) const WAL_FORMAT_VERSION: u16 = 1;
+pub(crate) const WAL_HEADER_LEN: usize = 16; // magic[4] + version[2] + shard_id[2] + initial_leader_term[8]
+
+pub(crate) const SNAPSHOT_MAGIC: [u8; 4] = *b"RVSS";
+pub(crate) const SNAPSHOT_FORMAT_VERSION: u16 = 1;
+
+const WAL_KIND_CREATE: u8 = 1;
+const WAL_KIND_PLACEMENT: u8 = 2;
+const WAL_KIND_EXIT: u8 = 3;
+const WAL_KIND_TERM_ADVANCE: u8 = 4;
+
+const WAL_FRAME_PREFIX_LEN: usize = 8; // body_len (u32) + crc32 (u32)
+const WAL_BODY_HEADER_LEN: usize = 12; // log_index (u64) + kind (u8) + reserved ([u8; 3])
+const MAX_WAL_BODY_LEN: usize = 4096;
+const STACK_FRAME_CAP: usize = 256;
+
+/// Durability policy for file-backed WAL appends.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum SyncMode {
+    /// Write and `fdatasync` (`File::sync_data`) on every single appended record.
+    #[default]
+    Always,
+    /// Buffer records in userspace; callers flush or `sync()` per batch (group commit).
+    Buffered,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum WalPayload {
+    Create {
+        assigned_job_id: JobId,
+        request: JobCreateRequest,
+    },
+    Placement(PlacementRecord),
+    Exit(ExitRecord),
+    TermAdvance(LeaderTerm),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WalRecord {
+    pub log_index: u64,
+    pub payload: WalPayload,
+}
+
+pub(crate) struct LoadedState {
+    pub snapshot_bytes: Option<Vec<u8>>,
+    pub wal_initial_term: LeaderTerm,
+    pub wal_records: Vec<WalRecord>,
+    pub storage: WalStorage,
+}
+
+pub(crate) trait WalSink {
+    fn sink_write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
+    fn sink_sync_data(&mut self) -> std::io::Result<()>;
+    fn sink_set_len(&mut self, size: u64) -> std::io::Result<()>;
+    fn sink_seek(&mut self, pos: SeekFrom) -> std::io::Result<u64>;
+}
+
+impl WalSink for File {
+    #[inline]
+    fn sink_write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        Write::write_all(self, buf)
+    }
+
+    #[inline]
+    fn sink_sync_data(&mut self) -> std::io::Result<()> {
+        File::sync_data(self)
+    }
+
+    #[inline]
+    fn sink_set_len(&mut self, size: u64) -> std::io::Result<()> {
+        File::set_len(self, size)
+    }
+
+    #[inline]
+    fn sink_seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        Seek::seek(self, pos)
+    }
+}
+
+pub(crate) struct WalStorage<F: WalSink = File> {
+    dir: PathBuf,
+    shard_id: ShardId,
+    sync_mode: SyncMode,
+    buf_threshold: usize,
+    buf: Vec<u8>,
+    file: F,
+    committed_file_len: u64,
+}
+
+impl WalStorage<File> {
+    pub(crate) fn open_and_load(
+        dir: PathBuf,
+        shard_id: ShardId,
+        initial_leader_term: LeaderTerm,
+        sync_mode: SyncMode,
+        wal_buffer_bytes: usize,
+    ) -> Result<LoadedState, LogError> {
+        fs::create_dir_all(&dir)?;
+
+        // Clean up any leftover temp files from an interrupted compaction.
+        let snap_tmp = dir.join(SNAPSHOT_TMP_NAME);
+        if snap_tmp.exists() {
+            let _ = fs::remove_file(&snap_tmp);
+        }
+        let wal_tmp = dir.join(WAL_TMP_NAME);
+        if wal_tmp.exists() {
+            let _ = fs::remove_file(&wal_tmp);
+        }
+
+        let snap_path = dir.join(SNAPSHOT_FILE_NAME);
+        let snapshot_bytes = if snap_path.is_file() {
+            Some(fs::read(&snap_path)?)
+        } else {
+            None
+        };
+
+        let wal_path = dir.join(WAL_FILE_NAME);
+        let (file, wal_initial_term, wal_records, committed_file_len) = if wal_path.is_file() {
+            load_existing_wal(&wal_path, shard_id, initial_leader_term)?
+        } else {
+            let f = create_fresh_wal(&wal_path, shard_id, initial_leader_term)?;
+            sync_dir(&dir)?;
+            (f, initial_leader_term, Vec::new(), WAL_HEADER_LEN as u64)
+        };
+
+        let buf_threshold = wal_buffer_bytes.max(STACK_FRAME_CAP);
+        let buf_cap = match sync_mode {
+            SyncMode::Always => 0,
+            SyncMode::Buffered => buf_threshold,
+        };
+
+        Ok(LoadedState {
+            snapshot_bytes,
+            wal_initial_term,
+            wal_records,
+            storage: Self {
+                dir,
+                shard_id,
+                sync_mode,
+                buf_threshold,
+                buf: Vec::with_capacity(buf_cap),
+                file,
+                committed_file_len,
+            },
+        })
+    }
+
+    /// Atomically replace `snapshot.bin` and rotate `wal.log` to a fresh empty WAL.
+    pub(crate) fn write_snapshot_and_rotate(
+        &mut self,
+        snapshot_bytes: &[u8],
+        leader_term: LeaderTerm,
+    ) -> Result<(), LogError> {
+        let snap_tmp = self.dir.join(SNAPSHOT_TMP_NAME);
+        let snap_path = self.dir.join(SNAPSHOT_FILE_NAME);
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&snap_tmp)?;
+            f.write_all(snapshot_bytes)?;
+            f.sync_all()?;
+        }
+        fs::rename(&snap_tmp, &snap_path)?;
+        sync_dir(&self.dir)?;
+
+        // Snapshot is now durable; rotate WAL atomically.
+        let wal_tmp = self.dir.join(WAL_TMP_NAME);
+        let wal_path = self.dir.join(WAL_FILE_NAME);
+        {
+            let f = create_fresh_wal(&wal_tmp, self.shard_id, leader_term)?;
+            drop(f);
+        }
+        fs::rename(&wal_tmp, &wal_path)?;
+        sync_dir(&self.dir)?;
+
+        let mut new_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+        let new_len = new_file.seek(SeekFrom::End(0))?;
+        self.file = new_file;
+        self.committed_file_len = new_len;
+        self.buf.clear();
+        Ok(())
+    }
+}
+
+impl<F: WalSink> WalStorage<F> {
+    fn rollback_to_committed(&mut self) {
+        let _ = self.file.sink_set_len(self.committed_file_len);
+        let _ = self
+            .file
+            .sink_seek(SeekFrom::Start(self.committed_file_len));
+    }
+
+    pub(crate) fn append(&mut self, record: &WalRecord) -> Result<(), LogError> {
+        let mut frame = [0u8; STACK_FRAME_CAP];
+        let len = encode_wal_frame(record, &mut frame)?;
+        match self.sync_mode {
+            SyncMode::Always => {
+                if !self.buf.is_empty() {
+                    self.flush()?;
+                }
+                if let Err(err) = self
+                    .file
+                    .sink_write_all(&frame[..len])
+                    .and_then(|()| self.file.sink_sync_data())
+                {
+                    self.rollback_to_committed();
+                    return Err(LogError::Io(err));
+                }
+                self.committed_file_len += len as u64;
+            }
+            SyncMode::Buffered => {
+                if self.buf.len() + len >= self.buf_threshold {
+                    // Flush existing committed frames BEFORE buffering the new frame so a
+                    // transient I/O error never leaves an uncommitted frame in `self.buf`.
+                    if !self.buf.is_empty() {
+                        self.flush()?;
+                    }
+                    if len >= self.buf_threshold {
+                        if let Err(err) = self.file.sink_write_all(&frame[..len]) {
+                            self.rollback_to_committed();
+                            return Err(LogError::Io(err));
+                        }
+                        self.committed_file_len += len as u64;
+                        return Ok(());
+                    }
+                }
+                self.buf.extend_from_slice(&frame[..len]);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), LogError> {
+        if !self.buf.is_empty() {
+            if let Err(err) = self.file.sink_write_all(&self.buf) {
+                self.rollback_to_committed();
+                return Err(LogError::Io(err));
+            }
+            self.committed_file_len += self.buf.len() as u64;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync(&mut self) -> Result<(), LogError> {
+        if !self.buf.is_empty() {
+            if let Err(err) = self
+                .file
+                .sink_write_all(&self.buf)
+                .and_then(|()| self.file.sink_sync_data())
+            {
+                self.rollback_to_committed();
+                return Err(LogError::Io(err));
+            }
+            self.committed_file_len += self.buf.len() as u64;
+            self.buf.clear();
+        } else if let Err(err) = self.file.sink_sync_data() {
+            return Err(LogError::Io(err));
+        }
+        Ok(())
+    }
+}
+
+impl<F: WalSink> Drop for WalStorage<F> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+fn wal_header_bytes(shard_id: ShardId, initial_leader_term: LeaderTerm) -> [u8; WAL_HEADER_LEN] {
+    let mut hdr = [0u8; WAL_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&WAL_MAGIC);
+    hdr[4..6].copy_from_slice(&WAL_FORMAT_VERSION.to_le_bytes());
+    hdr[6..8].copy_from_slice(&shard_id.to_le_bytes());
+    hdr[8..16].copy_from_slice(&initial_leader_term.0.to_le_bytes());
+    hdr
+}
+
+fn create_fresh_wal(
+    path: &Path,
+    shard_id: ShardId,
+    initial_leader_term: LeaderTerm,
+) -> Result<File, LogError> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(&wal_header_bytes(shard_id, initial_leader_term))?;
+    file.sync_all()?;
+    Ok(file)
+}
+
+fn load_existing_wal(
+    path: &Path,
+    expected_shard: ShardId,
+    fallback_term: LeaderTerm,
+) -> Result<(File, LeaderTerm, Vec<WalRecord>, u64), LogError> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+
+    if bytes.is_empty() {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&wal_header_bytes(expected_shard, fallback_term))?;
+        file.sync_all()?;
+        return Ok((file, fallback_term, Vec::new(), WAL_HEADER_LEN as u64));
+    }
+
+    if bytes.len() < WAL_HEADER_LEN {
+        return Err(LogError::Corruption(format!(
+            "WAL header truncated: {} bytes",
+            bytes.len()
+        )));
+    }
+    if bytes[0..4] != WAL_MAGIC {
+        return Err(LogError::Corruption(format!(
+            "invalid WAL magic: {:?}",
+            &bytes[0..4]
+        )));
+    }
+    let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+    if version != WAL_FORMAT_VERSION {
+        return Err(LogError::Corruption(format!(
+            "unsupported WAL format version: {version}"
+        )));
+    }
+    let file_shard = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+    if file_shard != expected_shard {
+        return Err(LogError::WrongShard {
+            expected: expected_shard,
+            got: file_shard,
+        });
+    }
+    let initial_term = LeaderTerm(u64::from_le_bytes(bytes[8..16].try_into().unwrap()));
+
+    let mut records = Vec::new();
+    let mut offset = WAL_HEADER_LEN;
+    let mut truncated_tail = false;
+
+    while offset < bytes.len() {
+        let remaining = bytes.len() - offset;
+        if remaining < WAL_FRAME_PREFIX_LEN {
+            // Torn header at tail from crash mid-write.
+            truncated_tail = true;
+            break;
+        }
+        let body_len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+
+        if !(WAL_BODY_HEADER_LEN..=MAX_WAL_BODY_LEN).contains(&body_len) {
+            return Err(LogError::Corruption(format!(
+                "invalid WAL frame length {body_len} at offset {offset}"
+            )));
+        }
+
+        let frame_end = offset
+            .checked_add(WAL_FRAME_PREFIX_LEN)
+            .and_then(|v| v.checked_add(body_len))
+            .ok_or_else(|| LogError::Corruption("WAL frame offset overflow".into()))?;
+        if frame_end > bytes.len() {
+            // Torn payload at tail from crash mid-write.
+            truncated_tail = true;
+            break;
+        }
+
+        let body = &bytes[offset + WAL_FRAME_PREFIX_LEN..frame_end];
+        let actual_crc = crc32(body);
+        if actual_crc != expected_crc {
+            return Err(LogError::Corruption(format!(
+                "WAL CRC mismatch at offset {offset}: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            )));
+        }
+
+        let record = decode_wal_body(body)?;
+        records.push(record);
+        offset = frame_end;
+    }
+
+    let valid_len = offset as u64;
+    if truncated_tail {
+        file.set_len(valid_len)?;
+        file.sync_all()?;
+    }
+    file.seek(SeekFrom::Start(valid_len))?;
+    Ok((file, initial_term, records, valid_len))
+}
+
+fn encode_wal_frame(
+    record: &WalRecord,
+    out: &mut [u8; STACK_FRAME_CAP],
+) -> Result<usize, LogError> {
+    let body_start = WAL_FRAME_PREFIX_LEN;
+    out[body_start..body_start + 8].copy_from_slice(&record.log_index.to_le_bytes());
+    out[body_start + 9..body_start + 12].fill(0);
+
+    let payload_start = body_start + WAL_BODY_HEADER_LEN;
+    let payload_len = match &record.payload {
+        WalPayload::Create {
+            assigned_job_id,
+            request,
+        } => {
+            out[body_start + 8] = WAL_KIND_CREATE;
+            let req_bytes = request.encode()?;
+            out[payload_start..payload_start + JobId::WIRE_LEN]
+                .copy_from_slice(&assigned_job_id.to_le_bytes());
+            out[payload_start + JobId::WIRE_LEN
+                ..payload_start + JobId::WIRE_LEN + JobCreateRequest::WIRE_LEN]
+                .copy_from_slice(&req_bytes);
+            JobId::WIRE_LEN + JobCreateRequest::WIRE_LEN
+        }
+        WalPayload::Placement(p) => {
+            out[body_start + 8] = WAL_KIND_PLACEMENT;
+            let p_bytes = p.encode()?;
+            out[payload_start..payload_start + PlacementRecord::WIRE_LEN].copy_from_slice(&p_bytes);
+            PlacementRecord::WIRE_LEN
+        }
+        WalPayload::Exit(e) => {
+            out[body_start + 8] = WAL_KIND_EXIT;
+            let e_bytes = e.encode()?;
+            out[payload_start..payload_start + ExitRecord::WIRE_LEN].copy_from_slice(&e_bytes);
+            ExitRecord::WIRE_LEN
+        }
+        WalPayload::TermAdvance(term) => {
+            out[body_start + 8] = WAL_KIND_TERM_ADVANCE;
+            out[payload_start..payload_start + 8].copy_from_slice(&term.0.to_le_bytes());
+            8
+        }
+    };
+
+    let body_len = WAL_BODY_HEADER_LEN + payload_len;
+    let crc = crc32(&out[body_start..body_start + body_len]);
+    out[0..4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&crc.to_le_bytes());
+    Ok(WAL_FRAME_PREFIX_LEN + body_len)
+}
+
+fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
+    if body.len() < WAL_BODY_HEADER_LEN {
+        return Err(LogError::Corruption("WAL body shorter than header".into()));
+    }
+    let log_index = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    if log_index == 0 {
+        return Err(LogError::Corruption(
+            "WAL record has invalid log_index 0".into(),
+        ));
+    }
+    let kind = body[8];
+    if body[9..12] != [0, 0, 0] {
+        return Err(LogError::Corruption(
+            "non-zero reserved bytes in WAL body header".into(),
+        ));
+    }
+    let payload_bytes = &body[WAL_BODY_HEADER_LEN..];
+    let payload = match kind {
+        WAL_KIND_CREATE => {
+            let expected = JobId::WIRE_LEN + JobCreateRequest::WIRE_LEN;
+            if payload_bytes.len() != expected {
+                return Err(LogError::Corruption(format!(
+                    "WAL create payload length mismatch: expected {expected}, got {}",
+                    payload_bytes.len()
+                )));
+            }
+            let assigned_job_id =
+                JobId::from_le_bytes(payload_bytes[0..JobId::WIRE_LEN].try_into().unwrap());
+            let request = JobCreateRequest::decode(&payload_bytes[JobId::WIRE_LEN..])?;
+            WalPayload::Create {
+                assigned_job_id,
+                request,
+            }
+        }
+        WAL_KIND_PLACEMENT => {
+            if payload_bytes.len() != PlacementRecord::WIRE_LEN {
+                return Err(LogError::Corruption(format!(
+                    "WAL placement payload length mismatch: got {}",
+                    payload_bytes.len()
+                )));
+            }
+            WalPayload::Placement(PlacementRecord::decode(payload_bytes)?)
+        }
+        WAL_KIND_EXIT => {
+            if payload_bytes.len() != ExitRecord::WIRE_LEN {
+                return Err(LogError::Corruption(format!(
+                    "WAL exit payload length mismatch: got {}",
+                    payload_bytes.len()
+                )));
+            }
+            WalPayload::Exit(ExitRecord::decode(payload_bytes)?)
+        }
+        WAL_KIND_TERM_ADVANCE => {
+            if payload_bytes.len() != 8 {
+                return Err(LogError::Corruption(format!(
+                    "WAL term advance payload length mismatch: got {}",
+                    payload_bytes.len()
+                )));
+            }
+            let term = LeaderTerm(u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap()));
+            WalPayload::TermAdvance(term)
+        }
+        other => {
+            return Err(LogError::Corruption(format!(
+                "unknown WAL record kind: {other}"
+            )));
+        }
+    };
+
+    Ok(WalRecord { log_index, payload })
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), LogError> {
+    let f = File::open(dir)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), LogError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct FaultFile {
+        file: File,
+        fail_write_after_bytes: Option<usize>,
+        fail_sync: bool,
+        set_len_calls: usize,
+        seek_calls: usize,
+    }
+
+    impl FaultFile {
+        fn new(file: File) -> Self {
+            Self {
+                file,
+                fail_write_after_bytes: None,
+                fail_sync: false,
+                set_len_calls: 0,
+                seek_calls: 0,
+            }
+        }
+    }
+
+    impl WalSink for FaultFile {
+        fn sink_write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            if let Some(prefix_len) = self.fail_write_after_bytes {
+                let to_write = prefix_len.min(buf.len());
+                if to_write > 0 {
+                    Write::write_all(&mut self.file, &buf[..to_write])?;
+                }
+                return Err(std::io::Error::other("injected write_all failure"));
+            }
+            Write::write_all(&mut self.file, buf)
+        }
+
+        fn sink_sync_data(&mut self) -> std::io::Result<()> {
+            if self.fail_sync {
+                return Err(std::io::Error::other("injected sync_data failure"));
+            }
+            self.file.sync_data()
+        }
+
+        fn sink_set_len(&mut self, size: u64) -> std::io::Result<()> {
+            self.set_len_calls += 1;
+            self.file.set_len(size)
+        }
+
+        fn sink_seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.seek_calls += 1;
+            Seek::seek(&mut self.file, pos)
+        }
+    }
+
+    fn term_record(log_index: u64, term: u64) -> WalRecord {
+        WalRecord {
+            log_index,
+            payload: WalPayload::TermAdvance(LeaderTerm(term)),
+        }
+    }
+
+    #[test]
+    fn wal_always_rolls_back_on_partial_write_and_sync_errors() {
+        let tmp = TempDir::new("rvisor-wal-rollback-always");
+        let wal_path = tmp.0.join(WAL_FILE_NAME);
+        let file = create_fresh_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+
+        let mut storage = WalStorage {
+            dir: tmp.0.clone(),
+            shard_id: 0,
+            sync_mode: SyncMode::Always,
+            buf_threshold: STACK_FRAME_CAP,
+            buf: Vec::new(),
+            file: FaultFile::new(file),
+            committed_file_len: WAL_HEADER_LEN as u64,
+        };
+
+        // Record 1 commits cleanly.
+        storage.append(&term_record(1, 2)).unwrap();
+        let len_after_1 = storage.committed_file_len;
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), len_after_1);
+
+        // Partial write_all failure on record 2 -> rolls back file length + seek position.
+        storage.file.fail_write_after_bytes = Some(11);
+        let err = storage.append(&term_record(2, 3)).unwrap_err();
+        assert!(matches!(err, LogError::Io(_)));
+        assert_eq!(storage.committed_file_len, len_after_1);
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), len_after_1);
+        assert!(storage.file.set_len_calls >= 1);
+        assert!(storage.file.seek_calls >= 1);
+
+        // Full write succeeds, sync_data fails on record 2 -> rolls back again.
+        storage.file.fail_write_after_bytes = None;
+        storage.file.fail_sync = true;
+        let err = storage.append(&term_record(2, 4)).unwrap_err();
+        assert!(matches!(err, LogError::Io(_)));
+        assert_eq!(storage.committed_file_len, len_after_1);
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), len_after_1);
+
+        // Clear fault and append record 2 (term 5) cleanly.
+        storage.file.fail_sync = false;
+        storage.append(&term_record(2, 5)).unwrap();
+        drop(storage);
+
+        let (_, init_term, records, valid_len) =
+            load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+        assert_eq!(init_term, LeaderTerm(1));
+        assert_eq!(valid_len, fs::metadata(&wal_path).unwrap().len());
+        assert_eq!(records, vec![term_record(1, 2), term_record(2, 5)]);
+    }
+
+    #[test]
+    fn wal_buffered_flushes_before_push_and_never_retains_failed_frame() {
+        let tmp = TempDir::new("rvisor-wal-rollback-buffered");
+        let wal_path = tmp.0.join(WAL_FILE_NAME);
+        let file = create_fresh_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+
+        // A TermAdvance frame is 28 bytes (8 prefix + 12 header + 8 payload).
+        // Set buf_threshold = 48 so 1 frame fits in buf (28 < 48), and a 2nd frame
+        // hits buf.len() + len == 56 >= 48 and MUST flush frame 1 before pushing frame 2.
+        let mut storage = WalStorage {
+            dir: tmp.0.clone(),
+            shard_id: 0,
+            sync_mode: SyncMode::Buffered,
+            buf_threshold: 48,
+            buf: Vec::with_capacity(48),
+            file: FaultFile::new(file),
+            committed_file_len: WAL_HEADER_LEN as u64,
+        };
+
+        // Frame 1 buffers in memory without writing to disk yet.
+        storage.append(&term_record(1, 2)).unwrap();
+        let buf_len_after_1 = storage.buf.len();
+        assert_eq!(buf_len_after_1, 28);
+        assert_eq!(storage.committed_file_len, WAL_HEADER_LEN as u64);
+
+        // Frame 2 hits threshold and triggers flush of frame 1 first; inject partial write failure.
+        storage.file.fail_write_after_bytes = Some(10);
+        let err = storage.append(&term_record(2, 99)).unwrap_err();
+        assert!(matches!(err, LogError::Io(_)));
+        // File rolled back to WAL header, and `buf` still contains ONLY frame 1 (never frame 2).
+        assert_eq!(storage.committed_file_len, WAL_HEADER_LEN as u64);
+        assert_eq!(
+            fs::metadata(&wal_path).unwrap().len(),
+            WAL_HEADER_LEN as u64
+        );
+        assert_eq!(storage.buf.len(), buf_len_after_1);
+
+        // Clear fault, append frame 2 (term 3): flushes frame 1 cleanly, buffers frame 2 (term 3).
+        storage.file.fail_write_after_bytes = None;
+        storage.append(&term_record(2, 3)).unwrap();
+        assert_eq!(
+            storage.committed_file_len,
+            (WAL_HEADER_LEN + buf_len_after_1) as u64
+        );
+        assert_eq!(storage.buf.len(), 28);
+
+        // Inject sync_data failure during sync() -> rolls back frame 2 write, keeps frame 2 in buf.
+        storage.file.fail_sync = true;
+        let err = storage.sync().unwrap_err();
+        assert!(matches!(err, LogError::Io(_)));
+        assert_eq!(storage.buf.len(), 28);
+        assert_eq!(
+            fs::metadata(&wal_path).unwrap().len(),
+            (WAL_HEADER_LEN + buf_len_after_1) as u64
+        );
+
+        // Retry sync() after fault clears -> commits cleanly with no duplicate records.
+        storage.file.fail_sync = false;
+        storage.sync().unwrap();
+        assert!(storage.buf.is_empty());
+        drop(storage);
+
+        let (_, _, records, valid_len) = load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
+        assert_eq!(valid_len, fs::metadata(&wal_path).unwrap().len());
+        assert_eq!(records, vec![term_record(1, 2), term_record(2, 3)]);
+    }
+}
