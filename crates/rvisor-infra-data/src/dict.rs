@@ -79,12 +79,9 @@ impl DictInner {
     }
 
     fn put_internal(&mut self, key: Vec<u8>, value: StoredValue, version: u64, hlc: (u64, u32)) {
-        let was_live = self.entries.get(&key).is_some_and(|e| e.value.is_some());
-        if !was_live {
-            self.live_len += 1;
-        }
-        self.entries.insert(
-            key.clone(),
+        let dirty_key = (self.consistency == Consistency::Regional).then(|| key.clone());
+        let old = self.entries.insert(
+            key,
             DictEntry {
                 value: Some(value),
                 version,
@@ -93,7 +90,10 @@ impl DictInner {
                 region_id: self.region_id,
             },
         );
-        if self.consistency == Consistency::Regional {
+        if !old.is_some_and(|e| e.value.is_some()) {
+            self.live_len += 1;
+        }
+        if let Some(key) = dirty_key {
             self.dirty_gen += 1;
             let write_gen = self.dirty_gen;
             self.dirty_keys.insert(key, write_gen);
