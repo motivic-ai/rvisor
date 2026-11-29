@@ -79,7 +79,7 @@ Both lists include `placeholder.rs`, a test entry on a number no Linux syscall u
 - **No networking in the warden:** it passes `net: None`, so every socket syscall is `ENOSYS`, `AF_UNIX` included. Network's PR #265 attaches `NetSubsystem`.
 - **Missing:** `select`, `pselect6` (readline's wait on arm64), `setitimer`/`alarm`, `timerfd`, `signalfd`, `inotify`, `memfd_create`, `mremap`, `capget`, `execveat`, `flock` (storage's PR #372), `copy_file_range`, `/proc/self/auxv`.
 - **arm64 glibc:** anonymous `mmap` with `MAP_DENYWRITE` returns `EINVAL`, which stops every dynamically linked Ubuntu arm64 binary (issue 423).
-- **TmpFs files are not `FileContent`-backed:** `mmap(MAP_SHARED)` of a file in `/`, `/tmp` or `/dev/shm` fails with `ENODEV`; private mappings are copies (draft PR #378).
+- **TmpFs files and `mmap`:** a file in `/`, `/tmp` or `/dev/shm` moves into a `FileContent` on its first `mmap` (#378), so `MAP_SHARED` works and truncation invalidates mappings. Once a sandbox has mapped any TmpFs file, live snapshot is refused for the rest of its life.
 - **`--rootfs` copies the whole tree into memory at boot,** file by file: regular files, directories, symlinks and permission bits; owners and special files are not kept. Boot time and memory grow with the tree.
 - **No vDSO** on `main` (draft PR #297), so every `clock_gettime` traps; `AT_HWCAP` is 0 on arm64. x86-64 AVX state is lost across signal handlers (issue 384).
 
@@ -103,7 +103,7 @@ It refuses, rather than lose state:
 
 - parts without `MEMORY` (`FS_ONLY`), and `GPU` in control mode;
 - more than one live task: capture freezes one address space and restore resumes one task;
-- anything `FsSnapshotGuard` sees has changed since boot: a root other than `Empty`, the init task's fd table or fd flags, its cwd, root, umask or controlling tty, or the used bytes or inodes of any TmpFs (`/`, `/tmp`, `/dev/shm`). It does not see a same-size overwrite in a TmpFs, status flags set on the console fds, or writes under `/run/rvisor`.
+- anything `FsSnapshotGuard` sees has changed since boot: a root other than `Empty`, the init task's fd table or fd flags, its cwd, root, umask or controlling tty, the used bytes or inodes of any TmpFs (`/`, `/tmp`, `/dev/shm`), or any TmpFs file having been mapped. It does not see a same-size overwrite in a TmpFs, status flags set on the console fds, or writes under `/run/rvisor`.
 
 Restore (`RestoreOptions::resume` / `clone_sandbox`, modes `RestoreMode::{Resume, Clone}`) brings back that one task onto a fresh empty root with the console on fds 0/1/2, lazily paging memory from the store. A clone gets a new job id, a reseeded RNG and a new sandbox epoch; over the control socket, `SpawnMode::Resume` must keep the manifest's job id and `Clone` must name a new one. Known losses, so nobody builds on them:
 
