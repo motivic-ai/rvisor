@@ -127,7 +127,6 @@ fn sample_spawn_item(request_id: [u8; 16], seq: u64, attempt: u32) -> SpawnItem 
 }
 
 #[test]
-#[ignore = "acceptance: G1 N4"]
 fn n4_join_fencing_cancel_tombstone_drain_and_journal_restart() {
     let tmp = TempDir::new("rvisor-n4");
     let blob_dir = tmp.0.join("blobs");
@@ -286,7 +285,6 @@ fn n4_join_fencing_cancel_tombstone_drain_and_journal_restart() {
 }
 
 #[test]
-#[ignore = "acceptance: G1 N4"]
 fn n4_single_bundle_personalities_dispatch() {
     for personality in ["worker", "pager", "switch", "gpuio"] {
         let output = Command::new(env!("CARGO_BIN_EXE_rvisor-worker"))

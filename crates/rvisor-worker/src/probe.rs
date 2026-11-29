@@ -1,0 +1,426 @@
+#![forbid(unsafe_code)]
+
+//! Fast, non-blocking host capability probe for one-round-trip worker `join`.
+//!
+//! Never performs DNS lookups, clock synchronization, huge-page setup, or cache
+//! pre-warming on the join critical path.
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use rvisor_protocol::{Digest, HostArch, HostProbe};
+
+/// CLI-supplied parameters folded into the host capability probe.
+#[derive(Clone, Debug)]
+pub struct ProbeOptions {
+    pub reclaimable: bool,
+    pub reclaim_notice_ms: u32,
+    pub warden_bin: PathBuf,
+}
+
+/// Probe host capabilities rapidly without blocking on network or storage I/O.
+pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
+    let arch = detect_arch();
+    let total_cpu_millis = detect_cpu_millis();
+    let total_memory_mib = detect_memory_mib();
+    let (kernel_major, kernel_minor) = detect_kernel_version();
+    let has_kvm = Path::new("/dev/kvm").exists();
+    let gpu_count = detect_gpu_count();
+    let cpu_feature_fingerprint = detect_cpu_feature_fingerprint(arch);
+    let warden_build_digest = compute_warden_build_fingerprint(&opts.warden_bin);
+
+    HostProbe {
+        arch,
+        cpu_feature_fingerprint,
+        total_memory_mib,
+        total_cpu_millis,
+        has_kvm,
+        reclaimable: opts.reclaimable,
+        reclaim_notice_ms: opts.reclaim_notice_ms,
+        gpu_count,
+        kernel_major,
+        kernel_minor,
+        warden_build_digest,
+    }
+}
+
+/// Derive a default local worker identity without performing DNS resolution.
+pub fn default_identity() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Ok(raw) = fs::read_to_string(path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+    }
+    if let Ok(host) = std::env::var("HOSTNAME") {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    format!("rvisor-worker-{}", std::process::id())
+}
+
+const fn detect_arch() -> HostArch {
+    #[cfg(target_arch = "aarch64")]
+    {
+        HostArch::Arm64
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        HostArch::X86_64
+    }
+}
+
+fn detect_cpu_millis() -> u32 {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let millis = cpus.saturating_mul(1000);
+    u32::try_from(millis).unwrap_or(u32::MAX).max(1000)
+}
+
+fn detect_memory_mib() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(file) = File::open("/proc/meminfo") {
+            let mut reader = BufReader::new(file);
+            let mut line = String::with_capacity(64);
+            // `MemTotal:` is normally the very first line of `/proc/meminfo`.
+            for _ in 0..16 {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some(mib) = parse_meminfo_line_mib(&line) {
+                            return mib;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Safe non-zero fallback on non-Linux hosts or restricted environments.
+    4096
+}
+
+/// Parse a single `/proc/meminfo` line (`MemTotal: <N> kB`) into MiB.
+pub fn parse_meminfo_line_mib(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix("MemTotal:")?;
+    let kb_str = rest.split_whitespace().next()?;
+    let kb = kb_str.parse::<u64>().ok()?;
+    let mib = (kb / 1024).max(1);
+    Some(u32::try_from(mib).unwrap_or(u32::MAX))
+}
+
+fn detect_kernel_version() -> (u16, u16) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(release) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+            let parsed = parse_kernel_version(&release);
+            if parsed != (0, 0) {
+                return parsed;
+            }
+        }
+        if let Ok(version) = fs::read_to_string("/proc/version") {
+            for token in version.split_whitespace() {
+                let parsed = parse_kernel_version(token);
+                if parsed != (0, 0) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Parse `<major>.<minor>[...]` from a Linux kernel release string.
+pub fn parse_kernel_version(s: &str) -> (u16, u16) {
+    let trimmed = s.trim();
+    let mut parts = trimmed.split('.');
+    let Some(maj_str) = parts.next() else {
+        return (0, 0);
+    };
+    let Some(min_raw) = parts.next() else {
+        return (0, 0);
+    };
+    let min_digits: String = min_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    match (maj_str.parse::<u16>(), min_digits.parse::<u16>()) {
+        (Ok(maj), Ok(min)) => (maj, min),
+        _ => (0, 0),
+    }
+}
+
+fn detect_gpu_count() -> u16 {
+    #[cfg(target_os = "linux")]
+    {
+        // Fast O(1) stat on non-GPU hosts: stop immediately if `/dev/nvidia0` is absent.
+        if !Path::new("/dev/nvidia0").exists() {
+            return 0;
+        }
+        let mut count = 0u16;
+        for idx in 0..64u16 {
+            let path = format!("/dev/nvidia{idx}");
+            if Path::new(&path).exists() {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
+    let mut input = Vec::with_capacity(512);
+    input.push(arch as u8);
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(file) = File::open("/proc/cpuinfo") {
+            let mut reader = BufReader::new(file);
+            let mut line = String::with_capacity(256);
+            // Read only the first CPU stanza so multi-socket hosts stay fast.
+            for _ in 0..64 {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if trimmed.starts_with("flags") || trimmed.starts_with("Features") {
+                            input.extend_from_slice(trimmed.as_bytes());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if input.len() == 1 {
+        input.extend_from_slice(std::env::consts::ARCH.as_bytes());
+    }
+    sha256(&input)
+}
+
+/// Compute a fast metadata-based fingerprint for the configured warden binary
+/// without reading/hashing multi-megabyte executables on the join critical path.
+fn compute_warden_build_fingerprint(warden_bin: &Path) -> Digest {
+    let mut input = Vec::with_capacity(128);
+    input.extend_from_slice(b"rvisor-worker:");
+    input.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    input.push(0);
+    input.extend_from_slice(warden_bin.to_string_lossy().as_bytes());
+    if let Ok(meta) = fs::metadata(warden_bin) {
+        input.extend_from_slice(&meta.len().to_le_bytes());
+        if let Ok(mtime) = meta.modified()
+            && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+        {
+            input.extend_from_slice(&dur.as_secs().to_le_bytes());
+            input.extend_from_slice(&dur.subsec_nanos().to_le_bytes());
+        }
+    }
+    sha256(&input)
+}
+
+/// Minimal pure-Rust SHA-256 (FIPS 180-4) with zero unsafe code or external dependencies.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_helpers() {
+        assert_eq!(
+            parse_meminfo_line_mib("MemTotal:       82356304 kB\n"),
+            Some(80_426)
+        );
+        assert_eq!(parse_meminfo_line_mib("MemFree:        1000 kB\n"), None);
+        assert_eq!(
+            parse_kernel_version("6.6.87.2-microsoft-standard-WSL2\n"),
+            (6, 6)
+        );
+        assert_eq!(parse_kernel_version("6.12-rc1"), (6, 12));
+    }
+
+    #[test]
+    fn sha256_matches_nist_abc_vector() {
+        let digest = sha256(b"abc");
+        let expected: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(digest, expected);
+    }
+
+    #[test]
+    fn host_probe_returns_nonzero_resources() {
+        let probe = probe_host(&ProbeOptions {
+            reclaimable: true,
+            reclaim_notice_ms: 120_000,
+            warden_bin: PathBuf::from("/nonexistent/rvisor-warden"),
+        });
+        assert!(probe.total_cpu_millis >= 1000);
+        assert!(probe.total_memory_mib > 0);
+        assert!(probe.reclaimable);
+        assert_eq!(probe.reclaim_notice_ms, 120_000);
+        assert_ne!(probe.cpu_feature_fingerprint, [0u8; 32]);
+        assert_ne!(probe.warden_build_digest, [0u8; 32]);
+    }
+}
