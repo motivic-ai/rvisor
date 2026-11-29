@@ -28,6 +28,7 @@ signal-hook = { workspace = true }
 
 [dev-dependencies]
 rvisor-kernel-arch = { workspace = true }
+rvisor-worker = { workspace = true }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
 
 [lints]
