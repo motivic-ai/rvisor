@@ -50,6 +50,8 @@ struct GroupCommitShared {
     sync_mu: Mutex<GroupCommitSyncState>,
     synced_cv: Condvar,
     synced_seq_atomic: AtomicU64,
+    /// Newest token issued; read only to reject a token that was never issued.
+    issued_seq_atomic: AtomicU64,
     poisoned_atomic: AtomicBool,
     stats: Mutex<CommitStats>,
     extra_sync_ns: AtomicU64,
@@ -112,6 +114,7 @@ impl ThreadGroupCommit {
             }),
             synced_cv: Condvar::new(),
             synced_seq_atomic: AtomicU64::new(0),
+            issued_seq_atomic: AtomicU64::new(0),
             extra_sync_ns: AtomicU64::new(0),
             poisoned_atomic: AtomicBool::new(false),
             stats: Mutex::new(CommitStats::default()),
@@ -330,6 +333,7 @@ impl ThreadGroupCommit {
         q.pending_enqueues += 1;
         q.next_sync_seq += 1;
         let seq = q.next_sync_seq;
+        self.shared.issued_seq_atomic.store(seq, Ordering::Relaxed);
         drop(q);
         self.shared.commit_cv.notify_one();
         Ok(seq)
@@ -375,6 +379,7 @@ impl ThreadGroupCommit {
         q.pending_enqueues += 1;
         q.next_sync_seq += 1;
         let seq = q.next_sync_seq;
+        self.shared.issued_seq_atomic.store(seq, Ordering::Relaxed);
         drop(q);
         self.shared.commit_cv.notify_one();
         Ok(seq)
@@ -418,6 +423,7 @@ impl ThreadGroupCommit {
         q.pending_enqueues += 1;
         q.next_sync_seq += 1;
         let seq = q.next_sync_seq;
+        self.shared.issued_seq_atomic.store(seq, Ordering::Relaxed);
         drop(q);
         self.shared.commit_cv.notify_one();
         Ok(seq)
@@ -470,7 +476,7 @@ impl ThreadGroupCommit {
         if self.shared.synced_seq_atomic.load(Ordering::Acquire) >= target_seq {
             return Ok(());
         }
-        let issued = lock(&self.shared.enqueue_mu).next_sync_seq;
+        let issued = self.shared.issued_seq_atomic.load(Ordering::Relaxed);
         if target_seq > issued {
             return Err(DataError::InternalError(format!(
                 "WAL sync token {target_seq} was never issued (latest {issued})"
