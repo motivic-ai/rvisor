@@ -2986,6 +2986,7 @@ impl IngressRemoteSigner for RecordingRemoteSigner {
         self.calls.fetch_add(1, Ordering::AcqRel);
         let tag = match request.scheme {
             IngressSignScheme::EcdsaP256Sha256 => 0x30u8,
+            IngressSignScheme::EcdsaP384Sha384 => 0x38,
             IngressSignScheme::Ed25519 => 0xed,
         };
         let mut sig = vec![tag, (material.cert_id & 0xff) as u8];
@@ -3028,6 +3029,7 @@ impl IngressWakeupHandler for CustomWakeupHandler {
                         balancing_policy: BalancingPolicy::LeastInFlight,
                         scale_from_zero: true,
                         drain_timeout_ms: 5_000,
+                        auth_mode: Default::default(),
                         replicas: vec![ReplicaEndpoint {
                             job_id: self.woken_job_id,
                             endpoint: self.woken_endpoint.to_string(),
@@ -3152,6 +3154,7 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 7),
                     endpoint: "127.0.0.1:9001".to_owned(),
@@ -3598,6 +3601,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::LeastInFlight,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                auth_mode: Default::default(),
                 replicas: vec![
                     ReplicaEndpoint {
                         job_id: JobId::new(1, 1),
@@ -3637,6 +3641,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                auth_mode: Default::default(),
                 replicas: vec![],
             },
             None,
@@ -3657,6 +3662,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: false,
                 drain_timeout_ms: 5_000,
+                auth_mode: Default::default(),
                 replicas: vec![],
             },
             None,
@@ -3787,6 +3793,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(2, 9),
                         endpoint: "127.0.0.1:19090".to_owned(),
@@ -4354,6 +4361,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
                 network_id: 10,
                 port: 8443,
                 tls_mode: rvisor_infra_api::IngressTlsMode::Terminate,
+                auth_mode: Default::default(),
             },
             None,
         )
@@ -4429,6 +4437,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
                     network_id: tid,
                     port: 8443,
                     tls_mode: rvisor_infra_api::IngressTlsMode::Terminate,
+                    auth_mode: Default::default(),
                 },
                 Some(cid),
             )
@@ -5090,6 +5099,7 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
                 network_id: 10,
                 port: 8443,
                 tls_mode: rvisor_infra_api::IngressTlsMode::Terminate,
+                auth_mode: Default::default(),
             },
             None,
         )

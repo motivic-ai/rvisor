@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
-use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState};
+use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState, stage_trace};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
     ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
@@ -27,6 +27,7 @@ use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, S
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
 use crate::routes_m5;
+use crate::service_auth::{self, ServiceTokenStore};
 use crate::tenancy::{
     AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes,
     salted_key_hash, scope_request_id_for_tenant,
@@ -76,6 +77,7 @@ pub(crate) struct ApiState {
     pub(crate) aliases: TenantAliasDirectory,
     pub(crate) ingress: IngressDirectory,
     pub(crate) certs: CertificateKeySource,
+    pub(crate) service_tokens: ServiceTokenStore,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
@@ -138,6 +140,12 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if req.path == "/v1/ingress" || req.path.starts_with("/v1/ingress/") {
         return routes_m5::dispatch_ingress(req, auth, state);
+    }
+    if req.path.starts_with("/v1/services/")
+        || req.path == "/v1/service-tokens"
+        || req.path.starts_with("/v1/service-tokens/")
+    {
+        return service_auth::dispatch_services(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {
@@ -753,6 +761,7 @@ fn handle_create_sandbox(
     state: &ApiState,
     wants_json: bool,
 ) -> HttpResponse {
+    let accept_ns = stage_trace::stamp();
     let mut parsed = match parse_create_request(req) {
         Ok(p) => p,
         Err(CreateParseError::InvalidRequest(msg)) => {
@@ -889,6 +898,11 @@ fn handle_create_sandbox(
             .append_create_to_shard(target_shard, job_req, now_ms)
         {
             Ok(Ok(out)) => {
+                if !out.deduplicated {
+                    let committed_ns = stage_trace::stamp();
+                    stage_trace::emit_at("api_accept", out.job_id, accept_ns);
+                    stage_trace::emit_at("create_committed", out.job_id, committed_ns);
+                }
                 // Defense-in-depth (B5): on any deduplicated create for a Tenant principal,
                 // verify fail-closed that the existing job actually belongs to `auth_tid`
                 // BEFORE committing known_requests or returning any sandbox view.

@@ -23,6 +23,7 @@ pub mod imds;
 pub mod journal;
 pub mod pool;
 pub mod probe;
+pub mod stage_trace;
 pub mod supervisor;
 pub mod telemetry;
 pub mod wire;
@@ -32,6 +33,7 @@ pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
 pub use exposure::{
     DEFAULT_INITIAL_DRAIN_RATE_BPS, ExposureConfig, ExposureTracker, JobExposureEntry,
     LocalSnapshotBackend, SnapshotBackend, SnapshotExecution, SnapshotTask,
+    WARDEN_SNAPSHOT_TIMEOUT, WardenSnapshotBackend,
 };
 pub use hooks::{
     BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,

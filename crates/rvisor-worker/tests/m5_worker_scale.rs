@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore, MemoryStore};
+use rvisor_blob::{
+    BlobStore, ColdBootSpec, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore, MemoryStore,
+};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, ExitReason,
     ExitRecord, FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm,
@@ -32,7 +34,7 @@ use rvisor_protocol::{
     TelemetryBatch, TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus,
     WorkerMessage,
 };
-use rvisor_warden_control::{ControlCommand, WardenControlServer};
+use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
 use rvisor_worker::{
     BlobSpecValidator, IMAGE_BUILD_SPEC_MAGIC, SnapshotCommitEvent, SnapshotCommittedHook,
     WardenPool, WardenPoolConfig, WorkerConfig,
@@ -184,25 +186,59 @@ fn m5_warden_helper_mode() {
         }
 
         match server.recv_command_timeout(Duration::from_millis(10)) {
-            Ok(Some(ControlCommand::Terminate(_))) => {
+            Ok(Some(ControlCommand::Terminate(t))) => {
                 if mode == "ignore_terminate" {
                     // Simulate unresponsive warden so worker hard-kill fence is exercised.
                     continue;
                 }
+                // Like the real warden: grace 0 is an immediate SIGKILL.
+                let (reason, exit_code) = if t.grace_ms == 0 {
+                    (ExitReason::Killed, 9)
+                } else {
+                    (ExitReason::Exited, 0)
+                };
                 let rec = ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id: start.job_id,
-                    reason: ExitReason::Exited,
+                    reason,
                     worker_id: start.worker_id,
                     epoch: start.epoch,
                     attempt: start.attempt,
-                    exit_code: 0,
+                    exit_code,
                     exited_at_unix_ms: now_unix_ms(),
                 };
                 write_exit_journal_atomic(&exit_journal, &rec);
                 let _ = server.notify_exited(rec);
                 thread::sleep(Duration::from_millis(15));
                 break;
+            }
+            Ok(Some(ControlCommand::Snapshot {
+                request,
+                client_id,
+                correlation_id,
+            })) => {
+                let store = LocalDirStore::open(&blob_dir).expect("open helper blob dir");
+                let mut payload = b"RVSM".to_vec();
+                payload.extend_from_slice(&start.job_id.to_le_bytes());
+                payload.extend_from_slice(&request.epoch.0.to_le_bytes());
+                payload.extend_from_slice(&now_unix_ms().to_le_bytes());
+                let (manifest, _) = store
+                    .put_index(&IndexEnvelope {
+                        version: ENVELOPE_VERSION,
+                        kind: IndexKind::Manifest,
+                        refs: Vec::new(),
+                        payload,
+                    })
+                    .expect("persist helper manifest");
+                let _ = server.notify_snapshot_result(
+                    client_id,
+                    correlation_id,
+                    Ok(WardenSnapshotCommitted {
+                        manifest,
+                        captured_parts: request.parts,
+                        bytes_written: 0,
+                    }),
+                );
             }
             Ok(Some(_)) | Ok(None) => continue,
             Err(_) => break,
@@ -1426,7 +1462,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
         }
     }
 
-    // 6. SnapshotMode::Stop on Job 2 commits manifest and gracefully terminates Job 2.
+    // 6. SnapshotMode::Stop on Job 2 commits a manifest and kills Job 2; its exit reads Moved.
     write_msg_ver(
         &mut conn,
         2,
@@ -1452,6 +1488,7 @@ fn exposure_budget_enforcement_and_snapshot_rpc_fencing() {
                 stop_committed = true;
             }
             WorkerMessage::ExitReport(rep) if rep.record.job_id == JobId::new(1, 2) => {
+                assert_eq!(rep.record.reason, ExitReason::Moved);
                 job2_exited = true;
             }
             _ => {}
@@ -1793,6 +1830,7 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
             warden_bin: warden_bin.clone(),
             blob_dir: pool_blobs.clone(),
             socket_dir: pool_socks.clone(),
+            inherit_stdout: false,
         })
         .unwrap();
 
@@ -2756,6 +2794,7 @@ fn make_in_process_worker_config(
         exposure_reserve_ms: None,
         initial_drain_rate_bps: None,
         pass_interval_ms: 0,
+        inherit_warden_stdout: false,
         spec_validator: None,
         snapshot_committed_hook: None,
     }

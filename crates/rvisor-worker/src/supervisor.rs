@@ -10,21 +10,23 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    BlobId, ExitReason, ExitRecord, JobRuntime, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent, WorkerId, WorkerMessage,
+    ExitReason, ExitRecord, JobRuntime, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    RECORD_VERSION, ReadyOutcome, SpawnItem, SpawnReadyEvent, SpawnSource, WorkerId, WorkerMessage,
     is_supported_version,
 };
 use rvisor_warden_control::{
-    WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
 use crate::pool::PrestartedWarden;
+use crate::stage_trace;
 use crate::wire::{FrameRead, FrameWriter, WardenFrameReader, write_warden_frame_with_version};
 use crate::worker::WorkerShared;
 
@@ -67,14 +69,20 @@ impl PendingLeaseRenew {
     }
 }
 
+type SnapshotReply = Result<WardenSnapshotCommitted, String>;
+
 #[derive(Default)]
 struct SandboxControlInner {
     write_stream: Option<UnixStream>,
+    pending_snapshot: Option<(u64, mpsc::SyncSender<SnapshotReply>)>,
     pending_terminate: Option<u32>,
     pending_renew: Option<PendingLeaseRenew>,
     terminate_deadline: Option<Instant>,
     terminated: bool,
     closed: bool,
+    stop_after_snapshot: bool,
+    exit_finalized: bool,
+    exit_reason: Option<ExitReason>,
 }
 
 /// Shared handle allowing `TerminateRequest`, `LeaseRenewResponse`, and
@@ -84,8 +92,10 @@ pub struct SandboxControl {
     warden_protocol_version: AtomicU16,
     max_negotiable_version: AtomicU16,
     inner: Mutex<SandboxControlInner>,
+    changed: Condvar,
     renew_acks: AtomicU64,
     force_fence_killed: AtomicBool,
+    ready: AtomicBool,
     next_corr_id: AtomicU64,
 }
 
@@ -105,8 +115,10 @@ impl SandboxControl {
             warden_protocol_version: AtomicU16::new(warden_protocol_version),
             max_negotiable_version: AtomicU16::new(warden_protocol_version),
             inner: Mutex::new(SandboxControlInner::default()),
+            changed: Condvar::new(),
             renew_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
         }
     }
@@ -123,8 +135,10 @@ impl SandboxControl {
                 write_stream: Some(stream),
                 ..SandboxControlInner::default()
             }),
+            changed: Condvar::new(),
             renew_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
         }
     }
@@ -196,11 +210,19 @@ impl SandboxControl {
     /// Deliver `WardenControlMessage::Terminate` (or queue it if the warden is
     /// still starting) and arm the hard-kill grace deadline.
     pub fn request_terminate(&self, grace_ms: u32) -> TerminateDelivery {
-        let ver = self.protocol_version();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return TerminateDelivery::AlreadyGone;
         }
+        self.terminate_locked(&mut guard, grace_ms)
+    }
+
+    fn terminate_locked(
+        &self,
+        guard: &mut SandboxControlInner,
+        grace_ms: u32,
+    ) -> TerminateDelivery {
+        let ver = self.protocol_version();
         let grace =
             Duration::from_millis(u64::from(grace_ms)).saturating_add(TERMINATE_HARD_KILL_SLACK);
         if let Some(deadline) = Instant::now().checked_add(grace) {
@@ -210,6 +232,7 @@ impl SandboxControl {
             });
         }
         guard.terminated = true;
+        self.changed.notify_all();
 
         if let Some(ref mut stream) = guard.write_stream {
             let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
@@ -307,6 +330,149 @@ impl SandboxControl {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
         guard.write_stream = None;
+        guard.pending_snapshot = None;
+        self.changed.notify_all();
+    }
+
+    /// Kill the sandbox right after a `Stop`/`Move` snapshot (grace 0) and mark its
+    /// coming forced exit as [`ExitReason::Moved`]: the job continues from the manifest.
+    /// Returns `false`, changing nothing, if the sandbox is already being terminated
+    /// or is gone: that exit is someone else's and must not be rewritten.
+    pub fn stop_after_snapshot(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.terminated {
+            return false;
+        }
+        guard.stop_after_snapshot = true;
+        self.terminate_locked(&mut guard, 0);
+        true
+    }
+
+    /// Give up on a stop whose exit did not arrive in time: unless the exit is
+    /// already being recorded, drop the `Moved` rewrite so the late exit is terminal.
+    /// Returns the exit reason if it was already being recorded.
+    pub fn abandon_stop(&self, finish_wait: Duration) -> Option<ExitReason> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.exit_finalized {
+            guard.stop_after_snapshot = false;
+            return None;
+        }
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, finish_wait, |g| g.exit_reason.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        guard.exit_reason
+    }
+
+    /// Apply the snapshot-stop rewrite to the final exit record, then publish it
+    /// to [`Self::wait_exited`] waiters. Call after the worker recorded the exit.
+    pub(crate) fn finalize_exit(&self, record: &mut ExitRecord) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.exit_finalized = true;
+        if guard.stop_after_snapshot
+            && matches!(record.reason, ExitReason::Killed | ExitReason::Signaled)
+        {
+            record.reason = ExitReason::Moved;
+        }
+    }
+
+    pub(crate) fn mark_exited(&self, reason: ExitReason) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.exit_reason = Some(reason);
+        self.changed.notify_all();
+    }
+
+    /// Wait up to `timeout` for the supervisor to record this sandbox's exit.
+    pub fn wait_exited(&self, timeout: Duration) -> Option<ExitReason> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |g| g.exit_reason.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        guard.exit_reason
+    }
+
+    /// Record that the warden reported (or was re-attached in) `Running`.
+    pub fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// Ask the running warden for a live snapshot and wait up to `timeout` for the
+    /// committed manifest. Runs on the caller's thread; the reply is routed here by
+    /// the sandbox's supervisor thread, which owns the read half.
+    pub fn request_snapshot(
+        &self,
+        request: WardenSnapshot,
+        timeout: Duration,
+    ) -> Result<WardenSnapshotCommitted, String> {
+        let ver = self.protocol_version();
+        if ver < 2 {
+            return Err("warden control session is wire v1; live snapshot needs v2".into());
+        }
+        let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut guard, _) = self
+                .changed
+                .wait_timeout_while(guard, timeout, |g| {
+                    g.pending_snapshot.is_some() && !g.closed && !g.terminated
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.closed || guard.terminated || !self.ready.load(Ordering::Acquire) {
+                return Err("sandbox is not running".into());
+            }
+            if guard.pending_snapshot.is_some() {
+                return Err("timed out waiting for the snapshot already in flight".into());
+            }
+            let Some(ref mut stream) = guard.write_stream else {
+                return Err("warden control stream is not attached".into());
+            };
+            let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
+            write_warden_frame_with_version(
+                stream,
+                ver,
+                &WardenControlMessage::Snapshot(request),
+                corr,
+            )
+            .map_err(|err| format!("failed to send Snapshot to warden: {err}"))?;
+            guard.pending_snapshot = Some((corr, tx));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .pending_snapshot
+                    .as_ref()
+                    .is_some_and(|(c, _)| *c == corr)
+                {
+                    guard.pending_snapshot = None;
+                    self.changed.notify_all();
+                }
+                Err(format!("warden snapshot timed out after {timeout:?}"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("sandbox exited while snapshot was in flight".into())
+            }
+        }
+    }
+
+    /// Deliver a warden reply to the in-flight snapshot with `correlation_id`.
+    /// Returns `false` if no snapshot was waiting on it.
+    fn complete_snapshot(&self, correlation_id: u64, reply: SnapshotReply) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.pending_snapshot.take() {
+            Some((corr, tx)) if corr == correlation_id => {
+                let _ = tx.send(reply);
+                self.changed.notify_all();
+                true
+            }
+            other => {
+                guard.pending_snapshot = other;
+                false
+            }
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -403,6 +569,7 @@ pub fn probe_and_reattach_with_version(
                             write_stream,
                             warden_protocol_version,
                         ));
+                        control.mark_ready();
                         return RecoveryOutcome::StillAlive(ReattachedWarden {
                             record: active.clone(),
                             read_stream: stream,
@@ -504,10 +671,10 @@ pub fn probe_and_reattach_with_version(
 
 /// Parameters required to launch and supervise a newly admitted sandbox.
 pub struct FreshLaunchSpec {
+    /// Spawn item; its `source` and `mode` pick `StartColdBoot` or `StartFromManifest`.
     pub item: SpawnItem,
-    pub spec_blob: BlobId,
     pub worker_id: WorkerId,
-    /// Monotonic lease fence deadline recomputed right before sending `StartColdBoot`.
+    /// Monotonic lease fence deadline recomputed right before sending the start message.
     pub lease_fence_deadline: Option<Instant>,
     /// Fallback duration in milliseconds used only when `lease_fence_deadline` is `None`.
     pub lease_deadline_ms: u64,
@@ -517,6 +684,7 @@ pub struct FreshLaunchSpec {
     pub warden_bin: PathBuf,
     /// Job directory of a bare job; `warden_bin` is then this binary, run as `--personality bare`.
     pub bare_job_dir: Option<PathBuf>,
+    pub inherit_warden_stdout: bool,
     pub blob_dir: PathBuf,
     pub correlation_id: u64,
     pub reply_writer: Arc<FrameWriter>,
@@ -665,7 +833,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             .arg("--exit-journal")
             .arg(&spec.exit_journal_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(warden_stdout(spec.inherit_warden_stdout))
             .stderr(Stdio::inherit())
             .spawn()
         {
@@ -696,7 +864,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     };
     let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
 
-    // Fence check #2: abort before sending StartColdBoot and recompute monotonic
+    // Fence check #2: abort before sending the start message and recompute monotonic
     // remaining lease right at send time so startup delay never inflates warden fence.
     if spec.control.was_force_fence_killed() {
         fail_startup(
@@ -726,14 +894,31 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         return;
     }
 
-    let start_msg = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
-        job_id: spec.item.job_id,
-        worker_id: spec.worker_id,
-        attempt: spec.item.attempt,
-        epoch: spec.item.epoch,
-        spec_blob: spec.spec_blob,
-        lease_deadline_ms: effective_lease_ms,
-    });
+    let start_msg = match spec.item.source {
+        SpawnSource::ColdBoot { spec: spec_blob } | SpawnSource::Bare { spec: spec_blob } => {
+            WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id: spec.item.job_id,
+                worker_id: spec.worker_id,
+                attempt: spec.item.attempt,
+                epoch: spec.item.epoch,
+                spec_blob,
+                lease_deadline_ms: effective_lease_ms,
+            })
+        }
+        SpawnSource::Manifest {
+            manifest,
+            spec: spec_blob,
+        } => WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id: spec.item.job_id,
+            worker_id: spec.worker_id,
+            attempt: spec.item.attempt,
+            epoch: spec.item.epoch,
+            manifest,
+            spec_blob,
+            mode: spec.item.mode,
+            lease_deadline_ms: effective_lease_ms,
+        }),
+    };
     if let Err(err) =
         write_warden_frame_with_version(&mut stream, spec.warden_protocol_version, &start_msg, 1)
     {
@@ -742,10 +927,11 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             &spec,
             Some(child),
             -1,
-            format!("failed to send StartColdBoot: {err}"),
+            format!("failed to send start to warden: {err}"),
         );
         return;
     }
+    stage_trace::emit("boot_sent", spec.item.job_id);
 
     let write_half = match stream.try_clone() {
         Ok(s) => s,
@@ -789,6 +975,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         }
         match reader.read_next(&mut stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Ready)) => {
+                stage_trace::emit("warden_ready", spec.item.job_id);
                 // Fence check #3: never emit `Ready` if self-fenced concurrently!
                 if spec.control.was_force_fence_killed() {
                     fail_startup(
@@ -801,6 +988,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     return;
                 }
                 let endpoint = spec.socket_path.to_string_lossy().into_owned();
+                spec.control.mark_ready();
                 if !shared.mark_sandbox_running_if_unfenced(
                     spec.item.job_id,
                     spec.item.request_id,
@@ -924,6 +1112,14 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     );
 }
 
+pub(crate) fn warden_stdout(inherit: bool) -> Stdio {
+    if inherit {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    }
+}
+
 fn connect_warden_socket(
     socket_path: &Path,
     child: &mut Child,
@@ -1038,6 +1234,7 @@ fn monitor_warden_until_exit(
 
         match reader.read_next(&mut read_stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
+                stage_trace::emit("warden_exited", rec.job_id);
                 socket_exit = Some(rec);
                 break;
             }
@@ -1062,6 +1259,17 @@ fn monitor_warden_until_exit(
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
                 control.record_renew_ack();
+                continue;
+            }
+            Ok(FrameRead::Frame(hdr, WardenControlMessage::SnapshotCommitted(c))) => {
+                control.complete_snapshot(hdr.correlation_id, Ok(c));
+                continue;
+            }
+            Ok(FrameRead::Frame(hdr, WardenControlMessage::Error { code, message })) => {
+                control.complete_snapshot(
+                    hdr.correlation_id,
+                    Err(format!("warden snapshot failed ({code}): {message}")),
+                );
                 continue;
             }
             Ok(FrameRead::Frame(_, _)) => continue,
@@ -1098,6 +1306,8 @@ fn monitor_warden_until_exit(
     }
 
     control.mark_closed();
+    // The warden lingers until its clients disconnect, so close before waiting on it.
+    drop(read_stream);
     if child.is_some() {
         child_status = wait_child_with_grace(child, CHILD_EXIT_GRACE_AFTER_MSG).or(child_status);
     }
@@ -1132,12 +1342,15 @@ fn monitor_warden_until_exit(
     } else {
         synthesized_exit(&active, ExitReason::Failed, -1)
     };
+    let mut exit_record = exit_record;
+    control.finalize_exit(&mut exit_record);
 
     shared.record_sandbox_exit(
         exit_record,
         &active.control_socket_path,
         &active.exit_journal_path,
     );
+    control.mark_exited(exit_record.reason);
 }
 
 fn try_read_followup_exited(
@@ -1180,7 +1393,7 @@ fn wait_child_with_grace(child: Option<Child>, grace: Duration) -> Option<ExitSt
     loop {
         match c.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if start.elapsed() < grace => thread::sleep(Duration::from_millis(10)),
+            Ok(None) if start.elapsed() < grace => thread::sleep(Duration::from_millis(1)),
             _ => {
                 let _ = c.kill();
                 return c.wait().ok();
@@ -1410,5 +1623,48 @@ mod tests {
                 panic!("Idle warden must NOT be treated as StillAlive/Running");
             }
         }
+    }
+
+    fn killed_record() -> ExitRecord {
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: JobId::new(1, 1),
+            reason: ExitReason::Killed,
+            worker_id: 1,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 9,
+            exited_at_unix_ms: 0,
+        }
+    }
+
+    #[test]
+    fn stop_after_snapshot_leaves_an_earlier_terminate_alone() {
+        let control = SandboxControl::new();
+        let _ = control.request_terminate(5_000);
+        assert!(!control.stop_after_snapshot());
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Killed);
+    }
+
+    #[test]
+    fn abandoned_stop_records_the_late_exit_as_killed() {
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        assert_eq!(control.abandon_stop(Duration::from_millis(1)), None);
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Killed);
+
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        control.mark_exited(rec.reason);
+        assert_eq!(
+            control.abandon_stop(Duration::from_millis(1)),
+            Some(ExitReason::Moved)
+        );
     }
 }
