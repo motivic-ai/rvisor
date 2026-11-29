@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Comprehensive M9 integration tests for `rvisor-infra-volume` (Packages V1, V3, V4, V5, V6).
 
 use std::fs;
