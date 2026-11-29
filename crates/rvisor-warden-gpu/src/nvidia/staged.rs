@@ -788,6 +788,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let out = Nvos55Parameters::from_bytes(&staged.primary).map_err(abi_err)?;
         if out.status == 0 {
             self.track_object(p.h_client.0, p.h_parent.0, p.h_object.0, kind)?;
+            if let RmObjectKind::HostPinnedMemory { pin_id } = kind {
+                self.add_os_descriptor_owner(pin_id, p.h_client.0, p.h_object.0);
+            }
         }
         mem.write_bytes(addr, &staged.primary)?;
         Ok(ret)

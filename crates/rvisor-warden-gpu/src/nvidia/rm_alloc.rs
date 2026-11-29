@@ -438,7 +438,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 Some(p) => deps.iter().map(|&off| read_u32(p, off)).collect(),
                 None => Vec::new(),
             };
+            let is_client = kind.is_none();
             self.track_alloc(h.root, h.parent, new, kind, &dep_handles)?;
+            if is_client {
+                let mut fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
+                fds.insert(new, fd.broker_fd);
+            }
         }
 
         if let (Some(mut p), Some(guest_id)) = (out_params.clone(), device_id) {
@@ -544,6 +549,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     t.free_object(client, object)
                 }
             });
+            if object.0 == client.0 {
+                self.forget_client_fd(client.0);
+            }
             if let Ok(report) = report {
                 self.release_os_descriptors(&report);
             }

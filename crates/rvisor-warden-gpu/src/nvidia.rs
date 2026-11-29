@@ -39,7 +39,7 @@ use crate::passthrough::{
     PassthroughError, PassthroughFd, TransientMapId, TransientMapping, VirtualDeviceKind,
     identity_fd_table,
 };
-use crate::pinned::PinId;
+use crate::pinned::{PinId, PinnedExtentTracker};
 
 mod controls;
 mod os_desc;
@@ -1177,9 +1177,11 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     /// Length of the mapping a frontend fd was readied for (gVisor `mmapLength`).
     /// `None` while the call that readies it is in flight.
     mmap_contexts: Mutex<BTreeMap<GuestFd, Option<u64>>>,
-    /// Broker mappings of OS-descriptor objects, by `(client, object)`.
-    os_desc_pins: Mutex<BTreeMap<(u32, u32), os_desc::OsDescPin>>,
-    next_pin: AtomicU64,
+    os_desc: Mutex<os_desc::OsDescriptors>,
+    /// Guest extents drivers hold pinned.
+    pinned: Mutex<PinnedExtentTracker>,
+    /// The descriptor each root client was allocated through, which owns it in the driver.
+    client_fds: Mutex<BTreeMap<u32, BrokerFdId>>,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1278,8 +1280,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             device_instances: Mutex::new(BTreeMap::new()),
             denied: Mutex::new(BTreeMap::new()),
             mmap_contexts: Mutex::new(BTreeMap::new()),
-            os_desc_pins: Mutex::new(BTreeMap::new()),
-            next_pin: AtomicU64::new(1),
+            os_desc: Mutex::new(os_desc::OsDescriptors::default()),
+            pinned: Mutex::new(PinnedExtentTracker::new()),
+            client_fds: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1288,6 +1291,16 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     pub fn mmap_length(&self, fd: GuestFd) -> Option<u64> {
         let contexts = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
         contexts.get(&fd).copied().flatten()
+    }
+
+    fn client_fd(&self, client: u32) -> Option<BrokerFdId> {
+        let fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
+        fds.get(&client).copied()
+    }
+
+    fn forget_client_fd(&self, client: u32) {
+        let mut fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
+        fds.remove(&client);
     }
 
     /// Every call refused so far, with how often.
@@ -1597,7 +1610,21 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     /// Close a guest GPU FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
         let closed = self.passthrough.close_fd(guest_fd)?;
-        self.release_os_descriptors_of(closed.broker_fd);
+        // The driver freed the clients this descriptor owned, and all under them.
+        let clients: Vec<u32> = {
+            let mut fds = self.client_fds.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = fds.iter().filter(|(_, fd)| **fd == closed.broker_fd);
+            let clients: Vec<u32> = owned.map(|(c, _)| *c).collect();
+            fds.retain(|_, fd| *fd != closed.broker_fd);
+            clients
+        };
+        for client in clients {
+            if let Ok(report) = self.with_object_tree_mut(|t| t.free_client(RmClientHandle(client)))
+            {
+                self.release_os_descriptors(&report);
+            }
+        }
+        self.release_pins_of(closed.broker_fd);
         self.uvm_sharing_added
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1615,6 +1642,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         client: RmClientHandle,
     ) -> Result<CascadeFreeReport, crate::object_tree::ObjectTreeError> {
         let report = self.with_object_tree_mut(|t| t.free_client(client))?;
+        self.forget_client_fd(client.0);
         self.release_os_descriptors(&report);
         Ok(report)
     }

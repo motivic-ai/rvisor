@@ -971,7 +971,7 @@ fn guest_bus_info(pci: Option<PciLocation>, list: &mut [u8]) {
         offset_of!(NvxxxxCtrlXxxInfo, index),
         offset_of!(NvxxxxCtrlXxxInfo, data),
     );
-    for e in list.chunks_exact_mut(INFO) {
+    for e in list.as_chunks_mut::<INFO>().0 {
         let location: fn(PciLocation) -> u32 = match u32_at(e, index) {
             c::NV2080_CTRL_BUS_INFO_INDEX_INTLINE => {
                 put_u32(e, data, 0);
