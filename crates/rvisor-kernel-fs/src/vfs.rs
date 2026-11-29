@@ -6,27 +6,41 @@ use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::HostError;
-use rvisor_kernel_core::kind::{FileDescription, FsContext, Mount};
-use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, TableSet};
+use rvisor_kernel_core::kind::{FileDescription, FsContext, Mount, Task};
+use rvisor_kernel_core::{HostError, host};
+use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableSet};
+use rvisor_kernel_task::{Deadline, TaskTables, WaitTable};
 
 use crate::abi::{
-    Dirent, MAXSYMLINKS, MountFlags, OpenFlags, PollEvents, S_IFDIR, S_IFLNK, S_IFREG, SeekFrom,
-    Stat, is_dir, is_reg, is_symlink,
+    Dirent, MAXSYMLINKS, MountFlags, O_NONBLOCK, OpenFlags, PollEvents, S_ALLPERMS, S_IFDIR,
+    S_IFLNK, S_IFMT, S_IFREG, SeekFrom, Stat, UtimeSpec, is_chr, is_dir, is_fifo, is_reg, is_sock,
+    is_symlink,
 };
 use crate::attr::AttrFileStore;
+use crate::devfs::{CHAR_DEV_PTMX, CHAR_DEV_TTY, CharDevFileOps, DevFs};
+use crate::epoll::{
+    EPOLL_CLOEXEC, EpollEvent, EpollRegistry, EpollWaitOutcome, PollFd, PollOutcome, SelectReady,
+    poll_fds, select_fds,
+};
+use crate::eventfd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EventFdStore};
 use crate::fd_table::FdTable;
-use crate::file::{FileDescSpec, FileDescriptionTable, PinnedFile};
+use crate::file::{FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
 use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, TableMemoryTracker};
 use crate::fs_context::FsContextTable;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{FileKind, FileOpContext, FileOps, FileOpsRegistry, ReadinessListener};
+use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
+use crate::pty::{
+    DevPtsFs, PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySlaveFileOps,
+};
+use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
 
 /// Core sandbox Virtual Filesystem coordinator.
 pub struct Vfs {
     quiescence: Arc<QuiescenceDomain>,
+    tasks: Arc<TaskTables>,
     core_tables: TableSet,
     mounts: MountTable,
     files: FileDescriptionTable,
@@ -35,13 +49,26 @@ pub struct Vfs {
     memory_tracker: Arc<TableMemoryTracker>,
     mem_store: Arc<MemFileStore>,
     attr_store: Arc<AttrFileStore>,
+    epoll: Arc<EpollRegistry>,
+    pipes: Arc<PipeStore>,
+    eventfds: Arc<EventFdStore>,
+    ptys: Arc<PtyRegistry>,
     walk_stats: WalkStats,
 }
 
 impl Vfs {
-    /// Construct a new [`Vfs`] sharing `quiescence`, with built-in [`FileOps`] registered
-    /// for [`FileKind::REGULAR`], [`FileKind::DIRECTORY`], and [`FileKind::ATTR`].
+    /// Construct a new [`Vfs`] sharing `quiescence`, with a dedicated [`TaskTables`]
+    /// and all built-in [`FileOps`] registered (`REGULAR`, `DIRECTORY`, `SYMLINK`, `ATTR`,
+    /// `PIPE`, `EVENTFD`, `EPOLL`, `PTY_MASTER`, `PTY_SLAVE`, `CHAR_DEV`).
     pub fn new(quiescence: Arc<QuiescenceDomain>) -> Result<Arc<Self>, HostError> {
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
+        Self::with_tasks(tasks)
+    }
+
+    /// Construct a new [`Vfs`] sharing an existing sandbox [`TaskTables`] (so wait queues,
+    /// `TaskWaiterTable`, `DeferredPool`, and `sandbox_epoch` are shared with task/syscall layers).
+    pub fn with_tasks(tasks: Arc<TaskTables>) -> Result<Arc<Self>, HostError> {
+        let quiescence = Arc::clone(tasks.quiescence());
         let core_tables = TableSet::new(Arc::clone(&quiescence));
         let mounts = MountTable::new(&core_tables)?;
         let files = FileDescriptionTable::new(&core_tables)?;
@@ -49,6 +76,12 @@ impl Vfs {
         let ops = FileOpsRegistry::new();
         let mem_store = MemFileStore::new();
         let attr_store = AttrFileStore::new();
+        let epoll = EpollRegistry::new(Arc::clone(&tasks));
+        let pipes = PipeStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
+        let eventfds = EventFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
+        let ptys = PtyRegistry::new(Arc::clone(&tasks), Arc::clone(&epoll));
+
+        files.register_release_hook(Arc::clone(&epoll) as Arc<dyn FileReleaseHook>);
 
         ops.register(
             FileKind::REGULAR,
@@ -57,9 +90,19 @@ impl Vfs {
         ops.register(FileKind::DIRECTORY, Arc::new(DirectoryFileOps));
         ops.register(FileKind::SYMLINK, Arc::new(SymlinkFileOps));
         ops.register(FileKind::ATTR, Arc::clone(&attr_store) as Arc<dyn FileOps>);
+        ops.register(FileKind::PIPE, Arc::clone(&pipes) as Arc<dyn FileOps>);
+        ops.register(FileKind::EVENTFD, Arc::clone(&eventfds) as Arc<dyn FileOps>);
+        ops.register(FileKind::EPOLL, Arc::clone(&epoll) as Arc<dyn FileOps>);
+        ops.register(
+            FileKind::PTY_MASTER,
+            PtyMasterFileOps::new(Arc::clone(&ptys)),
+        );
+        ops.register(FileKind::PTY_SLAVE, PtySlaveFileOps::new(Arc::clone(&ptys)));
+        ops.register(FileKind::CHAR_DEV, Arc::new(CharDevFileOps));
 
         Ok(Arc::new(Self {
             quiescence,
+            tasks,
             core_tables,
             mounts,
             files,
@@ -68,6 +111,10 @@ impl Vfs {
             memory_tracker: TableMemoryTracker::new(FsBudget::default()),
             mem_store,
             attr_store,
+            epoll,
+            pipes,
+            eventfds,
+            ptys,
             walk_stats: WalkStats::default(),
         }))
     }
@@ -79,6 +126,36 @@ impl Vfs {
     #[inline]
     pub fn quiescence(&self) -> &Arc<QuiescenceDomain> {
         &self.quiescence
+    }
+
+    #[inline]
+    pub fn tasks(&self) -> &Arc<TaskTables> {
+        &self.tasks
+    }
+
+    #[inline]
+    pub fn wait_table(&self) -> &WaitTable {
+        self.tasks.wait_table()
+    }
+
+    #[inline]
+    pub fn epoll_registry(&self) -> &Arc<EpollRegistry> {
+        &self.epoll
+    }
+
+    #[inline]
+    pub fn pipe_store(&self) -> &Arc<PipeStore> {
+        &self.pipes
+    }
+
+    #[inline]
+    pub fn eventfd_store(&self) -> &Arc<EventFdStore> {
+        &self.eventfds
+    }
+
+    #[inline]
+    pub fn pty_registry(&self) -> &Arc<PtyRegistry> {
+        &self.ptys
     }
 
     #[inline]
@@ -273,6 +350,77 @@ impl Vfs {
     /// Release one reference to `fs_ctx`.
     pub fn unpin_fs_context(&self, thread: &RegisteredThread, fs_ctx: Handle<FsContext>) {
         self.fs_contexts.unpin(thread, &self.mounts, fs_ctx);
+    }
+
+    /// Attach or detach the controlling terminal PTY ID for `fs_ctx` (routed via `/dev/tty`).
+    pub fn set_controlling_tty(
+        &self,
+        fs_ctx: Handle<FsContext>,
+        pty_id: Option<u64>,
+    ) -> Result<(), Errno> {
+        self.fs_contexts.set_controlling_tty(fs_ctx, pty_id)
+    }
+
+    /// Return the controlling terminal PTY ID attached to `fs_ctx`, if any.
+    pub fn controlling_tty(&self, fs_ctx: Handle<FsContext>) -> Result<Option<u64>, Errno> {
+        self.fs_contexts.controlling_tty(fs_ctx)
+    }
+
+    /// Mount a standard `/dev` (`devfs`) at `dev_path` (mounted read-only for directory
+    /// mutations while character devices remain openable `O_RDWR`) AND mount a dynamic
+    /// `devpts` at `<dev_path>/pts` wired into [`Self::pty_registry`].
+    pub fn mount_devfs(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        dev_path: &[u8],
+    ) -> Result<(DevFs, DevPtsFs), Errno> {
+        let devfs = DevFs::new(Arc::clone(&self.quiescence), thread)?;
+        self.mount_at(
+            thread,
+            fs_ctx,
+            dev_path,
+            devfs.filesystem(),
+            MountFlags::RDONLY,
+        )?;
+        let devpts = DevPtsFs::new(Arc::clone(&self.quiescence), thread, &self.ptys)?;
+        let mut pts_path = dev_path.to_vec();
+        if !pts_path.ends_with(b"/") {
+            pts_path.push(b'/');
+        }
+        pts_path.extend_from_slice(b"pts");
+        self.mount_at(
+            thread,
+            fs_ctx,
+            &pts_path,
+            devpts.filesystem(),
+            MountFlags::EMPTY,
+        )?;
+        Ok((devfs, devpts))
+    }
+
+    /// Create and mount a quota-capped [`TmpFs`] at `mountpoint_path`.
+    pub fn mount_tmpfs(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        mountpoint_path: &[u8],
+        config: TmpFsConfig,
+    ) -> Result<TmpFs, Errno> {
+        let tmpfs = TmpFs::new(
+            Arc::clone(&self.quiescence),
+            thread,
+            config,
+            Arc::clone(&self.mem_store),
+        )?;
+        self.mount_at(
+            thread,
+            fs_ctx,
+            mountpoint_path,
+            tmpfs.filesystem(),
+            MountFlags::EMPTY,
+        )?;
+        Ok(tmpfs)
     }
 
     // -----------------------------------------------------------------------
@@ -780,20 +928,25 @@ impl Vfs {
             return Err(Errno::EISDIR);
         }
         if flags.is_writable()
+            && !is_chr(meta.mode)
+            && !is_fifo(meta.mode)
+            && !is_sock(meta.mode)
             && let Err(e) = self.check_mount_writable(thread, target.mount)
         {
             self.unpin_path(thread, target);
             return Err(e);
         }
 
-        let kind = FileKind::from_raw(meta.file_kind);
+        let mut kind = FileKind::from_raw(meta.file_kind);
         if flags.contains(OpenFlags::TRUNC)
             && flags.is_writable()
             && is_reg(meta.mode)
             && kind == FileKind::REGULAR
         {
-            let _ = self.mem_store.truncate(meta.backend_id, 0);
-            let now = rvisor_kernel_core::host().realtime_nanos();
+            let _ = self
+                .mem_store
+                .truncate_with_fs(meta.backend_id, 0, Some(&fs));
+            let now = host().realtime_nanos();
             let _ = fs.update_inode_meta(target.inode, |m| {
                 m.size = 0;
                 m.mtime_ns = now;
@@ -801,9 +954,52 @@ impl Vfs {
             });
         }
 
-        let (backend_id, backend_aux) = if kind == FileKind::ATTR {
+        let (backend_id, backend_aux) = if flags.contains(OpenFlags::PATH) {
+            (meta.backend_id, 0)
+        } else if kind == FileKind::ATTR {
             let open_id = self.attr_store.alloc_open();
             (open_id, meta.backend_id)
+        } else if kind == FileKind::CHAR_DEV && meta.backend_id == CHAR_DEV_PTMX {
+            match self.ptys.open_ptmx(thread) {
+                Ok((pty_id, pty_idx)) => {
+                    kind = FileKind::PTY_MASTER;
+                    (pty_id, pty_idx as u64)
+                }
+                Err(e) => {
+                    self.unpin_path(thread, target);
+                    return Err(e);
+                }
+            }
+        } else if kind == FileKind::CHAR_DEV && meta.backend_id == CHAR_DEV_TTY {
+            let ctty = match self.fs_contexts.controlling_tty(fs_ctx) {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    self.unpin_path(thread, target);
+                    return Err(Errno::ENXIO);
+                }
+                Err(e) => {
+                    self.unpin_path(thread, target);
+                    return Err(e);
+                }
+            };
+            match self.ptys.open_slave(ctty, true) {
+                Ok(pty_idx) => {
+                    kind = FileKind::PTY_SLAVE;
+                    (ctty, pty_idx as u64)
+                }
+                Err(e) => {
+                    self.unpin_path(thread, target);
+                    return Err(e);
+                }
+            }
+        } else if kind == FileKind::PTY_SLAVE {
+            match self.ptys.open_slave(meta.backend_id, false) {
+                Ok(pty_idx) => (meta.backend_id, pty_idx as u64),
+                Err(e) => {
+                    self.unpin_path(thread, target);
+                    return Err(e);
+                }
+            }
         } else {
             (meta.backend_id, 0)
         };
@@ -821,9 +1017,14 @@ impl Vfs {
         match self.files.alloc(thread, spec) {
             Ok(file_h) => Ok(PinnedFile(file_h)),
             Err(e) => {
-                if kind == FileKind::ATTR {
-                    // Clean up allocated attr open state on OOM.
-                    self.attr_store.release_open(backend_id);
+                if !flags.contains(OpenFlags::PATH) {
+                    if kind == FileKind::ATTR {
+                        self.attr_store.release_open(backend_id);
+                    } else if kind == FileKind::PTY_MASTER {
+                        self.ptys.release_master(backend_id, thread);
+                    } else if kind == FileKind::PTY_SLAVE {
+                        self.ptys.release_slave(backend_id, thread);
+                    }
                 }
                 self.unpin_path(thread, target);
                 Err(e)
@@ -1011,6 +1212,519 @@ impl Vfs {
         let _ = self
             .files
             .unpin_and_release(thread, &self.mounts, &self.ops, file.handle());
+    }
+
+    // -----------------------------------------------------------------------
+    // Metadata mutations: truncate / ftruncate, chmod / fchmod, utimens / futimens
+    // -----------------------------------------------------------------------
+
+    /// Truncate or extend the regular file at `path` to `new_len` bytes.
+    pub fn truncate(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        new_len: u64,
+    ) -> Result<(), Errno> {
+        let target = self.lookup_path(thread, fs_ctx, path, LookupFlags::FOLLOW_LAST_SYMLINK)?;
+        let res = (|| {
+            self.check_mount_writable(thread, target.mount)?;
+            let fs = self
+                .mounts
+                .get_fs_for_thread(thread, target.mount)
+                .ok_or(Errno::ENOENT)?;
+            let meta = fs.read_inode_meta(target.inode)?;
+            if is_dir(meta.mode) {
+                return Err(Errno::EISDIR);
+            }
+            if !is_reg(meta.mode) || FileKind::from_raw(meta.file_kind) != FileKind::REGULAR {
+                return Err(Errno::EINVAL);
+            }
+            self.mem_store
+                .truncate_with_fs(meta.backend_id, new_len, Some(&fs))?;
+            let now = host().realtime_nanos();
+            fs.update_inode_meta(target.inode, |m| {
+                m.size = new_len;
+                m.mtime_ns = now;
+                m.ctime_ns = now;
+            })
+        })();
+        self.unpin_path(thread, target);
+        res
+    }
+
+    /// Truncate or extend the open regular file `fd` to `new_len` bytes (`ftruncate`).
+    pub fn ftruncate(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        new_len: u64,
+    ) -> Result<(), Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if !ctx.flags.is_writable() {
+                return Err(Errno::EINVAL);
+            }
+            if ctx.kind != FileKind::REGULAR {
+                return Err(Errno::EINVAL);
+            }
+            if ctx.mount.is_valid() {
+                self.check_mount_writable(thread, ctx.mount)?;
+            }
+            let fs = ctx.fs.ok_or(Errno::EINVAL)?;
+            self.mem_store
+                .truncate_with_fs(ctx.backend_id, new_len, Some(fs))?;
+            let now = host().realtime_nanos();
+            fs.update_inode_meta(ctx.inode, |m| {
+                m.size = new_len;
+                m.mtime_ns = now;
+                m.ctime_ns = now;
+            })
+        })
+    }
+
+    /// Update permission mode bits on `path` (`chmod`, preserving `S_IFMT`).
+    pub fn chmod(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        mode_perms: u32,
+    ) -> Result<(), Errno> {
+        let target = self.lookup_path(thread, fs_ctx, path, LookupFlags::FOLLOW_LAST_SYMLINK)?;
+        let res = (|| {
+            self.check_mount_writable(thread, target.mount)?;
+            let fs = self
+                .mounts
+                .get_fs_for_thread(thread, target.mount)
+                .ok_or(Errno::ENOENT)?;
+            let now = host().realtime_nanos();
+            fs.update_inode_meta(target.inode, |m| {
+                m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
+                m.ctime_ns = now;
+            })
+        })();
+        self.unpin_path(thread, target);
+        res
+    }
+
+    /// Update permission mode bits on open descriptor `fd` (`fchmod`).
+    pub fn fchmod(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        mode_perms: u32,
+    ) -> Result<(), Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            if ctx.mount.is_valid() {
+                self.check_mount_writable(thread, ctx.mount)?;
+            }
+            let fs = ctx.fs.ok_or(Errno::EINVAL)?;
+            let now = host().realtime_nanos();
+            fs.update_inode_meta(ctx.inode, |m| {
+                m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
+                m.ctime_ns = now;
+            })
+        })
+    }
+
+    /// Update `atime` and/or `mtime` on `path` (`utimensat`).
+    pub fn utimens(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        atime: UtimeSpec,
+        mtime: UtimeSpec,
+        follow_symlink: bool,
+    ) -> Result<(), Errno> {
+        let flags = if follow_symlink {
+            LookupFlags::FOLLOW_LAST_SYMLINK
+        } else {
+            LookupFlags::EMPTY
+        };
+        let target = self.lookup_path(thread, fs_ctx, path, flags)?;
+        let res = (|| {
+            self.check_mount_writable(thread, target.mount)?;
+            let fs = self
+                .mounts
+                .get_fs_for_thread(thread, target.mount)
+                .ok_or(Errno::ENOENT)?;
+            apply_utimens(&fs, target.inode, atime, mtime)
+        })();
+        self.unpin_path(thread, target);
+        res
+    }
+
+    /// Update `atime` and/or `mtime` on open descriptor `fd` (`futimens`).
+    pub fn futimens(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        atime: UtimeSpec,
+        mtime: UtimeSpec,
+    ) -> Result<(), Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            if ctx.mount.is_valid() {
+                self.check_mount_writable(thread, ctx.mount)?;
+            }
+            let fs = ctx.fs.ok_or(Errno::EINVAL)?;
+            apply_utimens(fs, ctx.inode, atime, mtime)
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // M2 IPC: Pipes, EventFd, Epoll, Poll/Select, PTY ioctls & Blocking I/O
+    // -----------------------------------------------------------------------
+
+    /// Create an anonymous POSIX pipe pair `(read_file, write_file)` (`flags: O_NONBLOCK | O_CLOEXEC`).
+    pub fn create_pipe_files(
+        &self,
+        thread: &RegisteredThread,
+        flags: u32,
+    ) -> Result<(PinnedFile, PinnedFile), Errno> {
+        let parsed = PipeStore::validate_pipe_flags(flags)?;
+        let nonblock = OpenFlags::from_bits(parsed.bits() & O_NONBLOCK);
+        let pipe_id = self.pipes.create_pipe(thread)?;
+
+        let read_file = match self.create_anon_file(
+            thread,
+            FileKind::PIPE,
+            OpenFlags::RDONLY | nonblock,
+            pipe_id,
+            PIPE_END_READ,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                self.pipes.destroy_pipe(pipe_id, thread);
+                return Err(e);
+            }
+        };
+        let write_file = match self.create_anon_file(
+            thread,
+            FileKind::PIPE,
+            OpenFlags::WRONLY | nonblock,
+            pipe_id,
+            PIPE_END_WRITE,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                // Destroy read end + decrement writers cleanly so pipe does not leak.
+                self.unpin_file(thread, read_file);
+                self.pipes.destroy_pipe(pipe_id, thread);
+                return Err(e);
+            }
+        };
+        Ok((read_file, write_file))
+    }
+
+    /// Create a POSIX pipe pair and install `(read_fd, write_fd)` into `fd_table` (`pipe2`).
+    pub fn create_pipe(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        flags: u32,
+    ) -> Result<(u32, u32), Errno> {
+        let parsed = PipeStore::validate_pipe_flags(flags)?;
+        let cloexec = parsed.contains(OpenFlags::CLOEXEC);
+        let (read_file, write_file) = self.create_pipe_files(thread, flags)?;
+
+        let rfd = match fd_table.alloc_fd(read_file.handle(), cloexec) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.unpin_file(thread, read_file);
+                self.unpin_file(thread, write_file);
+                return Err(e);
+            }
+        };
+        match fd_table.alloc_fd(write_file.handle(), cloexec) {
+            Ok(wfd) => Ok((rfd, wfd)),
+            Err(e) => {
+                let _ = self.close(thread, fd_table, rfd);
+                self.unpin_file(thread, write_file);
+                Err(e)
+            }
+        }
+    }
+
+    /// Query pipe buffer capacity (`fcntl(F_GETPIPE_SZ)`).
+    pub fn pipe_get_size(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+    ) -> Result<usize, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.kind != FileKind::PIPE {
+                return Err(Errno::EINVAL);
+            }
+            self.pipes.get_size(ctx.backend_id)
+        })
+    }
+
+    /// Resize pipe buffer capacity (`fcntl(F_SETPIPE_SZ)`).
+    pub fn pipe_set_size(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        requested: usize,
+    ) -> Result<usize, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.kind != FileKind::PIPE {
+                return Err(Errno::EINVAL);
+            }
+            self.pipes.set_size(ctx.backend_id, requested, thread)
+        })
+    }
+
+    /// Create an `eventfd2` descriptor and install it into `fd_table`.
+    pub fn create_eventfd(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        initval: u32,
+        flags: u32,
+    ) -> Result<u32, Errno> {
+        EventFdStore::validate_flags(flags)?;
+        let semaphore = (flags & EFD_SEMAPHORE) != 0;
+        let id = self.eventfds.create(thread, initval, semaphore)?;
+        let mut open_flags = OpenFlags::RDWR;
+        if (flags & EFD_NONBLOCK) != 0 {
+            open_flags |= OpenFlags::NONBLOCK;
+        }
+        if (flags & EFD_CLOEXEC) != 0 {
+            open_flags |= OpenFlags::CLOEXEC;
+        }
+        match self.create_anon_fd(thread, fd_table, FileKind::EVENTFD, open_flags, id, 0) {
+            Ok(fd) => Ok(fd),
+            Err(e) => {
+                self.eventfds.destroy(id, thread);
+                Err(e)
+            }
+        }
+    }
+
+    /// Create an `epoll_create1` descriptor and install it into `fd_table`.
+    pub fn epoll_create1(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        flags: u32,
+    ) -> Result<u32, Errno> {
+        EpollRegistry::validate_create_flags(flags)?;
+        let ep_id = self.epoll.create(thread)?;
+        let mut open_flags = OpenFlags::RDWR;
+        if (flags & EPOLL_CLOEXEC) != 0 {
+            open_flags |= OpenFlags::CLOEXEC;
+        }
+        match self.create_anon_fd(thread, fd_table, FileKind::EPOLL, open_flags, ep_id, 0) {
+            Ok(fd) => Ok(fd),
+            Err(e) => {
+                self.epoll.release_instance(ep_id, thread);
+                Err(e)
+            }
+        }
+    }
+
+    /// Execute `epoll_ctl(epfd, op, fd, event)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn epoll_ctl(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        epfd: u32,
+        op: i32,
+        fd: u32,
+        event: Option<EpollEvent>,
+    ) -> Result<(), Errno> {
+        self.epoll
+            .epoll_ctl(self, thread, fd_table, epfd, op, fd, event)
+    }
+
+    /// Execute `epoll_wait(epfd, out, deadline)` using [`rvisor_kernel_task::WaitKind::Interruptible`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn epoll_wait(
+        &self,
+        fd_table: &FdTable,
+        epfd: u32,
+        out: &mut [EpollEvent],
+        deadline: Option<Deadline>,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+    ) -> Result<EpollWaitOutcome, Errno> {
+        self.epoll
+            .epoll_wait(self, fd_table, epfd, out, deadline, owner, thread)
+    }
+
+    /// Execute `poll(2)` across `entries` using [`rvisor_kernel_task::WaitKind::Interruptible`].
+    pub fn poll_fds(
+        &self,
+        fd_table: &FdTable,
+        entries: &mut [PollFd],
+        deadline: Option<Deadline>,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+    ) -> Result<PollOutcome, Errno> {
+        poll_fds(self, fd_table, entries, deadline, owner, thread)
+    }
+
+    /// Execute `select(2)` / `pselect6(2)` across read/write/except FD sets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_fds(
+        &self,
+        fd_table: &FdTable,
+        read_fds: &[u32],
+        write_fds: &[u32],
+        except_fds: &[u32],
+        deadline: Option<Deadline>,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+    ) -> Result<SelectReady, Errno> {
+        select_fds(
+            self, fd_table, read_fds, write_fds, except_fds, deadline, owner, thread,
+        )
+    }
+
+    /// Execute a typed PTY `ioctl` (`TCGETS`, `TCSETS*`, `TIOCGWINSZ`, `TIOCSWINSZ`,
+    /// `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPGRP`, `TIOCSPGRP`, `FIONREAD`).
+    pub fn pty_ioctl(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        req: PtyIoctl,
+    ) -> Result<PtyIoctlResult, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            match ctx.kind {
+                FileKind::PTY_MASTER => self.ptys.ioctl_typed(ctx.backend_id, true, req, thread),
+                FileKind::PTY_SLAVE => self.ptys.ioctl_typed(ctx.backend_id, false, req, thread),
+                _ => Err(Errno::ENOTTY),
+            }
+        })
+    }
+
+    /// Task-aware blocking read across all file kinds (blocks in `WaitKind::Interruptible`
+    /// for pipes, PTYs, and eventfds when `O_NONBLOCK` is not set; falls back to `FileOps::read`
+    /// for immediately-ready file kinds).
+    pub fn read_blocking(
+        &self,
+        fd_table: &FdTable,
+        fd: u32,
+        buf: &mut [u8],
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+    ) -> Result<usize, Errno> {
+        let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
+        let (meta, flags) = {
+            let pin = thread.pin();
+            let m = self.files.meta_lockfree(&pin, pinned.handle());
+            let f = self.files.status_flags(&pin, pinned.handle());
+            match (m, f) {
+                (Some(m), Some(f)) => (m, f),
+                _ => {
+                    self.unpin_file(thread, pinned);
+                    return Err(Errno::EBADF);
+                }
+            }
+        };
+        let res = if flags.contains(OpenFlags::PATH) {
+            Err(Errno::EBADF)
+        } else {
+            match FileKind::from_raw(meta.kind) {
+                FileKind::PIPE => self.pipes.read_blocking(
+                    meta.backend_id,
+                    meta.backend_aux,
+                    flags,
+                    buf,
+                    owner,
+                    thread,
+                ),
+                FileKind::EVENTFD => {
+                    self.eventfds
+                        .read_blocking(meta.backend_id, flags, buf, owner, thread)
+                }
+                FileKind::PTY_MASTER => {
+                    self.ptys
+                        .read_blocking(meta.backend_id, true, flags, buf, owner, thread)
+                }
+                FileKind::PTY_SLAVE => {
+                    self.ptys
+                        .read_blocking(meta.backend_id, false, flags, buf, owner, thread)
+                }
+                _ => self
+                    .with_pinned_file_ops(thread, pinned.handle(), |ops, ctx| ops.read(ctx, buf)),
+            }
+        };
+        self.unpin_file(thread, pinned);
+        res
+    }
+
+    /// Task-aware blocking write across all file kinds (blocks in `WaitKind::Interruptible`
+    /// for pipes, PTYs, and eventfds when `O_NONBLOCK` is not set; falls back to `FileOps::write`
+    /// for immediately-ready file kinds).
+    pub fn write_blocking(
+        &self,
+        fd_table: &FdTable,
+        fd: u32,
+        data: &[u8],
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+    ) -> Result<usize, Errno> {
+        let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
+        let (meta, flags) = {
+            let pin = thread.pin();
+            let m = self.files.meta_lockfree(&pin, pinned.handle());
+            let f = self.files.status_flags(&pin, pinned.handle());
+            match (m, f) {
+                (Some(m), Some(f)) => (m, f),
+                _ => {
+                    self.unpin_file(thread, pinned);
+                    return Err(Errno::EBADF);
+                }
+            }
+        };
+        let res = if flags.contains(OpenFlags::PATH) {
+            Err(Errno::EBADF)
+        } else {
+            match FileKind::from_raw(meta.kind) {
+                FileKind::PIPE => self.pipes.write_blocking(
+                    meta.backend_id,
+                    meta.backend_aux,
+                    flags,
+                    data,
+                    owner,
+                    thread,
+                ),
+                FileKind::EVENTFD => {
+                    self.eventfds
+                        .write_blocking(meta.backend_id, flags, data, owner, thread)
+                }
+                FileKind::PTY_MASTER => {
+                    self.ptys
+                        .write_blocking(meta.backend_id, true, flags, data, owner, thread)
+                }
+                FileKind::PTY_SLAVE => {
+                    self.ptys
+                        .write_blocking(meta.backend_id, false, flags, data, owner, thread)
+                }
+                _ => self
+                    .with_pinned_file_ops(thread, pinned.handle(), |ops, ctx| ops.write(ctx, data)),
+            }
+        };
+        self.unpin_file(thread, pinned);
+        res
     }
 
     // -----------------------------------------------------------------------
@@ -1331,6 +2045,30 @@ impl Vfs {
         }
         Ok(())
     }
+}
+
+fn apply_utimens(
+    fs: &Filesystem,
+    inode: Handle<rvisor_kernel_core::kind::Inode>,
+    atime: UtimeSpec,
+    mtime: UtimeSpec,
+) -> Result<(), Errno> {
+    let now = host().realtime_nanos();
+    fs.update_inode_meta(inode, |m| {
+        match atime {
+            UtimeSpec::Omit => {}
+            UtimeSpec::Now => m.atime_ns = now,
+            UtimeSpec::Set(ts) => m.atime_ns = ts,
+        }
+        match mtime {
+            UtimeSpec::Omit => {}
+            UtimeSpec::Now => m.mtime_ns = now,
+            UtimeSpec::Set(ts) => m.mtime_ns = ts,
+        }
+        if !matches!((atime, mtime), (UtimeSpec::Omit, UtimeSpec::Omit)) {
+            m.ctime_ns = now;
+        }
+    })
 }
 
 // Keep `S_IFDIR`, `S_IFLNK`, `S_IFREG` and `Ordering` clearly used / re-exported cleanly.

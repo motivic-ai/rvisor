@@ -896,6 +896,11 @@ impl FileOps for AttrFileStore {
             notifier.unsubscribe(token);
         }
     }
+
+    fn supports_epoll(&self, ctx: &FileOpContext<'_>) -> bool {
+        self.get_node(ctx.backend_aux)
+            .is_some_and(|node| node.notifier().is_some())
+    }
 }
 
 #[inline]
