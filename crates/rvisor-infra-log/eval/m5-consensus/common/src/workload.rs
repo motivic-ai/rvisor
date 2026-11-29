@@ -70,7 +70,7 @@ pub fn make_create_batch_with_ids(
     let blob_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     let flags = CreateFlags::new(
         CreateMode::Create,
-        JobTier::General,
+        JobTier::OnDemand,
         PreemptionOutcome::Move,
         false,
     );
