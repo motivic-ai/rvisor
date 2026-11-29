@@ -26,7 +26,9 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
     let total_cpu_millis = detect_cpu_millis();
     let total_memory_mib = detect_memory_mib();
     let (kernel_major, kernel_minor) = detect_kernel_version();
-    let has_kvm = Path::new("/dev/kvm").exists();
+    let page_size_bytes = detect_page_size_bytes();
+    let user_va_bits = detect_user_va_bits(arch);
+    let has_kvm = detect_kvm_available();
     let gpu_count = detect_gpu_count();
     let cpu_feature_fingerprint = detect_cpu_feature_fingerprint(arch);
     let warden_build_digest = compute_warden_build_fingerprint(&opts.warden_bin);
@@ -42,6 +44,8 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
         gpu_count,
         kernel_major,
         kernel_minor,
+        page_size_bytes,
+        user_va_bits,
         warden_build_digest,
     }
 }
@@ -156,6 +160,93 @@ pub fn parse_kernel_version(s: &str) -> (u16, u16) {
         (Ok(maj), Ok(min)) => (maj, min),
         _ => (0, 0),
     }
+}
+
+fn detect_kvm_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn detect_page_size_bytes() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(auxv) = fs::read("/proc/self/auxv")
+            && let Some(pagesz) = parse_auxv_pagesize(&auxv)
+        {
+            return pagesz;
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        16_384
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        4096
+    }
+}
+
+/// Extract `AT_PAGESZ` (tag `6`) from a Linux `/proc/self/auxv` byte stream.
+pub fn parse_auxv_pagesize(bytes: &[u8]) -> Option<u32> {
+    const AT_NULL: usize = 0;
+    const AT_PAGESZ: usize = 6;
+    const WORD: usize = std::mem::size_of::<usize>();
+
+    for entry in bytes.as_chunks::<{ WORD * 2 }>().0 {
+        let key = usize::from_ne_bytes(entry[..WORD].try_into().ok()?);
+        let val = usize::from_ne_bytes(entry[WORD..].try_into().ok()?);
+        if key == AT_NULL {
+            break;
+        }
+        if key == AT_PAGESZ && val > 0 {
+            return u32::try_from(val).ok();
+        }
+    }
+    None
+}
+
+fn detect_user_va_bits(arch: HostArch) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(maps) = fs::read_to_string("/proc/self/maps")
+            && let Some(bits) = parse_maps_stack_va_bits(&maps)
+        {
+            return bits;
+        }
+    }
+    match arch {
+        HostArch::Arm64 => 48,
+        HostArch::X86_64 => 47,
+    }
+}
+
+/// Infer the host's guest-usable user virtual-address width from the `[stack]`
+/// mapping in `/proc/self/maps` (which Linux places right below `TASK_SIZE`).
+pub fn parse_maps_stack_va_bits(maps: &str) -> Option<u8> {
+    for line in maps.lines() {
+        if !line.trim_end().ends_with("[stack]") {
+            continue;
+        }
+        let range = line.split_whitespace().next()?;
+        let (_, end_hex) = range.split_once('-')?;
+        let end = u64::from_str_radix(end_hex, 16).ok()?;
+        let top = end.checked_sub(1)?;
+        let bits = u8::try_from(64 - top.leading_zeros()).ok()?;
+        if (32..=57).contains(&bits) {
+            return Some(bits);
+        }
+    }
+    None
 }
 
 fn detect_gpu_count() -> u16 {
@@ -410,6 +501,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_auxv_and_maps_helpers() {
+        let mut auxv = Vec::new();
+        for (k, v) in [(3usize, 0x4000usize), (6usize, 4096usize), (0usize, 0usize)] {
+            auxv.extend_from_slice(&k.to_ne_bytes());
+            auxv.extend_from_slice(&v.to_ne_bytes());
+        }
+        assert_eq!(parse_auxv_pagesize(&auxv), Some(4096));
+
+        let mut auxv_64k = Vec::new();
+        for (k, v) in [(6usize, 65_536usize), (0usize, 0usize)] {
+            auxv_64k.extend_from_slice(&k.to_ne_bytes());
+            auxv_64k.extend_from_slice(&v.to_ne_bytes());
+        }
+        assert_eq!(parse_auxv_pagesize(&auxv_64k), Some(65_536));
+        assert_eq!(parse_auxv_pagesize(&[]), None);
+
+        assert_eq!(
+            parse_maps_stack_va_bits(
+                "7ffe6ac90000-7ffe6acb1000 rw-p 00000000 00:00 0          [stack]\n"
+            ),
+            Some(47)
+        );
+        assert_eq!(
+            parse_maps_stack_va_bits(
+                "ffffe1000000-ffffe1021000 rw-p 00000000 00:00 0          [stack]\n"
+            ),
+            Some(48)
+        );
+        assert_eq!(
+            parse_maps_stack_va_bits(
+                "007fe1000000-007fe1021000 rw-p 00000000 00:00 0          [stack]\n"
+            ),
+            Some(39)
+        );
+        assert_eq!(parse_maps_stack_va_bits("00400000-00401000 r-xp 0\n"), None);
+    }
+
+    #[test]
     fn host_probe_returns_nonzero_resources() {
         let probe = probe_host(&ProbeOptions {
             reclaimable: true,
@@ -418,6 +547,8 @@ mod tests {
         });
         assert!(probe.total_cpu_millis >= 1000);
         assert!(probe.total_memory_mib > 0);
+        assert!(probe.page_size_bytes.is_power_of_two() && probe.page_size_bytes >= 4096);
+        assert!((39..=57).contains(&probe.user_va_bits));
         assert!(probe.reclaimable);
         assert_eq!(probe.reclaim_notice_ms, 120_000);
         assert_ne!(probe.cpu_feature_fingerprint, [0u8; 32]);

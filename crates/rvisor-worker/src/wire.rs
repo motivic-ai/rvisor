@@ -4,34 +4,61 @@
 //! `rvisor_warden_control::WardenControlMessage`.
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::Mutex;
+use std::time::Duration;
 
-use rvisor_protocol::{FrameHeader, WorkerMessage};
+use rvisor_protocol::{FrameHeader, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WorkerMessage};
 use rvisor_warden_control::WardenControlMessage;
 
 /// Maximum permitted payload length on a wire frame (16 MiB).
-pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;
+pub const MAX_FRAME_PAYLOAD: usize = MAX_FRAME_PAYLOAD_LEN as usize;
+
+/// Initial cap for frame buffer pre-allocation before payload bytes arrive.
+const INITIAL_FRAME_CAPACITY: usize = 4096;
+
+/// Bounded chunk size used when reading frame payloads incrementally.
+const READ_CHUNK_SIZE: usize = 8192;
 
 /// Thread-safe serialized writer for a TCP connection carrying [`WorkerMessage`] frames.
 pub struct FrameWriter {
-    stream: Mutex<TcpStream>,
+    stream: TcpStream,
+    protocol_version: u16,
+    write_lock: Mutex<()>,
 }
 
 impl FrameWriter {
     pub fn new(stream: TcpStream) -> Self {
+        Self::with_protocol_version(stream, PROTOCOL_VERSION)
+    }
+
+    pub fn with_protocol_version(stream: TcpStream, protocol_version: u16) -> Self {
         Self {
-            stream: Mutex::new(stream),
+            stream,
+            protocol_version,
+            write_lock: Mutex::new(()),
         }
+    }
+
+    /// Configure the underlying socket's write timeout.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(timeout)
+    }
+
+    /// Shut down both halves of the underlying socket without acquiring `write_lock`
+    /// so any concurrent blocked read/write unblocks immediately during shutdown.
+    pub fn shutdown(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 
     /// Encode `msg` outside the lock and write the complete frame atomically.
     pub fn send(&self, msg: &WorkerMessage, correlation_id: u64) -> io::Result<()> {
         let bytes = msg
-            .encode_frame(correlation_id)
+            .encode_frame_with_version(self.protocol_version, correlation_id)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        write_all_retry(&mut *guard, &bytes)
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = &self.stream;
+        write_all_retry(&mut writer, &bytes)
     }
 }
 
@@ -49,6 +76,9 @@ pub fn write_worker_frame<W: Write>(
 
 /// Read one [`WorkerMessage`] frame from `reader`.
 ///
+/// Reads the payload incrementally in bounded chunks rather than eagerly
+/// pre-allocating up to [`MAX_FRAME_PAYLOAD`] from an untrusted header.
+///
 /// Returns `Ok(None)` on a clean EOF at a frame boundary.
 pub fn read_worker_frame<R: Read>(
     reader: &mut R,
@@ -65,10 +95,30 @@ pub fn read_worker_frame<R: Read>(
             format!("frame payload length {payload_len} exceeds limit {MAX_FRAME_PAYLOAD}"),
         ));
     }
-    let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + payload_len);
+    let mut full =
+        Vec::with_capacity(FrameHeader::WIRE_LEN + payload_len.min(INITIAL_FRAME_CAPACITY));
     full.extend_from_slice(&hdr_buf);
-    full.resize(FrameHeader::WIRE_LEN + payload_len, 0);
-    read_exact_retry(reader, &mut full[FrameHeader::WIRE_LEN..])?;
+
+    let mut remaining = payload_len;
+    let mut chunk = [0u8; READ_CHUNK_SIZE];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-payload",
+                ));
+            }
+            Ok(n) => {
+                full.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
     let decoded = WorkerMessage::decode_frame(&full)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     Ok(Some(decoded))
@@ -187,24 +237,6 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, len: usize) -> io::Result<Option<V
     Ok(Some(buf))
 }
 
-fn read_exact_retry<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
-    let mut read = 0;
-    while read < buf.len() {
-        match reader.read(&mut buf[read..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "unexpected EOF mid-payload",
-                ));
-            }
-            Ok(n) => read += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> io::Result<()> {
     while !buf.is_empty() {
         match writer.write(buf) {
@@ -301,6 +333,8 @@ mod tests {
         let mut buf = Vec::new();
         let msg = WorkerMessage::ExitAck {
             job_id: rvisor_protocol::JobId::new(2, 99),
+            attempt: rvisor_protocol::Attempt(1),
+            epoch: rvisor_protocol::PlacementEpoch(3),
         };
         write_worker_frame(&mut buf, &msg, 55).unwrap();
         let mut cur = Cursor::new(buf);

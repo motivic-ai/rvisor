@@ -18,9 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
     ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostProbe, JobId, JobLimits, JoinResponse,
-    LeaderTerm, LeaseTerm, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus, WardenControlMessage,
-    WardenStatus, WorkerMessage,
+    LeaderTerm, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch,
+    RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
+    TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -115,6 +115,7 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).unwrap();
+                stream.set_nodelay(true).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
@@ -124,7 +125,7 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
                 return stream;
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(1));
             }
             Err(e) => panic!("worker did not connect within {timeout:?}: {e}"),
         }
@@ -149,23 +150,70 @@ fn write_worker_msg(stream: &mut TcpStream, msg: &WorkerMessage, corr: u64) {
         .expect("write WorkerMessage");
 }
 
-fn accept_and_join(cp: &TcpListener, worker_id: u64, lease_term: u64) -> (TcpStream, HostProbe) {
+fn accept_and_join_with_lease(
+    cp: &TcpListener,
+    worker_id: u64,
+    lease_term: u64,
+    lease_duration_ms: u64,
+    fence_margin_ms: u64,
+) -> (TcpStream, HostProbe) {
     let mut conn = accept_with_timeout(cp, Duration::from_secs(3));
     let (hdr, msg) = read_worker_frame(&mut conn);
     let probe = match msg {
-        WorkerMessage::JoinRequest(req) => req.probe,
+        WorkerMessage::JoinRequest(req) => {
+            assert_eq!(req.min_protocol_version, MIN_SUPPORTED_PROTOCOL_VERSION);
+            assert_eq!(req.max_protocol_version, PROTOCOL_VERSION);
+            assert!(
+                req.probe.page_size_bytes.is_power_of_two() && req.probe.page_size_bytes >= 4096
+            );
+            assert!((39..=57).contains(&req.probe.user_va_bits));
+            req.probe
+        }
         other => panic!("expected JoinRequest, got {other:?}"),
     };
     let resp = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: PROTOCOL_VERSION,
         worker_id,
         lease_term: LeaseTerm(lease_term),
-        lease_duration_ms: 30_000,
-        fence_margin_ms: 5_000,
+        lease_duration_ms,
+        fence_margin_ms,
         tunnel_key: [0x24; 32],
         telemetry_interval_ms: 500,
     });
     write_worker_msg(&mut conn, &resp, hdr.correlation_id);
     (conn, probe)
+}
+
+fn accept_and_join(cp: &TcpListener, worker_id: u64, lease_term: u64) -> (TcpStream, HostProbe) {
+    accept_and_join_with_lease(cp, worker_id, lease_term, 30_000, 5_000)
+}
+
+fn make_spawn_item_with_epoch(
+    request_id: [u8; 16],
+    seq: u64,
+    attempt: u32,
+    epoch: u64,
+    cpu_millis: u32,
+    memory_mib: u32,
+) -> SpawnItem {
+    SpawnItem {
+        request_id,
+        job_id: JobId::new(1, seq),
+        attempt: Attempt(attempt),
+        epoch: PlacementEpoch(epoch),
+        source: SpawnSource::ColdBoot {
+            spec: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xAA; 32],
+            ),
+        },
+        mode: SpawnMode::Clone,
+        limits: JobLimits {
+            cpu_millis,
+            memory_mib,
+        },
+        deadline_unix_ms: 4_000_000_000_000,
+    }
 }
 
 fn make_spawn_item(
@@ -175,29 +223,7 @@ fn make_spawn_item(
     cpu_millis: u32,
     memory_mib: u32,
 ) -> SpawnItem {
-    SpawnItem {
-        request_id,
-        job_id: JobId::new(1, seq),
-        attempt: Attempt(attempt),
-        epoch: PlacementEpoch(1),
-        source: SpawnSource::ColdBoot {
-            spec: BlobId::new(
-                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-                [0xAA; 32],
-            ),
-            image: BlobId::new(
-                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
-                [0xBB; 32],
-            ),
-        },
-        mode: SpawnMode::Clone,
-        spec_digest: [0xAA; 32],
-        limits: JobLimits {
-            cpu_millis,
-            memory_mib,
-        },
-        deadline_unix_ms: 4_000_000_000_000,
-    }
+    make_spawn_item_with_epoch(request_id, seq, attempt, 1, cpu_millis, memory_mib)
 }
 
 fn spawn_worker(
@@ -324,11 +350,18 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
         Some(WardenControlMessage::StartColdBoot(s)) => s,
         other => panic!("fake warden expected StartColdBoot, got {other:?}"),
     };
-    // Record observed fenced lease_deadline_ms for verification by tests.
+    // Record observed fenced lease_deadline_ms and append a launch line for idempotency checks.
     let _ = fs::write(
         blob_dir.join(format!("lease-ms-{}.txt", start.job_id.sequence)),
         format!("{}", start.lease_deadline_ms),
     );
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(blob_dir.join(format!("launches-{}.log", start.job_id.sequence)))
+    {
+        let _ = writeln!(f, "attempt={} epoch={}", start.attempt.0, start.epoch.0);
+    }
     let start_info = start;
 
     if mode == "boot_error" {
@@ -430,6 +463,38 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                     let (_, msg) = WardenControlMessage::decode_frame(&full).unwrap();
                     match msg {
                         WardenControlMessage::QueryStatus => {
+                            if mode == "status_exited_followup_on_reattach" {
+                                let info = start_info;
+                                let rec = ExitRecord {
+                                    record_version: RECORD_VERSION,
+                                    job_id: info.job_id,
+                                    reason: ExitReason::Exited,
+                                    worker_id: info.worker_id,
+                                    epoch: info.epoch,
+                                    attempt: info.attempt,
+                                    exit_code: 42,
+                                    exited_at_unix_ms: now_ms(),
+                                };
+                                write_warden_msg(
+                                    &mut s,
+                                    &WardenControlMessage::Status(WardenStatus::Exited),
+                                    hdr.correlation_id,
+                                );
+                                write_warden_msg(
+                                    &mut s,
+                                    &WardenControlMessage::Exited(rec),
+                                    hdr.correlation_id,
+                                );
+                                return;
+                            }
+                            if mode == "status_idle_on_reattach" {
+                                write_warden_msg(
+                                    &mut s,
+                                    &WardenControlMessage::Status(WardenStatus::Idle),
+                                    hdr.correlation_id,
+                                );
+                                continue;
+                            }
                             write_warden_msg(
                                 &mut s,
                                 &WardenControlMessage::Status(WardenStatus::Running),
@@ -442,6 +507,10 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                                 blob_dir.join(format!("terminated-{}.txt", info.job_id.sequence)),
                                 format!("{}", term.grace_ms),
                             );
+                            if mode == "status_idle_on_reattach" {
+                                // Idle warden exits without an ExitRecord upon cleanup termination.
+                                return;
+                            }
                             let rec = ExitRecord {
                                 record_version: RECORD_VERSION,
                                 job_id: info.job_id,
@@ -584,6 +653,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
             lease_term: LeaseTerm(5),
             request_id: req_id,
             attempt: Attempt(1),
+            deadline_unix_ms: 4_000_000_000_000,
         }),
         103,
     );
@@ -652,6 +722,8 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         &mut conn,
         &WorkerMessage::ExitAck {
             job_id: JobId::new(1, 1),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
         },
         106,
     );
@@ -664,6 +736,7 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
             lease_term: LeaseTerm(5),
             request_id: req_id,
             attempt: Attempt(1),
+            deadline_unix_ms: 4_000_000_000_000,
         }),
         107,
     );
@@ -733,6 +806,8 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         &mut conn,
         &WorkerMessage::ExitAck {
             job_id: JobId::new(1, 3),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
         },
         111,
     );
@@ -849,6 +924,8 @@ fn multi_item_spawn_batch_fast_item_not_blocked_by_slow_item() {
                 &mut conn,
                 &WorkerMessage::ExitAck {
                     job_id: rep.record.job_id,
+                    attempt: rep.record.attempt,
+                    epoch: rep.record.epoch,
                 },
                 210 + exits,
             );
@@ -938,6 +1015,8 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
         &mut conn2,
         &WorkerMessage::ExitAck {
             job_id: JobId::new(1, 1),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
         },
         301,
     );
@@ -1039,6 +1118,7 @@ fn restart_reattaches_live_warden_and_terminates() {
             lease_term: LeaseTerm(2),
             request_id: req_id,
             attempt: Attempt(1),
+            deadline_unix_ms: 4_000_000_000_000,
         }),
         401,
     );
@@ -1077,6 +1157,8 @@ fn restart_reattaches_live_warden_and_terminates() {
         &mut conn2,
         &WorkerMessage::ExitAck {
             job_id: JobId::new(1, 1),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
         },
         403,
     );
@@ -1108,6 +1190,7 @@ fn leader_term_fencing_survives_restart() {
             lease_term: LeaseTerm(1),
             request_id: [0x71; 16],
             attempt: Attempt(1),
+            deadline_unix_ms: 4_000_000_000_000,
         }),
         500,
     );
@@ -1197,6 +1280,8 @@ fn leader_term_fencing_survives_restart() {
         &mut conn2,
         &WorkerMessage::ExitAck {
             job_id: JobId::new(1, 3),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
         },
         505,
     );
@@ -1382,6 +1467,8 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         &mut conn2,
         &WorkerMessage::ExitAck {
             job_id: JobId::new(1, 1),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
         },
         702,
     );
@@ -1419,9 +1506,7 @@ fn join_trace_emitted_and_loopback_join_fast() {
                 .arg(&journal_dir),
         );
 
-        // Blocking accept avoids 10ms polling jitter when timing loopback join.
-        let (mut conn, _) = cp.accept().expect("accept worker");
-        conn.set_nodelay(true).unwrap();
+        let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
         conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         conn.set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -1430,6 +1515,7 @@ fn join_trace_emitted_and_loopback_join_fast() {
         write_worker_msg(
             &mut conn,
             &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 99,
                 lease_term: LeaseTerm(iter + 1),
                 lease_duration_ms: 30_000,
@@ -1466,4 +1552,824 @@ fn join_trace_emitted_and_loopback_join_fast() {
             total_spawn_to_join_us[i]
         );
     }
+}
+
+fn launch_count(blob_dir: &Path, seq: u64) -> usize {
+    match fs::read_to_string(blob_dir.join(format!("launches-{seq}.log"))) {
+        Ok(content) => content.lines().count(),
+        Err(_) => 0,
+    }
+}
+
+#[test]
+fn restart_idempotency_for_exited_and_failed_requests_before_deadline() {
+    let tmp = TempDir::new("rvisor-n4-restart-idemp");
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    // --- Part A: Exited job survives worker restart (after ExitAck) ---
+    {
+        let blob_dir = tmp.0.join("blobs-exited");
+        let journal_dir = tmp.0.join("journal-exited");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+        let fake_warden = write_fake_warden_launcher(&tmp.0, "standard");
+
+        let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+        let (mut conn1, _) = accept_and_join(&cp, 61, 1);
+
+        let req_id = [0xC1; 16];
+        let item = make_spawn_item(req_id, 1, 1, 200, 64);
+        write_worker_msg(
+            &mut conn1,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![item],
+            }),
+            800,
+        );
+        let (_, admit) = read_worker_frame(&mut conn1);
+        assert!(matches!(
+            admit,
+            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+        ));
+        let (_, ready) = read_worker_frame(&mut conn1);
+        assert!(matches!(
+            ready,
+            WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+        ));
+        assert_eq!(launch_count(&blob_dir, 1), 1);
+
+        // Terminate and ack so the job is fully exited and removed from exit_outbox.
+        write_worker_msg(
+            &mut conn1,
+            &WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                job_id: JobId::new(1, 1),
+                epoch: PlacementEpoch(1),
+                grace_ms: 1_000,
+            }),
+            801,
+        );
+        let (_, term_resp) = read_worker_frame(&mut conn1);
+        assert!(matches!(
+            term_resp,
+            WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered
+        ));
+        let (_, exit_rep) = read_worker_frame(&mut conn1);
+        assert!(matches!(exit_rep, WorkerMessage::ExitReport(_)));
+        write_worker_msg(
+            &mut conn1,
+            &WorkerMessage::ExitAck {
+                job_id: JobId::new(1, 1),
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+            },
+            802,
+        );
+        // Drain to ensure ExitAck has been processed and persisted before restart.
+        write_worker_msg(
+            &mut conn1,
+            &WorkerMessage::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(1),
+                deadline_ms: 5_000,
+            }),
+            803,
+        );
+        loop {
+            let (_, msg) = read_worker_frame(&mut conn1);
+            match msg {
+                WorkerMessage::DrainResponse(r) => {
+                    assert_eq!(r.pending_exits, 0);
+                    break;
+                }
+                WorkerMessage::ExitReport(_) => continue,
+                other => panic!("unexpected frame waiting for DrainResponse: {other:?}"),
+            }
+        }
+        drop(conn1);
+        worker1.kill_and_reap();
+
+        // Restart worker against the same journal_dir.
+        let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+        let (mut conn2, _) = accept_and_join(&cp, 61, 2);
+
+        // Retried SpawnBatch for the same (request_id, attempt) must NOT launch a second warden.
+        write_worker_msg(
+            &mut conn2,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(2),
+                items: vec![item],
+            }),
+            804,
+        );
+        let (_, retry_admit) = read_worker_frame(&mut conn2);
+        assert!(matches!(
+            retry_admit,
+            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+        ));
+
+        // CancelRequest must return CancelStatus::Exited (not Cancelled).
+        write_worker_msg(
+            &mut conn2,
+            &WorkerMessage::CancelRequest(CancelRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(2),
+                request_id: req_id,
+                attempt: Attempt(1),
+                deadline_unix_ms: 4_000_000_000_000,
+            }),
+            805,
+        );
+        let (_, cancel_resp) = read_worker_frame(&mut conn2);
+        assert!(matches!(
+            cancel_resp,
+            WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Exited
+        ));
+
+        // Confirm zero active jobs and still exactly 1 warden launch total.
+        write_worker_msg(
+            &mut conn2,
+            &WorkerMessage::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(2),
+                deadline_ms: 5_000,
+            }),
+            806,
+        );
+        let (_, drain2) = read_worker_frame(&mut conn2);
+        assert!(matches!(
+            drain2,
+            WorkerMessage::DrainResponse(r) if r.accepted && r.active_jobs == 0
+        ));
+        assert_eq!(
+            launch_count(&blob_dir, 1),
+            1,
+            "retried SpawnBatch after restart must NOT launch a second warden"
+        );
+
+        drop(conn2);
+        worker2.kill_and_reap();
+    }
+
+    // --- Part B: Startup-failed job survives worker restart ---
+    {
+        let blob_dir = tmp.0.join("blobs-failed");
+        let journal_dir = tmp.0.join("journal-failed");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+        let err_warden = write_fake_warden_launcher(&tmp.0, "boot_error");
+
+        let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &err_warden, None);
+        let (mut conn1, _) = accept_and_join(&cp, 62, 1);
+
+        let req_id = [0xC2; 16];
+        let item = make_spawn_item(req_id, 2, 1, 200, 64);
+        write_worker_msg(
+            &mut conn1,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![item],
+            }),
+            810,
+        );
+        let (_, admit) = read_worker_frame(&mut conn1);
+        assert!(matches!(
+            admit,
+            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+        ));
+        let (_, failed) = read_worker_frame(&mut conn1);
+        assert!(matches!(
+            failed,
+            WorkerMessage::SpawnReadyEvent(ev)
+                if matches!(ev.outcome, ReadyOutcome::Failed { code: 77, .. })
+        ));
+        assert_eq!(launch_count(&blob_dir, 2), 1);
+
+        drop(conn1);
+        worker1.kill_and_reap();
+
+        // Restart worker against the same journal_dir.
+        let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &err_warden, None);
+        let (mut conn2, _) = accept_and_join(&cp, 62, 2);
+
+        // Retried SpawnBatch replays Admitted + Failed(77) without launching a second warden.
+        write_worker_msg(
+            &mut conn2,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(2),
+                items: vec![item],
+            }),
+            811,
+        );
+        let (_, retry_admit) = read_worker_frame(&mut conn2);
+        assert!(matches!(
+            retry_admit,
+            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+        ));
+        let (_, retry_failed) = read_worker_frame(&mut conn2);
+        assert!(matches!(
+            retry_failed,
+            WorkerMessage::SpawnReadyEvent(ev)
+                if matches!(ev.outcome, ReadyOutcome::Failed { code: 77, .. })
+        ));
+        assert_eq!(
+            launch_count(&blob_dir, 2),
+            1,
+            "retried SpawnBatch for failed job after restart must NOT launch a second warden"
+        );
+
+        // CancelRequest must return CancelStatus::Exited (not Cancelled).
+        write_worker_msg(
+            &mut conn2,
+            &WorkerMessage::CancelRequest(CancelRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(2),
+                request_id: req_id,
+                attempt: Attempt(1),
+                deadline_unix_ms: 4_000_000_000_000,
+            }),
+            812,
+        );
+        let (_, cancel_resp) = read_worker_frame(&mut conn2);
+        assert!(matches!(
+            cancel_resp,
+            WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Exited
+        ));
+
+        drop(conn2);
+        worker2.kill_and_reap();
+    }
+}
+
+#[test]
+fn stale_lease_term_with_higher_leader_term_does_not_advance_leader_fence() {
+    let tmp = TempDir::new("rvisor-n4-stale-lease-leader");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let fake_warden = write_fake_warden_launcher(&tmp.0, "standard");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let mut worker = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let (mut conn, _) = accept_and_join(&cp, 71, 5);
+
+    // Advance highest_leader_term to 3 via a valid CancelRequest at LeaseTerm(5).
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::CancelRequest(CancelRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(5),
+            request_id: [0xD1; 16],
+            attempt: Attempt(1),
+            deadline_unix_ms: 4_000_000_000_000,
+        }),
+        900,
+    );
+    let (_, cancel_ok) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        cancel_ok,
+        WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Cancelled
+    ));
+
+    // Send a SpawnBatch with a STALE LeaseTerm(4) carrying a MUCH HIGHER LeaderTerm(99).
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(99),
+            lease_term: LeaseTerm(4),
+            items: vec![make_spawn_item([0xD2; 16], 1, 1, 100, 32)],
+        }),
+        901,
+    );
+    let (_, stale_reply) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        stale_reply,
+        WorkerMessage::SpawnAdmitReply(r)
+            if r.decision == AdmitDecision::Refused(RefusalReason::StaleLeaseTerm)
+    ));
+
+    // Also send a stale-lease CancelRequest with LeaderTerm(100); must not mutate highest_leader_term.
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::CancelRequest(CancelRequest {
+            leader_term: LeaderTerm(100),
+            lease_term: LeaseTerm(4),
+            request_id: [0xD3; 16],
+            attempt: Attempt(1),
+            deadline_unix_ms: 4_000_000_000_000,
+        }),
+        902,
+    );
+    let (_, stale_cancel) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        stale_cancel,
+        WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Running
+    ));
+
+    // A valid SpawnBatch at LeaseTerm(5) and LeaderTerm(3) MUST still be admitted,
+    // proving that the stale LeaseTerm(4) frames did NOT advance highest_leader_term.
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(5),
+            items: vec![make_spawn_item([0xD4; 16], 2, 1, 100, 32)],
+        }),
+        903,
+    );
+    let (_, admit) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        admit,
+        WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+    ));
+    let (_, ready) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        ready,
+        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+    ));
+
+    // Cleanly terminate sandbox 2.
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(3),
+            lease_term: LeaseTerm(5),
+            job_id: JobId::new(1, 2),
+            epoch: PlacementEpoch(1),
+            grace_ms: 1_000,
+        }),
+        904,
+    );
+    let (_, _) = read_worker_frame(&mut conn);
+    let (_, _) = read_worker_frame(&mut conn);
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::ExitAck {
+            job_id: JobId::new(1, 2),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+        },
+        905,
+    );
+
+    drop(conn);
+    worker.kill_and_reap();
+}
+
+#[test]
+fn reattach_recovers_status_exited_followup_and_cleans_up_idle_warden() {
+    let tmp = TempDir::new("rvisor-n4-reattach-status");
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    // --- Part A: Status(Exited) followed by Exited(ExitRecord) recovers real exit_code (42) ---
+    {
+        let blob_dir = tmp.0.join("blobs-exited-followup");
+        let journal_dir = tmp.0.join("journal-exited-followup");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+        let fake_warden = write_fake_warden_launcher(&tmp.0, "status_exited_followup_on_reattach");
+
+        let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+        let (mut conn1, _) = accept_and_join(&cp, 81, 1);
+
+        write_worker_msg(
+            &mut conn1,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![make_spawn_item([0xE1; 16], 1, 1, 100, 32)],
+            }),
+            910,
+        );
+        let (_, _) = read_worker_frame(&mut conn1);
+        let (_, ready) = read_worker_frame(&mut conn1);
+        assert!(matches!(
+            ready,
+            WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+        ));
+
+        drop(conn1);
+        worker1.kill_and_reap();
+
+        // Worker 2 restarts and queries the still-listening warden, which answers
+        // Status(Exited) + Exited(exit_code=42) without writing an exit journal file.
+        let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+        let (mut conn2, _) = accept_and_join(&cp, 81, 2);
+
+        let (_, exit_rep) = read_worker_frame(&mut conn2);
+        match exit_rep {
+            WorkerMessage::ExitReport(rep) => {
+                assert_eq!(rep.record.job_id, JobId::new(1, 1));
+                assert_eq!(rep.record.reason, ExitReason::Exited);
+                assert_eq!(
+                    rep.record.exit_code, 42,
+                    "must recover real exit code 42 from follow-up Exited frame"
+                );
+            }
+            other => panic!("expected ExitReport(42), got {other:?}"),
+        }
+        write_worker_msg(
+            &mut conn2,
+            &WorkerMessage::ExitAck {
+                job_id: JobId::new(1, 1),
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+            },
+            911,
+        );
+
+        drop(conn2);
+        worker2.kill_and_reap();
+    }
+
+    // --- Part B: Status(Idle) is terminated/cleaned up instead of marked Running ---
+    {
+        let blob_dir = tmp.0.join("blobs-idle");
+        let journal_dir = tmp.0.join("journal-idle");
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+        let fake_warden = write_fake_warden_launcher(&tmp.0, "status_idle_on_reattach");
+
+        let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+        let (mut conn1, _) = accept_and_join(&cp, 82, 1);
+
+        write_worker_msg(
+            &mut conn1,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![make_spawn_item([0xE2; 16], 2, 1, 100, 32)],
+            }),
+            920,
+        );
+        let (_, _) = read_worker_frame(&mut conn1);
+        let (_, ready) = read_worker_frame(&mut conn1);
+        assert!(matches!(
+            ready,
+            WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+        ));
+
+        drop(conn1);
+        worker1.kill_and_reap();
+
+        // Worker 2 restarts; fake warden replies Status(Idle) to QueryStatus.
+        let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+        let (mut conn2, _) = accept_and_join(&cp, 82, 2);
+
+        let (_, exit_rep) = read_worker_frame(&mut conn2);
+        match exit_rep {
+            WorkerMessage::ExitReport(rep) => {
+                assert_eq!(rep.record.job_id, JobId::new(1, 2));
+                assert_eq!(rep.record.reason, ExitReason::Failed);
+            }
+            other => panic!("expected ExitReport(Failed) for Idle warden cleanup, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(blob_dir.join("terminated-2.txt"))
+                .unwrap()
+                .trim(),
+            "0",
+            "worker must send Terminate(grace_ms=0) to clean up Idle warden"
+        );
+        write_worker_msg(
+            &mut conn2,
+            &WorkerMessage::ExitAck {
+                job_id: JobId::new(1, 2),
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+            },
+            921,
+        );
+        write_worker_msg(
+            &mut conn2,
+            &WorkerMessage::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(2),
+                deadline_ms: 5_000,
+            }),
+            922,
+        );
+        loop {
+            let (_, msg) = read_worker_frame(&mut conn2);
+            match msg {
+                WorkerMessage::DrainResponse(r) => {
+                    assert!(r.accepted);
+                    assert_eq!(r.active_jobs, 0, "Idle warden must NOT be marked Running");
+                    assert_eq!(r.pending_exits, 0);
+                    break;
+                }
+                WorkerMessage::ExitReport(_) => continue,
+                other => panic!("unexpected frame waiting for DrainResponse: {other:?}"),
+            }
+        }
+
+        drop(conn2);
+        worker2.kill_and_reap();
+    }
+}
+
+#[test]
+fn lease_fence_immediately_expired_and_u64_max_durations_do_not_panic() {
+    let tmp = TempDir::new("rvisor-n4-lease-edges");
+    let fake_warden = write_fake_warden_launcher(&tmp.0, "standard");
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    // 1. lease_duration_ms == fence_margin_ms and lease_duration_ms < fence_margin_ms
+    //    must both be treated as immediately expired (refusing spawns with StaleLeaseTerm).
+    for (idx, (lease_ms, margin_ms)) in [(5_000u64, 5_000u64), (3_000, 5_000)]
+        .into_iter()
+        .enumerate()
+    {
+        let blob_dir = tmp.0.join(format!("blobs-exp-{idx}"));
+        let journal_dir = tmp.0.join(format!("journal-exp-{idx}"));
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::create_dir_all(&journal_dir).unwrap();
+
+        let mut worker = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+        let (mut conn, _) =
+            accept_and_join_with_lease(&cp, 91 + idx as u64, 1, lease_ms, margin_ms);
+
+        write_worker_msg(
+            &mut conn,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![make_spawn_item([0xF1; 16], 1, 1, 100, 32)],
+            }),
+            930 + idx as u64,
+        );
+        let (_, reply) = read_worker_frame(&mut conn);
+        assert!(matches!(
+            reply,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.decision == AdmitDecision::Refused(RefusalReason::StaleLeaseTerm)
+        ));
+
+        drop(conn);
+        worker.kill_and_reap();
+    }
+
+    // 2. Large wire durations (u64::MAX in JoinResponse.lease_duration_ms and
+    //    DrainRequest.deadline_ms) must not panic.
+    let blob_dir = tmp.0.join("blobs-max");
+    let journal_dir = tmp.0.join("journal-max");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let worker = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let (mut conn, _) = accept_and_join_with_lease(&cp, 95, 1, u64::MAX, 5_000);
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::DrainRequest(DrainRequest {
+            lease_term: LeaseTerm(1),
+            deadline_ms: u64::MAX,
+        }),
+        935,
+    );
+    let (_, drain_resp) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        drain_resp,
+        WorkerMessage::DrainResponse(r) if r.accepted && r.active_jobs == 0
+    ));
+
+    drop(conn);
+    let output = worker.wait_with_output();
+    assert!(
+        output.status.success(),
+        "worker must exit cleanly without panicking on u64::MAX wire durations: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn delayed_stale_exit_ack_does_not_clear_newer_incarnation_outbox() {
+    let tmp = TempDir::new("rvisor-n4-stale-exit-ack");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let fake_warden = write_fake_warden_launcher(&tmp.0, "standard");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let mut worker = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let (mut conn, _) = accept_and_join(&cp, 96, 1);
+
+    let job_id = JobId::new(1, 1);
+
+    // 1. Run incarnation (attempt=1, epoch=1), terminate it, and ack it.
+    let item_v1 = make_spawn_item_with_epoch([0xFA; 16], 1, 1, 1, 100, 32);
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![item_v1],
+        }),
+        940,
+    );
+    let (_, _) = read_worker_frame(&mut conn);
+    let (_, ready1) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        ready1,
+        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+    ));
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id,
+            epoch: PlacementEpoch(1),
+            grace_ms: 1_000,
+        }),
+        941,
+    );
+    let (_, _) = read_worker_frame(&mut conn);
+    let (_, exit1) = read_worker_frame(&mut conn);
+    assert!(matches!(
+        exit1,
+        WorkerMessage::ExitReport(rep)
+            if rep.record.job_id == job_id
+                && rep.record.attempt == Attempt(1)
+                && rep.record.epoch == PlacementEpoch(1)
+    ));
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::ExitAck {
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+        },
+        942,
+    );
+
+    // 2. Run a newer incarnation of the SAME job_id at (attempt=2, epoch=2) and terminate it.
+    let item_v2 = make_spawn_item_with_epoch([0xFB; 16], 1, 2, 2, 100, 32);
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![item_v2],
+        }),
+        943,
+    );
+    let mut got_admit2 = false;
+    let mut got_ready2 = false;
+    while !got_admit2 || !got_ready2 {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::SpawnAdmitReply(r) => {
+                assert_eq!(r.decision, AdmitDecision::Admitted);
+                got_admit2 = true;
+            }
+            WorkerMessage::SpawnReadyEvent(ev) => {
+                assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }));
+                got_ready2 = true;
+            }
+            WorkerMessage::ExitReport(_) => continue,
+            other => panic!("unexpected frame spawning incarnation 2: {other:?}"),
+        }
+    }
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id,
+            epoch: PlacementEpoch(2),
+            grace_ms: 1_000,
+        }),
+        944,
+    );
+    let mut got_term2 = false;
+    let mut got_exit2 = false;
+    while !got_term2 || !got_exit2 {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::TerminateResponse(r) => {
+                assert_eq!(r.status, TerminateStatus::Delivered);
+                got_term2 = true;
+            }
+            WorkerMessage::ExitReport(rep)
+                if rep.record.job_id == job_id
+                    && rep.record.attempt == Attempt(2)
+                    && rep.record.epoch == PlacementEpoch(2) =>
+            {
+                got_exit2 = true;
+            }
+            WorkerMessage::ExitReport(rep)
+                if rep.record.job_id == job_id
+                    && rep.record.attempt == Attempt(1)
+                    && rep.record.epoch == PlacementEpoch(1) =>
+            {
+                // In-flight retry from incarnation 1 before ExitAck(1, 1) was processed.
+                continue;
+            }
+            other => panic!("unexpected frame terminating incarnation 2: {other:?}"),
+        }
+    }
+
+    // 3. Send delayed/mismatched ExitAcks carrying stale (attempt, epoch) combinations.
+    for (corr, stale_attempt, stale_epoch) in [(945, 1, 1), (946, 2, 1), (947, 1, 2)] {
+        write_worker_msg(
+            &mut conn,
+            &WorkerMessage::ExitAck {
+                job_id,
+                attempt: Attempt(stale_attempt),
+                epoch: PlacementEpoch(stale_epoch),
+            },
+            corr,
+        );
+    }
+
+    // DrainRequest must STILL show pending_exits == 1 (stale ExitAcks did NOT clear it).
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::DrainRequest(DrainRequest {
+            lease_term: LeaseTerm(1),
+            deadline_ms: 5_000,
+        }),
+        948,
+    );
+    let mut saw_retry_v2 = false;
+    loop {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::DrainResponse(r) => {
+                assert!(r.accepted);
+                assert_eq!(
+                    r.pending_exits, 1,
+                    "stale ExitAck must NOT clear newer incarnation's outbox entry"
+                );
+                break;
+            }
+            WorkerMessage::ExitReport(rep) => {
+                assert_eq!(rep.record.attempt, Attempt(2));
+                assert_eq!(rep.record.epoch, PlacementEpoch(2));
+                saw_retry_v2 = true;
+            }
+            other => panic!("unexpected frame waiting for DrainResponse: {other:?}"),
+        }
+    }
+
+    // Confirm the unacked (attempt=2, epoch=2) entry is still retried by the outbox flusher.
+    if !saw_retry_v2 {
+        let (_, retry) = read_worker_frame(&mut conn);
+        assert!(matches!(
+            retry,
+            WorkerMessage::ExitReport(rep)
+                if rep.record.job_id == job_id
+                    && rep.record.attempt == Attempt(2)
+                    && rep.record.epoch == PlacementEpoch(2)
+        ));
+    }
+
+    // 4. Now send the matching ExitAck(attempt=2, epoch=2) and verify outbox clears.
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::ExitAck {
+            job_id,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(2),
+        },
+        949,
+    );
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::DrainRequest(DrainRequest {
+            lease_term: LeaseTerm(1),
+            deadline_ms: 5_000,
+        }),
+        950,
+    );
+    loop {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::DrainResponse(r) => {
+                assert!(r.accepted);
+                assert_eq!(r.pending_exits, 0);
+                break;
+            }
+            WorkerMessage::ExitReport(_) => continue,
+            other => panic!("unexpected frame waiting for final DrainResponse: {other:?}"),
+        }
+    }
+
+    drop(conn);
+    worker.kill_and_reap();
 }

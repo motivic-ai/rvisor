@@ -19,8 +19,31 @@ use rvisor_protocol::{
 };
 
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
-const JOURNAL_VERSION: u16 = 1;
+const JOURNAL_VERSION: u16 = 2;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
+
+/// Terminal outcome of a completed spawn request persisted until its request
+/// deadline so retries after worker restarts stay idempotent.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum CompletedOutcome {
+    Exited = 1,
+    Failed = 2,
+}
+
+/// Completed (exited or startup-failed) `(request_id, attempt)` record
+/// persisted in the worker journal until `deadline_unix_ms`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletedRequestRecord {
+    pub request_id: RequestId,
+    pub attempt: Attempt,
+    pub job_id: JobId,
+    pub epoch: PlacementEpoch,
+    pub deadline_unix_ms: u64,
+    pub outcome: CompletedOutcome,
+    pub code: i32,
+    pub message: String,
+}
 
 /// Cancellation tombstone persisting across worker restarts until its deadline.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -50,6 +73,7 @@ pub struct JournalData {
     pub highest_leader_term: LeaderTerm,
     pub tombstones: Vec<TombstoneRecord>,
     pub active_jobs: Vec<ActiveSandboxRecord>,
+    pub completed_requests: Vec<CompletedRequestRecord>,
     pub exit_outbox: Vec<ExitRecord>,
 }
 
@@ -112,6 +136,12 @@ impl JournalStore {
             return Err(err);
         }
 
+        // Best-effort parent directory sync so the atomic rename is durable
+        // (may be unsupported on some virtual filesystems).
+        if let Ok(dir) = File::open(&self.dir) {
+            let _ = dir.sync_all();
+        }
+
         Ok(())
     }
 }
@@ -125,10 +155,21 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Read and decode a warden-written atomic exit journal file if present.
+/// Read and decode a warden-written atomic exit journal file if present and valid.
+///
+/// Uses [`rvisor_warden_control::ExitJournal::try_read_file`] so truncated or
+/// trailing-garbage files are rejected cleanly.
 pub fn read_exit_journal(path: &Path) -> Option<ExitRecord> {
-    let bytes = fs::read(path).ok()?;
-    ExitRecord::decode(&bytes).ok()
+    match rvisor_warden_control::ExitJournal::try_read_file(path) {
+        Ok(rec) => rec,
+        Err(err) => {
+            eprintln!(
+                "rvisor-worker: ignoring invalid exit journal `{}`: {err}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
@@ -158,6 +199,20 @@ fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
         payload.extend_from_slice(&s.deadline_unix_ms.to_le_bytes());
         put_path(&mut payload, &s.control_socket_path)?;
         put_path(&mut payload, &s.exit_journal_path)?;
+    }
+
+    let completed_len = u32::try_from(data.completed_requests.len())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "too many completed requests"))?;
+    payload.extend_from_slice(&completed_len.to_le_bytes());
+    for c in &data.completed_requests {
+        payload.extend_from_slice(&c.request_id);
+        payload.extend_from_slice(&c.attempt.0.to_le_bytes());
+        payload.extend_from_slice(&c.job_id.to_le_bytes());
+        payload.extend_from_slice(&c.epoch.0.to_le_bytes());
+        payload.extend_from_slice(&c.deadline_unix_ms.to_le_bytes());
+        payload.push(c.outcome as u8);
+        payload.extend_from_slice(&c.code.to_le_bytes());
+        put_str(&mut payload, &c.message)?;
     }
 
     let outbox_len = u32::try_from(data.exit_outbox.len())
@@ -263,6 +318,38 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
         });
     }
 
+    let completed_count = cur.get_u32()? as usize;
+    let mut completed_requests = Vec::with_capacity(completed_count.min(4096));
+    for _ in 0..completed_count {
+        let request_id = cur.get_array::<16>()?;
+        let attempt = Attempt(cur.get_u32()?);
+        let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
+        let epoch = PlacementEpoch(cur.get_u64()?);
+        let deadline_unix_ms = cur.get_u64()?;
+        let outcome = match cur.get_u8()? {
+            1 => CompletedOutcome::Exited,
+            2 => CompletedOutcome::Failed,
+            v => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid completed request outcome tag {v}"),
+                ));
+            }
+        };
+        let code = i32::from_le_bytes(cur.get_array::<4>()?);
+        let message = cur.get_str()?;
+        completed_requests.push(CompletedRequestRecord {
+            request_id,
+            attempt,
+            job_id,
+            epoch,
+            deadline_unix_ms,
+            outcome,
+            code,
+            message,
+        });
+    }
+
     let outbox_count = cur.get_u32()? as usize;
     let mut exit_outbox = Vec::with_capacity(outbox_count.min(4096));
     for _ in 0..outbox_count {
@@ -283,19 +370,24 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
         highest_leader_term,
         tombstones,
         active_jobs,
+        completed_requests,
         exit_outbox,
     })
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) -> io::Result<()> {
+    let len = u16::try_from(s.len())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "journal string too long"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 fn put_path(out: &mut Vec<u8>, path: &Path) -> io::Result<()> {
     let s = path.to_str().ok_or_else(|| {
         io::Error::new(ErrorKind::InvalidInput, "journal path must be valid UTF-8")
     })?;
-    let len = u16::try_from(s.len())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "journal path too long"))?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
-    Ok(())
+    put_str(out, s)
 }
 
 struct Decoder<'a> {
@@ -333,6 +425,10 @@ impl<'a> Decoder<'a> {
         Ok(s.try_into().unwrap())
     }
 
+    fn get_u8(&mut self) -> io::Result<u8> {
+        Ok(self.get_array::<1>()?[0])
+    }
+
     fn get_u16(&mut self) -> io::Result<u16> {
         Ok(u16::from_le_bytes(self.get_array::<2>()?))
     }
@@ -345,12 +441,16 @@ impl<'a> Decoder<'a> {
         Ok(u64::from_le_bytes(self.get_array::<8>()?))
     }
 
-    fn get_path(&mut self) -> io::Result<PathBuf> {
+    fn get_str(&mut self) -> io::Result<String> {
         let len = self.get_u16()? as usize;
         let bytes = self.get_slice(len)?;
         let s = std::str::from_utf8(bytes)
-            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid UTF-8 path in journal"))?;
-        Ok(PathBuf::from(s))
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid UTF-8 in journal"))?;
+        Ok(s.to_owned())
+    }
+
+    fn get_path(&mut self) -> io::Result<PathBuf> {
+        Ok(PathBuf::from(self.get_str()?))
     }
 }
 
@@ -413,9 +513,31 @@ mod tests {
                     memory_mib: 256,
                 },
                 deadline_unix_ms: 8_888_888_888,
-                control_socket_path: tmp.0.join("s-3-64.sock"),
-                exit_journal_path: tmp.0.join("e-3-64.bin"),
+                control_socket_path: tmp.0.join("s-3-64-5.sock"),
+                exit_journal_path: tmp.0.join("s-3-64-5.exit"),
             }],
+            completed_requests: vec![
+                CompletedRequestRecord {
+                    request_id: [0x22; 16],
+                    attempt: Attempt(1),
+                    job_id: JobId::new(1, 7),
+                    epoch: PlacementEpoch(1),
+                    deadline_unix_ms: 9_999_999_999,
+                    outcome: CompletedOutcome::Exited,
+                    code: 0,
+                    message: String::new(),
+                },
+                CompletedRequestRecord {
+                    request_id: [0x33; 16],
+                    attempt: Attempt(2),
+                    job_id: JobId::new(1, 8),
+                    epoch: PlacementEpoch(3),
+                    deadline_unix_ms: 9_999_999_999,
+                    outcome: CompletedOutcome::Failed,
+                    code: 77,
+                    message: "cold boot failed".into(),
+                },
+            ],
             exit_outbox: vec![ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id: JobId::new(1, 7),
@@ -437,5 +559,37 @@ mod tests {
         raw[last] ^= 0x01;
         fs::write(tmp.0.join(JOURNAL_FILENAME), &raw).unwrap();
         assert!(store.load().is_err());
+    }
+
+    #[test]
+    fn read_exit_journal_rejects_truncated_and_trailing_garbage() {
+        let tmp = TempDir::new("rvisor-worker-exit-journal-validate");
+        let rec = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: JobId::new(1, 9),
+            reason: ExitReason::Exited,
+            worker_id: 4,
+            epoch: PlacementEpoch(2),
+            attempt: Attempt(1),
+            exit_code: 7,
+            exited_at_unix_ms: 1_700_000_000_123,
+        };
+        let valid_bytes = rec.encode().unwrap();
+
+        let valid_path = tmp.0.join("valid.exit");
+        fs::write(&valid_path, valid_bytes).unwrap();
+        assert_eq!(read_exit_journal(&valid_path), Some(rec));
+
+        let truncated_path = tmp.0.join("truncated.exit");
+        fs::write(&truncated_path, &valid_bytes[..valid_bytes.len() - 1]).unwrap();
+        assert_eq!(read_exit_journal(&truncated_path), None);
+
+        let trailing_path = tmp.0.join("trailing.exit");
+        let mut with_garbage = valid_bytes.to_vec();
+        with_garbage.push(0xFF);
+        fs::write(&trailing_path, with_garbage).unwrap();
+        assert_eq!(read_exit_journal(&trailing_path), None);
+
+        assert_eq!(read_exit_journal(&tmp.0.join("missing.exit")), None);
     }
 }
