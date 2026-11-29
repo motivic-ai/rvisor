@@ -29,6 +29,7 @@ use crate::clock::{ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks}
 use crate::futex::FutexTable;
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, ProcessLifecycleState};
 use crate::regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
+use crate::resources::{GroupResources, TaskIdentity};
 use crate::restart::{RESTART_FLAG_ACTIVE, RestartKind, RestartRecord};
 use crate::signal::{
     DEFAULT_MAX_RT_PENDING, DeliveredSignal, MINSIGSTKSZ_ARM64, PendingSignalQueue, QueuedSigInfo,
@@ -92,6 +93,10 @@ define_atomic_row! {
         pub pending_summary: AtomicU64,
         /// Lock-free mirror of the task's blocked `SigSet` (uncatchables always 0).
         pub blocked_mask: AtomicU64,
+        /// Signals a `rt_sigtimedwait` caller is waiting for (Linux `real_blocked`):
+        /// they count as blocked for the "drop ignored signal" checks while the
+        /// waiter has them unblocked.
+        pub sigwait_mask: AtomicU64,
         /// `TASK_FLAG_*` bitmask.
         pub state_flags: AtomicU32,
         /// Recorded task exit code.
@@ -262,6 +267,7 @@ pub struct TaskTables {
     pub(crate) task_tg_owner: OwnerColumn<Task, ThreadGroup>,
     pub(crate) task_tg_links: ContainerGuardedColumn<ThreadGroup, Task, ListLinks<Task>>,
     pub(crate) task_pending: ContainerGuardedColumn<ThreadGroup, Task, PendingSignalQueue>,
+    pub(crate) task_identity: AtomicColumn<Task, TaskIdentity>,
 
     // ThreadGroup table and columns
     pub(crate) thread_groups: Table<ThreadGroup>,
@@ -272,6 +278,7 @@ pub struct TaskTables {
     pub(crate) tg_tasks: GuardedColumn<ThreadGroup, ListHead<Task>>,
     pub(crate) tg_sig_state: GuardedColumn<ThreadGroup, GroupSignalState>,
     pub(crate) tg_atomics: AtomicColumn<ThreadGroup, CachePadded<ThreadGroupAtomics>>,
+    pub(crate) tg_resources: GuardedColumn<ThreadGroup, GroupResources>,
 
     // Shareable SignalHandlers table (`CLONE_SIGHAND`, counted)
     signal_handlers: Table<SignalHandlers>,
@@ -334,6 +341,8 @@ impl TaskTables {
         let tg_sig_state =
             thread_groups.add_guarded_column::<GroupSignalState>(tg_signal_lock.domain())?;
         let tg_atomics = thread_groups.add_atomic_column::<CachePadded<ThreadGroupAtomics>>()?;
+        let tg_resources =
+            thread_groups.add_guarded_column::<GroupResources>(tg_signal_lock.domain())?;
 
         // Task table
         let tasks = table_set.create_table::<Task>(config);
@@ -350,6 +359,7 @@ impl TaskTables {
             tasks.add_container_guarded_column::<ThreadGroup, ListLinks<Task>>(&tg_signal_lock)?;
         let task_pending = tasks
             .add_container_guarded_column::<ThreadGroup, PendingSignalQueue>(&tg_signal_lock)?;
+        let task_identity = tasks.add_atomic_column::<TaskIdentity>()?;
 
         // Shareable SignalHandlers table (`LockLevel::SignalHandlers` nested inside `ThreadGroupSignal`)
         let signal_handlers = table_set.create_table::<SignalHandlers>(config);
@@ -393,6 +403,7 @@ impl TaskTables {
             task_tg_owner,
             task_tg_links,
             task_pending,
+            task_identity,
             thread_groups,
             tg_signal_lock,
             tg_meta,
@@ -401,6 +412,7 @@ impl TaskTables {
             tg_tasks,
             tg_sig_state,
             tg_atomics,
+            tg_resources,
             signal_handlers,
             sh_lock,
             sh_refcount,
@@ -882,6 +894,12 @@ impl TaskTables {
         let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let tgid = tid;
         let eff_blocked = inherited_blocked.without_uncatchable();
+        let resources = if parent_tg.is_valid() {
+            self.group_resources(parent_tg)
+        } else {
+            None
+        }
+        .unwrap_or_else(GroupResources::linux_default);
 
         let mut tg_draft = match self.thread_groups.alloc_draft(thread) {
             Ok(d) => d,
@@ -953,6 +971,7 @@ impl TaskTables {
             a.group_exiting.store(0, Ordering::Relaxed);
             a.live_tasks.store(1, Ordering::Relaxed);
         });
+        self.tg_resources.init(&mut tg_draft, resources);
 
         self.init_task_draft(&mut task_draft, tg_preview, tid, tgid, handles, eff_blocked);
 
@@ -1067,6 +1086,7 @@ impl TaskTables {
         self.task_atomics.init(draft, |a| {
             a.pending_summary.store(0, Ordering::Relaxed);
             a.blocked_mask.store(blocked.0, Ordering::Relaxed);
+            a.sigwait_mask.store(0, Ordering::Relaxed);
             a.state_flags.store(TASK_FLAG_ALIVE, Ordering::Relaxed);
             a.exit_code.store(0, Ordering::Relaxed);
         });
@@ -1079,6 +1099,12 @@ impl TaskTables {
         self.task_private.init(draft, priv_state);
         self.task_tg_links.init(draft, ListLinks::unlinked());
         self.task_pending.init(draft, PendingSignalQueue::zeroed());
+        self.task_identity.init(draft, |id| {
+            id.comm_lo.store(0, Ordering::Relaxed);
+            id.comm_hi.store(0, Ordering::Relaxed);
+            id.pdeathsig.store(0, Ordering::Relaxed);
+            id._pad.store(0, Ordering::Relaxed);
+        });
     }
 
     /// Exit a task cleanly, freeing its private pending signal queue and
@@ -1864,6 +1890,15 @@ impl TaskTables {
         }
     }
 
+    /// Record the set a `rt_sigtimedwait` caller is waiting for (empty when done),
+    /// so senders never discard a default-ignored signal from it.
+    #[inline]
+    pub fn set_sigwait_set(&self, owner: &PrivateOwner<Task>, set: SigSet) {
+        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
+            a.sigwait_mask.store(set.0, Ordering::Release);
+        }
+    }
+
     /// Implement Linux `rt_sigprocmask(how, set, oldset)` for the owning task.
     ///
     /// Always strips `SIGKILL` (9) and `SIGSTOP` (19) and returns the previous
@@ -2208,6 +2243,16 @@ impl TaskTables {
             .map_or(SigSet::EMPTY, |a| {
                 SigSet(a.blocked_mask.load(Ordering::Acquire)).without_uncatchable()
             });
+        // Load `blocked_mask` again after `sigwait_mask`: a waiter ending
+        // `rt_sigtimedwait` restores `blocked_mask` before clearing `sigwait_mask`,
+        // so seeing the cleared sigwait set orders the second load after the restore.
+        let (sigwait, blocked_after) = self.task_atomics.get_guarded(&self.tasks, task).map_or(
+            (SigSet::EMPTY, SigSet::EMPTY),
+            |a| {
+                let sigwait = SigSet(a.sigwait_mask.load(Ordering::Acquire));
+                (sigwait, SigSet(a.blocked_mask.load(Ordering::Acquire)))
+            },
+        );
 
         if force && !is_uncatchable(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
@@ -2232,7 +2277,12 @@ impl TaskTables {
                     }
                 }
             }
-        } else if !force && !is_uncatchable(signo) && !blocked.contains(signo) {
+        } else if !force
+            && !is_uncatchable(signo)
+            && !blocked.contains(signo)
+            && !sigwait.contains(signo)
+            && !blocked_after.contains(signo)
+        {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
             let bit = SigSet::of(signo).0;
             if self
@@ -2362,7 +2412,12 @@ impl TaskTables {
                         .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
                         .map_or(Handle::INVALID, |l| l.next);
                     if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur)
-                        && SigSet(a.blocked_mask.load(Ordering::Acquire)).contains(signo)
+                        && SigSet(
+                            a.blocked_mask.load(Ordering::Acquire)
+                                | a.sigwait_mask.load(Ordering::Acquire)
+                                | a.blocked_mask.load(Ordering::Acquire),
+                        )
+                        .contains(signo)
                     {
                         any_blocks = true;
                         break;
@@ -2636,6 +2691,35 @@ impl TaskTables {
         }
 
         delivered
+    }
+
+    /// Dequeue the lowest pending signal in `set` (task queue first, then the
+    /// group queue) regardless of the blocked mask and disposition, for
+    /// `rt_sigtimedwait(2)`. `SIGKILL`/`SIGSTOP` are never taken: a pending
+    /// `SIGKILL` makes this return `None` so normal delivery terminates the group.
+    pub fn dequeue_signal_in_set(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &RegisteredThread,
+        set: SigSet,
+    ) -> Option<SigInfo> {
+        let set = set.without_uncatchable();
+        let pending = self.pending_signals(owner, thread);
+        if pending.contains(SIGKILL) || (pending.0 & set.0) == 0 {
+            return None;
+        }
+        let task = owner.handle();
+        let tg = self.task_meta(thread, task)?.thread_group;
+        let popped = {
+            let mut tg_guard = self.tg_signal_lock.write(&self.thread_groups, tg)?;
+            self.pop_next_signal_locked(&mut tg_guard, tg, task, SigSet(!set.0), thread)
+        };
+        let (signo, info, _, item) = popped?;
+        if let Some(item) = item {
+            let _ = self.signal_items.free(thread, item);
+        }
+        debug_assert!(set.contains(signo));
+        Some(info)
     }
 
     /// Pop the highest-priority unblocked signal from either the task queue or
