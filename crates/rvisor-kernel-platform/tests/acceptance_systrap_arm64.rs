@@ -3669,3 +3669,123 @@ fn systrap_arm64_map_fd_cache_is_never_stale_and_bounded() {
     plat.destroy_address_space(space).expect("destroy");
     host.release_region(r.id).expect("release r");
 }
+
+unsafe extern "C" {
+    fn prlimit(
+        pid: core::ffi::c_int,
+        resource: core::ffi::c_int,
+        new_limit: *const [u64; 2],
+        old_limit: *mut [u64; 2],
+    ) -> core::ffi::c_int;
+}
+
+/// Set the soft limit only (raising a hard limit needs `CAP_SYS_RESOURCE`).
+fn set_stub_rlimit(pid: i32, resource: i32, cur: u64) {
+    let mut old = [0u64; 2];
+    // SAFETY: `old` is a valid writable `struct rlimit`; no new value is passed.
+    let rc = unsafe { prlimit(pid, resource, std::ptr::null(), &mut old) };
+    assert_eq!(rc, 0, "prlimit({pid}, {resource}) get");
+    let lim = [cur.min(old[1]), old[1]];
+    // SAFETY: `lim` is a valid `struct rlimit`; no old value is requested.
+    let rc = unsafe { prlimit(pid, resource, &lim, std::ptr::null_mut()) };
+    assert_eq!(rc, 0, "prlimit({pid}, {resource}, {cur})");
+}
+
+fn stub_fd_numbers(pid: i32) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("stub /proc/fd")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Review m1 of #485: a cache install whose `dup3` succeeds but whose `mmap` fails (here
+/// the stub's `RLIMIT_AS` is its current size) must not leave the backing at a cache fd the
+/// warden records as free.
+#[test]
+fn systrap_arm64_failed_cache_install_leaves_no_untracked_fd() {
+    const RLIMIT_AS: i32 = 9;
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let pid = plat.stub_pid(space).expect("pid");
+    let before = stub_fd_numbers(pid);
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+    let vm_kib: u64 = status_field(&status, "VmSize:")
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse().ok())
+        .expect("VmSize");
+
+    let a = host.alloc_backing(PAGE_SIZE as usize).expect("a");
+    set_stub_rlimit(pid, RLIMIT_AS, vm_kib * 1024);
+    let res = map_backing(
+        plat.as_ref(),
+        space,
+        0x0100_0000,
+        a.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    );
+    set_stub_rlimit(pid, RLIMIT_AS, u64::MAX);
+    assert!(res.is_err(), "map under RLIMIT_AS = VmSize: {res:?}");
+    assert_eq!(
+        stub_fd_numbers(pid),
+        before,
+        "untracked cache fd left in the stub"
+    );
+
+    let b = host.alloc_backing(PAGE_SIZE as usize).expect("b");
+    write_region_bytes(b.base, 0, &0xbbbbu64.to_le_bytes());
+    map_backing(
+        plat.as_ref(),
+        space,
+        0x0100_0000,
+        b.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    )
+    .expect("map b");
+    assert_eq!(
+        run_at(&plat, vcpu, space, H_CODE + H_OFF_LOAD, [0x0100_0000, 0]),
+        (Ok(Exit::Syscall), 0xbbbb)
+    );
+    plat.destroy_address_space(space).expect("destroy");
+    host.release_region(a.id).expect("release a");
+    host.release_region(b.id).expect("release b");
+}
+
+/// Review m2 of #485: with the stub's `RLIMIT_NOFILE` below the cache fds, `dup3` fails;
+/// every map must then fall back to the uncached path instead of failing for good.
+#[test]
+fn systrap_arm64_low_nofile_limit_falls_back_to_uncached_map() {
+    const RLIMIT_NOFILE: i32 = 7;
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let pid = plat.stub_pid(space).expect("pid");
+    set_stub_rlimit(pid, RLIMIT_NOFILE, 18);
+    let mut pages = Vec::new();
+    for i in 0..6u64 {
+        let p = host.alloc_backing(PAGE_SIZE as usize).expect("page");
+        write_region_bytes(p.base, 0, &(0x100 + i).to_le_bytes());
+        let va = 0x0100_0000 + i * 0x1_0000;
+        map_backing(plat.as_ref(), space, va, p.id, 0, PAGE_SIZE, Prot::READ)
+            .unwrap_or_else(|e| panic!("map {i} with RLIMIT_NOFILE=18: {e:?}"));
+        assert_eq!(
+            run_at(&plat, vcpu, space, H_CODE + H_OFF_LOAD, [va, 0]),
+            (Ok(Exit::Syscall), 0x100 + i)
+        );
+        pages.push(p);
+    }
+    plat.destroy_address_space(space).expect("destroy");
+    for p in pages {
+        host.release_region(p.id).expect("release");
+    }
+}

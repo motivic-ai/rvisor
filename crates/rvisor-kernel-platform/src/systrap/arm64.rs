@@ -46,7 +46,10 @@
 //!   `run()` return does not prove that guest code of the space has stopped, and the
 //!   handler's slot (derived from `sp`) can be steered onto a sibling slot. Both only
 //!   affect the guest's own vCPUs in that space; confirming either from the kernel costs a
-//!   syscall or more per trap.
+//!   syscall or more per trap. Likewise the MM wake hints (`mm_ack_seq`,
+//!   `mm_warden_sleeping`) are RW: a guest that rewrites them can make its own space's MM
+//!   RPCs wait out the 50 ms futex poll once the warden's spin phase has ended (every RPC
+//!   with `spin_ns = 0`), never complete one early.
 //! - The PIC stub text is partitioned into three strictly ordered regions, each
 //!   terminated with `udf #0` (`0x0000_0000`):
 //!   1. Bootstrap-only (`[__rvisor_arm64_stub_code_start .. __rvisor_arm64_stub_mm_start)`):
@@ -4719,12 +4722,30 @@ impl StubProcess {
         let i = self.evict_fd_cache_locked(mm)?;
         self.rpc_mm_prepare_locked(mm, CMD_MMAP_INSTALL, args(FD_CACHE_BASE + i as u64));
         send_fd_over_socket(self.parent_sock.as_raw_fd(), req.fd)?;
-        self.rpc_mm_submit_locked(mm)?;
-        mm.fd_cache[i] = Some(CachedFd {
-            region,
-            fd: Arc::downgrade(guard),
-        });
-        Ok(())
+        match self.rpc_mm_submit_locked(mm) {
+            Ok(()) => {
+                mm.fd_cache[i] = Some(CachedFd {
+                    region,
+                    fd: Arc::downgrade(guard),
+                });
+                Ok(())
+            }
+            // `dup3` failed (the cache fd is above the stub's `RLIMIT_NOFILE`): map uncached.
+            Err(PlatformError::Backend(e)) if e == Errno::EBADF.raw() => {
+                self.rpc_mm_prepare_locked(mm, CMD_MMAP, args(0));
+                send_fd_over_socket(self.parent_sock.as_raw_fd(), req.fd)?;
+                self.rpc_mm_submit_locked(mm)
+            }
+            // `mmap` failed after `dup3`: close the fd so no untracked one pins the backing.
+            Err(e) => {
+                if !self.poll_stub_exited() {
+                    let fd = FD_CACHE_BASE + i as u64;
+                    self.rpc_mm_prepare_locked(mm, CMD_CLOSE, [0, 0, 0, 0, 0, fd]);
+                    let _ = self.rpc_mm_submit_locked(mm);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Close dead cache entries and return a free slot, evicting round-robin when every
