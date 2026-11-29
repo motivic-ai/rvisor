@@ -1059,25 +1059,23 @@ fn b2_multi_reader_queue_expiries_cleanup_visibility_cap_and_fifo_requeue() {
     handle.shutdown();
 
     // m1: FIFO order preserved across multi-item `nack_batch` and `reclaim_expired_at`.
-    let fq = LocalMultiReaderQueue::new(16, Duration::from_millis(100)).unwrap();
+    // `nack_batch` reclaims against the real clock, so the claims outlive any stall before it.
+    let fq = LocalMultiReaderQueue::new(16, Duration::from_secs(60)).unwrap();
     fq.put_batch_slices([b"a".as_slice(), b"b", b"c", b"d"].into_iter())
         .unwrap();
-    let claimed = fq.get_at(1, 3, Some(Duration::from_millis(100)), t0);
+    let t1 = Instant::now();
+    let claimed = fq.get_at(1, 3, Some(Duration::from_secs(60)), t1);
     let ids: Vec<u64> = claimed.iter().map(|d| d.delivery_id).collect();
     assert_eq!(fq.nack_batch(&ids), 3);
-    let after_nack = fq.get_at(2, 4, Some(Duration::from_millis(100)), t0);
+    let after_nack = fq.get_at(2, 4, Some(Duration::from_secs(60)), t1);
     let payloads_nack: Vec<&[u8]> = after_nack.iter().map(|d| d.payload.as_slice()).collect();
     assert_eq!(payloads_nack, vec![b"a", b"b", b"c", b"d"]);
 
-    // Expire all 4 together at t0 + 200ms => reclaimed in exact FIFO order [a, b, c, d].
-    assert_eq!(fq.reclaim_expired_at(t0 + Duration::from_millis(200)), 4);
+    // Expire all 4 together at t1 + 120s => reclaimed in exact FIFO order [a, b, c, d].
+    let t_exp = t1 + Duration::from_secs(120);
+    assert_eq!(fq.reclaim_expired_at(t_exp), 4);
     assert_eq!(fq.tracked_expiry_count(), 0);
-    let after_exp = fq.get_at(
-        3,
-        4,
-        Some(Duration::from_secs(5)),
-        t0 + Duration::from_millis(200),
-    );
+    let after_exp = fq.get_at(3, 4, Some(Duration::from_secs(5)), t_exp);
     let payloads_exp: Vec<&[u8]> = after_exp.iter().map(|d| d.payload.as_slice()).collect();
     assert_eq!(payloads_exp, vec![b"a", b"b", b"c", b"d"]);
 }
