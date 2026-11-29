@@ -21,6 +21,12 @@ pub const ENV_GATEWAY_URL: &str = "RVISOR_GATEWAY_URL";
 pub const ENV_PLATFORM_GATEWAY_URL: &str = "RVISOR_PLATFORM_GATEWAY_URL";
 /// Optional API key environment variable sent as `Authorization: Bearer <key>`.
 pub const ENV_API_KEY: &str = "RVISOR_API_KEY";
+/// Optional `rvrp://host:port` / `rvrps://host:port` endpoint for the sandbox lifecycle calls.
+pub const ENV_RPC_URL: &str = "RVISOR_RPC_URL";
+/// PEM CA certificate file trusted for `rvrps://` (TLS 1.3).
+pub const ENV_RPC_CA_CERT: &str = "RVISOR_RPC_CA_CERT";
+/// TLS server name for `rvrps://` (defaults to the URL host).
+pub const ENV_RPC_SERVER_NAME: &str = "RVISOR_RPC_SERVER_NAME";
 
 /// Format a [`JobId`] in canonical `<shard>:<sequence>` form.
 pub fn format_job_id(id: JobId) -> String {

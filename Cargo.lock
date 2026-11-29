@@ -1230,7 +1230,9 @@ dependencies = [
 name = "rvisor-sdk"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rvisor-protocol",
+ "rvisor-rpc",
 ]
 
 [[package]]

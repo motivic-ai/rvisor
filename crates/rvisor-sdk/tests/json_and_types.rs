@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use rvisor_sdk::{
     ClientConfig, CreateMode, CreateSandboxRequest, ENV_API_KEY, ENV_API_URL, ENV_GATEWAY_URL,
-    ENV_PLATFORM_GATEWAY_URL, Error, ExecRequest, ExitReason, JobId, JobTier, JsonNumber,
-    JsonObject, JsonValue, PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, format_job_id,
-    generate_request_id, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id,
-    parse_job_tier, parse_json, parse_preemption_outcome, parse_request_id, resolve_api_key_with,
-    resolve_api_url_with,
+    ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL, Error,
+    ExecRequest, ExitReason, JobId, JobTier, JsonNumber, JsonObject, JsonValue, PreemptionOutcome,
+    SnapshotMode, decode_hex, encode_hex, format_job_id, generate_request_id, parse_create_mode,
+    parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_json,
+    parse_preemption_outcome, parse_request_id, resolve_api_key_with, resolve_api_url_with,
 };
 
 #[test]
@@ -142,6 +142,34 @@ fn env_resolution_follows_canonical_precedence() {
 
     let missing = ClientConfig::from_env_with(|_| None, None, None);
     assert!(matches!(missing, Err(Error::InvalidConfig(_))));
+}
+
+#[test]
+fn rpc_env_resolution() {
+    let env = BTreeMap::from([
+        (ENV_API_URL, "http://api.example:8080".to_owned()),
+        (ENV_RPC_URL, " rvrps://api.example:7443 ".to_owned()),
+        (ENV_RPC_CA_CERT, "/etc/rvisor/ca.pem".to_owned()),
+        (ENV_RPC_SERVER_NAME, "api.internal".to_owned()),
+    ]);
+    let cfg = ClientConfig::from_env_with(|k| env.get(k).cloned(), None, None).unwrap();
+    assert_eq!(cfg.base_url, "http://api.example:8080");
+    assert_eq!(cfg.rpc_url.as_deref(), Some("rvrps://api.example:7443"));
+    assert_eq!(cfg.rpc_ca_cert.as_deref(), Some("/etc/rvisor/ca.pem"));
+    assert_eq!(cfg.rpc_server_name.as_deref(), Some("api.internal"));
+
+    // An explicit --url replaces both endpoints.
+    let cfg =
+        ClientConfig::from_env_with(|k| env.get(k).cloned(), Some("http://x:1"), None).unwrap();
+    assert_eq!((cfg.base_url.as_str(), cfg.rpc_url), ("http://x:1", None));
+
+    // RVISOR_RPC_URL alone is enough.
+    let rpc_only = BTreeMap::from([(ENV_RPC_URL, "rvrp://127.0.0.1:9".to_owned())]);
+    let cfg = ClientConfig::from_env_with(|k| rpc_only.get(k).cloned(), None, None).unwrap();
+    assert_eq!(
+        (cfg.base_url.as_str(), cfg.rpc_url),
+        ("rvrp://127.0.0.1:9", None)
+    );
 }
 
 #[test]

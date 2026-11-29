@@ -1,0 +1,281 @@
+#![forbid(unsafe_code)]
+
+//! `RVRP` client tests against a real `rvisor-infra-api --rpc-listen` process.
+//! Skips (with a note) when `rvisor-infra-api` has not been built in this target profile.
+
+#[path = "../../rvisor-rpc/tests/common/mod.rs"]
+mod common;
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use rvisor_sdk::{
+    Client, ClientConfig, CreateMode, CreateSandboxRequest, Error, ExecStreamRequest, JobId,
+    JobTier, PreemptionOutcome,
+};
+
+const ADMIN_KEY: &str = "rvk_sdk_rpc_test_admin";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "rvisor-sdk-{label}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Api {
+    child: Child,
+    http: String,
+    rpc: String,
+    _dir: TempDir,
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn api_bin() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let profile = exe.ancestors().find(|p| {
+        matches!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("debug" | "release")
+        )
+    })?;
+    let bin = profile.join("rvisor-infra-api");
+    bin.is_file().then_some(bin)
+}
+
+fn start_api(tls: Option<(&Path, &Path)>) -> Option<Api> {
+    let Some(bin) = api_bin() else {
+        eprintln!("skipping: build `rvisor-infra-api` first (cargo build --bin rvisor-infra-api)");
+        return None;
+    };
+    let dir = TempDir::new("api");
+    let mut cmd = Command::new(bin);
+    cmd.args(["--listen", "127.0.0.1:0", "--rpc-listen", "127.0.0.1:0"])
+        .arg("--state-dir")
+        .arg(dir.0.join("state"))
+        .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some((cert, key)) = tls {
+        cmd.arg("--rpc-tls-cert")
+            .arg(cert)
+            .arg("--rpc-tls-key")
+            .arg(key);
+    }
+    let mut child = cmd.spawn().expect("spawn rvisor-infra-api");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let (mut http, mut rpc) = (None, None);
+    while http.is_none() || rpc.is_none() {
+        let line = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("rvisor-infra-api did not report its addresses");
+        if let Some(a) = line.strip_prefix("listening=") {
+            http = Some(a.to_owned());
+        } else if let Some(a) = line.strip_prefix("rpc_listen=") {
+            rpc = Some(a.to_owned());
+        }
+    }
+    Some(Api {
+        child,
+        http: format!("http://{}", http.unwrap()),
+        rpc: rpc.unwrap(),
+        _dir: dir,
+    })
+}
+
+fn create_req() -> CreateSandboxRequest {
+    CreateSandboxRequest::new()
+        .with_tier(JobTier::Spot)
+        .with_preemption_outcome(PreemptionOutcome::Stop)
+        .with_wait_ready(false)
+}
+
+#[test]
+fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
+    let Some(api) = start_api(None) else { return };
+    let rpc_url = format!("rvrp://{}", api.rpc);
+    let client = Client::new(
+        ClientConfig::new(&api.http)
+            .with_api_key(ADMIN_KEY)
+            .with_rpc_url(&rpc_url),
+    )
+    .unwrap();
+    let http_only = Client::new(ClientConfig::new(&api.http).with_api_key(ADMIN_KEY)).unwrap();
+    assert_eq!(client.rpc_url(), Some(rpc_url.as_str()));
+    assert!(http_only.rpc_url().is_none());
+
+    assert!(client.ping().unwrap() < Duration::from_secs(5));
+    assert!(client.health().unwrap().is_ok());
+
+    let req = create_req().with_request_id([7; 16]);
+    let created = client.create_sandbox(&req).unwrap();
+    assert_eq!(created.tier, Some(JobTier::Spot));
+    assert_eq!(created.state, "pending");
+    let retry = client.create_sandbox(&req).unwrap();
+    assert_eq!(retry.job_id, created.job_id, "request_id dedup over RVRP");
+
+    let got = client.get_sandbox(created.job_id).unwrap();
+    assert_eq!(got.job_id, created.job_id);
+    assert_eq!(got.preemption_outcome, Some(PreemptionOutcome::Stop));
+    assert!(!got.is_exited());
+    let via_http = http_only.get_sandbox(created.job_id).unwrap();
+    assert_eq!((via_http.job_id, via_http.tier), (got.job_id, got.tier));
+
+    let from_http = http_only.create_sandbox(&create_req()).unwrap();
+    let listed = client.list_sandboxes().unwrap();
+    for id in [created.job_id, from_http.job_id] {
+        assert!(
+            listed.iter().any(|s| s.job_id == id),
+            "{id:?} missing from RVRP list"
+        );
+    }
+
+    let missing = client.get_sandbox(JobId::new(0, 999_999_999)).unwrap_err();
+    assert!(missing.is_not_found(), "{missing}");
+    assert!(missing.to_string().contains("rvrp:GetSandbox"), "{missing}");
+
+    let unplaced = client
+        .terminate_sandbox(created.job_id, Some(0))
+        .unwrap_err();
+    assert_eq!(unplaced.status_code(), Some(409), "{unplaced}");
+
+    let chunks = client
+        .stream_exec(
+            created.job_id,
+            ExecStreamRequest {
+                job_shard: 0,
+                job_seq: 0,
+                chunk_count: 2,
+                chunk_bytes: 16,
+                delay_ms: 0,
+                stdin_chunk: b"hello".to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[0].data, vec![b'x'; 16]);
+    assert_eq!(chunks[2].data, b"hello");
+    assert_eq!(chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [0, 1, 2]);
+
+    // Requests RVRP cannot express (resume) stay on HTTP.
+    let resume = CreateSandboxRequest::resume(JobId::new(0, 999_999_998))
+        .with_mode(CreateMode::Resume)
+        .with_wait_ready(false);
+    let err = client.create_sandbox(&resume).unwrap_err();
+    assert!(
+        err.to_string().contains("/v1/sandboxes"),
+        "resume went over RVRP: {err}"
+    );
+
+    let bad_key = Client::new(
+        ClientConfig::new(&api.http)
+            .with_api_key("wrong")
+            .with_rpc_url(&rpc_url),
+    )
+    .unwrap();
+    assert_eq!(
+        bad_key
+            .get_sandbox(created.job_id)
+            .unwrap_err()
+            .status_code(),
+        Some(401)
+    );
+
+    let rpc_only = Client::new(ClientConfig::new(&rpc_url).with_api_key(ADMIN_KEY)).unwrap();
+    assert_eq!(rpc_only.base_url(), rpc_url);
+    assert!(rpc_only.health().unwrap().is_ok());
+    assert_eq!(
+        rpc_only.get_sandbox(created.job_id).unwrap().job_id,
+        created.job_id
+    );
+    assert!(matches!(
+        rpc_only.list_workers(),
+        Err(Error::InvalidConfig(_))
+    ));
+    assert!(matches!(http_only.ping(), Err(Error::InvalidConfig(_))));
+
+    for _ in 0..64 {
+        client.get_sandbox(created.job_id).unwrap();
+    }
+}
+
+#[test]
+fn rvrps_tls13_with_ca_cert_and_server_name() {
+    let tls = common::generate_ephemeral_localhost_tls();
+    let dir = TempDir::new("tls");
+    let (cert, key, ca) = (
+        dir.0.join("cert.pem"),
+        dir.0.join("key.pem"),
+        dir.0.join("ca.pem"),
+    );
+    fs::write(&cert, &tls.server_cert_pem).unwrap();
+    fs::write(&key, &tls.server_key_pem).unwrap();
+    fs::write(&ca, &tls.ca_cert_pem).unwrap();
+    let Some(api) = start_api(Some((&cert, &key))) else {
+        return;
+    };
+    let port = api.rpc.rsplit_once(':').unwrap().1;
+    let url = format!("rvrps://127.0.0.1:{port}");
+
+    let no_ca = Client::new(ClientConfig::new(&url).with_api_key(ADMIN_KEY));
+    assert!(matches!(no_ca, Err(Error::InvalidConfig(_))));
+
+    let client = Client::new(
+        ClientConfig::new(&url)
+            .with_api_key(ADMIN_KEY)
+            .with_rpc_ca_cert(ca.to_str().unwrap())
+            .with_rpc_server_name("localhost"),
+    )
+    .unwrap();
+    let created = client.create_sandbox(&create_req()).unwrap();
+    assert_eq!(
+        client.get_sandbox(created.job_id).unwrap().job_id,
+        created.job_id
+    );
+    assert!(client.ping().is_ok());
+
+    let wrong_name = Client::new(
+        ClientConfig::new(&url)
+            .with_api_key(ADMIN_KEY)
+            .with_rpc_ca_cert(ca.to_str().unwrap())
+            .with_rpc_server_name("not-the-cert.example"),
+    )
+    .unwrap();
+    assert!(wrong_name.get_sandbox(created.job_id).is_err());
+
+    let plain = Client::new(ClientConfig::new(format!("rvrp://127.0.0.1:{port}"))).unwrap();
+    assert!(plain.get_sandbox(created.job_id).is_err());
+}

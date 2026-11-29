@@ -8,6 +8,10 @@ Tiers:
   - `g1`:       Health, create, cold-boot spec/image digests, spot/on-demand tiers, idempotent
                 retry, get, list, workers, terminate + wait (`exit_code == 0`, `exit_count == 1`),
                 404 handling, context manager cleanup, and `rvisor.App()` lifecycle.
+  - `rpc`:      Binary `RVRP` v2 (`rvisor-rpc`) sandbox lifecycle against `rvisor-infra-api --rpc-listen`
+                via `RVISOR_RPC_URL`: `PING`, create/idempotent retry/get/list/terminate/wait over an
+                RVRP-only client (no HTTP endpoint), HTTP<->RVRP consistency, `StreamExec`, bearer auth,
+                and 16 threads on one multiplexed connection (clean SKIP without `RVISOR_RPC_URL`).
   - `frontend`: Read-only `/v1/frontend/*` JSON display surface (`sandboxes`, `sandbox`,
                 `workers`, `quotas`) and `405 Method Not Allowed` write rejection (Issue #98 / M5).
   - `m5`:       M5 multi-tenant control plane: `/v1/aliases*`, `/v1/tenants*` (with fail-closed
@@ -243,6 +247,148 @@ def run_g1_tier(*, strict: bool) -> list[CaseResult]:
         ("app_lifecycle", case_app_lifecycle),
     ]:
         results.append(_run_case("g1", name, fn, strict=strict))
+    return results
+
+
+def run_rpc_tier(*, strict: bool) -> list[CaseResult]:
+    rpc_url = os.environ.get("RVISOR_RPC_URL", "").strip()
+    if not rpc_url:
+        detail = "RVISOR_RPC_URL not set (server without RVRP)"
+        return [CaseResult("rpc", "rvrp_endpoint", "fail" if strict else "skip", 0.0, detail)]
+    api_key = os.environ.get("RVISOR_API_KEY") or None
+    http_url = os.environ.get("RVISOR_API_URL", "").strip()
+    clients: list[rvisor.Client] = []
+
+    def rpc_only(key: str | None = api_key) -> rvisor.Client:
+        c = rvisor.Client(rpc_url, api_key=key)
+        clients.append(c)
+        if c.rpc_url != rpc_url or c.base_url != rpc_url:
+            raise AssertionError(f"expected an RVRP-only client for {rpc_url}, got {c.base_url}")
+        return c
+
+    def case_ping_and_default_routing() -> str:
+        c = rpc_only()
+        rtt_ms = c.ping() * 1000.0
+        if not c.health().ok:
+            raise AssertionError("RVRP-only health (PING) failed")
+        sb = rvisor.Sandbox(wait_ready=False)
+        try:
+            if sb._client.rpc_url != rpc_url:
+                raise AssertionError(f"default client is not routed over RVRP: {sb._client.rpc_url}")
+        finally:
+            sb.terminate()
+        return f"ping={rtt_ms:.3f}ms, default client rpc_url={rpc_url}"
+
+    def case_lifecycle_rpc_only() -> str:
+        c = rpc_only()
+        req_id = rvisor.generate_request_id()
+        sb = c.create_sandbox(
+            request_id=req_id,
+            tier=rvisor.JobTier.SPOT,
+            preemption_outcome=rvisor.PreemptionOutcome.STOP,
+            cpu_millis=250,
+            memory_mib=128,
+        )
+        if c.create_sandbox(request_id=req_id).id != sb.id:
+            raise AssertionError("idempotent RVRP create returned a different job_id")
+        got = c.get_sandbox(sb.id)
+        if got.tier != rvisor.JobTier.SPOT or got.preemption_outcome != rvisor.PreemptionOutcome.STOP:
+            raise AssertionError(f"RVRP get lost tier/preemption: {got}")
+        if sb.id not in {s.id for s in c.list_sandboxes()}:
+            raise AssertionError(f"{sb.id} missing from RVRP ListSandboxes")
+        term = c.terminate_sandbox(sb.id, grace_ms=5000)
+        final = c.wait_for_exit(sb.id, timeout=10.0, poll_interval=0.01)
+        if final.exit is None or final.exit.exit_code != 0 or final.exit.exit_count != 1:
+            raise AssertionError(f"expected exit_code=0 exit_count=1 over RVRP, got {final.exit}")
+        again = c.terminate_sandbox(sb.id)
+        if again.status != rvisor.TerminateOutcome.ALREADY_EXITED:
+            raise AssertionError(f"second RVRP terminate expected already_exited, got {again.status}")
+        try:
+            c.get_sandbox("0:999999999")
+        except rvisor.NotFoundError as exc:
+            if exc.status != 404:
+                raise AssertionError(f"expected 404 mapping, got {exc.status}") from exc
+        else:
+            raise AssertionError("expected NotFoundError over RVRP")
+        return f"job_id={sb.id}, terminate={term.status.value}, exit_code=0, exit_count=1"
+
+    def case_http_rvrp_consistency() -> str:
+        if not http_url:
+            raise rvisor.UnsupportedOperationError(501, "RVISOR_API_URL not set")
+        c = rpc_only()
+        h = rvisor.Client(http_url, api_key=api_key)
+        clients.append(h)
+        a = c.create_sandbox(tier=rvisor.JobTier.SPOT)
+        b = h.create_sandbox(tier=rvisor.JobTier.ON_DEMAND)
+        try:
+            ha, rb = h.get_sandbox(a.id), c.get_sandbox(b.id)
+            if (ha.id, ha.tier, ha.state) != (a.id, rvisor.JobTier.SPOT, c.get_sandbox(a.id).state):
+                raise AssertionError(f"HTTP view of RVRP-created {a.id} differs: {ha}")
+            if (rb.id, rb.tier) != (b.id, rvisor.JobTier.ON_DEMAND):
+                raise AssertionError(f"RVRP view of HTTP-created {b.id} differs: {rb}")
+        finally:
+            c.terminate_sandbox(a.id)
+            c.terminate_sandbox(b.id)
+        return f"rvrp-created {a.id} visible over HTTP, http-created {b.id} visible over RVRP"
+
+    def case_stream_exec() -> str:
+        c = rpc_only()
+        sb = c.create_sandbox()
+        try:
+            chunks = c.stream_exec(sb.id, stdin=b"e2e-rvrp", chunk_count=4, chunk_bytes=1024)
+        finally:
+            c.terminate_sandbox(sb.id)
+        data = [ch.data for ch in chunks]
+        if data != [b"x" * 1024] * 4 + [b"e2e-rvrp"] or [ch.seq for ch in chunks] != list(range(5)):
+            raise AssertionError(f"unexpected StreamExec chunks: {[len(d) for d in data]}")
+        return "StreamExec 4x1 KiB + stdin echo in order"
+
+    def case_auth_boundary() -> str:
+        if not api_key:
+            return "open-mode server (no RVISOR_API_KEY); auth boundary not applicable"
+        for key in ("rvk_wrong_key", ""):
+            try:
+                rpc_only(key).list_sandboxes()
+            except rvisor.ApiError as exc:
+                if exc.status != 401:
+                    raise AssertionError(f"expected 401 for key={key!r}, got {exc.status}") from exc
+            else:
+                raise AssertionError(f"RVRP accepted key={key!r}")
+        return "wrong and missing bearer token -> UNAUTHENTICATED (401)"
+
+    def case_concurrent_threads() -> str:
+        from concurrent.futures import ThreadPoolExecutor
+
+        c = rpc_only()
+
+        def cycle(_: int) -> str:
+            sb = c.create_sandbox()
+            c.get_sandbox(sb.id)
+            c.terminate_sandbox(sb.id)
+            return sb.id
+
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(16) as pool:
+            ids = list(pool.map(cycle, range(64)))
+        elapsed = time.perf_counter() - t0
+        if len(set(ids)) != 64:
+            raise AssertionError(f"expected 64 distinct sandboxes, got {len(set(ids))}")
+        return f"16 threads x 64 create+get+terminate on one RVRP connection in {elapsed * 1000:.1f} ms"
+
+    results = []
+    try:
+        for name, fn in [
+            ("ping_and_default_routing", case_ping_and_default_routing),
+            ("lifecycle_rpc_only", case_lifecycle_rpc_only),
+            ("http_rvrp_consistency", case_http_rvrp_consistency),
+            ("stream_exec", case_stream_exec),
+            ("auth_boundary", case_auth_boundary),
+            ("concurrent_16_threads", case_concurrent_threads),
+        ]:
+            results.append(_run_case("rpc", name, fn, strict=strict))
+    finally:
+        for c in clients:
+            c.close()
     return results
 
 
@@ -546,6 +692,7 @@ class _ManagedLocalStack:
         self._log_path = os.path.join(self._tmpdir.name, "local-stack.log")
         self.api_url: str | None = None
         self.api_key: str | None = api_key
+        self.rpc_url: str | None = None
         self.data_url: str | None = None
         try:
             state_dir = os.path.join(self._tmpdir.name, "state")
@@ -604,6 +751,7 @@ class _ManagedLocalStack:
                             parsed[k.strip()] = v.strip()
                     if parsed.get("RVISOR_API_URL"):
                         self.api_url = parsed["RVISOR_API_URL"]
+                        self.rpc_url = parsed.get("RVISOR_RPC_URL") or None
                         self.data_url = parsed.get("RVISOR_DATA_URL") or None
                         break
                 if self._proc.poll() is not None:
@@ -1664,7 +1812,7 @@ def _format_runtime_table(rc: dict[str, Any]) -> str:
     )
 
 
-_ALL_TIERS = ("g1", "frontend", "m2", "m3", "m5", "data", "compute", "perf")
+_ALL_TIERS = ("g1", "rpc", "frontend", "m2", "m3", "m5", "data", "compute", "perf")
 
 
 def _positive_int(raw: str) -> int:
@@ -1707,7 +1855,7 @@ def main(argv: list[str] | None = None) -> int:
         dest="tiers",
         type=_parse_tiers,
         default=list(_ALL_TIERS),
-        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,m5,data,compute,perf; default: all)",
+        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,rpc,frontend,m2,m3,m5,data,compute,perf; default: all)",
     )
     parser.add_argument(
         "--strict",
@@ -1783,7 +1931,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test and args.local_stack:
         parser.error("--self-test and --local-stack are mutually exclusive")
     tiers: list[str] = args.tiers
-    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "m5", "perf"))
+    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "perf"))
     needs_data = any(t in tiers for t in ("data", "compute"))
 
     mock_srv = None
@@ -1792,6 +1940,7 @@ def main(argv: list[str] | None = None) -> int:
     old_url = os.environ.get("RVISOR_API_URL")
     old_key = os.environ.get("RVISOR_API_KEY")
     old_data_url = os.environ.get("RVISOR_DATA_URL")
+    old_rpc_url = os.environ.get("RVISOR_RPC_URL")
     managed_env = args.self_test or args.local_stack
 
     try:
@@ -1803,6 +1952,7 @@ def main(argv: list[str] | None = None) -> int:
                 mock_srv = _MockControlPlane()
                 os.environ["RVISOR_API_URL"] = mock_srv.url
                 os.environ.pop("RVISOR_API_KEY", None)
+                os.environ.pop("RVISOR_RPC_URL", None)
             if needs_data:
                 # Hermetically isolate RVISOR_DATA_URL in --self-test mode.
                 os.environ.pop("RVISOR_DATA_URL", None)
@@ -1816,12 +1966,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.local_stack:
             os.environ.pop("RVISOR_API_KEY", None)
             os.environ.pop("RVISOR_DATA_URL", None)
+            os.environ.pop("RVISOR_RPC_URL", None)
             rvisor_bin = _find_workspace_binary("rvisor")
             if not rvisor_bin:
                 raise RuntimeError(
                     "could not find `rvisor` binary for --local-stack (run `cargo build -p rvisor` or use `cargo xtask e2e --local-stack`)"
                 )
-            local_api_key = f"rvk_e2e_{secrets.token_hex(12)}" if "m5" in tiers else None
+            local_api_key = (
+                f"rvk_e2e_{secrets.token_hex(12)}" if ("m5" in tiers or "rpc" in tiers) else None
+            )
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
@@ -1834,6 +1987,8 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["RVISOR_API_URL"] = local_stack.api_url
             if local_stack.api_key:
                 os.environ["RVISOR_API_KEY"] = local_stack.api_key
+            if local_stack.rpc_url:
+                os.environ["RVISOR_RPC_URL"] = local_stack.rpc_url
             if local_stack.data_url:
                 os.environ["RVISOR_DATA_URL"] = local_stack.data_url
             rvisor.reset_default_client()
@@ -1843,6 +1998,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if "g1" in tiers:
             all_results.extend(run_g1_tier(strict=args.strict))
+        if "rpc" in tiers:
+            all_results.extend(run_rpc_tier(strict=args.strict))
         if "frontend" in tiers:
             all_results.extend(run_frontend_tier(strict=args.strict))
         if "m2" in tiers:
@@ -1894,6 +2051,7 @@ def main(argv: list[str] | None = None) -> int:
                 "local_mode": args.local_mode if args.local_stack else None,
                 "worker": args.worker if args.local_stack else None,
                 "api_url": _safe_api_url(),
+                "rpc_url": os.environ.get("RVISOR_RPC_URL") or None,
                 "data_url": _safe_data_url(),
             },
             "summary": {
@@ -1956,6 +2114,10 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.pop("RVISOR_DATA_URL", None)
             else:
                 os.environ["RVISOR_DATA_URL"] = old_data_url
+            if old_rpc_url is None:
+                os.environ.pop("RVISOR_RPC_URL", None)
+            else:
+                os.environ["RVISOR_RPC_URL"] = old_rpc_url
 
 
 if __name__ == "__main__":
