@@ -16,7 +16,7 @@
 | **T7 / T10 / L10** Stateless edge router, SNI proxy, resumable control streams, port-block allocator & hairpin relay | `rvisor-infra-edge` | **Merged** | PR `#42` (`7c1403e`) |
 | **Wire Harmonize + Benchmarks + #55** Canonical 48 B `RVTN` v2 tunnel across switch & edge, real UDP E2E test, Issue #51 `BENCHMARKS.md` (switch & edge) | `rvisor-worker-switch`, `rvisor-infra-edge` | **Merged** | PR `#69` (`e4ba39c`) |
 | **T2 / T8** Production columnar/extent-buffered/sharded TCP/IP/UDP/ICMP stack, egress NAT, snapshots, clone reset, M8 upgrades & gVisor TCP conformance | `rvisor-kernel-net` | In flight | `net-t2-t8-tcp-stack` |
-| **T5 `rvisor-ring` Integration** `SharedMemNicPort` + standby attach + `drain_unconsumed_from` over real `rvisor-ring` shared-memory rings | `rvisor-worker-switch` | In flight | `net-t5-ring-wire` |
+| **T5 `rvisor-ring` Integration** `SharedMemNicPort` + standby attach + `drain_unconsumed_from` over real `rvisor-ring` shared-memory rings | `rvisor-worker-switch` | **Merged** | PR `#85` (`006e60a`) |
 | **End-to-End Dataplane Integration** Full 3-crate M6 demos (`rvisor-kernel-net` <-> `rvisor-worker-switch` <-> `rvisor-infra-edge`) | All 3 crates | Queued (after T2/T8 & T5 ring) | — |
 
 ## What Other Swaths Can Rely On (Merged on `main`)
@@ -85,6 +85,7 @@ All Linux `6.18.58` measurements below were repeated 3 times back-to-back in opt
 
 ### 4. Switch, Edge & Kernel Net Microbenchmarks
 - **`rvisor-worker-switch` (`crates/rvisor-worker-switch/BENCHMARKS.md`, Linux 6.18.58, 3-run median):**
+  - `SharedMemNicPort` (`rvisor-ring`, PR `#85`): **8.644 Mpps / 103.73 Gbps** @ 1,500 B MTU (11.5x faster than `UnixNicPort`, 2.46x faster than mutex `InMemoryNicPort`), **219.12 Gbps** @ 64 KiB GSO (zero-alloc `recv_blocking_into`), **0.21 us p50** 64 B ping-pong RTT (145x faster than `UnixNicPort`), **5.77 us p50** live-move drain for 64 queued frames (`90.2 ns/frame`).
   - Local 64 KiB GSO forwarding: **321.86 Gbps** (`1,629 ns/frame`).
   - Cross-switch UDP GSO/GRO (32 KiB over `127.0.0.1:0`, canonical 48 B `RVTN` v2): **2,011.5 Mbps**; inter-region ChaCha20-Poly1305 (`1400 B`): **1,102.6 Mbps**.
   - Split-segment 2 KiB PQ TLS SNI check: **3.32 us/flow**; steady-state verdict: **93.9 ns/pkt**; 10k sandbox registration: **1.81 us/sandbox** (0 host netns/veth).
