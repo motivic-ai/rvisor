@@ -27,7 +27,7 @@ use crate::tcp::columns::{
     WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV, WARM_FLAG_PERSIST_ACTIVE,
     WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le, seq_lt,
 };
-use crate::tcp::congestion::{self, INITIAL_CWND_SEGS, PriorCongestionState};
+use crate::tcp::congestion::{self, INITIAL_CWND_SEGS, PriorCongestionState, Prr};
 use crate::tcp::flow_map::{FlowKey, FlowMap};
 use crate::tcp::rack::{self, PLPMTUD_BASE_MSS_V4, PLPMTUD_BASE_MSS_V6, SentSegTracker};
 use crate::tcp::sack::{OooQueue, SackScoreboard};
@@ -208,6 +208,9 @@ struct AuxConnState {
     plpmtu_ceiling_mss: u16,
     /// RFC 8985 reorder timer: when the segments RACK is still waiting on are due.
     rack_reo_deadline_us: u64,
+    prr: Prr,
+    /// Retransmissions of this recovery episode not yet shown spurious by a D-SACK.
+    undo_retrans: u32,
 }
 
 /// Snapshot of out-of-order receive segments for a single slot `(seq, payload, has_fin)`.
@@ -1399,6 +1402,7 @@ impl TcpShard {
             }
 
             // Update RFC 6675 sender SACK scoreboard from incoming SACK blocks.
+            let sacked_before = self.aux[idx].scoreboard.sacked_bytes();
             let mut new_sack_info = false;
             if (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0 && seg.options.sack_count > 0 {
                 let start_idx = usize::from(dsack_seen);
@@ -1449,10 +1453,15 @@ impl TcpShard {
                 }
             }
 
-            // D-SACK spurious recovery undo!
+            // D-SACK undo, like Linux once every retransmission of the episode came back as a
+            // duplicate (`undo_retrans`).
             if dsack_seen && self.aux[idx].prior_cc.valid {
-                congestion::undo_spurious_loss(&mut hot, &mut warm, &mut self.aux[idx].prior_cc);
-                self.record_loss_event(idx, LossEventKind::Undo, &hot, now_us);
+                let aux = &mut self.aux[idx];
+                aux.undo_retrans = aux.undo_retrans.saturating_sub(1);
+                if aux.undo_retrans == 0 {
+                    congestion::undo_spurious_loss(&mut hot, &mut warm, &mut aux.prior_cc);
+                    self.record_loss_event(idx, LossEventKind::Undo, &hot, now_us);
+                }
             }
 
             // RFC 8985 RACK update.
@@ -1617,6 +1626,9 @@ impl TcpShard {
                         // Full recovery complete!
                         hot.flags &= !HOT_FLAG_IN_RECOVERY;
                         hot.dup_acks = 0;
+                        if hot.ca_state == CaState::Recovery as u8 {
+                            hot.cwnd = hot.ssthresh;
+                        }
                         hot.ca_state = CaState::Open as u8;
                         self.aux[idx].high_rxt = hot.snd_una;
                         self.record_loss_event(idx, LossEventKind::Exit, &hot, now_us);
@@ -1749,6 +1761,29 @@ impl TcpShard {
                     idx, &tuple, &mut hot, &mut warm, &mut meta, range, eff_mss, now_us, sink,
                 );
             }
+            if hot.ca_state == CaState::Loss as u8 && acked_new {
+                // RFC 5681 slow start after the RTO, go-back-N as fast as the window opens.
+                let acked = seg.ack.wrapping_sub(prev_una);
+                congestion::on_ack(
+                    CongestionAlgo::from_u8(tuple.cc_algo),
+                    &mut hot,
+                    &mut warm,
+                    acked,
+                    eff_mss,
+                    now_us,
+                );
+                self.retransmit_go_back_n(
+                    idx, &tuple, &mut hot, &mut warm, &mut meta, eff_mss, now_us, sink,
+                );
+            }
+            if hot.ca_state == CaState::Recovery as u8 {
+                let acked = if acked_new {
+                    seg.ack.wrapping_sub(prev_una)
+                } else {
+                    0
+                };
+                self.reduce_cwnd(idx, &mut hot, acked, sacked_before, eff_mss);
+            }
             if self.tlp_blocked(idx, &hot) {
                 timers.tlp_deadline_us = 0;
             }
@@ -1864,8 +1899,13 @@ impl TcpShard {
                     fin_delivered = true;
                 }
 
+                // RFC 5681 §4.2: a segment that fills a gap is acknowledged at once.
+                let filled_gap = !self.aux[idx].ooo.is_empty();
+                if filled_gap {
+                    send_immediate_ack = true;
+                }
                 // Drain any newly contiguous out-of-order segments!
-                if !fin_delivered && !self.aux[idx].ooo.is_empty() {
+                if !fin_delivered && filled_gap {
                     let ready = self.aux[idx].ooo.pop_contiguous(hot.rcv_nxt);
                     for ooo_seg in ready {
                         let ooo_end = ooo_seg.seq.wrapping_add(ooo_seg.data.len() as u32);
@@ -2989,6 +3029,9 @@ impl TcpShard {
                         hot.flags |= HOT_FLAG_IN_RECOVERY;
                         warm.recover_seq = hot.snd_nxt;
                         self.aux[idx].recovery_tsval = self.current_tsval(idx, &hot, now_us);
+                        if !self.aux[idx].prior_cc.valid {
+                            self.aux[idx].undo_retrans = 0;
+                        }
 
                         congestion::on_rto(
                             CongestionAlgo::from_u8(tuple.cc_algo),
@@ -3279,7 +3322,11 @@ impl TcpShard {
             }
 
             let pipe_limit = hot.snd_wnd.min(hot.cwnd) as usize;
-            let avail_wnd = pipe_limit.saturating_sub(in_flight);
+            // RFC 6675 `pipe`: SACKed bytes have left the network.
+            let pipe = in_flight.saturating_sub(self.aux[idx].scoreboard.sacked_bytes() as usize);
+            let avail_wnd = (hot.snd_wnd as usize)
+                .saturating_sub(in_flight)
+                .min((hot.cwnd as usize).saturating_sub(pipe));
             if avail_wnd == 0 {
                 break;
             }
@@ -3439,7 +3486,12 @@ impl TcpShard {
         hot.ca_state = CaState::Recovery as u8;
         warm.recover_seq = hot.snd_nxt;
         self.aux[idx].recovery_tsval = self.current_tsval(idx, hot, now_us);
+        self.aux[idx].undo_retrans = 0;
         self.aux[idx].high_rxt = hot.snd_una;
+        self.aux[idx].prr = Prr {
+            recover_fs: hot.snd_nxt.wrapping_sub(hot.snd_una),
+            ..Prr::default()
+        };
         congestion::on_loss(
             CongestionAlgo::from_u8(tuple.cc_algo),
             hot,
@@ -3449,6 +3501,17 @@ impl TcpShard {
             &mut self.aux[idx].prior_cc,
         );
         self.record_loss_event(idx, LossEventKind::FastRecovery, hot, now_us);
+    }
+
+    /// RFC 6675 `HighRxt`; a value outside `[snd_una, snd_nxt]` is stale.
+    #[inline]
+    fn high_rxt(&self, idx: usize, hot: &TcpHotRow) -> u32 {
+        let h = self.aux[idx].high_rxt;
+        if seq_gt(h, hot.snd_una) && seq_le(h, hot.snd_nxt) {
+            h
+        } else {
+            hot.snd_una
+        }
     }
 
     #[cold]
@@ -3510,10 +3573,70 @@ impl TcpShard {
         self.emit_data_segment(
             idx, tuple, hot, warm, meta, start, off, len, eff_mss, false, now_us, true, sink,
         );
-        if seq_gt(end, self.aux[idx].high_rxt) {
+        // A RACK loss above unretransmitted holes leaves them to the SACK rules below HighRxt.
+        let high_rxt = self.high_rxt(idx, hot);
+        if seq_gt(end, high_rxt)
+            && self.aux[idx]
+                .scoreboard
+                .first_unsacked(high_rxt, start, 1)
+                .is_none()
+        {
             self.aux[idx].high_rxt = end;
         }
         self.aux[idx].retransmits_total += 1;
+        self.aux[idx].undo_retrans += 1;
+    }
+
+    /// RFC 6937 PRR on an ACK in fast recovery.
+    fn reduce_cwnd(
+        &mut self,
+        idx: usize,
+        hot: &mut TcpHotRow,
+        acked: u32,
+        sacked_before: u32,
+        eff_mss: u32,
+    ) {
+        let sacked = self.aux[idx].scoreboard.sacked_bytes();
+        let delivered = (acked + sacked).saturating_sub(sacked_before);
+        let pipe = hot.snd_nxt.wrapping_sub(hot.snd_una).saturating_sub(sacked);
+        hot.cwnd = self.aux[idx]
+            .prr
+            .cwnd(delivered, pipe, hot.ssthresh, eff_mss);
+    }
+
+    /// After an RTO: the next unSACKed segments above `HighRxt` and below the recovery point,
+    /// while what was retransmitted and is not yet acknowledged fits in `cwnd`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn retransmit_go_back_n(
+        &mut self,
+        idx: usize,
+        tuple: &ConnTupleRow,
+        hot: &mut TcpHotRow,
+        warm: &mut SackCubicRackRow,
+        meta: &mut BufMetaRow,
+        eff_mss: u32,
+        now_us: u64,
+        sink: &mut impl TxFrameSink,
+    ) {
+        for _ in 0..64 {
+            let from = self.high_rxt(idx, hot);
+            if from.wrapping_sub(hot.snd_una) >= hot.cwnd {
+                break;
+            }
+            let Some(range) =
+                self.aux[idx]
+                    .scoreboard
+                    .first_unsacked(from, warm.recover_seq, eff_mss)
+            else {
+                break;
+            };
+            self.retransmit_range(idx, tuple, hot, warm, meta, range, eff_mss, now_us, sink);
+            if !seq_gt(self.high_rxt(idx, hot), from) {
+                break;
+            }
+        }
     }
 
     /// Zero-copy scatter-gather data segment serializer writing directly from `ExtentRingBuf`
@@ -3614,6 +3737,7 @@ impl TcpShard {
         }
 
         hot.last_ack_sent = hot.rcv_nxt;
+        self.aux[idx].prr.out = self.aux[idx].prr.out.wrapping_add(payload_len as u32);
         self.aux[idx].last_data_sent_us = now_us;
         self.aux[idx].last_ack_sent_us = now_us;
         if self.config.enable_rack && payload_len > 0 {

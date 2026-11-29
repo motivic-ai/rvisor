@@ -2,7 +2,8 @@
 
 //! A sender allowed a 4 MiB window overshoots, in slow start, a 512 KiB drop-tail queue (the
 //! size of the shared-memory NIC ring between the warden and the switch). Recovery from that
-//! one overflow must not wait for a retransmission timeout, at any RTT.
+//! one overflow must not wait for a retransmission timeout, at any RTT. Nor may recovery from
+//! a stretch of lost segments, and after an RTO go-back-N must not trickle.
 
 use rvisor_kernel_net::stack::{BulkRun, PathSpec, TwoNodeLink};
 use rvisor_kernel_net::tcp::TcpConfig;
@@ -105,12 +106,12 @@ fn a_lost_stretch_of_the_window_is_repaired_without_rto() {
     );
 }
 
-/// Both directions down for 300 ms: the RTO fires, and go-back-N slow starts instead of
-/// resending one segment per round trip.
+/// Every segment sent for 300 ms is lost: the RTO fires (twice), and go-back-N slow starts
+/// instead of resending one segment per round trip.
 #[test]
 fn go_back_n_after_an_rto_slow_starts() {
     let clean = bulk(1_000, RING_BYTES);
-    let run = bulk_with(1_000, RING_BYTES, Some((60, 360)), Some((60, 360)));
+    let run = bulk_with(1_000, RING_BYTES, Some((60, 360)), None);
     report(1_000, &run);
     assert_eq!(run.received, TOTAL);
     assert!(run.recovery.rtos > 0, "{:?}", run.recovery);

@@ -4,9 +4,11 @@
 use crate::tcp::columns::{seq_ge, seq_gt, seq_le, seq_lt};
 
 /// Maximum distinct out-of-order segments buffered per connection (protects against OOO floods).
-pub const MAX_OOO_SEGMENTS: usize = 64;
-/// Maximum total out-of-order payload bytes buffered per connection.
-pub const MAX_OOO_BYTES: usize = 512 * 1024;
+/// A burst that loses every other segment of a 4 MiB window leaves about 1,450.
+pub const MAX_OOO_SEGMENTS: usize = 4096;
+/// Maximum total out-of-order payload bytes buffered per connection. The receive window
+/// bounds it first; this is the largest one (`SO_RCVBUF`'s cap).
+pub const MAX_OOO_BYTES: usize = 16 << 20;
 /// Standard RFC 6675 `DupThresh` (3 segments / 3*MSS SACKed above an unsacked byte).
 pub const SACK_DUP_THRESH: u32 = 3;
 
@@ -15,6 +17,22 @@ pub struct OooSegment {
     pub seq: u32,
     pub data: Vec<u8>,
     pub has_fin: bool,
+}
+
+impl OooSegment {
+    #[inline]
+    fn end(&self) -> u32 {
+        self.seq.wrapping_add(self.data.len() as u32)
+    }
+}
+
+/// Appends the part of `[seq, seq + data.len())` beyond `base`, which it touches or overlaps.
+fn append_tail(base_seq: u32, base: &mut Vec<u8>, seq: u32, data: &[u8]) {
+    let end = base_seq.wrapping_add(base.len() as u32);
+    let skip = end.wrapping_sub(seq) as usize;
+    if skip < data.len() {
+        base.extend_from_slice(&data[skip..]);
+    }
 }
 
 /// Bounded, coalescing out-of-order TCP receive reassembly queue with RFC 2018/2883 SACK blocks.
@@ -119,108 +137,72 @@ impl OooQueue {
 
         let new_end = seq.wrapping_add(data.len() as u32);
 
-        // Check for exact or subset duplication inside existing OOO segments -> D-SACK!
-        let dup_match = self.segments.iter().find_map(|seg| {
-            let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
-            if seq_ge(seq, seg.seq) && seq_le(new_end, seg_end) && (!has_fin || seg.has_fin) {
-                Some((seg.seq, seg_end))
-            } else {
-                None
-            }
-        });
-        if let Some((seg_seq, seg_end)) = dup_match {
-            if !data.is_empty() {
-                self.record_dsack(seq, new_end);
-            }
-            self.promote_sack_block(seg_seq, seg_end);
-            return false;
-        }
-
-        // Enforce memory & count caps before allocating.
-        if self.total_bytes + data.len() > MAX_OOO_BYTES {
-            return false;
-        }
-
-        // Merge with all overlapping or adjacent existing segments.
-        let mut merged_start = seq;
-        let mut merged_end = new_end;
-        let mut merged_fin = has_fin;
-        let mut overlapping = Vec::new();
-        let mut i = 0;
-        while i < self.segments.len() {
-            let s = &self.segments[i];
-            let s_end = s.seq.wrapping_add(s.data.len() as u32);
-            // Adjacent or overlapping iff s.seq <= merged_end && s_end >= merged_start.
-            if seq_le(s.seq, merged_end) && seq_ge(s_end, merged_start) {
-                let removed = self.segments.remove(i);
-                self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
-                if seq_lt(removed.seq, merged_start) {
-                    merged_start = removed.seq;
+        // Segments are sorted and disjoint: `lo..hi` overlap or touch the new one, and only
+        // `lo` can hold all of it.
+        let lo = self.segments.partition_point(|s| seq_lt(s.end(), seq));
+        let hi = self.segments.partition_point(|s| seq_le(s.seq, new_end));
+        if lo < hi {
+            let s = &self.segments[lo];
+            if seq_le(s.seq, seq) && seq_le(new_end, s.end()) && (!has_fin || s.has_fin) {
+                let (seg_seq, seg_end) = (s.seq, s.end());
+                if !data.is_empty() {
+                    self.record_dsack(seq, new_end);
                 }
-                if seq_gt(s_end, merged_end) {
-                    merged_end = s_end;
-                }
-                merged_fin |= removed.has_fin;
-                overlapping.push(removed);
-            } else {
-                i += 1;
-            }
-        }
-
-        if overlapping.is_empty() && self.segments.len() >= MAX_OOO_SEGMENTS {
-            // Drop highest-sequence segment if incoming segment is closer to rcv_nxt, else drop incoming.
-            if let Some(last) = self.segments.last()
-                && seq_lt(seq, last.seq)
-            {
-                if let Some(evicted) = self.segments.pop() {
-                    self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
-                }
-            } else {
+                self.promote_sack_block(seg_seq, seg_end);
                 return false;
             }
         }
 
-        let merged_len = merged_end.wrapping_sub(merged_start) as usize;
-        if self.total_bytes + merged_len > MAX_OOO_BYTES {
-            // Re-insert overlapping segments untouched and drop the incoming segment.
-            for seg in overlapping {
-                self.total_bytes += seg.data.len();
-                let pos = self.segments.partition_point(|x| seq_lt(x.seq, seg.seq));
-                self.segments.insert(pos, seg);
-            }
+        if self.total_bytes + data.len() > MAX_OOO_BYTES {
             return false;
         }
 
-        let mut merged_data = if overlapping.is_empty() {
-            data.to_vec()
-        } else {
-            let mut buf = vec![0u8; merged_len];
-            // Write existing segments first, then overlay incoming segment.
-            for seg in &overlapping {
-                let off = seg.seq.wrapping_sub(merged_start) as usize;
-                buf[off..off + seg.data.len()].copy_from_slice(&seg.data);
+        if lo == hi {
+            if self.segments.len() >= MAX_OOO_SEGMENTS {
+                // Keep the segments nearest rcv_nxt: evict the highest, or drop the incoming.
+                if lo == self.segments.len() {
+                    return false;
+                }
+                if let Some(evicted) = self.segments.pop() {
+                    self.total_bytes -= evicted.data.len();
+                }
             }
-            let new_off = seq.wrapping_sub(merged_start) as usize;
-            buf[new_off..new_off + data.len()].copy_from_slice(data);
-            buf
-        };
+            self.total_bytes += data.len();
+            self.segments.insert(
+                lo,
+                OooSegment {
+                    seq,
+                    data: data.to_vec(),
+                    has_fin,
+                },
+            );
+            if !data.is_empty() {
+                self.promote_sack_block(seq, new_end);
+            }
+            return true;
+        }
 
-        // Re-check exact length invariant.
-        merged_data.truncate(merged_len);
-        self.total_bytes += merged_data.len();
-        let pos = self
-            .segments
-            .partition_point(|x| seq_lt(x.seq, merged_start));
-        self.segments.insert(
-            pos,
-            OooSegment {
-                seq: merged_start,
-                data: merged_data,
-                has_fin: merged_fin,
-            },
-        );
-
-        if merged_len > 0 {
+        // Grow segment `lo` in place, so a block that keeps growing is not copied each time.
+        let before: usize = self.segments[lo..hi].iter().map(|s| s.data.len()).sum();
+        let (head, tail) = self.segments.split_at_mut(lo + 1);
+        let base = &mut head[lo];
+        if seq_lt(seq, base.seq) {
+            let mut grown = data.to_vec();
+            append_tail(seq, &mut grown, base.seq, &base.data);
+            base.seq = seq;
+            base.data = grown;
+        } else {
+            append_tail(base.seq, &mut base.data, seq, data);
+        }
+        base.has_fin |= has_fin;
+        for s in &tail[..hi - lo - 1] {
+            append_tail(base.seq, &mut base.data, s.seq, &s.data);
+            base.has_fin |= s.has_fin;
+        }
+        let (merged_start, merged_end, after) = (base.seq, base.end(), base.data.len());
+        self.segments.drain(lo + 1..hi);
+        self.total_bytes = self.total_bytes - before + after;
+        if after > 0 {
             self.promote_sack_block(merged_start, merged_end);
         }
         true
@@ -228,24 +210,22 @@ impl OooQueue {
 
     /// Pop any contiguous prefix starting at `<= rcv_nxt` once an in-order gap is filled.
     pub fn pop_contiguous(&mut self, rcv_nxt: u32) -> Vec<OooSegment> {
-        let mut ready = Vec::new();
         let mut cursor = rcv_nxt;
-        while let Some(front) = self.segments.first() {
-            if seq_gt(front.seq, cursor) {
+        let mut n = 0;
+        for seg in &self.segments {
+            if seq_gt(seg.seq, cursor) {
                 break;
             }
-            let seg = self.segments.remove(0);
-            self.total_bytes = self.total_bytes.saturating_sub(seg.data.len());
-            let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
-            if seq_gt(seg_end, cursor) {
-                cursor = seg_end;
+            n += 1;
+            if seq_gt(seg.end(), cursor) {
+                cursor = seg.end();
             }
-            let had_fin = seg.has_fin;
-            ready.push(seg);
-            if had_fin {
+            if seg.has_fin {
                 break;
             }
         }
+        let ready: Vec<OooSegment> = self.segments.drain(..n).collect();
+        self.total_bytes -= ready.iter().map(|s| s.data.len()).sum::<usize>();
         if !ready.is_empty() {
             self.trim_sack_blocks(cursor);
         }
