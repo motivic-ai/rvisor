@@ -397,7 +397,8 @@ pub struct LocalStack {
     data_url: Option<String>,
     guest: Option<LocalGuest>,
     api_key_file: Option<PathBuf>,
-    exposed_without_auth: bool,
+    /// The API's URL when it serves beyond loopback without a key.
+    exposed_without_auth: Option<String>,
     backend: EffectiveBackend,
     strict_g1: bool,
     state_dir: PathBuf,
@@ -455,7 +456,7 @@ impl LocalStack {
                     data_url: None,
                     guest: real_parts.guest,
                     api_key_file: None,
-                    exposed_without_auth: false,
+                    exposed_without_auth: None,
                     backend: real_parts.backend,
                     strict_g1: opts.strict_g1,
                     state_dir,
@@ -490,7 +491,8 @@ impl LocalStack {
             .api_key_file
             .as_deref()
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-        stack.exposed_without_auth = !opts.bind_host.is_loopback() && opts.api_key.is_none();
+        stack.exposed_without_auth = (!opts.bind_host.is_loopback() && opts.api_key.is_none())
+            .then(|| client_api_url(opts.bind_host, stack.api_addr));
 
         // Atomically write requested --addr-file and --env-file.
         if let Some(ref addr_file) = opts.addr_file {
@@ -512,7 +514,10 @@ impl LocalStack {
             write_file_atomic(env_file, &content)?;
         }
         if let Some(ref client_env) = opts.client_env {
-            let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
+            let mut content = format!(
+                "RVISOR_API_URL={}\n",
+                client_api_url(opts.bind_host, stack.api_addr)
+            );
             if let Some(ref key) = opts.api_key {
                 content.push_str(&format!("RVISOR_API_KEY={key}\n"));
             }
@@ -591,10 +596,9 @@ impl LocalStack {
         if let Some(ref data_url) = self.data_url {
             eprintln!("[rvisor local] data service (RVDT v1) at {data_url}");
         }
-        if self.exposed_without_auth {
+        if let Some(ref url) = self.exposed_without_auth {
             eprintln!(
-                "[rvisor local] WARNING: API at {} beyond loopback WITHOUT a key (--insecure-no-auth)",
-                self.api_url
+                "[rvisor local] WARNING: API at {url} beyond loopback WITHOUT a key (--insecure-no-auth)"
             );
         }
         let mut lines = format!("RVISOR_API_URL={}\n", self.api_url);
@@ -711,7 +715,7 @@ impl LocalStack {
             data_url: None,
             guest: None,
             api_key_file: None,
-            exposed_without_auth: false,
+            exposed_without_auth: None,
             backend: EffectiveBackend::Sim,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -736,7 +740,7 @@ impl LocalStack {
             data_url: None,
             guest: parts.guest,
             api_key_file: None,
-            exposed_without_auth: false,
+            exposed_without_auth: None,
             backend: parts.backend,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -787,11 +791,27 @@ impl LocalGuest {
     }
 }
 
+/// The API's URL as a client elsewhere sees it: an unspecified bind stays unspecified, so a
+/// client must name the address it reaches instead of dialing its own loopback.
+fn client_api_url(bind_host: IpAddr, api_addr: SocketAddr) -> String {
+    if bind_host.is_unspecified() {
+        format!("http://{}", SocketAddr::new(bind_host, api_addr.port()))
+    } else {
+        format!("http://{api_addr}")
+    }
+}
+
 /// Write `path` (mode 0600) with a fresh random key unless it already exists.
 pub fn create_api_key_file_if_missing(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     if path.exists() {
+        if fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            eprintln!(
+                "[rvisor local] WARNING: API key file {} is readable by other users; `chmod 600` it",
+                path.display()
+            );
+        }
         return Ok(());
     }
     let fail = |e: io::Error| format!("cannot create API key file `{}`: {e}", path.display());
@@ -907,6 +927,12 @@ fn start_real_components(
     // On macOS (unless an explicit --bin-dir was provided for testing), delegate real mode
     // into the `rvisor-dev:arm64` Linux container.
     if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
+        if !opts.bind_host.is_loopback() || opts.api_key.is_some() {
+            return Err(
+                "the macOS Docker stack serves the host's loopback without a key; --listen beyond loopback and API keys need a Linux stack machine"
+                    .to_owned(),
+            );
+        }
         let workspace_root = find_workspace_root().ok_or_else(|| {
             "could not locate rvisor workspace root for macOS Docker delegation".to_owned()
         })?;
@@ -1724,6 +1750,23 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_url_keeps_an_unspecified_bind_unspecified() {
+        let bound = SocketAddr::from(([127, 0, 0, 1], 7411));
+        for (host, url) in [
+            ("0.0.0.0", "http://0.0.0.0:7411"),
+            ("::", "http://[::]:7411"),
+            ("127.0.0.1", "http://127.0.0.1:7411"),
+        ] {
+            assert_eq!(client_api_url(host.parse().unwrap(), bound), url);
+        }
+        let specific = SocketAddr::from(([192, 0, 2, 10], 7411));
+        assert_eq!(
+            client_api_url(specific.ip(), specific),
+            "http://192.0.2.10:7411"
+        );
+    }
 
     #[test]
     fn macos_docker_spec_publishes_loopback_and_binds_container_any_addr() {

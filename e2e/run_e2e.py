@@ -1349,8 +1349,6 @@ def run_remote_tier(
     sigterm_retries = 0
 
     def case_auth_enforced() -> str:
-        if resolve_api_key() is None:
-            return "no key configured; not checked"
         status = _unauthenticated_status(resolve_api_url())
         if status != 401:
             raise AssertionError(f"GET /v1/sandboxes without a key returned {status}, expected 401")
@@ -1389,8 +1387,9 @@ def run_remote_tier(
             # The request id names the sandbox even when the create call itself failed.
             try:
                 (sb or rvisor.Sandbox.create(image=guest, request_id=req_id, wait_ready=False)).terminate()
-            except rvisor.RvisorError:
-                pass
+            except rvisor.RvisorError as exc:
+                held = sb.id if sb is not None else f"request_id={req_id}"
+                print(f"[remote] could not terminate sandbox {held}; it may be left behind: {exc}", file=sys.stderr)
             raise
         if final.exit is None:
             raise AssertionError(f"guest {sb.id} has no exit record")
@@ -1417,10 +1416,14 @@ def run_remote_tier(
             f"terminate_to_exit_p50_ms={e['p50']:.2f} exit_code=0; guest output {_REMOTE_GUEST_OUTPUT}"
         )
 
-    results = [
+    auth_case = (
+        _run_case("remote", "auth_enforced", case_auth_enforced, strict=True)
+        if resolve_api_key() is not None
+        else CaseResult(tier="remote", name="auth_enforced", status="skip", duration_ms=0.0, detail="no key configured")
+    )
+    results = [auth_case] + [
         _run_case("remote", name, fn, strict=True)
         for name, fn in (
-            ("auth_enforced", case_auth_enforced),
             ("health_and_workers", case_health_and_workers),
             ("guest_lifecycle", case_guest_lifecycle),
         )
@@ -1434,7 +1437,7 @@ def run_remote_tier(
         "exit_codes": exit_codes,
         "sigterm_retries": sigterm_retries,
         "guest_output": _REMOTE_GUEST_OUTPUT,
-        "ok": all(r.status == "pass" for r in results),
+        "ok": all(r.status != "fail" for r in results),
     }
     return results, summary
 
@@ -2058,9 +2061,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.api_key_file:
             os.environ.pop("RVISOR_API_KEY", None)
             os.environ["RVISOR_API_KEY_FILE"] = os.path.abspath(args.api_key_file)
-        elif "RVISOR_API_KEY" in client_env:
+        elif args.client_env:
+            # A client file without a key (an `--insecure-no-auth` stack) must not send this shell's key.
             os.environ.pop("RVISOR_API_KEY_FILE", None)
-            os.environ["RVISOR_API_KEY"] = client_env["RVISOR_API_KEY"]
+            os.environ.pop("RVISOR_API_KEY", None)
+            if "RVISOR_API_KEY" in client_env:
+                os.environ["RVISOR_API_KEY"] = client_env["RVISOR_API_KEY"]
         rvisor.reset_default_client()
         if args.self_test:
             if needs_api:
@@ -2088,7 +2094,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(
                     "could not find `rvisor` binary for --local-stack (run `cargo build -p rvisor` or use `cargo xtask e2e --local-stack`)"
                 )
-            local_api_key = f"rvk_e2e_{secrets.token_hex(12)}" if "m5" in tiers else None
+            local_api_key = f"rvk_e2e_{secrets.token_hex(12)}" if "m5" in tiers or "remote" in tiers else None
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
