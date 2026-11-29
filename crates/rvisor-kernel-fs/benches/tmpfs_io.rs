@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! `tmpfs` regular-file cost through the public [`Vfs`] API: small-file create, unlink,
-//! small and page-sized `pread`, and 64 KiB sequential write / overwrite / read throughput.
+//! small and page-sized `pread`, and 64 KiB sequential write / overwrite / read throughput,
+//! for files kept inline (the default until a file is first `mmap`ed) and files moved into
+//! an F3 `FileContent` right after create (what every file would cost if created paged).
 //!
 //! Runs on Linux with the real `LinuxHost`, an `ExtentPool` with the warden's 2 MiB slabs
 //! and one live guest page in it (a sandbox pool always holds guest memory), and an
@@ -136,7 +138,7 @@ mod live {
         bytes as f64 / start.elapsed().as_secs_f64() / 1e6
     }
 
-    fn run_once(rep: usize) -> Sample {
+    fn run_once(rep: usize, paged: bool) -> Sample {
         let quiescence = QuiescenceDomain::new();
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).expect("TaskTables"));
         let pool = Arc::new(ExtentPool::with_min_slab_pages(512));
@@ -176,13 +178,22 @@ mod live {
         let create = OpenFlags(rvisor_kernel_fs::O_RDWR | rvisor_kernel_fs::O_CREAT);
         let small = [0x5au8; SMALL];
         let mut out = Sample::default();
+        let open_new = |name: &[u8]| {
+            let fd = vfs.open(&thread, ctx, &fds, name, create, 0o644).unwrap();
+            if paged {
+                vfs.file_content_for_fd(&thread, &fds, fd)
+                    .unwrap()
+                    .expect("FileContent");
+            }
+            fd
+        };
 
         let names: Vec<Vec<u8>> = (0..FILES)
             .map(|i| format!("/tmp/f{rep}_{i}").into_bytes())
             .collect();
         let t = Instant::now();
         for name in &names {
-            let fd = vfs.open(&thread, ctx, &fds, name, create, 0o644).unwrap();
+            let fd = open_new(name);
             vfs.write(&thread, &fds, fd, &small).unwrap();
             vfs.close(&thread, &fds, fd).unwrap();
         }
@@ -210,9 +221,7 @@ mod live {
         out.unlink_ns = ns_per(t, FILES);
 
         let big = vec![0xa5u8; CHUNK];
-        let fd = vfs
-            .open(&thread, ctx, &fds, b"/tmp/big", create, 0o644)
-            .unwrap();
+        let fd = open_new(b"/tmp/big");
         let t = Instant::now();
         for _ in 0..BIG / CHUNK {
             vfs.write(&thread, &fds, fd, &big).unwrap();
@@ -241,8 +250,8 @@ mod live {
         out
     }
 
-    fn new_vfs(tasks: &Arc<TaskTables>, _content: Arc<dyn FileContentHost>) -> Arc<Vfs> {
-        Vfs::with_tasks(Arc::clone(tasks)).expect("Vfs")
+    fn new_vfs(tasks: &Arc<TaskTables>, content: Arc<dyn FileContentHost>) -> Arc<Vfs> {
+        Vfs::with_content_host(Arc::clone(tasks), content).expect("Vfs")
     }
 
     fn row(name: &str, unit: &str, mut v: Vec<f64>) {
@@ -263,16 +272,27 @@ mod live {
         if let Some(i) = args.iter().position(|a| a == "--reps") {
             reps = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(reps);
         }
-        let samples: Vec<Sample> = (0..reps).map(run_once).collect();
+        let mut inline = Vec::new();
+        let mut paged = Vec::new();
+        for rep in 0..reps {
+            inline.push(run_once(2 * rep, false));
+            paged.push(run_once(2 * rep + 1, true));
+        }
         println!("tmpfs_io ({reps} reps, median [min..max])");
-        let col = |f: fn(&Sample) -> f64| samples.iter().map(f).collect::<Vec<_>>();
-        row("create+write100+close", "ns", col(|s| s.create_ns));
-        row("unlink", "ns", col(|s| s.unlink_ns));
-        row("pread 100 B", "ns", col(|s| s.pread_small_ns));
-        row("pread 4 KiB", "ns", col(|s| s.pread_page_ns));
-        row("append write 64 KiB", "MB/s", col(|s| s.write_mbs));
-        row("overwrite 64 KiB", "MB/s", col(|s| s.overwrite_mbs));
-        row("read 64 KiB", "MB/s", col(|s| s.read_mbs));
+        for (title, samples) in [
+            ("inline until first mmap (default)", &inline),
+            ("FileContent from create (mmap'd file)", &paged),
+        ] {
+            println!("-- {title}");
+            let col = |f: fn(&Sample) -> f64| samples.iter().map(f).collect::<Vec<_>>();
+            row("create+write100+close", "ns", col(|s| s.create_ns));
+            row("unlink", "ns", col(|s| s.unlink_ns));
+            row("pread 100 B", "ns", col(|s| s.pread_small_ns));
+            row("pread 4 KiB", "ns", col(|s| s.pread_page_ns));
+            row("append write 64 KiB", "MB/s", col(|s| s.write_mbs));
+            row("overwrite 64 KiB", "MB/s", col(|s| s.overwrite_mbs));
+            row("read 64 KiB", "MB/s", col(|s| s.read_mbs));
+        }
     }
 }
 

@@ -552,6 +552,11 @@ pub trait FileContentHost: Send + Sync + 'static {
         thread: &RegisteredThread,
         fc: Handle<FileContent>,
     ) -> Result<(), Errno>;
+
+    /// Drop the owner's reference to `fc`: destroy it now, or once nothing maps it.
+    fn release_file_content(&self, thread: &RegisteredThread, fc: Handle<FileContent>) {
+        let _ = self.destroy_file_content(thread, fc);
+    }
 }
 
 impl<P: Platform + 'static> FileContentHost for MmManager<P> {
@@ -609,6 +614,10 @@ impl<P: Platform + 'static> FileContentHost for MmManager<P> {
         fc: Handle<FileContent>,
     ) -> Result<(), Errno> {
         MmManager::destroy_file_content(self, thread, fc).map_err(mm_err_to_errno)
+    }
+
+    fn release_file_content(&self, thread: &RegisteredThread, fc: Handle<FileContent>) {
+        let _ = MmManager::release_file_content(self, thread, fc);
     }
 }
 

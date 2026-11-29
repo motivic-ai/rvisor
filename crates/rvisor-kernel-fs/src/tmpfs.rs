@@ -181,7 +181,7 @@ impl FsBacking for TmpFsBacking {
 
     fn on_inode_free_with_thread(
         &self,
-        _thread: &RegisteredThread,
+        thread: &RegisteredThread,
         _ino: u64,
         _inode: Handle<Inode>,
         file_kind: FileKind,
@@ -189,9 +189,8 @@ impl FsBacking for TmpFsBacking {
         _nlink: u32,
     ) {
         self.release_inode_reservation();
-        if file_kind == FileKind::REGULAR && backend_id != 0 {
-            let freed = self.store.remove_buffer_len(backend_id);
-            self.sub_bytes(freed as u64);
+        if file_kind == FileKind::REGULAR {
+            self.sub_bytes(self.store.remove_buffer(thread, backend_id));
         }
     }
 }
@@ -286,19 +285,17 @@ impl TmpFs {
         let len_i64 = i64::try_from(contents.len()).map_err(|_| Errno::EFBIG)?;
         self.backing.adjust_bytes(len_i64)?;
         let backend_id = self.store.alloc_buffer();
-        if let Some(buf) = self.store.get_buffer(backend_id) {
-            buf.write().unwrap().extend_from_slice(contents);
-        }
         let mut spec = CreateInodeSpec::regular(mode_perms, backend_id);
         spec.size = contents.len() as u64;
-        match self.fs.create_entry(thread, parent, name, &spec, false) {
-            Ok(pair) => Ok(pair),
-            Err(e) => {
-                let freed = self.store.remove_buffer_len(backend_id);
-                self.backing.sub_bytes(freed as u64);
-                Err(e)
-            }
+        let res = self
+            .store
+            .write_initial(backend_id, contents)
+            .and_then(|()| self.fs.create_entry(thread, parent, name, &spec, false));
+        if res.is_err() {
+            self.backing
+                .sub_bytes(self.store.remove_buffer(thread, backend_id));
         }
+        res
     }
 
     /// Convenience helper to create a subdirectory under `parent`.

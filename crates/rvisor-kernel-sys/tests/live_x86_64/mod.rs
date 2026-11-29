@@ -21,7 +21,7 @@ use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host};
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_frames::ExtentSlice;
 use rvisor_kernel_fs::{
-    FdTable, FileKind, FileOpContext, FileOps, MemFs, MountFlags, OpenFlags, Vfs,
+    FdTable, FileContentHost, FileKind, FileOpContext, FileOps, MemFs, MountFlags, OpenFlags, Vfs,
 };
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_platform::vdso::x86_64::{calibrate_tsc_freq_hz, read_tsc};
@@ -233,11 +233,16 @@ struct GuestFiles {
 
 fn build_files(
     tasks: &Arc<TaskTables>,
+    mm: &Arc<MmManager<SeccompTrapPlatform>>,
     quiescence: &Arc<QuiescenceDomain>,
     thread: &RegisteredThread,
     files: &[(&str, Vec<u8>)],
 ) -> GuestFiles {
-    let vfs = Vfs::with_tasks(Arc::clone(tasks)).expect("Vfs::with_tasks");
+    let vfs = Vfs::with_content_host(
+        Arc::clone(tasks),
+        Arc::clone(mm) as Arc<dyn FileContentHost>,
+    )
+    .expect("Vfs::with_content_host");
     let root = MemFs::new(Arc::clone(quiescence), thread, Arc::clone(vfs.mem_store())).unwrap();
     vfs.mount_root(thread, root.filesystem(), MountFlags::EMPTY)
         .unwrap();
@@ -443,13 +448,15 @@ pub fn run_guest(
     let quiescence = QuiescenceDomain::new();
     let pool = Arc::new(ExtentPool::with_min_slab_pages(512));
     let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).expect("TaskTables::new"));
-    let mm = MmManager::new(
-        tasks.table_set(),
-        Arc::clone(&pool),
-        Arc::clone(platform),
-        MmConfig::default(),
-    )
-    .expect("MmManager::new");
+    let mm = Arc::new(
+        MmManager::new(
+            tasks.table_set(),
+            Arc::clone(&pool),
+            Arc::clone(platform),
+            MmConfig::default(),
+        )
+        .expect("MmManager::new"),
+    );
     let mut thread = quiescence.register();
     let as_handle = mm
         .create_address_space(&thread)
@@ -468,7 +475,8 @@ pub fn run_guest(
         )
         .expect("spawn_init_process");
     let pspace = mm.platform_space(as_handle).expect("platform_space");
-    let guest_files = (!files.is_empty()).then(|| build_files(&tasks, &quiescence, &thread, files));
+    let guest_files =
+        (!files.is_empty()).then(|| build_files(&tasks, &mm, &quiescence, &thread, files));
 
     let installed = opts
         .vdso
@@ -500,7 +508,7 @@ pub fn run_guest(
         &mut host_interp
     };
     let load_start = Instant::now();
-    let loaded = load_elf64(&mm, &thread, as_handle, image, interp, &spec).expect("load_elf64");
+    let loaded = load_elf64(&*mm, &thread, as_handle, image, interp, &spec).expect("load_elf64");
     let load = load_start.elapsed();
     loaded.install_into_task(&tasks, &mut owner);
 
@@ -527,7 +535,7 @@ pub fn run_guest(
     let start = Instant::now();
     let outcome = run_task_loop_with_services(
         platform.as_ref(),
-        &mm,
+        &*mm,
         &tasks,
         vcpu,
         pspace,

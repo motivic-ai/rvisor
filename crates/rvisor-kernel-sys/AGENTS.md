@@ -12,11 +12,10 @@ File and VFS syscalls (M2):
 - Shared helpers live in `src/sys/_fs.rs`: guest paths, `*at` resolution (`with_at` runs a `Vfs` call under a temporary `FsContext` whose `cwd` is `dirfd`; two-path calls use `Vfs::rename_at` / `Vfs::link_at`), byte-exact `struct stat` / `statx` / `statfs` encoders, iovecs, and arm64 syscall numbers missing from `rvisor-kernel-arch`.
 - Legacy x86-64 wrappers (`stat`, `mkdir`, `rename`, ...) call the `pub(crate) fn *_impl` in their `*at` sibling file.
 - `getdents64` `d_off` is `rvisor_kernel_fs::dir_cookie(name)`, a stable name hash; entries come back in cookie order so unlink-during-iteration (busybox `rm -r`) sees every survivor once.
-- Files without F3 `FileContent` (TmpFs/MemFs): `MAP_SHARED` is `ENODEV`; `MAP_PRIVATE` is a `MappingKind::FileSnapshot` copy that `madvise` never discards. Shared maps of a read-only fd carry `MappingFlags::NO_MAYWRITE`, so `mprotect(PROT_WRITE)` is `EACCES`.
+- `mmap` of a regular file maps its F3 `FileContent` (`Vfs::file_content_for_fd`). TmpFs/MemFs files keep bytes inline until their first `mmap` moves them into the VFS's content host, which must be the sandbox `MmManager` (`Vfs::with_content_host`); under plain `Vfs::with_tasks` they have none and `mmap` is `ENODEV`. Teardown calls `Vfs::release_file_contents` after the address spaces are gone and before the `MmManager` drops. Shared maps of a read-only fd carry `MappingFlags::NO_MAYWRITE`, so `mprotect(PROT_WRITE)` is `EACCES`.
 - Known gaps:
   - `RENAME_EXCHANGE` is `EINVAL` (the VFS has no exchange).
-  - `MAP_SHARED` of a file without `FileContent` (TmpFs/MemFs) is `ENODEV` until those files are `FileContent`-backed.
-  - `MADV_DONTNEED` on a private snapshot keeps the guest's private writes (Linux re-reads the file); ELF-load and private-extent pages are likewise left alone.
+  - `MADV_DONTNEED` leaves ELF-load and private-extent pages alone (Linux re-reads the file).
   - Directories list in hash-cookie order, not creation order; each `getdents64` call rebuilds and hashes the whole listing (O(n^2) over a large directory), and two names with the same 62-bit cookie could skip one across a buffer boundary.
   - `MADV_DONTFORK`/`MADV_DONTDUMP` only validate the range.
 
