@@ -18,6 +18,7 @@ pub mod ratelimit;
 pub mod shm_nic;
 pub mod switch;
 pub mod tunnel;
+pub mod uplink;
 
 pub use address::{
     AddressConfig, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP,
@@ -72,9 +73,9 @@ pub use shm_nic::{
     nic_frame_meta_from_header, nic_frame_to_meta,
 };
 pub use switch::{
-    CaptureEgressSink, EgressPacket, EgressSink, ImportedSandboxState, ManualClock, MonotonicClock,
-    MoveInSummary, MoveOutSummary, SandboxRegistration, Switch, SwitchConfig, SwitchError,
-    SwitchStats, SystemMonotonicClock,
+    CaptureEgressSink, EgressPacket, EgressReturn, EgressSink, EgressUplink, ImportedSandboxState,
+    ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, SandboxRegistration, Switch,
+    SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,
@@ -85,3 +86,4 @@ pub use tunnel::{
     decode_tunnel_datagram, encode_moved_frame, encode_tunnel_datagram,
     encode_unknown_sandbox_frame, is_supported_tunnel_version, negotiate_tunnel_version,
 };
+pub use uplink::{HostSocketUplink, HostUplinkConfig, HostUplinkStats};

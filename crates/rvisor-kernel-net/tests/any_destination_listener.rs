@@ -32,7 +32,9 @@ fn accepts_a_foreign_destination_and_reports_it_as_the_local_address() {
     assert_eq!(link.b.tcp_getsockname(conn).unwrap(), FOREIGN);
     assert_eq!(peer, link.a.tcp_getsockname(client).unwrap());
 
-    link.a.tcp_send(client, b"to the gateway", link.now_us).unwrap();
+    link.a
+        .tcp_send(client, b"to the gateway", link.now_us)
+        .unwrap();
     link.pump(16);
     let mut buf = [0u8; 64];
     let (n, _) = link.b.tcp_recv(conn, &mut buf, false, link.now_us).unwrap();

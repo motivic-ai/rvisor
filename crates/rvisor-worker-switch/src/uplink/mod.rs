@@ -1,0 +1,257 @@
+//! Internet egress without privileges: an [`EgressUplink`] that ends each sandbox flow in a
+//! userspace TCP stack and opens it again from an ordinary host socket.
+//!
+//! It holds per-flow state outside the sandbox, so a connection through it does not follow a
+//! sandbox that moves to another worker. The uplink that does is a raw L3 one at the edge,
+//! behind the same [`EgressUplink`] seam.
+
+mod admission;
+mod gateway;
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use mio::{Poll, Token, Waker};
+use rvisor_protocol::JobId;
+
+pub use admission::{Admission, Refusal, refused_range};
+
+use crate::nic::NicFrame;
+use crate::policy::IpCidr;
+use crate::switch::{EgressReturn, EgressUplink, Switch, SwitchError};
+
+const WAKER: Token = Token(0);
+
+/// Bytes of frames one sandbox may have waiting for the gateway thread.
+const INBOX_BYTES_PER_SANDBOX: usize = 4 << 20;
+
+/// Configuration of a [`HostSocketUplink`].
+#[derive(Clone, Debug)]
+pub struct HostUplinkConfig {
+    /// Destinations to admit although they are in a refused range (loopback, link-local,
+    /// private, carrier-grade NAT, multicast, reserved) or are one of the host's own
+    /// addresses. Empty by default: a sandbox reaches public unicast addresses only.
+    pub allow: Vec<IpCidr>,
+    /// `(dialled, connected)`: a flow a sandbox opens to `dialled` is opened to `connected`
+    /// instead, same port, without the range checks. For tests and for exposing one host
+    /// service; UDP needs an IPv4 `connected`.
+    pub redirects: Vec<(IpAddr, IpAddr)>,
+    /// TCP connections plus UDP sockets one sandbox may hold.
+    pub max_flows_per_sandbox: usize,
+    /// The same over all sandboxes; lowered to half the process's descriptor limit.
+    pub max_flows: usize,
+    /// How long a host connect, and then the sandbox's handshake, may take.
+    pub connect_timeout: Duration,
+    /// A UDP socket with no datagram either way for this long is closed.
+    pub udp_idle_timeout: Duration,
+}
+
+impl Default for HostUplinkConfig {
+    fn default() -> Self {
+        Self {
+            allow: Vec::new(),
+            redirects: Vec::new(),
+            max_flows_per_sandbox: 256,
+            max_flows: 4096,
+            connect_timeout: Duration::from_secs(30),
+            udp_idle_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Counters of a [`HostSocketUplink`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostUplinkStats {
+    pub tcp_opened: u64,
+    pub tcp_open: u64,
+    pub udp_opened: u64,
+    pub udp_open: u64,
+    /// Flows refused for their destination.
+    pub refused_destination: u64,
+    /// Flows refused for a flow cap or a failure to get a socket.
+    pub refused_capacity: u64,
+    /// Host connects that failed or timed out.
+    pub connect_failed: u64,
+    pub bytes_to_host: u64,
+    pub bytes_to_sandbox: u64,
+    /// Frames dropped because a sandbox's queue to the gateway thread was full.
+    pub inbox_drops: u64,
+    /// Frames that are not IPv4 TCP or UDP, or are fragments.
+    pub unsupported_frames: u64,
+    /// Sandboxes the gateway holds a stack for.
+    pub sandboxes: u64,
+    /// CPU time of the gateway thread, where the host reports it.
+    pub cpu_ns: Option<u64>,
+}
+
+#[derive(Default)]
+struct Counters {
+    tcp_opened: AtomicU64,
+    tcp_open: AtomicU64,
+    udp_opened: AtomicU64,
+    udp_open: AtomicU64,
+    refused_destination: AtomicU64,
+    refused_capacity: AtomicU64,
+    connect_failed: AtomicU64,
+    bytes_to_host: AtomicU64,
+    bytes_to_sandbox: AtomicU64,
+    inbox_drops: AtomicU64,
+    unsupported_frames: AtomicU64,
+    sandboxes: AtomicU64,
+    thread_id: AtomicU64,
+}
+
+enum Msg {
+    Frame(JobId, NicFrame),
+    Removed(JobId),
+}
+
+#[derive(Default)]
+struct Inbox {
+    msgs: VecDeque<Msg>,
+    queued_bytes: HashMap<JobId, usize>,
+}
+
+struct Shared {
+    inbox: Mutex<Inbox>,
+    waker: Waker,
+    stop: AtomicBool,
+    counters: Counters,
+}
+
+/// The unprivileged uplink: one gateway thread, one event loop, a TCP stack per sandbox that
+/// accepts whatever the sandbox dials, and a host socket per flow.
+pub struct HostSocketUplink {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HostSocketUplink {
+    /// Start the gateway and make it `switch`'s uplink. It runs until the switch is dropped.
+    pub fn attach(
+        switch: &Arc<Switch>,
+        config: HostUplinkConfig,
+    ) -> Result<Arc<Self>, SwitchError> {
+        let ret: Weak<dyn EgressReturn> = Arc::<Switch>::downgrade(switch);
+        let uplink = Self::spawn(config, ret)
+            .map_err(|_| SwitchError::InvalidConfig("cannot start the egress uplink thread"))?;
+        switch.set_egress_uplink(Arc::clone(&uplink) as Arc<dyn EgressUplink>)?;
+        Ok(uplink)
+    }
+
+    /// Start the gateway, returning what it produces for sandboxes through `ret`. The thread
+    /// ends when `ret` is gone or the uplink is dropped.
+    pub fn spawn(config: HostUplinkConfig, ret: Weak<dyn EgressReturn>) -> io::Result<Arc<Self>> {
+        let poll = Poll::new()?;
+        let shared = Arc::new(Shared {
+            inbox: Mutex::new(Inbox::default()),
+            waker: Waker::new(poll.registry(), WAKER)?,
+            stop: AtomicBool::new(false),
+            counters: Counters::default(),
+        });
+        let gateway = gateway::Gateway::new(config, Arc::clone(&shared), ret, poll);
+        let thread = std::thread::Builder::new()
+            .name("rvisor-uplink".to_owned())
+            .spawn(move || gateway.run())?;
+        Ok(Arc::new(Self {
+            shared,
+            thread: Mutex::new(Some(thread)),
+        }))
+    }
+
+    pub fn stats(&self) -> HostUplinkStats {
+        let c = &self.shared.counters;
+        let get = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        HostUplinkStats {
+            tcp_opened: get(&c.tcp_opened),
+            tcp_open: get(&c.tcp_open),
+            udp_opened: get(&c.udp_opened),
+            udp_open: get(&c.udp_open),
+            refused_destination: get(&c.refused_destination),
+            refused_capacity: get(&c.refused_capacity),
+            connect_failed: get(&c.connect_failed),
+            bytes_to_host: get(&c.bytes_to_host),
+            bytes_to_sandbox: get(&c.bytes_to_sandbox),
+            inbox_drops: get(&c.inbox_drops),
+            unsupported_frames: get(&c.unsupported_frames),
+            sandboxes: get(&c.sandboxes),
+            cpu_ns: thread_cpu_ns(get(&c.thread_id)),
+        }
+    }
+
+    fn post(&self, msg: Msg) {
+        let was_empty = {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            if let Msg::Frame(job_id, frame) = &msg {
+                let queued = inbox.queued_bytes.entry(*job_id).or_default();
+                if *queued + frame.payload.len() > INBOX_BYTES_PER_SANDBOX {
+                    self.shared
+                        .counters
+                        .inbox_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                *queued += frame.payload.len();
+            }
+            let was_empty = inbox.msgs.is_empty();
+            inbox.msgs.push_back(msg);
+            was_empty
+        };
+        if was_empty {
+            let _ = self.shared.waker.wake();
+        }
+    }
+}
+
+impl EgressUplink for HostSocketUplink {
+    fn send(&self, job_id: JobId, frame: NicFrame) {
+        self.post(Msg::Frame(job_id, frame));
+    }
+
+    fn sandbox_removed(&self, job_id: JobId) {
+        self.post(Msg::Removed(job_id));
+    }
+}
+
+impl Drop for HostSocketUplink {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        let _ = self.shared.waker.wake();
+        let thread = self.thread.lock().unwrap().take();
+        if let Some(thread) = thread
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// On-CPU nanoseconds of thread `tid` of this process, from Linux's `schedstat`.
+fn thread_cpu_ns(tid: u64) -> Option<u64> {
+    if tid == 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?;
+    stat.split_whitespace().next()?.parse().ok()
+}
+
+/// The calling thread's id as `/proc` names it.
+fn current_thread_id() -> u64 {
+    std::fs::read_link("/proc/thread-self")
+        .ok()
+        .and_then(|p| p.file_name()?.to_str()?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Half the process's soft limit on open descriptors, where the host reports it.
+fn descriptor_budget() -> Option<usize> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
+    let soft: usize = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(soft / 2)
+}
