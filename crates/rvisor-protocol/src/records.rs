@@ -4,7 +4,7 @@ use crate::ids::{
     Attempt, BlobTag, Digest, JobId, PlacementEpoch, PolicyId, RequestId, ShapeClassId, TenantId,
     WorkerId,
 };
-use crate::{RECORD_VERSION, WireError, is_supported_version};
+use crate::{RECORD_VERSION, WireError, is_supported_record_version};
 
 /// What a job is.
 ///
@@ -245,9 +245,10 @@ impl JobCreateRequest {
 
     /// Encode this record into a fixed 192-byte little-endian array.
     pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
-        if !is_supported_version(self.record_version) {
+        if !is_supported_record_version(self.record_version) {
             return Err(WireError::UnsupportedVersion(self.record_version));
         }
+        validate_create_blob_tag(self.blob_tag, &self.manifest_digest, &self.spec_digest)?;
         self.flags.validate()?;
         match self.flags.mode() {
             CreateMode::Create if !self.job_id.is_zero() => {
@@ -292,13 +293,18 @@ impl JobCreateRequest {
             });
         }
         let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
-        if !is_supported_version(record_version) {
+        if !is_supported_record_version(record_version) {
             return Err(WireError::UnsupportedVersion(record_version));
         }
+        let blob_tag = BlobTag(bytes[2]);
         let kind = JobKind::from_u8(bytes[3])?;
         if bytes[146..192].iter().any(|&b| b != 0) {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
         }
+
+        let manifest_digest: Digest = bytes[32..64].try_into().unwrap();
+        let spec_digest: Digest = bytes[64..96].try_into().unwrap();
+        validate_create_blob_tag(blob_tag, &manifest_digest, &spec_digest)?;
 
         let flags = CreateFlags(u32::from_le_bytes(bytes[112..116].try_into().unwrap()));
         flags.validate()?;
@@ -320,13 +326,13 @@ impl JobCreateRequest {
 
         Ok(Self {
             record_version,
-            blob_tag: BlobTag(bytes[2]),
+            blob_tag,
             kind,
             shape_class: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             tenant_id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             request_id: bytes[16..32].try_into().unwrap(),
-            manifest_digest: bytes[32..64].try_into().unwrap(),
-            spec_digest: bytes[64..96].try_into().unwrap(),
+            manifest_digest,
+            spec_digest,
             cpu_millis: u32::from_le_bytes(bytes[96..100].try_into().unwrap()),
             memory_mib: u32::from_le_bytes(bytes[100..104].try_into().unwrap()),
             deadline_unix_ms: u64::from_le_bytes(bytes[104..112].try_into().unwrap()),
@@ -336,6 +342,24 @@ impl JobCreateRequest {
             job_id,
         })
     }
+}
+
+fn validate_create_blob_tag(
+    blob_tag: BlobTag,
+    manifest_digest: &Digest,
+    spec_digest: &Digest,
+) -> Result<(), WireError> {
+    let has_digest = *manifest_digest != [0u8; 32] || *spec_digest != [0u8; 32];
+    if blob_tag.0 == 0 && !has_digest {
+        return Ok(());
+    }
+    blob_tag.algorithm()?;
+    if !blob_tag.is_index() {
+        return Err(WireError::InvalidField(
+            "create_record.blob_tag must have BlobClass::Index",
+        ));
+    }
+    Ok(())
 }
 
 /// Kind of a [`PlacementRecord`] committed to the shard log.
@@ -393,7 +417,7 @@ impl PlacementRecord {
     }
 
     pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
-        if !is_supported_version(self.record_version) {
+        if !is_supported_record_version(self.record_version) {
             return Err(WireError::UnsupportedVersion(self.record_version));
         }
         let mut buf = [0u8; Self::WIRE_LEN];
@@ -419,7 +443,7 @@ impl PlacementRecord {
             });
         }
         let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
-        if !is_supported_version(record_version) {
+        if !is_supported_record_version(record_version) {
             return Err(WireError::UnsupportedVersion(record_version));
         }
         if bytes[5..8].iter().any(|&b| b != 0) || bytes[52..64].iter().any(|&b| b != 0) {
@@ -489,7 +513,7 @@ impl ExitRecord {
     pub const WIRE_LEN: usize = 64;
 
     pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
-        if !is_supported_version(self.record_version) {
+        if !is_supported_record_version(self.record_version) {
             return Err(WireError::UnsupportedVersion(self.record_version));
         }
         let mut buf = [0u8; Self::WIRE_LEN];
@@ -515,7 +539,7 @@ impl ExitRecord {
             });
         }
         let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
-        if !is_supported_version(record_version) {
+        if !is_supported_record_version(record_version) {
             return Err(WireError::UnsupportedVersion(record_version));
         }
         if bytes[5..8].iter().any(|&b| b != 0) || bytes[48..64].iter().any(|&b| b != 0) {
