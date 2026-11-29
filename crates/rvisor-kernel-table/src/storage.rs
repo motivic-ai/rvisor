@@ -17,6 +17,7 @@
 //!   invoked ONLY after quiescence confirms no online reader retains the old
 //!   pointer.
 
+use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -24,6 +25,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use rvisor_kernel_core::{HostError, HostRegion, host};
+
+use crate::plain::{AtomicRow, Plain, is_atomic_zero_fill_init, is_plain_zero_fill_init};
 
 /// RAII guard that releases a newly allocated/mapped [`HostRegion`] if dropped
 /// before being explicitly disarmed (prevents leaks on assertion failure,
@@ -262,8 +265,8 @@ impl<T> ChunkedArray<T> {
     /// running `init_slot(slot_ptr, slot_in_chunk)` for every slot BEFORE
     /// publishing the chunk pointer.
     ///
-    /// Note: `init_slot` runs unconditionally on all slots so a chunk backed by
-    /// recycled/base-image memory can never expose stale bytes.
+    /// `init_slot` runs on every slot whatever the host returned. Only
+    /// [`Self::ensure_zeroed_chunk`] relies on a zero-filled host region.
     pub(crate) fn ensure_chunk_with(
         &self,
         chunk_idx: usize,
@@ -278,7 +281,9 @@ impl<T> ChunkedArray<T> {
     ///
     /// # Safety
     /// The all-zero bit pattern must be a valid `T` equal to the slot's initial
-    /// value (true for `Plain::zeroed`, `AtomicRow::new_zeroed` and `RowLock`).
+    /// value. The docs of `Plain::zeroed` / `AtomicRow::new_zeroed` do not
+    /// establish that (both traits are safe to implement): row types come here
+    /// only through `ensure_atomic_chunk` / `ensure_plain_chunk`.
     pub(crate) unsafe fn ensure_zeroed_chunk(&self, chunk_idx: usize) -> Result<*mut T, HostError> {
         if host().alloc_region_zero_filled() {
             return self.ensure_chunk_impl(chunk_idx, None);
@@ -823,6 +828,38 @@ impl<T> ChunkedArray<T> {
     }
 }
 
+impl<A: AtomicRow> ChunkedArray<A> {
+    /// Allocate chunk `chunk_idx` if absent with every slot `A::new_zeroed()`.
+    pub(crate) fn ensure_atomic_chunk(&self, chunk_idx: usize) -> Result<*mut A, HostError> {
+        if is_atomic_zero_fill_init::<A>() {
+            // SAFETY: the crate certifies all-zero bytes as `A::new_zeroed()`.
+            return unsafe { self.ensure_zeroed_chunk(chunk_idx) };
+        }
+        self.ensure_chunk_with(chunk_idx, |slot_ptr, _| {
+            // SAFETY: fresh unshared region slot.
+            unsafe { ptr::write(slot_ptr, A::new_zeroed()) }
+        })
+    }
+}
+
+impl<T: Plain> ChunkedArray<UnsafeCell<T>> {
+    /// Allocate chunk `chunk_idx` if absent with every slot `T::zeroed()`.
+    pub(crate) fn ensure_plain_chunk(
+        &self,
+        chunk_idx: usize,
+    ) -> Result<*mut UnsafeCell<T>, HostError> {
+        if is_plain_zero_fill_init::<T>() {
+            // SAFETY: the crate certifies all-zero bytes as `T::zeroed()`, and
+            // `UnsafeCell<T>` has the layout of `T`.
+            return unsafe { self.ensure_zeroed_chunk(chunk_idx) };
+        }
+        self.ensure_chunk_with(chunk_idx, |slot_ptr, _| {
+            // SAFETY: fresh unshared region slot.
+            unsafe { ptr::write(slot_ptr, UnsafeCell::new(T::zeroed())) }
+        })
+    }
+}
+
 impl<T> Drop for ChunkedArray<T> {
     fn drop(&mut self) {
         // Skip host calls only if no Host was ever installed (defensive);
@@ -882,8 +919,8 @@ impl<A: crate::plain::AtomicRow> SparseRadixArray<A> {
     #[inline]
     pub fn get(&self, index: u32) -> Option<&A> {
         let ptr = self.inner.slot_ptr(index)?;
-        // SAFETY: Every slot in a published chunk was initialized via
-        // `A::new_zeroed()` before Release publication, and chunks remain valid
+        // SAFETY: Every slot in a published chunk held a valid `A`
+        // (`ensure_atomic_chunk`) before Release publication, and chunks remain valid
         // until `SparseRadixArray::drop` (or post-quiescence detach).
         Some(unsafe { &*ptr })
     }
@@ -894,8 +931,7 @@ impl<A: crate::plain::AtomicRow> SparseRadixArray<A> {
         let idx = index as usize;
         let chunk_idx = idx >> self.inner.chunk_shift;
         let offset = idx & self.inner.chunk_mask;
-        // SAFETY: `AtomicRow::new_zeroed` is the all-zero bit pattern.
-        let base = unsafe { self.inner.ensure_zeroed_chunk(chunk_idx)? };
+        let base = self.inner.ensure_atomic_chunk(chunk_idx)?;
         // SAFETY: `offset < chunk_len` and chunk is initialized and published.
         Ok(unsafe { &*base.add(offset) })
     }

@@ -1,10 +1,12 @@
 //! Chunks published without slot writes on a host whose `alloc_region` is
 //! zero-filled (`Host::alloc_region_zero_filled`): every column reads as its
 //! zero value, and a released-then-reused chunk still honours its raised
-//! generation floor.
+//! generation floor. Row types the crate does not certify as all-zero are
+//! still written slot by slot.
 
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -12,7 +14,8 @@ use std::time::Instant;
 use rvisor_kernel_core::kind::Dentry;
 use rvisor_kernel_core::{Host, HostError, HostRegion, LockLevel, RegionId, init_host};
 use rvisor_kernel_table::{
-    ChunkState, Plain, QuiescenceDomain, Table, TableConfig, TableSet, define_plain,
+    AtomicRow, ChunkState, Plain, QuiescenceDomain, SparseRadixArray, Table, TableConfig, TableSet,
+    define_plain, parse_base_layout,
 };
 
 struct ZeroHost {
@@ -194,4 +197,120 @@ fn zero_filled_chunks_read_zero_and_reused_chunks_keep_generation_floor() {
     }
     let g = lock.read(&table, h).unwrap();
     assert_eq!(*g.read(&guarded), Meta::zeroed());
+}
+
+static TAG_INITS: AtomicUsize = AtomicUsize::new(0);
+static CELL_INITS: AtomicUsize = AtomicUsize::new(0);
+
+/// All-zero bytes are not a `Tag`. The impl claims direct mapping; it cannot
+/// hold the crate's seal, so nothing may believe it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Tag(NonZeroU32);
+
+impl Plain for Tag {
+    const DIRECT_MAP_COMPATIBLE: bool = true;
+
+    fn zeroed() -> Self {
+        TAG_INITS.fetch_add(1, Ordering::Relaxed);
+        Tag(NonZeroU32::MIN)
+    }
+
+    fn write_plain(&self, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.0.get().to_le_bytes());
+    }
+
+    fn read_plain(src: &[u8]) -> Self {
+        let raw = u32::from_le_bytes(src.try_into().unwrap());
+        Tag(NonZeroU32::new(raw).unwrap_or(NonZeroU32::MIN))
+    }
+}
+
+struct Cell {
+    tag: NonZeroU32,
+    value: AtomicU32,
+}
+
+impl AtomicRow for Cell {
+    const PLAIN_SIZE: usize = 4;
+    const DIRECT_MAP_COMPATIBLE: bool = true;
+
+    fn new_zeroed() -> Self {
+        CELL_INITS.fetch_add(1, Ordering::Relaxed);
+        Cell {
+            tag: NonZeroU32::MIN,
+            value: AtomicU32::new(7),
+        }
+    }
+
+    fn reset_atomic(&self) {
+        self.value.store(7, Ordering::Relaxed);
+    }
+
+    fn snapshot_bytes(&self, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.value.load(Ordering::Acquire).to_le_bytes());
+    }
+
+    fn restore_bytes(&self, src: &[u8]) {
+        self.value.store(
+            u32::from_le_bytes(src.try_into().unwrap()),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[test]
+fn rows_the_crate_does_not_certify_are_written_slot_by_slot() {
+    const SLOTS: usize = 16;
+    let _host = host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let set = TableSet::new(Arc::clone(&domain));
+    let table: Table<Dentry> = set.create_table(TableConfig {
+        chunk_shift: 4,
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    });
+    let frozen = table.add_named_frozen_column::<Tag>("tag").unwrap();
+    let cells = table.add_named_atomic_column::<Cell>("cell").unwrap();
+
+    let h = table.alloc(&thread).unwrap();
+    assert!(TAG_INITS.load(Ordering::Relaxed) >= SLOTS);
+    assert!(CELL_INITS.load(Ordering::Relaxed) >= SLOTS);
+    {
+        let pin = thread.pin();
+        assert_eq!(*frozen.get(&pin, &table, h).unwrap(), Tag(NonZeroU32::MIN));
+        for index in 0..SLOTS as u32 {
+            let cell = cells.get_pinned_by_index(&pin, index).unwrap();
+            assert_eq!(cell.tag, NonZeroU32::MIN);
+            assert_eq!(cell.value.load(Ordering::Acquire), 7);
+        }
+    }
+
+    table.flush_for_snapshot(&mut thread);
+    let image = table.dump_full().unwrap();
+    let layout = parse_base_layout(&image).unwrap();
+    let (offset, len) = layout.placement(0).unwrap().column_offsets[1];
+    let dumped = &image[offset as usize..][..len as usize];
+    let stride = core::mem::size_of::<Cell>();
+    assert!(
+        dumped[..SLOTS * stride]
+            .chunks(stride)
+            .all(|slot| slot[..4] == 7u32.to_le_bytes())
+    );
+
+    let sparse = SparseRadixArray::<Cell>::new(4);
+    let before = CELL_INITS.load(Ordering::Relaxed);
+    assert_eq!(
+        sparse
+            .get_or_alloc(5)
+            .unwrap()
+            .value
+            .load(Ordering::Acquire),
+        7
+    );
+    assert!(CELL_INITS.load(Ordering::Relaxed) >= before + SLOTS);
+    let neighbour = sparse.get(6).unwrap();
+    assert_eq!(neighbour.tag, NonZeroU32::MIN);
+    assert_eq!(neighbour.value.load(Ordering::Acquire), 7);
 }

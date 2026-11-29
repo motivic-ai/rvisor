@@ -10,6 +10,7 @@
 //! (`size_of::<Self>() == sum(size_of::<Field>())`), guaranteeing that
 //! identical logical rows serialize to identical bytes and identical digests.
 
+use core::any::TypeId;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{
     AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
@@ -108,6 +109,27 @@ pub(crate) const fn is_atomic_direct_map_compatible<A: AtomicRow>() -> bool {
         && core::mem::size_of::<A>() >= A::PLAIN_SIZE
 }
 
+/// Whether a zero-filled host region is already a chunk of `T::zeroed()`, so it
+/// may be published without writing its slots. True only for types the crate
+/// certifies for direct mapping: every bit pattern is a valid `T`, and their
+/// `zeroed()` (integers, `Handle::INVALID`, and structs of those) is all-zero.
+#[inline]
+pub(crate) const fn is_plain_zero_fill_init<T: Plain>() -> bool {
+    is_plain_direct_map_compatible::<T>()
+}
+
+/// Whether a zero-filled host region is already a chunk of `A::new_zeroed()`.
+/// True for the direct-map certified types, plus [`crate::SeqLock`] and
+/// [`crate::OwnershipWord`]: one zero-initialised `AtomicU32` each, kept out of
+/// direct mapping only because their restore sanitises non-zero values.
+#[inline]
+pub(crate) fn is_atomic_zero_fill_init<A: AtomicRow>() -> bool {
+    let a = TypeId::of::<A>();
+    is_atomic_direct_map_compatible::<A>()
+        || a == TypeId::of::<crate::SeqLock>()
+        || a == TypeId::of::<crate::OwnershipWord>()
+}
+
 /// Plain, position-independent, zero-padding column row payload.
 ///
 /// Implementors must contain no heap pointers, references, or uninitialized
@@ -133,9 +155,13 @@ pub trait Plain: Copy + Send + Sync + 'static {
     #[doc(hidden)]
     const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::DISABLED;
 
-    /// Deterministic all-zero instance. Its in-memory representation MUST be the
-    /// all-zero bit pattern: fresh column chunks are zero-filled host memory that
-    /// is published without writing each slot.
+    /// Deterministic all-zero instance: the value of every slot of a fresh
+    /// chunk, and of a row when it is allocated.
+    ///
+    /// A fresh chunk of a type the crate certifies for direct mapping (the
+    /// built-in impls and [`define_plain!`] structs of them) is zero-filled host
+    /// memory published without writing each slot. For any other impl every
+    /// slot is written with `zeroed()`, whose bytes need not be zero.
     fn zeroed() -> Self;
 
     /// Serialize `self` into `dst` (`dst.len() == Self::PLAIN_SIZE`) with
@@ -176,9 +202,14 @@ pub trait AtomicRow: Sized + Send + Sync + 'static {
     #[doc(hidden)]
     const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::DISABLED;
 
-    /// Create a freshly zero-initialized atomic row value. Its in-memory
-    /// representation MUST be the all-zero bit pattern: fresh column chunks are
-    /// zero-filled host memory that is published without writing each slot.
+    /// Create a freshly zero-initialized atomic row value: the value of every
+    /// slot of a fresh chunk.
+    ///
+    /// A fresh chunk of a type the crate certifies (the built-in impls and
+    /// [`define_atomic_row!`] structs of direct-map certified fields) is
+    /// zero-filled host memory published without writing each slot. For any
+    /// other impl every slot is written with `new_zeroed()`, whose bytes need
+    /// not be zero.
     fn new_zeroed() -> Self;
 
     /// Reset every atomic field to zero using atomic stores through `&self`
