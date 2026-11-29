@@ -107,6 +107,7 @@ it, carves it into pieces as it sees fit, and may start further agents for those
 | network | `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` |
 | gpu | `rvisor-warden-gpu`, `rvisor-warden-gpuio` |
 | devex | `rvisor` (CLI), `rvisor-sdk`, the Python SDK, `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, CI, `docker` |
+| data | `rvisor-lease`, `rvisor-infra-data`, `rvisor-worker-data`, `rvisor-warden-data` |
 
 How swaths work together:
 

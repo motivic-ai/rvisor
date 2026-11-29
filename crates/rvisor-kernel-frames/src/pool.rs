@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use rvisor_kernel_core::{BackingId, DirtyFrames, ExtentRun, HostRegion, RegionId, host, try_host};
+use rvisor_kernel_core::{DirtyFrames, ExtentRun, HostRegion, RegionId, host, try_host};
 
 use crate::dirty::{DirtyPage, DirtyPageSet};
 use crate::error::{FrameError, GuestAccessError};
@@ -111,13 +111,13 @@ pub struct PoolStats {
     /// Total live (refcount >= 1) 4 KiB frames across all extents.
     pub live_frames: usize,
     /// Total unreferenced 4 KiB frames held in live anonymous backing regions
-    /// and immediately available for reuse without a new `Host::alloc_region` call.
+    /// and immediately available for reuse without a new `Host::alloc_backing` call.
     pub reclaimed_free_frames: usize,
     /// Number of active extents with at least one referenced page.
     pub live_extents: usize,
     /// Number of active [`HostRegion`] backings currently held from `Host`.
     pub live_regions: usize,
-    /// Cumulative `Host::alloc_region` calls issued by this pool.
+    /// Cumulative `Host::alloc_backing` calls issued by this pool.
     pub host_allocs: u64,
     /// Cumulative `Host::map_readonly_private` calls issued by this pool.
     pub host_readonly_maps: u64,
@@ -135,7 +135,7 @@ struct BackingRegion {
     /// Total currently live (referenced) 4 KiB pages across all extents backed by this region.
     live_pages: u32,
     /// Whether freed subranges in this region may be zeroed and recycled for
-    /// future anonymous allocations (`true` for `alloc_region`, `false` for `map_readonly_private`).
+    /// future anonymous allocations (`true` for `alloc_backing`, `false` for `map_readonly_private`).
     reusable: bool,
     /// Sorted, disjoint, coalesced free subranges within `[0, total_pages)` (empty if `!reusable`).
     free_ranges: Vec<PageRange>,
@@ -161,8 +161,8 @@ impl BackingRegion {
     }
 
     #[inline]
-    fn backing_id(&self) -> BackingId {
-        BackingId(self.host_region.id.0)
+    fn region_id(&self) -> RegionId {
+        self.host_region.id
     }
 
     /// Returns a raw pointer to `region_byte_offset` inside this backing region.
@@ -239,7 +239,7 @@ impl BackingRegion {
         if !self.has_dirty.swap(false, Ordering::SeqCst) {
             return;
         }
-        let backing = self.backing_id();
+        let region_id = self.region_id();
         for (word_idx, slot) in self.dirty_bits.iter().enumerate() {
             let mut bits = slot.swap(0, Ordering::SeqCst);
             let base_page = (word_idx as u32) * 64;
@@ -247,7 +247,7 @@ impl BackingRegion {
                 let tz = bits.trailing_zeros();
                 let page = base_page + tz;
                 if page < self.total_pages {
-                    out.insert(DirtyPage::new(backing, page));
+                    out.insert(DirtyPage::new(region_id, page));
                 }
                 bits &= bits - 1;
             }
@@ -478,8 +478,8 @@ impl ExtentPool {
     /// Allocates a zero-initialized anonymous extent of `page_count` 4 KiB pages.
     ///
     /// Reuses a reclaimed free subrange from a live anonymous region if one fits
-    /// (zeroing its bytes before returning); otherwise allocates a fresh backing
-    /// region via `rvisor_kernel_core::host().alloc_region(...)`.
+    /// (zeroing its bytes before returning); otherwise allocates a fresh shareable
+    /// backing region via `rvisor_kernel_core::host().alloc_backing(...)`.
     pub fn alloc_extent(&self, page_count: u32) -> Result<ExtentSlice, FrameError> {
         let byte_len = checked_page_bytes(page_count)?;
 
@@ -515,8 +515,8 @@ impl ExtentPool {
             return Ok(ExtentSlice::new(extent, 0, page_count));
         }
 
-        // Slow path: allocate a fresh zero-initialized region from Host with NO lock held.
-        let host_region = host().alloc_region(byte_len)?;
+        // Slow path: allocate a fresh zero-initialized shareable backing region from Host with NO lock held.
+        let host_region = host().alloc_backing(byte_len)?;
         if let Err(err) = validate_host_region(host_region, byte_len) {
             let _ = host().release_region(host_region.id);
             return Err(err);
@@ -601,7 +601,7 @@ impl ExtentPool {
             .ok_or(FrameError::NotResident)?;
         let abs_page = (entry.region_base_page as u64) + (slice.start_page as u64);
         Ok(ExtentRun {
-            backing: region.backing_id(),
+            region: region.region_id(),
             offset: abs_page * (PAGE_SIZE as u64),
             len: (slice.page_count as u64) * (PAGE_SIZE as u64),
         })
@@ -729,7 +729,7 @@ impl ExtentPool {
             .map_or(0, |entry| entry.refs.live_pages())
     }
 
-    /// Resolves `(extent, rel_page)` to its canonical [`DirtyPage`] identity `(BackingId, region_page)`.
+    /// Resolves `(extent, rel_page)` to its canonical [`DirtyPage`] identity `(RegionId, region_page)`.
     pub fn dirty_page_for(&self, extent: ExtentId, rel_page: u32) -> Result<DirtyPage, FrameError> {
         let state = self.state.read().expect("ExtentPool lock poisoned");
         let entry = state.extents.get(&extent).ok_or(FrameError::NotResident)?;
@@ -741,7 +741,7 @@ impl ExtentPool {
             .get(&entry.region_id)
             .ok_or(FrameError::NotResident)?;
         Ok(DirtyPage::new(
-            region.backing_id(),
+            region.region_id(),
             entry.region_base_page + rel_page,
         ))
     }
@@ -785,17 +785,10 @@ impl ExtentPool {
 
     /// Drains the software dirty set and merges a platform-native [`DirtyFrames`] log
     /// (e.g., from `Platform::take_dirty`) in one pass.
-    pub fn drain_dirty_with_platform<F>(
-        &self,
-        platform_dirty: Option<&DirtyFrames>,
-        resolve: F,
-    ) -> DirtyPageSet
-    where
-        F: FnMut(u64) -> Option<DirtyPage>,
-    {
+    pub fn drain_dirty_with_platform(&self, platform_dirty: Option<&DirtyFrames>) -> DirtyPageSet {
         let mut set = self.drain_dirty();
         if let Some(frames) = platform_dirty {
-            set.merge_platform_frames(frames, resolve);
+            set.merge_platform_frames(frames);
         }
         set
     }
