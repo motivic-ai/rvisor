@@ -16,8 +16,9 @@
 //! - `vdso_clock fork <n>` / `vdso_clock thread <n>`: a forked child or a second
 //!   thread does the `libc <n>` run (its `ok` line), around which the parent prints
 //!   `parent before_ns=<ns> after_ns=<ns>` from its own musl reads (exit 0).
-//! - `vdso_clock nap <ms>`: prints `ready`, spins on its clock for 500 ms, sleeps `ms`
-//!   milliseconds with `nanosleep`, then prints `ok slept_ns=<ns>` as its clock saw it.
+//! - `vdso_clock nap <ms>`: prints `ready`, spins on its clock for 500 ms, waits `ms`
+//!   milliseconds each in `nanosleep`, an empty `poll` and an empty `epoll_wait`, then
+//!   prints `ok slept_ns=<ns> poll_ns=<ns> epoll_ns=<ns>` as its clock saw them.
 
 #![no_main]
 
@@ -42,6 +43,9 @@ unsafe extern "C" {
     fn syscall(nr: c_long, ...) -> c_long;
     fn getauxval(kind: u64) -> u64;
     fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> c_int;
+    fn poll(fds: *mut c_void, nfds: u64, timeout: c_int) -> c_int;
+    fn epoll_create1(flags: c_int) -> c_int;
+    fn epoll_wait(ep: c_int, events: *mut c_void, max: c_int, timeout: c_int) -> c_int;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn fork() -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
@@ -203,10 +207,19 @@ fn nap(ms: u64) -> c_int {
         sec: (ms / 1000) as i64,
         nsec: (ms % 1000 * 1_000_000) as i64,
     };
-    let start = libc_now();
+    let ep = unsafe { epoll_create1(0) };
+    let mut ev = [0u8; 16];
+    let t0 = libc_now();
     unsafe { nanosleep(&req, std::ptr::null_mut()) };
-    let slept = libc_now() - start;
-    emit(format_args!("ok slept_ns={slept}\n"));
+    let t1 = libc_now();
+    unsafe { poll(std::ptr::null_mut(), 0, ms as c_int) };
+    let t2 = libc_now();
+    unsafe { epoll_wait(ep, ev.as_mut_ptr().cast(), 1, ms as c_int) };
+    let t3 = libc_now();
+    let (slept, polled, epolled) = (t1 - t0, t2 - t1, t3 - t2);
+    emit(format_args!(
+        "ok slept_ns={slept} poll_ns={polled} epoll_ns={epolled}\n"
+    ));
     0
 }
 

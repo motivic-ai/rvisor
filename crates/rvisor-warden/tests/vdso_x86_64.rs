@@ -218,35 +218,42 @@ fn vdso_x86_64_clock_stays_fast_and_monotonic_across_snapshot_restore_and_clone(
     }
 }
 
-/// Wait for a `nap` guest to finish and return how long its `nanosleep` took on its clock.
-fn finish_nap(guard: &ConsoleGuard, backend: PlatformBackend, mut sb: RunningSandbox) -> u64 {
+/// Wait for a `nap` guest to finish and assert that each of its 100 ms waits took
+/// 100 ms on its clock: a deadline on the raw host clock instead of the rebased one
+/// runs 1.5 s long, or expires at once.
+fn finish_nap(guard: &ConsoleGuard, backend: PlatformBackend, name: &str, mut sb: RunningSandbox) {
     let comp = sb.recv_completion_timeout(WAIT).expect("guest exits");
     let out = guard.console.text();
     assert_eq!(
         comp.result,
         Ok(TaskExit::GroupExited(0)),
-        "{backend:?}: {out:?}"
+        "{backend:?} {name}: {out:?}"
     );
     let line = out
         .lines()
         .find(|l| l.starts_with("ok "))
-        .unwrap_or_else(|| panic!("{backend:?}: no result line: {out:?}"));
-    field(line, "slept_ns")
+        .unwrap_or_else(|| panic!("{backend:?} {name}: no result line: {out:?}"));
+    for wait in ["slept_ns", "poll_ns", "epoll_ns"] {
+        let ns = field(line, wait);
+        assert!(
+            (100_000_000..1_100_000_000).contains(&ns),
+            "{backend:?} {name}: {wait}={ns} for a 100 ms wait: {line}"
+        );
+    }
 }
 
 #[test]
 fn vdso_x86_64_relative_sleep_after_restore_and_clone_excludes_the_time_spent_dead() {
     let guard = ConsoleGuard::install();
     let elf = vdso_clock_elf();
-    // A deadline on the raw host clock instead of the rebased one sleeps 1.5 s longer.
-    let in_bounds = |ns: u64| (100_000_000..1_100_000_000).contains(&ns);
     for backend in backends() {
         let dir = TempDir::new("rvisor-vdso-x86-nap");
         let store: Arc<dyn BlobStore> =
             Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("blob store"));
 
         guard.console.clear();
-        // The guest spins for 500 ms of guest time, then calls nanosleep(100 ms).
+        // The guest spins for 500 ms of guest time, then waits 100 ms in nanosleep,
+        // poll and epoll_wait.
         let mut orig = RunningSandbox::launch_on_backend(backend, boot(&elf, &["nap", "100"]))
             .expect("launch");
         wait_ready(&guard, backend, &mut orig);
@@ -257,8 +264,7 @@ fn vdso_x86_64_relative_sleep_after_restore_and_clone_excludes_the_time_spent_de
                 CaptureOptions::durable_full(JobId::new(8, 3), HostArch::X86_64),
             )
             .expect("snapshot");
-        let slept = finish_nap(&guard, backend, orig);
-        assert!(in_bounds(slept), "{backend:?}: source slept {slept} ns");
+        finish_nap(&guard, backend, "source", orig);
 
         thread::sleep(Duration::from_millis(1500));
         for (name, opts) in [
@@ -272,11 +278,7 @@ fn vdso_x86_64_relative_sleep_after_restore_and_clone_excludes_the_time_spent_de
             let (restored, _) =
                 RunningSandbox::restore_on_backend(backend, &store, &snap.manifest_id, opts)
                     .expect("restore");
-            let slept = finish_nap(&guard, backend, restored);
-            assert!(
-                in_bounds(slept),
-                "{backend:?} {name}: nanosleep(100 ms) took {slept} ns"
-            );
+            finish_nap(&guard, backend, name, restored);
         }
     }
 }

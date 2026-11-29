@@ -129,7 +129,8 @@ fn vdso_clock_stays_monotonic_across_snapshot_restore_and_clone() {
     }
 }
 
-/// Wait for a `nap` guest to finish and return how long its `nanosleep` took on its clock.
+/// Wait for a `nap` guest to finish, assert its 100 ms `ppoll` and `epoll_pwait` took
+/// 100 ms on its clock, and return how long its `nanosleep` took.
 fn finish_nap(guard: &ConsoleGuard, mut sb: RunningSandbox) -> u64 {
     let comp = sb.recv_completion_timeout(WAIT).expect("guest exits");
     let out = guard.console.text();
@@ -138,6 +139,13 @@ fn finish_nap(guard: &ConsoleGuard, mut sb: RunningSandbox) -> u64 {
         .lines()
         .find(|l| l.starts_with("ok "))
         .unwrap_or_else(|| panic!("no result line: {out:?}"));
+    for wait in ["poll_ns", "epoll_ns"] {
+        let ns = field(line, wait);
+        assert!(
+            (100_000_000..1_100_000_000).contains(&ns),
+            "{wait}={ns} for a 100 ms wait: {line}"
+        );
+    }
     field(line, "slept_ns")
 }
 
