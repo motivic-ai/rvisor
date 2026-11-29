@@ -16,8 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm,
-    PlacementEpoch, SandboxId, WardenControlMessage, WardenStartColdBoot, WardenTerminate,
+    Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm, JobId,
+    PlacementEpoch, WardenControlMessage, WardenStartColdBoot, WardenTerminate,
 };
 
 struct TempDir(PathBuf);
@@ -149,7 +149,7 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str) {
 
     let mut conn = connect_with_retry(&sock_path, Duration::from_secs(2));
     let start = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
-        sandbox_id: SandboxId::new(1, 1),
+        job_id: JobId::new(1, 1),
         worker_id: 1,
         attempt: Attempt(1),
         epoch: PlacementEpoch(1),

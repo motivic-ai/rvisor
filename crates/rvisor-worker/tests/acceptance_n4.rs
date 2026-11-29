@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
-    FrameHeader, HashAlgorithm, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, RefusalReason,
-    SandboxId, SandboxLimits, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, WorkerMessage,
+    FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm,
+    PlacementEpoch, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -103,7 +103,7 @@ fn read_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
 fn sample_spawn_item(request_id: [u8; 16], seq: u64, attempt: u32) -> SpawnItem {
     SpawnItem {
         request_id,
-        sandbox_id: SandboxId::new(1, seq),
+        job_id: JobId::new(1, seq),
         attempt: Attempt(attempt),
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot {
@@ -118,7 +118,7 @@ fn sample_spawn_item(request_id: [u8; 16], seq: u64, attempt: u32) -> SpawnItem 
         },
         mode: SpawnMode::Clone,
         spec_digest: [0xAA; 32],
-        limits: SandboxLimits {
+        limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
         },
