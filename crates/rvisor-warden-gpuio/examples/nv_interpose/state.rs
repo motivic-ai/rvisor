@@ -21,7 +21,8 @@ use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion};
 use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
 use rvisor_warden_gpu::inventory::{NvidiaGpu, host_gpu_inventory};
 use rvisor_warden_gpu::nvidia::{
-    DeniedCall, GpuUuid, HostGpuConfig, IoctlCaller, NV_MAX_DEVICES, NV0000_CTRL_GPU_INVALID_ID, NvidiaProxy,
+    DeniedCall, GpuUuid, HostGpuConfig, IoctlCaller, NV_MAX_DEVICES, NV0000_CTRL_GPU_INVALID_ID,
+    NvidiaProxy,
 };
 use rvisor_warden_gpu::passthrough::{
     BrokerTransport, CapabilityMask, GuestFd, GuestMemory, PassthroughError, VirtualDeviceKind,
