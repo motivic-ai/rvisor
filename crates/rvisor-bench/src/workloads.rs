@@ -6,6 +6,8 @@
 //! - rvisor: `rvisor-warden --rootfs <root> --run <argv0> -- <argv1..>`
 //!
 //! The `tty` row runs the command on a pty from `script(1)` and stops the clock at the first prompt.
+//! `busybox sh -c true` runs on both roots: the difference is the cost of the root's size, which for
+//! rvisor is `--rootfs` copying the directory into memory at start.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -45,11 +47,23 @@ struct Workload {
     tty: bool,
 }
 
-const WORKLOADS: [Workload; 5] = [
+const WORKLOADS: [Workload; 7] = [
+    Workload {
+        name: "bash -lc true (Ubuntu root)",
+        root: Root::Ubuntu,
+        argv: &["/bin/bash", "-lc", "true"],
+        tty: false,
+    },
     Workload {
         name: "busybox sh -c true",
         root: Root::Busybox,
-        argv: &["/bin/sh", "-c", "true"],
+        argv: &["/bin/busybox", "sh", "-c", "true"],
+        tty: false,
+    },
+    Workload {
+        name: "busybox sh -c true (Ubuntu root)",
+        root: Root::Ubuntu,
+        argv: &["/bin/busybox", "sh", "-c", "true"],
         tty: false,
     },
     Workload {
@@ -91,7 +105,8 @@ pub struct WorkloadBenchConfig {
     pub iters: usize,
     /// Static `busybox` copied into a fresh root for the busybox rows.
     pub busybox: PathBuf,
-    /// Ubuntu root directory (`cargo xtask fixtures --ubuntu`), copied once per run.
+    /// Ubuntu root directory (`cargo xtask fixtures --ubuntu`), copied once per run, with `busybox`
+    /// added as `/usr/bin/busybox`.
     pub ubuntu_rootfs: Option<PathBuf>,
     pub runsc_bin: Option<PathBuf>,
     pub runsc_platform: String,
@@ -222,6 +237,8 @@ pub fn run_workloads(cfg: &WorkloadBenchConfig) -> Result<WorkloadReport, String
         Some(src) if src.is_dir() => {
             let dst = tmp.0.join("ubuntu-root");
             copy_tree(src, &dst)?;
+            fs::copy(&cfg.busybox, dst.join("usr/bin/busybox"))
+                .map_err(|e| format!("failed to add busybox to the Ubuntu root: {e}"))?;
             Ok(dst)
         }
         Some(src) => Err(format!(
@@ -521,7 +538,7 @@ mod tests {
     #[test]
     fn bundle_carries_argv_env_root_and_terminal() {
         let tmp = TempDir::new().unwrap();
-        let w = &WORKLOADS[4];
+        let w = &WORKLOADS[6];
         write_bundle(&tmp.0.join("b"), Path::new("/r\"oot"), w).unwrap();
         let config = fs::read_to_string(tmp.0.join("b/config.json")).unwrap();
         assert!(config.contains("\"terminal\":true"));
@@ -543,7 +560,7 @@ mod tests {
             ..WorkloadBenchConfig::default()
         };
         let report = run_workloads(&cfg).unwrap();
-        let ubuntu = &report.rows[3].cells;
+        let ubuntu = &report.rows[0].cells;
         assert!(
             matches!(&ubuntu[0], MetricCell::Empty { reason } if reason.contains("fixtures --ubuntu"))
         );
