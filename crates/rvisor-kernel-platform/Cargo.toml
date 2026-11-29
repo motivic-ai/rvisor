@@ -38,3 +38,7 @@ harness = false
 [[bench]]
 name = "systrap_mt"
 harness = false
+
+[[bench]]
+name = "fork_cost"
+harness = false
