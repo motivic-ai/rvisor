@@ -520,9 +520,10 @@ pub fn run_guest(
     let mut hooks = CountHooks::default();
     let services = RunLoopServices {
         vfs: guest_files.as_ref().map(|f| f.vfs.as_ref()),
-        fd_table: guest_files.as_ref().map(|f| f.fds.as_ref()),
+        fd_table: guest_files.as_ref().map(|f| &f.fds),
         fs_ctx: guest_files.as_ref().map(|f| f.fs_ctx),
         net: None,
+        kernel: None,
     };
     let start = Instant::now();
     let outcome = run_task_loop_with_services(
