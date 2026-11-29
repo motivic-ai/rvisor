@@ -26,9 +26,6 @@ pub enum MappingKind {
     PrivateExtent = 5,
     /// File-backed `mmap` mapping referencing a [`FileContent`] row.
     File = 6,
-    /// Anonymous copy of a file without a [`FileContent`] (TmpFs / MemFs `MAP_PRIVATE`).
-    /// `madvise` never discards it, because a refault could not restore the file bytes.
-    FileSnapshot = 7,
     /// Host device descriptor mapped whole by the platform ([`crate::DeviceMapping`]):
     /// no extents, no copy-on-write, no dirty tracking, not inherited by `fork_cow`.
     Device = 8,
@@ -44,7 +41,6 @@ impl MappingKind {
             4 => Self::Trampoline,
             5 => Self::PrivateExtent,
             6 => Self::File,
-            7 => Self::FileSnapshot,
             8 => Self::Device,
             _ => Self::Anonymous,
         }

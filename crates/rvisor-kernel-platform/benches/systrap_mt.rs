@@ -31,7 +31,7 @@ mod bench {
         Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, SpaceId,
         VcpuConfig, VcpuId,
     };
-    use rvisor_kernel_platform::{LinuxHost, SeccompTrapPlatform};
+    use rvisor_kernel_platform::{LinuxHost, SeccompTrapConfig, SeccompTrapPlatform};
 
     const PAGE: u64 = 4096;
     const CODE_VA: u64 = 0x40_0000;
@@ -252,9 +252,17 @@ mod bench {
         );
     }
 
+    /// Patching off, then on, in one process (`RVISOR_SYSTRAP_PATCH` is ignored here).
     pub fn run() {
+        for threshold in [0, SeccompTrapConfig::DEFAULT_PATCH_THRESHOLD] {
+            run_with(threshold);
+        }
+    }
+
+    fn run_with(patch_threshold: u32) {
         let host = LinuxHost::new();
-        let plat = Arc::new(SeccompTrapPlatform::new().expect("SeccompTrapPlatform::new"));
+        let config = SeccompTrapConfig::default().with_patch_threshold(patch_threshold);
+        let plat = Arc::new(SeccompTrapPlatform::with_config(config).expect("SeccompTrapPlatform"));
         let code = host.alloc_backing(2 * PAGE as usize).expect("alloc code");
         let data = host.alloc_backing(PAGE as usize).expect("alloc data");
         // SAFETY: `code.base` points to two freshly allocated writable pages.
@@ -275,7 +283,10 @@ mod bench {
         map_page(plat.as_ref(), space, CODE_VA, code.id, 0, rx);
         map_page(plat.as_ref(), space, SPIN_VA, code.id, PAGE, rx);
 
-        println!("=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark ===");
+        let mode = if patch_threshold == 0 { "off" } else { "on" };
+        println!(
+            "=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching {mode} ==="
+        );
         let g = bench_getpid(plat.as_ref(), space);
         println!(
             "{:<44} | p50={:8.2} us | p99={:8.2} us | mean={:8.2} us | n={}",
@@ -307,6 +318,15 @@ mod bench {
                     rate / 1e6 / n as f64,
                 );
             }
+        }
+        if let Some(st) = plat.debug_usertrap_stats(space) {
+            println!(
+                "{:<44} | patched sites={} sigsys exits={} patched exits={}",
+                "usertrap counters (first space)",
+                st.patched_sites,
+                st.sigsys_exits,
+                st.patched_exits
+            );
         }
         for &s in &spaces[1..] {
             plat.destroy_address_space(s)

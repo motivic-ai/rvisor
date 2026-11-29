@@ -1279,3 +1279,80 @@ fn card_info_real_layout_lists_only_assigned_gpus_renumbered() {
     }
     assert_eq!(rig.dispatched(), before);
 }
+
+#[test]
+fn card_info_real_layout_lists_only_assigned_gpus_renumbered() {
+    let rig = Rig::new();
+    let len = 32 * NvIoctlCardInfo::SIZE;
+    let req = nv_iowr(c::NV_ESC_CARD_INFO, len);
+    let host_card = |minor: u32| NvIoctlCardInfo {
+        valid: 1,
+        pci_info: NvPciInfo {
+            bus: 0x10 + minor as u8,
+            vendor_id: 0x10DE,
+            device_id: 0x2330,
+            ..Default::default()
+        },
+        gpu_id: minor << 8,
+        interrupt_line: 16,
+        reg_address: 0xF000_0000 + (u64::from(minor) << 24),
+        reg_size: 16 << 20,
+        minor_number: minor,
+        dev_name: *b"host-gpu-n",
+        ..Default::default()
+    };
+    // The rig's GPU is host minor 3; the driver also lists two that are not assigned.
+    let listed = |minors: &'static [u32]| {
+        move |_: u64, buf: &mut [u8]| {
+            buf.fill(0);
+            for (slot, &minor) in minors.iter().enumerate() {
+                let entry = &mut buf[slot * NvIoctlCardInfo::SIZE..];
+                host_card(minor).write_bytes(entry).unwrap();
+            }
+            0
+        }
+    };
+    let call = || {
+        rig.put(A, &vec![0xAB; len]);
+        let ret = rig.ioctl(&rig.ctl, req, len);
+        (ret, rig.get(A, len))
+    };
+
+    rig.respond(listed(&[0, 3, 5]));
+    let (ret, out) = call();
+    assert_eq!(ret, Ok(0));
+    let visible = NvIoctlCardInfo {
+        gpu_id: rig.proxy.assigned_gpus()[0].virtual_gpu_id,
+        minor_number: 0,
+        interrupt_line: 0,
+        dev_name: [0; 10],
+        ..host_card(3)
+    };
+    let (first, rest) = out.split_at(NvIoctlCardInfo::SIZE);
+    assert_eq!(first, visible.to_bytes());
+    assert!(rest.iter().all(|&b| b == 0), "unassigned cards leak");
+
+    // A card the driver does not list is not invented; a failed call copies nothing out.
+    rig.respond(listed(&[0, 5]));
+    assert!(call().1.iter().all(|&b| b == 0));
+    rig.respond(|_, _| -5);
+    assert_eq!(call(), (Ok(-5), vec![0xAB; len]));
+
+    // Any other length, the legacy flat 1024 B table included, is refused before the driver.
+    let before = rig.dispatched();
+    let raw = u64::from(c::NV_ESC_CARD_INFO);
+    for (r, n) in [
+        (nv_iowr(c::NV_ESC_CARD_INFO, 1024), 1024),
+        (nv_iowr(c::NV_ESC_CARD_INFO, len - 8), len - 8),
+        (nv_iowr(c::NV_ESC_CARD_INFO, len + 72), len + 72),
+        (raw, 1024),
+    ] {
+        rig.put(A, &vec![0xAB; n]);
+        assert!(matches!(
+            rig.ioctl(&rig.ctl, r, n),
+            Err(PassthroughError::ValidationFailed(_) | PassthroughError::ParamTooLarge { .. })
+        ));
+        assert_eq!(rig.get(A, n), vec![0xAB; n]);
+    }
+    assert_eq!(rig.dispatched(), before);
+}
