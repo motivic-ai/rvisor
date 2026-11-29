@@ -283,6 +283,12 @@ Desired=Unknown/Install/Remove/Purge/Hold
 +++-=======================-============================-============-========================================================================
 1
 apt 2.8.3
+== locks
+dpkg audit 0
+apt-get check 0
+locked
+flock -n 0
+contended 1
 == perl
 ok
 2,4,6

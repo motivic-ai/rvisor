@@ -103,6 +103,11 @@ echo "== dpkg and apt"
 dpkg -l | head -5
 dpkg -l | awk '/^ii/ { n++ } END { print (n > 50) }'
 apt --version | sed 's/ (.*)$//'
+echo "== locks"
+dpkg --audit; echo "dpkg audit $?"
+apt-get check >/dev/null; echo "apt-get check $?"
+flock /tmp/lock -c 'echo locked'; flock -n /tmp/lock true; echo "flock -n $?"
+(flock 9; sleep 0.3) 9>/tmp/lock2 & sleep 0.1; flock -n /tmp/lock2 true; echo "contended $?"; wait
 echo "== perl"
 perl -e 'print "ok\n"'
 perl -le 'print join ",", map { $_ * 2 } 1..3'
