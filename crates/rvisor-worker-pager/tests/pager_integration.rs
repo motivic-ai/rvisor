@@ -1,0 +1,1515 @@
+#![forbid(unsafe_code)]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, BucketMountGrant, Codec, DEFAULT_LEAF_SIZE,
+    ExternalPin, ExternalRangeStore, IndexEnvelope, IndexKind, LeafManifest, LocalDirStore,
+    MemoryStore, MockS3Server, S3Config, S3Credentials, S3Store, encode_framed, hash_data,
+};
+use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_ring::{MemfdRegion, RingPair};
+use rvisor_worker_pager::{
+    ExternalRangeStoreFetcher, PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError,
+    PrefetchRange, SandboxRegistration, VerifyMode, VolumeRelayBackend, WorkingSetList,
+    WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config, run_pager_main,
+};
+
+// ---------------------------------------------------------------------------
+// Test isolation helpers (unique PID + atomic counter temp dirs, drop-cleaned)
+// ---------------------------------------------------------------------------
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rvisor-pager-test-{label}-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut state: u64 =
+        0x9E37_79B9_7F4A_7C15 ^ u64::from(seed).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    for (i, b) in out.iter_mut().enumerate() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407 ^ (i as u64));
+        *b = (state >> 56) as u8;
+    }
+    out
+}
+
+fn read_at_exact(file: &File, offset: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    file.read_exact_at(&mut buf, offset).expect("read_exact_at");
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// Counting / latency / tamper-injecting PagerBlobStore wrapper
+// ---------------------------------------------------------------------------
+
+struct CountingStore<S> {
+    inner: S,
+    put_calls: AtomicU64,
+    get_calls: AtomicU64,
+    get_range_calls: AtomicU64,
+    head_calls: AtomicU64,
+    sidecar_get_calls: AtomicU64,
+    bytes_read: AtomicU64,
+    range_delay_ms: AtomicU64,
+    corrupt_byte_at: Mutex<Option<(BlobId, u64)>>,
+}
+
+impl<S> CountingStore<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            put_calls: AtomicU64::new(0),
+            get_calls: AtomicU64::new(0),
+            get_range_calls: AtomicU64::new(0),
+            head_calls: AtomicU64::new(0),
+            sidecar_get_calls: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            range_delay_ms: AtomicU64::new(0),
+            corrupt_byte_at: Mutex::new(None),
+        }
+    }
+
+    fn set_range_delay(&self, delay: Duration) {
+        self.range_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn set_corrupt_byte(&self, target: Option<(BlobId, u64)>) {
+        *self.corrupt_byte_at.lock().unwrap() = target;
+    }
+
+    fn reset_counters(&self) {
+        self.put_calls.store(0, Ordering::Relaxed);
+        self.get_calls.store(0, Ordering::Relaxed);
+        self.get_range_calls.store(0, Ordering::Relaxed);
+        self.head_calls.store(0, Ordering::Relaxed);
+        self.sidecar_get_calls.store(0, Ordering::Relaxed);
+        self.bytes_read.store(0, Ordering::Relaxed);
+    }
+
+    fn put_calls(&self) -> u64 {
+        self.put_calls.load(Ordering::Relaxed)
+    }
+
+    fn get_calls(&self) -> u64 {
+        self.get_calls.load(Ordering::Relaxed)
+    }
+
+    fn get_range_calls(&self) -> u64 {
+        self.get_range_calls.load(Ordering::Relaxed)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+}
+
+impl<S: BlobStore> BlobStore for CountingStore<S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.put_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.get_calls.fetch_add(1, Ordering::Relaxed);
+        let mut bytes = self.inner.get(id)?;
+        self.bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if let Some((cid, coff)) = *self.corrupt_byte_at.lock().unwrap()
+            && cid == *id
+            && (coff as usize) < bytes.len()
+        {
+            bytes[coff as usize] ^= 0xFF;
+        }
+        Ok(bytes)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let delay = self.range_delay_ms.load(Ordering::Relaxed);
+        if delay > 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+        self.get_range_calls.fetch_add(1, Ordering::Relaxed);
+        let mut bytes = self.inner.get_range(id, offset, len)?;
+        self.bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if let Some((cid, coff)) = *self.corrupt_byte_at.lock().unwrap()
+            && cid == *id
+            && coff >= offset
+            && coff < offset + (bytes.len() as u64)
+        {
+            bytes[(coff - offset) as usize] ^= 0xFF;
+        }
+        Ok(bytes)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.head_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+impl<S: PagerBlobStore> PagerBlobStore for CountingStore<S> {
+    fn get_leaf_manifest_sidecar(&self, id: &BlobId) -> Result<Option<LeafManifest>, BlobError> {
+        self.sidecar_get_calls.fetch_add(1, Ordering::Relaxed);
+        let res = self.inner.get_leaf_manifest_sidecar(id)?;
+        if let Some(m) = &res {
+            self.bytes_read
+                .fetch_add(m.encode().len() as u64, Ordering::Relaxed);
+        }
+        Ok(res)
+    }
+
+    fn put_leaf_manifest_sidecar(
+        &self,
+        id: &BlobId,
+        manifest: &LeafManifest,
+    ) -> Result<(), BlobError> {
+        self.inner.put_leaf_manifest_sidecar(id, manifest)
+    }
+}
+
+fn seed_blob_with_sidecar(store: &dyn PagerBlobStore, data: &[u8]) -> BlobId {
+    let (id, manifest) = LeafManifest::compute(BlobClass::Data, data, DEFAULT_LEAF_SIZE).unwrap();
+    store.put(&id, data).unwrap();
+    store.put_leaf_manifest_sidecar(&id, &manifest).unwrap();
+    id
+}
+
+// ---------------------------------------------------------------------------
+// 1. M4 Demo 1 & 2: Cold lazy fault-fetch + two sandboxes sharing 1 host inode
+// ---------------------------------------------------------------------------
+
+#[test]
+fn demo_1_and_2_cold_lazy_fetch_and_shared_host_inode() {
+    let tmp = TempDir::new("demo12");
+    let store_dir = tmp.path().join("store");
+    let cache_dir = tmp.path().join("cache");
+    let sock_path = tmp.path().join("pager.sock");
+
+    let backing = Arc::new(CountingStore::new(LocalDirStore::open(&store_dir).unwrap()));
+
+    // 2 MiB blob = 8 fetch units of 256 KiB (32 leaves of 64 KiB).
+    let total_len = 2 * 1024 * 1024;
+    let blob_data = deterministic_bytes(total_len, 0x11);
+    let blob_id = seed_blob_with_sidecar(backing.as_ref(), &blob_data);
+
+    // Also store a 1 MiB LZ4-framed (RVFB) blob WITHOUT a sidecar to verify lazy RVFB reads.
+    let mut compressible = Vec::with_capacity(1024 * 1024);
+    for chunk_idx in 0u32..16 {
+        compressible.extend_from_slice(&vec![(chunk_idx as u8).wrapping_mul(7); 64 * 1024]);
+    }
+    let (framed_id, _framed_manifest, framed_bytes) = encode_framed(
+        BlobClass::Data,
+        &compressible,
+        DEFAULT_LEAF_SIZE,
+        Codec::Lz4,
+    )
+    .unwrap();
+    backing.put(&framed_id, &framed_bytes).unwrap();
+    backing.reset_counters();
+
+    let cfg = PagerConfig::new(&cache_dir);
+    let daemon = PagerDaemon::new(cfg, Arc::clone(&backing) as Arc<dyn PagerBlobStore>).unwrap();
+    daemon.bind_unix(&sock_path).unwrap();
+
+    let job_a = JobId::new(1, 100);
+    let job_b = JobId::new(1, 101);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job_a, 10, PlacementEpoch(1)))
+        .unwrap();
+    daemon
+        .register_sandbox(SandboxRegistration::new(job_b, 20, PlacementEpoch(1)))
+        .unwrap();
+
+    let mut client_a = PagerClient::connect_unix(job_a, &sock_path).unwrap();
+    let mut client_b = PagerClient::connect_unix(job_b, &sock_path).unwrap();
+    assert_eq!(client_a.negotiated_version(), 1);
+
+    // Sandbox A faults a single 4 KiB page inside unit 3 (offset 768 KiB + 4 KiB).
+    let fault_off = 3 * 256 * 1024 + 4096;
+    let res_a = client_a.resolve_blob(blob_id, fault_off, 4096).unwrap();
+    assert_eq!(res_a.present_offset, 3 * 256 * 1024);
+    assert_eq!(res_a.present_len, 256 * 1024);
+    assert_eq!(res_a.total_len, total_len as u64);
+
+    // Verify lazy fetch: fetched ONLY 1 fetch unit (256 KiB) + small sidecar (~1 KiB), NOT 2 MiB!
+    assert_eq!(backing.get_calls(), 0, "must not full-download raw blob");
+    assert_eq!(backing.get_range_calls(), 1);
+    let bytes_fetched = backing.bytes_read();
+    assert!(
+        bytes_fetched < 270 * 1024,
+        "expected ~257 KiB fetched vs 2 MiB total, got {bytes_fetched} bytes"
+    );
+
+    // Read verified bytes from the returned read-only fd.
+    let got_a = read_at_exact(&res_a.file, fault_off, 4096);
+    assert_eq!(
+        got_a,
+        blob_data[fault_off as usize..fault_off as usize + 4096]
+    );
+
+    // Sandbox B (different tenant!) resolves the same range -> cache hit, 0 upstream reads,
+    // AND identical host inode!
+    let fetches_before_b = backing.get_range_calls();
+    let res_b = client_b.resolve_blob(blob_id, fault_off, 4096).unwrap();
+    assert_eq!(backing.get_range_calls(), fetches_before_b);
+    assert_eq!(
+        res_a.file.metadata().unwrap().ino(),
+        res_b.file.metadata().unwrap().ino(),
+        "both sandboxes must share the exact same host sparse cache file inode"
+    );
+    let got_b = read_at_exact(
+        &res_b.file,
+        res_b.present_offset,
+        res_b.present_len as usize,
+    );
+    assert_eq!(
+        got_b,
+        blob_data
+            [res_b.present_offset as usize..(res_b.present_offset + res_b.present_len) as usize]
+    );
+
+    // Verify lazy RVFB compressed fetch (fetches header + 1 compressed unit, zero full get).
+    backing.reset_counters();
+    let res_framed = client_a.resolve_blob(framed_id, 512 * 1024, 4096).unwrap();
+    assert_eq!(backing.get_calls(), 0);
+    assert_eq!(res_framed.present_offset, 512 * 1024);
+    assert_eq!(res_framed.present_len, 256 * 1024);
+    assert_eq!(res_framed.total_len, compressible.len() as u64);
+    assert!(
+        backing.bytes_read() < 32 * 1024,
+        "LZ4 RVFB range fetch should transfer far less than 256 KiB, got {}",
+        backing.bytes_read()
+    );
+    let got_framed = read_at_exact(&res_framed.file, 512 * 1024, 256 * 1024);
+    assert_eq!(got_framed, compressible[512 * 1024..768 * 1024]);
+}
+
+// ---------------------------------------------------------------------------
+// 2. M4 Demo 3: WorkingSetRecorder -> WorkingSetList -> Cold-Cache Prefetch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn demo_3_working_set_record_envelope_and_cold_prefetch() {
+    let tmp = TempDir::new("demo3");
+    let cache_a = tmp.path().join("cache-a");
+    let cache_b = tmp.path().join("cache-b");
+
+    let store = Arc::new(CountingStore::new(MemoryStore::new()));
+    let b1 = seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 1));
+    let b2 = seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 2));
+    let b3 = seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 3));
+
+    // Worker A: record faults during template warm-up.
+    let daemon_a = PagerDaemon::new(
+        PagerConfig::new(&cache_a),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    let job_template = JobId::new(2, 1);
+    daemon_a
+        .register_sandbox(SandboxRegistration::new(job_template, 1, PlacementEpoch(1)))
+        .unwrap();
+    daemon_a.start_recording(job_template);
+
+    let (client_ep, server_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon_a.attach_session(job_template, server_ep).unwrap();
+    let mut client_a = PagerClient::connect_endpoint(job_template, client_ep).unwrap();
+
+    // Touch specific ranges (with a deliberate duplicate touch to verify deduplication).
+    client_a.resolve_blob(b2, 256 * 1024, 4096).unwrap();
+    client_a.resolve_blob(b1, 0, 4096).unwrap();
+    client_a.resolve_blob(b2, 256 * 1024, 4096).unwrap(); // duplicate
+    client_a.resolve_blob(b3, 0, 8192).unwrap();
+
+    let ws_list = daemon_a
+        .stop_recording(job_template)
+        .expect("working set recorded");
+    assert_eq!(ws_list.entries.len(), 3);
+    assert_eq!(ws_list.entries[0].blob_id, b2);
+    assert_eq!(ws_list.entries[1].blob_id, b1);
+    assert_eq!(ws_list.entries[2].blob_id, b3);
+
+    // Also verify standalone WorkingSetRecorder matches.
+    let mut standalone = WorkingSetRecorder::new();
+    standalone.record(b2, 256 * 1024, 4096);
+    standalone.record(b1, 0, 4096);
+    standalone.record(b2, 256 * 1024, 4096);
+    standalone.record(b3, 0, 8192);
+    assert_eq!(standalone.finish(), ws_list);
+
+    // Store WorkingSetList as an IndexEnvelope blob and verify `IndexEnvelope::parse_refs`.
+    let (ws_blob_id, _) = ws_list.store_to(store.as_ref()).unwrap();
+    let raw_ws = store.get(&ws_blob_id).unwrap();
+    let (kind, refs) = IndexEnvelope::parse_refs(&raw_ws).unwrap();
+    assert_eq!(kind, IndexKind::WorkingSetList);
+    assert_eq!(refs, vec![b2, b1, b3]);
+    assert_eq!(WorkingSetList::decode(&raw_ws).unwrap(), ws_list);
+
+    // Worker B starts with a completely cold cache, applies working-set prefetch, then resolves.
+    store.reset_counters();
+    let daemon_b = PagerDaemon::new(
+        PagerConfig::new(&cache_b),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    let handle =
+        apply_working_set_prefetch(Arc::clone(daemon_b.cache()), store.as_ref(), &ws_blob_id)
+            .unwrap();
+    assert_eq!(handle.requested(), 3);
+    let report = handle.wait();
+    assert_eq!(report.succeeded, 3);
+    assert_eq!(report.failed, 0);
+
+    // Now spawn a clone on Worker B and resolve the exact working set -> 100% cache hits!
+    let job_clone = JobId::new(2, 2);
+    daemon_b
+        .register_sandbox(SandboxRegistration::new(job_clone, 1, PlacementEpoch(1)))
+        .unwrap();
+    let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon_b.attach_session(job_clone, s_ep).unwrap();
+    let mut client_b = PagerClient::connect_endpoint(job_clone, c_ep).unwrap();
+
+    let fetches_before_clone = daemon_b.cache_stats().upstream_fetches;
+    let hits_before_clone = daemon_b.cache_stats().cache_hits;
+
+    let _ = client_b.resolve_blob(b2, 256 * 1024, 4096).unwrap();
+    let _ = client_b.resolve_blob(b1, 0, 4096).unwrap();
+    let _ = client_b.resolve_blob(b3, 0, 8192).unwrap();
+
+    let stats_after = daemon_b.cache_stats();
+    assert_eq!(
+        stats_after.upstream_fetches, fetches_before_clone,
+        "prefetched working-set ranges must hit cache with zero upstream fetches"
+    );
+    assert_eq!(stats_after.cache_hits, hits_before_clone + 3);
+
+    // Also test RPC Prefetch path on another range (b1 unit 1).
+    client_b
+        .prefetch(&[PrefetchRange {
+            blob_id: b1,
+            offset: 256 * 1024,
+            len: 4096,
+        }])
+        .unwrap();
+    daemon_b.wait_prefetch_idle();
+    let fetches_before = daemon_b.cache_stats().upstream_fetches;
+    let _ = client_b.resolve_blob(b1, 256 * 1024, 4096).unwrap();
+    assert_eq!(daemon_b.cache_stats().upstream_fetches, fetches_before);
+}
+
+// ---------------------------------------------------------------------------
+// 3. M4 Demo 4: Kill/restart PagerDaemon under strict max_cache_bytes budget
+// ---------------------------------------------------------------------------
+
+#[test]
+fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
+    let tmp = TempDir::new("demo4");
+    let store_dir = tmp.path().join("store");
+    let cache_dir = tmp.path().join("cache");
+    let sock_path = tmp.path().join("pager.sock");
+
+    let store = Arc::new(CountingStore::new(LocalDirStore::open(&store_dir).unwrap()));
+    // Four 512 KiB blobs (each has two 256 KiB fetch units).
+    let data1 = deterministic_bytes(512 * 1024, 0xA1);
+    let data2 = deterministic_bytes(512 * 1024, 0xA2);
+    let data3 = deterministic_bytes(512 * 1024, 0xA3);
+    let data4 = deterministic_bytes(512 * 1024, 0xA4);
+    let b1 = seed_blob_with_sidecar(store.as_ref(), &data1);
+    let b2 = seed_blob_with_sidecar(store.as_ref(), &data2);
+    let b3 = seed_blob_with_sidecar(store.as_ref(), &data3);
+    let b4 = seed_blob_with_sidecar(store.as_ref(), &data4);
+
+    // Strict budget: 512 KiB (= two 256 KiB units).
+    let max_budget: u64 = 512 * 1024;
+    let make_cfg = |boot_id: &str| {
+        let mut cfg = PagerConfig::new(&cache_dir);
+        cfg.max_cache_bytes = max_budget;
+        cfg.fetch_unit_bytes = 256 * 1024;
+        cfg.boot_id_override = Some(boot_id.to_owned());
+        cfg
+    };
+
+    let job_a = JobId::new(4, 1);
+    let job_b = JobId::new(4, 2);
+
+    // --- Phase 1: Start daemon #1 ---
+    let daemon1 = PagerDaemon::new(
+        make_cfg("boot-uuid-1"),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    daemon1.bind_unix(&sock_path).unwrap();
+    daemon1
+        .register_sandbox(SandboxRegistration::new(job_a, 1, PlacementEpoch(1)))
+        .unwrap();
+    daemon1
+        .register_sandbox(SandboxRegistration::new(job_b, 1, PlacementEpoch(1)))
+        .unwrap();
+
+    let mut client_a = PagerClient::connect_unix(job_a, &sock_path).unwrap();
+    let mut client_b = PagerClient::connect_unix(job_b, &sock_path).unwrap();
+
+    // Sandbox A resolves & pins b1 unit 0 (256 KiB), keeping its open File fd across restart.
+    let res_a1_before = client_a.resolve_blob(b1, 0, 4096).unwrap();
+    let b1_ino_before = res_a1_before.file.metadata().unwrap().ino();
+    let b1_cache_path = daemon1.cache().blob_file_path(&b1).unwrap();
+
+    // Sandbox B resolves b2 unit 0 (256 KiB), then disconnects -> b2 becomes unpinned in cache!
+    let _res_b2 = client_b.resolve_blob(b2, 0, 4096).unwrap();
+    drop(client_b);
+    // Wait briefly for daemon1 session thread to release job_b's pins.
+    for _ in 0..50 {
+        if !daemon1.cache().is_pinned(&b2) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!daemon1.cache().is_pinned(&b2));
+    assert!(daemon1.cache().is_pinned(&b1));
+    assert_eq!(daemon1.cache_stats().accounted_bytes, 512 * 1024);
+
+    // Simulate a torn/uncommitted write to b1 unit 1 right before daemon crash:
+    // write garbage bytes at offset 256 KiB in the sparse file while `.pres` still has bit 1 == 0!
+    {
+        let f = OpenOptions::new().write(true).open(&b1_cache_path).unwrap();
+        f.write_all_at(&[0xDE; 256 * 1024], 256 * 1024).unwrap();
+    }
+
+    // --- Phase 2: Kill/drop daemon #1 ---
+    drop(daemon1);
+
+    // (a) Existing mapped/open fd stays 100% valid while pager daemon is dead!
+    assert_eq!(
+        read_at_exact(&res_a1_before.file, 0, 256 * 1024),
+        data1[..256 * 1024]
+    );
+
+    // --- Phase 3: Restart daemon #2 against the SAME cache_dir & socket ---
+    store.reset_counters();
+    let daemon2 = PagerDaemon::new(
+        make_cfg("boot-uuid-1"),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    let boot_stats = daemon2.cache_stats();
+    assert!(!boot_stats.boot_cache_discarded);
+    assert_eq!(boot_stats.recovered_blobs, 2);
+    assert_eq!(boot_stats.recovered_units, 2);
+    assert_eq!(boot_stats.accounted_bytes, 512 * 1024);
+
+    daemon2.bind_unix(&sock_path).unwrap();
+    daemon2
+        .register_sandbox(SandboxRegistration::new(job_a, 1, PlacementEpoch(1)))
+        .unwrap();
+
+    // Sandbox A reconnects and automatically sends RedeclarePins([b1])!
+    client_a.reconnect_and_redeclare().unwrap();
+    assert!(daemon2.cache().is_pinned(&b1));
+    assert!(!daemon2.cache().is_pinned(&b2));
+
+    // (b1) Completed unit 0 of b1 is NOT re-fetched from upstream, and keeps the EXACT same inode!
+    let res_a1_u0_after = client_a.resolve_blob(b1, 0, 4096).unwrap();
+    assert_eq!(
+        store.get_range_calls(),
+        0,
+        "unit 0 must be recovered, not re-fetched"
+    );
+    assert_eq!(
+        res_a1_u0_after.file.metadata().unwrap().ino(),
+        b1_ino_before
+    );
+
+    // (b2) Torn/uncommitted unit 1 of b1 IS re-fetched, verified, and overwrites torn bytes in place!
+    let res_a1_u1_after = client_a.resolve_blob(b1, 256 * 1024, 4096).unwrap();
+    assert_eq!(store.get_range_calls(), 1, "torn unit 1 must be re-fetched");
+    assert_eq!(
+        res_a1_u1_after.file.metadata().unwrap().ino(),
+        b1_ino_before
+    );
+    // Even the OLD pre-restart File handle sees the verified bytes of unit 1!
+    assert_eq!(
+        read_at_exact(&res_a1_before.file, 256 * 1024, 256 * 1024),
+        data1[256 * 1024..]
+    );
+
+    // (c & d) Budget held: committing b1 unit 1 pushed total to 768 KiB > 512 KiB, so unpinned b2
+    // MUST have been evicted (both blob file and .pres unlinked), while pinned b1 survived!
+    assert!(daemon2.cache().contains_blob(&b1));
+    assert!(!daemon2.cache().contains_blob(&b2));
+    assert!(!daemon2.cache().blob_file_path(&b2).unwrap().exists());
+    assert!(!daemon2.cache().presence_file_path(&b2).unwrap().exists());
+    assert_eq!(daemon2.cache_stats().accounted_bytes, 512 * 1024);
+    assert_eq!(daemon2.cache_stats().evictions, 1);
+
+    // Resolve b3 (256 KiB) and unpin it, then resolve b4 (256 KiB):
+    // pinned b1 (512 KiB) is NEVER evicted; unpinned b3 IS evicted when b4 arrives!
+    let _ = client_a.resolve_blob(b3, 0, 4096).unwrap();
+    client_a.unpin_blob(b3).unwrap();
+    // Unpinning b3 while over budget (768 KiB > 512 KiB) immediately evicts b3!
+    assert!(!daemon2.cache().contains_blob(&b3));
+    assert!(daemon2.cache().contains_blob(&b1));
+    assert_eq!(daemon2.cache_stats().accounted_bytes, 512 * 1024);
+
+    // Fetch b4, unpin b1 -> now b1 (old LRU) can be evicted once unpinned!
+    let _ = client_a.resolve_blob(b4, 0, 4096).unwrap();
+    assert!(daemon2.cache().contains_blob(&b1));
+    assert!(daemon2.cache().contains_blob(&b4));
+
+    // (e) Verify zero duplicate files in `<cache_dir>/blobs/` (only b1 and b4 exist).
+    let blob_files: Vec<_> = fs::read_dir(cache_dir.join("blobs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(blob_files.len(), 2);
+
+    // Unpin b1 -> b1 (512 KiB, LRU) is evicted immediately, leaving b4 (256 KiB) <= 512 KiB!
+    client_a.unpin_blob(b1).unwrap();
+    assert!(!daemon2.cache().contains_blob(&b1));
+    assert!(daemon2.cache().contains_blob(&b4));
+    assert_eq!(daemon2.cache_stats().accounted_bytes, 256 * 1024);
+
+    drop(client_a);
+    drop(daemon2);
+
+    // --- Phase 4: Simulated host reboot (new boot_id) discards stale cache automatically ---
+    let daemon3 = PagerDaemon::new(
+        make_cfg("boot-uuid-2-after-reboot"),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    let reboot_stats = daemon3.cache_stats();
+    assert!(reboot_stats.boot_cache_discarded);
+    assert_eq!(reboot_stats.recovered_blobs, 0);
+    assert_eq!(reboot_stats.accounted_bytes, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 4. In-flight deduplication: 8 concurrent resolvers -> exactly 1 upstream fetch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inflight_dedupe_eight_concurrent_resolvers_single_upstream_fetch() {
+    let tmp = TempDir::new("dedupe8");
+    let store = Arc::new(CountingStore::new(MemoryStore::new()));
+    let data = deterministic_bytes(512 * 1024, 0x55);
+    let blob_id = seed_blob_with_sidecar(store.as_ref(), &data);
+    store.reset_counters();
+    // Inject latency on range reads so all 8 resolvers collide while the leader is in flight.
+    store.set_range_delay(Duration::from_millis(80));
+
+    let daemon = Arc::new(
+        PagerDaemon::new(
+            PagerConfig::new(tmp.path().join("cache")),
+            Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+        )
+        .unwrap(),
+    );
+    let sock = tmp.path().join("pager.sock");
+    daemon.bind_unix(&sock).unwrap();
+
+    const N: usize = 8;
+    let barrier = Arc::new(Barrier::new(N));
+    let mut handles = Vec::with_capacity(N);
+
+    for idx in 0..N {
+        let job = JobId::new(5, idx as u64 + 1);
+        daemon
+            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+            .unwrap();
+        let sock_clone = sock.clone();
+        let b_clone = Arc::clone(&barrier);
+        let expected = data[..256 * 1024].to_vec();
+        handles.push(thread::spawn(move || {
+            let mut client = PagerClient::connect_unix(job, &sock_clone).unwrap();
+            b_clone.wait();
+            let resolved = client.resolve_blob(blob_id, 4096, 4096).unwrap();
+            let ino = resolved.file.metadata().unwrap().ino();
+            let bytes = read_at_exact(&resolved.file, 0, 256 * 1024);
+            assert_eq!(bytes, expected);
+            ino
+        }));
+    }
+
+    let inos: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(
+        inos.iter().all(|&ino| ino == inos[0]),
+        "all 8 concurrent resolvers must share the exact same cache file inode"
+    );
+    assert_eq!(
+        store.get_range_calls(),
+        1,
+        "8 concurrent resolvers for the same cold unit must coalesce into exactly 1 upstream fetch"
+    );
+    let stats = daemon.cache_stats();
+    assert_eq!(stats.upstream_fetches, 1);
+    assert!(
+        stats.inflight_coalesced >= 1,
+        "expected inflight coalescing > 0, got {}",
+        stats.inflight_coalesced
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Tamper detection: Eager rejects before cache entry; Lazy fires hook & quarantines
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tamper_detection_eager_and_lazy_verification() {
+    let tmp = TempDir::new("tamper");
+    let store = Arc::new(CountingStore::new(MemoryStore::new()));
+    let data = deterministic_bytes(256 * 1024, 0x77);
+    let blob_id = seed_blob_with_sidecar(store.as_ref(), &data);
+    // Corrupt 1 byte in the upstream ranged read while keeping the LeafManifest sidecar valid!
+    store.set_corrupt_byte(Some((blob_id, 70_000)));
+
+    // --- Arm A: VerifyMode::Eager (default) ---
+    {
+        let mut cfg = PagerConfig::new(tmp.path().join("cache-eager"));
+        cfg.verify_mode = VerifyMode::Eager;
+        let daemon = PagerDaemon::new(cfg, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+        let job = JobId::new(6, 1);
+        daemon
+            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+            .unwrap();
+        let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+        daemon.attach_session(job, s_ep).unwrap();
+        let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+
+        let err = client.resolve_blob(blob_id, 0, 4096).unwrap_err();
+        assert!(
+            matches!(err, PagerError::VerificationFailed(_)),
+            "expected VerificationFailed, got {err:?}"
+        );
+
+        // Tampered bytes MUST NEVER enter the shared cache or leave a file/pin behind!
+        assert!(!daemon.cache().contains_blob(&blob_id));
+        assert!(!daemon.cache().is_pinned(&blob_id));
+        assert!(!daemon.cache().blob_file_path(&blob_id).unwrap().exists());
+        assert!(
+            !daemon
+                .cache()
+                .presence_file_path(&blob_id)
+                .unwrap()
+                .exists()
+        );
+        assert_eq!(daemon.cache_stats().accounted_bytes, 0);
+        assert!(daemon.cache_stats().verify_failures >= 1);
+    }
+
+    // --- Arm B: VerifyMode::Lazy ---
+    {
+        type AlertLog = Arc<Mutex<Vec<(BlobId, Vec<JobId>)>>>;
+        let alerted: AlertLog = Arc::new(Mutex::new(Vec::new()));
+        let alerted_cb = Arc::clone(&alerted);
+
+        let mut cfg = PagerConfig::new(tmp.path().join("cache-lazy"));
+        cfg.verify_mode = VerifyMode::Lazy;
+        cfg.lazy_verify_failure_hook = Some(Arc::new(move |id, jobs| {
+            alerted_cb.lock().unwrap().push((id, jobs));
+        }));
+
+        let daemon = PagerDaemon::new(cfg, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+        let job = JobId::new(6, 2);
+        daemon
+            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+            .unwrap();
+        let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+        daemon.attach_session(job, s_ep).unwrap();
+        let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+
+        // Lazy mode returns immediately and verifies on background thread.
+        let _ = client.resolve_blob(blob_id, 0, 4096).unwrap();
+        daemon.flush_lazy_verifications();
+
+        assert_eq!(daemon.cache_stats().lazy_verify_failures, 1);
+        assert!(
+            !daemon.cache().contains_blob(&blob_id),
+            "corrupted blob must be quarantined from cache after lazy mismatch"
+        );
+        let events = alerted.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, blob_id);
+        assert_eq!(events[0].1, vec![job]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. PutMemfd private-copy anti-TOCTOU & freshness window F (A:F12, A:F12.4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn put_memfd_private_copy_concurrent_mutation_and_freshness_window_f() {
+    let tmp = TempDir::new("put-f12");
+    let store = Arc::new(CountingStore::new(MemoryStore::new()));
+
+    // Deterministic fake clock starting at real wall time so MemoryStore timestamps align.
+    let clock_ms = Arc::new(AtomicU64::new(rvisor_worker_pager::system_now_unix_ms()));
+    let clock_fn = {
+        let c = Arc::clone(&clock_ms);
+        Arc::new(move || c.load(Ordering::Relaxed))
+    };
+
+    let mut cfg = PagerConfig::new(tmp.path().join("cache"));
+    cfg.freshness_window_f_ms = 30_000; // F = 30 seconds
+    cfg.clock = Some(clock_fn);
+
+    let daemon = PagerDaemon::new(cfg, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+    let job = JobId::new(7, 1);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+        .unwrap();
+    let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon.attach_session(job, s_ep).unwrap();
+    let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+
+    // --- Part A: Concurrent mutation race (`A:F12.4`) ---
+    let memfd = MemfdRegion::create("dirty-extent", 128 * 1024).unwrap();
+    let writer_fd = memfd.try_clone_fd().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+
+    let mutator = thread::spawn(move || {
+        let writer = MemfdRegion::from_fd(writer_fd).unwrap();
+        let pat_a = vec![0xAAu8; 128 * 1024];
+        let pat_b = vec![0x55u8; 128 * 1024];
+        let mut flip = false;
+        while !stop_w.load(Ordering::Relaxed) {
+            let _ = writer.write_at(0, if flip { &pat_a } else { &pat_b });
+            flip = !flip;
+        }
+    });
+
+    for _ in 0..24 {
+        let (blob_id, meta) = client
+            .put_memfd(BlobClass::Data, &memfd, 0, 128 * 1024)
+            .unwrap();
+        assert_eq!(meta.size, 128 * 1024);
+        // CRITICAL INVARIANT: Stored bytes in backing store MUST ALWAYS match returned BlobId!
+        let stored = store.get(&blob_id).unwrap();
+        assert_eq!(
+            hash_data(&stored),
+            blob_id,
+            "compromised warden mutating memfd MUST NEVER corrupt content-addressed blob!"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    mutator.join().unwrap();
+
+    // Concurrent truncation check: truncated memfd returns clean error, never SIGBUS.
+    let trunc_fd = MemfdRegion::create("trunc-test", 4096).unwrap();
+    trunc_fd.set_len(1024).unwrap();
+    let err = client
+        .put_memfd(BlobClass::Data, &trunc_fd, 0, 4096)
+        .unwrap_err();
+    assert!(matches!(err, PagerError::InvalidRequest(_)));
+
+    // --- Part B: Freshness window F (`A:F12`) ---
+    store.reset_counters();
+    let uploads_before = daemon.upload_stats().uploads;
+    let cache_hits_before = daemon.upload_stats().dedup_cache_hits;
+    let payload = deterministic_bytes(64 * 1024, 0xCC);
+    let upload_fd = MemfdRegion::create("fresh-test", payload.len()).unwrap();
+    upload_fd.write_at(0, &payload).unwrap();
+
+    // 1. Cold upload -> writes to store (puts == 1).
+    let (id1, meta1) = client
+        .put_memfd(BlobClass::Data, &upload_fd, 0, payload.len() as u64)
+        .unwrap();
+    assert_eq!(store.put_calls(), 1);
+    assert_eq!(daemon.upload_stats().uploads, uploads_before + 1);
+
+    // 2. Second upload within F (+10s < 30s) -> skipped by existence cache (puts still == 1)!
+    clock_ms.fetch_add(10_000, Ordering::Relaxed);
+    let (id2, meta2) = client
+        .put_memfd(BlobClass::Data, &upload_fd, 0, payload.len() as u64)
+        .unwrap();
+    assert_eq!(id1, id2);
+    assert_eq!(meta2.version_id, meta1.version_id);
+    assert_eq!(store.put_calls(), 1);
+    assert_eq!(
+        daemon.upload_stats().dedup_cache_hits,
+        cache_hits_before + 1
+    );
+
+    // 3. Advance clock past F (+31s total >= 30s) -> stale! Must re-upload & refresh version!
+    clock_ms.fetch_add(25_000, Ordering::Relaxed);
+    store.inner.set_clock_offset_ms(35_000);
+    let (id3, meta3) = client
+        .put_memfd(BlobClass::Data, &upload_fd, 0, payload.len() as u64)
+        .unwrap();
+    assert_eq!(id3, id1);
+    assert_eq!(
+        store.put_calls(),
+        2,
+        "stale blob older than F must be re-uploaded"
+    );
+    assert_ne!(
+        meta3.version_id, meta1.version_id,
+        "re-upload must refresh version_id"
+    );
+
+    // 4. Restart daemon with empty in-memory existence cache while blob in store is still fresh:
+    //    `store.head()` observes fresh timestamp (< F) and skips upload!
+    drop(client);
+    drop(daemon);
+
+    let mut cfg2 = PagerConfig::new(tmp.path().join("cache-2"));
+    cfg2.freshness_window_f_ms = 30_000;
+    let c2 = Arc::clone(&clock_ms);
+    cfg2.clock = Some(Arc::new(move || c2.load(Ordering::Relaxed)));
+    let daemon2 = PagerDaemon::new(cfg2, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+    daemon2
+        .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+        .unwrap();
+    let (c_ep2, s_ep2) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon2.attach_session(job, s_ep2).unwrap();
+    let mut client2 = PagerClient::connect_endpoint(job, c_ep2).unwrap();
+
+    let (id4, _) = client2
+        .put_memfd(BlobClass::Data, &upload_fd, 0, payload.len() as u64)
+        .unwrap();
+    assert_eq!(id4, id1);
+    assert_eq!(
+        store.put_calls(),
+        2,
+        "fresh store.head() should skip re-upload"
+    );
+    assert_eq!(daemon2.upload_stats().dedup_head_hits, 1);
+
+    // 5. Pre-seeded stale blob in store (older than F) MUST NOT be skipped by `store.head()`!
+    let stale_payload = deterministic_bytes(64 * 1024, 0xDD);
+    store.inner.set_clock_offset_ms(-120_000);
+    let (stale_id, stale_meta_old) = store.inner.put_data(&stale_payload).unwrap();
+    store.inner.set_clock_offset_ms(35_000);
+    let stale_fd = MemfdRegion::create("stale-preseed", stale_payload.len()).unwrap();
+    stale_fd.write_at(0, &stale_payload).unwrap();
+    let (id5, stale_meta_new) = client2
+        .put_memfd(BlobClass::Data, &stale_fd, 0, stale_payload.len() as u64)
+        .unwrap();
+    assert_eq!(id5, stale_id);
+    assert_eq!(
+        store.put_calls(),
+        3,
+        "stale pre-existing blob older than F must be re-uploaded to refresh timestamp/version"
+    );
+    assert_ne!(stale_meta_new.version_id, stale_meta_old.version_id);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Edge cases: 0-byte blob, multi-unit boundary crossing, OutOfBounds,
+//     unregistered sandbox rejection, and SkipTrusted mode
+// ---------------------------------------------------------------------------
+
+#[test]
+fn edge_cases_empty_blob_multi_unit_bounds_and_unregistered_rejection() {
+    let tmp = TempDir::new("edges");
+    let store = Arc::new(CountingStore::new(MemoryStore::new()));
+    let empty_id = seed_blob_with_sidecar(store.as_ref(), &[]);
+    let multi_data = deterministic_bytes(600 * 1024, 0xE1); // 3 units (256K + 256K + 88K)
+    let multi_id = seed_blob_with_sidecar(store.as_ref(), &multi_data);
+
+    let sock = tmp.path().join("pager.sock");
+    let daemon = PagerDaemon::new(
+        PagerConfig::new(tmp.path().join("cache")),
+        Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    daemon.bind_unix(&sock).unwrap();
+
+    // Unregistered sandbox rejected at Hello.
+    let unreg_job = JobId::new(12, 999);
+    let err = PagerClient::connect_unix(unreg_job, &sock).unwrap_err();
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+
+    let job = JobId::new(12, 1);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+        .unwrap();
+    let mut client = PagerClient::connect_unix(job, &sock).unwrap();
+
+    // 0-byte blob resolves cleanly.
+    let r_empty = client.resolve_blob(empty_id, 0, 0).unwrap();
+    assert_eq!(r_empty.present_offset, 0);
+    assert_eq!(r_empty.present_len, 0);
+    assert_eq!(r_empty.total_len, 0);
+
+    // Range crossing unit 0 -> unit 1 -> unit 2 boundary fetches all covered units cleanly.
+    let r_cross = client
+        .resolve_blob(multi_id, 250 * 1024, 300 * 1024)
+        .unwrap();
+    assert_eq!(r_cross.present_offset, 0);
+    assert_eq!(r_cross.present_len, 600 * 1024);
+    assert_eq!(r_cross.total_len, 600 * 1024);
+    assert_eq!(read_at_exact(&r_cross.file, 0, 600 * 1024), multi_data);
+
+    // Out-of-bounds range rejected cleanly.
+    let err = client.resolve_blob(multi_id, 599 * 1024, 4096).unwrap_err();
+    assert!(matches!(
+        err,
+        PagerError::Remote {
+            code: rvisor_worker_pager::ErrorCode::OutOfBounds,
+            ..
+        } | PagerError::OutOfBounds { .. }
+    ));
+
+    // VerifyMode::SkipTrusted works without fetching sidecar.
+    let mut skip_cfg = PagerConfig::new(tmp.path().join("cache-skip"));
+    skip_cfg.verify_mode = VerifyMode::SkipTrusted;
+    let daemon_skip =
+        PagerDaemon::new(skip_cfg, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+    daemon_skip
+        .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+        .unwrap();
+    let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon_skip.attach_session(job, s_ep).unwrap();
+    let mut c_skip = PagerClient::connect_endpoint(job, c_ep).unwrap();
+    let r_skip = c_skip.resolve_blob(multi_id, 0, 4096).unwrap();
+    assert_eq!(
+        read_at_exact(&r_skip.file, 0, 256 * 1024),
+        multi_data[..256 * 1024]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. External bucket authorization, tenant isolation, & overwrite detection (A:F13)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_bucket_authorization_tenant_isolation_and_overwrite_error() {
+    let tmp = TempDir::new("ext-f13");
+    let server = MockS3Server::start().unwrap();
+    server.create_bucket("shared-ext", false); // unversioned (ETag pinned)
+    server.create_bucket("ver-ext", true); // versioned (VersionId pinned)
+
+    let v1_bytes = deterministic_bytes(512 * 1024, 0x31);
+    let v2_bytes = deterministic_bytes(512 * 1024, 0x32);
+    let (etag_v1, _) = server
+        .put_raw_object("shared-ext", "team/data.bin", v1_bytes.clone())
+        .unwrap();
+    let (_, ver_v1) = server
+        .put_raw_object("ver-ext", "models/weights.bin", v1_bytes.clone())
+        .unwrap();
+    let ver_v1 = ver_v1.expect("versioned bucket returns version_id");
+
+    let ext_store = Arc::new(ExternalRangeStore::new());
+    let fetcher = Arc::new(ExternalRangeStoreFetcher::new(Arc::clone(&ext_store)));
+
+    let mut cfg = PagerConfig::new(tmp.path().join("cache"));
+    cfg.fetch_unit_bytes = 256 * 1024;
+    let backing = Arc::new(MemoryStore::new());
+    let daemon = PagerDaemon::with_external_fetcher(cfg, backing, fetcher).unwrap();
+
+    let job_t1 = JobId::new(8, 1);
+    let job_t2 = JobId::new(8, 2);
+
+    let grant_t1_unver = BucketMountGrant {
+        tenant_id: 100,
+        grant_id: 1,
+        bucket: "shared-ext".into(),
+        prefix: "team/".into(),
+        endpoint: server.endpoint(),
+        region: "us-east-1".into(),
+        credentials: S3Credentials::new("t1-ak", "t1-sk"),
+        read_only: true,
+    };
+    let grant_t1_ver = BucketMountGrant {
+        tenant_id: 100,
+        grant_id: 2,
+        bucket: "ver-ext".into(),
+        prefix: "models/".into(),
+        endpoint: server.endpoint(),
+        region: "us-east-1".into(),
+        credentials: S3Credentials::new("t1-ak", "t1-sk"),
+        read_only: true,
+    };
+    let grant_t2_unver = BucketMountGrant {
+        tenant_id: 200,
+        grant_id: 1,
+        bucket: "shared-ext".into(),
+        prefix: "team/".into(),
+        endpoint: server.endpoint(),
+        region: "us-east-1".into(),
+        credentials: S3Credentials::new("t2-ak", "t2-sk"),
+        read_only: true,
+    };
+
+    daemon
+        .register_sandbox(
+            SandboxRegistration::new(job_t1, 100, PlacementEpoch(1))
+                .with_bucket_grants(vec![grant_t1_unver, grant_t1_ver]),
+        )
+        .unwrap();
+    daemon
+        .register_sandbox(
+            SandboxRegistration::new(job_t2, 200, PlacementEpoch(1))
+                .with_bucket_grants(vec![grant_t2_unver]),
+        )
+        .unwrap();
+
+    let (c1_ep, s1_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    let (c2_ep, s2_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon.attach_session(job_t1, s1_ep).unwrap();
+    daemon.attach_session(job_t2, s2_ep).unwrap();
+
+    let mut client1 = PagerClient::connect_endpoint(job_t1, c1_ep).unwrap();
+    let mut client2 = PagerClient::connect_endpoint(job_t2, c2_ep).unwrap();
+
+    // 1. Unauthorized grant_id rejected.
+    let err = client1
+        .resolve_external(
+            999,
+            "team/data.bin",
+            ExternalPin::Etag(etag_v1.clone()),
+            0,
+            4096,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+
+    // 2. Prefix escape & traversal rejected.
+    let err = client1
+        .resolve_external(
+            1,
+            "team/../other/secret.bin",
+            ExternalPin::Etag(etag_v1.clone()),
+            0,
+            4096,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+
+    // 3. Tenant 100 and Tenant 200 resolve the SAME (bucket, key, pin):
+    //    MUST get strictly separate tenant-scoped cache files (different inodes) & separate fetches!
+    server.reset_request_count();
+    let r1 = client1
+        .resolve_external(
+            1,
+            "team/data.bin",
+            ExternalPin::Etag(etag_v1.clone()),
+            0,
+            4096,
+        )
+        .unwrap();
+    let reqs_after_t1 = server.request_count();
+    assert!(reqs_after_t1 >= 2); // HEAD + ranged GET
+
+    let r2 = client2
+        .resolve_external(
+            1,
+            "team/data.bin",
+            ExternalPin::Etag(etag_v1.clone()),
+            0,
+            4096,
+        )
+        .unwrap();
+    assert!(
+        server.request_count() > reqs_after_t1,
+        "tenant 200 must NOT hit tenant 100's external cache"
+    );
+    assert_ne!(
+        r1.file.metadata().unwrap().ino(),
+        r2.file.metadata().unwrap().ino(),
+        "two tenants must have strictly separate external cache files"
+    );
+    assert_eq!(
+        read_at_exact(&r1.file, 0, 256 * 1024),
+        v1_bytes[..256 * 1024]
+    );
+    assert_eq!(
+        read_at_exact(&r2.file, 0, 256 * 1024),
+        v1_bytes[..256 * 1024]
+    );
+
+    // Verify files exist strictly under `<cache_dir>/ext/100/` and `<cache_dir>/ext/200/`.
+    let p1 = daemon.external_cache().object_cache_path(
+        100,
+        "shared-ext",
+        "team/data.bin",
+        &ExternalPin::Etag(etag_v1.clone()),
+    );
+    let p2 = daemon.external_cache().object_cache_path(
+        200,
+        "shared-ext",
+        "team/data.bin",
+        &ExternalPin::Etag(etag_v1.clone()),
+    );
+    assert!(p1.exists());
+    assert!(p2.exists());
+    assert_ne!(p1, p2);
+
+    // 4. Overwrite the unversioned object mid-read -> requesting uncached unit 1 with old ETag
+    //    returns clean `ExternalContentChanged` (HTTP 412), NEVER torn data!
+    server
+        .put_raw_object("shared-ext", "team/data.bin", v2_bytes.clone())
+        .unwrap();
+    let err = client1
+        .resolve_external(
+            1,
+            "team/data.bin",
+            ExternalPin::Etag(etag_v1),
+            256 * 1024,
+            4096,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, PagerError::ExternalContentChanged(_)),
+        "expected ExternalContentChanged on overwritten unversioned object, got {err:?}"
+    );
+
+    // 5. Overwrite the versioned object -> reading pinned `ver_v1` still succeeds with v1 bytes!
+    let _ = client1
+        .resolve_external(
+            2,
+            "models/weights.bin",
+            ExternalPin::VersionId(ver_v1.clone()),
+            0,
+            4096,
+        )
+        .unwrap();
+    server
+        .put_raw_object("ver-ext", "models/weights.bin", v2_bytes)
+        .unwrap();
+    let r_ver_u1 = client1
+        .resolve_external(
+            2,
+            "models/weights.bin",
+            ExternalPin::VersionId(ver_v1),
+            256 * 1024,
+            4096,
+        )
+        .unwrap();
+    assert_eq!(
+        read_at_exact(&r_ver_u1.file, 256 * 1024, 256 * 1024),
+        v1_bytes[256 * 1024..]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Uncached live-migration peer ranges: serve -> pull -> release
+// ---------------------------------------------------------------------------
+
+#[test]
+fn peer_serve_pull_release_uncached_and_tenant_isolated() {
+    let tmp = TempDir::new("peer");
+    let store = Arc::new(MemoryStore::new());
+    let daemon = PagerDaemon::new(PagerConfig::new(tmp.path().join("cache")), store).unwrap();
+
+    let src_job = JobId::new(9, 1);
+    let dst_job = JobId::new(9, 2);
+    let other_tenant_job = JobId::new(9, 3);
+
+    daemon
+        .register_sandbox(SandboxRegistration::new(src_job, 42, PlacementEpoch(1)))
+        .unwrap();
+    daemon
+        .register_sandbox(SandboxRegistration::new(dst_job, 42, PlacementEpoch(2)))
+        .unwrap();
+    daemon
+        .register_sandbox(SandboxRegistration::new(
+            other_tenant_job,
+            99,
+            PlacementEpoch(1),
+        ))
+        .unwrap();
+
+    let (src_c, src_s) = RingPair::create(default_pager_ring_config()).unwrap();
+    let (dst_c, dst_s) = RingPair::create(default_pager_ring_config()).unwrap();
+    let (oth_c, oth_s) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon.attach_session(src_job, src_s).unwrap();
+    daemon.attach_session(dst_job, dst_s).unwrap();
+    daemon.attach_session(other_tenant_job, oth_s).unwrap();
+
+    let mut src_client = PagerClient::connect_endpoint(src_job, src_c).unwrap();
+    let mut dst_client = PagerClient::connect_endpoint(dst_job, dst_c).unwrap();
+    let mut oth_client = PagerClient::connect_endpoint(other_tenant_job, oth_c).unwrap();
+
+    let payload = deterministic_bytes(512 * 1024, 0x99);
+    let src_memfd = MemfdRegion::create("peer-src", payload.len()).unwrap();
+    src_memfd.write_at(0, &payload).unwrap();
+
+    src_client
+        .peer_serve("move-job9-e2", &src_memfd, payload.len() as u64)
+        .unwrap();
+    assert_eq!(daemon.peers().len(), 1);
+
+    // Cross-tenant peer pull MUST be rejected!
+    let oth_memfd = MemfdRegion::create("peer-oth", 4096).unwrap();
+    let err = oth_client
+        .peer_pull("move-job9-e2", 0, &oth_memfd, 0, 4096)
+        .unwrap_err();
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+
+    // Same-tenant target pulls two non-contiguous slices into its destination memfd.
+    let dst_memfd = MemfdRegion::create("peer-dst", 512 * 1024).unwrap();
+    dst_client
+        .peer_pull("move-job9-e2", 4096, &dst_memfd, 8192, 300 * 1024)
+        .unwrap();
+    let pulled = dst_memfd.read_at_private(8192, 300 * 1024).unwrap();
+    assert_eq!(pulled, payload[4096..4096 + 300 * 1024]);
+
+    // Peer ranges MUST remain strictly uncached!
+    assert_eq!(daemon.cache_stats().cached_blobs, 0);
+    assert_eq!(daemon.cache_stats().accounted_bytes, 0);
+
+    // Target releases transfer key; subsequent pull fails with NotFound.
+    dst_client.peer_release("move-job9-e2").unwrap();
+    assert!(daemon.peers().is_empty());
+    let err = dst_client
+        .peer_pull("move-job9-e2", 0, &dst_memfd, 0, 4096)
+        .unwrap_err();
+    assert!(matches!(err, PagerError::NotFound(_)));
+}
+
+// ---------------------------------------------------------------------------
+// 9. M9 V8 Volume Relay: allowlist enforcement & authoritative epoch stamping
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RecordedRelayCall {
+    job_id: JobId,
+    tenant_id: TenantId,
+    epoch: PlacementEpoch,
+    volume_id: u64,
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+struct RecordingRelayBackend {
+    calls: Mutex<Vec<RecordedRelayCall>>,
+}
+
+impl RecordingRelayBackend {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedRelayCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl VolumeRelayBackend for RecordingRelayBackend {
+    fn forward(
+        &self,
+        job_id: JobId,
+        tenant_id: TenantId,
+        epoch: PlacementEpoch,
+        volume_id: u64,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, PagerError> {
+        self.calls.lock().unwrap().push(RecordedRelayCall {
+            job_id,
+            tenant_id,
+            epoch,
+            volume_id,
+            seq,
+            payload: payload.to_vec(),
+        });
+        let mut reply = format!("ack:{tenant_id}:{}:{volume_id}:{seq}:", epoch.0).into_bytes();
+        reply.extend_from_slice(payload);
+        Ok(reply)
+    }
+}
+
+#[test]
+fn volume_relay_allowlist_and_authoritative_epoch_stamping() {
+    let tmp = TempDir::new("relay-v8");
+    let backend = Arc::new(RecordingRelayBackend::new());
+    let daemon = PagerDaemon::new(
+        PagerConfig::new(tmp.path().join("cache")),
+        Arc::new(MemoryStore::new()),
+    )
+    .unwrap()
+    .with_volume_relay(Arc::clone(&backend) as Arc<dyn VolumeRelayBackend>);
+
+    let job = JobId::new(10, 77);
+    let tenant: TenantId = 505;
+    let epoch = PlacementEpoch(9);
+    daemon
+        .register_sandbox(
+            SandboxRegistration::new(job, tenant, epoch).with_volume_allowlist(vec![1001, 1002]),
+        )
+        .unwrap();
+
+    let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon.attach_session(job, s_ep).unwrap();
+    let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+
+    // Allowed volume succeeds and backend sees authoritative (job_id, tenant_id, epoch).
+    let reply = client
+        .volume_relay_call(1001, 42, b"publish-delta")
+        .unwrap();
+    assert_eq!(reply, b"ack:505:9:1001:42:publish-delta");
+
+    let recorded = backend.calls();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0],
+        RecordedRelayCall {
+            job_id: job,
+            tenant_id: tenant,
+            epoch,
+            volume_id: 1001,
+            seq: 42,
+            payload: b"publish-delta".to_vec(),
+        }
+    );
+
+    // Disallowed volume is rejected BEFORE reaching backend!
+    let err = client.volume_relay_call(9999, 43, b"hijack").unwrap_err();
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+    assert_eq!(backend.calls().len(), 1);
+
+    // Unregistering sandbox immediately revokes relay access.
+    daemon.unregister_sandbox(job);
+    let err = client.volume_relay_call(1001, 44, b"stale").unwrap_err();
+    assert!(matches!(err, PagerError::Unauthorized(_)));
+    assert_eq!(backend.calls().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Jailed-warden reverse-connect, S3Store integration, & run_pager_main CLI
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reverse_connect_s3_store_and_run_pager_main_cli() {
+    let tmp = TempDir::new("rev-s3-cli");
+
+    // 1. Test S3Store + MockS3Server + jailed-warden reverse connect.
+    let s3_srv = MockS3Server::start_with_bucket("rvisor-blobs", true).unwrap();
+    let s3_cfg = S3Config::new(s3_srv.endpoint(), "us-east-1", "rvisor-blobs", "ak", "sk");
+    let s3_store = Arc::new(S3Store::new(s3_cfg).unwrap());
+    let data = deterministic_bytes(300 * 1024, 0x42);
+    let blob_id = seed_blob_with_sidecar(s3_store.as_ref(), &data);
+
+    let daemon = PagerDaemon::new(
+        PagerConfig::new(tmp.path().join("cache-s3")),
+        Arc::clone(&s3_store) as Arc<dyn PagerBlobStore>,
+    )
+    .unwrap();
+    let job = JobId::new(11, 1);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 7, PlacementEpoch(1)))
+        .unwrap();
+
+    // Warden binds its listening Unix socket; pager connects outbound to it.
+    let warden_sock = tmp.path().join("warden.sock");
+    let listener = UnixListener::bind(&warden_sock).unwrap();
+
+    let daemon_sock = warden_sock.clone();
+    let accept_thread =
+        thread::spawn(move || PagerClient::accept_from_unix_listener(job, &listener).unwrap());
+    daemon.connect_warden_unix(job, &daemon_sock).unwrap();
+    let mut client = accept_thread.join().unwrap();
+
+    let resolved = client.resolve_blob(blob_id, 256 * 1024, 1024).unwrap();
+    assert_eq!(resolved.present_offset, 256 * 1024);
+    assert_eq!(resolved.present_len, (300 - 256) * 1024);
+    assert_eq!(
+        read_at_exact(&resolved.file, 256 * 1024, (300 - 256) * 1024),
+        data[256 * 1024..]
+    );
+    drop(client);
+    drop(daemon);
+
+    // 2. Test `SO_PEERCRED` enforcement rejects mismatched UID.
+    let daemon_cred = PagerDaemon::new(
+        PagerConfig::new(tmp.path().join("cache-cred")),
+        Arc::new(MemoryStore::new()),
+    )
+    .unwrap();
+    let cred_sock = tmp.path().join("cred.sock");
+    daemon_cred.bind_unix(&cred_sock).unwrap();
+    let job_bad_uid = JobId::new(11, 2);
+    daemon_cred
+        .register_sandbox(
+            SandboxRegistration::new(job_bad_uid, 7, PlacementEpoch(1))
+                .with_expected_peer_cred(Some(u32::MAX - 1), None),
+        )
+        .unwrap();
+    let cred_err = PagerClient::connect_unix(job_bad_uid, &cred_sock).unwrap_err();
+    assert!(matches!(cred_err, PagerError::Unauthorized(_)));
+    drop(daemon_cred);
+
+    // 3. Test `run_pager_main` CLI entry point (help, version, timed daemon run).
+    run_pager_main(&["--help".into()]).unwrap();
+    run_pager_main(&["--version".into()]).unwrap();
+    let cli_cache = tmp.path().join("cli-cache");
+    let cli_store = tmp.path().join("cli-store");
+    let cli_sock = tmp.path().join("cli-pager.sock");
+    run_pager_main(&[
+        "--cache-dir".into(),
+        cli_cache.to_string_lossy().into_owned(),
+        "--store-dir".into(),
+        cli_store.to_string_lossy().into_owned(),
+        "--socket".into(),
+        cli_sock.to_string_lossy().into_owned(),
+        "--max-cache-bytes".into(),
+        "1048576".into(),
+        "--fetch-unit-bytes".into(),
+        "262144".into(),
+        "--verify-mode".into(),
+        "eager".into(),
+        "--freshness-window-ms".into(),
+        "60000".into(),
+        "--exit-after-ms".into(),
+        "40".into(),
+    ])
+    .unwrap();
+    assert!(cli_cache.join("boot_id").exists());
+    // Ensure `Read` import used cleanly.
+    let mut marker = String::new();
+    File::open(cli_cache.join("boot_id"))
+        .unwrap()
+        .read_to_string(&mut marker)
+        .unwrap();
+    assert!(!marker.trim().is_empty());
+}
