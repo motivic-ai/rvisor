@@ -83,12 +83,11 @@ When reporting your results (in PR descriptions or summaries):
 
 ## Benchmarks
 
-A number that decides something has to be one anyone can get again.
+A number that decides something has to be one anyone could get again. Nobody is asked to re-run every benchmark; the point is that they could.
 
 - The benchmark lives in the repo: a `benches/` target, a test, or a `cargo xtask bench <name>`. A measurement made with code that was never committed is a claim, and a decision resting on it is not settled.
 - Beside the code (`BENCHMARKS.md` in the crate), record the command, the commit it ran at, the machine (CPU, cores, memory, kernel, whether virtualised), the raw output, and what was decided from it. Tables in a swath doc or a pull request point there.
 - Alternatives are compared in the same run on the same machine, never against a number remembered from another day or another host.
-- A reviewer re-runs the command instead of reading the table, and says so.
 
 ### gVisor is the reference
 
