@@ -14,7 +14,9 @@ use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 
-use crate::address::{AddressConfig, TransportMeta, parse_ip_packet_with_gso};
+use crate::address::{
+    AddressConfig, IPPROTO_ICMP, IPPROTO_ICMPV6, TransportMeta, parse_ip_packet_with_gso,
+};
 use crate::dns::{AliasDirectory, DnsProxy, TcpDnsTable, UpstreamResolver, build_udp_dns_reply};
 use crate::gso::{GroTable, segment_tcp_gso};
 use crate::location::{LocationCache, LocationEntry, LocationLookup};
@@ -22,7 +24,8 @@ use crate::nic::{NicFrame, NicFrameFlags, NicPort, TxWake, VirtNicFrameHeader};
 use crate::policy::{
     DedicatedIngressIp, DeniedDestination, EgressBlock, EgressDecision, EgressPolicy,
     ExportedSandboxState, IpCidr, SandboxPolicyEngine, StateTokenError, destination_key,
-    is_special_protected_ip, seal_sandbox_state, unseal_sandbox_state, validate_egress_source,
+    is_ipv4_translation, is_special_protected_ip, seal_sandbox_state, unseal_sandbox_state,
+    validate_egress_source,
 };
 use crate::ratelimit::{RateLimits, SandboxRateLimiter};
 use crate::tunnel::{
@@ -197,21 +200,39 @@ impl SwitchConfig {
     /// Why egress to `parsed`'s destination is refused regardless of the sandbox's policy, if it
     /// is. The switch runs this on every external egress packet before the policy.
     pub fn refused_egress(&self, parsed: &crate::address::ParsedIpPacket) -> Option<EgressRefusal> {
+        // A port entry lets through only what is provably elsewhere: whole TCP or UDP to
+        // another port, or ICMP (an echo or error to a control address opens nothing). A port
+        // the switch cannot read (fragments, malformed headers, IPv6 extension headers, other
+        // protocols) is refused.
         let port = match parsed.transport {
-            TransportMeta::Tcp { dst_port, .. } | TransportMeta::Udp { dst_port, .. } => {
+            TransportMeta::Tcp { dst_port, .. } | TransportMeta::Udp { dst_port, .. }
+                if !parsed.is_non_first_fragment =>
+            {
                 Some(dst_port)
             }
             _ => None,
         };
+        let icmp = port.is_none()
+            && !parsed.is_non_first_fragment
+            && matches!(parsed.proto, IPPROTO_ICMP | IPPROTO_ICMPV6);
         let key = destination_key(parsed.dst_ip);
-        if self.egress_denied.iter().any(|d| d.matches(key, port)) {
+        let denied = self.egress_denied.iter().any(|d| {
+            d.covers(key)
+                && d.port()
+                    .is_none_or(|p| !icmp && port.is_none_or(|q| q == p))
+        });
+        if denied {
             return Some(EgressRefusal::Denied);
         }
         let ip = match parsed.dst_ip {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(parsed.dst_ip, IpAddr::V4),
             v4 => v4,
         };
-        (is_special_protected_ip(ip) && !self.special_egress_allow.iter().any(|c| c.contains(ip)))
+        let protected = match ip {
+            IpAddr::V6(v6) => is_special_protected_ip(ip) || is_ipv4_translation(v6),
+            IpAddr::V4(_) => is_special_protected_ip(ip),
+        };
+        (protected && !self.special_egress_allow.iter().any(|c| c.contains(ip)))
             .then_some(EgressRefusal::ProtectedRange)
     }
 

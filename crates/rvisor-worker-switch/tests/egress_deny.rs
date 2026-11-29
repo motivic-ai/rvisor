@@ -4,19 +4,21 @@
 //! metadata, link-local and loopback ranges): refused before the sandbox's policy, for every
 //! way out, whatever the tenant allows or the DNS proxy taught it.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
-    CaptureEgressSink, DNS_TYPE_A, DeniedDestination, EgressBlock, EgressPolicy, EgressSink,
-    InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock,
-    MockUpstreamResolver, NicFrame, RateLimits, SandboxRegistration, Switch, SwitchConfig,
-    UdpTunnelTransport, WardenNicHandle, build_dns_query, build_ipv4_tcp_packet,
-    build_ipv4_udp_packet, build_ipv6_tcp_packet, tcp_flags,
+    CaptureEgressSink, DNS_TYPE_A, DedicatedIngressIp, DeniedDestination, EgressBlock,
+    EgressPolicy, EgressSink, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
+    IpCidr, ManualClock, MockUpstreamResolver, NicFrame, RateLimits, SandboxRegistration, Switch,
+    SwitchConfig, UdpTunnelTransport, WardenNicHandle, build_dns_query, build_ipv4_tcp_packet,
+    build_ipv4_udp_packet, build_ipv6_tcp_packet, ipv4_header_checksum, tcp_flags,
 };
 
 const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 42);
+const DEDICATED_V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 99);
+const DEDICATED_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99);
 /// Stands in for a worker's `--listen` address.
 const CONTROL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
 const CONTROL_PORT: u16 = 7000;
@@ -66,7 +68,17 @@ impl World {
                     port_base: 10_000,
                     port_len: 64,
                 }],
-                dedicated_ingress_ips: vec![],
+                // A dedicated address is the sandbox's whole: its source check reads no port.
+                dedicated_ingress_ips: vec![
+                    DedicatedIngressIp {
+                        region_id: 1,
+                        ip: IpAddr::V4(DEDICATED_V4),
+                    },
+                    DedicatedIngressIp {
+                        region_id: 1,
+                        ip: IpAddr::V6(DEDICATED_V6),
+                    },
+                ],
                 egress_policy: policy,
                 rate_limits: RateLimits::UNLIMITED,
                 nic: Arc::new(port),
@@ -237,4 +249,136 @@ fn destinations_parse_from_flag_values() {
     assert_eq!(parse("[fd00::1]:7000").port(), Some(7000));
     assert_eq!(parse("::ffff:10.0.0.0/104"), parse("10.0.0.0/8"));
     assert!("not an address".parse::<DeniedDestination>().is_err());
+}
+
+/// Rewrite an IPv4 packet's total length, flags and fragment offset (in bytes) and its header
+/// checksum.
+fn refragment(mut pkt: Vec<u8>, len: usize, more: bool, offset: usize) -> Vec<u8> {
+    pkt.truncate(len);
+    pkt[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    let field = (u16::from(more) << 13) | (offset / 8) as u16;
+    pkt[6..8].copy_from_slice(&field.to_be_bytes());
+    pkt[10..12].copy_from_slice(&[0, 0]);
+    let sum = ipv4_header_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+    pkt
+}
+
+fn dedicated_syn(dst: Ipv4Addr, port: u16) -> Vec<u8> {
+    build_ipv4_tcp_packet(
+        DEDICATED_V4,
+        dst,
+        40_000,
+        port,
+        1,
+        0,
+        tcp_flags::SYN,
+        65535,
+        &[],
+    )
+}
+
+#[test]
+fn a_port_entry_refuses_what_it_cannot_read_the_port_of() {
+    let world = World::new(deny_control_port);
+    let (_, warden) = world.sandbox(EgressPolicy::allow_cidrs([
+        IpCidr::v4(Ipv4Addr::UNSPECIFIED, 0),
+        IpCidr::v6(Ipv6Addr::UNSPECIFIED, 0),
+    ]));
+
+    // A first fragment with only the first 8 bytes of the TCP header (both ports on the wire),
+    // and the fragment that follows it.
+    let whole = dedicated_syn(CONTROL, CONTROL_PORT);
+    let first = refragment(whole.clone(), 28, true, 0);
+    let mut second = whole[..20].to_vec();
+    second.extend_from_slice(&whole[28..40]);
+    let second = refragment(second, 32, false, 8);
+    // A SYN whose TCP header claims 60 bytes in a 20-byte segment.
+    let mut long_header = dedicated_syn(CONTROL, CONTROL_PORT);
+    long_header[32] = 0xf0;
+    // An IPv6 SYN to the IPv4-mapped form behind an 8-byte hop-by-hop header.
+    let mut hop = build_ipv6_tcp_packet(
+        DEDICATED_V6,
+        CONTROL.to_ipv6_mapped(),
+        40_001,
+        CONTROL_PORT,
+        1,
+        0,
+        tcp_flags::SYN,
+        65535,
+        &[],
+    );
+    let payload_len = u16::from_be_bytes([hop[4], hop[5]]) + 8;
+    hop[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    hop[6] = 0;
+    hop.splice(40..40, [6u8, 0, 1, 4, 0, 0, 0, 0]);
+
+    for (what, frame) in [
+        ("whole SYN", whole),
+        ("tiny first fragment", first),
+        ("second fragment", second),
+        ("TCP header longer than the segment", long_header),
+        ("hop-by-hop header", hop),
+    ] {
+        assert_eq!(world.egress(&warden, frame), 0, "{what} left the switch");
+    }
+    assert_eq!(world.switch.stats().egress_denied_destination_drops, 5);
+
+    // Readable and elsewhere still passes: another port, and ICMP (an echo to a control
+    // address opens nothing).
+    let other = build_ipv4_tcp_packet(
+        DEDICATED_V4,
+        CONTROL,
+        40_002,
+        CONTROL_PORT + 1,
+        1,
+        0,
+        tcp_flags::SYN,
+        65535,
+        &[],
+    );
+    assert_eq!(world.egress(&warden, other), 1);
+    let mut echo = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, 1, 0, 0];
+    echo.extend_from_slice(&DEDICATED_V4.octets());
+    echo.extend_from_slice(&CONTROL.octets());
+    echo.extend_from_slice(&[8, 0, 0xf7, 0xfe, 0, 1, 0, 0]);
+    let sum = ipv4_header_checksum(&echo[..20]);
+    echo[10..12].copy_from_slice(&sum.to_be_bytes());
+    assert_eq!(world.egress(&warden, echo), 1);
+    assert_eq!(world.switch.stats().egress_denied_destination_drops, 5);
+}
+
+#[test]
+fn ipv6_forms_that_embed_an_ipv4_address_are_refused() {
+    let world = World::new(deny_control_port);
+    let (_, warden) = world.sandbox(EgressPolicy::allow_cidrs([IpCidr::v6(
+        Ipv6Addr::UNSPECIFIED,
+        0,
+    )]));
+    let syn6 = |dst: &str, port: u16| {
+        let dst: Ipv6Addr = dst.parse().unwrap();
+        build_ipv6_tcp_packet(
+            DEDICATED_V6,
+            dst,
+            40_003,
+            port,
+            1,
+            0,
+            tcp_flags::SYN,
+            65535,
+            &[],
+        )
+    };
+    for (dst, port) in [
+        ("::10.0.0.5", CONTROL_PORT),
+        ("64:ff9b::10.0.0.5", CONTROL_PORT),
+        ("64:ff9b:1::a00:5", CONTROL_PORT),
+        ("2002:a00:5::1", CONTROL_PORT),
+        ("64:ff9b::169.254.169.254", 80),
+    ] {
+        assert_eq!(world.egress(&warden, syn6(dst, port)), 0, "{dst}");
+    }
+    assert_eq!(world.switch.stats().egress_protected_range_drops, 5);
+    // A public IPv6 destination is the tenant's call.
+    assert_eq!(world.egress(&warden, syn6("2606:4700::1111", 443)), 1);
 }

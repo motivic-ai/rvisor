@@ -276,10 +276,10 @@ impl DeniedDestination {
         self.port
     }
 
-    /// Whether a packet to `key` ([`destination_key`]) and TCP/UDP `port`, if any, is refused.
+    /// Whether the address `key` ([`destination_key`]) is in this entry's range.
     #[inline]
-    pub fn matches(&self, key: u128, port: Option<u16>) -> bool {
-        key & self.mask == self.net && self.port.is_none_or(|p| port == Some(p))
+    pub fn covers(&self, key: u128) -> bool {
+        key & self.mask == self.net
     }
 }
 
@@ -309,6 +309,17 @@ impl std::str::FromStr for DeniedDestination {
         }
         s.parse::<IpCidr>().map(Self::from)
     }
+}
+
+/// IPv6 forms that stand for an IPv4 address behind a translator: IPv4-compatible
+/// (`::/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) and 6to4 (`2002::/16`). IPv4-mapped
+/// (`::ffff:0:0/96`) is not here: the switch matches it as the IPv4 address itself.
+pub fn is_ipv4_translation(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (s[..6] == [0; 6] && !ip.is_unspecified() && !ip.is_loopback())
+        || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+        || s[..3] == [0x64, 0xff9b, 1]
+        || s[0] == 0x2002
 }
 
 /// Ordered CIDR rule evaluated first-match-wins.
