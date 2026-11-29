@@ -136,6 +136,41 @@ fn cmd_check(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn build_cargo_test_args(root: &Path, crate_name: &str, filters: &[String]) -> Vec<String> {
+    let mut cargo_args = vec!["test".to_owned(), "-p".to_owned(), crate_name.to_owned()];
+    let mut test_binary_args = vec!["--include-ignored".to_owned()];
+
+    let mut i = 0;
+    while i < filters.len() {
+        let arg = &filters[i];
+        if arg == "--test" {
+            cargo_args.push(arg.clone());
+            if let Some(next) = filters.get(i + 1) {
+                cargo_args.push(next.clone());
+                i += 2;
+                continue;
+            }
+        } else if !arg.starts_with('-')
+            && root
+                .join("crates")
+                .join(crate_name)
+                .join("tests")
+                .join(format!("{arg}.rs"))
+                .is_file()
+        {
+            cargo_args.push("--test".to_owned());
+            cargo_args.push(arg.clone());
+        } else {
+            test_binary_args.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    cargo_args.push("--".to_owned());
+    cargo_args.extend(test_binary_args);
+    cargo_args
+}
+
 fn cmd_test(root: &Path, args: &[String]) -> Result<(), String> {
     let Some(crate_name) = args.first() else {
         return Err("usage: cargo xtask test <crate> [filter...]".into());
@@ -144,12 +179,9 @@ fn cmd_test(root: &Path, args: &[String]) -> Result<(), String> {
     let fixtures_dir = ensure_fixtures_if_needed(root, crate_name)?;
     ensure_conformance_bins_if_needed(root, crate_name)?;
 
+    let cargo_args = build_cargo_test_args(root, crate_name, filters);
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root)
-        .args(["test", "-p", crate_name])
-        .arg("--")
-        .arg("--include-ignored")
-        .args(filters);
+    cmd.current_dir(root).args(&cargo_args);
     if let Some(dir) = fixtures_dir {
         cmd.env("RVISOR_FIXTURES_DIR", dir);
     }
@@ -178,15 +210,13 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
         );
     };
 
+    let cargo_args = build_cargo_test_args(root, &crate_name, &filters);
+
     if cfg!(target_os = "linux") {
         let fixtures_dir = ensure_fixtures_if_needed(root, &crate_name)?;
         ensure_conformance_bins_if_needed(root, &crate_name)?;
         let mut cmd = Command::new("cargo");
-        cmd.current_dir(root)
-            .args(["test", "-p", &crate_name])
-            .arg("--")
-            .arg("--include-ignored")
-            .args(&filters);
+        cmd.current_dir(root).args(&cargo_args);
         if let Some(dir) = fixtures_dir {
             cmd.env("RVISOR_FIXTURES_DIR", dir);
         }
@@ -221,25 +251,15 @@ fn cmd_linux_test(root: &Path, args: &[String]) -> Result<(), String> {
         }
         if crate_name == "rvisor-conformance" {
             let mut sh_cmd = String::from(
-                "cargo build -p rvisor-warden -p rvisor-worker -p rvisor-infra-api -p rvisor-infra-scheduler && cargo test -p rvisor-conformance -- --include-ignored",
+                "cargo build -p rvisor-warden -p rvisor-worker -p rvisor-infra-api -p rvisor-infra-scheduler && cargo",
             );
-            for f in &filters {
+            for arg in &cargo_args {
                 sh_cmd.push(' ');
-                sh_cmd.push_str(&shell_escape(f));
+                sh_cmd.push_str(&shell_escape(arg));
             }
             docker.arg(DEV_IMAGE_TAG).args(["sh", "-c", &sh_cmd]);
         } else {
-            docker
-                .arg(DEV_IMAGE_TAG)
-                .args([
-                    "cargo",
-                    "test",
-                    "-p",
-                    &crate_name,
-                    "--",
-                    "--include-ignored",
-                ])
-                .args(&filters);
+            docker.arg(DEV_IMAGE_TAG).arg("cargo").args(&cargo_args);
         }
 
         return run_checked(&mut docker, &format!("docker linux-test -p {crate_name}"));
@@ -642,5 +662,28 @@ mod tests {
         let toml = "[dependencies]\nrvisor-kernel-core = { workspace = true }\nrvisor-kernel-platform = { workspace = true }\n";
         assert!(depends_on_crate(toml, "rvisor-kernel-platform"));
         assert!(!depends_on_crate(toml, "rvisor-kernel-table"));
+    }
+
+    #[test]
+    fn test_args_route_integration_test_files_to_double_dash_test() {
+        let root = workspace_root();
+        let args = build_cargo_test_args(
+            &root,
+            "rvisor-kernel-arch",
+            &["acceptance_a1".to_owned(), "a1_signal".to_owned()],
+        );
+        assert_eq!(
+            args,
+            vec![
+                "test",
+                "-p",
+                "rvisor-kernel-arch",
+                "--test",
+                "acceptance_a1",
+                "--",
+                "--include-ignored",
+                "a1_signal",
+            ]
+        );
     }
 }
