@@ -5,7 +5,7 @@ Owned crates (x86-64 side, shared with `platform-arm64`):
 - `rvisor-kernel-platform` (shared `LinuxHost` / `PortableHost` / `BackingRegistry`, plus x86-64 `ptrace`, `seccomp-trap`, and `kvm` backends)
 
 Host environment for all local measurements below:
-- Machine: `wolfram-rtx` (AMD Ryzen 9 9950X3D, 16 cores / 32 threads, 80 GiB RAM)
+- Hardware: AMD Ryzen 9 9950X3D (16 cores / 32 threads, 80 GiB RAM)
 - OS/Kernel: Ubuntu 24.04 x86-64 under WSL 3.0.5 — currently `Linux 6.18.58.1-microsoft-standard-WSL2` (upgraded from `6.6.87.2-microsoft-standard-WSL2` per `#54`; earlier numbers remain labeled with `6.6.87.2`)
 - Toolchain: `rustc 1.100.0` (installed `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` targets via `rustup target add`)
 - Hardware/kernel probes verified empirically:
@@ -19,12 +19,12 @@ Host environment for all local measurements below:
 
 | Piece | Branch / PR | Status | Notes |
 |---|---|---|---|
-| `[contract]` Multi-arch x86-64, per-arch ABI, FP-out-of-Regs, Host region split, object-safe `Platform` (#20) | `platform-x86-arch` / [PR #46](https://github.com/motivic-ai/rvisor/pull/46) | CI green on x86_64 & arm64; non-author review running | Adapted `rvisor-kernel-frames` (`#35`); next: merge newly landed `platform-arm64-a1` (`#39`) on `main` & apply review findings |
-| Shared `LinuxHost` + `PortableHost` + `BackingRegistry` + `PAGEMAP_SCAN` (#20 Host contract) | `platform-x86-host` / [PR #52](https://github.com/motivic-ai/rvisor/pull/52) | CI green on x86_64 & arm64; non-author review running | Added `BackingDescriptor.file_offset`, shareable read-only `map_readonly_private`, `PAGEMAP_SCAN` fast path, `benches/dirty_pages.rs`, and `BENCHMARKS.md` |
-| x86-64 `PtracePlatform` (`PTRACE_SYSEMU`, Rule H2 stub) | `platform-x86-ptrace` | Parallel agent running | Unblocks `kernel` on x86-64 |
-| x86-64 `SeccompTrapPlatform` (`SECCOMP_RET_TRAP` + shared-mem spin/futex + patching arm) | `platform-x86-systrap` | Parallel agent running | Non-KVM fast backend |
-| x86-64 `KvmPlatform` (K1: warden on host, large memslots + `KVM_GET_DIRTY_LOG` + 4-level PT) | `platform-x86-kvm` | Parallel agent running | KVM baseline + native dirty tracking |
-| Unified trap-cost comparison (native vs ptrace vs seccomp-trap vs KVM) | Pending integration | Queued after backends land | Committed bench + `BENCHMARKS.md` (`#51`) |
+| `[contract]` Multi-arch x86-64, per-arch ABI, FP-out-of-Regs, Host region split, object-safe `Platform` (#20) | `platform-x86-arch` / [PR #46](https://github.com/motivic-ai/rvisor/pull/46) | Review fixes #1–#10 applied, merged with `main` (PR #39/#40/#61/#76); re-review running, adapting newly merged PR #78 (`rvisor-kernel-task`) next | Zero-dep `rvisor-kernel-platform` + `rvisor-kernel-mm` + `rvisor-kernel-table` + `rvisor-kernel-frames` + `rvisor-warden-gpu` adapted to #20 |
+| `LinuxHost` `PAGEMAP_SCAN` fast path + `benches/dirty_pages.rs` + `BENCHMARKS.md` | `platform-x86-host` / [PR #52](https://github.com/motivic-ai/rvisor/pull/52) | Re-basing onto unified `main` `host/` (PR #40 + PR #46) | Adding 5-run repeat spread on Linux 6.18.58 + `riscv64` bench constants |
+| x86-64 `PtracePlatform` (`PTRACE_SYSEMU`, Rule H2 stub, `rdtscp` co-scheduling) | `platform-x86-ptrace` | Implemented (9/9 tests passing), independent non-author review running | 18.2 µs/trap unpinned (co-scheduled), 7.33 µs/trap single-core pinned |
+| x86-64 `SeccompTrapPlatform` (`SECCOMP_RET_TRAP` + spin/futex + opt-in syscall patching) | `platform-x86-systrap` | Implemented (8/8 tests passing), independent non-author review running | 51.4 µs futex-sleep, 1.33 µs spin, **227 ns** patched trampoline p50 |
+| x86-64 `KvmPlatform` (K1: warden on host, large memslots + `LSTAR`/`KVM_SYNC_X86_REGS` + `KVM_GET_DIRTY_LOG`) | `platform-x86-kvm` | Implemented (10/10 live `/dev/kvm` tests passing), independent non-author review running | ~7.6 µs/trap median under WSL2 nested AMD-V (**NOT realistic bare-metal KVM**) |
+| Unified trap-cost comparison (`benches/trap_cost.rs` + `BENCHMARKS.md`) | Pending integration | Queued once all 3 backends merge onto #46/`main` | Single `--release` command comparing native vs ptrace vs seccomp-trap vs nested KVM |
 
 ## Contracts & Decisions Other Swaths Can Rely On (Issue #20 / PR #46)
 
@@ -58,7 +58,7 @@ Host environment for all local measurements below:
 Reproducible command (commit `bb450f8` on `platform-x86-host`):
 `cargo bench -p rvisor-kernel-platform --bench dirty_pages`
 
-Measured on `wolfram-rtx` (AMD Ryzen 9 9950X3D, WSL 3.0.5, **Linux 6.18.58.1-microsoft-standard-WSL2**, 4 KiB pages, `--release`):
+Measured on AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM, WSL 3.0.5, **Linux 6.18.58.1-microsoft-standard-WSL2**, 4 KiB pages, `--release`):
 - **`SharedMemfd` 64 MiB (16,384 pages):**
   - `0% clean`: `pread(2048)` **21.6 µs** vs `PAGEMAP_SCAN` **1.0 µs** (**21.1x faster**, 16.0 G pages/s)
   - `1% sparse` (164 dirty): `pread` **30.2 µs** vs `PAGEMAP_SCAN` **15.9 µs** (**1.90x faster**)
@@ -73,5 +73,14 @@ Prior Linux 6.6.87.2 measurement (before `#54`, `tests/host_tests.rs`, `--releas
 - `PrivateFile`: 16 MiB `9.3 µs` (441.8 Mp/s), 64 MiB `35.8 µs` (457.3 Mp/s)
 - `SharedMemfd`: 16 MiB `8.4 µs` (487.5 Mp/s), 64 MiB `34.5 µs` (475.1 Mp/s)
 
-### Trap Cost Across Backends
-*(Pending completion of `platform-x86-ptrace`, `platform-x86-systrap`, and `platform-x86-kvm`.)*
+### Trap Cost Across Backends (Preliminary Per-Backend `--release` Microbenchmarks, Linux 6.18.58 WSL2)
+*(10,000 back-to-back `SYS_getpid` guest traps after 500 warmup iterations; unified single-run `benches/trap_cost.rs` with repeat-run spread will follow once all 3 backends merge onto `#46`/`main`.)*
+- `PtracePlatform` (`platform-x86-ptrace`, `6b850f0`):
+  - Default unpinned caller with `rdtscp` tracee CPU co-scheduling: **18.2–18.3 µs/trap mean** (p50 18.1–18.2 µs; down from 53.3 µs/trap without co-scheduling)
+  - Caller pinned to single core (`taskset -c 0`): **7.33 µs/trap mean** (p50 7.21 µs)
+- `SeccompTrapPlatform` (`platform-x86-systrap`, `357040d`):
+  - `SECCOMP_RET_TRAP` futex-sleep (`spin_ns = 0`): **53.9–61.1 µs/trap mean** (p50 51.4–58.3 µs)
+  - `SECCOMP_RET_TRAP` shared-mem spin (`spin_ns = 50_000`): **1.47–2.62 µs/trap mean** (p50 **1.33–2.32 µs**)
+  - Opt-in syscall-patched trampoline (`spin_ns = 50_000`, `patch_syscalls = true`): **264–291 ns/trap mean** (p50 **227–231 ns**)
+- `KvmPlatform` (`platform-x86-kvm`, `8f4d7c3`, **nested AMD-V under WSL2/Hyper-V — NOT realistic bare-metal KVM timings**):
+  - `LSTAR` + `KVM_SYNC_X86_REGS` fast path (3 back-to-back runs): **7.73–7.87 µs/trap mean** (median **7.50–7.65 µs**)
