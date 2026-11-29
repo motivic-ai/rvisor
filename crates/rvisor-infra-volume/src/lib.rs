@@ -20,7 +20,7 @@ pub mod tree;
 pub use bucket::{ExternalObjectMeta, ExternalObjectStore, InMemoryBucketStore};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{QuotaKind, VolumeError};
-pub use log::{LocalWalVolumeLog, LogEntry, VolumeLog, WAL_MAGIC, WAL_VERSION};
+pub use log::{LocalWalVolumeLog, LogEntry, RaftVolumeLog, VolumeLog, WAL_MAGIC, WAL_VERSION};
 pub use proto::{
     ByteRangeLock, CompactSwap, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
     ExtentBacking, ExtentDelta, ExtentVersion, ExternalExtentRef, ExternalPin, FileKind, HeldLease,

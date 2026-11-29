@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use rvisor_infra_log::raft::{RaftError, ReplicatedLog};
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::VolumeError;
@@ -71,6 +72,78 @@ pub trait VolumeLog: Send + Sync {
 
     /// Return the highest log index ever appended (`0` if empty).
     fn last_index(&self) -> u64;
+}
+
+/// Consensus-backed [`VolumeLog`] adapter bridging any [`rvisor_infra_log::raft::ReplicatedLog`]
+/// (e.g. a 3- or 5-node `RaftNode<NoopStateMachine>` cluster) directly into [`crate::VolumeService`].
+///
+/// Maps `RaftError::NotLeader` into [`VolumeError::NotLeader`] (wire code `27`) so volume clients
+/// and relays can redirect or retry against the current consensus leader.
+pub struct RaftVolumeLog<L: ReplicatedLog> {
+    log: Arc<L>,
+}
+
+impl<L: ReplicatedLog> RaftVolumeLog<L> {
+    /// Wrap a [`ReplicatedLog`] replica as a [`VolumeLog`].
+    pub fn new(log: Arc<L>) -> Self {
+        Self { log }
+    }
+
+    /// Borrow the underlying [`ReplicatedLog`] handle.
+    pub fn inner(&self) -> &Arc<L> {
+        &self.log
+    }
+}
+
+fn map_raft_error(err: RaftError) -> VolumeError {
+    match err {
+        RaftError::NotLeader {
+            leader_hint,
+            current_term,
+        } => VolumeError::NotLeader {
+            leader_hint: leader_hint.map(|id| format!("node-{id}")),
+            term: current_term,
+        },
+        RaftError::StaleLeaderTerm { actual, .. } => VolumeError::NotLeader {
+            leader_hint: None,
+            term: actual,
+        },
+        RaftError::Corruption(msg) => VolumeError::CorruptLog(msg),
+        RaftError::InvalidConfig(msg) => VolumeError::InvalidArgument(msg),
+        RaftError::Io(msg) => VolumeError::Io(io::Error::other(msg)),
+        other => VolumeError::Io(io::Error::other(other.to_string())),
+    }
+}
+
+impl<L: ReplicatedLog> VolumeLog for RaftVolumeLog<L> {
+    fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
+        let receipt = self.log.propose(payload.to_vec()).map_err(map_raft_error)?;
+        Ok(receipt.index)
+    }
+
+    fn replay_from(&self, from_index: u64) -> Result<Vec<LogEntry>, VolumeError> {
+        let entries = self.log.replay_from(from_index).map_err(map_raft_error)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| LogEntry {
+                index: e.index,
+                term: e.term,
+                payload: e.payload,
+            })
+            .collect())
+    }
+
+    fn leader_term(&self) -> LeaderTerm {
+        self.log.leader_term()
+    }
+
+    fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError> {
+        self.log.compact_up_to(up_to_index).map_err(map_raft_error)
+    }
+
+    fn last_index(&self) -> u64 {
+        self.log.last_index()
+    }
 }
 
 /// Pure-Rust CRC32C (Castagnoli) table generated at compile time.
