@@ -4,6 +4,494 @@ Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/thr
 
 ---
 
+## Arm64 `SeccompTrapPlatform` SMP: concurrent vCPUs in one space (`systrap_smp`)
+
+Several vCPUs of one `SpaceId` now run concurrently, each on its own stub vCPU thread. This section records the trap cost with 1, 2, 4 and 8 concurrent vCPUs in **one** address space against the same number in **separate** address spaces, and the A/B experiment that picked how the vCPU threads are cloned.
+
+### Environment
+
+- **Host hardware:** Apple M3 Pro (arm64)
+- **Host OS:** macOS `25.1.0`
+- **Container:** Docker Desktop `rvisor-dev:arm64` (`--platform linux/arm64`, default Docker seccomp profile)
+- **Linux kernel:** `6.12.54-linuxkit` aarch64, 11 vCPUs, 7.7 GiB, shared with other agents (no other container was running during the recorded runs; other host activity unknown)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised)
+- **Commits:** A = `1b9e8dd` (vCPU threads cloned with `CLONE_THREAD | CLONE_SIGHAND`), B = `9813aff` (vCPU threads cloned as their own thread group: `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SETTLS`, exit signal 0). Both carry the same `benches/systrap_smp.rs`.
+
+Not measured: bare-metal arm64 Linux, more than 11 host CPUs, or any host without the outer Docker seccomp filter.
+
+### Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench systrap_smp
+```
+
+From macOS:
+
+```sh
+docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work \
+  -e CARGO_TARGET_DIR=/work/target/linux-arm64 rvisor-dev:arm64 \
+  timeout 600 cargo bench -p rvisor-kernel-platform --bench systrap_smp
+```
+
+Each vCPU runs on its own host thread executing `mov x8, #172; svc #0; b .-8`, so every `Platform::run` is one full trap round trip: 1,000 warmup and 20,000 measured traps per vCPU, all vCPUs released together by a barrier. One invocation runs 5 rounds that interleave every case; the table reports the median and min–max over the rounds of the mean ns per trap per vCPU and of the aggregate traps per second (total traps / slowest vCPU's wall time).
+
+### A/B: thread group per vCPU vs `CLONE_THREAD` (back-to-back, A1 B1 A2 B2)
+
+`spin_ns = 50 µs` (default config), median aggregate Mtraps/s:
+
+| vCPUs | A1 same | A1 separate | B1 same | B1 separate | A2 same | A2 separate | B2 same | B2 separate |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0.876 | 0.870 | 0.806 | 0.800 | 0.790 | 0.818 | 0.875 | 0.868 |
+| 2 | 1.360 | 1.587 | 1.373 | 1.402 | 1.359 | 1.485 | 1.527 | 1.593 |
+| 4 | 0.967 | 2.174 | 1.611 | 1.761 | 0.896 | 1.882 | 1.872 | 2.146 |
+| 8 | 0.941 | 2.148 | 1.541 | 1.426 | 0.923 | 1.423 | 1.938 | 1.913 |
+
+B1 and A2 have wide spreads (some rounds 10x slower: see the min–max in the raw tables), so something else ran on the host then. In every run, A's same-space throughput stops at about 0.9–1.0 Mtraps/s from 4 vCPUs on while separate spaces reach 1.4–2.2. B's same-space throughput tracks separate spaces. An earlier A/B pair at `1b9e8dd`, B then an uncommitted patch equal to `9813aff`'s clone flags, run while other agents were building, showed the same: A same space 0.71–0.89 Mtraps/s at 4 and 0.29–0.80 at 8, B 1.65–1.79 at 4 and 1.41–1.81 at 8.
+
+With `CLONE_THREAD | CLONE_SIGHAND` all vCPU threads of a space share one `sighand`, and Linux takes its `siglock` on every SIGSYS delivery, `get_signal`, handler setup and `rt_sigreturn`, so trap delivery for one space is serialized in the kernel. Thread groups of their own (what gVisor's systrap sysmsg threads use: no `CLONE_THREAD`) remove that lock from the shared path.
+
+`spin_ns = 0` (`pure_futex`): 37–65 µs per trap is dominated by futex wake-up latency, and same space equals separate spaces within the spread for both variants. Nothing was decided from it.
+
+### B (`9813aff`), three more invocations
+
+`spin_ns = 50 µs`, ns per trap per vCPU / aggregate Mtraps/s, median (min–max) over 5 rounds:
+
+| vCPUs | mode | run 1 | run 2 | run 3 |
+|---|---|---|---|---|
+| 1 | same space | 1135 (1129–1162) / 0.881 | 1138 (1130–1285) / 0.878 | 1159 (1139–1207) / 0.863 |
+| 1 | separate spaces | 1144 (1134–1164) / 0.874 | 1142 (1134–1348) / 0.876 | 1147 (1131–1231) / 0.872 |
+| 2 | same space | 1312 (1297–1359) / 1.508 | 1319 (1307–1356) / 1.491 | 1319 (1299–1544) / 1.506 |
+| 2 | separate spaces | 1231 (1222–1290) / 1.622 | 1246 (1237–1271) / 1.603 | 1253 (1226–1410) / 1.590 |
+| 4 | same space | 2123 (2048–2388) / 1.827 | 2163 (2068–2291) / 1.791 | 2207 (2095–2537) / 1.778 |
+| 4 | separate spaces | 1789 (1766–1970) / 2.105 | 1880 (1824–1965) / 2.068 | 1882 (1762–2054) / 2.003 |
+| 8 | same space | 3359 (3114–3506) / 1.747 | 3382 (3249–3769) / 1.875 | 3415 (3276–3686) / 1.825 |
+| 8 | separate spaces | 3142 (2849–3236) / 1.996 | 3232 (3086–3378) / 1.986 | 3176 (3099–3367) / 2.024 |
+
+(These three tables were rebuilt from the per-round lines of each invocation; the bench's own summary table was cut from that log by an output filter. The per-round lines and the computation are the same as the bench's.)
+
+Same space costs 5–7 % more per trap than separate spaces at 2 vCPUs, 15–19 % at 4 and 5–8 % at 8. Neither mode scales past about 2 Mtraps/s here: with `spin_ns = 50 µs` every running vCPU keeps a warden thread and a stub thread busy, so 8 vCPUs need 16 busy threads on an 11-CPU VM.
+
+### Single-vCPU path: `trap_cost` at `1479fa0` (main) vs `9813aff`, back-to-back
+
+`cargo bench -p rvisor-kernel-platform --bench trap_cost`, three alternating invocations each, `SeccompTrapPlatform (spin_ns=50us)` p50:
+
+| | main run 1 | branch run 1 | main run 2 | branch run 2 | main run 3 | branch run 3 |
+|---|---|---|---|---|---|---|
+| syscall trap | 1.21 µs | 1.21 µs | 1.21 µs | 1.17 µs | 1.21 µs | 1.17 µs |
+| fault + map + resume | 4.75 µs | 4.71 µs | 4.67 µs | 4.79 µs | 4.71 µs | 4.71 µs |
+| map / protect / unmap | 2.92 / 0.54 / 0.75 µs | 2.96 / 0.58 / 0.75 µs | 2.92 / 0.54 / 0.75 µs | 2.92 / 0.54 / 0.75 µs | 2.96 / 0.58 / 0.75 µs | 2.96 / 0.54 / 0.75 µs |
+
+The single-vCPU path did not regress.
+
+### After the security fixes from the #322 review (`4cc2e7a2` vs `64646f8b`, back-to-back)
+
+The review showed that a guest vCPU can forge every RW reply channel while the warden waits on a sibling. The fixes that cost cycles:
+
+- MM RPCs now complete only on a datagram the MM thread sends from registers on the stub socket. The warden's `recvfrom` and the stub's `sendto` sit on every `map`/`protect`/`unmap`.
+- A per-trap `gettid` check of the slot derived from `sp` was measured (`3d6c2bd2`) and dropped (`4cc2e7a2`).
+
+Same machine and container as above. During these runs, the host load average was 9 to 20 from other agents. The VM was also faster than in this morning's runs (native `getpid` 136 ns vs 196 ns), so compare only within this subsection.
+
+`cargo bench -p rvisor-kernel-platform --bench trap_cost`, three alternating invocations per side, `SeccompTrapPlatform (spin_ns=50us)` p50:
+
+| | A `64646f8b` runs 1 / 2 / 3 | B `4cc2e7a2` runs 1 / 2 / 3 |
+|---|---|---|
+| syscall trap | 0.79 / 0.83 / 0.83 µs | 0.83 / 0.83 / 0.83 µs |
+| fault + map + resume | 4.96 / 3.38 / 3.42 µs | 4.46 / 4.46 / 4.38 µs |
+| map | 2.08 / 2.08 / 2.08 µs | 2.92 / 3.04 / 3.04 µs |
+| protect | 0.38 / 0.38 / 0.38 µs | 1.21 / 1.25 / 1.25 µs |
+| unmap | 0.54 / 0.54 / 0.54 µs | 1.33 / 1.42 / 1.42 µs |
+
+- **MM reply datagram:** costs about 0.85 µs per MM RPC and about 1.0 µs per demand fault. A's first fault run (4.96 µs, p99 38.7 µs) was disturbed.
+- **Syscall trap:** unchanged.
+- **`gettid` check:** in the earlier pair (`3d6c2bd2`, which had it), the syscall trap was 1.00 / 1.00 / 1.00 µs against A's 0.83 / 0.83 / 0.83 µs. That is 0.17 µs, or about 20 % per trap.
+
+`systrap_smp`, two alternating invocations per side (A1 B1 A2 B2), `spin_ns = 50 µs`. The first figure is ns per trap per vCPU, the second is aggregate Mtraps/s; both are medians of 5 rounds:
+
+| vCPUs | mode | A1 | B1 | A2 | B2 |
+|---|---|---|---|---|---|
+| 1 | same space | 869 / 1.151 | 805 / 1.243 | 880 / 1.136 | 812 / 1.231 |
+| 2 | same space | 1043 / 1.900 | 941 / 2.117 | 1323 / 1.494 | 947 / 2.110 |
+| 2 | separate spaces | 984 / 2.031 | 895 / 2.234 | 1115 / 1.786 | 899 / 2.220 |
+| 4 | same space | 1962 / 1.987 | 1706 / 2.082 | 1898 / 1.832 | 1622 / 2.173 |
+| 4 | separate spaces | 1683 / 2.268 | 1420 / 2.437 | 1514 / 2.310 | 1599 / 2.269 |
+| 8 | same space | 3782 / 1.933 | 3131 / 2.109 | 3677 / 1.829 | 3229 / 2.030 |
+| 8 | separate spaces | 3160 / 2.077 | 2936 / 2.097 | 3693 / 1.810 | 2834 / 2.142 |
+
+The min–max spreads (raw output below) are wider than the A/B gap, especially in A2, so nothing is decided from this table beyond "the fixes do not slow the SMP trap path". Same space stays within the spread of separate spaces.
+
+### At the merge head (`a745b3d`, #322 after merging `main` at `c468eec`)
+
+The same machine, container and toolchain. Three invocations of `trap_cost` followed by `systrap_smp`, run back to back. No other container ran during runs 1 and 2. Another agent's containers started during run 3's `systrap_smp`, so its numbers (spreads up to 190 µs per trap) are left out. The macOS host load average was 11 to 21 from other agents throughout.
+
+`trap_cost`, `SeccompTrapPlatform (spin_ns=50us)` p50:
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| syscall trap | 0.88 µs | 0.83 µs | 0.88 µs |
+| fault + map + resume | 4.54 µs | 4.38 µs | 4.46 µs |
+| map / protect / unmap | 3.17 / 1.29 / 1.46 µs | 3.08 / 1.25 / 1.46 µs | 3.17 / 1.29 / 1.46 µs |
+
+`systrap_smp`, `spin_ns = 50 µs`, ns per trap per vCPU / aggregate Mtraps/s, median of 5 rounds:
+
+| vCPUs | mode | run 1 | run 2 |
+|---|---|---|---|
+| 1 | same space | 853 / 1.173 | 813 / 1.230 |
+| 2 | same space | 1025 / 1.922 | 953 / 2.085 |
+| 2 | separate spaces | 919 / 2.169 | 905 / 2.208 |
+| 4 | same space | 1837 / 1.925 | 1658 / 2.126 |
+| 4 | separate spaces | 1689 / 2.182 | 1452 / 2.421 |
+| 8 | same space | 3522 / 1.937 | 3117 / 1.996 |
+| 8 | separate spaces | 3171 / 1.955 | 2859 / 2.368 |
+
+These match the `4cc2e7a2` numbers above. In this pair of runs, same space costs 5–12 % more per trap than separate spaces at 2 and 8 vCPUs, and 9–14 % at 4.
+
+<details><summary>Run 2 raw output</summary>
+
+```text
+=== a745b3d-r2 trap_cost run 1 loadavg 3.48 4.86 3.51 1/323 489
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.141 us (140.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   80.58 us | p50=   78.88 us | p95=   93.71 us | p99=  102.38 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   28.72 us | p50=   27.88 us | p95=   35.21 us | p99=   38.75 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.84 us | p50=    0.83 us | p95=    1.00 us | p99=    1.08 us
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  106.02 us | p50=  103.12 us | p95=  125.17 us | p99=  135.33 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   72.69 us | p50=   73.08 us | p95=   78.12 us | p99=   83.42 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    4.54 us | p50=    4.38 us | p95=    4.62 us | p99=    6.08 us
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  48.12 us (mean   49.41) | protect p50=  45.71 us (mean   47.49) | unmap p50=  46.54 us (mean   48.26)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  38.54 us (mean   38.89) | protect p50=  34.83 us (mean   34.79) | unmap p50=  35.62 us (mean   36.08)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   3.08 us (mean    3.46) | protect p50=   1.25 us (mean    1.31) | unmap p50=   1.46 us (mean    1.51)
+=== a745b3d-r2 systrap_smp run 1 loadavg 3.48 4.86 3.51 1/323 533
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 11 host CPUs
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 813 (807-849) | 1.230 (1.178-1.239) |
+| spin_ns=50us | 1 | separate spaces | 814 (809-834) | 1.228 (1.199-1.236) |
+| spin_ns=50us | 2 | same space | 953 (948-1005) | 2.085 (1.953-2.103) |
+| spin_ns=50us | 2 | separate spaces | 905 (900-952) | 2.208 (2.097-2.220) |
+| spin_ns=50us | 4 | same space | 1658 (1589-1807) | 2.126 (2.068-2.163) |
+| spin_ns=50us | 4 | separate spaces | 1452 (1393-1790) | 2.421 (2.173-2.539) |
+| spin_ns=50us | 8 | same space | 3117 (2625-5029) | 1.996 (1.456-2.245) |
+| spin_ns=50us | 8 | separate spaces | 2859 (2424-4998) | 2.368 (1.459-2.503) |
+| spin_ns=0 | 1 | same space | 27982 (25417-28201) | 0.036 (0.035-0.039) |
+| spin_ns=0 | 1 | separate spaces | 27277 (26188-28837) | 0.037 (0.035-0.038) |
+| spin_ns=0 | 2 | same space | 31706 (31077-51489) | 0.063 (0.039-0.064) |
+| spin_ns=0 | 2 | separate spaces | 30331 (27455-31601) | 0.066 (0.063-0.073) |
+| spin_ns=0 | 4 | same space | 38084 (36579-41044) | 0.104 (0.097-0.109) |
+| spin_ns=0 | 4 | separate spaces | 36061 (35746-38010) | 0.111 (0.105-0.112) |
+| spin_ns=0 | 8 | same space | 51499 (48131-56149) | 0.154 (0.141-0.165) |
+| spin_ns=0 | 8 | separate spaces | 51612 (46768-53555) | 0.153 (0.147-0.168) |
+```
+
+</details>
+
+<details><summary><code>trap_cost</code> raw output, A run 2 and B run 2</summary>
+
+```text
+=== trap_cost A (64646f8) run 2
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.136 us (135.7 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   79.02 us | p50=   77.67 us | p95=   89.17 us | p99=   96.75 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.37 us | p50=   27.25 us | p95=   32.00 us | p99=   39.21 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.85 us | p50=    0.83 us | p95=    1.00 us | p99=    1.08 us
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  112.12 us | p50=  111.92 us | p95=  122.67 us | p99=  129.46 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   66.34 us | p50=   66.04 us | p95=   73.54 us | p99=   77.17 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    3.45 us | p50=    3.38 us | p95=    3.58 us | p99=    4.62 us
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  47.25 us (mean   49.00) | protect p50=  45.67 us (mean   46.96) | unmap p50=  46.42 us (mean   48.05)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  35.04 us (mean   34.95) | protect p50=  30.33 us (mean   30.50) | unmap p50=  30.79 us (mean   31.21)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.08 us (mean    2.24) | protect p50=   0.38 us (mean    0.41) | unmap p50=   0.54 us (mean    0.54)
+=== trap_cost B (fixes, HEAD) run 2
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.135 us (135.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   78.30 us | p50=   77.33 us | p95=   90.79 us | p99=  100.75 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   28.22 us | p50=   27.46 us | p95=   32.75 us | p99=   40.00 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.83 us | p50=    0.83 us | p95=    0.96 us | p99=    1.08 us
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  103.41 us | p50=   99.38 us | p95=  119.25 us | p99=  133.08 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   66.32 us | p50=   66.04 us | p95=   72.96 us | p99=   77.21 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    4.53 us | p50=    4.46 us | p95=    4.62 us | p99=    6.08 us
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  55.58 us (mean   54.26) | protect p50=  54.29 us (mean   52.63) | unmap p50=  54.88 us (mean   53.49)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  35.08 us (mean   35.24) | protect p50=  32.38 us (mean   32.28) | unmap p50=  32.92 us (mean   32.80)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   3.04 us (mean    3.14) | protect p50=   1.25 us (mean    1.27) | unmap p50=   1.42 us (mean    1.45)
+```
+
+</details>
+
+<details><summary><code>systrap_smp</code> summary tables, A2 and B2</summary>
+
+```text
+=== systrap_smp A (64646f8) run 2
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 11 host CPUs
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 880 (807-3153) | 1.136 (0.317-1.240) |
+| spin_ns=50us | 1 | separate spaces | 1385 (805-1780) | 0.722 (0.562-1.243) |
+| spin_ns=50us | 2 | same space | 1323 (948-2802) | 1.494 (0.560-2.085) |
+| spin_ns=50us | 2 | separate spaces | 1115 (901-7434) | 1.786 (0.265-2.216) |
+| spin_ns=50us | 4 | same space | 1898 (1616-6547) | 1.832 (0.466-2.229) |
+| spin_ns=50us | 4 | separate spaces | 1514 (1493-4887) | 2.310 (0.772-2.483) |
+| spin_ns=50us | 8 | same space | 3677 (2587-5746) | 1.829 (1.081-2.122) |
+| spin_ns=50us | 8 | separate spaces | 3693 (2629-9089) | 1.810 (0.599-2.209) |
+| spin_ns=0 | 1 | same space | 29001 (27160-54386) | 0.034 (0.018-0.037) |
+| spin_ns=0 | 1 | separate spaces | 28879 (25256-34434) | 0.035 (0.029-0.040) |
+| spin_ns=0 | 2 | same space | 45354 (29350-58539) | 0.044 (0.034-0.068) |
+| spin_ns=0 | 2 | separate spaces | 41047 (30642-104590) | 0.049 (0.019-0.065) |
+| spin_ns=0 | 4 | same space | 54378 (37415-117355) | 0.073 (0.034-0.107) |
+| spin_ns=0 | 4 | separate spaces | 46240 (37388-52599) | 0.086 (0.076-0.107) |
+| spin_ns=0 | 8 | same space | 79802 (54506-142579) | 0.097 (0.054-0.144) |
+| spin_ns=0 | 8 | separate spaces | 72717 (47149-147331) | 0.109 (0.052-0.155) |
+=== systrap_smp B (fixes, HEAD) run 2
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 11 host CPUs
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 812 (808-872) | 1.231 (1.147-1.237) |
+| spin_ns=50us | 1 | separate spaces | 811 (805-888) | 1.234 (1.126-1.243) |
+| spin_ns=50us | 2 | same space | 947 (940-1150) | 2.110 (1.721-2.119) |
+| spin_ns=50us | 2 | separate spaces | 899 (893-1012) | 2.220 (1.966-2.236) |
+| spin_ns=50us | 4 | same space | 1622 (1592-2005) | 2.173 (1.907-2.216) |
+| spin_ns=50us | 4 | separate spaces | 1599 (1382-1721) | 2.269 (2.101-2.563) |
+| spin_ns=50us | 8 | same space | 3229 (2885-4333) | 2.030 (1.495-2.249) |
+| spin_ns=50us | 8 | separate spaces | 2834 (2431-3299) | 2.142 (2.094-2.321) |
+| spin_ns=0 | 1 | same space | 27434 (26938-29675) | 0.036 (0.034-0.037) |
+| spin_ns=0 | 1 | separate spaces | 27415 (24593-28535) | 0.036 (0.035-0.041) |
+| spin_ns=0 | 2 | same space | 31727 (30794-32962) | 0.063 (0.061-0.065) |
+| spin_ns=0 | 2 | separate spaces | 31678 (30863-32314) | 0.063 (0.062-0.065) |
+| spin_ns=0 | 4 | same space | 45473 (38013-47724) | 0.088 (0.084-0.105) |
+| spin_ns=0 | 4 | separate spaces | 41187 (39451-47278) | 0.097 (0.085-0.101) |
+| spin_ns=0 | 8 | same space | 55395 (50192-65535) | 0.143 (0.121-0.151) |
+| spin_ns=0 | 8 | separate spaces | 59989 (47236-66257) | 0.132 (0.120-0.155) |
+```
+
+</details>
+
+### Decisions
+
+1. **One stub vCPU thread per (vCPU, space) slot, each its own thread group.** Same-space throughput at 4 and 8 vCPUs is about 2x what `CLONE_THREAD` threads reach, and close to separate spaces. The price is a pidfd per slot (kicks and teardown go through it), `PR_SET_PDEATHSIG` plus a `getppid` check in each new vCPU process, and the reaper of the warden's pid namespace collecting vCPU processes after their stub dies.
+2. **`map`/`protect`/`unmap` take only the per-space MM lock and never wait for running vCPUs.** The stub's `mmap`/`mprotect`/`munmap` return after the kernel's TLB shootdown, so no vCPU sees the old mapping once the call returns (covered by `systrap_arm64_smp_map_protect_unmap_while_vcpus_run_never_expose_stale_mapping`).
+3. **The warden accepts an MM RPC's completion only from the MM thread's reply datagram.** The reply's length is 1 + errno. This costs about 0.85 µs per MM RPC. It is the cheapest kernel-mediated channel found that a guest cannot forge, because guest vCPUs cannot send on the stub socket. A `SECCOMP_RET_USER_NOTIF` round trip, as gVisor's syscall thread uses, was not measured. The alternative of excluding guest execution during MM RPCs is not possible: a vCPU can forge its own exit report and keep running, so the warden cannot know that no guest code is running.
+4. **No per-trap identity check of the `sp`-derived slot.** It costs 0.17 µs, about 20 %, per trap. A steered slot can only cross-wire vCPUs of the same space, which are the guest's own threads.
+
+### Raw output
+
+<details><summary>B, <code>9813aff</code>, A/B invocation B2</summary>
+
+```text
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 11 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1164.4 aggregate_mtraps_s=0.859
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1155.5 aggregate_mtraps_s=0.865
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1305.2 aggregate_mtraps_s=1.524
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1241.4 aggregate_mtraps_s=1.609
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=2090.0 aggregate_mtraps_s=1.816
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1711.8 aggregate_mtraps_s=2.265
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=3085.2 aggregate_mtraps_s=1.938
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=2756.8 aggregate_mtraps_s=2.139
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=37222.7 aggregate_mtraps_s=0.027
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=37576.0 aggregate_mtraps_s=0.027
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=37590.4 aggregate_mtraps_s=0.053
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=37399.6 aggregate_mtraps_s=0.053
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=46242.9 aggregate_mtraps_s=0.086
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=46439.0 aggregate_mtraps_s=0.086
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=63005.9 aggregate_mtraps_s=0.124
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=64196.5 aggregate_mtraps_s=0.123
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1142.8 aggregate_mtraps_s=0.875
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1146.1 aggregate_mtraps_s=0.873
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1303.5 aggregate_mtraps_s=1.527
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1253.6 aggregate_mtraps_s=1.592
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=2048.4 aggregate_mtraps_s=1.923
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1811.2 aggregate_mtraps_s=2.088
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=3288.1 aggregate_mtraps_s=1.968
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=3234.1 aggregate_mtraps_s=1.895
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=37235.2 aggregate_mtraps_s=0.027
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=34745.9 aggregate_mtraps_s=0.029
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=39413.1 aggregate_mtraps_s=0.051
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=40249.7 aggregate_mtraps_s=0.050
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=57699.9 aggregate_mtraps_s=0.069
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=53854.5 aggregate_mtraps_s=0.074
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=69765.0 aggregate_mtraps_s=0.113
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=73695.5 aggregate_mtraps_s=0.107
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1152.7 aggregate_mtraps_s=0.868
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1152.4 aggregate_mtraps_s=0.868
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1303.9 aggregate_mtraps_s=1.524
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1264.1 aggregate_mtraps_s=1.578
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=2160.2 aggregate_mtraps_s=1.731
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1937.9 aggregate_mtraps_s=1.988
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=3880.8 aggregate_mtraps_s=1.650
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=4738.3 aggregate_mtraps_s=1.333
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=38656.8 aggregate_mtraps_s=0.026
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=38084.9 aggregate_mtraps_s=0.026
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=37405.5 aggregate_mtraps_s=0.053
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=37391.7 aggregate_mtraps_s=0.053
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=46600.9 aggregate_mtraps_s=0.086
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=46107.6 aggregate_mtraps_s=0.086
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=60351.7 aggregate_mtraps_s=0.132
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=61433.6 aggregate_mtraps_s=0.130
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1138.9 aggregate_mtraps_s=0.878
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1144.0 aggregate_mtraps_s=0.874
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1298.2 aggregate_mtraps_s=1.528
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1241.1 aggregate_mtraps_s=1.611
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=2029.8 aggregate_mtraps_s=1.872
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1832.0 aggregate_mtraps_s=2.146
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=3383.0 aggregate_mtraps_s=1.797
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=2801.3 aggregate_mtraps_s=2.004
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=37090.2 aggregate_mtraps_s=0.027
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=35067.2 aggregate_mtraps_s=0.029
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=40206.1 aggregate_mtraps_s=0.050
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=38792.5 aggregate_mtraps_s=0.052
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=46256.2 aggregate_mtraps_s=0.086
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=45990.3 aggregate_mtraps_s=0.087
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=54532.6 aggregate_mtraps_s=0.135
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=61879.5 aggregate_mtraps_s=0.128
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1133.5 aggregate_mtraps_s=0.882
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1181.8 aggregate_mtraps_s=0.846
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1297.4 aggregate_mtraps_s=1.536
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1247.3 aggregate_mtraps_s=1.593
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=2001.0 aggregate_mtraps_s=1.948
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1700.6 aggregate_mtraps_s=2.212
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=2970.0 aggregate_mtraps_s=2.073
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=2976.0 aggregate_mtraps_s=1.913
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=36958.3 aggregate_mtraps_s=0.027
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=37187.8 aggregate_mtraps_s=0.027
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=37597.2 aggregate_mtraps_s=0.053
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=38939.2 aggregate_mtraps_s=0.051
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=50636.2 aggregate_mtraps_s=0.079
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=47584.9 aggregate_mtraps_s=0.084
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=60457.7 aggregate_mtraps_s=0.131
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=57786.2 aggregate_mtraps_s=0.136
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 1143 (1133-1164) | 0.875 (0.859-0.882) |
+| spin_ns=50us | 1 | separate spaces | 1152 (1144-1182) | 0.868 (0.846-0.874) |
+| spin_ns=50us | 2 | same space | 1304 (1297-1305) | 1.527 (1.524-1.536) |
+| spin_ns=50us | 2 | separate spaces | 1247 (1241-1264) | 1.593 (1.578-1.611) |
+| spin_ns=50us | 4 | same space | 2048 (2001-2160) | 1.872 (1.731-1.948) |
+| spin_ns=50us | 4 | separate spaces | 1811 (1701-1938) | 2.146 (1.988-2.265) |
+| spin_ns=50us | 8 | same space | 3288 (2970-3881) | 1.938 (1.650-2.073) |
+| spin_ns=50us | 8 | separate spaces | 2976 (2757-4738) | 1.913 (1.333-2.139) |
+| spin_ns=0 | 1 | same space | 37223 (36958-38657) | 0.027 (0.026-0.027) |
+| spin_ns=0 | 1 | separate spaces | 37188 (34746-38085) | 0.027 (0.026-0.029) |
+| spin_ns=0 | 2 | same space | 37597 (37405-40206) | 0.053 (0.050-0.053) |
+| spin_ns=0 | 2 | separate spaces | 38792 (37392-40250) | 0.052 (0.050-0.053) |
+| spin_ns=0 | 4 | same space | 46601 (46243-57700) | 0.086 (0.069-0.086) |
+| spin_ns=0 | 4 | separate spaces | 46439 (45990-53854) | 0.086 (0.074-0.087) |
+| spin_ns=0 | 8 | same space | 60458 (54533-69765) | 0.131 (0.113-0.135) |
+| spin_ns=0 | 8 | separate spaces | 61880 (57786-73696) | 0.128 (0.107-0.136) |
+```
+
+</details>
+
+<details><summary>A, <code>1b9e8dd</code>, A/B invocation A1</summary>
+
+```text
+systrap_smp: 20000 SYS_getpid traps per vCPU after 1000 warmup, 5 interleaved rounds, 11 host CPUs
+round=1 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1132.9 aggregate_mtraps_s=0.883
+round=1 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1150.6 aggregate_mtraps_s=0.869
+round=1 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1547.4 aggregate_mtraps_s=1.289
+round=1 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1258.0 aggregate_mtraps_s=1.587
+round=1 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4115.7 aggregate_mtraps_s=0.968
+round=1 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1772.9 aggregate_mtraps_s=2.195
+round=1 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=6866.2 aggregate_mtraps_s=0.941
+round=1 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=2766.1 aggregate_mtraps_s=2.216
+round=1 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=36801.6 aggregate_mtraps_s=0.027
+round=1 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=39053.9 aggregate_mtraps_s=0.026
+round=1 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=38551.2 aggregate_mtraps_s=0.052
+round=1 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=41168.7 aggregate_mtraps_s=0.048
+round=1 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=61880.9 aggregate_mtraps_s=0.065
+round=1 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=46620.4 aggregate_mtraps_s=0.086
+round=1 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=67190.2 aggregate_mtraps_s=0.118
+round=1 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=67407.2 aggregate_mtraps_s=0.116
+round=2 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1146.0 aggregate_mtraps_s=0.873
+round=2 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1150.1 aggregate_mtraps_s=0.870
+round=2 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1430.4 aggregate_mtraps_s=1.386
+round=2 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1273.3 aggregate_mtraps_s=1.557
+round=2 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4047.8 aggregate_mtraps_s=0.985
+round=2 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1912.8 aggregate_mtraps_s=1.950
+round=2 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=7731.8 aggregate_mtraps_s=0.896
+round=2 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=3284.4 aggregate_mtraps_s=1.768
+round=2 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=37096.0 aggregate_mtraps_s=0.027
+round=2 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=37607.4 aggregate_mtraps_s=0.027
+round=2 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=37773.5 aggregate_mtraps_s=0.053
+round=2 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=37784.4 aggregate_mtraps_s=0.053
+round=2 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=46240.7 aggregate_mtraps_s=0.086
+round=2 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=45935.3 aggregate_mtraps_s=0.087
+round=2 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=66443.4 aggregate_mtraps_s=0.119
+round=2 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=66290.5 aggregate_mtraps_s=0.120
+round=3 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1141.5 aggregate_mtraps_s=0.876
+round=3 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1142.8 aggregate_mtraps_s=0.875
+round=3 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1465.6 aggregate_mtraps_s=1.360
+round=3 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1245.3 aggregate_mtraps_s=1.603
+round=3 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4115.8 aggregate_mtraps_s=0.967
+round=3 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1757.3 aggregate_mtraps_s=2.203
+round=3 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=7089.7 aggregate_mtraps_s=0.937
+round=3 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=3020.9 aggregate_mtraps_s=2.136
+round=3 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=34876.0 aggregate_mtraps_s=0.029
+round=3 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=37546.8 aggregate_mtraps_s=0.027
+round=3 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=38152.3 aggregate_mtraps_s=0.052
+round=3 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=38135.6 aggregate_mtraps_s=0.052
+round=3 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=45434.3 aggregate_mtraps_s=0.088
+round=3 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=46077.6 aggregate_mtraps_s=0.087
+round=3 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=65197.9 aggregate_mtraps_s=0.122
+round=3 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=67068.5 aggregate_mtraps_s=0.119
+round=4 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1186.1 aggregate_mtraps_s=0.843
+round=4 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1171.5 aggregate_mtraps_s=0.854
+round=4 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1521.9 aggregate_mtraps_s=1.311
+round=4 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1270.6 aggregate_mtraps_s=1.560
+round=4 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4169.2 aggregate_mtraps_s=0.955
+round=4 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1767.9 aggregate_mtraps_s=2.174
+round=4 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=6088.2 aggregate_mtraps_s=0.991
+round=4 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=2867.5 aggregate_mtraps_s=2.182
+round=4 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=37533.1 aggregate_mtraps_s=0.027
+round=4 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=37455.3 aggregate_mtraps_s=0.027
+round=4 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=38267.3 aggregate_mtraps_s=0.052
+round=4 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=37818.4 aggregate_mtraps_s=0.053
+round=4 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=45077.1 aggregate_mtraps_s=0.089
+round=4 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=44414.0 aggregate_mtraps_s=0.090
+round=4 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=63763.6 aggregate_mtraps_s=0.125
+round=4 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=64350.8 aggregate_mtraps_s=0.124
+round=5 config=spin_ns=50us vcpus=1 mode=same_space ns_per_trap=1132.5 aggregate_mtraps_s=0.883
+round=5 config=spin_ns=50us vcpus=1 mode=separate_spaces ns_per_trap=1139.6 aggregate_mtraps_s=0.877
+round=5 config=spin_ns=50us vcpus=2 mode=same_space ns_per_trap=1417.2 aggregate_mtraps_s=1.409
+round=5 config=spin_ns=50us vcpus=2 mode=separate_spaces ns_per_trap=1246.7 aggregate_mtraps_s=1.604
+round=5 config=spin_ns=50us vcpus=4 mode=same_space ns_per_trap=4462.0 aggregate_mtraps_s=0.893
+round=5 config=spin_ns=50us vcpus=4 mode=separate_spaces ns_per_trap=1792.0 aggregate_mtraps_s=2.146
+round=5 config=spin_ns=50us vcpus=8 mode=same_space ns_per_trap=6513.3 aggregate_mtraps_s=0.961
+round=5 config=spin_ns=50us vcpus=8 mode=separate_spaces ns_per_trap=2954.7 aggregate_mtraps_s=2.148
+round=5 config=spin_ns=0 vcpus=1 mode=same_space ns_per_trap=35487.4 aggregate_mtraps_s=0.028
+round=5 config=spin_ns=0 vcpus=1 mode=separate_spaces ns_per_trap=32562.0 aggregate_mtraps_s=0.031
+round=5 config=spin_ns=0 vcpus=2 mode=same_space ns_per_trap=37662.9 aggregate_mtraps_s=0.053
+round=5 config=spin_ns=0 vcpus=2 mode=separate_spaces ns_per_trap=38096.8 aggregate_mtraps_s=0.052
+round=5 config=spin_ns=0 vcpus=4 mode=same_space ns_per_trap=45988.0 aggregate_mtraps_s=0.087
+round=5 config=spin_ns=0 vcpus=4 mode=separate_spaces ns_per_trap=45918.8 aggregate_mtraps_s=0.087
+round=5 config=spin_ns=0 vcpus=8 mode=same_space ns_per_trap=55025.3 aggregate_mtraps_s=0.136
+round=5 config=spin_ns=0 vcpus=8 mode=separate_spaces ns_per_trap=62800.9 aggregate_mtraps_s=0.127
+| config | vCPUs | mode | ns/trap per vCPU, median (min-max) | aggregate Mtraps/s, median (min-max) |
+|---|---|---|---|---|
+| spin_ns=50us | 1 | same space | 1142 (1132-1186) | 0.876 (0.843-0.883) |
+| spin_ns=50us | 1 | separate spaces | 1150 (1140-1172) | 0.870 (0.854-0.877) |
+| spin_ns=50us | 2 | same space | 1466 (1417-1547) | 1.360 (1.289-1.409) |
+| spin_ns=50us | 2 | separate spaces | 1258 (1245-1273) | 1.587 (1.557-1.604) |
+| spin_ns=50us | 4 | same space | 4116 (4048-4462) | 0.967 (0.893-0.985) |
+| spin_ns=50us | 4 | separate spaces | 1773 (1757-1913) | 2.174 (1.950-2.203) |
+| spin_ns=50us | 8 | same space | 6866 (6088-7732) | 0.941 (0.896-0.991) |
+| spin_ns=50us | 8 | separate spaces | 2955 (2766-3284) | 2.148 (1.768-2.216) |
+| spin_ns=0 | 1 | same space | 36802 (34876-37533) | 0.027 (0.027-0.029) |
+| spin_ns=0 | 1 | separate spaces | 37547 (32562-39054) | 0.027 (0.026-0.031) |
+| spin_ns=0 | 2 | same space | 38152 (37663-38551) | 0.052 (0.052-0.053) |
+| spin_ns=0 | 2 | separate spaces | 38097 (37784-41169) | 0.052 (0.048-0.053) |
+| spin_ns=0 | 4 | same space | 45988 (45077-61881) | 0.087 (0.065-0.089) |
+| spin_ns=0 | 4 | separate spaces | 45935 (44414-46620) | 0.087 (0.086-0.090) |
+| spin_ns=0 | 8 | same space | 65198 (55025-67190) | 0.122 (0.118-0.136) |
+| spin_ns=0 | 8 | separate spaces | 66290 (62801-67407) | 0.120 (0.116-0.127) |
+```
+
+</details>
+
+---
+
 ## Native arm64 Linux: `trap_cost` and `dirty_pages` incl. `UFFD_FEATURE_WP_ASYNC` (rented VM, not Docker)
 
 Run by the orchestrator on request (issue #14), raw output posted there unedited.
@@ -1908,3 +2396,167 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero
 | Snapshot | (no meaning for native host process) | 15.53 ms (min=13.73, max=18.42, pages=1024, ckpt=4158 KiB, unshare -Urm) | 11.24 ms (min=9.65, max=11.57, pages=1024, stw=0.24 ms, data=4116 KiB) | 12.56 ms (min=12.32, max=13.51, pages=1024, stw=0.10 ms, data=4116 KiB) | 14.79 ms (min=14.47, max=19.45, pages=1024, stw=1.08 ms, data=4116 KiB) |
 | Restore | (no meaning for native host process) | 37.60 ms (min=36.38, max=38.40, background=true, unshare -Urm) | 2.06 ms (min=1.95, max=2.11, lazy) | 2.80 ms (min=2.65, max=2.90, lazy) | 2.15 ms (min=2.04, max=2.38, lazy) |
 ```
+
+---
+
+# Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` (`device_map`)
+
+Recorded for the gpu swath's device-mmap piece. It answers two questions for a guest `mmap` of a GPU device file: what a device mapping costs next to an extent mapping of the same size, and whether the device descriptor should be passed to the stub with every map request or installed in the stub once. This replaces the record made at `67a4ebe`: the bench changed after review (the two alternatives now swap order every iteration, and `register_device` is measured on `/dev/zero` because it now refuses anything that is not a character device), so every number below is from new runs.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM visible to the Linux guest
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL2 (a Hyper-V guest, not bare-metal Linux), shared with other agents' builds and tests. The 1-minute load average was 23 before the first run, 26 after it, and 29 to 36 during the other seven.
+- **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (4 KiB pages)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile
+- **Measured commit:** `5a74354` (branch `gpu-device-mmap`). The registration function for the stand-in was renamed afterwards (`register_device_for_test`); nothing measured changed.
+- **Device stand-in:** a sparse `memfd` for the mappings, `/dev/zero` for registration. This host has no NVIDIA device nodes, so nothing here measures a real driver's `mmap` or `release` handler.
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench device_map
+```
+
+Five back-to-back unpinned invocations, then three pinned to one CPU, all exit 0:
+
+```sh
+taskset -c 0 cargo bench -p rvisor-kernel-platform --bench device_map
+```
+
+## What is measured
+
+1. **Real platform.** `Platform::map` then `Platform::unmap` on one `PtracePlatform` address space, alternating in one loop between an extent run (`LinuxHost::alloc_backing`) and a registered device descriptor mapped at file offset == guest address. Both are untouched shared `memfd`s of the same size. Which of the two goes first flips every iteration.
+2. **Registry.** `BackingRegistry::register_device` (one `fstat` for the character-device check, then a table insert) and `unregister_device` (which closes the descriptor), on duplicates of one `/dev/zero` descriptor, in batches of 256.
+3. **Hand-off model.** A helper process (the bench binary run again, its request socket on fd 0) serves `mmap` / `munmap` requests over an `AF_UNIX` `SOCK_SEQPACKET` pair, one request and one reply per operation, as the x86-64 `ptrace` stub does. Alternating in one loop, the order flipping every iteration: the descriptor **passed with each map** request by `SCM_RIGHTS` and closed after `mmap` (what the stub does), against the descriptor **held by the mapping process** after one install request. It is a model: the helper is ordinary Rust, not the stub's machine code, and it is not traced.
+
+## Two regimes on this host
+
+One request and reply to another process costs either about 14 to 17 µs or about 68 to 94 µs here, and a whole block of iterations lands in one or the other. Unpinned run 1 was in the slow regime for the 4 KiB and 256 MiB platform rows and for the whole model, and in the fast one for the 2 MiB platform row. Unpinned runs 2 to 5 and the three pinned runs were in the fast regime throughout. In the record this replaces (load average about 10) every unpinned run was in the slow regime. Why was not investigated. The min–max columns below therefore span both regimes for the unpinned runs; the same-run differences are what to read.
+
+## Summary (p50 µs: median of the runs, min–max)
+
+Real platform, device against extents:
+
+| Size | Source | `map` unpinned (5 runs) | `unmap` unpinned (5 runs) | `map` pinned (3 runs) | `unmap` pinned (3 runs) |
+|---|---|---:|---:|---:|---:|
+| 4 KiB | extents | 15.00 (14.15–68.42) | 16.74 (12.83–72.03) | 14.17 (13.96–14.56) | 12.80 (12.51–13.21) |
+| 4 KiB | device | 15.02 (14.25–71.28) | 16.76 (12.95–69.72) | 14.30 (13.95–14.67) | 12.86 (12.49–13.21) |
+| 2 MiB | extents | 14.95 (14.36–15.96) | 16.52 (13.80–19.24) | 14.49 (14.23–14.64) | 13.11 (12.74–13.33) |
+| 2 MiB | device | 14.92 (14.45–15.79) | 16.52 (13.75–19.30) | 14.41 (14.36–14.66) | 13.06 (12.90–13.25) |
+| 256 MiB | extents | 15.17 (14.67–78.97) | 16.37 (16.12–80.42) | 14.54 (14.29–15.68) | 13.35 (12.88–13.94) |
+| 256 MiB | device | 15.20 (14.84–80.27) | 16.32 (16.24–81.13) | 14.53 (14.38–15.61) | 13.36 (13.08–13.89) |
+
+Same-run `map` p50 difference, device minus extents, at 4 KiB, 2 MiB, 256 MiB: unpinned 0.10 (0.02 to 2.86), 0.09 (−0.17 to 0.15), 0.03 (−0.08 to 1.30) µs; pinned 0.11 (−0.01 to 0.13), 0.02 (−0.08 to 0.13), −0.01 (−0.07 to 0.09) µs. The two values above 1 µs are the slow-regime rows of unpinned run 1 (2.86 µs of 68 µs and 1.30 µs of 79 µs), where the `unmap` difference at 4 KiB was −2.31 µs; in the other 22 run-and-size pairs the `map` difference is between −0.17 and 0.17 µs.
+
+Registry, ns per call, every run:
+
+| | unpinned 1 | 2 | 3 | 4 | 5 | pinned 1 | 2 | 3 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `register_device` | 546.1 | 1533.5 | 563.0 | 2517.4 | 1329.1 | 1059.0 | 2493.4 | 1762.4 |
+| `unregister_device` | 228.8 | 208.2 | 217.9 | 221.9 | 230.9 | 225.7 | 231.4 | 2422.0 |
+
+`register_device` moves by a factor of 4.6 between runs; why was not investigated. Before the character-device check it was a table insert alone, recorded at 28 ns at `67a4ebe` on another day, which is history and not a comparison.
+
+Hand-off model, `map` round trip:
+
+| Size | Passed with each map, unpinned | Held, unpinned | Same-run gap, unpinned | Passed, pinned | Held, pinned | Same-run gap, pinned |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 15.22 (13.98–90.38) | 13.67 (12.82–85.86) | 1.55 (1.16–4.52) | 14.51 (14.45–14.87) | 12.96 (12.85–13.62) | 1.49 (1.25–1.66) |
+| 2 MiB | 15.45 (14.54–93.55) | 14.24 (13.04–89.11) | 1.33 (1.18–4.44) | 14.84 (14.42–15.09) | 13.59 (12.93–13.66) | 1.49 (1.18–1.50) |
+| 256 MiB | 15.46 (14.68–86.73) | 13.91 (13.16–82.49) | 1.52 (1.37–4.24) | 14.36 (14.10–14.68) | 12.92 (12.57–13.17) | 1.51 (1.44–1.53) |
+
+The gap is 1.16 to 1.66 µs in the 21 fast-regime pairs and 4.24 to 4.52 µs in the three slow-regime pairs of unpinned run 1; holding is faster in all 24.
+
+Installing one held descriptor in one process (one round trip, closing the one it replaces): p50 13.52 (12.31–84.69) µs unpinned, 12.55 (12.23–12.59) µs pinned.
+
+## Raw Output (unpinned run 1 of 5, `5a74354`: mostly the slow regime)
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      68.42 |     148.95 |        72.03 |       154.67
+4 KiB    | device                         |      71.28 |     141.98 |        69.72 |       146.26
+2 MiB    | extents                        |      15.96 |     130.56 |        19.24 |       130.34
+2 MiB    | device                         |      15.79 |     129.68 |        19.30 |       136.35
+256 MiB  | extents                        |      78.97 |     135.29 |        80.42 |       130.11
+256 MiB  | device                         |      80.27 |     144.92 |        81.13 |       128.02
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 546.1 ns/op | unregister_device (closes the descriptor): 228.8 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      90.38 |     137.98 |        90.62 |       152.10
+4 KiB    | held by the mapping process    |      85.86 |     135.34 |        90.94 |       160.79
+2 MiB    | passed with each map           |      93.55 |     151.78 |        94.84 |       154.78
+2 MiB    | held by the mapping process    |      89.11 |     156.88 |        94.22 |       152.57
+256 MiB  | passed with each map           |      86.73 |     148.26 |        87.86 |       149.20
+256 MiB  | held by the mapping process    |      82.49 |     134.59 |        88.12 |       156.94
+install one held descriptor in one process (replacing the last): p50 84.69 us | p99 140.30 us
+```
+
+## Raw Output (unpinned run 2 of 5, `5a74354`: the fast regime)
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      14.15 |      58.28 |        14.64 |        48.36
+4 KiB    | device                         |      14.25 |      47.77 |        14.74 |        45.07
+2 MiB    | extents                        |      14.53 |      48.04 |        16.24 |        51.19
+2 MiB    | device                         |      14.68 |      46.62 |        16.27 |        45.93
+256 MiB  | extents                        |      14.91 |      49.29 |        16.37 |        60.30
+256 MiB  | device                         |      14.86 |      40.99 |        16.32 |        64.13
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 1533.5 ns/op | unregister_device (closes the descriptor): 208.2 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      17.51 |     394.10 |        15.93 |       233.63
+4 KiB    | held by the mapping process    |      15.91 |     118.30 |        15.95 |       343.56
+2 MiB    | passed with each map           |      16.14 |     359.03 |        15.88 |       105.64
+2 MiB    | held by the mapping process    |      14.96 |      84.26 |        15.93 |       223.07
+256 MiB  | passed with each map           |      15.46 |      50.40 |        16.82 |        61.91
+256 MiB  | held by the mapping process    |      13.91 |      44.37 |        16.58 |        44.60
+install one held descriptor in one process (replacing the last): p50 13.96 us | p99 97.54 us
+```
+
+## Raw Output (`taskset -c 0` run 1 of 3, `5a74354`)
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      14.56 |      40.28 |        13.21 |        43.07
+4 KiB    | device                         |      14.67 |      53.39 |        13.21 |        39.00
+2 MiB    | extents                        |      14.64 |      55.16 |        13.33 |        45.81
+2 MiB    | device                         |      14.66 |      60.34 |        13.25 |        45.45
+256 MiB  | extents                        |      14.54 |      88.80 |        13.35 |        83.27
+256 MiB  | device                         |      14.53 |      91.77 |        13.36 |        83.67
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 1059.0 ns/op | unregister_device (closes the descriptor): 225.7 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      14.51 |      71.95 |        13.33 |        41.81
+4 KiB    | held by the mapping process    |      12.85 |      51.53 |        12.92 |        44.05
+2 MiB    | passed with each map           |      14.42 |      49.56 |        13.02 |        48.57
+2 MiB    | held by the mapping process    |      12.93 |      56.98 |        12.88 |        46.74
+256 MiB  | passed with each map           |      14.10 |      63.73 |        12.76 |        40.93
+256 MiB  | held by the mapping process    |      12.57 |      53.41 |        12.57 |        51.83
+install one held descriptor in one process (replacing the last): p50 12.23 us | p99 45.11 us
+```
+
+## Decisions Driven by These Measurements
+
+These numbers are the `PtracePlatform` half of the open decision "how a host device descriptor reaches the stub and is named by `DeviceRange::device_id`".
+
+1. **Decided: a device mapping costs what an extent mapping costs on `PtracePlatform`.** The two take the same stub request, and the same-run difference is inside ±0.2 µs of a 14 to 17 µs operation in 22 of 24 run-and-size pairs, with no consistent sign in the two slow-regime pairs. The operation is one request and reply to the stub; the size of an untouched mapping does not show.
+2. **Measured: holding the descriptor in the mapping process is faster than passing it with each map,** in every run and at every size, by 1.2 to 1.7 µs of a 14 to 17 µs round trip (about 10 %) and by 4.2 to 4.5 µs of an 82 to 94 µs one (about 5 %). The spread of the absolute numbers is far wider than that gap; the gap is the same-run difference of two variants alternated in one loop, and its sign never changes.
+3. **Chosen, as an interim choice: the descriptor is passed with each map request anyway.** That is a simplicity call the numbers permit and do not make. Registration is then one `fstat` and a table insert (0.5 to 2.5 µs here) with no stub involved, against one install round trip per live stub (12 to 14 µs, 85 µs in the slow regime) plus a replay into every stub created later (a guest `fork`) and a close in each on unregister; the stub's request loop needs no new operation; and no device descriptor stays open in the process that runs guest code, so once its mappings are gone the driver's `release` runs when the warden closes its descriptor, not when a stub drops a cached copy. It rests on device mappings being made when a GPU context or a unified-memory range is set up, not per fault, which is asserted and not measured.
+4. **Not decided here:**
+   - **Absolute cost.** The host is a Hyper-V guest (WSL2) under load, and the cost of one stub round trip moves by a factor of five between two regimes on it. Neither regime is a bare-metal number, and what share of a map the gap is on bare metal is not known.
+   - **A real driver.** A `memfd` stands in for the device, so the cost of the NVIDIA driver's own `mmap` handler is not in any row. That a real descriptor can be mapped from a second process at all is answered elsewhere, on a KVM virtual machine with driver 580.95.05 (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation probe: first run").
+   - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache, and it is the platform leads' to settle.
+5. **Reopen if** a real CUDA workload shows device `mmap` calls frequent enough for one or two microseconds each to matter, or if the platform leads prefer the held descriptor for `systrap`.

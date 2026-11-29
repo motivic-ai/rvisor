@@ -182,6 +182,7 @@ fn create(
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        runtime: rvisor_protocol::JobRuntime::Rvisor,
         batch_start_deadline_unix_ms: start_deadline_unix_ms,
     };
     log.append_create(None, req, now).expect("create").job_id

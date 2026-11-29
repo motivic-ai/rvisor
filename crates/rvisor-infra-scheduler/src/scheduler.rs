@@ -21,10 +21,11 @@ use rvisor_infra_log::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReport, FRAME_MAGIC, HostProbe, JobCreateRequest, JobId,
-    JobKind, JobLimits, JobTier, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
-    PlacementRecord, ReadyOutcome, RefusalReason, RequestId, ShapeClassId, ShardId,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
-    TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, negotiate_protocol_version,
+    JobKind, JobLimits, JobRuntime, JobTier, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
+    PlacementRecord, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
+    ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
+    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
+    negotiate_protocol_version,
 };
 
 use crate::batch::{BatchBacklog, FleetRoom, batch_promote_at};
@@ -606,6 +607,20 @@ impl SchedulerState {
         }
     }
 
+    fn candidate(&self, job_id: JobId, job: &TrackedJob) -> Option<CandidateJob> {
+        let mut excluded: Vec<WorkerId> = job.excluded_workers.iter().copied().collect();
+        // A worker whose session predates `SpawnSource::Bare` cannot be sent one.
+        if job.request.runtime == JobRuntime::Bare {
+            excluded.extend(
+                self.workers
+                    .values()
+                    .filter(|w| w.outbound.protocol_version() < SPAWN_BARE_PROTOCOL_VERSION)
+                    .map(|w| w.worker_id),
+            );
+        }
+        CandidateJob::new(job_id, job, excluded)
+    }
+
     fn promote_due_batch_jobs(&mut self, now: Instant) {
         while let Some((at, job_id)) = self.batch_backlog.pop_due(now) {
             if let Some(job) = self.jobs.get_mut(&job_id)
@@ -641,7 +656,7 @@ impl SchedulerState {
             if job.retry_after.is_some_and(|r| now < r) {
                 continue;
             }
-            let Some(cand) = CandidateJob::new(job_id, job) else {
+            let Some(cand) = self.candidate(job_id, job) else {
                 continue;
             };
             if room.take(job.request.cpu_millis, job.request.memory_mib) {
@@ -790,7 +805,7 @@ impl SchedulerState {
             }
 
             // Refuse to wrap or saturate Attempt / PlacementEpoch counters.
-            let Some(cand) = CandidateJob::new(job_id, job) else {
+            let Some(cand) = self.candidate(job_id, job) else {
                 if let Some(j) = self.jobs.get_mut(&job_id) {
                     j.queued = false;
                 }
@@ -965,7 +980,7 @@ struct CandidateJob {
 }
 
 impl CandidateJob {
-    fn new(job_id: JobId, job: &TrackedJob) -> Option<Self> {
+    fn new(job_id: JobId, job: &TrackedJob, excluded: Vec<WorkerId>) -> Option<Self> {
         Some(Self {
             job_id,
             request: job.request,
@@ -973,8 +988,7 @@ impl CandidateJob {
             following_attempt: job.next_attempt.checked_add(1)?,
             next_epoch: job.next_epoch,
             following_epoch: job.next_epoch.0.checked_add(1)?,
-            batch_req: BatchPlacementRequest::new(job_id, job.request)
-                .with_excluded(job.excluded_workers.iter().copied().collect()),
+            batch_req: BatchPlacementRequest::new(job_id, job.request).with_excluded(excluded),
         })
     }
 }
@@ -3400,13 +3414,13 @@ pub fn build_spawn_item(
     } else {
         BlobId::ZERO
     };
-    let source = if req.manifest_digest != [0u8; 32] {
-        SpawnSource::Manifest {
+    let source = match req.runtime {
+        JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
+        JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
             manifest: BlobId::new(req.blob_tag, req.manifest_digest),
             spec: spec_blob,
-        }
-    } else {
-        SpawnSource::ColdBoot { spec: spec_blob }
+        },
+        JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
     };
     let mode = match req.flags.mode() {
         CreateMode::Create => SpawnMode::Clone,
@@ -3464,6 +3478,7 @@ mod tests {
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 1,
             tenant_id: 42,
             request_id: [0x11; 16],

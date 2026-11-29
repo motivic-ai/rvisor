@@ -47,6 +47,7 @@ pub use proto::{
 pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
 pub use store_adapter::{
     DEFAULT_MAX_CACHED_FDS, PagerCacheBlobStore, PagerClientBlobStore, PagerStoreStats,
+    PhysicalReadRange, ProfileRecordingBlobStore, RecordedProfileArtifacts,
 };
 pub use upload::{
     ClockFn, DEFAULT_FRESHNESS_WINDOW_F_MS, DEFAULT_MAX_EXISTENCE_ENTRIES, ExistenceCache,
