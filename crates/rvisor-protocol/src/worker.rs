@@ -2,7 +2,7 @@
 //! per-item answers, `cancel`, `terminate`, `drain`, and `exit` reporting).
 
 use crate::ids::{
-    Attempt, BlobId, Digest, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, SandboxId, WorkerId,
+    Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, WorkerId,
 };
 use crate::records::ExitRecord;
 use crate::{FRAME_MAGIC, PROTOCOL_VERSION, WireError, is_supported_version};
@@ -115,24 +115,24 @@ pub enum SpawnSource {
     ColdBoot { spec: BlobId, image: BlobId },
 }
 
-/// Resource limits for a spawned sandbox.
+/// Resource limits for a spawned job.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-pub struct SandboxLimits {
+pub struct JobLimits {
     pub cpu_millis: u32,
     pub memory_mib: u32,
 }
 
-/// Single sandbox launch item inside a [`SpawnBatch`].
+/// Single job launch item inside a [`SpawnBatch`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SpawnItem {
     pub request_id: RequestId,
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
     pub source: SpawnSource,
     pub mode: SpawnMode,
     pub spec_digest: Digest,
-    pub limits: SandboxLimits,
+    pub limits: JobLimits,
     pub deadline_unix_ms: u64,
 }
 
@@ -172,7 +172,7 @@ pub enum AdmitDecision {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SpawnAdmitReply {
     pub request_id: RequestId,
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub attempt: Attempt,
     pub decision: AdmitDecision,
 }
@@ -182,7 +182,7 @@ pub struct SpawnAdmitReply {
 pub enum ReadyOutcome {
     /// Warden control endpoint is live and ready to accept an exec.
     Ready { control_endpoint: String },
-    /// Sandbox failed to become interactive.
+    /// Job failed to become interactive.
     Failed { code: i32, message: String },
 }
 
@@ -190,7 +190,7 @@ pub enum ReadyOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpawnReadyEvent {
     pub request_id: RequestId,
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub attempt: Attempt,
     pub epoch: PlacementEpoch,
     pub outcome: ReadyOutcome,
@@ -214,9 +214,9 @@ pub struct CancelRequest {
 pub enum CancelStatus {
     /// Not started (or torn down before running); tombstone recorded.
     Cancelled = 0,
-    /// Sandbox is already running on this worker.
+    /// Job is already running on this worker.
     Running = 1,
-    /// Sandbox already exited on this worker.
+    /// Job already exited on this worker.
     Exited = 2,
 }
 
@@ -233,7 +233,7 @@ pub struct CancelResponse {
 pub struct TerminateRequest {
     pub leader_term: LeaderTerm,
     pub lease_term: LeaseTerm,
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub epoch: PlacementEpoch,
     pub grace_ms: u32,
 }
@@ -251,7 +251,7 @@ pub enum TerminateStatus {
 /// Worker response to [`TerminateRequest`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TerminateResponse {
-    pub sandbox_id: SandboxId,
+    pub job_id: JobId,
     pub status: TerminateStatus,
 }
 
@@ -267,7 +267,7 @@ pub struct DrainRequest {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DrainResponse {
     pub worker_id: WorkerId,
-    pub active_sandboxes: u32,
+    pub active_jobs: u32,
     pub pending_exits: u32,
     pub accepted: bool,
 }
@@ -294,7 +294,7 @@ pub enum WorkerMessage {
     DrainRequest(DrainRequest),
     DrainResponse(DrainResponse),
     ExitReport(ExitReport),
-    ExitAck { sandbox_id: SandboxId },
+    ExitAck { job_id: JobId },
 }
 
 impl WorkerMessage {
@@ -349,7 +349,7 @@ impl WorkerMessage {
                 put_u32(&mut payload, count);
                 for item in &m.items {
                     payload.extend_from_slice(&item.request_id);
-                    payload.extend_from_slice(&item.sandbox_id.to_le_bytes());
+                    payload.extend_from_slice(&item.job_id.to_le_bytes());
                     put_u32(&mut payload, item.attempt.0);
                     put_u64(&mut payload, item.epoch.0);
                     match item.source {
@@ -373,7 +373,7 @@ impl WorkerMessage {
             }
             Self::SpawnAdmitReply(m) => {
                 payload.extend_from_slice(&m.request_id);
-                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u32(&mut payload, m.attempt.0);
                 match m.decision {
                     AdmitDecision::Admitted => {
@@ -389,7 +389,7 @@ impl WorkerMessage {
             }
             Self::SpawnReadyEvent(m) => {
                 payload.extend_from_slice(&m.request_id);
-                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u32(&mut payload, m.attempt.0);
                 put_u64(&mut payload, m.epoch.0);
                 match &m.outcome {
@@ -421,13 +421,13 @@ impl WorkerMessage {
             Self::TerminateRequest(m) => {
                 put_u64(&mut payload, m.leader_term.0);
                 put_u64(&mut payload, m.lease_term.0);
-                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.epoch.0);
                 put_u32(&mut payload, m.grace_ms);
                 Self::MSG_TERMINATE_REQ
             }
             Self::TerminateResponse(m) => {
-                payload.extend_from_slice(&m.sandbox_id.to_le_bytes());
+                payload.extend_from_slice(&m.job_id.to_le_bytes());
                 payload.push(m.status as u8);
                 Self::MSG_TERMINATE_RESP
             }
@@ -438,7 +438,7 @@ impl WorkerMessage {
             }
             Self::DrainResponse(m) => {
                 put_u64(&mut payload, m.worker_id);
-                put_u32(&mut payload, m.active_sandboxes);
+                put_u32(&mut payload, m.active_jobs);
                 put_u32(&mut payload, m.pending_exits);
                 payload.push(u8::from(m.accepted));
                 Self::MSG_DRAIN_RESP
@@ -448,8 +448,8 @@ impl WorkerMessage {
                 payload.extend_from_slice(&m.record.encode()?);
                 Self::MSG_EXIT_REPORT
             }
-            Self::ExitAck { sandbox_id } => {
-                payload.extend_from_slice(&sandbox_id.to_le_bytes());
+            Self::ExitAck { job_id } => {
+                payload.extend_from_slice(&job_id.to_le_bytes());
                 Self::MSG_EXIT_ACK
             }
         };
@@ -543,7 +543,7 @@ impl WorkerMessage {
                 let mut items = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
                     let request_id = cur.get_array::<16>()?;
-                    let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+                    let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
                     let attempt = Attempt(cur.get_u32()?);
                     let epoch = PlacementEpoch(cur.get_u64()?);
                     let source = match cur.get_u8()? {
@@ -571,14 +571,14 @@ impl WorkerMessage {
                         }
                     };
                     let spec_digest = cur.get_array::<32>()?;
-                    let limits = SandboxLimits {
+                    let limits = JobLimits {
                         cpu_millis: cur.get_u32()?,
                         memory_mib: cur.get_u32()?,
                     };
                     let deadline_unix_ms = cur.get_u64()?;
                     items.push(SpawnItem {
                         request_id,
-                        sandbox_id,
+                        job_id,
                         attempt,
                         epoch,
                         source,
@@ -596,7 +596,7 @@ impl WorkerMessage {
             }
             Self::MSG_SPAWN_ADMIT => {
                 let request_id = cur.get_array::<16>()?;
-                let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
                 let attempt = Attempt(cur.get_u32()?);
                 let tag = cur.get_u8()?;
                 let reason_byte = cur.get_u8()?;
@@ -634,14 +634,14 @@ impl WorkerMessage {
                 };
                 Self::SpawnAdmitReply(SpawnAdmitReply {
                     request_id,
-                    sandbox_id,
+                    job_id,
                     attempt,
                     decision,
                 })
             }
             Self::MSG_SPAWN_READY => {
                 let request_id = cur.get_array::<16>()?;
-                let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
                 let attempt = Attempt(cur.get_u32()?);
                 let epoch = PlacementEpoch(cur.get_u64()?);
                 let outcome = match cur.get_u8()? {
@@ -661,7 +661,7 @@ impl WorkerMessage {
                 };
                 Self::SpawnReadyEvent(SpawnReadyEvent {
                     request_id,
-                    sandbox_id,
+                    job_id,
                     attempt,
                     epoch,
                     outcome,
@@ -696,12 +696,12 @@ impl WorkerMessage {
             Self::MSG_TERMINATE_REQ => Self::TerminateRequest(TerminateRequest {
                 leader_term: LeaderTerm(cur.get_u64()?),
                 lease_term: LeaseTerm(cur.get_u64()?),
-                sandbox_id: SandboxId::from_le_bytes(cur.get_array::<10>()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                 epoch: PlacementEpoch(cur.get_u64()?),
                 grace_ms: cur.get_u32()?,
             }),
             Self::MSG_TERMINATE_RESP => {
-                let sandbox_id = SandboxId::from_le_bytes(cur.get_array::<10>()?);
+                let job_id = JobId::from_le_bytes(cur.get_array::<10>()?);
                 let status = match cur.get_u8()? {
                     0 => TerminateStatus::Delivered,
                     1 => TerminateStatus::AlreadyExited,
@@ -714,7 +714,7 @@ impl WorkerMessage {
                         });
                     }
                 };
-                Self::TerminateResponse(TerminateResponse { sandbox_id, status })
+                Self::TerminateResponse(TerminateResponse { job_id, status })
             }
             Self::MSG_DRAIN_REQ => Self::DrainRequest(DrainRequest {
                 lease_term: LeaseTerm(cur.get_u64()?),
@@ -722,7 +722,7 @@ impl WorkerMessage {
             }),
             Self::MSG_DRAIN_RESP => Self::DrainResponse(DrainResponse {
                 worker_id: cur.get_u64()?,
-                active_sandboxes: cur.get_u32()?,
+                active_jobs: cur.get_u32()?,
                 pending_exits: cur.get_u32()?,
                 accepted: cur.get_bool("drain_response.accepted")?,
             }),
@@ -733,7 +733,7 @@ impl WorkerMessage {
                 Self::ExitReport(ExitReport { lease_term, record })
             }
             Self::MSG_EXIT_ACK => Self::ExitAck {
-                sandbox_id: SandboxId::from_le_bytes(cur.get_array::<10>()?),
+                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
             },
             v => {
                 return Err(WireError::InvalidDiscriminant {

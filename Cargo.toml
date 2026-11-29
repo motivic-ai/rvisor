@@ -66,3 +66,11 @@ rvisor-image = { path = "crates/rvisor-image" }
 rvisor-conformance = { path = "crates/rvisor-conformance" }
 rvisor-bench = { path = "crates/rvisor-bench" }
 xtask = { path = "crates/xtask" }
+
+# External dependencies (storage swath; zero proc-macros, pure Rust + libc)
+rotary-sha256 = "0.1.0"
+sha2 = "0.11"
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
+libc = "0.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
