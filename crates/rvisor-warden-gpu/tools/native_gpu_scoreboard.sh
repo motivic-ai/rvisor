@@ -15,6 +15,7 @@
 # Needs: Rust toolchain, a C compiler, the NVIDIA kernel module, the CUDA toolkit (nvcc),
 # runsc and root or passwordless sudo for the runsc cells. Env: CUDA_HOME, RUNSC;
 # SCOREBOARD_RUNS (default 3); SCOREBOARD_BUDGET_S (default 1800), a hard ceiling;
+# SCOREBOARD_COLD=1: do not hold the GPU open between cells;
 # NVIDIA_USERSPACE_ROOT, a directory of <version>/ trees unpacked from NVIDIA's .run
 # installer (--extract-only), used when the installed userspace does not match the module.
 set -u
@@ -25,7 +26,8 @@ TOOLS="$ROOT/crates/rvisor-warden-gpu/tools"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-scoreboard.XXXXXX")
 # runsc's sandboxed root has no CAP_DAC_OVERRIDE: what it runs from $WORK must be readable.
 chmod 755 "$WORK"
-trap 'rm -rf "$WORK"' EXIT
+HOLDER=""
+trap '[ -n "$HOLDER" ] && kill "$HOLDER" 2>/dev/null; rm -rf "$WORK"' EXIT
 BUDGET_END=$(($(date +%s) + ${SCOREBOARD_BUDGET_S:-1800}))
 RUNS=${SCOREBOARD_RUNS:-3}
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
@@ -140,17 +142,21 @@ fi
 section "build"
 run "cargo build nv_interpose + broker + nv_trace_audit" 900 cargo build --quiet --release \
     --manifest-path "$ROOT/Cargo.toml" -p rvisor-warden-gpuio --example nv_interpose --bin rvisor-warden-gpuio \
-    -p rvisor-warden-gpu --example nv_trace_audit
+    -p rvisor-warden-gpu --example nv_trace_audit || BUILD_FAILED=1
 INTERPOSER="$TARGET/release/examples/libnv_interpose.so"
 BROKER="$TARGET/release/rvisor-warden-gpuio"
 # The tables let the shim tell RM controls and allocations apart by command and class.
 run "layout tables" 30 sh -c '"$0" --driver "$1" --shim-tables > "$2"' \
-    "$TARGET/release/examples/nv_trace_audit" "$LOADED" "$WORK/nvtrace_tables.h"
+    "$TARGET/release/examples/nv_trace_audit" "$LOADED" "$WORK/nvtrace_tables.h" || BUILD_FAILED=1
 run "cc nvtrace.c" 60 cc -O2 -fPIC -shared -pthread -DNVT_TABLES='"nvtrace_tables.h"' -I"$WORK" \
-    -o "$WORK/libnvtrace.so" "$TOOLS/native_gpu_trace/nvtrace.c" -ldl
+    -o "$WORK/libnvtrace.so" "$TOOLS/native_gpu_trace/nvtrace.c" -ldl || BUILD_FAILED=1
 for p in cuda_plain cuda_uvm; do
-    run "nvcc $p.cu" 180 "$NVCC" -O2 -o "$WORK/$p" "$TOOLS/native_gpu_probe/$p.cu"
+    run "nvcc $p.cu" 180 "$NVCC" -O2 -o "$WORK/$p" "$TOOLS/native_gpu_probe/$p.cu" || BUILD_FAILED=1
 done
+if [ -n "${BUILD_FAILED:-}" ]; then
+    echo "native_gpu_scoreboard.sh: a build step failed: nothing measured (older binaries could be stale)"
+    exit 1
+fi
 chmod -R a+rX "$WORK"
 
 QUERY=--query-gpu=index,name,uuid,pci.bus_id
@@ -267,6 +273,16 @@ echo "columns: native = the program on the host kernel (with the statistics shim
 echo "  runsc-<platform> = runsc --nvproxy on that platform (shim preloaded inside the sandbox);"
 echo "  interposed = the program on the host kernel with nv_interpose preloaded: every /dev/nvidia*"
 echo "  call through NvidiaProxy and a broker child. Not a sandbox; no rvisor kernel, no trap cost."
+# The first open of an idle GPU initialises the adapter (about 1 s here); whether another
+# process holds it open would decide which cells pay that. One open descriptor held for the
+# whole run makes every cell start warm, as under persistence mode.
+if [ "${SCOREBOARD_COLD:-0}" = 1 ]; then
+    echo "adapter: not held (SCOREBOARD_COLD=1): a cell pays initialisation when no other process holds the GPU"
+else
+    sleep infinity 3< /dev/nvidia0 &
+    HOLDER=$!
+    echo "adapter: held open by the script for the whole run (gpu_holders_before counts that descriptor)"
+fi
 # Native ids for the comparison in `shown`.
 env "LD_LIBRARY_PATH=${LIBDIR:+$LIBDIR}" "$SMI" "$QUERY" --format=csv,noheader 2>/dev/null | head -n 1 > "$WORK/smi-native-ids"
 for w in "${WORKLOADS[@]}"; do
