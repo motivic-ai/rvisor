@@ -720,9 +720,12 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
         }
     ));
 
-    // 7. On non-arm64 hosts, a valid ColdBootSpec returns structured Error(UNSUPPORTED_PLATFORM)
-    //    explaining no native platform backend exists for this host arch, without crashing.
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    // 7. On non-Linux (or unsupported arch) hosts, a valid ColdBootSpec returns structured
+    //    Error(UNSUPPORTED_PLATFORM) explaining no native platform backend exists, without crashing.
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     {
         let valid_spec = ColdBootSpec {
             image: ingested.image_id,

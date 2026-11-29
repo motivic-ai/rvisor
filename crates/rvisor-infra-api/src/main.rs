@@ -4,7 +4,7 @@
 //!
 //! Usage:
 //! ```sh
-//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>]
+//! rvisor-infra-api --listen <host:port> [--shard <id>=<host:port>...] [--log <host:port>] [--scheduler <host:port>] [--state-dir <dir>] [--addr-file <path>] [--api-key <key>] [--ingress-signer-token <token>] [--ready-timeout-ms <ms>] [--batch-window-ms <ms>] [--apps-domain <domain>]
 //! ```
 
 use std::env;
@@ -16,22 +16,25 @@ use std::time::Duration;
 
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, DEFAULT_APPS_DOMAIN, DEFAULT_BATCH_WINDOW, IngressDirectory,
-    MultiShardConfig, ShardEndpoint, probe_remote_log,
+    MembershipApiBridge, MultiShardConfig, ShardEndpoint, probe_remote_log,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{LeaderTerm, ShardId};
 
 const SCHEDULER_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const ENV_API_KEY: &str = "RVISOR_API_KEY";
+const ENV_INGRESS_SIGNER_TOKEN: &str = "RVISOR_INGRESS_SIGNER_TOKEN";
 
 struct CliArgs {
     listen: String,
     shards: Vec<String>,
+    membership_addrs: Vec<String>,
     log: Option<String>,
     scheduler: Option<String>,
     state_dir: Option<PathBuf>,
     addr_file: Option<PathBuf>,
     api_key: Option<String>,
+    ingress_signer_token: Option<String>,
     ready_timeout_ms: Option<u64>,
     batch_window_ms: Option<u64>,
     apps_domain: Option<String>,
@@ -44,6 +47,7 @@ fn usage() -> &'static str {
      Required options:\n\
        --listen <host:port>               Local TCP address to bind (supports 127.0.0.1:0)\n\n\
      Backend options (provide at least one):\n\
+       --membership-addr <host:port>      Replicated C0 membership endpoint (repeatable; discovers shards and serves live workers)\n\
        --shard <id>=<host:port[,...]>     Multi-shard request-log endpoint (repeatable; comma-separated replicas)\n\
        --log <host:port>                  Remote single-shard rvisor-infra-log server address (always remote)\n\
        --scheduler <host:port>            Control-plane scheduler/log address (probes RVSC; falls back to --state-dir if non-RVSC)\n\
@@ -51,6 +55,7 @@ fn usage() -> &'static str {
      Optional options:\n\
        --addr-file <path>                 Atomically write bound <host:port> address to file\n\
        --api-key <key>                    Require Authorization: Bearer <key> on /v1/* (overrides RVISOR_API_KEY)\n\
+       --ingress-signer-token <token>     Dedicated Bearer token for /v1/internal/ingress/{certs/fetch,sign} (overrides RVISOR_INGRESS_SIGNER_TOKEN)\n\
        --ready-timeout-ms <ms>            Default readiness/terminate wait timeout in milliseconds\n\
        --batch-window-ms <ms>             Multi-shard leader batching window in milliseconds\n\
        --apps-domain <domain>             Platform apps wildcard domain (default: apps.rvisor.local)\n\
@@ -60,11 +65,13 @@ fn usage() -> &'static str {
 fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut listen: Option<String> = None;
     let mut shards: Vec<String> = Vec::new();
+    let mut membership_addrs: Vec<String> = Vec::new();
     let mut log: Option<String> = None;
     let mut scheduler: Option<String> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
     let mut api_key: Option<String> = None;
+    let mut ingress_signer_token: Option<String> = None;
     let mut ready_timeout_ms: Option<u64> = None;
     let mut batch_window_ms: Option<u64> = None;
     let mut apps_domain: Option<String> = None;
@@ -94,11 +101,29 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         match flag {
             "--listen" => listen = Some(next_val()?),
             "--shard" => shards.push(next_val()?),
+            "--membership-addr" => {
+                let raw_list = next_val()?;
+                let mut added = 0usize;
+                for part in raw_list.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        return Err(format!(
+                            "invalid --membership-addr `{raw_list}`: empty address segment"
+                        ));
+                    }
+                    membership_addrs.push(trimmed.to_owned());
+                    added += 1;
+                }
+                if added == 0 {
+                    return Err("invalid --membership-addr: value must not be empty".into());
+                }
+            }
             "--log" => log = Some(next_val()?),
             "--scheduler" => scheduler = Some(next_val()?),
             "--state-dir" => state_dir = Some(PathBuf::from(next_val()?)),
             "--addr-file" => addr_file = Some(PathBuf::from(next_val()?)),
             "--api-key" => api_key = Some(next_val()?),
+            "--ingress-signer-token" => ingress_signer_token = Some(next_val()?),
             "--ready-timeout-ms" => {
                 let raw_ms = next_val()?;
                 ready_timeout_ms = Some(
@@ -134,9 +159,14 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             usage().trim_end()
         )
     })?;
-    if shards.is_empty() && log.is_none() && scheduler.is_none() && state_dir.is_none() {
+    if shards.is_empty()
+        && membership_addrs.is_empty()
+        && log.is_none()
+        && scheduler.is_none()
+        && state_dir.is_none()
+    {
         return Err(format!(
-            "must specify at least one of `--shard`, `--log`, `--scheduler`, or `--state-dir`\n\n{}",
+            "must specify at least one of `--membership-addr`, `--shard`, `--log`, `--scheduler`, or `--state-dir`\n\n{}",
             usage().trim_end()
         ));
     }
@@ -144,11 +174,13 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     Ok(Some(CliArgs {
         listen,
         shards,
+        membership_addrs,
         log,
         scheduler,
         state_dir,
         addr_file,
         api_key,
+        ingress_signer_token,
         ready_timeout_ms,
         batch_window_ms,
         apps_domain,
@@ -201,7 +233,24 @@ fn resolve_api_key(cli_key: Option<&str>, env_key: Option<&str>) -> Option<Strin
         .map(ToOwned::to_owned)
 }
 
-fn select_backend(cli: &CliArgs) -> Result<ApiBackend, String> {
+fn build_membership_bridge(cli: &CliArgs) -> Result<Option<MembershipApiBridge>, String> {
+    if cli.membership_addrs.is_empty() {
+        return Ok(None);
+    }
+    let mut addrs = Vec::with_capacity(cli.membership_addrs.len());
+    for raw in &cli.membership_addrs {
+        let resolved = resolve_socket_addrs(raw, "--membership-addr")?;
+        addrs.push(resolved[0]);
+    }
+    MembershipApiBridge::new(addrs)
+        .map(Some)
+        .map_err(|e| format!("failed to configure membership bridge: {e}"))
+}
+
+fn select_backend(
+    cli: &CliArgs,
+    membership: Option<&MembershipApiBridge>,
+) -> Result<ApiBackend, String> {
     if !cli.shards.is_empty() {
         let mut endpoints = Vec::with_capacity(cli.shards.len());
         for spec in &cli.shards {
@@ -245,13 +294,22 @@ fn select_backend(cli: &CliArgs) -> Result<ApiBackend, String> {
         return Ok(ApiBackend::RemoteLog(addrs[0]));
     }
 
-    let dir = cli
-        .state_dir
-        .as_ref()
-        .expect("validated at least one backend option");
-    let log = ShardLog::open(dir, 0, LeaderTerm(1))
-        .map_err(|e| format!("failed to open local shard log in `{}`: {e}", dir.display()))?;
-    Ok(ApiBackend::EmbeddedLog(SharedShardLog::new(log)))
+    if let Some(ref dir) = cli.state_dir {
+        let log = ShardLog::open(dir, 0, LeaderTerm(1))
+            .map_err(|e| format!("failed to open local shard log in `{}`: {e}", dir.display()))?;
+        return Ok(ApiBackend::EmbeddedLog(SharedShardLog::new(log)));
+    }
+
+    let bridge = membership.expect("validated at least one backend option");
+    let batch_window = cli
+        .batch_window_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_BATCH_WINDOW);
+    let ms_cfg = bridge
+        .build_multi_shard_config()
+        .map_err(|e| format!("failed to discover shard configs from membership: {e}"))?
+        .with_batch_window(batch_window);
+    Ok(ApiBackend::MultiShard(ms_cfg))
 }
 
 fn write_addr_file_atomic(path: &Path, addr: SocketAddr) -> io::Result<()> {
@@ -302,7 +360,15 @@ fn main() {
         }
     };
 
-    let backend = match select_backend(&cli) {
+    let membership = match build_membership_bridge(&cli) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("rvisor-infra-api: {msg}");
+            std::process::exit(1);
+        }
+    };
+
+    let backend = match select_backend(&cli, membership.as_ref()) {
         Ok(b) => b,
         Err(msg) => {
             eprintln!("rvisor-infra-api: {msg}");
@@ -321,9 +387,18 @@ fn main() {
 
     let env_api_key = env::var(ENV_API_KEY).ok();
     let api_key = resolve_api_key(cli.api_key.as_deref(), env_api_key.as_deref());
+    let env_signer_token = env::var(ENV_INGRESS_SIGNER_TOKEN).ok();
+    let ingress_signer_token = resolve_api_key(
+        cli.ingress_signer_token.as_deref(),
+        env_signer_token.as_deref(),
+    );
     let mut config = ApiConfig::new(listen_addr, backend)
         .with_api_key(api_key)
+        .with_ingress_signer_token(ingress_signer_token)
         .with_ingress(ingress);
+    if let Some(bridge) = membership {
+        config = config.with_membership(bridge);
+    }
     if let Some(ms) = cli.ready_timeout_ms {
         let timeout = Duration::from_millis(ms);
         config = config
@@ -391,6 +466,8 @@ mod tests {
             "2",
             "--apps-domain",
             "apps.example.test",
+            "--ingress-signer-token",
+            "signer-cli-tok",
         ]
         .into_iter()
         .map(ToOwned::to_owned)
@@ -401,6 +478,10 @@ mod tests {
         assert_eq!(parsed.ready_timeout_ms, Some(3000));
         assert_eq!(parsed.batch_window_ms, Some(2));
         assert_eq!(parsed.apps_domain.as_deref(), Some("apps.example.test"));
+        assert_eq!(
+            parsed.ingress_signer_token.as_deref(),
+            Some("signer-cli-tok")
+        );
 
         let ep0 = parse_shard_spec(&parsed.shards[0]).unwrap();
         assert_eq!(ep0.shard_id, 0);
@@ -409,5 +490,40 @@ mod tests {
         let ep1 = parse_shard_spec(&parsed.shards[1]).unwrap();
         assert_eq!(ep1.shard_id, 1);
         assert_eq!(ep1.addrs.len(), 2);
+    }
+
+    #[test]
+    fn parses_repeatable_membership_addr_flag_standalone() {
+        let args: Vec<String> = vec![
+            "--listen",
+            "127.0.0.1:0",
+            "--membership-addr",
+            "127.0.0.1:7001",
+            "--membership-addr=127.0.0.1:7002,127.0.0.1:7003",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+
+        let parsed = parse_args(&args).unwrap().unwrap();
+        assert!(parsed.shards.is_empty());
+        assert_eq!(
+            parsed.membership_addrs,
+            vec!["127.0.0.1:7001", "127.0.0.1:7002", "127.0.0.1:7003"]
+        );
+
+        // Empty or comma-only --membership-addr segments must be rejected explicitly.
+        for bad in ["", "   ", ",,,", "127.0.0.1:7001,", ",127.0.0.1:7001"] {
+            let bad_args: Vec<String> = vec![
+                "--listen".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--membership-addr".to_owned(),
+                bad.to_owned(),
+            ];
+            assert!(
+                parse_args(&bad_args).is_err(),
+                "expected parse error for --membership-addr `{bad}`"
+            );
+        }
     }
 }

@@ -12,5 +12,8 @@ rvisor-protocol = { workspace = true }
 rvisor-infra-membership = { workspace = true }
 rvisor-infra-scheduler = { workspace = true }
 
+[dev-dependencies]
+rvisor-infra-log = { workspace = true }
+
 [lints]
 workspace = true

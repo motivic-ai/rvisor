@@ -10,6 +10,7 @@ readme.workspace = true
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-ring = { workspace = true }
+socket2 = { workspace = true }
 
 [lints]
 workspace = true

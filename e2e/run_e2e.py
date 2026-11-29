@@ -10,6 +10,9 @@ Tiers:
                 404 handling, context manager cleanup, and `rvisor.App()` lifecycle.
   - `frontend`: Read-only `/v1/frontend/*` JSON display surface (`sandboxes`, `sandbox`,
                 `workers`, `quotas`) and `405 Method Not Allowed` write rejection (Issue #98 / M5).
+  - `m5`:       M5 multi-tenant control plane: `/v1/aliases*`, `/v1/tenants*` (with fail-closed
+                `401` + issued tenant key + `403` admin boundary checks), and `/v1/ingress/*`
+                custom domain verification & routing (clean SKIP on HTTP 501 unless `--strict`).
   - `m2`:       `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
   - `m3`:       `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, and `rvisor.Sandbox.resume(...)`
                 (clean SKIP on HTTP 501 unless `--strict`).
@@ -38,7 +41,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 
 # Allow running directly as `python3 e2e/run_e2e.py` without requiring `pip install -e python`.
@@ -320,6 +323,115 @@ def run_frontend_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
+def run_m5_tier(*, strict: bool) -> list[CaseResult]:
+    results: list[CaseResult] = []
+    suffix = secrets.token_hex(4)
+
+    def case_aliases_crud() -> str:
+        alias = f"e2e-alias-{suffix}"
+        with rvisor.Sandbox(tier=rvisor.JobTier.ON_DEMAND) as sb:
+            bound = sb.bind_alias(alias)
+            if bound.alias != alias or bound.job_id != sb.id:
+                raise AssertionError(f"unexpected alias binding: {bound}")
+            fetched = rvisor.aliases.get(alias)
+            if fetched.job_id != sb.id:
+                raise AssertionError(f"get_alias mismatch: {fetched.job_id} != {sb.id}")
+            listed = rvisor.aliases.list()
+            if alias not in {a.alias for a in listed.aliases}:
+                raise AssertionError(f"{alias} missing from GET /v1/aliases")
+            deleted = rvisor.aliases.delete(alias)
+            if not deleted.deleted:
+                raise AssertionError(f"expected deleted=True, got {deleted}")
+            try:
+                rvisor.aliases.get(alias)
+            except rvisor.NotFoundError:
+                pass
+            else:
+                raise AssertionError(f"deleted alias {alias} still resolved")
+            return f"alias={alias} -> {sb.id} (set/get/list/delete ok)"
+
+    def case_tenants_keys_and_quotas() -> str:
+        tid = 40000 + secrets.randbelow(50000)
+        created = rvisor.tenants.create(tid, name=f"e2e-{tid}", issue_key=True)
+        if created.tenant_id != tid or not created.api_key:
+            raise AssertionError(f"unexpected created tenant: {created}")
+        if tid not in {t.tenant_id for t in rvisor.tenants.list()}:
+            raise AssertionError(f"tenant {tid} missing from GET /v1/tenants")
+        issued = rvisor.tenants.issue_key(tid, label="e2e")
+        if not issued.api_key or issued.label != "e2e":
+            raise AssertionError(f"unexpected issued key: {issued}")
+        keys = rvisor.tenants.keys(tid)
+        if len(keys) < 2:
+            raise AssertionError(f"expected >= 2 keys for tenant {tid}, got {len(keys)}")
+        detail = rvisor.tenants.get(tid)
+        if len(detail.keys) < 2:
+            raise AssertionError(f"tenant detail keys mismatch: {detail.keys}")
+        quotas = rvisor.tenants.quotas(tid)
+        if quotas.tenant_id != tid or quotas.shard_count < 1:
+            raise AssertionError(f"unexpected tenant quotas: {quotas}")
+        auth_note = ""
+        if os.environ.get("RVISOR_API_KEY"):
+            api_url = resolve_api_url()
+            # Unauthenticated caller must fail-closed with HTTP 401 on /v1/aliases.
+            with rvisor.connect(api_url, api_key="") as unauth:
+                try:
+                    unauth.list_aliases()
+                except rvisor.ApiError as exc:
+                    if exc.status != 401:
+                        raise AssertionError(f"expected HTTP 401 without key, got {exc.status}")
+                else:
+                    raise AssertionError("expected HTTP 401 without key on /v1/aliases")
+            # Issued tenant API key can query its own quotas & aliases, but cannot create tenants (403).
+            with rvisor.connect(api_url, api_key=created.api_key) as tclient:
+                tq = tclient.get_tenant_quotas(tid)
+                if tq.tenant_id != tid:
+                    raise AssertionError(f"tenant-auth quotas mismatch: {tq}")
+                tclient.list_aliases()
+                try:
+                    tclient.create_tenant(tid + 1, name="forbidden")
+                except rvisor.ApiError as exc:
+                    if exc.status != 403:
+                        raise AssertionError(f"expected HTTP 403 on tenant create_tenant, got {exc.status}")
+                else:
+                    raise AssertionError("expected HTTP 403 when tenant key calls POST /v1/tenants")
+            auth_note = ", fail_closed_401+tenant_key+403_ok"
+        return f"tenant={tid} keys={len(keys)} shards={quotas.shard_count}{auth_note}"
+
+    def case_ingress_domains_and_routes() -> str:
+        host = f"e2e-{suffix}.example.com"
+        with rvisor.Sandbox(tier=rvisor.JobTier.ON_DEMAND) as sb:
+            dom = rvisor.ingress.register_domain(host)
+            if dom.ownership_state != "pending_ownership" or not dom.txt_token:
+                raise AssertionError(f"unexpected pending domain: {dom}")
+            fetched_dom = rvisor.ingress.get_domain(host)
+            if fetched_dom.txt_token != dom.txt_token:
+                raise AssertionError("custom domain txt_token mismatch on GET")
+            verified = rvisor.ingress.verify_domain(host, dom.txt_token)
+            if verified.ownership_state != "verified":
+                raise AssertionError(f"expected verified domain, got {verified}")
+            route = rvisor.ingress.upsert_route(host, job_id=sb.id, port=8080)
+            if route.job_id != sb.id or route.port != 8080:
+                raise AssertionError(f"unexpected ingress route: {route}")
+            lookup = rvisor.ingress.lookup(host)
+            if not lookup.routable or lookup.job_id != sb.id or lookup.port != 8080:
+                raise AssertionError(f"unexpected ingress lookup: {lookup}")
+            deleted = rvisor.ingress.delete_route(host)
+            if not deleted.deleted:
+                raise AssertionError(f"expected deleted=True for route, got {deleted}")
+            revoked = rvisor.ingress.revoke_domain(host)
+            if revoked.ownership_state != "revoked":
+                raise AssertionError(f"expected revoked domain, got {revoked}")
+            return f"host={host} -> {sb.id}:8080 (register/verify/route/lookup/delete/revoke ok)"
+
+    for name, fn in [
+        ("aliases_crud", case_aliases_crud),
+        ("tenants_keys_and_quotas", case_tenants_keys_and_quotas),
+        ("ingress_domains_and_routes", case_ingress_domains_and_routes),
+    ]:
+        results.append(_run_case("m5", name, fn, strict=strict))
+    return results
+
+
 def run_m2_tier(*, strict: bool) -> list[CaseResult]:
     results: list[CaseResult] = []
 
@@ -391,14 +503,15 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
-def _find_workspace_binary(name: str) -> str | None:
+def _find_workspace_binary(name: str, *, prefer_release: bool = False) -> str | None:
     target_roots: list[str] = []
     env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
     if env_target:
         target_roots.append(env_target)
     target_roots.append(os.path.join(_REPO_ROOT, "target"))
+    profiles = ("release", "debug") if prefer_release else ("debug", "release")
     for root in target_roots:
-        for profile in ("debug", "release"):
+        for profile in profiles:
             candidate = os.path.join(root, profile, name)
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 return candidate
@@ -420,6 +533,7 @@ class _ManagedLocalStack:
         worker: str = "null",
         capacity: int = 256,
         strict_g1: bool = False,
+        api_key: str | None = None,
         startup_timeout: float = 15.0,
     ) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="rvisor-e2e-stack-")
@@ -427,6 +541,7 @@ class _ManagedLocalStack:
         self._log_fh: Any = None
         self._log_path = os.path.join(self._tmpdir.name, "local-stack.log")
         self.api_url: str | None = None
+        self.api_key: str | None = api_key
         self.data_url: str | None = None
         try:
             state_dir = os.path.join(self._tmpdir.name, "state")
@@ -460,6 +575,8 @@ class _ManagedLocalStack:
             ]
             if strict_g1:
                 cmd.append("--strict-g1")
+            if api_key:
+                cmd.extend(["--api-key", api_key])
 
             self._log_fh = open(self._log_path, "wb")
             self._proc = subprocess.Popen(
@@ -983,6 +1100,11 @@ def run_perf_tier(
     iterations: int,
     run_runtime_bench: bool,
     strict: bool,
+    warden_bin: str | None = None,
+    runsc_platform: str = "systrap",
+    runtime_startup_iters: int = 5,
+    runtime_syscall_iters: int = 50_000,
+    runtime_pagefault_pages: int = 512,
 ) -> tuple[list[CaseResult], dict[str, Any] | None]:
     scoreboard_holder: list[dict[str, Any]] = []
 
@@ -1038,7 +1160,14 @@ def run_perf_tier(
                 "p95": round(_percentile(cycle_lats, 95), 3),
                 "p99": round(_percentile(cycle_lats, 99), 3),
             },
-            "runtime_comparison": _collect_runtime_comparison(enabled=run_runtime_bench),
+            "runtime_comparison": _collect_runtime_comparison(
+                enabled=run_runtime_bench,
+                warden_bin=warden_bin,
+                runsc_platform=runsc_platform,
+                startup_iters=runtime_startup_iters,
+                syscall_iters=runtime_syscall_iters,
+                pagefault_pages=runtime_pagefault_pages,
+            ),
         }
         scoreboard_holder.append(scoreboard)
         return (
@@ -1080,17 +1209,168 @@ def _measure_command_ms(argv: list[str], runs: int, *, timeout_s: float = 30.0) 
     }
 
 
-def _collect_runtime_comparison(*, enabled: bool) -> dict[str, Any]:
-    """Three-column (`native` | `runsc` | `rvisor`) runtime comparison structure per AGENTS.md."""
+def _summarize_rvisor_bench_column(col: Mapping[str, Any]) -> dict[str, Any]:
+    startup = col.get("startup_ms", {})
+    if startup.get("status") == "measured":
+        out: dict[str, Any] = {
+            "status": "measured",
+            "p50_ms": startup["value"],
+        }
+        if col.get("release"):
+            out["version"] = col["release"]
+        if col.get("platform"):
+            out["platform"] = col["platform"]
+        return out
+    return {
+        "status": "unavailable",
+        "reason": startup.get("reason", "not measured"),
+        **({"version": col["release"]} if col.get("release") else {}),
+        **({"platform": col["platform"]} if col.get("platform") else {}),
+    }
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate a child process and its POSIX process group cleanly, then reap it."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        proc.kill()
+    try:
+        proc.communicate(timeout=5.0)
+    except Exception:
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+
+
+def _collect_runtime_comparison(
+    *,
+    enabled: bool,
+    warden_bin: str | None = None,
+    runsc_platform: str = "systrap",
+    startup_iters: int = 5,
+    syscall_iters: int = 50_000,
+    pagefault_pages: int = 512,
+) -> dict[str, Any]:
+    """Three-column (`native` | `runsc` | `rvisor`) runtime comparison structure per AGENTS.md.
+
+    Prefers the compiled `rvisor-bench runtime --json` scoreboard (which runs the
+    freestanding multi-arch 6-syscall static ELF probe across start-up, syscall,
+    page-fault, host PSS memory, snapshot, and restore), falling back to a minimal
+    `/bin/true` spawn probe if `rvisor-bench` is not built on disk.
+    """
     table: dict[str, Any] = {
         "enabled": enabled,
-        "workload": "process spawn /bin/true",
+        "workload": "freestanding-static-elf (rvisor-bench)",
         "native": {"status": "skipped" if not enabled else "pending"},
         "runsc": {"status": "skipped" if not enabled else "pending"},
-        "rvisor": {"status": "pending", "reason": "rvisor-warden runtime not yet available in local stack"},
+        "rvisor": {"status": "skipped" if not enabled else "pending"},
     }
     if not enabled:
         return table
+
+    if startup_iters < 1:
+        raise ValueError(f"--runtime-startup-iters must be >= 1, got {startup_iters}")
+    if syscall_iters < 1:
+        raise ValueError(f"--runtime-syscall-iters must be >= 1, got {syscall_iters}")
+    if pagefault_pages < 1:
+        raise ValueError(f"--runtime-pagefault-pages must be >= 1, got {pagefault_pages}")
+    platform_clean = runsc_platform.strip()
+    if not platform_clean:
+        raise ValueError("--runsc-platform must not be empty")
+    if warden_bin is not None:
+        if not (os.path.isfile(warden_bin) and os.access(warden_bin, os.X_OK)):
+            raise ValueError(f"--warden-bin does not exist or is not executable: {warden_bin}")
+
+    bench_bin = _find_workspace_binary("rvisor-bench", prefer_release=True)
+    if bench_bin:
+        resolved_warden = warden_bin or _find_workspace_binary("rvisor-warden", prefer_release=True)
+        cmd = [
+            bench_bin,
+            "runtime",
+            "--json",
+            "--startup-iters",
+            str(startup_iters),
+            "--syscall-iters",
+            str(syscall_iters),
+            "--pagefault-pages",
+            str(pagefault_pages),
+            "--runsc-platform",
+            platform_clean,
+        ]
+        if resolved_warden:
+            cmd.extend(["--warden-bin", resolved_warden])
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=(os.name == "posix"),
+            )
+            stdout, stderr = proc.communicate(timeout=120.0)
+            if proc.returncode == 0 and stdout.strip():
+                data = json.loads(stdout)
+                cols = data.get("columns", {})
+                return {
+                    "enabled": True,
+                    "source": "rvisor-bench",
+                    "bench_bin": bench_bin,
+                    "warden_bin": resolved_warden,
+                    "workload": data.get("workload_kind", "freestanding-static-elf"),
+                    "host_os": data.get("host_os"),
+                    "host_arch": data.get("host_arch"),
+                    "host_cpus": data.get("host_cpus"),
+                    "startup_iters": data.get("startup_iters"),
+                    "syscall_iters": data.get("syscall_iters"),
+                    "pagefault_pages": data.get("pagefault_pages"),
+                    "columns": cols,
+                    "native": _summarize_rvisor_bench_column(cols.get("native", {})),
+                    "runsc": _summarize_rvisor_bench_column(cols.get("runsc", {})),
+                    "rvisor": _summarize_rvisor_bench_column(cols.get("rvisor", {})),
+                }
+            stderr_snip = (stderr or "").strip().replace("\n", " ")[:300]
+            if proc.returncode != 0:
+                table["rvisor_bench_error"] = (
+                    f"rvisor-bench exited rc={proc.returncode}: {stderr_snip or 'no stderr'}"
+                )
+            else:
+                table["rvisor_bench_error"] = "rvisor-bench exited 0 with empty stdout"
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                _terminate_process_group(proc)
+            table["rvisor_bench_error"] = "rvisor-bench timed out after 120.0s"
+        except Exception as exc:
+            if proc is not None and proc.poll() is None:
+                _terminate_process_group(proc)
+            table["rvisor_bench_error"] = str(exc)
+
+    table["source"] = "fallback-true"
+    table["workload"] = "process spawn /bin/true"
+    if "rvisor_bench_error" in table:
+        table["rvisor"] = {
+            "status": "unavailable",
+            "reason": f"rvisor-bench failed ({table['rvisor_bench_error']})",
+        }
+    else:
+        table["rvisor"] = {
+            "status": "pending",
+            "reason": "build `rvisor-bench` (and pass `--warden-bin` if needed) for full 3-column scoreboard",
+        }
 
     true_bin = shutil.which("true") or "/bin/true"
     table["native"] = {
@@ -1114,7 +1394,7 @@ def _collect_runtime_comparison(*, enabled: bool) -> dict[str, Any]:
             cmd = [
                 runsc_bin,
                 f"--root={runsc_root}",
-                "--platform=systrap",
+                f"--platform={platform_clean}",
                 "--rootless",
                 "--ignore-cgroups",
                 "--network=none",
@@ -1126,14 +1406,14 @@ def _collect_runtime_comparison(*, enabled: bool) -> dict[str, Any]:
                 table["runsc"] = {
                     "status": "measured",
                     "version": version_line,
-                    "platform": "systrap",
+                    "platform": platform_clean,
                     **metrics,
                 }
             except Exception as exc:
                 table["runsc"] = {
                     "status": "unavailable",
                     "version": version_line,
-                    "platform": "systrap",
+                    "platform": platform_clean,
                     "reason": str(exc),
                 }
     else:
@@ -1153,27 +1433,124 @@ def _compare_scoreboards(current: dict[str, Any], baseline: dict[str, Any]) -> l
             delta = cur - base
             pct = ((delta / base) * 100.0) if base > 0 else 0.0
             lines.append(f"  {metric}.{stat:<4}: {cur:.3f} ms vs {base:.3f} ms ({delta:+.3f} ms / {pct:+.1f}%)")
+    cur_cols = (current.get("runtime_comparison") or {}).get("columns")
+    base_cols = (baseline.get("runtime_comparison") or {}).get("columns")
+    if isinstance(cur_cols, dict) and isinstance(base_cols, dict):
+        for col_name in ("native", "runsc", "rvisor"):
+            cc = cur_cols.get(col_name)
+            bc = base_cols.get(col_name)
+            if not (isinstance(cc, dict) and isinstance(bc, dict)):
+                continue
+            for field, unit in (
+                ("startup_ms", "ms"),
+                ("syscall_ns", "ns"),
+                ("page_fault_us", "us"),
+                ("memory_kib", "KiB"),
+                ("snapshot_ms", "ms"),
+                ("restore_ms", "ms"),
+            ):
+                cm = cc.get(field)
+                bm = bc.get(field)
+                if (
+                    isinstance(cm, dict)
+                    and isinstance(bm, dict)
+                    and cm.get("status") == "measured"
+                    and bm.get("status") == "measured"
+                    and "value" in cm
+                    and "value" in bm
+                ):
+                    cv = float(cm["value"])
+                    bv = float(bm["value"])
+                    delta = cv - bv
+                    pct = ((delta / bv) * 100.0) if bv > 0 else 0.0
+                    lines.append(
+                        f"  runtime.{col_name}.{field:<14}: {cv:.3f} {unit} vs {bv:.3f} {unit} ({delta:+.3f} {unit} / {pct:+.1f}%)"
+                    )
     return lines
 
 
 def _format_runtime_table(rc: dict[str, Any]) -> str:
+    cols = rc.get("columns")
+    if rc.get("source") == "rvisor-bench" and isinstance(cols, dict):
+        def fmt_metric(col: Mapping[str, Any], key: str) -> str:
+            cell = col.get(key, {})
+            if not isinstance(cell, dict):
+                return "(n/a)"
+            if cell.get("status") == "measured":
+                val = float(cell["value"])
+                unit = cell.get("unit", "")
+                detail = cell.get("detail")
+                return f"{val:.2f} {unit} ({detail})" if detail else f"{val:.2f} {unit}"
+            return f"({cell.get('reason', cell.get('status', 'n/a'))})"
+
+        native_c = cols.get("native", {})
+        runsc_c = cols.get("runsc", {})
+        rvisor_c = cols.get("rvisor", {})
+        runsc_hdr = "runsc"
+        if runsc_c.get("release") and runsc_c.get("platform"):
+            runsc_hdr = f"runsc ({runsc_c['release']}, --platform={runsc_c['platform']})"
+        elif runsc_c.get("platform"):
+            runsc_hdr = f"runsc (--platform={runsc_c['platform']})"
+
+        lines = [
+            f"Workload: {rc.get('workload', 'n/a')}",
+            f"  | Metric | native (host) | {runsc_hdr} | rvisor |",
+            "  |---|---|---|---|",
+        ]
+        for label, key in (
+            ("Start-up (p50)", "startup_ms"),
+            ("Syscall (`getpid`)", "syscall_ns"),
+            ("Page fault (4 KiB anon)", "page_fault_us"),
+            ("Memory per sandbox (host PSS)", "memory_kib"),
+            ("Snapshot", "snapshot_ms"),
+            ("Restore", "restore_ms"),
+        ):
+            lines.append(
+                f"  | {label} | {fmt_metric(native_c, key)} | {fmt_metric(runsc_c, key)} | {fmt_metric(rvisor_c, key)} |"
+            )
+        return "\n".join(lines)
+
     def fmt_cell(entry: dict[str, Any]) -> str:
         if entry.get("status") == "measured":
-            return f"p50={entry['p50_ms']:.2f}ms (min={entry['min_ms']:.2f}ms)"
+            if "min_ms" in entry:
+                return f"p50={entry['p50_ms']:.2f}ms (min={entry['min_ms']:.2f}ms)"
+            return f"p50={entry['p50_ms']:.2f}ms"
         reason = entry.get("reason", entry.get("status", "n/a"))
         return f"{entry.get('status', 'n/a')} ({reason})"
 
     runsc_hdr = "runsc"
     if rc.get("runsc", {}).get("version"):
         runsc_hdr = f"runsc ({rc['runsc']['version']}, {rc['runsc'].get('platform', 'systrap')})"
+    note = (
+        f"Note: rvisor-bench failed ({rc['rvisor_bench_error']}); fell back to /bin/true\n"
+        if rc.get("rvisor_bench_error")
+        else ""
+    )
     return (
-        f"Workload: {rc.get('workload', 'n/a')}\n"
+        f"{note}Workload: {rc.get('workload', 'n/a')}\n"
         f"  | native | {runsc_hdr} | rvisor |\n"
         f"  | {fmt_cell(rc['native'])} | {fmt_cell(rc['runsc'])} | {fmt_cell(rc['rvisor'])} |"
     )
 
 
-_ALL_TIERS = ("g1", "frontend", "m2", "m3", "data", "perf")
+_ALL_TIERS = ("g1", "frontend", "m2", "m3", "m5", "data", "perf")
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {val}")
+    return val
+
+
+def _nonempty_str(raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return val
 
 
 def _parse_tiers(raw: str) -> list[str]:
@@ -1199,7 +1576,7 @@ def main(argv: list[str] | None = None) -> int:
         dest="tiers",
         type=_parse_tiers,
         default=list(_ALL_TIERS),
-        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,data,perf; default: all)",
+        help="Milestone tier(s) to execute, comma-separated or 'all' (g1,frontend,m2,m3,m5,data,perf; default: all)",
     )
     parser.add_argument(
         "--strict",
@@ -1218,7 +1595,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--runtime-bench",
         action="store_true",
-        help="Include 3-column (native | runsc | rvisor) runtime spawn comparison in perf tier",
+        help="Include 3-column (native | runsc | rvisor) runtime scoreboard in perf tier (via rvisor-bench)",
+    )
+    parser.add_argument(
+        "--warden-bin",
+        metavar="PATH",
+        help="Optional path to rvisor-warden binary for --runtime-bench (auto-discovered if built)",
+    )
+    parser.add_argument(
+        "--runsc-platform",
+        type=_nonempty_str,
+        default="systrap",
+        help="gVisor runsc --platform value for --runtime-bench (default: systrap)",
+    )
+    parser.add_argument(
+        "--runtime-startup-iters",
+        type=_positive_int,
+        default=5,
+        help="Startup iterations for --runtime-bench (default: 5)",
+    )
+    parser.add_argument(
+        "--runtime-syscall-iters",
+        type=_positive_int,
+        default=50_000,
+        help="Syscall iterations for --runtime-bench (default: 50000)",
+    )
+    parser.add_argument(
+        "--runtime-pagefault-pages",
+        type=_positive_int,
+        default=512,
+        help="4 KiB pages touched for --runtime-bench (default: 512)",
     )
     parser.add_argument(
         "--self-test",
@@ -1246,7 +1652,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test and args.local_stack:
         parser.error("--self-test and --local-stack are mutually exclusive")
     tiers: list[str] = args.tiers
-    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "perf"))
+    needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "m5", "perf"))
     needs_data = "data" in tiers
 
     mock_srv = None
@@ -1284,15 +1690,19 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(
                     "could not find `rvisor` binary for --local-stack (run `cargo build -p rvisor` or use `cargo xtask e2e --local-stack`)"
                 )
+            local_api_key = f"rvk_e2e_{secrets.token_hex(12)}" if "m5" in tiers else None
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
                 worker=args.worker,
                 capacity=max(256, args.perf_iters + 64),
                 strict_g1=False,
+                api_key=local_api_key,
             )
             assert local_stack.api_url is not None
             os.environ["RVISOR_API_URL"] = local_stack.api_url
+            if local_stack.api_key:
+                os.environ["RVISOR_API_KEY"] = local_stack.api_key
             if local_stack.data_url:
                 os.environ["RVISOR_DATA_URL"] = local_stack.data_url
             rvisor.reset_default_client()
@@ -1308,6 +1718,8 @@ def main(argv: list[str] | None = None) -> int:
             all_results.extend(run_m2_tier(strict=args.strict))
         if "m3" in tiers:
             all_results.extend(run_m3_tier(strict=args.strict))
+        if "m5" in tiers:
+            all_results.extend(run_m5_tier(strict=args.strict))
         if "data" in tiers:
             all_results.extend(run_data_tier(strict=args.strict))
         if "perf" in tiers:
@@ -1315,6 +1727,11 @@ def main(argv: list[str] | None = None) -> int:
                 iterations=args.perf_iters,
                 run_runtime_bench=args.runtime_bench,
                 strict=args.strict,
+                warden_bin=args.warden_bin,
+                runsc_platform=args.runsc_platform,
+                runtime_startup_iters=args.runtime_startup_iters,
+                runtime_syscall_iters=args.runtime_syscall_iters,
+                runtime_pagefault_pages=args.runtime_pagefault_pages,
             )
             all_results.extend(perf_res)
 

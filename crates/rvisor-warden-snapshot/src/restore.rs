@@ -1,0 +1,1047 @@
+#![forbid(unsafe_code)]
+
+//! Lazy memory restore, `BlobProfile` warm preload, S5a resume hooks & clock
+//! rebase, and S5b clone specialization (`new_job_id`, RNG reseed,
+//! `sandbox_epoch` bump, eager socket/waiter/epoll resets).
+//!
+//! # Depth-Independent Restore (Issue #100)
+//! Restoring from a snapshot at depth 1, 10, or 100 opens ONLY that snapshot's
+//! own [`SnapshotManifest`], its [`TableImageIndex`] blobs, and its single
+//! persistent CoW [`ExtentTreeReader`] root — **parent manifests are NEVER read
+//! on restore**.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use rvisor_blob::{BlobId, BlobStore, DEFAULT_FETCH_UNIT};
+use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent};
+use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
+use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
+use rvisor_kernel_mm::{FileBacking, MappingFlags, MmError, MmManager, PageInExtent};
+use rvisor_kernel_table::{
+    DeferredList, Handle, PersistError, RegisteredThread, Table, TableSchemaDescriptor,
+    TableSchemaUpgrade, TableSnapshotInfo,
+};
+use rvisor_kernel_task::{ClockOffsets, ClockRebase, DeferredItem, TaskTables};
+use rvisor_protocol::JobId;
+
+use crate::capture::{
+    CleanPageRecord, SnapshotEngine, SnapshotLineage, TableLineage, hash_dir_and_free,
+};
+use crate::error::SnapshotError;
+use crate::extent_tree::{ExtentBacking, ExtentTreeReader};
+use crate::manifest::{SnapshotManifest, SnapshotParts, TableImageIndex};
+use crate::profile::{BlobProfile, BlobProfileRecorder};
+use crate::schema::SchemaRegistry;
+
+const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+
+/// Default warm-preload gap coalescing threshold for local/cached blob stores
+/// (`0` bytes: coalesce contiguous ranges only to avoid gap over-read amplification).
+pub const DEFAULT_PRELOAD_MAX_GAP_BYTES: u32 = 0;
+/// Recommended warm-preload gap coalescing threshold for high-RTT remote stores (64 KiB).
+pub const WAN_PRELOAD_MAX_GAP_BYTES: u32 = 64 * 1024;
+/// Default maximum single coalesced preload read (1 MiB).
+pub const DEFAULT_PRELOAD_MAX_READ_BYTES: u32 = 1024 * 1024;
+
+/// Mode selected when restoring a [`SnapshotManifest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RestoreMode {
+    /// S5a Resume (stop/resume, move, upgrade, restart from pass): keeps job
+    /// identity, rebases clocks, and rebuilds host-side resources.
+    Resume,
+    /// S5b Clone (template create, fork): assigns `new_job_id`, rewrites
+    /// identity, reseeds RNG via `host().fill_random`, bumps `sandbox_epoch`,
+    /// notifies waiters, and invokes clone reset hooks.
+    Clone {
+        new_job_id: JobId,
+        new_network_identity: Option<String>,
+    },
+}
+
+/// Context passed to every registered [`HostResourceRebuilder`] (S5a / X2 seam)
+/// on both `Resume` and `Clone`.
+pub struct RebuildContext<'a> {
+    pub manifest: &'a SnapshotManifest,
+    pub mode: &'a RestoreMode,
+    pub effective_job_id: JobId,
+    pub clock_offsets: ClockOffsets,
+    pub sandbox_epoch: u64,
+}
+
+/// X2 seam implemented by subsystems holding host-side resources (open files,
+/// timers, rings, sockets) so restore cleanly rebuilds them on both `Resume`
+/// and `Clone` (Package S5a).
+pub trait HostResourceRebuilder: Send + Sync {
+    fn name(&self) -> &str;
+    fn rebuild(&self, ctx: &RebuildContext<'_>) -> Result<(), SnapshotError>;
+}
+
+/// Hook invoked exclusively during `RestoreMode::Clone` (and `fork_in_memory`)
+/// to rewrite sandbox/job identity metadata (Package S5b).
+pub trait IdentityRewriteHook: Send + Sync {
+    fn name(&self) -> &str;
+    fn rewrite_identity(
+        &self,
+        new_job_id: JobId,
+        new_network_identity: Option<&str>,
+    ) -> Result<(), SnapshotError>;
+}
+
+/// Context passed to every registered [`CloneResetHook`] on `RestoreMode::Clone`
+/// (never invoked on `Resume`).
+pub struct CloneContext<'a> {
+    pub new_job_id: JobId,
+    pub new_network_identity: Option<&'a str>,
+    pub sandbox_epoch: u64,
+    pub reseeded_rng_seed: [u8; 32],
+    pub clock_offsets: ClockOffsets,
+}
+
+/// Clone-only reset hook (Package S5b): eager TCP/socket reset, waiter
+/// notification, and epoll epoch rescan/bump.
+pub trait CloneResetHook: Send + Sync {
+    fn name(&self) -> &str;
+    fn on_clone_reset(&self, ctx: &CloneContext<'_>) -> Result<(), SnapshotError>;
+}
+
+/// Safe abstraction over any mutable target [`rvisor_kernel_table::Table<K>`]
+/// being restored from a snapshot manifest.
+pub trait SnapshotTableTarget {
+    fn table_name(&self) -> &str;
+    fn target_schema(&self) -> TableSchemaDescriptor;
+    fn restore_from_images(
+        &mut self,
+        base_bytes: &[u8],
+        deltas: &[&[u8]],
+        upgrade: Option<&dyn TableSchemaUpgrade>,
+    ) -> Result<TableSnapshotInfo, PersistError>;
+}
+
+/// Mutable adapter exposing `&mut Table<K>` as a [`SnapshotTableTarget`].
+pub struct TableTarget<'a, K: ObjectKind> {
+    name: String,
+    table: &'a mut Table<K>,
+}
+
+impl<'a, K: ObjectKind> TableTarget<'a, K> {
+    pub fn new(name: impl Into<String>, table: &'a mut Table<K>) -> Self {
+        Self {
+            name: name.into(),
+            table,
+        }
+    }
+}
+
+impl<K: ObjectKind> SnapshotTableTarget for TableTarget<'_, K> {
+    fn table_name(&self) -> &str {
+        &self.name
+    }
+
+    fn target_schema(&self) -> TableSchemaDescriptor {
+        self.table.schema_descriptor()
+    }
+
+    fn restore_from_images(
+        &mut self,
+        base_bytes: &[u8],
+        deltas: &[&[u8]],
+        upgrade: Option<&dyn TableSchemaUpgrade>,
+    ) -> Result<TableSnapshotInfo, PersistError> {
+        match upgrade {
+            Some(up) => self.table.restore_full_with_upgrade(base_bytes, deltas, up),
+            None => self.table.restore_full_with_deltas(base_bytes, deltas),
+        }
+    }
+}
+
+// ===========================================================================
+// WarmPreloadCache & SnapshotExtentBacking (lazy FileBacking over ExtentTree)
+// ===========================================================================
+
+/// Metrics reported after preloading warm ranges from a [`BlobProfile`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct PreloadReport {
+    /// Number of 4 KiB pages populated into the warm preload cache.
+    pub pages_preloaded: u64,
+    /// Number of coalesced `BlobStore::get_range` calls issued.
+    pub blob_reads: u64,
+    /// Total bytes fetched from `BlobStore` during warm preload.
+    pub bytes_read: u64,
+}
+
+/// Zero-copy slice into a coalesced warm-preloaded blob batch buffer.
+#[derive(Clone)]
+pub struct WarmPageSlice {
+    buf: Arc<[u8]>,
+    offset: usize,
+    len: usize,
+}
+
+impl WarmPageSlice {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[self.offset..self.offset + self.len]
+    }
+}
+
+/// Shared in-memory warm page cache preloaded from a [`BlobProfile`] and
+/// consulted by [`SnapshotExtentBacking::page_in`] before issuing on-demand
+/// blob reads.
+///
+/// Each coalesced preload batch shares a single `Arc<[u8]>` buffer across all
+/// pages it covers (zero per-page heap allocations or copies during preload).
+#[derive(Default)]
+pub struct WarmPageCache {
+    pages: RwLock<HashMap<(u64, u64), WarmPageSlice>>,
+}
+
+impl WarmPageCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolve `profile` through `tree` up to `budget_bytes`, coalesce physical
+    /// blob reads (merging gaps up to `max_gap_bytes`), and populate this cache
+    /// with warm 4 KiB page slices.
+    pub fn preload_from_profile(
+        &self,
+        store: &dyn BlobStore,
+        tree: &ExtentTreeReader,
+        profile: &BlobProfile,
+        budget_bytes: usize,
+    ) -> Result<PreloadReport, SnapshotError> {
+        self.preload_from_profile_with_gap(
+            store,
+            tree,
+            profile,
+            budget_bytes,
+            DEFAULT_PRELOAD_MAX_GAP_BYTES,
+        )
+    }
+
+    /// Resolve `profile` through `tree` up to `budget_bytes` with an explicit
+    /// `max_gap_bytes` coalescing threshold.
+    pub fn preload_from_profile_with_gap(
+        &self,
+        store: &dyn BlobStore,
+        tree: &ExtentTreeReader,
+        profile: &BlobProfile,
+        budget_bytes: usize,
+        max_gap_bytes: u32,
+    ) -> Result<PreloadReport, SnapshotError> {
+        let resolved = profile.resolve(tree, budget_bytes)?;
+        let batches =
+            BlobProfile::coalesce_reads(&resolved, max_gap_bytes, DEFAULT_PRELOAD_MAX_READ_BYTES);
+
+        let mut report = PreloadReport::default();
+        let mut inserted: Vec<((u64, u64), WarmPageSlice)> = Vec::with_capacity(resolved.len());
+
+        for batch in batches {
+            let raw =
+                store.get_range(&batch.blob_id, batch.blob_offset as u64, batch.len as usize)?;
+            let raw_len = raw.len();
+            report.blob_reads += 1;
+            report.bytes_read += raw_len as u64;
+            let shared_buf: Arc<[u8]> = Arc::from(raw);
+
+            for seg in batch.segments {
+                let rel_off = (seg.blob_offset - batch.blob_offset) as usize;
+                let seg_end = rel_off.saturating_add(seg.len as usize).min(raw_len);
+                for p_rel in 0..seg.page_count {
+                    let abs_s = rel_off + (p_rel as usize) * PAGE_SIZE;
+                    let abs_e = (abs_s + PAGE_SIZE).min(seg_end);
+                    let len = abs_e.saturating_sub(abs_s);
+                    inserted.push((
+                        (seg.object_id, seg.page_start + (p_rel as u64)),
+                        WarmPageSlice {
+                            buf: Arc::clone(&shared_buf),
+                            offset: abs_s.min(raw_len),
+                            len,
+                        },
+                    ));
+                    report.pages_preloaded += 1;
+                }
+            }
+        }
+
+        if !inserted.is_empty() {
+            let mut w = self.pages.write().expect("WarmPageCache lock");
+            w.reserve(inserted.len());
+            for (k, v) in inserted {
+                w.insert(k, v);
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Look up a preloaded 4 KiB page slice for `(object_id, logical_page)`.
+    #[inline]
+    pub fn get(&self, object_id: u64, logical_page: u64) -> Option<WarmPageSlice> {
+        self.pages
+            .read()
+            .expect("WarmPageCache lock")
+            .get(&(object_id, logical_page))
+            .cloned()
+    }
+
+    /// Number of 4 KiB pages currently cached warm.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pages.read().expect("WarmPageCache lock").len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Diagnostic counters exposed by [`SnapshotExtentBacking`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct BackingStatsSnapshot {
+    pub page_in_calls: u64,
+    pub pages_faulted: u64,
+    pub warm_cache_hits: u64,
+    pub blob_reads: u64,
+    pub bytes_read: u64,
+    pub zero_faults: u64,
+}
+
+#[derive(Default)]
+struct BackingStatsAtomic {
+    page_in_calls: AtomicU64,
+    pages_faulted: AtomicU64,
+    warm_cache_hits: AtomicU64,
+    blob_reads: AtomicU64,
+    bytes_read: AtomicU64,
+    zero_faults: AtomicU64,
+}
+
+/// Lazy [`FileBacking`] pager resolving guest page faults directly from a
+/// snapshot's single persistent CoW [`ExtentTreeReader`] root (ZERO parent-chain
+/// walking!), with optional [`WarmPageCache`] preload and [`BlobProfileRecorder`]
+/// first-touch recording.
+pub struct SnapshotExtentBacking {
+    store: Arc<dyn BlobStore>,
+    tree: Arc<ExtentTreeReader>,
+    object_id: u64,
+    base_page_offset: u64,
+    /// Upper bound on valid `file_page` indices for this VMA / `FileContent` so
+    /// multi-page fetch-unit / warm-cache batching never crosses VMA/file boundaries.
+    max_file_pages: u64,
+    /// Optional fallback `(object_id, base_page_offset)` used for `MAP_PRIVATE`
+    /// file-backed VMAs so CoW-broken private pages in `self.object_id` override
+    /// untouched pages from the underlying `FileContent` object.
+    fallback: Option<(u64, u64)>,
+    fetch_unit_pages: u32,
+    warm_cache: Option<Arc<WarmPageCache>>,
+    recorder: Option<Arc<BlobProfileRecorder>>,
+    stats: BackingStatsAtomic,
+}
+
+impl SnapshotExtentBacking {
+    /// Construct a new lazy [`SnapshotExtentBacking`].
+    pub fn new(
+        store: Arc<dyn BlobStore>,
+        tree: Arc<ExtentTreeReader>,
+        object_id: u64,
+        base_page_offset: u64,
+        fetch_unit_pages: u32,
+        warm_cache: Option<Arc<WarmPageCache>>,
+        recorder: Option<Arc<BlobProfileRecorder>>,
+    ) -> Self {
+        Self {
+            store,
+            tree,
+            object_id,
+            base_page_offset,
+            max_file_pages: u64::MAX,
+            fallback: None,
+            fetch_unit_pages: fetch_unit_pages.max(1),
+            warm_cache,
+            recorder,
+            stats: BackingStatsAtomic::default(),
+        }
+    }
+
+    /// Cap multi-page batching strictly to `[0, max_file_pages)`.
+    pub fn with_max_file_pages(mut self, max_file_pages: u64) -> Self {
+        self.max_file_pages = max_file_pages;
+        self
+    }
+
+    /// Configure a fallback backing object `(object_id, base_page_offset)` consulted
+    /// when a page has no private override in `self.object_id`.
+    pub fn with_fallback_object(mut self, object_id: u64, base_page_offset: u64) -> Self {
+        self.fallback = Some((object_id, base_page_offset));
+        self
+    }
+
+    #[inline]
+    pub fn object_id(&self) -> u64 {
+        self.object_id
+    }
+
+    #[inline]
+    pub fn stats(&self) -> BackingStatsSnapshot {
+        BackingStatsSnapshot {
+            page_in_calls: self.stats.page_in_calls.load(Ordering::Relaxed),
+            pages_faulted: self.stats.pages_faulted.load(Ordering::Relaxed),
+            warm_cache_hits: self.stats.warm_cache_hits.load(Ordering::Relaxed),
+            blob_reads: self.stats.blob_reads.load(Ordering::Relaxed),
+            bytes_read: self.stats.bytes_read.load(Ordering::Relaxed),
+            zero_faults: self.stats.zero_faults.load(Ordering::Relaxed),
+        }
+    }
+}
+
+enum PageInLookup {
+    Found(PageInExtent),
+    ExplicitZero,
+    Missing,
+}
+
+impl SnapshotExtentBacking {
+    fn page_in_for_object(
+        &self,
+        object_id: u64,
+        logical_page: u64,
+        file_page: u64,
+        max_batch: u32,
+        pool: &ExtentPool,
+    ) -> Result<PageInLookup, MmError> {
+        // Fast path: check BlobProfile warm preload cache (0 BlobStore reads!).
+        // Coalesce consecutive warm-cached pages up to `max_batch` (bounded by VMA/file
+        // size and `fetch_unit_pages`) so warm hits enjoy multi-page batching without
+        // crossing VMA or file boundaries.
+        if let Some(ref cache) = self.warm_cache
+            && let Some(first_slice) = cache.get(object_id, logical_page)
+        {
+            let mut warm_pages = Vec::with_capacity(max_batch as usize);
+            warm_pages.push(first_slice);
+            for delta in 1..max_batch {
+                let Some(next_page) = logical_page.checked_add(u64::from(delta)) else {
+                    break;
+                };
+                if let Some(next_slice) = cache.get(object_id, next_page) {
+                    warm_pages.push(next_slice);
+                } else {
+                    break;
+                }
+            }
+            let count = warm_pages.len() as u32;
+            let slice = pool.alloc_extent(count)?;
+            for (idx, page_slice) in warm_pages.iter().enumerate() {
+                let src = page_slice.as_slice();
+                if !src.is_empty()
+                    && pool
+                        .copy_to_guest(slice.extent, (idx * PAGE_SIZE) as u64, src)
+                        .is_err()
+                {
+                    let _ = pool.release_range(slice);
+                    return Err(MmError::BackingIo);
+                }
+            }
+            if let Some(ref rec) = self.recorder {
+                rec.record(object_id, logical_page, count);
+            }
+            self.stats
+                .warm_cache_hits
+                .fetch_add(count as u64, Ordering::Relaxed);
+            self.stats
+                .pages_faulted
+                .fetch_add(count as u64, Ordering::Relaxed);
+            return Ok(PageInLookup::Found(PageInExtent {
+                file_page_start: file_page,
+                slice,
+                cow_on_write: true,
+            }));
+        }
+
+        // Direct O(log N) lookup in the snapshot's single ExtentTree root (zero parent chain!).
+        let entry = self
+            .tree
+            .lookup_page(object_id, logical_page)
+            .map_err(|_| MmError::BackingIo)?;
+        let Some(entry) = entry else {
+            return Ok(PageInLookup::Missing);
+        };
+
+        let entry_end = entry.end_page().ok_or(MmError::BackingIo)?;
+        let avail_pages = (entry_end - logical_page).min(u64::from(max_batch)) as u32;
+        let sub = entry
+            .slice_pages(logical_page, logical_page + u64::from(avail_pages))
+            .map_err(|_| MmError::BackingIo)?;
+
+        match sub.backing {
+            ExtentBacking::Zero { .. } => Ok(PageInLookup::ExplicitZero),
+            ExtentBacking::Blob {
+                blob_id,
+                blob_offset,
+                len,
+            } => {
+                if let Some(ref rec) = self.recorder {
+                    rec.record(object_id, logical_page, avail_pages);
+                }
+                let raw = self
+                    .store
+                    .get_range(&blob_id, blob_offset as u64, len as usize)
+                    .map_err(|_| MmError::BackingIo)?;
+                self.stats.blob_reads.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .bytes_read
+                    .fetch_add(raw.len() as u64, Ordering::Relaxed);
+                self.stats
+                    .pages_faulted
+                    .fetch_add(avail_pages as u64, Ordering::Relaxed);
+
+                let slice = pool.alloc_extent(avail_pages)?;
+                if pool.copy_to_guest(slice.extent, 0, &raw).is_err() {
+                    let _ = pool.release_range(slice);
+                    return Err(MmError::BackingIo);
+                }
+                Ok(PageInLookup::Found(PageInExtent {
+                    file_page_start: file_page,
+                    slice,
+                    cow_on_write: true,
+                }))
+            }
+            ExtentBacking::Peer { .. } => Err(MmError::BackingIo),
+        }
+    }
+}
+
+impl FileBacking for SnapshotExtentBacking {
+    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
+        self.stats.page_in_calls.fetch_add(1, Ordering::Relaxed);
+        if file_page >= self.max_file_pages {
+            self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let remaining_pages = self.max_file_pages - file_page;
+        let max_batch = remaining_pages.min(u64::from(self.fetch_unit_pages)) as u32;
+        let logical_page = self
+            .base_page_offset
+            .checked_add(file_page)
+            .ok_or(MmError::BackingIo)?;
+
+        match self.page_in_for_object(self.object_id, logical_page, file_page, max_batch, pool)? {
+            PageInLookup::Found(ext) => return Ok(Some(ext)),
+            PageInLookup::ExplicitZero => {
+                // Explicit folded zero override in the private address space MUST NOT
+                // fall through to non-zero bytes in the underlying fallback FileContent!
+                self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            PageInLookup::Missing => {}
+        }
+
+        // For MAP_PRIVATE file-backed VMAs, fall back to the underlying FileContent object
+        // ONLY when `self.object_id` has no entry (1 page at a time so adjacent CoW private
+        // pages in `self.object_id` are never shadowed).
+        if let Some((fb_oid, fb_base)) = self.fallback {
+            let fb_page = fb_base.checked_add(file_page).ok_or(MmError::BackingIo)?;
+            if let PageInLookup::Found(ext) =
+                self.page_in_for_object(fb_oid, fb_page, file_page, 1, pool)?
+            {
+                return Ok(Some(ext));
+            }
+        }
+
+        self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+}
+
+/// Options controlling [`SnapshotEngine::restore_snapshot`].
+#[derive(Clone, Debug)]
+pub struct RestoreOptions {
+    pub mode: RestoreMode,
+    /// Running warden build number checked against `manifest.min_build`.
+    pub current_build: u32,
+    /// Fetch unit in 4 KiB pages for lazy [`SnapshotExtentBacking`] (default:
+    /// `DEFAULT_FETCH_UNIT / PAGE_SIZE` = 64 pages = 256 KiB).
+    pub fetch_unit_pages: u32,
+    /// Optional [`BlobProfile`] used to warm-preload hot ranges on restore.
+    pub preload_profile: Option<BlobProfile>,
+    /// Maximum byte budget for [`Self::preload_profile`] (default: `usize::MAX`).
+    pub preload_budget_bytes: usize,
+    /// Maximum inter-range byte gap coalesced during [`Self::preload_profile`]
+    /// (default: [`DEFAULT_PRELOAD_MAX_GAP_BYTES`] = `0`; set to
+    /// [`WAN_PRELOAD_MAX_GAP_BYTES`] for high-RTT remote object stores).
+    pub preload_max_gap_bytes: u32,
+    /// Optional profile key enabling first-touch recording into a new [`BlobProfileRecorder`].
+    pub record_profile_key: Option<String>,
+    /// Poll event mask broadcast to wait queues during S5b clone reset (`POLLERR | POLLHUP`).
+    pub clone_reset_events: u32,
+}
+
+impl RestoreOptions {
+    /// Construct options for `RestoreMode::Resume`.
+    pub fn resume(current_build: u32) -> Self {
+        Self {
+            mode: RestoreMode::Resume,
+            current_build,
+            fetch_unit_pages: (DEFAULT_FETCH_UNIT / PAGE_SIZE) as u32,
+            preload_profile: None,
+            preload_budget_bytes: usize::MAX,
+            preload_max_gap_bytes: DEFAULT_PRELOAD_MAX_GAP_BYTES,
+            record_profile_key: None,
+            clone_reset_events: 0x18, // POLLERR | POLLHUP
+        }
+    }
+
+    /// Construct options for `RestoreMode::Clone`.
+    pub fn clone_sandbox(
+        current_build: u32,
+        new_job_id: JobId,
+        new_network_identity: Option<String>,
+    ) -> Self {
+        let mut opts = Self::resume(current_build);
+        opts.mode = RestoreMode::Clone {
+            new_job_id,
+            new_network_identity,
+        };
+        opts
+    }
+}
+
+/// Subsystems and hooks supplied to [`SnapshotEngine::restore_snapshot`].
+pub struct RestoreInput<'a, P: Platform> {
+    pub schema_registry: &'a SchemaRegistry,
+    pub clock_rebase: &'a ClockRebase,
+    pub tasks: Option<&'a TaskTables>,
+    pub mm: Option<&'a MmManager<P>>,
+    pub thread: Option<&'a RegisteredThread>,
+    pub deferred: Option<&'a mut DeferredList>,
+    pub tables: &'a mut [&'a mut dyn SnapshotTableTarget],
+    pub resource_rebuilders: &'a [&'a dyn HostResourceRebuilder],
+    pub identity_hook: Option<&'a dyn IdentityRewriteHook>,
+    pub clone_hooks: &'a [&'a dyn CloneResetHook],
+}
+
+/// Summary returned by [`SnapshotEngine::restore_snapshot`].
+pub struct RestoreResult {
+    pub manifest_id: BlobId,
+    pub manifest: SnapshotManifest,
+    pub effective_job_id: JobId,
+    pub sandbox_epoch: u64,
+    pub clock_offsets: ClockOffsets,
+    /// Fresh 32-byte CSPRNG seed generated via `host().fill_random` (present iff `Clone`).
+    pub reseeded_rng_seed: Option<[u8; 32]>,
+    pub restored_tables: Vec<(String, TableSnapshotInfo)>,
+    pub restored_spaces: Vec<(u64, Handle<AddressSpace>)>,
+    pub restored_files: Vec<(u64, Handle<FileContent>)>,
+    /// Internal lazy-backing [`FileContent`] handles attached to restored anonymous/ELF/brk VMAs.
+    /// Callers MUST destroy these via `mm.destroy_file_content(thread, fc)` after
+    /// `mm.destroy_address_space(thread, as_handle)` so `ExtentPool::live_frames()` returns `0`.
+    pub lazy_backing_files: Vec<Handle<FileContent>>,
+    pub extent_tree: Option<Arc<ExtentTreeReader>>,
+    pub warm_cache: Option<Arc<WarmPageCache>>,
+    pub preload_report: PreloadReport,
+    pub profile_recorder: Option<Arc<BlobProfileRecorder>>,
+    pub backings: Vec<Arc<SnapshotExtentBacking>>,
+    pub lineage: SnapshotLineage,
+    pub rebuild_hooks_invoked: Vec<String>,
+    pub clone_hooks_invoked: Vec<String>,
+    pub clone_waiter_task_wakes: usize,
+    pub clone_waiter_deferred_wakes: usize,
+}
+
+impl SnapshotEngine {
+    /// Restore a sandbox lazily from `manifest_id` in `store` (supporting both
+    /// S5a `Resume` and S5b `Clone`, single/multi-hop schema upgrades, and
+    /// `BlobProfile` warm preload).
+    ///
+    /// **Issue #100 invariant:** `manifest.parent_manifest` is NEVER read!
+    pub fn restore_snapshot<P: Platform>(
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+        input: &mut RestoreInput<'_, P>,
+    ) -> Result<RestoreResult, SnapshotError> {
+        // 1. Load & validate ONLY this snapshot's manifest (NEVER read parent_manifest!).
+        let manifest = SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        SchemaRegistry::check_build_compat(manifest.min_build, options.current_build)?;
+
+        if let Some(mm) = input.mm {
+            let plat_arch = mm.platform().caps().arch;
+            let arch_matches = matches!(
+                (manifest.arch, plat_arch),
+                (
+                    rvisor_protocol::HostArch::Arm64,
+                    rvisor_kernel_arch::ArchKind::Arm64
+                ) | (
+                    rvisor_protocol::HostArch::X86_64,
+                    rvisor_kernel_arch::ArchKind::X86_64
+                )
+            );
+            if !arch_matches {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "snapshot manifest arch {:?} does not match target platform arch {:?}",
+                    manifest.arch, plat_arch
+                )));
+            }
+        }
+
+        let mut lineage = SnapshotLineage::with_family(manifest.family_id);
+        lineage.last_manifest = Some(*manifest_id);
+        lineage.last_memory_tree_root = manifest.memory_tree_root;
+
+        // 2. Restore every registered table target via TableImageIndex + SchemaRegistry.
+        let mut restored_tables = Vec::with_capacity(input.tables.len());
+        for target in input.tables.iter_mut() {
+            let name = target.table_name().to_owned();
+            let entry = manifest
+                .table_entry(&name)
+                .ok_or_else(|| SnapshotError::TableNotFound(name.clone()))?;
+            let target_schema = target.target_schema();
+            let upgrade = input.schema_registry.resolve_upgrade(
+                &name,
+                entry.schema_version,
+                target_schema.schema_version,
+            )?;
+
+            let idx = TableImageIndex::load_from(store.as_ref(), &entry.image_blob)?;
+            let base_bytes = idx.load_base_bytes(store.as_ref())?;
+            let delta_vecs = idx.load_delta_layers(store.as_ref())?;
+            let delta_slices: Vec<&[u8]> = delta_vecs.iter().map(Vec::as_slice).collect();
+
+            let upgrade_ref: Option<&dyn TableSchemaUpgrade> = match upgrade.as_deref() {
+                Some(u) => Some(u),
+                None => None,
+            };
+            let info = target
+                .restore_from_images(&base_bytes, &delta_slices, upgrade_ref)
+                .map_err(|e| match e {
+                    PersistError::UnsupportedSchemaUpgrade {
+                        from_version,
+                        to_version,
+                        reason,
+                    } => SnapshotError::SchemaUpgradeFailed {
+                        table_name: name.clone(),
+                        from_epoch: from_version,
+                        to_epoch: to_version,
+                        reason,
+                    },
+                    other => SnapshotError::Persist(other),
+                })?;
+
+            lineage.tables.insert(
+                name.clone(),
+                TableLineage {
+                    index: idx,
+                    index_blob: entry.image_blob,
+                    last_digest: info.image_digest,
+                    last_retired_total: info.retired_total,
+                    last_dir_free_digest: hash_dir_and_free(
+                        &info.chunk_directory,
+                        &info.chunk_free_state,
+                    ),
+                },
+            );
+            restored_tables.push((name, info));
+        }
+
+        // 3. Lazy memory restore over single ExtentTree root + optional BlobProfile preload.
+        let profile_recorder = options
+            .record_profile_key
+            .as_ref()
+            .map(|k| Arc::new(BlobProfileRecorder::new(k.clone())));
+
+        let mut restored_spaces = Vec::new();
+        let mut restored_files = Vec::new();
+        let mut lazy_backing_files = Vec::new();
+        let mut backings = Vec::new();
+        let mut extent_tree: Option<Arc<ExtentTreeReader>> = None;
+        let mut warm_cache: Option<Arc<WarmPageCache>> = None;
+        let mut preload_report = PreloadReport::default();
+
+        if manifest.parts.contains(SnapshotParts::MEMORY)
+            && let Some(tree_root) = manifest.memory_tree_root
+        {
+            let tree = Arc::new(ExtentTreeReader::new(Arc::clone(store), tree_root));
+            let cache = Arc::new(WarmPageCache::new());
+            if let Some(ref prof) = options.preload_profile {
+                preload_report = cache.preload_from_profile_with_gap(
+                    store.as_ref(),
+                    &tree,
+                    prof,
+                    options.preload_budget_bytes,
+                    options.preload_max_gap_bytes,
+                )?;
+            }
+
+            if let Some(mm) = input.mm {
+                let thread = input.thread.ok_or_else(|| {
+                    SnapshotError::InvalidArgument(
+                        "RestoreInput.thread is required when restoring into MmManager".into(),
+                    )
+                })?;
+
+                // Recreate FileContents with lazy SnapshotExtentBacking.
+                let mut fc_by_oid: HashMap<u64, Handle<FileContent>> = HashMap::new();
+                for fc_desc in &manifest.file_contents {
+                    let max_file_pages = fc_desc.size.div_ceil(PAGE_SIZE_U64);
+                    let backing = Arc::new(
+                        SnapshotExtentBacking::new(
+                            Arc::clone(store),
+                            Arc::clone(&tree),
+                            fc_desc.object_id,
+                            0,
+                            options.fetch_unit_pages,
+                            Some(Arc::clone(&cache)),
+                            profile_recorder.clone(),
+                        )
+                        .with_max_file_pages(max_file_pages),
+                    );
+                    let fc_handle = mm.create_file_content_with_backing(
+                        thread,
+                        fc_desc.size,
+                        Arc::clone(&backing) as Arc<dyn FileBacking>,
+                    )?;
+                    fc_by_oid.insert(fc_desc.object_id, fc_handle);
+                    restored_files.push((fc_desc.object_id, fc_handle));
+                    backings.push(backing);
+                    lineage.lazy_backed_objects.insert(fc_desc.object_id);
+                }
+
+                // Recreate AddressSpaces with lazy SnapshotExtentBacking VMAs.
+                for space_desc in &manifest.memory_spaces {
+                    let as_handle = mm.create_address_space(thread)?;
+                    if space_desc.brk_start != 0 {
+                        let _ = mm.init_brk(as_handle, space_desc.brk_start);
+                        if space_desc.brk_current > space_desc.brk_start {
+                            let _ = mm.brk(thread, as_handle, space_desc.brk_current);
+                        }
+                    }
+                    let mut space_has_lazy = false;
+                    for vma in &space_desc.vmas {
+                        let vma_flags = MappingFlags(vma.flags);
+                        if vma_flags.is_immutable() {
+                            continue;
+                        }
+                        let prot = Prot(vma.prot);
+                        // MAP_SHARED file-backed VMAs bind directly to the restored FileContent.
+                        // MAP_PRIVATE file-backed VMAs may carry CoW-broken private pages under
+                        // `space_desc.object_id`, so they restore via SnapshotExtentBacking with
+                        // fallback to `fid` below.
+                        if vma_flags.is_shared()
+                            && let Some(fid) = vma.file_object_id
+                            && let Some(&fc_handle) = fc_by_oid.get(&fid)
+                        {
+                            mm.mmap_file(
+                                thread,
+                                as_handle,
+                                vma.start,
+                                vma.len,
+                                prot,
+                                MAP_SHARED | MAP_FIXED,
+                                fc_handle,
+                                vma.file_offset,
+                            )?;
+                            continue;
+                        }
+
+                        // Anonymous / brk / ELF / MAP_PRIVATE file-backed VMA restored lazily!
+                        let base_page_offset = vma.start / PAGE_SIZE_U64;
+                        let max_vma_pages = vma.len.div_ceil(PAGE_SIZE_U64);
+                        let mut backing_raw = SnapshotExtentBacking::new(
+                            Arc::clone(store),
+                            Arc::clone(&tree),
+                            space_desc.object_id,
+                            base_page_offset,
+                            options.fetch_unit_pages,
+                            Some(Arc::clone(&cache)),
+                            profile_recorder.clone(),
+                        )
+                        .with_max_file_pages(max_vma_pages);
+                        if let Some(fid) = vma.file_object_id
+                            && fc_by_oid.contains_key(&fid)
+                        {
+                            backing_raw = backing_raw
+                                .with_fallback_object(fid, vma.file_offset / PAGE_SIZE_U64);
+                        }
+                        let backing = Arc::new(backing_raw);
+                        let lazy_fc = mm.create_file_content_with_backing(
+                            thread,
+                            vma.len,
+                            Arc::clone(&backing) as Arc<dyn FileBacking>,
+                        )?;
+                        let abi_flags = if vma_flags.is_shared() {
+                            MAP_SHARED | MAP_FIXED
+                        } else {
+                            MAP_PRIVATE | MAP_FIXED
+                        };
+                        mm.mmap_file(
+                            thread, as_handle, vma.start, vma.len, prot, abi_flags, lazy_fc, 0,
+                        )?;
+                        lazy_backing_files.push(lazy_fc);
+                        backings.push(backing);
+                        space_has_lazy = true;
+                    }
+                    if space_has_lazy {
+                        lineage.lazy_backed_objects.insert(space_desc.object_id);
+                    }
+                    restored_spaces.push((space_desc.object_id, as_handle));
+                }
+
+                // Populate lineage clean_pages baseline from the restored tree
+                // so future delta snapshots immediately know base pointers for
+                // false-dirt filtering and clean-page reuse!
+                let mut touched_oids: HashSet<u64> = HashSet::new();
+                for s in &manifest.memory_spaces {
+                    touched_oids.insert(s.object_id);
+                }
+                for f in &manifest.file_contents {
+                    touched_oids.insert(f.object_id);
+                }
+                for entry in tree.collect_all()? {
+                    if !touched_oids.contains(&entry.object_id) {
+                        continue;
+                    }
+                    let obj_map = lineage.clean_pages.entry(entry.object_id).or_default();
+                    for rel in 0..entry.page_count {
+                        let page = entry.page_start + (rel as u64);
+                        if let Ok(sub) = entry.slice_pages(page, page + 1) {
+                            obj_map.insert(
+                                page,
+                                CleanPageRecord {
+                                    extent_id: None,
+                                    extent_page: 0,
+                                    backing: sub.backing,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            extent_tree = Some(tree);
+            warm_cache = Some(cache);
+        }
+
+        // 4. S5a (BOTH Resume and Clone): Clock rebase via host() (Rule H1).
+        let clock_offsets = input
+            .clock_rebase
+            .rebase_from_snapshot(manifest.saved_clocks.into());
+
+        // Determine effective JobId and sandbox_epoch before invoking S5a/S5b hooks.
+        let (effective_job_id, new_net_id, is_clone) = match &options.mode {
+            RestoreMode::Resume => (manifest.job_id, None, false),
+            RestoreMode::Clone {
+                new_job_id,
+                new_network_identity,
+            } => (*new_job_id, new_network_identity.as_deref(), true),
+        };
+
+        let mut clone_waiter_task_wakes = 0usize;
+        let mut clone_waiter_deferred_wakes = 0usize;
+        let sandbox_epoch = if is_clone {
+            if let Some(tasks) = input.tasks {
+                // Atomically advance epoch in O(1) to strictly exceed BOTH the
+                // table's current epoch AND manifest's saved epoch (rejecting u64::MAX).
+                let bumped = tasks
+                    .advance_sandbox_epoch_past(manifest.sandbox_epoch)
+                    .ok_or_else(|| {
+                        SnapshotError::InvalidManifest(
+                            "manifest sandbox_epoch overflow on clone".into(),
+                        )
+                    })?;
+                if let (Some(thread), Some(deferred)) =
+                    (input.thread, input.deferred.as_deref_mut())
+                {
+                    let notify = tasks.wait_table().notify_all_queues_clone_reset(
+                        options.clone_reset_events,
+                        thread,
+                        deferred,
+                    )?;
+                    clone_waiter_task_wakes = notify.task_wakes;
+                    clone_waiter_deferred_wakes = notify.deferred_wakes;
+                }
+                bumped
+            } else {
+                manifest.sandbox_epoch.checked_add(1).ok_or_else(|| {
+                    SnapshotError::InvalidManifest(
+                        "manifest sandbox_epoch overflow on clone".into(),
+                    )
+                })?
+            }
+        } else {
+            if let Some(tasks) = input.tasks {
+                tasks.sync_sandbox_epoch(manifest.sandbox_epoch);
+            }
+            manifest.sandbox_epoch
+        };
+
+        // 5. S5a (BOTH Resume and Clone): Invoke registered HostResourceRebuilder hooks (X2 seam).
+        let rebuild_ctx = RebuildContext {
+            manifest: &manifest,
+            mode: &options.mode,
+            effective_job_id,
+            clock_offsets,
+            sandbox_epoch,
+        };
+        let mut rebuild_hooks_invoked = Vec::with_capacity(input.resource_rebuilders.len());
+        for rebuilder in input.resource_rebuilders {
+            rebuilder.rebuild(&rebuild_ctx)?;
+            rebuild_hooks_invoked.push(rebuilder.name().to_owned());
+        }
+
+        // 6. S5b (CLONE ONLY): Identity rewrite, CSPRNG reseed, eager socket/waiter/epoll resets!
+        let mut reseeded_rng_seed = None;
+        let mut clone_hooks_invoked = Vec::new();
+        if is_clone {
+            let mut seed = [0u8; 32];
+            host().fill_random(&mut seed)?;
+            reseeded_rng_seed = Some(seed);
+
+            if let Some(id_hook) = input.identity_hook {
+                id_hook.rewrite_identity(effective_job_id, new_net_id)?;
+                clone_hooks_invoked.push(id_hook.name().to_owned());
+            }
+
+            let clone_ctx = CloneContext {
+                new_job_id: effective_job_id,
+                new_network_identity: new_net_id,
+                sandbox_epoch,
+                reseeded_rng_seed: seed,
+                clock_offsets,
+            };
+            for hook in input.clone_hooks {
+                hook.on_clone_reset(&clone_ctx)?;
+                clone_hooks_invoked.push(hook.name().to_owned());
+            }
+        }
+
+        // Silence unused import warning for DeferredItem if used only via TaskTables types.
+        let _ = core::mem::size_of::<DeferredItem>();
+
+        Ok(RestoreResult {
+            manifest_id: *manifest_id,
+            manifest,
+            effective_job_id,
+            sandbox_epoch,
+            clock_offsets,
+            reseeded_rng_seed,
+            restored_tables,
+            restored_spaces,
+            restored_files,
+            lazy_backing_files,
+            extent_tree,
+            warm_cache,
+            preload_report,
+            profile_recorder,
+            backings,
+            lineage,
+            rebuild_hooks_invoked,
+            clone_hooks_invoked,
+            clone_waiter_task_wakes,
+            clone_waiter_deferred_wakes,
+        })
+    }
+}

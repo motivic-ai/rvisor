@@ -40,6 +40,7 @@ rvisor-warden-gpuio = { path = "crates/rvisor-warden-gpuio" }
 # Worker tier
 rvisor-worker-pager = { path = "crates/rvisor-worker-pager" }
 rvisor-worker-switch = { path = "crates/rvisor-worker-switch" }
+rvisor-worker-data = { path = "crates/rvisor-worker-data" }
 
 # Infra tier
 rvisor-infra-log = { path = "crates/rvisor-infra-log" }
@@ -49,6 +50,7 @@ rvisor-infra-data = { path = "crates/rvisor-infra-data" }
 
 # Shared tier
 rvisor-protocol = { path = "crates/rvisor-protocol" }
+rvisor-rpc = { path = "crates/rvisor-rpc" }
 rvisor-blob = { path = "crates/rvisor-blob" }
 rvisor-image = { path = "crates/rvisor-image" }
 rvisor-ring = { path = "crates/rvisor-ring" }
@@ -70,9 +72,15 @@ webpki-roots = "1"
 
 # External dependencies (network swath: TLS 1.3 AEAD/HKDF/X25519/Ed25519/ECDSA; 0 proc-macros, no CMake)
 ring = "0.17"
+# External dependencies (network swath: safe SO_RCVBUF/SO_SNDBUF tuning on UDP sockets without unsafe; pulls in only libc on Unix, 0 proc-macros)
+socket2 = "0.6"
 
 # External dependencies (devex swath: safe SIGTERM/SIGINT handling for local stack cleanup; 0 proc-macros)
 signal-hook = { version = "0.3", default-features = false }
+
+# External dependencies (shared RPC transport `rvisor-rpc`, Issue #98: mio event loop + rustls-pki-types; 0 proc-macros)
+mio = { version = "1.0", features = ["net", "os-poll"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 
 # External dependencies (control swath: M5 C4 WebAssembly scheduler plugin host, pruned Cranelift JIT)
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "std"] }

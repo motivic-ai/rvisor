@@ -17,7 +17,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore};
-use rvisor_protocol::{BlobId, JobId, PlacementEpoch, PreemptionOutcome, SnapshotMode, WorkerId};
+use rvisor_protocol::{
+    BlobId, JobId, PlacementEpoch, PreemptionOutcome, SnapshotMode, SnapshotParts, WorkerId,
+};
 
 /// Default initial drain rate seed (100 MiB/s) before real uploads refine EWMA.
 pub const DEFAULT_INITIAL_DRAIN_RATE_BPS: u64 = 100 * 1024 * 1024;
@@ -370,6 +372,7 @@ pub struct SnapshotTask<'a> {
     pub job_id: JobId,
     pub epoch: PlacementEpoch,
     pub mode: SnapshotMode,
+    pub parts: SnapshotParts,
     pub dirty_bytes: u64,
     pub blob_dir: &'a Path,
 }
@@ -378,6 +381,8 @@ pub struct SnapshotTask<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotExecution {
     pub manifest: BlobId,
+    /// State parts actually captured by this snapshot.
+    pub captured_parts: SnapshotParts,
     /// Dirty bytes captured and cleared by this snapshot (reported in `SnapshotResponse`).
     pub cleared_dirty_bytes: u64,
     /// Actual payload bytes transferred to remote durable storage (`0` for local
@@ -402,15 +407,20 @@ pub struct LocalSnapshotBackend;
 impl SnapshotBackend for LocalSnapshotBackend {
     fn execute_snapshot(&self, task: SnapshotTask<'_>) -> Result<SnapshotExecution, String> {
         let start = Instant::now();
+        let parts = task
+            .parts
+            .validate()
+            .map_err(|e| format!("invalid snapshot parts: {e}"))?;
         let store = LocalDirStore::open(task.blob_dir)
             .map_err(|e| format!("failed to open local blob dir: {e}"))?;
 
-        let mut payload = Vec::with_capacity(48);
+        let mut payload = Vec::with_capacity(49);
         payload.extend_from_slice(b"RVSM");
         payload.extend_from_slice(&task.worker_id.to_le_bytes());
         payload.extend_from_slice(&task.job_id.to_le_bytes());
         payload.extend_from_slice(&task.epoch.0.to_le_bytes());
         payload.push(task.mode as u8);
+        payload.push(parts.0);
         payload.extend_from_slice(&task.dirty_bytes.to_le_bytes());
         payload.extend_from_slice(&crate::journal::now_unix_ms().to_le_bytes());
 
@@ -426,6 +436,7 @@ impl SnapshotBackend for LocalSnapshotBackend {
 
         Ok(SnapshotExecution {
             manifest,
+            captured_parts: parts,
             cleared_dirty_bytes: task.dirty_bytes,
             // Local metadata-only manifest write performs no remote upload; keep
             // `uploaded_bytes = 0` so EWMA `drain_rate_bps` is not inflated.
@@ -567,11 +578,13 @@ mod tests {
                 job_id: jid,
                 epoch: PlacementEpoch(3),
                 mode: SnapshotMode::Pass,
+                parts: SnapshotParts::FS_AND_MEMORY,
                 dirty_bytes: dirty,
                 blob_dir: &tmp.0,
             })
             .unwrap();
         assert!(!exec.manifest.is_zero());
+        assert_eq!(exec.captured_parts, SnapshotParts::FS_AND_MEMORY);
         assert_eq!(exec.cleared_dirty_bytes, dirty);
         assert_eq!(
             exec.uploaded_bytes, 0,
