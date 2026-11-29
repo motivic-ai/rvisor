@@ -86,7 +86,12 @@ class ConsoleSession:
         heartbeat_timeout: float | None = None,
     ) -> None:
         self._sock = sock
-        self._send_sock = sock.dup()
+        # Its own socket object, so the receive timeout does not apply to sends (a TLS socket
+        # cannot be duplicated and shares it).
+        try:
+            self._send_sock = sock.dup()
+        except NotImplementedError:
+            self._send_sock = sock
         self._buf = bytearray(initial)
         self._send_lock = threading.Lock()
         self._heartbeat_timeout = heartbeat_timeout if heartbeat_timeout else None
@@ -169,7 +174,8 @@ class ConsoleSession:
         except OSError:
             pass
         self._sock.close()
-        self._send_sock.close()
+        if self._send_sock is not self._sock:
+            self._send_sock.close()
 
     def __enter__(self) -> ConsoleSession:
         return self

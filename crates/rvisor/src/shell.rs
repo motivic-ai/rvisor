@@ -317,7 +317,7 @@ pub(crate) fn interact(
     let writer = session.writer();
     let raw_mode = if raw { Some(RawMode::enter()?) } else { None };
     signals.watch(writer.clone(), ephemeral.clone());
-    pump_stdin(writer.clone(), raw.then(|| (id, ephemeral)));
+    pump_stdin(writer.clone(), raw.then_some((id, ephemeral)));
     let _claim = ClaimExitOnDrop;
 
     let mut stdout = io::stdout().lock();
