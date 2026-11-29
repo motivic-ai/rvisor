@@ -88,7 +88,7 @@ impl BrokerChild {
         let socket_path = dir.join("dxg-bench.sock");
         let exe = std::env::current_exe().expect("current_exe");
 
-        let mut child = Command::new(exe)
+        let child = Command::new(exe)
             .args([
                 "--broker-child",
                 "--socket",
@@ -107,7 +107,19 @@ impl BrokerChild {
             .spawn()
             .expect("spawn broker child");
 
-        let stdout = child.stdout.take().expect("stdout pipe");
+        // Wrap in `BrokerChild` immediately so any panic while reading READY reaps the child.
+        let mut guard = Self {
+            child: Some(child),
+            socket_path,
+        };
+
+        let stdout = guard
+            .child
+            .as_mut()
+            .expect("child present")
+            .stdout
+            .take()
+            .expect("stdout pipe");
         let mut reader = BufReader::new(stdout);
         let mut ready = String::new();
         reader.read_line(&mut ready).expect("read READY line");
@@ -116,10 +128,7 @@ impl BrokerChild {
             "expected READY line from broker child, got: `{ready}`"
         );
 
-        Self {
-            child: Some(child),
-            socket_path,
-        }
+        guard
     }
 
     fn wait_clean_exit(&mut self) {
@@ -191,9 +200,19 @@ fn open_direct_dxg() -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(fd) }
 }
 
-fn direct_ioctl(fd: &OwnedFd, request: u64, arg: *mut libc::c_void) -> i32 {
-    // SAFETY: Caller supplies a valid pointer for `request`; `request as libc::Ioctl`
-    // matches Linux glibc (`c_ulong`) and musl (`c_int`) signatures.
+/// Executes a raw `/dev/dxg` ioctl against `fd` and asserts it succeeds (`>= 0`).
+///
+/// # Safety
+///
+/// `arg` must point to a valid, properly aligned, writable parameter struct
+/// matching the Linux kernel ABI for `request`. Any nested user pointers
+/// embedded inside `*arg` must remain valid, writable (where written by the
+/// kernel), and free of aliasing/provenance invalidation across the syscall
+/// (and across loop iterations if reused).
+unsafe fn direct_ioctl(fd: &OwnedFd, request: u64, arg: *mut libc::c_void) -> i32 {
+    // SAFETY: Caller upholds all pointer validity, alignment, ABI, and
+    // provenance invariants for `request`; `request as libc::Ioctl` matches
+    // Linux glibc (`c_ulong`) and musl (`c_int`) signatures.
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request as libc::Ioctl, arg) };
     assert!(
         rc >= 0,
@@ -218,7 +237,9 @@ fn discover_best_adapter_direct(fd: &OwnedFd) -> DiscoveredAdapter {
     ea[0..8].copy_from_slice(&FILTER_INCLUDE_ALL.to_le_bytes());
     ea[8..12].copy_from_slice(&(D3DKMT_ADAPTERS_MAX as u32).to_le_bytes());
     ea[16..24].copy_from_slice(&(infos.as_mut_ptr() as usize as u64).to_le_bytes());
-    direct_ioctl(fd, LX_DXENUMADAPTERS3, ea.as_mut_ptr().cast());
+    // SAFETY: `ea` is a valid 24-byte `d3dkmt_enumadapters3` struct whose `adapters`
+    // pointer targets `infos` with capacity `D3DKMT_ADAPTERS_MAX` entries.
+    unsafe { direct_ioctl(fd, LX_DXENUMADAPTERS3, ea.as_mut_ptr().cast()) };
 
     let count =
         (u32::from_le_bytes(ea[8..12].try_into().unwrap()) as usize).min(D3DKMT_ADAPTERS_MAX);
@@ -233,39 +254,51 @@ fn discover_best_adapter_direct(fd: &OwnedFd) -> DiscoveredAdapter {
         let luid_b = u32::from_le_bytes(infos[base + 8..base + 12].try_into().unwrap());
         handles.push(handle);
 
-        let mut at = 0u32;
+        let at = std::cell::UnsafeCell::new(0u32);
+        let at_ptr = at.get();
         let mut qai = [0u8; QUERY_ADAPTER_INFO_LEN];
         qai[0..4].copy_from_slice(&handle.to_le_bytes());
         qai[4..8].copy_from_slice(&KMTQAITYPE_ADAPTERTYPE.to_le_bytes());
-        qai[8..16].copy_from_slice(&((&mut at as *mut u32) as usize as u64).to_le_bytes());
+        qai[8..16].copy_from_slice(&(at_ptr as usize as u64).to_le_bytes());
         qai[16..20].copy_from_slice(&4u32.to_le_bytes());
-        direct_ioctl(fd, LX_DXQUERYADAPTERINFO, qai.as_mut_ptr().cast());
+        // SAFETY: `qai` is a valid 24-byte `d3dkmt_queryadapterinfo` struct and `at_ptr`
+        // points to a live 4-byte `UnsafeCell<u32>`.
+        unsafe { direct_ioctl(fd, LX_DXQUERYADAPTERINFO, qai.as_mut_ptr().cast()) };
+        // SAFETY: `at_ptr` is aligned, initialized, and written by the completed ioctl.
+        let adapter_type = unsafe { std::ptr::read_volatile(at_ptr) };
 
-        let mut drv = 0u32;
+        let drv = std::cell::UnsafeCell::new(0u32);
+        let drv_ptr = drv.get();
         let mut qai_drv = [0u8; QUERY_ADAPTER_INFO_LEN];
         qai_drv[0..4].copy_from_slice(&handle.to_le_bytes());
         qai_drv[4..8].copy_from_slice(&KMTQAITYPE_DRIVERVERSION.to_le_bytes());
-        qai_drv[8..16].copy_from_slice(&((&mut drv as *mut u32) as usize as u64).to_le_bytes());
+        qai_drv[8..16].copy_from_slice(&(drv_ptr as usize as u64).to_le_bytes());
         qai_drv[16..20].copy_from_slice(&4u32.to_le_bytes());
-        direct_ioctl(fd, LX_DXQUERYADAPTERINFO, qai_drv.as_mut_ptr().cast());
+        // SAFETY: `qai_drv` is a valid 24-byte `d3dkmt_queryadapterinfo` struct and `drv_ptr`
+        // points to a live 4-byte `UnsafeCell<u32>`.
+        unsafe { direct_ioctl(fd, LX_DXQUERYADAPTERINFO, qai_drv.as_mut_ptr().cast()) };
+        // SAFETY: `drv_ptr` is aligned, initialized, and written by the completed ioctl.
+        let driver_version = unsafe { std::ptr::read_volatile(drv_ptr) };
 
         let mut qvmi = [0u8; QUERY_VIDEO_MEM_INFO_LEN];
         qvmi[8..12].copy_from_slice(&handle.to_le_bytes());
-        direct_ioctl(fd, LX_DXQUERYVIDEOMEMORYINFO, qvmi.as_mut_ptr().cast());
+        // SAFETY: `qvmi` is a valid flat 56-byte `d3dkmt_queryvideomemoryinfo` struct.
+        unsafe { direct_ioctl(fd, LX_DXQUERYVIDEOMEMORYINFO, qvmi.as_mut_ptr().cast()) };
         let budget = u64::from_le_bytes(qvmi[16..24].try_into().unwrap());
 
         discovered.push(DiscoveredAdapter {
             luid_a,
             luid_b,
-            adapter_type: at,
-            driver_version: drv,
+            adapter_type,
+            driver_version,
             vram_budget: budget,
         });
     }
 
     for h in handles {
         let mut ca = h.to_le_bytes();
-        direct_ioctl(fd, LX_DXCLOSEADAPTER, ca.as_mut_ptr().cast());
+        // SAFETY: `ca` is a valid 4-byte `d3dkmt_closeadapter` struct.
+        unsafe { direct_ioctl(fd, LX_DXCLOSEADAPTER, ca.as_mut_ptr().cast()) };
     }
 
     // Prefer discrete GPU (`hybrid_discrete` = bit 4), fallback to max local VRAM.
@@ -284,7 +317,8 @@ fn open_adapter_direct(fd: &OwnedFd, luid_a: u32, luid_b: u32) -> u32 {
     let mut oa = [0u8; OPEN_ADAPTER_LEN];
     oa[0..4].copy_from_slice(&luid_a.to_le_bytes());
     oa[4..8].copy_from_slice(&luid_b.to_le_bytes());
-    direct_ioctl(fd, LX_DXOPENADAPTERFROMLUID, oa.as_mut_ptr().cast());
+    // SAFETY: `oa` is a valid 12-byte `d3dkmt_openadapterfromluid` struct.
+    unsafe { direct_ioctl(fd, LX_DXOPENADAPTERFROMLUID, oa.as_mut_ptr().cast()) };
     let handle = u32::from_le_bytes(oa[8..12].try_into().unwrap());
     assert_ne!(handle, 0);
     handle
@@ -292,7 +326,8 @@ fn open_adapter_direct(fd: &OwnedFd, luid_a: u32, luid_b: u32) -> u32 {
 
 fn close_adapter_direct(fd: &OwnedFd, handle: u32) {
     let mut ca = handle.to_le_bytes();
-    direct_ioctl(fd, LX_DXCLOSEADAPTER, ca.as_mut_ptr().cast());
+    // SAFETY: `ca` is a valid 4-byte `d3dkmt_closeadapter` struct.
+    unsafe { direct_ioctl(fd, LX_DXCLOSEADAPTER, ca.as_mut_ptr().cast()) };
 }
 
 fn open_adapter_broker(
@@ -325,25 +360,35 @@ fn close_adapter_broker(client: &BrokerClient, bfd: rvisor_warden_gpuio::BrokerF
 }
 
 fn bench_direct_query_adapter_info(fd: &OwnedFd, handle: u32) -> Stats {
-    let mut at = 0u32;
+    let at = std::cell::UnsafeCell::new(0u32);
+    let at_ptr = at.get();
     let mut qai = [0u8; QUERY_ADAPTER_INFO_LEN];
     qai[0..4].copy_from_slice(&handle.to_le_bytes());
     qai[4..8].copy_from_slice(&KMTQAITYPE_ADAPTERTYPE.to_le_bytes());
-    qai[8..16].copy_from_slice(&((&mut at as *mut u32) as usize as u64).to_le_bytes());
+    qai[8..16].copy_from_slice(&(at_ptr as usize as u64).to_le_bytes());
     qai[16..20].copy_from_slice(&4u32.to_le_bytes());
 
     for _ in 0..WARMUP_ITERS {
-        direct_ioctl(fd, LX_DXQUERYADAPTERINFO, qai.as_mut_ptr().cast());
-        black_box(at);
+        // SAFETY: `qai` holds a valid 24-byte `d3dkmt_queryadapterinfo` struct and
+        // `at_ptr` points to a live `UnsafeCell<u32>` whose interior-mutability
+        // provenance remains valid across loop iterations (never accessed via `&at`).
+        unsafe { direct_ioctl(fd, LX_DXQUERYADAPTERINFO, qai.as_mut_ptr().cast()) };
+        // SAFETY: `at_ptr` is aligned, initialized, and written by the completed ioctl;
+        // volatile read via `at_ptr` avoids Stacked Borrows invalidation.
+        let val = unsafe { std::ptr::read_volatile(at_ptr) };
+        black_box(val);
     }
 
     let mut samples = Vec::with_capacity(BENCH_ITERS);
     let t_all = Instant::now();
     for _ in 0..BENCH_ITERS {
         let t0 = Instant::now();
-        direct_ioctl(fd, LX_DXQUERYADAPTERINFO, qai.as_mut_ptr().cast());
+        // SAFETY: Same invariants as the warmup loop above; `at` and `qai` stay live.
+        unsafe { direct_ioctl(fd, LX_DXQUERYADAPTERINFO, qai.as_mut_ptr().cast()) };
         let dt = t0.elapsed().as_nanos() as u64;
-        assert_ne!(black_box(at), 0);
+        // SAFETY: `at_ptr` is aligned, initialized, and written by the completed ioctl.
+        let val = unsafe { std::ptr::read_volatile(at_ptr) };
+        assert_ne!(black_box(val), 0);
         samples.push(dt);
     }
     compute_stats(samples, t_all.elapsed().as_secs_f64())
@@ -354,7 +399,8 @@ fn bench_direct_query_vram(fd: &OwnedFd, handle: u32) -> Stats {
     qvmi[8..12].copy_from_slice(&handle.to_le_bytes());
 
     for _ in 0..WARMUP_ITERS {
-        direct_ioctl(fd, LX_DXQUERYVIDEOMEMORYINFO, qvmi.as_mut_ptr().cast());
+        // SAFETY: `qvmi` is a valid flat 56-byte `d3dkmt_queryvideomemoryinfo` struct.
+        unsafe { direct_ioctl(fd, LX_DXQUERYVIDEOMEMORYINFO, qvmi.as_mut_ptr().cast()) };
         black_box(u64::from_le_bytes(qvmi[16..24].try_into().unwrap()));
     }
 
@@ -362,7 +408,8 @@ fn bench_direct_query_vram(fd: &OwnedFd, handle: u32) -> Stats {
     let t_all = Instant::now();
     for _ in 0..BENCH_ITERS {
         let t0 = Instant::now();
-        direct_ioctl(fd, LX_DXQUERYVIDEOMEMORYINFO, qvmi.as_mut_ptr().cast());
+        // SAFETY: `qvmi` is a valid flat 56-byte `d3dkmt_queryvideomemoryinfo` struct.
+        unsafe { direct_ioctl(fd, LX_DXQUERYVIDEOMEMORYINFO, qvmi.as_mut_ptr().cast()) };
         let dt = t0.elapsed().as_nanos() as u64;
         let budget = u64::from_le_bytes(qvmi[16..24].try_into().unwrap());
         assert!(black_box(budget) > 0);

@@ -76,7 +76,7 @@ impl BrokerChild {
         let socket_path = dir.join("dxg-proxy-bench.sock");
         let exe = std::env::current_exe().expect("current_exe");
 
-        let mut child = Command::new(exe)
+        let child = Command::new(exe)
             .args([
                 "--broker-child",
                 "--socket",
@@ -95,7 +95,19 @@ impl BrokerChild {
             .spawn()
             .expect("spawn broker child");
 
-        let stdout = child.stdout.take().expect("stdout pipe");
+        // Wrap in `BrokerChild` immediately so any panic while reading READY reaps the child.
+        let mut guard = Self {
+            child: Some(child),
+            socket_path,
+        };
+
+        let stdout = guard
+            .child
+            .as_mut()
+            .expect("child present")
+            .stdout
+            .take()
+            .expect("stdout pipe");
         let mut reader = BufReader::new(stdout);
         let mut ready = String::new();
         reader.read_line(&mut ready).expect("read READY line");
@@ -104,10 +116,7 @@ impl BrokerChild {
             "expected READY line from broker child, got: `{ready}`"
         );
 
-        Self {
-            child: Some(child),
-            socket_path,
-        }
+        guard
     }
 
     fn wait_clean_exit(&mut self) {

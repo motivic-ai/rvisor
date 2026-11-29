@@ -59,6 +59,9 @@ pub const ERRNO_EACCES: i32 = 13;
 pub const ERRNO_EINVAL: i32 = 22;
 /// Linux `ENOTTY` errno returned for unknown/non-allowlisted ioctls.
 pub const ERRNO_ENOTTY: i32 = 25;
+/// Linux `EOVERFLOW` errno returned by `LX_DXENUMADAPTERS3` when a non-null
+/// guest buffer is too small (`STATUS_BUFFER_TOO_SMALL -> -EOVERFLOW`).
+pub const ERRNO_EOVERFLOW: i32 = 75;
 /// Linux `EOPNOTSUPP` errno returned for `current->mm`-binding compute ioctls.
 pub const ERRNO_EOPNOTSUPP: i32 = 95;
 
@@ -173,6 +176,34 @@ pub const DXGK_FEATURE_PAGE_BASED_MEMORY_MANAGER: u32 = 32;
 pub const DXGK_FEATURE_KERNEL_MODE_TESTING: u32 = 33;
 /// Native GPU fence (`_DXGK_FEATURE_NATIVE_FENCE`).
 pub const DXGK_FEATURE_NATIVE_FENCE: u32 = 36;
+
+// Escape types & flags (`enum d3dkmt_escapetype`, `struct d3dddi_escapeflags`):
+
+/// Driver-private escape (`_D3DKMT_ESCAPE_DRIVERPRIVATE`), the ONLY escape type
+/// allowed by [`DxgProxy`].
+pub const D3DKMT_ESCAPE_DRIVERPRIVATE: u32 = 0;
+/// Kernel-mode DRT test escape (`_D3DKMT_ESCAPE_DRT_TEST`) — always denied.
+pub const D3DKMT_ESCAPE_DRT_TEST: u32 = 8;
+
+/// `d3dddi_escapeflags.hardware_access` (bit 0).
+pub const D3DDDI_ESCAPE_FLAG_HARDWARE_ACCESS: u32 = 1 << 0;
+/// `d3dddi_escapeflags.device_status_query` (bit 1).
+pub const D3DDDI_ESCAPE_FLAG_DEVICE_STATUS_QUERY: u32 = 1 << 1;
+/// `d3dddi_escapeflags.change_frame_latency` (bit 2).
+pub const D3DDDI_ESCAPE_FLAG_CHANGE_FRAME_LATENCY: u32 = 1 << 2;
+/// `d3dddi_escapeflags.no_adapter_synchronization` (bit 3).
+pub const D3DDDI_ESCAPE_FLAG_NO_ADAPTER_SYNCHRONIZATION: u32 = 1 << 3;
+/// `d3dddi_escapeflags.driver_known_escape` (bit 6) — FORBIDDEN because
+/// `dxgkrnl` dereferences raw embedded pointers inside the broker's mm.
+pub const D3DDDI_ESCAPE_FLAG_DRIVER_KNOWN_ESCAPE: u32 = 1 << 6;
+
+/// Safe allowlisted `d3dddi_escapeflags` bitmask (bits 0..=3 only). Rejects
+/// `reserved` (bit 4), `virtual_machine_data` (bit 5), `driver_known_escape`
+/// (bit 6), `driver_common_escape` (bit 7), and all upper reserved bits.
+const ALLOWED_ESCAPE_FLAGS_MASK: u32 = D3DDDI_ESCAPE_FLAG_HARDWARE_ACCESS
+    | D3DDDI_ESCAPE_FLAG_DEVICE_STATUS_QUERY
+    | D3DDDI_ESCAPE_FLAG_CHANGE_FRAME_LATENCY
+    | D3DDDI_ESCAPE_FLAG_NO_ADAPTER_SYNCHRONIZATION;
 
 /// Returns the ioctl name if `request` is a `current->mm`-binding compute or
 /// mapping `/dev/dxg` ioctl that cannot safely proxy across a separate broker
@@ -1131,9 +1162,19 @@ impl<B: BrokerTransport> DxgProxy<B> {
     /// Reconstructs a `DxgProxy` in a newly upgraded warden from state exported
     /// by the outgoing warden via [`Self::export_upgrade_state`].
     ///
-    /// Validates that every tracked adapter's LUID is authorized and every
-    /// tracked device references a tracked parent adapter.
+    /// Validates that:
+    /// - `broker_fd` is present whenever any adapters or devices are tracked,
+    /// - every tracked adapter handle is non-null, unique, has non-zero
+    ///   refcount, and references an authorized LUID, and
+    /// - every tracked device handle is non-null, unique, and references a
+    ///   tracked parent adapter.
     pub fn from_upgrade_state(broker: B, state: DxgUpgradeState) -> Result<Self, DxgError> {
+        if state.broker_fd.is_none() && (!state.adapters.is_empty() || !state.devices.is_empty()) {
+            return Err(DxgError::InvalidArgument(
+                "upgrade state contains tracked adapters or devices without an open broker_fd"
+                    .into(),
+            ));
+        }
         let proxy = Self::new(broker, state.assigned_luids);
         let mut table = DxgHandleTable::default();
         for (handle, luid, refcount) in state.adapters {
@@ -1145,7 +1186,12 @@ impl<B: BrokerTransport> DxgProxy<B> {
             if !proxy.assigned_luid_set.contains(&luid) {
                 return Err(DxgError::PermissionDenied { luid });
             }
-            table.adapters.insert(handle, (luid, refcount));
+            if table.adapters.insert(handle, (luid, refcount)).is_some() {
+                return Err(DxgError::InvalidArgument(format!(
+                    "upgrade state contains duplicate adapter handle 0x{:08x}",
+                    handle.v
+                )));
+            }
         }
         for (dev, adapter) in state.devices {
             if dev.is_null() || !table.adapters.contains_key(&adapter) {
@@ -1154,7 +1200,12 @@ impl<B: BrokerTransport> DxgProxy<B> {
                     dev.v, adapter.v
                 )));
             }
-            table.devices.insert(dev, adapter);
+            if table.devices.insert(dev, adapter).is_some() {
+                return Err(DxgError::InvalidArgument(format!(
+                    "upgrade state contains duplicate device handle 0x{:08x}",
+                    dev.v
+                )));
+            }
         }
         *proxy.broker_fd.write().unwrap_or_else(|e| e.into_inner()) = state.broker_fd;
         *proxy.handles.write().unwrap_or_else(|e| e.into_inner()) = table;
@@ -1340,6 +1391,17 @@ impl<B: BrokerTransport> DxgProxy<B> {
             .ioctl(broker_fd, LX_DXCLOSEADAPTER, 0, &mut close_buf);
     }
 
+    fn destroy_host_device_best_effort(&self, broker_fd: BrokerFdId, device: D3dkmtHandle) {
+        if device.is_null() {
+            return;
+        }
+        let mut destroy_buf = D3dkmtDestroyDevice { device }.to_bytes();
+        self.dispatched_ioctls.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .broker
+            .ioctl(broker_fd, LX_DXDESTROYDEVICE, 0, &mut destroy_buf);
+    }
+
     /// Dispatches a guest `/dev/dxg` ioctl against untrusted `guest_mem` at
     /// `guest_param_addr`.
     ///
@@ -1467,14 +1529,26 @@ impl<B: BrokerTransport> DxgProxy<B> {
             adapters: req.adapters,
         };
 
-        // Count-only query (`adapters == 0`) OR guest buffer too small:
-        // close all opened handles so none leak, and report ONLY assigned count.
-        if req.adapters == 0 || guest_cap < allowed.len() {
+        // Count-only query (`adapters == 0`): close all opened handles so none
+        // leak, report ONLY the assigned adapter count, and return `Ok(0)`.
+        if req.adapters == 0 {
             for entry in &allowed {
                 self.close_host_adapter_best_effort(broker_fd, entry.adapter_handle);
             }
             guest_mem.write_bytes(guest_param_addr, &guest_out.to_bytes())?;
             return Ok(ret);
+        }
+
+        // Non-null guest buffer too small (`guest_cap < allowed.len()`):
+        // close all opened handles, write required `adapter_count`, leave guest
+        // `adapters` array untouched, and return `-EOVERFLOW` (`-75`), matching
+        // WSL2 `dxgkrnl`'s `STATUS_BUFFER_TOO_SMALL -> -EOVERFLOW`.
+        if guest_cap < allowed.len() {
+            for entry in &allowed {
+                self.close_host_adapter_best_effort(broker_fd, entry.adapter_handle);
+            }
+            guest_mem.write_bytes(guest_param_addr, &guest_out.to_bytes())?;
+            return Ok(-ERRNO_EOVERFLOW);
         }
 
         // Copy allowed adapter entries and primary struct to guest memory;
@@ -1561,7 +1635,7 @@ impl<B: BrokerTransport> DxgProxy<B> {
             };
             if rc > 1 {
                 table.adapters.insert(req.adapter_handle, (luid, rc - 1));
-                (luid, rc, Vec::new())
+                (luid, Vec::new())
             } else {
                 table.adapters.remove(&req.adapter_handle);
                 let child_devs: Vec<D3dkmtHandle> = table
@@ -1572,7 +1646,7 @@ impl<B: BrokerTransport> DxgProxy<B> {
                 for d in &child_devs {
                     table.devices.remove(d);
                 }
-                (luid, rc, child_devs)
+                (luid, child_devs)
             }
         };
 
@@ -1585,11 +1659,19 @@ impl<B: BrokerTransport> DxgProxy<B> {
                 Ok(ret)
             }
             other => {
-                let (luid, orig_rc, child_devs) = removed_state;
-                let mut table = self.handles.write().unwrap_or_else(|e| e.into_inner());
-                table.adapters.insert(req.adapter_handle, (luid, orig_rc));
-                for d in child_devs {
-                    table.devices.insert(d, req.adapter_handle);
+                let (luid, child_devs) = removed_state;
+                if self.broker_fd() == Some(broker_fd) {
+                    let mut table = self.handles.write().unwrap_or_else(|e| e.into_inner());
+                    // Increment refcount by 1 rather than overwriting with a stale
+                    // `orig_rc` so concurrent opens/closes are preserved accurately.
+                    table
+                        .adapters
+                        .entry(req.adapter_handle)
+                        .and_modify(|(_, c)| *c = c.saturating_add(1))
+                        .or_insert((luid, 1));
+                    for d in child_devs {
+                        table.devices.insert(d, req.adapter_handle);
+                    }
                 }
                 Ok(other?)
             }
@@ -1638,18 +1720,34 @@ impl<B: BrokerTransport> DxgProxy<B> {
         }
 
         let out = D3dkmtCreateDevice::from_bytes(&buf)?;
+        if !out.device.is_null() {
+            // Re-verify the parent adapter is still tracked before inserting
+            // `(out.device, req.adapter)` so a concurrent `LX_DXCLOSEADAPTER`
+            // can never leave an orphan device in the handle table.
+            let inserted = {
+                let mut table = self.handles.write().unwrap_or_else(|e| e.into_inner());
+                if table.adapters.contains_key(&req.adapter) {
+                    table.devices.insert(out.device, req.adapter);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !inserted {
+                self.destroy_host_device_best_effort(broker_fd, out.device);
+                return Err(DxgError::UnknownAdapterHandle(req.adapter));
+            }
+        }
         if let Err(err) = guest_mem.write_bytes(guest_param_addr, &out.to_bytes()) {
             if !out.device.is_null() {
-                let mut destroy_buf = D3dkmtDestroyDevice { device: out.device }.to_bytes();
-                let _ = self
-                    .broker
-                    .ioctl(broker_fd, LX_DXDESTROYDEVICE, 0, &mut destroy_buf);
+                self.handles
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .devices
+                    .remove(&out.device);
+                self.destroy_host_device_best_effort(broker_fd, out.device);
             }
             return Err(err.into());
-        }
-        if !out.device.is_null() {
-            let mut table = self.handles.write().unwrap_or_else(|e| e.into_inner());
-            table.devices.insert(out.device, req.adapter);
         }
         Ok(ret)
     }
@@ -1683,8 +1781,13 @@ impl<B: BrokerTransport> DxgProxy<B> {
                 Ok(ret)
             }
             other => {
+                // Only restore `(req.device, parent_adapter)` if `parent_adapter`
+                // is still tracked; otherwise drop the orphan entry so
+                // `export_upgrade_state` -> `from_upgrade_state` never fails.
                 let mut table = self.handles.write().unwrap_or_else(|e| e.into_inner());
-                table.devices.insert(req.device, parent_adapter);
+                if table.adapters.contains_key(&parent_adapter) {
+                    table.devices.insert(req.device, parent_adapter);
+                }
                 Ok(other?)
             }
         }
@@ -1803,6 +1906,28 @@ impl<B: BrokerTransport> DxgProxy<B> {
             return Err(DxgError::InvalidArgument(
                 "LX_DXESCAPE with non-null context handle is unsupported".into(),
             ));
+        }
+
+        // Allowlist ONLY `_D3DKMT_ESCAPE_DRIVERPRIVATE` (0) and strictly forbid
+        // `driver_known_escape` (bit 6, which causes `dxgkrnl` to dereference
+        // raw embedded user pointers in `d3dddi_buildtestcommandbuffer` inside
+        // the broker's address space) as well as all unknown/reserved flag bits.
+        if req.escape_type != D3DKMT_ESCAPE_DRIVERPRIVATE {
+            return Err(DxgError::InvalidArgument(format!(
+                "LX_DXESCAPE escape_type {} is forbidden (only D3DKMT_ESCAPE_DRIVERPRIVATE is allowed)",
+                req.escape_type
+            )));
+        }
+        if (req.flags & D3DDDI_ESCAPE_FLAG_DRIVER_KNOWN_ESCAPE) != 0 {
+            return Err(DxgError::InvalidArgument(
+                "LX_DXESCAPE driver_known_escape flag (1 << 6) is forbidden".into(),
+            ));
+        }
+        if (req.flags & !ALLOWED_ESCAPE_FLAGS_MASK) != 0 {
+            return Err(DxgError::InvalidArgument(format!(
+                "LX_DXESCAPE contains disallowed or reserved flags 0x{:08x}",
+                req.flags
+            )));
         }
 
         let nested_len = req.priv_drv_data_size as usize;

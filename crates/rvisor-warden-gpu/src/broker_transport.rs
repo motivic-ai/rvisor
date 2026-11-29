@@ -374,6 +374,18 @@ impl GpuioBrokerTransport {
         Ok(res.ret)
     }
 
+    /// Attempts to reserve an [`ArenaLease`] at `preferred_offset` when it is
+    /// aligned to [`ARENA_SLOT_ALIGN`] and fits within the broker arena.
+    ///
+    /// **Fallback semantics:** If `preferred_offset` is misaligned, out of
+    /// bounds, or already occupied (`BrokerError::Busy`), this transparently
+    /// falls back to allocating any free slot via [`Self::alloc_arena_lease`].
+    /// That fallback is safe for flat [`BrokerTransport::ioctl`] payloads
+    /// containing no embedded broker-arena pointers; callers whose parameter
+    /// structs embed broker-space VAs (e.g., nested user-pointer ioctls) MUST
+    /// use [`Self::ioctl_with_nested_arena`] or explicit
+    /// [`Self::alloc_arena_lease`] + [`Self::ioctl_with_lease`] so every
+    /// embedded VA is computed from the actual granted lease offset.
     fn alloc_lease_preferring_offset(
         &self,
         preferred_offset: u64,
