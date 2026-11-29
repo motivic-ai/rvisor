@@ -2040,6 +2040,8 @@ impl Vcpu {
     /// Drop any event KVM still holds queued for re-injection (a signal interrupted its
     /// delivery) and return the hardware exception among them as `(vector, error_code)`.
     /// Left queued, it would be delivered after `run` rewrites `regs`/`sregs`.
+    /// Relies on `KVM_CAP_EXCEPTION_PAYLOAD` staying disabled: KVM then writes a
+    /// pending `#PF` address into `cr2` before returning, so `cr2` is valid here.
     fn take_queued_exception(&self) -> Result<Option<(u8, u64)>, PlatformError> {
         let mut ev = KvmVcpuEvents::default();
         let fd = self.fd.as_raw_fd();
