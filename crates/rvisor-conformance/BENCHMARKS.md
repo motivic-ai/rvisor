@@ -2,13 +2,13 @@
 
 This file records reproducible harness measurements and three-column (`native` | `runsc` | `rvisor`) pass rates for `rvisor-conformance` per the repository's `Benchmarks` rule.
 
-## x86-64, counted per case (commit `63276ee`)
+## x86-64, counted per case (`main` `e0866d8`)
 
-The raw output behind every number in this section is in [`benchmarks/x86_64-63276ee/`](benchmarks/x86_64-63276ee/): `<name>.out` is run 2, `repeat-<name>.out` is run 1, `old-rule-<name>.out` is `main`'s harness on the same binaries, `triage.out` is the work queue. Local paths there are replaced with `<repo>`, `<out>`, `<cache>` and `<gvisor-checkout>`. The `--matrix-json` files (13 MB for the full suite) are not committed; the commands below write them.
+The raw output behind every number in this section is in [`benchmarks/x86_64-e0866d8/`](benchmarks/x86_64-e0866d8/): `<name>.out` is run 2, `repeat-<name>.out` is run 1, `old-rule-<name>.out` is `main`'s harness on the same binaries, `triage.out` is the work queue, and `g1.json` is run 2's Tier 0 matrix with per-case messages. Local paths there are replaced with `<repo>`, `<out>`, `<cache>` and `<gvisor-checkout>`. The other `--matrix-json` files (13 MB for the full suite) are not committed; the commands below write them.
 
 ### Environment
 
-- **Commit:** `63276ee`: `origin/main` `e0866d8` (warden VFS, PR 299) plus this branch's `rvisor-conformance` changes. `e0866d8` does not build (duplicate `rustix` key in the root `Cargo.toml`); PR 436's one-entry fix of that file was applied, uncommitted, for the build. Nothing else was changed. The branch was rebased afterwards: `rvisor-conformance` and `rvisor-warden` are unchanged at the merged commit, but `main` brought changes to `rvisor-kernel-platform` and `rvisor-kernel-net` that were not measured.
+- **Tree:** `main` `e0866d8` (warden VFS, PR 299) with this change's `rvisor-conformance` on top, at a local commit that was rebased away and not pushed. `e0866d8` does not build (duplicate `rustix` key in the root `Cargo.toml`); PR 436's one-entry fix of that file was applied for the build. At the merged commit `rvisor-warden` is unchanged; `rvisor-conformance` differs only in labelling a binary whose `--gtest_list_tests` fails (`*_unlisted`), which did not happen in these runs (every binary has the same total in all three columns, and only `socketopt_test` has none); `main` brought changes to `rvisor-kernel-platform` and `rvisor-kernel-net` that were not measured.
 - **gVisor test source commit:** `bed29d1`. 263 test binaries and the `helpers/` workloads, built and linked by this commit's builder.
 - **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86-64, ~78 GiB RAM), Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM).
 - **Shared host, heavily loaded:** other agents were building and testing. The 1-minute load average at the start and end of each run (32 threads) is in the tables below and in the first and last line of every `.out` file: 63 to 183. Each suite ran twice with this branch's harness, back to back, and once with `main`'s.
@@ -70,7 +70,7 @@ Of the cases that pass natively in the same run:
 
 The `rvisor` column moved by at most one case between the runs. `native` and `runsc` moved more, by load: the not-run cases are mostly the ones after a 25 s timeout (`pipe_test`, `wait_test` and other long tests), and how far a binary gets before it is stopped depends on the load. `runsc` Tier 2 is the widest: 231 against 195 passing cases, 4 against 3 binaries. These two columns' spreads are wider than any gap between them that a decision could rest on; only the `rvisor` numbers are stable across the two runs.
 
-Tier 0 `rvisor` per binary (run 2, `g1.out`): `brk`, `clock_getres`, `sigaction`, `sigprocmask` pass; `clock_nanosleep` 11/14, `sigaltstack` 4/5 (`ResetByExecve`), `write` 9/36 (`RLIMIT_FSIZE` and offset cases); `clock_gettime` aborts in `ClockGettime.CputimeId` (9 not run); `mmap` dies by `SIGSEGV` in `MMapDeathTest.TruncateAfterCOWBreak` after 28 passes (87 not run). The kernel scout's 138/201 (Tier 0) and 300/521 (Tier 1) were measured with the missing temporary directory and helper paths worked around by hand and with kernel PRs that are not on `main`; they are not comparable with these.
+Tier 0 `rvisor` per binary (run 2, `g1.json`): `brk`, `clock_getres`, `sigaction`, `sigprocmask` pass; `clock_nanosleep` 11/14, `sigaltstack` 4/5 (`ResetByExecve`), `write` 9/36 (27 failures, for example `ENOENT` creating files under the host `TEST_TMPDIR`); `clock_gettime` aborts (`SIGABRT`) in `ClockGettime.CputimeId` (9 not run); `mmap` dies by `SIGSEGV` in `MMapTest.ProtWriteOnlyReadable` after 28 passes and 3 failures (87 not run). The kernel scout's 138/201 (Tier 0) and 300/521 (Tier 1) were measured with the missing temporary directory and helper paths worked around by hand and with kernel PRs that are not on `main`; they are not comparable with these.
 
 ### Old counting rule against the new one (`native`, `runsc`)
 
@@ -83,7 +83,7 @@ The new rule changes what the `native` and `runsc` columns mean, so the totals a
 | Tier 2 | 4/7, 225/235 | 4/7, 189/277 / 183/277 | 4/7, 231/239 | 4/7, 231/277 / 3/7, 195/277 |
 | Full | 196/263, 9,740/11,650 | 195/263, 9,724/14,853 / 194/263, 9,763/14,853 | 170/263, 8,582/10,219 | 170/263, 8,596/14,853 / 169/263, 8,611/14,853 |
 
-- The **pass counts** agree within the load spread (full suite: 9,740 old against 9,724 and 9,763 new natively). Nothing that passed stopped passing because of the counting.
+- The **pass counts** of the full suite agree within the load spread (native 9,740 old against 9,724 and 9,763 new). Tier 2 native does not: 225 old against 189 and 183 new, a gap wider than the spread. Almost all of it is `pty_test`, which hits the 25 s timeout natively in every run, so its pass count is how far it got: 116 in the old-rule Tier 2 run (load 63-70) against 80 and 74 (load 90-168), and the other way round in the full suite (71 old, 93 and 93 new). The old-rule run is one sample at lower load, and no per-case diff between the rules is committed, so this table does not show that the counting changed no pass; it shows the full-suite totals agree.
 - The **totals** grew because a case after a timeout or crash now counts as `not_run` instead of being absent, and because the four rebuilt binaries add 71 cases. The old native total also counted `DISABLED_` cases as skipped (23 in the full suite, from the JSON); the new one excludes them, as stdout never shows them. The percentages therefore fell (native full suite 83.6% to 65.7%): that is the denominator, not a regression.
 - **Binary counts**: `socketopt_test` is `skipped` now, not passed (−1 in each column). Against run 2, the only other differences are native and moved with the load: `clock_gettime_test` and `clock_nanosleep_test` (about 21 s and 19 s of sleeping) hit the 25 s timeout in run 2, and `proc_net_test` passed in run 2 and failed in the old-rule run.
 
@@ -127,17 +127,18 @@ Conformance triage (221 binaries not passing under rvisor; native `strace -f -c`
 Ranks 21-40 are in `triage.out`. The 221 binaries are the 240 that do not pass less the 19 whose every case was skipped.
 
 What the table does not show:
-- **84 of the 221 failing binaries use only registered syscalls.** Their failures are semantics, or the guest environment: the missing temporary directory and helpers of issue 371 (796 failing cases in 59 binaries report `ENOENT` for a path under the host `TEST_TMPDIR`), and `/dev/pts` (113 cases).
-- **`socket` and `socketpair` are registered but return `ENOSYS` for the families the tests use** (`AF_UNIX`, `AF_INET`, `AF_INET6`). In run 2 they are the `Actual:` line of 8,803 of the 11,447 failing cases, ahead of `capget` (686 cases in 56 binaries). This tally is from a one-off reading of `full.json`'s per-case messages, not a committed command.
+- **84 of the 221 failing binaries use only registered syscalls.** Their failures are semantics, or the guest environment: the missing temporary directory and helpers of issue 371 (796 failing cases in 59 binaries report `ENOENT` for a path under the host `TEST_TMPDIR`), and `/dev/pts` (113 cases)*.
+- **`socket` and `socketpair` are registered but return `ENOSYS` for the families the tests use** (`AF_UNIX`, `AF_INET`, `AF_INET6`). In run 2 they are the `Actual:` line of 8,803 of the 11,447 failing cases, ahead of `capget` (686 cases in 56 binaries)*.
+- \* Interim: these case tallies come from a one-off reading of run 2's uncommitted `full.json` per-case messages, not from a committed command; they rank causes for the kernel queue and decide nothing here.
 - The "failure signatures" section of `triage.out` is one line per binary now: it keys on the last diagnostic line, which is the binary's failed-case list.
 
 Limits of the census, unchanged: syscalls only (no ioctls, `/proc` files or flag semantics); partial for the 31 binaries that hit the timeout under strace; `ptrace`, `seccomp` and `/proc` tests behave differently when traced; usage is measured natively, so a binary may take another path under rvisor.
 
 ### Decisions from these measurements
 
-1. **One counting rule for the three columns**, per case by name against the native case list, from the top-level process, with `not_run`. Totals are comparable across columns and runs; pass counts of `native` and `runsc` are unchanged within the load spread.
+1. **One counting rule for the three columns**, per case by name against the native case list, from the top-level process, with `not_run`. Totals are comparable across columns and runs.
 2. **A binary with no cases, or with a listed case that never reported, is not a pass.**
-3. **The kernel work queue is the `triage` table above**, headed by `capget`, with socket families and the issue-371 guest environment as the largest causes outside it.
+3. **The kernel work queue is the `triage` table above**, headed by `capget`. The causes outside it (socket families, the issue-371 guest environment) are interim tallies.
 
 ### Not run or not verified
 
@@ -145,7 +146,7 @@ Limits of the census, unchanged: syscalls only (no ioctls, `/proc` files or flag
 - The `rvisor` column with a staged guest root (`--rootfs`, issue 371): the next harness change.
 - `--warden-mode control-socket` on real binaries; the `kvm` and `ptrace` warden backends were not rerun at this commit.
 - `runsc --platform=kvm`, and representative KVM timing: KVM here is nested under WSL2.
-- The timing columns are two samples each on a host at load 63-198; they decide nothing.
+- The timing columns are two samples each on a host at load 63-183; they decide nothing.
 
 ## History
 

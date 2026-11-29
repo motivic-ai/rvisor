@@ -886,7 +886,7 @@ wait
     assert_eq!(fail.passed, 1);
     assert_eq!(fail.failed, 1);
     assert_eq!(fail.not_run, 0);
-    assert_eq!(fail.parser_source, "gtest_stdout");
+    assert_eq!(fail.parser_source, "gtest_stdout_unlisted");
 
     let hang = results.iter().find(|r| r.name == "mock_hang_test").unwrap();
     assert_eq!(hang.status, BinaryStatus::TimedOut);

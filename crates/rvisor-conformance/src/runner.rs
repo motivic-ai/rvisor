@@ -828,7 +828,14 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
     args.extend(cfg.extra_args.iter().cloned());
 
     let abs_binary = fs::canonicalize(&bin.path).unwrap_or_else(|_| bin.path.clone());
-    let cases = list_cases(&abs_binary, &args, tmp.path(), cfg.timeout);
+    let listed = list_cases(&abs_binary, &args, tmp.path(), cfg.timeout);
+    if listed.is_none() {
+        eprintln!(
+            "[run] {}: --gtest_list_tests failed; its total is only what the run reported",
+            bin.name
+        );
+    }
+    let cases = listed.as_deref().unwrap_or_default();
     let abs_bins_dir = fs::canonicalize(&cfg.bins_dir).unwrap_or_else(|_| cfg.bins_dir.clone());
 
     let exec_outcome = match &cfg.runner {
@@ -900,7 +907,7 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
     let exec = match exec_outcome {
         Ok(e) => e,
         Err(err) => {
-            let parsed = parse_gtest_stdout(&cases, "", false, None);
+            let parsed = parse_gtest_stdout(cases, "", false, None);
             return BinaryRunResult {
                 not_run: parsed.not_run,
                 subtests: parsed.subtests,
@@ -918,7 +925,7 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
     }
     let stderr_text = read_capped(&stderr_path, 512 * 1024);
 
-    let parsed = parse_gtest_stdout(&cases, &stdout_text, exec.timed_out, exec.signal);
+    let parsed = parse_gtest_stdout(cases, &stdout_text, exec.timed_out, exec.signal);
 
     let status = classify_binary_status(&exec, &parsed);
     let diagnostics = build_diagnostics(&exec, &parsed, &stdout_text, &stderr_text, status);
@@ -938,7 +945,10 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
         crashed: parsed.crashed + parsed.timed_out,
         not_run: parsed.not_run,
         subtests: parsed.subtests,
-        parser_source: parsed.source.to_string(),
+        parser_source: match listed {
+            Some(_) => parsed.source.to_string(),
+            None => format!("{}_unlisted", parsed.source),
+        },
         diagnostics,
     }
 }
@@ -947,13 +957,16 @@ const STDOUT_CAP: usize = 16 * 1024 * 1024;
 
 /// The binary's case list, from `--gtest_list_tests` run natively with the same
 /// arguments. It is the same for every runner, so the columns share one total per
-/// binary. Empty when the binary cannot list (the total is then what was reported).
-fn list_cases(binary: &Path, args: &[String], work_dir: &Path, timeout: Duration) -> Vec<String> {
+/// binary. `None` when the binary cannot list (the total is then what was reported).
+fn list_cases(
+    binary: &Path,
+    args: &[String],
+    work_dir: &Path,
+    timeout: Duration,
+) -> Option<Vec<String>> {
     let list_path = work_dir.join("cases.list");
-    let Ok(list_file) = File::create(&list_path) else {
-        return Vec::new();
-    };
-    let Ok(child) = Command::new(binary)
+    let list_file = File::create(&list_path).ok()?;
+    let child = Command::new(binary)
         .arg("--gtest_list_tests")
         .args(args)
         .current_dir(work_dir)
@@ -961,15 +974,13 @@ fn list_cases(binary: &Path, args: &[String], work_dir: &Path, timeout: Duration
         .stdout(Stdio::from(list_file))
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return Vec::new();
-    };
+        .ok()?;
     let listed = ChildGuard::new(child).wait_with_timeout(timeout.min(Duration::from_secs(10)));
     match listed {
         Ok(Some(status)) if status.success() => {
-            parse_gtest_list(&read_capped(&list_path, STDOUT_CAP))
+            Some(parse_gtest_list(&read_capped(&list_path, STDOUT_CAP)))
         }
-        _ => Vec::new(),
+        _ => None,
     }
 }
 
