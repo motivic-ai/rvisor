@@ -137,6 +137,117 @@ fn frontend(nr: u32, size: u32) -> u64 {
     (3 << 30) | (u64::from(size) << 16) | (u64::from(c::NV_IOCTL_MAGIC) << 8) | u64::from(nr)
 }
 
+/// The mapping line of `/proc/self/maps` that holds `addr`.
+fn mapping_of(addr: usize) -> String {
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    maps.lines()
+        .find(|l| {
+            let (lo, hi) = l.split_once(' ').unwrap().0.split_once('-').unwrap();
+            let (lo, hi) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16));
+            lo.unwrap() <= addr && addr < hi.unwrap()
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Region backing for OS-descriptor memory: the range keeps its bytes and protection and
+/// becomes a shared mapping of a memory file the broker holds.
+fn stand_in_backing() {
+    type Back = extern "C" fn(u64, u64, c_int) -> c_int;
+    // SAFETY: looks up a symbol of the preloaded interposer.
+    let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"rvisor_nv_interpose_back".as_ptr()) };
+    assert!(!sym.is_null(), "the interposer exports its test hook");
+    // SAFETY: the hook has this signature.
+    let back: Back = unsafe { std::mem::transmute::<*mut c_void, Back>(sym) };
+    let len = 4 * PAGE;
+    // SAFETY: a fresh private anonymous mapping this function owns.
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(base, libc::MAP_FAILED);
+    // SAFETY: `base` is a writable mapping of `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), len) };
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let addr = base as u64;
+    // SAFETY: the last page of the range becomes read-only.
+    assert_eq!(
+        unsafe {
+            libc::mprotect(
+                base.cast::<u8>().add(3 * PAGE).cast(),
+                PAGE,
+                libc::PROT_READ,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        back(addr + 1, PAGE as u64, 0),
+        libc::EINVAL,
+        "not page-aligned"
+    );
+    assert_eq!(
+        back(addr, len as u64, 1),
+        libc::EINVAL,
+        "a read-only page cannot be pinned for writing"
+    );
+    assert_eq!(back(addr, len as u64, 0), 0);
+    assert!(mapping_of(base as usize).contains("rvisor-nv-standin"));
+    assert!(mapping_of(base as usize).starts_with(&format!("{addr:x}-")));
+    assert!(
+        mapping_of(base as usize + 3 * PAGE).contains(" r--s "),
+        "protection kept"
+    );
+    assert!(
+        bytes.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8),
+        "bytes kept"
+    );
+    bytes[0] = 7;
+    assert_eq!(
+        back(addr + PAGE as u64, PAGE as u64, 1),
+        0,
+        "inside the same region"
+    );
+    assert_eq!(
+        back(addr + 3 * PAGE as u64, 2 * PAGE as u64, 0),
+        libc::EINVAL,
+        "overlaps the region without lying inside it"
+    );
+    // SAFETY: a private mapping of this executable, and one fresh page unmapped at once
+    // (last, so nothing reuses its address).
+    let (hole, file) = unsafe {
+        let fd = libc::open(c"/proc/self/exe".as_ptr(), libc::O_RDONLY);
+        let file = libc::mmap(
+            std::ptr::null_mut(),
+            PAGE,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            fd,
+            0,
+        );
+        libc::close(fd);
+        let anon = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let hole = libc::mmap(std::ptr::null_mut(), PAGE, libc::PROT_READ, anon, -1, 0);
+        assert_eq!(libc::munmap(hole, PAGE), 0);
+        (hole, file)
+    };
+    assert_eq!(back(hole as u64, PAGE as u64, 0), libc::EFAULT, "unmapped");
+    assert_ne!(file, libc::MAP_FAILED);
+    assert_eq!(
+        back(file as u64, PAGE as u64, 0),
+        libc::EINVAL,
+        "file-backed memory"
+    );
+}
+
 fn victim(root: &Path) {
     let abi = DriverAbi::for_version(DriverVersion::parse("580.196.11").unwrap(), true).unwrap();
     let Some(IoctlKind::Simple { size }) = abi
@@ -270,6 +381,8 @@ fn victim(root: &Path) {
         "the broker's latch"
     );
     assert_ne!(set[0].revents & libc::POLLIN, 0);
+
+    stand_in_backing();
 
     // SAFETY: the child only issues system calls and `_exit`s.
     let child = unsafe { libc::fork() };

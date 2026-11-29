@@ -283,7 +283,7 @@ pub extern "C" fn rvisor_nv_interpose_back(addr: u64, len: u64, write: c_int) ->
     }
 }
 
-type Mmap =unsafe extern "C" fn(*mut c_void, size_t, c_int, c_int, c_int, off_t) -> *mut c_void;
+type Mmap = unsafe extern "C" fn(*mut c_void, size_t, c_int, c_int, c_int, off_t) -> *mut c_void;
 
 fn map(
     addr: *mut c_void,
