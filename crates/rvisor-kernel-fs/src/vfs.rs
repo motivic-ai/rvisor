@@ -1889,7 +1889,12 @@ impl Vfs {
         fd_table: &FdTable,
         fd: u32,
     ) -> Result<PollEvents, Errno> {
-        self.with_file_ops(thread, fd_table, fd, |ops, ctx| Ok(ops.poll_readiness(ctx)))
+        let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
+        let ev = self
+            .epoll
+            .poll_file_readiness(self, thread, pinned.handle(), 0);
+        self.unpin_file(thread, pinned);
+        Ok(ev)
     }
 
     pub fn ioctl(

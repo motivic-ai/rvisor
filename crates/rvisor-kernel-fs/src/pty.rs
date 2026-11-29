@@ -404,7 +404,7 @@ impl LineDiscipline {
         self.slave_ready_bytes + self.canon_line.len()
     }
 
-    /// Returns `true` if a slave `read()` would immediately make progress (or deliver `VEOF`).
+    /// Returns `true` if `poll`/`epoll` should report `POLLIN` on the slave end.
     pub fn slave_has_readable_data(&self) -> bool {
         if self.is_canon() {
             !self.slave_ready.is_empty()
@@ -415,6 +415,20 @@ impl LineDiscipline {
             } else {
                 self.slave_ready_bytes >= vmin
             }
+        }
+    }
+
+    /// Returns `true` if blocking slave readers should be woken on `slave_wq`.
+    ///
+    /// In raw mode (`!ICANON`), a reader with `0 < dst.len() < VMIN` only needs
+    /// `dst.len()` bytes to complete (`vmin.min(dst.len())`), so readers must be
+    /// woken whenever `slave_ready_bytes > 0` even if `slave_ready_bytes < VMIN`.
+    #[inline]
+    pub fn slave_should_wake_readers(&self) -> bool {
+        if self.is_canon() {
+            !self.slave_ready.is_empty()
+        } else {
+            self.slave_ready_bytes > 0
         }
     }
 
@@ -493,8 +507,7 @@ impl LineDiscipline {
         let mut signals = Vec::new();
         let mut consumed = 0usize;
         let master_len_before = self.master_read_buf.len();
-        let slave_records_before = self.slave_ready.len();
-        let slave_bytes_before = self.slave_ready_bytes;
+        let mut produced_slave_input = false;
 
         for &orig in src {
             if self.total_input_bytes() >= PTY_BUF_CAPACITY {
@@ -589,6 +602,7 @@ impl LineDiscipline {
                     } else {
                         self.slave_ready.push_back(SlaveRecord::Eof);
                     }
+                    produced_slave_input = true;
                     continue;
                 }
 
@@ -596,6 +610,7 @@ impl LineDiscipline {
                 if is_eol {
                     self.canon_line.push(b);
                     self.flush_canon_line_as_record();
+                    produced_slave_input = true;
                     if (self.termios.c_lflag & ECHO) != 0
                         || (b == b'\n' && (self.termios.c_lflag & ECHONL) != 0)
                     {
@@ -618,6 +633,7 @@ impl LineDiscipline {
             } else {
                 // Raw / non-canonical mode: immediate delivery.
                 self.push_raw_bytes(&[b]);
+                produced_slave_input = true;
                 if (self.termios.c_lflag & ECHO) != 0 {
                     self.emit_echo_processed(b);
                 }
@@ -625,8 +641,6 @@ impl LineDiscipline {
         }
 
         let produced_echo = self.master_read_buf.len() > master_len_before;
-        let produced_slave_input = self.slave_ready.len() != slave_records_before
-            || self.slave_ready_bytes != slave_bytes_before;
         (consumed, signals, produced_echo, produced_slave_input)
     }
 
@@ -709,7 +723,10 @@ impl LineDiscipline {
                 if !master_open {
                     return Ok(0);
                 }
-                if vmin == 0 && (vtime == 0 || nonblock) {
+                if nonblock {
+                    return Err(Errno::EAGAIN);
+                }
+                if vmin == 0 && vtime == 0 {
                     return Ok(0);
                 }
                 return Err(Errno::EAGAIN);
@@ -777,6 +794,7 @@ struct PtyInner {
     ldisc: LineDiscipline,
     locked: bool,
     master_open: bool,
+    pts_unpublished: bool,
     slave_open_count: u32,
     slave_ever_opened: bool,
     pending_signals: VecDeque<PtySignalEvent>,
@@ -808,6 +826,7 @@ impl Pty {
                 ldisc: LineDiscipline::new(),
                 locked,
                 master_open: true,
+                pts_unpublished: false,
                 slave_open_count: 0,
                 slave_ever_opened: false,
                 pending_signals: VecDeque::new(),
@@ -944,7 +963,7 @@ impl Pty {
                     &mut deferred,
                 );
             }
-            if slave_in && inner.ldisc.slave_has_readable_data() {
+            if slave_in && inner.ldisc.slave_should_wake_readers() {
                 let _ = tasks.wait_table().notify(
                     self.slave_wq,
                     PollEvents::IN.bits(),
@@ -1235,7 +1254,7 @@ impl PtyRegistry {
             return;
         };
         let mut deferred = DeferredList::new();
-        let (hup_signal, destroy_now) = {
+        let hup_signal = {
             let _guard = pty.lock.write();
             let mut inner = pty.inner.lock().unwrap();
             inner.master_open = false;
@@ -1252,7 +1271,7 @@ impl PtyRegistry {
                 &mut deferred,
             );
             let fg = inner.ldisc.fg_pgrp();
-            let sig = if fg > 0 && (inner.ldisc.termios().c_cflag & HUPCL) != 0 {
+            if fg > 0 && (inner.ldisc.termios().c_cflag & HUPCL) != 0 {
                 let ev = PtySignalEvent {
                     pty_index: pty.index,
                     pgrp: fg,
@@ -1262,8 +1281,7 @@ impl PtyRegistry {
                 Some(ev)
             } else {
                 None
-            };
-            (sig, inner.slave_open_count == 0)
+            }
         };
 
         // Strictly outside `PipeOrSocket (120)`!
@@ -1275,11 +1293,20 @@ impl PtyRegistry {
             deliver_signals_unlocked(sink.as_ref(), &[ev]);
         }
 
-        // Remove `/dev/pts/<n>` from all mounted `devpts` filesystems.
+        // Remove `/dev/pts/<n>` from all mounted `devpts` filesystems BEFORE marking
+        // `pts_unpublished = true` so `used_indices` can NEVER recycle `pty.index`
+        // while this old unlink is still pending (prevents ABA unlink of a new PTY).
         let mounts = self.live_devpts_mounts();
         for fs in mounts {
             unpublish_pts_node(thread, &fs, pty.index);
         }
+
+        let destroy_now = {
+            let _guard = pty.lock.write();
+            let mut inner = pty.inner.lock().unwrap();
+            inner.pts_unpublished = true;
+            inner.slave_open_count == 0
+        };
 
         if destroy_now {
             self.destroy_pty(pty_id, pty.index, thread);
@@ -1304,7 +1331,7 @@ impl PtyRegistry {
                     &mut deferred,
                 );
             }
-            !inner.master_open && inner.slave_open_count == 0
+            !inner.master_open && inner.slave_open_count == 0 && inner.pts_unpublished
         };
 
         if !deferred.is_empty() {
@@ -1316,11 +1343,12 @@ impl PtyRegistry {
     }
 
     fn destroy_pty(&self, pty_id: u64, index: u32, thread: &RegisteredThread) {
-        if let Some(pty) = self.ptys.write().unwrap().remove(&pty_id) {
-            self.tasks.wait_table().destroy_queue(pty.master_wq, thread);
-            self.tasks.wait_table().destroy_queue(pty.slave_wq, thread);
-            self.alloc.lock().unwrap().used_indices.remove(&index);
-        }
+        let Some(pty) = self.ptys.write().unwrap().remove(&pty_id) else {
+            return;
+        };
+        self.tasks.wait_table().destroy_queue(pty.master_wq, thread);
+        self.tasks.wait_table().destroy_queue(pty.slave_wq, thread);
+        self.alloc.lock().unwrap().used_indices.remove(&index);
     }
 
     fn live_devpts_mounts(&self) -> Vec<Arc<Filesystem>> {
@@ -1356,7 +1384,7 @@ impl PtyRegistry {
                 PtyIoctl::TcGets => Ok(PtyIoctlResult::Termios(inner.ldisc.termios())),
                 PtyIoctl::TcSets(t) | PtyIoctl::TcSetsW(t) => {
                     inner.ldisc.set_termios(t, false);
-                    if inner.ldisc.slave_has_readable_data() {
+                    if inner.ldisc.slave_should_wake_readers() {
                         let _ = self.tasks.wait_table().notify(
                             pty.slave_wq,
                             PollEvents::IN.bits(),

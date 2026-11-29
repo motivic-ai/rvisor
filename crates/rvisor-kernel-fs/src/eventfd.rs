@@ -347,9 +347,10 @@ impl EventFdStore {
     }
 
     pub(crate) fn destroy(&self, id: u64, thread: &RegisteredThread) {
-        if let Some(efd) = self.items.write().unwrap().remove(&id) {
-            self.tasks.wait_table().destroy_queue(efd.wq, thread);
-        }
+        let Some(efd) = self.items.write().unwrap().remove(&id) else {
+            return;
+        };
+        self.tasks.wait_table().destroy_queue(efd.wq, thread);
     }
 }
 

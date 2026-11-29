@@ -3021,3 +3021,753 @@ fn epoll_watching_pty_master_and_slave_deferred_wakeups() {
     assert_eq!(env.vfs.pty_registry().active_count(), 0);
     assert_eq!(env.vfs.epoll_registry().active_instance_count(), 0);
 }
+
+// ===========================================================================
+// 6. Audit Regression Tests (PR #148 findings 1..6)
+// ===========================================================================
+
+#[test]
+fn audit_1_epoll_lt_round_robin_no_starvation_and_concurrent_waiters() {
+    let mut env = TestEnv::new();
+    let sp = env.spawn_task();
+
+    // Part A: Two ready level-triggered pipes polled with `out.len() == 1` must alternate
+    // in fair round-robin order (zero starvation).
+    let ep = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    let (r1, w1) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, O_NONBLOCK)
+        .unwrap();
+    let (r2, w2) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, O_NONBLOCK)
+        .unwrap();
+
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep,
+            EPOLL_CTL_ADD,
+            r1,
+            Some(EpollEvent {
+                events: EPOLLIN,
+                data: 101,
+            }),
+        )
+        .unwrap();
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep,
+            EPOLL_CTL_ADD,
+            r2,
+            Some(EpollEvent {
+                events: EPOLLIN,
+                data: 202,
+            }),
+        )
+        .unwrap();
+
+    env.vfs.write(&env.thread, &env.fds, w1, b"x").unwrap();
+    env.vfs.write(&env.thread, &env.fds, w2, b"y").unwrap();
+
+    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let mut one = [EpollEvent::default(); 1];
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        assert_eq!(
+            env.vfs
+                .epoll_wait(&env.fds, ep, &mut one, zero_dl, &sp.owner, &mut env.thread)
+                .unwrap(),
+            EpollWaitOutcome::Ready(1)
+        );
+        seen.push(one[0].data);
+    }
+    assert_eq!(seen, vec![101, 202, 101, 202, 101, 202]);
+
+    env.vfs.close(&env.thread, &env.fds, r1).unwrap();
+    env.vfs.close(&env.thread, &env.fds, w1).unwrap();
+    env.vfs.close(&env.thread, &env.fds, r2).unwrap();
+    env.vfs.close(&env.thread, &env.fds, w2).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ep).unwrap();
+
+    // Part B: Two concurrent `epoll_wait` sleepers sharing one `epfd` with overflow ready
+    // events (`out.len() == 1`, two ET pipes made ready) must BOTH wake with zero hangs!
+    let ep2 = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    let (r3, w3) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, O_NONBLOCK)
+        .unwrap();
+    let (r4, w4) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, O_NONBLOCK)
+        .unwrap();
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep2,
+            EPOLL_CTL_ADD,
+            r3,
+            Some(EpollEvent {
+                events: EPOLLIN | EPOLLET,
+                data: 301,
+            }),
+        )
+        .unwrap();
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep2,
+            EPOLL_CTL_ADD,
+            r4,
+            Some(EpollEvent {
+                events: EPOLLIN | EPOLLET,
+                data: 302,
+            }),
+        )
+        .unwrap();
+
+    for _round in 0..20 {
+        let (t1, o1) = env.spawn_worker_task();
+        let (t2, o2) = env.spawn_worker_task();
+
+        let d1 = Arc::clone(&env.domain);
+        let v1 = Arc::clone(&env.vfs);
+        let f1 = Arc::clone(&env.fds);
+        let h1 = thread::spawn(move || {
+            let mut reg = d1.register();
+            let mut ev = [EpollEvent::default(); 1];
+            let dl = ClockId::Monotonic.deadline_after(2_000_000_000);
+            let res = v1
+                .epoll_wait(&f1, ep2, &mut ev, Some(dl), &o1, &mut reg)
+                .unwrap();
+            (res, ev[0].data)
+        });
+
+        let d2 = Arc::clone(&env.domain);
+        let v2 = Arc::clone(&env.vfs);
+        let f2 = Arc::clone(&env.fds);
+        let h2 = thread::spawn(move || {
+            let mut reg = d2.register();
+            let mut ev = [EpollEvent::default(); 1];
+            let dl = ClockId::Monotonic.deadline_after(2_000_000_000);
+            let res = v2
+                .epoll_wait(&f2, ep2, &mut ev, Some(dl), &o2, &mut reg)
+                .unwrap();
+            (res, ev[0].data)
+        });
+
+        wait_until_blocked(&env.tasks, t1);
+        wait_until_blocked(&env.tasks, t2);
+
+        env.vfs.write(&env.thread, &env.fds, w3, b"a").unwrap();
+        env.vfs.write(&env.thread, &env.fds, w4, b"b").unwrap();
+
+        let (res1, data1) = h1.join().unwrap();
+        let (res2, data2) = h2.join().unwrap();
+        assert_eq!(res1, EpollWaitOutcome::Ready(1));
+        assert_eq!(res2, EpollWaitOutcome::Ready(1));
+        let mut pair = vec![data1, data2];
+        pair.sort_unstable();
+        assert_eq!(pair, vec![301, 302]);
+
+        let mut b = [0u8; 8];
+        let _ = env.vfs.read(&env.thread, &env.fds, r3, &mut b);
+        let _ = env.vfs.read(&env.thread, &env.fds, r4, &mut b);
+    }
+
+    // Part C: Nested parent epoll woken when inner epoll re-queues overflow ready item.
+    let ep_outer = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep_outer,
+            EPOLL_CTL_ADD,
+            ep2,
+            Some(EpollEvent {
+                events: EPOLLIN | EPOLLET,
+                data: 999,
+            }),
+        )
+        .unwrap();
+    env.vfs.write(&env.thread, &env.fds, w3, b"1").unwrap();
+    env.vfs.write(&env.thread, &env.fds, w4, b"2").unwrap();
+    // Consume initial ET event on ep_outer.
+    assert_eq!(
+        env.vfs
+            .epoll_wait(
+                &env.fds,
+                ep_outer,
+                &mut one,
+                zero_dl,
+                &sp.owner,
+                &mut env.thread,
+            )
+            .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    // Harvest only 1 of 2 ready items on ep2 -> Phase 3 re-queues the 2nd and notifies ep_outer!
+    assert_eq!(
+        env.vfs
+            .epoll_wait(&env.fds, ep2, &mut one, zero_dl, &sp.owner, &mut env.thread)
+            .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    assert_eq!(
+        env.vfs
+            .epoll_wait(
+                &env.fds,
+                ep_outer,
+                &mut one,
+                zero_dl,
+                &sp.owner,
+                &mut env.thread,
+            )
+            .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    assert_eq!(one[0].data, 999);
+
+    env.vfs.close(&env.thread, &env.fds, ep_outer).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ep2).unwrap();
+    env.vfs.close(&env.thread, &env.fds, r3).unwrap();
+    env.vfs.close(&env.thread, &env.fds, w3).unwrap();
+    env.vfs.close(&env.thread, &env.fds, r4).unwrap();
+    env.vfs.close(&env.thread, &env.fds, w4).unwrap();
+    assert_eq!(env.vfs.epoll_registry().active_instance_count(), 0);
+}
+
+#[test]
+fn audit_2_pty_devpts_index_recycling_no_aba_unlink_stress() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .unwrap();
+    let (_devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .unwrap();
+
+    // 4 worker threads x 50 iterations each racing open_ptmx, open(/dev/pts/<n>), and
+    // simultaneous master+slave close across a barrier to expose any ABA unlink window.
+    let workers = 4usize;
+    let iters = 50usize;
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let domain = Arc::clone(&env.domain);
+        let vfs = Arc::clone(&env.vfs);
+        let fds = Arc::clone(&env.fds);
+        let fs_ctx = env.fs_ctx;
+        handles.push(thread::spawn(move || {
+            let reg = domain.register();
+            for _ in 0..iters {
+                let master = vfs
+                    .open(&reg, fs_ctx, &fds, b"/dev/ptmx", OpenFlags::RDWR, 0)
+                    .unwrap();
+                let idx = vfs.ioctl(&reg, &fds, master, TIOCGPTN, 0).unwrap();
+                vfs.ioctl(&reg, &fds, master, TIOCSPTLCK, 0).unwrap();
+
+                let path = format!("/dev/pts/{idx}");
+                // MUST NEVER fail with ENOENT due to stale unpublish_pts_node from a previous PTY!
+                let slave = vfs
+                    .open(&reg, fs_ctx, &fds, path.as_bytes(), OpenFlags::RDWR, 0)
+                    .unwrap_or_else(|e| {
+                        panic!("recycled /dev/pts/{idx} vanished under concurrent close: {e:?}")
+                    });
+
+                // Race master close and slave close concurrently on two threads!
+                let bar = Arc::new(Barrier::new(2));
+                let bar_s = Arc::clone(&bar);
+                let dom_s = Arc::clone(&domain);
+                let vfs_s = Arc::clone(&vfs);
+                let fds_s = Arc::clone(&fds);
+                let slave_closer = thread::spawn(move || {
+                    let sreg = dom_s.register();
+                    bar_s.wait();
+                    vfs_s.close(&sreg, &fds_s, slave).unwrap();
+                });
+
+                bar.wait();
+                vfs.close(&reg, &fds, master).unwrap();
+                slave_closer.join().unwrap();
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(env.vfs.pty_registry().active_count(), 0);
+}
+
+#[test]
+fn audit_3_pty_raw_vmin_gt_dst_len_wakes_reader() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .unwrap();
+    let (_devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .unwrap();
+
+    let master = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dev/ptmx",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    env.vfs
+        .ioctl(&env.thread, &env.fds, master, TIOCSPTLCK, 0)
+        .unwrap();
+    let slave = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dev/pts/0",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+
+    // Raw mode with VMIN = 10, blocking reader with dst.len() = 4 (< VMIN!).
+    let mut raw = Termios::default();
+    raw.make_raw();
+    raw.c_cc[VMIN] = 10;
+    raw.c_cc[VTIME] = 0;
+    env.vfs
+        .pty_ioctl(&env.thread, &env.fds, slave, PtyIoctl::TcSets(raw))
+        .unwrap();
+
+    let (rtask, rowner) = env.spawn_worker_task();
+    let domain = Arc::clone(&env.domain);
+    let vfs = Arc::clone(&env.vfs);
+    let fds = Arc::clone(&env.fds);
+    let reader = thread::spawn(move || {
+        let mut reg = domain.register();
+        let mut dst = [0u8; 4];
+        let n = vfs
+            .read_blocking(&fds, slave, &mut dst, &rowner, &mut reg)
+            .unwrap();
+        dst[..n].to_vec()
+    });
+    wait_until_blocked(&env.tasks, rtask);
+
+    // Master writes 3 bytes -> still < dst.len() (4), reader remains blocked and poll_readiness
+    // does NOT falsely report POLLIN (3 < VMIN=10).
+    env.vfs
+        .write(&env.thread, &env.fds, master, b"123")
+        .unwrap();
+    assert!(
+        !env.vfs
+            .poll_readiness(&env.thread, &env.fds, slave)
+            .unwrap()
+            .contains(PollEvents::IN)
+    );
+    thread::sleep(Duration::from_millis(10));
+    assert!(env.tasks.waiters().is_in_interruptible_wait(rtask));
+
+    // Master writes 4th byte -> satisfies vmin.min(dst.len()) = 4 -> reader MUST wake and return Ok(4)!
+    env.vfs.write(&env.thread, &env.fds, master, b"4").unwrap();
+    assert_eq!(reader.join().unwrap(), b"1234");
+
+    env.vfs.close(&env.thread, &env.fds, slave).unwrap();
+    env.vfs.close(&env.thread, &env.fds, master).unwrap();
+    assert_eq!(env.vfs.pty_registry().active_count(), 0);
+}
+
+#[test]
+fn audit_4_epoll_concurrent_ctl_add_del_no_leak_or_graph_corruption() {
+    let env = TestEnv::new();
+    let ep_outer = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    let ep_inner = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    let (rfd, wfd) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, O_NONBLOCK)
+        .unwrap();
+
+    let ep_outer_id = {
+        let pf = env
+            .fds
+            .get_and_pin(&env.thread, env.vfs.file_table(), ep_outer)
+            .unwrap();
+        let pin = env.thread.pin();
+        let id = env
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, pf.handle())
+            .unwrap()
+            .backend_id;
+        env.vfs.unpin_file(&env.thread, pf);
+        id
+    };
+    let pipe_wq = {
+        let pf = env
+            .fds
+            .get_and_pin(&env.thread, env.vfs.file_table(), rfd)
+            .unwrap();
+        let pin = env.thread.pin();
+        let id = env
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, pf.handle())
+            .unwrap()
+            .backend_id;
+        env.vfs.unpin_file(&env.thread, pf);
+        env.vfs.pipe_store().get(id).unwrap().read_wait_queue()
+    };
+
+    // Hammer concurrent ADD and DEL on both a pipe FD and a nested epoll FD.
+    let bar = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&bar);
+    let d1 = Arc::clone(&env.domain);
+    let v1 = Arc::clone(&env.vfs);
+    let f1 = Arc::clone(&env.fds);
+    let adder = thread::spawn(move || {
+        let reg = d1.register();
+        b1.wait();
+        for i in 0..200u64 {
+            let _ = v1.epoll_ctl(
+                &reg,
+                &f1,
+                ep_outer,
+                EPOLL_CTL_ADD,
+                rfd,
+                Some(EpollEvent {
+                    events: EPOLLIN,
+                    data: i,
+                }),
+            );
+            let _ = v1.epoll_ctl(
+                &reg,
+                &f1,
+                ep_outer,
+                EPOLL_CTL_ADD,
+                ep_inner,
+                Some(EpollEvent {
+                    events: EPOLLIN,
+                    data: i,
+                }),
+            );
+        }
+    });
+
+    let b2 = Arc::clone(&bar);
+    let d2 = Arc::clone(&env.domain);
+    let v2 = Arc::clone(&env.vfs);
+    let f2 = Arc::clone(&env.fds);
+    let deleter = thread::spawn(move || {
+        let reg = d2.register();
+        b2.wait();
+        for _ in 0..200 {
+            let _ = v2.epoll_ctl(&reg, &f2, ep_outer, EPOLL_CTL_DEL, rfd, None);
+            let _ = v2.epoll_ctl(&reg, &f2, ep_outer, EPOLL_CTL_DEL, ep_inner, None);
+        }
+    });
+
+    adder.join().unwrap();
+    deleter.join().unwrap();
+
+    // Clean up any final registered entry and verify zero leaked wait entries or graph edges!
+    let _ = env
+        .vfs
+        .epoll_ctl(&env.thread, &env.fds, ep_outer, EPOLL_CTL_DEL, rfd, None);
+    let _ = env.vfs.epoll_ctl(
+        &env.thread,
+        &env.fds,
+        ep_outer,
+        EPOLL_CTL_DEL,
+        ep_inner,
+        None,
+    );
+
+    assert_eq!(env.vfs.epoll_registry().interest_count(ep_outer_id), 0);
+    assert_eq!(env.tasks.wait_table().queue_len(pipe_wq), Some(0));
+
+    // Graph must still cleanly allow reversing direction (`ep_inner -> ep_outer`) if edge was
+    // properly cleaned up!
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep_inner,
+            EPOLL_CTL_ADD,
+            ep_outer,
+            Some(EpollEvent {
+                events: EPOLLIN,
+                data: 1,
+            }),
+        )
+        .unwrap();
+
+    env.vfs.close(&env.thread, &env.fds, rfd).unwrap();
+    env.vfs.close(&env.thread, &env.fds, wfd).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ep_inner).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ep_outer).unwrap();
+    assert_eq!(env.vfs.epoll_registry().active_instance_count(), 0);
+}
+
+#[test]
+fn audit_5_pty_raw_nonblock_vmin_zero_returns_eagain() {
+    let mut env = TestEnv::new();
+    let sp = env.spawn_task();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .unwrap();
+    let (_devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .unwrap();
+
+    let master = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dev/ptmx",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    env.vfs
+        .ioctl(&env.thread, &env.fds, master, TIOCSPTLCK, 0)
+        .unwrap();
+    let slave_nb = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dev/pts/0",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let slave_blk = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dev/pts/0",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+
+    let mut raw = Termios::default();
+    raw.make_raw();
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    env.vfs
+        .pty_ioctl(&env.thread, &env.fds, slave_nb, PtyIoctl::TcSets(raw))
+        .unwrap();
+
+    let mut buf = [0u8; 8];
+    // Linux `n_tty_read`: O_NONBLOCK with empty buffer + master open returns EAGAIN even when VMIN == 0!
+    assert_eq!(
+        env.vfs.read(&env.thread, &env.fds, slave_nb, &mut buf),
+        Err(Errno::EAGAIN)
+    );
+    assert_eq!(
+        env.vfs
+            .read_blocking(&env.fds, slave_nb, &mut buf, &sp.owner, &mut env.thread),
+        Err(Errno::EAGAIN)
+    );
+
+    // Blocking FD with VMIN == 0, VTIME == 0 returns Ok(0) immediately!
+    assert_eq!(
+        env.vfs
+            .read_blocking(&env.fds, slave_blk, &mut buf, &sp.owner, &mut env.thread)
+            .unwrap(),
+        0
+    );
+
+    // Once master closes, O_NONBLOCK slave read returns Ok(0) (EOF).
+    env.vfs.close(&env.thread, &env.fds, master).unwrap();
+    assert_eq!(
+        env.vfs
+            .read(&env.thread, &env.fds, slave_nb, &mut buf)
+            .unwrap(),
+        0
+    );
+
+    env.vfs.close(&env.thread, &env.fds, slave_nb).unwrap();
+    env.vfs.close(&env.thread, &env.fds, slave_blk).unwrap();
+}
+
+#[test]
+fn audit_6_minor_select_hup_write_isig_same_len_and_epoll_poll_readiness() {
+    let mut env = TestEnv::new();
+    let sp = env.spawn_task();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+        .unwrap();
+    let (_devfs, _devpts) = env
+        .vfs
+        .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+        .unwrap();
+
+    // 1. select_fds with write-only hung-up PTY slave reports it in write_fds (never empty bitset).
+    let master = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dev/ptmx",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    env.vfs
+        .ioctl(&env.thread, &env.fds, master, TIOCSPTLCK, 0)
+        .unwrap();
+    let slave = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dev/pts/0",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+
+    // 2. ISIG flush + new line of identical length in one master write still sets
+    // `produced_slave_input = true` and wakes blocked readers!
+    env.vfs
+        .write(&env.thread, &env.fds, master, b"old\n")
+        .unwrap();
+    // Flush "old\n" (4 bytes, 1 record) via ^C and immediately queue "new\n" (4 bytes, 1 record).
+    let ep_s = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep_s,
+            EPOLL_CTL_ADD,
+            slave,
+            Some(EpollEvent {
+                events: EPOLLIN | EPOLLET,
+                data: 55,
+            }),
+        )
+        .unwrap();
+    let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+    let mut one = [EpollEvent::default(); 1];
+    // Consume initial ET event for "old\n".
+    assert_eq!(
+        env.vfs
+            .epoll_wait(
+                &env.fds,
+                ep_s,
+                &mut one,
+                zero_dl,
+                &sp.owner,
+                &mut env.thread
+            )
+            .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    // Write ^C + "new\n": record count stays 1->0->1 and byte count stays 4->0->4, yet ET MUST fire!
+    env.vfs
+        .write(&env.thread, &env.fds, master, b"\x03new\n")
+        .unwrap();
+    assert_eq!(
+        env.vfs
+            .epoll_wait(
+                &env.fds,
+                ep_s,
+                &mut one,
+                zero_dl,
+                &sp.owner,
+                &mut env.thread
+            )
+            .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    let mut sbuf = [0u8; 16];
+    let n = env
+        .vfs
+        .read(&env.thread, &env.fds, slave, &mut sbuf)
+        .unwrap();
+    assert_eq!(&sbuf[..n], b"new\n");
+
+    // Close master -> POLLHUP on slave -> select_fds(write_fds = [slave]) reports write_fds = [slave]!
+    env.vfs.close(&env.thread, &env.fds, master).unwrap();
+    let sel = env
+        .vfs
+        .select_fds(
+            &env.fds,
+            &[],
+            &[slave],
+            &[],
+            zero_dl,
+            &sp.owner,
+            &mut env.thread,
+        )
+        .unwrap();
+    assert_eq!(sel.outcome, Some(PollOutcome::Ready(1)));
+    assert_eq!(sel.write_fds, vec![slave]);
+
+    // 3. `vfs.poll_readiness(epfd)` verifies live target readiness & prunes drained LT items.
+    let ep = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
+    let (rfd, wfd) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, O_NONBLOCK)
+        .unwrap();
+    env.vfs
+        .epoll_ctl(
+            &env.thread,
+            &env.fds,
+            ep,
+            EPOLL_CTL_ADD,
+            rfd,
+            Some(EpollEvent {
+                events: EPOLLIN,
+                data: 1,
+            }),
+        )
+        .unwrap();
+    env.vfs.write(&env.thread, &env.fds, wfd, b"k").unwrap();
+    assert_eq!(
+        env.vfs.poll_readiness(&env.thread, &env.fds, ep).unwrap(),
+        PollEvents::IN
+    );
+    // Deliver LT event (re-queues rfd), then drain rfd -> poll_readiness(ep) must return EMPTY!
+    assert_eq!(
+        env.vfs
+            .epoll_wait(&env.fds, ep, &mut one, zero_dl, &sp.owner, &mut env.thread)
+            .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    assert_eq!(
+        env.vfs.read(&env.thread, &env.fds, rfd, &mut sbuf).unwrap(),
+        1
+    );
+    assert_eq!(
+        env.vfs.poll_readiness(&env.thread, &env.fds, ep).unwrap(),
+        PollEvents::EMPTY
+    );
+
+    env.vfs.close(&env.thread, &env.fds, slave).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ep_s).unwrap();
+    env.vfs.close(&env.thread, &env.fds, rfd).unwrap();
+    env.vfs.close(&env.thread, &env.fds, wfd).unwrap();
+    env.vfs.close(&env.thread, &env.fds, ep).unwrap();
+}

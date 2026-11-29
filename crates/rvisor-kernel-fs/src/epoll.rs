@@ -449,10 +449,13 @@ pub fn select_fds(
         for e in &entries {
             let fd = e.fd as u32;
             let rev = e.revents as u32;
+            if (rev & EPOLLNVAL) != 0 {
+                return Err(Errno::EBADF);
+            }
             if rset.contains(&fd) && (rev & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0 {
                 out.read_fds.push(fd);
             }
-            if wset.contains(&fd) && (rev & (EPOLLOUT | EPOLLERR)) != 0 {
+            if wset.contains(&fd) && (rev & (EPOLLOUT | EPOLLHUP | EPOLLERR)) != 0 {
                 out.write_fds.push(fd);
             }
             if xset.contains(&fd) && (rev & EPOLLPRI) != 0 {
@@ -1134,6 +1137,7 @@ impl EpollRegistry {
         let mut deferred = DeferredList::new();
         let mut orphan_wq = Vec::new();
         let mut orphan_listener = None;
+        let mut orphaned = false;
         {
             let _guard = ep.lock.write();
             let mut inner = ep.inner.lock().unwrap();
@@ -1156,11 +1160,15 @@ impl EpollRegistry {
                 }
             } else {
                 // Concurrently deleted before we committed attachments.
+                orphaned = true;
                 orphan_wq = attached_wq;
                 orphan_listener = attached_listener;
             }
         }
 
+        if orphaned {
+            self.remove_file_watch(target_file, ep.id, key);
+        }
         for (q, e) in orphan_wq {
             let _ = self.tasks.wait_table().detach(q, e, thread);
         }
@@ -1181,15 +1189,17 @@ impl EpollRegistry {
         key: u64,
         target_epoll_id: Option<u64>,
     ) {
-        {
+        let removed_key = {
             let _guard = ep.lock.write();
             let mut inner = ep.inner.lock().unwrap();
-            inner.by_fd_file.remove(&(fd, file));
-            inner.by_key.remove(&key);
+            if inner.by_fd_file.get(&(fd, file)) == Some(&key) {
+                inner.by_fd_file.remove(&(fd, file));
+            }
             inner.ready_queue.retain(|&k| k != key);
-        }
+            inner.by_key.remove(&key).is_some()
+        };
         self.remove_file_watch(file, ep.id, key);
-        if let Some(child_ep) = target_epoll_id {
+        if removed_key && let Some(child_ep) = target_epoll_id {
             self.graph.lock().unwrap().remove_edge(ep.id, child_ep);
         }
     }
@@ -1508,10 +1518,21 @@ impl EpollRegistry {
         }
 
         // Phase 3 (under `EpollReady = 130`): deliver events and apply LT / ET / ONESHOT rules.
+        //
+        // Undelivered overflow items (and concurrent re-notifications) are re-queued BEFORE
+        // delivered level-triggered items so repeated calls with a small `out` buffer
+        // round-robin fairly across all ready descriptors without starving any FD.
+        // Whenever items remain queued on `ready_queue` after re-insertion, notify `ep.wq`
+        // (130 -> 150) and drain deferred wakeups at `held_lock_count() == 0` so concurrent
+        // `epoll_wait` sleepers and parent nested epoll instances never hang.
         let mut delivered = 0usize;
+        let mut deferred = DeferredList::new();
         let more_ready = {
             let _guard = ep.lock.write();
             let mut inner = ep.inner.lock().unwrap();
+            let mut overflow_keys: Vec<u64> = Vec::new();
+            let mut delivered_requeue: Vec<u64> = Vec::new();
+
             for (key, snapped_gen, rev_opt) in polled {
                 let Some(item) = inner.by_key.get_mut(&key) else {
                     continue;
@@ -1535,22 +1556,48 @@ impl EpollRegistry {
                         && !item.in_ready
                     {
                         item.in_ready = true;
-                        inner.ready_queue.push_back(key);
+                        delivered_requeue.push(key);
                     }
                 } else if matched != 0 && delivered >= out.len() {
-                    // Caller's output buffer filled: preserve remaining ready item!
+                    // Caller's output buffer filled: preserve remaining ready item ahead of
+                    // already-delivered LT items!
                     if !item.in_ready {
                         item.in_ready = true;
-                        inner.ready_queue.push_back(key);
+                        overflow_keys.push(key);
                     }
                 } else if item.notify_gen != snapped_gen && !item.in_ready {
                     // Concurrent wakeup arrived during Phase 2: re-check on next pass!
                     item.in_ready = true;
-                    inner.ready_queue.push_back(key);
+                    overflow_keys.push(key);
                 }
             }
-            !inner.ready_queue.is_empty()
+
+            let requeued_any = !overflow_keys.is_empty() || !delivered_requeue.is_empty();
+            // Push undelivered overflow keys to the front in reverse order (preserving FIFO
+            // ahead of both untouched ready items and newly re-appended LT items).
+            for key in overflow_keys.into_iter().rev() {
+                inner.ready_queue.push_front(key);
+            }
+            // Append delivered LT / re-notified ET keys at the back for fair round-robin.
+            for key in delivered_requeue {
+                inner.ready_queue.push_back(key);
+            }
+
+            let has_more = !inner.ready_queue.is_empty();
+            if has_more && (delivered > 0 || requeued_any) {
+                let _ = self.tasks.wait_table().notify(
+                    ep.wq,
+                    PollEvents::IN.bits(),
+                    thread,
+                    &mut deferred,
+                );
+            }
+            has_more
         };
+
+        if !deferred.is_empty() {
+            self.drain_deferred(thread, &mut deferred);
+        }
 
         (delivered, more_ready)
     }
@@ -1643,13 +1690,22 @@ impl FileOps for EpollRegistry {
         let Some(ep) = self.get(ctx.backend_id) else {
             return PollEvents::NVAL;
         };
+        let cur_epoch = self.tasks.wait_table().sandbox_epoch();
         let _guard = ep.lock.read();
         let inner = ep.inner.lock().unwrap();
-        if inner.ready_queue.is_empty() {
-            PollEvents::EMPTY
-        } else {
-            PollEvents::IN
+        let has_enabled_ready = inner
+            .ready_queue
+            .iter()
+            .any(|k| inner.by_key.get(k).is_some_and(|it| !it.disabled));
+        if has_enabled_ready {
+            return PollEvents::IN;
         }
+        if ep.last_sandbox_epoch.load(Ordering::Acquire) != cur_epoch
+            && inner.by_key.values().any(|it| !it.disabled)
+        {
+            return PollEvents::IN;
+        }
+        PollEvents::EMPTY
     }
 
     fn release(&self, ctx: &FileOpContext<'_>) {

@@ -718,10 +718,11 @@ impl PipeStore {
     }
 
     pub(crate) fn destroy_pipe(&self, pipe_id: u64, thread: &RegisteredThread) {
-        if let Some(pipe) = self.pipes.write().unwrap().remove(&pipe_id) {
-            self.tasks.wait_table().destroy_queue(pipe.read_wq, thread);
-            self.tasks.wait_table().destroy_queue(pipe.write_wq, thread);
-        }
+        let Some(pipe) = self.pipes.write().unwrap().remove(&pipe_id) else {
+            return;
+        };
+        self.tasks.wait_table().destroy_queue(pipe.read_wq, thread);
+        self.tasks.wait_table().destroy_queue(pipe.write_wq, thread);
     }
 }
 
