@@ -43,7 +43,7 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
-    SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables, WNOHANG,
+    FutexKey, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables, WNOHANG,
 };
 
 const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
@@ -765,6 +765,10 @@ fn thread_exit_wakes_non_private_futex_wait_on_cleartid() {
             ArchKind::Arm64 => a64::SYS_FUTEX,
             ArchKind::X86_64 => x64::SYS_FUTEX,
         };
+        let key = FutexKey::Private {
+            address_space: init.address_space,
+            uaddr: ctid,
+        };
         std::thread::scope(|s| {
             let env_ref = &env;
             let init_ref = &mut init;
@@ -798,7 +802,9 @@ fn thread_exit_wakes_non_private_futex_wait_on_cleartid() {
                 }
             });
             let deadline = Instant::now() + Duration::from_secs(10);
-            while env_ref.tasks.futex_table().live_waiter_count() == 0 {
+            // Not `live_waiter_count`: it counts the waiter row before the waiter has
+            // checked the word, and an exit in that window is a correct EAGAIN.
+            while env_ref.tasks.futex_table().queued_waiters(key) == 0 {
                 assert!(Instant::now() < deadline, "waiter never queued");
                 std::thread::sleep(Duration::from_millis(1));
             }
