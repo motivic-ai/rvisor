@@ -49,6 +49,7 @@ fn run_sh(backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
         sink.lock().unwrap().extend_from_slice(b)
     })));
     let boot = ResolvedColdBoot {
+        rootfs: None,
         elf_bytes: busybox(),
         argv: vec![
             b"/bin/sh".to_vec(),

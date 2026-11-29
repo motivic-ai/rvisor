@@ -31,7 +31,7 @@ use rvisor_warden_snapshot::{
 };
 
 use crate::error::WardenError;
-use crate::fs_mount::{SandboxFs, SandboxFsConfig, WeakMmHost};
+use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WeakMmHost};
 use crate::image::ResolvedColdBoot;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
@@ -208,6 +208,7 @@ pub struct RunningSandbox {
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
+    image_root: bool,
 }
 
 impl RunningSandbox {
@@ -491,9 +492,13 @@ impl RunningSandbox {
     pub fn launch_with_platform_and_fs<P: Platform + 'static>(
         platform: Arc<P>,
         mut boot: ResolvedColdBoot,
-        fs_config: SandboxFsConfig,
+        mut fs_config: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
+        let image = boot.rootfs.take();
+        if let Some(image) = &image {
+            fs_config.root = RootSource::Image(Arc::clone(image) as _);
+        }
 
         let quiescence = QuiescenceDomain::new();
         let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
@@ -512,6 +517,12 @@ impl RunningSandbox {
             Arc::new(WeakMmHost(Arc::downgrade(&mm))),
             fs_config,
         )?;
+        if let Some(image) = &image {
+            let working_dir = &image.reader().config().working_dir;
+            if !working_dir.is_empty() {
+                fs.chdir(&setup_thread, working_dir.as_bytes())?;
+            }
+        }
         fs.prepare_boot(&setup_thread, &mut boot)?;
         let as_handle = mm.create_address_space(&setup_thread)?;
 
@@ -575,7 +586,7 @@ impl RunningSandbox {
         loaded.install_into_task(&tasks, &mut owner);
         fs.register_init_process(tgid, Some(&boot));
 
-        Self::spawn_runner(
+        let mut sandbox = Self::spawn_runner(
             platform,
             quiescence,
             pool,
@@ -593,7 +604,9 @@ impl RunningSandbox {
             ClockRebase::new(),
             None,
             Vec::new(),
-        )
+        )?;
+        sandbox.image_root = image.is_some();
+        Ok(sandbox)
     }
 
     /// Lazily restore a sandbox from `manifest_id` in `store` (e.g. `LocalDirStore`,
@@ -1015,6 +1028,7 @@ impl RunningSandbox {
             runner_thread: Some(runner_thread),
             completed: false,
             live_snapshot,
+            image_root: false,
         })
     }
 
@@ -1030,6 +1044,9 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
+        if self.image_root {
+            return Err(WardenError::RootfsSnapshotUnsupported);
+        }
         self.live_snapshot.snapshot_live(store, options)
     }
 

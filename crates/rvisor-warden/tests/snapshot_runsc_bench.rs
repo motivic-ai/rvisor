@@ -466,6 +466,7 @@ fn build_snapshot_bench_elf(total_pages: u64, dirty_pages: u64, sleep_ms: u64) -
 
 fn boot_from_elf(elf_bytes: Vec<u8>) -> ResolvedColdBoot {
     ResolvedColdBoot {
+        rootfs: None,
         elf_bytes,
         argv: vec![b"/bench-guest".to_vec()],
         envp: Vec::new(),

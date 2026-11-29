@@ -72,6 +72,8 @@ pub enum WardenError {
     Snapshot(SnapshotError),
     /// Attempted to snapshot a sandbox whose guest task has already exited.
     SandboxExited,
+    /// Attempted to snapshot a sandbox booted with an image root (no filesystem snapshot yet).
+    RootfsSnapshotUnsupported,
     /// Failed to spawn a warden worker thread.
     ThreadSpawn(io::Error),
     /// Unexpected internal error.
@@ -89,7 +91,9 @@ impl WardenError {
             Self::Host(_) | Self::Platform(_) | Self::Mm(_) | Self::Fs { .. } => {
                 warden_error_codes::RUNTIME_INIT_FAILED
             }
-            Self::Snapshot(_) | Self::SandboxExited => warden_error_codes::SNAPSHOT_FAILED,
+            Self::Snapshot(_) | Self::SandboxExited | Self::RootfsSnapshotUnsupported => {
+                warden_error_codes::SNAPSHOT_FAILED
+            }
             Self::Cli(_)
             | Self::Io { .. }
             | Self::Control(_)
@@ -123,6 +127,12 @@ impl fmt::Display for WardenError {
             Self::RunLoop(err) => write!(f, "guest run loop error: {err}"),
             Self::Snapshot(err) => write!(f, "snapshot error: {err}"),
             Self::SandboxExited => write!(f, "sandbox has already exited"),
+            Self::RootfsSnapshotUnsupported => {
+                write!(
+                    f,
+                    "snapshot of an image-rooted sandbox is not supported yet"
+                )
+            }
             Self::ThreadSpawn(err) => write!(f, "failed to spawn thread: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
         }
@@ -148,6 +158,7 @@ impl std::error::Error for WardenError {
             | Self::Host(_)
             | Self::Fs { .. }
             | Self::SandboxExited
+            | Self::RootfsSnapshotUnsupported
             | Self::Internal(_) => None,
         }
     }

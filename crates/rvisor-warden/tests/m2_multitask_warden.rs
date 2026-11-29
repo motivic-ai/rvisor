@@ -91,6 +91,7 @@ fn proc_model(dir: &TempDir) -> Vec<u8> {
 
 fn boot(elf: Vec<u8>, mode: &str) -> ResolvedColdBoot {
     ResolvedColdBoot {
+        rootfs: None,
         elf_bytes: elf,
         argv: vec![b"/bin/proc-model".to_vec(), mode.as_bytes().to_vec()],
         envp: Vec::new(),

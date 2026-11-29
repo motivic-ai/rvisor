@@ -1,0 +1,774 @@
+#![forbid(unsafe_code)]
+
+//! M2 rootfs seam: an ingested `RVIM` image served as `/` through `ExtentFs`
+//! (`rvisor_warden::rootfs`), checked at the VFS level on any host and end to end
+//! with a real musl-static guest on Linux `aarch64` / `x86_64`.
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rvisor_blob::{BlobStore, LocalDirStore};
+use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::FsContext;
+use rvisor_kernel_frames::ExtentPool;
+use rvisor_kernel_fs::{
+    DEFAULT_MAX_COPYUP_EXTENT_SIZE, DT_LNK, DT_REG, ExtentFs, ExtentImageSource, FdTable,
+    OpenFlags, StandaloneFileContentHost, Vfs,
+};
+use rvisor_kernel_table::Handle;
+use rvisor_kernel_table::QuiescenceDomain;
+use rvisor_kernel_task::TaskTables;
+use rvisor_warden::error::WardenError;
+use rvisor_warden::fs_mount::{RootSource, SandboxFs, SandboxFsConfig};
+use rvisor_warden::rootfs::RvimExtentImageSource;
+use rvisor_warden::runtime::ensure_host_initialized;
+
+const BIG_LEN: usize = 16 * 1024 * 1024;
+const GREETING: &[u8] = b"hello from an RVIM rootfs\n";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rvisor-rootfs-{label}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3])
+        .collect()
+}
+
+/// Write a host rootfs tree (with executable `extra` files, `/etc/link -> greeting`,
+/// `/etc/hard` hardlinked to `/etc/greeting`, `/bin/sh -> busybox` and `/bin/cat -> busybox`) and ingest it
+/// into a fresh `LocalDirStore` with image working dir `working_dir`.
+fn ingest_tree(
+    tmp: &TempDir,
+    extra: &[(&str, &[u8])],
+    working_dir: &str,
+) -> (Arc<dyn BlobStore>, RvimExtentImageSource) {
+    let root = tmp.0.join("rootfs");
+    for dir in ["etc", "bin", "data", "proc", "dev", "tmp"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("etc/greeting"), GREETING).unwrap();
+    fs::write(root.join("etc/meta"), b"metadata only\n").unwrap();
+    fs::write(root.join("etc/doomed"), b"unlink me\n").unwrap();
+    fs::write(root.join("data/big"), pattern(BIG_LEN)).unwrap();
+    symlink("greeting", root.join("etc/link")).unwrap();
+    fs::hard_link(root.join("etc/greeting"), root.join("etc/hard")).unwrap();
+    symlink("busybox", root.join("bin/sh")).unwrap();
+    symlink("busybox", root.join("bin/cat")).unwrap();
+    for (path, bytes) in extra {
+        fs::write(root.join(path), bytes).unwrap();
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let config = ImageConfig {
+        working_dir: working_dir.into(),
+        ..ImageConfig::default()
+    };
+    let ingested = ingest_dir(store.as_ref(), &root, config, &IngestOptions::default()).unwrap();
+    let source = RvimExtentImageSource::load(Arc::clone(&store), &ingested.image_id).unwrap();
+    (store, source)
+}
+
+/// A `SandboxFs` with an `RVIM` root over a standalone page cache, plus a pinned share of
+/// its root `FsContext` and the init FD table.
+struct Mounted {
+    fs: Option<SandboxFs>,
+    fds: Arc<FdTable>,
+    ctx: Handle<FsContext>,
+    thread: rvisor_kernel_table::RegisteredThread,
+    pool: Arc<ExtentPool>,
+}
+
+/// Borrowed accessors, so tests read `g.vfs()`, `g.fs_context()`, ...
+struct View<'a>(&'a Mounted);
+
+impl<'a> View<'a> {
+    fn vfs(&self) -> &'a Arc<Vfs> {
+        self.0.fs.as_ref().unwrap().vfs()
+    }
+
+    fn fs_context(&self) -> Handle<FsContext> {
+        self.0.ctx
+    }
+
+    fn fd_table(&self) -> &'a FdTable {
+        &self.0.fds
+    }
+
+    fn rootfs(&self) -> &'a ExtentFs {
+        self.0.fs.as_ref().unwrap().extent_root().unwrap()
+    }
+}
+
+impl Mounted {
+    fn new(source: Arc<RvimExtentImageSource>) -> Self {
+        Self::with_cwd(source, b"").unwrap_or_else(|(e, _)| panic!("mount: {e}"))
+    }
+
+    /// Mount and `chdir` to `cwd` (as the launch does for an image `working_dir`); on
+    /// failure return the error and the sandbox pool.
+    fn with_cwd(
+        source: Arc<RvimExtentImageSource>,
+        cwd: &[u8],
+    ) -> Result<Self, (WardenError, Arc<ExtentPool>)> {
+        ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+        let pool = Arc::new(ExtentPool::with_min_slab_pages(512));
+        let host = StandaloneFileContentHost::new(Arc::clone(&pool));
+        let config = SandboxFsConfig::with_root(RootSource::Image(source));
+        let fs = match SandboxFs::build(&thread, &tasks, host, config) {
+            Ok(fs) => fs,
+            Err(err) => return Err((err, pool)),
+        };
+        if !cwd.is_empty()
+            && let Err(err) = fs.chdir(&thread, cwd)
+        {
+            fs.teardown(&thread);
+            return Err((err, pool));
+        }
+        let (fds, ctx) = fs.init_task_files(&thread);
+        Ok(Self {
+            fs: Some(fs),
+            fds,
+            ctx: ctx.expect("root fs context"),
+            thread,
+            pool,
+        })
+    }
+
+    /// Tear down and return the pool's remaining live frames.
+    fn finish(mut self) -> usize {
+        self.release();
+        self.pool.live_frames()
+    }
+
+    fn release(&mut self) {
+        if let Some(fs) = self.fs.take() {
+            fs.vfs().unpin_fs_context(&self.thread, self.ctx);
+            fs.teardown(&self.thread);
+        }
+    }
+
+    fn g(&self) -> View<'_> {
+        View(self)
+    }
+
+    fn open(&self, path: &[u8], flags: OpenFlags) -> Result<u32, Errno> {
+        let g = self.g();
+        g.vfs()
+            .open(&self.thread, g.fs_context(), g.fd_table(), path, flags, 0)
+    }
+
+    fn pread(&self, fd: u32, off: u64, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let n = self
+            .g()
+            .vfs()
+            .pread(&self.thread, self.g().fd_table(), fd, off, &mut buf)
+            .unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    fn read_all(&self, path: &[u8]) -> Vec<u8> {
+        let fd = self.open(path, OpenFlags::RDONLY).unwrap();
+        let mut out = Vec::new();
+        loop {
+            let chunk = self.pread(fd, out.len() as u64, 64 * 1024);
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        self.close(fd);
+        out
+    }
+
+    fn close(&self, fd: u32) {
+        self.g()
+            .vfs()
+            .close(&self.thread, self.g().fd_table(), fd)
+            .unwrap();
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn copyup_unit_len(source: &RvimExtentImageSource, path: &str, off: u64) -> u64 {
+    let reader = source.reader();
+    let ino = reader.resolve_path(path).unwrap().unwrap();
+    let ext = reader
+        .file_extents(ino)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.file_offset <= off && off < e.file_offset + u64::from(e.len))
+        .expect("extent covering offset");
+    let rel = off - ext.file_offset;
+    let unit_start = rel - rel % DEFAULT_MAX_COPYUP_EXTENT_SIZE;
+    (u64::from(ext.len) - unit_start).min(DEFAULT_MAX_COPYUP_EXTENT_SIZE)
+}
+
+#[test]
+fn rvim_rootfs_reads_files_and_mounts_proc_dev_tmp() {
+    let tmp = TempDir::new("read");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    let m = Mounted::new(Arc::new(source));
+
+    assert_eq!(m.read_all(b"/etc/greeting"), GREETING);
+    assert_eq!(m.read_all(b"/data/big"), pattern(BIG_LEN));
+    assert_eq!(
+        m.open(b"/etc/missing", OpenFlags::RDONLY),
+        Err(Errno::ENOENT)
+    );
+
+    let g = m.g();
+    let stat = g
+        .vfs()
+        .stat(&m.thread, g.fs_context(), b"/data/big")
+        .unwrap();
+    assert_eq!(stat.size, BIG_LEN as u64);
+    for path in [&b"/proc/meminfo"[..], b"/dev/null", b"/tmp"] {
+        g.vfs()
+            .stat(&m.thread, g.fs_context(), path)
+            .unwrap_or_else(|e| panic!("stat {}: {e:?}", String::from_utf8_lossy(path)));
+    }
+    assert_eq!(g.rootfs().stats().data_extents_copied_up, 0);
+}
+
+#[test]
+fn partial_4k_write_in_16mib_file_copies_up_one_extent() {
+    let tmp = TempDir::new("copyup");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    const OFF: u64 = 5 * 1024 * 1024 + 8192;
+    let unit = copyup_unit_len(&source, "/data/big", OFF);
+    let m = Mounted::new(Arc::new(source));
+
+    let fd = m.open(b"/data/big", OpenFlags::RDWR).unwrap();
+    let patch = vec![0xA5u8; 4096];
+    let g = m.g();
+    let n = g
+        .vfs()
+        .pwrite(&m.thread, g.fd_table(), fd, OFF, &patch)
+        .unwrap();
+    assert_eq!(n, patch.len());
+
+    let stats = g.rootfs().stats();
+    assert_eq!(stats.data_extents_copied_up, 1);
+    assert_eq!(stats.data_bytes_copied_up, unit);
+    assert!(unit < BIG_LEN as u64);
+
+    let mut want = pattern(BIG_LEN);
+    want[OFF as usize..OFF as usize + patch.len()].copy_from_slice(&patch);
+    m.close(fd);
+    assert_eq!(m.read_all(b"/data/big"), want);
+    assert_eq!(g.rootfs().stats().data_extents_copied_up, 1);
+}
+
+#[test]
+fn chmod_copies_metadata_only_and_unlink_leaves_whiteout() {
+    let tmp = TempDir::new("meta");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    let etc = u64::from(source.reader().resolve_path("/etc").unwrap().unwrap().0);
+    let m = Mounted::new(Arc::new(source));
+    let g = m.g();
+    let before = g.rootfs().stats();
+
+    g.vfs()
+        .chmod(&m.thread, g.fs_context(), b"/etc/meta", 0o600)
+        .unwrap();
+    let stat = g
+        .vfs()
+        .stat(&m.thread, g.fs_context(), b"/etc/meta")
+        .unwrap();
+    assert_eq!(stat.mode & 0o7777, 0o600);
+    let stats = g.rootfs().stats();
+    assert_eq!(stats.metadata_copyups, before.metadata_copyups + 1);
+    assert_eq!(stats.data_extents_copied_up, 0);
+    assert_eq!(stats.data_bytes_copied_up, 0);
+    assert_eq!(m.read_all(b"/etc/meta"), b"metadata only\n");
+
+    g.vfs()
+        .unlink(&m.thread, g.fs_context(), b"/etc/doomed")
+        .unwrap();
+    assert!(g.rootfs().has_whiteout(etc, b"doomed"));
+    assert_eq!(
+        g.rootfs().stats().whiteouts_created,
+        before.whiteouts_created + 1
+    );
+    assert_eq!(
+        m.open(b"/etc/doomed", OpenFlags::RDONLY),
+        Err(Errno::ENOENT)
+    );
+    let dir = m
+        .open(b"/etc", OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+        .unwrap();
+    let names: Vec<Vec<u8>> = g
+        .vfs()
+        .readdir(&m.thread, g.fd_table(), dir, 64)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(names.iter().any(|n| n == b"greeting"));
+    assert!(!names.iter().any(|n| n == b"doomed"));
+    m.close(dir);
+}
+
+#[test]
+fn symlinks_and_hardlinks_resolve_through_the_image() {
+    let tmp = TempDir::new("links");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    let m = Mounted::new(Arc::new(source));
+    let g = m.g();
+
+    assert_eq!(m.read_all(b"/etc/link"), GREETING);
+    assert_eq!(m.read_all(b"/etc/hard"), GREETING);
+    let target = g
+        .vfs()
+        .readlink(&m.thread, g.fs_context(), b"/etc/link")
+        .unwrap();
+    assert_eq!(target, b"greeting");
+    let busybox = g
+        .vfs()
+        .readlink(&m.thread, g.fs_context(), b"/bin/sh")
+        .unwrap();
+    assert_eq!(busybox, b"busybox");
+
+    let orig = g
+        .vfs()
+        .stat(&m.thread, g.fs_context(), b"/etc/greeting")
+        .unwrap();
+    let hard = g
+        .vfs()
+        .stat(&m.thread, g.fs_context(), b"/etc/hard")
+        .unwrap();
+    assert_eq!(hard.ino, orig.ino);
+    assert_eq!(hard.nlink, 2);
+
+    let dir = m
+        .open(b"/etc", OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+        .unwrap();
+    let entries = g.vfs().readdir(&m.thread, g.fd_table(), dir, 64).unwrap();
+    let dtype = |name: &[u8]| entries.iter().find(|d| d.name == name).unwrap().d_type;
+    assert_eq!(dtype(b"link"), DT_LNK);
+    assert_eq!(dtype(b"hard"), DT_REG);
+    m.close(dir);
+}
+
+#[test]
+fn working_dir_sets_cwd_and_a_missing_one_is_an_error() {
+    let tmp = TempDir::new("cwd");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    let source = Arc::new(source);
+
+    let m = Mounted::with_cwd(Arc::clone(&source), b"/etc")
+        .unwrap_or_else(|(e, _)| panic!("mount: {e}"));
+    assert_eq!(m.read_all(b"greeting"), GREETING);
+    assert_eq!(m.read_all(b"../etc/link"), GREETING);
+    drop(m);
+
+    let (err, pool) = Mounted::with_cwd(Arc::clone(&source), b"/missing")
+        .err()
+        .expect("mount must fail");
+    assert!(
+        matches!(
+            err,
+            WardenError::Fs {
+                errno: Errno::ENOENT,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(pool.live_frames(), 0);
+    let (err, _) = Mounted::with_cwd(source, b"/etc/greeting")
+        .err()
+        .expect("mount must fail");
+    assert!(
+        matches!(
+            err,
+            WardenError::Fs {
+                errno: Errno::ENOTDIR,
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn teardown_releases_every_page_cache_frame() {
+    let tmp = TempDir::new("teardown");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    let m = Mounted::new(Arc::new(source));
+    assert_eq!(m.read_all(b"/data/big").len(), BIG_LEN);
+    let fd = m.open(b"/data/big", OpenFlags::RDWR).unwrap();
+    let g = m.g();
+    g.vfs()
+        .pwrite(&m.thread, g.fd_table(), fd, 4096, &[1u8; 4096])
+        .unwrap();
+    assert!(m.pool.live_frames() > 0);
+    m.close(fd);
+    assert_eq!(m.finish(), 0);
+}
+
+/// The adapter's 64 KiB blob fetch (one ExtentFs read-ahead window), then cold (fresh mount,
+/// first touch) vs warm (page cache) `pread` through ExtentFs over the adapter, against the
+/// same file read from host disk. Run with `--release --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: cargo test --release -p rvisor-warden --test rootfs_extentfs_seam -- --ignored --nocapture"]
+fn bench_rootfs_pread_cold_warm_vs_host() {
+    use std::os::unix::fs::FileExt;
+
+    const ITERS: usize = 16;
+    let tmp = TempDir::new("bench");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    let source = Arc::new(source);
+    let host_file = fs::File::open(tmp.0.join("rootfs/data/big")).unwrap();
+
+    let ino = source.reader().resolve_path("/data/big").unwrap().unwrap();
+    let extents = source.file_extents(u64::from(ino.0)).unwrap();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut fetch = Vec::new();
+    for i in 0..ITERS {
+        let e = extents[i % extents.len()];
+        let t = Instant::now();
+        source.read_blob_range(e.blob_id, 0, &mut buf).unwrap();
+        fetch.push(t.elapsed().as_secs_f64() * 1e6);
+    }
+    println!(
+        "adapter read_blob_range 64 KiB (us): {}",
+        spread(&mut fetch)
+    );
+    println!("| read | extentfs cold (us) | extentfs warm (us) | host file (us) |");
+    println!("|---|---|---|---|");
+    for len in [4096usize, 1024 * 1024] {
+        let (mut cold, mut warm, mut host) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..ITERS {
+            let m = Mounted::new(Arc::clone(&source));
+            let fd = m.open(b"/data/big", OpenFlags::RDONLY).unwrap();
+            let off = (i * 2 * 1024 * 1024 % (BIG_LEN - len)) as u64;
+            let t = Instant::now();
+            assert_eq!(m.pread(fd, off, len).len(), len);
+            cold.push(t.elapsed().as_secs_f64() * 1e6);
+            let t = Instant::now();
+            assert_eq!(m.pread(fd, off, len).len(), len);
+            warm.push(t.elapsed().as_secs_f64() * 1e6);
+            m.close(fd);
+            let mut buf = vec![0u8; len];
+            let t = Instant::now();
+            host_file.read_exact_at(&mut buf, off).unwrap();
+            host.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        println!(
+            "| {} KiB | {} | {} | {} |",
+            len / 1024,
+            spread(&mut cold),
+            spread(&mut warm),
+            spread(&mut host)
+        );
+    }
+}
+
+fn spread(v: &mut [f64]) -> String {
+    v.sort_by(f64::total_cmp);
+    format!(
+        "{:.1} (min {:.1}, max {:.1})",
+        v[v.len() / 2],
+        v[0],
+        v[v.len() - 1]
+    )
+}
+
+// ============================================================================
+// Live guest: musl-static `cat-file` booted with the image as `/`
+// ============================================================================
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod live {
+    use std::process::{Command, Stdio};
+    use std::sync::MutexGuard;
+    use std::time::Duration;
+
+    use rvisor_kernel_sys::TaskExit;
+    use rvisor_protocol::{HostArch, JobId};
+    use rvisor_warden::error::WardenError;
+    use rvisor_warden::image::resolve_image_boot;
+    use rvisor_warden::runtime::{RunningSandbox, set_console_sink};
+    use rvisor_warden_snapshot::CaptureOptions;
+
+    use super::*;
+
+    const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+    static CONSOLE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static CONSOLE_USER: Mutex<()> = Mutex::new(());
+
+    /// Captures the process-wide guest console; one in-process guest at a time.
+    struct Console {
+        _user: MutexGuard<'static, ()>,
+    }
+
+    impl Console {
+        fn capture() -> Self {
+            let user = CONSOLE_USER.lock().unwrap_or_else(|e| e.into_inner());
+            CONSOLE.lock().unwrap().clear();
+            set_console_sink(Some(Arc::new(|b: &[u8]| {
+                CONSOLE.lock().unwrap().extend_from_slice(b)
+            })));
+            Self { _user: user }
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            CONSOLE.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Console {
+        fn drop(&mut self) {
+            set_console_sink(None);
+        }
+    }
+
+    fn target_triple() -> &'static str {
+        if cfg!(target_arch = "aarch64") {
+            "aarch64-unknown-linux-musl"
+        } else {
+            "x86_64-unknown-linux-musl"
+        }
+    }
+
+    fn build_cat_file(out_dir: &Path) -> Vec<u8> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = out_dir.join("cat-file");
+        let status = Command::new("rustc")
+            .current_dir(&root)
+            .args([
+                "--edition=2024",
+                "--target",
+                target_triple(),
+                "-C",
+                "linker=rust-lld",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-O",
+                "-o",
+            ])
+            .arg(&out)
+            .arg("fixtures/cat_file.rs")
+            .status()
+            .expect("invoke rustc for cat-file fixture");
+        assert!(status.success(), "rustc cat-file fixture: {status}");
+        fs::read(&out).unwrap()
+    }
+
+    /// The cat fixture as `/bin/busybox`, reachable through `/bin/sh -> busybox`.
+    fn image_with_cat(
+        tmp: &TempDir,
+        working_dir: &str,
+    ) -> (Arc<dyn BlobStore>, RvimExtentImageSource) {
+        let elf = build_cat_file(&tmp.0);
+        ingest_tree(tmp, &[("bin/busybox", &elf)], working_dir)
+    }
+
+    fn hex(id: &rvisor_blob::BlobId) -> String {
+        id.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// `sh greeting link hard` in working dir `/etc`: `sh` resolves through `PATH` to the
+    /// `/bin/sh -> busybox` symlink, and the guest opens relative paths against its cwd.
+    #[test]
+    fn guest_reads_file_from_rvim_root_and_exits_zero() {
+        let tmp = TempDir::new("live");
+        let (store, source) = image_with_cat(&tmp, "/etc");
+        let image_id = source.reader().image_id();
+        let argv = ["sh", "greeting", "link", "hard"]
+            .map(String::from)
+            .to_vec();
+        let boot = resolve_image_boot(&store, &image_id, argv, &[]).unwrap();
+        assert!(boot.rootfs.is_some());
+        assert_eq!(boot.execfn, b"/bin/sh");
+
+        let console = Console::capture();
+        let mut sandbox = RunningSandbox::launch_native(boot).expect("launch");
+        let arch = if cfg!(target_arch = "aarch64") {
+            HostArch::Arm64
+        } else {
+            HostArch::X86_64
+        };
+        let snap =
+            sandbox.snapshot_live(&store, CaptureOptions::durable_full(JobId::new(1, 1), arch));
+        assert!(matches!(snap, Err(WardenError::RootfsSnapshotUnsupported)));
+        let deadline = Instant::now() + GUEST_TIMEOUT;
+        let done = loop {
+            if let Some(c) = sandbox.recv_completion_timeout(Duration::from_millis(50)) {
+                break c;
+            }
+            assert!(Instant::now() < deadline, "guest timed out");
+        };
+
+        let out = console.bytes();
+        assert_eq!(
+            done.result.expect("run loop"),
+            TaskExit::GroupExited(0),
+            "stdout={:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(out, GREETING.repeat(3));
+        assert_eq!(done.live_frames_after_teardown, 0);
+    }
+
+    /// The pinned static busybox (`fixtures/busybox/build.sh`, as `m2_busybox_acceptance`).
+    fn busybox() -> Vec<u8> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let subdir = if cfg!(target_arch = "x86_64") {
+            "x86_64-linux-musl"
+        } else {
+            "aarch64-linux-musl"
+        };
+        let bin = root.join("target/fixtures").join(subdir).join("busybox");
+        if !bin.is_file() {
+            let status = Command::new("bash")
+                .arg(root.join("fixtures/busybox/build.sh"))
+                .arg(root.join("target/fixtures/src"))
+                .arg(&bin)
+                .status()
+                .expect("run fixtures/busybox/build.sh (or `cargo xtask busybox`)");
+            assert!(status.success(), "busybox build failed: {status}");
+        }
+        fs::read(&bin).expect("read busybox")
+    }
+
+    /// Real busybox from the image: `/bin/sh -> busybox` in working dir `/etc`; `sh` forks
+    /// and execs `/bin/cat -> busybox` from the image, which reads a relative path and a
+    /// symlink.
+    #[test]
+    fn busybox_sh_from_rvim_root() {
+        let tmp = TempDir::new("busybox");
+        let (store, source) = ingest_tree(&tmp, &[("bin/busybox", &busybox())], "/etc");
+        // `/bin/cat` by path: a bare `cat` exits 127 until the stat syscalls PATH search
+        // needs are handled.
+        let argv = ["sh", "-c", "sleep 1; /bin/cat greeting /etc/link; echo ok"]
+            .map(String::from)
+            .to_vec();
+        let env = ["PATH=/bin".to_owned()];
+        let boot = resolve_image_boot(&store, &source.reader().image_id(), argv, &env).unwrap();
+
+        let console = Console::capture();
+        let mut sandbox = RunningSandbox::launch_native(boot).expect("launch");
+        let done = sandbox
+            .recv_completion_timeout(GUEST_TIMEOUT)
+            .expect("busybox finished");
+
+        let out = String::from_utf8_lossy(&console.bytes()).into_owned();
+        assert_eq!(
+            done.result.ok(),
+            Some(TaskExit::GroupExited(0)),
+            "stdout={out:?}"
+        );
+        let greeting = String::from_utf8_lossy(GREETING);
+        assert_eq!(out, format!("{greeting}{greeting}ok\n"));
+        assert_eq!(done.live_frames_after_teardown, 0);
+    }
+
+    #[test]
+    fn missing_working_dir_fails_the_boot() {
+        let tmp = TempDir::new("nocwd");
+        let (store, source) = image_with_cat(&tmp, "/missing");
+        let argv = ["/bin/sh", "/etc/greeting"].map(String::from).to_vec();
+        let boot = resolve_image_boot(&store, &source.reader().image_id(), argv, &[]).unwrap();
+        let err = RunningSandbox::launch_native(boot)
+            .err()
+            .expect("boot must fail");
+        assert!(
+            matches!(
+                err,
+                WardenError::Fs {
+                    errno: Errno::ENOENT,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn warden_cli_image_flag_boots_rvim_root() {
+        let tmp = TempDir::new("cli");
+        let (_store, source) = image_with_cat(&tmp, "");
+        let child = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--image")
+            .arg(hex(&source.reader().image_id()))
+            .arg("--blob-dir")
+            .arg(tmp.0.join("blobs"))
+            .args(["--", "/bin/busybox", "/etc/greeting", "/etc/meta"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor-warden");
+        let out = ChildGuard(Some(child)).wait_output(GUEST_TIMEOUT);
+        assert!(
+            out.status.success(),
+            "status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, [GREETING, b"metadata only\n"].concat());
+    }
+
+    struct ChildGuard(Option<std::process::Child>);
+
+    impl ChildGuard {
+        fn wait_output(mut self, timeout: Duration) -> std::process::Output {
+            let deadline = Instant::now() + timeout;
+            let child = self.0.as_mut().unwrap();
+            while child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "rvisor-warden timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.0.take().unwrap().wait_with_output().unwrap()
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+}

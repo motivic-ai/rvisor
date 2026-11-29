@@ -74,3 +74,43 @@ kvm_details:    full_data=16789504 B full_idx=1652 B delta_data=69632 B delta_id
 2. **Contiguous `WarmPageCache` batching (`0097767` -> `7896fd3`):** Initial measurement at `0097767` showed single-page `WarmPageCache` hits (`alloc_extent(1)`) regressing against 64-page cold fetch-unit batches (`Ptrace` `772.39 ms` vs `507.73 ms`; `KVM` `104.30 ms` vs `115.81 ms`). Coalescing consecutive warm-cached pages up to `fetch_unit_pages` (64 pages = 256 KiB) cut warm 16 MiB restore verify time to **`472.90 ms`** on `Ptrace` (**`1.63x` speedup**) and **`90.34 ms`** on `KVM` (**`1.34x` faster than cold lazy `120.63 ms`**, with **`4,097` warm cache hits and `0` cold demand reads**).
 3. **Live KVM snapshot/restore latency:** Sub-millisecond STW pause (`0.97 ms` Full, `0.84 ms` Delta), `11.02 ms` total 16 MiB Full snapshot, `2.27 ms` total 64 KiB Delta snapshot (`4,082` clean pages reused), `3.02 ms` lazy restore to guest `RESUMED`, `3.19 ms` live `Clone` to `RESUMED`, and `24.73 ms` in-process KVM cold start vs `35.38 ms` `runsc` (`systrap`).
 4. **Not verified on this host:** Root-privileged `runsc checkpoint` / `runsc restore` (blocked unprivileged because `runsc release-20261123.2` rejects `--rootless` with `create`), bare-metal non-nested KVM (WSL2 KVM is nested), and bare-metal `arm64`.
+
+## RVIM rootfs `pread` through `ExtentFs` (`rootfs_extentfs_seam`)
+
+Measures the M2 rootfs read path (`rvisor_warden::rootfs::RvimExtentImageSource` under `ExtentFs`) on a 16 MiB file ingested into a `LocalDirStore`:
+- `adapter read_blob_range 64 KiB`: one ExtentFs read-ahead window (16 pages) fetched straight through the adapter (`BlobStore::get_range` + copy).
+- `extentfs cold`: first `pread` after a fresh mount (page-in from the store); `extentfs warm`: the same `pread` again (page cache hit); `host file`: `pread` of the same bytes from the host file (host page cache, warm).
+- 16 iterations per row, fresh mount per iteration, offsets stepping by 2 MiB. Page cache host is `StandaloneFileContentHost` over an `ExtentPool` with 512-page slabs (the warden's slab size); the warden itself uses `MmManager` as the content host, which this does not measure.
+
+- **Command:** `cargo test --release -p rvisor-warden --test rootfs_extentfs_seam -- --ignored --nocapture bench`
+- **Commit:** `1549c8c`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `test --release`
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), Linux `6.18.58.1-microsoft-standard-WSL2`, shared with other builds (spread reported)
+- **Exit status:** `0` (3 trials)
+
+### Raw Output (median, min, max in microseconds)
+
+Table columns: `| read | extentfs cold (us) | extentfs warm (us) | host file (us) |` (header lines elided).
+
+```text
+--- trial 1
+adapter read_blob_range 64 KiB (us): 6.6 (min 6.3, max 20.3)
+| 4 KiB | 96.5 (min 85.8, max 136.4) | 1.0 (min 0.6, max 2.6) | 2.9 (min 1.4, max 5.6) |
+| 1024 KiB | 990.7 (min 927.7, max 1338.0) | 56.8 (min 51.6, max 112.5) | 45.4 (min 41.7, max 65.1) |
+--- trial 2
+adapter read_blob_range 64 KiB (us): 6.3 (min 6.1, max 13.8)
+| 4 KiB | 82.6 (min 79.2, max 98.8) | 0.6 (min 0.6, max 1.0) | 2.2 (min 1.2, max 18.7) |
+| 1024 KiB | 924.5 (min 810.4, max 1171.6) | 48.7 (min 45.4, max 88.0) | 48.8 (min 40.4, max 63.0) |
+--- trial 3
+adapter read_blob_range 64 KiB (us): 9.0 (min 5.9, max 24.8)
+| 4 KiB | 105.4 (min 82.7, max 171.7) | 0.7 (min 0.6, max 2.0) | 2.9 (min 1.5, max 6.0) |
+| 1024 KiB | 1032.7 (min 860.1, max 1469.8) | 49.2 (min 40.9, max 71.1) | 52.5 (min 47.2, max 95.9) |
+```
+
+### Findings
+
+- Warm reads track the host page cache (1 MiB: 49-57 us vs 45-53 us host; 4 KiB: ~1 us vs 2-3 us host, since the host column pays a syscall).
+- The adapter's share of a cold page-in is 6-9 us per 64 KiB window (open + fstat + pread + one copy in `LocalDirStore`). A cold 4 KiB read costs 83-105 us and a cold 1 MiB (16 windows) 0.9-1.0 ms, so over 90% of cold cost sits in the ExtentFs page-in / content-host path, not in the image adapter. That path (and its `MmManager` counterpart) is where cold-read work should go; nothing in the adapter is worth changing for it.
+- Spread is wide (shared host with other builds running); the ordering above held in all 3 trials.
+- Each page-in also allocates a fresh `Vec` in `BlobStore::get_range` and copies it into ExtentFs's scratch buffer; a `get_range_into(&id, off, &mut [u8])` with a default impl would drop one allocation and one copy for every store (follow-up, not worth it at this share of the cost).
+- Not measured: `PagerClientBlobStore` (pager IPC + fetch-unit cache), the `MmManager` content host, arm64.
