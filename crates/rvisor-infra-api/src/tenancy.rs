@@ -180,6 +180,7 @@ impl TenantRecord {
         match tier {
             JobTier::OnDemand => self.on_demand,
             JobTier::Spot => self.spot,
+            JobTier::Batch => TierQuota::new(0, 0, 0),
         }
     }
 }
@@ -1655,6 +1656,17 @@ mod tests {
                 b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
             )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn batch_tier_quota_fails_closed_until_it_is_configured() {
+        let rec = TenantRecord::new(10, "acme", TenantQuotaMode::HomeShard);
+        let q = rec.quota_for_tier(JobTier::Batch);
+        assert_eq!(q, TierQuota::new(0, 0, 0));
+        assert_eq!(
+            q.per_shard_max_concurrent_jobs(TenantQuotaMode::HomeShard, 4),
+            0
         );
     }
 
