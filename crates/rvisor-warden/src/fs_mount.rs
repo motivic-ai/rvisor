@@ -497,6 +497,18 @@ impl SandboxFs {
         self.fs_ctx
     }
 
+    /// Set the root `FsContext`'s working directory (an image's `working_dir`).
+    pub fn chdir(&self, thread: &RegisteredThread, dir: &[u8]) -> Result<(), WardenError> {
+        self.vfs
+            .chdir(thread, self.fs_ctx, dir)
+            .map_err(|e| fs_error(format!("chdir {}", show(dir)), e))
+    }
+
+    /// The `ExtentFs` root for [`RootSource::Image`]; its overlay holds the guest's copy-ups.
+    pub fn extent_root(&self) -> Option<&ExtentFs> {
+        self.extent_root.as_deref()
+    }
+
     /// Baseline of the guest-visible file state as of now (call once the boot
     /// image is in place); see [`FsSnapshotGuard::check`].
     pub fn snapshot_guard(&self) -> FsSnapshotGuard {
@@ -538,8 +550,8 @@ impl SandboxFs {
         self.vfs.close_all_fds(thread, &self.fd_table);
         self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
-        if let Some(efs) = &self.extent_root {
-            let _ = efs.unmount(thread);
+        if let Some(Err(errno)) = self.extent_root.as_ref().map(|efs| efs.unmount(thread)) {
+            eprintln!("rvisor-warden: ExtentFs root unmount left mapped file contents: {errno:?}");
         }
         self.vfs
             .tasks()

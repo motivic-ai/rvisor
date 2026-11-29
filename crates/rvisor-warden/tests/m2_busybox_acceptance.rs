@@ -93,6 +93,7 @@ fn run(root: &RootDir, backend: PlatformBackend, argv: &[&str]) -> (TaskExit, St
         sink.lock().unwrap().extend_from_slice(b)
     })));
     let boot = ResolvedColdBoot {
+        rootfs: None,
         elf_bytes: Vec::new(),
         argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
         envp: vec![b"PATH=/bin".to_vec(), b"HOME=/".to_vec()],
