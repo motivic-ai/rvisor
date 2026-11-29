@@ -5,8 +5,7 @@
 //!
 //! Shared-machine isolation guarantees:
 //! - Every test execution gets a fresh unique temporary directory (for
-//!   `TEST_TMPDIR`, `TMPDIR`, GoogleTest JSON output, stdout/stderr logs, and
-//!   warden sockets/blobs), cleaned up automatically via RAII [`Drop`].
+//!   `TEST_TMPDIR`, `TMPDIR`, stdout/stderr logs, and warden sockets/blobs), cleaned up automatically via RAII [`Drop`].
 //! - Every spawned child is tracked by explicit `std::process::Child` handle
 //!   inside an RAII drop guard; on timeout or drop, descendants discovered
 //!   exclusively via `/proc/<child_pid>/task/*/children` and the tracked child
@@ -34,7 +33,9 @@ use rvisor_protocol::{
 
 use crate::catalog::{Category, Preset, Tier};
 use crate::elf::verify_static_elf;
-use crate::gtest::{ParsedGtestOutput, SubtestResult, SubtestStatus, parse_gtest_results};
+use crate::gtest::{
+    ParsedGtestOutput, SubtestResult, SubtestStatus, parse_gtest_list, parse_gtest_stdout,
+};
 use crate::json::{self, JsonValue};
 
 /// Execution mode for `--runner rvisor`.
@@ -218,6 +219,8 @@ pub struct BinaryRunResult {
     pub failed: usize,
     pub skipped: usize,
     pub crashed: usize,
+    /// Cases in the binary's list that the top-level test process never reported.
+    pub not_run: usize,
     pub subtests: Vec<SubtestResult>,
     pub parser_source: String,
     pub diagnostics: Option<String>,
@@ -259,6 +262,7 @@ impl BinaryRunResult {
         obj.insert("failed".into(), JsonValue::Int(self.failed as i64));
         obj.insert("skipped".into(), JsonValue::Int(self.skipped as i64));
         obj.insert("crashed".into(), JsonValue::Int(self.crashed as i64));
+        obj.insert("not_run".into(), JsonValue::Int(self.not_run as i64));
         obj.insert(
             "parser_source".into(),
             JsonValue::Str(self.parser_source.clone()),
@@ -319,6 +323,7 @@ impl BinaryRunResult {
         let failed = v.get("failed").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
         let skipped = v.get("skipped").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
         let crashed = v.get("crashed").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+        let not_run = v.get("not_run").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
         let parser_source = v
             .get("parser_source")
             .and_then(JsonValue::as_str)
@@ -351,6 +356,7 @@ impl BinaryRunResult {
             failed,
             skipped,
             crashed,
+            not_run,
             subtests,
             parser_source,
             diagnostics,
@@ -752,12 +758,14 @@ pub fn run_suite(cfg: &RunConfig) -> Result<(Vec<BinaryRunResult>, u64), String>
                         || !matches!(res.status, BinaryStatus::Passed | BinaryStatus::Skipped)
                     {
                         eprintln!(
-                            "[run {done}/{total}] {} -> {} (pass={} fail={} skip={} {}ms)",
+                            "[run {done}/{total}] {} -> {} (pass={} fail={} skip={} crash={} not_run={} {}ms)",
                             res.name,
                             res.status.as_str(),
                             res.passed,
                             res.failed,
                             res.skipped,
+                            res.crashed,
+                            res.not_run,
                             res.duration_ms
                         );
                     }
@@ -792,6 +800,7 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
             failed: 0,
             skipped: 0,
             crashed: 0,
+            not_run: 0,
             subtests: Vec::new(),
             parser_source: "elf_verify".into(),
             diagnostics: Some(e),
@@ -809,25 +818,17 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
         return error_result(bin, start, format!("create TEST_TMPDIR failed: {e}"));
     }
 
-    let gtest_json = tmp.path().join("gtest.json");
     let stdout_path = tmp.path().join("stdout.log");
     let stderr_path = tmp.path().join("stderr.log");
 
-    // Only pass `--gtest_output=json:<host_path>` for native execution. Under
-    // `rvisor-warden` (especially Tier 0 with no VFS), GoogleTest aborts with
-    // SIGABRT if it cannot open the output file; under `runsc do`, the host FS
-    // is overlaid so the JSON file is not visible on the host anyway.
-    let use_gtest_json = matches!(cfg.runner, RunnerKind::Native);
     let mut args = Vec::new();
-    if use_gtest_json {
-        args.push(format!("--gtest_output=json:{}", gtest_json.display()));
-    }
     if let Some(gf) = &cfg.gtest_filter {
         args.push(format!("--gtest_filter={gf}"));
     }
     args.extend(cfg.extra_args.iter().cloned());
 
     let abs_binary = fs::canonicalize(&bin.path).unwrap_or_else(|_| bin.path.clone());
+    let cases = list_cases(&abs_binary, &args, tmp.path(), cfg.timeout);
     let abs_bins_dir = fs::canonicalize(&cfg.bins_dir).unwrap_or_else(|_| cfg.bins_dir.clone());
 
     let exec_outcome = match &cfg.runner {
@@ -898,18 +899,26 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
     let duration_ms = start.elapsed().as_millis() as u64;
     let exec = match exec_outcome {
         Ok(e) => e,
-        Err(err) => return error_result(bin, start, err),
+        Err(err) => {
+            let parsed = parse_gtest_stdout(&cases, "", false, None);
+            return BinaryRunResult {
+                not_run: parsed.not_run,
+                subtests: parsed.subtests,
+                ..error_result(bin, start, err)
+            };
+        }
     };
 
-    let stdout_text = read_capped(&stdout_path, 4 * 1024 * 1024);
+    let stdout_text = read_capped(&stdout_path, STDOUT_CAP);
+    if stdout_text.len() >= STDOUT_CAP {
+        eprintln!(
+            "[run] {}: stdout cut at {STDOUT_CAP} bytes; cases after that count as not run",
+            bin.name
+        );
+    }
     let stderr_text = read_capped(&stderr_path, 512 * 1024);
 
-    let parsed: ParsedGtestOutput = parse_gtest_results(
-        use_gtest_json.then_some(gtest_json.as_path()),
-        &stdout_text,
-        exec.timed_out,
-        exec.signal,
-    );
+    let parsed = parse_gtest_stdout(&cases, &stdout_text, exec.timed_out, exec.signal);
 
     let status = classify_binary_status(&exec, &parsed);
     let diagnostics = build_diagnostics(&exec, &parsed, &stdout_text, &stderr_text, status);
@@ -927,9 +936,40 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
         failed: parsed.failed,
         skipped: parsed.skipped,
         crashed: parsed.crashed + parsed.timed_out,
+        not_run: parsed.not_run,
         subtests: parsed.subtests,
         parser_source: parsed.source.to_string(),
         diagnostics,
+    }
+}
+
+const STDOUT_CAP: usize = 16 * 1024 * 1024;
+
+/// The binary's case list, from `--gtest_list_tests` run natively with the same
+/// arguments. It is the same for every runner, so the columns share one total per
+/// binary. Empty when the binary cannot list (the total is then what was reported).
+fn list_cases(binary: &Path, args: &[String], work_dir: &Path, timeout: Duration) -> Vec<String> {
+    let list_path = work_dir.join("cases.list");
+    let Ok(list_file) = File::create(&list_path) else {
+        return Vec::new();
+    };
+    let Ok(child) = Command::new(binary)
+        .arg("--gtest_list_tests")
+        .args(args)
+        .current_dir(work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(list_file))
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let listed = ChildGuard::new(child).wait_with_timeout(timeout.min(Duration::from_secs(10)));
+    match listed {
+        Ok(Some(status)) if status.success() => {
+            parse_gtest_list(&read_capped(&list_path, STDOUT_CAP))
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1516,6 +1556,7 @@ fn error_result(bin: &DiscoveredBinary, start: Instant, msg: String) -> BinaryRu
         failed: 0,
         skipped: 0,
         crashed: 0,
+        not_run: 0,
         subtests: Vec::new(),
         parser_source: "runner_error".into(),
         diagnostics: Some(msg),

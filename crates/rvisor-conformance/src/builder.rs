@@ -142,6 +142,45 @@ std::string RunfilePath(std::string path) {
 }  // namespace gvisor
 "#;
 
+/// Prints one line per case start and end with the pid that ran it, so the runner can
+/// tell the top-level test process from a forked child that ran on into the
+/// GoogleTest loop (`gtest::CASE_MARKER`).
+const CASE_LISTENER_SHIM_CC: &str = r#"#include <stdio.h>
+#include <unistd.h>
+
+#include "gtest/gtest.h"
+
+namespace {
+
+class CaseListener : public ::testing::EmptyTestEventListener {
+  void OnTestStart(const ::testing::TestInfo& info) override {
+    Emit("run", info);
+  }
+
+  void OnTestEnd(const ::testing::TestInfo& info) override {
+    const ::testing::TestResult& r = *info.result();
+    Emit(r.Skipped() ? "skipped" : r.Failed() ? "failed" : "ok", info);
+  }
+
+  static void Emit(const char* verb, const ::testing::TestInfo& info) {
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf), "[rvisor-case] %d %s %s.%s %lld\n",
+                     static_cast<int>(getpid()), verb, info.test_suite_name(),
+                     info.name(),
+                     static_cast<long long>(info.result()->elapsed_time()));
+    if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
+      (void)!write(STDOUT_FILENO, buf, n);
+    }
+  }
+};
+
+const bool kRegistered =
+    (::testing::UnitTest::GetInstance()->listeners().Append(new CaseListener),
+     true);
+
+}  // namespace
+"#;
+
 /// Configuration for [`build_suite`].
 #[derive(Clone, Debug)]
 pub struct BuildConfig {
@@ -894,6 +933,10 @@ fn write_shims(cache_dir: &Path) -> Result<PathBuf, String> {
         &shims_dir.join("test_util_runfiles_shim.cc"),
         RUNFILES_SHIM_CC,
     )?;
+    write_if_changed(
+        &shims_dir.join("case_listener_shim.cc"),
+        CASE_LISTENER_SHIM_CC,
+    )?;
     Ok(shims_dir)
 }
 
@@ -910,6 +953,7 @@ struct UtilObjects {
     util_archive: PathBuf,
     test_main_archive: PathBuf,
     errno_safe_allocator_obj: PathBuf,
+    case_listener_obj: PathBuf,
 }
 
 fn build_gvisor_test_util(
@@ -958,6 +1002,7 @@ fn build_gvisor_test_util(
     let mut all_compile = util_sources.clone();
     all_compile.push(test_main_src.clone());
     all_compile.push(alloc_src.clone());
+    all_compile.push(shims_dir.join("case_listener_shim.cc"));
 
     let compile_err: Mutex<Option<String>> = Mutex::new(None);
     let idx = AtomicUsize::new(0);
@@ -1047,6 +1092,7 @@ fn build_gvisor_test_util(
         util_archive: archive_path,
         test_main_archive,
         errno_safe_allocator_obj: obj_dir.join("errno_safe_allocator.o"),
+        case_listener_obj: obj_dir.join("case_listener_shim.o"),
     })
 }
 
@@ -1216,6 +1262,9 @@ fn build_single_binary(
     if uses_errno_alloc {
         freshness_inputs.push(util_objs.errno_safe_allocator_obj.clone());
     }
+    if !is_helper {
+        freshness_inputs.push(util_objs.case_listener_obj.clone());
+    }
     freshness_inputs.push(gtest_a.to_path_buf());
     freshness_inputs.push(gmock_a.to_path_buf());
     freshness_inputs.extend(absl_libs.iter().cloned());
@@ -1290,6 +1339,9 @@ fn build_single_binary(
     }
     if uses_errno_alloc {
         link_cmd.arg(&util_objs.errno_safe_allocator_obj);
+    }
+    if !is_helper {
+        link_cmd.arg(&util_objs.case_listener_obj);
     }
     link_cmd
         .arg(&util_objs.util_archive)
