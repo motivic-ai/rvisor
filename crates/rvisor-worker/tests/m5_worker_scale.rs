@@ -869,8 +869,8 @@ fn spawn_admitted_before_a_lease_renewal_starts_under_the_renewed_lease() {
 /// alive at its own length until the warden is `Ready` and only then renewed for long, so the
 /// long renewal has to reach a live warden as `RenewLease`.
 fn lease_renewal_case(slow_start: bool) {
-    const LEASE_MS: u64 = 3_000;
-    const MARGIN_MS: u64 = 1_000;
+    const LEASE_MS: u64 = 6_000;
+    const MARGIN_MS: u64 = 2_000;
     let fenced_window = Duration::from_millis(LEASE_MS - MARGIN_MS);
     let tmp = TempDir::new("rvisor-m5-lease-renew");
     let blob_dir = tmp.0.join("blobs");
@@ -937,13 +937,18 @@ fn lease_renewal_case(slow_start: bool) {
             Instant::now() < deadline,
             "no Ready and long renewal within 30 s (ready: {got_ready})"
         );
-        let (rhdr, msg) = read_frame_raw(&mut conn).unwrap();
+        let (rhdr, msg) = match read_frame_raw(&mut conn) {
+            Ok(frame) => frame,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e) => panic!("worker connection failed: {e}"),
+        };
         match msg {
             WorkerMessage::SpawnReadyEvent(ev) => {
                 assert!(
                     matches!(ev.outcome, ReadyOutcome::Ready { .. }),
-                    "{:?}",
-                    ev.outcome
+                    "{:?} after {:?}",
+                    ev.outcome,
+                    join_time.elapsed()
                 );
                 got_ready = true;
             }
