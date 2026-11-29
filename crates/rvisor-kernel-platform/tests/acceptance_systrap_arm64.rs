@@ -2466,6 +2466,7 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
                 .expect("read /proc/self/fd")
                 .count()
         };
+        let _fds = FD_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
         // Warm up once before measuring baseline fd count.
         let warm = plat.new_address_space().expect("warm space");
         plat.destroy_address_space(warm).expect("destroy warm");
@@ -3566,6 +3567,10 @@ fn systrap_arm64_guest_blocking_kick_signal_fails_closed() {
     let _ = plat.destroy_address_space(space);
 }
 
+/// Held by tests that count the warden's fds or hold many backings at once, so neither
+/// skews the other.
+static FD_HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn stub_fds(pid: i32) -> usize {
     fs::read_dir(format!("/proc/{pid}/fd"))
         .expect("stub /proc/fd")
@@ -3578,6 +3583,7 @@ fn stub_fds(pid: i32) -> usize {
 /// its own backing; and the stub's fd table stays bounded and drops released backings.
 #[test]
 fn systrap_arm64_map_fd_cache_is_never_stale_and_bounded() {
+    let _fds = FD_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
     let host = LinuxHost::new();
     let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
     let (space, _, _) = hostile_space(&plat, &host);
