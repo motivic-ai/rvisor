@@ -149,6 +149,46 @@ fn ls_and_inspect_describe_the_image() {
 }
 
 #[test]
+fn import_of_a_rootfs_tarball_keeps_the_archive_owners() {
+    let tmp = TempDir::new("rootfs-tar");
+    let tar_path = tmp.path().join("rootfs.tar");
+    let mut builder = tar::Builder::new(fs::File::create(&tar_path).unwrap());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o4755);
+    header.set_uid(0);
+    header.set_gid(42);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "usr/bin/tool", &b"tool\n"[..])
+        .unwrap();
+    builder.finish().unwrap();
+    drop(builder);
+    let blobs = tmp.path().join("blobs");
+    let (tar_path, blobs) = (tar_path.to_str().unwrap(), blobs.to_str().unwrap());
+
+    let kv = key_values(&run(&[
+        "import",
+        tar_path,
+        "--blob-dir",
+        blobs,
+        "--format",
+        "rootfs",
+    ]));
+    let out = run(&["ls", &kv["image_id"], "--blob-dir", blobs]);
+    let listing = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        listing.contains("104755 0 42 5 1 - /usr/bin/tool\n"),
+        "{listing}"
+    );
+
+    let out = run(&["import", tar_path, "--blob-dir", blobs]);
+    assert_eq!(out.status.code(), Some(1), "a rootfs is not a docker save");
+    let out = run(&["import", tar_path, "--blob-dir", blobs, "--format", "zip"]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn bad_arguments_exit_2_and_a_missing_image_exits_1() {
     let tmp = TempDir::new("bad");
     let blobs = tmp.path().join("blobs");

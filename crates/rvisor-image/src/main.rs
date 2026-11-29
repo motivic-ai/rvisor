@@ -3,6 +3,7 @@
 //! `rvisor-image`: put an image into a blob directory as `RVIM` and write its cold-boot spec.
 
 use std::env;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,20 +12,23 @@ use std::time::Instant;
 use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 use rvisor_image::{
     ImageConfig, ImageReader, IngestOptions, IngestStats, InodeKind, PullOptions, ROOT_INODE_ID,
-    TargetPlatform, ingest_dir, ingest_docker_save, ingest_oci_dir, pull_oci_image,
+    TargetPlatform, ingest_dir, ingest_docker_save, ingest_oci_dir, ingest_oci_tar,
+    ingest_rootfs_tar, pull_oci_image,
 };
 use sha2::{Digest, Sha256};
 
 const USAGE: &str = "\
 Usage:
   rvisor-image pull <ref> --blob-dir <dir> [--platform <os/arch>] [--insecure-http] [--env K=V]... [-- <argv>...]
-  rvisor-image import <path> --blob-dir <dir> [--tag <repo:tag>] [--env K=V]... [-- <argv>...]
+  rvisor-image import <path> --blob-dir <dir> [--format <f>] [--tag <repo:tag>] [--env K=V]... [-- <argv>...]
   rvisor-image spec <image-id> --blob-dir <dir> [--env K=V]... [-- <argv>...]
   rvisor-image inspect <image-id> --blob-dir <dir>
   rvisor-image ls <image-id> --blob-dir <dir> [--hash]
 
 pull     fetches <ref> (e.g. ubuntu:24.04) from its OCI registry.
-import   reads a `docker save` archive, an OCI layout directory or a plain directory tree.
+import   reads <path> as --format says: docker-save (the default for a file), oci (an OCI layout
+         directory or tarball; the default for a directory holding `oci-layout`), rootfs (one
+         tarball of a root filesystem) or dir (a directory tree; the default for a directory).
 spec     writes a cold-boot spec for an image already in the blob directory.
 inspect  prints the image's config and sizes.
 ls       prints one line per inode: mode uid gid size nlink sha256 path [-> target]
@@ -42,6 +46,7 @@ struct Args {
     blob_dir: PathBuf,
     platform: Option<String>,
     tag: Option<String>,
+    format: Option<String>,
     insecure_http: bool,
     hash: bool,
     env: Vec<String>,
@@ -77,6 +82,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut blob_dir = None;
     let mut platform = None;
     let mut tag = None;
+    let mut format = None;
     let mut insecure_http = false;
     let mut hash = false;
     let mut env = Vec::new();
@@ -91,6 +97,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--blob-dir" => blob_dir = Some(PathBuf::from(value("--blob-dir")?)),
             "--platform" => platform = Some(value("--platform")?),
             "--tag" => tag = Some(value("--tag")?),
+            "--format" => format = Some(value("--format")?),
             "--env" => env.push(value("--env")?),
             "--insecure-http" => insecure_http = true,
             "--hash" => hash = true,
@@ -108,6 +115,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         blob_dir: blob_dir.ok_or("missing required option `--blob-dir <dir>`")?,
         platform,
         tag,
+        format,
         insecure_http,
         hash,
         env,
@@ -143,7 +151,12 @@ fn run(args: &Args) -> Result<(), String> {
             if let Some(tag) = &args.tag {
                 opts = opts.with_repo_tag(tag);
             }
-            let ingested = import(&store, Path::new(&args.target), &opts)?;
+            let ingested = import(
+                &store,
+                Path::new(&args.target),
+                args.format.as_deref(),
+                &opts,
+            )?;
             print_stats(&ingested.stats, started);
             ingested.image_id
         }
@@ -175,16 +188,25 @@ fn run(args: &Args) -> Result<(), String> {
 fn import(
     store: &LocalDirStore,
     path: &Path,
+    format: Option<&str>,
     opts: &IngestOptions,
 ) -> Result<rvisor_image::IngestResult, String> {
-    if path.is_dir() {
-        if path.join("oci-layout").is_file() {
-            return ingest_oci_dir(store, path, opts).map_err(err);
-        }
-        return ingest_dir(store, path, ImageConfig::default(), opts).map_err(err);
+    let is_dir = path.is_dir();
+    let format = format.unwrap_or(match is_dir {
+        true if path.join("oci-layout").is_file() => "oci",
+        true => "dir",
+        false => "docker-save",
+    });
+    let open = || File::open(path).map_err(|e| format!("`{}`: {e}", path.display()));
+    match format {
+        "dir" => ingest_dir(store, path, ImageConfig::default(), opts),
+        "oci" if is_dir => ingest_oci_dir(store, path, opts),
+        "oci" => ingest_oci_tar(store, open()?, opts),
+        "docker-save" => ingest_docker_save(store, open()?, opts),
+        "rootfs" => ingest_rootfs_tar(store, open()?, ImageConfig::default(), opts),
+        other => return Err(format!("unknown --format `{other}`")),
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("`{}`: {e}", path.display()))?;
-    ingest_docker_save(store, file, opts).map_err(err)
+    .map_err(err)
 }
 
 fn list(store: &LocalDirStore, reader: &ImageReader, hash: bool) -> Result<(), String> {
