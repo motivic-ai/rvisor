@@ -2289,7 +2289,12 @@ impl Target {
 
     /// Everything from the environment; nothing about it is ever printed.
     fn aws() -> Result<Self, String> {
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         let missing: Vec<&str> = AWS_REQUIRED_ENV
             .into_iter()
             .filter(|k| env(k).is_none())
@@ -2337,9 +2342,8 @@ fn scrub(e: &BlobError) -> String {
     match e {
         BlobError::HttpStatus { status, message } => {
             let code: String = message
-                .split("<Code>")
-                .nth(1)
-                .or_else(|| message.split("first code: ").nth(1))
+                .rsplit('(')
+                .next()
                 .unwrap_or("")
                 .chars()
                 .take_while(char::is_ascii_alphanumeric)
@@ -2365,9 +2369,12 @@ fn scrub_registry(e: RegistryError) -> String {
 fn bench_scale() -> usize {
     match std::env::var(SCALE_ENV) {
         Ok(v) => v
+            .trim()
             .replace('_', "")
             .parse()
-            .unwrap_or_else(|_| panic!("{SCALE_ENV} must be a positive integer")),
+            .ok()
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or_else(|| panic!("{SCALE_ENV} must be a positive integer")),
         Err(_) if cfg!(debug_assertions) => 200,
         Err(_) => 1_000,
     }
@@ -2465,7 +2472,7 @@ impl Drop for PurgeGuard {
             return;
         }
         for store in &self.stores {
-            match store.purge_prefix(&self.prefix) {
+            match store.purge_prefix("") {
                 Ok(n) => eprintln!("  [cleanup guard] purged {n} objects under {}", self.prefix),
                 Err(e) => eprintln!(
                     "  [cleanup guard] purge under {} FAILED: {}",
@@ -2651,8 +2658,8 @@ fn run_column(
     // Delete everything this column wrote, then prove nothing is left.
     let mut acc = Acc::default();
     let purged = acc.timed(c, || {
-        Ok(ver_root.purge_prefix(&run_prefix).map_err(|e| scrub(&e))?
-            + unv_root.purge_prefix(&run_prefix).map_err(|e| scrub(&e))?)
+        Ok(ver_root.purge_prefix("").map_err(|e| scrub(&e))?
+            + unv_root.purge_prefix("").map_err(|e| scrub(&e))?)
     })?;
     push(
         "cleanup: list + DeleteObjects".into(),
@@ -2661,25 +2668,25 @@ fn run_column(
     );
 
     let mut acc = Acc::default();
-    let (vk, vv, vm, uk) = acc.timed(c, || {
-        let lv2 = |s: &S3Store| {
-            s.list_objects_v2_paginated(&run_prefix, None, |_| Ok(()))
-                .map_err(|e| scrub(&e))
+    let (left, leftover) = acc.timed(c, || {
+        let count = |s: &S3Store| -> Result<[usize; 3], String> {
+            let keys = s
+                .list_objects_v2_paginated(&run_prefix, None, |_| Ok(()))
+                .map_err(|e| scrub(&e))?;
+            let ver = s
+                .list_versions_paginated(&run_prefix, None, |_, _| Ok(()))
+                .map_err(|e| scrub(&e))?;
+            Ok([keys.objects, ver.objects, ver.delete_markers])
         };
-        let ver = ver_root
-            .list_versions_paginated(&run_prefix, None, |_, _| Ok(()))
-            .map_err(|e| scrub(&e))?;
+        let ([vk, vv, vm], [uk, uv, um]) = (count(&ver_root)?, count(&unv_root)?);
         Ok((
-            lv2(&ver_root)?.objects,
-            ver.objects,
-            ver.delete_markers,
-            lv2(&unv_root)?.objects,
+            vk + vv + vm + uk + uv + um,
+            format!("ver {vk}/{vv}/{vm}, unv {uk}/{uv}/{um} (keys/versions/markers)"),
         ))
     })?;
     push("verify: list run prefix".into(), &acc, String::new());
-    let leftover = format!("ver {vk} keys/{vv} versions/{vm} markers, unv {uk} keys");
     println!("  [{name}] leftover under run prefix: {leftover}");
-    if vk + vv + vm + uk != 0 {
+    if left != 0 {
         return Err(format!("leftover objects after cleanup: {leftover}"));
     }
     guard.armed = false;

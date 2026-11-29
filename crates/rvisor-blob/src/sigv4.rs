@@ -19,7 +19,7 @@ const MONTHS: [&str; 12] = [
 
 /// AWS / S3-compatible signing credentials.
 ///
-/// [`fmt::Debug`] redacts `secret_access_key` and `session_token` so secrets are never
+/// [`fmt::Debug`] redacts `access_key_id`, `secret_access_key` and `session_token` so secrets are never
 /// accidentally written to logs or error displays.
 #[derive(Clone, Eq, PartialEq)]
 pub struct S3Credentials {
@@ -48,7 +48,7 @@ impl S3Credentials {
 impl fmt::Debug for S3Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3Credentials")
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &"[REDACTED]")
             .field("secret_access_key", &"[REDACTED]")
             .field(
                 "session_token",

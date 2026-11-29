@@ -665,7 +665,7 @@ pub(crate) fn parse_content_range_total(header: &str) -> Option<u64> {
 
 /// Configuration for [`S3Store`].
 ///
-/// [`fmt::Debug`] redacts `secret_access_key` and `session_token`.
+/// [`fmt::Debug`] redacts `access_key_id`, `secret_access_key` and `session_token`.
 #[derive(Clone)]
 pub struct S3Config {
     /// Endpoint base URL (e.g. `"http://127.0.0.1:9000"`).
@@ -699,7 +699,7 @@ impl fmt::Debug for S3Config {
             .field("region", &self.region)
             .field("bucket", &self.bucket)
             .field("prefix", &self.prefix)
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &"[REDACTED]")
             .field("secret_access_key", &"[REDACTED]")
             .field(
                 "session_token",
@@ -1578,10 +1578,19 @@ impl S3Store {
         Ok(out)
     }
 
-    /// Batch-delete raw `(key, version_id)` objects with `DeleteObjects` (`POST /?delete`,
-    /// quiet mode, `Content-MD5`), at most 1000 per request. A `Some(version_id)` removes that
-    /// exact version (or delete marker) permanently. Fails if S3 reports any per-key error.
+    /// Batch-delete `(key, version_id)` objects with `DeleteObjects` (`POST /?delete`, quiet
+    /// mode, `Content-MD5`), at most 1000 per request. Keys are relative to the store prefix,
+    /// as in [`BlobStore::put`]. A `Some(version_id)` removes that exact version (or delete
+    /// marker) permanently. Fails if S3 reports any per-key error.
     pub fn delete_objects(&self, objects: &[(String, Option<String>)]) -> Result<(), BlobError> {
+        let full: Vec<_> = objects
+            .iter()
+            .map(|(k, v)| (format!("{}{k}", self.normalized_prefix), v.clone()))
+            .collect();
+        self.delete_full_keys(&full)
+    }
+
+    fn delete_full_keys(&self, objects: &[(String, Option<String>)]) -> Result<(), BlobError> {
         for batch in objects.chunks(DELETE_OBJECTS_MAX) {
             let mut xml = String::from(
                 "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>",
@@ -1614,7 +1623,7 @@ impl S3Store {
                 return Err(BlobError::HttpStatus {
                     status: resp.status,
                     message: format!(
-                        "DeleteObjects failed for {} of {} objects (first code: {})",
+                        "DeleteObjects failed for {} of {} objects ({})",
                         errors.len(),
                         batch.len(),
                         parse_xml_tag(first, "Code").unwrap_or_default()
@@ -1625,19 +1634,22 @@ impl S3Store {
         Ok(())
     }
 
-    /// Permanently delete every object under the raw key `prefix` (every version and delete
-    /// marker on a versioned bucket): list one page of up to 1000, `DeleteObjects` it, repeat
-    /// until the listing is empty. Returns how many objects (or versions) were deleted.
+    /// Permanently delete every object version and delete marker under `prefix`, which is
+    /// relative to the store prefix (`""` purges the whole store prefix). Lists via
+    /// `ListObjectVersions` even on an unversioned bucket (versions there are `null`), so a
+    /// bucket that turns out to be versioned is still emptied. Lists one page of up to 1000,
+    /// `DeleteObjects` it, repeats until empty; returns how many entries were deleted.
     pub fn purge_prefix(&self, prefix: &str) -> Result<u64, BlobError> {
-        if prefix.trim_matches('/').is_empty() {
+        let full_prefix = format!("{}{prefix}", self.normalized_prefix);
+        if full_prefix.trim_matches('/').is_empty() {
             return Err(BlobError::InvalidConfig(
-                "purge_prefix refuses an empty prefix".into(),
+                "purge_prefix refuses to purge a whole bucket".into(),
             ));
         }
         let mut purged = 0u64;
         let mut previous_first: Option<(String, Option<String>)> = None;
         loop {
-            let batch = self.first_page_for_purge(prefix)?;
+            let batch = self.first_versions_page(&full_prefix)?;
             let Some(first) = batch.first() else {
                 return Ok(purged);
             };
@@ -1647,44 +1659,27 @@ impl S3Store {
                 ));
             }
             previous_first = Some(first.clone());
-            self.delete_objects(&batch)?;
+            self.delete_full_keys(&batch)?;
             purged += batch.len() as u64;
         }
     }
 
-    fn first_page_for_purge(
+    fn first_versions_page(
         &self,
-        prefix: &str,
+        full_prefix: &str,
     ) -> Result<Vec<(String, Option<String>)>, BlobError> {
-        let max_keys = DELETE_OBJECTS_MAX.to_string();
-        let (api, query, blocks): (_, Vec<(String, String)>, &[&str]) = if self.config.versioned {
-            (
-                S3Api::ListObjectVersions,
-                vec![
-                    ("versions".into(), String::new()),
-                    ("prefix".into(), prefix.to_owned()),
-                    ("max-keys".into(), max_keys),
-                ],
-                &["Version", "DeleteMarker"],
-            )
-        } else {
-            (
-                S3Api::ListObjectsV2,
-                vec![
-                    ("list-type".into(), "2".into()),
-                    ("prefix".into(), prefix.to_owned()),
-                    ("max-keys".into(), max_keys),
-                ],
-                &["Contents"],
-            )
-        };
-        let resp = self.send_signed(api, "", &query, &[], Vec::new())?;
+        let query = vec![
+            ("versions".into(), String::new()),
+            ("prefix".into(), full_prefix.to_owned()),
+            ("max-keys".into(), DELETE_OBJECTS_MAX.to_string()),
+        ];
+        let resp = self.send_signed(S3Api::ListObjectVersions, "", &query, &[], Vec::new())?;
         if resp.status != 200 {
             return Err(http_status_err(&resp));
         }
         let xml = String::from_utf8_lossy(&resp.body);
         let mut out = Vec::new();
-        for tag in blocks {
+        for tag in ["Version", "DeleteMarker"] {
             for block in iter_xml_blocks(&xml, tag) {
                 if let Some(key) = parse_xml_tag(block, "Key") {
                     out.push((key, parse_xml_tag(block, "VersionId")));
@@ -2066,16 +2061,13 @@ fn now_unix_ms() -> u64 {
     u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
+/// Keeps only the reason phrase and the S3 `<Code>`: the rest of an S3 error body can carry the
+/// bucket, key, access key id, endpoint and request ids.
 pub(crate) fn http_status_err(resp: &HttpResponse) -> BlobError {
-    let body_snippet = String::from_utf8_lossy(&resp.body);
-    let trimmed = body_snippet.trim();
-    let message = if trimmed.is_empty() {
-        resp.reason.clone()
-    } else if trimmed.len() > 256 {
-        let truncated: String = trimmed.chars().take(256).collect();
-        format!("{} ({truncated}...)", resp.reason)
-    } else {
-        format!("{} ({trimmed})", resp.reason)
+    let body = String::from_utf8_lossy(&resp.body);
+    let message = match parse_xml_tag(&body, "Code") {
+        Some(code) => format!("{} ({})", resp.reason, code.trim()),
+        None => resp.reason.clone(),
     };
     BlobError::HttpStatus {
         status: resp.status,

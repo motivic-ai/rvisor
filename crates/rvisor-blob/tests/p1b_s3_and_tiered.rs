@@ -193,6 +193,8 @@ fn sigv4_official_vectors_determinism_and_secret_redaction() {
     let dbg_cfg = format!("{cfg:?}");
     assert!(!dbg_cfg.contains("TOP_SECRET_KEY"));
     assert!(!dbg_cfg.contains("TOP_SECRET_TOK"));
+    assert!(!dbg_cfg.contains("AKIA_PUBLIC"));
+    assert!(!format!("{sts_creds:?}").contains(&sts_creds.access_key_id));
 }
 
 // ---------------------------------------------------------------------------
@@ -1668,12 +1670,18 @@ fn s3_request_counter_delete_objects_and_purge_prefix() {
     let server = MockS3Server::start().expect("start mock s3");
     server.create_bucket("purge-v", true);
     server.create_bucket("purge-u", false);
+    server.create_bucket("purge-misconfigured", true);
     let creds = S3Credentials::new("AKIA_RVISOR_TEST", "secret-key-for-testing-only")
         .with_session_token("sts-session-token");
     server.add_credentials(creds.clone());
     server.set_require_auth(true);
 
-    for (bucket, versioned) in [("purge-v", true), ("purge-u", false)] {
+    // (bucket, versioned on the server, versioned in the client config)
+    for (bucket, server_versioned, versioned) in [
+        ("purge-v", true, true),
+        ("purge-u", false, false),
+        ("purge-misconfigured", true, false),
+    ] {
         let counter = Arc::new(S3RequestCounter::default());
         let store = |prefix: &str, token: &str| {
             let mut cfg = s3_config_for(&server, bucket, versioned);
@@ -1683,11 +1691,12 @@ fn s3_request_counter_delete_objects_and_purge_prefix() {
                 .expect("create S3Store")
                 .with_request_counter(counter.clone())
         };
+        let run = store("run", "sts-session-token");
         let run_a = store("run/a", "sts-session-token");
         let run_b = store("run/b", "sts-session-token");
         let keep = store("keep", "sts-session-token");
 
-        let ids: Vec<_> = (0u32..1203)
+        let ids: Vec<_> = (0u32..2203)
             .map(|i| {
                 let target = if i % 2 == 0 { &run_a } else { &run_b };
                 target.put_data(&i.to_le_bytes()).expect("put").0
@@ -1698,47 +1707,60 @@ fn s3_request_counter_delete_objects_and_purge_prefix() {
         }
         keep.put_data(b"keep-1").expect("put keep");
         keep.put_data(b"keep-2").expect("put keep");
-
         let before = counter.snapshot();
-        assert_eq!(before.get(S3Api::PutObject), 1203 + 10 + 2);
-        assert_eq!(before.total(), 1215, "only PutObject issued so far");
+        assert_eq!(before.get(S3Api::PutObject), 2203 + 10 + 2);
+        assert_eq!(before.total(), 2215, "only PutObject issued so far");
 
-        let purged = run_a.purge_prefix("run/").expect("purge run/");
-        let expected_purged = if versioned { 1213 } else { 1208 };
-        assert_eq!(purged, expected_purged);
+        // A scoped store cannot reach its sibling: relative keys resolve under its own prefix.
+        let b_key = format_key(&ids[11]).unwrap();
+        run_a
+            .delete_objects(&[(b_key.clone(), None), (format!("../b/{b_key}"), None)])
+            .expect("delete_objects");
+        assert!(run_b.head(&ids[11]).expect("head").is_some());
 
-        let delta = counter.snapshot().since(&before);
-        let list_api = if versioned {
-            S3Api::ListObjectVersions
+        let a_entries = if server_versioned {
+            1102 + 10
         } else {
-            S3Api::ListObjectsV2
+            1102 + 5
         };
+        let mark = counter.snapshot();
+        assert_eq!(run_a.purge_prefix("").expect("purge run/a"), a_entries);
+        let delta = counter.snapshot().since(&mark);
         assert_eq!(delta.get(S3Api::DeleteObjects), 2, "1000 + remainder");
-        assert_eq!(delta.get(list_api), 3, "two full pages + final empty page");
+        assert_eq!(
+            delta.get(S3Api::ListObjectVersions),
+            3,
+            "two full pages + final empty page"
+        );
         assert_eq!(delta.total(), 5);
+        assert_eq!(run_b.list(None).expect("list b").len(), 1101);
 
-        let v2 = run_a
-            .list_objects_v2_paginated("run/", None, |_| Ok(()))
-            .expect("list v2");
-        assert_eq!(v2.objects, 0);
-        if versioned {
-            let ver = run_a
-                .list_versions_paginated("run/", None, |_, _| Ok(()))
-                .expect("list versions");
-            assert_eq!((ver.objects, ver.delete_markers), (0, 0));
-        }
+        assert_eq!(run.purge_prefix("").expect("purge run"), 1101);
+        let ver = run
+            .list_versions_paginated("run/", None, |_, _| Ok(()))
+            .expect("list versions");
+        assert_eq!((ver.objects, ver.delete_markers), (0, 0));
         assert_eq!(keep.list(None).expect("list keep").len(), 2);
-        assert_eq!(keep.purge_prefix("keep/").expect("purge keep"), 2);
+        assert_eq!(keep.purge_prefix("").expect("purge keep"), 2);
+
+        let unscoped = store("", "sts-session-token");
         assert!(matches!(
-            keep.purge_prefix("/"),
+            unscoped.purge_prefix("/"),
             Err(BlobError::InvalidConfig(_))
         ));
-
         let wrong_token = store("run/a", "stale-token");
-        assert!(matches!(
-            wrong_token.delete_objects(&[("run/a/x".into(), None)]),
-            Err(BlobError::HttpStatus { status: 403, .. })
-        ));
+        match wrong_token.delete_objects(&[("x".into(), None)]) {
+            Err(BlobError::HttpStatus {
+                status: 403,
+                message,
+            }) => {
+                assert!(
+                    message.ends_with(")") && !message.contains('<'),
+                    "{message}"
+                );
+            }
+            other => panic!("expected 403, got {other:?}"),
+        }
     }
 }
 
@@ -1786,7 +1808,7 @@ fn s3_config_aws_addressing_and_delete_objects_request_shape() {
         let store = S3Store::with_transport(cfg, capture.clone()).expect("aws store");
         store.head(&id).expect("head");
         store
-            .delete_objects(&[("p/a&b".into(), Some("v1".into())), ("p/c".into(), None)])
+            .delete_objects(&[("a&b".into(), Some("v1".into())), ("c".into(), None)])
             .expect("delete_objects");
 
         let reqs = capture.0.lock().unwrap();
