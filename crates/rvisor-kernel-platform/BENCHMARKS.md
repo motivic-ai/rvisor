@@ -817,3 +817,121 @@ K4 Security Trade-Off (B:F7.1, B:F7.3):
 
 1. **Interim: build production K3 syscall-site patching for non-KVM hosts.** Removing `SIGSYS` + `rt_sigreturn` takes the platform floor from microseconds to tens or hundreds of nanoseconds on this host, but the prototype is not a like-for-like comparison (caveat 1), so the size of the win in the warden is unsettled. The production design (gVisor-style `mov $nr, %eax; syscall` -> `jmp *abs32` via `USERTRAP_TABLE`, staged `0x06` patching, stub-private text copies, bounded spin) is in `docs/designs/k3-patching-and-k4-mpk.md` section 3. Settled when it lands and `cargo xtask bench runtime` measures it against `runsc` in one run.
 2. **Do not build K4 for multi-tenant hosts.** Its no-`WRPKRU`, no-isolation lower bound (3.6 ns) leaves little to gain over patched K3, and it gives up the process boundary (`WRPKRU` is unprivileged; one process holds guest and warden). Real `WRPKRU` cost is pending a bare-metal `OSPKE=1` host.
+
+---
+
+# Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` (`device_map`)
+
+Recorded for the gpu swath's device-mmap piece. It answers two questions for a guest `mmap` of a GPU device file: what a device mapping costs next to an extent mapping of the same size, and whether the device descriptor should be passed to the stub with every map request or installed in the stub once.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM visible to the Linux guest
+- **Host environment:** Ubuntu 24.04 (`x86_64`) under WSL2 (Hyper-V guest VM, not bare-metal Linux), shared with other agents' builds and tests (1-minute load average about 10 during the runs)
+- **Kernel:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (4 KiB pages)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile
+- **Measured commit:** `67a4ebe` (branch `gpu-device-mmap`)
+- **Device stand-in:** a sparse `memfd`. This host has no NVIDIA device nodes, so nothing here measures a real driver's `mmap` handler.
+
+## Reproducible Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench device_map
+```
+
+Five back-to-back unpinned invocations, then three pinned to one CPU:
+
+```sh
+taskset -c 0 cargo bench -p rvisor-kernel-platform --bench device_map
+```
+
+## What is measured
+
+1. **Real platform.** `Platform::map` then `Platform::unmap` on one `PtracePlatform` address space, alternating in one loop between an extent run (`LinuxHost::alloc_backing`) and a registered device descriptor mapped at file offset == guest address. Both are untouched shared `memfd`s of the same size.
+2. **Registry.** `BackingRegistry::register_device` and `unregister_device` (which closes the descriptor), in batches of 256.
+3. **Hand-off model.** A helper process (the bench binary run again, its request socket on fd 0) serves `mmap` / `munmap` requests over an `AF_UNIX` `SOCK_SEQPACKET` pair, one request and one reply per operation, as the x86-64 `ptrace` stub does. Alternating in one loop: the descriptor **passed with each map** request by `SCM_RIGHTS` and closed after `mmap` (what the stub does), against the descriptor **held by the mapping process** after one install request. It is a model: the helper is ordinary Rust, not the stub's machine code, and it is not traced.
+
+## Summary (p50 µs: median of the runs, min–max)
+
+Real platform, device against extents:
+
+| Size | Source | `map` unpinned (5 runs) | `unmap` unpinned (5 runs) | `map` pinned (3 runs) | `unmap` pinned (3 runs) |
+|---|---|---:|---:|---:|---:|
+| 4 KiB | extents | 79.96 (70.68–90.24) | 78.33 (68.46–89.12) | 13.74 (13.34–13.88) | 11.89 (11.86–12.41) |
+| 4 KiB | device | 80.44 (70.61–90.31) | 78.96 (68.51–89.16) | 13.90 (13.39–14.16) | 12.01 (11.96–12.46) |
+| 2 MiB | extents | 85.94 (70.17–87.21) | 85.27 (67.58–86.36) | 12.66 (11.88–13.44) | 11.03 (10.61–12.15) |
+| 2 MiB | device | 85.08 (70.27–87.89) | 85.09 (67.52–86.75) | 12.56 (11.85–13.38) | 10.95 (10.58–12.09) |
+| 256 MiB | extents | 80.71 (68.09–82.41) | 80.26 (65.83–82.10) | 13.42 (13.18–14.15) | 11.73 (11.70–12.62) |
+| 256 MiB | device | 80.84 (67.97–83.01) | 79.50 (66.08–81.57) | 13.29 (13.07–14.26) | 11.79 (11.63–12.71) |
+
+Same-run `map` p50 difference, device minus extents: unpinned −0.05 (−0.78 to 0.48), −0.18 (−0.86 to 0.68), 0.25 (−0.12 to 0.60) µs at 4 KiB, 2 MiB, 256 MiB; pinned 0.05 (0.02 to 0.42), −0.06 (−0.10 to −0.03), −0.11 (−0.13 to 0.11) µs.
+
+Registry: `register_device` 28.1 (27.6–33.4) ns unpinned and 44.7 (29.8–49.6) ns pinned; `unregister_device` 170.7 (160.2–175.6) ns unpinned and 209.3 (173.6–234.1) ns pinned.
+
+Hand-off model, `map` round trip:
+
+| Size | Passed with each map, unpinned | Held, unpinned | Same-run gap, unpinned | Passed, pinned | Held, pinned | Same-run gap, pinned |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 74.70 (73.82–83.42) | 70.84 (70.28–79.94) | 3.65 (3.48–4.03) | 13.11 (12.57–14.18) | 11.91 (11.19–12.51) | 1.38 (1.20–1.67) |
+| 2 MiB | 74.42 (68.96–87.90) | 71.19 (65.42–83.42) | 3.54 (3.22–4.48) | 13.51 (13.46–14.55) | 12.54 (11.97–13.30) | 1.25 (0.97–1.49) |
+| 256 MiB | 82.59 (66.05–90.83) | 78.95 (63.37–86.53) | 3.64 (2.68–4.38) | 13.59 (11.52–14.74) | 12.41 (10.18–13.36) | 1.34 (1.18–1.38) |
+
+Installing one held descriptor in one process (one round trip, closing the one it replaces): p50 70.86 (67.00–80.12) µs unpinned, 11.47 (10.66–12.21) µs pinned.
+
+## Representative Raw Output (unpinned run 1 of 5, `67a4ebe`)
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      70.68 |     125.03 |        68.46 |       114.74
+4 KiB    | device                         |      70.61 |     110.99 |        68.51 |       117.70
+2 MiB    | extents                        |      70.17 |     116.67 |        67.58 |       118.12
+2 MiB    | device                         |      70.27 |     116.94 |        67.52 |       115.58
+256 MiB  | extents                        |      68.09 |     134.34 |        65.83 |       117.87
+256 MiB  | device                         |      67.97 |     122.91 |        66.08 |       123.70
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 27.7 ns/op | unregister_device (closes the descriptor): 160.2 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      74.70 |     128.67 |        73.40 |       124.26
+4 KiB    | held by the mapping process    |      70.67 |     121.64 |        73.24 |       125.62
+2 MiB    | passed with each map           |      76.73 |     130.17 |        75.78 |       134.68
+2 MiB    | held by the mapping process    |      73.00 |     125.58 |        75.29 |       131.90
+256 MiB  | passed with each map           |      75.92 |     125.22 |        75.57 |       122.88
+256 MiB  | held by the mapping process    |      72.61 |     120.88 |        75.33 |       123.07
+install one held descriptor in one process (replacing the last): p50 70.86 us | p99 123.58 us
+```
+
+## Representative Raw Output (`taskset -c 0` run 1 of 3, `67a4ebe`)
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      13.34 |      71.15 |        11.89 |        54.93
+4 KiB    | device                         |      13.39 |      61.58 |        11.96 |        47.02
+2 MiB    | extents                        |      13.44 |      39.13 |        12.15 |        36.83
+2 MiB    | device                         |      13.38 |      39.42 |        12.09 |        31.35
+256 MiB  | extents                        |      13.18 |      52.36 |        11.70 |        36.62
+256 MiB  | device                         |      13.07 |      52.69 |        11.63 |        44.86
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 29.8 ns/op | unregister_device (closes the descriptor): 173.6 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      13.11 |      51.64 |        11.82 |        49.54
+4 KiB    | held by the mapping process    |      11.91 |      48.88 |        11.76 |        55.63
+2 MiB    | passed with each map           |      13.46 |      39.48 |        12.04 |        36.97
+2 MiB    | held by the mapping process    |      11.97 |      40.55 |        11.93 |        37.88
+256 MiB  | passed with each map           |      13.59 |      50.67 |        12.33 |        40.81
+256 MiB  | held by the mapping process    |      12.41 |      44.89 |        12.24 |        41.77
+install one held descriptor in one process (replacing the last): p50 11.47 us | p99 42.41 us
+```
+
+## Decisions Driven by These Measurements
+
+1. **A device mapping costs what an extent mapping costs.** On the real platform the two take the same stub request, and the same-run difference stays inside ±0.9 µs of a 68–90 µs operation unpinned and inside ±0.5 µs of a 12–14 µs operation pinned, at every size. The operation is one request and reply to the stub; the size of an untouched mapping does not show.
+2. **The descriptor is passed with each map request, not held in the stub.** Holding it is faster in every run and at every size, by 2.7–4.5 µs unpinned (about 5 % of a map) and 1.0–1.7 µs pinned (about 10 %). The run-to-run spread of the absolute numbers is wider than that gap; it is the same-run difference, alternated in one loop, that is consistent. Passing is kept anyway because it is the simpler mechanism and the gap buys little: registration is a table insert of about 30 ns with no stub involved, against one round trip per live stub (11–71 µs here) plus a replay into every stub created later (a guest `fork`) and a close in each on unregister; the stub's request loop needs no new operation; and no device descriptor stays open in the process that runs guest code. Device mappings are made when a GPU context or a unified-memory range is set up, not per fault.
+3. **Reopen if** a real CUDA workload shows device `mmap` calls frequent enough for a few microseconds each to matter, or if a real NVIDIA descriptor turns out not to be mappable from a second process at all, which would change the mechanism rather than tune it. Neither could be measured on this host.
