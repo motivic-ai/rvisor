@@ -43,7 +43,7 @@ fn main() {
 mod linux_scoreboard {
     use std::collections::HashSet;
     use std::fs;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -463,6 +463,7 @@ mod linux_scoreboard {
     fn run_elf_on_platform(
         host: &LinuxHost,
         platform: &dyn Platform,
+        mut devnull: &fs::File,
         vcpu_id: u32,
         elf_bytes: &[u8],
         argv: &[&str],
@@ -789,13 +790,16 @@ mod linux_scoreboard {
                         let fd = arch_ops::arg0(&regs);
                         let buf = arch_ops::arg1(&regs);
                         let count = arch_ops::arg2(&regs) as usize;
-                        // fd 1 is captured; fd 2 is discarded like the other columns' /dev/null.
+                        // fd 1 is captured; fd 2 is a real host write to /dev/null, as in the other columns.
                         let ret = match (fd, guest_slice(&guard.vmas, buf, count)) {
                             (1, Some(slice)) => {
                                 stdout_buf.extend_from_slice(slice);
                                 count as u64
                             }
-                            (2, Some(_)) => count as u64,
+                            (2, Some(slice)) => match devnull.write(slice) {
+                                Ok(n) => n as u64,
+                                Err(e) => (-i64::from(e.raw_os_error().unwrap_or(5))) as u64,
+                            },
                             (1 | 2, None) => (-14i64) as u64,
                             _ => (-9i64) as u64,
                         };
@@ -889,11 +893,19 @@ mod linux_scoreboard {
             "=== 3-Column {} Guest Scoreboard (native Linux | runsc | rvisor) ===",
             arch_ops::ARCH_LABEL
         );
+        let page_size = run_command_bounded(Command::new("getconf").arg("PAGESIZE"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|e| format!("unknown ({e})"));
+        assert!(
+            page_size == "4096" || page_size.starts_with("unknown"),
+            "scoreboard_guest and this runner assume 4 KiB pages; host page size is {page_size}"
+        );
         println!(
-            "host: Linux {} | {} CPUs | THP {}",
+            "host: Linux {} | {} CPUs | page {page_size} B | THP enabled {} | shmem_enabled {}",
             host_fact("/proc/sys/kernel/osrelease"),
             std::thread::available_parallelism().map_or(0, |n| n.get()),
-            host_fact("/sys/kernel/mm/transparent_hugepage/enabled")
+            host_fact("/sys/kernel/mm/transparent_hugepage/enabled"),
+            host_fact("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
         );
         println!(
             "guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, {} bytes)",
@@ -953,7 +965,7 @@ mod linux_scoreboard {
             "bare-metal"
         };
         #[cfg(target_arch = "aarch64")]
-        let kvm_tag = "nesting not detected on arm64";
+        let kvm_tag = "nesting unknown (no arm64 check)";
 
         // --- Column 2: gVisor runsc ---
         println!();
@@ -977,6 +989,7 @@ mod linux_scoreboard {
                 };
                 let sys_res = runsc("syscall", &iters_str, Stdio::piped())
                     .and_then(|o| parse_kv_f64(&o, "syscall_ns"));
+                // stderr goes to /dev/null for writeio, so a failure here shows only the exit status.
                 let io_res = runsc("writeio", &io_str, Stdio::null())
                     .and_then(|o| parse_kv_f64(&o, "writeio_ns"));
                 let pf_res = runsc("pagefault", &pages_str, Stdio::piped()).and_then(|o| {
@@ -1012,12 +1025,16 @@ mod linux_scoreboard {
         println!();
         println!("--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---");
         let host = LinuxHost::new();
+        let devnull = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null");
 
         let run_rvisor_backend = |label: &str, plat: &dyn Platform, base_id: u32| {
             let run = |id: u32, args: &[&str], mode: MmapMode| {
                 let mut argv = vec!["scoreboard_guest"];
                 argv.extend_from_slice(args);
-                run_elf_on_platform(&host, plat, base_id + id, &elf_bytes, &argv, mode)
+                run_elf_on_platform(&host, plat, &devnull, base_id + id, &elf_bytes, &argv, mode)
                     .unwrap_or_else(|e| panic!("{label} {args:?} {mode:?}: {e}"))
             };
             let (sys_out, _) = run(0, &["syscall", &iters_str], MmapMode::LazyDemandFault);

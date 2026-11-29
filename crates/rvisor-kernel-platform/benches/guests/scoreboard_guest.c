@@ -12,7 +12,7 @@
  *            SYS_clock_gettime (113), SYS_exit_group (94).
  *
  * Zero libc startup noise (no brk/arch_prctl/ioctl/fstat/rseq/openat), so the exact
- * same ~9.5 KiB static ELF64 binary executes identically under native Linux, gVisor
+ * same static ELF64 binary (about 9.8 KiB on x86-64, 4 KiB on arm64) executes identically under native Linux, gVisor
  * `runsc` (--platform=systrap|kvm|ptrace), rvisor platform backends, and rvisor-warden.
  *
  * Usage:
@@ -412,7 +412,7 @@ void _start(void) {
 }
 #elif defined(__aarch64__)
 __asm__(
-    ".text\n"
+    ".pushsection .text\n"
     ".global _start\n"
     ".type _start, %function\n"
     "_start:\n"
@@ -422,5 +422,7 @@ __asm__(
     "    and sp, x0, #-16\n"
     "    bl c_start\n"
     "    udf #0\n"
+    ".size _start, .-_start\n"
+    ".popsection\n"
 );
 #endif
