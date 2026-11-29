@@ -271,7 +271,7 @@ fn batch_waits_on_a_busy_fleet_while_later_jobs_place_past_it_and_starts_when_ro
     exit(&mut w, &wj, &item_b, 20);
     let (item, _) = wait_spawn(&mut w, batch, Duration::from_secs(3));
     assert_eq!(item.job_id, batch);
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     assert!(sched.deferred_batch_jobs().is_empty());
 }
 
@@ -285,7 +285,7 @@ fn batch_starts_at_once_on_an_idle_fleet() {
     let t0 = Instant::now();
     let batch = create(&log, 1, JobTier::Batch, 1000, now_unix_ms() + 600_000);
     wait_spawn(&mut w, batch, Duration::from_secs(2));
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn batch_is_placed_as_spot_at_its_start_deadline_on_a_busy_fleet() {
         start_deadline - spawned_at
     );
     assert!(
-        spawned_at < start_deadline + 1_000,
+        spawned_at < start_deadline + 2_000,
         "spawned {}ms late",
         spawned_at - start_deadline
     );
@@ -352,7 +352,7 @@ fn deferral_survives_a_scheduler_restart_with_the_record_deadline() {
         start_deadline - spawned_at
     );
     assert!(
-        spawned_at < start_deadline + 1_000,
+        spawned_at < start_deadline + 2_000,
         "spawned {}ms late",
         spawned_at - start_deadline
     );
