@@ -234,7 +234,9 @@ pub struct BuildStep {
     pub line: usize,
     /// Canonical normalized step operation.
     pub kind: BuildStepKind,
-    /// Active normalized `WORKDIR` before this step executes.
+    /// Active normalized `WORKDIR` before this step executes. A relative (or empty) value is
+    /// relative to the `WORKDIR` of the base image at the root of this stage's `FROM` chain,
+    /// which is only known once that image is resolved.
     pub workdir: String,
     /// Active `USER` before this step executes.
     pub user: String,
@@ -362,7 +364,7 @@ impl BuildPlan {
                     stage_final_states[parent_idx].clone()
                 }
                 StageBase::Scratch | StageBase::Image(_) => StageState {
-                    workdir: "/".to_owned(),
+                    workdir: String::new(),
                     user: String::new(),
                     shell: vec!["/bin/sh".to_owned(), "-c".to_owned()],
                     env: BTreeMap::new(),
@@ -739,33 +741,32 @@ fn resolve_copy_from(
     Ok(CopyFrom::ExternalImage(trimmed.to_owned()))
 }
 
+/// Resolve `path` against `current`; the result stays relative while both are relative.
 pub(crate) fn resolve_workdir(current: &str, path: &str) -> String {
-    let combined = if path.starts_with('/') {
-        path.to_owned()
-    } else if current == "/" {
-        format!("/{path}")
+    if path.starts_with('/') || current.is_empty() {
+        normalize_path(path)
     } else {
-        format!("{current}/{path}")
-    };
-    normalize_abs_path(&combined)
+        normalize_path(&format!("{current}/{path}"))
+    }
 }
 
-fn normalize_abs_path(path: &str) -> String {
+fn normalize_path(path: &str) -> String {
+    let abs = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for seg in path.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
+        match seg {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            ".." if abs => {}
+            _ => parts.push(seg),
         }
-        if seg == ".." {
-            parts.pop();
-            continue;
-        }
-        parts.push(seg);
     }
-    if parts.is_empty() {
-        "/".to_owned()
-    } else {
+    if abs {
         format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
     }
 }
 
@@ -1047,13 +1048,8 @@ pub(crate) fn resolve_copy_or_add_plan(
     excludes: &[String],
     checksum: Option<&str>,
     source_reader: Option<&ImageReader>,
-    target_exists_as_dir: bool,
 ) -> Result<ResolvedCopyPlan, ImageError> {
-    let dest_is_dir = dest.ends_with('/')
-        || dest == "."
-        || dest == ".."
-        || sources.len() > 1
-        || target_exists_as_dir;
+    let mut dest_is_dir = dest_names_dir(dest) || sources.len() > 1;
     let abs_dest = resolve_workdir(workdir, dest);
 
     let mut entries: BTreeMap<String, ResolvedCopyEntry> = BTreeMap::new();
@@ -1106,7 +1102,9 @@ pub(crate) fn resolve_copy_or_add_plan(
                     ))
                 })?;
 
-                collect_matched_inodes(
+                // Copying a directory's contents makes the destination a directory, even when
+                // the source is empty.
+                dest_is_dir |= collect_matched_inodes(
                     reader,
                     raw_src,
                     &abs_dest,
@@ -1124,6 +1122,11 @@ pub(crate) fn resolve_copy_or_add_plan(
         dest_is_dir,
         entries,
     })
+}
+
+/// `true` when `dest` itself says "directory": `/`, a trailing `/`, or a final `.` / `..`.
+pub(crate) fn dest_names_dir(dest: &str) -> bool {
+    matches!(dest.rsplit('/').next(), Some("" | "." | ".."))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1147,7 +1150,6 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
         excludes,
         checksum,
         copy_source.as_ref().map(|fs| fs.reader),
-        false,
     )?;
 
     // Always bind the resolved destination path and directory-target flag so empty matches
@@ -1243,7 +1245,7 @@ fn collect_matched_inodes(
     parents: bool,
     excludes: &[String],
     out: &mut BTreeMap<String, ResolvedCopyEntry>,
-) -> Result<(), ImageError> {
+) -> Result<bool, ImageError> {
     let cleaned = normalize_rel_src(raw_src)?;
     let has_glob = cleaned.contains('*') || cleaned.contains('?') || cleaned.contains('[');
 
@@ -1266,9 +1268,10 @@ fn collect_matched_inodes(
                 abs_dest.to_owned()
             };
             walk_image_dir(reader, ino, &cleaned, &dest_base, excludes, out)?;
+            return Ok(true);
         } else {
             if is_excluded(&cleaned, excludes)? {
-                return Ok(());
+                return Ok(false);
             }
             let file_name = cleaned.rsplit('/').next().unwrap_or(&cleaned);
             let target = if parents {
@@ -1280,7 +1283,7 @@ fn collect_matched_inodes(
             };
             out.insert(target, ResolvedCopyEntry::Inode(ino));
         }
-        return Ok(());
+        return Ok(false);
     }
 
     // Glob match across the source ImageReader tree.
@@ -1310,9 +1313,11 @@ fn collect_matched_inodes(
         )));
     }
 
+    let mut copied_dir = false;
     for (rel, ino) in matched {
         let inode = reader.getattr(ino)?;
         if inode.kind.is_dir() {
+            copied_dir = true;
             let dest_base = if parents {
                 join_abs(abs_dest, &rel)
             } else {
@@ -1332,7 +1337,7 @@ fn collect_matched_inodes(
         }
     }
 
-    Ok(())
+    Ok(copied_dir)
 }
 
 fn walk_image_dir(
