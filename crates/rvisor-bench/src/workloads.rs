@@ -12,7 +12,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -232,21 +232,13 @@ pub fn run_workloads(cfg: &WorkloadBenchConfig) -> Result<WorkloadReport, String
     }
     let loadavg_start = loadavg();
     let tmp = TempDir::new()?;
-    let busybox_root = make_busybox_root(&cfg.busybox, &tmp.0.join("busybox-root"))?;
-    let ubuntu_root = match &cfg.ubuntu_rootfs {
-        Some(src) if src.is_dir() => {
-            let dst = tmp.0.join("ubuntu-root");
-            copy_tree(src, &dst)?;
-            fs::copy(&cfg.busybox, dst.join("usr/bin/busybox"))
-                .map_err(|e| format!("failed to add busybox to the Ubuntu root: {e}"))?;
-            Ok(dst)
-        }
-        Some(src) => Err(format!(
-            "{} not found (cargo xtask fixtures --ubuntu)",
-            src.display()
-        )),
-        None => Err("no --ubuntu-rootfs".to_owned()),
-    };
+    // One copy of each root per column, so one runtime's writes never reach another's runs.
+    let roots = COLUMNS.map(|col| {
+        let dir = tmp.0.join(col);
+        let busybox = make_busybox_root(&cfg.busybox, &dir.join("busybox-root"));
+        let ubuntu = make_ubuntu_root(cfg, &dir.join("ubuntu-root"));
+        (busybox, ubuntu)
+    });
 
     let (runsc, runsc_label) = match resolve_runsc_bin(cfg.runsc_bin.as_deref()) {
         _ if cfg.skip_runsc => (Err("skipped via --skip-runsc".to_owned()), "skipped".into()),
@@ -274,19 +266,20 @@ pub fn run_workloads(cfg: &WorkloadBenchConfig) -> Result<WorkloadReport, String
 
     let mut rows = Vec::new();
     for (wi, w) in WORKLOADS.iter().enumerate() {
-        let root = match w.root {
-            Root::Busybox => Ok(busybox_root.as_path()),
-            Root::Ubuntu => ubuntu_root.as_deref().map_err(Clone::clone),
-        };
-        let cells = runners.each_ref().map(|runner| match (runner, &root) {
-            (Err(reason), _) | (_, Err(reason)) => MetricCell::empty(reason.clone()),
-            (Ok(Runner::Rvisor(_)), Ok(_)) if w.tty => MetricCell::empty(
-                "rvisor-warden has no --tty yet: the guest console is not a terminal",
-            ),
-            (Ok(runner), Ok(root)) => {
-                measure(runner, cfg, w, root, &tmp.0.join(format!("bundle-{wi}")))
-            }
-        });
+        let mut cells = Vec::new();
+        for (runner, (busybox, ubuntu)) in runners.iter().zip(&roots) {
+            let root = match w.root {
+                Root::Busybox => busybox,
+                Root::Ubuntu => ubuntu,
+            };
+            cells.push(match (runner, root) {
+                (Err(reason), _) | (_, Err(reason)) => MetricCell::empty(reason.clone()),
+                (Ok(runner), Ok(root)) => {
+                    measure(runner, cfg, w, root, &tmp.0.join(format!("bundle-{wi}")))
+                }
+            });
+        }
+        let cells: [MetricCell; 3] = cells.try_into().expect("one cell per column");
         rows.push(WorkloadRow {
             name: w.name,
             cells,
@@ -378,6 +371,9 @@ fn command(
         }
         Runner::Rvisor(bin) => {
             let mut cmd = Command::new(bin);
+            if w.tty {
+                cmd.arg("--tty");
+            }
             cmd.arg("--rootfs")
                 .arg(root)
                 .arg("--run")
@@ -409,6 +405,7 @@ fn run_to_prompt(cmd: Command) -> Result<Duration, String> {
     let start = Instant::now();
     let mut guard = ChildGuard::new(script.spawn().map_err(|e| format!("spawn script: {e}"))?);
     let mut stdout = guard.inner_mut().stdout.take().expect("stdout was piped");
+    let mut stderr = guard.inner_mut().stderr.take().expect("stderr was piped");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -417,6 +414,11 @@ fn run_to_prompt(cmd: Command) -> Result<Duration, String> {
                 break;
             }
         }
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
     });
     let deadline = start + RUN_TIMEOUT;
     let mut seen = Vec::new();
@@ -429,11 +431,22 @@ fn run_to_prompt(cmd: Command) -> Result<Duration, String> {
                     break start.elapsed();
                 }
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let status = match wait_until(&mut guard, deadline)? {
+                    Some(status) => status.to_string(),
+                    None => "no exit status".to_owned(),
+                };
+                return Err(format!(
+                    "exited ({status}) before a prompt: {} {}",
+                    stderr.join().unwrap_or_default().trim(),
+                    output_excerpt(&seen, false)
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 guard.kill_and_wait();
                 return Err(format!(
-                    "no prompt within {RUN_TIMEOUT:?}; output: {}",
-                    String::from_utf8_lossy(&seen).trim()
+                    "no prompt within {RUN_TIMEOUT:?}: {}",
+                    output_excerpt(&seen, true)
                 ));
             }
         }
@@ -442,6 +455,15 @@ fn run_to_prompt(cmd: Command) -> Result<Duration, String> {
     stdin
         .write_all(b"exit\n")
         .map_err(|e| format!("write exit: {e}"))?;
+    match wait_until(&mut guard, deadline)? {
+        Some(status) if status.success() => Ok(at_prompt),
+        Some(status) => Err(format!("exited with {status} after exit")),
+        None => Err(format!("did not exit within {RUN_TIMEOUT:?} after `exit`")),
+    }
+}
+
+/// Reaps the child by `deadline`, or kills it and returns `None`.
+fn wait_until(guard: &mut ChildGuard, deadline: Instant) -> Result<Option<ExitStatus>, String> {
     while Instant::now() < deadline {
         if let Some(status) = guard
             .inner_mut()
@@ -449,16 +471,31 @@ fn run_to_prompt(cmd: Command) -> Result<Duration, String> {
             .map_err(|e| format!("wait: {e}"))?
         {
             guard.mark_reaped();
-            return if status.success() {
-                Ok(at_prompt)
-            } else {
-                Err(format!("exited with {status} after exit"))
-            };
+            return Ok(Some(status));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     guard.kill_and_wait();
-    Err(format!("did not exit within {RUN_TIMEOUT:?} after `exit`"))
+    Ok(None)
+}
+
+/// 300 bytes of pty output for an error cell (the first ones, or the last with `tail`), with the
+/// host's name removed (a native prompt carries it).
+fn output_excerpt(seen: &[u8], tail: bool) -> String {
+    let part = if tail {
+        &seen[seen.len().saturating_sub(300)..]
+    } else {
+        &seen[..seen.len().min(300)]
+    };
+    let text = String::from_utf8_lossy(part).into_owned();
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    match host.trim() {
+        "" => text,
+        host => text.replace(host, "<host>"),
+    }
+    .trim()
+    .escape_debug()
+    .to_string()
 }
 
 fn shell_quote(s: &str) -> String {
@@ -506,6 +543,30 @@ fn make_busybox_root(busybox: &Path, root: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(root).map_err(fail)
 }
 
+/// A copy of `--ubuntu-rootfs`, with busybox added as `/usr/bin/busybox` when there is one.
+fn make_ubuntu_root(cfg: &WorkloadBenchConfig, root: &Path) -> Result<PathBuf, String> {
+    let src = match &cfg.ubuntu_rootfs {
+        Some(src) if src.is_dir() => src,
+        Some(src) => {
+            return Err(format!(
+                "{} not found (cargo xtask fixtures --ubuntu)",
+                src.display()
+            ));
+        }
+        None => return Err("no --ubuntu-rootfs".to_owned()),
+    };
+    if let Some(parent) = root.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    copy_tree(src, root)?;
+    if cfg.busybox.is_file() {
+        fs::copy(&cfg.busybox, root.join("usr/bin/busybox"))
+            .map_err(|e| format!("failed to add busybox to the Ubuntu root: {e}"))?;
+    }
+    Ok(root.to_path_buf())
+}
+
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     run_cmd_capture(
         {
@@ -548,18 +609,31 @@ mod tests {
     }
 
     #[test]
+    fn output_excerpt_hides_the_host_name() {
+        let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        let host = host.trim();
+        if host.is_empty() {
+            return;
+        }
+        let tail = output_excerpt(format!("root@{host}:/$ ").as_bytes(), true);
+        assert!(!tail.contains(host), "{tail}");
+        assert!(tail.contains("root@<host>"), "{tail}");
+    }
+
+    #[test]
     fn missing_inputs_give_empty_cells_with_reasons() {
         let tmp = TempDir::new().unwrap();
-        let busybox = tmp.0.join("busybox");
-        fs::write(&busybox, b"").unwrap();
         let cfg = WorkloadBenchConfig {
             iters: 1,
-            busybox,
+            busybox: tmp.0.join("no-busybox"),
             ubuntu_rootfs: Some(tmp.0.join("missing")),
             skip_runsc: true,
             ..WorkloadBenchConfig::default()
         };
         let report = run_workloads(&cfg).unwrap();
+        assert!(
+            matches!(&report.rows[1].cells[0], MetricCell::Empty { reason } if reason.contains("busybox not found"))
+        );
         let ubuntu = &report.rows[0].cells;
         assert!(
             matches!(&ubuntu[0], MetricCell::Empty { reason } if reason.contains("fixtures --ubuntu"))
