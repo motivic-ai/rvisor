@@ -140,6 +140,49 @@ pub enum SegmentOutcome {
     },
 }
 
+/// Loss-recovery counters of a shard, bumped only where recovery state changes.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecoveryStats {
+    /// Fast recoveries entered (SACK, RACK, three duplicate ACKs).
+    pub fast_recoveries: u64,
+    /// Retransmission timeouts that fired with data outstanding.
+    pub rtos: u64,
+    /// Recoveries undone as spurious (timestamps, D-SACK).
+    pub undos: u64,
+}
+
+impl core::ops::AddAssign for RecoveryStats {
+    fn add_assign(&mut self, o: Self) {
+        self.fast_recoveries += o.fast_recoveries;
+        self.rtos += o.rtos;
+        self.undos += o.undos;
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum LossEventKind {
+    FastRecovery,
+    Rto,
+    Exit,
+    Undo,
+}
+
+/// One recovery transition of a connection, kept while the shard's loss trace is on.
+#[derive(Copy, Clone, Debug)]
+pub struct LossEvent {
+    pub at_us: u64,
+    pub slot: u32,
+    pub kind: LossEventKind,
+    /// After the transition, in bytes.
+    pub cwnd: u32,
+    pub ssthresh: u32,
+    /// `snd_nxt - snd_una` and the SACKed bytes in it.
+    pub flight: u32,
+    pub sacked: u32,
+    /// Retransmissions of the connection so far.
+    pub retransmits: u32,
+}
+
 /// Auxiliary non-columnar per-connection state (queues & trackers; kept empty on idle sockets).
 #[derive(Clone, Debug, Default)]
 struct AuxConnState {
@@ -270,6 +313,8 @@ pub struct TcpShard {
     pub segments_invalid_in: u64,
     pub checksum_errors_in: u64,
     pub packets_processed: u64,
+    pub recovery: RecoveryStats,
+    loss_trace: Option<Vec<LossEvent>>,
 }
 
 impl TcpShard {
@@ -313,6 +358,8 @@ impl TcpShard {
             segments_invalid_in: 0,
             checksum_errors_in: 0,
             packets_processed: 0,
+            recovery: RecoveryStats::default(),
+            loss_trace: None,
         }
     }
 
@@ -1398,12 +1445,14 @@ impl TcpShard {
                     hot.ca_state = CaState::Open as u8;
                     // The "lost" segments were only late: reordering, as Linux learns it here.
                     warm.warm_flags |= WARM_FLAG_REORDERED;
+                    self.record_loss_event(idx, LossEventKind::Undo, &hot, now_us);
                 }
             }
 
             // D-SACK spurious recovery undo!
             if dsack_seen && self.aux[idx].prior_cc.valid {
                 congestion::undo_spurious_loss(&mut hot, &mut warm, &mut self.aux[idx].prior_cc);
+                self.record_loss_event(idx, LossEventKind::Undo, &hot, now_us);
             }
 
             // RFC 8985 RACK update.
@@ -1570,6 +1619,7 @@ impl TcpShard {
                         hot.dup_acks = 0;
                         hot.ca_state = CaState::Open as u8;
                         self.aux[idx].high_rxt = hot.snd_una;
+                        self.record_loss_event(idx, LossEventKind::Exit, &hot, now_us);
                     } else {
                         // Partial ACK during recovery: the next lost hole above HighRxt (RFC 6675
                         // NextSeg rule 1), else what RACK found lost. Then, after an RTO, the next
@@ -2947,6 +2997,7 @@ impl TcpShard {
                             new_eff_mss,
                             &mut self.aux[idx].prior_cc,
                         );
+                        self.record_loss_event(idx, LossEventKind::Rto, &hot, now_us);
 
                         // Retransmit starting from snd_una (data or FIN).
                         let avail_tx = self.tx_bufs[idx].len();
@@ -3397,6 +3448,43 @@ impl TcpShard {
             now_us,
             &mut self.aux[idx].prior_cc,
         );
+        self.record_loss_event(idx, LossEventKind::FastRecovery, hot, now_us);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_loss_event(&mut self, idx: usize, kind: LossEventKind, hot: &TcpHotRow, now_us: u64) {
+        match kind {
+            LossEventKind::FastRecovery => self.recovery.fast_recoveries += 1,
+            LossEventKind::Rto => self.recovery.rtos += 1,
+            LossEventKind::Undo => self.recovery.undos += 1,
+            LossEventKind::Exit => {}
+        }
+        if let Some(trace) = &mut self.loss_trace {
+            let aux = &self.aux[idx];
+            trace.push(LossEvent {
+                at_us: now_us,
+                slot: idx as u32,
+                kind,
+                cwnd: hot.cwnd,
+                ssthresh: hot.ssthresh,
+                flight: hot.snd_nxt.wrapping_sub(hot.snd_una),
+                sacked: aux.scoreboard.sacked_bytes(),
+                retransmits: aux.retransmits_total,
+            });
+        }
+    }
+
+    /// Starts (or stops and clears) recording every [`LossEvent`] of this shard.
+    pub fn set_loss_trace(&mut self, on: bool) {
+        self.loss_trace = on.then(Vec::new);
+    }
+
+    pub fn take_loss_trace(&mut self) -> Vec<LossEvent> {
+        self.loss_trace
+            .as_mut()
+            .map(core::mem::take)
+            .unwrap_or_default()
     }
 
     #[cold]
@@ -4630,6 +4718,8 @@ impl TcpShard {
             segments_invalid_in: 0,
             checksum_errors_in: 0,
             packets_processed: 0,
+            recovery: RecoveryStats::default(),
+            loss_trace: None,
         })
     }
 
