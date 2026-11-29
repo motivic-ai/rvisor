@@ -350,6 +350,36 @@ fn tty_busybox_shell_through_a_host_pty() {
     sh.expect(PROMPT);
     assert!(sh.run("echo $?", "\r").contains("130"), "{}", sh.all());
 
+    // A background job reading the terminal gets `SIGTTIN`; writing it with
+    // `TOSTOP` set, or changing its modes, gets `SIGTTOU`.
+    sh.run("cat &", "\r");
+    sh.run("stty tostop", "\r");
+    sh.run("echo bg-out &", "\r");
+    sh.run("stty -echoe &", "\r");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let jobs = sh.run("jobs", "\r");
+        if jobs.matches("Stopped").count() == 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background jobs not stopped: {}",
+            sh.all()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!sh.all().contains("\nbg-out\r"), "{}", sh.all());
+    sh.run("stty -tostop", "\r");
+    sh.run("kill -9 %1 %2 %3", "\r");
+    while sh.run("jobs", "\r").contains("Stopped") {
+        assert!(
+            Instant::now() < deadline + WAIT,
+            "jobs not killed: {}",
+            sh.all()
+        );
+    }
+
     sh.send(b"exit 7\r");
     let status = warden.wait_exit(WAIT);
     eprintln!("transcript: {:?}", sh.all());
