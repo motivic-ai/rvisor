@@ -1,0 +1,175 @@
+#![forbid(unsafe_code)]
+
+//! The `rvisor-image` binary, driven from outside.
+
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rvisor_blob::{BlobId, BlobStore, LocalDirStore, hex_decode_32, hex_encode};
+use rvisor_image::ImageReader;
+use sha2::{Digest, Sha256};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-image-cli-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
+        .args(args)
+        .output()
+        .expect("run rvisor-image")
+}
+
+fn key_values(out: &Output) -> HashMap<String, String> {
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|l| l.split_once('=').expect("key=value line"))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+fn blob_id(hex: &str) -> BlobId {
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    BlobId::from_bytes(bytes.try_into().expect("33 bytes"))
+}
+
+fn tree(root: &Path) {
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::write(root.join("bin/sh"), b"#!shell").unwrap();
+    fs::set_permissions(root.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("etc/os-release"), b"NAME=test\n").unwrap();
+    symlink("os-release", root.join("etc/link")).unwrap();
+}
+
+#[test]
+fn import_writes_an_image_and_a_spec_the_store_resolves() {
+    let tmp = TempDir::new("import");
+    tree(&tmp.path().join("root"));
+    let root = tmp.path().join("root");
+    let blobs = tmp.path().join("blobs");
+    let (root, blobs) = (root.to_str().unwrap(), blobs.to_str().unwrap());
+
+    let kv = key_values(&run(&[
+        "import",
+        root,
+        "--blob-dir",
+        blobs,
+        "--env",
+        "A=b",
+        "--",
+        "/bin/sh",
+        "-c",
+        "true",
+    ]));
+    let image_id = blob_id(&kv["image_id"]);
+    assert_eq!(hex_decode_32(&kv["image_digest"]).unwrap(), image_id.digest);
+    let spec_id = BlobId::new(image_id.tag, hex_decode_32(&kv["spec_digest"]).unwrap());
+
+    let store = LocalDirStore::open(blobs).unwrap();
+    let spec = store.get_cold_boot_spec(&spec_id).unwrap();
+    assert_eq!(spec.image, image_id);
+    assert_eq!(spec.argv, ["/bin/sh", "-c", "true"]);
+    assert_eq!(spec.env, ["A=b"]);
+    let reader = ImageReader::load(&store, &image_id).unwrap();
+    let ino = reader.resolve_path("/etc/os-release").unwrap().unwrap();
+    assert_eq!(reader.read_file(&store, ino).unwrap(), b"NAME=test\n");
+
+    let respec = key_values(&run(&["spec", &kv["image_id"], "--blob-dir", blobs]));
+    assert_eq!(respec["image_id"], kv["image_id"]);
+    assert_ne!(respec["spec_digest"], kv["spec_digest"]);
+    let spec_id = BlobId::new(image_id.tag, hex_decode_32(&respec["spec_digest"]).unwrap());
+    assert!(store.get_cold_boot_spec(&spec_id).unwrap().argv.is_empty());
+}
+
+#[test]
+fn ls_and_inspect_describe_the_image() {
+    let tmp = TempDir::new("ls");
+    tree(&tmp.path().join("root"));
+    let root = tmp.path().join("root");
+    let blobs = tmp.path().join("blobs");
+    let (root, blobs) = (root.to_str().unwrap(), blobs.to_str().unwrap());
+    let kv = key_values(&run(&["import", root, "--blob-dir", blobs]));
+
+    let out = run(&["ls", &kv["image_id"], "--blob-dir", blobs, "--hash"]);
+    assert!(out.status.success());
+    let listing = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = listing.lines().collect();
+    assert_eq!(lines.len(), 6, "{listing}");
+    assert!(lines[0].starts_with("040") && lines[0].ends_with(" /"));
+    let sha = |data: &[u8]| hex_encode(&Sha256::digest(data));
+    let has = |line: String| assert!(lines.contains(&line.as_str()), "{line}\n{listing}");
+    let meta = fs::metadata(root).unwrap();
+    let owner = format!("{} {}", meta.uid(), meta.gid());
+    has(format!("100755 {owner} 7 1 {} /bin/sh", sha(b"#!shell")));
+    has(format!(
+        "100644 {owner} 10 1 {} /etc/os-release",
+        sha(b"NAME=test\n")
+    ));
+    has(format!("120777 {owner} 10 1 - /etc/link -> os-release"));
+
+    let out = run(&["inspect", &kv["image_id"], "--blob-dir", blobs]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("inodes=6"), "{text}");
+    assert!(text.contains("cmd=[]"), "{text}");
+}
+
+#[test]
+fn bad_arguments_exit_2_and_a_missing_image_exits_1() {
+    let tmp = TempDir::new("bad");
+    let blobs = tmp.path().join("blobs");
+    let blobs = blobs.to_str().unwrap();
+    for args in [
+        &["frobnicate"][..],
+        &["pull", "ubuntu:24.04"],
+        &["import", "--blob-dir", blobs],
+        &["spec", "x", "--blob-dir", blobs, "--env", "NOEQUALS"],
+        &["spec", "x", "--blob-dir", blobs, "--bogus"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+    let absent = format!("81{}", "ab".repeat(32));
+    for args in [
+        &["spec", "nothex", "--blob-dir", blobs][..],
+        &["spec", &absent, "--blob-dir", blobs],
+        &["import", "/nonexistent/archive.tar", "--blob-dir", blobs],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
