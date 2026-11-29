@@ -787,7 +787,7 @@ impl IngressDirectory for ApiIngressDirectory {
             }) if code == "forbidden" => {
                 // Auth/RBAC rejection (e.g., wrong bearer token): fail closed without
                 // misclassifying as `CustomDomainUnverified` or polluting the negative cache.
-                Err(IngressResolveError::NotFound)
+                Err(IngressResolveError::Unavailable)
             }
             Err(ApiClientError::ApiError {
                 status,
@@ -800,7 +800,7 @@ impl IngressDirectory for ApiIngressDirectory {
             }
             Err(_) => {
                 // Fail closed on transient 5xx / transport errors without polluting negative cache.
-                Err(IngressResolveError::NotFound)
+                Err(IngressResolveError::Unavailable)
             }
         }
     }
@@ -3518,5 +3518,21 @@ mod tests {
         let later = now + Duration::from_secs(61);
         dir.store_negative_cache("fresh.example", IngressResolveError::NotFound, None, later);
         assert_eq!(dir.cache_len(), 1);
+    }
+
+    #[test]
+    fn unreachable_api_is_unavailable_not_unknown() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            dead,
+        )));
+        assert_eq!(
+            dir.resolve_hostname("web.example").err(),
+            Some(IngressResolveError::Unavailable)
+        );
+        assert_eq!(dir.cache_len(), 0, "a transient failure is not cached");
     }
 }

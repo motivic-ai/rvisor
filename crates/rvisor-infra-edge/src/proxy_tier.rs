@@ -331,6 +331,8 @@ pub enum IngressResolveError {
     ReservedPlatformDomain,
     CustomDomainUnverified,
     CustomDomainRevoked,
+    /// No answer for now (the lookup failed or timed out, or was refused over budget); retry.
+    Unavailable,
 }
 
 /// Specification used to register a service in [`InMemoryIngressDirectory`].

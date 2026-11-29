@@ -3,11 +3,12 @@
 //! `ServiceAuthFeed` + `ServiceRouter` against a scripted stand-in for
 //! `GET /v1/internal/ingress/service-auth` (issue 278): revocation within the poll cadence,
 //! any non-200 denies, a snapshot older than `max_age_ms` denies, and refused requests never
-//! reach scale-from-zero. Also: the feed's poll floor, the router's pre-lookup host validation,
-//! and service tokens stripped before the replica. The same flow against the real
+//! reach scale-from-zero. Also: the feed's poll floor, the router's pre-lookup host validation
+//! and host-lookup budget, and service tokens stripped before the replica. The same flow against the real
 //! `rvisor-infra-api` binary is in `live_api_service_auth.rs`.
 
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,7 @@ use rvisor_infra_edge::api_client::{
     ApiClientConfig, MIN_SERVICE_AUTH_POLL, ServiceAuthFeed, ServiceAuthFeedConfig,
 };
 use rvisor_infra_edge::proxy_tier::{
-    BalancingPolicy, IngressDirectory, IngressResolveError, ReplicaWakeup, ResolvedService,
+    BalancingPolicy, ExposureMode, IngressDirectory, IngressResolveError, ReplicaWakeup, ResolvedService,
     ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool, WakeupError,
 };
 use rvisor_infra_edge::service_router::{
@@ -164,6 +165,14 @@ fn get(router: SocketAddr, path: &str, authorization: Option<&str>) -> u16 {
 }
 
 fn get_host(router: SocketAddr, host: &str, path: &str, authorization: Option<&str>) -> u16 {
+    let head = head_host(router, host, path, authorization);
+    head.split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or_else(|| panic!("bad response: {head}"))
+}
+
+fn head_host(router: SocketAddr, host: &str, path: &str, authorization: Option<&str>) -> String {
     let mut s = TcpStream::connect_timeout(&router, Duration::from_secs(2)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
@@ -174,11 +183,7 @@ fn get_host(router: SocketAddr, host: &str, path: &str, authorization: Option<&s
     s.write_all(req.as_bytes()).unwrap();
     let mut raw = Vec::new();
     let _ = s.read_to_end(&mut raw);
-    let head = String::from_utf8_lossy(&raw);
-    head.split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or_else(|| panic!("bad response: {head}"))
+    String::from_utf8_lossy(&raw).into_owned()
 }
 
 /// Time until `pred` holds, polling every 5 ms, or panic after `limit`.
@@ -485,11 +490,13 @@ fn service_tokens_are_stripped_before_the_replica() {
     );
 }
 
-/// Never caches by itself unless `cache` is set; counts lookups, each taking `delay`.
+/// Knows no host. Counts lookups, each taking `delay`; caches the answer only if `cache` is
+/// set; a lookup fails as `Unavailable` (not cached) if `fail` is set.
 struct SlowDirectory {
     lookups: AtomicUsize,
     delay: Duration,
     cache: bool,
+    fail: bool,
     cached: Mutex<std::collections::HashSet<String>>,
 }
 
@@ -499,6 +506,17 @@ impl SlowDirectory {
             lookups: AtomicUsize::new(0),
             delay,
             cache,
+            fail: false,
+            cached: Mutex::new(Default::default()),
+        })
+    }
+
+    fn failing(delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            lookups: AtomicUsize::new(0),
+            delay,
+            cache: false,
+            fail: true,
             cached: Mutex::new(Default::default()),
         })
     }
@@ -508,6 +526,9 @@ impl IngressDirectory for SlowDirectory {
     fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
         self.lookups.fetch_add(1, Ordering::AcqRel);
         thread::sleep(self.delay);
+        if self.fail {
+            return Err(IngressResolveError::Unavailable);
+        }
         if self.cache {
             self.cached.lock().unwrap().insert(hostname.to_owned());
         }
@@ -530,8 +551,70 @@ impl IngressDirectory for SlowDirectory {
     }
 }
 
-fn router_with_hosts(dir: Arc<SlowDirectory>, per_sec: u32) -> ServiceRouter {
-    let hosts: Arc<dyn IngressDirectory> = dir;
+const REAL_HOST: &str = "web.svc.rvisor.local";
+
+/// Like `ApiIngressDirectory`: while `real_ok`, `REAL_HOST` is this service's for
+/// `positive_ttl` per lookup; any other host is unknown for 2 s. Expired entries are not served.
+struct TtlDirectory {
+    real_lookups: AtomicUsize,
+    real_ok: AtomicBool,
+    positive_ttl: Duration,
+    cache: Mutex<HashMap<String, (bool, Instant)>>,
+    pool: Arc<ServicePool>,
+}
+
+impl TtlDirectory {
+    fn answer(&self, ok: bool) -> Result<ResolvedService, IngressResolveError> {
+        if !ok {
+            return Err(IngressResolveError::NotFound);
+        }
+        Ok(ResolvedService {
+            service_id: SERVICE.into(),
+            tenant_id: TENANT,
+            network_id: 1,
+            exposure: ExposureMode::SharedProxy,
+            matched_hostname: REAL_HOST.into(),
+            is_custom_domain: false,
+            cert_id: None,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+}
+
+impl IngressDirectory for TtlDirectory {
+    fn resolve_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        let real = hostname == REAL_HOST;
+        if real {
+            self.real_lookups.fetch_add(1, Ordering::AcqRel);
+        }
+        let ok = real && self.real_ok.load(Ordering::Acquire);
+        let ttl = if ok {
+            self.positive_ttl
+        } else {
+            Duration::from_secs(2)
+        };
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(hostname.to_owned(), (ok, Instant::now() + ttl));
+        self.answer(ok)
+    }
+
+    fn get_service_pool(&self, _service_id: &str) -> Option<Arc<ServicePool>> {
+        Some(Arc::clone(&self.pool))
+    }
+
+    fn resolve_hostname_cached(
+        &self,
+        hostname: &str,
+    ) -> Option<Result<ResolvedService, IngressResolveError>> {
+        let (ok, expires) = *self.cache.lock().unwrap().get(hostname)?;
+        (Instant::now() < expires).then(|| self.answer(ok))
+    }
+}
+
+/// A router that denies every request past the host check (`401`).
+fn router_with_hosts(hosts: Arc<dyn IngressDirectory>, per_sec: u32) -> io::Result<ServiceRouter> {
     let pool = Arc::new(ServicePool::new(
         SERVICE.into(),
         TENANT,
@@ -543,19 +626,19 @@ fn router_with_hosts(dir: Arc<SlowDirectory>, per_sec: u32) -> ServiceRouter {
         ServiceRouterConfig {
             service_id: SERVICE.into(),
             tenant_id: TENANT,
+            auth: ServiceAuthConfig::BearerTokens(Vec::new()),
             host_lookups_per_sec: per_sec,
             ..ServiceRouterConfig::default()
         }
         .with_service_hosts(hosts),
         pool,
     )
-    .expect("start router")
 }
 
 #[test]
 fn concurrent_misses_for_one_host_share_one_lookup() {
     let dir = SlowDirectory::new(Duration::from_millis(200), true);
-    let router = router_with_hosts(Arc::clone(&dir), 1000);
+    let router = router_with_hosts(dir.clone(), 1000).expect("start router");
     let at = router.local_addr();
     let clients: Vec<_> = (0..8)
         .map(|_| thread::spawn(move || get_host(at, "same.example", "/", None)))
@@ -567,16 +650,44 @@ fn concurrent_misses_for_one_host_share_one_lookup() {
 }
 
 #[test]
+fn concurrent_misses_share_a_failed_lookup() {
+    let lookup = Duration::from_millis(500);
+    let dir = SlowDirectory::failing(lookup);
+    let router = router_with_hosts(dir.clone(), 1000).expect("start router");
+    let at = router.local_addr();
+    let start = Instant::now();
+    let clients: Vec<_> = (0..8)
+        .map(|_| {
+            thread::spawn(move || (get_host(at, "same.example", "/", None), start.elapsed()))
+        })
+        .collect();
+    // Waiters that lined up behind each other would take up to 8 lookups.
+    for c in clients {
+        let (code, took) = c.join().unwrap();
+        assert_eq!(code, 503);
+        assert!(took < 4 * lookup, "answered after {took:?}");
+    }
+    println!(
+        "{} lookups for 8 concurrent requests",
+        dir.lookups.load(Ordering::Acquire)
+    );
+}
+
+#[test]
 fn uncached_host_lookups_are_rate_limited_before_auth() {
     let dir = SlowDirectory::new(Duration::ZERO, false);
     let per_sec = 20;
-    let router = router_with_hosts(Arc::clone(&dir), per_sec);
+    let router = router_with_hosts(dir.clone(), per_sec).expect("start router");
     let at = router.local_addr();
     let window = Duration::from_millis(500);
     let start = Instant::now();
-    let mut sent = 0usize;
+    let (mut sent, mut refused) = (0usize, 0usize);
     while start.elapsed() < window {
-        assert_eq!(get_host(at, &format!("h{sent}.example"), "/", None), 404);
+        match get_host(at, &format!("h{sent}.example"), "/", None) {
+            404 => {}
+            503 => refused += 1,
+            other => panic!("uncached host got {other}"),
+        }
         sent += 1;
     }
     let elapsed = start.elapsed().as_secs_f64();
@@ -586,4 +697,101 @@ fn uncached_host_lookups_are_rate_limited_before_auth() {
     println!("{lookups} lookups for {sent} distinct uncached hosts in {elapsed:.3} s");
     assert!(lookups <= ceiling, "{lookups} lookups: more than {ceiling}");
     assert!(sent > 2 * lookups, "the limit must have refused most hosts");
+    assert_eq!(refused, sent - lookups, "a refusal is a 503, not a 404");
+}
+
+#[test]
+fn a_zero_host_lookup_budget_is_refused_at_start() {
+    let err = router_with_hosts(SlowDirectory::new(Duration::ZERO, false), 0)
+        .err()
+        .expect("host_lookups_per_sec 0 must not start");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn junk_host_flood_does_not_starve_this_services_hosts() {
+    let ttl = Duration::from_millis(250);
+    let dir = Arc::new(TtlDirectory {
+        real_lookups: AtomicUsize::new(0),
+        real_ok: AtomicBool::new(true),
+        positive_ttl: ttl,
+        cache: Mutex::new(HashMap::new()),
+        pool: Arc::new(ServicePool::new(
+            SERVICE.into(),
+            TENANT,
+            1,
+            BalancingPolicy::LeastInFlight,
+            false,
+        )),
+    });
+    let router = router_with_hosts(dir.clone(), 20).expect("start router");
+    let at = router.local_addr();
+    assert_eq!(get(at, "/", None), 401, "the real host passes the host check");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let attackers: Vec<_> = (0..4)
+        .map(|t| {
+            let (stop, refused) = (Arc::clone(&stop), Arc::clone(&refused));
+            thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    match get_host(at, &format!("j{t}-{i}.example"), "/", None) {
+                        404 => {}
+                        503 => {
+                            refused.fetch_add(1, Ordering::AcqRel);
+                        }
+                        other => panic!("junk host got {other}"),
+                    }
+                    i += 1;
+                }
+            })
+        })
+        .collect();
+    let flood = || {
+        until(Duration::from_secs(30), "the flood exhausts the budget", || {
+            refused.load(Ordering::Acquire) > 0
+        });
+
+        // The real host's entry expires every `ttl`: each refresh happens during the flood.
+        let before = dir.real_lookups.load(Ordering::Acquire);
+        let start = Instant::now();
+        let mut sent = 0;
+        while dir.real_lookups.load(Ordering::Acquire) < before + 4 {
+            assert!(start.elapsed() < Duration::from_secs(30), "no refresh");
+            assert_eq!(get(at, "/", None), 401, "real host, request {sent}");
+            sent += 1;
+            thread::sleep(Duration::from_millis(20));
+        }
+        println!("{sent} requests to the real host, 4 refreshes, all past the host check");
+
+        let head = (0..1000)
+            .map(|i| head_host(at, &format!("probe{i}.example"), "/", None))
+            .find(|h| h.starts_with("HTTP/1.1 503"))
+            .expect("a refusal over budget");
+        assert!(
+            head.to_ascii_lowercase().contains("\r\nretry-after: 1\r\n"),
+            "{head}"
+        );
+
+        // Known hosts keep no stale entry: removed from the API, the host is refused once its
+        // positive entry expires.
+        dir.real_ok.store(false, Ordering::Release);
+        let took = until(8 * ttl, "removed host refused", || {
+            get(at, "/", None) == 404
+        });
+        println!("removed host refused after {took:?} (positive TTL {ttl:?})");
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(flood));
+    stop.store(true, Ordering::Release);
+    for a in attackers {
+        a.join().unwrap();
+    }
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e);
+    }
+    println!(
+        "{} junk requests refused over budget",
+        refused.load(Ordering::Acquire)
+    );
 }

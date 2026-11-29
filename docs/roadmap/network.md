@@ -91,9 +91,10 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **Size:** small (remaining).
 
 6. **Wire `ServiceRouter` + `ApiIngressDirectory` end-to-end into `rvisor-infra-api`, `rvisor-infra-autoscaler`, and local stack (`@app.server(...)`).**
-   - **Part 1 landed (branch `net-service-auth-feed`, issue `#278`; needs PR `#271` on `main`):** the router consumes the API instead of keeping copies.
+   - **Part 1 landed (PR `#349`, issue `#278`, on PR `#271`):** the router consumes the API instead of keeping copies.
      - Auth: `ServiceAuthConfig::HashedTokens`, fed live by `api_client::ServiceAuthFeed` polling `GET /v1/internal/ingress/service-auth` every 1 s (capped at `max_age_ms / 2`). It checks `rvst_<id>.<secret>` from `Authorization: Bearer` only, as `SHA-256("rvisor-service-token-v1\0" || salt || token)` with a constant-time compare. It denies everything once the snapshot is older than `max_age_ms` from fetch start, and on any non-200 or foreign snapshot. `auth_required` comes from the API; `DEFAULT_SERVICE_AUTH_REQUIRED` now governs only a router started without the API (the CLI now fails closed and needs `--public` to be open).
      - Hosts: `ServiceRouterConfig::service_hosts: Arc<dyn IngressDirectory>`, `ApiIngressDirectory` in production, so SNI and `Host` follow `/v1/ingress/lookup` (verified / `403 domain_not_verified` / `403 domain_revoked` / not found) within the directory's cache TTL. `ServiceDomainRegistry` and its TXT proof and tombstones are removed; `service_domains` keeps URL generation only.
+     - Host-lookup budget (before auth): an uncached host costs a lookup only within `host_lookups_per_sec` (default 50/s, 0 refused); hosts that last resolved to this service (at most 64) refresh from a second budget of the same size, so a flood of junk hosts cannot take them offline; concurrent misses share one lookup and its result, waiting at most 1 s. Over budget or with the API down the answer is `503` + `Retry-After: 1` (no certificate over TLS), not `404`.
      - `RemoteSignScheme::EcdsaP384Sha384`. Hashed check: 182–188 ns per request (`crates/rvisor-infra-edge/BENCHMARKS.md` section 13).
      - Proof: `cargo test -p rvisor-infra-edge --test service_auth_feed`, `--test live_api_service_auth` (real API binary), `--test service_router_e2e`.
    - **Known gap:** an already-upgraded WebSocket (or any open tunnel) outlives a token revocation; it is bounded by the connection's lifetime, since the check runs per request.
@@ -101,7 +102,7 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **Goal:** Run a real `@app.server(...)` service pool end-to-end through `rvisor-infra-api` (with configured `ingress_remote_signer`), `rvisor-infra-edge service-router`, `ServiceAutoscalerSignals`, and `rvisor-infra-autoscaler`.
    - **Touches:** `crates/rvisor-infra-edge/src/service_router.rs`, `crates/rvisor-infra-edge/src/api_client.rs`, `crates/rvisor-infra-edge/src/lib.rs` (CLI: `--api ADDR --api-token TOK` feeds auth; TLS and `--service-domain` still to add), plus `control` (pool record, issues `#212`, `#216`) and `devex` (local stack + Python `@app.server`, issue `#210`).
    - **Done when:** A live cross-process E2E test starts `rvisor-infra-api` + `rvisor-infra-edge service-router` + replicas and passes TLS 1.3 remote-signed HTTPS requests on both the generated `*.<service_domain>` URL and a verified custom domain, plus scale-from-zero hold and bearer auth enforcement. Auth and host enforcement against the real API are done (cleartext); TLS through the API signer and real replicas are not.
-   - **Depends on:** PR `#271` (control), the scoped router credential (issue `#278`).
+   - **Depends on:** PR `#271` (control, merged), the scoped router credential (issue `#278`).
    - **Size:** medium.
 
 7. **Run multi-host real-network benchmarks & 3-node Raft failover on rented Linux VMs (Issue `#229`).**
