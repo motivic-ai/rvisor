@@ -324,6 +324,8 @@ pub struct SwitchStats {
     pub lease_fenced_drops: u64,
     pub rate_limited_drops: u64,
     pub crypto_auth_drops: u64,
+    /// Tunnel socket receive errors other than would-block.
+    pub tunnel_recv_errors: u64,
     pub moved_control_sent: u64,
     pub moved_control_received: u64,
     pub move_out_drained_frames: u64,
@@ -1634,7 +1636,10 @@ impl Switch {
                     drained = true;
                     break;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    self.state.lock().unwrap().stats.tunnel_recv_errors += 1;
+                    break;
+                }
             };
             received += 1;
             self.process_tunnel_datagram(&buf[..len], peer_addr, now, &mut gro_touched);

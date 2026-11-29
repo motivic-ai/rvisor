@@ -5,7 +5,9 @@
 //! while every port and the tunnel have a wake fd).
 
 use std::net::{Ipv6Addr, SocketAddr};
+use std::os::fd::RawFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,8 +16,8 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
     EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
     LocationEntry, ManualClock, MockUpstreamResolver, NicFrame, NicPort, RateLimits,
-    SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, UdpTunnelTransport,
-    WardenShmNicHandle, build_ipv6_udp_packet,
+    SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, TunnelError, TunnelTransport,
+    UdpTunnelTransport, WardenShmNicHandle, build_ipv6_udp_packet,
 };
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,10 +40,14 @@ impl Cluster {
 
     fn switch_with(&self, cfg: SwitchConfig) -> Arc<Switch> {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        self.switch_on(cfg, Arc::new(UdpTunnelTransport::bind(addr).expect("bind")))
+    }
+
+    fn switch_on(&self, cfg: SwitchConfig, transport: Arc<dyn TunnelTransport>) -> Arc<Switch> {
         Arc::new(
             Switch::new(
                 cfg,
-                Arc::new(UdpTunnelTransport::bind(addr).expect("bind")),
+                transport,
                 Arc::clone(&self.locations) as _,
                 Arc::new(InMemoryAliasDirectory::new()),
                 Arc::new(MockUpstreamResolver::new()),
@@ -393,4 +399,65 @@ fn polled_port_full_batch_is_drained_without_waiting() {
         elapsed < Duration::from_millis(100),
         "polled port drained one batch per interval: {elapsed:?}"
     );
+}
+
+/// UDP transport whose next receive fails once after [`FlakyTransport::fail_next`].
+struct FlakyTransport {
+    inner: UdpTunnelTransport,
+    fail: AtomicBool,
+}
+
+impl FlakyTransport {
+    fn fail_next(&self) {
+        self.fail.store(true, Ordering::Release);
+    }
+}
+
+impl TunnelTransport for FlakyTransport {
+    fn local_addr(&self) -> SocketAddr {
+        self.inner.local_addr()
+    }
+
+    fn send_to(&self, dst: SocketAddr, datagram: &[u8]) -> Result<usize, TunnelError> {
+        self.inner.send_to(dst, datagram)
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> Result<Option<(usize, SocketAddr)>, TunnelError> {
+        if self.fail.swap(false, Ordering::AcqRel) {
+            return Err(TunnelError::Io(std::io::Error::other("injected")));
+        }
+        self.inner.try_recv_from(buf)
+    }
+
+    fn recv_fd(&self) -> Option<RawFd> {
+        self.inner.recv_fd()
+    }
+}
+
+#[test]
+fn tunnel_recv_error_is_counted_and_does_not_stall_the_socket() {
+    let c = Cluster::new();
+    let sw1 = c.switch(1);
+    let flaky = Arc::new(FlakyTransport {
+        inner: UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind"),
+        fail: AtomicBool::new(false),
+    });
+    let sw2 = c.switch_on(
+        SwitchConfig::new(2, 1, [0x5A; 32], [0xC3; 32]),
+        Arc::clone(&flaky) as _,
+    );
+    let (port_a, mut a) = shm_pair();
+    let (port_b, mut b) = shm_pair();
+    let ip_a = c.register(&sw1, JobId::new(11, 1), port_a);
+    let ip_b = c.register(&sw2, JobId::new(11, 2), port_b);
+    let _r1 = Running::start(&sw1);
+    let _r2 = Running::start(&sw2);
+    assert!(settle(&sw1) && settle(&sw2), "loops never went idle");
+
+    // The datagram's edge wakes switch 2, whose first receive then fails; it must retry rather
+    // than wait for another datagram.
+    flaky.fail_next();
+    a.tx_send(&ping(ip_a, ip_b, 5)).expect("tx_send");
+    assert_eq!(ping_index(&recv(&mut b)), 5);
+    assert_eq!(sw2.stats().tunnel_recv_errors, 1);
 }

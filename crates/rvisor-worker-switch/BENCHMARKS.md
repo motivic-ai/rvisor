@@ -327,8 +327,9 @@ Run 2:
   likely much higher than bare metal, which inflates every hop this change removes.
 - A quiet host: other agents were compiling throughout (load figures above).
 - Cross-process warden/switch (`SCM_RIGHTS`); both pumps and the switch run in one process.
-- A production switch loop: `Switch` has no blocking wait yet (`run_until` sleeps, the bench loop
-  spins), so the switch hop here is a spinning thread.
+- The production switch loop: when this was measured `Switch` had no blocking wait (`run_until`
+  slept 1 ms, the bench loop spins), so the switch hop here is a spinning thread. `Switch::run`
+  (PR `#342`, `## Switch Loop` below) now blocks in epoll.
 
 ### Raw Output
 
@@ -576,21 +577,22 @@ like moments when the host kept the endpoint vCPUs awake, and they do not change
   `0%` with any spin, since spinning only follows traffic. `idle_spin` stays a knob, off by default
   as in the warden pump (`WardenNicPumpConfig::rx_spin`, PR `#310`). Turning it on is a
   latency/CPU policy call.
-- **One switch thread saturates at `~5-11 Gbps` (median per row) of 1,500 B frames on this host**:
-  - During bulk the switch thread runs at `~97-98%` of a core in run 2 (median per row; run 1 at
-    load `~12-20` shows `71-98%`).
-  - 8 sender/receiver pairs did not raise the aggregate over 1 pair in either run.
-  - The guest path peaks at `~2.4 Gbps` at Layer 2 (`guest_tcp_3col`), well below it, so per-core
-    shards can wait until a workload gets near it.
-  - The switch's own per-frame work (decode, copies, policy) bounds this, not the loop, since
-    every loop row saturates at the same rate.
+- **In run 2 one switch thread was busy near a full core at `~10 Gbps` of 1,500 B frames**:
+  - Every row ran at `97.2-98.5%` of a core (median) during bulk and delivered `9.4-11.0 Gbps`
+    with 1 pair and `6.9-10.3 Gbps` with 8 pairs. 8 pairs did not raise the aggregate.
+  - Run 1, at load `~12-20`, delivered `5.1-6.9 Gbps` at `71-98%` of a core. That is the host
+    varying, not a second ceiling, so it decides nothing about the rate.
+  - Every loop row lands at the same rate, so the switch's per-frame work (decode, copies,
+    policy) is what fills the core, not the loop.
+  - The guest path peaks at `~2.4 Gbps` at Layer 2 (`guest_tcp_3col`), well below this, so
+    per-core shards can wait until a workload gets near it.
 
 ### Not measured here
 
 - No arm64 run and no bare-metal run. The per-wakeup cost (`~30-35 us` of switch CPU per wakeup
   here) is this nested-virtualised host's and will differ on bare metal.
 - The endpoints are bare ring handles, not `WardenShmNicPump` + `NetStack`. The guest-level
-  effect is in `crates/rvisor-infra-edge/BENCHMARKS.md` (section 10).
+  effect is in `crates/rvisor-infra-edge/BENCHMARKS.md` (section 11).
 
 ### Raw Output
 

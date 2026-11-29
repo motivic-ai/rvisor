@@ -2345,10 +2345,10 @@ Roadmap step 7. One bench with two roles, so the same code runs on one host over
 ### What it measures
 
 - **Switch role (worker host):**
-  - A real `Switch` on the production `UdpTunnelTransport` (4 MiB `SO_RCVBUF`/`SO_SNDBUF`, HMAC intra-region key), busy-polled with `run_until(.., Duration::ZERO)`.
+  - A real `Switch` on the production `UdpTunnelTransport` (4 MiB `SO_RCVBUF`/`SO_SNDBUF`, HMAC intra-region key), busy-polled with `run_until(.., Duration::ZERO)` when recorded (since PR `#342`: the same busy `poll_once()` loop written out in the bench).
   - One registered sandbox. Its guest is a spinning thread on the `WardenShmNicHandle` that echoes every frame with addresses and ports swapped, or blasts on command.
   - A native UDP echo socket and a native TCP echo listener on the same address. Both spin on nonblocking sockets while traffic flows and sleep 1 ms only after 10 ms with none. So on the switch host every column busy-polls during its phase, and none pays a wake-up there.
-  - Production's switch CLI idles differently (`run_until(&stop, Duration::from_millis(1))`). The tunnel column is therefore a best case against production idle behaviour, not production's latency.
+  - Production's switch CLI idled differently when recorded (`run_until(&stop, Duration::from_millis(1))`; since PR `#342` it blocks in epoll in `Switch::run`, section 11). The tunnel column is therefore a best case against production idle behaviour, not production's latency.
 - **Edge role (edge host, drives the run):**
   - A real `EdgeUdpNode` (4 MiB buffers; blocking-`recv` reactor threads, as in production).
   - The internet peer: a blocking UDP socket on the edge host's own address that sends raw IPv4 packets to the edge's internet socket, as in `m6_e2e_bench`.
@@ -2606,7 +2606,7 @@ role=switch done
 ```
 
 
-## 10. Switch Event Loop: Spinning Bench Pump vs Production `Switch::run` (Before vs After, ABBA)
+## 11. Switch Event Loop: Spinning Bench Pump vs Production `Switch::run` (Before vs After, ABBA)
 
 Until this change `guest_tcp_3col` drove the switch with its own pump: `poll_once` in a loop that
 spins 4,000 times, yields 200 times, then sleeps 50 us. The production CLI instead slept 1 ms
