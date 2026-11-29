@@ -141,6 +141,8 @@ pub(super) struct Gateway {
     /// A sandbox's NIC was full at the last flush: when to offer its frames again.
     nic_full_retry: Option<Duration>,
     scratch: Vec<u8>,
+    /// Frames from sandboxes for their stacks, fed in one batch per sandbox and pass.
+    rx_batch: Vec<(JobId, NicFrame)>,
 }
 
 impl Gateway {
@@ -174,6 +176,7 @@ impl Gateway {
             next_sweep: None,
             nic_full_retry: None,
             scratch: vec![0u8; CHUNK],
+            rx_batch: Vec::new(),
         }
     }
 
@@ -253,9 +256,13 @@ impl Gateway {
         for msg in msgs {
             match msg {
                 Msg::Frame(job, frame) => self.on_frame(job, frame, now),
-                Msg::Removed(job) => self.remove_sandbox(job),
+                Msg::Removed(job) => {
+                    self.feed_stacks();
+                    self.remove_sandbox(job);
+                }
             }
         }
+        self.feed_stacks();
     }
 
     fn on_frame(&mut self, job: JobId, frame: NicFrame, now: Instant) {
@@ -297,7 +304,7 @@ impl Gateway {
                         Some(_) => {}
                     }
                 }
-                self.feed_stack(job, &frame);
+                self.rx_batch.push((job, frame));
             }
             TransportMeta::Udp {
                 src_port,
@@ -358,16 +365,32 @@ impl Gateway {
         }
     }
 
-    fn feed_stack(&mut self, job: JobId, frame: &NicFrame) {
+    /// Hand the frames batched since the last call to their sandboxes' stacks, one batch each.
+    fn feed_stacks(&mut self) {
+        let mut batch = std::mem::take(&mut self.rx_batch);
+        batch.sort_by_key(|(job, _)| (job.shard, job.sequence));
         let now_us = self.now_us();
-        let mut flags = NIC_FLAG_RX_CSUM;
-        if frame.header.flags.is_gso() || frame.header.gso_mss > 0 {
-            flags |= NIC_FLAG_GSO;
+        for group in batch.chunk_by(|a, b| a.0 == b.0) {
+            let job = group[0].0;
+            let frames: Vec<(NicFrameMeta, &[u8])> = group
+                .iter()
+                .map(|(_, frame)| {
+                    let mut flags = NIC_FLAG_RX_CSUM;
+                    if frame.header.flags.is_gso() || frame.header.gso_mss > 0 {
+                        flags |= NIC_FLAG_GSO;
+                    }
+                    let len = frame.payload.len() as u32;
+                    (
+                        NicFrameMeta::new(flags, frame.header.gso_mss, len),
+                        &frame.payload[..],
+                    )
+                })
+                .collect();
+            let (_, actions) = self.sandbox(job).stack.process_rx_batch(&frames, now_us);
+            self.after_stack(job, actions);
         }
-        let meta = NicFrameMeta::new(flags, frame.header.gso_mss, frame.payload.len() as u32);
-        let sb = self.sandbox(job);
-        let (_, actions) = sb.stack.process_rx_batch(&[(meta, &frame.payload)], now_us);
-        self.after_stack(job, actions);
+        batch.clear();
+        self.rx_batch = batch;
     }
 
     /// Queue the flows `actions` woke and mark the stack as having output.
