@@ -1,0 +1,545 @@
+//! Linux [`Host`] implementation backed by `memfd_create`, `mmap`, and `/proc/self/pagemap`.
+//!
+//! Compiles and runs natively on both `aarch64` and `x86_64` Linux with zero
+//! external crate dependencies.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::io::IntoRawFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, RwLock};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::mm::{MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
+use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, CLOCK_REALTIME};
+use rvisor_kernel_core::{BackingId, Host, HostError, HostRegion, RegionId};
+
+use crate::sys;
+
+use super::{BackingEntry, BackingRegistry, ConsoleSink, OwnedFd, RegionKind, clear_bitmap_range};
+
+const GUEST_PAGE_SIZE: usize = 4096;
+
+// Linux `/proc/self/pagemap` 64-bit entry flags (`Documentation/admin-guide/mm/pagemap.rst`).
+const PM_FILE_OR_SHMEM: u64 = 1u64 << 61;
+const PM_SWAPPED: u64 = 1u64 << 62;
+const PM_PRESENT: u64 = 1u64 << 63;
+
+/// Number of pagemap entries read per `pread64` batch (1024 entries = 8 KiB = 4 MiB on 4K pages).
+const PAGEMAP_BATCH_ENTRIES: usize = 1024;
+
+struct OwnedRegion {
+    base: usize,
+    len: usize,
+    kind: RegionKind,
+    /// Keeps the backing file descriptor open for the lifetime of this region.
+    _fd: Arc<OwnedFd>,
+}
+
+struct ReadonlySource {
+    fd: Arc<OwnedFd>,
+    _len: usize,
+}
+
+/// Linux implementation of [`rvisor_kernel_core::Host`].
+///
+/// - [`Host::alloc_region`] creates a zero-initialized `memfd` (`MFD_CLOEXEC`),
+///   sizes it with `ftruncate`, maps it `MAP_SHARED | PROT_READ | PROT_WRITE`,
+///   and registers it under `BackingId(region.id.0)` in [`BackingRegistry`].
+/// - [`LinuxHost::register_readonly_file`] / [`LinuxHost::register_readonly_path`]
+///   registers read-only file descriptors so [`Host::map_readonly_private`] maps
+///   them copy-on-write (`MAP_PRIVATE`) without modifying the underlying file.
+/// - [`Host::dirty_pages`] queries `/proc/self/pagemap` in batched `pread64` calls.
+pub struct LinuxHost {
+    registry: Arc<BackingRegistry>,
+    page_size: usize,
+    regions: RwLock<HashMap<RegionId, OwnedRegion>>,
+    sources: RwLock<HashMap<u64, ReadonlySource>>,
+    pagemap_fd: AtomicI32,
+    console_sink: RwLock<Option<ConsoleSink>>,
+}
+
+impl Default for LinuxHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxHost {
+    /// Create a new [`LinuxHost`] wired to the global [`BackingRegistry`].
+    pub fn new() -> Self {
+        Self::with_registry(BackingRegistry::global())
+    }
+
+    /// Create a new [`LinuxHost`] using a specific [`BackingRegistry`].
+    pub fn with_registry(registry: Arc<BackingRegistry>) -> Self {
+        Self {
+            registry,
+            page_size: sys::host_page_size(),
+            regions: RwLock::new(HashMap::new()),
+            sources: RwLock::new(HashMap::new()),
+            pagemap_fd: AtomicI32::new(-1),
+            console_sink: RwLock::new(None),
+        }
+    }
+
+    /// Configure a custom console output sink (defaults to `stderr`, fd 2).
+    pub fn with_console_sink(self, sink: ConsoleSink) -> Self {
+        *self.console_sink.write().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+        self
+    }
+
+    /// Replace the console output sink dynamically.
+    pub fn set_console_sink(&self, sink: Option<ConsoleSink>) {
+        *self.console_sink.write().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    /// Return the [`BackingRegistry`] associated with this host.
+    pub fn registry(&self) -> Arc<BackingRegistry> {
+        Arc::clone(&self.registry)
+    }
+
+    /// Register a read-only [`File`] descriptor for use with [`Host::map_readonly_private`]
+    /// and read-only/private `Platform::map` backings (`BackingId(source_id)`).
+    pub fn register_readonly_file(&self, file: File) -> Result<u64, HostError> {
+        let meta = file.metadata().map_err(io_err_to_host)?;
+        let file_len = usize::try_from(meta.len()).map_err(|_| HostError::InvalidArgument)?;
+        let raw_fd = file.into_raw_fd();
+        let owned_fd = Arc::new(OwnedFd::new(raw_fd));
+        let source_id = BackingRegistry::next_id();
+
+        self.registry.register_owned(
+            BackingId(source_id),
+            BackingEntry {
+                fd: raw_fd,
+                fd_offset: 0,
+                base: 0,
+                len: file_len,
+                kind: RegionKind::PrivateFile,
+            },
+            Some(Arc::clone(&owned_fd)),
+        );
+        self.sources
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                source_id,
+                ReadonlySource {
+                    fd: owned_fd,
+                    _len: file_len,
+                },
+            );
+        Ok(source_id)
+    }
+
+    /// Open `path` read-only and register it via [`Self::register_readonly_file`].
+    pub fn register_readonly_path(&self, path: &Path) -> Result<u64, HostError> {
+        let file = File::open(path).map_err(io_err_to_host)?;
+        self.register_readonly_file(file)
+    }
+
+    /// Unregister a previously registered read-only file source.
+    ///
+    /// Existing private mappings created from this source retain their own
+    /// reference to the underlying descriptor until released.
+    pub fn unregister_source(&self, source_id: u64) -> Result<(), HostError> {
+        let removed = self
+            .sources
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&source_id);
+        if removed.is_none() {
+            return Err(HostError::NotFound);
+        }
+        self.registry.unregister(BackingId(source_id));
+        Ok(())
+    }
+
+    /// Return (opening lazily on first call) the `/proc/self/pagemap` fd.
+    fn get_pagemap_fd(&self) -> Result<i32, HostError> {
+        let existing = self.pagemap_fd.load(Ordering::Acquire);
+        if existing >= 0 {
+            return Ok(existing);
+        }
+        let fd = sys::openat(
+            sys::AT_FDCWD,
+            b"/proc/self/pagemap\0",
+            sys::O_RDONLY | sys::O_CLOEXEC,
+            0,
+        )
+        .map_err(errno_to_host)?;
+        match self
+            .pagemap_fd
+            .compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Ok(fd),
+            Err(winner) => {
+                let _ = sys::close(fd);
+                Ok(winner)
+            }
+        }
+    }
+}
+
+impl Drop for LinuxHost {
+    fn drop(&mut self) {
+        {
+            let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
+            for (id, owned) in regions.drain() {
+                self.registry.unregister(BackingId(id.0));
+                // SAFETY: `owned.base` / `owned.len` came from `sys::mmap` and
+                // no live references remain once the host is being dropped.
+                let _ = unsafe { sys::munmap(owned.base, owned.len) };
+                drop(owned);
+            }
+        }
+        {
+            let mut sources = self.sources.write().unwrap_or_else(|e| e.into_inner());
+            for (id, src) in sources.drain() {
+                self.registry.unregister(BackingId(id));
+                drop(src);
+            }
+        }
+        let pm_fd = self.pagemap_fd.swap(-1, Ordering::AcqRel);
+        if pm_fd >= 0 {
+            let _ = sys::close(pm_fd);
+        }
+    }
+}
+
+impl Host for LinuxHost {
+    fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        if len == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        let aligned_len = len
+            .checked_next_multiple_of(self.page_size)
+            .ok_or(HostError::InvalidArgument)?;
+        let len_i64 = i64::try_from(aligned_len).map_err(|_| HostError::InvalidArgument)?;
+
+        let raw_fd =
+            sys::memfd_create(b"rvisor-region\0", sys::MFD_CLOEXEC).map_err(errno_to_host)?;
+        let owned_fd = Arc::new(OwnedFd::new(raw_fd));
+
+        sys::ftruncate(raw_fd, len_i64).map_err(errno_to_host)?;
+
+        // SAFETY: `addr == 0` requests a fresh kernel-chosen mapping.
+        let base = unsafe {
+            sys::mmap(
+                0,
+                aligned_len,
+                (PROT_READ | PROT_WRITE) as usize,
+                MAP_SHARED as usize,
+                raw_fd,
+                0,
+            )
+        }
+        .map_err(errno_to_host)?;
+
+        let id = RegionId(BackingRegistry::next_id());
+        self.registry.register_owned(
+            BackingId(id.0),
+            BackingEntry {
+                fd: raw_fd,
+                fd_offset: 0,
+                base,
+                len: aligned_len,
+                kind: RegionKind::SharedMemfd,
+            },
+            Some(Arc::clone(&owned_fd)),
+        );
+        self.regions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                OwnedRegion {
+                    base,
+                    len: aligned_len,
+                    kind: RegionKind::SharedMemfd,
+                    _fd: owned_fd,
+                },
+            );
+
+        Ok(HostRegion {
+            id,
+            base,
+            len: aligned_len,
+        })
+    }
+
+    fn map_readonly_private(
+        &self,
+        source_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<HostRegion, HostError> {
+        if len == 0 || !offset.is_multiple_of(self.page_size as u64) {
+            return Err(HostError::InvalidArgument);
+        }
+        let aligned_len = len
+            .checked_next_multiple_of(self.page_size)
+            .ok_or(HostError::InvalidArgument)?;
+        let end_off = offset
+            .checked_add(aligned_len as u64)
+            .ok_or(HostError::InvalidArgument)?;
+        if i64::try_from(end_off).is_err() {
+            return Err(HostError::InvalidArgument);
+        }
+
+        let fd_arc = {
+            let sources = self.sources.read().unwrap_or_else(|e| e.into_inner());
+            sources
+                .get(&source_id)
+                .map(|s| Arc::clone(&s.fd))
+                .ok_or(HostError::NotFound)?
+        };
+        let raw_fd = fd_arc.as_raw_fd();
+
+        // SAFETY: `addr == 0` requests a fresh kernel-chosen `MAP_PRIVATE` mapping.
+        let base = unsafe {
+            sys::mmap(
+                0,
+                aligned_len,
+                (PROT_READ | PROT_WRITE) as usize,
+                MAP_PRIVATE as usize,
+                raw_fd,
+                offset,
+            )
+        }
+        .map_err(errno_to_host)?;
+
+        let id = RegionId(BackingRegistry::next_id());
+        self.registry.register_owned(
+            BackingId(id.0),
+            BackingEntry {
+                fd: raw_fd,
+                fd_offset: offset,
+                base,
+                len: aligned_len,
+                kind: RegionKind::PrivateFile,
+            },
+            Some(Arc::clone(&fd_arc)),
+        );
+        self.regions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                OwnedRegion {
+                    base,
+                    len: aligned_len,
+                    kind: RegionKind::PrivateFile,
+                    _fd: fd_arc,
+                },
+            );
+
+        Ok(HostRegion {
+            id,
+            base,
+            len: aligned_len,
+        })
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        let owned = {
+            let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
+            let owned = regions.remove(&region).ok_or(HostError::NotFound)?;
+            // Deregister before unmapping or dropping the fd so no concurrent
+            // `Platform::map` can discover a region being torn down.
+            self.registry.unregister(BackingId(region.0));
+            owned
+        };
+
+        // SAFETY: `owned.base` / `owned.len` came from `sys::mmap` and the region
+        // has been removed from both `self.regions` and `self.registry`.
+        let unmap_res = unsafe { sys::munmap(owned.base, owned.len) };
+        drop(owned);
+        unmap_res.map_err(errno_to_host)
+    }
+
+    fn dirty_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+        bitmap_out: &mut [u64],
+    ) -> Result<usize, HostError> {
+        let regions = self.regions.read().unwrap_or_else(|e| e.into_inner());
+        let owned = regions.get(&region).ok_or(HostError::NotFound)?;
+
+        let total_pages = owned.len / GUEST_PAGE_SIZE;
+        let end_page = page_offset
+            .checked_add(page_count)
+            .ok_or(HostError::InvalidArgument)?;
+        if end_page > total_pages {
+            return Err(HostError::InvalidArgument);
+        }
+        let required_words = page_count.div_ceil(64);
+        if bitmap_out.len() < required_words {
+            return Err(HostError::InvalidArgument);
+        }
+
+        clear_bitmap_range(bitmap_out, page_count);
+        if page_count == 0 {
+            return Ok(0);
+        }
+
+        let pm_fd = self.get_pagemap_fd()?;
+        let base_va = owned.base;
+        let kind = owned.kind;
+        let host_ps = self.page_size;
+
+        let mut buf = [0u64; PAGEMAP_BATCH_ENTRIES];
+        let mut dirty_count = 0usize;
+
+        if host_ps == GUEST_PAGE_SIZE {
+            let mut done = 0usize;
+            while done < page_count {
+                let batch = (page_count - done).min(PAGEMAP_BATCH_ENTRIES);
+                let va = base_va + (page_offset + done) * GUEST_PAGE_SIZE;
+                let pm_offset = ((va / host_ps) as u64) * 8;
+                read_pagemap_exact(pm_fd, &mut buf[..batch], pm_offset)?;
+
+                for (k, &entry) in buf[..batch].iter().enumerate() {
+                    if is_pagemap_entry_dirty(entry, kind) {
+                        let idx = done + k;
+                        bitmap_out[idx / 64] |= 1u64 << (idx % 64);
+                        dirty_count += 1;
+                    }
+                }
+                done += batch;
+            }
+        } else {
+            // Host page size larger than 4 KiB (e.g. 16 KiB / 64 KiB Linux arm64):
+            // read the host-page pagemap entries spanning the queried guest pages
+            // and iterate only the guest-page subrange covered by each batch (O(page_count)).
+            let first_va = base_va + page_offset * GUEST_PAGE_SIZE;
+            let last_va = base_va + (page_offset + page_count - 1) * GUEST_PAGE_SIZE;
+            let first_hp = first_va / host_ps;
+            let last_hp = last_va / host_ps;
+            let total_hp = (last_hp - first_hp) + 1;
+
+            let mut hp_done = 0usize;
+            while hp_done < total_hp {
+                let batch = (total_hp - hp_done).min(PAGEMAP_BATCH_ENTRIES);
+                let batch_hp_start = first_hp + hp_done;
+                let pm_offset = (batch_hp_start as u64) * 8;
+                read_pagemap_exact(pm_fd, &mut buf[..batch], pm_offset)?;
+
+                let batch_va_start = batch_hp_start.saturating_mul(host_ps);
+                let batch_va_end = (batch_hp_start + batch).saturating_mul(host_ps);
+                let i_start = batch_va_start.saturating_sub(first_va) / GUEST_PAGE_SIZE;
+                let i_end =
+                    (batch_va_end.saturating_sub(first_va) / GUEST_PAGE_SIZE).min(page_count);
+
+                for i in i_start..i_end {
+                    let hp = (first_va + i * GUEST_PAGE_SIZE) / host_ps;
+                    if is_pagemap_entry_dirty(buf[hp - batch_hp_start], kind) {
+                        bitmap_out[i / 64] |= 1u64 << (i % 64);
+                        dirty_count += 1;
+                    }
+                }
+                hp_done += batch;
+            }
+        }
+
+        Ok(dirty_count)
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        match sys::clock_gettime(CLOCK_MONOTONIC) {
+            Ok(ts) => timespec_to_nanos(ts),
+            Err(_) => 0,
+        }
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        match sys::clock_gettime(CLOCK_REALTIME) {
+            Ok(ts) => timespec_to_nanos(ts),
+            Err(_) => 0,
+        }
+    }
+
+    fn write_console(&self, bytes: &[u8]) {
+        if let Some(sink) = self
+            .console_sink
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            sink(bytes);
+        } else {
+            let _ = sys::write_all(2, bytes);
+        }
+    }
+}
+
+#[inline]
+fn is_pagemap_entry_dirty(entry: u64, kind: RegionKind) -> bool {
+    let present = (entry & PM_PRESENT) != 0;
+    let swapped = (entry & PM_SWAPPED) != 0;
+    match kind {
+        RegionKind::PrivateFile | RegionKind::PrivateAnon => {
+            let file_or_shmem = (entry & PM_FILE_OR_SHMEM) != 0;
+            (present && !file_or_shmem) || swapped
+        }
+        RegionKind::SharedMemfd => present || swapped,
+    }
+}
+
+fn read_pagemap_exact(fd: i32, out: &mut [u64], mut offset: u64) -> Result<(), HostError> {
+    let total_bytes = core::mem::size_of_val(out);
+    // SAFETY: `out` is a valid aligned `&mut [u64]`; viewing it as `&mut [u8]`
+    // of length `size_of_val(out)` is sound because `u64` has no invalid bit patterns.
+    let mut dst =
+        unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), total_bytes) };
+    while !dst.is_empty() {
+        let n = sys::pread64(fd, dst, offset).map_err(errno_to_host)?;
+        if n == 0 {
+            return Err(HostError::Io(Errno::EIO.raw()));
+        }
+        offset = offset.saturating_add(n as u64);
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
+#[inline]
+fn timespec_to_nanos(ts: rvisor_kernel_abi::time::Timespec) -> u64 {
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+fn errno_to_host(errno: i32) -> HostError {
+    if errno == Errno::ENOMEM.raw() {
+        HostError::OutOfMemory
+    } else if errno == Errno::EINVAL.raw() {
+        HostError::InvalidArgument
+    } else if errno == Errno::ENOENT.raw() {
+        HostError::NotFound
+    } else if errno == Errno::EOPNOTSUPP.raw() || errno == Errno::ENOSYS.raw() {
+        HostError::Unsupported
+    } else {
+        HostError::Io(errno)
+    }
+}
+
+fn io_err_to_host(err: std::io::Error) -> HostError {
+    if let Some(code) = err.raw_os_error() {
+        return errno_to_host(code);
+    }
+    match err.kind() {
+        std::io::ErrorKind::NotFound => HostError::NotFound,
+        std::io::ErrorKind::InvalidInput => HostError::InvalidArgument,
+        std::io::ErrorKind::OutOfMemory => HostError::OutOfMemory,
+        _ => HostError::Io(Errno::EIO.raw()),
+    }
+}
