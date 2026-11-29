@@ -455,8 +455,8 @@ fn fetch<S: BlobStore + ?Sized>(
 
 /// Envelope-only BFS from committed `roots`. An index blob missing from `store` is read from the
 /// parent's family arena first (for a root, the family its snapshot lease names), then from every
-/// active family arena; one missing from all of them is dangling. Blobs found in a family (and their children) stay out of `parent_of`, since they
-/// are not expected in the `store` listing.
+/// active family arena; one missing from all of them is dangling. Blobs found in a family (and
+/// their children) stay out of `parent_of`, since they are not expected in the `store` listing.
 pub(crate) fn trace_roots<S: BlobStore + ?Sized>(
     store: &S,
     families: Option<&FamilyArenas>,
