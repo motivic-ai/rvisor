@@ -46,19 +46,24 @@ class _ConsoleStub:
         self.frames: list[tuple[int, int]] = []
         self.output = b"0123456789"
         self._listener = socket.create_server(("127.0.0.1", 0))
+        self._listener.settimeout(0.05)
         self.url = f"http://127.0.0.1:{self._listener.getsockname()[1]}"
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._accept, daemon=True)
         self._thread.start()
 
     def close(self) -> None:
+        self._stop.set()
+        self._thread.join()
         self._listener.close()
 
     def _accept(self) -> None:
-        while True:
+        while not self._stop.is_set():
             try:
                 conn, _ = self._listener.accept()
-            except OSError:
-                return
+            except (socket.timeout, InterruptedError):
+                continue
+            conn.settimeout(None)
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def _serve(self, conn: socket.socket) -> None:
