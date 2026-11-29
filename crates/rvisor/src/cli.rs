@@ -1,0 +1,987 @@
+//! Command-line interface for `rvisor`.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rvisor_sdk::{
+    Client, ClientConfig, CreateSandboxRequest, Error, ExecRequest, ForkRequest, JsonObject,
+    JsonValue, SandboxInfo, SnapshotMode, SnapshotRequest, WaitOptions, WorkerInfo,
+    exit_reason_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
+    parse_preemption_outcome, parse_request_id, preemption_outcome_str,
+};
+
+use crate::local::{LocalMode, LocalStack, LocalUpOptions, WorkerKind, run_local_smoke};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_ERROR: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_NOT_FOUND: i32 = 3;
+pub const EXIT_NOT_IMPLEMENTED: i32 = 4;
+
+#[derive(Default)]
+struct GlobalOpts {
+    url: Option<String>,
+    api_key: Option<String>,
+    json: bool,
+    request_timeout_ms: Option<u64>,
+}
+
+impl GlobalOpts {
+    fn build_client(&self) -> Result<Client, CliExit> {
+        let mut cfg =
+            ClientConfig::from_env_with_overrides(self.url.as_deref(), self.api_key.as_deref())
+                .map_err(CliExit::from_sdk)?;
+        if let Some(ms) = self.request_timeout_ms {
+            cfg = cfg.with_request_timeout(Duration::from_millis(ms));
+        }
+        Client::new(cfg).map_err(CliExit::from_sdk)
+    }
+}
+
+struct CliExit {
+    code: i32,
+    message: Option<String>,
+}
+
+impl CliExit {
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_USAGE,
+            message: Some(msg.into()),
+        }
+    }
+
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_ERROR,
+            message: Some(msg.into()),
+        }
+    }
+
+    fn from_sdk(err: Error) -> Self {
+        let code = match &err {
+            Error::InvalidConfig(_) | Error::InvalidInput(_) => EXIT_USAGE,
+            Error::NotFound { .. } => EXIT_NOT_FOUND,
+            Error::NotImplemented { .. } => EXIT_NOT_IMPLEMENTED,
+            _ => EXIT_ERROR,
+        };
+        Self {
+            code,
+            message: Some(err.to_string()),
+        }
+    }
+}
+
+/// Entry point returning the process exit code.
+pub fn run(args: &[String]) -> i32 {
+    match dispatch(args) {
+        Ok(code) => code,
+        Err(exit) => {
+            if let Some(msg) = exit.message {
+                eprintln!("error: {msg}");
+            }
+            exit.code
+        }
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<i32, CliExit> {
+    let mut global = GlobalOpts::default();
+    let mut i = 0;
+
+    // Parse leading global options before the subcommand.
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_root_help();
+                return Ok(EXIT_OK);
+            }
+            "-V" | "--version" => {
+                println!("rvisor {}", env!("CARGO_PKG_VERSION"));
+                return Ok(EXIT_OK);
+            }
+            "--json" => {
+                global.json = true;
+                i += 1;
+            }
+            "--url" => {
+                global.url = Some(next_value(args, &mut i, "--url")?);
+                i += 1;
+            }
+            "--api-key" => {
+                global.api_key = Some(next_value(args, &mut i, "--api-key")?);
+                i += 1;
+            }
+            "--request-timeout-ms" => {
+                let raw = next_value(args, &mut i, "--request-timeout-ms")?;
+                global.request_timeout_ms = Some(parse_u64(&raw, "--request-timeout-ms")?);
+                i += 1;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(CliExit::usage(format!(
+                    "unknown global option `{arg}` (run `rvisor --help`)"
+                )));
+            }
+            _ => break,
+        }
+    }
+
+    let Some(cmd) = args.get(i).map(String::as_str) else {
+        print_root_help();
+        return Ok(EXIT_USAGE);
+    };
+    let rest = &args[i + 1..];
+
+    match cmd {
+        "help" => {
+            if let Some(sub) = rest.first().map(String::as_str) {
+                print_subcommand_help(sub);
+            } else {
+                print_root_help();
+            }
+            Ok(EXIT_OK)
+        }
+        "health" => cmd_health(&mut global, rest),
+        "create" => cmd_create(&mut global, rest),
+        "ls" | "list" => cmd_ls(&mut global, rest),
+        "get" => cmd_get(&mut global, rest),
+        "wait" => cmd_wait(&mut global, rest),
+        "terminate" => cmd_terminate(&mut global, rest),
+        "exec" => cmd_exec(&mut global, rest),
+        "snapshot" => cmd_snapshot(&mut global, rest),
+        "fork" => cmd_fork(&mut global, rest),
+        "workers" => cmd_workers(&mut global, rest),
+        "up" => cmd_local_up(&mut global, rest),
+        "local" => cmd_local(&mut global, rest),
+        other => Err(CliExit::usage(format!(
+            "unknown command `{other}` (run `rvisor --help`)"
+        ))),
+    }
+}
+
+fn try_consume_global(
+    args: &[String],
+    i: &mut usize,
+    global: &mut GlobalOpts,
+) -> Result<bool, CliExit> {
+    match args[*i].as_str() {
+        "--json" => {
+            global.json = true;
+            Ok(true)
+        }
+        "--url" => {
+            global.url = Some(next_value(args, i, "--url")?);
+            Ok(true)
+        }
+        "--api-key" => {
+            global.api_key = Some(next_value(args, i, "--api-key")?);
+            Ok(true)
+        }
+        "--request-timeout-ms" => {
+            let raw = next_value(args, i, "--request-timeout-ms")?;
+            global.request_timeout_ms = Some(parse_u64(&raw, "--request-timeout-ms")?);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn cmd_health(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help("health");
+            return Ok(EXIT_OK);
+        }
+        if !try_consume_global(args, &mut i, global)? {
+            return Err(CliExit::usage(format!("unexpected argument `{}`", args[i])));
+        }
+        i += 1;
+    }
+
+    let client = global.build_client()?;
+    let resp = client.health().map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else {
+        println!("{}", resp.status);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut req = CreateSandboxRequest::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("create");
+                return Ok(EXIT_OK);
+            }
+            "--request-id" => {
+                let raw = next_value(args, &mut i, "--request-id")?;
+                req.request_id = Some(parse_request_id(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--mode" => {
+                let raw = next_value(args, &mut i, "--mode")?;
+                req.mode = parse_create_mode(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--job-id" | "--sandbox-id" => {
+                let raw = next_value(args, &mut i, "--sandbox-id")?;
+                req.job_id = Some(parse_job_id(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--image" => {
+                req.image = Some(next_value(args, &mut i, "--image")?);
+            }
+            "--image-digest" => {
+                let raw = next_value(args, &mut i, "--image-digest")?;
+                req.image_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--spec-digest" => {
+                let raw = next_value(args, &mut i, "--spec-digest")?;
+                req.spec_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--manifest-digest" => {
+                let raw = next_value(args, &mut i, "--manifest-digest")?;
+                req.manifest_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--tier" => {
+                let raw = next_value(args, &mut i, "--tier")?;
+                req.tier = parse_job_tier(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--preemption-outcome" => {
+                let raw = next_value(args, &mut i, "--preemption-outcome")?;
+                req.preemption_outcome =
+                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--cpu-millis" => {
+                let raw = next_value(args, &mut i, "--cpu-millis")?;
+                req.cpu_millis = Some(parse_u32(&raw, "--cpu-millis")?);
+            }
+            "--memory-mib" => {
+                let raw = next_value(args, &mut i, "--memory-mib")?;
+                req.memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
+            }
+            "--shape-class" => {
+                let raw = next_value(args, &mut i, "--shape-class")?;
+                req.shape_class = Some(parse_u32(&raw, "--shape-class")?);
+            }
+            "--deadline-unix-ms" => {
+                let raw = next_value(args, &mut i, "--deadline-unix-ms")?;
+                req.deadline_unix_ms = Some(parse_u64(&raw, "--deadline-unix-ms")?);
+            }
+            "--wait" => req.wait_ready = Some(true),
+            "--no-wait" => req.wait_ready = Some(false),
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unknown option for `create`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let client = global.build_client()?;
+    let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
+    print_sandbox(&info, global.json);
+    Ok(EXIT_OK)
+}
+
+fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help("ls");
+            return Ok(EXIT_OK);
+        }
+        if !try_consume_global(args, &mut i, global)? {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `ls`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+
+    let client = global.build_client()?;
+    let list = client.list_sandboxes().map_err(CliExit::from_sdk)?;
+    if global.json {
+        let mut obj = JsonObject::new();
+        obj.insert(
+            "sandboxes".into(),
+            JsonValue::Array(list.iter().map(SandboxInfo::to_json_value).collect()),
+        );
+        println!("{}", JsonValue::Object(obj).to_json_string());
+    } else if list.is_empty() {
+        println!("(no sandboxes)");
+    } else {
+        println!(
+            "{:<14} {:<12} {:<10} {:<10} {:<10}",
+            "SANDBOX_ID", "STATE", "WORKER", "TIER", "EXIT_CODE"
+        );
+        for sb in &list {
+            let worker = sb
+                .worker_id
+                .map_or_else(|| "-".to_owned(), |w| w.to_string());
+            let tier = sb.tier.map_or("-", job_tier_str);
+            let exit = sb
+                .exit
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |e| e.exit_code.to_string());
+            println!(
+                "{:<14} {:<12} {:<10} {:<10} {:<10}",
+                sb.id_string(),
+                sb.state,
+                worker,
+                tier,
+                exit
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_get(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("get");
+                return Ok(EXIT_OK);
+            }
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `get`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor get <shard:sequence>"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let info = client.get_sandbox(id).map_err(CliExit::from_sdk)?;
+    print_sandbox(&info, global.json);
+    Ok(EXIT_OK)
+}
+
+fn cmd_wait(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut opts = WaitOptions::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("wait");
+                return Ok(EXIT_OK);
+            }
+            "--timeout-ms" => {
+                let raw = next_value(args, &mut i, "--timeout-ms")?;
+                opts.timeout = Some(Duration::from_millis(parse_u64(&raw, "--timeout-ms")?));
+            }
+            "--timeout" => {
+                let raw = next_value(args, &mut i, "--timeout")?;
+                opts.timeout = Some(Duration::from_secs(parse_u64(&raw, "--timeout")?));
+            }
+            "--poll-ms" => {
+                let raw = next_value(args, &mut i, "--poll-ms")?;
+                opts.poll_interval = Duration::from_millis(parse_u64(&raw, "--poll-ms")?);
+            }
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `wait`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor wait <shard:sequence>"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let info = client.wait_for_exit(id, opts).map_err(CliExit::from_sdk)?;
+    print_sandbox(&info, global.json);
+    Ok(EXIT_OK)
+}
+
+fn cmd_terminate(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut grace_ms: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("terminate");
+                return Ok(EXIT_OK);
+            }
+            "--grace-ms" => {
+                let raw = next_value(args, &mut i, "--grace-ms")?;
+                grace_ms = Some(parse_u64(&raw, "--grace-ms")?);
+            }
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `terminate`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| {
+        CliExit::usage("usage: rvisor terminate <shard:sequence> [--grace-ms MS]")
+    })?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let resp = client
+        .terminate_sandbox(id, grace_ms)
+        .map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else {
+        println!(
+            "{}: {}",
+            rvisor_sdk::format_job_id(resp.job_id),
+            resp.status.as_str()
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_exec(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut req = ExecRequest::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("exec");
+                return Ok(EXIT_OK);
+            }
+            "--" => {
+                req.cmd.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            "-e" | "--env" => {
+                let raw = next_value(args, &mut i, "--env")?;
+                let (k, v) = raw.split_once('=').ok_or_else(|| {
+                    CliExit::usage(format!("invalid --env `{raw}`: expected `KEY=VALUE`"))
+                })?;
+                req.env.insert(k.to_owned(), v.to_owned());
+            }
+            "--workdir" => {
+                req.workdir = Some(next_value(args, &mut i, "--workdir")?);
+            }
+            "--timeout-ms" => {
+                let raw = next_value(args, &mut i, "--timeout-ms")?;
+                req.timeout_ms = Some(parse_u64(&raw, "--timeout-ms")?);
+            }
+            "--snapshot" => {
+                req.snapshot = true;
+            }
+            arg if !arg.starts_with('-') => {
+                if id_arg.is_none() {
+                    id_arg = Some(arg.to_owned());
+                } else {
+                    // First command token starts the guest argv verbatim.
+                    req.cmd.extend(args[i..].iter().cloned());
+                    break;
+                }
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unknown option for `exec`: `{}` (use `--` before guest flags)",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| {
+        CliExit::usage("usage: rvisor exec <shard:sequence> [options] -- <cmd> [args...]")
+    })?;
+    if req.cmd.is_empty() {
+        return Err(CliExit::usage("exec requires a command to run"));
+    }
+
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let resp = client.exec_sandbox(id, &req).map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+        Ok(EXIT_OK)
+    } else {
+        let _ = io::stdout().write_all(resp.stdout.as_bytes());
+        let _ = io::stdout().flush();
+        let _ = io::stderr().write_all(resp.stderr.as_bytes());
+        let _ = io::stderr().flush();
+        if let Some(ref snap) = resp.snapshot_id {
+            eprintln!("snapshot_id={snap}");
+        }
+        Ok(resp.exit_code.clamp(0, 255))
+    }
+}
+
+fn cmd_snapshot(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut mode = SnapshotMode::Stop;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("snapshot");
+                return Ok(EXIT_OK);
+            }
+            "--mode" => {
+                let raw = next_value(args, &mut i, "--mode")?;
+                mode = SnapshotMode::parse(&raw).map_err(CliExit::from_sdk)?;
+            }
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `snapshot`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| {
+        CliExit::usage("usage: rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass]")
+    })?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let resp = client
+        .snapshot_sandbox(id, &SnapshotRequest::new(mode))
+        .map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else {
+        println!("snapshot_id: {}", resp.snapshot_id);
+        println!("manifest_digest: {}", resp.manifest_digest);
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_fork(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut req = ForkRequest::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("fork");
+                return Ok(EXIT_OK);
+            }
+            "--request-id" => {
+                let raw = next_value(args, &mut i, "--request-id")?;
+                req.request_id = Some(parse_request_id(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--tier" => {
+                let raw = next_value(args, &mut i, "--tier")?;
+                req.tier = Some(parse_job_tier(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--preemption-outcome" => {
+                let raw = next_value(args, &mut i, "--preemption-outcome")?;
+                req.preemption_outcome =
+                    Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--wait" => req.wait_ready = Some(true),
+            "--no-wait" => req.wait_ready = Some(false),
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `fork`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor fork <shard:sequence>"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let info = client.fork_sandbox(id, &req).map_err(CliExit::from_sdk)?;
+    print_sandbox(&info, global.json);
+    Ok(EXIT_OK)
+}
+
+fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-h" | "--help") {
+            print_subcommand_help("workers");
+            return Ok(EXIT_OK);
+        }
+        if !try_consume_global(args, &mut i, global)? {
+            return Err(CliExit::usage(format!(
+                "unexpected argument for `workers`: `{}`",
+                args[i]
+            )));
+        }
+        i += 1;
+    }
+
+    let client = global.build_client()?;
+    let workers = client.list_workers().map_err(CliExit::from_sdk)?;
+    if global.json {
+        let mut obj = JsonObject::new();
+        obj.insert(
+            "workers".into(),
+            JsonValue::Array(workers.iter().map(WorkerInfo::to_json_value).collect()),
+        );
+        println!("{}", JsonValue::Object(obj).to_json_string());
+    } else if workers.is_empty() {
+        println!("(no workers)");
+    } else {
+        println!(
+            "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
+            "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "RECLAIMABLE", "ACTIVE"
+        );
+        for w in &workers {
+            let endpoint = w.endpoint.as_deref().unwrap_or("-");
+            let arch = w.arch.as_deref().unwrap_or("-");
+            let reclaim = w
+                .reclaimable
+                .map_or_else(|| "-".to_owned(), |b| b.to_string());
+            let active = w
+                .active_sandboxes
+                .map_or_else(|| "-".to_owned(), |n| n.to_string());
+            println!(
+                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
+                w.worker_id, w.state, endpoint, arch, reclaim, active
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_local(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_subcommand_help("local");
+        return Ok(EXIT_USAGE);
+    };
+    match sub {
+        "-h" | "--help" | "help" => {
+            print_subcommand_help("local");
+            Ok(EXIT_OK)
+        }
+        "up" => cmd_local_up(global, &args[1..]),
+        "smoke" => cmd_local_smoke(global, &args[1..]),
+        other => Err(CliExit::usage(format!(
+            "unknown `local` subcommand `{other}` (expected `up` or `smoke`)"
+        ))),
+    }
+}
+
+fn parse_local_opts(
+    global: &mut GlobalOpts,
+    args: &[String],
+    subcommand_name: &str,
+) -> Result<Option<LocalUpOptions>, CliExit> {
+    let mut opts = LocalUpOptions::default();
+    if let Some(ref key) = global.api_key {
+        opts.api_key = Some(key.clone());
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help(subcommand_name);
+                return Ok(None);
+            }
+            "--mode" => {
+                let raw = next_value(args, &mut i, "--mode")?;
+                opts.mode = LocalMode::parse(&raw).map_err(CliExit::usage)?;
+            }
+            "--worker" => {
+                let raw = next_value(args, &mut i, "--worker")?;
+                opts.worker = WorkerKind::parse(&raw).map_err(CliExit::usage)?;
+            }
+            "--port" => {
+                let raw = next_value(args, &mut i, "--port")?;
+                opts.port = raw
+                    .parse::<u16>()
+                    .map_err(|_| CliExit::usage(format!("invalid --port `{raw}`")))?;
+            }
+            "--env-file" => {
+                opts.env_file = Some(PathBuf::from(next_value(args, &mut i, "--env-file")?));
+            }
+            "--addr-file" => {
+                opts.addr_file = Some(PathBuf::from(next_value(args, &mut i, "--addr-file")?));
+            }
+            "--state-dir" => {
+                opts.state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?));
+            }
+            "--bin-dir" => {
+                opts.bin_dir = Some(PathBuf::from(next_value(args, &mut i, "--bin-dir")?));
+            }
+            "--strict-g1" => {
+                opts.strict_g1 = true;
+            }
+            "--api-key" => {
+                opts.api_key = Some(next_value(args, &mut i, "--api-key")?);
+            }
+            "--startup-timeout-ms" => {
+                let raw = next_value(args, &mut i, "--startup-timeout-ms")?;
+                opts.startup_timeout =
+                    Duration::from_millis(parse_u64(&raw, "--startup-timeout-ms")?);
+            }
+            "--capacity" => {
+                let raw = next_value(args, &mut i, "--capacity")?;
+                opts.null_worker_capacity = parse_u32(&raw, "--capacity")?;
+            }
+            "--exit-on-stdin-eof" => {
+                opts.exit_on_stdin_eof = true;
+            }
+            "--json" => {
+                global.json = true;
+            }
+            other => {
+                return Err(CliExit::usage(format!(
+                    "unknown option for `{subcommand_name}`: `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Some(opts))
+}
+
+fn cmd_local_up(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(opts) = parse_local_opts(global, args, "local up")? else {
+        return Ok(EXIT_OK);
+    };
+
+    let mut stack = LocalStack::start(&opts).map_err(CliExit::err)?;
+    stack.print_ready_banner();
+    stack
+        .wait_foreground(opts.exit_on_stdin_eof)
+        .map_err(CliExit::err)?;
+    Ok(EXIT_OK)
+}
+
+fn cmd_local_smoke(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(opts) = parse_local_opts(global, args, "local smoke")? else {
+        return Ok(EXIT_OK);
+    };
+
+    let report = run_local_smoke(&opts).map_err(CliExit::err)?;
+    if global.json {
+        println!("{}", report.to_json_value().to_json_string());
+    } else {
+        println!("smoke: PASS ({} ms)", report.elapsed_ms);
+        println!("backend: {}", report.backend.as_str());
+        println!("api_url: {}", report.api_url);
+        println!("job_id: {}", report.job_id);
+        println!(
+            "idempotent_retry: {}",
+            if report.idempotent_retry_matched {
+                "ok"
+            } else {
+                "mismatch"
+            }
+        );
+        println!("workers: {}", report.workers_count);
+        println!(
+            "exit: code={} count={} (terminate={})",
+            report.exit_code, report.exit_count, report.terminate_status
+        );
+        println!("m2_m3: {}", report.m2_m3_status);
+    }
+    Ok(EXIT_OK)
+}
+
+fn print_sandbox(info: &SandboxInfo, json: bool) {
+    if json {
+        println!("{}", info.to_json_value().to_json_string());
+        return;
+    }
+    println!("job_id: {}", info.id_string());
+    println!("state: {}", info.state);
+    if let Some(w) = info.worker_id {
+        println!("worker_id: {w}");
+    }
+    if let Some(a) = info.attempt {
+        println!("attempt: {}", a.0);
+    }
+    if let Some(e) = info.epoch {
+        println!("epoch: {}", e.0);
+    }
+    if let Some(ref ep) = info.control_endpoint {
+        println!("control_endpoint: {ep}");
+    }
+    if let Some(t) = info.tier {
+        println!("tier: {}", job_tier_str(t));
+    }
+    if let Some(p) = info.preemption_outcome {
+        println!("preemption_outcome: {}", preemption_outcome_str(p));
+    }
+    if let Some(ref img) = info.image {
+        println!("image: {img}");
+    }
+    if let Some(ref exit) = info.exit {
+        println!(
+            "exit: reason={} exit_code={} exit_count={} exited_at_unix_ms={}",
+            exit_reason_str(exit.reason),
+            exit.exit_code,
+            exit.exit_count,
+            exit.exited_at_unix_ms
+        );
+    }
+}
+
+fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, CliExit> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| CliExit::usage(format!("{flag} requires a value")))
+}
+
+fn parse_u32(raw: &str, flag: &str) -> Result<u32, CliExit> {
+    raw.parse::<u32>()
+        .map_err(|_| CliExit::usage(format!("invalid integer for {flag}: `{raw}`")))
+}
+
+fn parse_u64(raw: &str, flag: &str) -> Result<u64, CliExit> {
+    raw.parse::<u64>()
+        .map_err(|_| CliExit::usage(format!("invalid integer for {flag}: `{raw}`")))
+}
+
+fn print_root_help() {
+    println!(
+        "rvisor — CLI and local stack for rvisor sandboxes\n\n\
+         USAGE:\n\
+         \x20 rvisor [GLOBAL OPTIONS] <COMMAND> [OPTIONS]\n\n\
+         GLOBAL OPTIONS:\n\
+         \x20 --url <URL>                  API URL (env: RVISOR_API_URL, fallback RVISOR_GATEWAY_URL, RVISOR_PLATFORM_GATEWAY_URL)\n\
+         \x20 --api-key <KEY>              Bearer API key (env: RVISOR_API_KEY)\n\
+         \x20 --json                       Emit machine-readable JSON output\n\
+         \x20 --request-timeout-ms <MS>    HTTP request timeout in milliseconds\n\
+         \x20 -h, --help                   Show help\n\
+         \x20 -V, --version                Show version\n\n\
+         COMMANDS:\n\
+         \x20 health                       Check API health (GET /healthz)\n\
+         \x20 create                       Create or resume a sandbox (POST /v1/sandboxes)\n\
+         \x20 ls                           List sandboxes (GET /v1/sandboxes)\n\
+         \x20 get <ID>                     Get sandbox details (GET /v1/sandboxes/<id>)\n\
+         \x20 wait <ID>                    Wait for a sandbox to exit\n\
+         \x20 terminate <ID>               Terminate a sandbox (POST /v1/sandboxes/<id>/terminate)\n\
+         \x20 exec <ID> -- <CMD...>        Execute a command in a sandbox (M2+)\n\
+         \x20 snapshot <ID>                Snapshot a sandbox (M2+)\n\
+         \x20 fork <ID>                    Fork a sandbox (M3+)\n\
+         \x20 workers                      List workers (GET /v1/workers)\n\
+         \x20 local up | up                Start a one-command local stack (real or sim)\n\
+         \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
+         EXIT CODES:\n\
+         \x20 0  Success\n\
+         \x20 1  API, transport, or runtime error\n\
+         \x20 2  CLI usage or invalid argument\n\
+         \x20 3  Resource not found (HTTP 404)\n\
+         \x20 4  Endpoint not implemented (HTTP 501)"
+    );
+}
+
+fn print_subcommand_help(cmd: &str) {
+    match cmd {
+        "health" => println!("Usage: rvisor health [--url URL] [--api-key KEY] [--json]"),
+        "create" => println!(
+            "Usage: rvisor create [OPTIONS]\n\n\
+             Options:\n\
+             \x20 --request-id <32-HEX>                   Explicit idempotency request ID\n\
+             \x20 --mode <create|resume>                  Create new or resume existing sandbox (default: create)\n\
+             \x20 --sandbox-id <SHARD:SEQ>                Target sandbox ID when --mode resume\n\
+             \x20 --image <REF>                           Image reference\n\
+             \x20 --image-digest <64-HEX>                 Content digest of image\n\
+             \x20 --spec-digest <64-HEX>                  Content digest of spec\n\
+             \x20 --manifest-digest <64-HEX>              Content digest of manifest\n\
+             \x20 --tier <general|spot>                   Scheduling tier (default: general)\n\
+             \x20 --preemption-outcome <move|stop|terminate>\n\
+             \x20 --cpu-millis <N>                        CPU allocation in millicores\n\
+             \x20 --memory-mib <N>                        Memory allocation in MiB\n\
+             \x20 --shape-class <N>                       Shape class ID\n\
+             \x20 --deadline-unix-ms <MS>                 Request deadline timestamp\n\
+             \x20 --wait | --no-wait                      Wait for readiness (sends ?wait=false for --no-wait)\n\
+             \x20 --json                                  Emit JSON output"
+        ),
+        "ls" | "list" => println!("Usage: rvisor ls [--url URL] [--api-key KEY] [--json]"),
+        "get" => {
+            println!("Usage: rvisor get <shard:sequence> [--url URL] [--api-key KEY] [--json]")
+        }
+        "wait" => println!(
+            "Usage: rvisor wait <shard:sequence> [--timeout SECS | --timeout-ms MS] [--poll-ms MS] [--json]"
+        ),
+        "terminate" => println!(
+            "Usage: rvisor terminate <shard:sequence> [--grace-ms MS] [--url URL] [--json]"
+        ),
+        "exec" => println!(
+            "Usage: rvisor exec <shard:sequence> [-e KEY=VAL]... [--workdir DIR] [--timeout-ms MS] [--snapshot] [--json] -- <CMD> [ARGS...]"
+        ),
+        "snapshot" => println!(
+            "Usage: rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass] [--json]"
+        ),
+        "fork" => println!(
+            "Usage: rvisor fork <shard:sequence> [--request-id 32-HEX] [--tier general|spot] [--preemption-outcome move|stop|terminate] [--wait|--no-wait] [--json]"
+        ),
+        "workers" => println!("Usage: rvisor workers [--url URL] [--api-key KEY] [--json]"),
+        "local" | "up" | "local up" | "local smoke" => println!(
+            "Usage:\n\
+             \x20 rvisor local up [OPTIONS]    (alias: rvisor up)\n\
+             \x20 rvisor local smoke [OPTIONS]\n\n\
+             Options:\n\
+             \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
+             \x20 --worker <warden|null>       Worker type for real mode (default: warden)\n\
+             \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
+             \x20 --env-file <PATH>            Write RVISOR_API_URL=... atomically to PATH\n\
+             \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
+             \x20 --state-dir <DIR>            Persistent state directory (default: fresh temp dir)\n\
+             \x20 --bin-dir <DIR>              Directory containing real rvisor binaries\n\
+             \x20 --strict-g1                  Return HTTP 501 for M2/M3 endpoints in sim mode\n\
+             \x20 --api-key <KEY>              Require Bearer auth key in sim mode / smoke client\n\
+             \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
+             \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
+             \x20 --exit-on-stdin-eof          Exit cleanly when stdin reaches EOF\n\
+             \x20 --json                       Emit JSON output (for `local smoke`)"
+        ),
+        _ => print_root_help(),
+    }
+}

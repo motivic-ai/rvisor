@@ -1,0 +1,1189 @@
+//! Local stack orchestrator for `rvisor local up` (and `rvisor up`) and `rvisor local smoke`.
+//!
+//! Supports:
+//! - `--mode real`: delegates to `rvisor-local-stack` if available, or directly orchestrates
+//!   `rvisor-infra-scheduler`, `rvisor-infra-api`, and `rvisor-worker` (or `rvisor-bench null-worker`
+//!   with `--worker null`), with `rvisor-dev:arm64` Docker delegation on macOS.
+//! - `--mode sim`: launches the in-process Issue #4 HTTP/1.1 simulator with unmistakable banner.
+//! - `--mode auto` (default): uses `--mode real` when real binaries are ready, or clearly logs why
+//!   real binaries are unavailable/stubbed and runs `--mode sim`.
+
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_sdk::{
+    Client, ClientConfig, CreateSandboxRequest, ExecRequest, ForkRequest, JobTier, JsonObject,
+    JsonValue, PreemptionOutcome, SnapshotMode, SnapshotRequest, TerminateOutcome, WaitOptions,
+    generate_request_id,
+};
+
+use crate::sim::{SimConfig, SimServer};
+
+pub const DEV_DOCKER_IMAGE: &str = "rvisor-dev:arm64";
+
+/// Requested local stack mode.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum LocalMode {
+    /// Prefer real binaries when present and implemented; otherwise start simulator with clear banner.
+    #[default]
+    Auto,
+    /// Strictly launch real control-plane + worker binaries (fail if missing or unimplemented).
+    Real,
+    /// Run the in-process Issue #4 HTTP/1.1 simulator (never conflated with a real warden).
+    Sim,
+}
+
+impl LocalMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "real" => Ok(Self::Real),
+            "sim" => Ok(Self::Sim),
+            other => Err(format!(
+                "invalid --mode `{other}`: expected `auto`, `real`, or `sim`"
+            )),
+        }
+    }
+}
+
+/// Worker implementation to use in `--mode real`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum WorkerKind {
+    /// Full `rvisor-worker` paired with `rvisor-warden`.
+    #[default]
+    Warden,
+    /// Protocol-only `rvisor-bench null-worker`.
+    Null,
+}
+
+impl WorkerKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "warden" | "real" => Ok(Self::Warden),
+            "null" => Ok(Self::Null),
+            other => Err(format!(
+                "invalid --worker `{other}`: expected `warden` or `null`"
+            )),
+        }
+    }
+}
+
+/// Which backend actually started.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EffectiveBackend {
+    RealLocalStack,
+    RealDirect,
+    RealMacosDocker,
+    Sim,
+}
+
+impl EffectiveBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RealLocalStack => "real (rvisor-local-stack)",
+            Self::RealDirect => "real (direct orchestration)",
+            Self::RealMacosDocker => "real (macOS docker rvisor-dev:arm64)",
+            Self::Sim => "sim (in-process simulator — NOT a real warden)",
+        }
+    }
+
+    pub const fn is_sim(self) -> bool {
+        matches!(self, Self::Sim)
+    }
+}
+
+/// Configuration options for `rvisor local up` / `rvisor local smoke`.
+#[derive(Clone, Debug)]
+pub struct LocalUpOptions {
+    pub mode: LocalMode,
+    pub worker: WorkerKind,
+    pub port: u16,
+    pub state_dir: Option<PathBuf>,
+    pub env_file: Option<PathBuf>,
+    pub addr_file: Option<PathBuf>,
+    pub bin_dir: Option<PathBuf>,
+    pub strict_g1: bool,
+    pub api_key: Option<String>,
+    pub startup_timeout: Duration,
+    pub null_worker_capacity: u32,
+    pub exit_on_stdin_eof: bool,
+}
+
+impl Default for LocalUpOptions {
+    fn default() -> Self {
+        Self {
+            mode: LocalMode::Auto,
+            worker: WorkerKind::Warden,
+            port: 0,
+            state_dir: None,
+            env_file: None,
+            addr_file: None,
+            bin_dir: None,
+            strict_g1: false,
+            api_key: None,
+            startup_timeout: Duration::from_secs(10),
+            null_worker_capacity: 64,
+            exit_on_stdin_eof: false,
+        }
+    }
+}
+
+/// Unique temporary directory deleted automatically on [`Drop`].
+pub struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    pub fn new(prefix: &str) -> io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// RAII child process guard that explicitly kills and reaps its tracked child PID on [`Drop`].
+pub struct ChildGuard {
+    label: String,
+    child: Option<Child>,
+    stdout_buf: Arc<Mutex<String>>,
+    stderr_buf: Arc<Mutex<String>>,
+}
+
+impl ChildGuard {
+    pub fn spawn(cmd: &mut Command, label: impl Into<String>) -> Result<Self, String> {
+        let label = label.into();
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn `{label}`: {e}"))?;
+
+        let stdout_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+
+        if let Some(stdout) = child.stdout.take() {
+            let sink = Arc::clone(&stdout_buf);
+            thread::spawn(move || drain_pipe(stdout, sink));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let sink = Arc::clone(&stderr_buf);
+            thread::spawn(move || drain_pipe(stderr, sink));
+        }
+
+        Ok(Self {
+            label,
+            child: Some(child),
+            stdout_buf,
+            stderr_buf,
+        })
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(c) => c.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    pub fn stdout_snapshot(&self) -> String {
+        self.stdout_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn stderr_snapshot(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn drain_pipe<R: Read>(pipe: R, sink: Arc<Mutex<String>>) {
+    let mut reader = BufReader::new(pipe);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() > 32 * 1024 {
+                    let cut = guard.ceil_char_boundary(guard.len() - 16 * 1024);
+                    guard.drain(..cut);
+                }
+                guard.push_str(&line);
+            }
+        }
+    }
+}
+
+/// RAII guard for a macOS Docker container tracked via `--cidfile`.
+struct DockerCidGuard {
+    cid_file: PathBuf,
+}
+
+impl Drop for DockerCidGuard {
+    fn drop(&mut self) {
+        if let Ok(cid) = fs::read_to_string(&self.cid_file) {
+            let trimmed = cid.trim();
+            if !trimmed.is_empty() {
+                let _ = Command::new("docker")
+                    .args(["rm", "-f", trimmed])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let _ = fs::remove_file(&self.cid_file);
+    }
+}
+
+/// Specification of a `docker run` invocation for macOS real-mode delegation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DockerCommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub api_addr: SocketAddr,
+}
+
+/// Build the `docker run` command specification used on macOS to delegate `--mode real`
+/// into the `rvisor-dev:arm64` Linux container.
+pub fn build_macos_docker_spec(
+    workspace_root: &Path,
+    host_port: u16,
+    cid_file: &Path,
+    worker: WorkerKind,
+) -> Result<DockerCommandSpec, String> {
+    let actual_port = if host_port == 0 {
+        pick_ephemeral_port()?
+    } else {
+        host_port
+    };
+    let worker_flag = match worker {
+        WorkerKind::Warden => "warden",
+        WorkerKind::Null => "null",
+    };
+
+    let args = vec![
+        "run".to_owned(),
+        "--rm".to_owned(),
+        "--platform".to_owned(),
+        "linux/arm64".to_owned(),
+        "--cidfile".to_owned(),
+        cid_file.display().to_string(),
+        "-p".to_owned(),
+        format!("127.0.0.1:{actual_port}:{actual_port}"),
+        "-v".to_owned(),
+        format!("{}:/work", workspace_root.display()),
+        "-w".to_owned(),
+        "/work".to_owned(),
+        "-e".to_owned(),
+        "CARGO_TARGET_DIR=/work/target/linux-arm64".to_owned(),
+        DEV_DOCKER_IMAGE.to_owned(),
+        "cargo".to_owned(),
+        "run".to_owned(),
+        "-p".to_owned(),
+        "rvisor".to_owned(),
+        "--".to_owned(),
+        "local".to_owned(),
+        "up".to_owned(),
+        "--mode".to_owned(),
+        "real".to_owned(),
+        "--worker".to_owned(),
+        worker_flag.to_owned(),
+        "--port".to_owned(),
+        actual_port.to_string(),
+    ];
+
+    Ok(DockerCommandSpec {
+        program: "docker".to_owned(),
+        args,
+        api_addr: SocketAddr::from(([127, 0, 0, 1], actual_port)),
+    })
+}
+
+fn pick_ephemeral_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate ephemeral port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read ephemeral port: {e}"))?
+        .port();
+    Ok(port)
+}
+
+/// Running local stack handle. Dropping this handle reaps every child PID and cleans up
+/// any temporary state directory created by `LocalStack::start`.
+pub struct LocalStack {
+    api_addr: SocketAddr,
+    api_url: String,
+    backend: EffectiveBackend,
+    strict_g1: bool,
+    state_dir: PathBuf,
+    // Drop order is declaration order: stop worker/api/scheduler children before removing temp dir.
+    children: Vec<ChildGuard>,
+    _docker_cid: Option<DockerCidGuard>,
+    sim: Option<SimServer>,
+    _owned_temp_dir: Option<TempDirGuard>,
+}
+
+impl LocalStack {
+    /// Start the local stack according to `opts`.
+    pub fn start(opts: &LocalUpOptions) -> Result<Self, String> {
+        let (state_dir, owned_temp_dir) = match &opts.state_dir {
+            Some(dir) => {
+                fs::create_dir_all(dir).map_err(|e| {
+                    format!("failed to create state directory `{}`: {e}", dir.display())
+                })?;
+                (dir.clone(), None)
+            }
+            None => {
+                let guard = TempDirGuard::new("rvisor-local")
+                    .map_err(|e| format!("failed to create temp state directory: {e}"))?;
+                let path = guard.path().to_path_buf();
+                (path, Some(guard))
+            }
+        };
+
+        let mut stack = match opts.mode {
+            LocalMode::Sim => Self::start_sim(opts, state_dir, owned_temp_dir)?,
+            LocalMode::Real => Self::start_real(opts, state_dir, owned_temp_dir)?,
+            LocalMode::Auto => match Self::try_start_real_for_auto(opts, &state_dir) {
+                Ok(real_parts) => Self {
+                    api_addr: real_parts.api_addr,
+                    api_url: format!("http://{}", real_parts.api_addr),
+                    backend: real_parts.backend,
+                    strict_g1: opts.strict_g1,
+                    state_dir,
+                    children: real_parts.children,
+                    _docker_cid: real_parts.docker_cid,
+                    sim: None,
+                    _owned_temp_dir: owned_temp_dir,
+                },
+                Err(reason) => {
+                    eprintln!(
+                        "[rvisor local] real stack binaries not ready ({reason}); falling back to SIMULATOR mode."
+                    );
+                    Self::start_sim(opts, state_dir, owned_temp_dir)?
+                }
+            },
+        };
+
+        // Atomically write requested --addr-file and --env-file.
+        if let Some(ref addr_file) = opts.addr_file {
+            write_file_atomic(addr_file, &format!("{}\n", stack.api_addr))?;
+        }
+        if let Some(ref env_file) = opts.env_file {
+            let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
+            if let Some(ref key) = opts.api_key {
+                content.push_str(&format!("RVISOR_API_KEY={key}\n"));
+            }
+            write_file_atomic(env_file, &content)?;
+        }
+
+        // Reverse child order so drop terminates worker -> api -> scheduler cleanly.
+        stack.children.reverse();
+        Ok(stack)
+    }
+
+    pub fn api_addr(&self) -> SocketAddr {
+        self.api_addr
+    }
+
+    pub fn api_url(&self) -> &str {
+        &self.api_url
+    }
+
+    pub fn backend(&self) -> EffectiveBackend {
+        self.backend
+    }
+
+    pub fn strict_g1(&self) -> bool {
+        self.strict_g1
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Print the startup banner (stderr) and canonical `RVISOR_API_URL=...` line (stdout).
+    pub fn print_ready_banner(&self) {
+        if self.backend.is_sim() {
+            eprintln!(
+                "[rvisor local] SIMULATOR MODE: running in-process Issue #4 HTTP simulator (NOT a real warden or Linux guest)."
+            );
+            eprintln!(
+                "[rvisor local] endpoint={} strict_g1={} state_dir={}",
+                self.api_url,
+                self.strict_g1,
+                self.state_dir.display()
+            );
+        } else {
+            eprintln!(
+                "[rvisor local] started {} at {} (state_dir={})",
+                self.backend.as_str(),
+                self.api_url,
+                self.state_dir.display()
+            );
+        }
+        println!("RVISOR_API_URL={}", self.api_url);
+        let _ = io::Write::flush(&mut io::stdout());
+    }
+
+    /// Block until a critical child exits unexpectedly or (if `exit_on_stdin_eof` is set) stdin closes.
+    pub fn wait_foreground(&mut self, exit_on_stdin_eof: bool) -> Result<(), String> {
+        let stdin_closed = Arc::new(AtomicBool::new(false));
+        if exit_on_stdin_eof {
+            let flag = Arc::clone(&stdin_closed);
+            thread::spawn(move || {
+                let mut stdin = io::stdin();
+                let mut buf = [0u8; 64];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            flag.store(true, Ordering::Release);
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+
+        loop {
+            if exit_on_stdin_eof && stdin_closed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            for child in &mut self.children {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let stderr = child.stderr_snapshot();
+                    let detail = stderr.trim();
+                    return Err(format!(
+                        "local stack process `{}` exited unexpectedly with {status}{}",
+                        child.label(),
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {detail}")
+                        }
+                    ));
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Explicitly shut down simulator/children early (also called automatically on Drop).
+    pub fn stop(&mut self) {
+        self.children.clear();
+        if let Some(mut sim) = self.sim.take() {
+            sim.shutdown();
+        }
+    }
+
+    fn start_sim(
+        opts: &LocalUpOptions,
+        state_dir: PathBuf,
+        owned_temp_dir: Option<TempDirGuard>,
+    ) -> Result<Self, String> {
+        let sim = SimServer::start(SimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], opts.port)),
+            strict_g1: opts.strict_g1,
+            api_key: opts.api_key.clone(),
+            state_dir: Some(state_dir.clone()),
+        })
+        .map_err(|e| format!("failed to start simulator on port {}: {e}", opts.port))?;
+
+        let api_addr = sim.addr();
+        let api_url = sim.api_url();
+        Ok(Self {
+            api_addr,
+            api_url,
+            backend: EffectiveBackend::Sim,
+            strict_g1: opts.strict_g1,
+            state_dir,
+            children: Vec::new(),
+            _docker_cid: None,
+            sim: Some(sim),
+            _owned_temp_dir: owned_temp_dir,
+        })
+    }
+
+    fn start_real(
+        opts: &LocalUpOptions,
+        state_dir: PathBuf,
+        owned_temp_dir: Option<TempDirGuard>,
+    ) -> Result<Self, String> {
+        let parts = start_real_components(opts, &state_dir)?;
+        Ok(Self {
+            api_addr: parts.api_addr,
+            api_url: format!("http://{}", parts.api_addr),
+            backend: parts.backend,
+            strict_g1: opts.strict_g1,
+            state_dir,
+            children: parts.children,
+            _docker_cid: parts.docker_cid,
+            sim: None,
+            _owned_temp_dir: owned_temp_dir,
+        })
+    }
+
+    fn try_start_real_for_auto(
+        opts: &LocalUpOptions,
+        state_dir: &Path,
+    ) -> Result<RealParts, String> {
+        if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
+            return Err(
+                "macOS host requires `rvisor-dev:arm64` Docker container (--mode real)".into(),
+            );
+        }
+        start_real_components(opts, state_dir)
+    }
+}
+
+struct RealParts {
+    api_addr: SocketAddr,
+    backend: EffectiveBackend,
+    children: Vec<ChildGuard>,
+    docker_cid: Option<DockerCidGuard>,
+}
+
+fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<RealParts, String> {
+    // On macOS (unless an explicit --bin-dir was provided for testing), delegate real mode
+    // into the `rvisor-dev:arm64` Linux container.
+    if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
+        let workspace_root = find_workspace_root().ok_or_else(|| {
+            "could not locate rvisor workspace root for macOS Docker delegation".to_owned()
+        })?;
+        let cid_file = state_dir.join("docker.cid");
+        let spec = build_macos_docker_spec(&workspace_root, opts.port, &cid_file, opts.worker)?;
+        let mut cmd = Command::new(&spec.program);
+        cmd.current_dir(&workspace_root).args(&spec.args);
+        let mut child = ChildGuard::spawn(&mut cmd, "docker rvisor-dev:arm64")?;
+        let docker_cid = DockerCidGuard { cid_file };
+
+        wait_for_health(
+            spec.api_addr,
+            &mut [(&mut child)],
+            opts.startup_timeout,
+            opts.api_key.as_deref(),
+        )?;
+        return Ok(RealParts {
+            api_addr: spec.api_addr,
+            backend: EffectiveBackend::RealMacosDocker,
+            children: vec![child],
+            docker_cid: Some(docker_cid),
+        });
+    }
+
+    // 1. Prefer `rvisor-local-stack` binary when present (and using default warden worker).
+    if opts.worker == WorkerKind::Warden
+        && let Some(local_stack_bin) = find_binary("rvisor-local-stack", opts.bin_dir.as_deref())
+    {
+        let internal_addr_file = state_dir.join("local-stack.addr");
+        let mut cmd = Command::new(&local_stack_bin);
+        cmd.arg("--listen")
+            .arg(format!("127.0.0.1:{}", opts.port))
+            .arg("--state-dir")
+            .arg(state_dir)
+            .arg("--addr-file")
+            .arg(&internal_addr_file);
+        let mut child = ChildGuard::spawn(&mut cmd, "rvisor-local-stack")?;
+        let api_addr = wait_for_addr_or_stdout(
+            &internal_addr_file,
+            &mut child,
+            "rvisor-local-stack",
+            opts.startup_timeout,
+        )?;
+        wait_for_health(
+            api_addr,
+            &mut [&mut child],
+            opts.startup_timeout,
+            opts.api_key.as_deref(),
+        )?;
+        return Ok(RealParts {
+            api_addr,
+            backend: EffectiveBackend::RealLocalStack,
+            children: vec![child],
+            docker_cid: None,
+        });
+    }
+
+    // 2. Direct orchestration of step-0 control plane + worker binaries.
+    let sched_bin =
+        find_binary("rvisor-infra-scheduler", opts.bin_dir.as_deref()).ok_or_else(|| {
+            "missing `rvisor-infra-scheduler` binary (build workspace or use `--mode sim`)"
+                .to_owned()
+        })?;
+    let api_bin = find_binary("rvisor-infra-api", opts.bin_dir.as_deref()).ok_or_else(|| {
+        "missing `rvisor-infra-api` binary (build workspace or use `--mode sim`)".to_owned()
+    })?;
+
+    let worker_bins = match opts.worker {
+        WorkerKind::Warden => {
+            let worker_bin = find_binary("rvisor-worker", opts.bin_dir.as_deref())
+                .ok_or_else(|| "missing `rvisor-worker` binary (build workspace or use `--worker null` / `--mode sim`)".to_owned())?;
+            let warden_bin = find_binary("rvisor-warden", opts.bin_dir.as_deref())
+                .ok_or_else(|| "missing `rvisor-warden` binary (build workspace or use `--worker null` / `--mode sim`)".to_owned())?;
+            WorkerBins::Warden {
+                worker_bin,
+                warden_bin,
+            }
+        }
+        WorkerKind::Null => {
+            let bench_bin = find_binary("rvisor-bench", opts.bin_dir.as_deref())
+                .ok_or_else(|| "missing `rvisor-bench` binary for `--worker null`".to_owned())?;
+            WorkerBins::Null { bench_bin }
+        }
+    };
+
+    let sched_state = state_dir.join("sched-state");
+    let api_state = state_dir.join("api-state");
+    let blob_dir = state_dir.join("blobs");
+    let journal_dir = state_dir.join("worker-journal");
+    for d in [&sched_state, &api_state, &blob_dir, &journal_dir] {
+        fs::create_dir_all(d).map_err(|e| format!("failed to create `{}`: {e}", d.display()))?;
+    }
+
+    let sched_addr_file = state_dir.join("sched.addr");
+    let api_addr_file = state_dir.join("api.addr");
+
+    let mut sched_cmd = Command::new(&sched_bin);
+    sched_cmd
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--state-dir")
+        .arg(&sched_state)
+        .arg("--addr-file")
+        .arg(&sched_addr_file);
+    let mut sched_child = ChildGuard::spawn(&mut sched_cmd, "rvisor-infra-scheduler")?;
+    let sched_addr = wait_for_addr_or_stdout(
+        &sched_addr_file,
+        &mut sched_child,
+        "rvisor-infra-scheduler",
+        opts.startup_timeout,
+    )?;
+
+    let mut api_cmd = Command::new(&api_bin);
+    api_cmd
+        .arg("--listen")
+        .arg(format!("127.0.0.1:{}", opts.port))
+        .arg("--scheduler")
+        .arg(sched_addr.to_string())
+        .arg("--state-dir")
+        .arg(&api_state)
+        .arg("--addr-file")
+        .arg(&api_addr_file);
+    let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
+    let api_addr = wait_for_addr_or_stdout(
+        &api_addr_file,
+        &mut api_child,
+        "rvisor-infra-api",
+        opts.startup_timeout,
+    )?;
+
+    let mut worker_child = match worker_bins {
+        WorkerBins::Warden {
+            worker_bin,
+            warden_bin,
+        } => {
+            let mut cmd = Command::new(&worker_bin);
+            cmd.arg("--control-plane")
+                .arg(sched_addr.to_string())
+                .arg("--listen")
+                .arg("127.0.0.1:0")
+                .arg("--blob-dir")
+                .arg(&blob_dir)
+                .arg("--journal-dir")
+                .arg(&journal_dir)
+                .arg("--warden-bin")
+                .arg(&warden_bin);
+            ChildGuard::spawn(&mut cmd, "rvisor-worker")?
+        }
+        WorkerBins::Null { bench_bin } => {
+            let mut cmd = Command::new(&bench_bin);
+            cmd.arg("null-worker")
+                .arg("--control-plane")
+                .arg(sched_addr.to_string())
+                .arg("--listen")
+                .arg("127.0.0.1:0")
+                .arg("--capacity")
+                .arg(opts.null_worker_capacity.to_string())
+                .arg("--identity")
+                .arg("local-null-worker");
+            ChildGuard::spawn(&mut cmd, "rvisor-bench null-worker")?
+        }
+    };
+
+    wait_for_health(
+        api_addr,
+        &mut [&mut sched_child, &mut api_child, &mut worker_child],
+        opts.startup_timeout,
+        opts.api_key.as_deref(),
+    )?;
+
+    Ok(RealParts {
+        api_addr,
+        backend: EffectiveBackend::RealDirect,
+        children: vec![sched_child, api_child, worker_child],
+        docker_cid: None,
+    })
+}
+
+enum WorkerBins {
+    Warden {
+        worker_bin: PathBuf,
+        warden_bin: PathBuf,
+    },
+    Null {
+        bench_bin: PathBuf,
+    },
+}
+
+fn wait_for_addr_or_stdout(
+    addr_file: &Path,
+    child: &mut ChildGuard,
+    label: &str,
+    timeout: Duration,
+) -> Result<SocketAddr, String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(addr_file)
+            && let Some(addr) = parse_addr_hint(&content)
+        {
+            return Ok(addr);
+        }
+        let stdout = child.stdout_snapshot();
+        if let Some(addr) = parse_addr_hint(&stdout) {
+            return Ok(addr);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let stderr = child.stderr_snapshot();
+            let detail = stderr.trim();
+            return Err(format!(
+                "`{label}` exited early with {status}{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({detail})")
+                }
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let stderr = child.stderr_snapshot();
+    Err(format!(
+        "`{label}` did not report a bound address within {:?}{}",
+        timeout,
+        if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" (stderr: {})", stderr.trim())
+        }
+    ))
+}
+
+/// Extract a bound `SocketAddr` from an addr-file or stdout line such as
+/// `127.0.0.1:42100`, `listening=127.0.0.1:42100`, or `RVISOR_API_URL=http://127.0.0.1:42100`.
+pub fn parse_addr_hint(text: &str) -> Option<SocketAddr> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(addr) = line.parse::<SocketAddr>() {
+            return Some(addr);
+        }
+        if let Some(val) = line.strip_prefix("listening=")
+            && let Ok(addr) = val.trim().parse::<SocketAddr>()
+        {
+            return Some(addr);
+        }
+        if let Some(val) = line.strip_prefix("RVISOR_API_URL=")
+            && let Some(host_port) = val.trim().strip_prefix("http://")
+            && let Ok(addr) = host_port.trim_end_matches('/').parse::<SocketAddr>()
+        {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+fn wait_for_health(
+    api_addr: SocketAddr,
+    children: &mut [&mut ChildGuard],
+    timeout: Duration,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let mut cfg = ClientConfig::new(format!("http://{api_addr}"))
+        .with_connect_timeout(Duration::from_millis(300))
+        .with_request_timeout(Duration::from_secs(1));
+    if let Some(key) = api_key {
+        cfg = cfg.with_api_key(key);
+    }
+    let client = Client::new(cfg).map_err(|e| e.to_string())?;
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for child in children.iter_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                let stderr = child.stderr_snapshot();
+                let detail = stderr.trim();
+                return Err(format!(
+                    "`{}` exited early while waiting for /healthz ({status}){}",
+                    child.label(),
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    }
+                ));
+            }
+        }
+        if let Ok(health) = client.health()
+            && health.is_ok()
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(format!(
+        "API at http://{api_addr}/healthz did not become healthy within {timeout:?}"
+    ))
+}
+
+/// Locate a workspace or PATH binary.
+pub fn find_binary(name: &str, bin_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = bin_dir {
+        let candidate = dir.join(name);
+        return candidate.is_file().then_some(candidate);
+    }
+
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        // When invoked from `<target>/<profile>/deps/<test-bin>`, check `<target>/<profile>`.
+        if dir.file_name().and_then(|s| s.to_str()) == Some("deps")
+            && let Some(profile_dir) = dir.parent()
+        {
+            let sibling = profile_dir.join(name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    if let Some(root) = find_workspace_root() {
+        for profile in ["debug", "release"] {
+            let candidate = root.join("target").join(profile).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn find_workspace_root() -> Option<PathBuf> {
+    if let Ok(cwd) = env::current_dir() {
+        let mut cur: Option<&Path> = Some(cwd.as_path());
+        while let Some(dir) = cur {
+            if dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir() {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rvisor");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    fs::write(&tmp_path, content)
+        .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|e| format!("failed to atomically move `{}`: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Summary produced by `rvisor local smoke`.
+#[derive(Clone, Debug)]
+pub struct SmokeReport {
+    pub backend: EffectiveBackend,
+    pub strict_g1: bool,
+    pub api_url: String,
+    pub job_id: String,
+    pub idempotent_retry_matched: bool,
+    pub workers_count: usize,
+    pub terminate_status: String,
+    pub exit_code: i32,
+    pub exit_count: u64,
+    pub m2_m3_status: String,
+    pub elapsed_ms: u64,
+}
+
+impl SmokeReport {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("ok".into(), JsonValue::Bool(true));
+        obj.insert("backend".into(), JsonValue::from(self.backend.as_str()));
+        obj.insert("simulator".into(), JsonValue::Bool(self.backend.is_sim()));
+        obj.insert("strict_g1".into(), JsonValue::Bool(self.strict_g1));
+        obj.insert("api_url".into(), JsonValue::from(self.api_url.as_str()));
+        obj.insert("job_id".into(), JsonValue::from(self.job_id.as_str()));
+        obj.insert(
+            "idempotent_retry_matched".into(),
+            JsonValue::Bool(self.idempotent_retry_matched),
+        );
+        obj.insert(
+            "workers_count".into(),
+            JsonValue::from(self.workers_count as u64),
+        );
+        obj.insert(
+            "terminate_status".into(),
+            JsonValue::from(self.terminate_status.as_str()),
+        );
+        obj.insert("exit_code".into(), JsonValue::from(self.exit_code));
+        obj.insert("exit_count".into(), JsonValue::from(self.exit_count));
+        obj.insert(
+            "m2_m3_status".into(),
+            JsonValue::from(self.m2_m3_status.as_str()),
+        );
+        obj.insert("elapsed_ms".into(), JsonValue::from(self.elapsed_ms));
+        JsonValue::Object(obj)
+    }
+}
+
+/// Run an end-to-end smoke suite against a fresh ephemeral local stack and cleanly tear it down.
+pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
+    let start = Instant::now();
+    let stack = LocalStack::start(opts)?;
+
+    if stack.backend().is_sim() {
+        eprintln!(
+            "[rvisor local smoke] SIMULATOR MODE: verifying API v1 contract against in-process simulator (NOT a real warden)."
+        );
+    } else {
+        eprintln!(
+            "[rvisor local smoke] running against {} at {}",
+            stack.backend().as_str(),
+            stack.api_url()
+        );
+    }
+
+    let mut cfg = ClientConfig::new(stack.api_url());
+    if let Some(ref key) = opts.api_key {
+        cfg = cfg.with_api_key(key);
+    }
+    let client = Client::new(cfg).map_err(|e| e.to_string())?;
+
+    // 1. Health check.
+    let health = client
+        .health()
+        .map_err(|e| format!("health check failed: {e}"))?;
+    if !health.is_ok() {
+        return Err(format!(
+            "healthz returned non-ok status `{}`",
+            health.status
+        ));
+    }
+
+    // 2. Create + idempotent retry.
+    let req_id = generate_request_id();
+    let create_req = CreateSandboxRequest::new()
+        .with_request_id(req_id)
+        .with_image("rvisor/smoke")
+        .with_tier(JobTier::General)
+        .with_preemption_outcome(PreemptionOutcome::Move);
+    let created = client
+        .create_sandbox(&create_req)
+        .map_err(|e| format!("create failed: {e}"))?;
+    let retry = client
+        .create_sandbox(&create_req)
+        .map_err(|e| format!("idempotent create retry failed: {e}"))?;
+    if created.job_id != retry.job_id {
+        return Err(format!(
+            "idempotent retry returned different job_id ({} vs {})",
+            created.id_string(),
+            retry.id_string()
+        ));
+    }
+
+    // 3. Get, list, workers.
+    let fetched = client
+        .get_sandbox(created.job_id)
+        .map_err(|e| format!("get_sandbox failed: {e}"))?;
+    if fetched.job_id != created.job_id {
+        return Err("get_sandbox returned mismatched job_id".into());
+    }
+    let listed = client
+        .list_sandboxes()
+        .map_err(|e| format!("list_sandboxes failed: {e}"))?;
+    if !listed.iter().any(|s| s.job_id == created.job_id) {
+        return Err("created sandbox not found in list_sandboxes".into());
+    }
+    let workers = client
+        .list_workers()
+        .map_err(|e| format!("list_workers failed: {e}"))?;
+
+    // 4. Probe M2/M3 endpoints before terminate (verify 501 in strict G1, or simulated responses).
+    let m2_m3_status = if opts.strict_g1 {
+        let exec_err = client
+            .exec_sandbox(created.job_id, &ExecRequest::new(["echo", "smoke"]))
+            .err()
+            .ok_or_else(|| "expected 501 for exec in --strict-g1 mode".to_owned())?;
+        if !exec_err.is_not_implemented() {
+            return Err(format!(
+                "expected 501 for exec in --strict-g1, got: {exec_err}"
+            ));
+        }
+        let snap_err = client
+            .snapshot_sandbox(created.job_id, &SnapshotRequest::new(SnapshotMode::Pass))
+            .err()
+            .ok_or_else(|| "expected 501 for snapshot in --strict-g1 mode".to_owned())?;
+        if !snap_err.is_not_implemented() {
+            return Err(format!(
+                "expected 501 for snapshot in --strict-g1, got: {snap_err}"
+            ));
+        }
+        let fork_err = client
+            .fork_sandbox(created.job_id, &ForkRequest::new())
+            .err()
+            .ok_or_else(|| "expected 501 for fork in --strict-g1 mode".to_owned())?;
+        if !fork_err.is_not_implemented() {
+            return Err(format!(
+                "expected 501 for fork in --strict-g1, got: {fork_err}"
+            ));
+        }
+        "strict-g1-501".to_owned()
+    } else if stack.backend().is_sim() {
+        let exec_resp = client
+            .exec_sandbox(created.job_id, &ExecRequest::new(["echo", "smoke"]))
+            .map_err(|e| format!("sim exec failed: {e}"))?;
+        if exec_resp.exit_code != 0 || exec_resp.stdout.trim() != "smoke" {
+            return Err(format!("unexpected sim exec output: {exec_resp:?}"));
+        }
+        let snap = client
+            .snapshot_sandbox(created.job_id, &SnapshotRequest::new(SnapshotMode::Pass))
+            .map_err(|e| format!("sim snapshot failed: {e}"))?;
+        if snap.snapshot_id.is_empty() {
+            return Err("empty snapshot_id from sim snapshot".into());
+        }
+        let forked = client
+            .fork_sandbox(created.job_id, &ForkRequest::new())
+            .map_err(|e| format!("sim fork failed: {e}"))?;
+        let _ = client.terminate_sandbox(forked.job_id, None);
+        "simulated-ok".to_owned()
+    } else {
+        "skipped-real-g1".to_owned()
+    };
+
+    // 5. Terminate + verify exact-once exit (exit_code=0, exit_count=1).
+    let term = client
+        .terminate_sandbox(created.job_id, Some(5000))
+        .map_err(|e| format!("terminate failed: {e}"))?;
+    let exited = client
+        .wait_for_exit(
+            created.job_id,
+            WaitOptions::new()
+                .with_poll_interval(Duration::from_millis(25))
+                .with_timeout(Duration::from_secs(10)),
+        )
+        .map_err(|e| format!("wait_for_exit failed: {e}"))?;
+    let exit = exited
+        .exit
+        .ok_or_else(|| "sandbox reported exited without exit record".to_owned())?;
+    if exit.exit_code != 0 || exit.exit_count != 1 {
+        return Err(format!(
+            "expected exit_code=0 and exit_count=1, got exit_code={} exit_count={}",
+            exit.exit_code, exit.exit_count
+        ));
+    }
+
+    // Second terminate should report already_exited and preserve exit_count=1.
+    let term2 = client
+        .terminate_sandbox(created.job_id, None)
+        .map_err(|e| format!("second terminate failed: {e}"))?;
+    if term2.status != TerminateOutcome::AlreadyExited {
+        return Err(format!(
+            "expected second terminate to report already_exited, got {:?}",
+            term2.status
+        ));
+    }
+
+    Ok(SmokeReport {
+        backend: stack.backend(),
+        strict_g1: stack.strict_g1(),
+        api_url: stack.api_url().to_owned(),
+        job_id: created.id_string(),
+        idempotent_retry_matched: true,
+        workers_count: workers.len(),
+        terminate_status: term.status.as_str().to_owned(),
+        exit_code: exit.exit_code,
+        exit_count: exit.exit_count,
+        m2_m3_status,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
+}

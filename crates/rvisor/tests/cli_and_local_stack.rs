@@ -1,0 +1,394 @@
+#![forbid(unsafe_code)]
+
+//! Black-box integration tests for the `rvisor` CLI and local stack (`rvisor local up`,
+//! `rvisor local smoke`, and user commands against the in-process simulator backend).
+//!
+//! Shared-machine isolation: ephemeral port `0`, fresh PID+counter temporary directories,
+//! and RAII `ChildGuard` reaping every spawned subprocess by PID.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_sdk::parse_json;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn rvisor_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_rvisor")
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let n = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-cli-test-{}-{}-{n}",
+            std::process::id(),
+            label
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn inner_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already taken")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn wait_for_nonempty_file(path: &Path, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(path) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!(
+        "expected non-empty file {} within {:?}",
+        path.display(),
+        timeout
+    );
+}
+
+fn run_cli(url: &str, api_key: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = Command::new(rvisor_bin());
+    cmd.env_remove("RVISOR_API_URL")
+        .env_remove("RVISOR_GATEWAY_URL")
+        .env_remove("RVISOR_PLATFORM_GATEWAY_URL")
+        .env_remove("RVISOR_API_KEY")
+        .env("RVISOR_API_URL", url);
+    if let Some(key) = api_key {
+        cmd.env("RVISOR_API_KEY", key);
+    }
+    cmd.args(args).output().expect("run rvisor CLI")
+}
+
+#[test]
+fn local_smoke_sim_and_strict_g1_succeed() {
+    let sim = Command::new(rvisor_bin())
+        .args(["local", "smoke", "--mode", "sim", "--json"])
+        .output()
+        .expect("run rvisor local smoke sim");
+    assert!(
+        sim.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sim.stderr)
+    );
+    let sim_json = parse_json(&String::from_utf8_lossy(&sim.stdout)).expect("parse sim smoke json");
+    let obj = sim_json.as_object().expect("json object");
+    assert_eq!(obj.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(obj.get("simulator").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(obj.get("exit_code").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(obj.get("exit_count").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(
+        obj.get("m2_m3_status").and_then(|v| v.as_str()),
+        Some("simulated-ok")
+    );
+
+    let strict = Command::new(rvisor_bin())
+        .args(["local", "smoke", "--mode", "sim", "--strict-g1", "--json"])
+        .output()
+        .expect("run rvisor local smoke strict-g1");
+    assert!(
+        strict.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    let strict_json =
+        parse_json(&String::from_utf8_lossy(&strict.stdout)).expect("parse strict-g1 json");
+    assert_eq!(
+        strict_json
+            .as_object()
+            .and_then(|o| o.get("m2_m3_status"))
+            .and_then(|v| v.as_str()),
+        Some("strict-g1-501")
+    );
+}
+
+#[test]
+fn local_up_sim_and_full_cli_lifecycle() {
+    let tmp = TempDir::new("local-up");
+    let addr_file = tmp.path().join("api.addr");
+    let env_file = tmp.path().join("stack.env");
+
+    let mut stack = ChildGuard::new(
+        Command::new(rvisor_bin())
+            .args([
+                "local",
+                "up",
+                "--mode",
+                "sim",
+                "--port",
+                "0",
+                "--addr-file",
+                addr_file.to_str().unwrap(),
+                "--env-file",
+                env_file.to_str().unwrap(),
+                "--api-key",
+                "test-secret-key",
+                "--exit-on-stdin-eof",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor local up"),
+    );
+
+    let addr = wait_for_nonempty_file(&addr_file, Duration::from_secs(5));
+    let env_text = wait_for_nonempty_file(&env_file, Duration::from_secs(5));
+    let url = format!("http://{addr}");
+    assert!(
+        env_text.contains(&format!("RVISOR_API_URL={url}")),
+        "unexpected env file: {env_text}"
+    );
+
+    // Read stdout announcement line.
+    let stdout = stack.inner_mut().stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    reader
+        .read_line(&mut first_line)
+        .expect("read RVISOR_API_URL line");
+    assert!(
+        first_line.contains(&format!("RVISOR_API_URL={url}")),
+        "unexpected stdout line: {first_line}"
+    );
+
+    // Health works without auth or with auth.
+    let health = run_cli(&url, Some("test-secret-key"), &["--json", "health"]);
+    assert!(health.status.success());
+    assert!(String::from_utf8_lossy(&health.stdout).contains("\"ok\""));
+
+    // Create without required API key fails (401 -> exit code 1).
+    let unauth = run_cli(&url, None, &["create", "--json"]);
+    assert_eq!(unauth.status.code(), Some(1));
+
+    // Create sandbox with explicit request_id (idempotent).
+    let req_id = "0102030405060708090a0b0c0d0e0f10";
+    let c1 = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &[
+            "--json",
+            "create",
+            "--request-id",
+            req_id,
+            "--tier",
+            "spot",
+            "--preemption-outcome",
+            "stop",
+            "--cpu-millis",
+            "1000",
+            "--memory-mib",
+            "512",
+        ],
+    );
+    assert!(
+        c1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&c1.stderr)
+    );
+    let c1_json = parse_json(&String::from_utf8_lossy(&c1.stdout)).expect("parse create json");
+    let job_id = c1_json
+        .as_object()
+        .and_then(|o| o.get("job_id"))
+        .and_then(|v| v.as_str())
+        .expect("job_id in create response")
+        .to_owned();
+
+    // Retry with identical request_id returns identical job_id.
+    let c2 = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["--json", "create", "--request-id", req_id],
+    );
+    assert!(c2.status.success());
+    let c2_json = parse_json(&String::from_utf8_lossy(&c2.stdout)).expect("parse retry json");
+    assert_eq!(
+        c2_json
+            .as_object()
+            .and_then(|o| o.get("job_id"))
+            .and_then(|v| v.as_str()),
+        Some(job_id.as_str())
+    );
+
+    // List sandboxes and workers.
+    let ls = run_cli(&url, Some("test-secret-key"), &["--json", "ls"]);
+    assert!(ls.status.success());
+    assert!(String::from_utf8_lossy(&ls.stdout).contains(&job_id));
+
+    let workers = run_cli(&url, Some("test-secret-key"), &["--json", "workers"]);
+    assert!(workers.status.success());
+    assert!(String::from_utf8_lossy(&workers.stdout).contains("workers"));
+
+    // Exec + snapshot + fork in sim mode.
+    let ex = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["--json", "exec", &job_id, "--snapshot", "--", "echo", "hi"],
+    );
+    assert!(
+        ex.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ex.stderr)
+    );
+    let ex_json = parse_json(&String::from_utf8_lossy(&ex.stdout)).expect("parse exec json");
+    assert_eq!(
+        ex_json
+            .as_object()
+            .and_then(|o| o.get("exit_code"))
+            .and_then(|v| v.as_i64()),
+        Some(0)
+    );
+
+    let snap = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["--json", "snapshot", &job_id, "--mode", "fork"],
+    );
+    assert!(snap.status.success());
+    assert!(String::from_utf8_lossy(&snap.stdout).contains("snapshot_id"));
+
+    let forked = run_cli(&url, Some("test-secret-key"), &["--json", "fork", &job_id]);
+    assert!(forked.status.success());
+    let forked_json = parse_json(&String::from_utf8_lossy(&forked.stdout)).expect("fork json");
+    let forked_id = forked_json
+        .as_object()
+        .and_then(|o| o.get("job_id"))
+        .and_then(|v| v.as_str())
+        .expect("forked job_id")
+        .to_owned();
+    assert_ne!(forked_id, job_id);
+
+    // Terminate + wait -> exit_code 0, exit_count 1.
+    let term = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["--json", "terminate", &job_id, "--grace-ms", "2000"],
+    );
+    assert!(term.status.success());
+
+    let waited = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["--json", "wait", &job_id, "--timeout-ms", "5000"],
+    );
+    assert!(waited.status.success());
+    let waited_json = parse_json(&String::from_utf8_lossy(&waited.stdout)).expect("wait json");
+    let exit_obj = waited_json
+        .as_object()
+        .and_then(|o| o.get("exit"))
+        .and_then(|v| v.as_object())
+        .expect("exit object");
+    assert_eq!(exit_obj.get("exit_code").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(exit_obj.get("exit_count").and_then(|v| v.as_u64()), Some(1));
+
+    // Missing sandbox returns exit code 3 (HTTP 404).
+    let missing = run_cli(&url, Some("test-secret-key"), &["get", "0:999999"]);
+    assert_eq!(missing.status.code(), Some(3));
+
+    // Closing stdin causes `--exit-on-stdin-eof` to shut down cleanly.
+    drop(stack.inner_mut().stdin.take());
+    let status = stack
+        .inner_mut()
+        .wait()
+        .expect("wait for clean local up exit");
+    assert!(status.success(), "local up exited with {status}");
+}
+
+#[test]
+fn strict_g1_returns_exit_code_4_for_exec_snapshot_fork() {
+    let tmp = TempDir::new("strict-g1");
+    let addr_file = tmp.path().join("api.addr");
+
+    let mut stack = ChildGuard::new(
+        Command::new(rvisor_bin())
+            .args([
+                "local",
+                "up",
+                "--mode",
+                "sim",
+                "--strict-g1",
+                "--port",
+                "0",
+                "--addr-file",
+                addr_file.to_str().unwrap(),
+                "--exit-on-stdin-eof",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn strict-g1 local up"),
+    );
+
+    let addr = wait_for_nonempty_file(&addr_file, Duration::from_secs(5));
+    let url = format!("http://{addr}");
+
+    let created = run_cli(&url, None, &["--json", "create"]);
+    assert!(created.status.success());
+    let job_id = parse_json(&String::from_utf8_lossy(&created.stdout))
+        .unwrap()
+        .as_object()
+        .and_then(|o| o.get("job_id"))
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_owned();
+
+    // Exec, snapshot, and fork must return HTTP 501 -> exit code 4.
+    assert_eq!(
+        run_cli(&url, None, &["exec", &job_id, "--", "true"])
+            .status
+            .code(),
+        Some(4)
+    );
+    assert_eq!(
+        run_cli(&url, None, &["snapshot", &job_id]).status.code(),
+        Some(4)
+    );
+    assert_eq!(
+        run_cli(&url, None, &["fork", &job_id]).status.code(),
+        Some(4)
+    );
+
+    drop(stack.inner_mut().stdin.take());
+    let status = stack.inner_mut().wait().expect("wait strict-g1 exit");
+    assert!(status.success());
+}

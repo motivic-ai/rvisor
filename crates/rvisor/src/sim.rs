@@ -1,0 +1,1568 @@
+//! In-process HTTP/1.1 simulator implementing the Issue #4 API v1 contract.
+//!
+//! Supports both JSON and step-0 `key=value\n` plain-text content negotiation
+//! (compatible with `acceptance_n2.rs` and `acceptance_i1.rs`), idempotent
+//! create/resume/fork, exact-once terminate (`exit_count=1`, `exit_code=0`),
+//! and optional `--strict-g1` mode returning `501 Not Implemented` for M2/M3
+//! endpoints (`exec`, `snapshot`, `fork`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rvisor_sdk::{
+    Attempt, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue, PlacementEpoch,
+    PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, TerminateResponse,
+    WorkerInfo, encode_hex, generate_request_id, parse_create_mode, parse_job_id, parse_job_tier,
+    parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+};
+
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADER_COUNT: usize = 128;
+const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Configuration for the in-process Issue #4 simulator server.
+#[derive(Clone, Debug)]
+pub struct SimConfig {
+    pub bind_addr: SocketAddr,
+    pub strict_g1: bool,
+    pub api_key: Option<String>,
+    pub state_dir: Option<PathBuf>,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            strict_g1: false,
+            api_key: None,
+            state_dir: None,
+        }
+    }
+}
+
+/// Running handle to the in-process HTTP/1.1 simulator.
+///
+/// Shuts down the listener and joins worker threads cleanly on [`Drop`].
+pub struct SimServer {
+    addr: SocketAddr,
+    strict_g1: bool,
+    shutdown: Arc<AtomicBool>,
+    accept_handle: Option<JoinHandle<()>>,
+}
+
+impl SimServer {
+    /// Start the simulator server bound to `config.bind_addr`.
+    pub fn start(config: SimConfig) -> io::Result<Self> {
+        if let Some(ref dir) = config.state_dir {
+            fs::create_dir_all(dir)?;
+            let marker = dir.join("simulator-mode.txt");
+            let _ = fs::write(
+                marker,
+                format!(
+                    "mode=sim\nstrict_g1={}\nnote=in-process simulator (not a real warden)\n",
+                    config.strict_g1
+                ),
+            );
+        }
+
+        let listener = TcpListener::bind(config.bind_addr)?;
+        let addr = listener.local_addr()?;
+
+        let state = Arc::new(Mutex::new(SimState::new(
+            addr,
+            config.strict_g1,
+            config.api_key,
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+
+        let accept_handle = thread::spawn(move || {
+            let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
+            for incoming in listener.incoming() {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = incoming else { break };
+                // Reap finished connection handles periodically so long-lived sims stay bounded.
+                conn_handles.retain(|h| !h.is_finished());
+                let st = Arc::clone(&state);
+                let stop_conn = Arc::clone(&stop);
+                conn_handles.push(thread::spawn(move || {
+                    handle_connection(stream, &st, &stop_conn);
+                }));
+            }
+            for h in conn_handles {
+                let _ = h.join();
+            }
+        });
+
+        Ok(Self {
+            addr,
+            strict_g1: config.strict_g1,
+            shutdown,
+            accept_handle: Some(accept_handle),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn api_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn strict_g1(&self) -> bool {
+        self.strict_g1
+    }
+
+    pub fn shutdown(&mut self) {
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            let _ = TcpStream::connect(self.addr);
+        }
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for SimServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct SimState {
+    strict_g1: bool,
+    api_key: Option<String>,
+    next_seq: u64,
+    next_snapshot: u64,
+    idempotency: HashMap<String, JobId>,
+    sandboxes: BTreeMap<JobId, SandboxInfo>,
+    snapshots: BTreeMap<String, String>,
+    worker_endpoint: String,
+}
+
+impl SimState {
+    fn new(bind_addr: SocketAddr, strict_g1: bool, api_key: Option<String>) -> Self {
+        Self {
+            strict_g1,
+            api_key,
+            next_seq: 1,
+            next_snapshot: 1,
+            idempotency: HashMap::new(),
+            sandboxes: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            worker_endpoint: format!("sim://{bind_addr}"),
+        }
+    }
+
+    fn alloc_job_id(&mut self) -> JobId {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        JobId::new(0, seq)
+    }
+
+    fn alloc_snapshot(&mut self, source: JobId, mode: SnapshotMode) -> (String, String) {
+        let n = self.next_snapshot;
+        self.next_snapshot += 1;
+        let snapshot_id = format!("snap-{n}");
+        let mut digest_bytes = [0u8; 32];
+        digest_bytes[0..8].copy_from_slice(&n.to_le_bytes());
+        digest_bytes[8..10].copy_from_slice(&source.shard.to_le_bytes());
+        digest_bytes[10..18].copy_from_slice(&source.sequence.to_le_bytes());
+        digest_bytes[18] = mode as u8;
+        let manifest_digest = encode_hex(&digest_bytes);
+        self.snapshots
+            .insert(snapshot_id.clone(), manifest_digest.clone());
+        (snapshot_id, manifest_digest)
+    }
+
+    fn workers(&self) -> Vec<WorkerInfo> {
+        let active = self
+            .sandboxes
+            .values()
+            .filter(|s| s.state == "running")
+            .count() as u32;
+        vec![WorkerInfo {
+            worker_id: 1,
+            state: "ready".to_owned(),
+            endpoint: Some(self.worker_endpoint.clone()),
+            arch: Some(std::env::consts::ARCH.to_owned()),
+            reclaimable: Some(false),
+            draining: Some(false),
+            cpu_millis_total: Some(4000),
+            cpu_millis_available: Some(4000u32.saturating_sub(active.saturating_mul(250))),
+            memory_mib_total: Some(4096),
+            memory_mib_available: Some(4096u32.saturating_sub(active.saturating_mul(128))),
+            active_sandboxes: Some(active),
+            capacity: Some(64),
+            lease_term: Some(1),
+            identity: Some("sim-worker-1".to_owned()),
+        }]
+    }
+}
+
+struct ParsedRequest {
+    method: String,
+    path: String,
+    #[allow(dead_code)]
+    query: Option<String>,
+    http_minor: u8,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl ParsedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn wants_json(&self) -> bool {
+        if let Some(ct) = self.header("content-type")
+            && ct.to_ascii_lowercase().contains("application/json")
+        {
+            return true;
+        }
+        if let Some(accept) = self.header("accept")
+            && accept.to_ascii_lowercase().contains("application/json")
+        {
+            return true;
+        }
+        if let Ok(s) = std::str::from_utf8(&self.body)
+            && s.trim_start().starts_with('{')
+        {
+            return true;
+        }
+        false
+    }
+
+    fn wants_close(&self) -> bool {
+        let mut close = false;
+        let mut keep_alive = false;
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("connection") {
+                for tok in v.split(',').map(str::trim) {
+                    if tok.eq_ignore_ascii_case("close") {
+                        close = true;
+                    } else if tok.eq_ignore_ascii_case("keep-alive") {
+                        keep_alive = true;
+                    }
+                }
+            }
+        }
+        if self.http_minor >= 1 {
+            close
+        } else {
+            !keep_alive || close
+        }
+    }
+}
+
+struct RawResponse {
+    status: u16,
+    reason: &'static str,
+    content_type: &'static str,
+    body: String,
+}
+
+impl RawResponse {
+    fn json(status: u16, reason: &'static str, val: &JsonValue) -> Self {
+        Self {
+            status,
+            reason,
+            content_type: "application/json",
+            body: val.to_json_string(),
+        }
+    }
+
+    fn text(status: u16, reason: &'static str, body: String) -> Self {
+        Self {
+            status,
+            reason,
+            content_type: "text/plain; charset=utf-8",
+            body,
+        }
+    }
+
+    fn error(
+        wants_json: bool,
+        status: u16,
+        reason: &'static str,
+        code: &str,
+        message: &str,
+    ) -> Self {
+        if wants_json {
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from(code));
+            obj.insert("message".into(), JsonValue::from(message));
+            Self::json(status, reason, &JsonValue::Object(obj))
+        } else {
+            Self::text(status, reason, format!("error={code}\nmessage={message}\n"))
+        }
+    }
+}
+
+fn handle_connection(stream: TcpStream, state: &Arc<Mutex<SimState>>, shutdown: &AtomicBool) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut reader = BufReader::with_capacity(8192, stream);
+    while !shutdown.load(Ordering::Acquire) {
+        let req = match read_http_request(&mut reader, shutdown) {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(resp) => {
+                let _ = write_http_response(reader.get_mut(), &resp, true);
+                break;
+            }
+        };
+
+        let close = req.wants_close();
+        let resp = dispatch_request(&req, state);
+        if write_http_response(reader.get_mut(), &resp, close).is_err() {
+            break;
+        }
+        if close {
+            break;
+        }
+    }
+}
+
+fn write_http_response(stream: &mut TcpStream, resp: &RawResponse, close: bool) -> io::Result<()> {
+    let conn = if close { "close" } else { "keep-alive" };
+    let mut buf = Vec::with_capacity(160 + resp.body.len());
+    let _ = write!(
+        buf,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {conn}\r\nX-Rvisor-Mode: sim\r\n\r\n",
+        resp.status,
+        resp.reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    buf.extend_from_slice(resp.body.as_bytes());
+    stream.write_all(&buf)
+}
+
+fn read_http_request<R: BufRead>(
+    reader: &mut R,
+    shutdown: &AtomicBool,
+) -> Result<Option<ParsedRequest>, RawResponse> {
+    let mut line = Vec::with_capacity(128);
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        line.clear();
+        match read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+
+    let req_line = std::str::from_utf8(trim_crlf(&line)).map_err(|_| {
+        RawResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "bad_request",
+            "non-UTF-8 request line",
+        )
+    })?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| {
+            RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "bad_request",
+                "missing HTTP method",
+            )
+        })?
+        .to_owned();
+    let target = parts.next().ok_or_else(|| {
+        RawResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "bad_request",
+            "missing request target",
+        )
+    })?;
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let http_minor = match version {
+        "HTTP/1.1" => 1,
+        "HTTP/1.0" => 0,
+        _ => {
+            return Err(RawResponse::error(
+                true,
+                505,
+                "HTTP Version Not Supported",
+                "unsupported_http_version",
+                "unsupported HTTP version",
+            ));
+        }
+    };
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (target.to_owned(), None),
+    };
+
+    let mut headers = Vec::new();
+    let mut total_bytes = line.len();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
+    loop {
+        line.clear();
+        let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).map_err(|_| {
+            RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "bad_request",
+                "header line too long or I/O error",
+            )
+        })?;
+        if n == 0 {
+            return Ok(None);
+        }
+        total_bytes += n;
+        if total_bytes > MAX_TOTAL_HEADER_BYTES {
+            return Err(RawResponse::error(
+                true,
+                431,
+                "Request Header Fields Too Large",
+                "headers_too_large",
+                "request headers exceeded maximum size",
+            ));
+        }
+        let trimmed = trim_crlf(&line);
+        if trimmed.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADER_COUNT {
+            return Err(RawResponse::error(
+                true,
+                431,
+                "Request Header Fields Too Large",
+                "too_many_headers",
+                "too many request headers",
+            ));
+        }
+        let header_str = std::str::from_utf8(trimmed).map_err(|_| {
+            RawResponse::error(true, 400, "Bad Request", "bad_request", "non-UTF-8 header")
+        })?;
+        let (name, val) = header_str.split_once(':').ok_or_else(|| {
+            RawResponse::error(true, 400, "Bad Request", "bad_request", "malformed header")
+        })?;
+        let name = name.trim().to_owned();
+        let val = val.trim().to_owned();
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = val.parse::<usize>().map_err(|_| {
+                RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "bad_request",
+                    "invalid Content-Length",
+                )
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "bad_request",
+                    "conflicting Content-Length headers",
+                ));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
+        }
+        headers.push((name, val));
+    }
+
+    let body = if is_chunked {
+        read_chunked_request_body(reader)?
+    } else if let Some(len) = content_length {
+        if len > MAX_REQUEST_BODY_BYTES {
+            return Err(RawResponse::error(
+                true,
+                413,
+                "Payload Too Large",
+                "payload_too_large",
+                "request body too large",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut buf).map_err(|_| {
+                RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "bad_request",
+                    "truncated request body",
+                )
+            })?;
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+
+    Ok(Some(ParsedRequest {
+        method,
+        path,
+        query,
+        http_minor,
+        headers,
+        body,
+    }))
+}
+
+fn read_chunked_request_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, RawResponse> {
+    let mut body = Vec::new();
+    let mut line = Vec::with_capacity(64);
+    loop {
+        line.clear();
+        let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).map_err(|_| {
+            RawResponse::error(true, 400, "Bad Request", "bad_request", "bad chunk header")
+        })?;
+        if n == 0 {
+            return Err(RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "bad_request",
+                "truncated chunked body",
+            ));
+        }
+        let s = std::str::from_utf8(trim_crlf(&line)).map_err(|_| {
+            RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "bad_request",
+                "invalid chunk size",
+            )
+        })?;
+        let hex_part = s.split_once(';').map_or(s, |(h, _)| h).trim();
+        let len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            RawResponse::error(true, 400, "Bad Request", "bad_request", "invalid chunk hex")
+        })?;
+        if len == 0 {
+            loop {
+                line.clear();
+                let tn =
+                    read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES).map_err(|_| {
+                        RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "bad_request",
+                            "bad chunk trailer",
+                        )
+                    })?;
+                if tn == 0 || trim_crlf(&line).is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        let new_len = body.len().checked_add(len).ok_or_else(|| {
+            RawResponse::error(
+                true,
+                413,
+                "Payload Too Large",
+                "payload_too_large",
+                "overflow",
+            )
+        })?;
+        if new_len > MAX_REQUEST_BODY_BYTES {
+            return Err(RawResponse::error(
+                true,
+                413,
+                "Payload Too Large",
+                "payload_too_large",
+                "chunked body too large",
+            ));
+        }
+        let start = body.len();
+        body.resize(new_len, 0);
+        reader.read_exact(&mut body[start..new_len]).map_err(|_| {
+            RawResponse::error(true, 400, "Bad Request", "bad_request", "truncated chunk")
+        })?;
+        line.clear();
+        let _ = read_line_limited(reader, &mut line, 16);
+    }
+    Ok(body)
+}
+
+fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> RawResponse {
+    let wants_json = req.wants_json();
+    let path = req.path.trim_end_matches('/');
+    let path = if path.is_empty() { "/" } else { path };
+
+    if path == "/healthz" {
+        if req.method != "GET" && req.method != "HEAD" {
+            return RawResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET /healthz",
+            );
+        }
+        if wants_json {
+            let mut obj = JsonObject::new();
+            obj.insert("status".into(), JsonValue::from("ok"));
+            return RawResponse::json(200, "OK", &JsonValue::Object(obj));
+        } else {
+            return RawResponse::text(200, "OK", "ok\n".to_owned());
+        }
+    }
+
+    let mut state = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Some(ref expected_key) = state.api_key {
+        let expected_hdr = format!("Bearer {expected_key}");
+        let authorized = req
+            .header("authorization")
+            .is_some_and(|v| v.trim() == expected_hdr);
+        if !authorized {
+            return RawResponse::error(
+                wants_json,
+                401,
+                "Unauthorized",
+                "unauthorized",
+                "missing or invalid Authorization: Bearer <key>",
+            );
+        }
+    }
+
+    if path == "/v1/sandboxes" {
+        return match req.method.as_str() {
+            "POST" => handle_create_sandbox(req, &mut state, wants_json),
+            "GET" => handle_list_sandboxes(&state, wants_json),
+            _ => RawResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, POST",
+            ),
+        };
+    }
+
+    if path == "/v1/workers" {
+        return match req.method.as_str() {
+            "GET" => handle_list_workers(&state, wants_json),
+            _ => RawResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: GET",
+            ),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/sandboxes/") {
+        if let Some((id_str, action)) = rest.split_once('/') {
+            return match action {
+                "terminate" => {
+                    if req.method != "POST" {
+                        return RawResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_terminate(id_str, req, &mut state, wants_json)
+                }
+                "exec" => {
+                    if req.method != "POST" {
+                        return RawResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_exec(id_str, req, &mut state, wants_json)
+                }
+                "snapshot" => {
+                    if req.method != "POST" {
+                        return RawResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_snapshot(id_str, req, &mut state, wants_json)
+                }
+                "fork" => {
+                    if req.method != "POST" {
+                        return RawResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_fork(id_str, req, &mut state, wants_json)
+                }
+                _ => RawResponse::error(
+                    wants_json,
+                    404,
+                    "Not Found",
+                    "not_found",
+                    "unknown sandbox action",
+                ),
+            };
+        } else {
+            return match req.method.as_str() {
+                "GET" => handle_get_sandbox(rest, &state, wants_json),
+                _ => RawResponse::error(
+                    wants_json,
+                    405,
+                    "Method Not Allowed",
+                    "method_not_allowed",
+                    "use GET",
+                ),
+            };
+        }
+    }
+
+    RawResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
+}
+
+#[derive(Default)]
+struct CreateFields {
+    request_id: Option<String>,
+    mode: CreateMode,
+    job_id: Option<JobId>,
+    manifest_digest: Option<String>,
+    spec_digest: Option<String>,
+    image_digest: Option<String>,
+    image: Option<String>,
+    tier: JobTier,
+    preemption_outcome: PreemptionOutcome,
+    cpu_millis: Option<u32>,
+    memory_mib: Option<u32>,
+    shape_class: Option<u32>,
+    deadline_unix_ms: Option<u64>,
+}
+
+fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
+    let mut fields = CreateFields::default();
+    let body_str = std::str::from_utf8(&req.body)
+        .map_err(|_| "request body must be valid UTF-8".to_owned())?
+        .trim();
+
+    if body_str.starts_with('{') {
+        let val = parse_json(body_str).map_err(|e| e.to_string())?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "create body must be a JSON object".to_owned())?;
+        if let Some(s) = obj.get("request_id").and_then(JsonValue::as_str) {
+            let parsed = parse_request_id(s).map_err(|e| e.to_string())?;
+            fields.request_id = Some(encode_hex(&parsed));
+        }
+        if let Some(s) = obj.get("mode").and_then(JsonValue::as_str) {
+            fields.mode = parse_create_mode(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(s) = obj
+            .get("job_id")
+            .or_else(|| obj.get("sandbox_id"))
+            .and_then(JsonValue::as_str)
+        {
+            fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
+        }
+        fields.manifest_digest = obj
+            .get("manifest_digest")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        fields.spec_digest = obj
+            .get("spec_digest")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        fields.image_digest = obj
+            .get("image_digest")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        fields.image = obj
+            .get("image")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(s) = obj.get("tier").and_then(JsonValue::as_str) {
+            fields.tier = parse_job_tier(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(s) = obj.get("preemption_outcome").and_then(JsonValue::as_str) {
+            fields.preemption_outcome = parse_preemption_outcome(s).map_err(|e| e.to_string())?;
+        }
+        fields.cpu_millis = obj
+            .get("cpu_millis")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        fields.memory_mib = obj
+            .get("memory_mib")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        fields.shape_class = obj
+            .get("shape_class")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        fields.deadline_unix_ms = obj.get("deadline_unix_ms").and_then(JsonValue::as_u64);
+    } else if !body_str.is_empty() {
+        let kv = parse_kv_lines(body_str);
+        if let Some(s) = kv.get("request_id") {
+            let parsed = parse_request_id(s).map_err(|e| e.to_string())?;
+            fields.request_id = Some(encode_hex(&parsed));
+        }
+        if let Some(s) = kv.get("mode") {
+            fields.mode = parse_create_mode(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(s) = kv.get("job_id").or_else(|| kv.get("sandbox_id")) {
+            fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
+        }
+        fields.manifest_digest = kv.get("manifest_digest").cloned();
+        fields.spec_digest = kv.get("spec_digest").cloned();
+        fields.image_digest = kv.get("image_digest").cloned();
+        fields.image = kv.get("image").cloned();
+        if let Some(s) = kv.get("tier") {
+            fields.tier = parse_job_tier(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(s) = kv.get("preemption_outcome") {
+            fields.preemption_outcome = parse_preemption_outcome(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(s) = kv.get("cpu_millis") {
+            fields.cpu_millis = Some(
+                s.parse::<u32>()
+                    .map_err(|_| format!("invalid cpu_millis `{s}`"))?,
+            );
+        }
+        if let Some(s) = kv.get("memory_mib") {
+            fields.memory_mib = Some(
+                s.parse::<u32>()
+                    .map_err(|_| format!("invalid memory_mib `{s}`"))?,
+            );
+        }
+        if let Some(s) = kv.get("shape_class") {
+            fields.shape_class = Some(
+                s.parse::<u32>()
+                    .map_err(|_| format!("invalid shape_class `{s}`"))?,
+            );
+        }
+        if let Some(s) = kv.get("deadline_unix_ms") {
+            fields.deadline_unix_ms = Some(
+                s.parse::<u64>()
+                    .map_err(|_| format!("invalid deadline_unix_ms `{s}`"))?,
+            );
+        }
+    }
+
+    if let Some(hdr_key) = req.header("idempotency-key") {
+        let normalized = hdr_key.trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            if let Some(ref body_id) = fields.request_id {
+                if *body_id != normalized {
+                    return Err(
+                        "conflicting `request_id` body field and `Idempotency-Key` header"
+                            .to_owned(),
+                    );
+                }
+            } else {
+                fields.request_id = Some(normalized);
+            }
+        }
+    }
+
+    Ok(fields)
+}
+
+fn format_sandbox_response(
+    info: &SandboxInfo,
+    status: u16,
+    reason: &'static str,
+    wants_json: bool,
+) -> RawResponse {
+    if wants_json {
+        RawResponse::json(status, reason, &info.to_json_value())
+    } else {
+        RawResponse::text(status, reason, info.to_kv_text())
+    }
+}
+
+fn handle_create_sandbox(
+    req: &ParsedRequest,
+    state: &mut SimState,
+    wants_json: bool,
+) -> RawResponse {
+    let fields = match parse_create_fields(req) {
+        Ok(f) => f,
+        Err(msg) => {
+            return RawResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+        }
+    };
+
+    let req_key = fields
+        .request_id
+        .unwrap_or_else(|| encode_hex(&generate_request_id()));
+
+    // Idempotent retry: return exact same sandbox with HTTP 200.
+    if let Some(&existing_id) = state.idempotency.get(&req_key)
+        && let Some(existing) = state.sandboxes.get(&existing_id)
+    {
+        return format_sandbox_response(existing, 200, "OK", wants_json);
+    }
+
+    match fields.mode {
+        CreateMode::Create => {
+            let id = state.alloc_job_id();
+            let info = SandboxInfo {
+                job_id: id,
+                state: "running".to_owned(),
+                worker_id: Some(1),
+                attempt: Some(Attempt(1)),
+                epoch: Some(PlacementEpoch(1)),
+                control_endpoint: Some(format!("sim://worker-1/{}:{}", id.shard, id.sequence)),
+                tier: Some(fields.tier),
+                preemption_outcome: Some(fields.preemption_outcome),
+                image: fields.image,
+                exit: None,
+            };
+            state.idempotency.insert(req_key, id);
+            state.sandboxes.insert(id, info.clone());
+            format_sandbox_response(&info, 201, "Created", wants_json)
+        }
+        CreateMode::Resume => {
+            let Some(target_id) = fields.job_id else {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "missing_job_id",
+                    "job_id is required for mode=resume",
+                );
+            };
+            let Some(sb) = state.sandboxes.get_mut(&target_id) else {
+                return RawResponse::error(
+                    wants_json,
+                    404,
+                    "Not Found",
+                    "not_found",
+                    "sandbox not found",
+                );
+            };
+            let next_epoch = sb.epoch.map_or(1, |e| e.0 + 1);
+            sb.epoch = Some(PlacementEpoch(next_epoch));
+            sb.state = "running".to_owned();
+            sb.exit = None;
+            let info = sb.clone();
+            state.idempotency.insert(req_key, target_id);
+            format_sandbox_response(&info, 201, "Created", wants_json)
+        }
+    }
+}
+
+fn handle_get_sandbox(id_str: &str, state: &SimState, wants_json: bool) -> RawResponse {
+    let Ok(id) = parse_job_id(id_str) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    let Some(sb) = state.sandboxes.get(&id) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    format_sandbox_response(sb, 200, "OK", wants_json)
+}
+
+fn handle_list_sandboxes(state: &SimState, wants_json: bool) -> RawResponse {
+    if wants_json {
+        let items: Vec<JsonValue> = state
+            .sandboxes
+            .values()
+            .map(SandboxInfo::to_json_value)
+            .collect();
+        let mut obj = JsonObject::new();
+        obj.insert("sandboxes".into(), JsonValue::Array(items));
+        RawResponse::json(200, "OK", &JsonValue::Object(obj))
+    } else {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "count={}", state.sandboxes.len());
+        for sb in state.sandboxes.values() {
+            let _ = writeln!(out, "job_id={} state={}", sb.id_string(), sb.state);
+        }
+        RawResponse::text(200, "OK", out)
+    }
+}
+
+fn handle_list_workers(state: &SimState, wants_json: bool) -> RawResponse {
+    let workers = state.workers();
+    if wants_json {
+        let items: Vec<JsonValue> = workers.iter().map(WorkerInfo::to_json_value).collect();
+        let mut obj = JsonObject::new();
+        obj.insert("workers".into(), JsonValue::Array(items));
+        RawResponse::json(200, "OK", &JsonValue::Object(obj))
+    } else {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "count={}", workers.len());
+        for w in &workers {
+            let _ = writeln!(out, "worker_id={} state={}", w.worker_id, w.state);
+        }
+        RawResponse::text(200, "OK", out)
+    }
+}
+
+fn handle_terminate(
+    id_str: &str,
+    _req: &ParsedRequest,
+    state: &mut SimState,
+    wants_json: bool,
+) -> RawResponse {
+    let Ok(id) = parse_job_id(id_str) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    let Some(sb) = state.sandboxes.get_mut(&id) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+
+    let outcome = if sb.exit.is_some() {
+        TerminateOutcome::AlreadyExited
+    } else {
+        sb.state = "exited".to_owned();
+        sb.exit = Some(SandboxExit {
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            exited_at_unix_ms: now_unix_ms(),
+            exit_count: 1,
+        });
+        TerminateOutcome::Delivered
+    };
+
+    let resp = TerminateResponse {
+        job_id: id,
+        status: outcome,
+    };
+    if wants_json {
+        RawResponse::json(200, "OK", &resp.to_json_value())
+    } else {
+        RawResponse::text(
+            200,
+            "OK",
+            format!(
+                "job_id={}\nstatus={}\n",
+                sb.id_string(),
+                resp.status.as_str()
+            ),
+        )
+    }
+}
+
+fn handle_exec(
+    id_str: &str,
+    req: &ParsedRequest,
+    state: &mut SimState,
+    wants_json: bool,
+) -> RawResponse {
+    if state.strict_g1 {
+        return RawResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "not_implemented",
+            "exec is not implemented in strict G1 mode (M2 feature)",
+        );
+    }
+    let Ok(id) = parse_job_id(id_str) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    let Some(sb) = state.sandboxes.get(&id) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    if sb.is_exited() {
+        return RawResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "sandbox_exited",
+            "cannot exec in an exited sandbox",
+        );
+    }
+
+    let body_str = match std::str::from_utf8(&req.body) {
+        Ok(s) => s.trim(),
+        Err(_) => {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "non-UTF-8 exec body",
+            );
+        }
+    };
+    let val = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                &e.to_string(),
+            );
+        }
+    };
+    let cmd: Vec<String> = match val.get("cmd").and_then(JsonValue::as_array) {
+        Some(arr) if !arr.is_empty() => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "exec `cmd` entries must be strings",
+                    );
+                };
+                out.push(s.to_owned());
+            }
+            out
+        }
+        _ => {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "exec requires a non-empty `cmd` array",
+            );
+        }
+    };
+
+    let workdir = val
+        .get("workdir")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("/");
+    let env_map = val.get("env").and_then(JsonValue::as_object);
+    let do_snapshot = val
+        .get("snapshot")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    // Safe deterministic in-process command simulation (never executes host processes).
+    let (exit_code, stdout, stderr) = match cmd[0].as_str() {
+        "echo" => (0, format!("{}\n", cmd[1..].join(" ")), String::new()),
+        "true" => (0, String::new(), String::new()),
+        "false" => (1, String::new(), String::new()),
+        "pwd" => (0, format!("{workdir}\n"), String::new()),
+        "env" => {
+            let mut out = String::new();
+            if let Some(map) = env_map {
+                for (k, v) in map {
+                    if let Some(vs) = v.as_str() {
+                        out.push_str(k);
+                        out.push('=');
+                        out.push_str(vs);
+                        out.push('\n');
+                    }
+                }
+            }
+            (0, out, String::new())
+        }
+        "exit" => {
+            let code = cmd.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            (code, String::new(), String::new())
+        }
+        _ => (0, format!("[sim] exec: {}\n", cmd.join(" ")), String::new()),
+    };
+
+    let snapshot_id = if do_snapshot {
+        let (snap_id, _) = state.alloc_snapshot(id, SnapshotMode::Pass);
+        Some(snap_id)
+    } else {
+        None
+    };
+
+    let mut obj = JsonObject::new();
+    obj.insert("exit_code".into(), JsonValue::from(exit_code));
+    obj.insert("stdout".into(), JsonValue::from(stdout));
+    obj.insert("stderr".into(), JsonValue::from(stderr));
+    obj.insert(
+        "snapshot_id".into(),
+        match snapshot_id {
+            Some(s) => JsonValue::String(s),
+            None => JsonValue::Null,
+        },
+    );
+    RawResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_snapshot(
+    id_str: &str,
+    req: &ParsedRequest,
+    state: &mut SimState,
+    wants_json: bool,
+) -> RawResponse {
+    if state.strict_g1 {
+        return RawResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "not_implemented",
+            "snapshot is not implemented in strict G1 mode (M2 feature)",
+        );
+    }
+    let Ok(id) = parse_job_id(id_str) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    if !state.sandboxes.contains_key(&id) {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    }
+
+    let body_str = match std::str::from_utf8(&req.body) {
+        Ok(s) => s.trim(),
+        Err(_) => {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "non-UTF-8 snapshot body",
+            );
+        }
+    };
+    let mode = if body_str.is_empty() {
+        SnapshotMode::Stop
+    } else {
+        let val = match parse_json(body_str) {
+            Ok(v) => v,
+            Err(e) => {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &e.to_string(),
+                );
+            }
+        };
+        match val.get("mode").and_then(JsonValue::as_str) {
+            Some(m) => match SnapshotMode::parse(m) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &e.to_string(),
+                    );
+                }
+            },
+            None => SnapshotMode::Stop,
+        }
+    };
+
+    let (snapshot_id, manifest_digest) = state.alloc_snapshot(id, mode);
+    if mode == SnapshotMode::Stop
+        && let Some(sb) = state.sandboxes.get_mut(&id)
+        && sb.state == "running"
+    {
+        sb.state = "stopped".to_owned();
+    }
+
+    let mut obj = JsonObject::new();
+    obj.insert("snapshot_id".into(), JsonValue::from(snapshot_id));
+    obj.insert("manifest_digest".into(), JsonValue::from(manifest_digest));
+    RawResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_fork(
+    id_str: &str,
+    req: &ParsedRequest,
+    state: &mut SimState,
+    wants_json: bool,
+) -> RawResponse {
+    if state.strict_g1 {
+        return RawResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "not_implemented",
+            "fork is not implemented in strict G1 mode (M3 feature)",
+        );
+    }
+    let Ok(source_id) = parse_job_id(id_str) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    let Some((src_tier, src_outcome, src_image)) = state.sandboxes.get(&source_id).map(|sb| {
+        (
+            sb.tier.unwrap_or_default(),
+            sb.preemption_outcome.unwrap_or_default(),
+            sb.image.clone(),
+        )
+    }) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+
+    let body_str = match std::str::from_utf8(&req.body) {
+        Ok(s) => s.trim(),
+        Err(_) => {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "non-UTF-8 fork body",
+            );
+        }
+    };
+
+    let mut req_id: Option<String> = None;
+    let mut tier = src_tier;
+    let mut outcome = src_outcome;
+
+    if !body_str.is_empty() && body_str.starts_with('{') {
+        let val = match parse_json(body_str) {
+            Ok(v) => v,
+            Err(e) => {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &e.to_string(),
+                );
+            }
+        };
+        if let Some(s) = val.get("request_id").and_then(JsonValue::as_str) {
+            match parse_request_id(s) {
+                Ok(parsed) => req_id = Some(encode_hex(&parsed)),
+                Err(e) => {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &e.to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(s) = val.get("tier").and_then(JsonValue::as_str) {
+            match parse_job_tier(s) {
+                Ok(t) => tier = t,
+                Err(e) => {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &e.to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(s) = val.get("preemption_outcome").and_then(JsonValue::as_str) {
+            match parse_preemption_outcome(s) {
+                Ok(p) => outcome = p,
+                Err(e) => {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &e.to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(hdr) = req.header("idempotency-key") {
+        let trimmed = hdr.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && req_id.is_none() {
+            req_id = Some(trimmed);
+        }
+    }
+
+    let req_key = req_id.unwrap_or_else(|| encode_hex(&generate_request_id()));
+    if let Some(&existing_id) = state.idempotency.get(&req_key)
+        && let Some(existing) = state.sandboxes.get(&existing_id)
+    {
+        return format_sandbox_response(existing, 200, "OK", wants_json);
+    }
+
+    let new_id = state.alloc_job_id();
+    let info = SandboxInfo {
+        job_id: new_id,
+        state: "running".to_owned(),
+        worker_id: Some(1),
+        attempt: Some(Attempt(1)),
+        epoch: Some(PlacementEpoch(1)),
+        control_endpoint: Some(format!(
+            "sim://worker-1/{}:{}",
+            new_id.shard, new_id.sequence
+        )),
+        tier: Some(tier),
+        preemption_outcome: Some(outcome),
+        image: src_image,
+        exit: None,
+    };
+    state.idempotency.insert(req_key, new_id);
+    state.sandboxes.insert(new_id, info.clone());
+    format_sandbox_response(&info, 201, "Created", wants_json)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn trim_crlf(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_len: usize,
+) -> io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP line exceeded limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(total + take);
+        }
+        let take = buf.len();
+        if total + take > max_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP line exceeded limit",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(take);
+        total += take;
+    }
+}

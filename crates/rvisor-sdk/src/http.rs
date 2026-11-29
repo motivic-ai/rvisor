@@ -1,0 +1,750 @@
+//! Zero-dependency HTTP/1.1 client with strict RFC 9112 framing and connection pooling.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::error::{Error, Result};
+
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADER_COUNT: usize = 128;
+const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_POOL_SIZE: usize = 16;
+const READ_BUF_CAPACITY: usize = 8 * 1024;
+
+/// Parsed `http://` base URL.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ParsedBaseUrl {
+    pub raw: String,
+    pub host: String,
+    pub port: u16,
+    pub host_header: String,
+    pub base_path: String,
+    pub direct_addr: Option<SocketAddr>,
+}
+
+impl ParsedBaseUrl {
+    pub(crate) fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidConfig("API URL must not be empty".into()));
+        }
+        if trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(Error::InvalidConfig(
+                "API URL contains invalid control characters".into(),
+            ));
+        }
+
+        let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+            r
+        } else if trimmed.starts_with("https://") {
+            return Err(Error::InvalidConfig(
+                "https:// URLs are not supported by the zero-dependency HTTP/1.1 client; use http:// or an HTTP local proxy".into(),
+            ));
+        } else {
+            return Err(Error::InvalidConfig(format!(
+                "unsupported API URL scheme in `{trimmed}` (expected `http://`)"
+            )));
+        };
+
+        let (authority, raw_path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return Err(Error::InvalidConfig(format!(
+                "missing host in API URL `{trimmed}`"
+            )));
+        }
+        if authority.contains('@') {
+            return Err(Error::InvalidConfig(
+                "userinfo in API URL is not supported; use RVISOR_API_KEY instead".into(),
+            ));
+        }
+
+        let (host, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
+            let close = after_open.find(']').ok_or_else(|| {
+                Error::InvalidConfig(format!("unclosed IPv6 literal in API URL `{trimmed}`"))
+            })?;
+            let host_str = &after_open[..close];
+            let tail = &after_open[close + 1..];
+            let port = if tail.is_empty() {
+                80
+            } else if let Some(p_str) = tail.strip_prefix(':') {
+                p_str.parse::<u16>().map_err(|_| {
+                    Error::InvalidConfig(format!("invalid port `{p_str}` in API URL `{trimmed}`"))
+                })?
+            } else {
+                return Err(Error::InvalidConfig(format!(
+                    "invalid authority `{authority}` in API URL `{trimmed}`"
+                )));
+            };
+            (host_str.to_owned(), port, true)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p_str)) if !h.contains(':') => {
+                    let port = p_str.parse::<u16>().map_err(|_| {
+                        Error::InvalidConfig(format!(
+                            "invalid port `{p_str}` in API URL `{trimmed}`"
+                        ))
+                    })?;
+                    (h.to_owned(), port, false)
+                }
+                _ => (authority.to_owned(), 80, false),
+            }
+        };
+
+        if host.is_empty() {
+            return Err(Error::InvalidConfig(format!(
+                "empty host in API URL `{trimmed}`"
+            )));
+        }
+        if port == 0 {
+            return Err(Error::InvalidConfig(format!(
+                "port must be non-zero in API URL `{trimmed}`"
+            )));
+        }
+
+        let host_header = match (is_ipv6, port) {
+            (true, 80) => format!("[{host}]"),
+            (true, p) => format!("[{host}]:{p}"),
+            (false, 80) => host.clone(),
+            (false, p) => format!("{host}:{p}"),
+        };
+
+        let base_path = raw_path.trim_end_matches('/').to_owned();
+        if base_path.contains('?') || base_path.contains('#') {
+            return Err(Error::InvalidConfig(format!(
+                "API base URL must not contain query or fragment: `{trimmed}`"
+            )));
+        }
+
+        let direct_addr = if is_ipv6 {
+            format!("[{host}]:{port}").parse::<SocketAddr>().ok()
+        } else {
+            format!("{host}:{port}").parse::<SocketAddr>().ok()
+        };
+
+        Ok(Self {
+            raw: trimmed.trim_end_matches('/').to_owned(),
+            host,
+            port,
+            host_header,
+            base_path,
+            direct_addr,
+        })
+    }
+
+    pub(crate) fn join_path(&self, path_and_query: &str) -> String {
+        if self.base_path.is_empty() {
+            path_and_query.to_owned()
+        } else if path_and_query.starts_with('/') {
+            format!("{}{}", self.base_path, path_and_query)
+        } else {
+            format!("{}/{}", self.base_path, path_and_query)
+        }
+    }
+}
+
+/// Raw HTTP/1.1 response returned by [`HttpTransport`].
+#[derive(Clone, Debug)]
+pub(crate) struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub(crate) fn body_str(&self) -> Result<&str> {
+        std::str::from_utf8(&self.body)
+            .map_err(|e| Error::Protocol(format!("response body is not valid UTF-8: {e}")))
+    }
+}
+
+/// HTTP/1.1 transport supporting pooled keep-alive reuse or fresh connections per request.
+pub(crate) struct HttpTransport {
+    base_url: ParsedBaseUrl,
+    api_key: Option<String>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    keep_alive: bool,
+    pool: Mutex<Vec<BufReader<TcpStream>>>,
+}
+
+impl HttpTransport {
+    pub(crate) fn new(
+        base_url: ParsedBaseUrl,
+        api_key: Option<String>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+        keep_alive: bool,
+    ) -> Result<Self> {
+        if let Some(ref key) = api_key
+            && key.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(Error::InvalidConfig(
+                "API key contains invalid control characters".into(),
+            ));
+        }
+        Ok(Self {
+            base_url,
+            api_key,
+            connect_timeout,
+            request_timeout,
+            keep_alive,
+            pool: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url.raw
+    }
+
+    pub(crate) fn request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        if path_and_query
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(Error::InvalidInput(
+                "request path contains invalid control characters".into(),
+            ));
+        }
+        for &(k, v) in extra_headers {
+            if k.bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == b':' || b == 0)
+                || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                return Err(Error::InvalidInput(
+                    "request header contains invalid characters".into(),
+                ));
+            }
+        }
+
+        let target = self.base_url.join_path(path_and_query);
+        let req_bytes = self.build_request_bytes(method, &target, extra_headers, body);
+
+        if self.keep_alive
+            && let Some(pooled) = self.take_pooled()
+        {
+            match self.exchange(pooled, method, &req_bytes, true) {
+                Ok(resp) => return Ok(resp),
+                Err(ExchangeError::RetryableStale) => {
+                    // Server closed the idle keep-alive socket before processing this request.
+                    // Fall through to open a fresh connection once.
+                }
+                Err(ExchangeError::Fatal(err)) => return Err(err),
+            }
+        }
+
+        let fresh = self.connect_fresh()?;
+        match self.exchange(fresh, method, &req_bytes, false) {
+            Ok(resp) => Ok(resp),
+            Err(ExchangeError::RetryableStale) => Err(Error::Transport(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server closed connection before sending response",
+            ))),
+            Err(ExchangeError::Fatal(err)) => Err(err),
+        }
+    }
+
+    fn build_request_bytes(
+        &self,
+        method: &str,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let body_bytes = body.unwrap_or(&[]);
+        let mut buf = Vec::with_capacity(256 + body_bytes.len());
+        let _ = write!(
+            buf,
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nUser-Agent: rvisor-sdk/0.1.0\r\n",
+            self.base_url.host_header
+        );
+        if let Some(ref key) = self.api_key {
+            let _ = write!(buf, "Authorization: Bearer {key}\r\n");
+        }
+        let mut has_content_type = false;
+        for &(k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_content_type = true;
+            }
+            let _ = write!(buf, "{k}: {v}\r\n");
+        }
+        if !body_bytes.is_empty() && !has_content_type {
+            buf.extend_from_slice(b"Content-Type: application/json\r\n");
+        }
+        if !body_bytes.is_empty() || method == "POST" || method == "PUT" || method == "PATCH" {
+            let _ = write!(buf, "Content-Length: {}\r\n", body_bytes.len());
+        }
+        if self.keep_alive {
+            buf.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+        } else {
+            buf.extend_from_slice(b"Connection: close\r\n\r\n");
+        }
+        buf.extend_from_slice(body_bytes);
+        buf
+    }
+
+    fn take_pooled(&self) -> Option<BufReader<TcpStream>> {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop()
+    }
+
+    fn return_pooled(&self, reader: BufReader<TcpStream>) {
+        if !self.keep_alive || !reader.buffer().is_empty() {
+            return;
+        }
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_POOL_SIZE {
+            guard.push(reader);
+        }
+    }
+
+    fn connect_fresh(&self) -> Result<BufReader<TcpStream>> {
+        let stream = if let Some(addr) = self.base_url.direct_addr {
+            TcpStream::connect_timeout(&addr, self.connect_timeout)?
+        } else {
+            let addrs: Vec<SocketAddr> = (self.base_url.host.as_str(), self.base_url.port)
+                .to_socket_addrs()?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Error::Transport(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!(
+                        "could not resolve host `{}:{}`",
+                        self.base_url.host, self.base_url.port
+                    ),
+                )));
+            }
+            let mut last_err = None;
+            let mut connected = None;
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, self.connect_timeout) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            match connected {
+                Some(s) => s,
+                None => {
+                    return Err(Error::Transport(last_err.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::ConnectionRefused, "connection failed")
+                    })));
+                }
+            }
+        };
+
+        let _ = stream.set_nodelay(true);
+        stream.set_read_timeout(Some(self.request_timeout))?;
+        stream.set_write_timeout(Some(self.request_timeout))?;
+        Ok(BufReader::with_capacity(READ_BUF_CAPACITY, stream))
+    }
+
+    fn exchange(
+        &self,
+        mut reader: BufReader<TcpStream>,
+        method: &str,
+        req_bytes: &[u8],
+        reused: bool,
+    ) -> std::result::Result<HttpResponse, ExchangeError> {
+        if let Err(err) = reader.get_mut().write_all(req_bytes) {
+            if reused && is_stale_socket_err(&err) {
+                return Err(ExchangeError::RetryableStale);
+            }
+            return Err(ExchangeError::Fatal(Error::Transport(err)));
+        }
+
+        let (resp, can_reuse) = read_http_response(&mut reader, method, reused)?;
+        if can_reuse {
+            self.return_pooled(reader);
+        }
+        Ok(resp)
+    }
+}
+
+enum ExchangeError {
+    RetryableStale,
+    Fatal(Error),
+}
+
+fn is_stale_socket_err(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+fn read_http_response<R: BufRead>(
+    reader: &mut R,
+    method: &str,
+    reused: bool,
+) -> std::result::Result<(HttpResponse, bool), ExchangeError> {
+    let mut line = Vec::with_capacity(128);
+    let mut first_read = true;
+
+    let (http_minor, status, headers) = loop {
+        line.clear();
+        let n = match read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES) {
+            Ok(n) => n,
+            Err(err) => {
+                if first_read && reused && is_stale_socket_err(&err) {
+                    return Err(ExchangeError::RetryableStale);
+                }
+                return Err(ExchangeError::Fatal(Error::Transport(err)));
+            }
+        };
+        if n == 0 {
+            if first_read && reused {
+                return Err(ExchangeError::RetryableStale);
+            }
+            return Err(ExchangeError::Fatal(Error::Transport(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading HTTP status line",
+            ))));
+        }
+        first_read = false;
+
+        let status_line = trim_crlf(&line);
+        let (minor, status) = parse_status_line(status_line).map_err(ExchangeError::Fatal)?;
+
+        let mut headers = Vec::new();
+        let mut total_bytes = line.len();
+        loop {
+            line.clear();
+            let hn = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)
+                .map_err(|e| ExchangeError::Fatal(Error::Transport(e)))?;
+            if hn == 0 {
+                return Err(ExchangeError::Fatal(Error::Protocol(
+                    "unexpected EOF while reading HTTP response headers".into(),
+                )));
+            }
+            total_bytes += hn;
+            if total_bytes > MAX_TOTAL_HEADER_BYTES {
+                return Err(ExchangeError::Fatal(Error::Protocol(
+                    "HTTP response headers exceeded maximum allowed size".into(),
+                )));
+            }
+            let trimmed = trim_crlf(&line);
+            if trimmed.is_empty() {
+                break;
+            }
+            if headers.len() >= MAX_HEADER_COUNT {
+                return Err(ExchangeError::Fatal(Error::Protocol(
+                    "HTTP response exceeded maximum header count".into(),
+                )));
+            }
+            let (name, value) = parse_header_line(trimmed).map_err(ExchangeError::Fatal)?;
+            headers.push((name, value));
+        }
+
+        // Skip interim 1xx responses (e.g. 100 Continue).
+        if (100..200).contains(&status) && status != 101 {
+            continue;
+        }
+        break (minor, status, headers);
+    };
+
+    let mut is_chunked = false;
+    let mut has_transfer_encoding = false;
+    let mut content_length: Option<usize> = None;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
+
+    for (name, value) in &headers {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+            let last_coding = value
+                .split(',')
+                .map(str::trim)
+                .rfind(|s| !s.is_empty())
+                .unwrap_or("");
+            if last_coding.eq_ignore_ascii_case("chunked") {
+                is_chunked = true;
+            } else {
+                return Err(ExchangeError::Fatal(Error::Protocol(format!(
+                    "unsupported Transfer-Encoding `{value}`"
+                ))));
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value.trim().parse::<usize>().map_err(|_| {
+                ExchangeError::Fatal(Error::Protocol(format!(
+                    "invalid Content-Length header `{value}`"
+                )))
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(ExchangeError::Fatal(Error::Protocol(format!(
+                    "conflicting Content-Length headers ({prev} vs {parsed})"
+                ))));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("close") {
+                    conn_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    conn_keep_alive = true;
+                }
+            }
+        }
+    }
+
+    let mut can_reuse = if http_minor >= 1 {
+        !conn_close
+    } else {
+        conn_keep_alive && !conn_close
+    };
+
+    // Never reuse a connection where both Transfer-Encoding and Content-Length appeared.
+    if has_transfer_encoding && content_length.is_some() {
+        can_reuse = false;
+    }
+
+    let body = if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
+        Vec::new()
+    } else if is_chunked {
+        read_chunked_body(reader, MAX_RESPONSE_BODY_BYTES).map_err(ExchangeError::Fatal)?
+    } else if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BODY_BYTES {
+            return Err(ExchangeError::Fatal(Error::Protocol(format!(
+                "HTTP response body length {len} exceeds maximum {MAX_RESPONSE_BODY_BYTES}"
+            ))));
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).map_err(|e| {
+            ExchangeError::Fatal(if e.kind() == io::ErrorKind::UnexpectedEof {
+                Error::Protocol(format!(
+                    "truncated HTTP response body (expected {len} bytes): {e}"
+                ))
+            } else {
+                Error::Transport(e)
+            })
+        })?;
+        body
+    } else {
+        // Close-delimited body: read until EOF and mark non-reusable.
+        can_reuse = false;
+        let mut body = Vec::new();
+        let mut limited = reader.take((MAX_RESPONSE_BODY_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut body)
+            .map_err(|e| ExchangeError::Fatal(Error::Transport(e)))?;
+        if body.len() > MAX_RESPONSE_BODY_BYTES {
+            return Err(ExchangeError::Fatal(Error::Protocol(format!(
+                "close-delimited HTTP response body exceeded maximum {MAX_RESPONSE_BODY_BYTES} bytes"
+            ))));
+        }
+        body
+    };
+
+    Ok((
+        HttpResponse {
+            status,
+            headers,
+            body,
+        },
+        can_reuse,
+    ))
+}
+
+fn parse_status_line(line: &[u8]) -> Result<(u8, u16)> {
+    let s = std::str::from_utf8(line)
+        .map_err(|_| Error::Protocol("non-UTF-8 HTTP status line".into()))?;
+    let mut parts = s.splitn(3, ' ');
+    let version = parts
+        .next()
+        .ok_or_else(|| Error::Protocol(format!("malformed HTTP status line `{s}`")))?;
+    let code_str = parts
+        .next()
+        .ok_or_else(|| Error::Protocol(format!("missing status code in HTTP line `{s}`")))?;
+
+    let minor = match version {
+        "HTTP/1.1" => 1,
+        "HTTP/1.0" => 0,
+        other => {
+            return Err(Error::Protocol(format!(
+                "unsupported HTTP version `{other}`"
+            )));
+        }
+    };
+
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Protocol(format!(
+            "invalid HTTP status code `{code_str}`"
+        )));
+    }
+    let status = code_str
+        .parse::<u16>()
+        .map_err(|_| Error::Protocol(format!("invalid HTTP status code `{code_str}`")))?;
+    Ok((minor, status))
+}
+
+fn parse_header_line(line: &[u8]) -> Result<(String, String)> {
+    let s = std::str::from_utf8(line)
+        .map_err(|_| Error::Protocol("non-UTF-8 HTTP header line".into()))?;
+    let (name, value) = s
+        .split_once(':')
+        .ok_or_else(|| Error::Protocol(format!("malformed HTTP header line `{s}`")))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::Protocol("empty HTTP header name".into()));
+    }
+    Ok((name.to_owned(), value.trim().to_owned()))
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut line = Vec::with_capacity(64);
+    loop {
+        line.clear();
+        let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+        if n == 0 {
+            return Err(Error::Protocol(
+                "unexpected EOF while reading HTTP chunk size".into(),
+            ));
+        }
+        let size_line = std::str::from_utf8(trim_crlf(&line))
+            .map_err(|_| Error::Protocol("non-UTF-8 HTTP chunk size line".into()))?;
+        let hex_part = size_line
+            .split_once(';')
+            .map_or(size_line, |(h, _)| h)
+            .trim();
+        if hex_part.is_empty() {
+            return Err(Error::Protocol("empty HTTP chunk size".into()));
+        }
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| Error::Protocol(format!("invalid HTTP chunk size `{hex_part}`")))?;
+
+        if chunk_len == 0 {
+            // Drain trailer headers until terminating blank line.
+            let mut trailer_lines = 0usize;
+            loop {
+                line.clear();
+                let tn = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+                if tn == 0 {
+                    return Err(Error::Protocol(
+                        "unexpected EOF while reading chunked trailer terminator".into(),
+                    ));
+                }
+                if trim_crlf(&line).is_empty() {
+                    break;
+                }
+                trailer_lines += 1;
+                if trailer_lines > MAX_HEADER_COUNT {
+                    return Err(Error::Protocol("too many HTTP chunk trailers".into()));
+                }
+            }
+            break;
+        }
+
+        let new_len = body
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| Error::Protocol("HTTP chunked body size overflow".into()))?;
+        if new_len > max_bytes {
+            return Err(Error::Protocol(format!(
+                "HTTP chunked body exceeded maximum {max_bytes} bytes"
+            )));
+        }
+
+        let start = body.len();
+        body.resize(new_len, 0);
+        reader.read_exact(&mut body[start..new_len]).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                Error::Protocol(format!("truncated HTTP chunk payload: {e}"))
+            } else {
+                Error::Transport(e)
+            }
+        })?;
+
+        // Expect terminating CRLF (or LF) after chunk data.
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf[..1])
+            .map_err(|e| Error::Protocol(format!("missing line ending after HTTP chunk: {e}")))?;
+        if crlf[0] == b'\r' {
+            reader
+                .read_exact(&mut crlf[1..2])
+                .map_err(|e| Error::Protocol(format!("missing LF after CR in HTTP chunk: {e}")))?;
+            if crlf[1] != b'\n' {
+                return Err(Error::Protocol(
+                    "malformed CRLF terminator after HTTP chunk".into(),
+                ));
+            }
+        } else if crlf[0] != b'\n' {
+            return Err(Error::Protocol(
+                "missing CRLF terminator after HTTP chunk payload".into(),
+            ));
+        }
+    }
+    Ok(body)
+}
+
+fn trim_crlf(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Read up to `max_len` bytes ending at `\n` (inclusive).
+pub(crate) fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_len: usize,
+) -> io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP line exceeded maximum allowed length",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(total + take);
+        }
+        let take = buf.len();
+        if total + take > max_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP line exceeded maximum allowed length",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(take);
+        total += take;
+    }
+}
