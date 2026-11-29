@@ -1283,6 +1283,10 @@ fn proc_fd_link_to_a_deleted_directory_can_be_entered() {
     }
     let p = env.cstr(&format!("/proc/self/fd/{dir}"));
     env.ok("chdir", &[p]);
+    // gVisor `UnlinkTest.ChdirProcSelfFdParentDeleted`: `..` of the deleted
+    // directory is its deleted parent.
+    let p = env.cstr(&format!("/proc/self/fd/{dir}/.."));
+    env.ok("chdir", &[p]);
     let p = env.cstr("/tmp");
     env.ok("chdir", &[p]);
 }
