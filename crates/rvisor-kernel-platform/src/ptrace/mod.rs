@@ -173,9 +173,9 @@ pub(crate) fn resolve_map_source(
 /// What a caller has to know:
 /// - `dev.len` is not checked against the device (a character device has no
 ///   size). Where the driver backs nothing, the host raises `SIGBUS` and
-///   `Platform::run` returns `Exit::Fault` with unknown access at an address
-///   that is mapped with enough protection. That is a bus error for the guest,
-///   not an extent fault to fix up and retry.
+///   `Platform::run` returns the same `Exit::Fault` with unknown access as for
+///   a `SIGSEGV`. Only in an area mapped readable and writable is such a fault
+///   known to be a bus error for the guest, not a fault to fix up and retry.
 /// - A `map` that fails before the driver is asked (a bad id, `EACCES`) leaves
 ///   what was at `at` in place. One that fails inside the driver's own `mmap`
 ///   handler may already have replaced it.
@@ -184,7 +184,7 @@ pub(crate) fn resolve_map_source(
 ///   `NV_ESC_RM_MAP_MEMORY` on can; `/dev/nvidia-uvm` only if `UVM_INITIALIZE`
 ///   carried `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE`, else `EOPNOTSUPP`
 ///   (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation
-///   probe: first run").
+///   probe: first run"), and then only once per range at a time.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub(crate) fn resolve_device_range(
