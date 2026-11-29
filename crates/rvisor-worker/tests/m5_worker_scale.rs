@@ -1793,6 +1793,7 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
             warden_bin: warden_bin.clone(),
             blob_dir: pool_blobs.clone(),
             socket_dir: pool_socks.clone(),
+            inherit_stdout: false,
         })
         .unwrap();
 
@@ -2756,6 +2757,7 @@ fn make_in_process_worker_config(
         exposure_reserve_ms: None,
         initial_drain_rate_bps: None,
         pass_interval_ms: 0,
+        inherit_warden_stdout: false,
         spec_validator: None,
         snapshot_committed_hook: None,
     }

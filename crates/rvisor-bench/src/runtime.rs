@@ -343,6 +343,11 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (str_eq(argv[1], "hello")) {
+        write_stdout("hello\n", 6);
+        return 0;
+    }
+
     if (str_eq(argv[1], "syscall")) {
         uint64_t iters = (argc >= 3) ? parse_u64(argv[2], 200000ULL) : 200000ULL;
         uint64_t sink = 0;
@@ -981,7 +986,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-enum ProbeArtifact {
+pub(crate) enum ProbeArtifact {
     FullStatic { path: PathBuf, freestanding: bool },
     NoopOnly(PathBuf),
 }
@@ -1132,7 +1137,10 @@ pub fn run_runtime_scoreboard(cfg: &RuntimeBenchConfig) -> Result<RuntimeBenchRe
     })
 }
 
-fn prepare_probe_binary(cfg: &RuntimeBenchConfig, tmp_dir: &Path) -> Result<ProbeArtifact, String> {
+pub(crate) fn prepare_probe_binary(
+    cfg: &RuntimeBenchConfig,
+    tmp_dir: &Path,
+) -> Result<ProbeArtifact, String> {
     if let Some(ref explicit) = cfg.probe_bin {
         if !explicit.is_file() {
             return Err(format!("probe binary not found: {}", explicit.display()));
@@ -1217,7 +1225,7 @@ fn prepare_probe_binary(cfg: &RuntimeBenchConfig, tmp_dir: &Path) -> Result<Prob
     Err("could not compile static C probe and `/bin/true` was not found".to_owned())
 }
 
-fn resolve_runsc_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_runsc_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
     }
@@ -1233,7 +1241,7 @@ fn resolve_runsc_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     default.is_file().then_some(default)
 }
 
-fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
+pub(crate) fn probe_runsc_version(runsc_bin: &Path) -> Option<String> {
     let out = Command::new(runsc_bin)
         .arg("--version")
         .stdout(Stdio::piped())
