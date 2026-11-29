@@ -122,14 +122,6 @@ const ALTSTACK_ARRAY_SIZE: u64 = MAX_VCPU_THREADS * ALTSTACK_STRIDE;
 /// Total virtual footprint of one stub process inside `stub_reserved`.
 const STUB_REGION_SIZE: u64 = ALTSTACK_OFFSET + ALTSTACK_ARRAY_SIZE;
 
-/// GDT TLS entry (`GDT_ENTRY_TLS_MIN`) whose segment limit holds the thread's slot index,
-/// readable from any patched guest site with `lsl` (selector `TLS_SLOT_SELECTOR`).
-const TLS_SLOT_ENTRY: u32 = 12;
-#[allow(dead_code)]
-const TLS_SLOT_SELECTOR: u16 = ((TLS_SLOT_ENTRY as u16) << 3) | 3;
-/// `user_desc` flags: `seg_32bit = 1`, `useable = 1` (present, data, byte granular).
-const TLS_SLOT_DESC_FLAGS: u32 = 0x41;
-
 /// Exclusive 47-bit Linux x86-64 `TASK_SIZE_MAX` (`(1 << 47) - 4096`).
 const LINUX_TASK_SIZE_MAX: u64 = 0x0000_7fff_ffff_f000;
 
@@ -393,7 +385,7 @@ const VCPU_ALLOWED_SYSCALLS_NO_FSGSBASE: &[u32] = &[
 ];
 
 /// Syscalls the MM-thread filter allows from `[mm_start+2..vcpu_start)`, besides `clone`
-/// (exact [`VCPU_CLONE_FLAGS`]) and `prctl(PR_SET_SECCOMP)`. The last three serve the
+/// (exact [`VCPU_CLONE_FLAGS`]) and `prctl(PR_SET_SECCOMP)`. The last two serve the
 /// vCPU-thread boot path, which runs MM-window code before its own filter is installed.
 const MM_ALLOWED_SYSCALLS: &[u32] = &[
     202, // futex
@@ -403,7 +395,6 @@ const MM_ALLOWED_SYSCALLS: &[u32] = &[
     47,  // recvmsg
     3,   // close
     231, // exit_group
-    205, // set_thread_area (per-thread slot descriptor, inherited by the clone)
     131, // sigaltstack (new vCPU thread, argument in the RO page)
     130, // rt_sigsuspend (new vCPU thread waits for BOOT_SIG, mask in the RO page)
 ];
@@ -469,7 +460,7 @@ struct RLimit {
 ///
 /// Holding MM RPC arguments (`mm_seq`, `mm_cmd`, `mm_arg0..4`), immutable
 /// stub config (`has_fsgsbase`, `spin_tsc`), and every in-memory argument of
-/// the vCPU-thread boot path (`clone_ss`, `clone_tls`, `boot_sigmask`, the
+/// the vCPU-thread boot path (`clone_ss`, `boot_sigmask`, the
 /// vCPU filter) here guarantees untrusted guest code can never forge an MM
 /// request, tamper with spin timeouts, or race a booting thread's arguments.
 /// Accessed exclusively through raw pointers — never `&MmReqPage` or
@@ -488,7 +479,7 @@ struct MmReqPage {
     mm_arg4: u64,
     boot_sigmask: u64,
     clone_ss: StackT,
-    clone_tls: UserDesc,
+    _pad1: [u64; 2],
     vcpu_bpf_fprog: SockFprog,
     vcpu_bpf_filters: [SockFilter; MAX_BPF_INSNS],
 }
@@ -501,16 +492,6 @@ struct StackT {
     ss_flags: i32,
     _pad: i32,
     ss_size: u64,
-}
-
-/// Linux `struct user_desc` (`set_thread_area`).
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct UserDesc {
-    entry_number: u32,
-    base_addr: u32,
-    limit: u32,
-    flags: u32,
 }
 
 /// Process-wide RW page shared by warden and stub (MM response channel, MM-thread
@@ -609,10 +590,8 @@ const _: () = {
     assert!(offset_of!(MmReqPage, mm_arg0) == 0x018);
     assert!(offset_of!(MmReqPage, boot_sigmask) == 0x040);
     assert!(offset_of!(MmReqPage, clone_ss) == 0x048);
-    assert!(offset_of!(MmReqPage, clone_tls) == 0x060);
     assert!(offset_of!(MmReqPage, vcpu_bpf_fprog) == 0x070);
     assert!(core::mem::size_of::<StackT>() == 24);
-    assert!(core::mem::size_of::<UserDesc>() == 16);
 
     assert!(core::mem::size_of::<ProcShm>() == PROC_SHM_SIZE);
     assert!(offset_of!(ProcShm, proc_state) == 0x000);
@@ -919,13 +898,10 @@ global_asm!(
     "mov qword ptr [r12 + {OFF_MM_RET}], -22",      // -EINVAL
     "jmp .Lst_mm_publish_ack",
 
-    // --- CMD_CLONE_VCPU: tag this thread's GDT TLS slot, clone a vCPU thread ---
+    // --- CMD_CLONE_VCPU: clone a vCPU thread ---
     // The child inherits the MM-thread filter, the all-blocked signal mask, NO_NEW_PRIVS,
-    // fs_base = gs_base = 0, and the TLS descriptor whose limit is its slot index.
+    // and fs_base = gs_base = 0.
     ".Lst_mm_cmd_clone:",
-    "mov eax, 205",                                 // SYS_SET_THREAD_AREA
-    "lea rdi, [r15 + {OFF_CLONE_TLS}]",
-    "syscall",
     "mov eax, 56",                                  // SYS_CLONE
     "mov edi, {VCPU_CLONE_FLAGS}",
     "mov rsi, qword ptr [r15 + {OFF_MM_ARG0}]",     // child sp = top of its altstack
@@ -1945,7 +1921,6 @@ global_asm!(
     OFF_MM_ARG4 = const offset_of!(MmReqPage, mm_arg4),
     OFF_BOOT_SIGMASK = const offset_of!(MmReqPage, boot_sigmask),
     OFF_CLONE_SS = const offset_of!(MmReqPage, clone_ss),
-    OFF_CLONE_TLS = const offset_of!(MmReqPage, clone_tls),
     MM_REQ_HAS_FSGSBASE = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, has_fsgsbase)),
     MM_REQ_SPIN_TSC = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, spin_tsc)),
     MM_REQ_VCPU_FPROG = const (MM_REQ_OFFSET as usize + offset_of!(MmReqPage, vcpu_bpf_fprog)),
@@ -2345,7 +2320,8 @@ impl BpfBuilder {
     }
 
     fn ld(&mut self, k: u32) {
-        self.ops.push((BPF_LD_W_ABS, BpfJump::Next, BpfJump::Next, k));
+        self.ops
+            .push((BPF_LD_W_ABS, BpfJump::Next, BpfJump::Next, k));
     }
 
     fn jeq(&mut self, k: u32, t: BpfJump, f: BpfJump) {
@@ -2431,7 +2407,11 @@ fn build_mm_bpf(
     b.ld(SECCOMP_DATA_IP_HI);
     b.jeq(hi, BpfJump::Next, BpfJump::Trap);
     b.ld(SECCOMP_DATA_IP_LO);
-    b.jge(lo.wrapping_add(mm_start_off + 2), BpfJump::Next, BpfJump::Trap);
+    b.jge(
+        lo.wrapping_add(mm_start_off + 2),
+        BpfJump::Next,
+        BpfJump::Trap,
+    );
     b.jge(
         lo.wrapping_add(vcpu_start_off),
         BpfJump::Next,
@@ -3008,9 +2988,8 @@ unsafe impl Sync for StubProcess {}
 
 /// Thread ids of `pid` as reported by the kernel.
 fn list_tids(pid: i32) -> Result<Vec<i32>, PlatformError> {
-    let dir = std::fs::read_dir(format!("/proc/{pid}/task")).map_err(|e| {
-        PlatformError::Backend(e.raw_os_error().unwrap_or(Errno::EIO.raw()))
-    })?;
+    let dir = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map_err(|e| PlatformError::Backend(e.raw_os_error().unwrap_or(Errno::EIO.raw())))?;
     Ok(dir
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
         .collect())
@@ -3044,8 +3023,10 @@ impl StubProcess {
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).has_fsgsbase, u32::from(has_fsgsbase));
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).spin_tsc, spin_tsc);
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).boot_sigmask, ONLY_BOOT_UNMASKED);
-            raw_atomic(&raw const (*proc_shm_ptr).proc_state).store(STATE_BOOTING, Ordering::Relaxed);
-            raw_atomic(&raw const (*proc_shm_ptr).mm_ack_seq).store(MM_ACK_BOOTING, Ordering::Relaxed);
+            raw_atomic(&raw const (*proc_shm_ptr).proc_state)
+                .store(STATE_BOOTING, Ordering::Relaxed);
+            raw_atomic(&raw const (*proc_shm_ptr).mm_ack_seq)
+                .store(MM_ACK_BOOTING, Ordering::Relaxed);
         }
         init_mm_bpf_template(proc_shm_ptr, has_fsgsbase);
 
@@ -3096,7 +3077,8 @@ impl StubProcess {
 
         // No guest code has run yet, so `stub_base` in ProcShm is still trustworthy.
         // SAFETY: Thread 0 wrote `stub_base` before publishing its ack (full barrier).
-        let stub_base = unsafe { core::ptr::read_volatile(&raw const (*stub.proc_shm_ptr).stub_base) };
+        let stub_base =
+            unsafe { core::ptr::read_volatile(&raw const (*stub.proc_shm_ptr).stub_base) };
         if !X86_64_LAYOUT
             .stub_reserved
             .contains_range(stub_base, STUB_REGION_SIZE)
@@ -3175,15 +3157,6 @@ impl StubProcess {
                         ss_flags: 0,
                         _pad: 0,
                         ss_size: ALTSTACK_STRIDE,
-                    },
-                );
-                core::ptr::write_volatile(
-                    &raw mut (*self.mm_req_ptr).clone_tls,
-                    UserDesc {
-                        entry_number: TLS_SLOT_ENTRY,
-                        base_addr: 0,
-                        limit: slot,
-                        flags: TLS_SLOT_DESC_FLAGS,
                     },
                 );
             }
@@ -3900,8 +3873,6 @@ pub struct StubLayout {
     pub vcpu_shm_stride: u64,
     pub altstack_addr: u64,
     pub altstack_stride: u64,
-    /// `lsl` on this selector from any code in a vCPU thread yields its slot index.
-    pub tls_slot_selector: u16,
     pub max_vcpu_threads: u64,
     pub has_fsgsbase: bool,
 }
@@ -4001,7 +3972,6 @@ impl SeccompTrapPlatform {
             vcpu_shm_stride: VCPU_SHM_STRIDE,
             altstack_addr: stub.stub_base + ALTSTACK_OFFSET,
             altstack_stride: ALTSTACK_STRIDE,
-            tls_slot_selector: TLS_SLOT_SELECTOR,
             max_vcpu_threads: MAX_VCPU_THREADS,
             has_fsgsbase: has_kernel_fsgsbase(),
         })
@@ -4685,8 +4655,8 @@ mod tests {
         );
         // Simulate exact spawner-child patching.
         f[1].k = (stub_base >> 32) as u32;
-        for i in 3..=6 {
-            f[i].k = f[i].k.wrapping_add(stub_base as u32);
+        for insn in &mut f[3..=6] {
+            insn.k = insn.k.wrapping_add(stub_base as u32);
         }
         (f, len)
     }
@@ -4849,7 +4819,11 @@ mod tests {
             }
         };
         assert_eq!(eval_arg0(56, VCPU_CLONE_FLAGS as u32), SECCOMP_RET_ALLOW);
-        for flags in [0x11u32, CLONE_THREAD_FLAGS as u32, VCPU_CLONE_FLAGS as u32 | 0x0010_0000] {
+        for flags in [
+            0x11u32,
+            CLONE_THREAD_FLAGS as u32,
+            VCPU_CLONE_FLAGS as u32 | 0x0010_0000,
+        ] {
             assert_eq!(eval_arg0(56, flags), SECCOMP_RET_TRAP);
         }
         assert_eq!(eval_arg0(157, PR_SET_SECCOMP), SECCOMP_RET_ALLOW);

@@ -80,7 +80,14 @@ mod bench {
         }
     }
 
-    fn map_page(plat: &dyn Platform, space: SpaceId, va: u64, region: RegionId, off: u64, prot: Prot) {
+    fn map_page(
+        plat: &dyn Platform,
+        space: SpaceId,
+        va: u64,
+        region: RegionId,
+        off: u64,
+        prot: Prot,
+    ) {
         plat.map(
             space,
             GuestRange::new(va, PAGE),
@@ -129,7 +136,14 @@ mod bench {
         let start = Instant::now();
         for i in 0..(warmup + iters) {
             let t0 = Instant::now();
-            map_page(plat, space, DATA_VA, region, 0, Prot::READ.union(Prot::WRITE));
+            map_page(
+                plat,
+                space,
+                DATA_VA,
+                region,
+                0,
+                Prot::READ.union(Prot::WRITE),
+            );
             let t1 = Instant::now();
             plat.protect(space, range, Prot::READ).expect("protect");
             let t2 = Instant::now();
@@ -279,7 +293,8 @@ mod bench {
             );
         }
 
-        plat.destroy_address_space(space).expect("destroy_address_space");
+        plat.destroy_address_space(space)
+            .expect("destroy_address_space");
         host.release_region(code.id).expect("release code");
         host.release_region(data.id).expect("release data");
     }
