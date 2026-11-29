@@ -1,0 +1,2227 @@
+//! WebAssembly scheduler plugin host (`M5 C4`, Wasmtime Cranelift JIT).
+//!
+//! Features:
+//! - Safe Rust (`#![forbid(unsafe_code)]`) Wasmtime embedding with fuel metering ON
+//!   and a hard 4 MiB linear-memory `StoreLimits` ceiling.
+//! - Copy-per-call 64-byte/worker columnar SoA refresh into linear memory (`A:F17.3`).
+//! - Pre-call `JobTier` bucketing so `JobTier::OnDemand` invocations NEVER even see
+//!   reclaimable workers in linear memory, paired with authoritative host post-validation
+//!   against all 6 Repo Rule 6 generated built-in stages and deterministic fallback.
+//! - Pre-instantiated & pre-touched standby live atomic plugin swaps (`pack` <-> `spread`)
+//!   with zero downtime, zero dropped requests, and zero page-fault jitter.
+//! - Parallel background shadow mode with agreement/diff metrics & traces.
+//! - Deterministic batch recording and offline replay.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use rvisor_protocol::{JobTier, WorkerId};
+use wasmtime::{
+    Config, Engine, Instance, Memory, Module, ResourceLimiter, Store, StoreLimits,
+    StoreLimitsBuilder, Trap, TypedFunc,
+};
+
+use crate::filter::{
+    AffinityTier, BuiltinPolicy, classify_affinity, compute_placement_score, resolve_sticky_target,
+};
+use crate::plugin::abi::{
+    ABI_EXCLUSION_LEN, ABI_OUT_LEN, ABI_REQUEST_LEN, ABI_RESERVATION_LEN, ABI_TRACE_LEN,
+    AbiExclusion, AbiPlaceOut, AbiPlaceRequest, AbiPlaceTrace, AbiReservation, BatchMemoryLayout,
+    MAX_PLUGIN_MEMORY_BYTES, NO_WORKER_IDX, REQ_FLAG_IS_RESUME, REQ_FLAG_IS_SPOT,
+    REQ_FLAG_REGION_PINNED,
+};
+use crate::plugin::replay::{
+    BatchPlacementRequest, PlacementDecision, RecordedBatch, ShadowDiffReport, ShadowMetrics,
+};
+use crate::plugin::trace::{
+    BatchDecisionTrace, DECISION_TRACE_SCHEMA_VERSION, FallbackReason, RequestDecisionTrace,
+    StageRejectionCounts,
+};
+use crate::plugin::wasm_gen::{build_pack_plugin_wasm, build_spread_plugin_wasm};
+use crate::reservations::ReservationTracker;
+use crate::stages::{StageContext, run_builtin_stages};
+use crate::table::{REGION_FLAG_HOST_ELIGIBLE, REGION_FLAG_RECLAIMABLE, WorkerTable};
+
+/// Default per-call Wasmtime fuel budget (50M fuel: accommodates large batches while
+/// trapping adversarial infinite loops in ~1–2 ms).
+pub const DEFAULT_FUEL_BUDGET: u64 = 50_000_000;
+
+/// Maximum retained recent decision traces / shadow reports / recorded batches in memory.
+const MAX_RETAINED_HISTORY: usize = 256;
+
+/// Errors returned while compiling or instantiating a WebAssembly scheduler plugin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PluginError {
+    EngineInit(String),
+    CompileFailed(String),
+    MissingExport(&'static str),
+    InvalidSignature(String),
+    InstantiateFailed(String),
+    MemoryLimitInvalid(String),
+}
+
+impl fmt::Display for PluginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EngineInit(e) => write!(f, "failed to initialize Wasmtime engine: {e}"),
+            Self::CompileFailed(e) => write!(f, "failed to compile Wasm plugin: {e}"),
+            Self::MissingExport(name) => write!(f, "Wasm plugin missing required export `{name}`"),
+            Self::InvalidSignature(e) => write!(f, "invalid Wasm plugin signature: {e}"),
+            Self::InstantiateFailed(e) => write!(f, "failed to instantiate Wasm plugin: {e}"),
+            Self::MemoryLimitInvalid(e) => write!(f, "invalid memory limit: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PluginError {}
+
+/// Configuration for [`PluginHost`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PluginHostConfig {
+    /// Per-call Wasmtime fuel budget (fuel metering is ALWAYS enabled).
+    pub fuel_budget: u64,
+    /// Hard linear-memory ceiling in bytes enforced by `StoreLimits` (capped at 4 MiB by default).
+    pub max_memory_bytes: usize,
+    /// Candidate sampling budget (`0` = exact full scan; `> 0` = sticky fast-path + `k` samples).
+    pub sample_k: u32,
+    /// Fallback built-in native policy used when a plugin traps or returns invalid outputs.
+    pub fallback_policy: BuiltinPolicy,
+    /// Enable structured per-request trace collection.
+    pub trace_enabled: bool,
+    /// Capture [`RecordedBatch`] snapshots for deterministic offline replay.
+    pub recording_enabled: bool,
+}
+
+impl Default for PluginHostConfig {
+    fn default() -> Self {
+        Self {
+            fuel_budget: DEFAULT_FUEL_BUDGET,
+            max_memory_bytes: MAX_PLUGIN_MEMORY_BYTES,
+            sample_k: 0,
+            fallback_policy: BuiltinPolicy::Spread,
+            trace_enabled: true,
+            recording_enabled: false,
+        }
+    }
+}
+
+/// Output of a single batch placement invocation (decisions + structured trace).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchPlacementResult {
+    pub decisions: Vec<PlacementDecision>,
+    pub trace: BatchDecisionTrace,
+}
+
+/// Shared process-wide Wasmtime engine configured with fuel metering ON.
+pub fn shared_wasmtime_engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let mut cfg = Config::new();
+        cfg.consume_fuel(true);
+        Engine::new(&cfg).expect("initialize Wasmtime engine with fuel metering")
+    })
+}
+
+/// Lazily compiled built-in `pack` plugin sharing [`shared_wasmtime_engine`].
+pub fn builtin_pack_plugin() -> &'static CompiledPlugin {
+    static PACK: OnceLock<CompiledPlugin> = OnceLock::new();
+    PACK.get_or_init(|| {
+        CompiledPlugin::compile_on_engine(
+            shared_wasmtime_engine().clone(),
+            "pack",
+            1,
+            &build_pack_plugin_wasm(),
+        )
+        .expect("compile built-in pack.wasm")
+    })
+}
+
+/// Lazily compiled built-in `spread` plugin sharing [`shared_wasmtime_engine`].
+pub fn builtin_spread_plugin() -> &'static CompiledPlugin {
+    static SPREAD: OnceLock<CompiledPlugin> = OnceLock::new();
+    SPREAD.get_or_init(|| {
+        CompiledPlugin::compile_on_engine(
+            shared_wasmtime_engine().clone(),
+            "spread",
+            1,
+            &build_spread_plugin_wasm(),
+        )
+        .expect("compile built-in spread.wasm")
+    })
+}
+
+/// Pre-compiled, immutable WebAssembly plugin module ready for zero-downtime instantiation.
+#[derive(Clone)]
+pub struct CompiledPlugin {
+    name: String,
+    version: u64,
+    engine: Engine,
+    module: Module,
+}
+
+impl fmt::Debug for CompiledPlugin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledPlugin")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
+impl CompiledPlugin {
+    /// Compile raw `.wasm` bytes using the shared fuel-metered Wasmtime engine.
+    pub fn compile(name: impl Into<String>, wasm_bytes: &[u8]) -> Result<Self, PluginError> {
+        Self::compile_on_engine(shared_wasmtime_engine().clone(), name, 1, wasm_bytes)
+    }
+
+    /// Compile raw `.wasm` bytes on a specific [`Engine`].
+    pub fn compile_on_engine(
+        engine: Engine,
+        name: impl Into<String>,
+        version: u64,
+        wasm_bytes: &[u8],
+    ) -> Result<Self, PluginError> {
+        let module = Module::new(&engine, wasm_bytes)
+            .map_err(|e| PluginError::CompileFailed(e.to_string()))?;
+        // Validate required exports up front before entering any hot path.
+        let mut has_memory = false;
+        let mut has_place = false;
+        for exp in module.exports() {
+            match exp.name() {
+                "memory" => has_memory = true,
+                "place" => has_place = true,
+                _ => {}
+            }
+        }
+        if !has_memory {
+            return Err(PluginError::MissingExport("memory"));
+        }
+        if !has_place {
+            return Err(PluginError::MissingExport("place"));
+        }
+        Ok(Self {
+            name: name.into(),
+            version,
+            engine,
+            module,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn with_version(&self, version: u64) -> Self {
+        Self {
+            name: self.name.clone(),
+            version,
+            engine: self.engine.clone(),
+            module: self.module.clone(),
+        }
+    }
+}
+
+/// Per-store resource limiter wrapping `wasmtime::StoreLimits` so OOM growth denials are
+/// accurately classified as [`FallbackReason::MemoryLimitExceeded`].
+struct PluginStoreData {
+    limits: StoreLimits,
+    memory_limit_denied: bool,
+}
+
+impl ResourceLimiter for PluginStoreData {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let allowed = self.limits.memory_growing(current, desired, maximum)?;
+        if !allowed {
+            self.memory_limit_denied = true;
+        }
+        Ok(allowed)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.limits.table_growing(current, desired, maximum)
+    }
+}
+
+type PlaceFn = TypedFunc<(i32, i32, i32, i32, i64, i32, i32), i32>;
+
+/// Reusable per-shard Wasmtime `Store` + `Instance` with pre-touched linear memory.
+pub struct PluginInstance {
+    plugin: CompiledPlugin,
+    max_memory_bytes: usize,
+    store: Store<PluginStoreData>,
+    memory: Memory,
+    place_fn: PlaceFn,
+}
+
+impl PluginInstance {
+    /// Instantiate `plugin` with strict `max_memory_bytes` `StoreLimits` and pre-touch
+    /// linear memory off the hot path to avoid first-batch minor page-fault jitter.
+    pub fn instantiate(
+        plugin: CompiledPlugin,
+        max_memory_bytes: usize,
+        pretouch: bool,
+    ) -> Result<Self, PluginError> {
+        if max_memory_bytes == 0 || max_memory_bytes > MAX_PLUGIN_MEMORY_BYTES {
+            return Err(PluginError::MemoryLimitInvalid(format!(
+                "max_memory_bytes ({max_memory_bytes}) must be in 1..={MAX_PLUGIN_MEMORY_BYTES}"
+            )));
+        }
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(max_memory_bytes)
+            .instances(1)
+            .memories(1)
+            .tables(2)
+            .build();
+        let mut store = Store::new(
+            &plugin.engine,
+            PluginStoreData {
+                limits,
+                memory_limit_denied: false,
+            },
+        );
+        store.limiter(|data| data);
+        // Supply nominal fuel during instantiation in case the module has a start section.
+        let _ = store.set_fuel(1_000_000);
+
+        let instance = Instance::new(&mut store, &plugin.module, &[])
+            .map_err(|e| PluginError::InstantiateFailed(e.to_string()))?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or(PluginError::MissingExport("memory"))?;
+        let place_fn = instance
+            .get_typed_func::<(i32, i32, i32, i32, i64, i32, i32), i32>(&mut store, "place")
+            .map_err(|e| PluginError::InvalidSignature(e.to_string()))?;
+
+        if pretouch {
+            let mem = memory.data_mut(&mut store);
+            // Touch one byte per 4 KiB page off the hot path so live swaps suffer zero fault spike.
+            for off in (0..mem.len()).step_by(4096) {
+                mem[off] = 0;
+            }
+        }
+
+        Ok(Self {
+            plugin,
+            max_memory_bytes,
+            store,
+            memory,
+            place_fn,
+        })
+    }
+
+    pub fn plugin(&self) -> &CompiledPlugin {
+        &self.plugin
+    }
+
+    /// Directly measure the pure contiguous `copy_from_slice` of `table` into this
+    /// instance's linear memory (`A:F17.3` benchmark primitive).
+    pub fn copy_worker_table_only(&mut self, table: &WorkerTable) -> usize {
+        let len = table.soa_byte_len();
+        let mem = self.memory.data_mut(&mut self.store);
+        let start = crate::plugin::abi::PLACE_HEADER_OFFSET + crate::plugin::abi::PLACE_HEADER_LEN;
+        let aligned = (start + 63) & !63;
+        assert!(
+            aligned + len <= mem.len(),
+            "worker table ({len} B) exceeds linear memory ({} B)",
+            mem.len()
+        );
+        table.copy_soa_into(&mut mem[aligned..aligned + len]);
+        len
+    }
+
+    /// Re-instantiate a fresh clean `Store`+`Instance` from the already-compiled `Module`
+    /// after an adversarial trap so mutated globals/memory cannot taint later batches.
+    fn reset_after_trap(&mut self) {
+        if let Ok(fresh) = Self::instantiate(self.plugin.clone(), self.max_memory_bytes, false) {
+            *self = fresh;
+        }
+    }
+}
+
+struct ActivePluginSlot {
+    name: String,
+    version: u64,
+    instance: Mutex<PluginInstance>,
+}
+
+struct ShadowJob {
+    recorded: RecordedBatch,
+    live_plugin_name: String,
+    live_fuel: u64,
+    live_latency_ns: u64,
+    shadow_slot: Arc<ActivePluginSlot>,
+    config: PluginHostConfig,
+}
+
+struct ShadowQueueState {
+    jobs: VecDeque<ShadowJob>,
+    in_flight: usize,
+    shutdown: bool,
+    metrics: ShadowMetrics,
+    reports: VecDeque<ShadowDiffReport>,
+}
+
+/// Persistent background runner executing shadow plugins in parallel on cloned batch inputs.
+struct ShadowRunner {
+    state: Arc<(Mutex<ShadowQueueState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ShadowRunner {
+    fn spawn() -> Self {
+        let state = Arc::new((
+            Mutex::new(ShadowQueueState {
+                jobs: VecDeque::new(),
+                in_flight: 0,
+                shutdown: false,
+                metrics: ShadowMetrics::default(),
+                reports: VecDeque::new(),
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("rvisor-sched-shadow".into())
+            .spawn(move || run_shadow_loop(worker_state))
+            .expect("spawn scheduler shadow thread");
+        Self {
+            state,
+            thread: Some(handle),
+        }
+    }
+
+    fn enqueue(&self, job: ShadowJob) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            return;
+        }
+        // Keep queue bounded so a very slow candidate shadow plugin never OOMs the host.
+        if guard.jobs.len() >= MAX_RETAINED_HISTORY {
+            guard.jobs.pop_front();
+        }
+        guard.jobs.push_back(job);
+        cv.notify_one();
+    }
+
+    fn flush(&self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (!guard.jobs.is_empty() || guard.in_flight > 0) && !guard.shutdown {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn metrics(&self) -> ShadowMetrics {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).metrics
+    }
+
+    fn take_reports(&self) -> Vec<ShadowDiffReport> {
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reports.drain(..).collect()
+    }
+}
+
+impl Drop for ShadowRunner {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            guard.jobs.clear();
+            cv.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_shadow_loop(state: Arc<(Mutex<ShadowQueueState>, Condvar)>) {
+    let (lock, cv) = &*state;
+    loop {
+        let job = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = guard.jobs.pop_front() {
+                    guard.in_flight += 1;
+                    break job;
+                }
+                if guard.shutdown {
+                    return;
+                }
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let now = Instant::now();
+        let (table, reservations) = job.recorded.materialize(now);
+        let shadow_res = execute_slot_batch(
+            &job.shadow_slot,
+            &table,
+            &reservations,
+            &job.recorded.requests,
+            job.recorded.seed,
+            job.recorded.batch_id,
+            now,
+            job.config,
+        );
+        let report = ShadowDiffReport::build(
+            job.recorded.batch_id,
+            job.live_plugin_name,
+            &job.recorded.live_outcomes,
+            job.live_fuel,
+            job.live_latency_ns,
+            &shadow_res.decisions,
+            shadow_res.trace,
+        );
+
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.metrics.record(&report);
+            if guard.reports.len() >= MAX_RETAINED_HISTORY {
+                guard.reports.pop_front();
+            }
+            guard.reports.push_back(report);
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            cv.notify_all();
+        }
+    }
+}
+
+/// Thread-safe WebAssembly scheduler plugin host supporting fuel/memory enforcement,
+/// zero-downtime live atomic swap, parallel shadow mode, recording, and offline replay.
+pub struct PluginHost {
+    config: RwLock<PluginHostConfig>,
+    active: RwLock<Option<Arc<ActivePluginSlot>>>,
+    shadow: RwLock<Option<Arc<ActivePluginSlot>>>,
+    shadow_runner: ShadowRunner,
+    next_batch_id: AtomicU64,
+    next_plugin_version: AtomicU64,
+    swap_count: AtomicU64,
+    traces: Mutex<VecDeque<BatchDecisionTrace>>,
+    recordings: Mutex<VecDeque<RecordedBatch>>,
+}
+
+impl PluginHost {
+    /// Construct a [`PluginHost`] pre-loaded with the built-in compiled `spread.wasm` plugin.
+    pub fn with_builtin_spread(config: PluginHostConfig) -> Result<Self, PluginError> {
+        Self::with_compiled(config, builtin_spread_plugin().clone())
+    }
+
+    /// Construct a [`PluginHost`] pre-loaded with the built-in compiled `pack.wasm` plugin.
+    pub fn with_builtin_pack(config: PluginHostConfig) -> Result<Self, PluginError> {
+        Self::with_compiled(config, builtin_pack_plugin().clone())
+    }
+
+    /// Construct a [`PluginHost`] with no Wasm plugin loaded (pure native default placer).
+    pub fn native_only(config: PluginHostConfig) -> Self {
+        Self {
+            config: RwLock::new(config),
+            active: RwLock::new(None),
+            shadow: RwLock::new(None),
+            shadow_runner: ShadowRunner::spawn(),
+            next_batch_id: AtomicU64::new(1),
+            next_plugin_version: AtomicU64::new(1),
+            swap_count: AtomicU64::new(0),
+            traces: Mutex::new(VecDeque::new()),
+            recordings: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Construct a [`PluginHost`] loaded with a pre-compiled [`CompiledPlugin`].
+    pub fn with_compiled(
+        config: PluginHostConfig,
+        compiled: CompiledPlugin,
+    ) -> Result<Self, PluginError> {
+        let host = Self::native_only(config);
+        host.swap_compiled(compiled)?;
+        Ok(host)
+    }
+
+    /// Compile raw `.wasm` bytes off the hot path, instantiate & pre-touch linear memory,
+    /// and atomically swap into the active slot with zero downtime or dropped requests.
+    ///
+    /// Returns the newly activated monotonic plugin version number.
+    pub fn swap_plugin_bytes(
+        &self,
+        name: impl Into<String>,
+        wasm_bytes: &[u8],
+    ) -> Result<u64, PluginError> {
+        let compiled = CompiledPlugin::compile(name, wasm_bytes)?;
+        self.swap_compiled(compiled)
+    }
+
+    /// Atomically swap in a pre-compiled [`CompiledPlugin`] (instantiating and pre-touching
+    /// linear memory completely off the hot path before replacing the active pointer).
+    pub fn swap_compiled(&self, compiled: CompiledPlugin) -> Result<u64, PluginError> {
+        let version = self.next_plugin_version.fetch_add(1, Ordering::Relaxed);
+        let max_mem = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_memory_bytes;
+        let versioned = compiled.with_version(version);
+        let name = versioned.name().to_owned();
+        let instance = PluginInstance::instantiate(versioned, max_mem, true)?;
+        let slot = Arc::new(ActivePluginSlot {
+            name,
+            version,
+            instance: Mutex::new(instance),
+        });
+        {
+            let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+            *active = Some(slot);
+        }
+        self.swap_count.fetch_add(1, Ordering::Relaxed);
+        Ok(version)
+    }
+
+    /// Atomically swap to the built-in compiled `pack` Wasm plugin.
+    pub fn swap_builtin_pack(&self) -> Result<u64, PluginError> {
+        self.swap_compiled(builtin_pack_plugin().clone())
+    }
+
+    /// Atomically swap to the built-in compiled `spread` Wasm plugin.
+    pub fn swap_builtin_spread(&self) -> Result<u64, PluginError> {
+        self.swap_compiled(builtin_spread_plugin().clone())
+    }
+
+    /// Return the active plugin's `(name, version)`, or `None` in native-only mode.
+    pub fn active_plugin_info(&self) -> Option<(String, u64)> {
+        let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|s| (s.name.clone(), s.version))
+    }
+
+    /// Total number of completed live plugin swaps.
+    pub fn swap_count(&self) -> u64 {
+        self.swap_count.load(Ordering::Relaxed)
+    }
+
+    /// Install a candidate shadow plugin from raw `.wasm` bytes.
+    pub fn set_shadow_plugin_bytes(
+        &self,
+        name: impl Into<String>,
+        wasm_bytes: &[u8],
+    ) -> Result<(), PluginError> {
+        let compiled = CompiledPlugin::compile(name, wasm_bytes)?;
+        self.set_shadow_compiled(compiled)
+    }
+
+    /// Install a pre-compiled candidate shadow plugin.
+    pub fn set_shadow_compiled(&self, compiled: CompiledPlugin) -> Result<(), PluginError> {
+        let version = self.next_plugin_version.fetch_add(1, Ordering::Relaxed);
+        let max_mem = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_memory_bytes;
+        let versioned = compiled.with_version(version);
+        let name = versioned.name().to_owned();
+        let instance = PluginInstance::instantiate(versioned, max_mem, true)?;
+        let slot = Arc::new(ActivePluginSlot {
+            name,
+            version,
+            instance: Mutex::new(instance),
+        });
+        let mut shadow = self.shadow.write().unwrap_or_else(|e| e.into_inner());
+        *shadow = Some(slot);
+        Ok(())
+    }
+
+    /// Detach any active shadow plugin.
+    pub fn clear_shadow_plugin(&self) {
+        let mut shadow = self.shadow.write().unwrap_or_else(|e| e.into_inner());
+        *shadow = None;
+    }
+
+    /// Block until all queued parallel shadow evaluations have finished.
+    pub fn flush_shadow(&self) {
+        self.shadow_runner.flush();
+    }
+
+    /// Read cumulative shadow-mode agreement and fallback metrics.
+    pub fn shadow_metrics(&self) -> ShadowMetrics {
+        self.shadow_runner.metrics()
+    }
+
+    /// Drain all completed shadow diff reports.
+    pub fn take_shadow_reports(&self) -> Vec<ShadowDiffReport> {
+        self.shadow_runner.take_reports()
+    }
+
+    /// Enable or disable deterministic batch recording for offline replay.
+    pub fn set_recording_enabled(&self, enabled: bool) {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.recording_enabled = enabled;
+    }
+
+    /// Update per-call fuel budget dynamically.
+    pub fn set_fuel_budget(&self, fuel_budget: u64) {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.fuel_budget = fuel_budget;
+    }
+
+    /// Update `sample_k` candidate sampling setting dynamically.
+    pub fn set_sample_k(&self, sample_k: u32) {
+        let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.sample_k = sample_k;
+    }
+
+    /// Return retained recent [`BatchDecisionTrace`]s (oldest first).
+    pub fn recent_traces(&self) -> Vec<BatchDecisionTrace> {
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Drain all retained [`RecordedBatch`] snapshots.
+    pub fn take_recorded_batches(&self) -> Vec<RecordedBatch> {
+        self.recordings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    /// Snapshot retained [`RecordedBatch`] snapshots without draining.
+    pub fn recorded_batches(&self) -> Vec<RecordedBatch> {
+        self.recordings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Execute one placement batch against `table` + `reservations` at monotonic instant `now`.
+    ///
+    /// Never panics or hangs on hostile/trapping plugins; always enforces all 6 generated
+    /// built-in stages and falls back deterministically to the native placer if needed.
+    pub fn place_batch(
+        &self,
+        table: &WorkerTable,
+        reservations: &ReservationTracker,
+        requests: &[BatchPlacementRequest],
+        seed: u64,
+        now: Instant,
+    ) -> BatchPlacementResult {
+        let batch_id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
+        let cfg = *self.config.read().unwrap_or_else(|e| e.into_inner());
+        let active_slot = self
+            .active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let shadow_slot = self
+            .shadow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let result = match active_slot {
+            Some(slot) => execute_slot_batch(
+                &slot,
+                table,
+                reservations,
+                requests,
+                seed,
+                batch_id,
+                now,
+                cfg,
+            ),
+            None => place_batch_native(
+                table,
+                reservations,
+                requests,
+                seed,
+                batch_id,
+                now,
+                cfg.fallback_policy,
+                cfg.sample_k,
+                cfg.trace_enabled,
+                FallbackReason::NoPluginLoaded,
+            ),
+        };
+
+        if shadow_slot.is_some() || cfg.recording_enabled {
+            let recorded = RecordedBatch::capture(
+                batch_id,
+                table,
+                reservations,
+                requests,
+                seed,
+                cfg.sample_k,
+                now,
+                result.decisions.clone(),
+            );
+            if let Some(s_slot) = shadow_slot {
+                self.shadow_runner.enqueue(ShadowJob {
+                    recorded: recorded.clone(),
+                    live_plugin_name: result.trace.plugin_name.clone(),
+                    live_fuel: result.trace.fuel_consumed,
+                    live_latency_ns: result.trace.total_latency_ns,
+                    shadow_slot: s_slot,
+                    config: cfg,
+                });
+            }
+            if cfg.recording_enabled {
+                let mut recs = self.recordings.lock().unwrap_or_else(|e| e.into_inner());
+                if recs.len() >= MAX_RETAINED_HISTORY {
+                    recs.pop_front();
+                }
+                recs.push_back(recorded);
+            }
+        }
+
+        if cfg.trace_enabled {
+            let mut tr = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+            if tr.len() >= MAX_RETAINED_HISTORY {
+                tr.pop_front();
+            }
+            tr.push_back(result.trace.clone());
+        }
+
+        result
+    }
+}
+
+/// Replay a [`RecordedBatch`] offline against any [`CompiledPlugin`] with deterministic results.
+pub fn replay_batch_with_plugin(
+    recorded: &RecordedBatch,
+    plugin: &CompiledPlugin,
+    config: PluginHostConfig,
+) -> Result<BatchPlacementResult, PluginError> {
+    let mut cfg = config;
+    cfg.sample_k = recorded.sample_k;
+    let instance = PluginInstance::instantiate(plugin.clone(), cfg.max_memory_bytes, false)?;
+    let slot = ActivePluginSlot {
+        name: plugin.name().to_owned(),
+        version: plugin.version(),
+        instance: Mutex::new(instance),
+    };
+    let now = Instant::now();
+    let (table, reservations) = recorded.materialize(now);
+    Ok(execute_slot_batch(
+        &slot,
+        &table,
+        &reservations,
+        &recorded.requests,
+        recorded.seed,
+        recorded.batch_id,
+        now,
+        cfg,
+    ))
+}
+
+/// Replay a [`RecordedBatch`] offline against two candidate plugins and return a [`ShadowDiffReport`].
+pub fn compare_replay(
+    recorded: &RecordedBatch,
+    baseline: &CompiledPlugin,
+    candidate: &CompiledPlugin,
+    config: PluginHostConfig,
+) -> Result<ShadowDiffReport, PluginError> {
+    let base_res = replay_batch_with_plugin(recorded, baseline, config)?;
+    let cand_res = replay_batch_with_plugin(recorded, candidate, config)?;
+    Ok(ShadowDiffReport::build(
+        recorded.batch_id,
+        base_res.trace.plugin_name,
+        &base_res.decisions,
+        base_res.trace.fuel_consumed,
+        base_res.trace.total_latency_ns,
+        &cand_res.decisions,
+        cand_res.trace,
+    ))
+}
+
+/// Execute a batch through a compiled [`ActivePluginSlot`], bucketing `OnDemand` requests
+/// so `JobTier::OnDemand` invocations NEVER see reclaimable workers in Wasm linear memory,
+/// then authoritatively verifying every returned placement against all 6 built-in stages.
+#[allow(clippy::too_many_arguments)]
+fn execute_slot_batch(
+    slot: &ActivePluginSlot,
+    table: &WorkerTable,
+    reservations: &ReservationTracker,
+    requests: &[BatchPlacementRequest],
+    seed: u64,
+    batch_id: u64,
+    now: Instant,
+    cfg: PluginHostConfig,
+) -> BatchPlacementResult {
+    let total_start = Instant::now();
+    let w = table.len();
+    let b = requests.len();
+
+    if b == 0 {
+        return BatchPlacementResult {
+            decisions: Vec::new(),
+            trace: BatchDecisionTrace {
+                schema_version: DECISION_TRACE_SCHEMA_VERSION,
+                batch_id,
+                plugin_name: slot.name.clone(),
+                plugin_version: slot.version,
+                seed,
+                worker_count: w as u32,
+                request_count: 0,
+                placed_count: 0,
+                fallback_count: 0,
+                fuel_budget: cfg.fuel_budget,
+                fuel_consumed: 0,
+                copy_latency_ns: 0,
+                plugin_latency_ns: 0,
+                validate_latency_ns: 0,
+                total_latency_ns: total_start.elapsed().as_nanos() as u64,
+                batch_fallback_reason: FallbackReason::None,
+                requests: Vec::new(),
+            },
+        };
+    }
+
+    // Check whether requests mix OnDemand and Spot. If homogeneous, run 1 Wasm call;
+    // if mixed, bucket OnDemand first (scrubbing all reclaimable workers from linear memory!)
+    // then Spot second (with OnDemand placements applied as extra reservations).
+    let mut has_on_demand = false;
+    let mut has_spot = false;
+    for req in requests {
+        match req.request.flags.tier() {
+            Ok(JobTier::Spot) => has_spot = true,
+            _ => has_on_demand = true,
+        }
+    }
+
+    if has_on_demand && has_spot {
+        return execute_mixed_tier_buckets(
+            slot,
+            table,
+            reservations,
+            requests,
+            seed,
+            batch_id,
+            now,
+            cfg,
+            total_start,
+        );
+    }
+
+    let scrub_reclaimable = has_on_demand;
+    execute_single_wasm_bucket(
+        slot,
+        table,
+        reservations,
+        &[],
+        requests,
+        seed,
+        batch_id,
+        now,
+        cfg,
+        scrub_reclaimable,
+        total_start,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_mixed_tier_buckets(
+    slot: &ActivePluginSlot,
+    table: &WorkerTable,
+    reservations: &ReservationTracker,
+    requests: &[BatchPlacementRequest],
+    seed: u64,
+    batch_id: u64,
+    now: Instant,
+    cfg: PluginHostConfig,
+    total_start: Instant,
+) -> BatchPlacementResult {
+    let mut od_indices = Vec::new();
+    let mut od_reqs = Vec::new();
+    let mut spot_indices = Vec::new();
+    let mut spot_reqs = Vec::new();
+
+    for (idx, req) in requests.iter().enumerate() {
+        if matches!(req.request.flags.tier(), Ok(JobTier::Spot)) {
+            spot_indices.push(idx);
+            spot_reqs.push(req.clone());
+        } else {
+            od_indices.push(idx);
+            od_reqs.push(req.clone());
+        }
+    }
+
+    let od_res = execute_single_wasm_bucket(
+        slot,
+        table,
+        reservations,
+        &[],
+        &od_reqs,
+        seed,
+        batch_id,
+        now,
+        cfg,
+        true, // Scrub reclaimable workers completely for OnDemand bucket!
+        Instant::now(),
+    );
+
+    // Carry accepted OnDemand placements forward as extra reservations for the Spot bucket.
+    let mut extra_res: Vec<(usize, u32, u32, u32)> = Vec::new();
+    for (i, dec) in od_res.decisions.iter().enumerate() {
+        if let Some(wid) = dec.worker_id
+            && let Some(wi) = table.index_of(wid)
+        {
+            let r = &od_reqs[i].request;
+            extra_res.push((wi, r.cpu_millis, r.memory_mib, 1));
+        }
+    }
+
+    let spot_res = execute_single_wasm_bucket(
+        slot,
+        table,
+        reservations,
+        &extra_res,
+        &spot_reqs,
+        seed,
+        batch_id,
+        now,
+        cfg,
+        false,
+        Instant::now(),
+    );
+
+    // Reassemble outcomes and traces in original request order.
+    let mut decisions = vec![
+        PlacementDecision {
+            job_id: requests[0].job_id,
+            worker_id: None,
+            affinity_tier: AffinityTier::None,
+            score: -1,
+            fallback_reason: FallbackReason::None,
+        };
+        requests.len()
+    ];
+    let mut req_traces: Vec<Option<RequestDecisionTrace>> = vec![None; requests.len()];
+
+    for (local_i, &orig_i) in od_indices.iter().enumerate() {
+        decisions[orig_i] = od_res.decisions[local_i];
+        if let Some(mut tr) = od_res.trace.requests.get(local_i).cloned() {
+            tr.request_index = orig_i as u32;
+            req_traces[orig_i] = Some(tr);
+        }
+    }
+    for (local_i, &orig_i) in spot_indices.iter().enumerate() {
+        decisions[orig_i] = spot_res.decisions[local_i];
+        if let Some(mut tr) = spot_res.trace.requests.get(local_i).cloned() {
+            tr.request_index = orig_i as u32;
+            req_traces[orig_i] = Some(tr);
+        }
+    }
+
+    let batch_fb = if od_res.trace.batch_fallback_reason.is_fallback() {
+        od_res.trace.batch_fallback_reason
+    } else {
+        spot_res.trace.batch_fallback_reason
+    };
+
+    BatchPlacementResult {
+        decisions,
+        trace: BatchDecisionTrace {
+            schema_version: DECISION_TRACE_SCHEMA_VERSION,
+            batch_id,
+            plugin_name: slot.name.clone(),
+            plugin_version: slot.version,
+            seed,
+            worker_count: table.len() as u32,
+            request_count: requests.len() as u32,
+            placed_count: od_res.trace.placed_count + spot_res.trace.placed_count,
+            fallback_count: od_res.trace.fallback_count + spot_res.trace.fallback_count,
+            fuel_budget: cfg.fuel_budget,
+            fuel_consumed: od_res
+                .trace
+                .fuel_consumed
+                .saturating_add(spot_res.trace.fuel_consumed),
+            copy_latency_ns: od_res
+                .trace
+                .copy_latency_ns
+                .saturating_add(spot_res.trace.copy_latency_ns),
+            plugin_latency_ns: od_res
+                .trace
+                .plugin_latency_ns
+                .saturating_add(spot_res.trace.plugin_latency_ns),
+            validate_latency_ns: od_res
+                .trace
+                .validate_latency_ns
+                .saturating_add(spot_res.trace.validate_latency_ns),
+            total_latency_ns: total_start.elapsed().as_nanos() as u64,
+            batch_fallback_reason: batch_fb,
+            requests: req_traces.into_iter().flatten().collect(),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_wasm_bucket(
+    slot: &ActivePluginSlot,
+    table: &WorkerTable,
+    reservations: &ReservationTracker,
+    extra_reserved: &[(usize, u32, u32, u32)],
+    requests: &[BatchPlacementRequest],
+    seed: u64,
+    batch_id: u64,
+    now: Instant,
+    cfg: PluginHostConfig,
+    scrub_reclaimable: bool,
+    total_start: Instant,
+) -> BatchPlacementResult {
+    let w = table.len();
+    let b = requests.len();
+
+    // 1. Project reservations and exclusions to dense worker indices.
+    let mut abi_reserved: Vec<AbiReservation> = Vec::new();
+    for (wid, totals) in reservations.iter_nonzero_totals() {
+        if let Some(wi) = table.index_of(wid) {
+            abi_reserved.push(AbiReservation {
+                worker_idx: wi as u32,
+                cpu_millis: totals.cpu_millis,
+                memory_mib: totals.memory_mib,
+                active_jobs: totals.active_jobs,
+            });
+        }
+    }
+    for &(wi, cpu, mem, jobs) in extra_reserved {
+        abi_reserved.push(AbiReservation {
+            worker_idx: wi as u32,
+            cpu_millis: cpu,
+            memory_mib: mem,
+            active_jobs: jobs,
+        });
+    }
+
+    let mut abi_requests: Vec<AbiPlaceRequest> = Vec::with_capacity(b);
+    let mut abi_excluded: Vec<AbiExclusion> = Vec::new();
+
+    for (req_idx, item) in requests.iter().enumerate() {
+        let r = &item.request;
+        let remembered = if r.affinity_hint.worker_id != 0 {
+            table.locality_of(r.affinity_hint.worker_id)
+        } else {
+            None
+        };
+        let (pref_wid, pref_vpc, pref_az, pref_reg) =
+            resolve_sticky_target(r, item.preferred_vpc_id, remembered);
+        let pref_wi = if pref_wid != 0 {
+            table
+                .index_of(pref_wid)
+                .map_or(NO_WORKER_IDX, |idx| idx as u32)
+        } else {
+            NO_WORKER_IDX
+        };
+
+        let mut pref_rf = pref_reg as u32;
+        if matches!(r.flags.tier(), Ok(JobTier::Spot)) {
+            pref_rf |= REQ_FLAG_IS_SPOT;
+        }
+        if r.flags.region_pinned() {
+            pref_rf |= REQ_FLAG_REGION_PINNED;
+        }
+        if matches!(r.flags.mode(), rvisor_protocol::CreateMode::Resume) {
+            pref_rf |= REQ_FLAG_IS_RESUME;
+        }
+
+        let excl_start = abi_excluded.len() as u32;
+        for &ex_wid in &item.excluded_workers {
+            if let Some(ex_wi) = table.index_of(ex_wid) {
+                abi_excluded.push(AbiExclusion {
+                    req_idx: req_idx as u32,
+                    worker_idx: ex_wi as u32,
+                });
+            }
+        }
+        let excl_len = (abi_excluded.len() as u32) - excl_start;
+
+        abi_requests.push(AbiPlaceRequest {
+            cpu_millis: r.cpu_millis,
+            memory_mib: r.memory_mib,
+            shape_class: r.shape_class,
+            preferred_worker_idx: pref_wi,
+            preferred_vpc_id: pref_vpc,
+            preferred_az_id: pref_az,
+            pref_region_flags: pref_rf,
+            excluded_start: excl_start,
+            excluded_len: excl_len,
+            reserved_pad: 0,
+        });
+    }
+
+    let Some(layout) = BatchMemoryLayout::compute(
+        w,
+        b,
+        abi_reserved.len(),
+        abi_excluded.len(),
+        cfg.max_memory_bytes,
+    ) else {
+        return place_batch_native_with_extra(
+            table,
+            reservations,
+            extra_reserved,
+            requests,
+            seed,
+            batch_id,
+            now,
+            cfg.fallback_policy,
+            cfg.sample_k,
+            cfg.trace_enabled,
+            FallbackReason::MemoryLimitExceeded,
+            &slot.name,
+            slot.version,
+            cfg.fuel_budget,
+            0,
+            0,
+            0,
+            total_start,
+        );
+    };
+
+    // 2. Copy columnar SoA table + inputs into Wasm linear memory (A:F17.3) and invoke `place`.
+    let copy_start = Instant::now();
+    let (copy_ns, plugin_ns, fuel_consumed, call_outcome) = {
+        let mut inst_guard = slot.instance.lock().unwrap_or_else(|e| e.into_inner());
+        let inst = &mut *inst_guard;
+        inst.store.data_mut().memory_limit_denied = false;
+
+        // Grow linear memory if initial pages are smaller than needed (still bounded by 4 MiB StoreLimits).
+        let current_bytes = inst.memory.data_size(&inst.store);
+        if layout.end_off > current_bytes {
+            let delta_bytes = layout.end_off - current_bytes;
+            let delta_pages = delta_bytes.div_ceil(65_536) as u64;
+            if inst.memory.grow(&mut inst.store, delta_pages).is_err() {
+                drop(inst_guard);
+                return place_batch_native_with_extra(
+                    table,
+                    reservations,
+                    extra_reserved,
+                    requests,
+                    seed,
+                    batch_id,
+                    now,
+                    cfg.fallback_policy,
+                    cfg.sample_k,
+                    cfg.trace_enabled,
+                    FallbackReason::MemoryLimitExceeded,
+                    &slot.name,
+                    slot.version,
+                    cfg.fuel_budget,
+                    0,
+                    copy_start.elapsed().as_nanos() as u64,
+                    0,
+                    total_start,
+                );
+            }
+        }
+
+        {
+            let mem = inst.memory.data_mut(&mut inst.store);
+            layout.write_header(mem, cfg.sample_k, cfg.trace_enabled, seed);
+            table.copy_soa_into(
+                &mut mem[layout.workers_off..layout.workers_off + layout.workers_len],
+            );
+
+            // Refresh per-worker host eligibility bits at `now`, AND for OnDemand batches
+            // scrub reclaimable workers so the plugin NEVER sees them in linear memory!
+            let rf_base = layout.workers_off + layout.col_offsets.region_flags;
+            let cpu_base = layout.workers_off + layout.col_offsets.free_cpu_millis;
+            let mem_base = layout.workers_off + layout.col_offsets.free_memory_mib;
+            let wid_base = layout.workers_off + layout.col_offsets.worker_id;
+            for idx in 0..w {
+                let rf_orig = table.region_flags[idx];
+                let draining = (rf_orig & crate::table::REGION_FLAG_DRAINING) != 0;
+                let reclaimable = (rf_orig & REGION_FLAG_RECLAIMABLE) != 0;
+                let host_ok =
+                    table.host_meta[idx].passes_host_liveness_and_guardrails(draining, now);
+                if scrub_reclaimable && reclaimable {
+                    // Scrub reclaimable worker entry in the linear-memory copy.
+                    let off4 = idx * 4;
+                    let off8 = idx * 8;
+                    let scrubbed_rf = rf_orig & !REGION_FLAG_HOST_ELIGIBLE;
+                    mem[rf_base + off4..rf_base + off4 + 4]
+                        .copy_from_slice(&scrubbed_rf.to_le_bytes());
+                    mem[cpu_base + off4..cpu_base + off4 + 4].copy_from_slice(&0u32.to_le_bytes());
+                    mem[mem_base + off4..mem_base + off4 + 4].copy_from_slice(&0u32.to_le_bytes());
+                    mem[wid_base + off8..wid_base + off8 + 8].copy_from_slice(&0u64.to_le_bytes());
+                } else if !host_ok && (rf_orig & REGION_FLAG_HOST_ELIGIBLE) != 0 {
+                    let off4 = idx * 4;
+                    let cleared = rf_orig & !REGION_FLAG_HOST_ELIGIBLE;
+                    mem[rf_base + off4..rf_base + off4 + 4].copy_from_slice(&cleared.to_le_bytes());
+                } else if host_ok && (rf_orig & REGION_FLAG_HOST_ELIGIBLE) == 0 {
+                    let off4 = idx * 4;
+                    let set = rf_orig | REGION_FLAG_HOST_ELIGIBLE;
+                    mem[rf_base + off4..rf_base + off4 + 4].copy_from_slice(&set.to_le_bytes());
+                }
+            }
+
+            for (i, r) in abi_requests.iter().enumerate() {
+                let off = layout.requests_off + i * ABI_REQUEST_LEN;
+                r.write_le(&mut mem[off..off + ABI_REQUEST_LEN]);
+            }
+            for (i, r) in abi_reserved.iter().enumerate() {
+                let off = layout.reserved_off + i * ABI_RESERVATION_LEN;
+                r.write_le(&mut mem[off..off + ABI_RESERVATION_LEN]);
+            }
+            for (i, ex) in abi_excluded.iter().enumerate() {
+                let off = layout.excluded_off + i * ABI_EXCLUSION_LEN;
+                ex.write_le(&mut mem[off..off + ABI_EXCLUSION_LEN]);
+            }
+            mem[layout.out_off..layout.out_off + b * ABI_OUT_LEN].fill(0);
+            if cfg.trace_enabled {
+                mem[layout.trace_off..layout.trace_off + b * ABI_TRACE_LEN].fill(0);
+            }
+        }
+        let copy_ns = copy_start.elapsed().as_nanos() as u64;
+
+        let _ = inst.store.set_fuel(cfg.fuel_budget);
+        let plugin_start = Instant::now();
+        let res = inst.place_fn.call(
+            &mut inst.store,
+            (
+                layout.requests_off as i32,
+                layout.workers_off as i32,
+                layout.reserved_off as i32,
+                layout.excluded_off as i32,
+                seed as i64,
+                layout.out_off as i32,
+                layout.trace_off as i32,
+            ),
+        );
+        let plugin_ns = plugin_start.elapsed().as_nanos() as u64;
+        let remaining_fuel = inst.store.get_fuel().unwrap_or(0);
+        let fuel_consumed = cfg.fuel_budget.saturating_sub(remaining_fuel);
+        let mem_denied = inst.store.data().memory_limit_denied;
+
+        match res {
+            Ok(_) if !mem_denied => {
+                let mem = inst.memory.data(&inst.store);
+                let mut outs = Vec::with_capacity(b);
+                let mut traces = Vec::with_capacity(if cfg.trace_enabled { b } else { 0 });
+                for i in 0..b {
+                    let o_off = layout.out_off + i * ABI_OUT_LEN;
+                    outs.push(AbiPlaceOut::read_le(&mem[o_off..o_off + ABI_OUT_LEN]));
+                    if cfg.trace_enabled {
+                        let t_off = layout.trace_off + i * ABI_TRACE_LEN;
+                        traces.push(AbiPlaceTrace::read_le(&mem[t_off..t_off + ABI_TRACE_LEN]));
+                    }
+                }
+                (copy_ns, plugin_ns, fuel_consumed, Ok((outs, traces)))
+            }
+            Ok(_) => {
+                // Plugin triggered StoreLimits denial (`memory.grow` refused) without trapping.
+                inst.reset_after_trap();
+                (
+                    copy_ns,
+                    plugin_ns,
+                    fuel_consumed,
+                    Err(FallbackReason::MemoryLimitExceeded),
+                )
+            }
+            Err(err) => {
+                let reason = classify_wasm_error(&err, mem_denied);
+                inst.reset_after_trap();
+                (copy_ns, plugin_ns, fuel_consumed, Err(reason))
+            }
+        }
+    };
+
+    let (outs, plugin_traces) = match call_outcome {
+        Ok(pair) => pair,
+        Err(reason) => {
+            return place_batch_native_with_extra(
+                table,
+                reservations,
+                extra_reserved,
+                requests,
+                seed,
+                batch_id,
+                now,
+                cfg.fallback_policy,
+                cfg.sample_k,
+                cfg.trace_enabled,
+                reason,
+                &slot.name,
+                slot.version,
+                cfg.fuel_budget,
+                fuel_consumed,
+                copy_ns,
+                plugin_ns,
+                total_start,
+            );
+        }
+    };
+
+    // 3. Authoritative host post-validation against all 6 generated built-in filter stages!
+    let val_start = Instant::now();
+    let mut eff_cpu: Vec<u32> = table.free_cpu_millis.clone();
+    let mut eff_mem: Vec<u32> = table.free_memory_mib.clone();
+    let mut eff_active: Vec<u32> = table.active_jobs.clone();
+    for r in &abi_reserved {
+        let wi = r.worker_idx as usize;
+        if wi < w {
+            eff_cpu[wi] = eff_cpu[wi].saturating_sub(r.cpu_millis);
+            eff_mem[wi] = eff_mem[wi].saturating_sub(r.memory_mib);
+            eff_active[wi] = eff_active[wi].saturating_add(r.active_jobs);
+        }
+    }
+
+    let mut decisions = Vec::with_capacity(b);
+    let mut req_traces = Vec::with_capacity(if cfg.trace_enabled { b } else { 0 });
+    let mut placed_count = 0u32;
+    let mut fallback_count = 0u32;
+
+    for (i, item) in requests.iter().enumerate() {
+        let out = outs[i];
+        let p_tr = plugin_traces.get(i).copied().unwrap_or_default();
+        let req = &item.request;
+        let tier_res = req.flags.tier().map_err(|_| ());
+
+        let validation_res: Result<Option<(usize, WorkerId)>, FallbackReason> = match out.status {
+            0 => Ok(None),
+            1 => {
+                let wi = out.worker_idx as usize;
+                if wi >= w || table.worker_id[wi] != out.worker_id || out.worker_id == 0 {
+                    Err(FallbackReason::InvalidPluginOutput)
+                } else {
+                    let row = table.row(wi);
+                    let meta = table.host_meta[wi];
+                    let ctx = StageContext {
+                        worker: &row,
+                        arch: meta.arch,
+                        page_size_bytes: meta.page_size_bytes,
+                        user_va_bits: meta.user_va_bits,
+                        connected: meta.connected,
+                        lease_expired: now >= meta.lease_expires_at,
+                        effective_free_cpu_millis: eff_cpu[wi],
+                        effective_free_memory_mib: eff_mem[wi],
+                        request: req,
+                        request_tier: tier_res,
+                        excluded: item.excluded_workers.contains(&row.worker_id),
+                    };
+                    match run_builtin_stages(&ctx) {
+                        Ok(()) => Ok(Some((wi, row.worker_id))),
+                        Err(rej) => Err(FallbackReason::HostValidationRejected(rej)),
+                    }
+                }
+            }
+            _ => Err(FallbackReason::InvalidPluginOutput),
+        };
+
+        match validation_res {
+            Ok(Some((wi, wid))) => {
+                eff_cpu[wi] = eff_cpu[wi].saturating_sub(req.cpu_millis);
+                eff_mem[wi] = eff_mem[wi].saturating_sub(req.memory_mib);
+                eff_active[wi] = eff_active[wi].saturating_add(1);
+                placed_count += 1;
+
+                let affinity = AffinityTier::from_u32(p_tr.affinity_tier);
+                decisions.push(PlacementDecision {
+                    job_id: item.job_id,
+                    worker_id: Some(wid),
+                    affinity_tier: affinity,
+                    score: p_tr.best_score,
+                    fallback_reason: FallbackReason::None,
+                });
+
+                if cfg.trace_enabled {
+                    let sr = StageRejectionCounts {
+                        other_filter: p_tr.rejected_filter,
+                        capacity: p_tr.rejected_capacity,
+                        ..Default::default()
+                    };
+                    req_traces.push(RequestDecisionTrace {
+                        request_index: i as u32,
+                        job_id: item.job_id,
+                        candidates_evaluated: p_tr.candidates_checked,
+                        stage_rejections: sr,
+                        chosen_worker_id: Some(wid),
+                        affinity_tier: affinity,
+                        score: p_tr.best_score,
+                        fallback_reason: FallbackReason::None,
+                    });
+                }
+            }
+            Ok(None) => {
+                decisions.push(PlacementDecision {
+                    job_id: item.job_id,
+                    worker_id: None,
+                    affinity_tier: AffinityTier::None,
+                    score: -1,
+                    fallback_reason: FallbackReason::None,
+                });
+                if cfg.trace_enabled {
+                    let sr = count_builtin_rejections(table, &eff_cpu, &eff_mem, item, now);
+                    req_traces.push(RequestDecisionTrace {
+                        request_index: i as u32,
+                        job_id: item.job_id,
+                        candidates_evaluated: p_tr.candidates_checked.max(w as u32),
+                        stage_rejections: sr,
+                        chosen_worker_id: None,
+                        affinity_tier: AffinityTier::None,
+                        score: -1,
+                        fallback_reason: FallbackReason::None,
+                    });
+                }
+            }
+            Err(fb_reason) => {
+                // Host rejected plugin's choice -> deterministically re-place via built-in native placer!
+                fallback_count += 1;
+                let (dec, tr) = place_single_native(
+                    table,
+                    &mut eff_cpu,
+                    &mut eff_mem,
+                    &mut eff_active,
+                    item,
+                    i as u32,
+                    seed,
+                    now,
+                    cfg.fallback_policy,
+                    fb_reason,
+                );
+                if dec.worker_id.is_some() {
+                    placed_count += 1;
+                }
+                decisions.push(dec);
+                if cfg.trace_enabled {
+                    req_traces.push(tr);
+                }
+            }
+        }
+    }
+
+    let validate_ns = val_start.elapsed().as_nanos() as u64;
+    BatchPlacementResult {
+        decisions,
+        trace: BatchDecisionTrace {
+            schema_version: DECISION_TRACE_SCHEMA_VERSION,
+            batch_id,
+            plugin_name: slot.name.clone(),
+            plugin_version: slot.version,
+            seed,
+            worker_count: w as u32,
+            request_count: b as u32,
+            placed_count,
+            fallback_count,
+            fuel_budget: cfg.fuel_budget,
+            fuel_consumed,
+            copy_latency_ns: copy_ns,
+            plugin_latency_ns: plugin_ns,
+            validate_latency_ns: validate_ns,
+            total_latency_ns: total_start.elapsed().as_nanos() as u64,
+            batch_fallback_reason: FallbackReason::None,
+            requests: req_traces,
+        },
+    }
+}
+
+fn classify_wasm_error(err: &wasmtime::Error, memory_limit_denied: bool) -> FallbackReason {
+    if memory_limit_denied {
+        return FallbackReason::MemoryLimitExceeded;
+    }
+    if let Some(trap) = err.downcast_ref::<Trap>() {
+        return match trap {
+            Trap::OutOfFuel => FallbackReason::OutOfFuel,
+            Trap::MemoryOutOfBounds | Trap::HeapMisaligned => FallbackReason::MemoryLimitExceeded,
+            _ => FallbackReason::PluginTrap,
+        };
+    }
+    let msg = err.to_string();
+    if msg.contains("fuel") {
+        FallbackReason::OutOfFuel
+    } else if msg.contains("memory") {
+        FallbackReason::MemoryLimitExceeded
+    } else {
+        FallbackReason::PluginTrap
+    }
+}
+
+/// Pure-Rust native batch placer running all 6 Repo Rule 6 built-in stages with the exact
+/// same scoring, sticky restore affinity, sampling, and deterministic tie-breaking as the
+/// compiled `pack.wasm` / `spread.wasm` plugins.
+#[allow(clippy::too_many_arguments)]
+pub fn place_batch_native(
+    table: &WorkerTable,
+    reservations: &ReservationTracker,
+    requests: &[BatchPlacementRequest],
+    seed: u64,
+    batch_id: u64,
+    now: Instant,
+    policy: BuiltinPolicy,
+    sample_k: u32,
+    trace_enabled: bool,
+    reason: FallbackReason,
+) -> BatchPlacementResult {
+    let name = match policy {
+        BuiltinPolicy::Pack => "native:pack",
+        BuiltinPolicy::Spread => "native:spread",
+    };
+    place_batch_native_with_extra(
+        table,
+        reservations,
+        &[],
+        requests,
+        seed,
+        batch_id,
+        now,
+        policy,
+        sample_k,
+        trace_enabled,
+        reason,
+        name,
+        0,
+        0,
+        0,
+        0,
+        0,
+        Instant::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_batch_native_with_extra(
+    table: &WorkerTable,
+    reservations: &ReservationTracker,
+    extra_reserved: &[(usize, u32, u32, u32)],
+    requests: &[BatchPlacementRequest],
+    seed: u64,
+    batch_id: u64,
+    now: Instant,
+    policy: BuiltinPolicy,
+    sample_k: u32,
+    trace_enabled: bool,
+    reason: FallbackReason,
+    plugin_name: &str,
+    plugin_version: u64,
+    fuel_budget: u64,
+    fuel_consumed: u64,
+    copy_latency_ns: u64,
+    plugin_latency_ns: u64,
+    total_start: Instant,
+) -> BatchPlacementResult {
+    let val_start = Instant::now();
+    let w = table.len();
+    let b = requests.len();
+
+    let mut eff_cpu: Vec<u32> = table.free_cpu_millis.clone();
+    let mut eff_mem: Vec<u32> = table.free_memory_mib.clone();
+    let mut eff_active: Vec<u32> = table.active_jobs.clone();
+    for (wid, totals) in reservations.iter_nonzero_totals() {
+        if let Some(wi) = table.index_of(wid) {
+            eff_cpu[wi] = eff_cpu[wi].saturating_sub(totals.cpu_millis);
+            eff_mem[wi] = eff_mem[wi].saturating_sub(totals.memory_mib);
+            eff_active[wi] = eff_active[wi].saturating_add(totals.active_jobs);
+        }
+    }
+    for &(wi, cpu, mem, jobs) in extra_reserved {
+        if wi < w {
+            eff_cpu[wi] = eff_cpu[wi].saturating_sub(cpu);
+            eff_mem[wi] = eff_mem[wi].saturating_sub(mem);
+            eff_active[wi] = eff_active[wi].saturating_add(jobs);
+        }
+    }
+
+    let mut rng: u64 = if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    };
+    let use_sample = sample_k > 0 && (sample_k as usize) < w;
+
+    let mut decisions = Vec::with_capacity(b);
+    let mut req_traces = Vec::with_capacity(if trace_enabled { b } else { 0 });
+    let mut placed_count = 0u32;
+
+    for (req_idx, item) in requests.iter().enumerate() {
+        let (dec, tr) = if use_sample {
+            place_single_native_sampled(
+                table,
+                &mut eff_cpu,
+                &mut eff_mem,
+                &mut eff_active,
+                item,
+                req_idx as u32,
+                seed,
+                &mut rng,
+                sample_k as usize,
+                now,
+                policy,
+                reason,
+            )
+        } else {
+            place_single_native(
+                table,
+                &mut eff_cpu,
+                &mut eff_mem,
+                &mut eff_active,
+                item,
+                req_idx as u32,
+                seed,
+                now,
+                policy,
+                reason,
+            )
+        };
+        if dec.worker_id.is_some() {
+            placed_count += 1;
+        }
+        decisions.push(dec);
+        if trace_enabled {
+            req_traces.push(tr);
+        }
+    }
+
+    let validate_ns = val_start.elapsed().as_nanos() as u64;
+    let fallback_count = if reason.is_fallback() { b as u32 } else { 0 };
+
+    BatchPlacementResult {
+        decisions,
+        trace: BatchDecisionTrace {
+            schema_version: DECISION_TRACE_SCHEMA_VERSION,
+            batch_id,
+            plugin_name: plugin_name.to_owned(),
+            plugin_version,
+            seed,
+            worker_count: w as u32,
+            request_count: b as u32,
+            placed_count,
+            fallback_count,
+            fuel_budget,
+            fuel_consumed,
+            copy_latency_ns,
+            plugin_latency_ns,
+            validate_latency_ns: validate_ns,
+            total_latency_ns: total_start.elapsed().as_nanos() as u64,
+            batch_fallback_reason: reason,
+            requests: req_traces,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_single_native(
+    table: &WorkerTable,
+    eff_cpu: &mut [u32],
+    eff_mem: &mut [u32],
+    eff_active: &mut [u32],
+    item: &BatchPlacementRequest,
+    req_idx: u32,
+    seed: u64,
+    now: Instant,
+    policy: BuiltinPolicy,
+    fallback_reason: FallbackReason,
+) -> (PlacementDecision, RequestDecisionTrace) {
+    let w = table.len();
+    let req = &item.request;
+    let tier_res = req.flags.tier().map_err(|_| ());
+    let remembered = if req.affinity_hint.worker_id != 0 {
+        table.locality_of(req.affinity_hint.worker_id)
+    } else {
+        None
+    };
+    let (pref_wid, pref_vpc, pref_az, pref_reg) =
+        resolve_sticky_target(req, item.preferred_vpc_id, remembered);
+
+    let mut rejections = StageRejectionCounts::default();
+    let mut best: Option<(usize, WorkerId, AffinityTier, i64)> = None;
+
+    for wi in 0..w {
+        let row = table.row(wi);
+        let meta = table.host_meta[wi];
+        let ctx = StageContext {
+            worker: &row,
+            arch: meta.arch,
+            page_size_bytes: meta.page_size_bytes,
+            user_va_bits: meta.user_va_bits,
+            connected: meta.connected,
+            lease_expired: now >= meta.lease_expires_at,
+            effective_free_cpu_millis: eff_cpu[wi],
+            effective_free_memory_mib: eff_mem[wi],
+            request: req,
+            request_tier: tier_res,
+            excluded: item.excluded_workers.contains(&row.worker_id),
+        };
+        if let Err(rej) = run_builtin_stages(&ctx) {
+            rejections.record(rej);
+            continue;
+        }
+        let tier = tier_res.expect("validated by job_tier stage");
+        let affinity = classify_affinity(
+            row.worker_id,
+            row.vpc_id,
+            row.az_id,
+            row.region_id,
+            pref_wid,
+            pref_vpc,
+            pref_az,
+            pref_reg,
+        );
+        let score = compute_placement_score(
+            policy,
+            affinity,
+            tier,
+            row.is_reclaimable(),
+            eff_cpu[wi],
+            row.total_cpu_millis,
+            eff_mem[wi],
+            row.total_memory_mib,
+            eff_active[wi],
+            req.cpu_millis,
+            req.memory_mib,
+            row.worker_id,
+            seed,
+            req_idx,
+        );
+        let better = match best {
+            None => true,
+            Some((_, best_wid, _, best_score)) => {
+                score > best_score || (score == best_score && seed == 0 && row.worker_id < best_wid)
+            }
+        };
+        if better {
+            best = Some((wi, row.worker_id, affinity, score));
+        }
+    }
+
+    finalize_single_native(
+        eff_cpu,
+        eff_mem,
+        eff_active,
+        item,
+        req_idx,
+        w as u32,
+        rejections,
+        best,
+        fallback_reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_single_native_sampled(
+    table: &WorkerTable,
+    eff_cpu: &mut [u32],
+    eff_mem: &mut [u32],
+    eff_active: &mut [u32],
+    item: &BatchPlacementRequest,
+    req_idx: u32,
+    seed: u64,
+    rng: &mut u64,
+    sample_k: usize,
+    now: Instant,
+    policy: BuiltinPolicy,
+    fallback_reason: FallbackReason,
+) -> (PlacementDecision, RequestDecisionTrace) {
+    let w = table.len();
+    let req = &item.request;
+    let tier_res = req.flags.tier().map_err(|_| ());
+    let remembered = if req.affinity_hint.worker_id != 0 {
+        table.locality_of(req.affinity_hint.worker_id)
+    } else {
+        None
+    };
+    let (pref_wid, pref_vpc, pref_az, pref_reg) =
+        resolve_sticky_target(req, item.preferred_vpc_id, remembered);
+    let pref_wi = if pref_wid != 0 {
+        table.index_of(pref_wid)
+    } else {
+        None
+    };
+
+    let total_iters = sample_k + usize::from(pref_wi.is_some());
+    let mut rejections = StageRejectionCounts::default();
+    let mut best: Option<(usize, WorkerId, AffinityTier, i64)> = None;
+
+    for iter in 0..total_iters {
+        let wi = if iter == 0
+            && let Some(pwi) = pref_wi
+        {
+            pwi
+        } else {
+            let mut x = *rng;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *rng = x;
+            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) % (w as u64)) as usize
+        };
+
+        let row = table.row(wi);
+        let meta = table.host_meta[wi];
+        let ctx = StageContext {
+            worker: &row,
+            arch: meta.arch,
+            page_size_bytes: meta.page_size_bytes,
+            user_va_bits: meta.user_va_bits,
+            connected: meta.connected,
+            lease_expired: now >= meta.lease_expires_at,
+            effective_free_cpu_millis: eff_cpu[wi],
+            effective_free_memory_mib: eff_mem[wi],
+            request: req,
+            request_tier: tier_res,
+            excluded: item.excluded_workers.contains(&row.worker_id),
+        };
+        if let Err(rej) = run_builtin_stages(&ctx) {
+            rejections.record(rej);
+            continue;
+        }
+        let tier = tier_res.expect("validated by job_tier stage");
+        let affinity = classify_affinity(
+            row.worker_id,
+            row.vpc_id,
+            row.az_id,
+            row.region_id,
+            pref_wid,
+            pref_vpc,
+            pref_az,
+            pref_reg,
+        );
+        let score = compute_placement_score(
+            policy,
+            affinity,
+            tier,
+            row.is_reclaimable(),
+            eff_cpu[wi],
+            row.total_cpu_millis,
+            eff_mem[wi],
+            row.total_memory_mib,
+            eff_active[wi],
+            req.cpu_millis,
+            req.memory_mib,
+            row.worker_id,
+            seed,
+            req_idx,
+        );
+        let better = match best {
+            None => true,
+            Some((_, best_wid, _, best_score)) => {
+                score > best_score || (score == best_score && seed == 0 && row.worker_id < best_wid)
+            }
+        };
+        if better {
+            best = Some((wi, row.worker_id, affinity, score));
+        }
+    }
+
+    finalize_single_native(
+        eff_cpu,
+        eff_mem,
+        eff_active,
+        item,
+        req_idx,
+        total_iters as u32,
+        rejections,
+        best,
+        fallback_reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_single_native(
+    eff_cpu: &mut [u32],
+    eff_mem: &mut [u32],
+    eff_active: &mut [u32],
+    item: &BatchPlacementRequest,
+    req_idx: u32,
+    candidates_evaluated: u32,
+    stage_rejections: StageRejectionCounts,
+    best: Option<(usize, WorkerId, AffinityTier, i64)>,
+    fallback_reason: FallbackReason,
+) -> (PlacementDecision, RequestDecisionTrace) {
+    let (chosen_worker_id, affinity_tier, score) = if let Some((wi, wid, aff, sc)) = best {
+        eff_cpu[wi] = eff_cpu[wi].saturating_sub(item.request.cpu_millis);
+        eff_mem[wi] = eff_mem[wi].saturating_sub(item.request.memory_mib);
+        eff_active[wi] = eff_active[wi].saturating_add(1);
+        (Some(wid), aff, sc)
+    } else {
+        (None, AffinityTier::None, -1)
+    };
+
+    let dec = PlacementDecision {
+        job_id: item.job_id,
+        worker_id: chosen_worker_id,
+        affinity_tier,
+        score,
+        fallback_reason,
+    };
+    let tr = RequestDecisionTrace {
+        request_index: req_idx,
+        job_id: item.job_id,
+        candidates_evaluated,
+        stage_rejections,
+        chosen_worker_id,
+        affinity_tier,
+        score,
+        fallback_reason,
+    };
+    (dec, tr)
+}
+
+fn count_builtin_rejections(
+    table: &WorkerTable,
+    eff_cpu: &[u32],
+    eff_mem: &[u32],
+    item: &BatchPlacementRequest,
+    now: Instant,
+) -> StageRejectionCounts {
+    let mut counts = StageRejectionCounts::default();
+    let tier_res = item.request.flags.tier().map_err(|_| ());
+    for wi in 0..table.len() {
+        let row = table.row(wi);
+        let meta = table.host_meta[wi];
+        let ctx = StageContext {
+            worker: &row,
+            arch: meta.arch,
+            page_size_bytes: meta.page_size_bytes,
+            user_va_bits: meta.user_va_bits,
+            connected: meta.connected,
+            lease_expired: now >= meta.lease_expires_at,
+            effective_free_cpu_millis: eff_cpu[wi],
+            effective_free_memory_mib: eff_mem[wi],
+            request: &item.request,
+            request_tier: tier_res,
+            excluded: item.excluded_workers.contains(&row.worker_id),
+        };
+        if let Err(rej) = run_builtin_stages(&ctx) {
+            counts.record(rej);
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use rvisor_protocol::{
+        AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, HostArch,
+        JobCreateRequest, JobId, JobKind, PreemptionOutcome, RECORD_VERSION,
+    };
+
+    use crate::plugin::wasm_gen::{
+        build_hostile_bypass_wasm, build_infinite_loop_wasm, build_oom_plugin_wasm,
+    };
+    use crate::stages::FilterReject;
+    use crate::table::{WorkerHostMeta, WorkerRow};
+
+    fn make_req(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape: u32) -> BatchPlacementRequest {
+        BatchPlacementRequest::new(
+            JobId::new(0, seq),
+            JobCreateRequest {
+                record_version: RECORD_VERSION,
+                blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                kind: JobKind::Sandbox,
+                shape_class: shape,
+                tenant_id: 1,
+                request_id: [seq as u8; 16],
+                manifest_digest: [0; 32],
+                spec_digest: [0x11; 32],
+                cpu_millis: cpu,
+                memory_mib: mem,
+                deadline_unix_ms: 9_999_999_999,
+                flags: CreateFlags::new(CreateMode::Create, tier, PreemptionOutcome::Move, false),
+                policy_id: 0,
+                affinity_hint: AffinityHint::default(),
+                job_id: JobId::ZERO,
+            },
+        )
+    }
+
+    #[test]
+    fn pack_and_spread_wasm_match_native_bit_for_bit() {
+        let now = Instant::now();
+        let exp = now + Duration::from_secs(60);
+        let meta = WorkerHostMeta::compliant(HostArch::X86_64, exp);
+
+        let mut table = WorkerTable::with_capacity(64);
+        for i in 1..=64u64 {
+            let used = ((i % 7) as u32) * 400;
+            table.upsert(
+                WorkerRow {
+                    worker_id: i,
+                    lease_term: 1,
+                    shape_class: if i % 4 == 0 { 2 } else { 1 },
+                    region_id: (i % 3 + 1) as u16,
+                    az_id: (i % 6 + 10) as u32,
+                    vpc_id: (i % 12 + 100) as u32,
+                    free_cpu_millis: 4000 - used,
+                    free_memory_mib: 8192 - used,
+                    total_cpu_millis: 4000,
+                    total_memory_mib: 8192,
+                    active_jobs: (i % 7) as u32,
+                    reclaimable: u8::from(i % 2 == 0),
+                    draining: u8::from(i % 19 == 0),
+                    ..Default::default()
+                },
+                meta,
+            );
+        }
+        table.sync_soa_bytes();
+
+        let mut reservations = ReservationTracker::new(0);
+        reservations.record(3, JobId::new(0, 900), 1000, 1024);
+        reservations.record(5, JobId::new(0, 901), 500, 512);
+
+        let requests: Vec<BatchPlacementRequest> = (1..=16)
+            .map(|i| {
+                let tier = if i % 2 == 0 {
+                    JobTier::Spot
+                } else {
+                    JobTier::OnDemand
+                };
+                make_req(i, tier, 500, 512, 1)
+            })
+            .collect();
+
+        for (policy, host_res_fn) in [
+            (
+                BuiltinPolicy::Pack,
+                PluginHost::with_builtin_pack
+                    as fn(PluginHostConfig) -> Result<PluginHost, PluginError>,
+            ),
+            (BuiltinPolicy::Spread, PluginHost::with_builtin_spread),
+        ] {
+            for &sample_k in &[0u32, 16] {
+                for &seed in &[0u64, 0xCAFE_BABE_1234_5678] {
+                    // Test homogeneous OnDemand & homogeneous Spot batches for exact bit-parity
+                    // (mixed batches split into two Wasm buckets so OnDemand never sees spot workers).
+                    for tier in [JobTier::OnDemand, JobTier::Spot] {
+                        let reqs: Vec<BatchPlacementRequest> = requests
+                            .iter()
+                            .filter(|r| r.request.flags.tier().unwrap() == tier)
+                            .cloned()
+                            .collect();
+                        let cfg = PluginHostConfig {
+                            sample_k,
+                            fallback_policy: policy,
+                            ..Default::default()
+                        };
+                        let host = host_res_fn(cfg).expect("init host");
+                        let wasm_res = host.place_batch(&table, &reservations, &reqs, seed, now);
+                        let native_res = place_batch_native(
+                            &table,
+                            &reservations,
+                            &reqs,
+                            seed,
+                            1,
+                            now,
+                            policy,
+                            sample_k,
+                            true,
+                            FallbackReason::None,
+                        );
+                        assert_eq!(
+                            wasm_res.decisions, native_res.decisions,
+                            "mismatch for policy={policy:?} sample_k={sample_k} seed={seed} tier={tier:?}"
+                        );
+                        assert!(wasm_res.trace.fuel_consumed > 0);
+                        assert_eq!(wasm_res.trace.fallback_count, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_infinite_loop_oom_and_filter_bypass_plugins_trap_and_fallback_cleanly() {
+        let now = Instant::now();
+        let exp = now + Duration::from_secs(60);
+        let meta = WorkerHostMeta::compliant(HostArch::X86_64, exp);
+
+        let mut table = WorkerTable::with_capacity(2);
+        // Worker 1 (index 0): reclaimable (MUST NOT receive OnDemand!)
+        table.upsert(
+            WorkerRow {
+                worker_id: 1,
+                lease_term: 1,
+                shape_class: 1,
+                free_cpu_millis: 4000,
+                free_memory_mib: 8192,
+                total_cpu_millis: 4000,
+                total_memory_mib: 8192,
+                reclaimable: 1,
+                ..Default::default()
+            },
+            meta,
+        );
+        // Worker 2 (index 1): steady on-demand eligible
+        table.upsert(
+            WorkerRow {
+                worker_id: 2,
+                lease_term: 1,
+                shape_class: 1,
+                free_cpu_millis: 4000,
+                free_memory_mib: 8192,
+                total_cpu_millis: 4000,
+                total_memory_mib: 8192,
+                reclaimable: 0,
+                ..Default::default()
+            },
+            meta,
+        );
+        table.sync_soa_bytes();
+
+        let reservations = ReservationTracker::new(0);
+        let reqs = vec![make_req(1, JobTier::OnDemand, 1000, 512, 1)];
+
+        // 1. Infinite loop plugin -> traps with OutOfFuel, falls back cleanly to Worker 2.
+        let cfg = PluginHostConfig {
+            fuel_budget: 100_000,
+            ..Default::default()
+        };
+        let host = PluginHost::with_builtin_spread(cfg).unwrap();
+        host.swap_plugin_bytes("evil_loop", &build_infinite_loop_wasm())
+            .unwrap();
+        let res = host.place_batch(&table, &reservations, &reqs, 0, now);
+        assert_eq!(res.decisions[0].worker_id, Some(2));
+        assert_eq!(res.decisions[0].fallback_reason, FallbackReason::OutOfFuel);
+        assert_eq!(res.trace.batch_fallback_reason, FallbackReason::OutOfFuel);
+
+        // 2. OOM plugin -> refused by 4 MiB StoreLimits, falls back cleanly to Worker 2.
+        host.swap_plugin_bytes("evil_oom", &build_oom_plugin_wasm())
+            .unwrap();
+        let res_oom = host.place_batch(&table, &reservations, &reqs, 0, now);
+        assert_eq!(res_oom.decisions[0].worker_id, Some(2));
+        assert_eq!(
+            res_oom.decisions[0].fallback_reason,
+            FallbackReason::MemoryLimitExceeded
+        );
+
+        // 3. Hostile filter-bypass plugin attempting to place OnDemand onto reclaimable Worker 1!
+        host.swap_plugin_bytes("evil_bypass", &build_hostile_bypass_wasm(0, 1))
+            .unwrap();
+        let res_bypass = host.place_batch(&table, &reservations, &reqs, 0, now);
+        assert_eq!(
+            res_bypass.decisions[0].worker_id,
+            Some(2),
+            "host MUST reject reclaimable worker for OnDemand and re-place onto steady Worker 2"
+        );
+        assert_eq!(
+            res_bypass.decisions[0].fallback_reason,
+            FallbackReason::HostValidationRejected(FilterReject::OnDemandTierExcludesReclaimable)
+        );
+    }
+}
