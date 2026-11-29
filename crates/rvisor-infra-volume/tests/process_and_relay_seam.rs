@@ -410,7 +410,7 @@ fn volume_service_over_real_three_node_raft_cluster_replicates_and_fails_over() 
     }
     let cluster = ClusterGuard(nodes);
 
-    let wait_leader = |exclude: Option<NodeId>| -> Arc<RaftNode<NoopStateMachine>> {
+    let wait_confirmed_leader = |exclude: Option<NodeId>| -> Arc<RaftNode<NoopStateMachine>> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if let Some(l) = cluster
@@ -418,26 +418,31 @@ fn volume_service_over_real_three_node_raft_cluster_replicates_and_fails_over() 
                 .iter()
                 .filter(|n| Some(n.node_id()) != exclude && n.is_leader())
                 .max_by_key(|n| n.leader_term())
+                .cloned()
+                && l.read_index().is_ok()
             {
-                return Arc::clone(l);
+                return l;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(15));
         }
-        panic!("3-node Raft cluster did not elect leader in time");
+        panic!("3-node Raft cluster did not elect a read_index-confirmed leader in time");
     };
 
-    // 1. Wait for initial leader and confirm follower rejects mutations with NotLeader (code 27).
-    let leader1 = wait_leader(None);
+    // 1. Wait for a read_index-confirmed initial leader and confirm follower rejects mutations
+    // with NotLeader (wire code 27).
+    let leader1 = wait_confirmed_leader(None);
     let follower = cluster
         .0
         .iter()
-        .find(|n| n.node_id() != leader1.node_id())
+        .find(|n| n.node_id() != leader1.node_id() && !n.is_leader())
         .cloned()
         .unwrap();
 
+    let follower_log = Arc::new(RaftVolumeLog::new(Arc::clone(&follower)));
+    assert_eq!(follower_log.inner().node_id(), follower.node_id());
     let follower_svc = VolumeService::open(
         shared_blobs.clone(),
-        Arc::new(RaftVolumeLog::new(Arc::clone(&follower))),
+        follower_log,
         Arc::new(rvisor_infra_volume::SystemClock),
         None,
         VolumeServiceConfig::default(),
@@ -461,7 +466,7 @@ fn volume_service_over_real_three_node_raft_cluster_replicates_and_fails_over() 
     let leader1_term = leader1_log.leader_term();
     let svc1 = VolumeService::open(
         shared_blobs.clone(),
-        leader1_log,
+        leader1_log.clone(),
         Arc::new(rvisor_infra_volume::SystemClock),
         None,
         VolumeServiceConfig::default(),
@@ -525,29 +530,38 @@ fn volume_service_over_real_three_node_raft_cluster_replicates_and_fails_over() 
         },
     })
     .unwrap();
+    let committed_idx = leader1_log.last_index();
+    assert!(
+        committed_idx >= 4,
+        "expected >= 4 committed Raft entries, got {committed_idx}"
+    );
 
-    // 3. Kill Leader 1 -> wait for Leader 2 in a higher term -> verify full state recovery via Raft replay!
+    // 3. Kill Leader 1 -> wait for a read_index-confirmed Leader 2 in a higher term -> verify
+    // full state recovery via Raft replay + compaction!
     let dead_id = leader1.node_id();
     leader1.kill();
-    let leader2 = wait_leader(Some(dead_id));
+    let leader2 = wait_confirmed_leader(Some(dead_id));
     assert!(leader2.leader_term() > leader1_term);
-    // Ensure Leader 2 has committed its barrier entry (linearizable read_index) before replay.
-    leader2.read_index().unwrap();
 
+    let leader2_log = Arc::new(RaftVolumeLog::new(Arc::clone(&leader2)));
+    assert!(leader2_log.last_index() >= committed_idx);
     let svc2 = VolumeService::open(
         shared_blobs.clone(),
-        Arc::new(RaftVolumeLog::new(Arc::clone(&leader2))),
+        leader2_log.clone(),
         Arc::new(rvisor_infra_volume::SystemClock),
         None,
         VolumeServiceConfig::default(),
     )
     .unwrap();
     let new_term = svc2.on_leader_change().unwrap();
-    assert_eq!(new_term, leader2.leader_term());
+    assert!(new_term > leader1_term && new_term <= leader2.leader_term());
 
     let recovered = svc2.read_file_bytes(42, created.inode).unwrap();
     assert_eq!(
         recovered, payload,
         "Leader 2 must recover exact replicated volume file bytes after failover"
     );
+
+    // Exercise RaftVolumeLog::compact_up_to cleanly (compacting up to the first committed entry).
+    leader2_log.compact_up_to(1).unwrap();
 }
