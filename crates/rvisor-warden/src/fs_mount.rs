@@ -1,0 +1,932 @@
+//! Per-sandbox VFS: the root filesystem ([`RootSource`]), the standard mounts
+//! (`/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/tmp`,
+//! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::thread;
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, WaitQueue};
+use rvisor_kernel_core::{Platform, host};
+use rvisor_kernel_fs::{
+    CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
+    ExtentImageSource, FdTable, FileContentHost, FileKind, FileOpContext, FileOps, FsContextState,
+    MountFlags, OpenFlags, PollEvents, ProcFsConfig, ProcProcessInfo, ProcProcessRegistry, S_IFCHR,
+    Stat, SysFsConfig, TmpFs, TmpFsConfig, Vfs, makedev,
+};
+use rvisor_kernel_mm::{FileBacking, MmManager};
+use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
+use rvisor_kernel_task::TaskTables;
+use rvisor_protocol::{JobId, JobTier};
+use rvisor_warden_guestfs::{GuestFs, GuestFsConfig};
+use rvisor_warden_snapshot::SnapshotError;
+
+use crate::error::WardenError;
+use crate::image::ResolvedColdBoot;
+
+/// Where a sandbox's `/` comes from.
+#[derive(Clone, Default)]
+pub enum RootSource {
+    /// Empty in-memory `tmpfs`; the boot ELF is copied in at its `execfn` path.
+    #[default]
+    Empty,
+    /// In-memory `tmpfs` populated from a host directory (`--rootfs <dir>`):
+    /// regular files, directories and symlinks with their permission bits.
+    HostDir(PathBuf),
+    /// `ExtentFs` copy-up overlay over a read-only base image, e.g. storage's
+    /// `RvimExtentImageSource` over an `RVIM` image (issue 221).
+    Image(Arc<dyn ExtentImageSource>),
+}
+
+impl fmt::Debug for RootSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("Empty"),
+            Self::HostDir(dir) => f.debug_tuple("HostDir").field(dir).finish(),
+            Self::Image(_) => f.write_str("Image(..)"),
+        }
+    }
+}
+
+/// Everything the warden needs to assemble one sandbox's VFS.
+#[derive(Clone, Debug)]
+pub struct SandboxFsConfig {
+    /// Guest fd 2 goes to the warden's own stderr (direct `--run`). Otherwise it
+    /// shares the console sink with fd 1, so a supervised warden's stderr carries
+    /// the warden's diagnostics and nothing a tenant wrote.
+    pub stderr_passthrough: bool,
+    pub root: RootSource,
+    /// Identity served under `/run/rvisor/meta/*`.
+    pub guest: GuestFsConfig,
+}
+
+impl Default for SandboxFsConfig {
+    fn default() -> Self {
+        Self {
+            stderr_passthrough: false,
+            root: RootSource::Empty,
+            guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
+        }
+    }
+}
+
+impl SandboxFsConfig {
+    pub fn with_root(root: RootSource) -> Self {
+        Self {
+            root,
+            ..Self::default()
+        }
+    }
+
+    pub fn for_job(job_id: JobId) -> Self {
+        Self {
+            guest: GuestFsConfig::new(job_id, "", "", JobTier::OnDemand),
+            ..Self::default()
+        }
+    }
+}
+
+const CONSOLE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE);
+const STDIN: u64 = 0;
+const STDOUT: u64 = 1;
+const STDERR: u64 = 2;
+const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
+
+/// A sandbox's assembled VFS, FD table and root `FsContext`, handed to the run loop
+/// through `KernelConfig.vfs` and the init task's [`Self::init_task_files`].
+pub struct SandboxFs {
+    vfs: Arc<Vfs>,
+    fd_table: Arc<FdTable>,
+    fs_ctx: Handle<FsContext>,
+    stdin_queue: Handle<WaitQueue>,
+    root_empty: bool,
+    extent_root: Option<Arc<ExtentFs>>,
+    tmpfs: Vec<Arc<TmpFs>>,
+    processes: Arc<ProcProcessRegistry>,
+    guestfs: Arc<GuestFs>,
+    live: bool,
+}
+
+impl SandboxFs {
+    /// Build the VFS for one sandbox. `content_host` backs `ExtentFs` file pages
+    /// (normally the sandbox's `MmManager`, see [`WeakMmHost`]).
+    pub fn build(
+        thread: &RegisteredThread,
+        tasks: &Arc<TaskTables>,
+        content_host: Arc<dyn FileContentHost>,
+        config: SandboxFsConfig,
+    ) -> Result<Self, WardenError> {
+        let vfs = Vfs::with_content_host(Arc::clone(tasks), Arc::clone(&content_host))?;
+        let quiescence = Arc::clone(vfs.quiescence());
+
+        let (extent_root, tmpfs_root) = match &config.root {
+            RootSource::Image(image) => {
+                let efs = ExtentFs::new(
+                    Arc::clone(&quiescence),
+                    thread,
+                    Arc::clone(image),
+                    Arc::clone(vfs.extent_store()),
+                    content_host,
+                    ExtentFsConfig::default(),
+                )
+                .map_err(fs_err("mount ExtentFs root"))?;
+                vfs.mount_root(thread, efs.filesystem(), MountFlags::EMPTY)
+                    .map_err(fs_err("mount ExtentFs root"))?;
+                (Some(Arc::new(efs)), None)
+            }
+            RootSource::Empty | RootSource::HostDir(_) => {
+                let root = TmpFs::new(
+                    Arc::clone(&quiescence),
+                    thread,
+                    TmpFsConfig {
+                        root_mode: 0o755,
+                        ..TmpFsConfig::with_limits(None, None)
+                    },
+                    Arc::clone(vfs.mem_store()),
+                )
+                .map_err(fs_err("create tmpfs root"))?;
+                vfs.mount_root(thread, root.filesystem(), MountFlags::EMPTY)
+                    .map_err(fs_err("mount tmpfs root"))?;
+                (None, Some(Arc::new(root)))
+            }
+        };
+
+        let fs_ctx = vfs
+            .create_root_fs_context(thread, 0)
+            .map_err(fs_err("create root fs context"))?;
+        let processes = ProcProcessRegistry::new();
+        let stdin_queue = tasks.wait_table().create_queue(thread)?;
+        let fd_table = FdTable::with_default_limit();
+        let guestfs = GuestFs::new(
+            Arc::clone(&quiescence),
+            thread,
+            Arc::clone(vfs.attr_store()),
+            config.guest.clone(),
+        )
+        .map_err(fs_err("create /run/rvisor"))?;
+        let mut sandbox = Self {
+            vfs,
+            fd_table,
+            fs_ctx,
+            stdin_queue,
+            root_empty: matches!(config.root, RootSource::Empty),
+            extent_root,
+            tmpfs: tmpfs_root.into_iter().collect(),
+            processes,
+            guestfs,
+            live: true,
+        };
+
+        if let RootSource::HostDir(dir) = &config.root {
+            sandbox.populate_from_host_dir(thread, dir)?;
+        }
+        sandbox.mount_standard(thread)?;
+        sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
+        let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
+        Ok(sandbox)
+    }
+
+    fn mount_standard(&mut self, thread: &RegisteredThread) -> Result<(), WardenError> {
+        let vfs = &self.vfs;
+        let ctx = self.fs_ctx;
+        let quiescence = Arc::clone(vfs.quiescence());
+        for dir in MOUNTPOINTS {
+            match vfs.mkdir(thread, ctx, dir, 0o755) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(errno) => return Err(fs_error(format!("mkdir {}", show(dir)), errno)),
+            }
+        }
+
+        let devfs = DevFs::new(Arc::clone(&quiescence), thread).map_err(fs_err("create devfs"))?;
+        let dev = devfs.filesystem();
+        dev.create_entry(
+            thread,
+            dev.root_dentry(),
+            b"shm",
+            &CreateInodeSpec::directory(0o1777),
+            false,
+        )
+        .map_err(fs_err("create /dev/shm"))?;
+        vfs.mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
+            .map_err(fs_err("mount /dev"))?;
+        let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())
+            .map_err(fs_err("create devpts"))?;
+        vfs.mount_at(
+            thread,
+            ctx,
+            b"/dev/pts",
+            devpts.filesystem(),
+            MountFlags::EMPTY,
+        )
+        .map_err(fs_err("mount /dev/pts"))?;
+        let shm = vfs
+            .mount_tmpfs(thread, ctx, b"/dev/shm", TmpFsConfig::default())
+            .map_err(fs_err("mount /dev/shm"))?;
+
+        let procfs = vfs
+            .mount_procfs(
+                thread,
+                ctx,
+                b"/proc",
+                ProcFsConfig {
+                    process_provider: Some(Arc::clone(&self.processes) as _),
+                    ..ProcFsConfig::default()
+                },
+            )
+            .map_err(fs_err("mount /proc"))?;
+        // Mountpoints for the network's `/proc/net` and `/proc/sys/net`; ProcFs refuses mkdir.
+        let proc = procfs.filesystem();
+        let dir = CreateInodeSpec::directory(0o555);
+        let (sys, _) = proc
+            .create_entry(thread, proc.root_dentry(), b"sys", &dir, false)
+            .map_err(fs_err("create /proc/sys"))?;
+        proc.create_entry(thread, proc.root_dentry(), b"net", &dir, false)
+            .and_then(|_| proc.create_entry(thread, sys, b"net", &dir, false))
+            .map_err(fs_err("create /proc/net"))?;
+        vfs.mount_sysfs(thread, ctx, b"/sys", SysFsConfig::default())
+            .map_err(fs_err("mount /sys"))?;
+        vfs.mount_cgroupfs(thread, ctx, b"/sys/fs/cgroup", CgroupConfig::default())
+            .map_err(fs_err("mount /sys/fs/cgroup"))?;
+        let tmp = vfs
+            .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
+            .map_err(fs_err("mount /tmp"))?;
+        vfs.mount_at(
+            thread,
+            ctx,
+            b"/run/rvisor",
+            self.guestfs.filesystem(),
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        )
+        .map_err(fs_err("mount /run/rvisor"))?;
+        self.tmpfs.extend([Arc::new(shm), Arc::new(tmp)]);
+        Ok(())
+    }
+
+    fn install_console(
+        &mut self,
+        thread: &RegisteredThread,
+        tasks: &Arc<TaskTables>,
+        stderr_passthrough: bool,
+    ) -> Result<(), WardenError> {
+        let waker = Arc::new(StdinWaker {
+            tasks: Arc::clone(tasks),
+            epoll: Arc::clone(self.vfs.epoll_registry()),
+            queue: self.stdin_queue,
+            subscribed: AtomicBool::new(false),
+        });
+        let ops = ConsoleOps {
+            waker,
+            stderr_passthrough,
+        };
+        self.vfs.register_file_ops(CONSOLE_KIND, Arc::new(ops));
+        for (stream, flags) in [
+            (STDIN, OpenFlags::RDONLY),
+            (STDOUT, OpenFlags::WRONLY),
+            (STDERR, OpenFlags::WRONLY),
+        ] {
+            let fd = self
+                .vfs
+                .create_anon_fd(thread, &self.fd_table, CONSOLE_KIND, flags, stream, 0)
+                .map_err(fs_err("install console fd"))?;
+            debug_assert_eq!(u64::from(fd), stream);
+        }
+        Ok(())
+    }
+
+    fn populate_from_host_dir(
+        &mut self,
+        thread: &RegisteredThread,
+        dir: &Path,
+    ) -> Result<(), WardenError> {
+        let io_err = |source| WardenError::Io {
+            context: "failed to read --rootfs directory",
+            source,
+        };
+        let mut chmods = Vec::new();
+        let mut stack = vec![(dir.to_path_buf(), b"/".to_vec())];
+        while let Some((host_dir, guest_dir)) = stack.pop() {
+            for entry in fs::read_dir(&host_dir).map_err(io_err)? {
+                let entry = entry.map_err(io_err)?;
+                let meta = entry.path().symlink_metadata().map_err(io_err)?;
+                let mut guest = guest_dir.clone();
+                if guest.len() > 1 {
+                    guest.push(b'/');
+                }
+                guest.extend_from_slice(&os_bytes(&entry.file_name()));
+                let mode = file_mode(&meta);
+                let kind = meta.file_type();
+                if kind.is_dir() {
+                    self.vfs
+                        .mkdir(thread, self.fs_ctx, &guest, mode | 0o700)
+                        .map_err(|e| fs_error(format!("mkdir {}", show(&guest)), e))?;
+                    if mode | 0o700 != mode {
+                        chmods.push((guest.clone(), mode));
+                    }
+                    stack.push((entry.path(), guest));
+                } else if kind.is_symlink() {
+                    let target = fs::read_link(entry.path()).map_err(io_err)?;
+                    self.vfs
+                        .symlink(thread, self.fs_ctx, &os_bytes(target.as_os_str()), &guest)
+                        .map_err(|e| fs_error(format!("symlink {}", show(&guest)), e))?;
+                } else if kind.is_file() {
+                    let data = fs::read(entry.path()).map_err(io_err)?;
+                    self.write_file(thread, &guest, mode | 0o200, &data)
+                        .map_err(|e| fs_error(format!("write {}", show(&guest)), e))?;
+                    if mode | 0o200 != mode {
+                        chmods.push((guest, mode));
+                    }
+                }
+            }
+        }
+        for (guest, mode) in chmods.iter().rev() {
+            self.vfs
+                .chmod(thread, self.fs_ctx, guest, *mode)
+                .map_err(|e| fs_error(format!("chmod {}", show(guest)), e))?;
+        }
+        Ok(())
+    }
+
+    fn write_file(
+        &self,
+        thread: &RegisteredThread,
+        path: &[u8],
+        mode: u32,
+        data: &[u8],
+    ) -> Result<(), Errno> {
+        let fds = FdTable::new(4);
+        let fd = self.vfs.open(
+            thread,
+            self.fs_ctx,
+            &fds,
+            path,
+            OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::TRUNC,
+            mode,
+        )?;
+        let mut written = 0;
+        let res = loop {
+            if written == data.len() {
+                break Ok(());
+            }
+            match self.vfs.write(thread, &fds, fd, &data[written..]) {
+                Ok(0) => break Err(Errno::EIO),
+                Ok(n) => written += n,
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = self.vfs.close(thread, &fds, fd);
+        res
+    }
+
+    fn read_file(&self, thread: &RegisteredThread, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        let fds = FdTable::new(4);
+        let fd = self
+            .vfs
+            .open(thread, self.fs_ctx, &fds, path, OpenFlags::RDONLY, 0)?;
+        let mut out = Vec::new();
+        let mut chunk = vec![0u8; 256 * 1024];
+        let res = loop {
+            match self.vfs.read(thread, &fds, fd, &mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = self.vfs.close(thread, &fds, fd);
+        res.map(|()| out)
+    }
+
+    /// Reconcile the boot image with the root: an empty `boot.elf_bytes` means
+    /// "load `execfn` from the root"; otherwise the ELF is copied into the root at
+    /// `execfn` (best effort, so `/proc/self/exe`-style re-reads find it).
+    pub fn prepare_boot(
+        &self,
+        thread: &RegisteredThread,
+        boot: &mut ResolvedColdBoot,
+    ) -> Result<(), WardenError> {
+        let path = absolute(&boot.execfn);
+        if boot.elf_bytes.is_empty() {
+            boot.elf_bytes = self.read_file(thread, &path).map_err(|errno| {
+                WardenError::ImageResolve(format!(
+                    "cannot load `{}` from the sandbox root: {errno:?}",
+                    show(&path)
+                ))
+            })?;
+            if boot.elf_bytes.is_empty() {
+                return Err(WardenError::ImageResolve(format!(
+                    "`{}` in the sandbox root is empty",
+                    show(&path)
+                )));
+            }
+            return Ok(());
+        }
+        if let Some(slash) = path.iter().rposition(|&b| b == b'/')
+            && slash > 0
+        {
+            self.mkdir_p(thread, &path[..slash]);
+        }
+        let _ = self.write_file(thread, &path, 0o755, &boot.elf_bytes);
+        Ok(())
+    }
+
+    fn mkdir_p(&self, thread: &RegisteredThread, dir: &[u8]) {
+        for (i, &b) in dir.iter().enumerate().skip(1) {
+            if b == b'/' {
+                let _ = self.vfs.mkdir(thread, self.fs_ctx, &dir[..i], 0o755);
+            }
+        }
+        let _ = self.vfs.mkdir(thread, self.fs_ctx, dir, 0o755);
+    }
+
+    /// Publish the init process under `/proc/<tgid>/{comm,cmdline,exe,fd}`.
+    pub fn register_init_process(&self, tgid: u32, boot: Option<&ResolvedColdBoot>) {
+        let mut info = ProcProcessInfo {
+            fd_table: Some(Arc::clone(&self.fd_table)),
+            ..ProcProcessInfo::default()
+        };
+        if let Some(boot) = boot {
+            let exe = String::from_utf8_lossy(&absolute(&boot.execfn)).into_owned();
+            info.comm = exe
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(15)
+                .collect();
+            info.cmdline = boot
+                .argv
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            info.exe = Some(exe);
+        }
+        self.processes.upsert(tgid, info);
+    }
+
+    /// The init task's FD table and a pin on the root `FsContext`; the task
+    /// releases its own references when it exits.
+    pub fn init_task_files(
+        &self,
+        thread: &RegisteredThread,
+    ) -> (Arc<FdTable>, Option<Handle<FsContext>>) {
+        let fs_ctx = self.vfs.fs_contexts().share(thread, self.fs_ctx).ok();
+        (Arc::clone(&self.fd_table), fs_ctx)
+    }
+
+    pub fn vfs(&self) -> &Arc<Vfs> {
+        &self.vfs
+    }
+
+    pub fn fd_table(&self) -> &Arc<FdTable> {
+        &self.fd_table
+    }
+
+    pub fn fs_ctx(&self) -> Handle<FsContext> {
+        self.fs_ctx
+    }
+
+    /// Baseline of the guest-visible file state as of now (call once the boot
+    /// image is in place); see [`FsSnapshotGuard::check`].
+    pub fn snapshot_guard(&self) -> FsSnapshotGuard {
+        FsSnapshotGuard {
+            root_empty: self.root_empty,
+            vfs: Arc::downgrade(&self.vfs),
+            fs_ctx: self.fs_ctx,
+            base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
+            fds: Arc::downgrade(&self.fd_table),
+            base_fds: fd_state(&self.fd_table),
+            tmpfs: self
+                .tmpfs
+                .iter()
+                .map(|t| (Arc::downgrade(t), tmpfs_usage(t)))
+                .collect(),
+        }
+    }
+
+    pub fn guestfs(&self) -> &Arc<GuestFs> {
+        &self.guestfs
+    }
+
+    /// Close every guest FD and release the root, the stdin wait queue and any
+    /// `ExtentFs` file contents. Call after the address space is destroyed and
+    /// before the `MmManager` is dropped.
+    pub fn teardown(mut self, thread: &RegisteredThread) {
+        self.release(thread);
+        // Unmapping the ~150 table regions takes about a millisecond; keep it off the
+        // guest-exit path.
+        let _ = thread::Builder::new()
+            .name("warden-vfs-drop".into())
+            .spawn(move || drop(self));
+    }
+
+    fn release(&mut self, thread: &RegisteredThread) {
+        if !std::mem::take(&mut self.live) {
+            return;
+        }
+        self.vfs.close_all_fds(thread, &self.fd_table);
+        self.vfs.release_file_contents(thread);
+        self.vfs.unpin_fs_context(thread, self.fs_ctx);
+        if let Some(efs) = &self.extent_root {
+            let _ = efs.unmount(thread);
+        }
+        self.vfs
+            .tasks()
+            .wait_table()
+            .destroy_queue(self.stdin_queue, thread);
+    }
+}
+
+impl Drop for SandboxFs {
+    fn drop(&mut self) {
+        if self.live {
+            let thread = self.vfs.quiescence().register();
+            self.release(&thread);
+        }
+    }
+}
+
+/// Snapshots capture memory and registers, not the VFS, and a restore boots an
+/// empty root with the console on fds 0/1/2. A live snapshot is therefore refused
+/// unless the root is [`RootSource::Empty`] and the init task's fd table (which
+/// description and fd flags each fd has), its cwd, root, umask and controlling
+/// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot, and
+/// no tmpfs file has been mapped (its pages live in a `FileContent` capture skips).
+/// Not caught: a tmpfs overwrite that keeps its size, status flags set on the
+/// console fds, and writes under `/run/rvisor`.
+#[derive(Clone)]
+pub struct FsSnapshotGuard {
+    root_empty: bool,
+    vfs: Weak<Vfs>,
+    fs_ctx: Handle<FsContext>,
+    base_ctx: Option<FsContextState>,
+    fds: Weak<FdTable>,
+    base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
+    tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
+}
+
+impl FsSnapshotGuard {
+    /// Call with the guest stopped, so the answer still holds at capture.
+    pub fn check(&self) -> Result<(), SnapshotError> {
+        match self.uncaptured_state() {
+            None => Ok(()),
+            Some(why) => Err(SnapshotError::InvalidArgument(format!(
+                "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
+            ))),
+        }
+    }
+
+    fn uncaptured_state(&self) -> Option<&'static str> {
+        if !self.root_empty {
+            return Some("the root filesystem is not captured");
+        }
+        let (Some(vfs), Some(fds)) = (self.vfs.upgrade(), self.fds.upgrade()) else {
+            return Some("the sandbox filesystem is gone");
+        };
+        if fd_state(&fds) != self.base_fds {
+            return Some("guest changed its open fds");
+        }
+        if vfs.fs_contexts().snapshot(self.fs_ctx).ok() != self.base_ctx {
+            return Some("guest changed its cwd, root, umask or controlling tty");
+        }
+        let unchanged =
+            |(t, base): &(Weak<TmpFs>, _)| t.upgrade().is_some_and(|t| tmpfs_usage(&t) == *base);
+        if !self.tmpfs.iter().all(unchanged) {
+            return Some("guest changed a tmpfs");
+        }
+        if vfs.mem_store().ever_paged() {
+            return Some("guest mapped a tmpfs file");
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            root_empty: true,
+            vfs: Weak::new(),
+            fs_ctx: Handle::INVALID,
+            base_ctx: None,
+            fds: Weak::new(),
+            base_fds: Vec::new(),
+            tmpfs: Vec::new(),
+        }
+    }
+}
+
+fn fd_state(fds: &FdTable) -> Vec<(u32, Handle<FileDescription>, u32)> {
+    fds.list_open_fds()
+        .into_iter()
+        .map(|(fd, file)| (fd, file, fds.get_fd_flags(fd).unwrap_or(0)))
+        .collect()
+}
+
+fn tmpfs_usage(t: &TmpFs) -> (u64, u64) {
+    let s = t.stats();
+    (s.used_bytes, s.used_inodes)
+}
+
+fn fs_error(context: String, errno: Errno) -> WardenError {
+    WardenError::Fs { context, errno }
+}
+
+fn fs_err(context: &'static str) -> impl Fn(Errno) -> WardenError {
+    move |errno| fs_error(context.to_owned(), errno)
+}
+
+fn show(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
+}
+
+fn absolute(path: &[u8]) -> Vec<u8> {
+    if path.first() == Some(&b'/') {
+        path.to_vec()
+    } else {
+        [b"/".as_slice(), path].concat()
+    }
+}
+
+#[cfg(unix)]
+fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    s.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    s.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(unix)]
+fn file_mode(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn file_mode(meta: &fs::Metadata) -> u32 {
+    if meta.is_dir() { 0o755 } else { 0o644 }
+}
+
+/// [`FileContentHost`] over a sandbox's `MmManager` that does not keep it alive,
+/// so the runner still holds the last strong reference at teardown.
+pub struct WeakMmHost<P: Platform + 'static>(pub Weak<MmManager<P>>);
+
+impl<P: Platform + 'static> WeakMmHost<P> {
+    fn mm(&self) -> Result<Arc<MmManager<P>>, Errno> {
+        self.0.upgrade().ok_or(Errno::EIO)
+    }
+}
+
+impl<P: Platform + 'static> FileContentHost for WeakMmHost<P> {
+    fn create_file_content(
+        &self,
+        thread: &RegisteredThread,
+        size: u64,
+        backing: Option<Arc<dyn FileBacking>>,
+    ) -> Result<Handle<FileContent>, Errno> {
+        FileContentHost::create_file_content(&*self.mm()?, thread, size, backing)
+    }
+
+    fn read_file(
+        &self,
+        fc: Handle<FileContent>,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        FileContentHost::read_file(&*self.mm()?, fc, offset, dst)
+    }
+
+    fn write_file(&self, fc: Handle<FileContent>, offset: u64, src: &[u8]) -> Result<usize, Errno> {
+        FileContentHost::write_file(&*self.mm()?, fc, offset, src)
+    }
+
+    fn truncate_file(&self, fc: Handle<FileContent>, new_size: u64) -> Result<(), Errno> {
+        FileContentHost::truncate_file(&*self.mm()?, fc, new_size)
+    }
+
+    fn file_size(&self, fc: Handle<FileContent>) -> Result<u64, Errno> {
+        FileContentHost::file_size(&*self.mm()?, fc)
+    }
+
+    fn is_page_dirty_writable(&self, fc: Handle<FileContent>, file_page: u64) -> bool {
+        self.mm()
+            .is_ok_and(|mm| FileContentHost::is_page_dirty_writable(&*mm, fc, file_page))
+    }
+
+    fn has_dirty_pages(&self, fc: Handle<FileContent>) -> bool {
+        self.mm()
+            .is_ok_and(|mm| FileContentHost::has_dirty_pages(&*mm, fc))
+    }
+
+    fn destroy_file_content(
+        &self,
+        thread: &RegisteredThread,
+        fc: Handle<FileContent>,
+    ) -> Result<(), Errno> {
+        match self.0.upgrade() {
+            Some(mm) => FileContentHost::destroy_file_content(&*mm, thread, fc),
+            None => Ok(()),
+        }
+    }
+
+    fn release_file_content(&self, thread: &RegisteredThread, fc: Handle<FileContent>) {
+        if let Some(mm) = self.0.upgrade() {
+            FileContentHost::release_file_content(&*mm, thread, fc);
+        }
+    }
+}
+
+/// Guest console: fd 0 reads the warden's stdin through [`StdinPump`], fd 1 goes
+/// to the `Host` console sink (warden stdout, flushed per write), fd 2 to the
+/// same sink or, with [`SandboxFsConfig::stderr_passthrough`], to stderr.
+struct ConsoleOps {
+    waker: Arc<StdinWaker>,
+    stderr_passthrough: bool,
+}
+
+impl FileOps for ConsoleOps {
+    fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
+        if ctx.backend_id != STDIN || !ctx.flags.is_readable() {
+            return Err(Errno::EBADF);
+        }
+        self.waker.subscribe();
+        stdin_pump().read(buf)
+    }
+
+    fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+        match ctx.backend_id {
+            STDERR if self.stderr_passthrough => {
+                let mut err = io::stderr().lock();
+                let _ = err.write_all(data);
+                let _ = err.flush();
+            }
+            STDOUT | STDERR => host().write_console(data),
+            _ => return Err(Errno::EBADF),
+        }
+        Ok(data.len())
+    }
+
+    fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
+        if ctx.backend_id != STDIN {
+            return PollEvents::OUT;
+        }
+        STDIN_PUMP
+            .get()
+            .map_or(PollEvents::empty(), StdinPump::readiness)
+    }
+
+    fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
+        if ctx.backend_id != STDIN {
+            return Vec::new();
+        }
+        self.waker.subscribe();
+        vec![self.waker.queue]
+    }
+
+    fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
+        true
+    }
+
+    fn stat(&self, _ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+        Ok(Stat {
+            mode: S_IFCHR | 0o620,
+            nlink: 1,
+            rdev: makedev(5, 1),
+            blksize: 1024,
+            ..Stat::default()
+        })
+    }
+}
+
+/// Wakes one sandbox's stdin readers from the pump thread.
+struct StdinWaker {
+    tasks: Arc<TaskTables>,
+    epoll: Arc<EpollRegistry>,
+    queue: Handle<WaitQueue>,
+    subscribed: AtomicBool,
+}
+
+impl StdinWaker {
+    fn subscribe(self: &Arc<Self>) {
+        if !self.subscribed.swap(true, Ordering::AcqRel) {
+            stdin_pump().lock().wakers.push(Arc::downgrade(self));
+        }
+    }
+
+    fn wake(&self, events: PollEvents) {
+        let thread = self.tasks.quiescence().register();
+        let mut deferred = DeferredList::new();
+        let _ = self
+            .tasks
+            .wait_table()
+            .notify(self.queue, events.bits(), &thread, &mut deferred);
+        self.epoll.drain_deferred(&thread, &mut deferred);
+    }
+}
+
+const STDIN_BUFFER_CAP: usize = 64 * 1024;
+
+static STDIN_PUMP: OnceLock<StdinPump> = OnceLock::new();
+
+/// Process-wide reader of the warden's stdin, started on the first guest read of
+/// fd 0. The host read blocks on this thread only; guests wait interruptibly on
+/// their stdin wait queue, so signals and stop-the-world still reach them.
+struct StdinPump {
+    state: Mutex<StdinState>,
+    space: Condvar,
+}
+
+#[derive(Default)]
+struct StdinState {
+    buf: VecDeque<u8>,
+    eof: bool,
+    wakers: Vec<Weak<StdinWaker>>,
+}
+
+fn stdin_pump() -> &'static StdinPump {
+    STDIN_PUMP.get_or_init(|| {
+        let spawned = thread::Builder::new()
+            .name("warden-stdin".into())
+            .spawn(|| stdin_pump().run());
+        StdinPump {
+            state: Mutex::new(StdinState {
+                eof: spawned.is_err(),
+                ..StdinState::default()
+            }),
+            space: Condvar::new(),
+        }
+    })
+}
+
+impl StdinPump {
+    fn lock(&self) -> MutexGuard<'_, StdinState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        let mut st = self.lock();
+        if st.buf.is_empty() {
+            return if st.eof { Ok(0) } else { Err(Errno::EAGAIN) };
+        }
+        let n = buf.len().min(st.buf.len());
+        for (dst, src) in buf.iter_mut().zip(st.buf.drain(..n)) {
+            *dst = src;
+        }
+        drop(st);
+        self.space.notify_one();
+        Ok(n)
+    }
+
+    fn readiness(&self) -> PollEvents {
+        let st = self.lock();
+        match (st.buf.is_empty(), st.eof) {
+            (false, _) => PollEvents::IN,
+            (true, true) => PollEvents::IN | PollEvents::HUP,
+            (true, false) => PollEvents::empty(),
+        }
+    }
+
+    fn run(&self) {
+        let mut chunk = vec![0u8; 16 * 1024];
+        let mut stdin = io::stdin();
+        loop {
+            {
+                let mut st = self.lock();
+                while st.buf.len() >= STDIN_BUFFER_CAP {
+                    st = self.space.wait(st).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            let n = match stdin.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => 0,
+            };
+            let wakers: Vec<Arc<StdinWaker>> = {
+                let mut st = self.lock();
+                if n == 0 {
+                    st.eof = true;
+                } else {
+                    st.buf.extend(&chunk[..n]);
+                }
+                st.wakers.retain(|w| w.strong_count() > 0);
+                st.wakers.iter().filter_map(Weak::upgrade).collect()
+            };
+            let events = if n == 0 {
+                PollEvents::IN | PollEvents::HUP
+            } else {
+                PollEvents::IN
+            };
+            for waker in wakers {
+                waker.wake(events);
+            }
+            if n == 0 {
+                return;
+            }
+        }
+    }
+}
