@@ -40,7 +40,7 @@ use rvisor_protocol::{JobId, JobTier};
 use rvisor_warden_guestfs::{
     DEFAULT_MOUNT_PATH, EventKey, FnTxBackend, GuestFs, GuestFsConfig, GuestSignalSink, Lifetime,
     MaintenanceKind, TxOutcome, TxRequest, TxResponse, TxSubmission, format_job_id,
-    with_calling_thread_group, with_calling_uid,
+    format_job_tier, with_calling_thread_group, with_calling_uid,
 };
 
 // ---------------------------------------------------------------------------
@@ -781,6 +781,9 @@ fn meta_files_wire_compatibility_and_atomic_clone_identity_rewrite() {
 
     assert_eq!(meta_map.len(), 4);
     assert_eq!(meta_map.get("tier").map(String::as_str), Some("on-demand"));
+    for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
+        assert_eq!(guest_parse_job_tier(format_job_tier(tier)), Some(tier));
+    }
 
     let events = GuestEvents::parse(
         &fx.read_path(b"/run/rvisor/events"),
