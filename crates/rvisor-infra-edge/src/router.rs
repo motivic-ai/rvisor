@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
-use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, ipproto};
+use rustix::net::{AddressFamily, RecvFlags, SocketType, ipproto};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
@@ -2071,12 +2071,20 @@ fn bind_reuseport_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     } else {
         AddressFamily::INET6
     };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let fd = rustix::net::socket_with(
         family,
         SocketType::DGRAM,
-        SocketFlags::CLOEXEC,
+        rustix::net::SocketFlags::CLOEXEC,
         Some(ipproto::UDP),
     )?;
+    // No SOCK_CLOEXEC here: set it straight after creation.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let fd = {
+        let fd = rustix::net::socket(family, SocketType::DGRAM, Some(ipproto::UDP))?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        fd
+    };
     rustix::net::sockopt::set_socket_reuseport(&fd, true)?;
     rustix::net::bind(&fd, &addr)?;
     Ok(UdpSocket::from(fd))
