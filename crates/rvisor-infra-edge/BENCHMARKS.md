@@ -711,6 +711,92 @@ Commit `87cbc79` replaces the 1 ms polling loop in `crates/rvisor-infra-edge/src
   64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 35.74 us p99= 56.55 us | snap= 7.42 drain= 6.78 restore=21.48 us
 ```
 
+---
+
+## Pass 2 Follow-up: 4 MiB `SO_RCVBUF` / `SO_SNDBUF` on `UdpTunnelTransport` and `EdgeUdpNode`
+
+### Motivation & Change
+
+Linux's default `212 KiB` (`net.core.rmem_default = 212992`) UDP receive buffer caused `8,166` kernel drops (`Udp: RcvbufErrors`) and a TCP retransmission storm under 4 MiB autotuned TCP bursts (`TcpConfig::default()` scales `256 KiB -> 4 MiB`).
+
+Commit `61b8e8a` configures best-effort `4 MiB` `SO_RCVBUF` / `SO_SNDBUF` via `socket2::SockRef` (`socket2 v0.6.5`, zero proc-macros, `#![forbid(unsafe_code)]`) on `UdpTunnelTransport` (`rvisor-worker-switch`) and all three `EdgeUdpNode` sockets (`internet`, `tunnel`, `inter_region`), scaling effective Linux kernel buffers to `8,388,608 B` (`2 x min(4 MiB, rmem_max/wmem_max=4 MiB)`).
+
+### Environment & Reproduction
+
+- **Commit**: `61b8e8a41d9f008523f354d1fd26e5e8f6642118` (`61b8e8a`)
+- **Commands**:
+  ```bash
+  cargo bench -p rvisor-infra-edge --bench m6_e2e_bench
+  cargo test --release -p rvisor-infra-edge --test m6_full_dataplane_e2e m6_regression_4mib_full_duplex_tcp_burst_zero_udp_drops_and_retransmits -- --nocapture
+  ```
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build Profile**: `bench` / `--release` (optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (`net.core.rmem_default=212992`, `rmem_max=4194304`, `wmem_max=4194304`)
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 hardware threads, 768 KiB L1d, 512 KiB L1i, 16 MiB L2, 96 MiB L3), 78 GiB RAM
+- **Repetitions**: 3 consecutive back-to-back `m6_e2e_bench` runs after compilation
+
+### Summary (3 Repeated Runs at `61b8e8a`)
+
+| Workload | Median | Min–Max Spread | vs `87cbc79` (`212 KiB` default) |
+|---|---:|---:|---|
+| Cross-worker UDP `RVTN` v2 plain (8 MiB) | **2.45 Gbps** (`27.43 ms`) | `2.44–2.50 Gbps` (`26.80–27.47 ms`) | Held steady (`2.42 Gbps` baseline) |
+| Cross-worker UDP `RVTN` v2 HMAC-SHA256 (8 MiB) | **0.91 Gbps** (`73.49 ms`) | `0.91–0.92 Gbps` (`73.00–73.56 ms`) | **+5.8%** (`0.86 Gbps` baseline) |
+| Live UDP `RVTN` v2 HMAC (`EdgeUdpNode` loopback) RTT | **102.47 us p50 / 162.07 us p99** | `97.92–104.01 us` p50; `145.23–167.51 us` p99 | Held steady / faster (`116.84 / 209.34 us` baseline) |
+| In-proc 3-crate RTT (`NAT + ShmNic + Switch + Edge`) | **2.58 us p50 / 6.59 us p99** | `2.58–2.58 us` p50; `6.36–7.28 us` p99 | Parity (`2.67 / 7.73 us` baseline) |
+| Same-worker 64 KiB GSO (Offloaded / Software, 32 MiB) | **38.81 Gbps** / **35.00 Gbps** | `36.92–39.55` / `34.60–35.13 Gbps` | Parity (`36.35 / 34.20 Gbps` baseline) |
+| 4 MiB full-duplex TCP burst (`TcpConfig::default()`, `--release`) | **78.87 ms**, **0 retransmits**, **0 `Udp: RcvbufErrors`** | `wire=8,700,868 B` vs `app=8,388,608 B` (`+3.72%` IP/TCP headers) | Eliminates `8,166` UDP drops and `20x` retransmit storm |
+
+### Decision Guided by These Numbers
+
+- Keep `DEFAULT_UDP_SOCKET_BUF_BYTES = 4 MiB` on both `UdpTunnelTransport` and `EdgeUdpNode`: it completely eliminates UDP receive-buffer drops and TCP retransmissions during full-duplex 4 MiB autotuned bursts (`0` retransmits, `0` `/proc/net/snmp` `Udp: RcvbufErrors` delta, `1.46–1.69 MiB` autotuned `tcpi_rcv_space`) with zero latency/throughput regression (cross-worker HMAC-SHA256 rose slightly from `0.86` to `0.91 Gbps` and live loopback RTT held at `102.47 us` p50).
+
+### Raw Output (3 Runs at `61b8e8a`)
+
+```text
+=== RUN 1 ===
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   36.92 Gbps |    7.27 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   35.00 Gbps |    7.67 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.45 Gbps |   27.43 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.91 Gbps |   73.49 ms | gso=  205 segs=  5915 gro=  195
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.58 us | p99=   6.59 us | mean=   2.86 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50= 102.47 us | p99= 167.51 us | mean= 106.03 us
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  6.39 us p99= 16.15 us | snap= 1.02 drain= 1.58 restore= 3.80 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 34.89 us p99= 77.23 us | snap= 7.62 drain= 6.77 restore=20.36 us
+
+=== RUN 2 ===
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   39.55 Gbps |    6.79 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   35.13 Gbps |    7.64 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.44 Gbps |   27.47 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.91 Gbps |   73.56 ms | gso=  205 segs=  5915 gro=  195
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.58 us | p99=   6.36 us | mean=   2.87 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50= 104.01 us | p99= 162.07 us | mean= 106.68 us
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  6.26 us p99= 13.93 us | snap= 1.00 drain= 1.57 restore= 3.70 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 33.85 us p99= 50.50 us | snap= 7.32 drain= 6.62 restore=19.71 us
+
+=== RUN 3 ===
+=== 1. End-to-End Sandbox-to-Sandbox TCP Bulk (NetStack <-> SharedMemNicPort <-> Switch) ===
+  Same-worker 64 KiB GSO (Offloaded csum, 32 MiB) |   38.81 Gbps |    6.92 ms | gso=  780 segs=     0 gro=    0
+  Same-worker 64 KiB GSO (Software csum,  32 MiB) |   34.60 Gbps |    7.76 ms | gso=  780 segs=     0 gro=    0
+  Cross-worker UDP RVTN v2 plain          (8 MiB) |    2.50 Gbps |   26.80 ms | gso=  205 segs=  5915 gro=  195
+  Cross-worker UDP RVTN v2 HMAC-SHA256    (8 MiB) |    0.92 Gbps |   73.00 ms | gso=  205 segs=  5915 gro=  195
+=== 2. End-to-End 64 B TCP + Egress NAT + Switch + EdgeRouter RTT Latency ===
+  In-proc 3-crate (NAT + ShmNic + Switch + Edge) | n=2000 | p50=   2.58 us | p99=   7.28 us | mean=   2.91 us
+  Live UDP RVTN v2 HMAC (EdgeUdpNode loopback) | n= 500 | p50=  97.92 us | p99= 145.23 us | mean= 101.04 us
+=== 3. End-to-End Live Migration Cutover Pause (NetStack + TLS 1.3 + ShmNic Drain + Restore) ===
+  1 TCP + 1 TLS conn, 16 queued x 1,500 B RX   | total p50=  6.41 us p99= 14.90 us | snap= 1.02 drain= 1.60 restore= 3.80 us
+  64 TCP + 64 TLS conns, 64 queued x 1,500 B RX | total p50= 34.30 us p99= 52.97 us | snap= 7.27 drain= 6.71 restore=20.12 us
+
+=== 4MIB BURST RELEASE ===
+[4 MiB full-duplex burst] elapsed=78.872003ms sw_buf=(8388608,8388608) edge_buf=(8388608,8388608) a_retrans=0 peer_retrans=0 a_cwnd=373 peer_cwnd=351 a_rcv_space=1462480 peer_rcv_space=1694160 wire_bytes=8700868 app_bytes=8388608 shm_rx_drops=0 snmp_udp_rcvbuf_errors_delta=Some(0)
+test m6_regression_4mib_full_duplex_tcp_burst_zero_udp_drops_and_retransmits ... ok
+```
+
 
 ---
 
