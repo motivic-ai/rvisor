@@ -93,10 +93,10 @@ pub struct RemoteRegionPeer {
 /// kernel UDP datagram drops (`Udp: RcvbufErrors`) and TCP retransmission storms.
 pub const DEFAULT_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default [`EdgeRouterConfig::tunnel_rx_batch`]; see `BENCHMARKS.md` section 9.
+/// Default [`EdgeRouterConfig::tunnel_rx_batch`]; see `BENCHMARKS.md` section 10.
 pub const DEFAULT_TUNNEL_RX_BATCH: usize = 32;
 
-/// Default [`EdgeRouterConfig::tunnel_rx_threads`]; see `BENCHMARKS.md` section 9.
+/// Default [`EdgeRouterConfig::tunnel_rx_threads`]; see `BENCHMARKS.md` section 10.
 pub const DEFAULT_TUNNEL_RX_THREADS: usize = 4;
 
 const RX_SLOT: usize = 65_536;

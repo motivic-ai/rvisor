@@ -69,12 +69,10 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
    - **Depends on:** Step 1 (PR `#191`), `kernel` M2 rootfs + `rvisor-warden` `NetSubsystem` wiring (Issue `#13`, `#221`), `control` worker-to-switch registration on spawn (Issue `#12`), `devex` `rvisor-bench` hookup (Issue `#192`).
    - **Size:** medium.
 
-4. **Replace pure-Rust per-1,500 B-segment HMAC-SHA256 in `RVTN` v2 with `ring::hmac` + enable GSO (`gso_enabled = true`) / `UDP_SEGMENT` (`L4` throughput hill-climb).**
-   - **Goal:** Close the `3.4×` Layer 3 -> Layer 4 bulk throughput drop (`1,357.7 -> 403.6 Mbps` in `guest_tcp_3col`) where pure-Rust SHA-256 HMAC runs per 1,500 B segment.
-   - **Touches:** `crates/rvisor-worker-switch/src/tunnel.rs`, `crates/rvisor-worker-switch/Cargo.toml` (add workspace `ring`), `crates/rvisor-infra-edge/src/router.rs`, `crates/rvisor-infra-edge/BENCHMARKS.md`.
-   - **Done when:** `cargo test -p rvisor-worker-switch -p rvisor-infra-edge` passes (preserving `canonical_rvtn_wire_format_bit_for_bit_parity`) AND `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` Layer 4 2 MiB echo goodput increases materially above `403.6 Mbps` (target `> 1,200 Mbps` with `0 / 0` retransmits) in a 3-trial run recorded in `BENCHMARKS.md`.
-   - **Depends on:** Step 1 (PR `#191`) and Step 2.
-   - **Size:** medium.
+4. **`RVTN` v2 intra-region MAC moved to `ring::hmac` (landed, branch `net-tunnel-mac`); GSO / `UDP_SEGMENT` across the tunnel still open.**
+   - **Landed:** `hmac_sha256_parts` / `verify_hmac_sha256_parts` in `rvisor-worker-switch` and `rvisor-infra-edge` call `ring::hmac`. Wire format, 32 B tag, keys and `canonical_rvtn_wire_format_bit_for_bit_parity` unchanged; no version bump. Micro-benchmark `cargo bench -p rvisor-worker-switch --bench tunnel_mac_bench`: encode + verify per 1,500 B segment 9.1-11.5 us (pure Rust) -> 1.6-1.8 us (`ring::hmac`), 3 invocations (`crates/rvisor-worker-switch/BENCHMARKS.md`). `guest_tcp_3col` Layer 4 (`SeccompTrapPlatform`) 360.5 -> 1191.3 Mbps 9-trial median, before and after runs alternated; Layer 4 now within Layer 3's spread (`crates/rvisor-infra-edge/BENCHMARKS.md` section 8).
+   - **Still open:** `> 1,200 Mbps` with `0 / 0` retransmits is not met at the median: Layer 3 itself, with no MAC, is the ceiling (spread under host load, plus the step 2 reordering retransmits). Carrying GSO super-frames across the tunnel is not done: `Switch` segments before encapsulation and the edge verifies each datagram, so one MAC per super-frame (about 25% less MAC work per 65 KB in the micro-benchmark) would need > MTU datagrams or reassembly before verification.
+   - **Depends on:** Step 2 for the retransmits.
 
 5. **Cut `+131.91 us` Layer 2 RTT (`WardenShmNicPump` `eventfd` + `Switch` handoff) and optimize in-sandbox loopback MTU.**
    - **Goal:** Reduce `+L2` latency (`61.7%` of L1->L4 added RTT in `guest_tcp_3col`: `67.91 -> 199.82 us`) via adaptive short spin-before-`eventfd` / direct batched wake in `WardenShmNicPump` + switch RX loop, and evaluate 64 KiB `lo` MTU vs 1,500 B `eth0` MTU.
@@ -92,8 +90,8 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 
 7. **Run multi-host real-network benchmarks & 3-node Raft failover on rented Linux VMs (Issue `#229`).**
    - **Goal:** Replace single-host WSL2 loopback-only numbers for cross-worker `RVTN` v2 tunnels, edge-to-worker RTT, 3-node `ReplicatedPortBlockGroup` WAN failover, and `runsc --network=sandbox` vs `rvisor` on real multi-machine Linux (and bare-metal KVM once available).
-   - **Done so far (PR `#318`):** `crates/rvisor-infra-edge/benches/multihost_tunnel.rs` runs a real `Switch` and `EdgeUdpNode` (4 MiB buffers, HMAC) on two hosts, with native UDP/TCP between the same hosts as the baseline column: 64 B RTT p50/p99 and switch -> edge bulk goodput. Roles and addresses come from the environment (`RVISOR_NET_ROLE=switch|edge`, `RVISOR_LISTEN`, `RVISOR_NET_PEER_ADDR`); with none set it runs both roles in one process over loopback. Loopback-only numbers are in `crates/rvisor-infra-edge/BENCHMARKS.md` section 8. The two-host run is requested in Issue `#319` (2 x86-64 4-vCPU machines, optional arm64 pair).
-   - **Left:** commit the raw output from Issue `#319` to section 8; 3-node `ReplicatedPortBlockGroup` failover across hosts (not built: needs 3 machines and a cross-process leader kill; match `bench_raft`'s `RVISOR_NODE_ID` / `RVISOR_LISTEN` / `RVISOR_RAFT_PEERS` from PR `#266`); `guest_tcp_3col` and `service_router_bench` across a real hop.
+   - **Done so far (PR `#318`):** `crates/rvisor-infra-edge/benches/multihost_tunnel.rs` runs a real `Switch` and `EdgeUdpNode` (4 MiB buffers, HMAC) on two hosts, with native UDP/TCP between the same hosts as the baseline column: 64 B RTT p50/p99 and switch -> edge bulk goodput. Roles and addresses come from the environment (`RVISOR_NET_ROLE=switch|edge`, `RVISOR_LISTEN`, `RVISOR_NET_PEER_ADDR`); with none set it runs both roles in one process over loopback. Loopback-only numbers are in `crates/rvisor-infra-edge/BENCHMARKS.md` section 9. The two-host run is requested in Issue `#319` (2 x86-64 4-vCPU machines, optional arm64 pair).
+   - **Left:** commit the raw output from Issue `#319` to section 9; 3-node `ReplicatedPortBlockGroup` failover across hosts (not built: needs 3 machines and a cross-process leader kill; match `bench_raft`'s `RVISOR_NODE_ID` / `RVISOR_LISTEN` / `RVISOR_RAFT_PEERS` from PR `#266`); `guest_tcp_3col` and `service_router_bench` across a real hop.
    - **Touches:** `crates/rvisor-infra-edge/benches/`, `crates/rvisor-infra-edge/BENCHMARKS.md`, `crates/rvisor-worker-switch/BENCHMARKS.md`.
    - **Done when:** Multi-host commands run cleanly from env-supplied peer addresses on rented machines, and raw 3-trial outputs + hardware descriptions are committed to `BENCHMARKS.md`.
    - **Depends on:** the orchestrator run in Issue `#319`.
@@ -157,9 +155,10 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 
 ### Open
 
-1. **Cross-worker `RVTN` v2 tunnel transport & MAC algorithm at 10–25 Gbps (HMAC-SHA256 `ring::hmac` + `UDP_SEGMENT`/`UDP_GRO` vs `io_uring` vs `AF_XDP`):**
-   - **Question:** How much of the `-954.1 Mbps` Layer 3 -> Layer 4 drop (`guest_tcp_3col`) is recovered by `ring::hmac` + GSO vs needing `UDP_SEGMENT`/`UDP_GRO` or `io_uring`?
-   - **Measurement that settles it:** Same-run 3-trial `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (Layer 4) and 2-host real-NIC UDP tunnel benchmark (Issue `#229`) comparing pure-Rust HMAC vs `ring::hmac` vs `ring::hmac` + GSO/`UDP_SEGMENT`.
+1. **Cross-worker `RVTN` v2 tunnel transport & MAC algorithm at 10–25 Gbps (`UDP_SEGMENT`/`UDP_GRO` vs `io_uring` vs `AF_XDP`; AES-128-GCM vs `ring::hmac`):**
+   - **Settled:** the MAC part of the Layer 3 -> Layer 4 drop. `ring::hmac` shipped (step 4); Layer 4 now tracks Layer 3 on this host.
+   - **Question:** At 10–25 Gbps per worker, is `ring::hmac` (1.6-1.8 us per 1,500 B segment, 6.3-7.3 Gbps encode + verify per core here) still enough, or should intra-region traffic move to AES-128-GCM (0.44-0.53 us, and confidential)? That needs `RVTN` v3 (per-datagram nonce, 16 B tag) and a guarantee that no switch or edge repeats a nonce under the region-wide `tunnel_key`, restarts included. And how much do `UDP_SEGMENT`/`UDP_GRO` or `io_uring` add on top?
+   - **Measurement that settles it:** 2-host real-NIC UDP tunnel benchmark (Issue `#229`) comparing `ring::hmac` vs AES-128-GCM vs each with `UDP_SEGMENT`/`UDP_GRO`, plus `tunnel_mac_bench` on arm64.
 2. **`WardenShmNicPump` wakeup strategy (pure blocking `eventfd` vs adaptive short busy-poll spin before `eventfd`):**
    - **Question:** Can adaptive spin cut `+131.91 us` Layer 2 RTT (`guest_tcp_3col`) without burning idle host CPU across 100+ idle sandboxes per worker?
    - **Measurement that settles it:** Same-run `guest_tcp_3col` Layer 2 p50/p99 RTT paired with idle CPU% measurement across 100 idle sandboxes on one worker.

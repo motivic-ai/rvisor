@@ -40,6 +40,8 @@ pub mod arena;
 pub mod cli;
 #[cfg(target_os = "linux")]
 pub mod client;
+#[cfg(target_os = "linux")]
+pub mod devcgroup;
 pub mod error;
 #[cfg(target_os = "linux")]
 pub mod poll;
@@ -58,6 +60,10 @@ pub use arena::{ARENA_SLOT_ALIGN, ArenaLease, MIN_ARENA_SIZE, SharedArena};
 pub use cli::{BrokerConfig, CliOptions, USAGE, parse_cli_args, run_broker, run_broker_cli};
 #[cfg(target_os = "linux")]
 pub use client::BrokerClient;
+#[cfg(target_os = "linux")]
+pub use devcgroup::{
+    ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DeviceCgroup, DeviceRule, current_cgroup_dir,
+};
 pub use error::{BrokerError, BrokerErrorCode, Result};
 pub use protocol::{
     AttachReply, AttachRole, BROKER_MAGIC, BrokerFd, BrokerFdInfo, BrokerStateSnapshot,

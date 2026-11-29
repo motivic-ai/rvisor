@@ -102,6 +102,11 @@ pub trait GuestMm: Send + Sync {
         addr: u64,
         access: Access,
     ) -> Result<FaultResolution, FaultError>;
+
+    /// The ELF loader's view of this memory manager (for `execve`).
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        None
+    }
 }
 
 impl<P: Platform> GuestMm for MmManager<P> {
@@ -204,6 +209,11 @@ impl<P: Platform> GuestMm for MmManager<P> {
         access: Access,
     ) -> Result<FaultResolution, FaultError> {
         MmManager::handle_fault(self, as_handle, addr, access)
+    }
+
+    #[inline]
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        Some(self)
     }
 }
 
