@@ -3280,7 +3280,7 @@ fn bench_4_ring_and_queue_vs_nats() {
 /// `n`. Any `n` consecutive `k` put each server first once; for `n = 3`, 6 consecutive `k` run all
 /// 6 orders, so each server also directly precedes each other one equally often.
 fn nth_order(n: usize, k: usize) -> Vec<usize> {
-    let step = if (k / n) % 2 == 0 { 1 } else { n - 1 };
+    let step = if (k / n).is_multiple_of(2) { 1 } else { n - 1 };
     (0..n).map(|i| (k + step * i) % n).collect()
 }
 
