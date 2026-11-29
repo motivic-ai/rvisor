@@ -9,8 +9,9 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::signal::{BUS_ADRALN, SI_KERNEL, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
@@ -79,6 +80,33 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs `body` on its own thread and fails with the step it last noted when it has not
+/// returned within `limit`: a wait that never ends fails one test with a diagnostic
+/// instead of stalling the whole binary. The stuck thread is left behind.
+fn run_bounded(limit: Duration, body: impl FnOnce(&dyn Fn(String)) + Send + 'static) {
+    let step = Arc::new(Mutex::new(String::from("start")));
+    let (tx, rx) = mpsc::channel();
+    let worker = {
+        let step = Arc::clone(&step);
+        std::thread::spawn(move || {
+            body(&|s| *step.lock().unwrap() = s);
+            let _ = tx.send(());
+        })
+    };
+    match rx.recv_timeout(limit) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(worker.join().expect_err("body dropped its sender"))
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            panic!(
+                "not finished after {limit:?}; last step: {}",
+                step.lock().unwrap()
+            )
+        }
     }
 }
 
@@ -888,16 +916,22 @@ const WRITE_FAULT: Exit = Exit::Fault {
 /// (regression: `Fault { addr: 0, access: READ }`, see `docs/roadmap/platform-x86.md` Traps).
 #[test]
 fn kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault() {
-    const ROUNDS: usize = 20;
-
     if try_kvm().is_none() {
         return;
     }
+    run_bounded(Duration::from_secs(120), revoke_and_kick_rounds);
+}
+
+fn revoke_and_kick_rounds(step: &dyn Fn(String)) {
+    const ROUNDS: usize = 20;
+    const KICK_DELAY_STEP: Duration = Duration::from_nanos(250);
+
     let mut total_kicks = 0u64;
     for round in 0..ROUNDS {
         // 1. `protect(READ)` revokes a vCPU writing the page in a loop on another thread.
+        step(format!("round {round}: revoke, {total_kicks} kicks so far"));
         let vm = WriterVm::new(round, Prot::READ.union(Prot::WRITE));
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let (kvm, vcpu, space, mut r) = (Arc::clone(&vm.kvm), vm.vcpu, vm.space, vm.regs());
         std::thread::spawn(move || {
             let _ = tx.send(kvm.run(vcpu, space, &mut r));
@@ -921,34 +955,59 @@ fn kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault() {
         );
         drop(vm);
 
-        // 2. The first fault of a read-only probe races a storm of kicks.
+        // 2. The first fault of a read-only probe races kicks. A kick is sent `delay` after
+        //    `run` returned for the one before it, and `delay` grows with every kick: the
+        //    kicks sweep the entry and the exception delivery, and the vCPU outruns them
+        //    in the end. Kicks with no pause between them starve `run` for as long as the
+        //    kicker is not preempted.
         let vm = WriterVm::new(round + 1, Prot::READ);
-        let done = AtomicBool::new(false);
-        total_kicks += std::thread::scope(|s| {
-            let runner = s.spawn(|| {
-                let mut kicks = 0u64;
-                let res = loop {
-                    let mut r = vm.regs();
-                    match vm.kvm.run(vm.vcpu, vm.space, &mut r) {
-                        Ok(Exit::Kicked) => kicks += 1,
-                        other => break other,
-                    }
-                };
-                done.store(true, Ordering::SeqCst);
-                (res, kicks)
-            });
-            while !done.load(Ordering::SeqCst) {
-                vm.kvm.kick(vm.vcpu).expect("kick");
+        let storm_started = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let (kvm, vcpu, space, regs) = (Arc::clone(&vm.kvm), vm.vcpu, vm.space, vm.regs());
+        std::thread::spawn(move || {
+            loop {
+                let mut r = regs;
+                let exit = kvm.run(vcpu, space, &mut r);
+                if tx.send(exit).is_err() || exit != Ok(Exit::Kicked) {
+                    break;
+                }
             }
-            let (res, kicks) = runner.join().expect("runner");
-            assert_eq!(
-                res,
-                Ok(WRITE_FAULT),
-                "round {round}: kick storm after {kicks} kicks"
-            );
-            kicks
         });
+        let (mut kicks, mut delay) = (0u64, Duration::ZERO);
+        let exit = loop {
+            let kick_at = Instant::now() + delay;
+            while Instant::now() < kick_at {
+                std::hint::spin_loop();
+            }
+            vm.kvm.kick(vm.vcpu).expect("kick");
+            step(format!(
+                "round {round}: waiting for `run` to return after kick {kicks}, sent {delay:?} \
+                 after the one before; {total_kicks} kicks in earlier rounds"
+            ));
+            let exit = loop {
+                match rx.try_recv() {
+                    Ok(exit) => break exit,
+                    Err(TryRecvError::Empty) => std::hint::spin_loop(),
+                    Err(TryRecvError::Disconnected) => panic!("round {round}: runner died"),
+                }
+            };
+            if exit != Ok(Exit::Kicked) {
+                break exit;
+            }
+            kicks += 1;
+            delay += KICK_DELAY_STEP.max(delay / 32);
+        };
+        println!(
+            "round {round}: fault after {kicks} kicks, last delay {delay:?}, {:?}",
+            storm_started.elapsed()
+        );
+        assert_eq!(
+            exit,
+            Ok(WRITE_FAULT),
+            "round {round}: after {kicks} kicks, last delay {delay:?}"
+        );
         assert_eq!(vm.counter(), 0, "round {round}: probe stayed read-only");
+        total_kicks += kicks;
     }
     assert!(total_kicks > 0, "no kick landed in {ROUNDS} rounds");
 }
