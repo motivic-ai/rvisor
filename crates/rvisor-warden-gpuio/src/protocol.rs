@@ -380,7 +380,8 @@ pub enum Request {
         fd: BrokerFd,
     },
     /// Asks for the read end of a pipe that gets a byte whenever a poll latch is set while
-    /// this connection is `Active`, and reaches EOF when the connection ends.
+    /// this connection is `Active`, and reaches EOF when the connection ends. At most once
+    /// per connection.
     PollNotifier,
 }
 

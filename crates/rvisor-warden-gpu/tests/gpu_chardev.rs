@@ -30,12 +30,15 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_sys::TaskExit;
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
+use rvisor_warden_gpu::chardev::PollWaker;
 use rvisor_warden_gpu::chardev::{
     NVIDIA_CTL_MINOR, NVIDIA_MAJOR, install_dxg_device, install_nvidia_devices,
 };
 use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, DxgProxy};
 use rvisor_warden_gpu::nvidia::{GpuUuid, HostGpuConfig, MockNvidiaBroker, NvidiaProxy};
-use rvisor_warden_gpu::passthrough::{BrokerFdId, BrokerTransport, CapabilityMask};
+use rvisor_warden_gpu::passthrough::{
+    BrokerFdId, BrokerTransport, CapabilityMask, VirtualDeviceKind,
+};
 
 use sandbox::{
     BrokerChild, GuestRun, PASS_MARKER, SideView, TempDir, broker_args, compile_guest, run_guest,
@@ -104,6 +107,28 @@ fn ctl_broker_fd<B: BrokerTransport>(proxy: &NvidiaProxy<B>) -> BrokerFdId {
         .find(|f| f.virtual_minor == NVIDIA_CTL_MINOR)
         .expect("guest opened /dev/nvidiactl")
         .broker_fd
+}
+
+fn gpu0_broker_fd<B: BrokerTransport>(proxy: &NvidiaProxy<B>) -> BrokerFdId {
+    proxy
+        .passthrough()
+        .open_fds()
+        .into_iter()
+        .find(|f| matches!(f.device_kind, VirtualDeviceKind::NvidiaGpu { .. }))
+        .expect("guest opened /dev/nvidia0")
+        .broker_fd
+}
+
+/// Waits for the proxy's `gpu-poll-wake` thread to exit after its last owner is gone.
+fn assert_poll_waker_exits(waker: PollWaker) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !waker.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "gpu-poll-wake thread outlived its proxy"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Re-exec target running the real broker CLI in its own process (distinct TGID).
@@ -216,48 +241,73 @@ fn nvidia_device_files_virtual_numbers_poll_latch_path_and_release() {
 }
 
 #[test]
-fn nvidia_epoll_add_needs_broker_poll_notifications() {
-    let epoll_add = |proxy| {
+fn nvidia_epoll_add_needs_broker_poll_notifications_and_never_works_on_uvm() {
+    let check = |proxy, path: &[u8]| {
         let env = host_vfs();
         install_nvidia_devices(&env.vfs, &env.thread, &env.dev, proxy).unwrap();
-        let ctl = env
+        let fd = env
             .vfs
-            .open(
-                &env.thread,
-                env.fs_ctx,
-                &env.fds,
-                b"/dev/nvidiactl",
-                OpenFlags::RDWR,
-                0,
-            )
+            .open(&env.thread, env.fs_ctx, &env.fds, path, OpenFlags::RDWR, 0)
             .unwrap();
         let epfd = env.vfs.epoll_create1(&env.thread, &env.fds, 0).unwrap();
         let ev = EpollEvent {
             events: EPOLLIN,
             data: 0,
         };
-        env.vfs
-            .epoll_ctl(&env.thread, &env.fds, epfd, EPOLL_CTL_ADD, ctl, Some(ev))
+        let ready = env.vfs.poll_readiness(&env.thread, &env.fds, fd).unwrap();
+        let added = env
+            .vfs
+            .epoll_ctl(&env.thread, &env.fds, epfd, EPOLL_CTL_ADD, fd, Some(ev));
+        (ready, added)
     };
-    assert_eq!(epoll_add(mock_nvidia_proxy()), Ok(()));
+    assert_eq!(
+        check(mock_nvidia_proxy(), b"/dev/nvidiactl"),
+        (PollEvents::EMPTY, Ok(()))
+    );
+    // `uvm_fops` has no `.poll`: always ready (`DEFAULT_POLLMASK`), never in an epoll set.
+    assert_eq!(
+        check(mock_nvidia_proxy(), b"/dev/nvidia-uvm"),
+        (PollEvents(0x0145), Err(Errno::EPERM))
+    );
     // An `N - 1` broker sends no notifications: Linux-incompatible, but nothing could wake it.
     let n_minus_1 = MockNvidiaBroker::new(host_gpus()).without_poll_notifier();
-    assert_eq!(epoll_add(nvidia_proxy(n_minus_1)), Err(Errno::EPERM));
+    assert_eq!(
+        check(nvidia_proxy(n_minus_1), b"/dev/nvidiactl"),
+        (PollEvents::EMPTY, Err(Errno::EPERM))
+    );
 }
 
-/// Host side of the guest's `pollwait` steps: one `POLLIN` on `nvidiactl` per marker.
-fn raise_pollwait_events(view: SideView<'_>, raise: impl Fn()) {
+#[test]
+fn second_install_on_one_proxy_is_refused() {
+    let env = host_vfs();
+    let proxy = mock_nvidia_proxy();
+    install_nvidia_devices(&env.vfs, &env.thread, &env.dev, Arc::clone(&proxy)).unwrap();
+    let again = host_vfs();
+    assert!(install_nvidia_devices(&again.vfs, &again.thread, &again.dev, proxy).is_err());
+}
+
+/// Host side of the guest's `pollwait` steps: one `POLLIN` on `nvidiactl` per marker,
+/// and on `nvidia0` as well for `EPOLL BOTH`.
+fn raise_pollwait_events<B: BrokerTransport>(
+    view: SideView<'_>,
+    proxy: &NvidiaProxy<B>,
+    raise: impl Fn(BrokerFdId),
+) {
     for (marker, delay_ms) in [
         ("POLL BLOCK", 200),
         ("POLL EARLY", 0),
         ("EPOLL BLOCK", 200),
         ("EPOLL EARLY", 0),
+        ("EPOLL BOTH", 0),
     ] {
         if !view.wait_stdout(marker, 1) {
             return;
         }
         std::thread::sleep(Duration::from_millis(delay_ms));
-        raise();
+        raise(ctl_broker_fd(proxy));
+        if marker == "EPOLL BOTH" {
+            raise(gpu0_broker_fd(proxy));
+        }
     }
 }
 
@@ -274,15 +324,19 @@ fn live_guest_blocking_poll_and_epoll_wake_on_mock_driver_events() {
             file = Some(install_nvidia_devices(vfs, thread, dev, Arc::clone(&proxy)).unwrap());
         },
         |view| {
-            raise_pollwait_events(view, || {
+            raise_pollwait_events(view, &proxy, |fd| {
                 let broker = proxy.passthrough().broker();
-                broker.inject_poll_event(ctl_broker_fd(&proxy), PollEvents::IN.0);
+                broker.inject_poll_event(fd, PollEvents::IN.0);
             });
         },
     );
     assert_guest_passed(&run);
-    assert_eq!(file.unwrap().poll_waiter_count(), 0, "exit leaked waiters");
+    let file = file.unwrap();
+    assert_eq!(file.poll_waiter_count(), 0, "exit leaked waiters");
     assert_eq!(proxy.passthrough().broker().open_fd_count(), 0);
+    let waker = file.poll_waker().unwrap();
+    drop((file, proxy));
+    assert_poll_waker_exits(waker);
 }
 
 #[test]
@@ -300,15 +354,16 @@ fn live_guest_blocking_poll_and_epoll_wake_through_gpuio_broker() {
             file = Some(install_nvidia_devices(vfs, thread, dev, Arc::clone(&proxy)).unwrap());
         },
         |view| {
-            raise_pollwait_events(view, || {
-                proxy.passthrough().broker().raise(ctl_broker_fd(&proxy));
-            });
+            raise_pollwait_events(view, &proxy, |fd| proxy.passthrough().broker().raise(fd));
         },
     );
     assert_guest_passed(&run);
-    assert_eq!(file.take().unwrap().poll_waiter_count(), 0);
+    let file = file.unwrap();
+    assert_eq!(file.poll_waiter_count(), 0);
     assert!(proxy.passthrough().open_fds().is_empty());
-    drop(proxy);
+    let waker = file.poll_waker().unwrap();
+    drop((file, proxy));
+    assert_poll_waker_exits(waker);
     assert!(
         broker.wait_exit().success(),
         "last close must end the broker"

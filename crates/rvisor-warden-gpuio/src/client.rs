@@ -382,7 +382,8 @@ impl BrokerClient {
 
     /// Read end of a pipe that gets a byte whenever the broker latches poll readiness while
     /// this connection is `Active` (once more on promotion), and reaches EOF when the
-    /// connection ends. `None` from an `N - 1` broker, which never notifies.
+    /// connection ends. `None` from an `N - 1` broker, which never notifies. A second call
+    /// on one connection fails with [`BrokerError::InvalidArgument`].
     pub fn poll_notifier(&self) -> Result<Option<OwnedFd>> {
         if self.protocol_version < POLL_NOTIFIER_MIN_VERSION {
             return Ok(None);

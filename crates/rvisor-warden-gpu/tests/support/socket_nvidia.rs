@@ -102,7 +102,7 @@ impl BrokerTransport for SocketNvidiaTransport {
         self.inner.take_poll_latch(fd)
     }
 
-    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
         self.inner.poll_notifier()
     }
 

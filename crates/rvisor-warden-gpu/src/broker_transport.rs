@@ -572,9 +572,12 @@ impl BrokerTransport for GpuioBrokerTransport {
         Ok(latch.events)
     }
 
-    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
-        let pipe = self.client.poll_notifier().ok()??;
-        Some(Box::new(PipeNotifier(File::from(pipe))))
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
+        let pipe = self
+            .client
+            .poll_notifier()
+            .map_err(|e| map_broker_error("poll_notifier", e, self.arena_capacity()))?;
+        Ok(pipe.map(|fd| Box::new(PipeNotifier(File::from(fd))) as Box<dyn PollNotifier>))
     }
 
     fn arena_base(&self) -> u64 {

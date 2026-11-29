@@ -2790,6 +2790,7 @@ pub struct MockNvidiaBroker {
     transient_maps: RwLock<BTreeMap<TransientMapId, (ExtentRun, Prot)>>,
     poll_latches: Mutex<BTreeMap<BrokerFdId, u32>>,
     poll_notify: Option<Arc<MockPollNotify>>,
+    poll_notifier_taken: AtomicBool,
     ioctl_log: Mutex<Vec<RecordedBrokerIoctl>>,
     record_log: AtomicBool,
     audit_hook: RwLock<Option<DriverByteAuditHook>>,
@@ -2819,6 +2820,7 @@ impl MockNvidiaBroker {
             transient_maps: RwLock::new(BTreeMap::new()),
             poll_latches: Mutex::new(BTreeMap::new()),
             poll_notify: Some(Arc::default()),
+            poll_notifier_taken: AtomicBool::new(false),
             ioctl_log: Mutex::new(Vec::new()),
             record_log: AtomicBool::new(true),
             audit_hook: RwLock::new(None),
@@ -3207,10 +3209,17 @@ impl BrokerTransport for MockNvidiaBroker {
         Ok(())
     }
 
-    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
-        let shared = Arc::clone(self.poll_notify.as_ref()?);
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
+        let Some(shared) = self.poll_notify.clone() else {
+            return Ok(None);
+        };
+        if self.poll_notifier_taken.swap(true, Ordering::AcqRel) {
+            return Err(PassthroughError::InvalidArgument(
+                "poll notifier already taken".into(),
+            ));
+        }
         let seen = shared.state.lock().unwrap_or_else(|e| e.into_inner()).0;
-        Some(Box::new(MockPollNotifier { shared, seen }))
+        Ok(Some(Box::new(MockPollNotifier { shared, seen })))
     }
 
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError> {

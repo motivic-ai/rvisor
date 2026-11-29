@@ -320,9 +320,10 @@ pub trait BrokerTransport: Send + Sync {
     /// Take (read and clear) the latched poll readiness bits for `fd`.
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError>;
 
-    /// Notifications that some [`Self::arm_poll`] latch may be set, if this broker sends them.
-    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
-        None
+    /// Notifications that some [`Self::arm_poll`] latch may be set: `Ok(None)` if this broker
+    /// never sends them (an `N - 1` broker). At most one per transport; a second call fails.
+    fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
+        Ok(None)
     }
 
     /// Fixed base virtual address where the broker maps its shared parameter arena.

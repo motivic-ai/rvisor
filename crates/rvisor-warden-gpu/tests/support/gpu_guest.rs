@@ -405,16 +405,22 @@ fn poll2(ctl: c_int, gpu0: c_int, timeout: c_int) -> (c_int, i16, i16) {
     (n, fds[0].revents, fds[1].revents)
 }
 
-fn epoll_wait_one(epfd: c_int, timeout: c_int) -> (c_int, u32, u64) {
+fn epoll_wait_max(epfd: c_int, max: c_int, timeout: c_int) -> (c_int, u32, u64) {
     let mut evs = [EpollEvent { events: 0, data: 0 }, EpollEvent { events: 0, data: 0 }];
-    let n = unsafe { epoll_wait(epfd, evs.as_mut_ptr(), 2, timeout) };
+    let n = unsafe { epoll_wait(epfd, evs.as_mut_ptr(), max, timeout) };
     (n, evs[0].events, evs[0].data)
+}
+
+fn epoll_wait_one(epfd: c_int, timeout: c_int) -> (c_int, u32, u64) {
+    epoll_wait_max(epfd, 2, timeout)
 }
 
 /// The host raises one `POLLIN` on `nvidiactl` after each marker: 200 ms after the
 /// `BLOCK` ones (the guest is asleep in the wait), right away after the `EARLY` ones
 /// (the guest only starts waiting 300 ms later). Each event is seen exactly once, on
-/// `nvidiactl` only. The guest exits with both descriptors still in an epoll set.
+/// `nvidiactl` only. After `EPOLL BOTH` the host raises one event on each file and two
+/// `maxevents = 1` waits must return both (polling consumes readiness, so a wait may only
+/// poll what it can return). The guest exits with both descriptors still in an epoll set.
 fn pollwait_steps() -> Result<(), c_int> {
     let ctl = open_dev(b"/dev/nvidiactl\0");
     let gpu0 = open_dev(b"/dev/nvidia0\0");
@@ -482,6 +488,20 @@ fn pollwait_steps() -> Result<(), c_int> {
     ack(ctl);
     if epoll_wait_one(epfd, 0).0 != 0 {
         return Err(73);
+    }
+
+    say("EPOLL BOTH\n");
+    sleep_ms(EARLY_SLEEP_MS);
+    let (n1, _, d1) = epoll_wait_max(epfd, 1, 0);
+    let (n2, _, d2) = epoll_wait_max(epfd, 1, 1000);
+    if n1 != 1 || n2 != 1 || d1.min(d2) != GPU_DATA || d1.max(d2) != CTL_DATA {
+        say(&format!("BOTH n1={n1} d1={d1:#x} n2={n2} d2={d2:#x}\n"));
+        return Err(74);
+    }
+    ack(ctl);
+    ack(gpu0);
+    if epoll_wait_one(epfd, 0).0 != 0 {
+        return Err(75);
     }
     Ok(())
 }

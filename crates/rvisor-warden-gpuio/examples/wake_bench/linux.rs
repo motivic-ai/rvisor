@@ -34,6 +34,31 @@ struct Shared {
     futex: AtomicU32,
 }
 
+/// Forked waiter, killed and reaped on drop unless [`Self::wait`] reaped it.
+struct ChildGuard(libc::pid_t);
+
+impl ChildGuard {
+    fn wait(mut self) {
+        let mut status = 0;
+        // SAFETY: Reaping our own forked child.
+        assert_eq!(unsafe { libc::waitpid(self.0, &mut status, 0) }, self.0);
+        self.0 = 0;
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            // SAFETY: Killing and reaping our own forked child.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
 fn now_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -134,6 +159,7 @@ fn round(signal: Signal, iters: usize) -> Vec<u64> {
         // SAFETY: Leave the child without running the parent's destructors.
         unsafe { libc::_exit(0) };
     }
+    let child = ChildGuard(pid);
 
     for i in 0..iters as u64 {
         while shared.woken.load(Ordering::SeqCst) < i {
@@ -152,10 +178,7 @@ fn round(signal: Signal, iters: usize) -> Vec<u64> {
             }
         }
     }
-    let mut status = 0;
-    // SAFETY: Reaping the child forked above.
-    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    child.wait();
 
     let out = samples.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     // SAFETY: Closing the fds and unmapping the region created in this round.

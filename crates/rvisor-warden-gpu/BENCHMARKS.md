@@ -305,8 +305,8 @@ guest yet; a whole `getppid` trap costs 12-15 us on this host, section 3).
 
 - **Command:** `cargo run --release -p rvisor-warden-gpu --example bench_gpu_poll_wake`
   (defaults 500 events per round, 3 rounds), run as 2 back-to-back invocations.
-- **Commit measured:** `b40ade2` (branch `gpu-poll-wakeup`, stacked on `gpu-chardev-seam`, merged with `main`).
-- **Machine:** the section 2 host (x86-64, 16C/32T), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2`, nested virtualisation; host shared with other agents' builds and tests (load average 12-17 during the runs).
+- **Commit measured:** `b40ade2` (branch `gpu-poll-wakeup`, stacked on `gpu-chardev-seam`, merged with `main`). The review fixes after it (epoll batch size, `/dev/nvidia-uvm`, notifier errors, a child guard in `wake_bench`) do not touch the measured path; not re-run.
+- **Machine:** the section 2 host (AMD Ryzen 9 9950X3D, x86-64, 16C/32T), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2`, nested virtualisation; host shared with other agents' builds and tests (load average 12-17 during the runs).
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`; guest built by the bench with `rustc -O --target x86_64-unknown-linux-musl`.
 - **Not measured here:** a real `nvidia.ko` event (no `/dev/nvidia*` on this host), seccomp-trap and KVM platforms, arm64, `epoll_wait` (same wake path; covered functionally by `tests/gpu_chardev.rs`).
 

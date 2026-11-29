@@ -824,6 +824,77 @@ fn poll_notifier_wakes_only_active_warden_across_upgrade_and_eofs_on_detach() {
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
 }
 
+/// Sends `req` on a raw connection at `version` and decodes the reply (and its fds).
+fn raw_call(
+    stream: &std::os::unix::net::UnixStream,
+    req: &rvisor_warden_gpuio::Request,
+    version: u16,
+    corr: u64,
+) -> (rvisor_warden_gpuio::Response, Vec<OwnedFd>) {
+    use rvisor_warden_gpuio::{FrameHeader, Response};
+    let (hdr, payload) = req.encode(version, corr).unwrap();
+    write_all_fd(stream.as_raw_fd(), &hdr.encode());
+    write_all_fd(stream.as_raw_fd(), &payload);
+    let (buf, fds) = raw_recv_frame_with_fds(stream.as_raw_fd());
+    let rhdr = FrameHeader::decode(&buf[..FrameHeader::WIRE_LEN].try_into().unwrap()).unwrap();
+    (
+        Response::decode(&rhdr, &buf[FrameHeader::WIRE_LEN..]).unwrap(),
+        fds,
+    )
+}
+
+#[test]
+fn poll_notifier_refused_on_n_minus_1_connection_and_when_taken_twice() {
+    use rvisor_warden_gpuio::{BrokerErrorCode, Request, Response};
+
+    let dir = TempDir::new("poll-notifier-refused");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    // A hand-rolled `N - 1` warden asking anyway gets a protocol error and no fd.
+    let n1 = MIN_SUPPORTED_PROTOCOL_VERSION;
+    let raw = std::os::unix::net::UnixStream::connect(broker.socket_path()).unwrap();
+    let attach = Request::Attach {
+        role: AttachRole::Active,
+        min_version: n1,
+        max_version: n1,
+    };
+    let (resp, _fds) = raw_call(&raw, &attach, n1, 1);
+    assert!(matches!(resp, Response::Attach(a) if a.negotiated_version == n1));
+    let (resp, fds) = raw_call(&raw, &Request::PollNotifier, n1, 2);
+    assert!(
+        matches!(
+            resp,
+            Response::Error {
+                code: BrokerErrorCode::ProtocolError,
+                ..
+            }
+        ),
+        "{resp:?}"
+    );
+    assert!(fds.is_empty());
+
+    // An `N` connection gets one pipe; a second request is refused, the first stays live.
+    let standby = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    let pipe = standby
+        .poll_notifier()
+        .unwrap()
+        .expect("N peer gets a pipe");
+    assert!(matches!(
+        standby.poll_notifier(),
+        Err(BrokerError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        notified_within(&pipe, 50),
+        None,
+        "first pipe must not hit EOF"
+    );
+
+    standby.detach().unwrap();
+    drop(raw);
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
 #[test]
 fn full_two_phase_live_warden_upgrade_enforces_standby_and_demoted_invariants() {
     let dir = TempDir::new("upgrade");

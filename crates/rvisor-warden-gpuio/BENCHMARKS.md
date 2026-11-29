@@ -266,8 +266,8 @@ The three signals alternate inside each round.
 
 - **Command:** `cargo run --release -p rvisor-warden-gpuio --example wake_bench` (defaults
   2,000 wakeups per signal per round, 3 rounds), run as 2 back-to-back invocations.
-- **Commit measured:** `b40ade2` (branch `gpu-poll-wakeup`).
-- **Machine:** x86-64, 16C/32T, Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2`,
+- **Commit measured:** `b40ade2` (branch `gpu-poll-wakeup`). The review fixes after it (epoll batch size, `/dev/nvidia-uvm`, notifier errors, a child guard in `wake_bench`) do not touch the measured path; not re-run.
+- **Machine:** AMD Ryzen 9 9950X3D (x86-64, 16C/32T), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2`,
   nested virtualisation; host shared with other agents' builds and tests (load average 12-17).
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
 

@@ -1451,6 +1451,10 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     Err(BrokerError::Protocol(format!(
                         "PollNotifier needs protocol version {POLL_NOTIFIER_MIN_VERSION}"
                     )))
+                } else if notifier.is_some() {
+                    Err(BrokerError::InvalidArgument(
+                        "PollNotifier already taken on this connection".into(),
+                    ))
                 } else {
                     let _read_gate = shared
                         .control_gate
@@ -1466,9 +1470,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                             Some(WardenRole::Standby) => {}
                             Some(WardenRole::Demoted) | None => return Err(BrokerError::NotActive),
                         }
-                        if let Some(old) = notifier.replace(write) {
-                            shared.poll.clear_notifier(&old);
-                        }
+                        notifier = Some(write);
                         Ok(read)
                     })
                 };
