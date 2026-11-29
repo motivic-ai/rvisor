@@ -139,6 +139,7 @@ pub struct MatrixSummary {
     pub subtests_failed: usize,
     pub subtests_skipped: usize,
     pub subtests_crashed: usize,
+    pub subtests_not_run: usize,
 }
 
 impl MatrixSummary {
@@ -161,6 +162,7 @@ impl MatrixSummary {
             s.subtests_failed += r.failed;
             s.subtests_skipped += r.skipped;
             s.subtests_crashed += r.crashed;
+            s.subtests_not_run += r.not_run;
         }
         s
     }
@@ -214,6 +216,10 @@ impl MatrixSummary {
         m.insert(
             "subtests_crashed".into(),
             JsonValue::Int(self.subtests_crashed as i64),
+        );
+        m.insert(
+            "subtests_not_run".into(),
+            JsonValue::Int(self.subtests_not_run as i64),
         );
         JsonValue::Object(m)
     }
@@ -344,11 +350,11 @@ impl PassMatrix {
         let s = &self.summary;
         md.push_str("## Summary\n\n");
         md.push_str(
-            "| Metric | Total | Passed | Failed | Skipped | Crashed | Timed Out | Error |\n",
+            "| Metric | Total | Passed | Failed | Skipped | Crashed | Timed Out | Error | Not Run |\n",
         );
-        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         md.push_str(&format!(
-            "| Binaries | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| Binaries | {} | {} | {} | {} | {} | {} | {} | - |\n",
             s.binaries_total,
             s.binaries_passed,
             s.binaries_failed,
@@ -358,12 +364,13 @@ impl PassMatrix {
             s.binaries_error
         ));
         md.push_str(&format!(
-            "| Subtests | {} | {} | {} | {} | {} | - | - |\n\n",
+            "| Subtests | {} | {} | {} | {} | {} | - | - | {} |\n\n",
             s.subtests_total,
             s.subtests_passed,
             s.subtests_failed,
             s.subtests_skipped,
-            s.subtests_crashed
+            s.subtests_crashed,
+            s.subtests_not_run
         ));
 
         // Tier breakdown table if tier metadata is present.
@@ -420,9 +427,9 @@ impl PassMatrix {
 
         md.push_str("## Per-Binary Results\n\n");
         md.push_str(
-            "| Binary | Tier | Status | Pass | Fail | Skip | Crash | Duration (ms) | Notes |\n",
+            "| Binary | Tier | Status | Pass | Fail | Skip | Crash | Not Run | Duration (ms) | Notes |\n",
         );
-        md.push_str("|---|---|---|---:|---:|---:|---:|---:|---|\n");
+        md.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---|\n");
         for r in &self.results {
             let tier_s = r.tier.map_or("-", Tier::as_str);
             let note = r
@@ -432,7 +439,7 @@ impl PassMatrix {
                 .replace('|', "\\|")
                 .replace('\n', " ");
             md.push_str(&format!(
-                "| `{}` | `{}` | `{}` | {} | {} | {} | {} | {} | {} |\n",
+                "| `{}` | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
                 r.name,
                 tier_s,
                 r.status.as_str(),
@@ -440,6 +447,7 @@ impl PassMatrix {
                 r.failed,
                 r.skipped,
                 r.crashed,
+                r.not_run,
                 r.duration_ms,
                 note
             ));
@@ -513,6 +521,7 @@ impl MatrixDiff {
                             SubtestStatus::Failed
                                 | SubtestStatus::Crashed
                                 | SubtestStatus::TimedOut
+                                | SubtestStatus::NotRun
                         )
                     {
                         diff.subtest_regressions.push((
@@ -523,7 +532,10 @@ impl MatrixDiff {
                         ));
                     } else if matches!(
                         old,
-                        SubtestStatus::Failed | SubtestStatus::Crashed | SubtestStatus::TimedOut
+                        SubtestStatus::Failed
+                            | SubtestStatus::Crashed
+                            | SubtestStatus::TimedOut
+                            | SubtestStatus::NotRun
                     ) && st.status == SubtestStatus::Passed
                     {
                         diff.subtest_fixes.push((
@@ -795,11 +807,12 @@ impl ComparisonMatrix {
                     let sub_pct = pct(s.subtests_passed, s.subtests_total);
                     let extra = format_runner_details(&m.host);
                     out.push_str(&format!(
-                        "  {name:<7} binaries={}/{} ({bin_pct}) | subtests={}/{} ({sub_pct}) | wall={:.2}s{}\n",
+                        "  {name:<7} binaries={}/{} ({bin_pct}) | subtests={}/{} ({sub_pct}), not_run={} | wall={:.2}s{}\n",
                         s.binaries_passed,
                         s.binaries_total,
                         s.subtests_passed,
                         s.subtests_total,
+                        s.subtests_not_run,
                         m.wall_elapsed_ms as f64 / 1000.0,
                         if extra.is_empty() {
                             String::new()
@@ -810,6 +823,19 @@ impl ComparisonMatrix {
                 }
                 RunnerColumn::Unavailable { reason } => {
                     out.push_str(&format!("  {name:<7} (empty: {reason})\n"));
+                }
+            }
+        }
+        if let Some(native) = self.native.matrix() {
+            let base = passed_cases(native);
+            for (name, col) in [("runsc", &self.runsc), ("rvisor", &self.rvisor)] {
+                if let Some(m) = col.matrix() {
+                    let also = passed_cases(m).intersection(&base).count();
+                    out.push_str(&format!(
+                        "  {name:<7} passes {also}/{} ({}) of the subtests that pass natively\n",
+                        base.len(),
+                        pct(also, base.len())
+                    ));
                 }
             }
         }
@@ -981,6 +1007,25 @@ impl ComparisonMatrix {
             )),
         ));
         md.push_str(&format!(
+            "| Subtests not run | {} | {} | {} |\n",
+            cell(&self.native, &|m| m.summary.subtests_not_run.to_string()),
+            cell(&self.runsc, &|m| m.summary.subtests_not_run.to_string()),
+            cell(&self.rvisor, &|m| m.summary.subtests_not_run.to_string()),
+        ));
+        if let Some(native) = self.native.matrix() {
+            let base = passed_cases(native);
+            let also = |m: &PassMatrix| {
+                let n = passed_cases(m).intersection(&base).count();
+                format!("{n} / {} ({})", base.len(), pct(n, base.len()))
+            };
+            md.push_str(&format!(
+                "| Of the subtests passing natively | {} | {} | {} |\n",
+                also(native),
+                cell(&self.runsc, &also),
+                cell(&self.rvisor, &also),
+            ));
+        }
+        md.push_str(&format!(
             "| Wall time | {} | {} | {} |\n\n",
             cell(&self.native, &|m| format!(
                 "{:.2}s",
@@ -1071,6 +1116,18 @@ impl ComparisonMatrix {
 
         md
     }
+}
+
+fn passed_cases(m: &PassMatrix) -> BTreeSet<(&str, &str)> {
+    m.results
+        .iter()
+        .flat_map(|r| {
+            r.subtests
+                .iter()
+                .filter(|s| s.status == SubtestStatus::Passed)
+                .map(|s| (r.name.as_str(), s.full_name.as_str()))
+        })
+        .collect()
 }
 
 fn format_runner_details(host: &HostMetadata) -> String {
