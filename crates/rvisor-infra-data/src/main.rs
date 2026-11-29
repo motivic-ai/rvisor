@@ -87,13 +87,16 @@ fn usage() -> &'static str {
      ReadIndex round unless FLAG_STALE_OK, and a follower answers writes and non-stale reads with\n\
      NotLeader carrying the leader's client address (empty while no leader is known).\n\n\
      Shutdown: SIGTERM or SIGINT drains and exits 0. New requests are refused with Draining (not\n\
-     applied; retry on another member), requests already running are answered, a Raft member\n\
-     then stops its Raft node (a leader's group elects a successor after its election timeout),\n\
-     each connection gets a stream-0 Draining frame and is closed, and the WAL is flushed and\n\
-     synced in every durability mode. If connections are still open after --shutdown-timeout-ms\n\
-     the WAL is flushed anyway and the exit status is 1; one second later, or on a second\n\
-     signal, the process exits 1 at once without the final flush. A supervisor's grace before\n\
-     SIGKILL must exceed --shutdown-timeout-ms plus that second for the flush to be certain.\n"
+     applied; retry on another member) and requests already running are answered. A Raft member\n\
+     stops its Raft node once none of its connections is executing a request (the group elects\n\
+     a successor after its election timeout). Each connection gets a stream-0 Draining frame and\n\
+     is closed, and the WAL is synced. If connections are still open after --shutdown-timeout-ms,\n\
+     connections still in the listen backlog get the Draining frame, the listener is closed, the\n\
+     WAL is synced anyway and the exit status is 1; one second later, or on a second signal, the\n\
+     process exits 1 at once without the final sync. Buffered mode writes each record to the WAL\n\
+     file before acknowledging it, so no process exit loses an acknowledged write; only a host\n\
+     crash before writeback does, which the final sync of a clean stop rules out. A supervisor's\n\
+     grace before SIGKILL must exceed --shutdown-timeout-ms plus one second for that sync.\n"
 }
 
 fn parse_raft_peer(spec: &str) -> Result<RaftPeer, String> {
@@ -495,7 +498,7 @@ fn run() -> Result<(), String> {
     if let Some(raft_log) = &raft_log {
         raft_log.shutdown();
     }
-    let flushed = log.close();
+    let flushed = log.flush();
     served.map_err(|e| format!("shutdown was not clean: {e}"))?;
     flushed.map_err(|e| format!("failed to flush the WAL at shutdown: {e}"))
 }

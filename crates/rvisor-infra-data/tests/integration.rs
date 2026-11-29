@@ -3885,10 +3885,9 @@ fn zero_copy_inline_ring_wal_recovery_and_compaction() {
 }
 
 /// `Draining` means the server is going away: a lock deleted under a waiting acquire answers
-/// `Cancelled` instead, and a buffered WAL refuses appends after its final flush rather than
-/// acknowledging a record nobody will flush.
+/// `Cancelled` instead.
 #[test]
-fn draining_is_only_shutdown_and_close_seals_the_buffered_wal() {
+fn a_lock_closed_under_a_waiting_acquire_is_cancelled_not_draining() {
     use rvisor_infra_data::lock::LockObject;
     use std::sync::atomic::AtomicBool;
 
@@ -3927,20 +3926,4 @@ fn draining_is_only_shutdown_and_close_seals_the_buffered_wal() {
     };
     assert_eq!(wait_on_closed(false), StatusCode::Cancelled);
     assert_eq!(wait_on_closed(true), StatusCode::Draining);
-
-    let tmp = TempDirGuard::new("wal-close");
-    {
-        let log = LocalWalDataLog::open(tmp.path(), DurabilityMode::WalBuffered).unwrap();
-        log.append(b"kept").unwrap();
-        log.close().unwrap();
-        assert!(matches!(log.append(b"late"), Err(DataError::Draining(_))));
-    }
-    let reopened = LocalWalDataLog::open(tmp.path(), DurabilityMode::WalBuffered).unwrap();
-    let payloads: Vec<Vec<u8>> = reopened
-        .replay_from(1)
-        .unwrap()
-        .into_iter()
-        .map(|e| e.payload)
-        .collect();
-    assert_eq!(payloads, vec![b"kept".to_vec()]);
 }

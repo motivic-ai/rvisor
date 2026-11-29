@@ -225,9 +225,10 @@ impl DataServer {
         self
     }
 
-    /// Run `hook` during shutdown once new requests are refused, every connection has left its
-    /// request loop and the reaper has stopped: the point at which a Raft member can stop
-    /// without cutting off a proposal.
+    /// Run `hook` during shutdown once new requests are refused, no connection is dispatching a
+    /// request and the reaper has stopped: the point at which a Raft member can stop without
+    /// cutting off a proposal. A connection blocked writing to a client that does not read, or
+    /// idle in a read, does not hold it.
     pub fn on_writes_stopped(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
         self.on_writes_stopped = Some(Box::new(hook));
         self
@@ -352,13 +353,6 @@ struct ConnSlotGuard {
 }
 
 impl ConnSlotGuard {
-    fn enter(active: &Arc<AtomicUsize>) -> Self {
-        active.fetch_add(1, Ordering::AcqRel);
-        Self {
-            active: Arc::clone(active),
-        }
-    }
-
     fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
         let mut cur = active.load(Ordering::Acquire);
         loop {
@@ -383,6 +377,25 @@ impl Drop for ConnSlotGuard {
     }
 }
 
+/// Raised while a connection dispatches a request, when a Raft stop waits on it. The connection
+/// raises it and then reads `shutdown`; the stopper sets `shutdown` and then reads every flag;
+/// all four are SeqCst, so either the stopper sees the flag and waits, or the request sees
+/// `shutdown` and is refused before it can propose.
+struct InDispatch<'a>(&'a AtomicBool);
+
+impl<'a> InDispatch<'a> {
+    fn raise(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for InDispatch<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 fn run_accept_loop(
     listener: Listener,
     service: Arc<DataService>,
@@ -394,20 +407,22 @@ fn run_accept_loop(
 ) -> Result<(), DataError> {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     let active_conns = Arc::new(AtomicUsize::new(0));
-    // Connections still in their request loop, where they may propose.
-    let executing = Arc::new(AtomicUsize::new(0));
-    // Connections accepted before the drain began; the drain ends when the last one is done.
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    // Connections accepted before the drain began, with their `InDispatch` flag when a Raft stop
+    // will wait on them; the drain ends when the last one is done.
+    let mut workers: Vec<(JoinHandle<()>, Option<Arc<AtomicBool>>)> = Vec::new();
     let mut draining: Option<Option<Instant>> = None;
     let mut scratch = BinWriter::with_capacity(64);
     let res = loop {
-        workers.retain(|h| !h.is_finished());
+        workers.retain(|(h, _)| !h.is_finished());
         match draining {
             None if stop.load(Ordering::Relaxed) => {
                 let deadline = shutdown_timeout.and_then(|t| Instant::now().checked_add(t));
                 service.signal_shutdown();
                 if let Some(hook) = on_writes_stopped.take() {
-                    while (executing.load(Ordering::Acquire) != 0 || !reaper.is_finished())
+                    let dispatching = |w: &(JoinHandle<()>, Option<Arc<AtomicBool>>)| {
+                        w.1.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+                    };
+                    while (workers.iter().any(dispatching) || !reaper.is_finished())
                         && deadline.is_none_or(|d| Instant::now() < d)
                     {
                         thread::sleep(Duration::from_millis(1));
@@ -417,6 +432,10 @@ fn run_accept_loop(
                 draining = Some(deadline);
             }
             Some(Some(deadline)) if Instant::now() >= deadline => {
+                // Whatever is still in the backlog gets its notice; the listener closes on return.
+                while let Ok(mut stream) = listener.accept() {
+                    let _ = write_shutdown_notice(&mut stream, &mut scratch);
+                }
                 break Err(DataError::Timeout(format!(
                     "{} connection(s) still open at the shutdown deadline",
                     workers.len()
@@ -438,16 +457,18 @@ fn run_accept_loop(
                     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                     let svc = Arc::clone(&service);
                     let stop_conn = Arc::clone(&stop);
-                    let executing = (!late).then(|| ConnSlotGuard::enter(&executing));
+                    let flag = (!late && on_writes_stopped.is_some())
+                        .then(|| Arc::new(AtomicBool::new(false)));
+                    let conn_flag = flag.clone();
                     if let Ok(h) = thread::Builder::new()
                         .name("rvisor-data-conn".into())
                         .spawn(move || {
                             let _slot = slot;
-                            handle_connection(conn_id, stream, svc, stop_conn, executing);
+                            handle_connection(conn_id, stream, svc, stop_conn, conn_flag);
                         })
                         && !late
                     {
-                        workers.push(h);
+                        workers.push((h, flag));
                     }
                 }
             }
@@ -652,7 +673,7 @@ fn handle_connection(
     stream: ConnStream,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
-    executing: Option<ConnSlotGuard>,
+    in_dispatch: Option<Arc<AtomicBool>>,
 ) {
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
@@ -857,14 +878,20 @@ fn handle_connection(
             }
         }
 
-        let (result, recycled_buf) = service.dispatch_frame_for_conn(
-            conn_id,
-            hdr.opcode,
-            hdr.flags,
-            hdr.stream_id,
-            req_payload,
-            &mut resp_writer,
-        );
+        let raised = in_dispatch.as_deref().map(InDispatch::raise);
+        let (result, recycled_buf) = if raised.is_some() && service.is_shutdown() {
+            (Err(draining()), req_payload)
+        } else {
+            service.dispatch_frame_for_conn(
+                conn_id,
+                hdr.opcode,
+                hdr.flags,
+                hdr.stream_id,
+                req_payload,
+                &mut resp_writer,
+            )
+        };
+        drop(raised);
         req_payload = if recycled_buf.capacity() > MAX_RETAINED_REQ_BUF_CAP {
             Vec::with_capacity(64 * 1024)
         } else {
@@ -917,7 +944,6 @@ fn handle_connection(
         }
     }
 
-    drop(executing);
     if stop.load(Ordering::Relaxed) {
         refuse_until_quiet(&mut reader, &mut writer, &mut err_writer);
     }

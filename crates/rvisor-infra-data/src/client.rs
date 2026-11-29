@@ -191,6 +191,7 @@ impl DataClient {
 
     /// Receive the next response frame from the server (paired with [`Self::send_pipelined`]).
     pub fn recv_raw(&mut self) -> Result<(FrameHeader, Vec<u8>), DataError> {
+        self.check_drained()?;
         let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
             return Err(DataError::Io("server closed connection".into()));
         };
@@ -202,8 +203,9 @@ impl DataClient {
         Ok((hdr, self.resp_buf.clone()))
     }
 
-    /// A stream-0 `Draining` frame is the server's shutdown notice: the request it answers did
-    /// not run, and what follows on the connection is stale, so the connection is closed.
+    /// A stream-0 `Draining` frame is the server's shutdown notice: no request still unanswered
+    /// on this connection ran, and what follows is stale, so the connection is closed and every
+    /// later send or receive on it answers `Draining` at once.
     fn take_shutdown_notice(&mut self, status: StatusCode, stream_id: u64) -> bool {
         let notice = status == StatusCode::Draining && stream_id == 0;
         if notice {
@@ -216,7 +218,7 @@ impl DataClient {
     fn check_drained(&self) -> Result<(), DataError> {
         if self.drained {
             return Err(DataError::Draining(
-                "not sent: the server closed this connection for shutdown".into(),
+                "the server closed this connection for shutdown; nothing more ran on it".into(),
             ));
         }
         Ok(())
@@ -443,6 +445,7 @@ impl DataClient {
         items: &[B],
         durable: bool,
     ) -> Result<u64, DataError> {
+        self.check_drained()?;
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
         self.req_buf.write_u32(items.len() as u32);
@@ -458,11 +461,13 @@ impl DataClient {
 
     /// Receive a pipelined `RingAppend` response.
     pub fn recv_ring_append(&mut self) -> Result<RingAppendResp, DataError> {
+        self.check_drained()?;
         let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
             return Err(DataError::Io("server closed connection".into()));
         };
         let hdr = raw.validate(true)?;
         if hdr.status != StatusCode::Ok {
+            self.take_shutdown_notice(hdr.status, hdr.stream_id);
             return Err(decode_error_payload(hdr.status, &self.resp_buf));
         }
         let mut r = BinReader::new(&self.resp_buf);
@@ -581,6 +586,7 @@ impl DataClient {
         items: &[B],
         durable: bool,
     ) -> Result<u64, DataError> {
+        self.check_drained()?;
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
         self.req_buf.write_u32(items.len() as u32);
@@ -595,11 +601,13 @@ impl DataClient {
     }
 
     pub fn recv_queue_put(&mut self) -> Result<QueuePutResp, DataError> {
+        self.check_drained()?;
         let Some(raw) = read_raw_frame(&mut self.reader, &mut self.resp_buf)? else {
             return Err(DataError::Io("server closed connection".into()));
         };
         let hdr = raw.validate(true)?;
         if hdr.status != StatusCode::Ok {
+            self.take_shutdown_notice(hdr.status, hdr.stream_id);
             return Err(decode_error_payload(hdr.status, &self.resp_buf));
         }
         let mut r = BinReader::new(&self.resp_buf);

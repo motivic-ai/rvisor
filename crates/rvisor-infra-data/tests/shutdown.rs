@@ -631,8 +631,13 @@ fn sigint_stops_cleanly_too() {
 }
 
 /// A client that asks for far more than it reads leaves its connection thread blocked in
-/// `write`, which no drain can finish.
-fn stuck_client(addr: &str, cli: &mut Client) -> DataClient {
+/// `write`, which no drain can finish. It connects to the member `target` picks once the value
+/// it asks for is written.
+fn stuck_client(
+    addrs: &[String],
+    cli: &mut Client,
+    target: impl FnOnce(&mut Client) -> usize,
+) -> (DataClient, usize) {
     let dict = cli.must("dict", |c| {
         c.create_or_open(&named(ObjectKind::Dict, "big"))
     });
@@ -640,7 +645,8 @@ fn stuck_client(addr: &str, cli: &mut Client) -> DataClient {
     cli.must("put", |c| {
         c.dict_put(dict.object_id, &[(b"k", &value)], false)
     });
-    let mut stuck = DataClient::connect_str(addr).expect("connect stuck client");
+    let idx = target(cli);
+    let mut stuck = DataClient::connect_str(&addrs[idx]).expect("connect stuck client");
     let mut req = Vec::new();
     req.extend_from_slice(&dict.object_id.to_le_bytes());
     req.extend_from_slice(&1u32.to_le_bytes());
@@ -654,7 +660,7 @@ fn stuck_client(addr: &str, cli: &mut Client) -> DataClient {
     stuck.flush().expect("send DictGets");
     // Let the server fill both socket buffers.
     thread::sleep(Duration::from_millis(300));
-    stuck
+    (stuck, idx)
 }
 
 /// The deadline: a stuck client cannot hold the process, and what was acknowledged before the
@@ -670,7 +676,7 @@ fn sigterm_deadline_bounds_the_exit_and_still_flushes() {
     for _ in 0..100 {
         cli.must("add", |c| c.counter_add(ctr.object_id, 1, true));
     }
-    let _stuck = stuck_client(&addrs[0], &mut cli);
+    let _stuck = stuck_client(&addrs, &mut cli, |_| 0);
 
     let sent = Instant::now();
     proc.signal("-TERM");
@@ -704,7 +710,7 @@ fn second_sigterm_exits_at_once() {
     let mut node = Single::new("twice", "memory");
     let (mut proc, addrs) = node.start(&["--shutdown-timeout-ms", "60000"]);
     let mut cli = Client::new(&addrs, 0);
-    let _stuck = stuck_client(&addrs[0], &mut cli);
+    let _stuck = stuck_client(&addrs, &mut cli, |_| 0);
 
     proc.signal("-TERM");
     assert!(
@@ -965,6 +971,82 @@ fn raft_rolling_restart_under_load_loses_nothing() {
         admin.read("read ephemeral", |c| c.counter_get(ephemeral, false)),
         7
     );
+}
+
+/// The reviewer's case: a client connected to the leader that never reads keeps the leader's
+/// drain open until `--shutdown-timeout-ms`, but not its Raft node, so the writers fail over
+/// to a new leader long before the deadline and the stopping leader leaves none of them with
+/// an unknown outcome. A trial counts only if the client really stuck (the leader then exits 1
+/// at the deadline); on this host it sometimes does not, so up to four clusters are tried.
+#[test]
+fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
+    const DEADLINE: Duration = Duration::from_millis(3_000);
+    for attempt in 1..=4 {
+        let mut cluster = Cluster::start(&format!("stuck-{attempt}"));
+        let addrs = cluster.addrs();
+        let mut admin = Client::new(&addrs, 0);
+        let ctr = admin
+            .must("counter", |c| {
+                c.create_or_open(&named(ObjectKind::Counter, "hits"))
+            })
+            .object_id;
+        let ring = admin
+            .must("ring", |c| {
+                c.create_or_open(&named(ObjectKind::Ring, "events"))
+            })
+            .object_id;
+        let load = Load::start(&addrs, admin.target, ctr, ring);
+        load.wait_acked(50, "load before SIGTERM");
+        let (stuck, leader) = stuck_client(&addrs, &mut admin, |c| find_leader(c, ctr));
+
+        let m = &mut cluster.members[leader];
+        let sent = Instant::now();
+        m.proc.signal("-TERM");
+        let status = m
+            .proc
+            .wait_exit(DEADLINE + Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("no exit: {}", m.proc.stderr()));
+        let exit = sent.elapsed();
+        load.wait_acked(load.acked() + WRITERS as u64, "writes after the exit");
+        let tallies = load.finish();
+        drop(stuck);
+        let v = audit(&mut admin, ctr, ring, &tallies);
+
+        let mut acks: Vec<&Ack> = tallies.iter().flat_map(|t| &t.acks).collect();
+        acks.sort_by_key(|a| a.at);
+        let failover = acks
+            .iter()
+            .find(|a| a.at >= sent && a.node != leader)
+            .map(|a| a.at - sent)
+            .expect("a write acknowledged by another member");
+        let unknown: Vec<&String> = tallies
+            .iter()
+            .flat_map(|t| &t.unknown)
+            .filter(|u| u.node == leader && u.at >= sent)
+            .map(|u| &u.err)
+            .collect();
+        let held = status.code() == Some(1) && exit >= DEADLINE;
+        eprintln!(
+            "stuck: attempt={attempt} held={held} exit_ms={:.1} code={:?} failover_ms={:.1} \
+             unknown_on_stopped_leader={} lost={} duplicated={}",
+            ms(exit),
+            status.code(),
+            ms(failover),
+            unknown.len(),
+            v.lost,
+            v.duplicated
+        );
+        assert_eq!((v.lost, v.duplicated), (0, 0), "{}", cluster.stderr());
+        assert!(unknown.is_empty(), "{unknown:?}");
+        if held {
+            assert!(
+                failover < DEADLINE - Duration::from_millis(1_000),
+                "failover took {failover:?}: the stuck client held the Raft stop"
+            );
+            return;
+        }
+    }
+    panic!("the client never stuck in four clusters");
 }
 
 // --- benchmark: leader SIGTERM against leader SIGKILL ---

@@ -143,12 +143,6 @@ pub trait DataLog: Send + Sync {
     /// Flush and sync any pending WAL writes.
     fn flush(&self) -> Result<(), DataError>;
 
-    /// The final [`Self::flush`] before the process exits: appends that have not been
-    /// acknowledged by then are refused with `Draining` instead of acknowledged and lost.
-    fn close(&self) -> Result<(), DataError> {
-        self.flush()
-    }
-
     /// Returns `true` when this log replicates entries across a consensus group (e.g. Raft),
     /// instructing [`crate::DataService`] to inline spilled blob payloads in log entries so
     /// replicas with independent local blob stores stay self-contained.
@@ -302,9 +296,6 @@ struct WalState {
     disk_write_offset: u64,
     buffered_file: Option<File>,
     buffered_poisoned: Option<String>,
-    /// Set by [`DataLog::close`]: a buffered record written after the final flush would be
-    /// acknowledged and lost.
-    closed: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -734,7 +725,6 @@ impl LocalWalDataLog {
                 disk_write_offset: 0,
                 buffered_file: None,
                 buffered_poisoned: None,
-                closed: false,
             }),
             group_commit: None,
         }
@@ -888,7 +878,6 @@ impl LocalWalDataLog {
                 disk_write_offset,
                 buffered_file,
                 buffered_poisoned: None,
-                closed: false,
             }),
             group_commit,
         })
@@ -970,9 +959,6 @@ fn write_buffered_record_parts(
         return Err(DataError::Io(format!(
             "WAL buffered writer poisoned: {err}"
         )));
-    }
-    if state.closed {
-        return Err(DataError::Draining("WAL closed for shutdown".into()));
     }
     if let Some(ref mut f) = state.buffered_file {
         let hdr = encode_record_header_parts(kind, index, term, prefix, payload);
@@ -1451,19 +1437,8 @@ impl DataLog for LocalWalDataLog {
     }
 
     fn flush(&self) -> Result<(), DataError> {
-        self.flush_and_close(false)
-    }
-
-    fn close(&self) -> Result<(), DataError> {
-        self.flush_and_close(true)
-    }
-}
-
-impl LocalWalDataLog {
-    fn flush_and_close(&self, close: bool) -> Result<(), DataError> {
         let sync_seq = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.closed |= close;
             if let Some(ref err) = guard.buffered_poisoned {
                 return Err(DataError::Io(format!(
                     "WAL buffered writer poisoned: {err}"
