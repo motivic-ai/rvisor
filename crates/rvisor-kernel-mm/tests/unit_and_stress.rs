@@ -1028,6 +1028,28 @@ fn copy_out_upgrades_unshared_write_protected_pages_before_writing_in_place() {
     assert_eq!(mm.installed_prot(parent, data).unwrap(), Some(Prot::READ));
     assert_eq!(mm.read_guest_u64(parent, data).unwrap(), 0x55);
 
+    // A MAP_SHARED executable page another space maps write-protected: a kernel write
+    // from a space that has not installed it maps it writable first.
+    let shared = page(5);
+    mm.mmap_anonymous(
+        &thread,
+        parent,
+        shared,
+        PAGE_U64,
+        rwx,
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.write_guest_u64(parent, shared, 0x66).unwrap();
+    let child = mm.fork_cow(&thread, parent).unwrap();
+    mm.write_protect_address_space(parent).unwrap();
+    assert_eq!(mm.installed_prot(parent, shared).unwrap(), Some(rx));
+    assert_eq!(mm.installed_prot(child, shared).unwrap(), None);
+    mm.write_guest_u64(child, shared, 0x77).unwrap();
+    assert_eq!(mm.installed_prot(child, shared).unwrap(), Some(rwx));
+    assert_eq!(mm.read_guest_u64(parent, shared).unwrap(), 0x77);
+    mm.destroy_address_space(&thread, child).unwrap();
+
     mm.destroy_address_space(&thread, parent).unwrap();
     drop(mm);
     assert_eq!(pool.live_frames(), 0);

@@ -2495,13 +2495,7 @@ impl<P: Platform> MmManager<P> {
                         let needs_cow = run.flags.is_private()
                             && ((run.file_content.is_valid() && !run.is_cow_private)
                                 || self.pool.is_shared(target_slice));
-                        // An unshared executable page the platform maps without write (an
-                        // ended fork or a snapshot write-protected it) may be shown to the
-                        // guest from a platform-private copy: fault so `protect` restores it.
-                        if !needs_cow
-                            && run.vma_prot.exec()
-                            && run.installed_prot.is_some_and(|p| !p.write())
-                        {
+                        if !needs_cow && stale_exec_view(&run) {
                             if scan_va == cur_va {
                                 need_fault = Some(align_down(scan_va, self.layout.page_size));
                             }
@@ -3133,10 +3127,10 @@ impl<P: Platform> MmManager<P> {
                         copied: copied_so_far + local_written,
                     });
                 }
-                let write_protected = !run.installed_prot.is_some_and(|p| p.write());
-                if write_protected
-                    && ((run.file_content.is_valid() && run.flags.is_shared())
-                        || (run.installed_prot.is_some() && run.vma_prot.exec()))
+                if (run.file_content.is_valid()
+                    && run.flags.is_shared()
+                    && !run.installed_prot.is_some_and(|p| p.write()))
+                    || stale_exec_view(&run)
                 {
                     break;
                 }
@@ -3887,6 +3881,20 @@ impl<P: Platform> Drop for MmManager<P> {
         }
         let _ = self.pool.release_range(self.trampoline_slice);
     }
+}
+
+/// An executable page that a platform may show some guest from its own copy (x86-64
+/// systrap patches syscall sites in pages it maps `R|X`): installed here without write
+/// (an ended fork or a snapshot write-protected it), or `MAP_SHARED` and not installed
+/// here (another space may map it). A kernel write takes the fault path first so the
+/// platform's `protect` or writable `map` drops such copies.
+#[inline]
+fn stale_exec_view(run: &ActiveRun) -> bool {
+    run.vma_prot.exec()
+        && match run.installed_prot {
+            Some(p) => !p.write(),
+            None => run.flags.is_shared(),
+        }
 }
 
 #[inline]
