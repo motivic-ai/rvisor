@@ -2206,6 +2206,12 @@ fn kvm_x86_64_multi_space_isolation_recycling_and_concurrent_destroy_stress() {
 
     // Mapping a fresh backing triggers reclamation of the unmapped, released slot.
     let backing2 = host.alloc_backing(PAGE).expect("alloc backing2");
+    // `mov rax, 0x1337; syscall`
+    write_bytes(
+        backing2.base,
+        0,
+        &[0x48, 0xc7, 0xc0, 0x37, 0x13, 0x00, 0x00, 0x0f, 0x05],
+    );
     let s_after = kvm.new_address_space().expect("space after release");
     kvm.map(
         s_after,
@@ -2223,8 +2229,61 @@ fn kvm_x86_64_multi_space_isolation_recycling_and_concurrent_destroy_stress() {
         1,
         "released & unmapped backing slot must be reclaimed"
     );
-    kvm.destroy_address_space(s_after).expect("destroy s_after");
+
+    // Regression: calling `map()` with a destroyed/invalid `SpaceId` on a still-mapped
+    // backing must NOT double-decrement `mapped_pages` or prematurely reclaim the live slot.
+    for _ in 0..2 {
+        assert_eq!(
+            kvm.map(
+                s_spin,
+                GuestRange::new(code_va, PAGE_SIZE),
+                MapSource::Extents(ExtentRun {
+                    region: backing2.id,
+                    offset: 0,
+                    len: PAGE_SIZE,
+                }),
+                Prot::READ.union(Prot::EXEC),
+            ),
+            Err(PlatformError::InvalidArgument)
+        );
+    }
     host.release_region(backing2.id).expect("release backing2");
+    let backing3 = host.alloc_backing(PAGE).expect("alloc backing3");
+    let s_other = kvm.new_address_space().expect("space other");
+    kvm.map(
+        s_other,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: backing3.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map backing3");
+    assert_eq!(
+        kvm.backing_memslot_count(),
+        2,
+        "backing2 is still live in s_after and must not be reclaimed after failed invalid-space map"
+    );
+    let v_check = kvm
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(810),
+            cpu_features: Default::default(),
+        })
+        .expect("v_check");
+    let mut regs = X86_64::init_user_regs(code_va, code_va);
+    assert_eq!(
+        kvm.run(v_check, s_after, &mut regs)
+            .expect("run live backing2 in s_after"),
+        Exit::Syscall
+    );
+    assert_eq!(regs.rax, 0x1337);
+
+    kvm.destroy_vcpu(v_check).expect("destroy v_check");
+    kvm.destroy_address_space(s_after).expect("destroy s_after");
+    kvm.destroy_address_space(s_other).expect("destroy s_other");
+    host.release_region(backing3.id).expect("release backing3");
 }
 
 #[test]

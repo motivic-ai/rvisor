@@ -3499,9 +3499,15 @@ impl Platform for KvmPlatform {
 
                 (res, installed, shootdown_gen, slot_acc.counts)
             } else {
-                let mut counts = HashMap::new();
-                counts.insert(new_slot_id, total_pages);
-                (Err(PlatformError::InvalidArgument), 0u64, None, counts)
+                // `uninstalled = total_pages.saturating_sub(0)` below releases the
+                // `total_pages` pinned by `ensure_backing_and_pin`; return an empty
+                // map here so `mapped_pages` is never decremented twice.
+                (
+                    Err(PlatformError::InvalidArgument),
+                    0u64,
+                    None,
+                    HashMap::new(),
+                )
             }
         };
 
