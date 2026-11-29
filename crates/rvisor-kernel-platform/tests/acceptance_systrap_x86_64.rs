@@ -937,31 +937,37 @@ fn systrap_x86_64_clean_stub_reap_on_destroy_and_drop() {
             .is_some_and(|ppid| ppid == std::process::id())
     }
 
-    // 1. Explicit destroy_address_space kills the stub and its keeper reaps it promptly.
+    /// `/proc/<pid>/stat` state of `pid`, if it still exists.
+    fn proc_state(pid: i32) -> Option<char> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.trim_start().chars().next()
+    }
+
+    // 1. destroy_address_space kills the stub at once; the next space creation reaps it.
     let plat = SeccompTrapPlatform::new().expect("create plat 1");
     let space1 = plat.new_address_space().expect("space 1");
     let pid1 = plat.stub_pid(space1).expect("pid 1");
     assert!(std::path::Path::new(&format!("/proc/{pid1}")).exists());
     plat.destroy_address_space(space1).expect("destroy space 1");
     let start = std::time::Instant::now();
-    while is_our_child(pid1) {
+    while !matches!(proc_state(pid1), None | Some('Z' | 'X')) {
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
-            "stub pid {pid1} still unreaped 2 s after destroy"
+            "stub pid {pid1} still alive 2 s after destroy"
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert_pid_fully_reaped(pid1);
 
     // 2. Drop without calling destroy_address_space reaps synchronously.
     let space2 = plat.new_address_space().expect("space 2");
+    assert_pid_fully_reaped(pid1);
     let pid2 = plat.stub_pid(space2).expect("pid 2");
     assert!(std::path::Path::new(&format!("/proc/{pid2}")).exists());
     drop(plat);
     assert_pid_fully_reaped(pid2);
 
-    // 3. A storm of create + destroy (spare stubs in play) leaves a bounded number of
-    //    unreaped stubs at any time, and none once the platform is dropped.
+    // 3. A storm of create + destroy leaves a bounded number of unreaped stubs at any
+    //    time, and none once the platform is dropped.
     let plat = SeccompTrapPlatform::new().expect("create plat 3");
     let mut pids = Vec::new();
     for _ in 0..64 {
@@ -969,7 +975,7 @@ fn systrap_x86_64_clean_stub_reap_on_destroy_and_drop() {
         pids.push(plat.stub_pid(space).expect("storm pid"));
         plat.destroy_address_space(space).expect("storm destroy");
         let unreaped = pids.iter().filter(|&&p| is_our_child(p)).count();
-        assert!(unreaped <= 17, "{unreaped} destroyed stubs still unreaped");
+        assert!(unreaped <= 9, "{unreaped} destroyed stubs still unreaped");
     }
     let held = plat.new_address_space().expect("space after storm");
     pids.push(plat.stub_pid(held).expect("pid after storm"));
@@ -979,12 +985,12 @@ fn systrap_x86_64_clean_stub_reap_on_destroy_and_drop() {
     }
 }
 
-/// A stub handed out from the keeper's spare is as fresh as one forked on demand: no
-/// mapping outside `stub_reserved`, only fds 3 and 4, Thread 0 under the MM-thread filter
-/// and the slot-0 vCPU thread under both filters, and nothing left of a guest that ran
-/// in the space destroyed just before.
+/// A stub created right after another space's guest ran and was destroyed (its killed stub
+/// not yet reaped) is fresh: no mapping outside `stub_reserved`, only fds 3 and 4, Thread 0
+/// under the MM-thread filter and the slot-0 vCPU thread, whose id and filter were taken
+/// without `/proc`, under both filters.
 #[test]
-fn systrap_x86_64_spare_stub_is_fresh() {
+fn systrap_x86_64_new_stub_is_fresh_after_a_destroyed_one() {
     let registry = Arc::new(BackingRegistry::new());
     let host = LinuxHost::with_registry(Arc::clone(&registry));
     let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");

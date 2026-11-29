@@ -55,15 +55,13 @@
 //!   at that point only sealed stub code has ever written its RW memory: Thread 0's `clone`
 //!   result in `mm_ret` is the thread id, and the slot's `STATE_STUB_READY` (published only
 //!   after its `prctl(PR_SET_SECCOMP)` succeeded) proves the vCPU filter. This holds for every
-//!   stub: a new space, a spare (below), and restore, which all start from `spawn`.
-//! - Each platform has a stub keeper thread, started on demand. `destroy_address_space`
-//!   unmaps the whole guest range on Thread 0 (so no frame stays mapped once it returns),
-//!   sends `SIGKILL`, and leaves `wait4` to the keeper; it reaps synchronously instead when a
-//!   concurrent call still holds the stub, a step fails, or [`MAX_DEAD_STUBS`] are already
-//!   waiting. Once a platform has asked for a second address space (a guest forks), the
-//!   keeper holds one spare stub that no space has ever owned, so the next
-//!   `new_address_space` takes it instead of forking; a spare unused for [`KEEPER_IDLE`] is
-//!   reaped. Platform drop reaps every stub the keeper holds.
+//!   stub, including restored spaces: every stub starts from `spawn`.
+//! - `destroy_address_space` unmaps the whole guest range on Thread 0 (so no frame stays
+//!   mapped once it returns) and sends `SIGKILL`, but does not wait for the stub to die:
+//!   every later `new_address_space` / `destroy_address_space` reaps, without blocking, the
+//!   killed stubs that have exited. It reaps synchronously instead when a concurrent call
+//!   still holds the stub, a step fails, or more than [`MAX_DYING_STUBS`] would be left
+//!   unreaped. Platform drop reaps them all.
 //! - `run` leases a vCPU thread (preferring the one holding this vCPU's FP state, which
 //!   is lock-free) and holds only that thread while guest code runs. MM RPCs take a
 //!   separate lock and go to Thread 0, so they never wait on a running vCPU; Linux
@@ -4226,158 +4224,38 @@ impl Drop for StubProcess {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stub keeper: a background thread per platform, started on demand, that takes stub
-// creation and reaping off the path of a guest `fork` and `exit`
-// ---------------------------------------------------------------------------
+/// Destroyed stubs left for a later sweep beyond which `destroy_address_space` reaps itself.
+const MAX_DYING_STUBS: usize = 8;
 
-/// How long the keeper holds an unused spare stub before it reaps it and exits.
-const KEEPER_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
-/// Destroyed stubs waiting for the keeper beyond which `destroy_address_space` reaps itself.
-const MAX_DEAD_STUBS: usize = 16;
-
+/// Stubs already killed by `destroy_address_space` (guest memory unmapped, `SIGKILL` sent)
+/// and not yet reaped. Swept without blocking on every space creation and destruction.
 #[derive(Default)]
-struct KeeperState {
-    /// Destroyed stubs: guest memory already unmapped and `SIGKILL` sent, not yet reaped.
-    dead: Vec<StubProcess>,
-    /// A booted stub in which no guest code has ever run.
-    spare: Option<StubProcess>,
-    /// A spare is on order and not yet delivered.
-    filling: bool,
-    running: bool,
-    shutdown: bool,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
+struct DyingStubs(Mutex<Vec<StubProcess>>);
 
-struct StubKeeper {
-    config: SeccompTrapConfig,
-    state: Mutex<KeeperState>,
-    cv: Condvar,
-}
-
-impl StubKeeper {
-    fn lock(&self) -> std::sync::MutexGuard<'_, KeeperState> {
-        self.state
+impl DyingStubs {
+    /// Add `killed` (if any), reap every stub that has exited, and return the ones the
+    /// caller must drop (reaping them) outside the lock: those exited, plus the oldest
+    /// if more than [`MAX_DYING_STUBS`] remain.
+    fn sweep(&self, killed: Option<StubProcess>) -> Vec<StubProcess> {
+        let mut dying = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Make sure a keeper thread will look at `st`. Returns false if none could be started.
-    fn wake(self: &Arc<Self>, st: &mut KeeperState) -> bool {
-        if !st.running {
-            if st.shutdown {
-                return false;
-            }
-            // A previous keeper cleared `running` on its way out; it no longer takes the lock.
-            if let Some(old) = st.thread.take() {
-                let _ = old.join();
-            }
-            let keeper = Arc::clone(self);
-            match std::thread::Builder::new()
-                .name("systrap-keeper".into())
-                .spawn(move || keeper.run())
-            {
-                Ok(handle) => st.thread = Some(handle),
-                Err(_) => return false,
-            }
-            st.running = true;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        dying.extend(killed);
+        let mut done: Vec<StubProcess> = dying.extract_if(.., |s| s.poll_stub_exited()).collect();
+        if dying.len() > MAX_DYING_STUBS {
+            done.push(dying.remove(0));
         }
-        self.cv.notify_all();
-        true
+        done
     }
 
-    /// Take the spare stub, waiting for one that is on order, and order the next.
-    fn take_spare(self: &Arc<Self>) -> Option<StubProcess> {
-        let mut st = self.lock();
-        loop {
-            if let Some(stub) = st.spare.take() {
-                st.filling = self.wake(&mut st);
-                return Some(stub);
-            }
-            if !st.filling {
-                return None;
-            }
-            st = self
-                .cv
-                .wait(st)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    fn order_spare(self: &Arc<Self>) {
-        let mut st = self.lock();
-        if st.spare.is_none() && !st.filling {
-            st.filling = self.wake(&mut st);
-        }
-    }
-
-    /// Reap `stub` in the background (synchronously if no keeper thread can run or
-    /// [`MAX_DEAD_STUBS`] are already waiting).
-    fn bury(self: &Arc<Self>, stub: StubProcess) {
-        let mut st = self.lock();
-        st.dead.push(stub);
-        let unburied = if st.dead.len() > MAX_DEAD_STUBS || !self.wake(&mut st) {
-            st.dead.pop()
-        } else {
-            None
-        };
-        drop(st);
-        drop(unburied);
-    }
-
-    fn run(&self) {
-        let mut st = self.lock();
-        while !st.shutdown {
-            // Collect the stubs that are already gone, so a run of spawns cannot starve reaping.
-            let gone: Vec<StubProcess> = st.dead.extract_if(.., |s| s.poll_stub_exited()).collect();
-            if !gone.is_empty() {
-                drop(st);
-                drop(gone);
-                st = self.lock();
-            } else if st.filling {
-                drop(st);
-                let made = StubProcess::spawn(self.config);
-                st = self.lock();
-                st.filling = false;
-                st.spare = made.ok();
-                self.cv.notify_all();
-            } else if let Some(stub) = st.dead.pop() {
-                drop(st);
-                drop(stub);
-                st = self.lock();
-            } else {
-                let (guard, timeout) = self
-                    .cv
-                    .wait_timeout(st, KEEPER_IDLE)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st = guard;
-                if timeout.timed_out() && !st.filling && st.dead.is_empty() {
-                    break;
-                }
-            }
-        }
-        let spare = st.spare.take();
-        st.running = false;
-        drop(st);
-        drop(spare);
-    }
-
-    /// Stop the keeper thread and reap every stub it still holds.
-    fn shutdown(&self) {
-        let thread = {
-            let mut st = self.lock();
-            st.shutdown = true;
-            self.cv.notify_all();
-            st.thread.take()
-        };
-        if let Some(thread) = thread {
-            let _ = thread.join();
-        }
-        let (dead, spare) = {
-            let mut st = self.lock();
-            (std::mem::take(&mut st.dead), st.spare.take())
-        };
-        drop((dead, spare));
+    fn take_all(&self) -> Vec<StubProcess> {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 
@@ -4480,7 +4358,7 @@ pub struct SeccompTrapPlatform {
     next_vcpu_id: AtomicU32,
     spaces: RwLock<HashMap<SpaceId, Arc<StubProcess>>>,
     vcpus: RwLock<HashMap<VcpuId, Arc<VcpuState>>>,
-    keeper: Arc<StubKeeper>,
+    dying: DyingStubs,
 }
 
 impl SeccompTrapPlatform {
@@ -4527,11 +4405,7 @@ impl SeccompTrapPlatform {
             next_vcpu_id: AtomicU32::new(1),
             spaces: RwLock::new(HashMap::new()),
             vcpus: RwLock::new(HashMap::new()),
-            keeper: Arc::new(StubKeeper {
-                config,
-                state: Mutex::default(),
-                cv: Condvar::new(),
-            }),
+            dying: DyingStubs::default(),
         })
     }
 
@@ -4637,7 +4511,7 @@ impl Drop for SeccompTrapPlatform {
         for stub in remaining {
             stub.terminate_and_reap();
         }
-        self.keeper.shutdown();
+        drop(self.dying.take_all());
     }
 }
 
@@ -4660,18 +4534,8 @@ impl Platform for SeccompTrapPlatform {
 
     fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
         let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
-        let stub = match self.keeper.take_spare() {
-            Some(stub) => stub,
-            None => {
-                let stub = StubProcess::spawn(self.config)?;
-                // A platform asked for a second address space forks: keep a spare from now on.
-                if id.0 > 1 {
-                    self.keeper.order_spare();
-                }
-                stub
-            }
-        };
-        let stub = Arc::new(stub);
+        drop(self.dying.sweep(None));
+        let stub = Arc::new(StubProcess::spawn(self.config)?);
         let mut spaces = self
             .spaces
             .write()
@@ -4709,10 +4573,10 @@ impl Platform for SeccompTrapPlatform {
         }
 
         // The caller may reuse the guest's frames as soon as this returns, so the stub must
-        // have lost them by then. Its death is then waited for in the background, unless a
-        // concurrent `run` still holds the stub and needs to see it dead.
+        // have lost them by then. It is reaped by a later sweep, unless a concurrent call
+        // still holds the stub and needs to see it dead.
         match Arc::try_unwrap(stub) {
-            Ok(stub) if stub.revoke_guest_memory_and_kill() => self.keeper.bury(stub),
+            Ok(stub) if stub.revoke_guest_memory_and_kill() => drop(self.dying.sweep(Some(stub))),
             Ok(stub) => drop(stub),
             Err(stub) => stub.terminate_and_reap(),
         }
