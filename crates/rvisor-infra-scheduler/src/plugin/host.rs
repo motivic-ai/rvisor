@@ -2784,8 +2784,8 @@ mod tests {
         ] {
             for &sample_k in &[0u32, 16] {
                 for &seed in &[0u64, 0xCAFE_BABE_1234_5678] {
-                    // Test homogeneous OnDemand & homogeneous Spot batches for exact bit-parity
-                    // (mixed batches split into two Wasm buckets so OnDemand never sees spot workers).
+                    // One tier per bucket (OnDemand, Spot, Batch) for exact bit-parity; mixed
+                    // requests split into two Wasm buckets so OnDemand never sees spot workers.
                     for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
                         let reqs: Vec<BatchPlacementRequest> = requests
                             .iter()
