@@ -434,6 +434,37 @@ fn cli_maintenance_hold_snapshot_fork_lifetime_and_limits() {
         "120\n"
     );
 
+    // `load` (Issue #212 guest-reported numeric load score in /run/rvisor/load)
+    let load_set = fx.run_cli(&["load", "set", "42", "--json"]);
+    assert!(
+        load_set.status.success(),
+        "stderr: {}",
+        stderr_str(&load_set)
+    );
+    assert!(stdout_str(&load_set).contains("\"load_score\": 42"));
+    assert!(stdout_str(&load_set).contains("\"updated\": true"));
+    assert_eq!(
+        fs::read_to_string(fx.guest_dir.join("load")).unwrap(),
+        "42\n"
+    );
+
+    let load_get = fx.run_cli(&["load", "get"]);
+    assert!(load_get.status.success());
+    assert_eq!(stdout_str(&load_get).trim(), "42");
+
+    let load_short = fx.run_cli(&["load", "7"]);
+    assert!(load_short.status.success());
+    assert_eq!(stdout_str(&load_short).trim(), "7");
+    assert_eq!(
+        rvisor_guest::GuestInterface::from_paths(&fx.guest_dir, &fx.cgroup_dir)
+            .read_load_score()
+            .unwrap(),
+        7
+    );
+
+    let load_bad = fx.run_cli(&["load", "set", "not-a-number"]);
+    assert_eq!(load_bad.status.code(), Some(2));
+
     // `limits` (also works when RVISOR_GUEST_DIR points to a non-existent path!)
     let limits = Command::new(bin_path())
         .env("RVISOR_GUEST_DIR", fx.root.join("no-guest-dir"))

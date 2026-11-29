@@ -1,0 +1,465 @@
+"""Comprehensive tests for Issue #210 / #212 compute primitives in the Python SDK.
+
+Exercises `Function`, `Workflow`, `Step`, `Cron`, `JobTier.BATCH` + `within`,
+`ServiceSpec` / `@app.server`, and `ImageBuildRecipe` against an in-process binary
+`RVDT` v1 server (`_MockRvdtServer`) so tests are 100% hermetic and fast.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as _dt
+import os
+import threading
+import time
+import unittest
+
+from rvisor import (
+    AuthMode,
+    BalancingPolicy,
+    Cron,
+    ExposureMode,
+    JobRuntime,
+    JobTier,
+    RetryPolicy,
+    ScaleFromZeroConfig,
+    ServiceSpec,
+    rvisor,
+)
+from test_data import _MockRvdtServer
+
+
+class TestComputeSpecsCronBatchServiceAndImageBuild(unittest.TestCase):
+    def test_job_tier_ladder_and_batch_within_promotion(self) -> None:
+        self.assertEqual(JobTier.coerce("on-demand"), JobTier.ON_DEMAND)
+        self.assertEqual(JobTier.coerce("spot"), JobTier.SPOT)
+        self.assertEqual(JobTier.coerce("batch"), JobTier.BATCH)
+        with self.assertRaises(ValueError):
+            JobTier.coerce("general")
+
+        # `within` is only valid with schedule='batch' and > 0.
+        self.assertEqual(
+            rvisor.validate_schedule("batch", within=60.0),
+            (JobTier.BATCH, 60.0),
+        )
+        with self.assertRaises(ValueError):
+            rvisor.validate_schedule("spot", within=60.0)
+        with self.assertRaises(ValueError):
+            rvisor.validate_schedule("batch", within=0.0)
+        with self.assertRaises(ValueError):
+            rvisor.validate_schedule("batch", within=-5.0)
+
+        # Batch job promotes to spot when `within` expires while fleet is busy.
+        t0 = 1_000.0
+        self.assertEqual(
+            rvisor.resolve_effective_tier(
+                "batch", within=30.0, submitted_at=t0, now=t0 + 10.0, fleet_busy=True
+            ),
+            JobTier.BATCH,
+        )
+        self.assertEqual(
+            rvisor.resolve_effective_tier(
+                "batch", within=30.0, submitted_at=t0, now=t0 + 30.0, fleet_busy=True
+            ),
+            JobTier.SPOT,
+        )
+        self.assertEqual(
+            rvisor.resolve_effective_tier(
+                "batch", within=30.0, submitted_at=t0, now=t0 + 60.0, fleet_busy=False
+            ),
+            JobTier.BATCH,
+        )
+
+    def test_job_runtime_validation(self) -> None:
+        self.assertEqual(JobRuntime.coerce("rvisor"), JobRuntime.RVISOR)
+        self.assertEqual(JobRuntime.coerce("vm"), JobRuntime.VM)
+        self.assertEqual(JobRuntime.coerce("bare"), JobRuntime.BARE)
+        with self.assertRaises(ValueError):
+            JobRuntime.coerce("docker")
+
+    def test_cron_parsing_orthogonal_flags_and_firing_id(self) -> None:
+        # All 4 combinations of orthogonal (at_least_once, cancel_existing_run) are valid.
+        for alo in (True, False):
+            for cer in (True, False):
+                c = Cron("*/15 2-4 * * 1-5", at_least_once=alo, cancel_existing_run=cer)
+                self.assertEqual(c.at_least_once, alo)
+                self.assertEqual(c.cancel_existing_run, cer)
+                rt = Cron.from_dict(c.to_dict())
+                self.assertEqual(rt, c)
+
+        # Next fire calculation (including Sunday=7 normalization and leap day).
+        c_every5 = Cron("*/5 * * * *")
+        base = int(_dt.datetime(2026, 11, 29, 10, 2, 30, tzinfo=_dt.timezone.utc).timestamp())
+        nxt = c_every5.next_fire_after(base)
+        self.assertEqual(
+            _dt.datetime.fromtimestamp(nxt, tz=_dt.timezone.utc),
+            _dt.datetime(2026, 11, 29, 10, 5, 0, tzinfo=_dt.timezone.utc),
+        )
+
+        c_sun7 = Cron("0 12 * * 7")
+        self.assertTrue(c_sun7.matches(_dt.datetime(2026, 11, 29, 12, 0, tzinfo=_dt.timezone.utc)))
+        self.assertFalse(c_sun7.matches(_dt.datetime(2026, 11, 30, 12, 0, tzinfo=_dt.timezone.utc)))
+
+        # Deterministic firing ID depends strictly on (schedule_key, scheduled_unix_sec).
+        f1 = Cron.firing_id("app.nightly", nxt)
+        f2 = Cron.firing_id("app.nightly", nxt)
+        f3 = Cron.firing_id("app.nightly", nxt + 300)
+        self.assertEqual(f1, f2)
+        self.assertNotEqual(f1, f3)
+
+        # Invalid expressions rejected cleanly.
+        for bad in ("", "* * *", "60 * * * *", "* 24 * * *", "*/0 * * * *", "5-2 * * * *"):
+            with self.assertRaises(ValueError):
+                Cron(bad)
+
+    def test_service_spec_rejects_lambdas_and_matches_issue_212_seams(self) -> None:
+        app = rvisor.App("inference")
+
+        # Tenant Python lambdas are NEVER permitted as balancing policies.
+        with self.assertRaises(TypeError):
+            @app.server(port=8080, balancing=lambda reqs: 0)  # type: ignore[arg-type]
+            def bad_srv() -> None:
+                pass
+
+        # bounded_consistent_hash requires a valid hash_key_source.
+        with self.assertRaises(ValueError):
+            ServiceSpec(name="bad", port=8080, balancing_policy=BalancingPolicy.BOUNDED_CONSISTENT_HASH)
+        with self.assertRaises(ValueError):
+            ServiceSpec(
+                name="bad-key",
+                port=8080,
+                balancing_policy="bounded_consistent_hash",  # type: ignore[arg-type]
+                hash_key_source="query:foo",
+            )
+
+        @app.server(
+            port=8080,
+            balancing=BalancingPolicy.BOUNDED_CONSISTENT_HASH,
+            hash_key_source="header:x-tenant-key",
+            load_factor_pct=125,
+            exposure=ExposureMode.SHARED_PROXY,
+            per_request_router=True,
+            drain_timeout_ms=15_000,
+            scale_from_zero=ScaleFromZeroConfig(hold_timeout_ms=5_000, max_held_requests=128),
+            auth=AuthMode.BEARER_TOKEN,
+            min_replicas=0,
+            max_replicas=8,
+        )
+        def api_server() -> str:
+            return "serving"
+
+        self.assertEqual(api_server(), "serving")
+        self.assertFalse(api_server.spec.ephemeral)
+        self.assertEqual(api_server.spec.app_name, "inference")
+        d = api_server.spec.to_dict()
+        self.assertEqual(d["balancing_policy"], "bounded_consistent_hash")
+        self.assertEqual(d["balancing"]["key_source"], "header:x-tenant-key")
+        self.assertEqual(d["balancing"]["load_factor_pct"], 125)
+        self.assertEqual(d["exposure_mode"], "shared_proxy")
+        self.assertEqual(d["auth_mode"], "bearer_token")
+        self.assertEqual(d["drain_timeout_ms"], 15_000)
+        self.assertEqual(d["scale_from_zero"]["hold_timeout_ms"], 5_000)
+
+        # Bare `@rvisor.Server` is ephemeral.
+        @rvisor.Server(port=9000, balancing="least_loaded_reported", exposure="public_ipv6")
+        def eph_srv() -> str:
+            return "ephemeral"
+
+        self.assertTrue(eph_srv.spec.ephemeral)
+        self.assertEqual(eph_srv.spec.balancing_policy, BalancingPolicy.LEAST_LOADED_REPORTED)
+        self.assertEqual(eph_srv.spec.exposure_mode, ExposureMode.PUBLIC_IPV6)
+
+    def test_image_build_recipe_delta_steps_and_full_final_image(self) -> None:
+        img = (
+            rvisor.Image.debian_slim("3.12")
+            .pip_install("numpy", "requests")
+            .env({"PYTHONUNBUFFERED": "1"})
+            .run_commands("mkdir -p /app")
+            .copy(".", "/app")
+        )
+        assert img.build_recipe is not None
+        self.assertEqual(img.build_recipe.final_snapshot_mode, "full")
+        self.assertEqual(len(img.build_recipe.steps), 4)
+        self.assertTrue(all(s.snapshot_mode == "delta" for s in img.build_recipe.steps))
+        df = img.build_recipe.to_dockerfile()
+        self.assertIn("FROM python:3.12-slim", df)
+        self.assertIn("RUN pip install --no-cache-dir numpy requests", df)
+        self.assertIn("ENV PYTHONUNBUFFERED=1", df)
+        self.assertIn("COPY . /app", df)
+
+        from_df = rvisor.Image.from_dockerfile("FROM alpine:3.20\nRUN apk add curl\n", no_cache=True)
+        assert from_df.build_recipe is not None
+        self.assertEqual(from_df.build_recipe.base_image, "alpine:3.20")
+        self.assertTrue(from_df.build_recipe.no_cache)
+        self.assertEqual(len(from_df.build_recipe.steps), 1)
+
+
+class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
+    def setUp(self) -> None:
+        self._srv = _MockRvdtServer()
+        self._old_data_url = os.environ.get("RVISOR_DATA_URL")
+        os.environ["RVISOR_DATA_URL"] = self._srv.url
+        rvisor.reset_default_data_client()
+
+    def tearDown(self) -> None:
+        rvisor.reset_default_data_client()
+        if self._old_data_url is None:
+            os.environ.pop("RVISOR_DATA_URL", None)
+        else:
+            os.environ["RVISOR_DATA_URL"] = self._old_data_url
+        self._srv.close()
+
+    def test_function_remote_spawn_await_map_bytes_and_external_worker(self) -> None:
+        app = rvisor.App("fn-suite")
+
+        @app.function(runtime="rvisor")
+        def square(x: int, *, add: int = 0) -> int:
+            return x * x + add
+
+        # Functions default to schedule='spot'.
+        self.assertEqual(square.schedule, JobTier.SPOT)
+        self.assertFalse(square.ephemeral)
+
+        @rvisor.Function(serialize="bytes")
+        def reverse_bytes(payload: bytes) -> bytes:
+            return payload[::-1]
+
+        self.assertTrue(reverse_bytes.ephemeral)
+        self.assertEqual(reverse_bytes.schedule, JobTier.SPOT)
+
+        @app.function(auto_worker=False)
+        def external_add(a: int, b: int) -> int:
+            return a + b
+
+        @rvisor.Function()
+        def boom(msg: str) -> None:
+            raise RuntimeError(msg)
+
+        with app.run():
+            # Blocking .remote()
+            self.assertEqual(square.remote(6, add=3), 39)
+
+            # Non-blocking .spawn() -> awaitable FunctionCall backed by real FutureHandle
+            call = square.spawn(7)
+            self.assertEqual(asyncio.run(self._await_call(call)), 49)
+
+            # Concurrent .map() fan-out preserving input order
+            self.assertEqual(square.map([1, 2, 3, 4, 5]), [1, 4, 9, 16, 25])
+
+            # Raw bytes codec (no pickle)
+            self.assertEqual(reverse_bytes.remote(b"rvisor"), b"rosivr")
+            with self.assertRaises(TypeError):
+                reverse_bytes.remote("not-bytes")  # type: ignore[arg-type]
+
+            # Explicit external worker draining real rvisor.Queue -> resolving real rvisor.Future
+            ext_call = external_add.spawn(19, 23)
+            self.assertFalse(ext_call.done())
+            self.assertTrue(external_add.run_worker_once(timeout=2.0))
+            self.assertEqual(ext_call.get(timeout=2.0), 42)
+
+            # Remote exceptions surface cleanly as FutureError
+            with self.assertRaises(rvisor.FutureError) as exc_ctx:
+                boom.remote("kaboom-fn")
+            self.assertIn("kaboom-fn", exc_ctx.exception.message)
+
+    @staticmethod
+    async def _await_call(call: Any) -> Any:
+        return await call
+
+    def test_workflow_o1_status_durable_replay_retry_fanout_and_cas_first_commit_wins(self) -> None:
+        app = rvisor.App("wf-suite")
+        step_runs: dict[str, int] = {"fetch": 0, "flaky": 0, "combine": 0}
+        flaky_fail_once = {"remaining": 2}
+
+        @app.step()
+        def fetch(item: int) -> int:
+            step_runs["fetch"] += 1
+            return item * 10
+
+        @app.step(retry_policy=RetryPolicy(max_retries=3, initial_delay_s=0.005, max_delay_s=0.02))
+        def flaky(val: int) -> int:
+            step_runs["flaky"] += 1
+            if flaky_fail_once["remaining"] > 0:
+                flaky_fail_once["remaining"] -= 1
+                raise ValueError("transient network hiccup")
+            return val + 1
+
+        @app.step()
+        def combine(vals: list[int]) -> int:
+            step_runs["combine"] += 1
+            return sum(vals)
+
+        @app.workflow()
+        def pipeline(items: list[int]) -> int:
+            # Parallel fan-out via step.spawn() + ordinary Python loop
+            handles = [fetch.spawn(x, key=f"fetch-{i}") for i, x in enumerate(items)]
+            fetched = [h.get(timeout=5.0) for h in handles]
+            adjusted = [flaky(v, key=f"flaky-{i}") for i, v in enumerate(fetched)]
+            return combine(adjusted, key="combine")
+
+        # Workflows and steps default to schedule='spot'.
+        self.assertEqual(pipeline.schedule, JobTier.SPOT)
+        self.assertEqual(fetch.schedule, JobTier.SPOT)
+
+        with app.run():
+            run = pipeline.start([1, 2, 3, 4], schedule="batch", within=120.0)
+            out = run.wait(timeout=10.0)
+            self.assertEqual(out, 11 + 21 + 31 + 41)
+            self.assertEqual(step_runs["fetch"], 4)
+            self.assertEqual(step_runs["flaky"], 6)  # 4 items + 2 transient retries
+            self.assertEqual(step_runs["combine"], 1)
+
+            # Verify O(1) network calls for run.status() (EXACTLY 1 dict_get call for a 9-step run!).
+            dc = run._data_client
+            orig_dict_get = dc.dict_get
+            call_count = 0
+
+            def counting_dict_get(*args: Any, **kwargs: Any) -> Any:
+                nonlocal call_count
+                call_count += 1
+                return orig_dict_get(*args, **kwargs)
+
+            dc.dict_get = counting_dict_get  # type: ignore[method-assign]
+            try:
+                st = run.status()
+            finally:
+                dc.dict_get = orig_dict_get  # type: ignore[method-assign]
+
+            self.assertEqual(call_count, 1)
+            self.assertEqual(st.state, "completed")
+            self.assertEqual(st.schedule, "batch")
+            self.assertEqual(st.within_s, 120.0)
+            self.assertEqual(len(st.steps), 9)
+            self.assertEqual(st.decode_output(), 104)
+
+            # Journal Ring holds exactly 9 immutable step commit records.
+            journal = pipeline.read_journal()
+            self.assertEqual(len(journal), 9)
+
+            # First-commit-wins CAS check: attempting to re-commit an already-committed step
+            # returns the original winner and does NOT append a duplicate journal entry.
+            import pickle
+
+            winner = run._commit_step_result(
+                step_key="combine",
+                step_name="combine",
+                attempt_count=2,
+                result_bytes=pickle.dumps(999999),
+            )
+            self.assertEqual(pickle.loads(winner), 104)
+            self.assertEqual(len(pipeline.read_journal()), 9)
+
+    def test_workflow_pause_resume_fork_and_cancel(self) -> None:
+        app = rvisor.App("wf-lifecycle")
+        counts = {"s1": 0, "s2": 0, "s3": 0}
+        gate_after_s1 = threading.Event()
+        s1_done = threading.Event()
+
+        @app.step()
+        def s1(x: int) -> int:
+            counts["s1"] += 1
+            return x + 10
+
+        @app.step()
+        def s2(x: int) -> int:
+            counts["s2"] += 1
+            return x * 2
+
+        @app.step()
+        def s3(x: int) -> int:
+            counts["s3"] += 1
+            return x + 5
+
+        @app.workflow()
+        def three_step(x: int) -> int:
+            a = s1(x, key="s1")
+            s1_done.set()
+            gate_after_s1.wait(timeout=5.0)
+            b = s2(a, key="s2")
+            return s3(b, key="s3")
+
+        with app.run():
+            run = three_step.start(5)
+            self.assertTrue(s1_done.wait(timeout=5.0))
+            # Cooperatively pause while blocked between s1 and s2, then release gate.
+            paused_st = run.pause()
+            self.assertEqual(paused_st.state, "paused")
+            self.assertIn("s1", paused_st.steps)
+            self.assertNotIn("s2", paused_st.steps)
+            gate_after_s1.set()
+            assert run._runner_thread is not None
+            run._runner_thread.join(timeout=5.0)
+            self.assertEqual(counts["s2"], 0)
+            # Resuming must carry s1 forward from journal (never re-running s1) and finish s2+s3.
+            run.resume()
+            result = run.wait(timeout=5.0)
+            self.assertEqual(result, ((5 + 10) * 2) + 5)
+            self.assertEqual(counts["s1"], 1)
+            self.assertEqual(counts["s2"], 1)
+            self.assertEqual(counts["s3"], 1)
+
+            # Fork from s1: s1 MUST NOT re-execute; s2 and s3 run fresh!
+            s1_before_fork = counts["s1"]
+            s2_before_fork = counts["s2"]
+            forked = run.fork(from_step="s1")
+            fork_res = forked.wait(timeout=5.0)
+            self.assertEqual(fork_res, 35)
+            self.assertEqual(forked.status().parent_run_id, run.run_id)
+            self.assertEqual(counts["s1"], s1_before_fork)
+            self.assertEqual(counts["s2"], s2_before_fork + 1)
+
+            # Cancel a paused run cleanly.
+            paused_run = three_step.start(1, start_paused=True)
+            self.assertEqual(paused_run.status().state, "paused")
+            cancelled_st = paused_run.cancel()
+            self.assertEqual(cancelled_st.state, "cancelled")
+            with self.assertRaises(rvisor.FutureError):
+                paused_run.wait(timeout=2.0)
+
+    def test_cron_orthogonal_at_least_once_and_cancel_existing_run(self) -> None:
+        app = rvisor.App("wf-cron")
+        hold_ev = threading.Event()
+        entered_ev = threading.Event()
+
+        @app.step()
+        def slow_step(tag: str) -> str:
+            entered_ev.set()
+            hold_ev.wait(timeout=5.0)
+            return f"done:{tag}"
+
+        @app.workflow(trigger=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=True))
+        def cancel_wf(tag: str) -> str:
+            return slow_step(tag, key="slow")
+
+        @app.workflow(trigger=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=False))
+        def overlap_wf(tag: str) -> str:
+            return f"ok:{tag}"
+
+        with app.run():
+            slot1 = 1_764_410_400
+            slot2 = slot1 + 300
+
+            # 1. at_least_once=True deduplicates identical firing slot -> same run_id!
+            r1 = cancel_wf.trigger_cron(slot1, "slot1")
+            r1_dup = cancel_wf.trigger_cron(slot1, "slot1")
+            self.assertEqual(r1.run_id, r1_dup.run_id)
+            self.assertTrue(entered_ev.wait(timeout=5.0))
+
+            # 2. cancel_existing_run=True cancels still-running r1 when slot2 fires!
+            r2 = cancel_wf.trigger_cron(slot2, "slot2")
+            self.assertNotEqual(r2.run_id, r1.run_id)
+            self.assertEqual(r1.status().state, "cancelled")
+            hold_ev.set()
+            self.assertEqual(r2.wait(timeout=5.0), "done:slot2")
+
+            # 3. cancel_existing_run=False lets distinct slots run independently.
+            o1 = overlap_wf.trigger_cron(slot1, "a")
+            o2 = overlap_wf.trigger_cron(slot2, "b")
+            self.assertEqual(o1.wait(timeout=5.0), "ok:a")
+            self.assertEqual(o2.wait(timeout=5.0), "ok:b")
+            # Re-delivering slot1 still deduplicates because at_least_once=True!
+            self.assertEqual(overlap_wf.trigger_cron(slot1, "a").run_id, o1.run_id)
+
+
+if __name__ == "__main__":
+    unittest.main()

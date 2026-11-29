@@ -87,6 +87,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "snapshot" => cmd_snapshot(&guest, &sub_args, global.json),
         "fork" => cmd_fork(&guest, &sub_args, global.json),
         "lifetime" => cmd_lifetime(&guest, &sub_args, global.json),
+        "load" => cmd_load(&guest, &sub_args, global.json),
         "limits" => cmd_limits(&guest, &sub_args, global.json),
         other => Err(CliError::Usage(format!("unknown subcommand `{other}`"))),
     }
@@ -652,6 +653,51 @@ fn cmd_lifetime(guest: &GuestInterface, args: &[String], json: bool) -> Result<(
     }
 }
 
+fn cmd_load(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), CliError> {
+    let mut positional = Vec::new();
+    let mut after_dd = false;
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            return Err(CliError::Usage(format!("unknown `load` option `{arg}`")));
+        }
+        positional.push(arg.as_str());
+    }
+
+    match positional.as_slice() {
+        [] | ["get"] => {
+            let score = guest.read_load_score()?;
+            if json {
+                let obj = JsonValue::Object(vec![("load_score".into(), JsonValue::Number(score))]);
+                println!("{}", obj.to_pretty_string());
+            } else {
+                println!("{score}");
+            }
+            Ok(())
+        }
+        [raw] | ["set", raw] => {
+            let score = parse_u64_flag("load score", raw)?;
+            guest.set_load_score(score)?;
+            if json {
+                let obj = JsonValue::Object(vec![
+                    ("load_score".into(), JsonValue::Number(score)),
+                    ("updated".into(), JsonValue::Bool(true)),
+                ]);
+                println!("{}", obj.to_pretty_string());
+            } else {
+                println!("{score}");
+            }
+            Ok(())
+        }
+        _ => Err(CliError::Usage(
+            "`load` expects `[get | [set] <u64-score>]`".into(),
+        )),
+    }
+}
+
 fn cmd_limits(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), CliError> {
     reject_extra_args("limits", args)?;
     let limits = guest.read_cgroup_limits()?;
@@ -735,6 +781,7 @@ Subcommands:
   snapshot [--mode <mode>] [--option k=v] Trigger a snapshot transaction
   fork [--option k=v]                     Trigger a fork transaction
   lifetime [value]                        Read or update the sandbox lifetime attribute
+  load [get | [set] <score>]              Read or report the replica numeric load score (/run/rvisor/load)
   limits                                  Read cgroup v2 resource limits and usage";
 
 fn print_usage() {

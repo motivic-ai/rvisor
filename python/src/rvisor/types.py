@@ -14,10 +14,11 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 
 
 class JobTier(str, Enum):
-    """Scheduling tier for a sandbox job."""
+    """Scheduling tier for a job (`on-demand`, `spot`, `batch`; Issue #210)."""
 
     ON_DEMAND = "on-demand"
     SPOT = "spot"
+    BATCH = "batch"
 
     @classmethod
     def coerce(cls, value: str | JobTier) -> JobTier:
@@ -27,7 +28,29 @@ class JobTier(str, Enum):
         for member in cls:
             if member.value == normalized:
                 return member
-        raise ValueError(f"invalid JobTier {value!r} (expected 'on-demand' or 'spot')")
+        raise ValueError(
+            f"invalid JobTier {value!r} (expected 'on-demand', 'spot', or 'batch')"
+        )
+
+
+class JobRuntime(str, Enum):
+    """Isolation runtime for a job (`rvisor`, `vm`, `bare`; Issue #210)."""
+
+    RVISOR = "rvisor"
+    VM = "vm"
+    BARE = "bare"
+
+    @classmethod
+    def coerce(cls, value: str | JobRuntime) -> JobRuntime:
+        if isinstance(value, cls):
+            return value
+        normalized = value.strip().lower()
+        for member in cls:
+            if member.value == normalized:
+                return member
+        raise ValueError(
+            f"invalid JobRuntime {value!r} (expected 'rvisor', 'vm', or 'bare')"
+        )
 
 
 class PreemptionOutcome(str, Enum):
