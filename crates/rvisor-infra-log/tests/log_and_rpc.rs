@@ -1572,7 +1572,7 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
         ));
     }
 
-    // 5. WAL Exit record for wrong shard AND ExitReason::Moved rejected.
+    // 5. WAL Exit record for wrong shard AND a stop (`Moved`) for a placement that is not current.
     for (label, exit_rec) in [
         (
             "wrong-shard",
@@ -1588,12 +1588,12 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
             },
         ),
         (
-            "moved",
+            "moved-stale-placement",
             ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id: JobId::new(shard, 1),
                 reason: ExitReason::Moved,
-                worker_id: 10,
+                worker_id: 11,
                 epoch: PlacementEpoch(1),
                 attempt: Attempt(1),
                 exit_code: 0,
@@ -2195,4 +2195,128 @@ fn image_build_job_kind_create_and_cross_kind_resume_mismatch() {
     let resumed = log.append_create(term, ok_resume, 3_100).unwrap();
     assert_eq!(resumed.job_id, jid);
     assert!(!resumed.deduplicated);
+}
+
+#[test]
+fn stop_leaves_job_stopped_resumable_once_and_cancellable_across_wal_and_snapshot() {
+    let tmp = TempDir::new("rvisor-log-stop-resume");
+    let shard = 3u16;
+    let term = LeaderTerm(1);
+    let exit = |reason, epoch| ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(shard, 1),
+        reason,
+        worker_id: 10,
+        epoch: PlacementEpoch(epoch),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 2_000,
+    };
+    let place = |log: &mut ShardLog, epoch| {
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(
+                JobId::new(shard, 1),
+                10,
+                Attempt(1),
+                PlacementEpoch(epoch),
+                1,
+                1,
+            ),
+        )
+        .unwrap();
+    };
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let job = log
+        .append_create(term, make_create([0x51; 16], 10_000), 1_000)
+        .unwrap()
+        .job_id;
+    place(&mut log, 1);
+
+    // A stop (no move intent) is recorded: the job leaves its worker and is resumable.
+    assert!(matches!(
+        log.append_exit(term, exit(ExitReason::Moved, 1)).unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+    let e = log.job(job).unwrap();
+    assert_eq!(e.state, JobState::Exited);
+    assert_eq!(e.last_exit.map(|x| x.reason), Some(ExitReason::Moved));
+    assert_eq!(log.placement(job), None);
+    assert!(matches!(
+        log.append_exit(term, exit(ExitReason::Moved, 1)).unwrap(),
+        ExitOutcome::Deduplicated { .. }
+    ));
+
+    // One resume wins; a second resume with another request id is refused while it is live,
+    // and a retry of the winner deduplicates onto the same job.
+    let r1 = log
+        .append_create(term, make_resume([0x52; 16], job, 10_000), 1_100)
+        .unwrap();
+    assert_eq!((r1.job_id, r1.deduplicated), (job, false));
+    assert!(matches!(
+        log.append_create(term, make_resume([0x53; 16], job, 10_000), 1_100),
+        Err(LogError::JobAlreadyLive(id)) if id == job
+    ));
+    let retry = log
+        .append_create(term, make_resume([0x52; 16], job, 10_000), 1_200)
+        .unwrap();
+    assert_eq!((retry.job_id, retry.deduplicated), (job, true));
+
+    // Stop again, then cancel: a terminal exit for the stopped placement replaces the `Moved`.
+    place(&mut log, 2);
+    log.append_exit(term, exit(ExitReason::Moved, 2)).unwrap();
+    assert!(matches!(
+        log.append_exit(term, exit(ExitReason::Killed, 1))
+            .unwrap_err(),
+        LogError::StaleExit { .. }
+    ));
+    assert!(matches!(
+        log.append_exit(term, exit(ExitReason::Killed, 2)).unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+    for reason in [ExitReason::Killed, ExitReason::Moved] {
+        assert!(matches!(
+            log.append_exit(term, exit(reason, 2)).unwrap(),
+            ExitOutcome::Deduplicated { record, .. } if record.reason == ExitReason::Killed
+        ));
+    }
+    let e = log.job(job).unwrap();
+    assert_eq!(
+        (e.state, e.exit_count, e.total_exits),
+        (JobState::Exited, 1, 2)
+    );
+
+    // A second job stays stopped through compaction.
+    let job2 = log
+        .append_create(term, make_create([0x54; 16], 10_000), 1_300)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job2, 10, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+    log.append_exit(
+        term,
+        ExitRecord {
+            job_id: job2,
+            ..exit(ExitReason::Moved, 1)
+        },
+    )
+    .unwrap();
+    log.sync().unwrap();
+    drop(log);
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let e = log.job(job).unwrap();
+    assert_eq!(e.last_exit.map(|x| x.reason), Some(ExitReason::Killed));
+    assert_eq!((e.exit_count, e.total_exits), (1, 2));
+    log.compact(1_400).unwrap();
+    drop(log);
+
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let e2 = log.job(job2).unwrap();
+    assert_eq!(e2.state, JobState::Exited);
+    assert_eq!(e2.last_exit.map(|x| x.reason), Some(ExitReason::Moved));
 }

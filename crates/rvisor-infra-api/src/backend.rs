@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_log::rpc::{JobSummary, RpcError, WorkerSummary};
 use rvisor_infra_log::{
-    CreateOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient, MAX_LONG_POLL_WAIT_MS,
-    SharedShardLog,
+    CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
+    MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
-use rvisor_protocol::{JobCreateRequest, JobId, LeaderTerm, ShardId};
+use rvisor_protocol::{ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId};
 
 use crate::router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, MultiShardBackend, MultiShardConfig, TenantQuotaMode,
@@ -257,6 +257,30 @@ impl LogBackend {
                 .map_err(|e| e.to_string())),
             LogBackendInner::Multi(ms) => ms.append_create_to_shard(shard_id, request, now_unix_ms),
         }
+    }
+
+    /// Commit an exit for `record.job_id` on its shard under the shard's current leader term,
+    /// re-reading the term once if it moved between the ping and the append.
+    pub(crate) fn append_exit(
+        &self,
+        record: ExitRecord,
+    ) -> Result<Result<ExitOutcome, String>, BackendError> {
+        let mut last = None;
+        for _ in 0..2 {
+            let (_, term, _) = self.ping_shard(record.job_id.shard)?;
+            let res = match &self.inner {
+                LogBackendInner::Remote(pool) => pool.execute(|c| c.append_exit(term, record))?,
+                LogBackendInner::Embedded(shared) => {
+                    shared.append_exit(term, record).map_err(|e| e.to_string())
+                }
+                LogBackendInner::Multi(ms) => ms.append_exit(term, record)?,
+            };
+            match res {
+                Err(msg) if crate::router::is_transient_leader_error(&msg) => last = Some(msg),
+                other => return Ok(other),
+            }
+        }
+        Ok(Err(last.unwrap_or_default()))
     }
 
     pub(crate) fn wait_ready_once(

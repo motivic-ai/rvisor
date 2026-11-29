@@ -30,11 +30,12 @@ use rvisor_infra_log::rpc::{
     ControlMessage, JobSummary, RpcError, WorkerSummary, read_control_frame,
 };
 use rvisor_infra_log::{
-    CreateOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient, MAX_LONG_POLL_WAIT_MS,
-    SharedShardLog,
+    CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
+    MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
 use rvisor_protocol::{
-    CreateMode, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId, TenantId, WorkerId,
+    CreateMode, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId, TenantId,
+    WorkerId,
 };
 
 use crate::backend::BackendError;
@@ -1094,6 +1095,19 @@ impl ShardHandle {
         }
     }
 
+    fn append_exit(
+        &self,
+        term: LeaderTerm,
+        record: ExitRecord,
+    ) -> Result<Result<ExitOutcome, String>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.append_exit(term, record)),
+            ShardClientKind::Embedded(s) => {
+                Ok(s.append_exit(term, record).map_err(|e| e.to_string()))
+            }
+        }
+    }
+
     fn wait_ready_once(&self, job_id: JobId, wait_ms: u64) -> Result<JobReadyStatus, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => {
@@ -1303,6 +1317,19 @@ impl MultiShardBackend {
             return Ok(not_found_query_status(job_id));
         };
         handle.query_job(job_id)
+    }
+
+    /// Commit an exit on `record.job_id.shard` under `term`.
+    pub fn append_exit(
+        &self,
+        term: LeaderTerm,
+        record: ExitRecord,
+    ) -> Result<Result<ExitOutcome, String>, BackendError> {
+        let handle = self
+            .shards
+            .get(&record.job_id.shard)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {}", record.job_id.shard)))?;
+        handle.append_exit(term, record)
     }
 
     /// Perform one bounded `WaitReady` RPC on `job_id.shard`.

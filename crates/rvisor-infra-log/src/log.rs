@@ -1013,8 +1013,10 @@ impl ShardLog {
     /// - Enforces `leader_term` fencing.
     /// - Accepts an exit ONLY when `(worker_id, attempt, epoch)` matches the job's
     ///   current placement (or matches an already-recorded terminal exit for deduplication).
-    /// - [`ExitReason::Moved`] is non-terminal and does not mark the job exited.
-    /// - Terminal exits are recorded at most once (`exit_count == 1`); duplicate retries
+    /// - [`ExitReason::Moved`] with a move intent open is non-terminal ([`ExitOutcome::NonTerminalMoved`]).
+    ///   Without one it records a stop: the job is `Exited` with a `Moved` last exit and can be
+    ///   resumed; a later terminal exit for the same placement cancels it (replaces the `Moved`).
+    /// - Otherwise exits are recorded at most once (`exit_count == 1`); duplicate retries
     ///   return [`ExitOutcome::Deduplicated`] without modifying state or writing WAL.
     pub fn append_exit(
         &mut self,
@@ -1046,17 +1048,22 @@ impl ShardLog {
                 .last_exit
                 .expect("exited job always carries last_exit");
             let expected = (prev.worker_id, prev.attempt, prev.epoch);
-            if record.reason != ExitReason::Moved && got == expected {
+            if got != expected {
+                return Err(LogError::StaleExit {
+                    job_id: record.job_id,
+                    expected: Some(expected),
+                    got,
+                });
+            }
+            // A stopped job (last exit `Moved`) is cancelled by a terminal exit for the
+            // same placement; everything else for that placement is a retry.
+            if prev.reason != ExitReason::Moved || record.reason == ExitReason::Moved {
                 return Ok(ExitOutcome::Deduplicated {
                     record: prev,
                     exit_count: entry.exit_count,
                 });
             }
-            return Err(LogError::StaleExit {
-                job_id: record.job_id,
-                expected: Some(expected),
-                got,
-            });
+            return self.commit_exit(record);
         }
 
         let Some(cur) = entry.current_placement else {
@@ -1075,10 +1082,15 @@ impl ShardLog {
             });
         }
 
-        if record.reason == ExitReason::Moved {
+        // `Moved` with a move intent open is the source of a live move: the target's
+        // placement follows. Without one it is a stop: the job is left stopped, resumable.
+        if record.reason == ExitReason::Moved && entry.open_move_intent.is_some() {
             return Ok(ExitOutcome::NonTerminalMoved { record });
         }
+        self.commit_exit(record)
+    }
 
+    fn commit_exit(&mut self, record: ExitRecord) -> Result<ExitOutcome, LogError> {
         let next_index = self
             .log_index
             .checked_add(1)
@@ -1352,7 +1364,7 @@ impl ShardLog {
             let last_exit = if flags & 0x04 != 0 {
                 let e_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
                 let e = ExitRecord::decode(&e_bytes)?;
-                if e.job_id != job_id || e.reason == ExitReason::Moved {
+                if e.job_id != job_id {
                     return Err(LogError::Corruption(format!(
                         "invalid last_exit in snapshot for job {:?}: {:?}",
                         job_id, e
@@ -1570,9 +1582,11 @@ impl ShardLog {
             self.open_move_sequences
                 .retain(|&s| s != record.job_id.sequence);
         }
+        if entry.exit_count == 0 {
+            entry.total_exits = entry.total_exits.saturating_add(1);
+        }
         entry.last_exit = Some(record);
         entry.exit_count = 1;
-        entry.total_exits = entry.total_exits.saturating_add(1);
         entry.updated_log_index = log_index;
     }
 
@@ -1739,12 +1753,6 @@ impl ShardLog {
                         e.job_id, self.shard_id
                     )));
                 }
-                if e.reason == ExitReason::Moved {
-                    return Err(LogError::Corruption(format!(
-                        "WAL contains non-terminal ExitReason::Moved for job {:?} at index {idx}",
-                        e.job_id
-                    )));
-                }
                 let Some(entry) = self.jobs.get(&e.job_id.sequence) else {
                     return Err(LogError::Corruption(format!(
                         "WAL exit for unknown job {:?} at index {idx}",
@@ -1752,8 +1760,24 @@ impl ShardLog {
                     )));
                 };
                 if !entry.state.is_live() {
+                    let cancels_stop = entry.last_exit.is_some_and(|prev| {
+                        prev.reason == ExitReason::Moved
+                            && e.reason != ExitReason::Moved
+                            && (prev.worker_id, prev.attempt, prev.epoch)
+                                == (e.worker_id, e.attempt, e.epoch)
+                    });
+                    if !cancels_stop {
+                        return Err(LogError::Corruption(format!(
+                            "WAL exit for already-exited job {:?} at index {idx}",
+                            e.job_id
+                        )));
+                    }
+                    self.apply_exit_committed(idx, e);
+                    return Ok(());
+                }
+                if e.reason == ExitReason::Moved && entry.open_move_intent.is_some() {
                     return Err(LogError::Corruption(format!(
-                        "WAL exit for already-exited job {:?} at index {idx}",
+                        "WAL contains non-terminal ExitReason::Moved for job {:?} at index {idx}",
                         e.job_id
                     )));
                 }
