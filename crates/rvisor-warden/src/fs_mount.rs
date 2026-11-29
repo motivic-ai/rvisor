@@ -24,6 +24,7 @@ use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
+use rvisor_warden_gpu::sandbox::SandboxGpus;
 use rvisor_warden_guestfs::{GuestFs, GuestFsConfig};
 use rvisor_warden_snapshot::SnapshotError;
 
@@ -64,6 +65,8 @@ pub struct SandboxFsConfig {
     pub root: RootSource,
     /// Identity served under `/run/rvisor/meta/*`.
     pub guest: GuestFsConfig,
+    /// GPU device files in `/dev`, through the sandbox's broker; `None` adds nothing.
+    pub gpus: Option<SandboxGpus>,
 }
 
 impl Default for SandboxFsConfig {
@@ -72,6 +75,7 @@ impl Default for SandboxFsConfig {
             stderr_passthrough: false,
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
+            gpus: None,
         }
     }
 }
@@ -186,13 +190,17 @@ impl SandboxFs {
         if let RootSource::HostDir(dir) = &config.root {
             sandbox.populate_from_host_dir(thread, dir)?;
         }
-        sandbox.mount_standard(thread)?;
+        sandbox.mount_standard(thread, config.gpus.as_ref())?;
         sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)
     }
 
-    fn mount_standard(&mut self, thread: &RegisteredThread) -> Result<(), WardenError> {
+    fn mount_standard(
+        &mut self,
+        thread: &RegisteredThread,
+        gpus: Option<&SandboxGpus>,
+    ) -> Result<(), WardenError> {
         let vfs = &self.vfs;
         let ctx = self.fs_ctx;
         let quiescence = Arc::clone(vfs.quiescence());
@@ -213,6 +221,9 @@ impl SandboxFs {
             false,
         )
         .map_err(fs_err("create /dev/shm"))?;
+        if let Some(gpus) = gpus {
+            gpus.install(vfs, thread, &dev).map_err(WardenError::Gpu)?;
+        }
         vfs.mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
             .map_err(fs_err("mount /dev"))?;
         let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())

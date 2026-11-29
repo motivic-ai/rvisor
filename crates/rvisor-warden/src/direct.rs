@@ -46,6 +46,7 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
     run_direct_with_launcher(args, |boot| {
         let fs = SandboxFsConfig {
             stderr_passthrough: true,
+            gpus: args.gpus.clone(),
             ..SandboxFsConfig::with_root(root.clone())
         };
         RunningSandbox::launch_with_fs(args.platform, boot, fs)

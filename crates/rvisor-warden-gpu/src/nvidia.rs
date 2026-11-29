@@ -1130,6 +1130,8 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     uvm_initialized_with_sharing: AtomicBool,
     /// UVM fds whose sharing mode exists only because the proxy forced it.
     uvm_sharing_added: Mutex<BTreeSet<GuestFd>>,
+    /// Broker-side directory holding the host nodes (`/dev`).
+    dev_dir: String,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1223,7 +1225,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             gate: SnapshotGate::new(),
             uvm_initialized_with_sharing: AtomicBool::new(false),
             uvm_sharing_added: Mutex::new(BTreeSet::new()),
+            dev_dir: "/dev".into(),
         }
+    }
+
+    /// Open the host nodes under `dir` instead of `/dev` (paths as the broker sees them).
+    pub fn with_dev_dir(mut self, dir: impl Into<String>) -> Self {
+        self.dev_dir = dir.into();
+        self
     }
 
     /// Return the resolved generated [`DriverAbi`] if this proxy was configured
@@ -1411,7 +1420,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     pub fn open_ctl(&self, flags: u32) -> Result<PassthroughFd, PassthroughError> {
         let _gate_guard = self.gate.enter_operation(false, true)?;
         self.passthrough.open_device_node(
-            "/dev/nvidiactl",
+            &format!("{}/nvidiactl", self.dev_dir),
             VirtualDeviceKind::NvidiaCtl,
             255,
             self.capabilities,
@@ -1437,7 +1446,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 PassthroughError::DeviceNotAssigned(format!("/dev/nvidia{virtual_minor}"))
             })?;
         self.passthrough.open_device_node(
-            &assigned.host_device_path(),
+            &format!("{}/nvidia{}", self.dev_dir, assigned.host_minor),
             VirtualDeviceKind::NvidiaGpu { virtual_minor },
             virtual_minor,
             self.capabilities,
@@ -1450,7 +1459,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     pub fn open_uvm(&self, flags: u32) -> Result<PassthroughFd, PassthroughError> {
         let _gate_guard = self.gate.enter_operation(false, true)?;
         self.passthrough.open_device_node(
-            "/dev/nvidia-uvm",
+            &format!("{}/nvidia-uvm", self.dev_dir),
             VirtualDeviceKind::NvidiaUvm,
             0,
             self.capabilities,
@@ -1484,7 +1493,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 "/dev/nvidia-caps/nvidia-cap{cap_minor}"
             )));
         }
-        let host_path = format!("/dev/nvidia-caps/nvidia-cap{cap_minor}");
+        let host_path = format!("{}/nvidia-caps/nvidia-cap{cap_minor}", self.dev_dir);
         self.passthrough.open_device_node(
             &host_path,
             VirtualDeviceKind::NvidiaCaps { cap_minor },
