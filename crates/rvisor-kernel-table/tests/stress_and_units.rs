@@ -363,3 +363,47 @@ fn overflow_chunks_beyond_direct_array_and_sparse_radix() {
         ChainedHashTable::new(32, 8, LockLevel::DentryRow).unwrap();
     assert!(chain.allocated_bytes() >= 4096);
 }
+
+#[test]
+fn ownership_bind_rejects_double_bind_and_allows_rebind_after_unbind() {
+    ensure_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let table: Table<rvisor_kernel_core::kind::Task> = Table::new(domain, TableConfig::small());
+    let ownership = table.add_ownership_column().unwrap();
+    let regs = table.add_private_column::<u64>().unwrap();
+
+    let h = table.alloc(&thread).unwrap();
+    assert_eq!(
+        ownership.state_of(&table, h),
+        Some(rvisor_kernel_table::OwnershipState::Unbound)
+    );
+
+    let mut owner1 = ownership.bind_owner(&table, h).expect("first bind");
+    *regs.get_mut(&mut owner1) = 42;
+    assert_eq!(
+        ownership.state_of(&table, h),
+        Some(rvisor_kernel_table::OwnershipState::Running)
+    );
+
+    // Second bind on already-bound row MUST fail so safe Rust cannot alias `&mut`.
+    assert!(ownership.bind_owner(&table, h).is_none());
+
+    // Even when parked, binding a second owner MUST fail.
+    let parked = owner1.park(&ownership, &table);
+    assert!(ownership.bind_owner(&table, h).is_none());
+
+    let owner1 = parked.resume(&ownership, &table);
+    owner1.unbind(&ownership, &table);
+    assert_eq!(
+        ownership.state_of(&table, h),
+        Some(rvisor_kernel_table::OwnershipState::Unbound)
+    );
+
+    // After explicit unbind, a fresh owner can be bound cleanly.
+    let owner2 = ownership
+        .bind_owner(&table, h)
+        .expect("rebind after unbind");
+    assert_eq!(*regs.get(&owner2), 42);
+    owner2.unbind(&ownership, &table);
+}

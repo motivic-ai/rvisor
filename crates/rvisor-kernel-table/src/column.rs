@@ -1177,23 +1177,26 @@ impl<K: ObjectKind, T: Plain> DualGuardedColumn<K, T> {
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum OwnershipState {
+    /// Freshly allocated or detached row with no bound owner yet.
+    Unbound = 0,
     /// Owned exclusively by the task's thread (including while running guest
     /// code offline for quiescence).
-    Running = 0,
+    Running = 1,
     /// Task thread has parked and relinquished private access; available to be
     /// claimed by a tracer, `/proc` reader, or snapshot coordinator.
-    Parked = 1,
+    Parked = 2,
     /// Temporarily claimed exclusively by another thread while parked.
-    Claimed = 2,
+    Claimed = 3,
 }
 
 impl OwnershipState {
     #[inline]
     fn from_u32(v: u32) -> Self {
         match v {
-            0 => Self::Running,
-            1 => Self::Parked,
-            2 => Self::Claimed,
+            0 => Self::Unbound,
+            1 => Self::Running,
+            2 => Self::Parked,
+            3 => Self::Claimed,
             other => panic!("corrupt OwnershipWord state: {other}"),
         }
     }
@@ -1207,6 +1210,13 @@ pub struct OwnershipWord {
 }
 
 impl OwnershipWord {
+    #[inline]
+    pub const fn new_unbound() -> Self {
+        Self {
+            state: AtomicU32::new(OwnershipState::Unbound as u32),
+        }
+    }
+
     #[inline]
     pub const fn new_running() -> Self {
         Self {
@@ -1225,13 +1235,13 @@ impl AtomicRow for OwnershipWord {
 
     #[inline]
     fn new_zeroed() -> Self {
-        Self::new_running()
+        Self::new_unbound()
     }
 
     #[inline]
     fn reset_atomic(&self) {
         self.state
-            .store(OwnershipState::Running as u32, Ordering::Relaxed);
+            .store(OwnershipState::Unbound as u32, Ordering::Relaxed);
     }
 
     #[inline]
@@ -1255,17 +1265,24 @@ pub struct OwnershipColumn<K: ObjectKind> {
 }
 
 impl<K: ObjectKind> OwnershipColumn<K> {
-    /// Mint the single [`PrivateOwner<K>`] capability for a freshly published
-    /// task row (starting in [`OwnershipState::Running`]).
+    /// Atomically mint the single [`PrivateOwner<K>`] capability for a freshly
+    /// published (or unbound) row (`Unbound -> Running`).
     ///
-    /// Should be called exactly once per allocated task row when binding it to
-    /// its owning host/task thread.
+    /// Returns `None` if `handle` is stale or already bound (`Running`,
+    /// `Parked`, or `Claimed`), preventing safe code from ever minting two
+    /// aliasing [`PrivateOwner<K>`] tokens for the same row.
     pub fn bind_owner(&self, table: &Table<K>, handle: Handle<K>) -> Option<PrivateOwner<K>> {
         debug_assert_eq!(self.table_id, table.table_id());
         let (chunk_idx, slot_in_chunk) = table.verify_handle_live(handle)?;
         let word = self.words.get_guarded(table, handle)?;
         word.state
-            .store(OwnershipState::Running as u32, Ordering::Release);
+            .compare_exchange(
+                OwnershipState::Unbound as u32,
+                OwnershipState::Running as u32,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .ok()?;
         Some(PrivateOwner {
             table_id: self.table_id,
             handle,
@@ -1366,6 +1383,22 @@ impl<K: ObjectKind> PrivateOwner<K> {
             chunk_idx: self.chunk_idx,
             slot_in_chunk: self.slot_in_chunk,
             _not_sync: PhantomData,
+        }
+    }
+
+    /// Relinquish exclusive ownership completely (`Running -> Unbound`, `Release`),
+    /// allowing the row to be rebound later or cleanly retired.
+    pub fn unbind(self, ownership: &OwnershipColumn<K>, table: &Table<K>) {
+        assert_eq!(self.table_id, ownership.table_id);
+        if let Some(word) = ownership.words.get_guarded(table, self.handle) {
+            let prev = word
+                .state
+                .swap(OwnershipState::Unbound as u32, Ordering::Release);
+            debug_assert_eq!(
+                prev,
+                OwnershipState::Running as u32,
+                "PrivateOwner::unbind expected Running state"
+            );
         }
     }
 }

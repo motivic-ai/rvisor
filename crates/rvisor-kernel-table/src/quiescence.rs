@@ -449,6 +449,11 @@ impl RegisteredThread {
     /// Fast path when `global_epoch` has not advanced: a single relaxed load.
     #[inline]
     pub fn quiesce(&mut self) {
+        debug_assert_eq!(
+            crate::lock::held_lock_count(),
+            0,
+            "RegisteredThread::quiesce called while holding kernel lock guards"
+        );
         if !self.online {
             return;
         }
@@ -497,6 +502,11 @@ impl RegisteredThread {
     #[inline]
     pub fn go_offline(&mut self) -> OfflineGuard<'_> {
         debug_assert!(self.online, "thread is already offline");
+        assert_eq!(
+            crate::lock::held_lock_count(),
+            0,
+            "RegisteredThread::go_offline called while holding kernel lock guards"
+        );
         self.online = false;
         self.domain.slots[self.slot_id]
             .epoch_and_online

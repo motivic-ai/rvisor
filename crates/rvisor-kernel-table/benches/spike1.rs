@@ -1775,6 +1775,29 @@ mod linux_backing {
             }
         }
 
+        fn map_private_anon(len: usize) -> Self {
+            // SAFETY: Anonymous private RW mapping of positive page-aligned length.
+            let ptr = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(
+                ptr,
+                libc::MAP_FAILED,
+                "mmap MAP_PRIVATE|MAP_ANONYMOUS failed"
+            );
+            Self {
+                ptr: ptr as *mut u8,
+                len,
+            }
+        }
+
         fn map_shared_fd(fd: &OwnedFd, len: usize) -> Self {
             // SAFETY: Valid memfd fd, positive length, shared RW mapping.
             let ptr = unsafe {
@@ -2336,6 +2359,584 @@ mod linux_backing {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Linux 6.7+ PAGEMAP_SCAN & Async UFFD-WP (UFFD_FEATURE_WP_ASYNC)
+    // -----------------------------------------------------------------------
+
+    const PAGEMAP_SCAN: u64 = 0xC060_6610; // _IOWR('f', 16, struct pm_scan_arg)
+    const PAGE_IS_WRITTEN: u64 = 1 << 1;
+    const PAGE_IS_FILE: u64 = 1 << 2;
+    const PAGE_IS_PRESENT: u64 = 1 << 3;
+    const PAGE_IS_SWAPPED: u64 = 1 << 4;
+    const PM_SCAN_WP_MATCHING: u64 = 1 << 0;
+    const PM_SCAN_CHECK_WPASYNC: u64 = 1 << 1;
+
+    const UFFD_API: u64 = 0xAA;
+    const UFFD_USER_MODE_ONLY: libc::c_long = 1;
+    const UFFD_FEATURE_WP_UNPOPULATED: u64 = 1 << 13;
+    const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
+    const UFFDIO_API: u64 = 0xC018_AA3F;
+    const UFFDIO_REGISTER: u64 = 0xC020_AA00;
+    const UFFDIO_WRITEPROTECT: u64 = 0xC018_AA06;
+    const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+    const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct PageRegion {
+        start: u64,
+        end: u64,
+        categories: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct PmScanArg {
+        size: u64,
+        flags: u64,
+        start: u64,
+        end: u64,
+        walk_end: u64,
+        vec: u64,
+        vec_len: u64,
+        max_pages: u64,
+        category_inverted: u64,
+        category_mask: u64,
+        category_anyof_mask: u64,
+        return_mask: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct UffdioApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct UffdioRange {
+        start: u64,
+        len: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct UffdioRegister {
+        range: UffdioRange,
+        mode: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct UffdioWriteprotect {
+        range: UffdioRange,
+        mode: u64,
+    }
+
+    #[derive(Copy, Clone)]
+    struct PmScanFilter {
+        flags: u64,
+        cat_inverted: u64,
+        cat_mask: u64,
+        cat_anyof: u64,
+        ret_mask: u64,
+    }
+
+    fn pagemap_scan_ioctl(
+        pagemap: &File,
+        start: usize,
+        len: usize,
+        filter: PmScanFilter,
+        regions: &mut [PageRegion],
+    ) -> Result<usize, std::io::Error> {
+        // Cap per-ioctl `vec_len` to 512 (Linux's internal `PAGEMAP_WALK_SIZE`
+        // batch buffer). Empirically verified on Linux 6.18.58 WSL2: passing
+        // `vec_len > 512` when >512 regions match returns all regions in one
+        // call while leaving `arg.walk_end` at the 512-entry boundary, causing
+        // callers looping on `walk_end < end` to double-count the tail!
+        const MAX_SAFE_VEC_LEN: usize = 512;
+        let batch_len = regions.len().min(MAX_SAFE_VEC_LEN);
+        let mut cursor = start as u64;
+        let end = (start + len) as u64;
+        let mut total_pages = 0usize;
+        while cursor < end {
+            let mut arg = PmScanArg {
+                size: core::mem::size_of::<PmScanArg>() as u64,
+                flags: filter.flags,
+                start: cursor,
+                end,
+                walk_end: 0,
+                vec: regions.as_mut_ptr() as u64,
+                vec_len: batch_len as u64,
+                max_pages: 0,
+                category_inverted: filter.cat_inverted,
+                category_mask: filter.cat_mask,
+                category_anyof_mask: filter.cat_anyof,
+                return_mask: filter.ret_mask,
+            };
+            // SAFETY: Valid pagemap fd and initialized `PmScanArg` + output slice.
+            let rc = unsafe {
+                libc::ioctl(
+                    pagemap.as_raw_fd(),
+                    PAGEMAP_SCAN as libc::Ioctl,
+                    &mut arg as *mut PmScanArg,
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let n = rc as usize;
+            for r in &regions[..n] {
+                total_pages += ((r.end - r.start) as usize) / PAGE_SIZE;
+            }
+            if arg.walk_end <= cursor {
+                break;
+            }
+            cursor = arg.walk_end;
+        }
+        Ok(total_pages)
+    }
+
+    fn open_async_wp_uffd() -> Result<(OwnedFd, u64), std::io::Error> {
+        let flags = (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_long | UFFD_USER_MODE_ONLY;
+        // SAFETY: Valid `SYS_userfaultfd` syscall arguments.
+        let fd = unsafe { libc::syscall(libc::SYS_userfaultfd, flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: Kernel returned a fresh valid fd.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+
+        // Probe available features first, then request WP_ASYNC (+ WP_UNPOPULATED if supported).
+        let mut probe = UffdioApi {
+            api: UFFD_API,
+            features: 0,
+            ioctls: 0,
+        };
+        // SAFETY: Valid uffd fd and `UffdioApi` struct.
+        let rc = unsafe {
+            libc::ioctl(
+                owned.as_raw_fd(),
+                UFFDIO_API as libc::Ioctl,
+                &mut probe as *mut UffdioApi,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let avail = probe.features;
+        if (avail & UFFD_FEATURE_WP_ASYNC) == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("kernel lacks UFFD_FEATURE_WP_ASYNC (features={avail:#x})"),
+            ));
+        }
+
+        // Open a second fd to enable `UFFD_FEATURE_WP_ASYNC` cleanly (UFFDIO_API can only be called once per fd).
+        // SAFETY: Valid `SYS_userfaultfd` syscall arguments.
+        let fd2 = unsafe { libc::syscall(libc::SYS_userfaultfd, flags) };
+        if fd2 < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: Fresh valid fd.
+        let owned2 = unsafe { OwnedFd::from_raw_fd(fd2 as libc::c_int) };
+        let req_features = UFFD_FEATURE_WP_ASYNC | (avail & UFFD_FEATURE_WP_UNPOPULATED);
+        let mut api = UffdioApi {
+            api: UFFD_API,
+            features: req_features,
+            ioctls: 0,
+        };
+        // SAFETY: Valid uffd fd and `UffdioApi` struct.
+        let rc2 = unsafe {
+            libc::ioctl(
+                owned2.as_raw_fd(),
+                UFFDIO_API as libc::Ioctl,
+                &mut api as *mut UffdioApi,
+            )
+        };
+        if rc2 < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((owned2, req_features))
+    }
+
+    fn uffd_register_and_arm_wp(
+        uffd: &OwnedFd,
+        ptr: *mut u8,
+        len: usize,
+    ) -> Result<(), std::io::Error> {
+        let mut reg = UffdioRegister {
+            range: UffdioRange {
+                start: ptr as u64,
+                len: len as u64,
+            },
+            mode: UFFDIO_REGISTER_MODE_WP,
+            ioctls: 0,
+        };
+        // SAFETY: Valid uffd fd and mapped address range.
+        if unsafe {
+            libc::ioctl(
+                uffd.as_raw_fd(),
+                UFFDIO_REGISTER as libc::Ioctl,
+                &mut reg as *mut UffdioRegister,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut wp = UffdioWriteprotect {
+            range: UffdioRange {
+                start: ptr as u64,
+                len: len as u64,
+            },
+            mode: UFFDIO_WRITEPROTECT_MODE_WP,
+        };
+        // SAFETY: Valid uffd fd and registered address range.
+        if unsafe {
+            libc::ioctl(
+                uffd.as_raw_fd(),
+                UFFDIO_WRITEPROTECT as libc::Ioctl,
+                &mut wp as *mut UffdioWriteprotect,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn bench_linux_pagemap_scan_and_uffd_wp() {
+        println!("\n========================================================================");
+        println!("BENCH 6B: Linux 6.7+ PAGEMAP_SCAN & Async UFFD-WP Incremental Dirty Tracking");
+        println!("========================================================================");
+
+        let tmp = TempDirGuard::new("pmscan");
+        let pagemap = File::open("/proc/self/pagemap").expect("open /proc/self/pagemap");
+
+        let file_dirty_filter = PmScanFilter {
+            flags: 0,
+            cat_inverted: PAGE_IS_FILE,
+            cat_mask: PAGE_IS_FILE,
+            cat_anyof: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+            ret_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+        };
+        let wp_inc_filter = PmScanFilter {
+            flags: PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC,
+            cat_inverted: 0,
+            cat_mask: PAGE_IS_WRITTEN,
+            cat_anyof: 0,
+            ret_mask: PAGE_IS_WRITTEN,
+        };
+
+        // 1. Compare /proc/self/pagemap pread vs PAGEMAP_SCAN ioctl on MAP_PRIVATE file tables (5% dirty).
+        let probe_map = MmapRegion::map_private_anon(PAGE_SIZE * 4);
+        let mut regions = vec![PageRegion::default(); 4096];
+        match pagemap_scan_ioctl(
+            &pagemap,
+            probe_map.ptr as usize,
+            PAGE_SIZE * 4,
+            file_dirty_filter,
+            &mut regions,
+        ) {
+            Err(e) => {
+                println!("[SKIP] PAGEMAP_SCAN ioctl unsupported on this kernel: {e}");
+                return;
+            }
+            Ok(_) => {
+                println!("[SUPPORTED] PAGEMAP_SCAN ioctl available on /proc/self/pagemap.");
+            }
+        }
+
+        println!(
+            "\n--- Initial Dirty-Page Scan: /proc/self/pagemap pread vs PAGEMAP_SCAN (MAP_PRIVATE file, 5% dirty) ---"
+        );
+        println!(
+            "{:<10} | {:>8} | {:>14} | {:>14} | {:>10}",
+            "Table Size", "Pages", "pread (us)", "PM_SCAN (us)", "Speedup"
+        );
+        for &mb in &[4usize, 16, 64] {
+            let len = mb * 1024 * 1024;
+            let pages = len / PAGE_SIZE;
+            let p = tmp.path.join(format!("pms_{mb}m.bin"));
+            let mut f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&p)
+                .unwrap();
+            let block = vec![0x33u8; 1024 * 1024];
+            for _ in 0..mb {
+                f.write_all(&block).unwrap();
+            }
+            f.sync_data().unwrap();
+            let mut m = MmapRegion::map_private_file(&f, len);
+            for pg in (0..pages).step_by(20) {
+                m.as_mut_slice()[pg * PAGE_SIZE] = 0x77;
+            }
+            let expected = pages.div_ceil(20);
+            let mut dirty_idx = Vec::with_capacity(pages);
+            let mut reg_buf = vec![PageRegion::default(); pages];
+
+            // Verify both return the exact same dirty count.
+            let (pread_cnt, _, _) = scan_pagemap(&pagemap, m.ptr as usize, pages, &mut dirty_idx);
+            let scan_cnt = pagemap_scan_ioctl(
+                &pagemap,
+                m.ptr as usize,
+                len,
+                file_dirty_filter,
+                &mut reg_buf,
+            )
+            .unwrap();
+            assert_eq!(pread_cnt, expected);
+            assert_eq!(scan_cnt, expected);
+
+            let mut pread_us = [0.0f64; 5];
+            let mut scan_us = [0.0f64; 5];
+            for i in 0..5 {
+                let t0 = Instant::now();
+                let (c, _, _) = scan_pagemap(&pagemap, m.ptr as usize, pages, &mut dirty_idx);
+                black_box(c);
+                pread_us[i] = t0.elapsed().as_nanos() as f64 / 1000.0;
+
+                let t1 = Instant::now();
+                let c2 = pagemap_scan_ioctl(
+                    &pagemap,
+                    m.ptr as usize,
+                    len,
+                    file_dirty_filter,
+                    &mut reg_buf,
+                )
+                .unwrap();
+                black_box(c2);
+                scan_us[i] = t1.elapsed().as_nanos() as f64 / 1000.0;
+            }
+            let p_med = median_f64(&mut pread_us);
+            let s_med = median_f64(&mut scan_us);
+            println!(
+                "{:<10} | {:>8} | {:>14.1} | {:>14.1} | {:>9.2}x",
+                format!("{mb} MiB"),
+                pages,
+                p_med,
+                s_med,
+                p_med / s_med
+            );
+        }
+
+        // 2. Async UFFD-WP (zero fault-handler thread!) + PAGEMAP_SCAN incremental multi-pass dirty tracking.
+        let (uffd, _features) = match open_async_wp_uffd() {
+            Ok((fd, features)) => {
+                println!(
+                    "\n[SUPPORTED] userfaultfd(UFFD_USER_MODE_ONLY) + UFFD_FEATURE_WP_ASYNC enabled (features={features:#x})."
+                );
+                (fd, features)
+            }
+            Err(e) => {
+                println!("\n[SKIP] Async UFFD-WP unavailable: {e}");
+                return;
+            }
+        };
+
+        // Check whether MAP_PRIVATE file-backed mappings accept UFFDIO_REGISTER_MODE_WP on this kernel!
+        {
+            let fp = tmp.path.join("uffd_file_probe.bin");
+            let mut f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&fp)
+                .unwrap();
+            f.write_all(&vec![0x44u8; PAGE_SIZE * 16]).unwrap();
+            f.sync_data().unwrap();
+            let mut fm = MmapRegion::map_private_file(&f, PAGE_SIZE * 16);
+            match uffd_register_and_arm_wp(&uffd, fm.ptr, fm.len) {
+                Ok(()) => {
+                    // Verify multi-pass incremental tracking on MAP_PRIVATE file mapping!
+                    fm.as_mut_slice()[0] = 0x55;
+                    fm.as_mut_slice()[3 * PAGE_SIZE] = 0x55;
+                    let mut rb = vec![PageRegion::default(); 64];
+                    let p1 = pagemap_scan_ioctl(
+                        &pagemap,
+                        fm.ptr as usize,
+                        fm.len,
+                        wp_inc_filter,
+                        &mut rb,
+                    )
+                    .unwrap();
+                    fm.as_mut_slice()[7 * PAGE_SIZE] = 0x66;
+                    let p2 = pagemap_scan_ioctl(
+                        &pagemap,
+                        fm.ptr as usize,
+                        fm.len,
+                        wp_inc_filter,
+                        &mut rb,
+                    )
+                    .unwrap();
+                    let p3 = pagemap_scan_ioctl(
+                        &pagemap,
+                        fm.ptr as usize,
+                        fm.len,
+                        wp_inc_filter,
+                        &mut rb,
+                    )
+                    .unwrap();
+                    assert_eq!((p1, p2, p3), (2, 1, 0));
+                    println!(
+                        "[VERIFIED] Async UFFD-WP + PAGEMAP_SCAN incremental tracking works on MAP_PRIVATE file mappings (Pass1={p1}, Pass2={p2}, Pass3={p3})."
+                    );
+                }
+                Err(e) => {
+                    println!(
+                        "[NOTE] UFFDIO_REGISTER_MODE_WP on MAP_PRIVATE file mapping returned error: {e} (measuring anonymous private tables below)."
+                    );
+                }
+            }
+        }
+
+        // Benchmark async UFFD-WP on 16 MiB anonymous MAP_PRIVATE region (matching freshly allocated table chunks & guest memory):
+        // (a) Multi-pass verification + atomic scan+re-arm latency across 0%, 1%, 5%, 25% dirty.
+        // (b) First-write fault cost on a WP-armed page (resolved in-kernel, no user handler).
+        let len_16m = 16 * 1024 * 1024usize;
+        let pages_16m = len_16m / PAGE_SIZE; // 4096
+        let mut anon = MmapRegion::map_private_anon(len_16m);
+        // Pre-populate all pages so we isolate WP-fault cost from demand-zero allocation.
+        for pg in 0..pages_16m {
+            anon.as_mut_slice()[pg * PAGE_SIZE] = 0x11;
+        }
+        uffd_register_and_arm_wp(&uffd, anon.ptr, anon.len)
+            .expect("uffd register + WP arm on 16 MiB anonymous mapping");
+
+        let mut rb = vec![PageRegion::default(); pages_16m];
+        // Clean pass must report 0 pages.
+        let p0 = pagemap_scan_ioctl(
+            &pagemap,
+            anon.ptr as usize,
+            anon.len,
+            wp_inc_filter,
+            &mut rb,
+        )
+        .unwrap();
+        assert_eq!(p0, 0);
+
+        // Pass 1: dirty 5% (every 20th page = 205 pages).
+        for pg in (0..pages_16m).step_by(20) {
+            anon.as_mut_slice()[pg * PAGE_SIZE] = 0x22;
+        }
+        let p1 = pagemap_scan_ioctl(
+            &pagemap,
+            anon.ptr as usize,
+            anon.len,
+            wp_inc_filter,
+            &mut rb,
+        )
+        .unwrap();
+        assert_eq!(p1, pages_16m.div_ceil(20));
+
+        // Pass 2: dirty ONLY 1% disjoint pages (pages 1, 101, 201, ... = 41 pages).
+        for pg in (1..pages_16m).step_by(100) {
+            anon.as_mut_slice()[pg * PAGE_SIZE] = 0x33;
+        }
+        let p2 = pagemap_scan_ioctl(
+            &pagemap,
+            anon.ptr as usize,
+            anon.len,
+            wp_inc_filter,
+            &mut rb,
+        )
+        .unwrap();
+        assert_eq!(p2, (pages_16m - 1).div_ceil(100));
+
+        // Pass 3: 0 writes -> must report 0 pages!
+        let p3 = pagemap_scan_ioctl(
+            &pagemap,
+            anon.ptr as usize,
+            anon.len,
+            wp_inc_filter,
+            &mut rb,
+        )
+        .unwrap();
+        assert_eq!(p3, 0);
+        println!(
+            "[VERIFIED] Async UFFD-WP multi-pass incremental tracking on 16 MiB anon (Pass0={p0}, Pass1={p1}, Pass2={p2}, Pass3={p3})."
+        );
+
+        // Measure in-kernel WP-clear first-write cost (1024 pages, 3 trials).
+        let mut wp_fault_ns = [0.0f64; TRIALS];
+        for s in &mut wp_fault_ns {
+            // Re-arm all pages clean first.
+            let _ = pagemap_scan_ioctl(
+                &pagemap,
+                anon.ptr as usize,
+                anon.len,
+                wp_inc_filter,
+                &mut rb,
+            )
+            .unwrap();
+            let t0 = Instant::now();
+            for pg in 0..1024 {
+                anon.as_mut_slice()[pg * PAGE_SIZE] = 0x88;
+            }
+            *s = t0.elapsed().as_nanos() as f64 / 1024.0;
+        }
+        let wp_fault_med = median_f64(&mut wp_fault_ns);
+        println!(
+            "Async UFFD-WP in-kernel first-write fault cost (16 MiB anon, 1024 pages): {:.1} ns/page",
+            wp_fault_med
+        );
+
+        // Measure atomic incremental scan + re-arm latency on 16 MiB across 0%, 1%, 5%, 25% dirty.
+        println!(
+            "\n--- Atomic Incremental Scan + Re-Arm (16 MiB anon, 4096 pages, PAGEMAP_SCAN + WP_MATCHING) ---"
+        );
+        println!(
+            "{:<10} | {:>12} | {:>18} | {:>14}",
+            "Dirty %", "Dirty Pages", "Scan+ReArm (us)", "ns / total pg"
+        );
+        for &(label, step) in &[("0%", 0usize), ("1%", 100), ("5%", 20), ("25%", 4)] {
+            // Reset clean first.
+            let _ = pagemap_scan_ioctl(
+                &pagemap,
+                anon.ptr as usize,
+                anon.len,
+                wp_inc_filter,
+                &mut rb,
+            )
+            .unwrap();
+
+            let mut us_samples = [0.0f64; 5];
+            let mut reported = 0usize;
+            for s in &mut us_samples {
+                if step > 0 {
+                    for pg in (0..pages_16m).step_by(step) {
+                        anon.as_mut_slice()[pg * PAGE_SIZE] = 0xAA;
+                    }
+                }
+                let t0 = Instant::now();
+                reported = pagemap_scan_ioctl(
+                    &pagemap,
+                    anon.ptr as usize,
+                    anon.len,
+                    wp_inc_filter,
+                    &mut rb,
+                )
+                .unwrap();
+                *s = t0.elapsed().as_nanos() as f64 / 1000.0;
+            }
+            let med_us = median_f64(&mut us_samples);
+            println!(
+                "{:<10} | {:>12} | {:>18.1} | {:>14.2}",
+                label,
+                reported,
+                med_us,
+                (med_us * 1000.0) / (pages_16m as f64)
+            );
+        }
+    }
 }
 
 // ===========================================================================
@@ -2538,6 +3139,7 @@ fn main() {
     {
         linux_backing::bench_dense_vs_padded_clone_pages();
         linux_backing::bench_linux_table_backing();
+        linux_backing::bench_linux_pagemap_scan_and_uffd_wp();
     }
     bench_footprint();
 }

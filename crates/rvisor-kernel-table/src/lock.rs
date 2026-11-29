@@ -828,9 +828,6 @@ impl Drop for GlobalWriteGuard<'_> {
     }
 }
 
-// Fix constructor of GlobalWriteGuard in GlobalLock::try_write_checked -> use `token: Some(token)`!
-// Let's keep it clean: see below, we'll make sure `GlobalWriteGuard` uses `token: Option<HeldLockToken>`.
-
 // ---------------------------------------------------------------------------
 // ShardedLock (hash-sharded lock table, e.g. FutexBucket or hash buckets)
 // ---------------------------------------------------------------------------

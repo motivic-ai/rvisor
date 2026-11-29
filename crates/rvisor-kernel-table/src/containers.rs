@@ -881,6 +881,13 @@ impl<K: ObjectKind> ChainedHashTable<K> {
     /// Preserves `handle`'s own `next` pointer (it will be reset only on slot
     /// reuse after quiescence) so concurrent lock-free readers currently on
     /// `handle` finish walking the remainder of the chain cleanly.
+    ///
+    /// # Caller Invariant (RCU)
+    /// Callers must remove a handle **before** freeing it, and must **not**
+    /// re-insert the same handle into another (or the same) bucket until a
+    /// quiescent period has elapsed (otherwise [`Self::insert`] would overwrite
+    /// `next_col[handle]` while a concurrent lock-free reader may still be
+    /// traversing the old chain).
     pub fn remove(
         &self,
         table: &Table<K>,
