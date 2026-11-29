@@ -20,6 +20,10 @@ pub struct Timespec {
 }
 
 impl Timespec {
+    /// Returns `true` if this is a valid non-negative relative duration (e.g. for `nanosleep`).
+    ///
+    /// Note that wall-clock timestamps (such as pre-1970 mtimes in `utimensat`) may have
+    /// negative `tv_sec` while still requiring `0 <= tv_nsec < NANOS_PER_SEC`.
     pub const fn is_valid(self) -> bool {
         self.tv_sec >= 0 && self.tv_nsec >= 0 && self.tv_nsec < NANOS_PER_SEC
     }
