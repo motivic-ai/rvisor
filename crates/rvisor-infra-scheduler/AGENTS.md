@@ -5,7 +5,7 @@
 Implement the `rvisor-infra-scheduler` host v0 (library + binary) for Gate G1:
 
 - **Worker table and one-round-trip `join`:** Until `rvisor-infra-membership` arrives in M5, answer `rvisor_protocol::JoinRequest` directly in **one round trip** with `JoinResponse` (assigning a `WorkerId`, monotonic `LeaseTerm`, `lease_duration_ms`, `fence_margin_ms`, tunnel key, and fleet config) and insert the worker into the scheduler table **immediately** (never waiting for a periodic telemetry tick).
-- **Built-in placement stage:** Filter workers by draining state, available capacity, and job tier — **general-tier requests must never be placed on reclaimable workers**. Select a worker, commit a `PlacementRecord` to `rvisor-infra-log`, and push `SpawnBatch` carrying both `LeaderTerm` and `LeaseTerm`.
+- **Built-in placement stage:** Filter workers by draining state, available capacity, and job tier — **on-demand-tier requests must never be placed on reclaimable workers**. Select a worker, commit a `PlacementRecord` to `rvisor-infra-log`, and push `SpawnBatch` carrying both `LeaderTerm` and `LeaseTerm`.
 - **Two per-item spawn answers and refusal retry:** Process `SpawnAdmitReply` and `SpawnReadyEvent` per item without waiting for an entire batch. When a worker returns `SpawnAdmitReply::Refused(_)`, re-place the item onto another eligible worker excluding the refuser.
 - **Exit handling:** Accept `ExitReport` frames from workers, deduplicate/commit to the log for the current placement, and reply `WorkerMessage::ExitAck` so the worker can retire the outbox entry.
 - **Terminate forwarding:** Expose placement/worker address lookup (or forward terminate) for `rvisor-infra-api`.
@@ -36,6 +36,6 @@ cargo xtask test rvisor-infra-scheduler acceptance_n3
 
 - **Join latency budget:** Pushing newly joined workers into the active worker table immediately on `join` is essential to the sub-second join target; never wait for periodic heartbeats/telemetry before placing onto a fresh worker.
 - **Monotonic leases only:** Lease durations are monotonic milliseconds, never wall-clock timestamps (waiting for clock sync breaks fast spot joins).
-- **Strict job-tier filter:** General-tier jobs accept zero rollback risk and must never be placed on workers with `probe.reclaimable == true`.
+- **Strict job-tier filter:** On-demand-tier jobs accept zero rollback risk and must never be placed on workers with `probe.reclaimable == true`.
 - **No head-of-line blocking in batches:** Handle per-item `SpawnAdmitReply` and `SpawnReadyEvent` asynchronously as they arrive; one slow job in a batch must not stall readiness for the rest.
 - **Safe re-placement:** Never re-place a job whose first worker did not refuse it unless a `CancelRequest` returned `CancelStatus::Cancelled` or the worker's lease expired.

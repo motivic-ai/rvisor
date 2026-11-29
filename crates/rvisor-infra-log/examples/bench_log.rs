@@ -70,7 +70,7 @@ fn make_create(i: u64) -> JobCreateRequest {
         deadline_unix_ms: 10_000_000,
         flags: CreateFlags::new(
             CreateMode::Create,
-            JobTier::General,
+            JobTier::OnDemand,
             PreemptionOutcome::Move,
             false,
         ),

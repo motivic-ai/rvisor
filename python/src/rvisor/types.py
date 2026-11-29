@@ -16,7 +16,7 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 class JobTier(str, Enum):
     """Scheduling tier for a sandbox job."""
 
-    GENERAL = "general"
+    ON_DEMAND = "on-demand"
     SPOT = "spot"
 
     @classmethod
@@ -27,7 +27,7 @@ class JobTier(str, Enum):
         for member in cls:
             if member.value == normalized:
                 return member
-        raise ValueError(f"invalid JobTier {value!r} (expected 'general' or 'spot')")
+        raise ValueError(f"invalid JobTier {value!r} (expected 'on-demand' or 'spot')")
 
 
 class PreemptionOutcome(str, Enum):

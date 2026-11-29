@@ -285,6 +285,7 @@ fn hold_guard_raii_lifecycle_and_ack() {
     let guest = sb.guest_interface();
     let hold_path = sb.guest_path("hold");
 
+    #[cfg(target_os = "linux")]
     let observed_raw_fd: Option<i32>;
     {
         let mut guard = guest
@@ -305,10 +306,6 @@ fn hold_guard_raii_lifecycle_and_ack() {
             let target = fs::read_link(format!("/proc/self/fd/{raw_fd}"))
                 .expect("hold fd must be open while guard is live");
             assert_eq!(target, hold_path);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            observed_raw_fd = None;
         }
 
         guard.ack("maint-42").expect("ack event");
