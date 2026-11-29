@@ -664,6 +664,13 @@ impl IngressDirectory for InMemoryIngressDirectory {
     }
 }
 
+/// Pluggable lookup for ACME HTTP-01 challenge tokens (`/.well-known/acme-challenge/<token>`).
+pub trait AcmeChallengeLookup: Send + Sync {
+    /// Resolve `key_authorization` for an incoming ACME HTTP-01 request carrying optional
+    /// normalized HTTP `Host` header (port stripped) and challenge `token`.
+    fn lookup_challenge(&self, host: Option<&str>, token: &str) -> Option<String>;
+}
+
 /// Thread-safe registry for active ACME HTTP-01 challenge tokens (`/.well-known/acme-challenge/<token>`).
 #[derive(Default)]
 pub struct AcmeHttp01Registry {
@@ -698,7 +705,14 @@ impl AcmeHttp01Registry {
     }
 }
 
-fn is_valid_acme_token(token: &str) -> bool {
+impl AcmeChallengeLookup for AcmeHttp01Registry {
+    fn lookup_challenge(&self, _host: Option<&str>, token: &str) -> Option<String> {
+        self.lookup(token)
+    }
+}
+
+/// Validate that `token` is a safe ACME HTTP-01 token (`1..=128` ASCII `[A-Za-z0-9-_]`).
+pub fn is_valid_acme_token(token: &str) -> bool {
     let bytes = token.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 128
@@ -717,6 +731,16 @@ pub struct AcmeHttp01Server {
 
 impl AcmeHttp01Server {
     pub fn start(listen_addr: SocketAddr, registry: Arc<AcmeHttp01Registry>) -> io::Result<Self> {
+        let lookup: Arc<dyn AcmeChallengeLookup> = registry;
+        Self::start_with_lookup(listen_addr, lookup)
+    }
+
+    /// Start an ACME HTTP-01 responder backed by any pluggable [`AcmeChallengeLookup`]
+    /// (such as [`crate::api_client::ApiIngressDirectory`] or [`AcmeHttp01Registry`]).
+    pub fn start_with_lookup(
+        listen_addr: SocketAddr,
+        lookup: Arc<dyn AcmeChallengeLookup>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(listen_addr)?;
         let actual_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -730,10 +754,10 @@ impl AcmeHttp01Server {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let reg = Arc::clone(&registry);
+                            let lkp = Arc::clone(&lookup);
                             let _ = thread::Builder::new()
                                 .name("rvisor-acme-conn".into())
-                                .spawn(move || handle_acme_http01_conn(stream, &reg));
+                                .spawn(move || handle_acme_http01_conn(stream, lkp.as_ref()));
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
@@ -768,7 +792,22 @@ impl Drop for AcmeHttp01Server {
     }
 }
 
-fn handle_acme_http01_conn(mut stream: TcpStream, registry: &AcmeHttp01Registry) {
+fn strip_host_header_port(raw_host: &str) -> &str {
+    let trimmed = raw_host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ip, _)) = rest.split_once(']') {
+            return ip;
+        }
+        return trimmed;
+    }
+    let host_only = match trimmed.split_once(':') {
+        Some((h, _port)) => h,
+        None => trimmed,
+    };
+    host_only.trim_end_matches('.')
+}
+
+fn handle_acme_http01_conn(mut stream: TcpStream, lookup: &dyn AcmeChallengeLookup) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 4096];
@@ -786,18 +825,38 @@ fn handle_acme_http01_conn(mut stream: TcpStream, registry: &AcmeHttp01Registry)
         }
     }
     let req_text = String::from_utf8_lossy(&buf[..filled]);
-    let Some(first_line) = req_text.lines().next() else {
+    let mut lines = req_text.lines();
+    let Some(first_line) = lines.next() else {
         return;
     };
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+    let mut host_header: Option<String> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("host")
+        {
+            let host = strip_host_header_port(v);
+            if !host.is_empty() {
+                host_header = Some(host.to_ascii_lowercase());
+            }
+            break;
+        }
+    }
 
     let response = if method != "GET" {
         "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .to_owned()
     } else if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-        if let Some(key_auth) = registry.lookup(token) {
+        if is_valid_acme_token(token)
+            && let Some(key_auth) = lookup.lookup_challenge(host_header.as_deref(), token)
+        {
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 key_auth.len(),
@@ -1062,15 +1121,61 @@ impl ServicePool {
         self.scale_from_zero.load(Ordering::Acquire)
     }
 
+    pub fn set_scale_from_zero(&self, enabled: bool) {
+        self.scale_from_zero.store(enabled, Ordering::Release);
+    }
+
     /// Add or update an active healthy replica in the pool.
+    /// Preserves the existing [`ReplicaRuntime`] (and its atomic `in_flight` counter)
+    /// when `replica_id` already exists at the same `addr`.
     pub fn add_replica(&self, replica_id: JobId, addr: SocketAddr) {
+        self.upsert_replica_state(replica_id, addr, true, None);
+    }
+
+    /// Atomically add or reconcile a replica with explicit health and optional draining state.
+    ///
+    /// Preserves the existing `Arc<ReplicaRuntime>` (including any active [`InFlightLease`]
+    /// counters) when `replica_id` already exists at `addr`, and avoids any transient
+    /// `Active`/`Healthy` window when inserting a replica that starts out draining or unhealthy.
+    pub fn upsert_replica_state(
+        &self,
+        replica_id: JobId,
+        addr: SocketAddr,
+        healthy: bool,
+        draining_timeout: Option<Duration>,
+    ) {
         let mut list = self.replicas.write().unwrap();
-        if let Some(existing) = list.iter().find(|r| r.replica_id == replica_id) {
-            *existing.state.lock().unwrap() = ReplicaState::Active;
-            existing.healthy.store(true, Ordering::Release);
-            return;
+        if let Some(pos) = list.iter().position(|r| r.replica_id == replica_id) {
+            if list[pos].addr == addr {
+                let existing = &list[pos];
+                existing.healthy.store(healthy, Ordering::Release);
+                let mut st = existing.state.lock().unwrap();
+                match draining_timeout {
+                    Some(timeout) => {
+                        if !matches!(*st, ReplicaState::Draining { .. }) {
+                            *st = ReplicaState::Draining {
+                                deadline: Instant::now() + timeout,
+                            };
+                        }
+                    }
+                    None => {
+                        *st = ReplicaState::Active;
+                    }
+                }
+                return;
+            }
+            *list[pos].state.lock().unwrap() = ReplicaState::Removed;
+            list.remove(pos);
         }
-        list.push(Arc::new(ReplicaRuntime::new(replica_id, addr)));
+
+        let runtime = ReplicaRuntime::new(replica_id, addr);
+        runtime.healthy.store(healthy, Ordering::Release);
+        if let Some(timeout) = draining_timeout {
+            *runtime.state.lock().unwrap() = ReplicaState::Draining {
+                deadline: Instant::now() + timeout,
+            };
+        }
+        list.push(Arc::new(runtime));
         list.sort_by_key(|r| (r.replica_id.shard, r.replica_id.sequence));
     }
 
@@ -1099,11 +1204,36 @@ impl ServicePool {
         }
     }
 
+    /// Inspect a replica's last reported `(score, updated_ms)`, if any.
+    pub fn replica_reported_load(&self, replica_id: JobId) -> Option<(u32, u64)> {
+        let list = self.replicas.read().unwrap();
+        list.iter()
+            .find(|r| r.replica_id == replica_id)
+            .and_then(|r| r.reported_load())
+    }
+
     /// Mark a replica `Draining { deadline }`: immediately excluded from new balancing choices.
     pub fn mark_replica_draining(&self, replica_id: JobId, deadline: Instant) -> bool {
         let list = self.replicas.read().unwrap();
         if let Some(r) = list.iter().find(|r| r.replica_id == replica_id) {
             *r.state.lock().unwrap() = ReplicaState::Draining { deadline };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Begin draining a replica for `drain_timeout` without resetting an already-active drain
+    /// deadline or disturbing existing [`InFlightLease`] counters.
+    pub fn begin_replica_drain(&self, replica_id: JobId, drain_timeout: Duration) -> bool {
+        let list = self.replicas.read().unwrap();
+        if let Some(r) = list.iter().find(|r| r.replica_id == replica_id) {
+            let mut st = r.state.lock().unwrap();
+            if !matches!(*st, ReplicaState::Draining { .. }) {
+                *st = ReplicaState::Draining {
+                    deadline: Instant::now() + drain_timeout,
+                };
+            }
             true
         } else {
             false
@@ -1463,6 +1593,9 @@ impl ScaleFromZeroCoordinator {
         let mut st = self.state.lock().unwrap();
         loop {
             if let Some(lease) = pool.acquire_replica(ctx) {
+                if st.wakeup_in_flight.remove(&service_id) {
+                    self.cv.notify_all();
+                }
                 return Ok(lease);
             }
             if let Some(err) = st.last_wakeup_error.get(&service_id) {
@@ -1496,6 +1629,7 @@ impl Drop for HoldBudgetGuard<'_> {
             *c = c.saturating_sub(1);
             if *c == 0 {
                 st.per_service_held.remove(&self.service_id);
+                st.wakeup_in_flight.remove(&self.service_id);
             }
         }
     }

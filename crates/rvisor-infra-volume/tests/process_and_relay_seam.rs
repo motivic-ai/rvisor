@@ -365,3 +365,203 @@ fn volume_log_default_advance_term_and_not_leader_wire_mapping() {
     assert!(client_err.is_not_leader());
     assert_eq!(client_err.to_wire_error().code, wire_code::NOT_LEADER);
 }
+
+#[test]
+fn volume_service_over_real_three_node_raft_cluster_replicates_and_fails_over() {
+    use rvisor_blob::{BlobSlice, BlobStore};
+    use rvisor_infra_log::raft::{
+        BoundRaftNode, ClusterConfig, NodeId, NoopStateMachine, RaftConfig, RaftNode,
+        ReplicatedLog, WalDurability,
+    };
+    use rvisor_infra_volume::{
+        ExtentBacking, ExtentDelta, LeaseMode, ROOT_INODE, RaftVolumeLog, VolumeResponse,
+    };
+    use std::net::SocketAddr;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct ClusterGuard(Vec<Arc<RaftNode<NoopStateMachine>>>);
+    impl Drop for ClusterGuard {
+        fn drop(&mut self) {
+            for n in &self.0 {
+                n.shutdown();
+            }
+        }
+    }
+
+    let tmp = TempDir::new("raft-3node-vol");
+    let shared_blobs = Arc::new(LocalDirStore::open(tmp.path().join("shared-blobs")).unwrap());
+
+    let ids: [NodeId; 3] = [1, 2, 3];
+    let mut bounds: Vec<BoundRaftNode<NoopStateMachine>> = Vec::with_capacity(3);
+    let mut addrs: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(3);
+    for &id in &ids {
+        let b = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        addrs.push((id, b.addr));
+        bounds.push(b);
+    }
+    let cluster_cfg = ClusterConfig::voters_only(addrs);
+    let mut nodes = Vec::with_capacity(3);
+    for (id, b) in ids.into_iter().zip(bounds) {
+        let cfg = RaftConfig::new(id, cluster_cfg.clone(), WalDurability::InMemory, None);
+        nodes.push(Arc::new(
+            RaftNode::spawn(cfg, NoopStateMachine, Some(b)).unwrap(),
+        ));
+    }
+    let cluster = ClusterGuard(nodes);
+
+    let wait_confirmed_leader = |exclude: Option<NodeId>| -> Arc<RaftNode<NoopStateMachine>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(l) = cluster
+                .0
+                .iter()
+                .filter(|n| Some(n.node_id()) != exclude && n.is_leader())
+                .max_by_key(|n| n.leader_term())
+                .cloned()
+                && l.read_index().is_ok()
+            {
+                return l;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!("3-node Raft cluster did not elect a read_index-confirmed leader in time");
+    };
+
+    // 1. Wait for a read_index-confirmed initial leader and confirm follower rejects mutations
+    // with NotLeader (wire code 27).
+    let leader1 = wait_confirmed_leader(None);
+    let follower = cluster
+        .0
+        .iter()
+        .find(|n| n.node_id() != leader1.node_id() && !n.is_leader())
+        .cloned()
+        .unwrap();
+
+    let follower_log = Arc::new(RaftVolumeLog::new(Arc::clone(&follower)));
+    assert_eq!(follower_log.inner().node_id(), follower.node_id());
+    let follower_svc = VolumeService::open(
+        shared_blobs.clone(),
+        follower_log,
+        Arc::new(rvisor_infra_volume::SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    let follower_err = follower_svc
+        .execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::CreateVolume {
+                volume_id: 42,
+                config: VolumeConfig::default(),
+            },
+        })
+        .unwrap_err();
+    assert!(matches!(follower_err, VolumeError::NotLeader { .. }));
+    assert_eq!(follower_err.wire_code(), wire_code::NOT_LEADER);
+
+    // 2. Open VolumeService on Leader 1, create volume + file, write 4 KiB extent, commit to Raft!
+    let leader1_log = Arc::new(RaftVolumeLog::new(Arc::clone(&leader1)));
+    let leader1_term = leader1_log.leader_term();
+    let svc1 = VolumeService::open(
+        shared_blobs.clone(),
+        leader1_log.clone(),
+        Arc::new(rvisor_infra_volume::SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    svc1.create_volume(42, VolumeConfig::default()).unwrap();
+    let (sess, _, _) = svc1
+        .open_session(42, JobId::new(1, 100), PlacementEpoch(1), Vec::new())
+        .unwrap();
+    let created = match svc1
+        .execute(VolumeRequestEnvelope {
+            session_id: sess,
+            seq: 1,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "replicated.bin".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("unexpected create response: {other:?}"),
+    };
+    let lease_epoch = match svc1
+        .execute(VolumeRequestEnvelope {
+            session_id: sess,
+            seq: 2,
+            request: VolumeRequest::AcquireLease {
+                inode: created.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected lease response: {other:?}"),
+    };
+    let payload = vec![0x5Au8; 4096];
+    let (blob_id, _) = shared_blobs.put_data(&payload).unwrap();
+    svc1.execute(VolumeRequestEnvelope {
+        session_id: sess,
+        seq: 3,
+        request: VolumeRequest::Publish {
+            inode: created.inode,
+            lease_epoch,
+            deltas: vec![ExtentDelta {
+                file_offset: 0,
+                len: 4096,
+                backing: ExtentBacking::Blob(BlobSlice {
+                    blob_id,
+                    offset: 0,
+                    len: 4096,
+                }),
+            }],
+            mtime_unix_ms: 12345,
+            expected_base_versions: None,
+        },
+    })
+    .unwrap();
+    let committed_idx = leader1_log.last_index();
+    assert!(
+        committed_idx >= 4,
+        "expected >= 4 committed Raft entries, got {committed_idx}"
+    );
+
+    // 3. Kill Leader 1 -> wait for a read_index-confirmed Leader 2 in a higher term -> verify
+    // full state recovery via Raft replay + compaction!
+    let dead_id = leader1.node_id();
+    leader1.kill();
+    let leader2 = wait_confirmed_leader(Some(dead_id));
+    assert!(leader2.leader_term() > leader1_term);
+
+    let leader2_log = Arc::new(RaftVolumeLog::new(Arc::clone(&leader2)));
+    assert!(leader2_log.last_index() >= committed_idx);
+    let svc2 = VolumeService::open(
+        shared_blobs.clone(),
+        leader2_log.clone(),
+        Arc::new(rvisor_infra_volume::SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    let new_term = svc2.on_leader_change().unwrap();
+    assert!(new_term > leader1_term && new_term <= leader2.leader_term());
+
+    let recovered = svc2.read_file_bytes(42, created.inode).unwrap();
+    assert_eq!(
+        recovered, payload,
+        "Leader 2 must recover exact replicated volume file bytes after failover"
+    );
+
+    // Exercise RaftVolumeLog::compact_up_to cleanly (compacting up to the first committed entry).
+    leader2_log.compact_up_to(1).unwrap();
+}
