@@ -79,6 +79,7 @@ SPARSE_PATHS = [
     "src/nvidia/arch/nvalloc/unix/include/",
     "src/nvidia/generated/g_allclasses.h",
     "src/nvidia/interface/deprecated/rmapi_deprecated.h",
+    "kernel-open/nvidia-uvm/nvCpuUuid.c",
 ]
 
 # Explicitly denied unbounded debug controls (capable of requesting up to 1 GiB+ guest transfers).
@@ -532,6 +533,12 @@ EXTRA_NON_UVM_ENUM_CONSTS: List[str] = [
 # compile on their own: (name, path in the driver tree).
 HEADER_LITERAL_CONSTS: List[Tuple[str, str]] = [
     ("RM_GSS_LEGACY_MASK", "src/nvidia/interface/deprecated/rmapi_deprecated.h"),
+]
+
+# `const NvProcessorUuid NAME = {{ 16 bytes }};` definitions, emitted as `[u8; 16]`:
+# (name, path in the driver tree).
+SOURCE_UUID_CONSTS: List[Tuple[str, str]] = [
+    ("NV_PROCESSOR_UUID_CPU_DEFAULT", "kernel-open/nvidia-uvm/nvCpuUuid.c"),
 ]
 
 # `#define NAME hi:lo` bit fields read from headers, emitted as `NAME_SHIFT` (lo) and
@@ -1699,6 +1706,15 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
         if m is None:
             raise RuntimeError(f"[{tag}] no literal `#define {name}` in {rel}")
         all_consts[name] = int(m.group(1), 0)
+    uuid_consts: Dict[str, str] = {}
+    for name, rel in SOURCE_UUID_CONSTS:
+        text = (checkout / rel).read_text(encoding="utf-8", errors="replace")
+        text = re.sub(r"//[^\n]*", "", text)
+        m = re.search(rf"\b{name}\s*=\s*\{{\s*\{{([^}}]*)\}}", text)
+        vals = re.findall(r"0x([0-9a-fA-F]{2})\b", m.group(1)) if m else []
+        if len(vals) != 16:
+            raise RuntimeError(f"[{tag}] no 16-byte initializer for `{name}` in {rel}")
+        uuid_consts[name] = "".join(vals).lower()
     for name, rel in HEADER_DRF_FIELDS:
         text = (checkout / rel).read_text(encoding="utf-8", errors="replace")
         m = re.search(rf"^#define\s+{name}\s+(\d+):(\d+)\s*$", text, re.MULTILINE)
@@ -1802,6 +1818,7 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
         "tag": tag,
         "targets_verified": TARGET_TRIPLES,
         "constants": dict(sorted(all_consts.items())),
+        "uuid_constants": uuid_consts,
         "structs": dict(sorted(all_structs.items())),
         "tables": {
             "frontend": frontend_table,
@@ -1966,6 +1983,14 @@ def gen_constants_rs(tags: List[str], extracted: Dict[str, Dict[str, Any]]) -> s
                 lines.append(f"pub const {cname}: u64 = 0x{latest_val:x};")
             else:
                 lines.append(f"pub const {cname}: u32 = 0x{latest_val:x};")
+
+    for name, _ in SOURCE_UUID_CONSTS:
+        vals = {extracted[t]["uuid_constants"][name] for t in tags}
+        if len(vals) != 1:
+            raise RuntimeError(f"{name} differs between tags")
+        hexs = vals.pop()
+        body = ", ".join(f"0x{hexs[i:i + 2]}" for i in range(0, 32, 2))
+        lines.append(f"pub const {name}: [u8; 16] = [{body}];")
 
     # Emit explicitly denied unbounded debug controls table
     lines.append("")

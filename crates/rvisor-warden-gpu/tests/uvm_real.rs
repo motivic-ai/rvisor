@@ -57,9 +57,17 @@ fn uuid_bearing_ioctls_take_assigned_gpus_or_the_cpu_only() {
     ));
     assert_eq!(rig.dispatched(), before);
 
-    // The zero UUID names the CPU.
-    let p = vec![0u8; UvmUnsetAccessedByParams::SIZE];
+    // The CPU's UUID passes; zero names nothing.
+    type U = UvmUnsetAccessedByParams;
+    let at = offset_of!(U, accessed_by_uuid);
+    let mut p = vec![0u8; U::SIZE];
+    assert!(uvm(&rig, c::UVM_UNSET_ACCESSED_BY, &p).is_err());
+    p[at..at + 16].copy_from_slice(&c::NV_PROCESSOR_UUID_CPU_DEFAULT);
     assert_eq!(uvm(&rig, c::UVM_UNSET_ACCESSED_BY, &p), Ok(0));
+    assert_eq!(
+        rig.last_seen().block[at..at + 16],
+        c::NV_PROCESSOR_UUID_CPU_DEFAULT
+    );
 
     type S = UvmAllocSemaphorePoolParams;
     let count = offset_of!(S, gpu_attributes_count);

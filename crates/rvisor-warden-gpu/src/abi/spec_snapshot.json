@@ -18911,7 +18911,10 @@
    "targets_verified": [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu"
-   ]
+   ],
+   "uuid_constants": {
+    "NV_PROCESSOR_UUID_CPU_DEFAULT": "a65e0f4ed7d47ba25047412c142a7773"
+   }
   },
   "570.133.07": {
    "constants": {
@@ -36015,7 +36018,10 @@
    "targets_verified": [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu"
-   ]
+   ],
+   "uuid_constants": {
+    "NV_PROCESSOR_UUID_CPU_DEFAULT": "a65e0f4ed7d47ba25047412c142a7773"
+   }
   },
   "580.196.11": {
    "constants": {
@@ -53416,7 +53422,10 @@
    "targets_verified": [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu"
-   ]
+   ],
+   "uuid_constants": {
+    "NV_PROCESSOR_UUID_CPU_DEFAULT": "a65e0f4ed7d47ba25047412c142a7773"
+   }
   },
   "595.112.13": {
    "constants": {
@@ -70941,7 +70950,10 @@
    "targets_verified": [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu"
-   ]
+   ],
+   "uuid_constants": {
+    "NV_PROCESSOR_UUID_CPU_DEFAULT": "a65e0f4ed7d47ba25047412c142a7773"
+   }
   },
   "615.78.08": {
    "constants": {
@@ -88349,7 +88361,10 @@
    "targets_verified": [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu"
-   ]
+   ],
+   "uuid_constants": {
+    "NV_PROCESSOR_UUID_CPU_DEFAULT": "a65e0f4ed7d47ba25047412c142a7773"
+   }
   },
   "620.70.10": {
    "constants": {
@@ -105801,7 +105816,10 @@
    "targets_verified": [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu"
-   ]
+   ],
+   "uuid_constants": {
+    "NV_PROCESSOR_UUID_CPU_DEFAULT": "a65e0f4ed7d47ba25047412c142a7773"
+   }
   }
  },
  "schema_version": 1,
