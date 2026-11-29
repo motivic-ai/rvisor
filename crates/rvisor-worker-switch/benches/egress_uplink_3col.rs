@@ -13,7 +13,8 @@
 //!   host-socket uplink, which connects to the server on `127.0.0.1`. The guest is driven
 //!   in-process (no warden, no syscall platform) and polls instead of blocking.
 //!
-//! Trials are interleaved. The uplink's CPU time is its gateway thread's, per GB moved.
+//! `-- rvisor-only` runs the last column alone; `uplink-send-buffer=<bytes>` sets the uplink's
+//! `HostUplinkConfig::send_buffer` (default 256 KiB). Trials are interleaved. The uplink's CPU time is its gateway thread's, per GB moved.
 //!
 //! ```sh
 //! cargo bench -p rvisor-worker-switch --bench egress_uplink_3col
@@ -432,12 +433,16 @@ impl Probe {
         );
         let (u, b) = (&self.uplink, &before.uplink);
         line += &format!(
-            "; uplink relay turns {}, ended on a full send buffer to the guest {}, on a full host socket {}; guest app reads {} (empty polls {})",
+            "; uplink relay turns {}, ended on a full send buffer to the guest {}, on a full host socket {}; guest app reads {} (empty polls {}); gateway flow at its last full send buffer: cwnd {} segs, unacked {} segs, srtt {} us, mss {}",
             u.relay_turns - b.relay_turns,
             u.sandbox_send_full - b.sandbox_send_full,
             u.host_write_full - b.host_write_full,
             self.guest_reads[0] - before.guest_reads[0],
             self.guest_reads[1] - before.guest_reads[1],
+            u.send_full_cwnd,
+            u.send_full_unacked,
+            u.send_full_srtt_us,
+            u.send_full_mss,
         );
         println!("{line}");
     }
@@ -662,6 +667,7 @@ fn run() {
     let world = World::new(
         HostUplinkConfig {
             redirects: vec![(IpAddr::V4(DIALLED), IpAddr::V4(Ipv4Addr::LOCALHOST))],
+            send_buffer: arg_value("uplink-send-buffer=").unwrap_or(256 << 10),
             ..HostUplinkConfig::default()
         },
         Arc::new(MockUpstreamResolver::new()),
@@ -752,6 +758,11 @@ fn run() {
             .collect();
         println!("| {name} | {} |", cells.join(" | "));
     }
+}
+
+/// The value of a `name=<n>` argument.
+fn arg_value(name: &str) -> Option<usize> {
+    std::env::args().find_map(|a| a.strip_prefix(name)?.parse().ok())
 }
 
 fn cell(mut v: Vec<f64>) -> String {

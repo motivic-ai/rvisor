@@ -56,6 +56,9 @@ pub struct HostUplinkConfig {
     pub connect_timeout: Duration,
     /// A UDP socket with no datagram either way for this long is closed.
     pub udp_idle_timeout: Duration,
+    /// Send buffer of each gateway connection towards its sandbox: what the gateway holds
+    /// unacknowledged per flow, and so its bytes in flight.
+    pub send_buffer: usize,
 }
 
 impl Default for HostUplinkConfig {
@@ -69,6 +72,7 @@ impl Default for HostUplinkConfig {
             max_flows: 4096,
             connect_timeout: Duration::from_secs(30),
             udp_idle_timeout: Duration::from_secs(60),
+            send_buffer: 256 << 10,
         }
     }
 }
@@ -103,6 +107,12 @@ pub struct HostUplinkStats {
     /// Turns that stopped because the gateway stack's send buffer towards a sandbox was full:
     /// the sandbox had not acknowledged or opened its window.
     pub sandbox_send_full: u64,
+    /// The latest flow whose send buffer towards its sandbox was full, from its `TCP_INFO`:
+    /// congestion window (segments), unacknowledged segments, smoothed RTT (us), send MSS.
+    pub send_full_cwnd: u64,
+    pub send_full_unacked: u64,
+    pub send_full_srtt_us: u64,
+    pub send_full_mss: u64,
     /// Turns that stopped because a host socket's send buffer was full.
     pub host_write_full: u64,
     /// Times the gateway thread woke from its wait.
@@ -135,6 +145,7 @@ struct Counters {
     relay_turns: AtomicU64,
     sandbox_send_full: AtomicU64,
     host_write_full: AtomicU64,
+    send_full_sample: [AtomicU64; 4],
     loop_passes: AtomicU64,
     max_flows: AtomicU64,
     running: AtomicBool,
@@ -221,6 +232,10 @@ impl HostSocketUplink {
             relay_turns: get(&c.relay_turns),
             sandbox_send_full: get(&c.sandbox_send_full),
             host_write_full: get(&c.host_write_full),
+            send_full_cwnd: get(&c.send_full_sample[0]),
+            send_full_unacked: get(&c.send_full_sample[1]),
+            send_full_srtt_us: get(&c.send_full_sample[2]),
+            send_full_mss: get(&c.send_full_sample[3]),
             loop_passes: get(&c.loop_passes),
             max_flows: get(&c.max_flows),
             running: c.running.load(Ordering::Acquire),

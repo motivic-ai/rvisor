@@ -62,6 +62,7 @@ const EINPROGRESS: i32 = 115;
 /// `SO_RCVBUF` and `SO_SNDBUF` of every host TCP socket (the kernel doubles them).
 const HOST_SOCKET_BUFFER: usize = 256 << 10;
 const TCP_NODELAY: i32 = 1;
+const TCP_INFO: i32 = 11;
 const SO_LINGER: i32 = 13;
 
 /// `(source as the switch sees it, destination the sandbox dialled)`.
@@ -392,7 +393,7 @@ impl Gateway {
                 GATEWAY_IPV4,
                 SandboxEpoch::INITIAL,
             );
-            let stack = NetStack::new(identity, 1, stack_config());
+            let stack = NetStack::new(identity, 1, stack_config(self.config.send_buffer));
             let listener = stack.tcp_socket(AF_INET).expect("gateway listener socket");
             stack
                 .tcp_listen_any_destination(listener, u32::MAX)
@@ -1032,12 +1033,14 @@ fn connect_bounded(target: SocketAddr) -> std::io::Result<TcpStream> {
     Ok(TcpStream::from_std(sock.into()))
 }
 
-fn stack_config() -> TcpConfig {
+fn stack_config(send_buffer: usize) -> TcpConfig {
+    let send_buffer = send_buffer.min(u32::MAX as usize) as u32;
     TcpConfig {
         checksum: ChecksumMode::Offloaded,
         gso_enabled: true,
         max_rcvbuf: 1 << 20,
-        max_sndbuf: 1 << 20,
+        default_sndbuf: send_buffer,
+        max_sndbuf: send_buffer.max(1 << 20),
         timewait_us: 1_000_000,
         ..TcpConfig::default()
     }
@@ -1171,7 +1174,7 @@ fn relay_turn(
             match stack.tcp_send(conn, &flow.to_sandbox, now_us) {
                 Ok((0, a)) => {
                     actions.extend(a);
-                    counters.sandbox_send_full.fetch_add(1, Ordering::Relaxed);
+                    send_full(stack, conn, counters, now_us);
                     break;
                 }
                 Ok((n, a)) => {
@@ -1182,7 +1185,7 @@ fn relay_turn(
                         .fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Err(e) if e.0 == EAGAIN => {
-                    counters.sandbox_send_full.fetch_add(1, Ordering::Relaxed);
+                    send_full(stack, conn, counters, now_us);
                     break;
                 }
                 Err(_) => return reset(false, true),
@@ -1220,6 +1223,24 @@ fn relay_turn(
         Turn::More
     } else {
         Turn::Idle
+    }
+}
+
+/// Count a turn that stopped on a full send buffer towards the sandbox, and keep that
+/// connection's congestion state from `TCP_INFO` (Linux layout) as the latest sample.
+fn send_full(stack: &NetStack, conn: TcpSocketId, counters: &Counters, now_us: u64) {
+    counters.sandbox_send_full.fetch_add(1, Ordering::Relaxed);
+    let mut info = [0u8; 104];
+    if stack
+        .tcp_getsockopt(conn, IPPROTO_TCP, TCP_INFO, &mut info, now_us)
+        .is_ok()
+    {
+        let word = |off: usize| u32::from_le_bytes(info[off..off + 4].try_into().unwrap());
+        let c = &counters.send_full_sample;
+        c[0].store(word(80) as u64, Ordering::Relaxed);
+        c[1].store(word(24) as u64, Ordering::Relaxed);
+        c[2].store(word(68) as u64, Ordering::Relaxed);
+        c[3].store(word(16) as u64, Ordering::Relaxed);
     }
 }
 
