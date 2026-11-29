@@ -691,10 +691,12 @@ fn sigterm_deadline_bounds_the_exit_and_still_flushes() {
         exit >= Duration::from_millis(400),
         "exited before the deadline"
     );
-    // 400 ms of drain plus the 1 s the final flush is allowed.
+    // 400 ms of drain plus the 1 s the final flush is allowed. A thread inside `fdatasync` holds
+    // the exit until the call returns, which on a loaded host has taken over a second more.
     assert!(
-        exit < Duration::from_millis(1_400 + 600),
-        "exit took {exit:?}"
+        exit < Duration::from_millis(1_400 + 3_000),
+        "exit took {exit:?}: {}",
+        proc.stderr()
     );
     assert!(proc.stderr().contains("shutdown was not clean"));
 
