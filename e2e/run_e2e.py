@@ -41,7 +41,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 
 # Allow running directly as `python3 e2e/run_e2e.py` without requiring `pip install -e python`.
@@ -503,14 +503,15 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
-def _find_workspace_binary(name: str) -> str | None:
+def _find_workspace_binary(name: str, *, prefer_release: bool = False) -> str | None:
     target_roots: list[str] = []
     env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
     if env_target:
         target_roots.append(env_target)
     target_roots.append(os.path.join(_REPO_ROOT, "target"))
+    profiles = ("release", "debug") if prefer_release else ("debug", "release")
     for root in target_roots:
-        for profile in ("debug", "release"):
+        for profile in profiles:
             candidate = os.path.join(root, profile, name)
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 return candidate
@@ -1099,6 +1100,11 @@ def run_perf_tier(
     iterations: int,
     run_runtime_bench: bool,
     strict: bool,
+    warden_bin: str | None = None,
+    runsc_platform: str = "systrap",
+    runtime_startup_iters: int = 5,
+    runtime_syscall_iters: int = 50_000,
+    runtime_pagefault_pages: int = 512,
 ) -> tuple[list[CaseResult], dict[str, Any] | None]:
     scoreboard_holder: list[dict[str, Any]] = []
 
@@ -1154,7 +1160,14 @@ def run_perf_tier(
                 "p95": round(_percentile(cycle_lats, 95), 3),
                 "p99": round(_percentile(cycle_lats, 99), 3),
             },
-            "runtime_comparison": _collect_runtime_comparison(enabled=run_runtime_bench),
+            "runtime_comparison": _collect_runtime_comparison(
+                enabled=run_runtime_bench,
+                warden_bin=warden_bin,
+                runsc_platform=runsc_platform,
+                startup_iters=runtime_startup_iters,
+                syscall_iters=runtime_syscall_iters,
+                pagefault_pages=runtime_pagefault_pages,
+            ),
         }
         scoreboard_holder.append(scoreboard)
         return (
@@ -1196,17 +1209,168 @@ def _measure_command_ms(argv: list[str], runs: int, *, timeout_s: float = 30.0) 
     }
 
 
-def _collect_runtime_comparison(*, enabled: bool) -> dict[str, Any]:
-    """Three-column (`native` | `runsc` | `rvisor`) runtime comparison structure per AGENTS.md."""
+def _summarize_rvisor_bench_column(col: Mapping[str, Any]) -> dict[str, Any]:
+    startup = col.get("startup_ms", {})
+    if startup.get("status") == "measured":
+        out: dict[str, Any] = {
+            "status": "measured",
+            "p50_ms": startup["value"],
+        }
+        if col.get("release"):
+            out["version"] = col["release"]
+        if col.get("platform"):
+            out["platform"] = col["platform"]
+        return out
+    return {
+        "status": "unavailable",
+        "reason": startup.get("reason", "not measured"),
+        **({"version": col["release"]} if col.get("release") else {}),
+        **({"platform": col["platform"]} if col.get("platform") else {}),
+    }
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate a child process and its POSIX process group cleanly, then reap it."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        proc.kill()
+    try:
+        proc.communicate(timeout=5.0)
+    except Exception:
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+
+
+def _collect_runtime_comparison(
+    *,
+    enabled: bool,
+    warden_bin: str | None = None,
+    runsc_platform: str = "systrap",
+    startup_iters: int = 5,
+    syscall_iters: int = 50_000,
+    pagefault_pages: int = 512,
+) -> dict[str, Any]:
+    """Three-column (`native` | `runsc` | `rvisor`) runtime comparison structure per AGENTS.md.
+
+    Prefers the compiled `rvisor-bench runtime --json` scoreboard (which runs the
+    freestanding multi-arch 6-syscall static ELF probe across start-up, syscall,
+    page-fault, host PSS memory, snapshot, and restore), falling back to a minimal
+    `/bin/true` spawn probe if `rvisor-bench` is not built on disk.
+    """
     table: dict[str, Any] = {
         "enabled": enabled,
-        "workload": "process spawn /bin/true",
+        "workload": "freestanding-static-elf (rvisor-bench)",
         "native": {"status": "skipped" if not enabled else "pending"},
         "runsc": {"status": "skipped" if not enabled else "pending"},
-        "rvisor": {"status": "pending", "reason": "rvisor-warden runtime not yet available in local stack"},
+        "rvisor": {"status": "skipped" if not enabled else "pending"},
     }
     if not enabled:
         return table
+
+    if startup_iters < 1:
+        raise ValueError(f"--runtime-startup-iters must be >= 1, got {startup_iters}")
+    if syscall_iters < 1:
+        raise ValueError(f"--runtime-syscall-iters must be >= 1, got {syscall_iters}")
+    if pagefault_pages < 1:
+        raise ValueError(f"--runtime-pagefault-pages must be >= 1, got {pagefault_pages}")
+    platform_clean = runsc_platform.strip()
+    if not platform_clean:
+        raise ValueError("--runsc-platform must not be empty")
+    if warden_bin is not None:
+        if not (os.path.isfile(warden_bin) and os.access(warden_bin, os.X_OK)):
+            raise ValueError(f"--warden-bin does not exist or is not executable: {warden_bin}")
+
+    bench_bin = _find_workspace_binary("rvisor-bench", prefer_release=True)
+    if bench_bin:
+        resolved_warden = warden_bin or _find_workspace_binary("rvisor-warden", prefer_release=True)
+        cmd = [
+            bench_bin,
+            "runtime",
+            "--json",
+            "--startup-iters",
+            str(startup_iters),
+            "--syscall-iters",
+            str(syscall_iters),
+            "--pagefault-pages",
+            str(pagefault_pages),
+            "--runsc-platform",
+            platform_clean,
+        ]
+        if resolved_warden:
+            cmd.extend(["--warden-bin", resolved_warden])
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=(os.name == "posix"),
+            )
+            stdout, stderr = proc.communicate(timeout=120.0)
+            if proc.returncode == 0 and stdout.strip():
+                data = json.loads(stdout)
+                cols = data.get("columns", {})
+                return {
+                    "enabled": True,
+                    "source": "rvisor-bench",
+                    "bench_bin": bench_bin,
+                    "warden_bin": resolved_warden,
+                    "workload": data.get("workload_kind", "freestanding-static-elf"),
+                    "host_os": data.get("host_os"),
+                    "host_arch": data.get("host_arch"),
+                    "host_cpus": data.get("host_cpus"),
+                    "startup_iters": data.get("startup_iters"),
+                    "syscall_iters": data.get("syscall_iters"),
+                    "pagefault_pages": data.get("pagefault_pages"),
+                    "columns": cols,
+                    "native": _summarize_rvisor_bench_column(cols.get("native", {})),
+                    "runsc": _summarize_rvisor_bench_column(cols.get("runsc", {})),
+                    "rvisor": _summarize_rvisor_bench_column(cols.get("rvisor", {})),
+                }
+            stderr_snip = (stderr or "").strip().replace("\n", " ")[:300]
+            if proc.returncode != 0:
+                table["rvisor_bench_error"] = (
+                    f"rvisor-bench exited rc={proc.returncode}: {stderr_snip or 'no stderr'}"
+                )
+            else:
+                table["rvisor_bench_error"] = "rvisor-bench exited 0 with empty stdout"
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                _terminate_process_group(proc)
+            table["rvisor_bench_error"] = "rvisor-bench timed out after 120.0s"
+        except Exception as exc:
+            if proc is not None and proc.poll() is None:
+                _terminate_process_group(proc)
+            table["rvisor_bench_error"] = str(exc)
+
+    table["source"] = "fallback-true"
+    table["workload"] = "process spawn /bin/true"
+    if "rvisor_bench_error" in table:
+        table["rvisor"] = {
+            "status": "unavailable",
+            "reason": f"rvisor-bench failed ({table['rvisor_bench_error']})",
+        }
+    else:
+        table["rvisor"] = {
+            "status": "pending",
+            "reason": "build `rvisor-bench` (and pass `--warden-bin` if needed) for full 3-column scoreboard",
+        }
 
     true_bin = shutil.which("true") or "/bin/true"
     table["native"] = {
@@ -1230,7 +1394,7 @@ def _collect_runtime_comparison(*, enabled: bool) -> dict[str, Any]:
             cmd = [
                 runsc_bin,
                 f"--root={runsc_root}",
-                "--platform=systrap",
+                f"--platform={platform_clean}",
                 "--rootless",
                 "--ignore-cgroups",
                 "--network=none",
@@ -1242,14 +1406,14 @@ def _collect_runtime_comparison(*, enabled: bool) -> dict[str, Any]:
                 table["runsc"] = {
                     "status": "measured",
                     "version": version_line,
-                    "platform": "systrap",
+                    "platform": platform_clean,
                     **metrics,
                 }
             except Exception as exc:
                 table["runsc"] = {
                     "status": "unavailable",
                     "version": version_line,
-                    "platform": "systrap",
+                    "platform": platform_clean,
                     "reason": str(exc),
                 }
     else:
@@ -1269,27 +1433,124 @@ def _compare_scoreboards(current: dict[str, Any], baseline: dict[str, Any]) -> l
             delta = cur - base
             pct = ((delta / base) * 100.0) if base > 0 else 0.0
             lines.append(f"  {metric}.{stat:<4}: {cur:.3f} ms vs {base:.3f} ms ({delta:+.3f} ms / {pct:+.1f}%)")
+    cur_cols = (current.get("runtime_comparison") or {}).get("columns")
+    base_cols = (baseline.get("runtime_comparison") or {}).get("columns")
+    if isinstance(cur_cols, dict) and isinstance(base_cols, dict):
+        for col_name in ("native", "runsc", "rvisor"):
+            cc = cur_cols.get(col_name)
+            bc = base_cols.get(col_name)
+            if not (isinstance(cc, dict) and isinstance(bc, dict)):
+                continue
+            for field, unit in (
+                ("startup_ms", "ms"),
+                ("syscall_ns", "ns"),
+                ("page_fault_us", "us"),
+                ("memory_kib", "KiB"),
+                ("snapshot_ms", "ms"),
+                ("restore_ms", "ms"),
+            ):
+                cm = cc.get(field)
+                bm = bc.get(field)
+                if (
+                    isinstance(cm, dict)
+                    and isinstance(bm, dict)
+                    and cm.get("status") == "measured"
+                    and bm.get("status") == "measured"
+                    and "value" in cm
+                    and "value" in bm
+                ):
+                    cv = float(cm["value"])
+                    bv = float(bm["value"])
+                    delta = cv - bv
+                    pct = ((delta / bv) * 100.0) if bv > 0 else 0.0
+                    lines.append(
+                        f"  runtime.{col_name}.{field:<14}: {cv:.3f} {unit} vs {bv:.3f} {unit} ({delta:+.3f} {unit} / {pct:+.1f}%)"
+                    )
     return lines
 
 
 def _format_runtime_table(rc: dict[str, Any]) -> str:
+    cols = rc.get("columns")
+    if rc.get("source") == "rvisor-bench" and isinstance(cols, dict):
+        def fmt_metric(col: Mapping[str, Any], key: str) -> str:
+            cell = col.get(key, {})
+            if not isinstance(cell, dict):
+                return "(n/a)"
+            if cell.get("status") == "measured":
+                val = float(cell["value"])
+                unit = cell.get("unit", "")
+                detail = cell.get("detail")
+                return f"{val:.2f} {unit} ({detail})" if detail else f"{val:.2f} {unit}"
+            return f"({cell.get('reason', cell.get('status', 'n/a'))})"
+
+        native_c = cols.get("native", {})
+        runsc_c = cols.get("runsc", {})
+        rvisor_c = cols.get("rvisor", {})
+        runsc_hdr = "runsc"
+        if runsc_c.get("release") and runsc_c.get("platform"):
+            runsc_hdr = f"runsc ({runsc_c['release']}, --platform={runsc_c['platform']})"
+        elif runsc_c.get("platform"):
+            runsc_hdr = f"runsc (--platform={runsc_c['platform']})"
+
+        lines = [
+            f"Workload: {rc.get('workload', 'n/a')}",
+            f"  | Metric | native (host) | {runsc_hdr} | rvisor |",
+            "  |---|---|---|---|",
+        ]
+        for label, key in (
+            ("Start-up (p50)", "startup_ms"),
+            ("Syscall (`getpid`)", "syscall_ns"),
+            ("Page fault (4 KiB anon)", "page_fault_us"),
+            ("Memory per sandbox (host PSS)", "memory_kib"),
+            ("Snapshot", "snapshot_ms"),
+            ("Restore", "restore_ms"),
+        ):
+            lines.append(
+                f"  | {label} | {fmt_metric(native_c, key)} | {fmt_metric(runsc_c, key)} | {fmt_metric(rvisor_c, key)} |"
+            )
+        return "\n".join(lines)
+
     def fmt_cell(entry: dict[str, Any]) -> str:
         if entry.get("status") == "measured":
-            return f"p50={entry['p50_ms']:.2f}ms (min={entry['min_ms']:.2f}ms)"
+            if "min_ms" in entry:
+                return f"p50={entry['p50_ms']:.2f}ms (min={entry['min_ms']:.2f}ms)"
+            return f"p50={entry['p50_ms']:.2f}ms"
         reason = entry.get("reason", entry.get("status", "n/a"))
         return f"{entry.get('status', 'n/a')} ({reason})"
 
     runsc_hdr = "runsc"
     if rc.get("runsc", {}).get("version"):
         runsc_hdr = f"runsc ({rc['runsc']['version']}, {rc['runsc'].get('platform', 'systrap')})"
+    note = (
+        f"Note: rvisor-bench failed ({rc['rvisor_bench_error']}); fell back to /bin/true\n"
+        if rc.get("rvisor_bench_error")
+        else ""
+    )
     return (
-        f"Workload: {rc.get('workload', 'n/a')}\n"
+        f"{note}Workload: {rc.get('workload', 'n/a')}\n"
         f"  | native | {runsc_hdr} | rvisor |\n"
         f"  | {fmt_cell(rc['native'])} | {fmt_cell(rc['runsc'])} | {fmt_cell(rc['rvisor'])} |"
     )
 
 
 _ALL_TIERS = ("g1", "frontend", "m2", "m3", "m5", "data", "perf")
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {val}")
+    return val
+
+
+def _nonempty_str(raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return val
 
 
 def _parse_tiers(raw: str) -> list[str]:
@@ -1334,7 +1595,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--runtime-bench",
         action="store_true",
-        help="Include 3-column (native | runsc | rvisor) runtime spawn comparison in perf tier",
+        help="Include 3-column (native | runsc | rvisor) runtime scoreboard in perf tier (via rvisor-bench)",
+    )
+    parser.add_argument(
+        "--warden-bin",
+        metavar="PATH",
+        help="Optional path to rvisor-warden binary for --runtime-bench (auto-discovered if built)",
+    )
+    parser.add_argument(
+        "--runsc-platform",
+        type=_nonempty_str,
+        default="systrap",
+        help="gVisor runsc --platform value for --runtime-bench (default: systrap)",
+    )
+    parser.add_argument(
+        "--runtime-startup-iters",
+        type=_positive_int,
+        default=5,
+        help="Startup iterations for --runtime-bench (default: 5)",
+    )
+    parser.add_argument(
+        "--runtime-syscall-iters",
+        type=_positive_int,
+        default=50_000,
+        help="Syscall iterations for --runtime-bench (default: 50000)",
+    )
+    parser.add_argument(
+        "--runtime-pagefault-pages",
+        type=_positive_int,
+        default=512,
+        help="4 KiB pages touched for --runtime-bench (default: 512)",
     )
     parser.add_argument(
         "--self-test",
@@ -1437,6 +1727,11 @@ def main(argv: list[str] | None = None) -> int:
                 iterations=args.perf_iters,
                 run_runtime_bench=args.runtime_bench,
                 strict=args.strict,
+                warden_bin=args.warden_bin,
+                runsc_platform=args.runsc_platform,
+                runtime_startup_iters=args.runtime_startup_iters,
+                runtime_syscall_iters=args.runtime_syscall_iters,
+                runtime_pagefault_pages=args.runtime_pagefault_pages,
             )
             all_results.extend(perf_res)
 
