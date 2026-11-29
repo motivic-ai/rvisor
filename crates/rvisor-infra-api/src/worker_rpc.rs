@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rvisor_protocol::{
-    ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, FrameHeader,
-    MAX_FRAME_PAYLOAD_LEN, TerminateRequest, TerminateResponse, WorkerMessage,
+    CONSOLE_PROTOCOL_VERSION, ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse,
+    ConsoleStatus, DEFAULT_FRAME_VERSION, FrameHeader, MAX_FRAME_PAYLOAD_LEN, TerminateRequest,
+    TerminateResponse, WorkerMessage,
 };
 
 const INITIAL_FRAME_CAPACITY: usize = 256;
@@ -133,8 +134,14 @@ fn call(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
+    let version = match msg {
+        WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_) => {
+            CONSOLE_PROTOCOL_VERSION
+        }
+        _ => DEFAULT_FRAME_VERSION,
+    };
     let frame = msg
-        .encode_frame(correlation_id)
+        .encode_frame_with_version(version, correlation_id)
         .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode worker request: {e}")))?;
     write_all_retry(&mut stream, &frame)?;
 

@@ -281,10 +281,24 @@ fn read_msg(s: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
 }
 
 fn send_msg(s: &mut TcpStream, msg: &WorkerMessage, corr: u64) {
-    s.write_all(&msg.encode_frame(corr).unwrap()).unwrap();
+    s.write_all(
+        &msg.encode_frame_with_version(PROTOCOL_VERSION, corr)
+            .unwrap(),
+    )
+    .unwrap();
 }
 
 fn start_worker(tmp: &TempDir, cp: &TcpListener, warden: &Path, extra: &[&str]) -> Worker {
+    start_worker_at(tmp, cp, warden, extra, PROTOCOL_VERSION)
+}
+
+fn start_worker_at(
+    tmp: &TempDir,
+    cp: &TcpListener,
+    warden: &Path,
+    extra: &[&str],
+    version: u16,
+) -> Worker {
     static STARTS: AtomicU64 = AtomicU64::new(0);
     let addr_file = tmp.0.join(format!(
         "worker-{}.addr",
@@ -332,7 +346,7 @@ fn start_worker(tmp: &TempDir, cp: &TcpListener, warden: &Path, extra: &[&str]) 
     send_msg(
         &mut conn,
         &WorkerMessage::JoinResponse(JoinResponse {
-            negotiated_protocol_version: PROTOCOL_VERSION,
+            negotiated_protocol_version: version,
             worker_id: WORKER_ID,
             lease_term: LEASE,
             lease_duration_ms: 120_000,
@@ -674,6 +688,41 @@ fn replay_echo_eof_and_exit_after_the_last_byte() {
         w.attach_with(job, 0, LeaderTerm(2)).err(),
         Some(ConsoleStatus::NotFound)
     );
+}
+
+#[test]
+fn a_worker_on_a_version_2_session_closes_console_requests_without_a_reply() {
+    let tmp = TempDir::new("rvisor-console-v2");
+    let warden = launcher(&tmp.0, "noread", 0);
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let w = start_worker_at(&tmp, &cp, &warden, &[], 2);
+    for msg in [
+        WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
+            leader_term: LEADER,
+            lease_term: LEASE,
+            job_id: JobId::new(1, 1),
+            epoch: EPOCH,
+            offset: 0,
+        }),
+        WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
+            leader_term: LEADER,
+            lease_term: LEASE,
+            job_id: JobId::new(1, 1),
+            epoch: EPOCH,
+            offset: 0,
+            max_len: 1,
+        }),
+    ] {
+        let mut s = TcpStream::connect(w.listen).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        send_msg(&mut s, &msg, 1);
+        let mut b = [0u8; 1];
+        assert_eq!(
+            s.read(&mut b).unwrap(),
+            0,
+            "expected end of stream, no reply"
+        );
+    }
 }
 
 #[test]

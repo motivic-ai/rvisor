@@ -42,8 +42,8 @@ pub use worker::{
 /// `Snapshot*`, and `WardenControlMessage::RenewLease*`) while keeping all v1
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 ///
-/// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item) and changes no other
-/// layout. A new tag, message or field is a new version: it is encoded and decoded only at that
+/// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item) and the console
+/// messages (tags 19 to 22, [`ConsoleAttachRequest`]) and changes no other layout. A new tag, message or field is a new version: it is encoded and decoded only at that
 /// version or above, and its sender uses it only on a session that negotiated it.
 pub const PROTOCOL_VERSION: u16 = 3;
 
@@ -58,6 +58,9 @@ pub const DEFAULT_FRAME_VERSION: u16 = PROTOCOL_VERSION - 1;
 
 /// First version whose `SpawnBatch` may carry [`SpawnSource::Bare`].
 pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
+
+/// First version that carries the console messages ([`ConsoleAttachRequest`] and the rest).
+pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;

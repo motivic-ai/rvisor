@@ -18,16 +18,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus,
-    ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse,
-    ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse, ExitReason, ExitRecord,
-    ExitReport, JobId, JobLimits, JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest,
-    LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch,
-    PreemptionOutcome,
-    ReadyOutcome, RefusalReason, RequestId, SnapshotMode, SnapshotParts, SnapshotRequest,
-    SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent,
-    SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
-    is_supported_version,
+    AdmitDecision, Attempt, BlobId, CONSOLE_PROTOCOL_VERSION, CancelRequest, CancelResponse,
+    CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
+    ConsoleReadResponse, ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse,
+    ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JobRuntime, JoinRequest, LeaderTerm,
+    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
+    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TerminateRequest,
+    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
 };
 
 use crate::bare;
@@ -1518,7 +1517,14 @@ fn run_connection_loop(
         // An inbound `--listen` peer is unauthenticated: it may only deliver a direct
         // `TerminateRequest` (the API's path). Everything else arrives on the outbound
         // control-plane session the worker opened itself.
-        if is_inbound_peer && !matches!(msg, WorkerMessage::TerminateRequest(_)) {
+        if is_inbound_peer
+            && !matches!(
+                msg,
+                WorkerMessage::TerminateRequest(_)
+                    | WorkerMessage::ConsoleAttachRequest(_)
+                    | WorkerMessage::ConsoleReadRequest(_)
+            )
+        {
             continue;
         }
         match msg {
@@ -1565,12 +1571,18 @@ fn run_connection_loop(
                     handle_lease_renew_response(&shared, hdr.correlation_id, resp);
                 }
             }
-            WorkerMessage::ConsoleAttachRequest(req) if is_inbound_peer => {
-                handle_console_attach(&shared, &writer, hdr.correlation_id, req, stream);
+            WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
+                if !is_inbound_peer
+                    || shared.negotiated_protocol_version < CONSOLE_PROTOCOL_VERSION =>
+            {
                 return Ok(());
             }
-            WorkerMessage::ConsoleReadRequest(req) if is_inbound_peer => {
-                handle_console_read(&shared, &writer, hdr.correlation_id, req);
+            WorkerMessage::ConsoleAttachRequest(req) => {
+                handle_console_attach(&shared, hdr.correlation_id, req, stream);
+                return Ok(());
+            }
+            WorkerMessage::ConsoleReadRequest(req) => {
+                handle_console_read(&shared, hdr.correlation_id, req, &stream);
             }
             WorkerMessage::SnapshotRequest(req) => {
                 if writer.protocol_version() >= 2
@@ -2197,7 +2209,6 @@ fn handle_terminate_request(
 /// thread: from then on it carries console frames and this peer thread is done.
 fn handle_console_attach(
     shared: &WorkerShared,
-    writer: &FrameWriter,
     correlation_id: u64,
     req: ConsoleAttachRequest,
     stream: TcpStream,
@@ -2213,7 +2224,8 @@ fn handle_console_attach(
         (Err(status), _) => Err(status),
     };
     let reply = |status| {
-        writer.send(
+        send_console_reply(
+            &stream,
             &WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
                 job_id: req.job_id,
                 status,
@@ -2237,9 +2249,9 @@ fn handle_console_attach(
 
 fn handle_console_read(
     shared: &WorkerShared,
-    writer: &FrameWriter,
     correlation_id: u64,
     req: ConsoleReadRequest,
+    stream: &TcpStream,
 ) {
     let found = {
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2252,7 +2264,8 @@ fn handle_console_read(
         }
         Err(status) => (status, 0, Vec::new()),
     };
-    let _ = writer.send(
+    let _ = send_console_reply(
+        stream,
         &WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
             job_id: req.job_id,
             status,
@@ -2261,6 +2274,21 @@ fn handle_console_read(
         }),
         correlation_id,
     );
+}
+
+/// Console replies are version-3 frames on a peer that is otherwise answered at
+/// [`DEFAULT_FRAME_VERSION`].
+fn send_console_reply(
+    stream: &TcpStream,
+    msg: &WorkerMessage,
+    correlation_id: u64,
+) -> io::Result<()> {
+    crate::wire::write_worker_frame_with_version(
+        &mut &*stream,
+        CONSOLE_PROTOCOL_VERSION,
+        msg,
+        correlation_id,
+    )
 }
 
 fn handle_drain_request(

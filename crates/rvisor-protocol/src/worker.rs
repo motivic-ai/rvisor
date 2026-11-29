@@ -7,8 +7,8 @@ use crate::ids::{
 };
 use crate::records::ExitRecord;
 use crate::{
-    DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION,
-    WireError, is_supported_version,
+    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN,
+    SPAWN_BARE_PROTOCOL_VERSION, WireError, is_supported_version,
 };
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
@@ -505,11 +505,16 @@ pub enum ConsoleStatus {
 /// [`ConsoleAttachResponse`] with [`ConsoleStatus::Ok`] the connection carries
 /// [`crate::console`] frames in both directions and no further worker messages.
 ///
-/// Rollout: these four console messages are new tags after wire version 2 and belong
-/// to the next version. A worker that predates them fails to decode the tag and closes
-/// that inbound connection (its control-plane session is a different connection and is
-/// untouched), so the sender must treat end of stream before any reply as "worker too
-/// old" (`501` at the API). Workers therefore upgrade before any API sends these.
+/// On the wire from [`CONSOLE_PROTOCOL_VERSION`], like the other three console messages:
+/// they are encoded and decoded only in a frame of that version or above.
+///
+/// Rollout: the API sends these on a fresh connection to the worker's `--listen` port, in a
+/// version-3 frame. A worker built before version 3 rejects the frame header, and one built at
+/// version 3 without the console fails to decode tag 19; both close that connection without a
+/// reply, and their control-plane session (a different connection) is untouched. A worker with
+/// the console whose control-plane session negotiated less than version 3 also closes without a
+/// reply. The API answers `501` to an end of stream before any reply byte. Nothing needs to
+/// upgrade first: an older worker means no console, never a hang.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ConsoleAttachRequest {
     pub leader_term: LeaderTerm,
@@ -855,6 +860,14 @@ impl WorkerMessage {
                 put_u64(&mut payload, m.dirty_bytes);
                 put_str(&mut payload, &m.message)?;
                 Self::MSG_SNAPSHOT_RESP
+            }
+            Self::ConsoleAttachRequest(_)
+            | Self::ConsoleAttachResponse(_)
+            | Self::ConsoleReadRequest(_)
+            | Self::ConsoleReadResponse(_)
+                if version < CONSOLE_PROTOCOL_VERSION =>
+            {
+                return Err(WireError::UnsupportedVersion(version));
             }
             Self::ConsoleAttachRequest(m) => {
                 put_u64(&mut payload, m.leader_term.0);
@@ -1331,31 +1344,39 @@ impl WorkerMessage {
                     message,
                 })
             }
-            Self::MSG_CONSOLE_ATTACH_REQ => Self::ConsoleAttachRequest(ConsoleAttachRequest {
-                leader_term: LeaderTerm(cur.get_u64()?),
-                lease_term: LeaseTerm(cur.get_u64()?),
-                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                epoch: PlacementEpoch(cur.get_u64()?),
-                offset: cur.get_u64()?,
-            }),
-            Self::MSG_CONSOLE_ATTACH_RESP => Self::ConsoleAttachResponse(ConsoleAttachResponse {
-                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                status: get_console_status(&mut cur)?,
-            }),
-            Self::MSG_CONSOLE_READ_REQ => Self::ConsoleReadRequest(ConsoleReadRequest {
-                leader_term: LeaderTerm(cur.get_u64()?),
-                lease_term: LeaseTerm(cur.get_u64()?),
-                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                epoch: PlacementEpoch(cur.get_u64()?),
-                offset: cur.get_u64()?,
-                max_len: cur.get_u32()?,
-            }),
-            Self::MSG_CONSOLE_READ_RESP => Self::ConsoleReadResponse(ConsoleReadResponse {
-                job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
-                status: get_console_status(&mut cur)?,
-                offset: cur.get_u64()?,
-                data: cur.get_slice(cur.remaining())?.to_vec(),
-            }),
+            Self::MSG_CONSOLE_ATTACH_REQ if version >= CONSOLE_PROTOCOL_VERSION => {
+                Self::ConsoleAttachRequest(ConsoleAttachRequest {
+                    leader_term: LeaderTerm(cur.get_u64()?),
+                    lease_term: LeaseTerm(cur.get_u64()?),
+                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                    epoch: PlacementEpoch(cur.get_u64()?),
+                    offset: cur.get_u64()?,
+                })
+            }
+            Self::MSG_CONSOLE_ATTACH_RESP if version >= CONSOLE_PROTOCOL_VERSION => {
+                Self::ConsoleAttachResponse(ConsoleAttachResponse {
+                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                    status: get_console_status(&mut cur)?,
+                })
+            }
+            Self::MSG_CONSOLE_READ_REQ if version >= CONSOLE_PROTOCOL_VERSION => {
+                Self::ConsoleReadRequest(ConsoleReadRequest {
+                    leader_term: LeaderTerm(cur.get_u64()?),
+                    lease_term: LeaseTerm(cur.get_u64()?),
+                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                    epoch: PlacementEpoch(cur.get_u64()?),
+                    offset: cur.get_u64()?,
+                    max_len: cur.get_u32()?,
+                })
+            }
+            Self::MSG_CONSOLE_READ_RESP if version >= CONSOLE_PROTOCOL_VERSION => {
+                Self::ConsoleReadResponse(ConsoleReadResponse {
+                    job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
+                    status: get_console_status(&mut cur)?,
+                    offset: cur.get_u64()?,
+                    data: cur.get_slice(cur.remaining())?.to_vec(),
+                })
+            }
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "frame_header.msg_type",

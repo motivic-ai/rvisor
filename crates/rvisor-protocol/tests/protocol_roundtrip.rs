@@ -1294,7 +1294,7 @@ fn console_messages_and_frames_roundtrip() {
         }),
     ];
     for (i, msg) in messages.iter().enumerate() {
-        let frame = msg.encode_frame(i as u64).unwrap();
+        let frame = msg.encode_frame_with_version(3, i as u64).unwrap();
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
         assert_eq!(hdr.correlation_id, i as u64);
         assert_eq!(&decoded, msg);
@@ -1302,14 +1302,31 @@ fn console_messages_and_frames_roundtrip() {
     let tags: Vec<u16> = messages[..4]
         .iter()
         .map(|m| {
-            FrameHeader::decode(&m.encode_frame(0).unwrap())
+            FrameHeader::decode(&m.encode_frame_with_version(3, 0).unwrap())
                 .unwrap()
                 .msg_type
         })
         .collect();
     assert_eq!(tags, [19, 20, 21, 22]);
 
-    let mut bad = messages[1].encode_frame(0).unwrap();
+    for (i, msg) in messages.iter().enumerate() {
+        assert_eq!(
+            msg.encode_frame(i as u64),
+            Err(WireError::UnsupportedVersion(2)),
+            "console messages exist only from version 3"
+        );
+    }
+    let mut old = messages[0].encode_frame_with_version(3, 0).unwrap();
+    old[4..6].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(
+        WorkerMessage::decode_frame(&old),
+        Err(WireError::InvalidDiscriminant {
+            field: "frame_header.msg_type",
+            value: 19
+        })
+    ));
+
+    let mut bad = messages[1].encode_frame_with_version(3, 0).unwrap();
     *bad.last_mut().unwrap() = 9;
     assert_eq!(
         WorkerMessage::decode_frame(&bad),

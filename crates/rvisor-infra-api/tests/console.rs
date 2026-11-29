@@ -121,7 +121,7 @@ fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &Atom
     };
     let is_attach = matches!(reply, WorkerMessage::ConsoleAttachResponse(_));
     if stream
-        .write_all(&reply.encode_frame(corr).unwrap())
+        .write_all(&reply.encode_frame_with_version(3, corr).unwrap())
         .is_err()
         || !is_attach
         || status != ConsoleStatus::Ok
