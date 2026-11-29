@@ -36,19 +36,19 @@ Every network-crate test runs permanently in default `cargo test` (`0` ignored a
 
 No broken or uncommitted WIP exists in any network worktree; all branches below are clean and pushed to `origin`.
 
-1. **PR `#191` — branch `net-guest-tcp-3col` (`170b1c7`), worktree `/home/jackie/proj/rvisor-worktrees/net-guest-tcp-3col`:**
+1. **PR `#191` — branch `net-guest-tcp-3col` (`170b1c7`), worktree `rvisor-worktrees/net-guest-tcp-3col`:**
    - **What:** Live 4-layer x86-64 musl guest TCP E2E test (`crates/rvisor-infra-edge/tests/live_guest_4layer_e2e.rs`), like-for-like 3-column benchmark (`crates/rvisor-infra-edge/benches/guest_tcp_3col.rs`: `native Linux (veth mtu 1500)` | `runsc --platform=systrap --network=sandbox (veth mtu 1500)` | `rvisor` Layer 1–4 cost attribution ladder under unmodified `TcpConfig::default()` + 4 MiB UDP buffers), and recorded 3-trial numbers at `80a056d` in `crates/rvisor-infra-edge/BENCHMARKS.md` §6. Strictly 5 files (`crates/rvisor-infra-edge/{Cargo.toml,BENCHMARKS.md,benches/guest_tcp_3col.rs,tests/live_guest_4layer_e2e.rs}` + `Cargo.lock`), zero files outside `network` swath.
    - **Build / test status:** Passes locally (`cargo xtask check` exit `0`; `cargo test -p rvisor-infra-edge` `76 passed; 0 failed; 0 ignored` on x86-64 Linux; `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` ran 3 trials at `80a056d` with exit `0`). On CI: `Linux (arm64)` **PASS** (`6m9s`); `Linux (x86_64)` passed `rvisor-infra-edge` then hit an unrelated `rvisor-kernel-platform` test flake (`k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention`), failed-job rerun currently running.
    - **Review status:** Non-author network lead LGTM posted on PR `#191`; **0 open review findings**.
-   - **What is left:** Wait for `Linux (x86_64)` rerun green (rerun `--failed` again if it hits another unrelated workspace flake), then `gh pr merge 191 --squash --delete-branch` and remove worktree `/home/jackie/proj/rvisor-worktrees/net-guest-tcp-3col`.
+   - **What is left:** Wait for `Linux (x86_64)` rerun green (rerun `--failed` again if it hits another unrelated workspace flake), then `gh pr merge 191 --squash --delete-branch` and remove worktree `rvisor-worktrees/net-guest-tcp-3col`.
 
-2. **PR `#235` — branch `net-service-urls` (`0c94dfa`), worktree `/home/jackie/proj/rvisor-worktrees/net-service-urls`:**
+2. **PR `#235` — branch `net-service-urls` (`0c94dfa`), worktree `rvisor-worktrees/net-service-urls`:**
    - **What:** Issue `#210` follow-up strictly inside 4 files of `crates/rvisor-infra-edge/` (`src/service_domains.rs`, `src/service_router.rs`, `src/lib.rs`, `tests/service_router_e2e.rs`; `Cargo.toml` unchanged, 0 new deps, files 100% disjoint from PR `#191`): single-constant `DEFAULT_SERVICE_AUTH_REQUIRED = true` + fail-closed `BearerTokens(vec![])`, single-DNS-label `<= 63 B` generated URLs (`format_service_label` / `format_service_fqdn`, `<= 56` prefix + `-{6-hex SHA-256}`) under configurable `service_domain`, `ServiceDomainRegistry` (`PendingProof` TXT constant-time check -> `Verified` -> `DanglingTombstone` anti-takeover 404 on `delete_service`), and multi-cert SNI (`ServiceCertResolver`) + HTTP `:authority`/`Host` anti-domain-fronting enforcement.
    - **Build / test status:** Passes locally (`cargo xtask check` exit `0`; `cargo test -p rvisor-infra-edge` `82 passed; 0 failed; 0 ignored`). On CI: `Linux (arm64)` **PASS**; `Linux (x86_64)` passed all 82 `rvisor-infra-edge` tests then hit unrelated `rvisor-warden` flake tracked in Issue `#227` (`live_x86_64_full_snapshot_pager_lazy_restore_and_blob_profile_warm_preload`).
    - **Review status:** Non-author network lead LGTM posted on PR `#235`; **0 open review findings**.
-   - **What is left:** Trigger `gh run rerun 46282377153 --failed`, wait for `Linux (x86_64)` green, then `gh pr merge 235 --squash --delete-branch` and remove worktree `/home/jackie/proj/rvisor-worktrees/net-service-urls`.
+   - **What is left:** Trigger `gh run rerun 46282377153 --failed`, wait for `Linux (x86_64)` green, then `gh pr merge 235 --squash --delete-branch` and remove worktree `rvisor-worktrees/net-service-urls`.
 
-3. **Branch `lead-network` (`250c079`), worktree `/home/jackie/proj/rvisor-worktrees/lead-network`:**
+3. **Branch `lead-network` (`250c079`), worktree `rvisor-worktrees/lead-network`:**
    - **What:** Synced with `origin/main` through PR `#183` + `#225` + `#228` (no unmerged code changes; checked out `net-roadmap-handover` in this worktree to write PR `#239`). `docs/swaths/network.md` on `main` is one pass behind (reflects Pass 2; needs a brief sync once `#191` and `#235` merge).
    - **Other stale local branches (no worktrees, already superseded/merged on `main`):** `net-t3-t4-unix-netlink`, `net-t6-switch`, `net-t7-t10-edge`, `net-t9-tls-eval` (Pass 1 branches already squash-merged in PRs `#41`, `#42`, `#45`, `#48`; safe to delete).
 
