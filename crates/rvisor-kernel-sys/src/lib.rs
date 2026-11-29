@@ -16,6 +16,7 @@ pub mod ctx;
 pub mod elf;
 pub mod process;
 pub mod runloop;
+pub mod script;
 pub mod signal;
 
 pub use arch_regs::{
