@@ -31,9 +31,10 @@ use crate::router::{MultiShardConfig, ShardEndpoint};
 pub type ShardEndpointConfig = ShardEndpoint;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_MAX_SHARD_PROBE: u16 = 256;
-const DEFAULT_MAX_LEADER_ATTEMPTS: usize = 6;
+const DEFAULT_MAX_SHARD_PROBE: u16 = 32;
+const DEFAULT_MAX_LEADER_ATTEMPTS: usize = 16;
 const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const DEFAULT_DISCOVERED_SHARD_RETRIES: usize = 16;
 const DEFAULT_DISCOVERED_SHARD_BACKOFF: Duration = Duration::from_millis(25);
 
@@ -75,11 +76,12 @@ pub struct MembershipApiBridgeConfig {
     pub addrs: Vec<SocketAddr>,
     /// Per-RPC TCP connect and read/write timeout.
     pub rpc_timeout: Duration,
-    /// Upper bound on contiguous shard IDs probed via TCP `get_group_replicas` (`0..max_shard_probe`).
+    /// Upper bound on shard IDs probed via TCP `get_group_replicas` (`0..max_shard_probe`).
+    /// All IDs in `0..max_shard_probe` are scanned so sparse shard IDs are discovered cleanly.
     pub max_shard_probe: u16,
     /// Maximum failover passes across replicas when an election is in progress.
     pub max_leader_attempts: usize,
-    /// Backoff between failover passes when waiting for a new leader election.
+    /// Initial backoff between failover passes (grows exponentially up to 250ms).
     pub retry_backoff: Duration,
 }
 
@@ -269,8 +271,11 @@ impl MembershipApiBridge {
     /// directory and construct validated [`ShardEndpointConfig`]s sorted by [`ShardId`].
     ///
     /// - In-process mode reads `list_groups()` directly from the membership state machine.
-    /// - TCP mode queries contiguous `GroupId::log_shard(0..)` entries via
-    ///   `MembershipClient::get_group_replicas` on the current C0 Raft leader.
+    /// - TCP mode probes every `GroupId::log_shard(0..max_shard_probe)` via
+    ///   `MembershipClient::get_group_replicas` on the current C0 Raft leader so sparse
+    ///   shard IDs within `0..max_shard_probe` are discovered identically to in-process mode.
+    ///   Callers with shard IDs `>= max_shard_probe` can raise `with_max_shard_probe` or
+    ///   call [`Self::discover_shard_configs_for`].
     pub fn discover_shard_configs(&self) -> Result<Vec<ShardEndpointConfig>, MembershipApiError> {
         match &*self.backend {
             BridgeBackend::InProcess { node } => {
@@ -304,13 +309,10 @@ impl MembershipApiBridge {
                     let mut shards = Vec::new();
                     for raw_id in 0..probe_limit {
                         let gid = GroupId::log_shard(raw_id);
-                        match client.get_group_replicas(gid)? {
-                            Some(replicas) => {
-                                let ep = build_shard_endpoint(raw_id, &replicas)
-                                    .map_err(|e| MembershipError::InvalidRequest(e.to_string()))?;
-                                shards.push(ep);
-                            }
-                            None => break,
+                        if let Some(replicas) = client.get_group_replicas(gid)? {
+                            let ep = build_shard_endpoint(raw_id, &replicas)
+                                .map_err(|e| MembershipError::InvalidRequest(e.to_string()))?;
+                            shards.push(ep);
                         }
                     }
                     Ok(shards)
@@ -451,7 +453,6 @@ impl MembershipApiBridge {
 
         for pass in 0..*max_leader_attempts {
             let start_idx = preferred_leader.load(Ordering::Acquire) % n;
-            let mut saw_not_leader = false;
 
             for offset in 0..n {
                 let idx = (start_idx + offset) % n;
@@ -470,7 +471,6 @@ impl MembershipApiBridge {
                         return Ok(val);
                     }
                     Err(MembershipError::NotLeader { .. }) => {
-                        saw_not_leader = true;
                         last_err = Some(format!("{addr} is not membership leader"));
                     }
                     Err(MembershipError::InvalidRequest(msg)) => {
@@ -483,14 +483,7 @@ impl MembershipApiBridge {
             }
 
             if pass + 1 < *max_leader_attempts && !retry_backoff.is_zero() {
-                let delay = if saw_not_leader {
-                    *retry_backoff
-                } else {
-                    retry_backoff
-                        .saturating_mul(2)
-                        .min(Duration::from_millis(100))
-                };
-                thread::sleep(delay);
+                thread::sleep(exponential_retry_delay(*retry_backoff, pass));
             }
         }
 
@@ -498,6 +491,12 @@ impl MembershipApiBridge {
             last_err.unwrap_or_else(|| "no reachable membership leader".into()),
         ))
     }
+}
+
+fn exponential_retry_delay(base: Duration, pass: usize) -> Duration {
+    let shift = (pass as u32).min(4);
+    let cap = MAX_RETRY_BACKOFF.max(base);
+    base.saturating_mul(1u32 << shift).min(cap)
 }
 
 fn build_shard_endpoint(
@@ -585,83 +584,116 @@ mod tests {
 
     #[test]
     fn tcp_bridge_discovers_shards_and_lists_workers_with_leader_redirect() {
-        // Boot a real single-node MembershipNode + MembershipServer on 127.0.0.1:0.
-        let bound = MembershipNode::bind_ephemeral().expect("bind raft");
-        let raft_addr = bound.addr;
-        let cluster_cfg = ClusterConfig::voters_only(vec![(1, raft_addr)]);
-        let raft_cfg = RaftConfig::new(1, cluster_cfg, WalDurability::InMemory, None);
-        let node = Arc::new(
-            MembershipNode::spawn(MembershipConfig::default(), raft_cfg, Some(bound))
-                .expect("spawn membership"),
-        );
-        let dl = Instant::now() + Duration::from_secs(5);
-        while !node.is_leader() && Instant::now() < dl {
-            thread::sleep(Duration::from_millis(5));
+        // Boot a real 3-node Raft MembershipNode + MembershipServer cluster on 127.0.0.1:0
+        // and deliberately configure follower addresses FIRST to verify real leader redirect!
+        let mut bound = Vec::new();
+        for id in 1u64..=3 {
+            bound.push((id, MembershipNode::bind_ephemeral().expect("bind raft")));
         }
-        assert!(node.is_leader());
+        let voters: Vec<(u64, SocketAddr)> = bound.iter().map(|(id, b)| (*id, b.addr)).collect();
+        let cluster_cfg = ClusterConfig::voters_only(voters);
 
-        let server = MembershipServer::bind_ephemeral(Arc::clone(&node)).expect("bind server");
-        let addr = server.local_addr();
+        let mut nodes = Vec::new();
+        let mut servers = Vec::new();
+        for (id, b) in bound {
+            let raft_cfg = RaftConfig::new(id, cluster_cfg.clone(), WalDurability::InMemory, None);
+            let node = Arc::new(
+                MembershipNode::spawn(MembershipConfig::default(), raft_cfg, Some(b))
+                    .expect("spawn membership"),
+            );
+            let server = MembershipServer::bind_ephemeral(Arc::clone(&node)).expect("bind server");
+            nodes.push(node);
+            servers.push(server);
+        }
 
-        // Register 2 shards in C0 group directory.
-        node.set_group_replicas(
-            GroupId::log_shard(0),
-            vec![
-                MembershipReplicaEndpoint {
-                    node_id: 1,
-                    raft_addr: "127.0.0.1:10001".into(),
-                    client_addr: "127.0.0.1:20001".into(),
+        let dl = Instant::now() + Duration::from_secs(5);
+        let leader_idx = loop {
+            if let Some(idx) = nodes.iter().position(|n| n.is_leader()) {
+                break idx;
+            }
+            assert!(Instant::now() < dl, "3-node C0 failed to elect a leader");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let leader = &nodes[leader_idx];
+
+        // Put BOTH followers ahead of the leader so the first RPC hits a real follower!
+        let mut ordered_addrs = Vec::with_capacity(3);
+        for (idx, srv) in servers.iter().enumerate() {
+            if idx != leader_idx {
+                ordered_addrs.push(srv.local_addr());
+            }
+        }
+        ordered_addrs.push(servers[leader_idx].local_addr());
+
+        // Register SPARSE shard IDs (Shard 0 and Shard 2, leaving Shard 1 absent) to verify
+        // sparse shard discovery works identically over TCP and in-process.
+        leader
+            .set_group_replicas(
+                GroupId::log_shard(0),
+                vec![
+                    MembershipReplicaEndpoint {
+                        node_id: 1,
+                        raft_addr: "127.0.0.1:10001".into(),
+                        client_addr: "127.0.0.1:20001".into(),
+                        region_id: "us-east-1".into(),
+                        az_id: "us-east-1a".into(),
+                        role: ReplicaRole::Voter,
+                    },
+                    MembershipReplicaEndpoint {
+                        node_id: 2,
+                        raft_addr: "127.0.0.1:10002".into(),
+                        client_addr: "127.0.0.1:20002".into(),
+                        region_id: "us-east-1".into(),
+                        az_id: "us-east-1b".into(),
+                        role: ReplicaRole::Voter,
+                    },
+                ],
+            )
+            .expect("set shard 0");
+        leader
+            .set_group_replicas(
+                GroupId::log_shard(2),
+                vec![MembershipReplicaEndpoint {
+                    node_id: 3,
+                    raft_addr: "127.0.0.1:10003".into(),
+                    client_addr: "127.0.0.1:20003".into(),
                     region_id: "us-east-1".into(),
-                    az_id: "us-east-1a".into(),
+                    az_id: "us-east-1c".into(),
                     role: ReplicaRole::Voter,
-                },
-                MembershipReplicaEndpoint {
-                    node_id: 2,
-                    raft_addr: "127.0.0.1:10002".into(),
-                    client_addr: "127.0.0.1:20002".into(),
-                    region_id: "us-east-1".into(),
-                    az_id: "us-east-1b".into(),
-                    role: ReplicaRole::Voter,
-                },
-            ],
-        )
-        .expect("set shard 0");
-        node.set_group_replicas(
-            GroupId::log_shard(1),
-            vec![MembershipReplicaEndpoint {
-                node_id: 3,
-                raft_addr: "127.0.0.1:10003".into(),
-                client_addr: "127.0.0.1:20003".into(),
-                region_id: "us-east-1".into(),
-                az_id: "us-east-1c".into(),
-                role: ReplicaRole::Voter,
-            }],
-        )
-        .expect("set shard 1");
+                }],
+            )
+            .expect("set shard 2");
 
         // Join 2 workers (1 on-demand, 1 spot).
-        let j1 = node
+        let j1 = leader
             .join_with_locality(
                 sample_join("w-od", 31001, false),
                 MembershipLocality::new("us-east-1", "us-east-1a", "vpc-main"),
             )
             .expect("join w1");
-        let j2 = node
+        let j2 = leader
             .join_with_locality(
                 sample_join("w-spot", 31002, true),
                 MembershipLocality::new("us-east-1", "us-east-1b", "vpc-spot"),
             )
             .expect("join w2");
-        node.mark_draining(j2.record.worker_id, j2.record.lease_term, 60_000)
+        leader
+            .mark_draining(j2.record.worker_id, j2.record.lease_term, 60_000)
             .expect("cordon w2");
 
-        let bridge = MembershipApiBridge::new(vec![addr]).expect("build bridge");
+        let bridge = MembershipApiBridge::new(ordered_addrs).expect("build bridge");
         let discovered = bridge.discover_shard_configs().expect("discover shards");
         assert_eq!(discovered.len(), 2);
         assert_eq!(discovered[0].shard_id, 0);
         assert_eq!(discovered[0].addrs.len(), 2);
-        assert_eq!(discovered[1].shard_id, 1);
+        assert_eq!(discovered[1].shard_id, 2);
         assert_eq!(discovered[1].addrs.len(), 1);
+
+        let in_proc = MembershipApiBridge::from_node(Arc::clone(leader));
+        assert_eq!(
+            in_proc.discover_shard_configs().expect("in-process shards"),
+            discovered
+        );
 
         let workers = bridge.list_membership_workers().expect("list workers");
         assert_eq!(workers.len(), 2);
@@ -679,8 +711,12 @@ mod tests {
         assert!(workers[1].reclaimable);
         assert_eq!(workers[1].vpc_id, "vpc-spot");
 
-        server.shutdown();
-        node.shutdown();
+        for srv in servers {
+            srv.shutdown();
+        }
+        for n in nodes {
+            n.shutdown();
+        }
     }
 
     #[test]
@@ -814,5 +850,75 @@ mod tests {
 
         server.shutdown();
         node.shutdown();
+    }
+
+    #[test]
+    fn api_server_returns_503_when_membership_unavailable() {
+        use crate::{ApiBackend, ApiConfig, ApiServer};
+        use rvisor_infra_log::{ShardLog, SharedShardLog};
+        use rvisor_protocol::LeaderTerm;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        // Bind and immediately drop an ephemeral listener to guarantee a closed loopback port.
+        let closed_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+            l.local_addr().expect("local_addr")
+        };
+
+        let bridge = MembershipApiBridge::with_config(
+            MembershipApiBridgeConfig::new(vec![closed_addr])
+                .with_rpc_timeout(Duration::from_millis(200))
+                .with_max_leader_attempts(2)
+                .with_retry_backoff(Duration::from_millis(5)),
+        )
+        .expect("build unavailable bridge");
+
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+            .with_api_key(Some("admin-token".into()))
+            .with_membership(bridge);
+        let mut api = ApiServer::start(cfg).expect("start api");
+        let api_addr = api.local_addr();
+
+        for path in ["/v1/workers", "/v1/frontend/workers"] {
+            let mut s = TcpStream::connect(api_addr).expect("connect api");
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer admin-token\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).unwrap();
+            let status = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            assert_eq!(
+                status, 503,
+                "expected 503 Service Unavailable on {path} when C0 is unreachable, got: {raw}"
+            );
+        }
+
+        api.shutdown();
+    }
+
+    #[test]
+    fn exponential_retry_backoff_spans_raft_election_window() {
+        let base = DEFAULT_RETRY_BACKOFF;
+        assert_eq!(exponential_retry_delay(base, 0), Duration::from_millis(25));
+        assert_eq!(exponential_retry_delay(base, 1), Duration::from_millis(50));
+        assert_eq!(exponential_retry_delay(base, 2), Duration::from_millis(100));
+        assert_eq!(exponential_retry_delay(base, 3), Duration::from_millis(200));
+        assert_eq!(exponential_retry_delay(base, 4), Duration::from_millis(250));
+        let total: Duration = (0..DEFAULT_MAX_LEADER_ATTEMPTS.saturating_sub(1))
+            .map(|p| exponential_retry_delay(base, p))
+            .sum();
+        assert!(
+            total >= Duration::from_secs(2),
+            "retry budget {total:?} must cover Raft election + check_quorum window"
+        );
     }
 }

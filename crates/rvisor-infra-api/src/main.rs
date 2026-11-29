@@ -99,11 +99,19 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--shard" => shards.push(next_val()?),
             "--membership-addr" => {
                 let raw_list = next_val()?;
+                let mut added = 0usize;
                 for part in raw_list.split(',') {
                     let trimmed = part.trim();
-                    if !trimmed.is_empty() {
-                        membership_addrs.push(trimmed.to_owned());
+                    if trimmed.is_empty() {
+                        return Err(format!(
+                            "invalid --membership-addr `{raw_list}`: empty address segment"
+                        ));
                     }
+                    membership_addrs.push(trimmed.to_owned());
+                    added += 1;
+                }
+                if added == 0 {
+                    return Err("invalid --membership-addr: value must not be empty".into());
                 }
             }
             "--log" => log = Some(next_val()?),
@@ -485,5 +493,19 @@ mod tests {
             parsed.membership_addrs,
             vec!["127.0.0.1:7001", "127.0.0.1:7002", "127.0.0.1:7003"]
         );
+
+        // Empty or comma-only --membership-addr segments must be rejected explicitly.
+        for bad in ["", "   ", ",,,", "127.0.0.1:7001,", ",127.0.0.1:7001"] {
+            let bad_args: Vec<String> = vec![
+                "--listen".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--membership-addr".to_owned(),
+                bad.to_owned(),
+            ];
+            assert!(
+                parse_args(&bad_args).is_err(),
+                "expected parse error for --membership-addr `{bad}`"
+            );
+        }
     }
 }

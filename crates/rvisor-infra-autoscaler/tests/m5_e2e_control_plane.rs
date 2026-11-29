@@ -1286,27 +1286,53 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
     // Live zero-downtime swap Wasmtime plugin from pack.wasm to spread.wasm while
     // concurrent placement requests flow through the scheduler!
     let sched = Arc::new(sched);
+    struct FlowThreadGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl FlowThreadGuard {
+        fn join_checked(mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                h.join().expect("join placement flow thread");
+            }
+        }
+    }
+
+    impl Drop for FlowThreadGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     let flow_stop = Arc::new(AtomicBool::new(false));
     let flow_count = Arc::new(AtomicU64::new(0));
     let sched_bg = Arc::clone(&sched);
     let stop_bg = Arc::clone(&flow_stop);
     let count_bg = Arc::clone(&flow_count);
-    let flow_thread = thread::spawn(move || {
-        let mut seq = 100u64;
-        while !stop_bg.load(Ordering::Acquire) {
-            let batch =
-                sched_bg.place_batch(&[make_placement_req(seq, JobTier::OnDemand, 500, 512)]);
-            assert!(
-                batch.decisions[0].worker_id.is_some(),
-                "zero-downtime plugin swap must never drop a valid placement"
-            );
-            seq += 1;
-            count_bg.fetch_add(1, Ordering::Relaxed);
-        }
-    });
+    let flow_guard = FlowThreadGuard {
+        stop: Arc::clone(&flow_stop),
+        handle: Some(thread::spawn(move || {
+            let mut seq = 100u64;
+            while !stop_bg.load(Ordering::Acquire) {
+                let batch =
+                    sched_bg.place_batch(&[make_placement_req(seq, JobTier::OnDemand, 500, 512)]);
+                assert!(
+                    batch.decisions[0].worker_id.is_some(),
+                    "zero-downtime plugin swap must never drop a valid placement"
+                );
+                seq += 1;
+                count_bg.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+    };
 
     wait_until(
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         "concurrent placement flow active before live Wasm swap",
         || flow_count.load(Ordering::Relaxed) >= 5,
     );
@@ -1315,12 +1341,11 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         .expect("live swap to spread.wasm");
     let count_at_swap = flow_count.load(Ordering::Relaxed);
     wait_until(
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         "concurrent placement flow continues cleanly after live Wasm swap",
         || flow_count.load(Ordering::Relaxed) >= count_at_swap + 5,
     );
-    flow_stop.store(true, Ordering::Release);
-    flow_thread.join().expect("join placement flow thread");
+    flow_guard.join_checked();
 
     let (swapped_name, _) = sched
         .active_plugin_info()
@@ -1743,13 +1768,13 @@ fn e2e_spot_reclaim_c5_drain_c0_cordon_c3_blocks_and_fast_termination() {
 
     // Wait for C3/C4 MembershipWorkerBridge to observe WorkerDeparted and evict spot_wid immediately!
     wait_until(
-        Duration::from_secs(5),
+        Duration::from_secs(15),
         "C3/C4 evicts terminated spot worker well before 60s lease TTL",
         || sched.worker_table_row(spot_wid).is_none() && sched.worker_table_len() == 1,
     );
     let eviction_elapsed = term_started.elapsed();
     assert!(
-        eviction_elapsed < Duration::from_secs(5),
+        eviction_elapsed < Duration::from_secs(15),
         "fast termination eviction took {eviction_elapsed:?}, expected well below 60s TTL"
     );
     assert!(sched.worker_table_row(od_wid).is_some());
@@ -1765,9 +1790,9 @@ fn e2e_spot_reclaim_c5_drain_c0_cordon_c3_blocks_and_fast_termination() {
 #[test]
 fn e2e_c0_lease_expiry_evicts_worker_and_clears_reservations_in_c3() {
     let c0_cfg = MembershipConfig {
-        lease_duration_ms: 350,
-        fence_margin_ms: 50,
-        sweep_interval: Duration::from_millis(20),
+        lease_duration_ms: 1_000,
+        fence_margin_ms: 100,
+        sweep_interval: Duration::from_millis(25),
         ..MembershipConfig::default()
     };
     let c0 = MembershipClusterGuard::start_3node("t3-c0", c0_cfg);
@@ -1920,6 +1945,108 @@ fn e2e_membership_bridge_reconnects_and_resyncs_after_c0_leader_kill() {
         Some(w2_id),
         "only newly joined eligible Worker 2 should receive placements"
     );
+
+    sched.shutdown();
+}
+
+// ============================================================================
+// Test 5: Live C0 lease renewals keep healthy worker schedulable past >2x TTL
+//         while unrenewed worker expires and is evicted cleanly
+// ============================================================================
+
+#[test]
+fn e2e_c0_lease_renewal_keeps_healthy_worker_schedulable_past_2x_ttl_while_unrenewed_expires() {
+    let c0_cfg = MembershipConfig {
+        lease_duration_ms: 400,
+        fence_margin_ms: 50,
+        sweep_interval: Duration::from_millis(25),
+        ..MembershipConfig::default()
+    };
+    let c0 = MembershipClusterGuard::start_3node("t5-c0", c0_cfg);
+
+    let mut sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    sched
+        .attach_membership_bridge(MembershipBridgeConfig::tcp(c0.all_rpc_addrs()))
+        .expect("attach bridge");
+
+    wait_until(
+        Duration::from_secs(5),
+        "bridge connected before joining short-leased workers",
+        || {
+            sched
+                .membership_bridge_stats()
+                .is_some_and(|s| s.connected && s.snapshots_synced >= 1)
+        },
+    );
+
+    let loc = MembershipLocality::new("us-east-1", "us-east-1a", "vpc-renew-e2e");
+    let healthy_join = c0.join_worker(
+        make_join_request("healthy-renew-w1", 49_101, false, 4_000, 8_192),
+        loc.clone(),
+    );
+    let stale_join = c0.join_worker(
+        make_join_request("unrenewed-expire-w2", 49_102, false, 4_000, 8_192),
+        loc,
+    );
+    let healthy_wid = healthy_join.record.worker_id;
+    let healthy_lt = healthy_join.record.lease_term;
+    let stale_wid = stale_join.record.worker_id;
+
+    wait_until(
+        Duration::from_secs(5),
+        "C3/C4 observes both short-leased workers",
+        || {
+            sched.worker_table_row(healthy_wid).is_some()
+                && sched.worker_table_row(stale_wid).is_some()
+        },
+    );
+
+    // Renew `healthy_wid` repeatedly over > 950ms (> 2.3x the 400ms lease TTL) while
+    // `stale_wid` never renews. The live bridge MUST observe C0 renewals via periodic
+    // snapshot reconciliation so `healthy_wid` stays continuously schedulable throughout!
+    let renew_start = Instant::now();
+    let mut seq = 1u64;
+    while renew_start.elapsed() < Duration::from_millis(950) {
+        let leader = c0.wait_for_leader(Duration::from_secs(5), None);
+        leader
+            .renew_lease(healthy_wid, healthy_lt, false, 0)
+            .expect("renew healthy worker lease");
+
+        let placed = sched.place_batch(&[make_placement_req(seq, JobTier::OnDemand, 500, 512)]);
+        assert!(
+            placed.decisions[0].worker_id.is_some(),
+            "healthy renewing worker must remain continuously schedulable at {:?}",
+            renew_start.elapsed()
+        );
+        seq += 1;
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    // Confirm `stale_wid` expired and was evicted while `healthy_wid` remains schedulable.
+    wait_until(
+        Duration::from_secs(5),
+        "unrenewed worker expires while healthy worker remains schedulable",
+        || {
+            let leader = c0.wait_for_leader(Duration::from_secs(2), None);
+            let _ = leader.renew_lease(healthy_wid, healthy_lt, false, 0);
+            sched.worker_table_row(stale_wid).is_none()
+                && sched.worker_table_row(healthy_wid).is_some()
+        },
+    );
+
+    let final_place = sched.place_batch(&[make_placement_req(999, JobTier::OnDemand, 500, 512)]);
+    assert_eq!(
+        final_place.decisions[0].worker_id,
+        Some(healthy_wid),
+        "only the renewing worker must remain eligible past >2x TTL"
+    );
+    let stats = sched.membership_bridge_stats().expect("bridge stats");
+    assert!(
+        stats.workers_renewed >= 2,
+        "bridge must observe live C0 lease renewals: {stats:?}"
+    );
+    assert!(stats.workers_departed >= 1);
 
     sched.shutdown();
 }

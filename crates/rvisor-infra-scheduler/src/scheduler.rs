@@ -2008,6 +2008,10 @@ impl SchedulerServer {
     /// all open sockets (pre-handshake, `"RVSC"`, and `"RVSP"`), wake all background
     /// threads, and join cleanly. Idempotent.
     pub fn shutdown(&mut self) {
+        // Signal shared stop and abort any blocked log RPCs BEFORE joining the
+        // membership bridge so an in-flight `on_worker_departed` callback calling
+        // `unregister_worker` cannot stall shutdown.
+        stop_shared(&self.shared);
         if let Some(bridge) = self
             .membership_bridge
             .lock()
@@ -2016,7 +2020,6 @@ impl SchedulerServer {
         {
             bridge.shutdown();
         }
-        stop_shared(&self.shared);
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
