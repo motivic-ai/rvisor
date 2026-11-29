@@ -46,7 +46,20 @@ pub struct MmConfig {
     pub file_content_table_config: TableConfig,
     /// Signal-return trampoline byte source.
     pub trampoline: TrampolineConfig,
+    /// Demand-zero anonymous faults back and install the unbacked run of up to this
+    /// many pages around the fault (aligned window, clipped to the VMA) in one
+    /// `Platform::map`. `1` disables fault-around. See `BENCHMARKS.md` (`fault_path`).
+    pub fault_around_pages: u32,
+    /// Upper bound for a fault that extends an adjacent backed run, which backs as
+    /// many pages as that run already holds (sequential growth). Clamped to
+    /// `>= fault_around_pages`; equal values disable growth.
+    pub fault_around_max_pages: u32,
 }
+
+/// Default [`MmConfig::fault_around_pages`].
+pub const DEFAULT_FAULT_AROUND_PAGES: u32 = 16;
+/// Default [`MmConfig::fault_around_max_pages`].
+pub const DEFAULT_FAULT_AROUND_MAX_PAGES: u32 = 512;
 
 impl Default for MmConfig {
     fn default() -> Self {
@@ -55,6 +68,8 @@ impl Default for MmConfig {
             mapping_table_config: TableConfig::default(),
             file_content_table_config: TableConfig::default(),
             trampoline: TrampolineConfig::DefaultForArch,
+            fault_around_pages: DEFAULT_FAULT_AROUND_PAGES,
+            fault_around_max_pages: DEFAULT_FAULT_AROUND_MAX_PAGES,
         }
     }
 }
@@ -106,6 +121,8 @@ pub struct MmManager<P: Platform> {
     pub(crate) layout: AddressSpaceLayout,
     pub(crate) trampoline_bytes: Vec<u8>,
     pub(crate) trampoline_slice: ExtentSlice,
+    pub(crate) fault_around_pages: u32,
+    pub(crate) fault_around_max_pages: u32,
 }
 
 impl<P: Platform> MmManager<P> {
@@ -260,6 +277,10 @@ impl<P: Platform> MmManager<P> {
             layout,
             trampoline_bytes,
             trampoline_slice,
+            fault_around_pages: config.fault_around_pages.max(1),
+            fault_around_max_pages: config
+                .fault_around_max_pages
+                .max(config.fault_around_pages.max(1)),
         })
     }
 
@@ -1929,9 +1950,12 @@ impl<P: Platform> MmManager<P> {
         let mut slice_to_release: Option<ExtentSlice> = None;
 
         let resolution = match existing {
-            // Case 1: Demand-zero page — not yet backed in ActiveState.
+            // Case 1: Demand-zero page — not yet backed in ActiveState. Back and install
+            // the whole unbacked fault-around window in one `Platform::map`; untouched
+            // pages stay host zero-fill (uncommitted) until the guest touches them.
             None => {
-                let new_slice = self.pool.alloc_extent(1)?;
+                let (run_va, run_pages) = self.fault_around_window(&slot, &vma, page_va);
+                let new_slice = self.pool.alloc_extent(run_pages)?;
                 let extent_run = match self.pool.extent_run(new_slice) {
                     Ok(r) => r,
                     Err(e) => {
@@ -1943,9 +1967,11 @@ impl<P: Platform> MmManager<P> {
                 if map_prot.write() {
                     let _ = self.pool.mark_slice_dirty(new_slice);
                 }
+                let run_range =
+                    GuestRange::new(run_va, u64::from(run_pages) * self.layout.page_size);
                 if let Err(e) =
                     self.platform
-                        .map_extent(slot.platform_space, page_range, extent_run, map_prot)
+                        .map_extent(slot.platform_space, run_range, extent_run, map_prot)
                 {
                     let _ = self.pool.release_range(new_slice);
                     return Err(FaultError::from(e));
@@ -1956,7 +1982,7 @@ impl<P: Platform> MmManager<P> {
                         .try_write()
                         .expect("active_lock guarantees exclusivity");
                     active.insert(ActiveRun::new(
-                        page_va,
+                        run_va,
                         new_slice,
                         vma.prot,
                         Some(map_prot),
@@ -2702,6 +2728,35 @@ impl<P: Platform> MmManager<P> {
     }
 
     #[inline]
+    /// Unbacked run `(start_va, pages)` to back for a demand-zero fault at unbacked
+    /// `page_va`, clipped to the VMA and to neighbouring backed runs. A fault right at
+    /// the edge of contiguous backing extends it by that backing's length (sequential
+    /// growth, up to `fault_around_max_pages`); any other fault takes the aligned
+    /// `fault_around_pages` window. Caller holds `active_lock` exclusively.
+    fn fault_around_window(&self, slot: &SpaceSlot, vma: &VmaEntry, page_va: u64) -> (u64, u32) {
+        let page = self.layout.page_size;
+        let active = slot
+            .active
+            .try_read()
+            .expect("active_lock guarantees exclusivity");
+        let max = u64::from(self.fault_around_max_pages);
+        let grow = |pages: u64| pages.clamp(u64::from(self.fault_around_pages), max) * page;
+        let below = active.backed_pages_below(page_va, max);
+        let above = active.backed_pages_above(page_va + page, max);
+        let (lo, hi) = if below > 0 {
+            (page_va, page_va.saturating_add(grow(below)))
+        } else if above > 0 {
+            let end = page_va + page;
+            (end.saturating_sub(grow(above)), end)
+        } else {
+            let window = u64::from(self.fault_around_pages) * page;
+            let lo = page_va - page_va % window;
+            (lo, lo.saturating_add(window))
+        };
+        let (start, end) = active.unbacked_span(page_va, lo.max(vma.start), hi.min(vma.end));
+        (start, ((end - start) / page) as u32)
+    }
+
     pub(crate) fn bump_active_meta(
         &self,
         active_w: &mut RowWriteGuard<'_, AddressSpace>,
@@ -3007,16 +3062,27 @@ impl<P: Platform> MmManager<P> {
             extracted
         };
 
+        // One `Platform::unmap` per contiguous installed span, not per run.
         let mut slices = Vec::with_capacity(removed.len());
-        let mut first_err = None;
+        let mut spans: Vec<(u64, u64)> = Vec::new();
         for run in removed {
-            if run.installed_prot.is_some()
-                && let Err(e) = self.platform.unmap(slot.platform_space, run.guest_range())
-                && first_err.is_none()
-            {
-                first_err = Some(MmError::from(e));
+            if run.installed_prot.is_some() {
+                match spans.last_mut() {
+                    Some((_, end)) if *end == run.start_va => *end = run.end_va(),
+                    _ => spans.push((run.start_va, run.end_va())),
+                }
             }
             slices.push(run.slice);
+        }
+        let mut first_err = None;
+        for (s, e) in spans {
+            if let Err(err) = self
+                .platform
+                .unmap(slot.platform_space, GuestRange::new(s, e - s))
+                && first_err.is_none()
+            {
+                first_err = Some(MmError::from(err));
+            }
         }
         drop(active_w);
 

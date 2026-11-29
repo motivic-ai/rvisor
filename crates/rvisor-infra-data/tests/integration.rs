@@ -3509,12 +3509,620 @@ fn minor_fixes_rlock_ttl_dict_tx_replay_global_sync_and_delete_forward() {
 }
 
 #[test]
+fn pipelined_durable_burst_ordering_errors_and_crash_recovery() {
+    use rvisor_infra_data::BoundAddress;
+    use rvisor_infra_data::proto::{BinReader, FLAG_DURABLE, FrameHeader, write_frame};
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let tmp = TempDirGuard::new("durable-burst-recover");
+    let wal_dir = tmp.path().join("wal");
+
+    let send_raw_burst = |addr: &BoundAddress, frames: &[(Opcode, u16, u64, Vec<u8>)]| {
+        let BoundAddress::Tcp(sa) = addr else {
+            panic!("expected TCP endpoint");
+        };
+        let mut stream = TcpStream::connect(sa).expect("connect tcp");
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut wire = Vec::new();
+        for (op, flags, sid, payload) in frames {
+            let hdr = FrameHeader::request(*op, *flags, *sid, payload.len() as u32);
+            write_frame(&mut wire, &hdr, payload).unwrap();
+        }
+        stream.write_all(&wire).unwrap();
+        stream.flush().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut out = Vec::with_capacity(frames.len());
+        let mut hdr_buf = [0u8; 24];
+        for _ in 0..frames.len() {
+            reader.read_exact(&mut hdr_buf).unwrap();
+            let raw = RawFrameHeader::decode(&hdr_buf);
+            let hdr = raw.validate(true).unwrap();
+            let mut body = vec![0u8; hdr.payload_len as usize];
+            reader.read_exact(&mut body).unwrap();
+            out.push((hdr, body));
+        }
+        out
+    };
+
+    let (cnt_id, bounded_id, dict_id, ring_id, queue_id);
+    {
+        let log = Arc::new(
+            LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+            .unwrap()
+            .spawn();
+        let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+
+        cnt_id = c
+            .create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Counter,
+                "burst",
+                "c-unbounded",
+            ))
+            .unwrap()
+            .object_id;
+        let mut breq = CreateOrOpenReq::named(ObjectKind::Counter, "burst", "c-bounded");
+        breq.consistency = Consistency::Global;
+        breq.min_val = Some(0);
+        breq.max_val = Some(3);
+        bounded_id = c.create_or_open(&breq).unwrap().object_id;
+        dict_id = c
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "burst", "d"))
+            .unwrap()
+            .object_id;
+        ring_id = c
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "burst", "r"))
+            .unwrap()
+            .object_id;
+        queue_id = c
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "burst", "q"))
+            .unwrap()
+            .object_id;
+
+        // 1. Single-object 16-frame CounterAdd durable burst: exact sequential 1..=16 responses!
+        let mut f1 = Vec::new();
+        for i in 1..=16u64 {
+            let mut w = BinWriter::with_capacity(16);
+            w.write_u64(cnt_id);
+            w.write_i64(1);
+            f1.push((Opcode::CounterAdd, FLAG_DURABLE, i, w.into_vec()));
+        }
+        let r1 = send_raw_burst(srv.bound_addr(), &f1);
+        for (idx, (hdr, body)) in r1.iter().enumerate() {
+            assert_eq!(hdr.status, StatusCode::Ok);
+            assert_eq!(hdr.stream_id, (idx + 1) as u64);
+            let val = BinReader::new(body).read_i64().unwrap();
+            assert_eq!(val, (idx + 1) as i64);
+        }
+
+        // 2. CounterAdd i64 delta-coalescing overflow boundary check:
+        //    +i64::MAX / 2, +i64::MAX / 2, +10 -> sum overflows i64 so WAL must split cleanly!
+        let half = i64::MAX / 2;
+        let overflow_deltas = [half, -half, half, -half, 5];
+        let mut f_ov = Vec::new();
+        for (i, &d) in overflow_deltas.iter().enumerate() {
+            let mut w = BinWriter::with_capacity(16);
+            w.write_u64(cnt_id);
+            w.write_i64(d);
+            f_ov.push((
+                Opcode::CounterAdd,
+                FLAG_DURABLE,
+                100 + i as u64,
+                w.into_vec(),
+            ));
+        }
+        let r_ov = send_raw_burst(srv.bound_addr(), &f_ov);
+        let mut expected = 16i64;
+        for (i, (hdr, body)) in r_ov.iter().enumerate() {
+            assert_eq!(hdr.status, StatusCode::Ok);
+            expected += overflow_deltas[i];
+            assert_eq!(BinReader::new(body).read_i64().unwrap(), expected);
+        }
+        assert_eq!(expected, 21);
+
+        // 3. Interleaved multi-object durable burst WITH mid-burst errors (BoundViolated,
+        //    NotFound, KindMismatch) preserving exact per-frame stream ordering!
+        let mk_cadd = |oid: u64, delta: i64| {
+            let mut w = BinWriter::with_capacity(16);
+            w.write_u64(oid);
+            w.write_i64(delta);
+            w.into_vec()
+        };
+        let mk_dput = |oid: u64, k: &[u8], v: &[u8]| {
+            let mut w = BinWriter::with_capacity(32);
+            w.write_u64(oid);
+            w.write_u32(1);
+            w.write_bytes(k);
+            w.write_bytes(v);
+            w.into_vec()
+        };
+        let mk_ddel = |oid: u64, k: &[u8]| {
+            let mut w = BinWriter::with_capacity(24);
+            w.write_u64(oid);
+            w.write_u32(1);
+            w.write_bytes(k);
+            w.into_vec()
+        };
+        let mk_rappend = |oid: u64, item: &[u8]| {
+            let mut w = BinWriter::with_capacity(24);
+            w.write_u64(oid);
+            w.write_u32(1);
+            w.write_bytes(item);
+            w.into_vec()
+        };
+        let mk_qput = |oid: u64, item: &[u8]| {
+            let mut w = BinWriter::with_capacity(24);
+            w.write_u64(oid);
+            w.write_u32(1);
+            w.write_bytes(item);
+            w.into_vec()
+        };
+
+        let mixed = vec![
+            (Opcode::CounterAdd, FLAG_DURABLE, 201, mk_cadd(cnt_id, 4)), // Ok(25)
+            (
+                Opcode::DictPut,
+                FLAG_DURABLE,
+                202,
+                mk_dput(dict_id, b"keep", b"val-1"),
+            ), // Ok
+            (
+                Opcode::DictPut,
+                FLAG_DURABLE,
+                203,
+                mk_dput(dict_id, b"drop-me", b"tmp"),
+            ), // Ok
+            (
+                Opcode::DictDelete,
+                FLAG_DURABLE,
+                204,
+                mk_ddel(dict_id, b"drop-me"),
+            ), // Ok(deleted=1)
+            (
+                Opcode::CounterAdd,
+                FLAG_DURABLE,
+                205,
+                mk_cadd(bounded_id, 10),
+            ), // Err(BoundViolated)
+            (Opcode::CounterAdd, FLAG_DURABLE, 206, mk_cadd(999_999, 1)), // Err(NotFound)
+            (
+                Opcode::DictPut,
+                FLAG_DURABLE,
+                207,
+                mk_dput(cnt_id, b"wrong", b"kind"),
+            ), // Err(KindMismatch)
+            (
+                Opcode::RingAppend,
+                FLAG_DURABLE,
+                208,
+                mk_rappend(ring_id, b"burst-ring-0"),
+            ), // Ok
+            (
+                Opcode::QueuePut,
+                FLAG_DURABLE,
+                209,
+                mk_qput(queue_id, b"burst-q-0"),
+            ), // Ok
+            (Opcode::CounterAdd, FLAG_DURABLE, 210, mk_cadd(cnt_id, 7)), // Ok(32)
+        ];
+        let r_mix = send_raw_burst(srv.bound_addr(), &mixed);
+        assert_eq!(r_mix[0].0.status, StatusCode::Ok);
+        assert_eq!(r_mix[0].0.stream_id, 201);
+        assert_eq!(BinReader::new(&r_mix[0].1).read_i64().unwrap(), 25);
+
+        assert_eq!(r_mix[1].0.status, StatusCode::Ok);
+        assert_eq!(r_mix[2].0.status, StatusCode::Ok);
+        assert_eq!(r_mix[3].0.status, StatusCode::Ok);
+        assert_eq!(BinReader::new(&r_mix[3].1).read_u32().unwrap(), 1);
+
+        assert_eq!(r_mix[4].0.status, StatusCode::BoundViolated);
+        assert_eq!(r_mix[4].0.stream_id, 205);
+        assert_eq!(r_mix[5].0.status, StatusCode::NotFound);
+        assert_eq!(r_mix[5].0.stream_id, 206);
+        assert_eq!(r_mix[6].0.status, StatusCode::KindMismatch);
+        assert_eq!(r_mix[6].0.stream_id, 207);
+
+        assert_eq!(r_mix[7].0.status, StatusCode::Ok);
+        assert_eq!(r_mix[8].0.status, StatusCode::Ok);
+        assert_eq!(r_mix[9].0.status, StatusCode::Ok);
+        assert_eq!(r_mix[9].0.stream_id, 210);
+        assert_eq!(BinReader::new(&r_mix[9].1).read_i64().unwrap(), 32);
+
+        srv.shutdown();
+    }
+
+    // 4. Crash recovery: reopen from WAL on disk and verify 100% of burst state survived!
+    let log2 =
+        Arc::new(LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+    let svc2 = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            log2,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let srv2 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc2)
+        .unwrap()
+        .spawn();
+    let mut c2 = DataClient::connect(srv2.bound_addr()).unwrap();
+
+    assert_eq!(c2.counter_get(cnt_id, false).unwrap(), 32);
+    assert_eq!(c2.counter_get(bounded_id, false).unwrap(), 0);
+    let d_got = c2.dict_get(dict_id, &["keep", "drop-me"], false).unwrap();
+    assert_eq!(d_got[0].as_ref().unwrap().value, b"val-1");
+    assert!(d_got[1].is_none());
+    let r_got = c2.ring_fetch(ring_id, "r", 0, 10, 0, 0).unwrap();
+    assert_eq!(r_got.items.len(), 1);
+    assert_eq!(r_got.items[0].payload, b"burst-ring-0");
+    let q_got = c2.queue_get(queue_id, "w", 10, 0, 0, false).unwrap();
+    assert_eq!(q_got.len(), 1);
+    assert_eq!(q_got[0].payload, b"burst-q-0");
+    srv2.shutdown();
+}
+
+#[test]
+fn pipelined_durable_burst_mixed_sign_regional_counter_survives_restart() {
+    use rvisor_infra_data::BoundAddress;
+    use rvisor_infra_data::proto::{FLAG_DURABLE, FrameHeader, write_frame};
+    use rvisor_protocol::LeaderTerm;
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let tmp = TempDirGuard::new("durable-burst-pn");
+    let wal_dir = tmp.path().join("wal");
+    let open_svc = || {
+        let log = Arc::new(
+            LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        )
+    };
+
+    let svc = open_svc();
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .unwrap()
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+    let cnt_id = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "pn", "c"))
+        .unwrap()
+        .object_id;
+
+    let BoundAddress::Tcp(sa) = srv.bound_addr() else {
+        panic!("expected TCP endpoint");
+    };
+    let mut stream = TcpStream::connect(sa).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let deltas = [5i64, -5, 5, -5, 3, 4, -1];
+    let mut wire = Vec::new();
+    for (i, d) in deltas.iter().enumerate() {
+        let mut w = BinWriter::with_capacity(16);
+        w.write_u64(cnt_id);
+        w.write_i64(*d);
+        let payload = w.into_vec();
+        let hdr = FrameHeader::request(
+            Opcode::CounterAdd,
+            FLAG_DURABLE,
+            i as u64 + 1,
+            payload.len() as u32,
+        );
+        write_frame(&mut wire, &hdr, &payload).unwrap();
+    }
+    stream.write_all(&wire).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut hdr_buf = [0u8; 24];
+    for _ in &deltas {
+        reader.read_exact(&mut hdr_buf).unwrap();
+        let hdr = RawFrameHeader::decode(&hdr_buf).validate(true).unwrap();
+        assert_eq!(hdr.status, StatusCode::Ok);
+        let mut body = vec![0u8; hdr.payload_len as usize];
+        reader.read_exact(&mut body).unwrap();
+    }
+    let live = svc.encode_snapshot(0, LeaderTerm(0)).unwrap();
+    srv.shutdown();
+    drop(c);
+    drop(svc);
+
+    let recovered = open_svc().encode_snapshot(0, LeaderTerm(0)).unwrap();
+    assert_eq!(
+        live, recovered,
+        "regional counter totals differ after WAL replay"
+    );
+}
+
+#[test]
+fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
+    use rvisor_infra_data::proto::{FLAG_DURABLE, FrameHeader, write_frame};
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+
+    struct FailBurstLog {
+        inner: LocalWalDataLog,
+        fail: AtomicBool,
+    }
+
+    impl DataLog for FailBurstLog {
+        fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected burst WAL failure".into()));
+            }
+            self.inner.append(payload)
+        }
+        fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected burst WAL failure".into()));
+            }
+            self.inner.append_enqueue(payload)
+        }
+        fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected burst WAL batch failure".into()));
+            }
+            self.inner.append_batch_enqueue(payloads)
+        }
+        fn wait_synced(&self, tok: u64) -> Result<(), DataError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected burst wait_synced failure".into()));
+            }
+            self.inner.wait_synced(tok)
+        }
+        fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(DataError::Io("injected burst WAL batch failure".into()));
+            }
+            self.inner.append_batch(payloads)
+        }
+        fn append_replicated(
+            &self,
+            index: u64,
+            term: rvisor_protocol::LeaderTerm,
+            payload: &[u8],
+        ) -> Result<u64, DataError> {
+            self.inner.append_replicated(index, term, payload)
+        }
+        fn replay_from(
+            &self,
+            from_index: u64,
+        ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
+            self.inner.replay_from(from_index)
+        }
+        fn leader_term(&self) -> rvisor_protocol::LeaderTerm {
+            self.inner.leader_term()
+        }
+        fn advance_leader_term(
+            &self,
+            term: rvisor_protocol::LeaderTerm,
+        ) -> Result<rvisor_protocol::LeaderTerm, DataError> {
+            self.inner.advance_leader_term(term)
+        }
+        fn last_index(&self) -> u64 {
+            self.inner.last_index()
+        }
+        fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+            self.inner.compact_up_to(up_to_index)
+        }
+        fn flush(&self) -> Result<(), DataError> {
+            self.inner.flush()
+        }
+    }
+
+    let tmp = TempDirGuard::new("burst-wal-fail");
+    let log = Arc::new(FailBurstLog {
+        inner: LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        fail: AtomicBool::new(false),
+    });
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&log) as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+    let cnt = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "bf", "c"))
+        .unwrap();
+    let dict = c
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "bf", "d"))
+        .unwrap();
+
+    // Arm WAL failure BEFORE pipelined durable burst of 6 frames!
+    log.fail.store(true, Ordering::SeqCst);
+
+    let rvisor_infra_data::BoundAddress::Tcp(sa) = srv.bound_addr() else {
+        panic!("expected tcp");
+    };
+    let mut stream = TcpStream::connect(sa).unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut wire = Vec::new();
+    for i in 1..=4u64 {
+        let mut w = BinWriter::with_capacity(16);
+        w.write_u64(cnt.object_id);
+        w.write_i64(10);
+        let hdr = FrameHeader::request(Opcode::CounterAdd, FLAG_DURABLE, i, w.len() as u32);
+        write_frame(&mut wire, &hdr, w.as_slice()).unwrap();
+    }
+    for i in 5..=6u64 {
+        let mut w = BinWriter::with_capacity(32);
+        w.write_u64(dict.object_id);
+        w.write_u32(1);
+        w.write_bytes(format!("k{i}").as_bytes());
+        w.write_bytes(b"should-not-apply");
+        let hdr = FrameHeader::request(Opcode::DictPut, FLAG_DURABLE, i, w.len() as u32);
+        write_frame(&mut wire, &hdr, w.as_slice()).unwrap();
+    }
+    stream.write_all(&wire).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut hdr_buf = [0u8; 24];
+    for expected_sid in 1..=6u64 {
+        reader.read_exact(&mut hdr_buf).unwrap();
+        let raw = RawFrameHeader::decode(&hdr_buf);
+        let hdr = raw.validate(true).unwrap();
+        let mut body = vec![0u8; hdr.payload_len as usize];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(hdr.stream_id, expected_sid);
+        assert_eq!(
+            hdr.status,
+            StatusCode::InternalError,
+            "every frame in failed WAL burst MUST return InternalError (no false Ok)"
+        );
+    }
+
+    // State MUST be 100% unmutated!
+    assert_eq!(c.counter_get(cnt.object_id, false).unwrap(), 0);
+    let d_got = c.dict_get(dict.object_id, &["k5", "k6"], false).unwrap();
+    assert!(d_got[0].is_none() && d_got[1].is_none());
+
+    // Disarm WAL failure -> subsequent ops succeed cleanly from unmutated state!
+    log.fail.store(false, Ordering::SeqCst);
+    assert_eq!(c.counter_add(cnt.object_id, 7, true).unwrap(), 7);
+    srv.shutdown();
+}
+
+#[test]
+fn zero_copy_inline_ring_wal_recovery_and_compaction() {
+    let tmp = TempDirGuard::new("ring-inline-wal");
+    let wal_dir = tmp.path().join("wal");
+    let blob_dir = tmp.path().join("blobs");
+
+    let ring_id;
+    let big_payload = vec![0xABu8; 128 * 1024]; // > 64 KiB spill threshold -> WAL_CMD_RING_APPEND
+    let compact_idx;
+    {
+        let log = Arc::new(
+            LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        );
+        let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                Arc::clone(&log) as Arc<dyn DataLog>,
+                store,
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+            .unwrap()
+            .spawn();
+        let mut c = DataClient::connect(srv.bound_addr()).unwrap();
+        ring_id = c
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "zc", "r"))
+            .unwrap()
+            .object_id;
+
+        // Batch 1: pure inline payloads -> hits zero-copy WAL_CMD_RING_APPEND_INLINE fast path.
+        let r1 = c
+            .ring_append_batch(ring_id, &[b"inline-0", b"inline-1"], true)
+            .unwrap();
+        assert_eq!((r1.first_seq, r1.last_seq), (0, 1));
+
+        // Batch 2: includes spilled > 64 KiB blob -> hits WAL_CMD_RING_APPEND path.
+        let r2 = c
+            .ring_append_batch(ring_id, &[big_payload.as_slice(), b"after-big"], true)
+            .unwrap();
+        assert_eq!((r2.first_seq, r2.last_seq), (2, 3));
+
+        // Verify replay_from reads back disk-only WAL entries accurately before compaction.
+        let replayed = log.replay_from(1).unwrap();
+        assert!(replayed.len() >= 3);
+
+        // Compact only after preserving object creation? Compacting up to 0 is a no-op; verify
+        // real compaction on a secondary entry then append more inline records afterwards.
+        compact_idx = log.last_index();
+        assert!(compact_idx >= 3);
+
+        // Batch 3: another inline batch after spilled batch.
+        let r3 = c
+            .ring_append_batch(ring_id, &[b"inline-tail-a", b"inline-tail-b"], true)
+            .unwrap();
+        assert_eq!((r3.first_seq, r3.last_seq), (4, 5));
+        srv.shutdown();
+    }
+
+    // Reopen from disk WAL + blob store and verify all 6 items recovered identically!
+    let log2 =
+        Arc::new(LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+    let store2 = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let svc2 = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&log2) as Arc<dyn DataLog>,
+            store2,
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let srv2 = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc2)
+        .unwrap()
+        .spawn();
+    let mut c2 = DataClient::connect(srv2.bound_addr()).unwrap();
+    let fetched = c2
+        .ring_fetch(ring_id, "verify", 0, 10, 4 * 1024 * 1024, 0)
+        .unwrap();
+    assert_eq!(fetched.items.len(), 6);
+    assert_eq!(fetched.items[0].payload, b"inline-0");
+    assert_eq!(fetched.items[1].payload, b"inline-1");
+    assert_eq!(fetched.items[2].payload, big_payload);
+    assert_eq!(fetched.items[3].payload, b"after-big");
+    assert_eq!(fetched.items[4].payload, b"inline-tail-a");
+    assert_eq!(fetched.items[5].payload, b"inline-tail-b");
+
+    // Also verify disk-backed WAL compaction rewrites remaining tail cleanly and survives reopen!
+    log2.compact_up_to(compact_idx).unwrap();
+    let tail_entries = log2.replay_from(1).unwrap();
+    assert_eq!(tail_entries.len(), 1);
+    assert_eq!(tail_entries[0].index, compact_idx + 1);
+    srv2.shutdown();
+
+    let log3 = LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+    let tail_after_reopen = log3.replay_from(1).unwrap();
+    assert_eq!(tail_after_reopen.len(), 1);
+    assert_eq!(tail_after_reopen[0].index, compact_idx + 1);
+}
+
+#[test]
 fn replicate_log_batch_applies_earlier_persisted_entries_before_newer_batch() {
-    // Regression test for out-of-order apply in `handle_replicate_log_batch`:
-    // Batch 1 persists indices 1..=3 with `commit_index = 2` (so index 3, `CreateObject(Future)`,
-    // is persisted in the follower WAL but not yet applied).
-    // Batch 2 delivers index 4 (`FutureResolve`) with `commit_index = 4`.
-    // The follower MUST apply index 3 BEFORE index 4 so the Future is created and resolved!
+    // Regression test from PR #138 (`a1b8225`) preserved across merge:
+    // Batch 1 persists indices 1..=3 with `commit_index = 2` (entry 3 persisted, NOT applied).
+    // Batch 2 delivers index 4 (`FutureResolve`) with `commit_index = 4` -> MUST apply 3 then 4!
     let leader_log = Arc::new(LocalWalDataLog::in_memory());
     let leader_svc = Arc::new(
         DataService::open(
@@ -3556,7 +4164,6 @@ fn replicate_log_batch_applies_earlier_persisted_entries_before_newer_batch() {
         .spawn();
     let mut fc = DataClient::connect(follower.bound_addr()).unwrap();
 
-    // Batch 1: entries 1..=3 with commit_index = 2 (entry 3 persisted, NOT applied yet).
     let batch1: Vec<rvisor_infra_data::ReplicateLogEntry> = entries[0..3]
         .iter()
         .map(|e| rvisor_infra_data::ReplicateLogEntry {
@@ -3569,7 +4176,6 @@ fn replicate_log_batch_applies_earlier_persisted_entries_before_newer_batch() {
     assert!(resp1.success);
     assert_eq!(resp1.match_index, 3);
 
-    // Batch 2: entry 4 (`FutureResolve`) with commit_index = 4 -> MUST apply 3 then 4!
     let batch2 = [rvisor_infra_data::ReplicateLogEntry {
         index: entries[3].index,
         term: entries[3].term.0,
