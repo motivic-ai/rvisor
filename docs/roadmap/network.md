@@ -51,3 +51,78 @@ No broken or uncommitted WIP exists in any network worktree; all branches below 
 3. **Branch `lead-network` (`250c079`), worktree `/home/jackie/proj/rvisor-worktrees/lead-network`:**
    - **What:** Synced with `origin/main` through PR `#183` + `#225` + `#228` (no unmerged code changes; checked out `net-roadmap-handover` in this worktree to write PR `#239`). `docs/swaths/network.md` on `main` is one pass behind (reflects Pass 2; needs a brief sync once `#191` and `#235` merge).
    - **Other stale local branches (no worktrees, already superseded/merged on `main`):** `net-t3-t4-unix-netlink`, `net-t6-switch`, `net-t7-t10-edge`, `net-t9-tls-eval` (Pass 1 branches already squash-merged in PRs `#41`, `#42`, `#45`, `#48`; safe to delete).
+
+---
+
+## 3. Next steps, in order
+
+Ordered to get real guest workloads running and measured against `runsc` soonest, then down `design-notes/milestones.md` (M6 -> Compute Primitives -> M8 -> M11) in decreasing detail.
+
+1. **Merge PR `#191` and PR `#235`, then sync `docs/swaths/network.md`.**
+   - **Touches:** GitHub PRs `#191` (`net-guest-tcp-3col`), `#235` (`net-service-urls`), and `docs/swaths/network.md`.
+   - **Done when:** `gh pr checks 191` and `gh pr checks 235` both pass `Linux (x86_64)` and `Linux (arm64)` (rerun `--failed` if unrelated flakes hit), both squash-merged to `main`, worktrees removed, and on `main`: `cargo test -p rvisor-infra-edge` reports `84 passed; 0 failed; 0 ignored` (on x86-64 Linux).
+   - **Depends on:** Nothing (both already have non-author lead LGTM and `Linux (arm64)` green).
+   - **Size:** small.
+
+2. **Fix `NetStack` concurrent shard-to-`tx_queue` frame reordering under 4+ Gbps bursts.**
+   - **Goal:** Eliminate spurious guest-side fast-retransmits (`272` on L1, `118` on L2, `1,568` on L3 Trial 2 in `guest_tcp_3col`) caused when `NetStack::tcp_send` and `NetStack::process_rx_batch` release the TCP shard lock before draining their thread-local `VecTxSink` into `NetStack::tx_queue`.
+   - **Touches:** `crates/rvisor-kernel-net/src/stack/mod.rs`, `crates/rvisor-kernel-net/tests/` (add concurrent TX/RX reordering regression test), `crates/rvisor-infra-edge/BENCHMARKS.md` (re-measure `guest_tcp_3col`).
+   - **Done when:** `cargo test -p rvisor-kernel-net` passes with the new regression test AND `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` reports `0 / 0` retransmits across all 3 trials on Layers 1, 2, 3, and 4 (currently only Layer 4 is `0 / 0`).
+   - **Depends on:** Step 1 (PR `#191`).
+   - **Size:** small.
+
+3. **Wire `NetSubsystem` + `WardenShmNicPump` into `rvisor-warden` and `rvisor-worker` for real guest M6 workloads & `rvisor-bench` 3-column scoreboard.**
+   - **Goal:** Run an unmodified musl/ubuntu-slim guest binary (`curl`, `apt-get`, and `guest_tcp_bench`) through the real `rvisor-warden` binary + `rvisor-worker --personality switch` + `rvisor-infra-edge` and plug it into `rvisor-bench` (`native | runsc | rvisor`).
+   - **Touches:** `crates/rvisor-kernel-net/src/vfs_seam.rs`, `crates/rvisor-worker-switch/src/shm_nic.rs` (only if small glue needed), plus coordination with `kernel` (`crates/rvisor-warden/`, Issue `#13`), `control` (`crates/rvisor-worker/`, Issue `#12`), and `devex` (`crates/rvisor-bench/`, Issue `#192`).
+   - **Done when:** `cargo xtask bench` runs the 3-column (`native Linux` | `runsc --platform=systrap --network=sandbox` | `rvisor-warden`) TCP guest workload and a live `rvisor-warden` E2E test passes M6 Demo 1 (`curl` HTTPS through `NetStack` + `Switch` + `Edge`).
+   - **Depends on:** Step 1 (PR `#191`), `kernel` M2 rootfs + `rvisor-warden` `NetSubsystem` wiring (Issue `#13`, `#221`), `control` worker-to-switch registration on spawn (Issue `#12`), `devex` `rvisor-bench` hookup (Issue `#192`).
+   - **Size:** medium.
+
+4. **Replace pure-Rust per-1,500 B-segment HMAC-SHA256 in `RVTN` v2 with `ring::hmac` + enable GSO (`gso_enabled = true`) / `UDP_SEGMENT` (`L4` throughput hill-climb).**
+   - **Goal:** Close the `3.4×` Layer 3 -> Layer 4 bulk throughput drop (`1,357.7 -> 403.6 Mbps` in `guest_tcp_3col`) where pure-Rust SHA-256 HMAC runs per 1,500 B segment.
+   - **Touches:** `crates/rvisor-worker-switch/src/tunnel.rs`, `crates/rvisor-worker-switch/Cargo.toml` (add workspace `ring`), `crates/rvisor-infra-edge/src/router.rs`, `crates/rvisor-infra-edge/BENCHMARKS.md`.
+   - **Done when:** `cargo test -p rvisor-worker-switch -p rvisor-infra-edge` passes (preserving `canonical_rvtn_wire_format_bit_for_bit_parity`) AND `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` Layer 4 2 MiB echo goodput increases materially above `403.6 Mbps` (target `> 1,200 Mbps` with `0 / 0` retransmits) in a 3-trial run recorded in `BENCHMARKS.md`.
+   - **Depends on:** Step 1 (PR `#191`) and Step 2.
+   - **Size:** medium.
+
+5. **Cut `+131.91 us` Layer 2 RTT (`WardenShmNicPump` `eventfd` + `Switch` handoff) and optimize in-sandbox loopback MTU.**
+   - **Goal:** Reduce `+L2` latency (`61.7%` of L1->L4 added RTT in `guest_tcp_3col`: `67.91 -> 199.82 us`) via adaptive short spin-before-`eventfd` / direct batched wake in `WardenShmNicPump` + switch RX loop, and evaluate 64 KiB `lo` MTU vs 1,500 B `eth0` MTU.
+   - **Touches:** `crates/rvisor-worker-switch/src/shm_nic.rs`, `crates/rvisor-worker-switch/src/switch.rs`, `crates/rvisor-kernel-net/src/stack/mod.rs`, `crates/rvisor-infra-edge/BENCHMARKS.md`.
+   - **Done when:** `cargo test -p rvisor-worker-switch -p rvisor-infra-edge` passes AND `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` shows a measured median RTT drop beyond 3-trial spread on Layer 2 (`< 150 us` p50) and Layer 4 (`< 230 us` p50, beating `runsc --network=sandbox` `268.14 us` p50 end-to-end).
+   - **Depends on:** Step 1 (PR `#191`).
+   - **Size:** medium.
+
+6. **Wire `ServiceRouter` + `ServiceDomainRegistry` + `ApiIngressDirectory` end-to-end into `rvisor-infra-api`, `rvisor-infra-autoscaler`, and local stack (`@app.server(...)`).**
+   - **Goal:** Run a real `@app.server(...)` service pool end-to-end through `rvisor-infra-api` (with configured `ingress_remote_signer`), `rvisor-infra-edge service-router`, `ServiceAutoscalerSignals`, and `rvisor-infra-autoscaler`.
+   - **Touches:** `crates/rvisor-infra-edge/src/service_router.rs`, `crates/rvisor-infra-edge/src/api_client.rs`, `crates/rvisor-infra-edge/src/lib.rs` (CLI wiring for `--api-url`, `--service-domain`, remote signer), plus `control` (`rvisor-infra-api` remote signer flag + pool record, Issues `#105`, `#212`, `#216`) and `devex` (local stack + Python `@app.server`, Issue `#210`).
+   - **Done when:** A live cross-process E2E test starts `rvisor-infra-api` (with signing key enabled) + `rvisor-infra-edge service-router` + replicas and passes TLS 1.3 remote-signed HTTPS requests on both the generated `*.<service_domain>` URL and a verified custom domain, plus scale-from-zero hold and bearer auth enforcement.
+   - **Depends on:** Step 1 (PR `#235`), `control` enabling `ingress_remote_signer` in `rvisor-infra-api` binary and exposing pool records (Issues `#105`, `#212`, `#216`).
+   - **Size:** medium.
+
+7. **Run multi-host real-network benchmarks & 3-node Raft failover on rented Linux VMs (Issue `#229`).**
+   - **Goal:** Replace single-host WSL2 loopback-only numbers for cross-worker `RVTN` v2 tunnels, edge-to-worker RTT, 3-node `ReplicatedPortBlockGroup` WAN failover, and `runsc --network=sandbox` vs `rvisor` on real multi-machine Linux (and bare-metal KVM once available).
+   - **Touches:** `crates/rvisor-infra-edge/benches/` (env-var peer addresses for multi-host mode), `crates/rvisor-infra-edge/BENCHMARKS.md`, `crates/rvisor-worker-switch/BENCHMARKS.md`.
+   - **Done when:** Multi-host commands run cleanly from env-supplied peer addresses on rented machines via Issue `#229`, and raw 3-trial outputs + hardware descriptions are committed to `BENCHMARKS.md`.
+   - **Depends on:** Step 4, Step 5, and orchestrator hardware request under Issue `#229`.
+   - **Size:** medium.
+
+8. **M6 wide tail driven by `rvisor-conformance` gVisor socket syscall tests.**
+   - **Goal:** Drive missing `sockopt/` options, interface ioctls (`SIOCGIF*`), netlink messages, `/proc/net/*` & `/proc/sys/net/*` entries, and UDP/ICMP/IPv6 edge cases from real gVisor syscall test failures.
+   - **Touches:** `crates/rvisor-kernel-net/src/{sockopt/,netlink.rs,procfs.rs,sockabi.rs,vfs_seam.rs,stack/}`.
+   - **Done when:** `cargo xtask conform` socket test pass rate is published in the 3-column (`native | runsc | rvisor`) matrix and tracked upward per PR.
+   - **Depends on:** Step 3 and `devex`/`kernel` `rvisor-conformance` static gVisor socket suite (Issue `#6`).
+   - **Size:** medium.
+
+9. **M8 live-upgrade integration (`U1`, `U3`, `M8 Demo 1/4/7`).**
+   - **Goal:** Register `rvisor-kernel-net`'s `V1->V2->V3` schema migrations in `rvisor-warden-snapshot` (`U1`), validate `rvisor-worker-switch` self-upgrade under jailed wardens (`export_sandbox_state`/`import_sandbox_state` + FD handover, Demo 4), and verify `StandbyWardenShmNic` commit/abort never replays ring frames or reuses TLS 1.3 record numbers (Demo 7).
+   - **Touches:** `crates/rvisor-kernel-net/src/stack/snapshot.rs`, `crates/rvisor-worker-switch/src/{shm_nic.rs,switch.rs,lib.rs}`, `crates/rvisor-infra-edge/src/service_router.rs` (`GOAWAY` rollover tests), plus `kernel` (`U1`/`U3`) and `control` (`U5`).
+   - **Done when:** M8 Demos 1, 4, and 7 pass in the workspace E2E suite with zero dropped connections or duplicate TLS record numbers.
+   - **Depends on:** Step 3, `kernel` `U1`/`U3`, `control` `U5`.
+   - **Size:** medium.
+
+10. **M11 live migration & region evacuation (`L4`, `L10`, `L11`, M11 Demos 1/5/8/9).**
+    - **Goal:** Integrate `Switch::{begin_move_out,prepare_move_in,attach_moved_sandbox}` + `drain_rx_from_checked` + `EdgeRouter` epoch cutover + `CrossRegionRelay` + `ReplicatedPortBlockGroup` address-pool draining into `rvisor-worker` / `rvisor-warden-snapshot` live migration and evacuation flows.
+    - **Touches:** `crates/rvisor-worker-switch/src/{switch.rs,shm_nic.rs,tunnel.rs}`, `crates/rvisor-infra-edge/src/{router.rs,port_blocks.rs,relay.rs}`, plus `kernel` (`L1`) and `control` (`L7`, `L11`).
+    - **Done when:** M11 Demos 1 (continuous move loop, 0 resets/duplicates), 5 (cross-AZ live TLS move), 8 (cross-region hairpin relay + new egress block), and 9 (region evacuation pool drain/retirement) pass end-to-end.
+    - **Depends on:** Step 7, Step 9, `kernel` `L1`, `control` `L7`/`L11`.
+    - **Size:** large.
