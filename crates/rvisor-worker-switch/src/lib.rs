@@ -50,7 +50,7 @@ pub use location::{InMemoryLocationDirectory, LocationCache, LocationEntry, Loca
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
     NIC_FRAME_MAGIC, NIC_HELLO_MAGIC, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags,
-    NicHello, NicPort, PacketRing, UnixNicConnection, UnixNicListener, UnixNicPort,
+    NicHello, NicPort, PacketRing, TxWake, UnixNicConnection, UnixNicListener, UnixNicPort,
     VirtNicFrameHeader, WardenNicHandle, is_supported_nic_version, negotiate_nic_version,
 };
 pub use policy::{

@@ -50,6 +50,22 @@
 - **Network (`#192`):** `crates/rvisor-infra-edge/benches/guest_tcp_3col.rs` (PR #191, live 3-column guest TCP: `23.24 us` 64 B loopback RTT on `SeccompTrap` vs `151.47 us` `runsc`, `1,809 Mbps` bulk vs `135 Mbps` `runsc`) is tracked for unified `rvisor-bench` integration once PR #183 & PR #191 merge to `main`.
 - **Data (`#111`) & Control (`#98`, `#210`):** `[contract]` PR #185 (`crates/rvisor-rpc`) and `rvisor-infra-data` (PR #138) are both merged on `main`, and Issue #210 has opened the compute primitives (`Function`, `Workflow` + `Step`, `Cron`, `batch` tier, `ImageBuild`, `Service` pool) to `control` and `devex`.
 
+### 4. `rvisor shell` (issue #356)
+
+An interactive shell in an ephemeral sandbox, from any machine that can reach the API. The client speaks control's console transport: `GET /v1/sandboxes/<id>/attach?offset=<n>&kill_on_close=<0|1>` upgraded to `rvisor-console/1` (frames `[type: u8][len: u32 LE][payload]`: `Stdin`, `StdinEof`, `Resize` up; `Start`, `Output`, `Exit` down), and `GET /v1/sandboxes/<id>/output?offset=<n>`.
+
+- **Commands:**
+  - `rvisor shell --spec-digest <64-HEX>` (or `RVISOR_SPEC_DIGEST`): create a sandbox from a spec whose main process is a shell (waiting until it is ready), attach with `kill_on_close=1`, exit with the shell's status (`128 + N` after signal `N`), and terminate the sandbox on every way out but the shell's own exit (error, dropped stream, `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` to the client; the terminate goes over a fresh connection with short timeouts). Options: `--tier`, `--cpu-millis`, `--memory-mib`, `--no-tty`.
+  - `rvisor attach <ID> [--offset N] [--kill-on-close] [--no-tty]`: the same console, no create, no terminate.
+  - `rvisor output <ID> [--offset N] [--json]`: what the sandbox wrote, while it runs and after it exits.
+  - Every verb also answers as `rvisor sandbox <verb>`.
+- **Environment:** `RVISOR_API_URL`, `RVISOR_API_KEY` (and `RVISOR_API_KEY_FILE` once PR #380 is on `main`), `RVISOR_SPEC_DIGEST`.
+- **Terminal:** with a terminal on stdin the local terminal goes raw (`rustix::termios`) for the session, its size is sent after the first `Start` and on every `SIGWINCH`, and it is restored on every way out, panics included. Without one (or with `--no-tty`) nothing is changed and the end of stdin is sent as `StdinEof`. The client exits as soon as `Exit` arrives; no key is needed. Unix only (Linux and macOS); on other targets `shell`/`attach` print an error.
+- **SDKs:** `rvisor_sdk::Client::attach_console` → `ConsoleSession` (`recv`) + `ConsoleWriter` (`send_stdin`, `close_stdin`, `resize`, `shutdown`; `Clone`, frames written whole), `Client::sandbox_output`. Python: `Client.attach_console` / `Sandbox.attach` → `ConsoleSession`, `Sandbox.interact(kill_on_close=..., raw=...)` (stdlib `termios`/`tty`), `Client.sandbox_output` / `Sandbox.output`. `with rvisor.Sandbox(spec_digest=..., wait_ready=True) as sb: sys.exit(sb.interact(kill_on_close=True))` is `rvisor shell` in Python.
+- **Stand-in server:** `rvisor local up --mode sim` serves `attach` and `output` in front of a scripted shell (`sim$ ` prompt, echo, `echo`, `exit N`, `signal N`, `flood KIB`, `drop`), which is what `crates/rvisor/tests/shell.rs` drives on a real pty.
+- **Works today:** everything above against the sim, on Linux; `cargo check`/`clippy` for `aarch64-apple-darwin` pass, nothing has run on macOS.
+- **Waits on:** control's API handler and worker relay (PR #396) for a real console; kernel's guest pty in the warden (keyed on the spec's `tty`) for raw-mode line editing, job control and window size (until then a shell over pipes works with `--no-tty`); storage's image path (PRs #392, #273) and a dynamically linked first program for `bash` in Ubuntu; control's create with `image`/`argv`/`tty` for `rvisor shell --image ubuntu` without a digest.
+
 ---
 
 ## Key Engineering Decisions & Reproducible Benchmarks
@@ -92,6 +108,11 @@ All x86-64 benchmark measurements below come from committed code runnable in one
   - Header overhead: `32 B/RPC` (`RVRP` with `FLAG_NO_META`) vs `48 B/RPC` (`RVDT`) = **-16 B (-33%)**.
   - Single-stream sequential `Ring`/`Queue`: `RVRP-sync` against production `mio` `RvrpServer` stays within `2.2–6.6 us/RPC` (`77.7–81.0 us` vs `73.8–76.0 us`) of a bare blocking `RVDT-24B` loop.
   - 16-stream multiplexed `RingAppend` on 1 connection (`RVRP-mux16`): **42.4k–43.9k batches/s = 2.72M–2.81M items/s (~695–719 MB/s / ~663–686 MiB/s)** — **3.3x–3.4x** single-stream `RVDT-24B`.
+
+### 6. `rvisor shell` Keystroke Echo ([`crates/rvisor/BENCHMARKS.md`](../../crates/rvisor/BENCHMARKS.md))
+- **Command:** `cargo bench -p rvisor --bench shell_echo` (3 runs at `77b6b60`, loaded host).
+- **Headline:** single-byte round trip through `rvisor shell` on a pty against the sim on loopback: p50 `61–118 us`, against `26–28 us` through the SDK alone and `10–20 us` for a pty's own echo. p99 spread `0.3–5.5 ms` follows the host's load.
+- **Decision:** none between designs (only the thread-per-direction client was built); the client is not where a remote shell's echo latency comes from.
 
 ---
 
