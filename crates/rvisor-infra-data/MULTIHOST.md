@@ -57,23 +57,30 @@ same cells run and `CounterAdd` still has no NATS cell. A second run on 2.12 is 
 ## The script
 
 Save the block below as `multihost.sh` on every machine and run it with **bash**, for example
-`ROLE=node NODE=1 SELF_IP=10.0.0.11 IP1=... bash multihost.sh`. It is not a `sh` script: run under
-`sh` (dash on Ubuntu) it prints `step=shell exit=1` and stops. It assumes:
+`ROLE=node NODE=1 IP1=... IP2=... IP3=... PORT=... DIR=... REF=... bash multihost.sh`. It is not
+a `sh` script: run under `sh` (dash on Ubuntu) it prints `step=shell exit=1` and stops. It
+assumes:
 
 - `HOME` is set and writable (rustup installs under it), and `sudo -n` works: no password and no
   terminal. The `sudo` step checks this first.
-- Nothing is read from a terminal; every command gets `/dev/null` as its input.
+- Nothing is read from a terminal: every command gets `/dev/null` as its input, and git never
+  prompts (`GIT_TERMINAL_PROMPT=0`).
 - Variables, from the environment: `ROLE` (`node` or `driver`); `IP1`, `IP2` and `IP3` (the node
   machines' private addresses); `PORT` (one free port, the same on the three nodes); `DIR` (an
-  existing directory: on a node, on the NVMe disk; on the driver, anywhere writable); `REF`
-  (`main` once the pull request adding `tests/multihost.rs` has merged, until then
-  `data-raft-multihost`). On a node also `NODE` (1, 2 or 3) and `SELF_IP` (that machine's own
-  address, `IP$NODE`). `NATS` is optional (below).
+  existing directory: on a node, on the NVMe disk; on the driver, anywhere writable); `REF` (the
+  full 40-character commit SHA to build, the same on all four machines, given by the requester).
+  On a node also `NODE` (1, 2 or 3); the node listens on `IP$NODE`. `NATS` is optional (below).
 
 Every step has a timeout and prints `step=<name> exit=<code>` with the status of the step's own
-command (`PIPESTATUS`, not `tee`'s). A failed prelude step stops the script; the script exits 0
-only if every step it ran did. Outputs go to `$DIR/<step>-nats<version>.txt`, so a second run on
-another NATS version does not overwrite the first.
+command (`PIPESTATUS`, not `tee`'s). The `commit` step prints the commit each machine built, and
+the build passes it to the harness (`RVISOR_BENCH_COMMIT`): the driver fails the run unless all
+four match. The `apt` step first waits for cloud-init's first-boot jobs, then retries the install
+every 30 s while another apt job holds a lock. A failed prelude step stops the script. A
+benchmark step that exits 0 but did not print its end marker (`failures=0` for the driver and
+local steps, `bench node <n> done` for a node) is reported as exit 1, so a test filter that
+matched nothing cannot pass. The script exits 0 only if every step it ran did. Outputs go to
+`$DIR/<step>-nats<version>.txt`, so a second run on another NATS version does not overwrite the
+first.
 
 ```bash
 #!/bin/bash
@@ -82,30 +89,44 @@ set -u -o pipefail
 for v in ROLE IP1 IP2 IP3 PORT DIR REF HOME; do
   [ -n "${!v:-}" ] || { echo "step=vars exit=1 ($v is not set)"; exit 1; }
 done
+[[ $REF =~ ^[0-9a-f]{40}$ ]] || { echo "step=vars exit=1 (REF must be a full commit SHA)"; exit 1; }
 case $ROLE in
   driver) ;;
-  node) [ -n "${NODE:-}" ] && [ -n "${SELF_IP:-}" ] || { echo "step=vars exit=1 (NODE and SELF_IP)"; exit 1; } ;;
+  node) [[ ${NODE:-} =~ ^[123]$ ]] || { echo "step=vars exit=1 (NODE must be 1, 2 or 3)"; exit 1; }
+        v=IP$NODE; SELF_IP=${!v} ;;
   *) echo "step=vars exit=1 (ROLE must be node or driver)"; exit 1 ;;
 esac
 NATS=${NATS:-2.10.7}
 step() { local name=$1; shift; "$@" </dev/null; local rc=$?; echo "step=$name exit=$rc"; return $rc; }
 logged() {
-  local name=$1; shift
-  "$@" </dev/null 2>&1 | tee "$DIR/$name-nats$NATS.txt"
-  local rc=${PIPESTATUS[0]}; echo "step=$name exit=$rc"; return $rc
+  local name=$1 mark=$2; shift 2
+  local out=$DIR/$name-nats$NATS.txt
+  "$@" </dev/null 2>&1 | tee "$out"
+  local rc=${PIPESTATUS[0]}
+  if [ "$rc" = 0 ] && ! grep -qxF -- "$mark" "$out"; then echo "($mark missing)"; rc=1; fi
+  echo "step=$name exit=$rc"; return $rc
 }
-cd "$DIR" || exit 1
+cd "$DIR" || { echo "step=cd exit=1"; exit 1; }
 
 step sudo timeout 30 sudo -n true || exit 1
-step apt timeout 900 sudo -n env DEBIAN_FRONTEND=noninteractive sh -c 'L="-o DPkg::Lock::Timeout=300"; apt-get $L update && apt-get $L install -y build-essential git curl nats-server && { systemctl disable --now nats-server || true; }' || exit 1
+step cloudinit timeout 600 sh -c 'command -v cloud-init >/dev/null || exit 0; cloud-init status --wait >/dev/null'
+step apt timeout 900 sudo -n env DEBIAN_FRONTEND=noninteractive sh -c '
+  L="-o DPkg::Lock::Timeout=60"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    apt-get $L update && apt-get $L install -y build-essential git curl nats-server; rc=$?
+    if [ $rc = 0 ]; then systemctl disable --now nats-server || true; exit 0; fi
+    echo "apt attempt $i: exit $rc"; sleep 30
+  done
+  exit $rc' || exit 1
 step rustup timeout 300 bash -o pipefail -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none" || exit 1
 . "$HOME/.cargo/env"
-[ -d rvisor ] || step clone timeout 300 git clone --depth 1 --branch "$REF" https://github.com/motivic-ai/rvisor || exit 1
-cd rvisor || exit 1
-git rev-parse HEAD
+export GIT_TERMINAL_PROMPT=0
+[ -d rvisor/.git ] || step fetch timeout 300 bash -c 'git init -q rvisor && git -C rvisor fetch -q --depth 1 https://github.com/motivic-ai/rvisor "$1" && git -C rvisor checkout -q FETCH_HEAD' _ "$REF" || exit 1
+cd rvisor || { echo "step=cd exit=1"; exit 1; }
+C=$(git rev-parse HEAD); [ "$C" = "$REF" ]; rc=$?; echo "step=commit exit=$rc commit=$C"; [ $rc = 0 ] || exit 1
+export RVISOR_BENCH_COMMIT=$C
 step toolchain timeout 600 rustup toolchain install || exit 1
 step build timeout 2400 cargo test --release -p rvisor-infra-data --test multihost --no-run || exit 1
-uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2; nats-server --version; rustc --version
 
 if [ "$ROLE" = node ] && [ "$NATS" != 2.10.7 ]; then
   U=https://github.com/nats-io/nats-server/releases/download/v$NATS
@@ -113,19 +134,22 @@ if [ "$ROLE" = node ] && [ "$NATS" != 2.10.7 ]; then
   step nats timeout 300 bash -c "cd '$DIR' && curl -fsSLO $U/$N.tar.gz && curl -fsSLO $U/SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS && tar xzf $N.tar.gz" || exit 1
   export RVISOR_NATS_SERVER=$DIR/$N/nats-server
 fi
+uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2; rustc --version
+"${RVISOR_NATS_SERVER:-nats-server}" --version
+[ "$ROLE" = node ] && { lsblk -d -o NAME,MODEL,SIZE,ROTA; findmnt -T "$DIR"; }
 
 T=(cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture)
 fail=0
 if [ "$ROLE" = node ]; then
-  lsblk -d -o NAME,MODEL,SIZE,ROTA; findmnt -T "$DIR"
   rm -rf "$DIR/rvisor-bench"
-  logged node env RVISOR_NODE_ID="$NODE" RVISOR_LISTEN="$SELF_IP:$PORT" RVISOR_DATA_DIR="$DIR/rvisor-bench" \
+  logged node "bench node $NODE done" \
+    env RVISOR_NODE_ID="$NODE" RVISOR_LISTEN="$SELF_IP:$PORT" RVISOR_DATA_DIR="$DIR/rvisor-bench" \
     timeout 3600 "${T[@]}" multihost_node || fail=1
   if [ "$NODE" = 1 ]; then
-    logged local env TMPDIR="$DIR" RVISOR_BENCH_TRIALS=2 timeout 1800 "${T[@]}" multihost_local || fail=1
+    logged local failures=0 env TMPDIR="$DIR" RVISOR_BENCH_TRIALS=2 timeout 1800 "${T[@]}" multihost_local || fail=1
   fi
 else
-  logged driver env RVISOR_BENCH_NODES="1=$IP1:$PORT,2=$IP2:$PORT,3=$IP3:$PORT" \
+  logged driver failures=0 env RVISOR_BENCH_NODES="1=$IP1:$PORT,2=$IP2:$PORT,3=$IP3:$PORT" \
     timeout 2700 "${T[@]}" multihost_driver || fail=1
 fi
 exit $fail
@@ -142,9 +166,10 @@ second line prints the values used.
 
 ## Optional second run on NATS 2.12
 
-Not tried by the harness's author. After the first run, run the script again on all four machines
-with `NATS=2.12.15` added. Each node fetches the official release, checks it against the release's
-`SHA256SUMS` and points the harness at it; the clone and the build are reused.
+After the first run, run the script again on all four machines with `NATS=2.12.15` added. Each
+node fetches the official release, checks it against the release's `SHA256SUMS` and points the
+harness at it; the checkout and the build are reused. `multihost_smoke` passes against that binary
+on one host; a full run on it was not tried.
 
 ## Start order and exit status
 
@@ -157,21 +182,23 @@ without being told to.
 The driver does not stop at a failed cell or failover trial: it prints `FAILED <cell>: <why>`,
 stops that cell's servers and goes on. It exits 0 only if nothing failed, which means all of:
 
-- every node has the same `nats-server` version, so every NATS cell ran;
-- every cell had at least one successful call, and no server died under it;
+- every node was built from the driver's commit, and has the same `nats-server` version, so every
+  NATS cell ran;
+- every cell had at least one successful call, errors in at most 1% of its calls, and no server
+  died under it;
 - every failover trial killed the leader (confirmed by a linearizable read just before the kill),
   wrote again after it, and lost or duplicated nothing.
 
 The last lines of the driver's output are `failures=<n>` and one `- FAILED` line per failure.
-Every `step=` line therefore means what it says, on every machine. An agent that is itself
-SIGKILLed (by `timeout` escalating, or the OOM killer) cannot stop its servers, so they are
-orphaned. That is fine on machines that are torn down afterwards.
+Outcome-unknown calls (`unknown`, mostly around leader changes) and redirects do not fail a cell;
+read those columns. Every `step=` line therefore means what it says, on every machine. `timeout`
+sends SIGTERM to the step's whole process group, servers included; only an agent killed by the OOM
+killer leaves its servers running, which is fine on machines that are torn down afterwards.
 
 ## What to post
 
-- The driver's whole output (`driver-nats2.10.7.txt` and the script's own output), node 1's whole
-  output (the script's, `node-nats2.10.7.txt`, `local-nats2.10.7.txt`), and the `step=` lines of
-  nodes 2 and 3 (everything they printed if any step exited non-zero). The same again for a 2.12
-  run. A successful run prints no address or hostname, but failure messages and the server log
+- Everything the script printed on each of the four machines (it includes the `tee`d step
+  outputs, and on every node the commit, CPU, memory, disk and mount lines). The same again for a
+  2.12 run. A successful run prints no address or hostname, but failure messages and the server log
   tails in them can include private IP addresses: redact those before posting.
 - Machine sizes, the zone and placement arrangement, and the NVMe format and mount options.
