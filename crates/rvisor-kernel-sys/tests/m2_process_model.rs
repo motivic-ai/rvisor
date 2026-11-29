@@ -1113,7 +1113,15 @@ fn execveat_resolves_dirfd_empty_path_and_nofollow() {
         let opath = env.open(&init, b"/bin/prog", OpenFlags::PATH);
         let via_link = env.open(&init, b"/bin/link", OpenFlags::RDONLY);
         let cloexec = env.open(&init, b"/bin/prog", OpenFlags::CLOEXEC);
+        let fifo = env.open(
+            &init,
+            b"/bin/fifo",
+            OpenFlags(OpenFlags::RDWR.0 | OpenFlags::NONBLOCK.0),
+        );
         let files = Arc::clone(init.files.as_ref().unwrap());
+        env.vfs
+            .write(&env.thread, &files, fifo as u32, b"queued")
+            .unwrap();
         let old_as = init.address_space;
 
         for (dirfd, path, flags, want) in [
@@ -1193,6 +1201,12 @@ fn execveat_resolves_dirfd_empty_path_and_nofollow() {
             assert_eq!(got_execfn, execfn);
             assert_eq!(env.comm(&init), comm);
         }
+        let mut queued = [0u8; 8];
+        let n = env
+            .vfs
+            .read(&env.thread, &files, fifo as u32, &mut queued)
+            .unwrap();
+        assert_eq!(&queued[..n], b"queued", "exec of a FIFO never opens it");
         assert_eq!(files.get_fd_flags(cloexec as u32), Err(Errno::EBADF));
         assert!(files.get_fd_flags(opath as u32).is_ok());
         drop(files);
