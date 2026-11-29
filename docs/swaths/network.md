@@ -14,9 +14,9 @@
 | **T9 (Impl)** Production TLS 1.3 Option A2 handshake, serializable record layer, PROXY v2 & worker signer (`ring = "0.17"`) | `rvisor-kernel-net` | **Merged** | PR `#66` (`7b22edd`) |
 | **T5 / T6 / L4** Virtual NIC ring protocol, worker switch & move cutover | `rvisor-worker-switch` | **Merged** | PR `#48` (`44ce19f`) |
 | **T7 / T10 / L10** Stateless edge router, SNI proxy, resumable control streams, port-block allocator & hairpin relay | `rvisor-infra-edge` | **Merged** | PR `#42` (`7c1403e`) |
-| **Wire Harmonize + Benchmarks + #55** Canonical 48 B `RVTN` v2 tunnel across switch & edge, real UDP E2E test, Issue #51 `BENCHMARKS.md` (switch & edge) | `rvisor-worker-switch`, `rvisor-infra-edge` | PR Open (CI running) | PR `#69` (`net-wire-harmonize-bench`) |
+| **Wire Harmonize + Benchmarks + #55** Canonical 48 B `RVTN` v2 tunnel across switch & edge, real UDP E2E test, Issue #51 `BENCHMARKS.md` (switch & edge) | `rvisor-worker-switch`, `rvisor-infra-edge` | **Merged** | PR `#69` (`e4ba39c`) |
 | **T2 / T8** Production columnar/extent-buffered/sharded TCP/IP/UDP/ICMP stack, egress NAT, snapshots, clone reset, M8 upgrades & gVisor TCP conformance | `rvisor-kernel-net` | In flight | `net-t2-t8-tcp-stack` |
-| **T5 `rvisor-ring` Integration** `SharedMemNicPort` + standby attach + `drain_unconsumed_from` over real `rvisor-ring` shared-memory rings | `rvisor-worker-switch` | Queued (after PR `#69`) | `net-t5-ring-wire` |
+| **T5 `rvisor-ring` Integration** `SharedMemNicPort` + standby attach + `drain_unconsumed_from` over real `rvisor-ring` shared-memory rings | `rvisor-worker-switch` | In flight | `net-t5-ring-wire` |
 | **End-to-End Dataplane Integration** Full 3-crate M6 demos (`rvisor-kernel-net` <-> `rvisor-worker-switch` <-> `rvisor-infra-edge`) | All 3 crates | Queued (after T2/T8 & T5 ring) | — |
 
 ## What Other Swaths Can Rely On (Merged on `main`)
