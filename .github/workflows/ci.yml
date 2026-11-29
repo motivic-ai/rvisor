@@ -8,7 +8,7 @@ on:
     branches: [main]
     paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
+  merge_group:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -54,22 +54,20 @@ jobs:
           components: rustfmt, clippy
           targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
 
-      - name: Restore compiled dependencies (saved by runs on main)
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - name: Decide what this run has to do from the files it changes
         id: plan
         run: |
           set -o pipefail
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            python3 .github/scripts/ci-plan.py HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
-          else
-            python3 .github/scripts/ci-plan.py --all | tee -a "$GITHUB_OUTPUT"
-          fi
+          python3 .github/scripts/ci-plan.py --event | tee -a "$GITHUB_OUTPUT"
+
+      - name: Restore compiled dependencies (saved by runs on main)
+        if: steps.plan.outputs.check != 'false'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run repository checks (policies, fmt, check, clippy)
+        if: steps.plan.outputs.check != 'false'
         run: cargo xtask check
 
       - name: Build musl-static arm64 and x86_64 gate fixtures
@@ -120,7 +118,9 @@ jobs:
 
       - name: Run Python SDK unit tests and e2e self-test
         if: steps.plan.outputs.stack != 'false'
-        run: cargo xtask e2e
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+          cargo xtask e2e
 
       - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
         if: steps.plan.outputs.stack != 'false'

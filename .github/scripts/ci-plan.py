@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Decide what a CI run has to do from the files it changes.
 
-usage: ci-plan.py <base-rev> <head-rev>   the files that differ between two commits
+usage: ci-plan.py --event                  the files the GitHub event adds, as CI runs it
+       ci-plan.py <base-rev> <head-rev>   the files that differ between two commits
        ci-plan.py --files <path> ...      the files named, for trying it by hand
-       ci-plan.py --all                   everything, as a push to main runs
+       ci-plan.py --all                   everything
 
-Prints three lines in $GITHUB_OUTPUT form:
+--event reads GITHUB_EVENT_NAME and GITHUB_EVENT_PATH. A pull request compares its merge commit
+with the commit on the base branch it was made from (HEAD^1 HEAD). A merge queue entry compares
+the queue's base_sha with its head_sha, so an entry that batches several pull requests covers all
+of them. Any other event (a push to main) runs everything.
+
+Prints four lines in $GITHUB_OUTPUT form:
+  check   true unless the run changes only Markdown and docs/: the toolchain checks run
   tests   arguments for `cargo test`: `--workspace`, `-p <crate> ...`, or `none`
   stack   true when the control-plane steps run (join scoreboard, Python SDK, local stack smoke)
   warden  true when the sandbox steps run (gate fixtures, Gate G1 suite, runtime scoreboard)
@@ -39,6 +46,7 @@ RUNS = {
 }
 STACK = {"rvisor", "rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-infra-data"}
 WARDEN = {"rvisor-warden", "rvisor-conformance", "rvisor-bench", "rvisor-worker", "rvisor-infra-api", "rvisor-infra-scheduler"}
+ALL = (True, "--workspace", True, True)
 
 
 def workspace():
@@ -54,17 +62,18 @@ def workspace():
 
 
 def plan(files):
+    files = [f for f in files if not (f.endswith(".md") or f.startswith(NOTHING))]
+    if not files:
+        return False, "none", False, False
     dirs, users = workspace()
     python, todo = False, []
     for f in files:
-        if f.endswith(".md") or f.startswith(NOTHING):
-            continue
         if f.startswith(PYTHON):
             python = True
             continue
         crate = next((name for d, name in dirs.items() if f.startswith(d)), None)
         if crate is None or f.startswith(EVERYTHING):
-            return "--workspace", True, True
+            return ALL
         todo.append(crate)
     selected = set()
     while todo:
@@ -74,18 +83,38 @@ def plan(files):
             todo.extend(users[crate])
     selected |= {crate for crate, runs in RUNS.items() if runs & selected}
     tests = "--workspace" if len(selected) == len(users) else " ".join(f"-p {c}" for c in sorted(selected))
-    return tests or "none", python or bool(selected & STACK), bool(selected & WARDEN)
+    return True, tests or "none", python or bool(selected & STACK), bool(selected & WARDEN)
+
+
+def revs(event, payload):
+    if event == "pull_request":
+        return "HEAD^1", "HEAD"
+    if event == "merge_group":
+        return payload["merge_group"]["base_sha"], payload["merge_group"]["head_sha"]
+    return None
+
+
+def changed(base, head):
+    for rev in (base, head):
+        if subprocess.run(["git", "cat-file", "-e", rev + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
+            subprocess.check_call(["git", "fetch", "--no-tags", "--depth=1", "origin", rev], stdout=sys.stderr)
+    diff = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", base, head], text=True)
+    return diff.splitlines()
 
 
 def main(argv):
     if argv == ["--all"]:
-        tests, stack, warden = "--workspace", True, True
+        result = ALL
+    elif argv == ["--event"]:
+        with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+            pair = revs(os.environ["GITHUB_EVENT_NAME"], json.load(f))
+        result = plan(changed(*pair)) if pair else ALL
     elif argv[:1] == ["--files"]:
-        tests, stack, warden = plan(argv[1:])
+        result = plan(argv[1:])
     else:
-        diff = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", argv[0], argv[1]], text=True)
-        tests, stack, warden = plan(diff.splitlines())
-    print(f"tests={tests}\nstack={str(stack).lower()}\nwarden={str(warden).lower()}")
+        result = plan(changed(argv[0], argv[1]))
+    check, tests, stack, warden = result
+    print(f"check={str(check).lower()}\ntests={tests}\nstack={str(stack).lower()}\nwarden={str(warden).lower()}")
 
 
 if __name__ == "__main__":

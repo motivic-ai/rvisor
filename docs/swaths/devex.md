@@ -50,6 +50,14 @@
 - **Network (`#192`):** `crates/rvisor-infra-edge/benches/guest_tcp_3col.rs` (PR #191, live 3-column guest TCP: `23.24 us` 64 B loopback RTT on `SeccompTrap` vs `151.47 us` `runsc`, `1,809 Mbps` bulk vs `135 Mbps` `runsc`) is tracked for unified `rvisor-bench` integration once PR #183 & PR #191 merge to `main`.
 - **Data (`#111`) & Control (`#98`, `#210`):** `[contract]` PR #185 (`crates/rvisor-rpc`) and `rvisor-infra-data` (PR #138) are both merged on `main`, and Issue #210 has opened the compute primitives (`Function`, `Workflow` + `Step`, `Cron`, `batch` tier, `ImageBuild`, `Service` pool) to `control` and `devex`.
 
+### 4. CI (`.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`)
+- One workflow, two jobs, `Linux (x86_64)` and `Linux (arm64)`: these names are what a branch rule would require, so they do not change.
+- Triggers: every `pull_request` (no path filter, so a docs-only pull request reports both checks too), `merge_group` (merge queue entries; inert until a queue is switched on for `main`, issue 459), and `push` to `main` (Markdown and `docs/` skipped).
+- `ci-plan.py --event` decides what a run does: a pull request diffs `HEAD^1 HEAD` of its merge commit; a queue entry diffs the event's `merge_group.base_sha` against `head_sha` (fetching the base, since the checkout is shallow), which covers every pull request batched in it; a push to `main` runs everything. It prints `check`, `tests`, `stack`, `warden`. When only Markdown and `docs/` change, `check=false`: both jobs check out, install the toolchain and finish without the cache, `cargo xtask check` or any test.
+- Its unit tests are `.github/scripts/test_ci_plan.py` (`python3 -m unittest discover -s .github/scripts -p 'test_*.py'`), run in the Python SDK step.
+- `concurrency`: a new push cancels a pull request's previous run; a queue entry's run is never cancelled (each entry has its own `gh-readonly-queue/main/...` ref, so its concurrency group is its own); pushes to `main` run one at a time with only the newest waiting. The push run on `main` stays: it is the only run that saves the dependency cache, it runs everything rather than the scoped plan, and it covers anything merged around the queue.
+- Never put `[skip ci]` in a pull request's head commit message: the pull request then reports no checks.
+
 ---
 
 ## Key Engineering Decisions & Reproducible Benchmarks
