@@ -69,7 +69,7 @@ fn make_create(
         deadline_unix_ms,
         flags: CreateFlags::new(
             CreateMode::Create,
-            JobTier::General,
+            JobTier::OnDemand,
             PreemptionOutcome::Move,
             false,
         ),
@@ -89,7 +89,7 @@ fn make_resume(
     JobCreateRequest {
         flags: CreateFlags::new(
             CreateMode::Resume,
-            JobTier::General,
+            JobTier::OnDemand,
             PreemptionOutcome::Move,
             false,
         ),
