@@ -14,6 +14,9 @@
 //! - **ARM64-safe Dekker `SeqCst` futex wake/wait:** Both `submit_seq`/`server_sleepers` and
 //!   `done_futex`/`slot.state` use `Ordering::SeqCst` fences to prevent lost wakeups on weakly
 //!   ordered architectures.
+//! - **A dead broker fails its waiters:** a client asleep on a slot wakes every
+//!   `PEER_CHECK_INTERVAL` and asks its caller whether the broker connection still stands; once it
+//!   does not, that waiter and every later call fail with [`BrokerError::Closed`].
 //! - **Sealed `memfd` backing:** Created via `sys::create_memfd` with
 //!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` so no peer can shrink the ring to induce `SIGBUS`.
 
