@@ -82,12 +82,16 @@ impl RingEndpoint {
     }
 
     /// Sends one message on the outgoing ring, blocking up to `timeout` if full.
+    ///
+    /// Fails with [`RingError::Closed`] as soon as the companion socket hangs up, so a peer
+    /// process that died without closing its rings never stalls the caller until `timeout`.
     pub fn send_blocking(
         &mut self,
         msg: &[u8],
         timeout: Option<Duration>,
     ) -> Result<(), RingError> {
-        self.tx.push_blocking(msg, timeout)
+        self.tx
+            .push_blocking_or_hangup(msg, timeout, Some(self.fd_sock.as_fd()))
     }
 
     /// Attempts to receive one message from the incoming ring without blocking.
@@ -96,12 +100,16 @@ impl RingEndpoint {
     }
 
     /// Receives one message from the incoming ring, blocking up to `timeout` if empty.
+    ///
+    /// Fails with [`RingError::Closed`] (after draining queued messages) as soon as the
+    /// companion socket hangs up, so a peer process that died never stalls the caller.
     pub fn recv_blocking(
         &mut self,
         out: &mut Vec<u8>,
         timeout: Option<Duration>,
     ) -> Result<usize, RingError> {
-        self.rx.pop_blocking(out, timeout)
+        self.rx
+            .pop_blocking_or_hangup(out, timeout, Some(self.fd_sock.as_fd()))
     }
 
     /// Sends payload and up to [`crate::MAX_FDS_PER_MSG`] file descriptors on the companion Unix

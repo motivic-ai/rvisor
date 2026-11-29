@@ -82,6 +82,44 @@ impl fmt::Display for BoundAddress {
     }
 }
 
+/// Atomically write `addr` and a newline to `path` via temp file + `sync_all` + `rename`,
+/// cleaning up the temp file on any write, sync, or rename error.
+pub fn write_addr_file(path: &Path, addr: &dyn fmt::Display) -> Result<(), DataError> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let tmp = loop {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".data-addr.tmp-{pid}-{n}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(e) = writeln!(f, "{addr}").and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(DataError::Io(e.to_string()));
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(DataError::Io(e.to_string())),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(DataError::Io(e.to_string()));
+    }
+    Ok(())
+}
+
 enum Listener {
     Tcp(TcpListener),
     #[cfg(unix)]
@@ -149,42 +187,9 @@ impl DataServer {
         &self.bound
     }
 
-    /// Atomically write [`Self::bound_addr`] to `path` via temp file + `sync_all` + `rename`,
-    /// cleaning up the temp file on any write, sync, or rename error.
+    /// Atomically write [`Self::bound_addr`] to `path` (see [`write_addr_file`]).
     pub fn write_addr_file(&self, path: &Path) -> Result<(), DataError> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let pid = std::process::id();
-        let tmp = loop {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = dir.join(format!(".data-addr.tmp-{pid}-{n}"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(mut f) => {
-                    if let Err(e) = writeln!(f, "{}", self.bound).and_then(|()| f.sync_all()) {
-                        drop(f);
-                        let _ = fs::remove_file(&candidate);
-                        return Err(DataError::Io(e.to_string()));
-                    }
-                    break candidate;
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(DataError::Io(e.to_string())),
-            }
-        };
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(DataError::Io(e.to_string()));
-        }
-        Ok(())
+        write_addr_file(path, &self.bound)
     }
 
     /// Run the accept loop and background reaper until `stop` becomes `true`.
@@ -268,7 +273,10 @@ impl Drop for DataServerHandle {
     }
 }
 
-fn spawn_reaper_thread(service: Arc<DataService>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+pub(crate) fn spawn_reaper_thread(
+    service: Arc<DataService>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("rvisor-data-reaper".into())
         .spawn(move || {
