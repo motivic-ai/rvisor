@@ -87,16 +87,17 @@ fn usage() -> &'static str {
      ReadIndex round unless FLAG_STALE_OK, and a follower answers writes and non-stale reads with\n\
      NotLeader carrying the leader's client address (empty while no leader is known).\n\n\
      Shutdown: SIGTERM or SIGINT drains and exits 0. New requests are refused with Draining (not\n\
-     applied; retry on another member) and requests already running are answered. A Raft member\n\
-     stops its Raft node once none of its connections is executing a request (the group elects\n\
-     a successor after its election timeout). Each connection gets a stream-0 Draining frame and\n\
-     is closed, and the WAL is synced. If connections are still open after --shutdown-timeout-ms,\n\
-     connections still in the listen backlog get the Draining frame, the listener is closed, the\n\
-     WAL is synced anyway and the exit status is 1; one second later, or on a second signal, the\n\
-     process exits 1 at once without the final sync. Buffered mode writes each record to the WAL\n\
-     file before acknowledging it, so no process exit loses an acknowledged write; only a host\n\
-     crash before writeback does, which the final sync of a clean stop rules out. A supervisor's\n\
-     grace before SIGKILL must exceed --shutdown-timeout-ms plus one second for that sync.\n"
+     applied; retry on another member), requests already running are answered, and the listener\n\
+     is closed once the connections in its backlog are taken (a later connect is refused). A Raft\n\
+     member stops its Raft node once none of its connections is executing a request (the group\n\
+     elects a successor after its election timeout). Each connection gets a stream-0 Draining\n\
+     frame and is closed, and the WAL is synced. If connections are still open after\n\
+     --shutdown-timeout-ms, the WAL is synced anyway and the exit status is 1; one second later,\n\
+     or on a second signal, the process exits 1 at once without the final sync. Buffered mode\n\
+     writes each record to the WAL file before acknowledging it, so no process exit loses an\n\
+     acknowledged write; only a host crash before writeback does, which the final sync of a clean\n\
+     stop rules out. A supervisor's grace before SIGKILL must exceed --shutdown-timeout-ms plus\n\
+     one second for that sync.\n"
 }
 
 fn parse_raft_peer(spec: &str) -> Result<RaftPeer, String> {

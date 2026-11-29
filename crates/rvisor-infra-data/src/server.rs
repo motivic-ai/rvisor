@@ -155,8 +155,8 @@ type ShutdownHook = Box<dyn FnOnce() + Send>;
 ///
 /// Shutdown (the `stop` flag of [`Self::serve_until`]) is a drain: new requests are refused
 /// with `Draining`, requests already running are answered, every connection is told with a
-/// stream-0 `Draining` frame that nothing more will run on it, and the listener stays open
-/// until the last connection is gone so that a late connect is refused instead of reset.
+/// stream-0 `Draining` frame that nothing more will run on it, and the listener is closed once
+/// the connections already in its backlog are taken, so a later connect is refused.
 pub struct DataServer {
     listener: Listener,
     bound: BoundAddress,
@@ -407,88 +407,86 @@ fn run_accept_loop(
 ) -> Result<(), DataError> {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     let active_conns = Arc::new(AtomicUsize::new(0));
-    // Connections accepted before the drain began, with their `InDispatch` flag when a Raft stop
-    // will wait on them; the drain ends when the last one is done.
+    let spawn = |stream: ConnStream, flag: Option<Arc<AtomicBool>>| {
+        // Shed an excess connection without spawning an OS thread.
+        let slot = ConnSlotGuard::try_acquire(&active_conns, max_connections)?;
+        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        let svc = Arc::clone(&service);
+        let stop_conn = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("rvisor-data-conn".into())
+            .spawn(move || {
+                let _slot = slot;
+                handle_connection(conn_id, stream, svc, stop_conn, flag);
+            })
+            .ok()
+    };
+    // Every connection, with its `InDispatch` flag when a Raft stop will wait on it; the drain
+    // ends when the last one is done.
     let mut workers: Vec<(JoinHandle<()>, Option<Arc<AtomicBool>>)> = Vec::new();
-    let mut draining: Option<Option<Instant>> = None;
-    let mut scratch = BinWriter::with_capacity(64);
-    let res = loop {
+    let mut listener = Some(listener);
+    let mut deadline: Option<Option<Instant>> = None;
+    loop {
         workers.retain(|(h, _)| !h.is_finished());
-        match draining {
-            None if stop.load(Ordering::Relaxed) => {
-                let deadline = shutdown_timeout.and_then(|t| Instant::now().checked_add(t));
-                service.signal_shutdown();
-                if let Some(hook) = on_writes_stopped.take() {
-                    let dispatching = |w: &(JoinHandle<()>, Option<Arc<AtomicBool>>)| {
-                        w.1.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
-                    };
-                    while (workers.iter().any(dispatching) || !reaper.is_finished())
-                        && deadline.is_none_or(|d| Instant::now() < d)
-                    {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    hook();
+        if deadline.is_none() && stop.load(Ordering::Relaxed) {
+            let until = shutdown_timeout.and_then(|t| Instant::now().checked_add(t));
+            service.signal_shutdown();
+            // What is already in the backlog is served its notice; a later connect is refused.
+            if let Some(l) = listener.take() {
+                while let Ok(stream) = l.accept() {
+                    workers.extend(spawn(stream, None).map(|h| (h, None)));
                 }
-                draining = Some(deadline);
+                close_listener(l);
             }
-            Some(Some(deadline)) if Instant::now() >= deadline => {
-                // Whatever is still in the backlog gets its notice; the listener closes on return.
-                while let Ok(mut stream) = listener.accept() {
-                    let _ = write_shutdown_notice(&mut stream, &mut scratch);
+            if let Some(hook) = on_writes_stopped.take() {
+                let dispatching = |w: &(JoinHandle<()>, Option<Arc<AtomicBool>>)| {
+                    w.1.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+                };
+                while (workers.iter().any(dispatching) || !reaper.is_finished())
+                    && until.is_none_or(|d| Instant::now() < d)
+                {
+                    thread::sleep(Duration::from_millis(1));
                 }
-                break Err(DataError::Timeout(format!(
+                hook();
+            }
+            deadline = Some(until);
+        }
+        if let Some(until) = deadline {
+            if workers.is_empty() {
+                return Ok(());
+            }
+            if until.is_some_and(|d| Instant::now() >= d) {
+                return Err(DataError::Timeout(format!(
                     "{} connection(s) still open at the shutdown deadline",
                     workers.len()
                 )));
             }
-            _ => {}
+            thread::sleep(ACCEPT_POLL_SLEEP);
+            continue;
         }
-        match listener.accept() {
-            Ok(mut stream) => {
-                // Accepting goes on while draining, because a connection left in the backlog is
-                // reset after its request was sent. One taken now gets its notice here: the
-                // loop may end before its thread has run.
-                let late = draining.is_some();
-                if late {
-                    let _ = write_shutdown_notice(&mut stream, &mut scratch);
-                }
-                // Shed an excess connection without spawning an OS thread.
-                if let Some(slot) = ConnSlotGuard::try_acquire(&active_conns, max_connections) {
-                    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-                    let svc = Arc::clone(&service);
-                    let stop_conn = Arc::clone(&stop);
-                    let flag = (!late && on_writes_stopped.is_some())
-                        .then(|| Arc::new(AtomicBool::new(false)));
-                    let conn_flag = flag.clone();
-                    if let Ok(h) = thread::Builder::new()
-                        .name("rvisor-data-conn".into())
-                        .spawn(move || {
-                            let _slot = slot;
-                            handle_connection(conn_id, stream, svc, stop_conn, conn_flag);
-                        })
-                        && !late
-                    {
-                        workers.push((h, flag));
-                    }
-                }
+        let Some(l) = &listener else { continue };
+        match l.accept() {
+            Ok(stream) => {
+                let flag = on_writes_stopped
+                    .is_some()
+                    .then(|| Arc::new(AtomicBool::new(false)));
+                workers.extend(spawn(stream, flag.clone()).map(|h| (h, flag)));
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                // Leave only on an empty backlog: whatever connected up to now has its notice.
-                if draining.is_some() && workers.is_empty() {
-                    break Ok(());
-                }
-                thread::sleep(ACCEPT_POLL_SLEEP);
-            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL_SLEEP),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => break Err(DataError::Io(e.to_string())),
+            Err(e) => {
+                close_listener(listener.take().expect("listener"));
+                return Err(DataError::Io(e.to_string()));
+            }
         }
-    };
+    }
+}
 
+fn close_listener(listener: Listener) {
     #[cfg(unix)]
     if let Listener::Unix(_, path) = listener {
         let _ = fs::remove_file(path);
     }
-    res
 }
 
 enum ConnStream {
