@@ -50,6 +50,10 @@ name = "service_router_bench"
 harness = false
 
 [[bench]]
+name = "auth_wake_bench"
+harness = false
+
+[[bench]]
 name = "guest_tcp_3col"
 harness = false
 
