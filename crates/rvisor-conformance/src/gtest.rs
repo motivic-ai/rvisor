@@ -1,14 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! GoogleTest output parser supporting `--gtest_output=json:<file>` as primary
-//! source with an automatic GoogleTest stdout fallback for crashes, signals,
-//! timeouts, or non-JSON runs.
+//! Per-case results from a GoogleTest binary's stdout and its `--gtest_list_tests`
+//! case list. Every runner is counted by the same rule ([`parse_gtest_stdout`]).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 
-use crate::json::{self, JsonValue};
+use crate::json::JsonValue;
 
 /// Per-subtest execution status.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -18,6 +15,7 @@ pub enum SubtestStatus {
     Skipped,
     Crashed,
     TimedOut,
+    NotRun,
 }
 
 impl SubtestStatus {
@@ -28,6 +26,7 @@ impl SubtestStatus {
             Self::Skipped => "skipped",
             Self::Crashed => "crashed",
             Self::TimedOut => "timed_out",
+            Self::NotRun => "not_run",
         }
     }
 
@@ -38,6 +37,7 @@ impl SubtestStatus {
             "skipped" => Ok(Self::Skipped),
             "crashed" => Ok(Self::Crashed),
             "timed_out" => Ok(Self::TimedOut),
+            "not_run" => Ok(Self::NotRun),
             other => Err(format!("unknown subtest status `{other}`")),
         }
     }
@@ -95,7 +95,7 @@ impl SubtestResult {
     }
 }
 
-/// Parsed subtest summary from either GoogleTest JSON or stdout.
+/// Parsed per-case summary of one binary run.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ParsedGtestOutput {
     pub source: &'static str,
@@ -105,6 +105,7 @@ pub struct ParsedGtestOutput {
     pub skipped: usize,
     pub crashed: usize,
     pub timed_out: usize,
+    pub not_run: usize,
 }
 
 impl ParsedGtestOutput {
@@ -121,6 +122,7 @@ impl ParsedGtestOutput {
                 SubtestStatus::Skipped => out.skipped += 1,
                 SubtestStatus::Crashed => out.crashed += 1,
                 SubtestStatus::TimedOut => out.timed_out += 1,
+                SubtestStatus::NotRun => out.not_run += 1,
             }
         }
         out
@@ -131,211 +133,201 @@ impl ParsedGtestOutput {
     }
 }
 
-/// Parse GoogleTest output preferring `json_path` if present and valid, falling
-/// back to parsing `stdout`.
-pub fn parse_gtest_results(
-    json_path: Option<&Path>,
+/// Line prefix of the per-case markers the builder's listener shim prints:
+/// `[rvisor-case] <pid> run <name>` and `[rvisor-case] <pid> ok|failed|skipped <name> <ms>`.
+pub const CASE_MARKER: &str = "[rvisor-case] ";
+
+/// Case names from `--gtest_list_tests` output, without disabled cases.
+pub fn parse_gtest_list(text: &str) -> Vec<String> {
+    let disabled = |part: &str| part.starts_with("DISABLED_") || part.contains("/DISABLED_");
+    let mut suite = "";
+    let mut cases = Vec::new();
+    for line in text.lines() {
+        let name = line.split("  #").next().unwrap_or(line).trim_end();
+        if let Some(test) = name.strip_prefix("  ") {
+            if !suite.is_empty() && !test.contains(' ') && !disabled(suite) && !disabled(test) {
+                cases.push(format!("{suite}{test}"));
+            }
+        } else if name.ends_with('.') && !name.contains(' ') {
+            suite = name;
+        } else {
+            suite = "";
+        }
+    }
+    cases
+}
+
+enum Event {
+    Run(String),
+    End(String, SubtestStatus, u64),
+    Text,
+}
+
+fn marker_event(line: &str, top_pid: &mut Option<u32>) -> Option<Event> {
+    let rest = &line[line.find(CASE_MARKER)? + CASE_MARKER.len()..];
+    let mut words = rest.split(' ');
+    let pid = words.next()?.parse::<u32>().ok()?;
+    let verb = words.next()?;
+    let name = words.next()?.to_string();
+    let ms = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    if *top_pid.get_or_insert(pid) != pid {
+        return None;
+    }
+    Some(match verb {
+        "run" => Event::Run(name),
+        "ok" => Event::End(name, SubtestStatus::Passed, ms),
+        "failed" => Event::End(name, SubtestStatus::Failed, ms),
+        "skipped" => Event::End(name, SubtestStatus::Skipped, ms),
+        _ => return None,
+    })
+}
+
+fn gtest_event(line: &str, running: Option<&str>) -> Option<Event> {
+    if let Some(rest) = line.strip_prefix("[ RUN      ] ") {
+        return Some(Event::Run(rest.trim().to_string()));
+    }
+    if let Some(rest) = line.strip_prefix("[       OK ] ") {
+        let (name, ms) = split_name_and_ms(rest);
+        return Some(Event::End(name, SubtestStatus::Passed, ms));
+    }
+    let (rest, status) = if let Some(rest) = line.strip_prefix("[  SKIPPED ] ") {
+        (rest, SubtestStatus::Skipped)
+    } else if let Some(rest) = line.strip_prefix("[  FAILED  ] ") {
+        (rest, SubtestStatus::Failed)
+    } else {
+        return (!is_gtest_tag(line)).then_some(Event::Text);
+    };
+    // GoogleTest 1.18 repeats skipped and failed names in a footer (`N tests, listed
+    // below:`); only a line that ends the running case or carries `(N ms)` is a result.
+    let trimmed = rest.trim();
+    if trimmed.contains(" test,")
+        || trimmed.contains(" tests,")
+        || trimmed.ends_with("listed below:")
+    {
+        return None;
+    }
+    let (name, ms) = split_name_and_ms(trimmed);
+    (running == Some(name.as_str()) || rest.contains(" ms)"))
+        .then_some(Event::End(name, status, ms))
+}
+
+fn is_gtest_tag(line: &str) -> bool {
+    line.starts_with('[') && line.as_bytes().get(11) == Some(&b']')
+}
+
+/// Count each case once, by name, from the top-level test process's results.
+///
+/// `cases` is the binary's case list (`--gtest_list_tests`): a listed case with no
+/// result is `NotRun`, so a crash does not shrink the total. With the builder's
+/// `[rvisor-case]` markers, lines from any other pid (a forked child that ran on
+/// into the GoogleTest loop) are dropped. Without markers the plain GoogleTest
+/// lines are used and the last result for a name wins.
+pub fn parse_gtest_stdout(
+    cases: &[String],
     stdout: &str,
     timed_out: bool,
     signal: Option<i32>,
 ) -> ParsedGtestOutput {
-    if let Some(path) = json_path
-        && let Ok(text) = fs::read_to_string(path)
-        && !text.trim().is_empty()
-        && let Ok(parsed) = parse_gtest_json(&text)
-    {
-        return parsed;
-    }
-    parse_gtest_stdout(stdout, timed_out, signal)
-}
-
-/// Parse GoogleTest `--gtest_output=json:<file>` content.
-pub fn parse_gtest_json(text: &str) -> Result<ParsedGtestOutput, String> {
-    let root = json::parse(text).map_err(|e| e.to_string())?;
-    let suites = root
-        .get("testsuites")
-        .and_then(JsonValue::as_array)
-        .ok_or("missing `testsuites` array in GoogleTest JSON")?;
-
-    let mut subtests = Vec::new();
-    for suite in suites {
-        let suite_name = suite
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("UnknownSuite");
-        let Some(cases) = suite.get("testsuite").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for case in cases {
-            let case_name = case
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("UnknownTest");
-            let full_name = format!("{suite_name}.{case_name}");
-            let status_field = case.get("status").and_then(JsonValue::as_str).unwrap_or("");
-            let result_field = case.get("result").and_then(JsonValue::as_str).unwrap_or("");
-            let failures = case.get("failures").and_then(JsonValue::as_array);
-            let duration_ms = case
-                .get("time")
-                .and_then(JsonValue::as_str)
-                .map(parse_gtest_seconds_str)
-                .unwrap_or(0);
-
-            let (status, message) = if let Some(fail_arr) = failures
-                && !fail_arr.is_empty()
-            {
-                let msg = fail_arr
-                    .iter()
-                    .filter_map(|f| f.get("failure").and_then(JsonValue::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (SubtestStatus::Failed, Some(truncate_msg(&msg, 512)))
-            } else if result_field == "SKIPPED" || status_field == "NOTRUN" {
-                let msg = case
-                    .get("skipped")
-                    .and_then(JsonValue::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|s| s.get("message"))
-                    .and_then(JsonValue::as_str)
-                    .map(|m| truncate_msg(m, 256));
-                (SubtestStatus::Skipped, msg)
-            } else if result_field == "SUPPRESSED" {
-                (SubtestStatus::Skipped, None)
-            } else {
-                (SubtestStatus::Passed, None)
-            };
-
-            subtests.push(SubtestResult {
-                full_name,
-                status,
-                duration_ms,
-                message,
-            });
+    let marked = stdout.contains(CASE_MARKER);
+    let mut top_pid = None;
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen: Vec<Option<SubtestResult>> = Vec::new();
+    let mut record = |r: SubtestResult| match index.get(&r.full_name) {
+        Some(&i) => seen[i] = Some(r),
+        None => {
+            index.insert(r.full_name.clone(), seen.len());
+            seen.push(Some(r));
         }
-    }
-
-    Ok(ParsedGtestOutput::from_subtests("gtest_json", subtests))
-}
-
-/// Parse GoogleTest standard output lines (`[ RUN ]`, `[ OK ]`, `[ FAILED ]`, `[ SKIPPED ]`).
-pub fn parse_gtest_stdout(stdout: &str, timed_out: bool, signal: Option<i32>) -> ParsedGtestOutput {
-    let mut subtests = Vec::new();
-    let mut current_running: Option<String> = None;
-    let mut failure_buf: Vec<String> = Vec::new();
+    };
+    let mut running: Option<String> = None;
+    let mut text_buf: Vec<String> = Vec::new();
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim_end();
-        if let Some(rest) = line.strip_prefix("[ RUN      ] ") {
-            if let Some(prev) = current_running.take() {
-                // Previous test never printed a completion line (crash/exit mid-test).
-                subtests.push(SubtestResult {
-                    full_name: prev,
-                    status: SubtestStatus::Crashed,
-                    duration_ms: 0,
-                    message: Some("did not finish before next test started".into()),
-                });
+        let event = if marked {
+            if line.contains(CASE_MARKER) {
+                marker_event(line, &mut top_pid)
+            } else {
+                (!is_gtest_tag(line)).then_some(Event::Text)
             }
-            current_running = Some(rest.trim().to_string());
-            failure_buf.clear();
-        } else if let Some(rest) = line.strip_prefix("[       OK ] ") {
-            let (name, ms) = split_name_and_ms(rest);
-            current_running = None;
-            failure_buf.clear();
-            subtests.push(SubtestResult {
-                full_name: name,
-                status: SubtestStatus::Passed,
-                duration_ms: ms,
-                message: None,
-            });
-        } else if let Some(rest) = line.strip_prefix("[  SKIPPED ] ") {
-            // Skip GoogleTest summary lines like "[  SKIPPED ] 6 tests, listed below:"
-            // and trailing listed names that already appeared when the test finished.
-            let trimmed = rest.trim();
-            if trimmed.contains(" test,")
-                || trimmed.contains(" tests,")
-                || trimmed.ends_with("listed below:")
-            {
-                continue;
+        } else {
+            gtest_event(line, running.as_deref())
+        };
+        match event {
+            Some(Event::Run(name)) => {
+                if let Some(prev) = running.replace(name) {
+                    record(SubtestResult {
+                        full_name: prev,
+                        status: SubtestStatus::Crashed,
+                        duration_ms: 0,
+                        message: Some("did not finish before next test started".into()),
+                    });
+                }
+                text_buf.clear();
             }
-            let (name, ms) = split_name_and_ms(trimmed);
-            if current_running.as_deref() == Some(name.as_str()) || rest.contains(" ms)") {
-                current_running = None;
-                let msg = if failure_buf.is_empty() {
-                    None
-                } else {
-                    Some(truncate_msg(&failure_buf.join("\n"), 256))
-                };
-                failure_buf.clear();
-                subtests.push(SubtestResult {
+            Some(Event::End(name, status, duration_ms)) => {
+                running = None;
+                let message = (status != SubtestStatus::Passed && !text_buf.is_empty())
+                    .then(|| truncate_msg(&text_buf.join("\n"), 512));
+                text_buf.clear();
+                record(SubtestResult {
                     full_name: name,
-                    status: SubtestStatus::Skipped,
-                    duration_ms: ms,
-                    message: msg,
+                    status,
+                    duration_ms,
+                    message,
                 });
             }
-        } else if let Some(rest) = line.strip_prefix("[  FAILED  ] ") {
-            // Skip GoogleTest summary lines like "[  FAILED  ] 1 test, listed below:"
-            // and trailing listed names that already appeared when the test finished.
-            let trimmed = rest.trim();
-            if trimmed.contains(" test,")
-                || trimmed.contains(" tests,")
-                || trimmed.ends_with("listed below:")
-            {
-                continue;
+            Some(Event::Text) if running.is_some() && text_buf.len() < 12 => {
+                text_buf.push(line.to_string());
             }
-            let (name, ms) = split_name_and_ms(trimmed);
-            // Only record `[  FAILED  ]` lines that finish a running test (or contain `(X ms)`).
-            if current_running.as_deref() == Some(name.as_str()) || rest.contains(" ms)") {
-                current_running = None;
-                let msg = if failure_buf.is_empty() {
-                    None
-                } else {
-                    Some(truncate_msg(&failure_buf.join("\n"), 512))
-                };
-                failure_buf.clear();
-                subtests.push(SubtestResult {
-                    full_name: name,
-                    status: SubtestStatus::Failed,
-                    duration_ms: ms,
-                    message: msg,
-                });
-            }
-        } else if current_running.is_some()
-            && !line.starts_with("[----------]")
-            && !line.starts_with("[==========]")
-            && failure_buf.len() < 12
-        {
-            failure_buf.push(line.to_string());
+            _ => {}
         }
     }
 
-    // If a subtest was in-flight when the process crashed or timed out, attribute it!
-    if let Some(in_flight) = current_running {
-        let (status, msg) = if timed_out {
-            (
-                SubtestStatus::TimedOut,
-                Some("timed out while running".into()),
-            )
+    if let Some(in_flight) = running {
+        let (status, message) = if timed_out {
+            (SubtestStatus::TimedOut, "timed out while running".into())
         } else if let Some(sig) = signal {
             (
                 SubtestStatus::Crashed,
-                Some(format!("terminated by signal {sig}")),
+                format!("terminated by signal {sig}"),
             )
         } else {
             (
                 SubtestStatus::Crashed,
-                Some("process exited before subtest completed".into()),
+                "process exited before subtest completed".into(),
             )
         };
-        subtests.push(SubtestResult {
+        record(SubtestResult {
             full_name: in_flight,
             status,
             duration_ms: 0,
-            message: msg,
+            message: Some(message),
         });
     }
 
-    ParsedGtestOutput::from_subtests("gtest_stdout", subtests)
+    let mut subtests: Vec<SubtestResult> = cases
+        .iter()
+        .map(|name| {
+            index
+                .get(name)
+                .and_then(|&i| seen[i].take())
+                .unwrap_or_else(|| SubtestResult {
+                    full_name: name.clone(),
+                    status: SubtestStatus::NotRun,
+                    duration_ms: 0,
+                    message: None,
+                })
+        })
+        .collect();
+    subtests.extend(seen.into_iter().flatten());
+
+    let source = if marked {
+        "case_markers"
+    } else {
+        "gtest_stdout"
+    };
+    ParsedGtestOutput::from_subtests(source, subtests)
 }
 
 fn split_name_and_ms(rest: &str) -> (String, u64) {
@@ -361,14 +353,6 @@ fn split_name_and_ms(rest: &str) -> (String, u64) {
         .trim_end_matches(',')
         .to_string();
     (name, 0)
-}
-
-fn parse_gtest_seconds_str(s: &str) -> u64 {
-    let cleaned = s.trim().trim_end_matches('s');
-    cleaned
-        .parse::<f64>()
-        .map(|secs| (secs * 1000.0).round() as u64)
-        .unwrap_or(0)
 }
 
 fn truncate_msg(s: &str, max_bytes: usize) -> String {
