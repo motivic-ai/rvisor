@@ -323,3 +323,57 @@ ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 241.88s
 ```
+
+---
+
+## Issue #100 — Wide/Deep Agent Fork-Tree 3-Way GC Comparison
+
+Reproducible 3-run release-mode comparison collecting the exact same 400-fork agent tree (`10` families × `40` forks = `400` forks; `8` dead families = `320` dropped forks; `2` surviving families × `4` kept forks = `8` survivors) three ways in one invocation:
+1. **Current global `GarbageCollector`** (grace period + leased roots)
+2. **Global `StagingGarbageCollector`** (Issue #62 staging tier as delete step — 2-pass local atomic rename, measured directly via `CountingStagingTier`)
+3. **Family-arena `FamilyCollector`** (O(1) dead-family prefix deletion for the 8 dead families + scoped intra-family sweep for the 2 surviving families, tested with both direct deletion and staging-tier deletion)
+
+### Command
+
+```sh
+cargo test --release -p rvisor-infra-registry --test fork_tree_gc_bench -- --ignored --nocapture --test-threads=1
+```
+
+Benchmark source: [`tests/fork_tree_gc_bench.rs`](tests/fork_tree_gc_bench.rs).
+
+### Environment & Metadata
+
+- **Measured commit:** `b7ffaf68c7b20ae09b65f4c588a5b19e55662ac4` (branch `storage-issue100-deltas-profiles`, merged with `origin/main` `a37daf9`)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), ~78 GiB RAM
+- **OS / Kernel:** Ubuntu 24.04 under WSL2 (WSL 3.0.5), `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`)
+
+### Verbatim Raw Output (3 Back-to-Back Runs in One Invocation)
+
+```text
+running 1 test
+test bench_5_fork_tree_three_way_gc_comparison ... 
+=== ISSUE #100 BENCH 5: WIDE/DEEP AGENT FORK TREE — 3-WAY GC COMPARISON (3 RUNS) ===
+Fork tree: 10 families x 40 forks = 400 total forks (8 dead families, 2 surviving families x 4 kept)
+collector                          | time_ms (min/med/max) | reg_wr/snp | meta_rd_kib |   freed_mib |   dwell_garb
+1. Global grace + lease            | 36.45/47.86/51.68 |       1.98 |         4.3 |        6.41 |      0.00 MiB
+2. Global staging (2-pass rename)  | 104.02/117.87/118.28 |       1.98 |         8.7 |        6.41 |      6.41 MiB
+3a. Family prefix + direct sweep   | 29.54/30.64/40.74 |       1.02 |         4.2 |        6.41 |      0.00 MiB
+3b. Family prefix + staging sweep  | 38.18/44.91/51.95 |       1.02 |         8.4 |        6.41 |      1.18 MiB
+Note: Same-host ephemeral forks (ExtentSource::Peer) never upload to blob storage until kept/moved -> 0 bytes written, 0 registry writes, 0 GC cost.
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.20s
+```
+
+### Decisions Settled from Fork-Tree 3-Way GC Comparison
+
+1. **Family arenas + TTL leases cut registry write traffic nearly in half (`1.02` vs `1.98` writes/snapshot) and keep dead-family reclamation completely off the global mark/sweep path:**
+   - **3a (`Family prefix + direct sweep`):** **`30.64 ms`** median (`[29.54 .. 40.74 ms]`) — **1.56× faster** than global grace (`47.86 ms`), **3.85× faster** than global staging (`117.87 ms`), zero staging dwell garbage, and zero mark/metadata reads for the 8 dead families (only the 2 surviving families are traced).
+   - **3b (`Family prefix + staging sweep`):** **`44.91 ms`** median (`[38.18 .. 51.95 ms]`) — **2.62× faster** than global staging (`117.87 ms`) and **5.43× less staging dwell garbage** (`1.18 MiB` vs `6.41 MiB`) because all 8 dead families bypass staging completely via O(1) prefix deletion.
+2. **Same-host ephemeral forks (`ExtentSource::Peer`) cost zero storage & zero GC:** Branches that stay on the parent worker and are discarded before moving/keeping never upload blobs or write registry leases (`0` bytes, `0` registry writes, `0` GC work).
+
+### Not Measured on This Host
+
+- Cloud object-store S3 prefix lifecycle rules (`FamilyArenaStore` dead-family prefix expiration on AWS S3 / R2 at `10^5–10^7` objects — tracked in #139).
+- Bare-metal Linux NVMe directory unlink / `fsync` scaling and `arm64` hardware.

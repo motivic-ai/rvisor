@@ -15,6 +15,7 @@ pub mod key;
 pub mod mock_s3;
 pub mod s3;
 pub mod sigv4;
+pub mod snapshot;
 pub mod split;
 pub mod store;
 pub mod tiered;
@@ -45,6 +46,12 @@ pub use s3::{
 };
 pub use sigv4::{
     ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sign_request,
+};
+pub use snapshot::{
+    CopyOutStats, EXTENT_INTERNAL_FANOUT, EXTENT_LEAF_SPAN, EXTENT_PAGE_SIZE, EXTENT_TREE_MAGIC,
+    EXTENT_TREE_VERSION, ExtentRun, ExtentSource, ExtentTree, ExtentTreeNode, ExtentWriteStats,
+    FamilyArenaStore, FamilyId, FamilyOverlayStore, FamilyPurgeStats, SNAPSHOT_MANIFEST_MAGIC,
+    SNAPSHOT_MANIFEST_VERSION, SnapshotKind, SnapshotManifest, SnapshotMode, SnapshotParts,
 };
 pub use split::{BlobSlice, ExtentPacker, split_fixed};
 pub use store::{BlobMeta, BlobStore, LocalDirStore};
