@@ -50,6 +50,6 @@ pub use guest_word::ResolvedGuestWord;
 pub use space::{MmConfig, MmManager};
 pub use trampoline::{ARM64_SIGRETURN_TRAMPOLINE, TrampolineConfig, X86_64_SIGRETURN_TRAMPOLINE};
 pub use types::{
-    AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, MappingFlags, MappingKind,
-    MappingRow, VmaInfo, align_down, align_up, prot_from_abi, prot_to_abi,
+    AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, Madvise, MappingFlags,
+    MappingKind, MappingRow, VmaInfo, align_down, align_up, prot_from_abi, prot_to_abi,
 };

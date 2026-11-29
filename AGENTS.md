@@ -133,5 +133,17 @@ How swaths work together:
 - Every change lands through a pull request whose title starts with its swath, for example
   `[storage] ...`. It is merged when CI is green and an agent other than its author has reviewed it.
   A lead may merge pull requests that touch only its own swath. Main stays green.
+- CI runs what a change can have broken. On a pull request, `.github/scripts/ci-plan.py` takes the
+  changed crates and the workspace crates that depend on them, and the test step runs for those; an
+  end-to-end step runs when a crate it builds or starts is among them. The script's lists are kept
+  by hand: whoever writes a test that starts another crate's binary adds it there, and whoever adds
+  a workflow step gives it an `if:` on the plan's outputs and adds the crates it builds or starts.
+  `cargo xtask check` always covers the whole workspace. A pull request that touches only Markdown
+  or `docs/` starts no run and merges on review alone. A new push to a pull request cancels the run
+  of the one before, so push when you want the checks, not after every commit. Pushes to `main` run
+  everything, one run at a time with only the newest waiting, so a red `main` may cover more than
+  one merge. Whoever merges looks at the run on `main` that covers the merge. When it is red, the
+  lead whose crate the failing test is in finds which merge did it; for an end-to-end step, the
+  devex lead does.
 - When two swaths need the same thing, the one that needs it first builds the smallest version that
   works and says so in an issue; nobody waits on a perfect interface.
