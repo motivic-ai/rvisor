@@ -329,9 +329,11 @@ pub struct TelemetryBatch {
     pub pending_exits: u32,
     /// Advisory draining flag for scheduler shards (see type-level authority note).
     pub draining: bool,
-    /// Advisory drain deadline (Unix epoch ms, `0` if unset; see type-level authority note).
+    /// Advisory monotonic remaining drain deadline duration in milliseconds (`0` if unset;
+    /// never a wall-clock timestamp; see type-level authority note).
     pub drain_deadline_ms: u64,
     pub reclaim_notice_received: bool,
+    /// Advisory monotonic remaining reclaim deadline duration in milliseconds (`0` if unset).
     pub reclaim_deadline_ms: u64,
     pub exposure_bytes: u64,
     pub drain_rate_bps: u64,
@@ -350,7 +352,8 @@ pub struct LeaseRenewRequest {
     pub current_lease_term: LeaseTerm,
     /// Authoritative worker-reported draining state for membership.
     pub draining: bool,
-    /// Authoritative worker-reported drain deadline (Unix epoch ms, `0` if unset).
+    /// Authoritative worker-reported monotonic remaining drain deadline duration in
+    /// milliseconds from receipt (`0` if unset; never a wall-clock timestamp).
     pub drain_until_ms: u64,
 }
 

@@ -612,6 +612,18 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         SnapshotParts::FILESYSTEM.union(SnapshotParts::MEMORY),
         SnapshotParts::FS_AND_MEMORY
     );
+    assert_eq!(
+        SnapshotParts::FS_AND_MEMORY.validate(),
+        Ok(SnapshotParts::FS_AND_MEMORY)
+    );
+    assert_eq!(
+        SnapshotParts(0x05).validate(),
+        Err(WireError::InvalidField("snapshot_parts"))
+    );
+    assert_eq!(
+        SnapshotParts(0x08).validate(),
+        Err(WireError::NonZeroReserved("snapshot_parts"))
+    );
 
     // Every valid requested/committed combination round-trips cleanly.
     for valid_parts in [
@@ -805,6 +817,21 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         assert_eq!(
             WorkerMessage::decode_frame(&frame),
             Err(WireError::InvalidField("snapshot_response.captured_parts"))
+        );
+        let bad_reserved = WorkerMessage::SnapshotResponse(SnapshotResponse {
+            job_id: JobId::new(1, 7),
+            epoch: PlacementEpoch(2),
+            status,
+            captured_parts: SnapshotParts(0x10),
+            manifest: BlobId::default(),
+            dirty_bytes: 0,
+            message: String::new(),
+        });
+        assert_eq!(
+            bad_reserved.encode_frame_with_version(2, 302),
+            Err(WireError::NonZeroReserved(
+                "snapshot_response.captured_parts"
+            ))
         );
         frame[resp_parts_idx] = 0x10;
         assert_eq!(
