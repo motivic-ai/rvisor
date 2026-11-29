@@ -88,6 +88,7 @@ pub fn make_create_batch_with_ids(
             record_version: RECORD_VERSION,
             blob_tag,
             kind: JobKind::Sandbox,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             shape_class: 1,
             tenant_id: 42 + (i as u64 % 16),
             request_id: req_id,
