@@ -196,7 +196,11 @@ impl MockS3Server {
         key: impl Into<String>,
         data: Vec<u8>,
     ) -> Option<(String, Option<String>)> {
-        let mut buckets = self.state.buckets.write().unwrap_or_else(|e| e.into_inner());
+        let mut buckets = self
+            .state
+            .buckets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let b = buckets.get_mut(bucket)?;
         let etag = compute_etag(&data);
         let ts = now_unix_ms_with_offset(self.state.clock_offset_ms.load(Ordering::Relaxed));
@@ -576,7 +580,10 @@ fn verify_auth(req: &ParsedHttpRequest, state: &MockS3State) -> Option<MockHttpR
     None
 }
 
-fn resolve_bucket_and_key(req: &ParsedHttpRequest, state: &MockS3State) -> Option<(String, String)> {
+fn resolve_bucket_and_key(
+    req: &ParsedHttpRequest,
+    state: &MockS3State,
+) -> Option<(String, String)> {
     let buckets = state.buckets.read().unwrap_or_else(|e| e.into_inner());
     let trimmed = req.raw_path.trim_start_matches('/');
     let (first, rest) = match trimmed.split_once('/') {

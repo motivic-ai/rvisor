@@ -289,9 +289,9 @@ fn parse_status_line(line: &str) -> Result<(u16, String), BlobError> {
             "unsupported HTTP status line: {line:?}"
         )));
     }
-    let code_str = parts.next().ok_or_else(|| {
-        BlobError::InvalidFormat(format!("missing HTTP status code in {line:?}"))
-    })?;
+    let code_str = parts
+        .next()
+        .ok_or_else(|| BlobError::InvalidFormat(format!("missing HTTP status code in {line:?}")))?;
     let status: u16 = code_str.parse().map_err(|e| {
         BlobError::InvalidFormat(format!("invalid HTTP status code {code_str:?}: {e}"))
     })?;
@@ -991,17 +991,20 @@ impl BlobStore for S3Store {
         let end_inclusive = match offset.checked_add(len_u64 - 1) {
             Some(e) => e,
             None => {
-                let total = self.head(id)?.map(|m| m.size).unwrap_or(0);
+                let Some(meta) = self.head(id)? else {
+                    return Err(BlobError::NotFound(*id));
+                };
                 return Err(BlobError::OutOfBounds {
                     offset,
                     len: len_u64,
-                    total,
+                    total: meta.size,
                 });
             }
         };
 
         let range_val = format!("bytes={offset}-{end_inclusive}");
-        let resp = self.send_signed("GET", &key, &[], &[("range".into(), range_val)], Vec::new())?;
+        let resp =
+            self.send_signed("GET", &key, &[], &[("range".into(), range_val)], Vec::new())?;
         match resp.status {
             206 => {
                 if resp.body.len() != len {

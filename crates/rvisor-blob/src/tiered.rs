@@ -84,10 +84,7 @@ impl MemoryStore {
 
     /// Number of blobs currently stored in memory.
     pub fn len(&self) -> usize {
-        self.blobs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.blobs.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Returns `true` if no blobs are stored.
@@ -717,6 +714,9 @@ impl BlobStore for TieredStore {
             }
         }
 
-        Ok(merged.into_iter().map(|(id, (_, meta))| (id, meta)).collect())
+        Ok(merged
+            .into_iter()
+            .map(|(id, (_, meta))| (id, meta))
+            .collect())
     }
 }

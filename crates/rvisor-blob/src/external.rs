@@ -406,11 +406,13 @@ impl ExternalRangeStore {
             };
         }
 
-        let end_inclusive = offset.checked_add(len_u64 - 1).ok_or(BlobError::OutOfBounds {
-            offset,
-            len: len_u64,
-            total: u64::MAX,
-        })?;
+        let end_inclusive = offset
+            .checked_add(len_u64 - 1)
+            .ok_or(BlobError::OutOfBounds {
+                offset,
+                len: len_u64,
+                total: u64::MAX,
+            })?;
         headers.push(("range".into(), format!("bytes={offset}-{end_inclusive}")));
 
         let req = reg.endpoint.build_signed_request(
@@ -577,7 +579,10 @@ impl ExternalRangeStore {
 
     /// Clear all entries from the tenant-keyed range cache.
     pub fn clear_cache(&self) {
-        self.cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn resolve_authorized_grant(
@@ -631,7 +636,9 @@ fn normalize_and_validate_prefix(prefix: &str) -> Result<String, BlobError> {
 /// within `prefix`.
 pub fn validate_key_within_prefix(prefix: &str, key: &str) -> Result<(), BlobError> {
     if key.is_empty() {
-        return Err(BlobError::Unauthorized("external key must not be empty".into()));
+        return Err(BlobError::Unauthorized(
+            "external key must not be empty".into(),
+        ));
     }
     if key.starts_with('/') || key.contains('\\') {
         return Err(BlobError::Unauthorized(format!(
