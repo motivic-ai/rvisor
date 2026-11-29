@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Comprehensive acceptance test suite for Packages T7 (`rvisor-infra-edge`),
 //! T10 (Egress Port-Block Allocator & Decision 7 Benchmark), and L10 (Cross-Region Hairpin Relay).
 //!
@@ -39,8 +41,7 @@ use rvisor_infra_edge::sni_proxy::{
     build_tls_client_hello,
 };
 use rvisor_infra_edge::tunnel::{
-    MovedPayload, TUNNEL_FLAG_DEDICATED_IP, TUNNEL_FLAG_EGRESS_RETURN,
-    TUNNEL_FLAG_HAIRPIN_OUTBOUND, TunnelHeader, TunnelMessageType, encode_data_frame_into,
+    MovedPayload, TunnelFlags, TunnelHeader, TunnelMessageType, encode_data_frame_into,
     encode_moved_frame, encode_unknown_sandbox_frame,
 };
 use rvisor_infra_edge::{benchmark_router_throughput, benchmark_sni_proxy_overhead, run_cli};
@@ -159,7 +160,7 @@ fn t7a_stateless_dedicated_ip_ingress_and_port_block_egress_return_over_udp() {
     assert_eq!(hdr.job_id, s_ded);
     assert_eq!(hdr.network_id, 700);
     assert_eq!(hdr.epoch, PlacementEpoch(3));
-    assert_ne!(hdr.flags & TUNNEL_FLAG_DEDICATED_IP, 0);
+    assert!(hdr.flags.contains(TunnelFlags::DEDICATED_INGRESS));
     assert_eq!(&frame[TunnelHeader::WIRE_LEN..], ded_pkt.as_slice());
 
     // B) Dedicated IPv6 ingress packet
@@ -190,7 +191,7 @@ fn t7a_stateless_dedicated_ip_ingress_and_port_block_egress_return_over_udp() {
     let hdr_egr = TunnelHeader::decode(&frame_egr).unwrap();
     assert_eq!(hdr_egr.job_id, s_egr);
     assert_eq!(hdr_egr.network_id, 800);
-    assert_ne!(hdr_egr.flags & TUNNEL_FLAG_EGRESS_RETURN, 0);
+    assert!(hdr_egr.flags.contains(TunnelFlags::EGRESS_RETURN));
     assert_eq!(&frame_egr[TunnelHeader::WIRE_LEN..], tcp_ret.as_slice());
 
     // D) Shared-IPv4 ICMP Echo Reply -> mapped via icmp_echo_id -> s_egr
@@ -784,8 +785,10 @@ fn l10_cross_region_hairpin_relay_encrypts_both_directions_and_rejects_tamper() 
     let arrived_at_worker_b = recv_udp(&worker_b_sock);
     let hdr = TunnelHeader::decode(&arrived_at_worker_b).unwrap();
     assert_eq!(hdr.job_id, sid);
-    assert_eq!(hdr.src_region_id, region_a_id);
+    assert_eq!(hdr.src_region_id, region_b_id);
     assert_eq!(hdr.dst_region_id, region_b_id);
+    assert!(hdr.flags.contains(TunnelFlags::HAIRPIN_RETURN));
+    assert!(!hdr.flags.contains(TunnelFlags::ENCRYPTED));
     assert_eq!(
         &arrived_at_worker_b[TunnelHeader::WIRE_LEN..],
         inbound_pkt.as_slice()
@@ -809,7 +812,7 @@ fn l10_cross_region_hairpin_relay_encrypts_both_directions_and_rejects_tamper() 
         PlacementEpoch(11),
         region_b_id,
         region_a_id,
-        TUNNEL_FLAG_HAIRPIN_OUTBOUND,
+        TunnelFlags::HAIRPIN_OUTBOUND,
         outbound_reply.len() as u32,
     );
     encode_data_frame_into(&out_hdr, &outbound_reply, &mut worker_out_frame).unwrap();

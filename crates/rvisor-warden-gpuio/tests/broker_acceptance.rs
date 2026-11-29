@@ -1,0 +1,1670 @@
+//! Multi-process acceptance test suite for `rvisor-warden-gpuio`.
+//!
+//! Covers:
+//! - Real `rvisor-warden-gpuio` child process lifecycle and readiness signaling
+//! - Real Linux `OpenDevice`, `CloseFd`, `FIONREAD` / invalid `ENOTTY` ioctls, path allowlist
+//! - Protocol version negotiation (`N` and `N - 1`, rejecting out-of-range versions)
+//! - `SCM_RIGHTS` `ImportFd` / `ExportFd` and `MapTransient` / `UnmapTransient`
+//! - Strict > 1 MiB ioctl parameter cap and arena bounds rejection
+//! - Saturated blocking-ioctl worker pool never stalling control ops or `AttachStandby`
+//! - Edge-triggered poll latching across live upgrade (standby cannot steal before commit)
+//! - Full two-phase live warden upgrade (`AttachStandby` -> `CommitActive` -> `Detach`)
+//! - Crash teardown (with no standby -> broker closes FDs & exits 0; with standby -> survives)
+//!
+//! Test isolation: every test creates a unique temp directory keyed by PID + atomic counter,
+//! allocates a unique fixed arena base VA slot, and tracks every child process in an RAII guard.
+
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::JobId;
+use rvisor_warden_gpuio::{
+    AttachRole, BrokerClient, BrokerConfig, BrokerError, BrokerServer, DEFAULT_ARENA_BASE,
+    DEFAULT_MAX_IOCTL_PARAM_LEN, IoctlExecutor, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    WardenRole,
+};
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+static ARENA_SLOT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[allow(clippy::unnecessary_cast)]
+const IOCTL_FIONREAD: u64 = libc::FIONREAD as u64;
+#[allow(clippy::unnecessary_cast)]
+const IOCTL_TIOCGWINSZ: u64 = libc::TIOCGWINSZ as u64;
+
+/// Returns a unique, page-aligned fixed arena base VA per test so parallel tests inside the
+/// same `cargo test` runner never collide on `MAP_FIXED_NOREPLACE`.
+fn next_test_arena_base() -> u64 {
+    let slot = ARENA_SLOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    0x0000_3400_0000_0000 + slot * 0x1000_0000 // 256 MiB stride
+}
+
+/// Unique temporary directory removed automatically on drop.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("rvisor-gpuio-{label}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).expect("create unique test tempdir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// RAII guard for a spawned `rvisor-warden-gpuio` child process.
+/// Ensures no child process is leaked if an assertion panics.
+struct BrokerChild {
+    child: Option<Child>,
+    socket_path: PathBuf,
+    ready_line: String,
+}
+
+impl BrokerChild {
+    fn spawn(
+        dir: &TempDir,
+        arena_base: u64,
+        arena_size: usize,
+        workers: usize,
+        extra_args: &[&str],
+    ) -> Self {
+        let socket_path = dir.join("broker.sock");
+        let bin = env!("CARGO_BIN_EXE_rvisor-warden-gpuio");
+
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--socket",
+            socket_path.to_str().unwrap(),
+            "--arena-base",
+            &format!("{arena_base:#x}"),
+            "--arena-size",
+            &arena_size.to_string(),
+            "--workers",
+            &workers.to_string(),
+            "--allow-prefix",
+            "/dev",
+            "--allow-prefix",
+            dir.path().to_str().unwrap(),
+        ]);
+        cmd.args(extra_args);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().expect("spawn rvisor-warden-gpuio binary");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        reader
+            .read_line(&mut ready_line)
+            .expect("read broker readiness line");
+        assert!(
+            ready_line.starts_with("READY "),
+            "expected READY line from broker, got: `{ready_line}`"
+        );
+
+        Self {
+            child: Some(child),
+            socket_path,
+            ready_line,
+        }
+    }
+
+    fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    fn is_running(&mut self) -> bool {
+        let child = self.child.as_mut().expect("child still tracked");
+        child.try_wait().expect("try_wait").is_none()
+    }
+
+    fn wait_exit_within(&mut self, timeout: Duration) -> ExitStatus {
+        let child = self.child.as_mut().expect("child still tracked");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                self.child = None;
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "broker child did not exit within {timeout:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for BrokerChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn create_pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element stack array.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    assert_eq!(rc, 0, "pipe2 failed");
+    // SAFETY: `pipe2` returned two newly opened descriptors.
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+fn create_eventfd() -> OwnedFd {
+    // SAFETY: `eventfd` takes no pointer arguments.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    assert!(fd >= 0, "eventfd failed");
+    // SAFETY: `fd >= 0` is newly created.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+fn create_memfd(size: usize) -> OwnedFd {
+    let name = CString::new("test-memfd").unwrap();
+    // SAFETY: Valid NUL-terminated name.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0, "memfd_create failed");
+    // SAFETY: `fd >= 0` is newly created.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: Valid open memfd.
+    assert_eq!(
+        unsafe { libc::ftruncate(owned.as_raw_fd(), size as libc::off_t) },
+        0
+    );
+    owned
+}
+
+fn write_all_fd(fd: RawFd, data: &[u8]) {
+    let mut off = 0;
+    while off < data.len() {
+        // SAFETY: Valid open FD and readable slice.
+        let n = unsafe { libc::write(fd, data[off..].as_ptr().cast(), data.len() - off) };
+        assert!(n > 0, "write_all_fd failed");
+        off += n as usize;
+    }
+}
+
+fn mkfifo(path: &Path) {
+    let cpath = CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: Valid NUL-terminated path.
+    let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed for {}", path.display());
+}
+
+#[test]
+fn spawn_open_devices_real_ioctls_and_errno_propagation() {
+    let dir = TempDir::new("basic");
+    let arena_base = next_test_arena_base();
+    let mut broker =
+        BrokerChild::spawn(&dir, arena_base, 4 * 1024 * 1024, 4, &["--job-id", "3:99"]);
+    assert!(broker.ready_line.contains(&format!("{arena_base:#x}")));
+
+    let client = BrokerClient::connect(broker.socket_path()).expect("connect active");
+    assert_eq!(client.protocol_version(), PROTOCOL_VERSION);
+    assert_eq!(client.role(), WardenRole::Active);
+    assert_eq!(client.epoch(), 1);
+    assert_eq!(client.arena().base(), arena_base);
+    assert_eq!(client.ping(0x1234_5678).unwrap(), 0x1234_5678);
+
+    let state = client.get_state().unwrap();
+    assert_eq!(state.job_id, JobId::new(3, 99));
+    assert_eq!(state.epoch, 1);
+    assert_eq!(state.worker_count, 4);
+    assert_eq!(state.max_ioctl_param_len, DEFAULT_MAX_IOCTL_PARAM_LEN);
+    assert!(state.has_active);
+    assert!(!state.has_standby);
+
+    // Listening socket permissions must be restricted to owner-only (0o600).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(broker.socket_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "broker socket permissions must be 0o600");
+    }
+
+    // Open real char devices /dev/null and /dev/zero.
+    let null_fd = client.open_device("/dev/null", libc::O_RDWR).unwrap();
+    let zero_fd = client.open_device("/dev/zero", libc::O_RDONLY).unwrap();
+    assert_ne!(null_fd, zero_fd);
+
+    // Path allowlist enforcement: outside prefix, relative, traversal, symlink escape, ENOENT.
+    assert!(matches!(
+        client.open_device("/etc/passwd", libc::O_RDONLY),
+        Err(BrokerError::PathNotAllowed(_))
+    ));
+    assert!(matches!(
+        client.open_device("dev/null", libc::O_RDONLY),
+        Err(BrokerError::PathNotAllowed(_))
+    ));
+    assert!(matches!(
+        client.open_device("/dev/../etc/passwd", libc::O_RDONLY),
+        Err(BrokerError::PathNotAllowed(_))
+    ));
+    let escape_link = dir.join("escape-link");
+    symlink("/etc/passwd", &escape_link).unwrap();
+    assert!(matches!(
+        client.open_device(&escape_link, libc::O_RDONLY),
+        Err(BrokerError::PathNotAllowed(_))
+    ));
+    let missing_err = client
+        .open_device(dir.join("does-not-exist"), libc::O_RDONLY)
+        .unwrap_err();
+    assert_eq!(missing_err.raw_os_error(), Some(libc::ENOENT));
+
+    // Real ioctl on a FIFO opened via OpenDevice: write 42 bytes and query FIONREAD via arena.
+    let fifo_path = dir.join("test.fifo");
+    mkfifo(&fifo_path);
+    let fifo_bfd = client
+        .open_device(&fifo_path, libc::O_RDONLY | libc::O_NONBLOCK)
+        .unwrap();
+    let mut fifo_writer = fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo_path)
+        .expect("open fifo writer");
+    fifo_writer.write_all(&[0xABu8; 42]).unwrap();
+
+    let lease = client.arena().alloc(4).unwrap();
+    let res = client
+        .ioctl_with_lease(fifo_bfd, IOCTL_FIONREAD, &lease)
+        .expect("FIONREAD on FIFO via SHM ring");
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 42);
+
+    // Same FIONREAD over explicit UDS fallback path.
+    let uds_res = client
+        .ioctl_via_uds(fifo_bfd, IOCTL_FIONREAD, lease.offset() as u64, 4)
+        .expect("FIONREAD via UDS fallback");
+    assert_eq!(uds_res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 42);
+
+    // Invalid ioctl on /dev/null must propagate raw host errno ENOTTY.
+    let winsz_lease = client.arena().alloc(16).unwrap();
+    let err = client
+        .ioctl_with_lease(null_fd, IOCTL_TIOCGWINSZ, &winsz_lease)
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTTY));
+
+    // CloseFd removes the descriptor; reusing it must return InvalidFd.
+    client.close_fd(zero_fd).unwrap();
+    assert_eq!(
+        client.close_fd(zero_fd),
+        Err(BrokerError::InvalidFd(zero_fd.0))
+    );
+    assert_eq!(
+        client.ioctl_with_lease(zero_fd, IOCTL_FIONREAD, &lease),
+        Err(BrokerError::InvalidFd(zero_fd.0))
+    );
+
+    drop(lease);
+    drop(winsz_lease);
+    client.detach().unwrap();
+
+    let status = broker.wait_exit_within(Duration::from_secs(5));
+    assert!(status.success(), "broker exited with {status}");
+    assert!(
+        !broker.socket_path().exists(),
+        "socket path should be unlinked on clean exit"
+    );
+}
+
+#[test]
+fn version_negotiation_supports_n_and_n_minus_1_and_rejects_others() {
+    let dir = TempDir::new("versions");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    // Unsupported low and high versions must fail cleanly without killing broker.
+    assert!(matches!(
+        BrokerClient::connect_with_versions(broker.socket_path(), AttachRole::Active, 0, 0),
+        Err(BrokerError::UnsupportedVersion { .. })
+    ));
+    assert!(matches!(
+        BrokerClient::connect_with_versions(
+            broker.socket_path(),
+            AttachRole::Active,
+            PROTOCOL_VERSION + 1,
+            PROTOCOL_VERSION + 2
+        ),
+        Err(BrokerError::UnsupportedVersion { .. })
+    ));
+    assert!(broker.is_running());
+
+    // N - 1 client attaches Active and negotiates version N - 1.
+    let v1_active = BrokerClient::connect_with_versions(
+        broker.socket_path(),
+        AttachRole::Active,
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+    )
+    .expect("N - 1 active attach");
+    assert_eq!(v1_active.protocol_version(), MIN_SUPPORTED_PROTOCOL_VERSION);
+    assert_eq!(v1_active.ping(7).unwrap(), 7);
+    assert_eq!(
+        v1_active.get_state().unwrap().protocol_version,
+        MIN_SUPPORTED_PROTOCOL_VERSION
+    );
+
+    // N client attaches Standby simultaneously and negotiates version N.
+    let v2_standby = BrokerClient::connect_with_versions(
+        broker.socket_path(),
+        AttachRole::Standby,
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
+    )
+    .expect("N standby attach");
+    assert_eq!(v2_standby.protocol_version(), PROTOCOL_VERSION);
+    assert_eq!(
+        v2_standby.get_state().unwrap().protocol_version,
+        PROTOCOL_VERSION
+    );
+
+    v2_standby.detach().unwrap();
+    v1_active.detach().unwrap();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn scm_rights_import_export_and_transient_map_unmap() {
+    let dir = TempDir::new("scm-map");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 4 * 1024 * 1024, 2, &[]);
+
+    let client = BrokerClient::connect(broker.socket_path()).unwrap();
+
+    // Create a memfd with known bytes, import via SCM_RIGHTS, then export back and verify.
+    let memfd = create_memfd(8192);
+    let payload = b"rvisor-gpuio-scm-rights-payload-0123456789";
+    write_all_fd(memfd.as_raw_fd(), payload);
+
+    let bfd = client.import_fd(memfd.as_fd()).expect("ImportFd memfd");
+    let exported = client.export_fd(bfd).expect("ExportFd memfd");
+
+    let mut exported_file = File::from(exported);
+    let mut read_back = vec![0u8; payload.len()];
+    // Seek to 0 since memfd shares the open file description offset.
+    use std::io::{Seek, SeekFrom};
+    exported_file.seek(SeekFrom::Start(0)).unwrap();
+    exported_file.read_exact(&mut read_back).unwrap();
+    assert_eq!(read_back.as_slice(), payload);
+
+    // MapTransient / UnmapTransient.
+    let map_info = client
+        .map_transient(bfd, 0, 4096, (libc::PROT_READ | libc::PROT_WRITE) as u32)
+        .expect("MapTransient");
+    assert_ne!(map_info.broker_va, 0);
+    assert_eq!(map_info.len, 4096);
+    assert_eq!(client.get_state().unwrap().transient_mapping_count, 1);
+
+    // PROT_EXEC and unaligned offsets must be rejected.
+    assert!(matches!(
+        client.map_transient(bfd, 0, 4096, (libc::PROT_READ | libc::PROT_EXEC) as u32),
+        Err(BrokerError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        client.map_transient(bfd, 123, 4096, libc::PROT_READ as u32),
+        Err(BrokerError::InvalidArgument(_))
+    ));
+
+    client.unmap_transient(map_info.mapping_id).unwrap();
+    assert_eq!(client.get_state().unwrap().transient_mapping_count, 0);
+    assert_eq!(
+        client.unmap_transient(map_info.mapping_id),
+        Err(BrokerError::MappingNotFound(map_info.mapping_id.0))
+    );
+
+    // Verify nested broker-VA pointer layout inside the fixed-address arena.
+    let mut lease = client.arena().alloc(256).unwrap();
+    let nested_ptr = lease.broker_va_at(128).unwrap();
+    assert_eq!(nested_ptr, arena_base + lease.offset() as u64 + 128);
+    lease.write_u64(0, nested_ptr).unwrap();
+    assert_eq!(lease.read_u64(0).unwrap(), nested_ptr);
+    drop(lease);
+
+    client.detach().unwrap();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn rejects_ioctl_params_over_1_mib_and_out_of_bounds_arena_ranges() {
+    let dir = TempDir::new("bounds");
+    let arena_base = next_test_arena_base();
+    let arena_size = 4 * 1024 * 1024;
+    let mut broker = BrokerChild::spawn(&dir, arena_base, arena_size, 2, &[]);
+
+    let client = BrokerClient::connect(broker.socket_path()).unwrap();
+    let null_fd = client.open_device("/dev/null", libc::O_RDWR).unwrap();
+
+    // > 1 MiB (including 1 GiB debug control size) must be refused on both SHM ring and UDS.
+    let over_1mib = DEFAULT_MAX_IOCTL_PARAM_LEN + 1;
+    let one_gib: u32 = 1024 * 1024 * 1024;
+    assert!(matches!(
+        client.ioctl(null_fd, IOCTL_TIOCGWINSZ, 0, over_1mib),
+        Err(BrokerError::ParamTooLarge { .. })
+    ));
+    assert!(matches!(
+        client.ioctl(null_fd, IOCTL_TIOCGWINSZ, 0, one_gib),
+        Err(BrokerError::ParamTooLarge { .. })
+    ));
+    assert!(matches!(
+        client.ioctl_via_uds(null_fd, IOCTL_TIOCGWINSZ, 0, one_gib),
+        Err(BrokerError::ParamTooLarge { .. })
+    ));
+
+    // Out-of-bounds offset + len inside arena must be refused.
+    assert!(matches!(
+        client.ioctl(null_fd, IOCTL_TIOCGWINSZ, (arena_size - 32) as u64, 64),
+        Err(BrokerError::ArenaOutOfBounds { .. })
+    ));
+    assert!(matches!(
+        client.ioctl_via_uds(null_fd, IOCTL_TIOCGWINSZ, u64::MAX - 16, 64),
+        Err(BrokerError::ArenaOutOfBounds { .. })
+    ));
+
+    // Exactly 1 MiB passes broker validation and reaches host ioctl (ENOTTY on /dev/null).
+    let lease_1mib = client
+        .arena()
+        .alloc(DEFAULT_MAX_IOCTL_PARAM_LEN as usize)
+        .unwrap();
+    let err = client
+        .ioctl_with_lease(null_fd, IOCTL_TIOCGWINSZ, &lease_1mib)
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTTY));
+    drop(lease_1mib);
+
+    client.detach().unwrap();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+/// Deterministic blocking ioctl executor for proving that saturating the bounded worker pool
+/// never stalls control-plane operations (`Ping`, `GetState`, `AttachStandby`).
+struct BlockingTestExecutor {
+    entered: AtomicUsize,
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl IoctlExecutor for BlockingTestExecutor {
+    unsafe fn execute(
+        &self,
+        _raw_fd: RawFd,
+        request: u64,
+        _arg: *mut libc::c_void,
+        _arena_len: u32,
+    ) -> rvisor_warden_gpuio::Result<i32> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let (lock, cv) = &*self.gate;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+        Ok(request as i32)
+    }
+}
+
+#[test]
+fn blocking_ioctls_on_saturated_worker_pool_do_not_stall_control_or_standby() {
+    let dir = TempDir::new("blocking-pool");
+    let sock = dir.join("broker.sock");
+    let arena_base = next_test_arena_base();
+
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let exec = Arc::new(BlockingTestExecutor {
+        entered: AtomicUsize::new(0),
+        gate: Arc::clone(&gate),
+    });
+
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = arena_base;
+    cfg.arena_size = 2 * 1024 * 1024;
+    cfg.workers = 2; // Bounded pool of exactly 2 workers.
+
+    let server = BrokerServer::bind_with_executor(cfg, Arc::clone(&exec) as Arc<dyn IoctlExecutor>)
+        .expect("bind test broker");
+    let server_thread = thread::spawn(move || server.run().expect("broker run"));
+
+    let active = Arc::new(BrokerClient::connect(&sock).unwrap());
+    let null_fd = active.open_device("/dev/null", libc::O_RDONLY).unwrap();
+
+    // Launch 3 concurrent blocking ioctls against the 2-worker pool (saturating both workers + 1 queued).
+    let mut ioctl_threads = Vec::new();
+    for req_code in [101u64, 102, 103] {
+        let c = Arc::clone(&active);
+        ioctl_threads.push(thread::spawn(move || {
+            let lease = c.arena().alloc(64).unwrap();
+            c.ioctl_with_lease(null_fd, req_code, &lease).unwrap().ret
+        }));
+    }
+
+    // Wait until BOTH worker threads are confirmed blocked inside `execute()`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while exec.entered.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "workers never entered blocking ioctl"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // While ALL workers are blocked, control plane & AttachStandby must remain responsive.
+    let t0 = Instant::now();
+    assert_eq!(active.ping(42).unwrap(), 42);
+    let st = active.get_state().unwrap();
+    assert_eq!(st.worker_count, 2);
+
+    let standby = BrokerClient::attach_standby(&sock).expect("AttachStandby while workers blocked");
+    assert_eq!(standby.ping(77).unwrap(), 77);
+    assert_eq!(standby.get_state().unwrap().your_role, WardenRole::Standby);
+    let _exported = standby
+        .export_fd(null_fd)
+        .expect("Standby ExportFd while workers blocked");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "control operations stalled behind blocking ioctls: {:?}",
+        t0.elapsed()
+    );
+
+    // Release the blocking ioctl gate; all 3 ioctls must finish with exact return values.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let mut rets: Vec<i32> = ioctl_threads
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    rets.sort_unstable();
+    assert_eq!(rets, vec![101, 102, 103]);
+
+    standby.detach().unwrap();
+    Arc::try_unwrap(active).ok().unwrap().detach().unwrap();
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn concurrent_real_ioctls_in_child_broker_with_parallel_control_ops() {
+    let dir = TempDir::new("concurrent-real");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 4 * 1024 * 1024, 4, &[]);
+
+    let client = Arc::new(BrokerClient::connect(broker.socket_path()).unwrap());
+    let (rfd, wfd) = create_pipe();
+    write_all_fd(wfd.as_raw_fd(), b"0123456789abcdef"); // 16 bytes
+    let pipe_bfd = client.import_fd(rfd.as_fd()).unwrap();
+
+    let barrier = Arc::new(Barrier::new(9));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..100 {
+                let lease = c.arena().alloc(64).unwrap();
+                let res = c
+                    .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+                    .unwrap();
+                assert_eq!(res.ret, 0);
+                assert_eq!(lease.read_i32(0).unwrap(), 16);
+            }
+        }));
+    }
+
+    barrier.wait();
+    for i in 0..50u64 {
+        assert_eq!(client.ping(i).unwrap(), i);
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    drop(wfd);
+    drop(rfd);
+    Arc::try_unwrap(client).ok().unwrap().detach().unwrap();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn edge_triggered_poll_latch_survives_upgrade_and_standby_cannot_steal() {
+    let dir = TempDir::new("poll-latch");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 4 * 1024 * 1024, 4, &[]);
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let efd = create_eventfd();
+    let efd_bfd = warden_a.import_fd(efd.as_fd()).unwrap();
+    warden_a.arm_poll(efd_bfd, libc::POLLIN as u32).unwrap();
+
+    // Attach Standby Warden B before readiness event fires.
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+
+    // Trigger edge readiness during handover, wait for broker epoll thread to latch it,
+    // then drain the underlying eventfd so only the broker's latch remembers the event.
+    let one: u64 = 1;
+    write_all_fd(efd.as_raw_fd(), &one.to_le_bytes());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = warden_b.get_state().unwrap();
+        let entry = snap.fds.iter().find(|f| f.fd == efd_bfd).unwrap();
+        if (entry.poll_latched_events & libc::POLLIN as u32) != 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "broker did not latch POLLIN event"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Drain eventfd directly; non-latched poll() would now report 0.
+    let mut drained = 0u64;
+    // SAFETY: `drained` is a valid 8-byte stack buffer matching `eventfd` read contract.
+    let n = unsafe { libc::read(efd.as_raw_fd(), (&mut drained as *mut u64).cast(), 8) };
+    assert_eq!(n, 8);
+    assert_eq!(drained, 1);
+
+    // Standby MUST NOT be able to steal the latched event or re-arm poll before CommitActive.
+    assert_eq!(
+        warden_b.take_poll_latch(efd_bfd),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.arm_poll(efd_bfd, libc::POLLIN as u32),
+        Err(BrokerError::StandbyRestricted)
+    );
+
+    // Promote Warden B to Active; old Warden A can no longer take the latch.
+    let new_epoch = warden_b.commit_active().unwrap();
+    assert_eq!(new_epoch, 2);
+    assert_eq!(
+        warden_a.take_poll_latch(efd_bfd),
+        Err(BrokerError::NotActive)
+    );
+    warden_a.detach().unwrap();
+
+    // New Active Warden B retrieves the intact latched event!
+    let latch = warden_b.take_poll_latch(efd_bfd).unwrap();
+    assert_ne!(latch.events & libc::POLLIN as u32, 0);
+    assert!(latch.latch_count >= 1);
+
+    // Subsequent TakePollLatch returns 0 once consumed.
+    let empty = warden_b.take_poll_latch(efd_bfd).unwrap();
+    assert_eq!(empty.events, 0);
+
+    warden_b.detach().unwrap();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn full_two_phase_live_warden_upgrade_enforces_standby_and_demoted_invariants() {
+    let dir = TempDir::new("upgrade");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 4 * 1024 * 1024, 4, &[]);
+
+    // Warden A attaches Active and establishes live state: device FD, imported pipe FD,
+    // imported memfd with transient mapping, and live data inside the shared parameter arena.
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let dev_fd = warden_a.open_device("/dev/null", libc::O_RDWR).unwrap();
+
+    let (pipe_r, pipe_w) = create_pipe();
+    write_all_fd(pipe_w.as_raw_fd(), b"survives-upgrade-payload!"); // 25 bytes
+    let pipe_bfd = warden_a.import_fd(pipe_r.as_fd()).unwrap();
+
+    let memfd = create_memfd(4096);
+    let mem_bfd = warden_a.import_fd(memfd.as_fd()).unwrap();
+    let map_info = warden_a
+        .map_transient(
+            mem_bfd,
+            0,
+            4096,
+            (libc::PROT_READ | libc::PROT_WRITE) as u32,
+        )
+        .unwrap();
+
+    let arena_sentinel = b"warden-a-live-arena-contents-9876543210";
+    {
+        let mut lease = warden_a
+            .arena()
+            .alloc_at(8192, arena_sentinel.len())
+            .unwrap();
+        lease.write(0, arena_sentinel).unwrap();
+    }
+
+    // Duplicate Active attach must fail with AlreadyActive.
+    assert_eq!(
+        BrokerClient::connect(broker.socket_path()).err(),
+        Some(BrokerError::AlreadyActive)
+    );
+
+    // Warden B attaches as Standby.
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    assert_eq!(warden_b.role(), WardenRole::Standby);
+    assert_eq!(warden_b.epoch(), 1);
+
+    // Second Standby must fail with StandbyAlreadyAttached.
+    assert_eq!(
+        BrokerClient::attach_standby(broker.socket_path()).err(),
+        Some(BrokerError::StandbyAlreadyAttached)
+    );
+
+    // Standby read-only operations MUST succeed.
+    assert_eq!(warden_b.ping(0xCAFE).unwrap(), 0xCAFE);
+    let b_state = warden_b.get_state().unwrap();
+    assert_eq!(b_state.your_role, WardenRole::Standby);
+    assert_eq!(b_state.epoch, 1);
+    assert!(b_state.has_active);
+    assert!(b_state.has_standby);
+    assert_eq!(b_state.fds.len(), 3);
+    assert_eq!(b_state.transient_mapping_count, 1);
+    let exported_pipe = warden_b.export_fd(pipe_bfd).expect("Standby ExportFd");
+    drop(exported_pipe);
+
+    // Standby MUST be rejected with StandbyRestricted on every mutating operation.
+    assert_eq!(
+        warden_b.open_device("/dev/zero", libc::O_RDONLY),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.close_fd(dev_fd),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.ioctl(pipe_bfd, IOCTL_FIONREAD, 0, 4),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.ioctl_via_uds(pipe_bfd, IOCTL_FIONREAD, 0, 4),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.import_fd(memfd.as_fd()),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.map_transient(mem_bfd, 0, 4096, libc::PROT_READ as u32),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.unmap_transient(map_info.mapping_id),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.arm_poll(pipe_bfd, libc::POLLIN as u32),
+        Err(BrokerError::StandbyRestricted)
+    );
+    assert_eq!(
+        warden_b.take_poll_latch(pipe_bfd),
+        Err(BrokerError::StandbyRestricted)
+    );
+
+    // Active Warden A calling CommitActive must fail with NotStandby.
+    assert_eq!(warden_a.commit_active(), Err(BrokerError::NotStandby));
+
+    // Phase 2: Standby B atomically commits to Active (epoch 1 -> 2).
+    let epoch = warden_b.commit_active().expect("CommitActive");
+    assert_eq!(epoch, 2);
+    assert_eq!(warden_b.role(), WardenRole::Active);
+
+    // Demoted Warden A MUST now be rejected on all mutations (both SHM ring and UDS!).
+    assert_eq!(
+        warden_a.ioctl(pipe_bfd, IOCTL_FIONREAD, 0, 4),
+        Err(BrokerError::NotActive)
+    );
+    assert_eq!(
+        warden_a.ioctl_via_uds(pipe_bfd, IOCTL_FIONREAD, 0, 4),
+        Err(BrokerError::NotActive)
+    );
+    assert_eq!(
+        warden_a.open_device("/dev/zero", libc::O_RDONLY),
+        Err(BrokerError::NotActive)
+    );
+    assert_eq!(warden_a.close_fd(dev_fd), Err(BrokerError::NotActive));
+    assert_eq!(
+        warden_a.import_fd(memfd.as_fd()),
+        Err(BrokerError::NotActive)
+    );
+    assert_eq!(
+        warden_a.map_transient(mem_bfd, 0, 4096, libc::PROT_READ as u32),
+        Err(BrokerError::NotActive)
+    );
+    assert_eq!(
+        warden_a.unmap_transient(map_info.mapping_id),
+        Err(BrokerError::NotActive)
+    );
+    assert_eq!(
+        warden_a.arm_poll(pipe_bfd, libc::POLLIN as u32),
+        Err(BrokerError::NotActive)
+    );
+    assert_eq!(
+        warden_a.take_poll_latch(pipe_bfd),
+        Err(BrokerError::NotActive)
+    );
+    assert_eq!(warden_a.get_state().unwrap().your_role, WardenRole::Demoted);
+
+    // Warden A detaches cleanly; broker stays alive for Warden B.
+    warden_a.detach().unwrap();
+    assert!(broker.is_running());
+
+    // Warden B sees intact arena contents and seamlessly uses the SAME BrokerFds & mappings!
+    let mut verify_arena = vec![0u8; arena_sentinel.len()];
+    {
+        let lease = warden_b
+            .arena()
+            .alloc_at(8192, arena_sentinel.len())
+            .unwrap();
+        lease.read(0, &mut verify_arena).unwrap();
+    }
+    assert_eq!(verify_arena.as_slice(), arena_sentinel);
+
+    let lease = warden_b.arena().alloc(4).unwrap();
+    let res = warden_b
+        .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+        .expect("Warden B FIONREAD on surviving pipe FD via new SHM ring");
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 25);
+    drop(lease);
+
+    warden_b.unmap_transient(map_info.mapping_id).unwrap();
+    warden_b.close_fd(dev_fd).unwrap();
+
+    // Warden B disconnects abruptly (drop without Detach) -> last-detach teardown exits 0.
+    drop(warden_b);
+    let status = broker.wait_exit_within(Duration::from_secs(5));
+    assert!(
+        status.success(),
+        "broker should exit 0 after last warden drops: {status}"
+    );
+}
+
+#[test]
+fn crash_teardown_without_standby_closes_host_fds_and_exits_cleanly() {
+    let dir = TempDir::new("crash-no-standby");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let (pipe_r, pipe_w) = create_pipe();
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let _broker_wfd = warden_a.import_fd(pipe_w.as_fd()).unwrap();
+    // Drop our local write end so ONLY the broker child holds the pipe write end open.
+    drop(pipe_w);
+
+    // Simulate abrupt warden crash by dropping the client without calling Detach.
+    drop(warden_a);
+
+    // Broker must exit cleanly (code 0) and close all host FDs, causing EOF on `pipe_r`.
+    let status = broker.wait_exit_within(Duration::from_secs(5));
+    assert!(status.success(), "broker exited with {status}");
+
+    let mut read_file = File::from(pipe_r);
+    let mut buf = [0u8; 8];
+    let n = read_file
+        .read(&mut buf)
+        .expect("read from pipe after broker exit");
+    assert_eq!(n, 0, "expected EOF proving broker closed its host FD");
+}
+
+#[test]
+fn crash_of_active_warden_with_standby_present_keeps_broker_alive_for_commit() {
+    let dir = TempDir::new("crash-with-standby");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let (pipe_r, pipe_w) = create_pipe();
+    write_all_fd(pipe_w.as_raw_fd(), b"hello-after-crash"); // 17 bytes
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let pipe_bfd = warden_a.import_fd(pipe_r.as_fd()).unwrap();
+    let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+
+    // Active Warden A crashes abruptly (drops socket without Detach).
+    drop(warden_a);
+
+    // Wait until broker observes Warden A's disconnect; broker MUST stay alive for Standby B.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let st = warden_b.get_state().unwrap();
+        if !st.has_active {
+            assert!(st.has_standby);
+            assert_eq!(st.your_role, WardenRole::Standby);
+            assert_eq!(st.fds.len(), 1);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "broker did not detect active crash"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(broker.is_running());
+
+    // Standby B commits to Active and uses the surviving pipe FD.
+    let epoch = warden_b.commit_active().unwrap();
+    assert_eq!(epoch, 2);
+    let lease = warden_b.arena().alloc(4).unwrap();
+    let res = warden_b
+        .ioctl_with_lease(pipe_bfd, IOCTL_FIONREAD, &lease)
+        .unwrap();
+    assert_eq!(res.ret, 0);
+    assert_eq!(lease.read_i32(0).unwrap(), 17);
+    drop(lease);
+
+    // When Warden B disconnects, no Active or Standby remains -> broker exits cleanly 0.
+    drop(warden_b);
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn standby_crash_before_commit_leaves_active_intact_and_allows_replacement_standby() {
+    let dir = TempDir::new("standby-crash");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
+    let standby_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    assert!(warden_a.get_state().unwrap().has_standby);
+
+    // Standby B crashes before CommitActive.
+    drop(standby_b);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while warden_a.get_state().unwrap().has_standby {
+        assert!(
+            Instant::now() < deadline,
+            "broker did not clear crashed standby"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(broker.is_running());
+    assert_eq!(warden_a.ping(123).unwrap(), 123);
+
+    // A fresh Standby C can now attach and commit cleanly.
+    let standby_c = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    assert_eq!(standby_c.commit_active().unwrap(), 2);
+    warden_a.detach().unwrap();
+    standby_c.detach().unwrap();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+/// RAII guard for arbitrary helper child processes spawned by acceptance tests.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait_success(&mut self) {
+        let mut child = self.0.take().expect("child already reaped");
+        let status = child.wait().expect("wait helper child");
+        assert!(status.success(), "helper child failed: {status}");
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+/// Subprocess entry point invoked via `std::env::current_exe()` for true multi-process
+/// tests (separate address spaces, `DEFAULT_ARENA_BASE`, and `SIGKILL` crash teardown)
+/// without calling `fork()` inside a multi-threaded test runner.
+#[test]
+fn subproc_warden_helper() {
+    let Ok(role) = std::env::var("RVISOR_GPUIO_HELPER_ROLE") else {
+        return;
+    };
+    let sock = PathBuf::from(std::env::var("RVISOR_GPUIO_HELPER_SOCK").unwrap());
+    let marker = PathBuf::from(std::env::var("RVISOR_GPUIO_HELPER_MARKER").unwrap());
+    let gate = PathBuf::from(std::env::var("RVISOR_GPUIO_HELPER_GATE").unwrap());
+    let done = std::env::var("RVISOR_GPUIO_HELPER_DONE")
+        .ok()
+        .map(PathBuf::from);
+
+    match role.as_str() {
+        "upgrade_a" => {
+            let client_a = BrokerClient::connect(&sock).expect("proc A connect");
+            assert_eq!(client_a.arena().base(), DEFAULT_ARENA_BASE);
+            let dev_fd = client_a
+                .open_device("/dev/null", libc::O_RDWR)
+                .expect("proc A open /dev/null");
+            {
+                let mut lease = client_a
+                    .arena()
+                    .alloc_at(4096, 11)
+                    .expect("proc A alloc_at");
+                lease.write(0, b"from-proc-A").expect("proc A write arena");
+            }
+            fs::write(&marker, dev_fd.0.to_string()).unwrap();
+
+            // Wait for proc B to finish CommitActive before verifying demotion and detaching.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !gate.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "proc A timed out waiting for gate"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                client_a.open_device("/dev/zero", libc::O_RDONLY),
+                Err(BrokerError::NotActive)
+            );
+            client_a.detach().expect("proc A detach");
+            if let Some(done_path) = done {
+                fs::write(done_path, "detached").unwrap();
+            }
+        }
+        "upgrade_b" => {
+            let shared_fd_num: u32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+            let shared_dev_fd = rvisor_warden_gpuio::BrokerFd(shared_fd_num);
+
+            let client_b = BrokerClient::attach_standby(&sock).expect("proc B standby");
+            assert_eq!(client_b.arena().base(), DEFAULT_ARENA_BASE);
+            assert_eq!(
+                client_b.close_fd(shared_dev_fd),
+                Err(BrokerError::StandbyRestricted)
+            );
+            let epoch = client_b.commit_active().expect("proc B commit");
+            assert_eq!(epoch, 2);
+            fs::write(&gate, "committed").unwrap();
+
+            // Wait for demoted proc A to verify NotActive and detach cleanly before proc B exits.
+            if let Some(done_path) = done {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !done_path.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "proc B timed out waiting for proc A detach"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            let mut arena_buf = [0u8; 11];
+            {
+                let lease = client_b
+                    .arena()
+                    .alloc_at(4096, 11)
+                    .expect("proc B alloc_at");
+                lease.read(0, &mut arena_buf).expect("proc B read arena");
+            }
+            assert_eq!(&arena_buf, b"from-proc-A");
+            client_b
+                .close_fd(shared_dev_fd)
+                .expect("proc B close surviving FD");
+            client_b.detach().expect("proc B detach");
+        }
+        "sigkill_victim" => {
+            let client = BrokerClient::connect(&sock).expect("victim connect");
+            let _dev = client
+                .open_device("/dev/null", libc::O_RDWR)
+                .expect("victim open /dev/null");
+            fs::write(&marker, "attached").unwrap();
+            // Sleep until parent sends SIGKILL.
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+        other => panic!("unknown helper role: {other}"),
+    }
+}
+
+#[test]
+fn real_separate_warden_processes_map_default_arena_base_and_upgrade() {
+    let dir = TempDir::new("default-base-multiprocess");
+    let mut broker = BrokerChild::spawn(&dir, DEFAULT_ARENA_BASE, 2 * 1024 * 1024, 2, &[]);
+    let exe = std::env::current_exe().unwrap();
+    let marker = dir.join("fd_marker");
+    let gate = dir.join("commit_gate");
+    let done = dir.join("a_detached");
+
+    let mut proc_a = ChildGuard::new(
+        Command::new(&exe)
+            .args(["--exact", "subproc_warden_helper", "--nocapture"])
+            .env("RVISOR_GPUIO_HELPER_ROLE", "upgrade_a")
+            .env("RVISOR_GPUIO_HELPER_SOCK", broker.socket_path())
+            .env("RVISOR_GPUIO_HELPER_MARKER", &marker)
+            .env("RVISOR_GPUIO_HELPER_GATE", &gate)
+            .env("RVISOR_GPUIO_HELPER_DONE", &done)
+            .spawn()
+            .expect("spawn warden proc A"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "proc A did not write marker");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut proc_b = ChildGuard::new(
+        Command::new(&exe)
+            .args(["--exact", "subproc_warden_helper", "--nocapture"])
+            .env("RVISOR_GPUIO_HELPER_ROLE", "upgrade_b")
+            .env("RVISOR_GPUIO_HELPER_SOCK", broker.socket_path())
+            .env("RVISOR_GPUIO_HELPER_MARKER", &marker)
+            .env("RVISOR_GPUIO_HELPER_GATE", &gate)
+            .env("RVISOR_GPUIO_HELPER_DONE", &done)
+            .spawn()
+            .expect("spawn warden proc B"),
+    );
+
+    proc_b.wait_success();
+    proc_a.wait_success();
+    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+}
+
+#[test]
+fn sigkill_of_sole_warden_process_triggers_clean_broker_exit() {
+    let dir = TempDir::new("sigkill-teardown");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+    let exe = std::env::current_exe().unwrap();
+    let marker = dir.join("victim_ready");
+    let gate = dir.join("unused_gate");
+
+    let mut victim = ChildGuard::new(
+        Command::new(&exe)
+            .args(["--exact", "subproc_warden_helper", "--nocapture"])
+            .env("RVISOR_GPUIO_HELPER_ROLE", "sigkill_victim")
+            .env("RVISOR_GPUIO_HELPER_SOCK", broker.socket_path())
+            .env("RVISOR_GPUIO_HELPER_MARKER", &marker)
+            .env("RVISOR_GPUIO_HELPER_GATE", &gate)
+            .spawn()
+            .expect("spawn victim warden"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "victim warden never attached");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Send real SIGKILL to the warden OS process; broker must observe EOF and exit 0.
+    victim.kill_and_wait();
+    let status = broker.wait_exit_within(Duration::from_secs(5));
+    assert!(
+        status.success(),
+        "broker exited with {status} after SIGKILL"
+    );
+}
+
+#[test]
+fn run_broker_library_entrypoint_signals_ready_fd_and_tears_down() {
+    let dir = TempDir::new("run-broker-ready-fd");
+    let sock = dir.join("broker.sock");
+    let arena_base = next_test_arena_base();
+    let (ready_r, ready_w) = create_pipe();
+
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = arena_base;
+    cfg.arena_size = 2 * 1024 * 1024;
+    cfg.workers = 2;
+
+    let broker_thread = thread::spawn(move || {
+        rvisor_warden_gpuio::run_broker(cfg, Some(ready_w)).expect("run_broker")
+    });
+
+    // Reading `ready_r` to EOF succeeds only because `run_broker` writes READY and closes `ready_fd`.
+    let mut ready_text = String::new();
+    File::from(ready_r).read_to_string(&mut ready_text).unwrap();
+    assert!(
+        ready_text.starts_with("READY ") && ready_text.contains(&format!("{arena_base:#x}")),
+        "unexpected ready_fd payload: `{ready_text}`"
+    );
+
+    let client = BrokerClient::connect(&sock).unwrap();
+    assert_eq!(client.ping(999).unwrap(), 999);
+    client.detach().unwrap();
+
+    broker_thread.join().unwrap();
+    assert!(!sock.exists());
+}
+
+/// Selective executor: `request == block_req` blocks on `gate`; all other requests complete
+/// immediately while counting total executions.
+struct SelectiveBlockingExecutor {
+    block_req: u64,
+    blocked_count: AtomicUsize,
+    fast_count: AtomicUsize,
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl IoctlExecutor for SelectiveBlockingExecutor {
+    unsafe fn execute(
+        &self,
+        _raw_fd: RawFd,
+        request: u64,
+        _arg: *mut libc::c_void,
+        _arena_len: u32,
+    ) -> rvisor_warden_gpuio::Result<i32> {
+        if request == self.block_req {
+            self.blocked_count.fetch_add(1, Ordering::SeqCst);
+            let (lock, cv) = &*self.gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            Ok(request as i32)
+        } else {
+            self.fast_count.fetch_add(1, Ordering::SeqCst);
+            Ok(request as i32)
+        }
+    }
+}
+
+#[test]
+fn shm_ring_no_head_of_line_deadlock_with_160_fast_ioctls_behind_blocking_ioctl() {
+    let dir = TempDir::new("ring-hol-regression");
+    let sock = dir.join("broker.sock");
+    let arena_base = next_test_arena_base();
+
+    const SLOW_REQ: u64 = 0xDEAD;
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let exec = Arc::new(SelectiveBlockingExecutor {
+        block_req: SLOW_REQ,
+        blocked_count: AtomicUsize::new(0),
+        fast_count: AtomicUsize::new(0),
+        gate: Arc::clone(&gate),
+    });
+
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = arena_base;
+    cfg.arena_size = 2 * 1024 * 1024;
+    cfg.workers = 4;
+
+    let server = BrokerServer::bind_with_executor(cfg, Arc::clone(&exec) as Arc<dyn IoctlExecutor>)
+        .expect("bind broker");
+    let server_thread = thread::spawn(move || server.run().expect("run broker"));
+
+    let client = Arc::new(BrokerClient::connect(&sock).unwrap());
+    let null_fd = client.open_device("/dev/null", libc::O_RDONLY).unwrap();
+
+    // Hold 1 slow blocking ioctl in flight inside the SHM ring.
+    let c_slow = Arc::clone(&client);
+    let slow_handle = thread::spawn(move || {
+        let lease = c_slow.arena().alloc(64).unwrap();
+        c_slow
+            .ioctl_with_lease(null_fd, SLOW_REQ, &lease)
+            .unwrap()
+            .ret
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while exec.blocked_count.load(Ordering::SeqCst) < 1 {
+        assert!(Instant::now() < deadline, "slow ioctl never entered worker");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Submit 160 fast ioctls (> 2.5x ring capacity of 64!) across 4 threads while slow ioctl stays blocked.
+    let t0 = Instant::now();
+    let mut fast_handles = Vec::new();
+    for tid in 0..4u64 {
+        let c = Arc::clone(&client);
+        fast_handles.push(thread::spawn(move || {
+            for i in 1..=40u64 {
+                let req = tid * 100 + i;
+                let lease = c.arena().alloc(64).unwrap();
+                let res = c.ioctl_with_lease(null_fd, req, &lease).unwrap();
+                assert_eq!(res.ret, req as i32);
+            }
+        }));
+    }
+    for h in fast_handles {
+        h.join().unwrap();
+    }
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "fast ioctls starved behind blocking ioctl: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(exec.fast_count.load(Ordering::SeqCst), 160);
+
+    // Release slow ioctl and verify clean completion.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert_eq!(slow_handle.join().unwrap(), SLOW_REQ as i32);
+
+    Arc::try_unwrap(client).ok().unwrap().detach().unwrap();
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn sealed_memfds_reject_ftruncate_and_hostile_shm_revoked_clear_cannot_revive_ring() {
+    use rvisor_warden_gpuio::{FrameHeader, IoctlJobRequest, IoctlRing, Request, Response};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicU32;
+
+    let dir = TempDir::new("seal-and-hostile-revoked");
+    let sock = dir.join("broker.sock");
+    let arena_base = next_test_arena_base();
+
+    let exec = Arc::new(SelectiveBlockingExecutor {
+        block_req: u64::MAX,
+        blocked_count: AtomicUsize::new(0),
+        fast_count: AtomicUsize::new(0),
+        gate: Arc::new((Mutex::new(true), std::sync::Condvar::new())),
+    });
+
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = arena_base;
+    cfg.arena_size = 2 * 1024 * 1024;
+    cfg.workers = 2;
+
+    let server = BrokerServer::bind_with_executor(cfg, Arc::clone(&exec) as Arc<dyn IoctlExecutor>)
+        .expect("bind broker");
+    let server_thread = thread::spawn(move || server.run().expect("run broker"));
+
+    // Attach Warden A via raw UDS so we retain direct access to both `arena_fd` and `ring_fd`.
+    let raw_stream = UnixStream::connect(&sock).unwrap();
+    let req = Request::Attach {
+        role: AttachRole::Active,
+        min_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_version: PROTOCOL_VERSION,
+    };
+    let (hdr, payload) = req.encode(PROTOCOL_VERSION, 1).unwrap();
+    write_all_fd(raw_stream.as_raw_fd(), &hdr.encode());
+    write_all_fd(raw_stream.as_raw_fd(), &payload);
+
+    // Receive AttachReply + [arena_fd, ring_fd] via raw recvmsg.
+    let (resp_buf, mut fds) = raw_recv_frame_with_fds(raw_stream.as_raw_fd());
+    let rhdr = FrameHeader::decode(&resp_buf[..FrameHeader::WIRE_LEN].try_into().unwrap()).unwrap();
+    let resp = Response::decode(&rhdr, &resp_buf[FrameHeader::WIRE_LEN..]).unwrap();
+    assert!(matches!(resp, Response::Attach(_)));
+    assert_eq!(fds.len(), 2);
+    let ring_fd = fds.remove(1);
+    let arena_fd = fds.remove(0);
+
+    // 1. Both arena_fd and ring_fd MUST be sealed against ftruncate (EPERM), blocking SIGBUS DoS.
+    for (label, raw) in [
+        ("arena_fd", arena_fd.as_raw_fd()),
+        ("ring_fd", ring_fd.as_raw_fd()),
+    ] {
+        // SAFETY: Testing host memfd seal enforcement on valid open descriptor.
+        let rc = unsafe { libc::ftruncate(raw, 0) };
+        assert_eq!(rc, -1, "{label} ftruncate(0) unexpectedly succeeded");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "{label} ftruncate(0) should fail with EPERM"
+        );
+    }
+
+    // Open /dev/null via raw UDS on Warden A.
+    let open_req = Request::OpenDevice {
+        path: "/dev/null".into(),
+        flags: libc::O_RDONLY as u32,
+    };
+    let (ohdr, opayload) = open_req.encode(PROTOCOL_VERSION, 2).unwrap();
+    write_all_fd(raw_stream.as_raw_fd(), &ohdr.encode());
+    write_all_fd(raw_stream.as_raw_fd(), &opayload);
+    let (oresp_buf, _) = raw_recv_frame_with_fds(raw_stream.as_raw_fd());
+    let orhdr =
+        FrameHeader::decode(&oresp_buf[..FrameHeader::WIRE_LEN].try_into().unwrap()).unwrap();
+    let null_fd = match Response::decode(&orhdr, &oresp_buf[FrameHeader::WIRE_LEN..]).unwrap() {
+        Response::Fd(fd) => fd,
+        other => panic!("unexpected open response: {other:?}"),
+    };
+
+    // Map `ring_fd` twice: once via IoctlRing, and a raw mmap pointer to simulate hostile SHM tamper.
+    // SAFETY: `ring_fd` is a valid sealed memfd; mapping first page read/write for tamper test.
+    let raw_ring_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            ring_fd.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(raw_ring_ptr, libc::MAP_FAILED);
+    let old_ring = IoctlRing::from_fd(ring_fd).unwrap();
+
+    // Baseline: 1 valid ioctl executes while Warden A is Active.
+    let res = old_ring
+        .submit_and_wait(IoctlJobRequest {
+            fd: null_fd,
+            request: 7,
+            arena_offset: 0,
+            arena_len: 0,
+            flags: 0,
+        })
+        .unwrap();
+    assert_eq!(res.ret, 7);
+    assert_eq!(exec.fast_count.load(Ordering::SeqCst), 1);
+
+    // Standby B attaches and calls CommitActive, revoking Warden A's ring.
+    let warden_b = BrokerClient::attach_standby(&sock).unwrap();
+    assert_eq!(warden_b.commit_active().unwrap(), 2);
+
+    // Hostile demoted Warden A clears `hdr.revoked` (offset 8 in `IoctlRingHeader`) back to 0!
+    // SAFETY: Offset 8 is the aligned `AtomicU32` `revoked` field in `IoctlRingHeader`.
+    let shm_revoked = unsafe { &*(raw_ring_ptr.cast::<u8>().add(8) as *const AtomicU32) };
+    assert_eq!(shm_revoked.load(Ordering::SeqCst), 1);
+    shm_revoked.store(0, Ordering::SeqCst);
+
+    // Submit a hostile request on the retired ring on a helper thread; broker's process-private
+    // `local_revoked` MUST ensure the broker NEVER executes it!
+    let old_ring = Arc::new(old_ring);
+    let hostile_ring = Arc::clone(&old_ring);
+    let _hostile_thread = thread::spawn(move || {
+        let _ = hostile_ring.submit_and_wait(IoctlJobRequest {
+            fd: null_fd,
+            request: 666,
+            arena_offset: 0,
+            arena_len: 0,
+            flags: 0,
+        });
+    });
+
+    thread::sleep(Duration::from_millis(50));
+    // Execution count MUST still be 1 (hostile submission was completely ignored by broker!).
+    assert_eq!(exec.fast_count.load(Ordering::SeqCst), 1);
+
+    // Warden B's new epoch-2 ring works normally (count becomes 2).
+    assert_eq!(warden_b.ioctl(null_fd, 42, 0, 0).unwrap().ret, 42);
+    assert_eq!(exec.fast_count.load(Ordering::SeqCst), 2);
+
+    // Unblock hostile thread cleanly by restoring `hdr.revoked = 1` + waking futexes before drop.
+    old_ring.revoke();
+    // SAFETY: Unmapping the 4096-byte raw test mapping created above.
+    unsafe {
+        libc::munmap(raw_ring_ptr, 4096);
+    }
+    drop(raw_stream);
+    drop(arena_fd);
+    warden_b.detach().unwrap();
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
+    let dir = TempDir::new("stale-uds-ioctl");
+    let sock = dir.join("broker.sock");
+    let arena_base = next_test_arena_base();
+
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let exec = Arc::new(BlockingTestExecutor {
+        entered: AtomicUsize::new(0),
+        gate: Arc::clone(&gate),
+    });
+
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = arena_base;
+    cfg.arena_size = 2 * 1024 * 1024;
+    cfg.workers = 2;
+
+    let server = BrokerServer::bind_with_executor(cfg, Arc::clone(&exec) as Arc<dyn IoctlExecutor>)
+        .expect("bind broker");
+    let server_thread = thread::spawn(move || server.run().expect("run broker"));
+
+    let warden_a = Arc::new(BrokerClient::connect(&sock).unwrap());
+    let null_fd = warden_a.open_device("/dev/null", libc::O_RDONLY).unwrap();
+
+    // Saturate both workers with 2 blocking UDS ioctls.
+    let mut running = Vec::new();
+    for req_code in [10u64, 11] {
+        let c = Arc::clone(&warden_a);
+        running.push(thread::spawn(move || {
+            c.ioctl_via_uds(null_fd, req_code, 0, 0).unwrap().ret
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while exec.entered.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Queue a 3rd UDS ioctl from Warden A while both workers are blocked (sits in uds_queue with epoch=1).
+    let c3 = Arc::clone(&warden_a);
+    let queued_handle = thread::spawn(move || c3.ioctl_via_uds(null_fd, 12, 0, 0));
+    thread::sleep(Duration::from_millis(20));
+
+    // Standby B attaches and commits; the queued epoch-1 UDS ioctl MUST be immediately drained
+    // and rejected with NotActive even while the 2 running ioctls remain blocked!
+    let warden_b = BrokerClient::attach_standby(&sock).unwrap();
+    assert_eq!(warden_b.commit_active().unwrap(), 2);
+    assert_eq!(queued_handle.join().unwrap(), Err(BrokerError::NotActive));
+
+    // Release the 2 running ioctls and verify clean shutdown.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let mut rets: Vec<i32> = running.into_iter().map(|h| h.join().unwrap()).collect();
+    rets.sort_unstable();
+    assert_eq!(rets, vec![10, 11]);
+
+    Arc::try_unwrap(warden_a).ok().unwrap().detach().unwrap();
+    warden_b.detach().unwrap();
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn pre_attach_stalled_connection_does_not_hang_broker_teardown() {
+    use std::os::unix::net::UnixStream;
+
+    let dir = TempDir::new("pre-attach-teardown");
+    let arena_base = next_test_arena_base();
+    let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
+
+    // Open a raw socket to the broker and stall forever without sending `Attach`.
+    let _stalled = UnixStream::connect(broker.socket_path()).unwrap();
+
+    // Active warden attaches and detaches; broker MUST tear down promptly without hanging
+    // on `_stalled`.
+    let active = BrokerClient::connect(broker.socket_path()).unwrap();
+    assert_eq!(active.ping(5).unwrap(), 5);
+    active.detach().unwrap();
+
+    let status = broker.wait_exit_within(Duration::from_secs(3));
+    assert!(status.success(), "broker failed to exit cleanly: {status}");
+}
+
+/// Minimal raw `recvmsg` helper for hostile-client wire tests.
+fn raw_recv_frame_with_fds(sock_fd: RawFd) -> (Vec<u8>, Vec<OwnedFd>) {
+    use rvisor_warden_gpuio::FrameHeader;
+
+    #[repr(C)]
+    union CmsgBuf {
+        _align: libc::cmsghdr,
+        buf: [u8; 128],
+    }
+
+    let mut out = Vec::new();
+    let mut fds = Vec::new();
+    let mut expected_total: Option<usize> = None;
+
+    while expected_total.is_none_or(|t| out.len() < t) {
+        let mut chunk = [0u8; 4096];
+        let mut iov = libc::iovec {
+            iov_base: chunk.as_mut_ptr().cast(),
+            iov_len: chunk.len(),
+        };
+        let mut cbuf = CmsgBuf { buf: [0u8; 128] };
+        // SAFETY: Zeroing plain C `msghdr`.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        // SAFETY: Aligned union buffer for control messages.
+        msg.msg_control = unsafe { cbuf.buf.as_mut_ptr() }.cast();
+        msg.msg_controllen = 128;
+
+        // SAFETY: Valid buffers and open `sock_fd`.
+        let n = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        assert!(n > 0, "raw_recv_frame_with_fds failed or EOF");
+        out.extend_from_slice(&chunk[..n as usize]);
+
+        // SAFETY: Walking `cmsghdr` populated by `recvmsg`.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let data_len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    let count = data_len / std::mem::size_of::<RawFd>();
+                    let ptr = libc::CMSG_DATA(cmsg);
+                    for i in 0..count {
+                        let mut raw: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * std::mem::size_of::<RawFd>()),
+                            (&mut raw as *mut RawFd).cast::<u8>(),
+                            std::mem::size_of::<RawFd>(),
+                        );
+                        if raw >= 0 {
+                            fds.push(OwnedFd::from_raw_fd(raw));
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+
+        if expected_total.is_none() && out.len() >= FrameHeader::WIRE_LEN {
+            let hdr =
+                FrameHeader::decode(&out[..FrameHeader::WIRE_LEN].try_into().unwrap()).unwrap();
+            expected_total = Some(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+        }
+    }
+    (out, fds)
+}
