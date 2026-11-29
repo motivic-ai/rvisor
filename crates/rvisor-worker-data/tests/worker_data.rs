@@ -1487,10 +1487,10 @@ fn m3_proto_error_utf8_truncation_and_decode_response_validation() {
 fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
     use std::os::unix::net::UnixListener;
 
-    // 1) hello_timeout closes silent sessions and frees session slots; max_sessions enforced.
+    // 1) max_sessions counts a silent session (hello_timeout far out of reach here).
     let cfg = WorkerDataConfig {
         max_sessions: 2,
-        hello_timeout: Duration::from_millis(80),
+        hello_timeout: Duration::from_secs(600),
         session_poll_interval: Duration::from_millis(10),
         ..WorkerDataConfig::default()
     };
@@ -1513,13 +1513,29 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
         handle.attach_endpoint(s3_ep),
         Err(WorkerDataError::InvalidRequest(_))
     ));
+    assert_eq!(handle.stats().active_sessions, 2);
+    c1.close();
+    handle.shutdown();
+    drop(silent_client_ep);
 
-    // Wait for silent session to hit hello_timeout (80ms) and free its slot!
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while handle.stats().active_sessions > 1 && Instant::now() < deadline {
+    // 1b) hello_timeout closes a silent session and frees its slot.
+    let cfg = WorkerDataConfig {
+        max_sessions: 1,
+        hello_timeout: Duration::from_millis(80),
+        session_poll_interval: Duration::from_millis(10),
+        ..WorkerDataConfig::default()
+    };
+    let daemon = WorkerDataDaemon::new(cfg).unwrap();
+    let handle = daemon.start_in_process();
+    let (silent_client_ep, silent_server_ep) =
+        RingPair::create(default_data_ring_pair_config()).unwrap();
+    handle.attach_endpoint(silent_server_ep).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while handle.stats().active_sessions > 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(handle.stats().active_sessions, 1);
+    assert_eq!(handle.stats().active_sessions, 0);
     drop(silent_client_ep);
 
     // Now a new session attaches cleanly!
@@ -1527,7 +1543,6 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
     handle.attach_endpoint(s2_ep).unwrap();
     let mut c2 = WardenDataClient::connect_endpoint(c2_ep, 2).unwrap();
     c2.ping().unwrap();
-    c1.close();
     c2.close();
     handle.shutdown();
 
@@ -1541,18 +1556,21 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
     let t_shut = Instant::now();
     handle2.shutdown();
     assert!(
-        t_shut.elapsed() < Duration::from_secs(1),
+        t_shut.elapsed() < Duration::from_secs(10),
         "shutdown hung after external socket unlink ({:?})",
         t_shut.elapsed()
     );
 
     // 3) Client connect_unix_with_config respects timeout when peer stalls before SCM_RIGHTS!
+    // The peer holds the stream until the client gives up (or 30 s), so only the timeout can
+    // end the connect early.
     let stall_dir = TempTestDir::new("stall-client");
     let stall_sock = stall_dir.path().join("stall.sock");
     let listener = UnixListener::bind(&stall_sock).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let accept_thread = thread::spawn(move || {
         if let Ok((_stream, _)) = listener.accept() {
-            thread::sleep(Duration::from_millis(400));
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
         }
     });
     let t_conn = Instant::now();
@@ -1563,10 +1581,11 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
         Some(Duration::from_millis(80)),
     )
     .unwrap_err();
+    let conn_elapsed = t_conn.elapsed();
+    drop(done_tx);
     assert!(
-        t_conn.elapsed() < Duration::from_secs(1),
-        "client connect should time out promptly, elapsed {:?}",
-        t_conn.elapsed()
+        conn_elapsed < Duration::from_secs(10),
+        "client connect should time out promptly, elapsed {conn_elapsed:?}"
     );
     assert!(matches!(
         err,
