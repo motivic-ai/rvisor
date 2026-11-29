@@ -25,7 +25,7 @@ use crate::tcp::columns::{
     TUPLE_FLAG_SYN_COOKIE_BORN, TUPLE_FLAG_TS_ENABLED, TUPLE_FLAG_V6ONLY,
     TUPLE_FLAG_WSCALE_ENABLED, TcpHotRow, TcpOptsRow, TcpState, TimersRow,
     WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV, WARM_FLAG_PERSIST_ACTIVE,
-    WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le, seq_lt,
+    WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le, seq_lt,
 };
 use crate::tcp::congestion::{self, INITIAL_CWND_SEGS, PriorCongestionState};
 use crate::tcp::flow_map::{FlowKey, FlowMap};
@@ -113,6 +113,18 @@ impl Default for TcpConfig {
     }
 }
 
+impl TcpConfig {
+    /// RFC 7323 receive shift for a SYN, sized (like Linux from `tcp_rmem[2]`) for the largest
+    /// buffer `rcvbuf` can autotune to, since the shift cannot change after the handshake.
+    pub fn rcv_wscale(&self, rcvbuf: u32) -> u8 {
+        if self.enable_rcv_autotuning {
+            TcpShard::calc_window_scale(rcvbuf.max(self.max_rcvbuf))
+        } else {
+            TcpShard::calc_window_scale(rcvbuf)
+        }
+    }
+}
+
 /// Outcome returned by [`TcpShard::on_segment`] when the packet interacts with a listener
 /// (e.g., TIME_WAIT reuse or completed passive handshake).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -148,6 +160,8 @@ struct AuxConnState {
     last_ack_recv_us: u64,
     plpmtu_probe_end_seq: Option<u32>,
     plpmtu_ceiling_mss: u16,
+    /// RFC 8985 reorder timer: when the segments RACK is still waiting on are due.
+    rack_reo_deadline_us: u64,
 }
 
 /// Snapshot of out-of-order receive segments for a single slot `(seq, payload, has_fin)`.
@@ -569,7 +583,7 @@ impl TcpShard {
         let idx = h.index as usize;
         let local_mss = self.calc_local_mss(local_ip.version, 0);
         let wscale = if self.config.enable_window_scaling {
-            Self::calc_window_scale(rcv_cap)
+            self.config.rcv_wscale(rcv_cap)
         } else {
             0
         };
@@ -690,7 +704,7 @@ impl TcpShard {
         let rcv_cap = self.rx_bufs[idx].capacity() as u32;
         let local_mss = self.calc_local_mss(local_ip.version, opts.maxseg_override);
         let rcv_wscale = if self.config.enable_window_scaling {
-            Self::calc_window_scale(rcv_cap)
+            self.config.rcv_wscale(rcv_cap)
         } else {
             0
         };
@@ -803,7 +817,7 @@ impl TcpShard {
             self.config.enable_ecn && (seg.flags & (TCP_ECE | TCP_CWR)) == (TCP_ECE | TCP_CWR);
 
         let rcv_wscale = if wscale_neg {
-            Self::calc_window_scale(listener_rcvbuf)
+            self.config.rcv_wscale(listener_rcvbuf)
         } else {
             0
         };
@@ -947,7 +961,7 @@ impl TcpShard {
         let local_mss = self.calc_local_mss(seg.dst_ip.version, listener_opts.maxseg_override);
         let wscale_neg = self.config.enable_window_scaling && snd_wscale.is_some();
         let rcv_wscale = if wscale_neg {
-            Self::calc_window_scale(listener_rcvbuf)
+            self.config.rcv_wscale(listener_rcvbuf)
         } else {
             0
         };
@@ -1375,6 +1389,8 @@ impl TcpShard {
                     );
                     hot.flags &= !HOT_FLAG_IN_RECOVERY;
                     hot.ca_state = CaState::Open as u8;
+                    // The "lost" segments were only late: reordering, as Linux learns it here.
+                    warm.warm_flags |= WARM_FLAG_REORDERED;
                 }
             }
 
@@ -1389,6 +1405,26 @@ impl TcpShard {
                 self.aux[idx].sent.rack_update(
                     &mut warm, &hot, prev_una, seg.ack, sack_slice, dsack_seen, now_us,
                 )
+            } else {
+                None
+            };
+
+            // RFC 8985 §6.2 step 5 on every ACK for outstanding data; segments still inside the
+            // reorder window arm the reorder timer.
+            let una = if acked_new { seg.ack } else { hot.snd_una };
+            let rack_lost = if self.config.enable_rack
+                && seq_lt(una, hot.snd_nxt)
+                && (acked_new || new_sack_info || seg.ack == hot.snd_una)
+            {
+                let aux = &mut self.aux[idx];
+                let (lost, wait) = aux
+                    .sent
+                    .rack_detect_loss(&warm, &aux.scoreboard, una, now_us);
+                aux.rack_reo_deadline_us = wait.unwrap_or(0);
+                if wait.is_some() {
+                    self.mark_timer_active(idx);
+                }
+                lost
             } else {
                 None
             };
@@ -1528,31 +1564,27 @@ impl TcpShard {
                         hot.ca_state = CaState::Open as u8;
                         self.aux[idx].high_rxt = hot.snd_una;
                     } else {
-                        // Partial ACK during recovery. After an RTO everything outstanding is
-                        // presumed lost (go-back-N); in SACK fast recovery the next lost hole
-                        // above HighRxt goes out (RFC 6675 NextSeg rule 1), else snd_una once.
+                        // Partial ACK during recovery: the next lost hole above HighRxt (RFC 6675
+                        // NextSeg rule 1), else what RACK found lost. Then, after an RTO, the next
+                        // unSACKed segment above HighRxt (go-back-N); in fast recovery, snd_una
+                        // once, so a lost tail does not wait for the RTO.
                         if (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0 {
                             let sb = &self.aux[idx].scoreboard;
-                            need_fast_retransmit = if hot.ca_state == CaState::Loss as u8 {
-                                sb.next_lost_hole(hot.snd_una, hot.snd_nxt, eff_mss)
-                                    .or_else(|| {
-                                        sb.first_unsacked(hot.snd_una, hot.snd_nxt, eff_mss)
-                                    })
-                            } else {
-                                let high_rxt = self.aux[idx].high_rxt;
-                                sb.next_lost_hole(
-                                    high_rxt.max_seq(hot.snd_una),
-                                    hot.snd_nxt,
-                                    eff_mss,
-                                )
+                            let high_rxt = self.aux[idx].high_rxt;
+                            let from = high_rxt.max_seq(hot.snd_una);
+                            let loss = hot.ca_state == CaState::Loss as u8;
+                            need_fast_retransmit = sb
+                                .next_lost_hole(from, hot.snd_nxt, eff_mss)
+                                .or(rack_lost)
                                 .or_else(|| {
-                                    if seq_ge(hot.snd_una, high_rxt) {
+                                    if loss {
+                                        sb.first_unsacked(from, hot.snd_nxt, eff_mss)
+                                    } else if seq_ge(hot.snd_una, high_rxt) {
                                         sb.first_unsacked(hot.snd_una, hot.snd_nxt, eff_mss)
                                     } else {
                                         None
                                     }
-                                })
-                            };
+                                });
                         } else {
                             let end = hot.snd_una.wrapping_add(eff_mss).min_seq(hot.snd_nxt);
                             if seq_lt(hot.snd_una, end) {
@@ -1580,9 +1612,10 @@ impl TcpShard {
                     timers.rto_deadline_us = 0;
                     timers.tlp_deadline_us = 0;
                     timers.user_timeout_start_us = 0;
+                    self.aux[idx].rack_reo_deadline_us = 0;
                 } else {
                     timers.rto_deadline_us = now_us.saturating_add(hot.rto_us as u64);
-                    if self.config.enable_tlp {
+                    if self.config.enable_tlp && !self.tlp_blocked(idx, &hot) {
                         let flight = hot.snd_nxt.wrapping_sub(hot.snd_una);
                         timers.tlp_deadline_us = SentSegTracker::compute_tlp_deadline(
                             &hot,
@@ -1621,30 +1654,10 @@ impl TcpShard {
                     None
                 };
 
-                let (rack_lost, _reo_wait) = if self.config.enable_rack && sack_lost.is_none() {
-                    let aux = &mut self.aux[idx];
-                    aux.sent
-                        .rack_detect_loss(&warm, &aux.scoreboard, hot.snd_una, now_us)
-                } else {
-                    (None, None)
-                };
-
                 let trigger_loss = sack_lost.is_some() || rack_lost.is_some() || hot.dup_acks >= 3;
                 if trigger_loss {
                     if (hot.flags & HOT_FLAG_IN_RECOVERY) == 0 {
-                        hot.flags |= HOT_FLAG_IN_RECOVERY;
-                        hot.ca_state = CaState::Recovery as u8;
-                        warm.recover_seq = hot.snd_nxt;
-                        self.aux[idx].recovery_tsval = self.current_tsval(&hot, now_us);
-                        self.aux[idx].high_rxt = hot.snd_una;
-                        congestion::on_loss(
-                            CongestionAlgo::from_u8(tuple.cc_algo),
-                            &mut hot,
-                            &mut warm,
-                            eff_mss,
-                            now_us,
-                            &mut self.aux[idx].prior_cc,
-                        );
+                        self.enter_fast_recovery(idx, &tuple, &mut hot, &mut warm, eff_mss, now_us);
                     }
                     let una_retransmitted = seq_gt(self.aux[idx].high_rxt, hot.snd_una);
                     need_fast_retransmit = sack_lost.or(rack_lost).or_else(|| {
@@ -1662,20 +1675,25 @@ impl TcpShard {
                 }
             }
 
-            // Perform SACK/RACK/NewReno fast retransmit immediately!
-            if let Some((rxt_start, rxt_end)) = need_fast_retransmit {
-                let len = rxt_end.wrapping_sub(rxt_start) as usize;
-                let off = rxt_start.wrapping_sub(hot.snd_una) as usize;
-                if len > 0 && off + len <= self.tx_bufs[idx].len() {
-                    self.emit_data_segment(
-                        idx, &tuple, &mut hot, &mut warm, &mut meta, rxt_start, off, len, eff_mss,
-                        false, now_us, true, sink,
-                    );
-                    if seq_gt(rxt_end, self.aux[idx].high_rxt) {
-                        self.aux[idx].high_rxt = rxt_end;
-                    }
-                    self.aux[idx].retransmits_total += 1;
+            // RACK loss on an ACK neither path above handles (it advances in Open, or changes
+            // the window or carries data, so it is not a duplicate ACK).
+            if need_fast_retransmit.is_none()
+                && let Some(lost) = rack_lost
+            {
+                if (hot.flags & HOT_FLAG_IN_RECOVERY) == 0 {
+                    self.enter_fast_recovery(idx, &tuple, &mut hot, &mut warm, eff_mss, now_us);
                 }
+                need_fast_retransmit = Some(lost);
+            }
+
+            // Perform SACK/RACK/NewReno fast retransmit immediately!
+            if let Some(range) = need_fast_retransmit {
+                self.retransmit_range(
+                    idx, &tuple, &mut hot, &mut warm, &mut meta, range, eff_mss, now_us, sink,
+                );
+            }
+            if self.tlp_blocked(idx, &hot) {
+                timers.tlp_deadline_us = 0;
             }
         }
 
@@ -2736,7 +2754,41 @@ impl TcpShard {
                 opts.opt_flags = saved;
             }
 
-            // 5. Tail Loss Probe (TLP, RFC 8985 §7.3).
+            // 5a. RACK reorder timer (RFC 8985 §6.3): segments that were still inside the
+            // reorder window on the last ACK.
+            let reo_deadline = self.aux[idx].rack_reo_deadline_us;
+            if reo_deadline > 0 && now_us >= reo_deadline {
+                fired += 1;
+                let aux = &mut self.aux[idx];
+                let (lost, wait) =
+                    aux.sent
+                        .rack_detect_loss(&warm, &aux.scoreboard, hot.snd_una, now_us);
+                aux.rack_reo_deadline_us = wait.unwrap_or(0);
+                if let Some(range) = lost
+                    && matches!(
+                        state,
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                    )
+                {
+                    let eff_mss = self.effective_mss(&tuple, &warm, &opts);
+                    if (hot.flags & HOT_FLAG_IN_RECOVERY) == 0 {
+                        self.enter_fast_recovery(idx, &tuple, &mut hot, &mut warm, eff_mss, now_us);
+                    }
+                    self.retransmit_range(
+                        idx, &tuple, &mut hot, &mut warm, &mut meta, range, eff_mss, now_us, sink,
+                    );
+                }
+            }
+
+            if self.tlp_blocked(idx, &hot) {
+                timers.tlp_deadline_us = 0;
+            }
+
+            // 5b. Tail Loss Probe (TLP, RFC 8985 §7.3).
             if self.config.enable_tlp
                 && timers.tlp_deadline_us > 0
                 && now_us >= timers.tlp_deadline_us
@@ -2836,6 +2888,7 @@ impl TcpShard {
                 timers.rto_deadline_us = now_us.saturating_add(hot.rto_us as u64);
                 timers.tlp_deadline_us = 0;
                 warm.warm_flags &= !WARM_FLAG_TLP_IN_FLIGHT;
+                self.aux[idx].rack_reo_deadline_us = 0;
 
                 match state {
                     TcpState::SynSent => {
@@ -2959,6 +3012,7 @@ impl TcpShard {
             opts.encode(self.opts.row_bytes_mut(idx));
 
             if timers.earliest_deadline().is_some()
+                || self.aux[idx].rack_reo_deadline_us > 0
                 || (opts.user_timeout_ms > 0 && timers.user_timeout_start_us > 0)
             {
                 self.mark_timer_active(idx);
@@ -2976,7 +3030,8 @@ impl TcpShard {
                 continue;
             }
             let timers = TimersRow::decode(self.timers.row_bytes(idx));
-            if let Some(d) = timers.earliest_deadline() {
+            let reo = Some(self.aux[idx].rack_reo_deadline_us).filter(|&d| d > 0);
+            if let Some(d) = timers.earliest_deadline().into_iter().chain(reo).min() {
                 best = Some(match best {
                     Some(prev) => prev.min(d),
                     None => d,
@@ -3283,7 +3338,7 @@ impl TcpShard {
                 timers.user_timeout_start_us = now_us;
                 self.mark_timer_active(idx);
             }
-            if self.config.enable_tlp {
+            if self.config.enable_tlp && !self.tlp_blocked(idx, hot) {
                 let flight = hot.snd_nxt.wrapping_sub(hot.snd_una);
                 timers.tlp_deadline_us = SentSegTracker::compute_tlp_deadline(
                     hot,
@@ -3301,6 +3356,69 @@ impl TcpShard {
         }
 
         emitted_any
+    }
+
+    /// RFC 8985 §7.2 / §8: no PTO in recovery, once data is SACKed, or beside the reorder timer.
+    #[inline]
+    fn tlp_blocked(&self, idx: usize, hot: &TcpHotRow) -> bool {
+        (hot.flags & HOT_FLAG_IN_RECOVERY) != 0
+            || !self.aux[idx].scoreboard.is_empty()
+            || self.aux[idx].rack_reo_deadline_us > 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_fast_recovery(
+        &mut self,
+        idx: usize,
+        tuple: &ConnTupleRow,
+        hot: &mut TcpHotRow,
+        warm: &mut SackCubicRackRow,
+        eff_mss: u32,
+        now_us: u64,
+    ) {
+        hot.flags |= HOT_FLAG_IN_RECOVERY;
+        hot.ca_state = CaState::Recovery as u8;
+        warm.recover_seq = hot.snd_nxt;
+        self.aux[idx].recovery_tsval = self.current_tsval(hot, now_us);
+        self.aux[idx].high_rxt = hot.snd_una;
+        congestion::on_loss(
+            CongestionAlgo::from_u8(tuple.cc_algo),
+            hot,
+            warm,
+            eff_mss,
+            now_us,
+            &mut self.aux[idx].prior_cc,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn retransmit_range(
+        &mut self,
+        idx: usize,
+        tuple: &ConnTupleRow,
+        hot: &mut TcpHotRow,
+        warm: &mut SackCubicRackRow,
+        meta: &mut BufMetaRow,
+        (start, end): (u32, u32),
+        eff_mss: u32,
+        now_us: u64,
+        sink: &mut impl TxFrameSink,
+    ) {
+        let len = end.wrapping_sub(start) as usize;
+        let off = start.wrapping_sub(hot.snd_una) as usize;
+        if len == 0 || off + len > self.tx_bufs[idx].len() {
+            return;
+        }
+        self.emit_data_segment(
+            idx, tuple, hot, warm, meta, start, off, len, eff_mss, false, now_us, true, sink,
+        );
+        if seq_gt(end, self.aux[idx].high_rxt) {
+            self.aux[idx].high_rxt = end;
+        }
+        self.aux[idx].retransmits_total += 1;
     }
 
     /// Zero-copy scatter-gather data segment serializer writing directly from `ExtentRingBuf`

@@ -659,8 +659,10 @@ fn gvisor_listen_no_accept_non_unicast_v4_and_v6() {
 /// Ported from gVisor `tcp_test.go: TestScaledWindowConnect`.
 #[test]
 fn gvisor_scaled_window_connect_and_unscaled_syn() {
+    // The shift is sized for the autotuning maximum, so pin it to the buffer here.
     let cfg = TcpConfig {
         default_rcvbuf: 512 * 1024,
+        max_rcvbuf: 512 * 1024,
         ..TcpConfig::default()
     };
     let mut net = TestNet::with_config(cfg);
