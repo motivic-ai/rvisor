@@ -550,6 +550,21 @@ pub fn run_guest_task(
         }
         Err(err) => {
             // The run loop dropped the task's owner: the sandbox cannot continue.
+            let as_now = kernel
+                .tasks
+                .task_handles(thread, handle)
+                .map_or(Handle::INVALID, |h| h.address_space);
+            if as_now.is_valid() {
+                let _ = kernel.mm.put_address_space(thread, as_now);
+            }
+            if let Some(vfs) = &kernel.vfs {
+                if let Some(table) = files.and_then(Arc::into_inner) {
+                    vfs.close_all_fds(thread, &table);
+                }
+                if let Some(fc) = fs_ctx {
+                    vfs.unpin_fs_context(thread, fc);
+                }
+            }
             kernel.kill_all(thread);
             Err(err)
         }

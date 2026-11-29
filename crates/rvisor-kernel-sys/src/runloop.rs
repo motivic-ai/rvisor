@@ -40,7 +40,7 @@ use crate::arch_regs::{
     load_x86_64_fp_state, load_x86_64_general_regs, store_x86_64_fp_state,
     store_x86_64_general_regs, syscall_insn_len,
 };
-use crate::process::Kernel;
+use crate::process::{Kernel, VcpuRegistry};
 use crate::signal::{
     SignalDeliveryResult, arm_syscall_restart_for_arch, decode_group_exit_status,
     deliver_pending_signals, encode_signal_exit_status, restart_record_matches,
@@ -251,6 +251,7 @@ pub struct TaskControl {
     thread_group: Handle<ThreadGroup>,
     vcpu_id: VcpuId,
     exited: Arc<ExitNotify>,
+    vcpus: Option<Arc<VcpuRegistry>>,
 }
 
 impl TaskControl {
@@ -267,7 +268,15 @@ impl TaskControl {
             thread_group,
             vcpu_id,
             exited: Arc::new(ExitNotify::new()),
+            vcpus: None,
         }
+    }
+
+    /// Kick every task of the thread group through `vcpus` (multi-task sandboxes)
+    /// instead of the single `vcpu_id`.
+    pub fn with_vcpus(mut self, vcpus: Arc<VcpuRegistry>) -> Self {
+        self.vcpus = Some(vcpus);
+        self
     }
 
     /// Queue a thread-group signal (`signo`) and kick the target vCPU so it
@@ -281,7 +290,7 @@ impl TaskControl {
         let queued = self
             .tasks
             .queue_group_signal(self.thread_group, signo, info, ctrl_thread)?;
-        let _ = self.platform.kick(self.vcpu_id);
+        let _ = self.kick();
         Ok(queued)
     }
 
@@ -297,7 +306,13 @@ impl TaskControl {
 
     /// Interrupt an in-flight [`Platform::run`] on the target vCPU.
     pub fn kick(&self) -> Result<(), PlatformError> {
-        self.platform.kick(self.vcpu_id)
+        match &self.vcpus {
+            Some(v) => {
+                v.kick_thread_group(&self.tasks, self.thread_group);
+                Ok(())
+            }
+            None => self.platform.kick(self.vcpu_id),
+        }
     }
 
     /// Record that the task has exited the run loop, waking any `wait_exit` /
