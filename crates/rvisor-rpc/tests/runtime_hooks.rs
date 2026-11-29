@@ -12,13 +12,13 @@
 #[cfg(unix)]
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,7 @@ const METHOD_PARK: u16 = data_method_id(0x02);
 const METHOD_DROP_RESPONDER: u16 = data_method_id(0x03);
 const METHOD_FORGET_PARK: u16 = data_method_id(0x04);
 const METHOD_OVERSIZED_REPLY: u16 = data_method_id(0x05);
+const METHOD_GATE: u16 = data_method_id(0x06);
 
 #[cfg(unix)]
 struct TempDir(PathBuf);
@@ -661,6 +662,7 @@ struct ParkedBurstHandler {
     flush_threads: Mutex<Vec<ThreadId>>,
     fail_flush: AtomicBool,
     hold_parked: AtomicBool,
+    gate: Option<Barrier>,
 }
 
 impl RpcHandler for ParkedBurstHandler {
@@ -679,6 +681,12 @@ impl RpcHandler for ParkedBurstHandler {
             .lock()
             .unwrap()
             .push(thread::current().id());
+        if ctx.method_id == METHOD_GATE
+            && let Some(gate) = &self.gate
+        {
+            gate.wait();
+            gate.wait();
+        }
         if ctx.method_id != METHOD_PARK {
             self.handle_unary_into(ctx, req_body, reply_out)?;
             return Ok(UnaryAction::Ready);
@@ -939,6 +947,64 @@ fn protocol_error_after_parked_durable_calls_flushes_once_and_closes() {
     raw.write_all(&chunk).unwrap();
     assert_closed_by_server(&mut raw);
     assert_eq!(*handler.flush_sizes.lock().unwrap(), [0]);
+    let (ticket, _) = handler.pending.lock().unwrap().pop().expect("parked call");
+    assert!(ticket.is_cancelled());
+    ticket.finish_ok(b"too late");
+    server.shutdown();
+}
+
+/// Holds the connection thread in a `METHOD_GATE` call while `chunk` and a half close are
+/// sent, so the server reads both in one read.
+fn send_last_chunk_with_eof(chunk: &[u8]) -> (Arc<ParkedBurstHandler>, RvrpServer, TcpStream) {
+    let handler = Arc::new(ParkedBurstHandler {
+        gate: Some(Barrier::new(2)),
+        ..Default::default()
+    });
+    let server = RvrpServer::start(
+        RvrpServerConfig::default(),
+        Arc::clone(&handler) as Arc<dyn RpcHandler>,
+    )
+    .expect("start server");
+    let mut raw = raw_connect(&server);
+    raw.write_all(&raw_open(INLINE, METHOD_GATE, 1, b"g"))
+        .unwrap();
+    let gate = handler.gate.as_ref().unwrap();
+    gate.wait();
+    raw.write_all(chunk).unwrap();
+    raw.shutdown(Shutdown::Write).unwrap();
+    gate.wait();
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 1));
+    assert_eq!(got, b"ok:g");
+    (handler, server, raw)
+}
+
+#[test]
+fn replies_to_the_chunk_read_with_end_of_stream_reach_a_half_closed_peer() {
+    let mut chunk = raw_open(INLINE, METHOD_ECHO, 3, b"a");
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_ECHO, 5, b"b"));
+    chunk.extend(raw_open(INLINE | FLAG_DURABLE, METHOD_PARK, 7, b"c"));
+    let (handler, mut server, mut raw) = send_last_chunk_with_eof(&chunk);
+    let expect: [(u32, &[u8]); 3] = [(7, b"done:c"), (3, b"ok:a"), (5, b"ok:b")];
+    for (sid, body) in expect {
+        let (hdr, got) = read_raw_frame(&mut raw);
+        assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, sid));
+        assert_eq!(got, body);
+    }
+    assert_closed_by_server(&mut raw);
+    assert_eq!(*handler.flush_sizes.lock().unwrap(), [1]);
+    server.shutdown();
+
+    // Still parked at end of stream: cancelled, as on any disconnect, since a half close and
+    // a full close look the same to the server.
+    let mut chunk = raw_open(INLINE, METHOD_PARK, 3, b"p");
+    chunk.extend(raw_open(INLINE, METHOD_ECHO, 5, b"q"));
+    let (handler, mut server, mut raw) = send_last_chunk_with_eof(&chunk);
+    let (hdr, got) = read_raw_frame(&mut raw);
+    assert_eq!((hdr.frame_type, hdr.stream_id), (FRAME_DATA, 5));
+    assert_eq!(got, b"ok:q");
+    assert_closed_by_server(&mut raw);
+    assert!(handler.flush_sizes.lock().unwrap().is_empty());
     let (ticket, _) = handler.pending.lock().unwrap().pop().expect("parked call");
     assert!(ticket.is_cancelled());
     ticket.finish_ok(b"too late");
