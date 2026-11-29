@@ -531,6 +531,11 @@ fn rvdt_vs_rvrp_same_run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(TRIALS);
+    let selected: Vec<&Case> = cases
+        .iter()
+        .filter(|c| c.0.contains(only.as_str()))
+        .collect();
+    let mut rates = vec![Vec::new(); selected.len()];
     println!("=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===");
     for trial in 0..trials {
         println!("--- trial {}/{trials} ---", trial + 1);
@@ -539,10 +544,33 @@ fn rvdt_vs_rvrp_same_run() {
         } else {
             [Proto::Rvrp, Proto::Rvdt]
         };
-        for (label, unit, f) in cases.iter().filter(|c| c.0.contains(only.as_str())) {
+        for (i, (label, unit, f)) in selected.iter().enumerate() {
+            let mut pair = [0.0; 2];
             for proto in order {
-                row(label, unit, proto, f(proto));
+                let r = f(proto);
+                row(label, unit, proto, r);
+                pair[proto as usize] = r.rate;
             }
+            rates[i].push(pair);
         }
+    }
+    println!(
+        "--- summary: min-max over {trials} trials; ratio = RVRP/RVDT of each same-trial pair ---"
+    );
+    for ((label, unit, _), pairs) in selected.iter().zip(&rates) {
+        let range = |k: usize| {
+            let v = pairs.iter().map(|p| p[k]);
+            (v.clone().fold(f64::MAX, f64::min), v.fold(0.0, f64::max))
+        };
+        let (dlo, dhi) = range(0);
+        let (rlo, rhi) = range(1);
+        let mut ratios: Vec<f64> = pairs.iter().map(|p| p[1] / p[0]).collect();
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "  {label:<38} RVDT {dlo:>11.0}-{dhi:<11.0} RVRP {rlo:>11.0}-{rhi:<11.0} {unit:<7} ratio {:.2}-{:.2} (median {:.2})",
+            ratios[0],
+            ratios[ratios.len() - 1],
+            ratios[ratios.len() / 2]
+        );
     }
 }
