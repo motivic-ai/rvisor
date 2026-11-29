@@ -1,4 +1,5 @@
-//! Direct standalone ELF execution mode (`rvisor-warden --run <elf-path> [-- <guest-args...>]`).
+//! Direct standalone ELF execution mode
+//! (`rvisor-warden [--rootfs <dir>] --run <elf-path> [-- <guest-args...>]`).
 //!
 //! Used by `rvisor-conformance` and `rvisor-bench` (Issue #6): loads a static ELF
 //! directly without a control socket or blob directory, streams guest console output
@@ -19,7 +20,8 @@ use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
 
 use crate::cli::DirectRunArgs;
 use crate::error::WardenError;
-use crate::image::{ResolvedColdBoot, resolve_direct_elf};
+use crate::fs_mount::{RootSource, SandboxFsConfig};
+use crate::image::{ResolvedColdBoot, resolve_direct_elf, resolve_rootfs_elf};
 use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
 
 const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(20);
@@ -37,7 +39,17 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
     if let Some(ref blob_dir) = args.snapshot_roundtrip_dir {
         return run_direct_snapshot_roundtrip(args, blob_dir);
     }
-    run_direct_with_launcher(args, RunningSandbox::launch_native)
+    let root = match &args.rootfs {
+        Some(dir) => RootSource::HostDir(dir.clone()),
+        None => RootSource::Empty,
+    };
+    run_direct_with_launcher(args, |boot| {
+        let fs = SandboxFsConfig {
+            stderr_passthrough: true,
+            ..SandboxFsConfig::with_root(root.clone())
+        };
+        RunningSandbox::launch_with_fs(args.platform, boot, fs)
+    })
 }
 
 fn native_host_arch() -> Result<HostArch, WardenError> {
@@ -198,7 +210,10 @@ fn run_direct_snapshot_roundtrip(
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
 
     let console = ReadyConsoleGuard::install();
-    let mut sandbox = BoundedSandbox(Some(RunningSandbox::launch_native(boot)?));
+    let mut sandbox = BoundedSandbox(Some(RunningSandbox::launch_on_backend(
+        args.platform,
+        boot,
+    )?));
 
     let deadline = Instant::now() + SNAPSHOT_READY_TIMEOUT;
     while !console.wait_ready_step(Duration::from_millis(5)) {
@@ -234,8 +249,12 @@ fn run_direct_snapshot_roundtrip(
     check_teardown("original", &sandbox.kill_and_wait("original")?)?;
 
     let t_restore = Instant::now();
-    let (restored, _info) =
-        RunningSandbox::restore_native(&store, &snap.manifest_id, RestoreOptions::resume(1))?;
+    let (restored, _info) = RunningSandbox::restore_on_backend(
+        args.platform,
+        &store,
+        &snap.manifest_id,
+        RestoreOptions::resume(1),
+    )?;
     let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
     let mut restored = BoundedSandbox(Some(restored));
     check_teardown("restored", &restored.kill_and_wait("restored")?)?;
@@ -258,7 +277,10 @@ pub fn run_direct_with_launcher<F>(
 where
     F: FnMut(ResolvedColdBoot) -> Result<RunningSandbox, WardenError>,
 {
-    let boot = resolve_direct_elf(&args.elf_path, &args.guest_args)?;
+    let boot = match &args.rootfs {
+        Some(_) => resolve_rootfs_elf(&args.elf_path, &args.guest_args),
+        None => resolve_direct_elf(&args.elf_path, &args.guest_args)?,
+    };
     let signals = DirectSignalForwarder::install();
     let mut sandbox = launcher(boot)?;
 
