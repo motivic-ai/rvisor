@@ -46,7 +46,7 @@ pub enum FilterReject {
     UnsupportedUserVaBits,
     ExcludedWorker,
     InvalidRequestTier,
-    GeneralTierExcludesReclaimable,
+    OnDemandTierExcludesReclaimable,
     InsufficientCapacity,
 }
 
@@ -97,7 +97,7 @@ pub fn filter_candidate(
         .tier()
         .map_err(|_| FilterReject::InvalidRequestTier)?;
     if tier == JobTier::OnDemand && candidate.probe.reclaimable {
-        return Err(FilterReject::GeneralTierExcludesReclaimable);
+        return Err(FilterReject::OnDemandTierExcludesReclaimable);
     }
 
     // Stage 5: Capacity check (accounting for in-flight reservations).
@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn general_tier_excludes_reclaimable_and_spot_prefers_reclaimable() {
+    fn on_demand_tier_excludes_reclaimable_and_spot_prefers_reclaimable() {
         let now = Instant::now();
         let exp = now + Duration::from_secs(30);
         let reclaimable_probe = base_probe(HostArch::Arm64, true);
@@ -267,11 +267,11 @@ mod tests {
             free_memory_mib: 8192,
             active_jobs: 0,
         }];
-        let gen_req = base_request(JobTier::OnDemand, 500, 256);
+        let on_demand_req = base_request(JobTier::OnDemand, 500, 256);
         let spot_req = base_request(JobTier::Spot, 500, 256);
 
         assert_eq!(
-            select_worker(reclaim_only.clone(), &gen_req, &excluded, now),
+            select_worker(reclaim_only.clone(), &on_demand_req, &excluded, now),
             None
         );
         assert_eq!(
@@ -304,7 +304,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            select_worker(both.clone(), &gen_req, &excluded, now),
+            select_worker(both.clone(), &on_demand_req, &excluded, now),
             Some(1)
         );
         assert_eq!(select_worker(both, &spot_req, &excluded, now), Some(2));

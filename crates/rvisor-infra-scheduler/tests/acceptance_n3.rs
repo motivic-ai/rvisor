@@ -262,7 +262,7 @@ fn n3_one_round_trip_join_and_worker_table_registration() {
 }
 
 #[test]
-fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
+fn n3_placement_refusal_retry_and_on_demand_tier_excludes_reclaimable_workers() {
     // Required black-box behaviour alongside one-round-trip join:
     // (1) Place a JobTier::OnDemand create when only a reclaimable worker is joined ->
     //     not placed on the reclaimable worker; place a JobTier::Spot create -> placed.
@@ -311,23 +311,23 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     let now = now_unix_ms();
     let deadline = now + 120_000;
 
-    // Submit a On-demand-tier job -> MUST NOT be placed on the reclaimable worker.
+    // Submit an on-demand-tier job -> MUST NOT be placed on the reclaimable worker.
     let on_demand_req = make_create_request([0x01; 16], JobTier::OnDemand, deadline);
-    let general_create = log_client
+    let on_demand_create = log_client
         .append_create(None, on_demand_req, now)
         .expect("append_create on-demand rpc")
         .expect("append_create on-demand ok");
-    let general_job_id = general_create.job_id;
+    let on_demand_job_id = on_demand_create.job_id;
 
     assert!(
         try_read_worker_frame(&mut reclaim_stream, Duration::from_millis(150)).is_none(),
         "JobTier::OnDemand create MUST NEVER be placed onto a reclaimable worker"
     );
-    let gen_status = log_client
-        .query_job(general_job_id)
+    let on_demand_status = log_client
+        .query_job(on_demand_job_id)
         .expect("query_job on-demand");
-    assert_eq!(gen_status.state, JobState::Pending);
-    assert!(gen_status.placement.is_none());
+    assert_eq!(on_demand_status.state, JobState::Pending);
+    assert!(on_demand_status.placement.is_none());
 
     // Submit a Spot-tier job -> MUST be placed onto the reclaimable worker immediately.
     let spot_req = make_create_request([0x02; 16], JobTier::Spot, deadline);
@@ -385,7 +385,7 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     // On-demand job is STILL pending until a non-reclaimable worker joins.
     assert_eq!(
         log_client
-            .query_job(general_job_id)
+            .query_job(on_demand_job_id)
             .expect("query on-demand")
             .state,
         JobState::Pending
@@ -395,11 +395,11 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     let join_start = Instant::now();
     let (mut worker_a_stream, worker_a_join) =
         join_mock_worker(sched_addr, "worker-steady-a", false);
-    let general_item = match read_worker_frame(&mut worker_a_stream) {
+    let on_demand_item = match read_worker_frame(&mut worker_a_stream) {
         WorkerMessage::SpawnBatch(batch) => {
             assert_eq!(batch.lease_term, worker_a_join.lease_term);
             assert_eq!(batch.items.len(), 1);
-            assert_eq!(batch.items[0].job_id, general_job_id);
+            assert_eq!(batch.items[0].job_id, on_demand_job_id);
             batch.items[0]
         }
         other => panic!("expected immediate SpawnBatch on steady Worker A, got {other:?}"),
@@ -412,9 +412,9 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     send_worker_frame(
         &mut worker_a_stream,
         &WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
-            request_id: general_item.request_id,
-            job_id: general_item.job_id,
-            attempt: general_item.attempt,
+            request_id: on_demand_item.request_id,
+            job_id: on_demand_item.job_id,
+            attempt: on_demand_item.attempt,
             decision: AdmitDecision::Admitted,
         }),
         20,
@@ -422,37 +422,40 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     send_worker_frame(
         &mut worker_a_stream,
         &WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
-            request_id: general_item.request_id,
-            job_id: general_item.job_id,
-            attempt: general_item.attempt,
-            epoch: general_item.epoch,
+            request_id: on_demand_item.request_id,
+            job_id: on_demand_item.job_id,
+            attempt: on_demand_item.attempt,
+            epoch: on_demand_item.epoch,
             outcome: ReadyOutcome::Ready {
                 control_endpoint: "unix:///tmp/on-demand-a.sock".into(),
             },
         }),
         21,
     );
-    let gen_ready = log_client
-        .wait_ready(general_job_id, 3_000)
+    let on_demand_ready = log_client
+        .wait_ready(on_demand_job_id, 3_000)
         .expect("wait_ready on-demand");
-    assert!(gen_ready.ready);
+    assert!(on_demand_ready.ready);
     assert_eq!(
-        gen_ready.placement.expect("on-demand placement").worker_id,
+        on_demand_ready
+            .placement
+            .expect("on-demand placement")
+            .worker_id,
         worker_a_join.worker_id
     );
 
-    // Exit general_job_id on Worker A so Worker A and Worker B start Part (2) with equal load.
+    // Exit on_demand_job_id on Worker A so Worker A and Worker B start Part (2) with equal load.
     send_worker_frame(
         &mut worker_a_stream,
         &WorkerMessage::ExitReport(ExitReport {
             lease_term: worker_a_join.lease_term,
             record: ExitRecord {
                 record_version: RECORD_VERSION,
-                job_id: general_item.job_id,
+                job_id: on_demand_item.job_id,
                 reason: ExitReason::Exited,
                 worker_id: worker_a_join.worker_id,
-                epoch: general_item.epoch,
-                attempt: general_item.attempt,
+                epoch: on_demand_item.epoch,
+                attempt: on_demand_item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
             },
@@ -462,9 +465,9 @@ fn n3_placement_refusal_retry_and_general_tier_excludes_reclaimable_workers() {
     assert_eq!(
         read_worker_frame(&mut worker_a_stream),
         WorkerMessage::ExitAck {
-            job_id: general_item.job_id,
-            attempt: general_item.attempt,
-            epoch: general_item.epoch,
+            job_id: on_demand_item.job_id,
+            attempt: on_demand_item.attempt,
+            epoch: on_demand_item.epoch,
         }
     );
 

@@ -172,6 +172,7 @@ fn ids_hex_and_enums_roundtrip() {
     assert_eq!(parse_job_tier("on-demand").unwrap(), JobTier::OnDemand);
     assert_eq!(parse_job_tier("spot").unwrap(), JobTier::Spot);
     assert!(parse_job_tier("gold").is_err());
+    assert!(parse_job_tier("general").is_err());
 
     assert_eq!(
         parse_preemption_outcome("move").unwrap(),
