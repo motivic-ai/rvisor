@@ -18,8 +18,8 @@ pub mod upload;
 pub mod workingset;
 
 pub use cache::{
-    CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore, PagerCache, PlainBlobStore,
-    ResolvedBlobRange, VerifyMode,
+    CacheConfig, CacheStats, DEFAULT_MAX_JOB_BYTES, LazyVerifyFailureHook, PagerBlobStore,
+    PagerCache, PlainBlobStore, ResolvedBlobRange, VerifyMode,
 };
 pub use client::{PagerClient, ResolvedRange, default_pager_ring_config};
 pub use daemon::{PagerAdminClient, PagerConfig, PagerDaemon, run_pager_main};
