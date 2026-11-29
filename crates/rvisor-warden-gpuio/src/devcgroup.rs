@@ -276,9 +276,7 @@ impl DeviceCgroup {
 
     /// Releases ownership without removing the cgroup, so it can outlive this process.
     pub fn into_path(self) -> PathBuf {
-        let path = self.path.clone();
-        std::mem::forget(self);
-        path
+        std::mem::take(&mut std::mem::ManuallyDrop::new(self).path)
     }
 
     /// Makes `cmd`'s child join this cgroup before `exec`.

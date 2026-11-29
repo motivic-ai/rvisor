@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Host GPU inventory parsed from fixture trees (formats from the NVIDIA open kernel module
 //! 580.105.08 `nv-procfs.c` / `nv-caps.c` `seq_printf` calls) and, where present, the live host.
 
