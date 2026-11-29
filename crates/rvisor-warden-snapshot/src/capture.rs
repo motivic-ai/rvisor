@@ -1252,11 +1252,15 @@ impl SnapshotEngine {
             thread: &'a RegisteredThread,
             child_spaces: Vec<(u64, Handle<AddressSpace>)>,
             child_files: Vec<(u64, Handle<FileContent>)>,
+            owned_slices: Vec<ExtentSlice>,
             armed: bool,
         }
 
         impl<P: Platform> Drop for ForkCleanupGuard<'_, P> {
             fn drop(&mut self) {
+                for slice in self.owned_slices.drain(..) {
+                    let _ = self.mm.pool().release_range(slice);
+                }
                 if !self.armed {
                     return;
                 }
@@ -1275,6 +1279,7 @@ impl SnapshotEngine {
             thread,
             child_spaces: Vec::with_capacity(parent_spaces.len()),
             child_files: Vec::with_capacity(parent_files.len()),
+            owned_slices: Vec::new(),
             armed: true,
         };
         let mut parent_fc_to_child_fc: HashMap<Handle<FileContent>, Handle<FileContent>> =
@@ -1289,46 +1294,84 @@ impl SnapshotEngine {
             guard.child_files.push((raw_id, cloned));
         }
 
-        let rw_prot = Prot::READ.union(Prot::WRITE);
-        for &(raw_id, as_h) in parent_spaces {
-            let parent_vmas = mm.list_vmas(as_h)?;
-
-            struct SharedAnonSnapshot {
-                vma_idx: usize,
-                runs: Vec<(u64, Vec<u8>)>,
-            }
-
-            // Snapshot pre-fork resident slices for anonymous MAP_SHARED VMAs BEFORE
-            // `fork_cow` materializes gaps so we deep-copy only live pages into isolated
-            // child extents (preventing cross-sandbox shared mutations!).
-            let mut anon_shared_snapshots: Vec<SharedAnonSnapshot> = Vec::new();
-            for (vma_idx, vma) in parent_vmas.iter().enumerate() {
-                if !vma.flags.is_immutable() && !vma.is_file_backed() && vma.flags.is_shared() {
-                    let runs = mm.resident_runs_in_range(as_h, vma.start, vma.end)?;
-                    let mut copied = Vec::with_capacity(runs.len());
-                    for (run_va, slice) in runs {
-                        let byte_len = (slice.page_count as usize) * PAGE_SIZE;
-                        let mut buf = vec![0u8; byte_len];
-                        mm.pool()
-                            .copy_from_guest(slice.extent, slice.byte_offset(), &mut buf)
-                            .map_err(|_| {
-                                SnapshotError::InvalidArgument(
-                                    "failed reading parent anonymous MAP_SHARED extent".into(),
-                                )
-                            })?;
-                        copied.push((run_va, buf));
+        // Read every parent space BEFORE `fork_cow` materializes shared gaps, so each parent
+        // backing gets exactly one child copy that every child space shares.
+        let mut parent_vmas = Vec::with_capacity(parent_spaces.len());
+        let mut anon_shared_runs: Vec<Vec<(u64, ExtentSlice)>> =
+            Vec::with_capacity(parent_spaces.len());
+        let mut anon_ranges = Vec::new();
+        let mut file_ranges = Vec::new();
+        for &(_, as_h) in parent_spaces {
+            let vmas = mm.list_vmas(as_h)?;
+            let mut runs = Vec::new();
+            for vma in &vmas {
+                if vma.flags.is_immutable() || !vma.flags.is_shared() {
+                    continue;
+                }
+                if !vma.is_file_backed() {
+                    for (va, slice) in mm.resident_runs_in_range(as_h, vma.start, vma.end)? {
+                        let start = u64::from(slice.start_page);
+                        anon_ranges.push((
+                            slice.extent,
+                            start,
+                            start + u64::from(slice.page_count),
+                        ));
+                        runs.push((va, slice));
                     }
-                    anon_shared_snapshots.push(SharedAnonSnapshot {
-                        vma_idx,
-                        runs: copied,
-                    });
+                } else if !parent_fc_to_child_fc.contains_key(&vma.file_content) {
+                    let start = vma.file_offset / PAGE_SIZE_U64;
+                    file_ranges.push((vma.file_content, start, start + vma.len() / PAGE_SIZE_U64));
                 }
             }
+            parent_vmas.push(vmas);
+            anon_shared_runs.push(runs);
+        }
 
+        let mut anon_backing: HashMap<ExtentId, Vec<(u64, ExtentSlice)>> = HashMap::new();
+        for (extent, ranges) in merge_page_ranges(anon_ranges) {
+            let copies = anon_backing.entry(extent).or_default();
+            for (start, end) in ranges {
+                let parent = ExtentSlice::new(extent, page_u32(start)?, page_u32(end - start)?);
+                let child = mm.pool().duplicate_slice(parent)?;
+                guard.owned_slices.push(child);
+                copies.push((start, child));
+            }
+        }
+
+        // Unlisted shared files become one anonymous shared copy per parent FileContent, so
+        // mutations never reach the parent and no FileContent handle is orphaned.
+        let mut file_backing: HashMap<Handle<FileContent>, Vec<(u64, ExtentSlice)>> =
+            HashMap::new();
+        for (fc, ranges) in merge_page_ranges(file_ranges) {
+            let copies = file_backing.entry(fc).or_default();
+            for (start, end) in ranges {
+                let child = mm.pool().alloc_extent(page_u32(end - start)?)?;
+                guard.owned_slices.push(child);
+                let runs = read_file_pages_for_isolation(
+                    mm,
+                    fc,
+                    start * PAGE_SIZE_U64,
+                    (end - start) * PAGE_SIZE_U64,
+                )?;
+                for (rel, bytes) in runs {
+                    mm.pool()
+                        .copy_to_guest(child.extent, child.byte_offset() + rel, &bytes)
+                        .map_err(|_| {
+                            SnapshotError::InvalidArgument(
+                                "failed writing isolated MAP_SHARED file copy".into(),
+                            )
+                        })?;
+                }
+                copies.push((start, child));
+            }
+        }
+
+        let rw_prot = Prot::READ.union(Prot::WRITE);
+        for (space_idx, &(raw_id, as_h)) in parent_spaces.iter().enumerate() {
             let child_as = mm.fork_cow(thread, as_h)?;
             guard.child_spaces.push((raw_id, child_as));
 
-            for (vma_idx, vma) in parent_vmas.iter().enumerate() {
+            for vma in &parent_vmas[space_idx] {
                 if vma.flags.is_immutable() {
                     continue;
                 }
@@ -1348,30 +1391,21 @@ impl SnapshotEngine {
                             vma.file_offset,
                         )?;
                     } else {
-                        // Unenumerated file-backed MAP_SHARED VMA: isolate by copying its mapped
-                        // bytes into a fresh anonymous MAP_SHARED VMA so mutations never leak back
-                        // into the parent sandbox and zero orphaned FileContent handles leak.
-                        let copied_runs = read_file_vma_pages_for_isolation(
-                            mm,
-                            vma.file_content,
-                            vma.start,
-                            vma.file_offset,
-                            vma.len(),
-                        )?;
                         mm.mmap_anonymous(
                             thread,
                             child_as,
                             vma.start,
                             vma.len(),
-                            rw_prot,
+                            vma.prot,
                             MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
                         )?;
-                        for (va, bytes) in copied_runs {
-                            mm.copy_out(child_as, va, &bytes)?;
-                        }
-                        if vma.prot != rw_prot {
-                            mm.mprotect(thread, child_as, vma.start, vma.len(), vma.prot)?;
-                        }
+                        let child = child_backing_slice(
+                            &file_backing,
+                            &vma.file_content,
+                            vma.file_offset / PAGE_SIZE_U64,
+                            page_u32(vma.len() / PAGE_SIZE_U64)?,
+                        )?;
+                        mm.map_shared_anon_slice(child_as, vma.start, child)?;
                     }
                 } else if vma.is_file_backed() && !vma.flags.is_shared() {
                     if let Some(&child_fc) = parent_fc_to_child_fc.get(&vma.file_content) {
@@ -1418,26 +1452,27 @@ impl SnapshotEngine {
                         }
                     }
                 } else if !vma.is_file_backed() && vma.flags.is_shared() {
-                    // Isolate anonymous MAP_SHARED VMA across sandboxes by replacing the shared
-                    // mapping in `child_as` with fresh private-to-child anonymous MAP_SHARED extents.
+                    // Replace the parent-shared backing with the one child copy of each parent
+                    // extent, so child spaces keep sharing with each other but not the parent.
                     mm.mmap_anonymous(
                         thread,
                         child_as,
                         vma.start,
                         vma.len(),
-                        rw_prot,
+                        vma.prot,
                         MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
                     )?;
-                    if let Some(snap) = anon_shared_snapshots
-                        .iter()
-                        .find(|snap| snap.vma_idx == vma_idx)
-                    {
-                        for (va, bytes) in &snap.runs {
-                            mm.copy_out(child_as, *va, bytes)?;
+                    for &(va, parent) in &anon_shared_runs[space_idx] {
+                        if va < vma.start || va >= vma.end {
+                            continue;
                         }
-                    }
-                    if vma.prot != rw_prot {
-                        mm.mprotect(thread, child_as, vma.start, vma.len(), vma.prot)?;
+                        let child = child_backing_slice(
+                            &anon_backing,
+                            &parent.extent,
+                            u64::from(parent.start_page),
+                            parent.page_count,
+                        )?;
+                        mm.map_shared_anon_slice(child_as, va, child)?;
                     }
                 } else {
                     // Anonymous MAP_PRIVATE VMA: already 100% CoW-shared and isolated by `fork_cow`.
@@ -1499,12 +1534,56 @@ impl SnapshotEngine {
     }
 }
 
-/// Read mapped bytes for an unenumerated file-backed `MAP_SHARED` VMA so `fork_in_memory`
-/// can isolate it in the child without leaking a `FileContent` handle or cross-sandbox writes.
-fn read_file_vma_pages_for_isolation<P: Platform>(
+/// Sort and merge overlapping `[start, end)` page ranges per backing key.
+fn merge_page_ranges<K: std::hash::Hash + Eq>(
+    ranges: Vec<(K, u64, u64)>,
+) -> HashMap<K, Vec<(u64, u64)>> {
+    let mut by_key: HashMap<K, Vec<(u64, u64)>> = HashMap::new();
+    for (key, start, end) in ranges {
+        by_key.entry(key).or_default().push((start, end));
+    }
+    for ranges in by_key.values_mut() {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges.iter() {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        *ranges = merged;
+    }
+    by_key
+}
+
+/// Child slice standing in for parent pages `[start, start + count)` of backing `key`.
+fn child_backing_slice<K: std::hash::Hash + Eq>(
+    backing: &HashMap<K, Vec<(u64, ExtentSlice)>>,
+    key: &K,
+    start: u64,
+    count: u32,
+) -> Result<ExtentSlice, SnapshotError> {
+    let missing =
+        || SnapshotError::InvalidArgument("fork_in_memory: unmapped shared backing".into());
+    let copies = backing.get(key).ok_or_else(missing)?;
+    let idx = copies.partition_point(|&(s, _)| s <= start);
+    let &(copy_start, child) = idx
+        .checked_sub(1)
+        .and_then(|i| copies.get(i))
+        .ok_or_else(missing)?;
+    Ok(child.subrange(page_u32(start - copy_start)?, count)?)
+}
+
+fn page_u32(pages: u64) -> Result<u32, SnapshotError> {
+    u32::try_from(pages)
+        .map_err(|_| SnapshotError::InvalidArgument("fork_in_memory: page range overflow".into()))
+}
+
+/// Read the non-zero bytes of `[file_offset, file_offset + vma_len)` of an unenumerated
+/// `MAP_SHARED` file as `(offset relative to file_offset, bytes)` runs for `fork_in_memory`.
+fn read_file_pages_for_isolation<P: Platform>(
     mm: &MmManager<P>,
     fc: Handle<FileContent>,
-    vma_start: u64,
     file_offset: u64,
     vma_len: u64,
 ) -> Result<Vec<(u64, Vec<u8>)>, SnapshotError> {
@@ -1528,7 +1607,7 @@ fn read_file_vma_pages_for_isolation<P: Platform>(
                 }
                 buf.truncate(n);
                 if !is_all_zero(&buf) {
-                    let va = vma_start + (cursor - file_offset);
+                    let va = cursor - file_offset;
                     out.push((va, buf));
                 }
                 cursor += n as u64;
@@ -1557,7 +1636,7 @@ fn read_file_vma_pages_for_isolation<P: Platform>(
                     "failed reading MAP_SHARED FileContent extent".into(),
                 )
             })?;
-        let va = vma_start + (ov_start - start_file_page) * PAGE_SIZE_U64;
+        let va = (ov_start - start_file_page) * PAGE_SIZE_U64;
         out.push((va, buf));
     }
     Ok(out)

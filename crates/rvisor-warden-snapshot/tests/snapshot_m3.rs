@@ -3011,6 +3011,166 @@ fn fork_in_memory_isolates_shared_file_and_anon_mappings_and_cleans_up_on_error(
     );
 }
 
+#[test]
+fn fork_in_memory_keeps_sharing_between_child_spaces_but_not_with_parents() {
+    use rvisor_kernel_abi::mm::MAP_SHARED;
+
+    let _h = test_host();
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let pool = Arc::new(ExtentPool::new());
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        MockPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+
+    let va_anon = 0x1000_0000u64;
+    let va_file_a = 0x1100_0000u64;
+    let va_file_b = 0x1200_0000u64;
+    let parent_a = mm.create_address_space(&reg).unwrap();
+    let unlisted_fc = mm.create_file_content(&reg).unwrap();
+    for p in 0..4u64 {
+        mm.write_file(unlisted_fc, p * PAGE_SIZE_U64, &page_pattern(50, p))
+            .unwrap();
+    }
+    mm.mmap_anonymous(
+        &reg,
+        parent_a,
+        va_anon,
+        4 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.copy_out(parent_a, va_anon, &page_pattern(60, 0))
+        .unwrap();
+    // The same unlisted file mapped twice, the second VMA one page further into it.
+    mm.mmap_file(
+        &reg,
+        parent_a,
+        va_file_a,
+        3 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_FIXED,
+        unlisted_fc,
+        0,
+    )
+    .unwrap();
+    mm.mmap_file(
+        &reg,
+        parent_a,
+        va_file_b,
+        3 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_FIXED,
+        unlisted_fc,
+        PAGE_SIZE_U64,
+    )
+    .unwrap();
+    // Guest fork: parent spaces A and B share the anonymous memory and the file.
+    let parent_b = mm.fork_cow(&reg, parent_a).unwrap();
+    let probe = page_pattern(61, 1);
+    mm.copy_out(parent_b, va_anon + PAGE_SIZE_U64, &probe)
+        .unwrap();
+    let mut buf = [0u8; PAGE_SIZE];
+    mm.copy_in(parent_a, va_anon + PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(buf, probe, "precondition: parents share anon memory");
+    let frames_before = pool.live_frames();
+
+    let forked = SnapshotEngine::fork_in_memory(
+        &mm,
+        &tasks,
+        &stw,
+        &q,
+        &reg,
+        None,
+        &[(1, parent_a), (2, parent_b)],
+        &[],
+        JobId::new(1, 704),
+        None,
+        Duration::from_secs(2),
+        None,
+        &[],
+        |_| {},
+    )
+    .unwrap();
+    let child_a = forked.child_spaces[0].1;
+    let child_b = forked.child_spaces[1].1;
+
+    mm.copy_in(child_b, va_anon + PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(buf, probe, "child inherits shared anon contents");
+    let anon_write = page_pattern(70, 0);
+    mm.copy_out(child_a, va_anon, &anon_write).unwrap();
+    mm.copy_in(child_b, va_anon, &mut buf).unwrap();
+    assert_eq!(buf, anon_write, "A' anon write must be visible in B'");
+    for parent in [parent_a, parent_b] {
+        mm.copy_in(parent, va_anon, &mut buf).unwrap();
+        assert_eq!(
+            buf,
+            page_pattern(60, 0),
+            "child anon write leaked to parent"
+        );
+    }
+    let unbacked_write = page_pattern(71, 3);
+    mm.copy_out(child_b, va_anon + 3 * PAGE_SIZE_U64, &unbacked_write)
+        .unwrap();
+    mm.copy_in(child_a, va_anon + 3 * PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf, unbacked_write,
+        "never-touched shared page stays shared"
+    );
+
+    // File page 1 is page 1 of the first mapping and page 0 of the second.
+    let file_write = page_pattern(72, 1);
+    mm.copy_out(child_b, va_file_a + PAGE_SIZE_U64, &file_write)
+        .unwrap();
+    for va in [va_file_a + PAGE_SIZE_U64, va_file_b] {
+        for child in [child_a, child_b] {
+            mm.copy_in(child, va, &mut buf).unwrap();
+            assert_eq!(
+                buf, file_write,
+                "child file write must reach every child mapping"
+            );
+        }
+        for parent in [parent_a, parent_b] {
+            mm.copy_in(parent, va, &mut buf).unwrap();
+            assert_eq!(
+                buf,
+                page_pattern(50, 1),
+                "child file write leaked to parent"
+            );
+        }
+    }
+    mm.copy_in(child_a, va_file_b + 2 * PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(buf, page_pattern(50, 3));
+
+    mm.destroy_address_space(&reg, child_a).unwrap();
+    mm.destroy_address_space(&reg, child_b).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        frames_before,
+        "child copies of shared backings must be freed with the child spaces"
+    );
+    mm.destroy_address_space(&reg, parent_a).unwrap();
+    mm.destroy_address_space(&reg, parent_b).unwrap();
+    mm.destroy_file_content(&reg, unlisted_fc).unwrap();
+    assert_eq!(
+        pool.live_frames(),
+        1,
+        "only shared trampoline frame should remain"
+    );
+}
+
 // ===========================================================================
 // Test 12: Item #2 — Non-destructive STW dirty-state rollback when
 //          FrozenSnapshot is dropped or BlobStore commit fails

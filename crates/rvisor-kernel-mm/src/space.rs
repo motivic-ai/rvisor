@@ -1383,6 +1383,65 @@ impl<P: Platform> MmManager<P> {
         Ok(range)
     }
 
+    /// Back the unbacked range at `start` inside one anonymous `MAP_SHARED` VMA with
+    /// `slice`, taking a new reference via `ExtentPool::share_range`. Every address space
+    /// given the same slice shares those pages, as after `fork_cow`.
+    pub fn map_shared_anon_slice(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        start: u64,
+        slice: ExtentSlice,
+    ) -> Result<(), MmError> {
+        if slice.page_count == 0 || !start.is_multiple_of(PAGE_SIZE_U64) {
+            return Err(MmError::InvalidArgument);
+        }
+        let end = start
+            .checked_add(slice.byte_len())
+            .ok_or(MmError::InvalidArgument)?;
+        let slot = self.get_slot(as_handle)?;
+        let map_r = self
+            .mapping_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let vma = slot
+            .vma_index
+            .try_read()
+            .expect("mapping_lock guarantees reader safety")
+            .lookup(start)
+            .ok_or(MmError::NotMapped)?;
+        if vma.is_file_backed() || !vma.flags.is_shared() || vma.end < end {
+            return Err(MmError::InvalidArgument);
+        }
+        let mut active_w = self
+            .active_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        drop(map_r);
+        let (backed, installed) = {
+            let mut active = slot
+                .active
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            if !active.overlapping_range(start, end).is_empty() {
+                return Err(MmError::Exists);
+            }
+            let shared_slice = self.pool.share_range(slice)?;
+            active.insert(ActiveRun::new(
+                start,
+                shared_slice,
+                vma.prot,
+                None,
+                vma.flags,
+            ));
+            (active.backed_pages(), active.installed_pages())
+        };
+        let meta = active_w.write(&self.active_meta);
+        meta.backed_pages = backed;
+        meta.installed_pages = installed;
+        meta.active_seq = meta.active_seq.wrapping_add(1);
+        Ok(())
+    }
+
     /// Fork `parent` into a new copy-on-write child [`AddressSpace`].
     ///
     /// Lock ordering and concurrency invariant:
