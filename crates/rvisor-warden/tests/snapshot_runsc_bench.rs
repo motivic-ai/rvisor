@@ -1679,7 +1679,9 @@ fn bench_three_column_startup_and_live_snapshot_restore() {
 
         // 3. rvisor-warden --run (CLI subprocess, PtracePlatform)
         let mut cmd = Command::new(&warden_bin);
-        cmd.arg("--run").arg(&cold_bin);
+        cmd.env("RVISOR_PLATFORM", "ptrace")
+            .arg("--run")
+            .arg(&cold_bin);
         rvisor_cli_ms
             .push(run_command_expect_ok(&mut cmd, "rvisor-warden --run").as_secs_f64() * 1000.0);
 
