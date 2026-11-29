@@ -2861,3 +2861,37 @@ fn bench_0_three_columns_mock_rustfs_aws() {
         .collect();
     assert!(failed.is_empty(), "columns failed: {failed:?}");
 }
+
+/// Manual cleanup of one AWS run, for when a run died before its own cleanup (expired session,
+/// SIGKILL). `RVISOR_S3_BENCH_PURGE_PREFIX` is the `rvisor-bench/<hex>` prefix the run printed.
+#[test]
+#[ignore = "manual: RVISOR_S3_BENCH_PURGE_PREFIX=rvisor-bench/<hex> + AWS env, run with --ignored"]
+fn purge_aws_run_prefix() {
+    let prefix = std::env::var("RVISOR_S3_BENCH_PURGE_PREFIX").unwrap_or_default();
+    let prefix = prefix.trim().trim_end_matches('/');
+    let hex = prefix.strip_prefix("rvisor-bench/").unwrap_or("");
+    assert!(
+        hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "RVISOR_S3_BENCH_PURGE_PREFIX must be rvisor-bench/<16 hex> as printed by bench_0"
+    );
+    let t = Target::aws().unwrap_or_else(|reason| panic!("{reason}"));
+    for versioned in [true, false] {
+        let store = t.store(versioned, prefix).unwrap_or_else(|e| panic!("{e}"));
+        let purged = store
+            .purge_prefix("")
+            .unwrap_or_else(|e| panic!("purge failed: {}", scrub(&e)));
+        let left = store
+            .list_versions_paginated(&format!("{prefix}/"), None, |_, _| Ok(()))
+            .unwrap_or_else(|e| panic!("verify failed: {}", scrub(&e)));
+        let label = if versioned {
+            "versioned"
+        } else {
+            "unversioned"
+        };
+        println!(
+            "{label} bucket: purged {purged}, left {} versions + {} markers under {prefix}/",
+            left.objects, left.delete_markers
+        );
+        assert_eq!(left.objects + left.delete_markers, 0);
+    }
+}
