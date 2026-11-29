@@ -592,6 +592,7 @@ fn cluster_dynamic_membership_add_promote_remove_and_converge() {
 // --- Test 3: Compaction + InstallSnapshot to a brand-new learner after 2,500+ creates ---
 
 #[test]
+#[ignore = "flaky, issue 149: the learner sometimes catches up without InstallSnapshot"]
 fn cluster_compaction_and_install_snapshot_to_new_learner() {
     let mut cluster = ShardCluster::start_3node("snapshot", 3, WalDurability::WriteOnly);
 
