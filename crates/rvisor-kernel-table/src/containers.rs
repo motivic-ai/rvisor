@@ -25,7 +25,7 @@ use crate::column::{
 };
 use crate::handle::{AtomicHandle, Handle};
 use crate::lock::{ReadLockToken, ShardedLock, WriteLockToken, held_lock_count};
-use crate::plain::Plain;
+use crate::plain::{DirectMapSafe, Plain, sealed};
 use crate::quiescence::{OnlinePin, QuiescenceDomain, RegisteredThread};
 use crate::table::{Table, TableConfig};
 
@@ -42,6 +42,9 @@ crate::define_plain! {
         pub next: Handle<K>,
     }
 }
+
+impl<K: ObjectKind> sealed::Sealed for ListLinks<K> {}
+impl<K: ObjectKind> DirectMapSafe for ListLinks<K> {}
 
 impl<K: ObjectKind> ListLinks<K> {
     #[inline]
@@ -64,6 +67,9 @@ crate::define_plain! {
         pub _pad: u32,
     }
 }
+
+impl<K: ObjectKind> sealed::Sealed for ListHead<K> {}
+impl<K: ObjectKind> DirectMapSafe for ListHead<K> {}
 
 impl<K: ObjectKind> ListHead<K> {
     #[inline]
@@ -527,7 +533,7 @@ impl AtomicCellSlab {
 impl Drop for AtomicCellSlab {
     fn drop(&mut self) {
         let h = rvisor_kernel_core::try_host();
-        let st = self.state.get_mut().unwrap();
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         for (_, hdr) in st.limbo.drain(..) {
             // SAFETY: Slab is being dropped exclusively.
             let boxed = unsafe { Box::from_raw(hdr) };
@@ -985,6 +991,9 @@ crate::define_plain! {
         pub _pad: u32,
     }
 }
+
+impl sealed::Sealed for DeferredList {}
+impl DirectMapSafe for DeferredList {}
 
 impl DeferredList {
     #[inline]

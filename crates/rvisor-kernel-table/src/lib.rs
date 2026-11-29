@@ -1,5 +1,5 @@
-//! Columnar object tables, handles, guards, containers, and quiescence for
-//! rvisor (`rvisor-kernel-table`, Package R1).
+//! Columnar object tables, handles, guards, containers, quiescence, and
+//! persistence for rvisor (`rvisor-kernel-table`, Packages R1 & S2).
 //!
 //! # Architecture overview
 //! - [`Handle<K>`] & [`AtomicHandle<K>`]: 8-byte typed handles (`index` +
@@ -23,13 +23,19 @@
 //! - **Table-backed containers:** [`ListHead`]/[`ListLinks`],
 //!   [`AtomicCellMap`]/[`AtomicCellSlab`], [`ChainedHashTable`],
 //!   [`SparseRadixArray`], and [`DeferredList`]/[`DeferredPool`].
-//! - **Rule H1:** all backing memory is allocated strictly through
-//!   `rvisor_kernel_core::host()`.
+//! - **Table persistence (Package S2):** [`TableSchemaDescriptor`] and
+//!   [`ColumnDescriptor`] (never persisting [`LockColumn`]s), dirty-page
+//!   queries via `Host::dirty_pages`, deterministic full & incremental delta
+//!   dump/restore (in-memory or lazy `Host::map_readonly_private` clones), and
+//!   [`TableSchemaUpgrade`] hooks for `rvisor-warden-snapshot`.
+//! - **Rule H1:** all backing memory, base mapping, and dirty-page queries flow
+//!   strictly through `rvisor_kernel_core::host()`.
 
 pub mod column;
 pub mod containers;
 pub mod handle;
 pub mod lock;
+pub mod persist;
 pub mod plain;
 pub mod quiescence;
 pub mod seqlock;
@@ -52,7 +58,14 @@ pub use lock::{
     ShardedWriteGuard, WriteLockToken, held_lock_count, is_holding_lock_level, max_held_lock_level,
     set_thread_lock_order_checking,
 };
-pub use plain::{AtomicRow, CachePadded, Plain};
+pub use persist::{
+    AdditiveZeroUpgrade, BaseChunkPlacement, ChunkFreeState, ColumnDescriptor, ColumnDirtyPages,
+    ColumnKind, ColumnSpec, ColumnUpgradePlan, DeltaChunkMode, DirtyPageSlice, PersistError,
+    SNAPSHOT_MAGIC, SNAPSHOT_PAGE_SIZE, SNAPSHOT_PREAMBLE_LEN, SnapshotImageKind, SourceRowView,
+    TableBaseLayout, TableDirtySnapshot, TableSchemaDescriptor, TableSchemaUpgrade,
+    TableSnapshotInfo, inspect_snapshot, parse_base_layout, parse_base_layout_header_only,
+};
+pub use plain::{AtomicRow, CachePadded, DirectMapSafe, Plain};
 pub use quiescence::{
     MAX_REGISTERED_THREADS, OfflineGuard, OnlinePin, QuiescenceDomain, RegisteredThread,
 };

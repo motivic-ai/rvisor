@@ -24,13 +24,18 @@ pub use warden::{WardenControlMessage, WardenStartColdBoot, WardenStatus, Warden
 pub use worker::{
     AdmitDecision, CancelRequest, CancelResponse, CancelStatus, DrainRequest, DrainResponse,
     ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse,
-    ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
-    WorkerMessage,
+    LeaseRenewRequest, LeaseRenewResponse, ReadyOutcome, RefusalReason, ShardWatermark,
+    SnapshotMode, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest,
+    TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 adds M5 control-plane messages (`TelemetryBatch`, `LeaseRenew*`,
+/// `Snapshot*`, and `WardenControlMessage::RenewLease*`) while keeping all v1
+/// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;

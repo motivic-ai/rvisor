@@ -11,7 +11,7 @@ use core::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::kind::{Dentry, FileDescription, Inode, Mount};
+use rvisor_kernel_core::kind::{Dentry, FileDescription, Inode, Mount, WaitQueue};
 use rvisor_kernel_table::{Handle, RegisteredThread};
 
 use crate::abi::{Dirent, OpenFlags, PollEvents, SeekFrom, Stat};
@@ -157,6 +157,26 @@ pub trait FileOps: Send + Sync {
 
     /// Unregister a previously registered readiness listener.
     fn unregister_waiter(&self, _ctx: &FileOpContext<'_>, _token: u64) {}
+
+    /// Return the underlying [`WaitQueue`] handle(s) for this open file description
+    /// so `poll`, `select`, and `epoll` can attach `WakeKind::Task` / `WakeKind::Epoll`
+    /// entries directly into `WaitTable` with deferred wakeup safety.
+    fn wait_queues(&self, _ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
+        Vec::new()
+    }
+
+    /// Returns `true` if this open file description can be monitored by `epoll`
+    /// (`epoll_ctl(EPOLL_CTL_ADD)` rejects non-pollable files like regular files
+    /// and directories with `EPERM`).
+    fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
+        false
+    }
+
+    /// If this file is itself an `epoll` instance, returns its `epoll_id` so
+    /// `epoll_ctl` can perform cycle and nesting-depth checks.
+    fn epoll_instance_id(&self, _ctx: &FileOpContext<'_>) -> Option<u64> {
+        None
+    }
 }
 
 /// Fixed-slot dispatch table mapping [`FileKind`] -> `Arc<dyn FileOps>`.
