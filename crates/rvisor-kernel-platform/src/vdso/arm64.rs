@@ -17,10 +17,10 @@ use rvisor_kernel_abi::elf::{
 };
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, MOV_X8_RT_SIGRETURN_INSN, SVC_0_INSN};
 use rvisor_kernel_core::{
-    ExtentRun, GuestRange, Host, HostError, HostRegion, MapSource, Platform, PlatformError, Prot,
-    SpaceId,
+    ExtentRun, GuestRange, Host, HostError, HostRegion, MapSource, Platform, Prot, SpaceId,
 };
 
+pub use super::VdsoInstallError;
 use super::{
     VDSO_CODE_PAGE_OFFSET, VDSO_PAGE_SIZE, VDSO_VVAR_PAGE_OFFSET, VVAR_OFF_CNTVCT_BASE,
     VVAR_OFF_MONO_BASE_NS, VVAR_OFF_MULT, VVAR_OFF_REAL_BASE_NS, VVAR_OFF_SEQ, VVAR_OFF_SHIFT,
@@ -858,44 +858,6 @@ pub fn read_cntfrq_el0() -> u64 {
 // ============================================================================
 // Platform Installation Helper
 // ============================================================================
-
-/// Error returned when installing the arm64 vDSO and `vvar` pages into a guest address space.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum VdsoInstallError {
-    Host(HostError),
-    Platform(PlatformError),
-    Vvar(VvarError),
-}
-
-impl From<HostError> for VdsoInstallError {
-    fn from(e: HostError) -> Self {
-        Self::Host(e)
-    }
-}
-
-impl From<PlatformError> for VdsoInstallError {
-    fn from(e: PlatformError) -> Self {
-        Self::Platform(e)
-    }
-}
-
-impl From<VvarError> for VdsoInstallError {
-    fn from(e: VvarError) -> Self {
-        Self::Vvar(e)
-    }
-}
-
-impl core::fmt::Display for VdsoInstallError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Host(e) => write!(f, "vdso host error: {e:?}"),
-            Self::Platform(e) => write!(f, "vdso platform error: {e:?}"),
-            Self::Vvar(e) => write!(f, "vdso vvar error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for VdsoInstallError {}
 
 /// Installed arm64 vDSO + `vvar` mapping handles and warden-side [`VvarUpdater`].
 ///

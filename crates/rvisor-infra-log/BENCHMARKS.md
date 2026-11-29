@@ -116,3 +116,71 @@ RPC CreateReply encode+decode:   16226273 ops/s  (  61.6 ns/op, N=500000)
 - Bare-metal Linux NVMe `fdatasync` latency (these measurements ran on `ext4` inside a WSL2 virtual disk, where `fdatasync` shows ~1–2 ms jitter per call).
 - Native `arm64` Linux execution and cache-line behavior.
 - Multi-shard / 64-thread concurrent throughput and network-level `LogServer`/`LogClient` RPS under loadgen.
+
+---
+
+## Production M5 C1 Replicated ShardLog Benchmarks
+
+Reproducible release-mode benchmarks for the production M5 Package C1 pure-Rust, zero-dependency, `#![forbid(unsafe_code)]` Multi-Raft engine (`rvisor_infra_log::raft::ReplicatedShardLog` wrapping N1's full `ShardLog` state machine over persistent `TCP_NODELAY` `RVRF` v1 sockets and a dedicated background async WAL group-commit writer thread).
+
+### Command
+
+```sh
+cargo run --release -p rvisor-infra-log --example bench_raft
+```
+
+Benchmark source: [`examples/bench_raft.rs`](examples/bench_raft.rs).
+
+### Environment & Metadata
+
+- **Commit:** `3db6d4b97abdb7dc1dfb5d12a5cfb2b44e59f44f` (`3db6d4b`, branch `control-c1-raft`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `--release` (optimized)
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 physical cores / 32 threads; 768 KiB L1d, 16 MiB L2, 96 MiB L3), 78 GiB RAM (16 GiB swap), `ext4` root filesystem on virtualized disk (shared host)
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM)
+
+### Summary & Spread Across 3 Back-to-Back Trials
+
+| Scenario | Trial 1 | Trial 2 | Trial 3 | Min–Max Spread (Median) |
+|---|---:|---:|---:|---:|
+| **1-shard (3 nodes), `wal-fdatasync`, `B=1024`, `c=8`** | 492,252/s (p50 15.08 ms, p99 39.69 ms, 197 syncs) | 447,181/s (p50 17.28 ms, p99 42.57 ms, 186 syncs) | 490,636/s (p50 14.73 ms, p99 47.31 ms, 203 syncs) | **447.2k–492.3k creates/s** (med **490.6k/s**, p99 39.69–47.31 ms) |
+| **16-shard (48 nodes), `mem`, `B=1024`, `c=8`** | 2,440,117/s (p50 40.15 ms, p99 191.47 ms) | 1,349,403/s (p50 26.49 ms, p99 308.01 ms) | 1,218,301/s (p50 39.74 ms, p99 289.37 ms) | **1.22M–2.44M creates/s** (med **1.35M/s**, p99 191.47–308.01 ms) |
+| **16-shard (48 nodes), `wal-write`, `B=1024`, `c=8`** | 2,385,265/s (p50 32.32 ms, p99 210.49 ms) | 2,619,331/s (p50 29.50 ms, p99 179.14 ms) | 1,666,302/s (p50 42.09 ms, p99 323.97 ms) | **1.67M–2.62M creates/s** (med **2.39M/s**, p99 179.14–323.97 ms) |
+| **3-node leader-kill failover (`wal-fdatasync`)** | 213.63 ms (max retry 217.68 ms, 19,680 acked, 0 dup / 0 loss) | 186.80 ms (max retry 192.12 ms, 16,768 acked, 0 dup / 0 loss) | 151.88 ms (max retry 157.16 ms, 20,480 acked, 0 dup / 0 loss) | **151.88–213.63 ms** (med **186.80 ms**, `duplicates=0`, `losses=0`, `quorum_match=true`) |
+
+### Verbatim Raw Output
+
+```text
+=== rvisor-infra-log M5 C1 Production ReplicatedShardLog Benchmarks ===
+--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.519 batches=730 creates=747520 creates_per_s=492252 batches_per_s=480.7 mb_per_s=94.5 p50_us=15081.0 p95_us=28892.4 p99_us=39686.2 max_us=48199.8 leader_syncs=197
+[trial=2] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.509 batches=659 creates=674816 creates_per_s=447181 batches_per_s=436.7 mb_per_s=85.9 p50_us=17275.3 p95_us=31656.0 p99_us=42571.4 max_us=68641.3 leader_syncs=186
+[trial=3] BENCH shards=1 dur=wal-fdatasync batch=1024 conc=8 secs=1.519 batches=728 creates=745472 creates_per_s=490636 batches_per_s=479.1 mb_per_s=94.2 p50_us=14730.7 p95_us=30617.4 p99_us=47306.4 max_us=54972.1 leader_syncs=203
+--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.596 batches=3802 creates=3893248 creates_per_s=2440117 batches_per_s=2382.9 mb_per_s=468.5 p50_us=40151.0 p95_us=119069.5 p99_us=191468.2 max_us=218807.5 leader_syncs=0
+[trial=2] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.533 batches=2020 creates=2068480 creates_per_s=1349403 batches_per_s=1317.8 mb_per_s=259.1 p50_us=26485.6 p95_us=164815.8 p99_us=308011.6 max_us=354060.8 leader_syncs=0
+[trial=3] BENCH shards=16 dur=mem batch=1024 conc=8 secs=1.637 batches=1948 creates=1994752 creates_per_s=1218301 batches_per_s=1189.7 mb_per_s=233.9 p50_us=39736.4 p95_us=143612.4 p99_us=289374.3 max_us=434178.6 leader_syncs=0
+--- 16-shard (48 nodes) wal-write batch=1024 conc=8 (3 trials x 1.5s) ---
+[trial=1] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.785 batches=4158 creates=4257792 creates_per_s=2385265 batches_per_s=2329.4 mb_per_s=458.0 p50_us=32321.1 p95_us=137190.0 p99_us=210493.2 max_us=432040.9 leader_syncs=0
+[trial=2] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.590 batches=4066 creates=4163584 creates_per_s=2619331 batches_per_s=2557.9 mb_per_s=502.9 p50_us=29495.7 p95_us=129834.6 p99_us=179136.2 max_us=205757.7 leader_syncs=0
+[trial=3] BENCH shards=16 dur=wal-write batch=1024 conc=8 secs=1.701 batches=2768 creates=2834432 creates_per_s=1666302 batches_per_s=1627.2 mb_per_s=319.9 p50_us=42088.2 p95_us=143786.0 p99_us=323967.9 max_us=569837.9 leader_syncs=0
+--- 3-node leader-kill failover wal-fdatasync (3 trials) ---
+[trial=1] FAILOVER dur=wal-fdatasync killed=3 new_leader=1 old_term=1 new_term=2 failover_ms=213.63 max_retry_ms=217.68 acked=19680 retries=400 duplicates=0 losses=0 quorum_match=true
+[trial=2] FAILOVER dur=wal-fdatasync killed=1 new_leader=2 old_term=1 new_term=2 failover_ms=186.80 max_retry_ms=192.12 acked=16768 retries=348 duplicates=0 losses=0 quorum_match=true
+[trial=3] FAILOVER dur=wal-fdatasync killed=1 new_leader=3 old_term=1 new_term=2 failover_ms=151.88 max_retry_ms=157.16 acked=20480 retries=284 duplicates=0 losses=0 quorum_match=true
+```
+
+### Observations from This Run
+
+1. **Async WAL group commit (`src/raft/wal.rs`):**
+   - On 1-shard `wal-fdatasync` (`B=1024`, `c=8`), the dedicated coalescing WAL writer thread amortized **659–730** committed batches into **186–203** leader `fdatasync` calls (**3.54–3.71** batches per sync), sustaining **447.2k–492.3k creates/s** (median **490.6k/s**, `p50 = 14.73–17.28 ms`, `p99 = 39.69–47.31 ms`).
+2. **Multi-shard throughput and shared-host spread (`mem` vs `wal-write`, 16 shards / 48 live nodes):**
+   - In the same invocation, 16-shard `mem` ranged **1.22M–2.44M creates/s** (median **1.35M/s**) and 16-shard `wal-write` ranged **1.67M–2.62M creates/s** (median **2.39M/s**). Because the 48-node runs executed on a shared WSL2 host with concurrent CPU/disk contention, the trial-to-trial spread overlaps between `mem` and `wal-write`, so no fine-grained gap between those two modes is claimed from this run; both scale past 1.2M–2.6M creates/s across 16 shards.
+3. **Leader-kill failover (`wal-fdatasync`):**
+   - Across all 3 trials, hard-killing the live leader under active client writes elected a new leader in **151.88–213.63 ms** (median **186.80 ms**, max client retry latency **157.16–217.68 ms**) with `duplicates=0`, `losses=0`, and `quorum_match=true`.
+4. **Historical note (non-comparative):**
+   - The earlier consensus-engine selection between custom Raft and `openraft` was recorded separately in [`eval/m5-consensus/BENCHMARKS.md`](eval/m5-consensus/BENCHMARKS.md) on another day and is not directly compared against the measurements above.
+5. **What was not measured on this host:**
+   - Cross-host / cross-AZ WAN RTT (all 3–48 nodes ran on loopback `127.0.0.1`).
+   - Bare-metal Linux NVMe `fdatasync` latency (WSL2 virtualized `ext4` exhibits multi-millisecond `fdatasync` jitter and shared-host CPU variance).
+   - Native `arm64` Linux execution.

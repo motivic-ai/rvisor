@@ -18,9 +18,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1378,20 +1378,25 @@ impl EdgeRouter {
 
 /// Real UDP socket runtime driving an [`EdgeRouter`] on loopback or production sockets.
 ///
-/// Shuts down and joins its reactor thread cleanly on drop.
+/// Uses one dedicated blocking `recv_from` thread per UDP socket (`internet`, `tunnel`,
+/// `inter_region`) so inbound and outbound packets wake immediately on kernel delivery with
+/// zero idle polling sleep, plus a condvar-parked timer thread for cold-lookup packet holds.
+/// Shuts down and joins all reactor threads cleanly on drop.
 pub struct EdgeUdpNode {
     router: Arc<Mutex<EdgeRouter>>,
     internet_addr: SocketAddr,
     tunnel_addr: SocketAddr,
     inter_region_addr: SocketAddr,
-    tunnel_tx_sock: UdpSocket,
-    inter_region_tx_sock: UdpSocket,
+    internet_sock: Arc<UdpSocket>,
+    tunnel_sock: Arc<UdpSocket>,
+    inter_region_sock: Arc<UdpSocket>,
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    hold_signal: Arc<(Mutex<bool>, Condvar)>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl EdgeUdpNode {
-    /// Bind UDP sockets (pass `127.0.0.1:0` in tests) and spawn the edge forwarding loop.
+    /// Bind UDP sockets (pass `127.0.0.1:0` in tests) and spawn the blocking edge reactor threads.
     pub fn spawn(
         router: EdgeRouter,
         internet_bind: SocketAddr,
@@ -1403,52 +1408,111 @@ impl EdgeUdpNode {
         let tunnel_sock = UdpSocket::bind(tunnel_bind)?;
         let inter_region_sock = UdpSocket::bind(inter_region_bind)?;
 
-        internet_sock.set_nonblocking(true)?;
-        tunnel_sock.set_nonblocking(true)?;
-        inter_region_sock.set_nonblocking(true)?;
+        // Blocking recv_from with a bounded fallback read timeout; shutdown() sends a
+        // 0-byte self-wakeup datagram to each bound address for immediate teardown.
+        let read_timeout = Some(Duration::from_millis(25));
+        internet_sock.set_read_timeout(read_timeout)?;
+        tunnel_sock.set_read_timeout(read_timeout)?;
+        inter_region_sock.set_read_timeout(read_timeout)?;
 
         let internet_addr = internet_sock.local_addr()?;
         let tunnel_addr = tunnel_sock.local_addr()?;
         let inter_region_addr = inter_region_sock.local_addr()?;
-        let tunnel_tx_sock = tunnel_sock.try_clone()?;
-        let inter_region_tx_sock = inter_region_sock.try_clone()?;
+
+        let internet_sock = Arc::new(internet_sock);
+        let tunnel_sock = Arc::new(tunnel_sock);
+        let inter_region_sock = Arc::new(inter_region_sock);
 
         let router = Arc::new(Mutex::new(router));
         let stop = Arc::new(AtomicBool::new(false));
+        let hold_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
-        let router_bg = Arc::clone(&router);
-        let stop_bg = Arc::clone(&stop);
+        let mut node = Self {
+            router,
+            internet_addr,
+            tunnel_addr,
+            inter_region_addr,
+            internet_sock,
+            tunnel_sock,
+            inter_region_sock,
+            stop,
+            hold_signal,
+            handles: Vec::with_capacity(4),
+        };
 
-        let handle = thread::Builder::new()
-            .name("rvisor-edge-udp".into())
-            .spawn(move || {
-                let mut rx_buf = [0u8; 65_536];
-                let mut tx_buf = Vec::with_capacity(2048);
-                while !stop_bg.load(Ordering::Relaxed) {
-                    let mut did_work = false;
-                    let now = Instant::now();
+        // 1. Inbound internet socket reactor (blocking recv_from).
+        {
+            let router_bg = Arc::clone(&node.router);
+            let stop_bg = Arc::clone(&node.stop);
+            let hold_bg = Arc::clone(&node.hold_signal);
+            let inet_rx = Arc::clone(&node.internet_sock);
+            let tun_tx = Arc::clone(&node.tunnel_sock);
+            let ir_tx = Arc::clone(&node.inter_region_sock);
 
-                    // 1. Drain inbound internet packets.
-                    while let Ok((n, _src)) = internet_sock.recv_from(&mut rx_buf) {
-                        did_work = true;
+            let h = thread::Builder::new()
+                .name("rvisor-edge-internet".into())
+                .spawn(move || {
+                    let mut rx_buf = [0u8; 65_536];
+                    let mut tx_buf = Vec::with_capacity(2048);
+                    while !stop_bg.load(Ordering::Acquire) {
+                        let n = match inet_rx.recv_from(&mut rx_buf) {
+                            Ok((n, _src)) => n,
+                            Err(e) if is_retryable_recv_err(&e) => continue,
+                            Err(_) => break,
+                        };
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if n == 0 {
+                            continue;
+                        }
+                        let now = Instant::now();
                         let outcome = {
                             let mut guard = router_bg.lock().unwrap();
                             guard.route_internet_packet_fast(&rx_buf[..n], now, &mut tx_buf)
                         };
                         match outcome {
                             FastRouteOutcome::ForwardToWorker { worker_addr, .. } => {
-                                let _ = tunnel_sock.send_to(&tx_buf, worker_addr);
+                                let _ = tun_tx.send_to(&tx_buf, worker_addr);
                             }
                             FastRouteOutcome::HairpinToRegion { peer_edge_addr, .. } => {
-                                let _ = inter_region_sock.send_to(&tx_buf, peer_edge_addr);
+                                let _ = ir_tx.send_to(&tx_buf, peer_edge_addr);
                             }
-                            FastRouteOutcome::Held(_) | FastRouteOutcome::Dropped(_) => {}
+                            FastRouteOutcome::Held(_) => {
+                                notify_holds(&hold_bg);
+                            }
+                            FastRouteOutcome::Dropped(_) => {}
                         }
                     }
+                })?;
+            node.handles.push(h);
+        }
 
-                    // 2. Drain worker switch tunnel frames (Moved, UnknownSandbox, outbound Data).
-                    while let Ok((n, _src)) = tunnel_sock.recv_from(&mut rx_buf) {
-                        did_work = true;
+        // 2. Worker switch tunnel socket reactor (Moved, UnknownSandbox, outbound Data).
+        {
+            let router_bg = Arc::clone(&node.router);
+            let stop_bg = Arc::clone(&node.stop);
+            let inet_tx = Arc::clone(&node.internet_sock);
+            let tun_rx = Arc::clone(&node.tunnel_sock);
+            let ir_tx = Arc::clone(&node.inter_region_sock);
+
+            let h = thread::Builder::new()
+                .name("rvisor-edge-tunnel".into())
+                .spawn(move || {
+                    let mut rx_buf = [0u8; 65_536];
+                    while !stop_bg.load(Ordering::Acquire) {
+                        let n = match tun_rx.recv_from(&mut rx_buf) {
+                            Ok((n, _src)) => n,
+                            Err(e) if is_retryable_recv_err(&e) => continue,
+                            Err(_) => break,
+                        };
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if n == 0 {
+                            continue;
+                        }
+                        let now = Instant::now();
                         let action = {
                             let mut guard = router_bg.lock().unwrap();
                             guard.handle_worker_frame(&rx_buf[..n], now)
@@ -1458,12 +1522,12 @@ impl EdgeUdpNode {
                                 released_actions, ..
                             } => {
                                 for act in released_actions {
-                                    dispatch_route_action(&act, &tunnel_sock, &inter_region_sock);
+                                    dispatch_route_action(&act, &tun_rx, &ir_tx);
                                 }
                             }
                             WorkerControlAction::EmitToInternet { payload } => {
                                 if let Some(peer) = internet_egress_peer {
-                                    let _ = internet_sock.send_to(&payload, peer);
+                                    let _ = inet_tx.send_to(&payload, peer);
                                 }
                             }
                             WorkerControlAction::HairpinToOriginRegion {
@@ -1471,17 +1535,43 @@ impl EdgeUdpNode {
                                 frame,
                                 ..
                             } => {
-                                let _ = inter_region_sock.send_to(&frame, peer_edge_addr);
+                                let _ = ir_tx.send_to(&frame, peer_edge_addr);
                             }
                             WorkerControlAction::UnknownSandboxEvicted { .. }
                             | WorkerControlAction::IgnoredStaleEpoch
                             | WorkerControlAction::Dropped(_) => {}
                         }
                     }
+                })?;
+            node.handles.push(h);
+        }
 
-                    // 3. Drain L10 inter-region encrypted frames.
-                    while let Ok((n, _src)) = inter_region_sock.recv_from(&mut rx_buf) {
-                        did_work = true;
+        // 3. L10 inter-region encrypted tunnel reactor.
+        {
+            let router_bg = Arc::clone(&node.router);
+            let stop_bg = Arc::clone(&node.stop);
+            let hold_bg = Arc::clone(&node.hold_signal);
+            let inet_tx = Arc::clone(&node.internet_sock);
+            let tun_tx = Arc::clone(&node.tunnel_sock);
+            let ir_rx = Arc::clone(&node.inter_region_sock);
+
+            let h = thread::Builder::new()
+                .name("rvisor-edge-inter-region".into())
+                .spawn(move || {
+                    let mut rx_buf = [0u8; 65_536];
+                    while !stop_bg.load(Ordering::Acquire) {
+                        let n = match ir_rx.recv_from(&mut rx_buf) {
+                            Ok((n, _src)) => n,
+                            Err(e) if is_retryable_recv_err(&e) => continue,
+                            Err(_) => break,
+                        };
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if n == 0 {
+                            continue;
+                        }
+                        let now = Instant::now();
                         let action = {
                             let mut guard = router_bg.lock().unwrap();
                             guard.handle_inter_region_frame(&rx_buf[..n], now)
@@ -1490,49 +1580,71 @@ impl EdgeUdpNode {
                             InterRegionAction::ForwardToWorker {
                                 worker_addr, frame, ..
                             } => {
-                                let _ = tunnel_sock.send_to(&frame, worker_addr);
+                                let _ = tun_tx.send_to(&frame, worker_addr);
                             }
                             InterRegionAction::EmitToInternet { payload } => {
                                 if let Some(peer) = internet_egress_peer {
-                                    let _ = internet_sock.send_to(&payload, peer);
+                                    let _ = inet_tx.send_to(&payload, peer);
                                 }
                             }
-                            InterRegionAction::Held { .. } | InterRegionAction::Dropped(_) => {}
+                            InterRegionAction::Held { .. } => {
+                                notify_holds(&hold_bg);
+                            }
+                            InterRegionAction::Dropped(_) => {}
                         }
                     }
+                })?;
+            node.handles.push(h);
+        }
 
-                    // 4. Poll pending cold-lookup holds.
-                    let released = {
-                        let mut guard = router_bg.lock().unwrap();
-                        if guard.held_packet_count() > 0 {
-                            guard.poll_pending_holds(now)
-                        } else {
-                            Vec::new()
-                        }
-                    };
-                    if !released.is_empty() {
-                        did_work = true;
+        // 4. Cold-lookup pending hold timer thread (parked indefinitely when idle).
+        {
+            let router_bg = Arc::clone(&node.router);
+            let stop_bg = Arc::clone(&node.stop);
+            let hold_bg = Arc::clone(&node.hold_signal);
+            let tun_tx = Arc::clone(&node.tunnel_sock);
+            let ir_tx = Arc::clone(&node.inter_region_sock);
+
+            let h = thread::Builder::new()
+                .name("rvisor-edge-holds".into())
+                .spawn(move || {
+                    while !stop_bg.load(Ordering::Acquire) {
+                        let (released, still_held) = {
+                            let mut guard = router_bg.lock().unwrap();
+                            let released = if guard.held_packet_count() > 0 {
+                                guard.poll_pending_holds(Instant::now())
+                            } else {
+                                Vec::new()
+                            };
+                            let still_held = guard.held_packet_count() > 0;
+                            (released, still_held)
+                        };
                         for act in released {
-                            dispatch_route_action(&act, &tunnel_sock, &inter_region_sock);
+                            dispatch_route_action(&act, &tun_tx, &ir_tx);
+                        }
+                        let mut active = hold_bg.0.lock().unwrap();
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if still_held {
+                            *active = false;
+                            drop(
+                                hold_bg
+                                    .1
+                                    .wait_timeout(active, Duration::from_micros(250))
+                                    .unwrap(),
+                            );
+                        } else if !*active {
+                            drop(hold_bg.1.wait(active).unwrap());
+                        } else {
+                            *active = false;
                         }
                     }
+                })?;
+            node.handles.push(h);
+        }
 
-                    if !did_work {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                }
-            })?;
-
-        Ok(Self {
-            router,
-            internet_addr,
-            tunnel_addr,
-            inter_region_addr,
-            tunnel_tx_sock,
-            inter_region_tx_sock,
-            stop,
-            handle: Some(handle),
-        })
+        Ok(node)
     }
 
     pub fn internet_addr(&self) -> SocketAddr {
@@ -1572,7 +1684,7 @@ impl EdgeUdpNode {
             RouteAction::ForwardToWorker {
                 worker_addr, frame, ..
             } => {
-                let _ = self.tunnel_tx_sock.send_to(&frame, worker_addr);
+                let _ = self.tunnel_sock.send_to(&frame, worker_addr);
                 Ok(())
             }
             RouteAction::HairpinToRegion {
@@ -1580,10 +1692,13 @@ impl EdgeUdpNode {
                 frame,
                 ..
             } => {
-                let _ = self.inter_region_tx_sock.send_to(&frame, peer_edge_addr);
+                let _ = self.inter_region_sock.send_to(&frame, peer_edge_addr);
                 Ok(())
             }
-            RouteAction::Held { .. } => Ok(()),
+            RouteAction::Held { .. } => {
+                notify_holds(&self.hold_signal);
+                Ok(())
+            }
             RouteAction::Dropped(reason) => Err(reason),
         }
     }
@@ -1608,8 +1723,23 @@ impl EdgeUdpNode {
     }
 
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
+        self.stop.store(true, Ordering::Release);
+        {
+            let mut active = self.hold_signal.0.lock().unwrap();
+            *active = true;
+            self.hold_signal.1.notify_all();
+        }
+        // Wake each blocking recv_from immediately with a 0-byte self-datagram.
+        let _ = self
+            .internet_sock
+            .send_to(&[], loopback_wakeup_addr(self.internet_addr));
+        let _ = self
+            .tunnel_sock
+            .send_to(&[], loopback_wakeup_addr(self.tunnel_addr));
+        let _ = self
+            .inter_region_sock
+            .send_to(&[], loopback_wakeup_addr(self.inter_region_addr));
+        for h in self.handles.drain(..) {
             let _ = h.join();
         }
     }
@@ -1618,6 +1748,31 @@ impl EdgeUdpNode {
 impl Drop for EdgeUdpNode {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn is_retryable_recv_err(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
+fn notify_holds(hold_signal: &(Mutex<bool>, Condvar)) {
+    let mut active = hold_signal.0.lock().unwrap();
+    *active = true;
+    hold_signal.1.notify_one();
+}
+
+fn loopback_wakeup_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port())
+        }
+        other => other,
     }
 }
 
@@ -1715,5 +1870,78 @@ impl LocationLookup for InMemoryDirectory {
             .get(&job_id)
             .cloned()
             .unwrap_or(LookupResult::NotFound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_wakeup_addr_rewrites_unspecified_to_localhost() {
+        assert_eq!(
+            loopback_wakeup_addr("0.0.0.0:4500".parse().unwrap()),
+            "127.0.0.1:4500".parse().unwrap()
+        );
+        assert_eq!(
+            loopback_wakeup_addr("[::]:4500".parse().unwrap()),
+            "[::1]:4500".parse().unwrap()
+        );
+        assert_eq!(
+            loopback_wakeup_addr("127.0.0.1:4500".parse().unwrap()),
+            "127.0.0.1:4500".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn edge_udp_node_shuts_down_promptly_when_idle_and_with_active_holds() {
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        let job_id = JobId::new(1, 77);
+        let dst_ip = Ipv4Addr::new(198, 51, 100, 77);
+        dir.set_dedicated_ip(IpAddr::V4(dst_ip), LookupResult::Found(job_id));
+        dir.set_location(job_id, LookupResult::Pending);
+
+        let router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let mut node = EdgeUdpNode::spawn(
+            router,
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+        )
+        .expect("spawn EdgeUdpNode");
+
+        // Trigger a cold-lookup hold so the condvar-parked hold timer thread wakes up.
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut pkt = [0u8; 28];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&[203, 0, 113, 1]);
+        pkt[16..20].copy_from_slice(&dst_ip.octets());
+        sender.send_to(&pkt, node.internet_addr()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while node.metrics().packets_held == 0 {
+            assert!(Instant::now() < deadline, "expected packet to be held");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Verify shutdown wakes all 4 reactor threads promptly via self-wakeup datagrams + condvar.
+        let t0 = Instant::now();
+        node.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "EdgeUdpNode::shutdown took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }

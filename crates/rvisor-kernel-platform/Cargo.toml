@@ -18,3 +18,7 @@ workspace = true
 [[bench]]
 name = "dirty_pages"
 harness = false
+
+[[bench]]
+name = "trap_cost"
+harness = false
