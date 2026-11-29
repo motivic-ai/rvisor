@@ -2591,7 +2591,8 @@ mod tests {
     fn edge_udp_node_tunnel_reactors_deliver_every_worker_flow_in_order() {
         const KEY: [u8; 32] = [0x7A; 32];
         const WORKERS: u16 = 16;
-        const ROUNDS: u16 = 50;
+        const ROUNDS: u16 = 10;
+        const PER_ROUND: u16 = 8;
         // What a 4 MiB request gets on a host left at the default `rmem_max` (212,992 B).
         const DEFAULT_RMEM_MAX: usize = 212_992;
         let dir = Arc::new(InMemoryDirectory::new(1024, 64));
@@ -2629,38 +2630,46 @@ mod tests {
         );
         let mut frame = Vec::new();
         let mut next = [0u16; WORKERS as usize];
-        let (mut lost, mut reordered) = (0u32, 0u32);
+        let mut received = [0u16; WORKERS as usize];
+        let mut reordered = 0u32;
         let mut buf = [0u8; 2048];
-        for seq in 0..ROUNDS {
-            for (w, sock) in (0..WORKERS).zip(&workers) {
-                let inner = crate::packet::build_ipv4_udp_packet(
-                    Ipv4Addr::new(198, 51, 100, 9),
-                    Ipv4Addr::new(203, 0, 113, 9),
-                    2000 + w,
-                    4000,
-                    &seq.to_be_bytes(),
-                );
-                encode_intra_region_frame_into(&hdr, &inner, Some(&KEY), &mut frame).unwrap();
-                sock.send_to(&frame, node.tunnel_addr()).unwrap();
+        for round in 0..ROUNDS {
+            for seq in round * PER_ROUND..(round + 1) * PER_ROUND {
+                for (w, sock) in (0..WORKERS).zip(&workers) {
+                    let inner = crate::packet::build_ipv4_udp_packet(
+                        Ipv4Addr::new(198, 51, 100, 9),
+                        Ipv4Addr::new(203, 0, 113, 9),
+                        2000 + w,
+                        4000,
+                        &seq.to_be_bytes(),
+                    );
+                    encode_intra_region_frame_into(&hdr, &inner, Some(&KEY), &mut frame).unwrap();
+                    sock.send_to(&frame, node.tunnel_addr()).unwrap();
+                }
             }
-            // One round in flight at a time keeps every queue far below the clamped buffers.
+            // 8 frames per flow in flight can reorder; 128 per round stay far below the
+            // clamped buffers (about 440 of these datagrams fit).
+            let want = (round + 1) * PER_ROUND;
             let deadline = Instant::now() + Duration::from_secs(2);
-            while next.iter().any(|&n| n <= seq) && Instant::now() < deadline {
+            while received.iter().any(|&n| n < want) && Instant::now() < deadline {
                 let Ok(n) = peer.recv(&mut buf) else {
                     continue;
                 };
                 assert_eq!(n, 30);
                 let w = (u16::from_be_bytes([buf[20], buf[21]]) - 2000) as usize;
                 let got = u16::from_be_bytes([buf[28], buf[29]]);
+                received[w] += 1;
                 if got < next[w] {
                     reordered += 1;
-                    continue;
+                } else {
+                    next[w] = got + 1;
                 }
-                lost += u32::from(got - next[w]);
-                next[w] = got + 1;
             }
         }
-        lost += next.iter().map(|&n| u32::from(ROUNDS - n)).sum::<u32>();
+        let lost: u32 = received
+            .iter()
+            .map(|&n| u32::from(ROUNDS * PER_ROUND - n))
+            .sum();
         assert_eq!((lost, reordered), (0, 0), "lost and reordered frames");
 
         let t0 = Instant::now();
