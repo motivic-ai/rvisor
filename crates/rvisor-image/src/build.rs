@@ -211,7 +211,12 @@ pub enum BuildStepKind {
     Arg(Vec<(String, Option<String>)>),
     Workdir(String),
     User(String),
-    Entrypoint(CommandForm),
+    /// `keep_cmd` is `true` when a `CMD` earlier in the same stage set the command: Docker clears
+    /// only an inherited `CMD` when `ENTRYPOINT` changes.
+    Entrypoint {
+        command: CommandForm,
+        keep_cmd: bool,
+    },
     Cmd(CommandForm),
     Expose(Vec<String>),
     Label(Vec<(String, String)>),
@@ -234,7 +239,9 @@ pub struct BuildStep {
     pub line: usize,
     /// Canonical normalized step operation.
     pub kind: BuildStepKind,
-    /// Active normalized `WORKDIR` before this step executes.
+    /// Active normalized `WORKDIR` before this step executes. A relative (or empty) value is
+    /// relative to the `WORKDIR` of the base image at the root of this stage's `FROM` chain,
+    /// which is only known once that image is resolved.
     pub workdir: String,
     /// Active `USER` before this step executes.
     pub user: String,
@@ -362,13 +369,14 @@ impl BuildPlan {
                     stage_final_states[parent_idx].clone()
                 }
                 StageBase::Scratch | StageBase::Image(_) => StageState {
-                    workdir: "/".to_owned(),
+                    workdir: String::new(),
                     user: String::new(),
                     shell: vec!["/bin/sh".to_owned(), "-c".to_owned()],
                     env: BTreeMap::new(),
                 },
             };
             let mut stage_args: BTreeMap<String, String> = BTreeMap::new();
+            let mut cmd_set = false;
             let mut steps: Vec<BuildStep> = Vec::with_capacity(stage.instructions.len());
 
             for (step_idx, instr) in stage.instructions.iter().enumerate() {
@@ -503,8 +511,14 @@ impl BuildPlan {
                             dest,
                         }
                     }
-                    InstructionKind::Entrypoint(cmd) => BuildStepKind::Entrypoint(cmd.clone()),
-                    InstructionKind::Cmd(cmd) => BuildStepKind::Cmd(cmd.clone()),
+                    InstructionKind::Entrypoint(cmd) => BuildStepKind::Entrypoint {
+                        command: cmd.clone(),
+                        keep_cmd: cmd_set,
+                    },
+                    InstructionKind::Cmd(cmd) => {
+                        cmd_set = true;
+                        BuildStepKind::Cmd(cmd.clone())
+                    }
                     InstructionKind::Expose(ports) => {
                         let mut expanded = Vec::with_capacity(ports.len());
                         for p in ports {
@@ -739,33 +753,32 @@ fn resolve_copy_from(
     Ok(CopyFrom::ExternalImage(trimmed.to_owned()))
 }
 
-fn resolve_workdir(current: &str, path: &str) -> String {
-    let combined = if path.starts_with('/') {
-        path.to_owned()
-    } else if current == "/" {
-        format!("/{path}")
+/// Resolve `path` against `current`; the result stays relative while both are relative.
+pub(crate) fn resolve_workdir(current: &str, path: &str) -> String {
+    if path.starts_with('/') || current.is_empty() {
+        normalize_path(path)
     } else {
-        format!("{current}/{path}")
-    };
-    normalize_abs_path(&combined)
+        normalize_path(&format!("{current}/{path}"))
+    }
 }
 
-fn normalize_abs_path(path: &str) -> String {
+fn normalize_path(path: &str) -> String {
+    let abs = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for seg in path.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
+        match seg {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            ".." if abs => {}
+            _ => parts.push(seg),
         }
-        if seg == ".." {
-            parts.pop();
-            continue;
-        }
-        parts.push(seg);
     }
-    if parts.is_empty() {
-        "/".to_owned()
-    } else {
+    if abs {
         format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
     }
 }
 
@@ -971,9 +984,9 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
             h.update([7u8]);
             hash_str(&mut h, u);
         }
-        BuildStepKind::Entrypoint(cmd) => {
-            h.update([8u8]);
-            hash_command_form(&mut h, cmd);
+        BuildStepKind::Entrypoint { command, keep_cmd } => {
+            h.update([8u8, u8::from(*keep_cmd)]);
+            hash_command_form(&mut h, command);
         }
         BuildStepKind::Cmd(cmd) => {
             h.update([9u8]);
@@ -1021,8 +1034,15 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
 }
 
 #[derive(Clone, Debug)]
-enum ResolvedCopyEntry {
-    Inode(ImageInodeId),
+pub(crate) enum ResolvedCopyEntry {
+    Source {
+        ino: ImageInodeId,
+        /// Named by a source itself rather than found inside a copied directory; `ADD` unpacks
+        /// these when they are archives.
+        named: bool,
+        /// Destination of an earlier entry that is a hardlink of this one in the source.
+        link_to: Option<String>,
+    },
     Heredoc(Vec<u8>),
     RemoteUrl {
         url: String,
@@ -1030,9 +1050,15 @@ enum ResolvedCopyEntry {
     },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedCopyPlan {
+    pub abs_dest: String,
+    pub dest_is_dir: bool,
+    pub entries: BTreeMap<String, ResolvedCopyEntry>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
-    h: &mut Sha256,
+pub(crate) fn resolve_copy_or_add_plan(
     is_add: bool,
     sources: &[CopySource],
     dest: &str,
@@ -1040,17 +1066,12 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
     parents: bool,
     excludes: &[String],
     checksum: Option<&str>,
-    copy_source: Option<CopySourceFs<'_, S>>,
-) -> Result<(), ImageError> {
-    let dest_is_dir = dest.ends_with('/') || dest == "." || dest == ".." || sources.len() > 1;
+    source_reader: Option<&ImageReader>,
+) -> Result<ResolvedCopyPlan, ImageError> {
+    let mut dest_is_dir = dest_names_dir(dest) || sources.len() > 1;
     let abs_dest = resolve_workdir(workdir, dest);
 
-    // Always bind the resolved destination path and directory-target flag so empty matches
-    // (e.g. `COPY empty_dir/ /a/` vs `/b/`) never collide on the same StepCacheKey.
-    hash_str(h, &abs_dest);
-    h.update([u8::from(dest_is_dir)]);
-
-    let mut resolved_map: BTreeMap<String, ResolvedCopyEntry> = BTreeMap::new();
+    let mut entries: BTreeMap<String, ResolvedCopyEntry> = BTreeMap::new();
 
     for src in sources {
         match src {
@@ -1060,7 +1081,7 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 } else {
                     abs_dest.clone()
                 };
-                resolved_map.insert(
+                entries.insert(
                     target,
                     ResolvedCopyEntry::Heredoc(doc.content.as_bytes().to_vec()),
                 );
@@ -1084,7 +1105,7 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                     } else {
                         abs_dest.clone()
                     };
-                    resolved_map.insert(
+                    entries.insert(
                         target,
                         ResolvedCopyEntry::RemoteUrl {
                             url: raw_src.clone(),
@@ -1094,27 +1115,86 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                     continue;
                 }
 
-                let src_fs = copy_source.as_ref().ok_or_else(|| {
+                let reader = source_reader.ok_or_else(|| {
                     ImageError::BuildPlan(format!(
                         "COPY/ADD source {raw_src:?} requires a source ImageReader"
                     ))
                 })?;
 
-                collect_matched_inodes(
-                    src_fs.reader,
+                // Copying a directory's contents makes the destination a directory, even when
+                // the source is empty.
+                dest_is_dir |= collect_matched_inodes(
+                    reader,
                     raw_src,
                     &abs_dest,
                     dest_is_dir,
                     parents,
                     excludes,
-                    &mut resolved_map,
+                    &mut entries,
                 )?;
             }
         }
     }
 
-    hash_u32(h, resolved_map.len() as u32);
-    for (dest_path, entry) in &resolved_map {
+    let mut first_dest: HashMap<ImageInodeId, &str> = HashMap::new();
+    for (dest_path, entry) in &mut entries {
+        let (ResolvedCopyEntry::Source { ino, link_to, .. }, Some(reader)) = (entry, source_reader)
+        else {
+            continue;
+        };
+        let inode = reader.getattr(*ino)?;
+        if inode.kind.is_regular() && inode.nlink > 1 {
+            match first_dest.get(ino) {
+                Some(first) => *link_to = Some((*first).to_owned()),
+                None => {
+                    first_dest.insert(*ino, dest_path);
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedCopyPlan {
+        abs_dest,
+        dest_is_dir,
+        entries,
+    })
+}
+
+/// `true` when `dest` itself says "directory": `/`, a trailing `/`, or a final `.` / `..`.
+pub(crate) fn dest_names_dir(dest: &str) -> bool {
+    matches!(dest.rsplit('/').next(), Some("" | "." | ".."))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
+    h: &mut Sha256,
+    is_add: bool,
+    sources: &[CopySource],
+    dest: &str,
+    workdir: &str,
+    parents: bool,
+    excludes: &[String],
+    checksum: Option<&str>,
+    copy_source: Option<CopySourceFs<'_, S>>,
+) -> Result<(), ImageError> {
+    let plan = resolve_copy_or_add_plan(
+        is_add,
+        sources,
+        dest,
+        workdir,
+        parents,
+        excludes,
+        checksum,
+        copy_source.as_ref().map(|fs| fs.reader),
+    )?;
+
+    // Always bind the resolved destination path and directory-target flag so empty matches
+    // (e.g. `COPY empty_dir/ /a/` vs `/b/`) never collide on the same StepCacheKey.
+    hash_str(h, &plan.abs_dest);
+    h.update([u8::from(plan.dest_is_dir)]);
+
+    hash_u32(h, plan.entries.len() as u32);
+    for (dest_path, entry) in &plan.entries {
         hash_str(h, dest_path);
         match entry {
             ResolvedCopyEntry::Heredoc(bytes) => {
@@ -1126,12 +1206,17 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 hash_str(h, url);
                 hash_opt_str(h, checksum.as_deref());
             }
-            ResolvedCopyEntry::Inode(ino) => {
+            ResolvedCopyEntry::Source {
+                ino,
+                named,
+                link_to,
+            } => {
                 let src_fs = copy_source
                     .as_ref()
-                    .expect("Inode entry only created when copy_source is Some");
+                    .expect("Source entry only created when copy_source is Some");
                 let inode = src_fs.reader.getattr(*ino)?;
-                h.update([2u8, inode.kind as u8]);
+                h.update([2u8, u8::from(is_add && *named), inode.kind as u8]);
+                hash_opt_str(h, link_to.as_deref());
                 // Mode (with --chmod override hashed above, plus source mode).
                 h.update(inode.mode.to_le_bytes());
                 h.update(inode.uid.to_le_bytes());
@@ -1139,6 +1224,9 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 h.update(inode.size.to_le_bytes());
                 h.update(inode.rdev_major.to_le_bytes());
                 h.update(inode.rdev_minor.to_le_bytes());
+                // COPY keeps source mtimes, so a cache hit must have the same ones.
+                h.update(inode.mtime_sec.to_le_bytes());
+                h.update(inode.mtime_nsec.to_le_bytes());
                 match inode.kind {
                     InodeKind::Regular => {
                         let extents = src_fs.reader.file_extents(*ino)?;
@@ -1201,7 +1289,7 @@ fn collect_matched_inodes(
     parents: bool,
     excludes: &[String],
     out: &mut BTreeMap<String, ResolvedCopyEntry>,
-) -> Result<(), ImageError> {
+) -> Result<bool, ImageError> {
     let cleaned = normalize_rel_src(raw_src)?;
     let has_glob = cleaned.contains('*') || cleaned.contains('?') || cleaned.contains('[');
 
@@ -1211,7 +1299,8 @@ fn collect_matched_inodes(
         } else {
             format!("/{cleaned}")
         };
-        let Some(ino) = reader.resolve_path(&lookup_path)? else {
+        // A source symlink is followed, as BuildKit does; links inside a copied dir stay links.
+        let Some(ino) = reader.resolve_path_follow(&lookup_path, true)? else {
             return Err(ImageError::BuildPlan(format!(
                 "COPY/ADD source {raw_src:?} does not exist in source image"
             )));
@@ -1224,9 +1313,10 @@ fn collect_matched_inodes(
                 abs_dest.to_owned()
             };
             walk_image_dir(reader, ino, &cleaned, &dest_base, excludes, out)?;
+            return Ok(true);
         } else {
             if is_excluded(&cleaned, excludes)? {
-                return Ok(());
+                return Ok(false);
             }
             let file_name = cleaned.rsplit('/').next().unwrap_or(&cleaned);
             let target = if parents {
@@ -1236,9 +1326,9 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            out.insert(target, ResolvedCopyEntry::Inode(ino));
+            out.insert(target, named_source(ino));
         }
-        return Ok(());
+        return Ok(false);
     }
 
     // Glob match across the source ImageReader tree.
@@ -1268,9 +1358,16 @@ fn collect_matched_inodes(
         )));
     }
 
-    for (rel, ino) in matched {
+    let mut copied_dir = false;
+    for (rel, _) in matched {
+        let ino = reader
+            .resolve_path_follow(&format!("/{rel}"), true)?
+            .ok_or_else(|| {
+                ImageError::BuildPlan(format!("COPY/ADD source {rel:?} is a dangling symlink"))
+            })?;
         let inode = reader.getattr(ino)?;
         if inode.kind.is_dir() {
+            copied_dir = true;
             let dest_base = if parents {
                 join_abs(abs_dest, &rel)
             } else {
@@ -1286,11 +1383,19 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            out.insert(target, ResolvedCopyEntry::Inode(ino));
+            out.insert(target, named_source(ino));
         }
     }
 
-    Ok(())
+    Ok(copied_dir)
+}
+
+fn named_source(ino: ImageInodeId) -> ResolvedCopyEntry {
+    ResolvedCopyEntry::Source {
+        ino,
+        named: true,
+        link_to: None,
+    }
 }
 
 fn walk_image_dir(
@@ -1301,32 +1406,25 @@ fn walk_image_dir(
     excludes: &[String],
     out: &mut BTreeMap<String, ResolvedCopyEntry>,
 ) -> Result<(), ImageError> {
-    for entry in reader.readdir(dir_ino)? {
-        let name = String::from_utf8_lossy(entry.name);
-        let child_src_rel = if src_rel_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{src_rel_prefix}/{name}")
-        };
-        if is_excluded(&child_src_rel, excludes)? {
-            continue;
+    let src_skip = if src_rel_prefix.is_empty() {
+        0
+    } else {
+        src_rel_prefix.len() + 1
+    };
+    walk_tree(reader, dir_ino, src_rel_prefix, |rel, ino, _| {
+        if is_excluded(rel, excludes)? {
+            return Ok(false);
         }
-        let child_dest = join_abs(dest_prefix, &name);
-        if entry.kind.is_dir() {
-            out.insert(child_dest.clone(), ResolvedCopyEntry::Inode(entry.inode));
-            walk_image_dir(
-                reader,
-                entry.inode,
-                &child_src_rel,
-                &child_dest,
-                excludes,
-                out,
-            )?;
-        } else {
-            out.insert(child_dest, ResolvedCopyEntry::Inode(entry.inode));
-        }
-    }
-    Ok(())
+        out.insert(
+            join_abs(dest_prefix, &rel[src_skip..]),
+            ResolvedCopyEntry::Source {
+                ino,
+                named: false,
+                link_to: None,
+            },
+        );
+        Ok(true)
+    })
 }
 
 fn enumerate_image_paths(
@@ -1335,18 +1433,53 @@ fn enumerate_image_paths(
     prefix: &str,
     out: &mut Vec<(String, ImageInodeId)>,
 ) -> Result<(), ImageError> {
+    walk_tree(reader, dir_ino, prefix, |rel, ino, _| {
+        out.push((rel.to_owned(), ino));
+        Ok(true)
+    })
+}
+
+/// Pre-order walk of everything below `dir_ino`, iterative because contexts are untrusted.
+/// `visit(rel_path, ino, kind)` returns whether to descend into a directory. Names must be UTF-8:
+/// overlay paths are `String`s, and a lossy conversion could merge two names into one.
+fn walk_tree(
+    reader: &ImageReader,
+    dir_ino: ImageInodeId,
+    prefix: &str,
+    mut visit: impl FnMut(&str, ImageInodeId, InodeKind) -> Result<bool, ImageError>,
+) -> Result<(), ImageError> {
+    let mut stack = Vec::new();
+    push_children(reader, dir_ino, prefix, &mut stack)?;
+    while let Some((ino, kind, rel)) = stack.pop() {
+        if visit(&rel, ino, kind)? && kind.is_dir() {
+            push_children(reader, ino, &rel, &mut stack)?;
+        }
+    }
+    Ok(())
+}
+
+fn push_children(
+    reader: &ImageReader,
+    dir_ino: ImageInodeId,
+    prefix: &str,
+    stack: &mut Vec<(ImageInodeId, InodeKind, String)>,
+) -> Result<(), ImageError> {
+    let start = stack.len();
     for entry in reader.readdir(dir_ino)? {
-        let name = String::from_utf8_lossy(entry.name);
+        let name = std::str::from_utf8(entry.name).map_err(|_| {
+            ImageError::BuildPlan(format!(
+                "COPY/ADD source has a non-UTF-8 name {:?} under {prefix:?}",
+                String::from_utf8_lossy(entry.name)
+            ))
+        })?;
         let rel = if prefix.is_empty() {
-            name.into_owned()
+            name.to_owned()
         } else {
             format!("{prefix}/{name}")
         };
-        out.push((rel.clone(), entry.inode));
-        if entry.kind.is_dir() {
-            enumerate_image_paths(reader, entry.inode, &rel, out)?;
-        }
+        stack.push((entry.inode, entry.kind, rel));
     }
+    stack[start..].reverse();
     Ok(())
 }
 

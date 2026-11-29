@@ -3,7 +3,7 @@
 //! [`FsContextTable`], [`FileOpsRegistry`], [`AttrFileStore`], and [`MemFileStore`].
 
 use core::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
@@ -34,7 +34,7 @@ use crate::fs_context::FsContextTable;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{
-    FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
 };
 use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
@@ -1275,7 +1275,31 @@ impl Vfs {
         } else {
             self.lookup_path(thread, fs_ctx, path, follow_flags)?
         };
+        self.open_target_pinned(thread, fs_ctx, target, flags)
+    }
 
+    /// Open the file at an already resolved `target`, whose pins move into the new
+    /// [`FileDescription`] (`execveat` of an `O_PATH` descriptor). Like
+    /// [`Self::open_file_description`], a blocking FIFO open does not wait.
+    pub fn open_pinned_path(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: PinnedPath,
+        flags: OpenFlags,
+    ) -> Result<PinnedFile, Errno> {
+        let (target, spec, ino, _) = self.open_target_pinned(thread, fs_ctx, target, flags)?;
+        self.alloc_opened(thread, target, spec, ino)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn open_target_pinned(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        target: PinnedPath,
+        flags: OpenFlags,
+    ) -> Result<(PinnedPath, FileDescSpec, u64, Option<u64>), Errno> {
         let fs = match self.mounts.get_fs_for_thread(thread, target.mount) {
             Some(f) => f,
             None => {
@@ -2550,7 +2574,8 @@ impl Vfs {
         })
     }
 
-    /// [`Self::ioctl`] with the caller's guest memory, for devices that copy a parameter block.
+    /// [`Self::ioctl`] with the caller's guest memory and descriptor table, for devices that
+    /// copy a parameter block (which may name other descriptors of the caller).
     pub fn ioctl_with_memory(
         &self,
         thread: &RegisteredThread,
@@ -2560,11 +2585,56 @@ impl Vfs {
         arg: u64,
         mem: &dyn GuestMemoryIo,
     ) -> Result<u64, Errno> {
+        struct Caller<'a> {
+            vfs: &'a Vfs,
+            thread: &'a RegisteredThread,
+            fd_table: &'a FdTable,
+            mem: &'a dyn GuestMemoryIo,
+            pins: Mutex<Vec<PinnedFile>>,
+        }
+        impl GuestMemoryIo for Caller<'_> {
+            fn copy_in(&self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+                self.mem.copy_in(addr, dst)
+            }
+            fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno> {
+                self.mem.copy_out(addr, src)
+            }
+            fn pin_fd(&self, fd: u32) -> Result<CallerFile, Errno> {
+                let files = &self.vfs.files;
+                let pinned = self.fd_table.get_and_pin(self.thread, files, fd)?;
+                let file = pinned.handle();
+                self.pins.lock().unwrap().push(pinned);
+                let pin = self.thread.pin();
+                let meta = files.meta_lockfree(&pin, file).ok_or(Errno::EBADF)?;
+                Ok(CallerFile {
+                    kind: FileKind::from_raw(meta.kind),
+                    flags: files.status_flags(&pin, file).ok_or(Errno::EBADF)?,
+                    backend_id: meta.backend_id,
+                    backend_aux: meta.backend_aux,
+                })
+            }
+        }
+        // Dropped after `with_file_ops` returns, so a last unpin releases outside the call.
+        impl Drop for Caller<'_> {
+            fn drop(&mut self) {
+                for pinned in self.pins.get_mut().unwrap().drain(..) {
+                    self.vfs.unpin_file(self.thread, pinned);
+                }
+            }
+        }
+
+        let caller = Caller {
+            vfs: self,
+            thread,
+            fd_table,
+            mem,
+            pins: Mutex::new(Vec::new()),
+        };
         self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
             if ctx.flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            ops.ioctl_with_memory(ctx, cmd, arg, mem)
+            ops.ioctl_with_memory(ctx, cmd, arg, &caller)
         })
     }
 
