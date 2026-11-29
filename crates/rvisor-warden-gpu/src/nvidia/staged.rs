@@ -14,11 +14,11 @@ use crate::abi::constants as c;
 use crate::abi::structs::{
     Nv0000CtrlOsUnixExportObjectToFdParams, Nv0000CtrlOsUnixGetExportObjectInfoParams,
     Nv0000CtrlOsUnixImportObjectFromFdParams, Nv0005AllocParameters, NvIoctlAllocOsEvent,
-    NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd,
-    NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters, Nvos32Parameters, Nvos54Parameters,
-    Nvos55Parameters, Nvos64Parameters, UvmGpuMappingAttributes, UvmMapExternalAllocationParams,
-    UvmMmInitializeParams, UvmRegisterChannelParams, UvmRegisterGpuParams,
-    UvmRegisterGpuVaspaceParams,
+    NvIoctlCardInfo, NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd,
+    NvIoctlNvos33ParametersWithFd, NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters,
+    Nvos32Parameters, Nvos54Parameters, Nvos55Parameters, Nvos64Parameters,
+    UvmGpuMappingAttributes, UvmMapExternalAllocationParams, UvmMmInitializeParams,
+    UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
 use crate::abi::{AbiError, ClassId, DriverAbi, HandlerKind, IoctlKind, NvUuid};
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
@@ -28,10 +28,10 @@ use crate::passthrough::{
 };
 
 use super::{
-    GpuUuid, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
-    NV0000_CTRL_CMD_GPU_GET_PROBED_IDS, NV2080_CTRL_CMD_GPU_GET_PARTITIONS, NvidiaProxy,
-    capability_mask_to_driver_caps, extract_frontend_nr,
-    is_untranslated_topology_or_isolation_rm_control, map_abi_error,
+    GpuUuid, NV_MAX_DEVICES, NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,
+    NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, NV0000_CTRL_CMD_GPU_GET_PROBED_IDS,
+    NV2080_CTRL_CMD_GPU_GET_PARTITIONS, NvidiaProxy, capability_mask_to_driver_caps,
+    extract_frontend_nr, is_untranslated_topology_or_isolation_rm_control, map_abi_error,
 };
 
 type Result<T> = std::result::Result<T, PassthroughError>;
@@ -46,6 +46,9 @@ enum FdClass {
     /// `/dev/nvidia-uvm`.
     Uvm,
 }
+
+/// `nv_ioctl_card_info_t[NV_MAX_DEVICES]`, the block `NV_ESC_CARD_INFO` carries.
+const CARD_INFO_LEN: usize = NV_MAX_DEVICES * NvIoctlCardInfo::SIZE;
 
 fn invalid(msg: String) -> PassthroughError {
     PassthroughError::ValidationFailed(msg)
@@ -135,17 +138,21 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 let IoctlKind::Custom(kind) = spec.kind else {
                     return None;
                 };
-                if !matches!(
-                    kind,
-                    HandlerKind::FrontendRegisterFd
-                        | HandlerKind::FrontendHasFd
-                        | HandlerKind::RmAllocMemory
-                        | HandlerKind::RmMapMemory
-                        | HandlerKind::RmDupObject
-                        | HandlerKind::RmVidHeapControl
-                        | HandlerKind::RmControl
-                        | HandlerKind::RmAlloc
-                ) {
+                // A legacy flat card table (any other length) keeps its path.
+                let card_info = nr == c::NV_ESC_CARD_INFO && len == CARD_INFO_LEN;
+                if !card_info
+                    && !matches!(
+                        kind,
+                        HandlerKind::FrontendRegisterFd
+                            | HandlerKind::FrontendHasFd
+                            | HandlerKind::RmAllocMemory
+                            | HandlerKind::RmMapMemory
+                            | HandlerKind::RmDupObject
+                            | HandlerKind::RmVidHeapControl
+                            | HandlerKind::RmControl
+                            | HandlerKind::RmAlloc
+                    )
+                {
                     return None;
                 }
                 // Real-layout NVOS54 / NVOS21 / NVOS64 only; legacy flat blocks keep their path.
@@ -174,6 +181,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 )
                             };
                             match kind {
+                                _ if card_info => {
+                                    layout(NvIoctlCardInfo::C_NAME, CARD_INFO_LEN)?;
+                                    self.card_info(fd, request, addr, len, mem)
+                                }
                                 HandlerKind::FrontendRegisterFd => {
                                     layout(NvIoctlRegisterFd::C_NAME, NvIoctlRegisterFd::SIZE)?;
                                     self.register_fd(fd, request, addr, len, mem, fds)
@@ -415,6 +426,53 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             .map(|_| ())
             .map_err(|e| invalid(e.to_string()))
         })
+    }
+
+    /// Real-layout `NV_ESC_CARD_INFO`. gVisor passes the table through
+    /// (`frontendIoctlBytes`); here the guest gets only its assigned GPUs, in slot, minor
+    /// and GPU id renumbered `0..N`, with the driver's PCI and BAR fields for each.
+    fn card_info<M: GuestMemory>(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        addr: u64,
+        len: usize,
+        mem: &M,
+    ) -> Result<i32> {
+        exact_frontend_len(request, len, CARD_INFO_LEN)?;
+        let mut staged = StagedIoctl {
+            primary: read_guest(mem, addr, len)?,
+            nested: None,
+            fd_patch: None,
+        };
+        let ret = self.passthrough.dispatch_staged(fd, request, &mut staged)?;
+        if ret < 0 {
+            return Ok(ret);
+        }
+        let host: Vec<NvIoctlCardInfo> = staged
+            .primary
+            .as_chunks::<{ NvIoctlCardInfo::SIZE }>()
+            .0
+            .iter()
+            .filter_map(|entry| NvIoctlCardInfo::from_bytes(entry).ok())
+            .filter(|card| card.valid != 0)
+            .collect();
+        let mut out = vec![0u8; len];
+        for gpu in &self.assigned_gpus {
+            let Some(card) = host.iter().find(|h| h.minor_number == gpu.host_minor) else {
+                continue;
+            };
+            let card = NvIoctlCardInfo {
+                gpu_id: gpu.virtual_gpu_id,
+                minor_number: gpu.virtual_index,
+                dev_name: [0; 10],
+                ..*card
+            };
+            let off = gpu.virtual_index as usize * NvIoctlCardInfo::SIZE;
+            card.write_bytes(&mut out[off..]).map_err(abi_err)?;
+        }
+        mem.write_bytes(addr, &out)?;
+        Ok(ret)
     }
 
     /// `NV_ESC_REGISTER_FD`. gVisor `frontend.go` `frontendRegisterFD`.
