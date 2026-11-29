@@ -140,21 +140,39 @@ pub mod regset {
     pub const NT_X86_XSTATE: usize = 0x202;
 }
 
+/// Window inside `low_reserved` where stub backends may place the syscall-site
+/// patching (`usertrap`) jump table.
+///
+/// A patched 7-byte `mov $nr, %eax; syscall` site becomes `jmp *abs32`
+/// (`ff 24 25 <disp32>`), so the table must sit below 2 GiB and above the
+/// host's default `vm.mmap_min_addr` (`0x1_0000`). Bits 16..24 of every
+/// address in the window are `0x06`, an invalid opcode in 64-bit mode, so a
+/// guest jump to the old `syscall` offset of a patched site raises `#UD`
+/// instead of running a stray instruction (gVisor's `usertrap` uses the same window).
+pub const USERTRAP_TABLE: AddressRange =
+    AddressRange::new(0x0000_0000_0006_0000, 0x0000_0000_0007_0000);
+
+const _: () = {
+    assert!(USERTRAP_TABLE.start >= 0x1_0000);
+    assert!(USERTRAP_TABLE.start >> 16 == 0x06 && (USERTRAP_TABLE.end - 1) >> 16 == 0x06);
+    assert!(USERTRAP_TABLE.end <= X86_64_LAYOUT.low_reserved.end);
+};
+
 /// Rule H2 guest address-space layout for x86-64.
 ///
-/// Mirrors the arm64 guest address-space layout up to `0x0000_7f00_0000_0000`
-/// (127 TiB), with `stub_reserved` bounded at the 47-bit canonical user VA
-/// ceiling `0x0000_8000_0000_0000`:
-/// - `[0x0, 0x1_0000)`: 64 KiB low null-guard hole.
-/// - `[0x1_0000, 0x7eff_ffff_0000)`: guest-mappable user region.
+/// Mirrors the arm64 guest address-space layout from `0x7_0000` up to
+/// `0x0000_7f00_0000_0000` (127 TiB), with `stub_reserved` bounded at the
+/// 47-bit canonical user VA ceiling `0x0000_8000_0000_0000`:
+/// - `[0x0, 0x7_0000)`: 448 KiB low hole: null guard plus [`USERTRAP_TABLE`].
+/// - `[0x7_0000, 0x7eff_ffff_0000)`: guest-mappable user region.
 /// - `[0x7eff_ffff_0000, 0x7f00_0000_0000)`: 64 KiB fixed vDSO / signal-return trampoline hole,
 ///   with the read+exec trampoline page fixed at `0x7eff_ffff_0000`.
 /// - `[0x7f00_0000_0000, 0x0000_8000_0000_0000)`: 1 TiB upper stub-reserved hole below the
 ///   47-bit canonical user VA ceiling.
 pub const X86_64_LAYOUT: AddressSpaceLayout = AddressSpaceLayout {
     page_size: PAGE_SIZE,
-    low_reserved: AddressRange::new(0x0000_0000_0000_0000, 0x0000_0000_0001_0000),
-    user_mappable: AddressRange::new(0x0000_0000_0001_0000, 0x0000_7EFF_FFFF_0000),
+    low_reserved: AddressRange::new(0x0000_0000_0000_0000, 0x0000_0000_0007_0000),
+    user_mappable: AddressRange::new(0x0000_0000_0007_0000, 0x0000_7EFF_FFFF_0000),
     vdso_reserved: AddressRange::new(0x0000_7EFF_FFFF_0000, 0x0000_7F00_0000_0000),
     sigreturn_trampoline_page: 0x0000_7EFF_FFFF_0000,
     sigreturn_trampoline_addr: 0x0000_7EFF_FFFF_0000,
@@ -1355,6 +1373,7 @@ pub mod syscall {
     pub const SYS_GETRLIMIT: u64 = 97;
     pub const SYS_GETRUSAGE: u64 = 98;
     pub const SYS_SYSINFO: u64 = 99;
+    pub const SYS_TIMES: u64 = 100;
     pub const SYS_GETUID: u64 = 102;
     pub const SYS_GETGID: u64 = 104;
     pub const SYS_SETUID: u64 = 105;
@@ -1365,6 +1384,12 @@ pub mod syscall {
     pub const SYS_GETPPID: u64 = 110;
     pub const SYS_GETPGRP: u64 = 111;
     pub const SYS_SETSID: u64 = 112;
+    pub const SYS_GETGROUPS: u64 = 115;
+    pub const SYS_SETGROUPS: u64 = 116;
+    pub const SYS_SETRESUID: u64 = 117;
+    pub const SYS_GETRESUID: u64 = 118;
+    pub const SYS_SETRESGID: u64 = 119;
+    pub const SYS_GETRESGID: u64 = 120;
     pub const SYS_GETPGID: u64 = 121;
     pub const SYS_GETSID: u64 = 124;
     pub const SYS_RT_SIGPENDING: u64 = 127;
@@ -1426,9 +1451,11 @@ pub mod syscall {
     pub const SYS_PREADV: u64 = 295;
     pub const SYS_PWRITEV: u64 = 296;
     pub const SYS_PRLIMIT64: u64 = 302;
+    pub const SYS_GETCPU: u64 = 309;
     pub const SYS_RENAMEAT2: u64 = 316;
     pub const SYS_GETRANDOM: u64 = 318;
     pub const SYS_MEMFD_CREATE: u64 = 319;
+    pub const SYS_MEMBARRIER: u64 = 324;
     pub const SYS_STATX: u64 = 332;
     pub const SYS_RSEQ: u64 = 334;
     pub const SYS_CLONE3: u64 = 435;

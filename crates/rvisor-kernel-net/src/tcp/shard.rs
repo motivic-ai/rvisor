@@ -1528,18 +1528,31 @@ impl TcpShard {
                         hot.ca_state = CaState::Open as u8;
                         self.aux[idx].high_rxt = hot.snd_una;
                     } else {
-                        // Partial ACK during recovery: retransmit next hole immediately!
+                        // Partial ACK during recovery. After an RTO everything outstanding is
+                        // presumed lost (go-back-N); in SACK fast recovery the next lost hole
+                        // above HighRxt goes out (RFC 6675 NextSeg rule 1), else snd_una once.
                         if (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0 {
-                            need_fast_retransmit = self.aux[idx]
-                                .scoreboard
-                                .next_lost_hole(hot.snd_una, hot.snd_nxt, eff_mss)
+                            let sb = &self.aux[idx].scoreboard;
+                            need_fast_retransmit = if hot.ca_state == CaState::Loss as u8 {
+                                sb.next_lost_hole(hot.snd_una, hot.snd_nxt, eff_mss)
+                                    .or_else(|| {
+                                        sb.first_unsacked(hot.snd_una, hot.snd_nxt, eff_mss)
+                                    })
+                            } else {
+                                let high_rxt = self.aux[idx].high_rxt;
+                                sb.next_lost_hole(
+                                    high_rxt.max_seq(hot.snd_una),
+                                    hot.snd_nxt,
+                                    eff_mss,
+                                )
                                 .or_else(|| {
-                                    self.aux[idx].scoreboard.first_unsacked(
-                                        hot.snd_una,
-                                        hot.snd_nxt,
-                                        eff_mss,
-                                    )
-                                });
+                                    if seq_ge(hot.snd_una, high_rxt) {
+                                        sb.first_unsacked(hot.snd_una, hot.snd_nxt, eff_mss)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
                         } else {
                             let end = hot.snd_una.wrapping_add(eff_mss).min_seq(hot.snd_nxt);
                             if seq_lt(hot.snd_una, end) {
@@ -1596,9 +1609,14 @@ impl TcpShard {
 
                 // Check SACK loss / RACK loss / classic 3 dupACK trigger!
                 let sack_lost = if (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0 {
+                    let from = if (hot.flags & HOT_FLAG_IN_RECOVERY) != 0 {
+                        self.aux[idx].high_rxt.max_seq(hot.snd_una)
+                    } else {
+                        hot.snd_una
+                    };
                     self.aux[idx]
                         .scoreboard
-                        .next_lost_hole(hot.snd_una, hot.snd_nxt, eff_mss)
+                        .next_lost_hole(from, hot.snd_nxt, eff_mss)
                 } else {
                     None
                 };
@@ -1628,8 +1646,9 @@ impl TcpShard {
                             &mut self.aux[idx].prior_cc,
                         );
                     }
+                    let una_retransmitted = seq_gt(self.aux[idx].high_rxt, hot.snd_una);
                     need_fast_retransmit = sack_lost.or(rack_lost).or_else(|| {
-                        if hot.dup_acks == 3 {
+                        if hot.dup_acks == 3 && !una_retransmitted {
                             let end = hot.snd_una.wrapping_add(eff_mss).min_seq(hot.snd_nxt);
                             if seq_lt(hot.snd_una, end) {
                                 Some((hot.snd_una, end))
@@ -2237,12 +2256,21 @@ impl TcpShard {
                 );
 
                 // Emit window update ACK when reopening from zero/small window or >= 50% capacity!
-                let wnd_growth = hot.rcv_wnd.saturating_sub(prev_wnd);
+                // Growth is measured on the window as advertised (scaled, clamped to the field), so
+                // a clamped window never repeats an identical ACK that the peer counts as a dupack.
+                let shift = if (tuple.flags & TUPLE_FLAG_WSCALE_ENABLED) != 0 {
+                    tuple.rcv_wscale
+                } else {
+                    0
+                };
+                let adv = |w: u32| (w >> shift).min(u16::MAX as u32) << shift;
+                let wnd_growth = adv(hot.rcv_wnd).saturating_sub(adv(prev_wnd));
                 if matches!(
                     hot.tcp_state(),
                     TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
-                ) && ((prev_wnd < eff_mss && hot.rcv_wnd >= eff_mss)
-                    || wnd_growth >= (meta.rx_cap / 2).max(eff_mss.saturating_mul(2)))
+                ) && wnd_growth > 0
+                    && ((prev_wnd < eff_mss && hot.rcv_wnd >= eff_mss)
+                        || wnd_growth >= (meta.rx_cap / 2).max(eff_mss.saturating_mul(2)))
                 {
                     let mut timers = TimersRow::decode(self.timers.row_bytes(idx));
                     self.emit_ack(idx, &tuple, &mut hot, &mut meta, &mut timers, now_us, sink);
@@ -2844,6 +2872,7 @@ impl TcpShard {
                         }
                         let new_eff_mss = self.effective_mss(&tuple, &warm, &opts);
                         self.aux[idx].scoreboard.reset();
+                        self.aux[idx].high_rxt = hot.snd_una;
                         warm.snd_scoreboard = [(0, 0); 4];
                         warm.snd_scoreboard_count = 0;
                         hot.ca_state = CaState::Loss as u8;
@@ -2882,6 +2911,7 @@ impl TcpShard {
                                 true,
                                 sink,
                             );
+                            self.aux[idx].high_rxt = rxt_seq.wrapping_add(len as u32);
                         } else if (hot.flags & HOT_FLAG_FIN_SENT) != 0
                             && seq_lt(hot.snd_una, hot.snd_nxt)
                         {
@@ -4632,11 +4662,17 @@ impl TcpShard {
 
 trait SeqMinExt {
     fn min_seq(self, other: Self) -> Self;
+    fn max_seq(self, other: Self) -> Self;
 }
 
 impl SeqMinExt for u32 {
     #[inline]
     fn min_seq(self, other: Self) -> Self {
         if seq_lt(self, other) { self } else { other }
+    }
+
+    #[inline]
+    fn max_seq(self, other: Self) -> Self {
+        if seq_gt(self, other) { self } else { other }
     }
 }

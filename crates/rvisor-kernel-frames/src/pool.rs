@@ -139,6 +139,9 @@ struct BackingRegion {
     reusable: bool,
     /// Sorted, disjoint, coalesced free subranges within `[0, total_pages)` (empty if `!reusable`).
     free_ranges: Vec<PageRange>,
+    /// Pages `>= used_end` were never handed out, so they are still host zero-fill
+    /// and uncommitted; reuse must not zero (and thereby commit) them.
+    used_end: u32,
     /// Fast summary flag indicating whether any bit in `dirty_bits` may be set.
     has_dirty: AtomicBool,
     /// Lock-free atomic dirty bitmap: 1 bit per 4 KiB page (`dirty_bits[p / 64] & (1 << (p % 64))`).
@@ -155,6 +158,7 @@ impl BackingRegion {
             live_pages: total_pages,
             reusable,
             free_ranges: Vec::new(),
+            used_end: total_pages,
             has_dirty: AtomicBool::new(false),
             dirty_bits,
         }
@@ -367,7 +371,10 @@ impl PoolState {
     }
 
     /// Best-fit carve of `page_count` pages from a live anonymous backing region's free list.
-    fn take_free_range(&mut self, page_count: u32) -> Option<(RegionId, u32, HostRegion)> {
+    ///
+    /// Returns `(region, start_page, host_region, dirty_pages)`, where only the first
+    /// `dirty_pages` pages were ever handed out before and need zeroing.
+    fn take_free_range(&mut self, page_count: u32) -> Option<(RegionId, u32, HostRegion, u32)> {
         let &(free_len, region_id, start_page) = self
             .free_index
             .range((page_count, RegionId(0), 0)..)
@@ -397,7 +404,9 @@ impl PoolState {
         self.live_frames += page_count as usize;
         self.reused_allocs += 1;
 
-        Some((region_id, start_page, region.host_region))
+        let used_pages = region.used_end.saturating_sub(start_page).min(page_count);
+        region.used_end = region.used_end.max(start_page + page_count);
+        Some((region_id, start_page, region.host_region, used_pages))
     }
 
     /// Removes all free-list entries belonging to a region that is about to be released.
@@ -501,15 +510,18 @@ impl ExtentPool {
             state.take_free_range(page_count)
         };
 
-        if let Some((region_id, start_page, host_region)) = reused {
+        if let Some((region_id, start_page, host_region, used_pages)) = reused {
             let byte_offset = (start_page as usize) * PAGE_SIZE;
             let dst_ptr = core::ptr::with_exposed_provenance_mut::<u8>(host_region.base)
                 .wrapping_add(byte_offset);
+            let zero_len = (used_pages as usize) * PAGE_SIZE;
+            debug_assert!(zero_len <= byte_len);
             // SAFETY: `region.live_pages` was already incremented under `state.write()`,
             // preventing `region_id` from being released; `[start_page, start_page + page_count)`
             // was removed from the free list and has no published ExtentId yet; `host_region.base`
-            // is 8-byte aligned and `byte_len` is a multiple of 4096 (hence multiple of 8).
-            unsafe { raw_zero_guest(dst_ptr, byte_len) };
+            // is 8-byte aligned and `zero_len <= byte_len` is a multiple of 4096 (hence of 8).
+            // Pages past `used_pages` were never handed out and are still host zero-fill.
+            unsafe { raw_zero_guest(dst_ptr, zero_len) };
 
             let mut state = self.state.write().expect("ExtentPool lock poisoned");
             if let Some(region) = state.regions.get(&region_id) {
@@ -541,6 +553,7 @@ impl ExtentPool {
         let extent = state.alloc_extent_id();
         let mut region = BackingRegion::new(host_region, alloc_pages, true);
         region.live_pages = page_count;
+        region.used_end = page_count;
         state.regions.insert(region_id, region);
         if alloc_pages > page_count {
             state.add_free_range(
@@ -1321,4 +1334,217 @@ fn validate_host_region(region: HostRegion, required_len: usize) -> Result<(), F
         return Err(FrameError::InvalidHostRegion);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, with_scoped_host};
+
+    use super::*;
+
+    fn unit_host() -> &'static UnitPoolHost {
+        static HOST: OnceLock<UnitPoolHost> = OnceLock::new();
+        HOST.get_or_init(UnitPoolHost::new)
+    }
+
+    struct OwnedBuf {
+        ptr: *mut u8,
+        layout: Layout,
+    }
+
+    // SAFETY: Exclusively owned heap allocation freed only on region release/drop.
+    unsafe impl Send for OwnedBuf {}
+    // SAFETY: Guest memory operations synchronize via `ExtentPool` locks/atomics.
+    unsafe impl Sync for OwnedBuf {}
+
+    impl Drop for OwnedBuf {
+        fn drop(&mut self) {
+            // SAFETY: Matches `alloc_zeroed(self.layout)` in `UnitPoolHost::alloc_backing`.
+            unsafe { dealloc(self.ptr, self.layout) };
+        }
+    }
+
+    struct UnitPoolHost {
+        next_id: AtomicU64,
+        regions: Mutex<HashMap<RegionId, OwnedBuf>>,
+    }
+
+    impl UnitPoolHost {
+        fn new() -> Self {
+            Self {
+                next_id: AtomicU64::new(1),
+                regions: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl Host for UnitPoolHost {
+        fn page_size(&self) -> usize {
+            PAGE_SIZE
+        }
+        fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+            let pages = len.div_ceil(PAGE_SIZE);
+            let actual = pages.checked_mul(PAGE_SIZE).ok_or(HostError::OutOfMemory)?;
+            let layout =
+                Layout::from_size_align(actual, PAGE_SIZE).map_err(|_| HostError::OutOfMemory)?;
+            // SAFETY: `actual >= PAGE_SIZE` and alignment is a power of two.
+            let ptr = unsafe { alloc_zeroed(layout) };
+            if ptr.is_null() {
+                return Err(HostError::OutOfMemory);
+            }
+            let base = ptr.expose_provenance();
+            let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+            self.regions
+                .lock()
+                .unwrap()
+                .insert(id, OwnedBuf { ptr, layout });
+            Ok(HostRegion {
+                id,
+                base,
+                len: actual,
+            })
+        }
+        fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+            self.alloc_region(len)
+        }
+        fn map_readonly_private(&self, _: u64, _: u64, _: usize) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+        fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+            self.regions
+                .lock()
+                .unwrap()
+                .remove(&region)
+                .map(|_| ())
+                .ok_or(HostError::NotFound)
+        }
+        fn discard_pages(&self, _: RegionId, _: usize, _: usize) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn dirty_pages(
+            &self,
+            _: RegionId,
+            _: usize,
+            _: usize,
+            bitmap_out: &mut [u64],
+        ) -> Result<usize, HostError> {
+            bitmap_out.fill(0);
+            Ok(0)
+        }
+        fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+            buf.fill(0);
+            Ok(())
+        }
+        fn monotonic_nanos(&self) -> u64 {
+            0
+        }
+        fn boottime_nanos(&self) -> u64 {
+            0
+        }
+        fn realtime_nanos(&self) -> u64 {
+            0
+        }
+        fn write_console(&self, _: &[u8]) {}
+    }
+
+    #[test]
+    fn with_min_slab_pages_carves_reuses_and_reclaims_cleanly() {
+        with_scoped_host(unit_host(), || {
+            // `0` clamps safely to `1`.
+            let clamped = ExtentPool::with_min_slab_pages(0);
+            let s0 = clamped.alloc_extent(1).unwrap();
+            assert_eq!(clamped.stats().host_allocs, 1);
+            assert_eq!(clamped.stats().reclaimed_free_frames, 0);
+            clamped.release_range(s0).unwrap();
+            assert_eq!(clamped.stats().live_regions, 0);
+
+            // Slab of 16 pages: first 1-page alloc makes 1 host alloc and leaves 15 free frames.
+            let slab = ExtentPool::with_min_slab_pages(16);
+            let mut slices = Vec::new();
+            slices.push(slab.alloc_extent(1).unwrap());
+            let st1 = slab.stats();
+            assert_eq!(st1.host_allocs, 1);
+            assert_eq!(st1.live_regions, 1);
+            assert_eq!(st1.live_frames, 1);
+            assert_eq!(st1.reclaimed_free_frames, 15);
+            assert_eq!(st1.reused_allocs, 0);
+
+            // Next 15 1-page allocs carve from the same slab with ZERO additional host allocs!
+            for _ in 0..15 {
+                slices.push(slab.alloc_extent(1).unwrap());
+            }
+            let st2 = slab.stats();
+            assert_eq!(st2.host_allocs, 1);
+            assert_eq!(st2.live_regions, 1);
+            assert_eq!(st2.live_frames, 16);
+            assert_eq!(st2.reclaimed_free_frames, 0);
+            assert_eq!(st2.reused_allocs, 15);
+
+            // Releasing all 16 slices releases the entire backing region back to Host.
+            for sl in slices {
+                slab.release_range(sl).unwrap();
+            }
+            let st3 = slab.stats();
+            assert_eq!(st3.live_frames, 0);
+            assert_eq!(st3.live_regions, 0);
+            assert_eq!(st3.reclaimed_free_frames, 0);
+            assert_eq!(st3.host_releases, 1);
+        });
+    }
+
+    #[test]
+    fn mark_slice_dirty_tracks_exact_subranges_and_rejects_nonresident() {
+        with_scoped_host(unit_host(), || {
+            let pool = ExtentPool::with_min_slab_pages(8);
+            let ext = pool.alloc_extent(6).unwrap();
+
+            // Freshly allocated extent starts clean.
+            for p in 0..6u32 {
+                assert!(!pool.is_page_dirty(ext.extent, p));
+            }
+
+            // Zero-length slice is a no-op.
+            pool.mark_slice_dirty(ExtentSlice::new(ext.extent, 0, 0))
+                .unwrap();
+            assert!(pool.drain_dirty().is_empty());
+
+            // Mark interior subrange `[2, 5)` dirty.
+            let sub = ext.subrange(2, 3).unwrap();
+            pool.mark_slice_dirty(sub).unwrap();
+            for p in 0..6u32 {
+                assert_eq!(pool.is_page_dirty(ext.extent, p), (2..5).contains(&p));
+            }
+
+            // `drain_dirty` returns the exact 3 marked `DirtyPage`s and clears bits.
+            let drained = pool.drain_dirty();
+            assert_eq!(drained.len(), 3);
+            for p in 2..5u32 {
+                let dp = pool.dirty_page_for(ext.extent, p).unwrap();
+                assert!(drained.contains(dp));
+                assert!(!pool.is_page_dirty(ext.extent, p));
+            }
+            assert!(pool.drain_dirty().is_empty());
+
+            // Releasing `[2, 4)` makes `mark_slice_dirty` reject any non-resident subrange.
+            pool.release_range(ext.subrange(2, 2).unwrap()).unwrap();
+            assert_eq!(
+                pool.mark_slice_dirty(ext.subrange(1, 2).unwrap()),
+                Err(FrameError::NotResident)
+            );
+            assert_eq!(
+                pool.mark_slice_dirty(ExtentSlice::new(ExtentId(999_999), 0, 1)),
+                Err(FrameError::NotResident)
+            );
+
+            // Clean up remaining resident pages.
+            pool.release_range(ext.subrange(0, 2).unwrap()).unwrap();
+            pool.release_range(ext.subrange(4, 2).unwrap()).unwrap();
+            assert_eq!(pool.live_frames(), 0);
+        });
+    }
 }
