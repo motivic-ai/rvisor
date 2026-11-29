@@ -465,32 +465,32 @@ UVM_COMMANDS: List[CommandDef] = [
     CommandDef("UVM_CREATE_RANGE_GROUP", "UVM_CREATE_RANGE_GROUP_PARAMS", "Simple", COMP_UTIL),
     CommandDef("UVM_DESTROY_RANGE_GROUP", "UVM_DESTROY_RANGE_GROUP_PARAMS", "Simple", COMP_UTIL),
     CommandDef("UVM_REGISTER_GPU_VASPACE", "UVM_REGISTER_GPU_VASPACE_PARAMS", "UvmHasFrontendFd", COMP_UTIL),
-    CommandDef("UVM_UNREGISTER_GPU_VASPACE", "UVM_UNREGISTER_GPU_VASPACE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("UVM_UNREGISTER_GPU_VASPACE", "UVM_UNREGISTER_GPU_VASPACE_PARAMS", "UvmHasUuid", COMP_UTIL),
     CommandDef("UVM_REGISTER_CHANNEL", "UVM_REGISTER_CHANNEL_PARAMS", "UvmHasFrontendFd", COMP_UTIL),
-    CommandDef("UVM_UNREGISTER_CHANNEL", "UVM_UNREGISTER_CHANNEL_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_ENABLE_PEER_ACCESS", "UVM_ENABLE_PEER_ACCESS_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_DISABLE_PEER_ACCESS", "UVM_DISABLE_PEER_ACCESS_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("UVM_UNREGISTER_CHANNEL", "UVM_UNREGISTER_CHANNEL_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_ENABLE_PEER_ACCESS", "UVM_ENABLE_PEER_ACCESS_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_DISABLE_PEER_ACCESS", "UVM_DISABLE_PEER_ACCESS_PARAMS", "UvmHasUuid", COMP_UTIL),
     CommandDef("UVM_SET_RANGE_GROUP", "UVM_SET_RANGE_GROUP_PARAMS", "Simple", COMP_UTIL),
     CommandDef("UVM_MAP_EXTERNAL_ALLOCATION", "UVM_MAP_EXTERNAL_ALLOCATION_PARAMS", "UvmHasFrontendFd", COMP_UTIL),
     CommandDef("UVM_FREE", "UVM_FREE_PARAMS", "Simple", COMP_UTIL),
     CommandDef("UVM_REGISTER_GPU", "UVM_REGISTER_GPU_PARAMS", "UvmHasFrontendFd", COMP_UTIL),
-    CommandDef("UVM_UNREGISTER_GPU", "UVM_UNREGISTER_GPU_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("UVM_UNREGISTER_GPU", "UVM_UNREGISTER_GPU_PARAMS", "UvmHasUuid", COMP_UTIL),
     CommandDef("UVM_PAGEABLE_MEM_ACCESS", "UVM_PAGEABLE_MEM_ACCESS_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_SET_PREFERRED_LOCATION", "UVM_SET_PREFERRED_LOCATION_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("UVM_SET_PREFERRED_LOCATION", "UVM_SET_PREFERRED_LOCATION_PARAMS", "UvmHasUuid", COMP_UTIL),
     CommandDef("UVM_UNSET_PREFERRED_LOCATION", "UVM_UNSET_PREFERRED_LOCATION_PARAMS", "Simple", COMP_UTIL),
     CommandDef("UVM_ENABLE_READ_DUPLICATION", "UVM_ENABLE_READ_DUPLICATION_PARAMS", "Simple", COMP_UTIL),
     CommandDef("UVM_DISABLE_READ_DUPLICATION", "UVM_DISABLE_READ_DUPLICATION_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_SET_ACCESSED_BY", "UVM_SET_ACCESSED_BY_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_UNSET_ACCESSED_BY", "UVM_UNSET_ACCESSED_BY_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_MIGRATE", "UVM_MIGRATE_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_MIGRATE_RANGE_GROUP", "UVM_MIGRATE_RANGE_GROUP_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_MAP_DYNAMIC_PARALLELISM_REGION", "UVM_MAP_DYNAMIC_PARALLELISM_REGION_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_UNMAP_EXTERNAL", "UVM_UNMAP_EXTERNAL_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_ALLOC_SEMAPHORE_POOL", "UVM_ALLOC_SEMAPHORE_POOL_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_PAGEABLE_MEM_ACCESS_ON_GPU", "UVM_PAGEABLE_MEM_ACCESS_ON_GPU_PARAMS", "Simple", "VIDEO"),
+    CommandDef("UVM_SET_ACCESSED_BY", "UVM_SET_ACCESSED_BY_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_UNSET_ACCESSED_BY", "UVM_UNSET_ACCESSED_BY_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_MIGRATE", "UVM_MIGRATE_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_MIGRATE_RANGE_GROUP", "UVM_MIGRATE_RANGE_GROUP_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_MAP_DYNAMIC_PARALLELISM_REGION", "UVM_MAP_DYNAMIC_PARALLELISM_REGION_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_UNMAP_EXTERNAL", "UVM_UNMAP_EXTERNAL_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_ALLOC_SEMAPHORE_POOL", "UVM_ALLOC_SEMAPHORE_POOL_PARAMS", "UvmHasUuid", COMP_UTIL),
+    CommandDef("UVM_PAGEABLE_MEM_ACCESS_ON_GPU", "UVM_PAGEABLE_MEM_ACCESS_ON_GPU_PARAMS", "UvmHasUuid", "VIDEO"),
     CommandDef("UVM_VALIDATE_VA_RANGE", "UVM_VALIDATE_VA_RANGE_PARAMS", "Simple", COMP_UTIL),
     CommandDef("UVM_CREATE_EXTERNAL_RANGE", "UVM_CREATE_EXTERNAL_RANGE_PARAMS", "Simple", COMP_UTIL),
-    CommandDef("UVM_MAP_EXTERNAL_SPARSE", "UVM_MAP_EXTERNAL_SPARSE_PARAMS", "Simple", COMP_UTIL),
+    CommandDef("UVM_MAP_EXTERNAL_SPARSE", "UVM_MAP_EXTERNAL_SPARSE_PARAMS", "UvmHasUuid", COMP_UTIL),
     CommandDef("UVM_MM_INITIALIZE", "UVM_MM_INITIALIZE_PARAMS", "UvmMmInitialize", COMP_UTIL),
 ]
 
@@ -1082,6 +1082,7 @@ class AstIndex:
                 "has_fd_field": False,
                 "has_flexible_array": False,
                 "has_unresolved_record": False,
+                "has_gpu_uuid": False,
                 "flagged_fields": [],
                 "is_simple_safe": True,
             }
@@ -1092,6 +1093,7 @@ class AstIndex:
         has_fd_field = False
         has_flexible_array = False
         has_unresolved_record = False
+        has_gpu_uuid = False
         flagged: List[Dict[str, str]] = []
 
         direct_inline_recs: List[Dict[str, Any]] = [
@@ -1103,6 +1105,8 @@ class AstIndex:
 
         def merge_sub(sub: Dict[str, Any]) -> None:
             nonlocal has_nvp64, has_pointer, has_fd_field, has_flexible_array, has_unresolved_record
+            nonlocal has_gpu_uuid
+            has_gpu_uuid = has_gpu_uuid or sub["has_gpu_uuid"]
             has_nvp64 = has_nvp64 or sub["has_nvp64"]
             has_pointer = has_pointer or sub["has_pointer"]
             has_fd_field = has_fd_field or sub["has_fd_field"]
@@ -1144,6 +1148,12 @@ class AstIndex:
             # 5. Recurse into nested structs AND unions (skipping verified leaf scalars/UUIDs)
             base_qt = strip_qualifiers_and_arrays(qt)
             base_dqt = strip_qualifiers_and_arrays(dqt)
+
+            # 4b. A GPU UUID is no pointer, but it names a GPU the proxy must check: a
+            # struct carrying one is not Simple, whatever else it holds.
+            if base_qt == "NvProcessorUuid" or "nv_uuid" in self.resolve_typedef_canonical(base_dqt):
+                has_gpu_uuid = True
+
             if base_qt not in ("NvProcessorUuid", "NvHandle", "NvP64"):
                 sub_rec = self.resolve_field_record(ch, rec)
                 if sub_rec is not None:
@@ -1200,6 +1210,7 @@ class AstIndex:
             "has_fd_field": has_fd_field,
             "has_flexible_array": has_flexible_array,
             "has_unresolved_record": has_unresolved_record,
+            "has_gpu_uuid": has_gpu_uuid,
             "flagged_fields": flagged,
             "is_simple_safe": not (
                 has_nvp64
@@ -1762,6 +1773,17 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
                             f"SIMPLE-IOCTL AUDIT FAILURE [{tag}] {cmd.name} -> {struct_name}: "
                             f"classified as Simple but contains disallowed fields: {audit['flagged_fields']}"
                         )
+                    # HARD AUDIT GATE 1b: a GPU UUID must be checked, so it is never Simple.
+                    if audit["has_gpu_uuid"]:
+                        raise RuntimeError(
+                            f"SIMPLE-IOCTL AUDIT FAILURE [{tag}] {cmd.name} -> {struct_name}: "
+                            f"classified as Simple but names a GPU by UUID"
+                        )
+            # A UUID-bearing kind must carry a UUID in this tag (else it is Simple here).
+            effective_kind = cmd.kind
+            if cmd.kind == "UvmHasUuid" and struct_name is not None:
+                if not all_structs[struct_name]["audit"]["has_gpu_uuid"]:
+                    effective_kind = "Simple"
 
             # Resolve max_payload dynamically when max_payload_multiplier is specified
             if cmd.max_payload_multiplier is not None:
@@ -1793,8 +1815,8 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
                     "number": num,
                     "name": cmd.name,
                     "struct_name": struct_name,
-                    "kind": "Simple" if cmd.kind == "Simple" else "Custom",
-                    "handler": None if cmd.kind == "Simple" else cmd.kind,
+                    "kind": "Simple" if effective_kind == "Simple" else "Custom",
+                    "handler": None if effective_kind == "Simple" else effective_kind,
                     "size": struct_size,
                     "caps": cmd.caps,
                     "max_payload": max_payload,
@@ -2963,6 +2985,11 @@ typedef struct {
     } payload;
 } NestedUnionRawPtr;
 
+/* 7. A GPU UUID inside an array of nested structs */
+typedef struct { unsigned char uuid[16]; } NvProcessorUuid;
+typedef struct { NvProcessorUuid gpuUuid; uint32_t flags; } PerGpu;
+typedef struct { uint64_t base; PerGpu perGpu[4]; uint32_t status; } NestedGpuUuid;
+
 /* 6. Clean value-only struct with multiple same-line unnamed sub-structs */
 typedef struct {
     struct { uint32_t x; } a; struct { uint64_t y; } b;
@@ -2999,12 +3026,15 @@ typedef struct {
     ), f"NestedUnionRawPtr missed: {a5}"
 
     a6 = audit("CleanSameLineSimple")
-    assert a6["is_simple_safe"], f"CleanSameLineSimple falsely flagged: {a6}"
+    assert a6["is_simple_safe"] and not a6["has_gpu_uuid"], f"CleanSameLineSimple falsely flagged: {a6}"
+
+    a7 = audit("NestedGpuUuid")
+    assert a7["has_gpu_uuid"], f"NestedGpuUuid missed: {a7}"
 
     print(
         "SELF-TEST PASSED: Clang AST fail-closed audit caught MacroUnnamedNvP64, "
-        "SameLineUnnamedFd, FlexArrayNvP64, FlexArrayScalar, NestedUnionRawPtr "
-        "and accepted CleanSameLineSimple."
+        "SameLineUnnamedFd, FlexArrayNvP64, FlexArrayScalar, NestedUnionRawPtr, "
+        "NestedGpuUuid and accepted CleanSameLineSimple."
     )
     return 0
 
