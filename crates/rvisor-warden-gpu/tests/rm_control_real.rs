@@ -10,7 +10,9 @@ mod real_rm;
 use std::mem::offset_of;
 use std::sync::atomic::Ordering;
 
-use real_rm::{ARENA_BASE, ASSIGNED, B, C, HOST_GPUS, INVALID_ID, Rig, ids_of, u64_at};
+use real_rm::{
+    ARENA_BASE, ASSIGNED, B, C, HOST_GPUS, INVALID_ID, Rig, ids_of, u64_at, uuid_string,
+};
 use rvisor_warden_gpu::abi::NvP64;
 use rvisor_warden_gpu::abi::constants as c;
 use rvisor_warden_gpu::abi::structs::{
@@ -40,12 +42,6 @@ fn driver_params(rig: &Rig, len: usize) -> Vec<u8> {
     let at = (u64_at(&seen, offset_of!(Nvos54Parameters, params)) - ARENA_BASE) as usize;
     assert_eq!(at, NESTED);
     seen[at..at + len].to_vec()
-}
-
-fn uuid_string(uuid: &[u8; 16]) -> Vec<u8> {
-    let mut s = b"GPU-".to_vec();
-    s.extend(uuid.iter().flat_map(|b| format!("{b:02x}").into_bytes()));
-    s
 }
 
 fn id_info_v2(rig: &Rig, client: u32, gpu_id: u32) -> real_rm::Control {
@@ -644,4 +640,116 @@ fn nvlink_status_reaches_the_guest_only_without_links() {
     let r = rig.control(client, 0x5D, cmd, &vec![0; size]);
     assert_eq!((r.ret, r.out.status), (Ok(0), c::NV_ERR_NOT_SUPPORTED));
     assert!(r.params.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn guest_uuid_and_pci_location_replace_the_hosts_everywhere_the_driver_reports_them() {
+    use rvisor_warden_gpu::abi::structs::{Nv2080CtrlGpuGetGidInfoParams, NvIoctlCardInfo};
+    use rvisor_warden_gpu::nvidia::{GpuUuid, PciLocation};
+    use rvisor_warden_gpu::passthrough::CapabilityMask;
+    const GUEST: [u8; 16] = [0x6A; 16];
+    let pci = PciLocation {
+        domain: 0,
+        bus: 0x41,
+        slot: 0,
+        function: 0,
+    };
+    let rig = Rig::configured(
+        CapabilityMask::DEFAULT_COMPUTE,
+        real_rm::DRIVER_VERSION,
+        |g| {
+            g.guest_uuid = Some(GpuUuid(GUEST));
+            g.guest_pci = Some(pci);
+        },
+    );
+    let client = rig.client();
+    let vid = rig.virtual_gpu_id();
+
+    let len = 32 * NvIoctlCardInfo::SIZE;
+    rig.put(real_rm::A, &vec![0; len]);
+    let req = real_rm::nv_iowr(c::NV_ESC_CARD_INFO, len);
+    assert_eq!(rig.ioctl(&rig.ctl, req, len), Ok(0));
+    let card = NvIoctlCardInfo::from_bytes(&rig.get(real_rm::A, NvIoctlCardInfo::SIZE)).unwrap();
+    assert_eq!(
+        (card.pci_info.domain, card.pci_info.bus, card.pci_info.slot),
+        (0, 0x41, 0)
+    );
+
+    let q = Nv0000CtrlGpuGetPciInfoParams {
+        gpu_id: vid,
+        ..Default::default()
+    };
+    let out = rig
+        .control(
+            client,
+            client,
+            c::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
+            &q.to_bytes(),
+        )
+        .ok();
+    let out = Nv0000CtrlGpuGetPciInfoParams::from_bytes(&out).unwrap();
+    assert_eq!((out.domain, out.bus, out.slot), (0, 0x41, 0));
+
+    let q = Nv0000CtrlGpuGetUuidFromGpuIdParams {
+        gpu_id: vid,
+        ..Default::default()
+    };
+    let out = rig
+        .control(
+            client,
+            client,
+            c::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+            &q.to_bytes(),
+        )
+        .ok();
+    let out = Nv0000CtrlGpuGetUuidFromGpuIdParams::from_bytes(&out).unwrap();
+    assert!(out.gpu_uuid.starts_with(&uuid_string(&GUEST)));
+
+    // GET_UUID_INFO takes the guest UUID; the host's names nothing.
+    let by_uuid = |uuid: &[u8; 16]| {
+        let mut q = Nv0000CtrlGpuGetUuidInfoParams::default();
+        let s = uuid_string(uuid);
+        q.gpu_uuid[..s.len()].copy_from_slice(&s);
+        rig.control(
+            client,
+            client,
+            c::NV0000_CTRL_CMD_GPU_GET_UUID_INFO,
+            &q.to_bytes(),
+        )
+    };
+    let out = Nv0000CtrlGpuGetUuidInfoParams::from_bytes(&by_uuid(&GUEST).ok()).unwrap();
+    assert_eq!(out.gpu_id, vid);
+    assert!(out.gpu_uuid.starts_with(&uuid_string(&GUEST)));
+    let before = rig.dispatched();
+    let r = by_uuid(&ASSIGNED.uuid);
+    assert_eq!((r.ret, r.out.status), (Ok(0), c::NV_ERR_OBJECT_NOT_FOUND));
+    assert_eq!(rig.dispatched(), before);
+
+    // GID_INFO in both forms; an answer without the host UUID is refused.
+    type G = Nv2080CtrlGpuGetGidInfoParams;
+    let data = offset_of!(G, data);
+    for (form, guest) in [
+        (ASSIGNED.uuid.to_vec(), GUEST.to_vec()),
+        (uuid_string(&ASSIGNED.uuid), uuid_string(&GUEST)),
+        (b"something else".to_vec(), Vec::new()),
+    ] {
+        rig.hook(move |req, buf| {
+            ((req & 0xFF) as u32 == c::NV_ESC_RM_CONTROL).then(|| {
+                buf[NESTED + data..NESTED + data + form.len()].copy_from_slice(&form);
+                0
+            })
+        });
+        let r = rig.control(
+            client,
+            0x5D,
+            c::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
+            &[0; G::SIZE],
+        );
+        if guest.is_empty() {
+            assert_eq!(r.out.status, c::NV_ERR_NOT_SUPPORTED);
+            assert!(r.params.iter().all(|&b| b == 0));
+        } else {
+            assert_eq!(&r.ok()[data..data + guest.len()], guest);
+        }
+    }
 }

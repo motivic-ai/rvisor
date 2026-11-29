@@ -506,13 +506,19 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             let Some(card) = host.iter().find(|h| h.minor_number == gpu.host_minor) else {
                 continue;
             };
-            let card = NvIoctlCardInfo {
+            let mut card = NvIoctlCardInfo {
                 gpu_id: gpu.virtual_gpu_id,
                 minor_number: gpu.virtual_index,
                 interrupt_line: 0,
                 dev_name: [0; 10],
                 ..*card
             };
+            if let Some(pci) = gpu.guest_pci {
+                card.pci_info.domain = pci.domain;
+                card.pci_info.bus = pci.bus;
+                card.pci_info.slot = pci.slot;
+                card.pci_info.function = pci.function;
+            }
             let off = gpu.virtual_index as usize * NvIoctlCardInfo::SIZE;
             card.write_bytes(&mut out[off..]).map_err(abi_err)?;
         }
@@ -1044,12 +1050,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     }
 
     /// Simple controls the flat translator refuses that the real-layout path forwards as
-    /// gVisor does: the sharing policy of the calling client's own objects, and the GPU's
-    /// UUID while it is the one the guest sees.
+    /// gVisor does: the sharing policy of the calling client's own objects.
     fn forwards_like_gvisor(&self, cmd: u32) -> bool {
         match cmd {
             c::NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY => true,
-            c::NV2080_CTRL_CMD_GPU_GET_GID_INFO => !self.has_mig_assignment(),
             _ => false,
         }
     }

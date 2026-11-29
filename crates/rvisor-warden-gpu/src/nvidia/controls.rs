@@ -21,13 +21,13 @@ use crate::abi::structs::{
     Nv0000CtrlSystemGetP2pCapsMatrixParams, Nv0000SyncGpuBoostGroupConfig,
     Nv0000SyncGpuBoostGroupInfoParams, Nv0041CtrlGetSurfaceInfoParams,
     Nv0080CtrlFifoGetChannellistParams, Nv0080CtrlGpuGetClasslistParams,
-    Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams, Nv2080CtrlGrGetInfoParams,
-    Nvos54Parameters, NvxxxxCtrlXxxInfo,
+    Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams, Nv2080CtrlGpuGetGidInfoParams,
+    Nv2080CtrlGrGetInfoParams, Nvos54Parameters, NvxxxxCtrlXxxInfo,
 };
 use crate::passthrough::{BrokerTransport, GuestMemory, PassthroughFd, StagedBlock};
 
 use super::staged::{Result, check_layout, invalid, read_guest, read_u64};
-use super::{AssignedGpu, NvidiaProxy};
+use super::{AssignedGpu, GpuUuid, NvidiaProxy};
 
 const PARAMS_OFF: usize = offset_of!(Nvos54Parameters, params);
 const STATUS_OFF: usize = offset_of!(Nvos54Parameters, status);
@@ -145,6 +145,16 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             c::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => self.active_devices(&call, mem),
             c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX => self.p2p_matrix(&call, mem),
             c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS => self.nvlink_status(&call, mem),
+            c::NV2080_CTRL_CMD_GPU_GET_GID_INFO => {
+                type P = Nv2080CtrlGpuGetGidInfoParams;
+                let data = offset_of!(P, data);
+                self.control_params(&call, mem, P::C_NAME, P::SIZE)
+                    .and_then(|guest| {
+                        self.run_nested(&call, mem, Ok(guest), |out| {
+                            Ok(self.guest_uuid_in(&mut out[data..]))
+                        })
+                    })
+            }
             c::NV2080_CTRL_CMD_GR_GET_INFO => {
                 type P = Nv2080CtrlGrGetInfoParams;
                 self.list_control(
@@ -411,8 +421,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     }
 
     /// Controls whose only id is a `gpuId` input: the driver gets the host id, the guest
-    /// its own back. The UUID query answers with the host UUID, so it is refused while a
-    /// MIG slice (whose visible UUID differs) is assigned.
+    /// its own back, and the PCI location and UUID it is given (`guest_view`).
     fn gpu_id_first(
         &self,
         call: &Call<'_>,
@@ -421,30 +430,88 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         size: usize,
         gpu_id: usize,
     ) -> Result<i32> {
-        if call.p.cmd == c::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID && self.has_mig_assignment() {
-            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_NOT_SUPPORTED);
-        }
         let guest = self.control_params(call, mem, c_name, size)?;
-        let nested = self.by_virtual_id(u32_at(&guest, gpu_id)).map(|gpu| {
+        let gpu = self.by_virtual_id(u32_at(&guest, gpu_id));
+        let nested = gpu.map(|gpu| {
             let mut n = guest.clone();
             put_u32(&mut n, gpu_id, gpu.host_gpu_id);
             n
         });
         self.run_nested(call, mem, nested, |out| {
             out[gpu_id..gpu_id + 4].copy_from_slice(&guest[gpu_id..gpu_id + 4]);
-            Ok(0)
+            match gpu {
+                Ok(gpu) => Ok(self.guest_view(call.p.cmd, gpu, out)),
+                Err(status) => Ok(status),
+            }
         })
+    }
+
+    /// Shows `gpu` to the guest the way its config says: the guest PCI location in
+    /// `GET_PCI_INFO`, the guest UUID wherever the driver wrote the host's. A UUID answer
+    /// the proxy cannot find the host UUID in is refused rather than passed.
+    fn guest_view(&self, cmd: u32, gpu: &AssignedGpu, out: &mut [u8]) -> u32 {
+        type Pci = Nv0000CtrlGpuGetPciInfoParams;
+        match cmd {
+            c::NV0000_CTRL_CMD_GPU_GET_PCI_INFO => {
+                if let Some(pci) = gpu.guest_pci {
+                    put_u32(out, offset_of!(Pci, domain), pci.domain);
+                    let (bus, slot) = (offset_of!(Pci, bus), offset_of!(Pci, slot));
+                    out[bus..bus + 2].copy_from_slice(&u16::from(pci.bus).to_le_bytes());
+                    out[slot..slot + 2].copy_from_slice(&u16::from(pci.slot).to_le_bytes());
+                }
+                0
+            }
+            c::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
+                type U = Nv0000CtrlGpuGetUuidFromGpuIdParams;
+                let at = offset_of!(U, gpu_uuid);
+                self.guest_uuid_in(&mut out[at..at + 256])
+            }
+            _ => 0,
+        }
+    }
+
+    /// Replaces every assigned GPU's host UUID (binary or `GPU-...` text) in `buf` with the
+    /// one the guest sees; `NV_ERR_NOT_SUPPORTED` when some GPU's differ and none was found.
+    pub(super) fn guest_uuid_in(&self, buf: &mut [u8]) -> u32 {
+        let mut hidden = false;
+        let mut found = false;
+        for g in &self.assigned_gpus {
+            let (host, seen) = (g.host_uuid, g.visible_uuid());
+            if host == seen {
+                continue;
+            }
+            hidden = true;
+            found |= replace_uuid(buf, host, seen);
+        }
+        if hidden && !found {
+            c::NV_ERR_NOT_SUPPORTED
+        } else {
+            0
+        }
     }
 
     /// `NV0000_CTRL_CMD_GPU_GET_UUID_INFO`: the driver resolves the UUID; an answer naming
     /// a GPU that is not assigned is replaced by `NV_ERR_OBJECT_NOT_FOUND`.
     fn uuid_info<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
         type P = Nv0000CtrlGpuGetUuidInfoParams;
-        if self.has_mig_assignment() {
-            return self.control_status(call.addr, mem, call.primary, c::NV_ERR_NOT_SUPPORTED);
-        }
         let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
-        self.run_nested(call, mem, Ok(guest), |out| {
+        // The guest names a GPU by the UUID it sees; the host UUID of a GPU shown under
+        // another one names nothing.
+        let uuid = offset_of!(P, gpu_uuid)..offset_of!(P, gpu_uuid) + 256;
+        let mut nested = guest.clone();
+        let mut status = 0;
+        for g in &self.assigned_gpus {
+            let (host, seen) = (g.host_uuid, g.visible_uuid());
+            if host != seen {
+                if replace_uuid(&mut nested[uuid.clone()], host, GpuUuid([0xFF; 16])) {
+                    status = c::NV_ERR_OBJECT_NOT_FOUND;
+                }
+                replace_uuid(&mut nested[uuid.clone()], seen, host);
+            }
+        }
+        let nested = if status == 0 { Ok(nested) } else { Err(status) };
+        self.run_nested(call, mem, nested, |out| {
+            out[uuid.clone()].copy_from_slice(&guest[uuid.clone()]);
             let (id, inst) = (offset_of!(P, gpu_id), offset_of!(P, device_instance));
             let Some(gpu) = self.find_by_host_gpu_id(u32_at(out, id)) else {
                 return Ok(c::NV_ERR_OBJECT_NOT_FOUND);
@@ -780,4 +847,27 @@ struct IdInfoFields {
     gpu_id: usize,
     device_instance: usize,
     gpu_instance: usize,
+}
+
+/// Replaces `from` with `to` in `buf`, as 16 raw bytes and as `GPU-...` text (any case);
+/// `true` if either occurred.
+fn replace_uuid(buf: &mut [u8], from: GpuUuid, to: GpuUuid) -> bool {
+    let mut found = false;
+    let forms = [
+        (from.0.to_vec(), to.0.to_vec()),
+        (from.to_string().into_bytes(), to.to_string().into_bytes()),
+    ];
+    for (from, to) in forms {
+        let mut i = 0;
+        while i + from.len() <= buf.len() {
+            if buf[i..i + from.len()].eq_ignore_ascii_case(&from) {
+                buf[i..i + from.len()].copy_from_slice(&to);
+                found = true;
+                i += from.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    found
 }

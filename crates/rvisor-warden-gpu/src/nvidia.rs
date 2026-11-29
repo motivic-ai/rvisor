@@ -201,6 +201,15 @@ pub struct MigSliceAssignment {
     pub memory_bytes: u64,
 }
 
+/// A PCI location, `domain:bus:slot.function`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct PciLocation {
+    pub domain: u32,
+    pub bus: u8,
+    pub slot: u8,
+    pub function: u8,
+}
+
 /// Description of a physical host GPU (or MIG slice) assigned to a sandbox.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostGpuConfig {
@@ -217,6 +226,10 @@ pub struct HostGpuConfig {
     pub uuid: GpuUuid,
     pub total_vram_bytes: u64,
     pub mig_slice: Option<MigSliceAssignment>,
+    /// UUID the guest sees; `None`: the host's. The proxy never makes one up.
+    pub guest_uuid: Option<GpuUuid>,
+    /// PCI location the guest sees; `None`: the host's.
+    pub guest_pci: Option<PciLocation>,
 }
 
 /// Guest-virtualized GPU assignment with virtual minor & instance strictly `0..N`.
@@ -240,14 +253,18 @@ pub struct AssignedGpu {
     pub host_uuid: GpuUuid,
     pub total_vram_bytes: u64,
     pub mig_slice: Option<MigSliceAssignment>,
+    /// UUID the guest sees outside a MIG slice.
+    pub guest_uuid: GpuUuid,
+    /// PCI location the guest sees; `None`: the host's.
+    pub guest_pci: Option<PciLocation>,
 }
 
 impl AssignedGpu {
-    /// UUID exposed to the guest (`mig_uuid` when running on a MIG slice, otherwise `host_uuid`).
+    /// UUID exposed to the guest (`mig_uuid` when running on a MIG slice, otherwise `guest_uuid`).
     pub fn visible_uuid(&self) -> GpuUuid {
         self.mig_slice
             .as_ref()
-            .map_or(self.host_uuid, |m| m.mig_uuid)
+            .map_or(self.guest_uuid, |m| m.mig_uuid)
     }
 
     /// Host character device path (`/dev/nvidia<host_minor>`).
@@ -1237,6 +1254,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     host_uuid: cfg.uuid,
                     total_vram_bytes: cfg.total_vram_bytes,
                     mig_slice: cfg.mig_slice,
+                    guest_uuid: cfg.guest_uuid.unwrap_or(cfg.uuid),
+                    guest_pci: cfg.guest_pci,
                 }
             })
             .collect();

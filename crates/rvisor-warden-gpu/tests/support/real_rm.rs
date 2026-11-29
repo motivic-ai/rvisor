@@ -121,10 +121,9 @@ fn ids_into(buf: &mut [u8], ids: impl Iterator<Item = u32>) {
     }
 }
 
-fn uuid_string(uuid: &[u8; 16]) -> Vec<u8> {
-    let mut s = b"GPU-".to_vec();
-    s.extend(uuid.iter().flat_map(|b| format!("{b:02x}").into_bytes()));
-    s
+/// The driver's text form of a UUID, `GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn uuid_string(uuid: &[u8; 16]) -> Vec<u8> {
+    GpuUuid(*uuid).to_string().into_bytes()
 }
 
 impl FakeRm {
@@ -478,7 +477,16 @@ impl Rig {
     }
 
     pub fn with(caps: CapabilityMask, version: &str) -> Self {
-        let gpu = HostGpuConfig {
+        Self::configured(caps, version, |_| {})
+    }
+
+    /// [`Rig::with`] with the GPU config edited by `edit`.
+    pub fn configured(
+        caps: CapabilityMask,
+        version: &str,
+        edit: impl FnOnce(&mut HostGpuConfig),
+    ) -> Self {
+        let mut gpu = HostGpuConfig {
             host_minor: ASSIGNED.minor,
             host_gpu_id: ASSIGNED.gpu_id,
             pci_domain: 0,
@@ -492,7 +500,10 @@ impl Rig {
             uuid: GpuUuid(ASSIGNED.uuid),
             total_vram_bytes: 32 << 30,
             mig_slice: None,
+            guest_uuid: None,
+            guest_pci: None,
         };
+        edit(&mut gpu);
         let proxy =
             NvidiaProxy::with_driver_version_str(FakeRm::new(), vec![gpu], caps, version, false)
                 .unwrap();
