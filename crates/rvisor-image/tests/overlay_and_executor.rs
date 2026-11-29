@@ -2220,7 +2220,7 @@ fn r3_p1_many_patch_calls_commit_exactly_the_patched_bytes() {
     let mem = MemoryStore::new();
     let mut ov = ImageOverlay::new();
     for i in 0..n {
-        let patch = OverlayExtentPatch::bytes(i * 8192, vec![(i % 251) as u8; 4096]);
+        let patch = OverlayExtentPatch::bytes(i * 8192, i.to_le_bytes().repeat(512));
         ov.patch_file_extents("/f", n * 8192, vec![patch]).unwrap();
     }
     let committed = apply_overlay_to_image(&mem, None, &ov, &IngestOptions::default()).unwrap();
@@ -2229,7 +2229,7 @@ fn r3_p1_many_patch_calls_commit_exactly_the_patched_bytes() {
     let ino = r.resolve_path("/f").unwrap().unwrap();
     assert_eq!(r.getattr(ino).unwrap().size, n * 8192);
     for i in [0, 1, 250, 251, n / 2, n - 1] {
-        let mut want = vec![(i % 251) as u8; 4096];
+        let mut want = i.to_le_bytes().repeat(512);
         want.resize(8192, 0);
         assert_eq!(
             r.read_file_range(&mem, ino, i * 8192, 8192).unwrap(),
