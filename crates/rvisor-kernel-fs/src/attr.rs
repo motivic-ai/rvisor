@@ -21,12 +21,17 @@ use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
 use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOps, ReadinessListener};
 
-/// Context supplied to [`AttrOps`] callbacks (`show`, `store`, `transact`, `poll_readiness`).
+/// Context supplied to [`AttrOps`] callbacks (`on_open`, `on_close`, `show`, `store`,
+/// `transact`, `read_transaction`, `poll_readiness`).
 #[derive(Copy, Clone, Debug)]
 pub struct AttrContext {
     pub file: Handle<FileDescription>,
     pub inode: Handle<Inode>,
     pub ino: u64,
+    /// Monotonic identifier unique to this open file description (`FileDescMeta::backend_id`).
+    pub open_id: u64,
+    /// Current byte offset for read operations (`0` for non-read hooks).
+    pub offset: u64,
     pub flags: OpenFlags,
     pub uid: u32,
     pub gid: u32,
@@ -307,11 +312,38 @@ pub trait AttrOps: Send + Sync {
         Err(Errno::EACCES)
     }
 
+    /// Optional hook invoked when a new open file description is created for this
+    /// attribute node (strictly outside `AttrFileStore` and `FdTable` locks).
+    ///
+    /// Returning `Err(errno)` aborts `open(2)` without invoking [`Self::on_close`].
+    fn on_open(&self, _ctx: &AttrContext) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    /// Optional hook invoked when the last reference to an open file description is
+    /// released (`FileOps::release`, strictly outside `AttrFileStore` and `FdTable` locks).
+    fn on_close(&self, _ctx: &AttrContext) {}
+
     /// Execute a single-shot per-open transaction and return the response bytes to be
     /// served by subsequent `read()` calls on the same open file description.
     fn transact(&self, ctx: &AttrContext, data: &[u8]) -> Result<Vec<u8>, Errno> {
         let _ = self.store(ctx, data)?;
         Ok(Vec::new())
+    }
+
+    /// Optional read hook for `AttrReadMode::Transaction` nodes that manage per-open
+    /// transaction responses externally (for example deferred / clone-resolved transactions).
+    ///
+    /// Returning `Ok(Some(bytes))` serves `bytes` at `ctx.offset`; returning `Ok(None)`
+    /// falls back to [`AttrFileStore`]'s built-in per-open transaction buffer.
+    fn read_transaction(&self, _ctx: &AttrContext) -> Result<Option<Vec<u8>>, Errno> {
+        Ok(None)
+    }
+
+    /// Optional non-blocking response length hint for `SeekFrom::End` on
+    /// `AttrReadMode::Transaction` nodes implementing [`Self::read_transaction`].
+    fn transaction_len(&self, _ctx: &AttrContext) -> Option<u64> {
+        None
     }
 
     /// Non-blocking readiness mask for `poll` / `epoll`.
@@ -661,6 +693,43 @@ impl AttrFileStore {
         self.opens.write().unwrap().remove(&open_id);
     }
 
+    pub(crate) fn take_open(&self, open_id: u64) -> bool {
+        self.opens.write().unwrap().remove(&open_id).is_some()
+    }
+
+    /// Invoke [`AttrOps::on_open`] for a newly opened attribute `FileDescription` strictly
+    /// outside all `AttrFileStore` locks. On error, removes `open_id` so subsequent
+    /// teardown does not fire [`AttrOps::on_close`].
+    pub(crate) fn notify_open(
+        &self,
+        file: Handle<FileDescription>,
+        inode: Handle<Inode>,
+        ino: u64,
+        flags: OpenFlags,
+        open_id: u64,
+        node_id: u64,
+    ) -> Result<(), Errno> {
+        let Some(node) = self.get_node(node_id) else {
+            self.release_open(open_id);
+            return Err(Errno::ENOENT);
+        };
+        let attr_ctx = AttrContext {
+            file,
+            inode,
+            ino,
+            open_id,
+            offset: 0,
+            flags,
+            uid: 0,
+            gid: 0,
+        };
+        if let Err(e) = node.on_open(&attr_ctx) {
+            self.release_open(open_id);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Number of currently live per-open attribute state entries (for diagnostics / leak tests).
     pub fn active_open_count(&self) -> usize {
         self.opens.read().unwrap().len()
@@ -691,6 +760,10 @@ impl AttrFileStore {
     }
 
     fn build_attr_ctx(&self, ctx: &FileOpContext<'_>) -> AttrContext {
+        self.build_attr_ctx_at(ctx, 0)
+    }
+
+    fn build_attr_ctx_at(&self, ctx: &FileOpContext<'_>, offset: u64) -> AttrContext {
         let ino = ctx
             .fs
             .and_then(|fs| fs.read_inode_meta(ctx.inode).ok())
@@ -699,6 +772,8 @@ impl AttrFileStore {
             file: ctx.file,
             inode: ctx.inode,
             ino,
+            open_id: ctx.backend_id,
+            offset,
             flags: ctx.flags,
             uid: 0,
             gid: 0,
@@ -723,8 +798,8 @@ impl FileOps for AttrFileStore {
             return Err(Errno::EBADF);
         }
         let node = self.get_node(ctx.backend_aux).ok_or(Errno::ENOENT)?;
-        let attr_ctx = self.build_attr_ctx(ctx);
         let offset = ctx.offset.load(Ordering::Acquire);
+        let attr_ctx = self.build_attr_ctx_at(ctx, offset);
 
         let n = match node.read_mode() {
             AttrReadMode::Streaming => node.show_chunk(&attr_ctx, offset, buf)?,
@@ -733,6 +808,9 @@ impl FileOps for AttrFileStore {
                 self.read_snapshot_on_open(&open_arc, node.as_ref(), &attr_ctx, offset, buf)?
             }
             AttrReadMode::FreshOnOffsetZero => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
                 let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
                 let cached = if offset > 0 {
                     let st = open_arc.lock().unwrap();
@@ -757,11 +835,15 @@ impl FileOps for AttrFileStore {
                 }
             }
             AttrReadMode::Transaction => {
-                let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
-                let st = open_arc.lock().unwrap();
-                match &st.tx_state {
-                    TxState::Done(resp) => copy_slice_at(resp, offset, buf),
-                    TxState::Idle | TxState::InProgress => 0,
+                if let Some(resp) = node.read_transaction(&attr_ctx)? {
+                    copy_slice_at(&resp, offset, buf)
+                } else {
+                    let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
+                    let st = open_arc.lock().unwrap();
+                    match &st.tx_state {
+                        TxState::Done(resp) => copy_slice_at(resp, offset, buf),
+                        TxState::Idle | TxState::InProgress => 0,
+                    }
                 }
             }
         };
@@ -776,15 +858,19 @@ impl FileOps for AttrFileStore {
             return Err(Errno::EBADF);
         }
         let node = self.get_node(ctx.backend_aux).ok_or(Errno::ENOENT)?;
-        let attr_ctx = self.build_attr_ctx(ctx);
+        let attr_ctx = self.build_attr_ctx_at(ctx, offset);
         match node.read_mode() {
             AttrReadMode::Streaming => node.show_chunk(&attr_ctx, offset, buf),
             AttrReadMode::Transaction => {
-                let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
-                let st = open_arc.lock().unwrap();
-                match &st.tx_state {
-                    TxState::Done(resp) => Ok(copy_slice_at(resp, offset, buf)),
-                    TxState::Idle | TxState::InProgress => Ok(0),
+                if let Some(resp) = node.read_transaction(&attr_ctx)? {
+                    Ok(copy_slice_at(&resp, offset, buf))
+                } else {
+                    let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
+                    let st = open_arc.lock().unwrap();
+                    match &st.tx_state {
+                        TxState::Done(resp) => Ok(copy_slice_at(resp, offset, buf)),
+                        TxState::Idle | TxState::InProgress => Ok(0),
+                    }
                 }
             }
             AttrReadMode::SnapshotOnOpen => {
@@ -792,9 +878,26 @@ impl FileOps for AttrFileStore {
                 self.read_snapshot_on_open(&open_arc, node.as_ref(), &attr_ctx, offset, buf)
             }
             AttrReadMode::FreshOnOffsetZero => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let open_arc = self.get_open(ctx.backend_id).ok_or(Errno::EBADF)?;
+                if offset > 0 {
+                    let st = open_arc.lock().unwrap();
+                    if let Some(data) = st.buffer.as_deref() {
+                        return Ok(copy_slice_at(data, offset, buf));
+                    }
+                }
                 let mut generated = Vec::new();
                 node.show(&attr_ctx, &mut generated)?;
-                Ok(copy_slice_at(&generated, offset, buf))
+                let mut st = open_arc.lock().unwrap();
+                let data = if offset == 0 {
+                    st.buffer = Some(generated);
+                    st.buffer.as_deref().unwrap_or(&[])
+                } else {
+                    st.buffer.get_or_insert(generated).as_slice()
+                };
+                Ok(copy_slice_at(data, offset, buf))
             }
         }
     }
@@ -844,7 +947,13 @@ impl FileOps for AttrFileStore {
             SeekFrom::Start(pos) => pos,
             SeekFrom::Current(delta) => cur.checked_add_signed(delta).ok_or(Errno::EINVAL)?,
             SeekFrom::End(delta) => {
-                let end_len = if let Some(open_arc) = self.get_open(ctx.backend_id) {
+                let attr_ctx = self.build_attr_ctx(ctx);
+                let external_len = self
+                    .get_node(ctx.backend_aux)
+                    .and_then(|node| node.transaction_len(&attr_ctx));
+                let end_len = if let Some(len) = external_len {
+                    len
+                } else if let Some(open_arc) = self.get_open(ctx.backend_id) {
                     let st = open_arc.lock().unwrap();
                     match &st.tx_state {
                         TxState::Done(resp) => resp.len() as u64,
@@ -871,7 +980,12 @@ impl FileOps for AttrFileStore {
     }
 
     fn release(&self, ctx: &FileOpContext<'_>) {
-        self.release_open(ctx.backend_id);
+        if self.take_open(ctx.backend_id)
+            && let Some(node) = self.get_node(ctx.backend_aux)
+        {
+            let attr_ctx = self.build_attr_ctx(ctx);
+            node.on_close(&attr_ctx);
+        }
     }
 
     fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {

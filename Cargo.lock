@@ -462,9 +462,8 @@ dependencies = [
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
- "rvisor-kernel-fs",
  "rvisor-kernel-mm",
- "rvisor-kernel-net",
+ "rvisor-kernel-platform",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
 ]
@@ -574,8 +573,13 @@ dependencies = [
 name = "rvisor-warden-guestfs"
 version = "0.1.0"
 dependencies = [
+ "rvisor-guest",
+ "rvisor-kernel-abi",
  "rvisor-kernel-core",
  "rvisor-kernel-fs",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
+ "rvisor-protocol",
 ]
 
 [[package]]

@@ -15,6 +15,99 @@ use core::sync::atomic::{
     AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
 };
 
+use crate::persist::PersistError;
+
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+/// Crate-sealed marker trait for dense, zero-padding types where every possible
+/// bit pattern of `size_of::<Self>()` bytes is a valid instance matching the
+/// type's deterministic little-endian [`Plain`] or [`AtomicRow`] encoding
+/// (with no post-restore sanitization invariants).
+///
+/// Implemented strictly inside `rvisor-kernel-table` for primitive integers,
+/// atomic integers, `()`, [`crate::Handle<K>`], [`crate::AtomicHandle<K>`],
+/// fixed arrays of `DirectMapSafe` elements, and built-in zero-padding
+/// container descriptors. Never implemented for `bool`, `char`, enums,
+/// [`crate::SeqLock`], [`crate::OwnershipWord`], or padded types.
+pub trait DirectMapSafe: sealed::Sealed {}
+
+/// Internal macro-only witness module used strictly by [`define_plain!`] and
+/// [`define_atomic_row!`].
+///
+/// Downstream crates MUST NEVER import or invoke items from `__seal` directly:
+/// `define_plain!` and `define_atomic_row!` statically enforce `#[repr(C)]`,
+/// zero internal/trailing padding (`size_of::<Self>() == PLAIN_SIZE`), and
+/// that every field is itself sealed and dense before constructing an enabled
+/// [`DirectMapSeal`](__seal::DirectMapSeal).
+#[doc(hidden)]
+pub mod __seal {
+    /// Opaque internal witness proving a [`Plain`](crate::Plain) or
+    /// [`AtomicRow`](crate::AtomicRow) type's direct-map eligibility was
+    /// certified by `rvisor-kernel-table` (built-in [`DirectMapSafe`](super::DirectMapSafe)
+    /// impls, [`CachePadded`](super::CachePadded) over a dense certified inner
+    /// type, or `define_plain!` / `define_atomic_row!` on a `#[repr(C)]`
+    /// zero-padding struct whose fields are all certified).
+    ///
+    /// External manual `impl Plain` / `impl AtomicRow` implementations inherit
+    /// [`Self::DISABLED`] so safe code cannot inject raw unvalidated bytes into
+    /// `UnsafeCell<T>` via `restore_mapped_base` or staged delta page overlays.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    pub struct DirectMapSeal(bool);
+
+    impl DirectMapSeal {
+        /// Direct mapping disabled (default for all manual trait impls).
+        pub const DISABLED: Self = Self(false);
+
+        #[inline]
+        #[allow(clippy::extra_unused_type_parameters)]
+        pub(crate) const fn from_sealed<T: super::DirectMapSafe>() -> Self {
+            Self(cfg!(target_endian = "little"))
+        }
+
+        #[inline]
+        pub(crate) const fn from_inner(ok: bool) -> Self {
+            Self(cfg!(target_endian = "little") && ok)
+        }
+
+        /// Internal constructor invoked ONLY by `define_plain!` and
+        /// `define_atomic_row!` after verifying `#[repr(C)]`, zero padding
+        /// (`size_of::<Self>() == PLAIN_SIZE`), and that every field is itself
+        /// sealed and dense.
+        #[doc(hidden)]
+        #[inline]
+        pub const fn __from_macro_repr_c(all_fields_certified_and_no_padding: bool) -> Self {
+            Self(cfg!(target_endian = "little") && all_fields_certified_and_no_padding)
+        }
+
+        #[inline]
+        pub const fn is_enabled(self) -> bool {
+            self.0
+        }
+    }
+}
+
+/// Authoritative crate-internal check for whether `T: Plain` may be attached
+/// directly via `Host::map_readonly_private` or raw-byte page overlay.
+#[inline]
+pub(crate) const fn is_plain_direct_map_compatible<T: Plain>() -> bool {
+    cfg!(target_endian = "little")
+        && T::DIRECT_MAP_COMPATIBLE
+        && T::__DIRECT_MAP_SEAL.is_enabled()
+        && core::mem::size_of::<T>() >= T::PLAIN_SIZE
+}
+
+/// Authoritative crate-internal check for whether `A: AtomicRow` may be
+/// attached directly via `Host::map_readonly_private` or raw-byte page overlay.
+#[inline]
+pub(crate) const fn is_atomic_direct_map_compatible<A: AtomicRow>() -> bool {
+    cfg!(target_endian = "little")
+        && A::DIRECT_MAP_COMPATIBLE
+        && A::__DIRECT_MAP_SEAL.is_enabled()
+        && core::mem::size_of::<A>() >= A::PLAIN_SIZE
+}
+
 /// Plain, position-independent, zero-padding column row payload.
 ///
 /// Implementors must contain no heap pointers, references, or uninitialized
@@ -23,6 +116,22 @@ use core::sync::atomic::{
 pub trait Plain: Copy + Send + Sync + 'static {
     /// Exact serialized byte length of this row type.
     const PLAIN_SIZE: usize = core::mem::size_of::<Self>();
+
+    /// Whether placing [`Self::PLAIN_SIZE`] little-endian serialized bytes at
+    /// byte offset `0` of a zero-filled `size_of::<Self>()` slot matches the
+    /// exact in-memory layout of `Self` (required for zero-copy `MAP_PRIVATE`
+    /// base-mapped clone restore).
+    ///
+    /// Defaults to `false`. Manual external `impl Plain` implementations cannot
+    /// enable direct mapping (storage also checks the sealed
+    /// `__DIRECT_MAP_SEAL`), ensuring types with invalid bit patterns (`bool`,
+    /// `char`, enums), `#[repr(Rust)]` layouts, or padding always go through
+    /// `read_plain` / `write_plain`.
+    const DIRECT_MAP_COMPATIBLE: bool = false;
+
+    /// Internal seal checked alongside [`Self::DIRECT_MAP_COMPATIBLE`].
+    #[doc(hidden)]
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::DISABLED;
 
     /// Deterministic all-zero instance.
     fn zeroed() -> Self;
@@ -48,9 +157,22 @@ pub trait Plain: Copy + Send + Sync + 'static {
 /// Every field in an `AtomicRow` is an atomic primitive (or [`crate::AtomicHandle`]
 /// or [`crate::SeqLock`]). Writers never form `&mut` over an `AtomicColumn`; all
 /// updates go through shared `&self` atomic operations.
-pub trait AtomicRow: Send + Sync + 'static {
+pub trait AtomicRow: Sized + Send + Sync + 'static {
     /// Deterministic serialized byte width for snapshotting this row.
     const PLAIN_SIZE: usize;
+
+    /// Whether placing [`Self::PLAIN_SIZE`] little-endian serialized bytes at
+    /// byte offset `0` of a zero-filled `size_of::<Self>()` slot matches the
+    /// exact in-memory layout of `Self` (required for zero-copy `MAP_PRIVATE`
+    /// base-mapped clone restore).
+    ///
+    /// Defaults to `false` (and is always `false` for [`crate::SeqLock`],
+    /// [`crate::OwnershipWord`], padded structs, and manual external impls).
+    const DIRECT_MAP_COMPATIBLE: bool = false;
+
+    /// Internal seal checked alongside [`Self::DIRECT_MAP_COMPATIBLE`].
+    #[doc(hidden)]
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::DISABLED;
 
     /// Create a freshly zero-initialized atomic row value (used when
     /// initializing a newly allocated chunk before publication).
@@ -60,9 +182,19 @@ pub trait AtomicRow: Send + Sync + 'static {
     /// (used when re-initializing a reused slot without forming `&mut`).
     fn reset_atomic(&self);
 
-    /// Capture a deterministic byte snapshot of the row's atomic fields (caller
-    /// ensures quiescent/locked snapshot safe point).
+    /// Capture a deterministic byte snapshot of the row's atomic fields using
+    /// `Ordering::Acquire` loads.
     fn snapshot_bytes(&self, dst: &mut [u8]);
+
+    /// Validate serialized bytes (`src.len() == Self::PLAIN_SIZE`) prior to
+    /// restoring into a live slot. Overridden by types with restricted value
+    /// domains (such as [`crate::OwnershipWord`]) so corrupt snapshots return
+    /// `Err(PersistError::CorruptImage(_))` instead of panicking.
+    #[inline]
+    fn validate_bytes(src: &[u8]) -> Result<(), PersistError> {
+        let _ = src;
+        Ok(())
+    }
 
     /// Restore the row's atomic fields from deterministic snapshot bytes
     /// through `&self`.
@@ -72,8 +204,14 @@ pub trait AtomicRow: Send + Sync + 'static {
 macro_rules! impl_plain_int {
     ($($ty:ty),* $(,)?) => {
         $(
+            impl sealed::Sealed for $ty {}
+            impl DirectMapSafe for $ty {}
+
             impl Plain for $ty {
                 const PLAIN_SIZE: usize = core::mem::size_of::<Self>();
+                const __DIRECT_MAP_SEAL: __seal::DirectMapSeal =
+                    __seal::DirectMapSeal::from_sealed::<Self>();
+                const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
                 #[inline]
                 fn zeroed() -> Self {
@@ -102,8 +240,13 @@ impl_plain_int!(
     u8, u16, u32, u64, u128, i8, i16, i32, i64, i128, usize, isize
 );
 
+impl sealed::Sealed for () {}
+impl DirectMapSafe for () {}
+
 impl Plain for () {
     const PLAIN_SIZE: usize = 0;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_sealed::<Self>();
+    const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
     fn zeroed() -> Self {}
@@ -119,8 +262,17 @@ impl Plain for () {
     }
 }
 
+impl<T: DirectMapSafe, const N: usize> sealed::Sealed for [T; N] {}
+impl<T: DirectMapSafe, const N: usize> DirectMapSafe for [T; N] {}
+
 impl<T: Plain, const N: usize> Plain for [T; N] {
     const PLAIN_SIZE: usize = T::PLAIN_SIZE * N;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_inner(
+        T::DIRECT_MAP_COMPATIBLE
+            && T::__DIRECT_MAP_SEAL.is_enabled()
+            && core::mem::size_of::<T>() == T::PLAIN_SIZE,
+    );
+    const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
     fn zeroed() -> Self {
@@ -147,8 +299,14 @@ impl<T: Plain, const N: usize> Plain for [T; N] {
 macro_rules! impl_atomic_int {
     ($($atomic:ty => $prim:ty),* $(,)?) => {
         $(
+            impl sealed::Sealed for $atomic {}
+            impl DirectMapSafe for $atomic {}
+
             impl AtomicRow for $atomic {
                 const PLAIN_SIZE: usize = core::mem::size_of::<$prim>();
+                const __DIRECT_MAP_SEAL: __seal::DirectMapSeal =
+                    __seal::DirectMapSeal::from_sealed::<Self>();
+                const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
                 #[inline]
                 fn new_zeroed() -> Self {
@@ -162,7 +320,7 @@ macro_rules! impl_atomic_int {
 
                 #[inline]
                 fn snapshot_bytes(&self, dst: &mut [u8]) {
-                    self.load(Ordering::Relaxed).write_plain(dst);
+                    self.load(Ordering::Acquire).write_plain(dst);
                 }
 
                 #[inline]
@@ -185,6 +343,12 @@ impl_atomic_int!(
 
 impl<A: AtomicRow, const N: usize> AtomicRow for [A; N] {
     const PLAIN_SIZE: usize = A::PLAIN_SIZE * N;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_inner(
+        A::DIRECT_MAP_COMPATIBLE
+            && A::__DIRECT_MAP_SEAL.is_enabled()
+            && core::mem::size_of::<A>() == A::PLAIN_SIZE,
+    );
+    const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
     fn new_zeroed() -> Self {
@@ -205,6 +369,16 @@ impl<A: AtomicRow, const N: usize> AtomicRow for [A; N] {
         for (i, item) in self.iter().enumerate() {
             item.snapshot_bytes(&mut dst[i * elem..(i + 1) * elem]);
         }
+    }
+
+    #[inline]
+    fn validate_bytes(src: &[u8]) -> Result<(), PersistError> {
+        debug_assert_eq!(src.len(), Self::PLAIN_SIZE);
+        let elem = A::PLAIN_SIZE;
+        for i in 0..N {
+            A::validate_bytes(&src[i * elem..(i + 1) * elem])?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -263,6 +437,12 @@ impl<T> DerefMut for CachePadded<T> {
 
 impl<T: Plain> Plain for CachePadded<T> {
     const PLAIN_SIZE: usize = T::PLAIN_SIZE;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_inner(
+        T::DIRECT_MAP_COMPATIBLE
+            && T::__DIRECT_MAP_SEAL.is_enabled()
+            && core::mem::size_of::<T>() == T::PLAIN_SIZE,
+    );
+    const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
     fn zeroed() -> Self {
@@ -284,6 +464,12 @@ impl<T: Plain> Plain for CachePadded<T> {
 
 impl<A: AtomicRow> AtomicRow for CachePadded<A> {
     const PLAIN_SIZE: usize = A::PLAIN_SIZE;
+    const __DIRECT_MAP_SEAL: __seal::DirectMapSeal = __seal::DirectMapSeal::from_inner(
+        A::DIRECT_MAP_COMPATIBLE
+            && A::__DIRECT_MAP_SEAL.is_enabled()
+            && core::mem::size_of::<A>() == A::PLAIN_SIZE,
+    );
+    const DIRECT_MAP_COMPATIBLE: bool = Self::__DIRECT_MAP_SEAL.is_enabled();
 
     #[inline]
     fn new_zeroed() -> Self {
@@ -300,6 +486,11 @@ impl<A: AtomicRow> AtomicRow for CachePadded<A> {
     #[inline]
     fn snapshot_bytes(&self, dst: &mut [u8]) {
         self.value.snapshot_bytes(dst);
+    }
+
+    #[inline]
+    fn validate_bytes(src: &[u8]) -> Result<(), PersistError> {
+        A::validate_bytes(src)
     }
 
     #[inline]
@@ -374,6 +565,20 @@ macro_rules! define_plain {
                 sum
             };
 
+            #[doc(hidden)]
+            const __DIRECT_MAP_SEAL: $crate::plain::__seal::DirectMapSeal =
+                $crate::plain::__seal::DirectMapSeal::__from_macro_repr_c(
+                    ::core::mem::size_of::<Self>() == <Self as $crate::Plain>::PLAIN_SIZE
+                        $(
+                            && <$fty as $crate::Plain>::DIRECT_MAP_COMPATIBLE
+                            && <$fty as $crate::Plain>::__DIRECT_MAP_SEAL.is_enabled()
+                            && ::core::mem::size_of::<$fty>() == <$fty as $crate::Plain>::PLAIN_SIZE
+                        )*
+                );
+
+            const DIRECT_MAP_COMPATIBLE: bool =
+                <Self as $crate::Plain>::__DIRECT_MAP_SEAL.is_enabled();
+
             #[inline]
             fn zeroed() -> Self {
                 let _ = <Self as $crate::Plain>::PLAIN_SIZE;
@@ -441,6 +646,20 @@ macro_rules! define_atomic_row {
         impl $(< $($gen : $bound),+ >)? $crate::AtomicRow for $name $(< $($gen),+ >)? {
             const PLAIN_SIZE: usize = 0usize $( + <$fty as $crate::AtomicRow>::PLAIN_SIZE )*;
 
+            #[doc(hidden)]
+            const __DIRECT_MAP_SEAL: $crate::plain::__seal::DirectMapSeal =
+                $crate::plain::__seal::DirectMapSeal::__from_macro_repr_c(
+                    ::core::mem::size_of::<Self>() == <Self as $crate::AtomicRow>::PLAIN_SIZE
+                        $(
+                            && <$fty as $crate::AtomicRow>::DIRECT_MAP_COMPATIBLE
+                            && <$fty as $crate::AtomicRow>::__DIRECT_MAP_SEAL.is_enabled()
+                            && ::core::mem::size_of::<$fty>() == <$fty as $crate::AtomicRow>::PLAIN_SIZE
+                        )*
+                );
+
+            const DIRECT_MAP_COMPATIBLE: bool =
+                <Self as $crate::AtomicRow>::__DIRECT_MAP_SEAL.is_enabled();
+
             #[inline]
             fn new_zeroed() -> Self {
                 Self {
@@ -467,6 +686,19 @@ macro_rules! define_atomic_row {
                     _off += _len;
                 )*
                 let _ = _off;
+            }
+
+            #[inline]
+            fn validate_bytes(src: &[u8]) -> ::core::result::Result<(), $crate::PersistError> {
+                debug_assert_eq!(src.len(), <Self as $crate::AtomicRow>::PLAIN_SIZE);
+                let mut _off = 0usize;
+                $(
+                    let _len = <$fty as $crate::AtomicRow>::PLAIN_SIZE;
+                    <$fty as $crate::AtomicRow>::validate_bytes(&src[_off.._off + _len])?;
+                    _off += _len;
+                )*
+                let _ = _off;
+                ::core::result::Result::Ok(())
             }
 
             #[inline]

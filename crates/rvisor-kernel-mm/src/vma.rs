@@ -11,25 +11,28 @@
 use core::ops::Range;
 
 use rvisor_kernel_arch::AddressSpaceLayout;
-use rvisor_kernel_core::kind::Mapping;
+use rvisor_kernel_core::kind::{FileContent, Mapping};
 use rvisor_kernel_core::{GuestRange, Prot};
 use rvisor_kernel_table::Handle;
 
 use crate::error::MmError;
 use crate::types::{MappingFlags, MappingKind, MappingRow, VmaInfo, align_up};
 
-/// Compact 32-byte VMA index entry mirroring a canonical [`MappingRow`] in `Table<Mapping>`.
+/// Compact VMA index entry mirroring a canonical [`MappingRow`] in `Table<Mapping>`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct VmaEntry {
     pub start: u64,
     pub end: u64,
     pub handle: Handle<Mapping>,
+    pub file_content: Handle<FileContent>,
+    pub file_offset: u64,
     pub prot: Prot,
     pub kind: MappingKind,
     pub flags: MappingFlags,
 }
 
 impl VmaEntry {
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn new(
         start: u64,
@@ -43,6 +46,32 @@ impl VmaEntry {
             start,
             end,
             handle,
+            file_content: Handle::INVALID,
+            file_offset: 0,
+            prot,
+            kind,
+            flags,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn new_file(
+        start: u64,
+        end: u64,
+        handle: Handle<Mapping>,
+        prot: Prot,
+        kind: MappingKind,
+        flags: MappingFlags,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            handle,
+            file_content,
+            file_offset,
             prot,
             kind,
             flags,
@@ -55,8 +84,59 @@ impl VmaEntry {
     }
 
     #[inline]
+    pub(crate) const fn is_file_backed(self) -> bool {
+        self.file_content.is_valid()
+    }
+
+    #[inline]
+    pub(crate) const fn file_offset_at(self, va: u64) -> u64 {
+        if self.file_content.is_valid() {
+            self.file_offset + (va - self.start)
+        } else {
+            0
+        }
+    }
+
+    /// Return a trimmed/split sub-VMA covering `[new_start, new_end)` with `new_handle`,
+    /// automatically advancing `file_offset` by `new_start - self.start` for file-backed VMAs.
+    #[inline]
+    pub(crate) const fn trimmed(
+        self,
+        new_start: u64,
+        new_end: u64,
+        new_handle: Handle<Mapping>,
+    ) -> Self {
+        let new_file_offset = if self.file_content.is_valid() {
+            self.file_offset + (new_start - self.start)
+        } else {
+            0
+        };
+        Self {
+            start: new_start,
+            end: new_end,
+            handle: new_handle,
+            file_content: self.file_content,
+            file_offset: new_file_offset,
+            prot: self.prot,
+            kind: self.kind,
+            flags: self.flags,
+        }
+    }
+
+    #[inline]
     pub(crate) const fn to_row(self) -> MappingRow {
-        MappingRow::new(self.start, self.len(), self.prot, self.kind, self.flags)
+        if self.file_content.is_valid() {
+            MappingRow::new_file(
+                self.start,
+                self.len(),
+                self.prot,
+                self.flags,
+                self.file_content,
+                self.file_offset,
+            )
+        } else {
+            MappingRow::new(self.start, self.len(), self.prot, self.kind, self.flags)
+        }
     }
 
     #[inline]
@@ -67,6 +147,8 @@ impl VmaEntry {
             prot: self.prot,
             kind: self.kind,
             flags: self.flags,
+            file_content: self.file_content,
+            file_offset: self.file_offset,
         }
     }
 }

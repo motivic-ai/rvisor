@@ -76,6 +76,34 @@ pub struct QuiescenceDomain {
 struct CoordState {
     registered_count: usize,
     park_generation: u64,
+    /// Active read-only snapshot epoch pins (`QuiescenceDomain::pin_for_snapshot`),
+    /// preventing limbo slot reuse and chunk unmapping while a safe `&self`
+    /// snapshot read is inspecting live rows.
+    snapshot_pin_epochs: Vec<u64>,
+}
+
+/// RAII quiescence pin held during `&self` snapshot reads (`dump_full`,
+/// `dump_dirty_delta*`, `dirty_pages_for_snapshot`).
+///
+/// Prevents any row that was live (odd generation) when observed from being
+/// reclaimed from limbo, zero-initialized, reallocated into a `DraftSlot`, or
+/// having its backing chunk unmapped until the snapshot read finishes.
+pub(crate) struct SnapshotEpochPin<'a> {
+    domain: &'a QuiescenceDomain,
+    epoch: u64,
+}
+
+impl Drop for SnapshotEpochPin<'_> {
+    fn drop(&mut self) {
+        let mut coord = self.domain.coord.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = coord
+            .snapshot_pin_epochs
+            .iter()
+            .rposition(|&e| e == self.epoch)
+        {
+            coord.snapshot_pin_epochs.swap_remove(pos);
+        }
+    }
 }
 
 impl QuiescenceDomain {
@@ -94,9 +122,28 @@ impl QuiescenceDomain {
             coord: Mutex::new(CoordState {
                 registered_count: 0,
                 park_generation: 0,
+                snapshot_pin_epochs: Vec::new(),
             }),
             park_cv: Condvar::new(),
         })
+    }
+
+    /// Pin the current epoch for a read-only snapshot pass without consuming a
+    /// `RegisteredThread` slot.
+    pub(crate) fn pin_for_snapshot(&self) -> SnapshotEpochPin<'_> {
+        let epoch = {
+            let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+            let e = self.global_epoch.load(Ordering::Acquire);
+            coord.snapshot_pin_epochs.push(e);
+            e
+        };
+        // Dekker barrier: guarantees subsequent table/header reads happen-after
+        // recording the snapshot pin at `epoch`.
+        fence(Ordering::SeqCst);
+        SnapshotEpochPin {
+            domain: self,
+            epoch,
+        }
     }
 
     /// Register the calling thread with this domain.
@@ -180,25 +227,31 @@ impl QuiescenceDomain {
     ///
     /// Returns the newly observed `safe_epoch`.
     pub fn try_advance(&self) -> u64 {
-        let Ok(_coord) = self.coord.try_lock() else {
+        let Ok(coord) = self.coord.try_lock() else {
             return self.safe_epoch.load(Ordering::Acquire);
         };
-        self.try_advance_locked()
+        self.try_advance_locked(&coord)
     }
 
     /// Blocking version of [`Self::try_advance`] that acquires the coordinator
     /// lock so concurrent callers do not skip a scan.
     pub fn advance(&self) -> u64 {
-        let _coord = self.coord.lock().unwrap();
-        self.try_advance_locked()
+        let coord = self.coord.lock().unwrap();
+        self.try_advance_locked(&coord)
     }
 
-    fn try_advance_locked(&self) -> u64 {
+    fn try_advance_locked(&self, coord: &CoordState) -> u64 {
         // Order any prior retirement visibility before scanning thread epochs.
         fence(Ordering::SeqCst);
 
         let cur = self.global_epoch.load(Ordering::Relaxed);
-        let (min_online, any_online) = self.scan_min_online(cur);
+        let (mut min_online, mut any_online) = self.scan_min_online(cur);
+        for &ep in &coord.snapshot_pin_epochs {
+            any_online = true;
+            if ep < min_online {
+                min_online = ep;
+            }
+        }
 
         // Every online thread is at >= min_online, so everything retired at
         // epochs strictly less than `min_online` is now safe to reclaim.
@@ -588,7 +641,7 @@ impl Drop for RegisteredThread {
         slot.parked.store(false, Ordering::Release);
         slot.park_requested.store(false, Ordering::Release);
         {
-            let mut coord = self.domain.coord.lock().unwrap();
+            let mut coord = self.domain.coord.lock().unwrap_or_else(|e| e.into_inner());
             slot.active.store(false, Ordering::Release);
             coord.registered_count = coord.registered_count.saturating_sub(1);
             self.domain.park_cv.notify_all();
