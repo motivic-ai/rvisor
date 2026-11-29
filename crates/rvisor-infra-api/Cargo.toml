@@ -10,7 +10,6 @@ readme.workspace = true
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-infra-log = { workspace = true }
-rvisor-infra-membership = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,0 +1,1182 @@
+#![forbid(unsafe_code)]
+
+//! Comprehensive unit & integration tests for `rvisor-infra-api` (Package N2).
+//!
+//! Exercises:
+//! - Remote `LogServer` create, resume, idempotent retry, and `wait_ready` (JSON & plain text)
+//! - Direct `WorkerMessage::TerminateRequest` TCP routing to mock workers verifying wire fields
+//! - `GET /v1/sandboxes/<id>` exit status (`exit_code`, `exit_count=1`), `GET /v1/sandboxes`, `GET /v1/workers`
+//! - Reserved M2/M3 routes (`/exec`, `/snapshot`, `/fork`) returning `501`
+//! - Bearer authentication (`--api-key` and `RVISOR_API_KEY`) and explicit `--log` 503 behavior
+//! - HTTP/1.1 keep-alive, pipelining, chunked bodies, size limits (`413`/`431`), and prompt shutdown
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer};
+use rvisor_infra_log::rpc::WorkerSummary;
+use rvisor_infra_log::{LogServer, ReadyReport, ShardLog, SharedShardLog};
+use rvisor_protocol::{
+    Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm,
+    PlacementEpoch, PlacementRecord, RECORD_VERSION, TerminateRequest, TerminateResponse,
+    TerminateStatus, WorkerMessage,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn spawn(cmd: &mut Command) -> Self {
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor-infra-api");
+        Self(Some(child))
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn wait_for_addr_file(path: &Path, timeout: Duration) -> SocketAddr {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(path)
+            && let Ok(addr) = content.trim().parse::<SocketAddr>()
+        {
+            return addr;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("addr file {} was not written in time", path.display());
+}
+
+struct RawHttpResp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl RawHttpResp {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn http_send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> RawHttpResp {
+    let mut stream = TcpStream::connect(addr).expect("connect to API");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    for &(k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    stream.write_all(req.as_bytes()).expect("write request");
+
+    let mut reader = BufReader::new(stream);
+    read_one_http_response(&mut reader)
+}
+
+fn read_one_http_response<R: BufRead>(reader: &mut R) -> RawHttpResp {
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .expect("read status line");
+    assert!(n > 0, "unexpected EOF reading status line");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("invalid status line: {status_line:?}"));
+
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        let hn = reader.read_line(&mut line).expect("read header line");
+        assert!(hn > 0, "unexpected EOF in headers");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        let (k, v) = trimmed.split_once(':').expect("header colon");
+        if k.eq_ignore_ascii_case("content-length") {
+            content_length = v.trim().parse::<usize>().expect("parse Content-Length");
+        }
+        headers.push((k.trim().to_owned(), v.trim().to_owned()));
+    }
+
+    let mut body_bytes = vec![0u8; content_length];
+    reader
+        .read_exact(&mut body_bytes)
+        .expect("read response body");
+    let body = String::from_utf8(body_bytes).expect("utf-8 body");
+    RawHttpResp {
+        status,
+        headers,
+        body,
+    }
+}
+
+struct MockWorker {
+    addr: SocketAddr,
+    received: Arc<Mutex<Vec<TerminateRequest>>>,
+    next_status: Arc<Mutex<TerminateStatus>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockWorker {
+    fn start(initial_status: TerminateStatus) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock worker");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let next_status = Arc::new(Mutex::new(initial_status));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let recv_c = Arc::clone(&received);
+        let stat_c = Arc::clone(&next_status);
+        let stop_c = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+                        if stream.read_exact(&mut hdr_buf).is_err() {
+                            continue;
+                        }
+                        let hdr = FrameHeader::decode(&hdr_buf).expect("decode worker header");
+                        let mut full =
+                            Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+                        full.extend_from_slice(&hdr_buf);
+                        let mut payload = vec![0u8; hdr.payload_len as usize];
+                        if stream.read_exact(&mut payload).is_err() {
+                            continue;
+                        }
+                        full.extend_from_slice(&payload);
+                        let (_, msg) =
+                            WorkerMessage::decode_frame(&full).expect("decode worker msg");
+                        if let WorkerMessage::TerminateRequest(req) = msg {
+                            recv_c.lock().unwrap().push(req);
+                            let status = *stat_c.lock().unwrap();
+                            let reply = WorkerMessage::TerminateResponse(TerminateResponse {
+                                job_id: req.job_id,
+                                status,
+                            });
+                            let wire = reply
+                                .encode_frame(hdr.correlation_id)
+                                .expect("encode TerminateResponse");
+                            let _ = stream.write_all(&wire);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            received,
+            next_status,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_status(&self, status: TerminateStatus) {
+        *self.next_status.lock().unwrap() = status;
+    }
+
+    fn take_received(&self) -> Vec<TerminateRequest> {
+        std::mem::take(&mut *self.received.lock().unwrap())
+    }
+}
+
+impl Drop for MockWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
+    let tmp = TempDir::new("rvisor-api-remote-create");
+    let shard = ShardLog::open(&tmp.0, 0, LeaderTerm(3)).expect("open shard log");
+    let shared_log = SharedShardLog::new(shard);
+    let log_server = LogServer::bind("127.0.0.1:0", shared_log.clone()).expect("bind log server");
+
+    let api = ApiServer::start(ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(log_server.local_addr()),
+    ))
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // 1. /healthz plain text and JSON
+    let h_txt = http_send(addr, "GET", "/healthz", &[], "");
+    assert_eq!(h_txt.status, 200);
+    assert_eq!(h_txt.body, "ok\n");
+    assert_eq!(
+        h_txt.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+
+    let h_json = http_send(
+        addr,
+        "GET",
+        "/healthz",
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(h_json.status, 200);
+    assert_eq!(h_json.header("content-type"), Some("application/json"));
+    assert_eq!(h_json.body.trim(), r#"{"status":"ok"}"#);
+
+    // 2. JSON create with ?wait=false, explicit request_id & Idempotency-Key, spot/stop
+    let req_id = "0102030405060708090a0b0c0d0e0f10";
+    let spec = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let create_json = format!(
+        r#"{{"request_id":"{req_id}","spec_digest":"{spec}","tier":"spot","preemption_outcome":"stop","cpu_millis":2000,"memory_mib":1024,"shape_class":7,"image":"alpine:3.20","wait_ready":false}}"#
+    );
+    let r1 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes?wait=false",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+            ("Idempotency-Key", req_id),
+        ],
+        &create_json,
+    );
+    assert_eq!(r1.status, 201, "body={}", r1.body);
+    assert_eq!(r1.header("content-type"), Some("application/json"));
+    assert_eq!(
+        r1.body.trim(),
+        r#"{"job_id":"0:1","preemption_outcome":"stop","state":"pending","tier":"spot"}"#
+    );
+
+    // Idempotent retry returns 200 with exact same JSON body
+    let r2 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes?wait=false",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", req_id),
+        ],
+        &create_json,
+    );
+    assert_eq!(r2.status, 200, "body={}", r2.body);
+    assert_eq!(r1.body, r2.body);
+
+    // Conflicting Idempotency-Key and request_id -> 400
+    let conflict = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "ffffffffffffffffffffffffffffffff"),
+        ],
+        &create_json,
+    );
+    assert_eq!(conflict.status, 400);
+
+    // Invalid hex request_id -> 400
+    let bad_hex = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        r#"{"request_id":"not-hex"}"#,
+    );
+    assert_eq!(bad_hex.status, 400);
+
+    // Omitted request_id auto-generates unique RequestId and assigns 0:2
+    let r_auto = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        "{}",
+    );
+    assert_eq!(r_auto.status, 201, "body={}", r_auto.body);
+    assert!(r_auto.body.contains(r#""job_id":"0:2""#));
+
+    // 3. wait_ready=true blocks until placement + report_ready fire
+    let bg_log = shared_log.clone();
+    let placer = thread::spawn(move || {
+        let target = JobId::new(0, 3);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if bg_log.query_job(target).found {
+                let placement =
+                    PlacementRecord::assigned(target, 7, Attempt(1), PlacementEpoch(1), 0, 0);
+                bg_log
+                    .append_placement(LeaderTerm(3), placement)
+                    .expect("append placement");
+                bg_log.report_ready(ReadyReport {
+                    job_id: target,
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    ready: true,
+                    control_endpoint: "unix:///run/rvisor/0-3.sock".into(),
+                    error_code: 0,
+                    error_message: String::new(),
+                });
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("job 0:3 never appeared in log");
+    });
+
+    let r_wait = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        r#"{"wait_ready":true,"wait_timeout_ms":5000}"#,
+    );
+    placer.join().unwrap();
+    assert_eq!(r_wait.status, 201, "body={}", r_wait.body);
+    assert!(r_wait.body.contains(r#""job_id":"0:3""#));
+    assert!(r_wait.body.contains(r#""state":"running""#));
+    assert!(r_wait.body.contains(r#""worker_id":7"#));
+    assert!(r_wait.body.contains(r#""attempt":1"#));
+    assert!(r_wait.body.contains(r#""epoch":1"#));
+    assert!(
+        r_wait
+            .body
+            .contains(r#""control_endpoint":"unix:///run/rvisor/0-3.sock""#)
+    );
+
+    // 4. wait_ready=true reports spawn failure cleanly (502)
+    let bg_fail_log = shared_log.clone();
+    let failer = thread::spawn(move || {
+        let target = JobId::new(0, 4);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if bg_fail_log.query_job(target).found {
+                let placement =
+                    PlacementRecord::assigned(target, 7, Attempt(1), PlacementEpoch(1), 0, 0);
+                bg_fail_log
+                    .append_placement(LeaderTerm(3), placement)
+                    .expect("append placement");
+                bg_fail_log.report_ready(ReadyReport {
+                    job_id: target,
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    ready: false,
+                    control_endpoint: String::new(),
+                    error_code: 42,
+                    error_message: "image digest missing".into(),
+                });
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("job 0:4 never appeared in log");
+    });
+
+    let r_fail = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes?wait=true",
+        &[("Accept", "application/json")],
+        "wait_timeout_ms=5000\n",
+    );
+    failer.join().unwrap();
+    assert_eq!(r_fail.status, 502, "body={}", r_fail.body);
+    assert!(r_fail.body.contains(r#""error":"spawn_failed""#));
+    assert!(r_fail.body.contains(r#""code":42"#));
+    assert!(r_fail.body.contains("image digest missing"));
+
+    // 5. mode=resume: 409 on live job, 404 on unknown, 201 after exit, 200 on idempotent retry
+    let resume_live = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        r#"{"mode":"resume","job_id":"0:3"}"#,
+    );
+    assert_eq!(resume_live.status, 409, "body={}", resume_live.body);
+
+    let resume_missing = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        r#"{"mode":"resume","job_id":"0:999"}"#,
+    );
+    assert_eq!(resume_missing.status, 404, "body={}", resume_missing.body);
+
+    shared_log
+        .append_exit(
+            LeaderTerm(3),
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: JobId::new(0, 3),
+                reason: ExitReason::Exited,
+                worker_id: 7,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_700_000_000_000,
+            },
+        )
+        .expect("append exit");
+
+    let resume_req_id = "202122232425262728292a2b2c2d2e2f";
+    let resume_body =
+        format!(r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"0:3"}}"#);
+    let r_res1 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        &resume_body,
+    );
+    assert_eq!(r_res1.status, 201, "body={}", r_res1.body);
+    assert!(r_res1.body.contains(r#""job_id":"0:3""#));
+    assert!(r_res1.body.contains(r#""state":"pending""#));
+
+    let r_res2 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "application/json")],
+        &resume_body,
+    );
+    assert_eq!(r_res2.status, 200, "body={}", r_res2.body);
+    assert_eq!(r_res1.body, r_res2.body);
+}
+
+#[test]
+fn direct_terminate_routing_exit_status_and_list_endpoints() {
+    let tmp = TempDir::new("rvisor-api-terminate");
+    let shard = ShardLog::open(&tmp.0, 0, LeaderTerm(5)).expect("open shard log");
+    let shared_log = SharedShardLog::new(shard);
+    let log_server = LogServer::bind("127.0.0.1:0", shared_log.clone()).expect("bind log server");
+
+    let worker = MockWorker::start(TerminateStatus::Delivered);
+    shared_log.register_worker(WorkerSummary {
+        worker_id: 42,
+        identity: "worker-42".into(),
+        listen_addr: worker.addr.to_string(),
+        arch: HostArch::Arm64,
+        lease_term: LeaseTerm(11),
+        total_cpu_millis: 8000,
+        free_cpu_millis: 6000,
+        total_memory_mib: 16384,
+        free_memory_mib: 12288,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 1,
+    });
+
+    let api = ApiServer::start(ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(log_server.local_addr()),
+    ))
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // Create sandbox 0:1
+    let c = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[],
+        "request_id=101112131415161718191a1b1c1d1e1f\n",
+    );
+    assert_eq!(c.status, 201);
+    assert!(c.body.contains("job_id=0:1\n"));
+
+    let job_id = JobId::new(0, 1);
+    shared_log
+        .append_placement(
+            LeaderTerm(5),
+            PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(2), 0, 0),
+        )
+        .expect("append placement");
+    shared_log.report_ready(ReadyReport {
+        job_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(2),
+        ready: true,
+        control_endpoint: "unix:///run/rvisor/0-1.sock".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+
+    // Unknown job terminate -> 404
+    let missing = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes/0:9999/terminate",
+        &[("Accept", "application/json")],
+        "{}",
+    );
+    assert_eq!(missing.status, 404);
+
+    // Direct terminate delivery -> 200 and verify exact wire fields on mock worker!
+    let term = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes/0:1/terminate",
+        &[("Content-Type", "application/json")],
+        r#"{"grace_ms":2500}"#,
+    );
+    assert_eq!(term.status, 200, "body={}", term.body);
+    assert_eq!(term.body.trim(), r#"{"job_id":"0:1","status":"delivered"}"#);
+
+    let reqs = worker.take_received();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0],
+        TerminateRequest {
+            leader_term: LeaderTerm(5),
+            lease_term: LeaseTerm(11),
+            job_id,
+            epoch: PlacementEpoch(2),
+            grace_ms: 2500,
+        }
+    );
+
+    // Worker reports StaleTerm -> 409 Conflict
+    worker.set_status(TerminateStatus::StaleTerm);
+    let stale = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes/0:1/terminate",
+        &[("Accept", "application/json")],
+        "{}",
+    );
+    assert_eq!(stale.status, 409, "body={}", stale.body);
+    assert!(stale.body.contains(r#""error":"stale_term""#));
+    let _ = worker.take_received();
+
+    // Commit terminal ExitRecord(exit_code=0) in log
+    shared_log
+        .append_exit(
+            LeaderTerm(5),
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 42,
+                epoch: PlacementEpoch(2),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_700_000_123_456,
+            },
+        )
+        .expect("append exit");
+
+    // Terminating already-exited job -> 200 already_exited without dialing worker again
+    let term_again = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes/0:1/terminate",
+        &[("Accept", "application/json")],
+        "{}",
+    );
+    assert_eq!(term_again.status, 200, "body={}", term_again.body);
+    assert_eq!(
+        term_again.body.trim(),
+        r#"{"job_id":"0:1","status":"already_exited"}"#
+    );
+    assert!(worker.take_received().is_empty());
+
+    // GET /v1/sandboxes/0:1 plain text (G1 acceptance_i1 contract)
+    let get_txt = http_send(addr, "GET", "/v1/sandboxes/0:1", &[], "");
+    assert_eq!(get_txt.status, 200, "body={}", get_txt.body);
+    assert!(get_txt.body.contains("job_id=0:1\n"));
+    assert!(get_txt.body.contains("state=exited\n"));
+    assert!(get_txt.body.contains("exit_reason=exited\n"));
+    assert!(get_txt.body.contains("exit_code=0\n"));
+    assert!(get_txt.body.contains("exit_count=1\n"));
+    assert!(get_txt.body.contains("exited_at_unix_ms=1700000123456\n"));
+
+    // GET /v1/sandboxes/0:1 JSON (rvisor-sdk SandboxInfo contract)
+    let get_json = http_send(
+        addr,
+        "GET",
+        "/v1/sandboxes/0:1",
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(get_json.status, 200, "body={}", get_json.body);
+    assert!(get_json.body.contains(r#""job_id":"0:1""#));
+    assert!(get_json.body.contains(r#""state":"exited""#));
+    assert!(get_json.body.contains(
+        r#""exit":{"exit_code":0,"exit_count":1,"exited_at_unix_ms":1700000123456,"reason":"exited"}"#
+    ));
+
+    // GET /v1/sandboxes (JSON + plain text)
+    let list_json = http_send(
+        addr,
+        "GET",
+        "/v1/sandboxes",
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(list_json.status, 200, "body={}", list_json.body);
+    assert!(list_json.body.starts_with(r#"{"sandboxes":[{"#));
+    assert!(list_json.body.contains(r#""job_id":"0:1""#));
+
+    let list_txt = http_send(addr, "GET", "/v1/sandboxes", &[], "");
+    assert_eq!(list_txt.status, 200);
+    assert_eq!(list_txt.body.lines().count(), 1);
+    assert!(list_txt.body.contains("job_id=0:1 state=exited"));
+
+    // GET /v1/workers (JSON matching all rvisor-sdk WorkerInfo fields + plain text)
+    let workers_json = http_send(
+        addr,
+        "GET",
+        "/v1/workers",
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(workers_json.status, 200, "body={}", workers_json.body);
+    for expected in [
+        r#""workers":["#,
+        r#""worker_id":42"#,
+        r#""state":"ready""#,
+        &format!(r#""endpoint":"{}""#, worker.addr),
+        r#""arch":"arm64""#,
+        r#""reclaimable":false"#,
+        r#""draining":false"#,
+        r#""cpu_millis_total":8000"#,
+        r#""cpu_millis_available":6000"#,
+        r#""memory_mib_total":16384"#,
+        r#""memory_mib_available":12288"#,
+        r#""active_sandboxes":1"#,
+        r#""lease_term":11"#,
+        r#""identity":"worker-42""#,
+    ] {
+        assert!(
+            workers_json.body.contains(expected),
+            "missing {expected} in {}",
+            workers_json.body
+        );
+    }
+
+    let workers_txt = http_send(addr, "GET", "/v1/workers", &[], "");
+    assert_eq!(workers_txt.status, 200);
+    assert_eq!(workers_txt.body.lines().count(), 1);
+    assert!(workers_txt.body.contains("worker_id=42 state=ready"));
+}
+
+#[test]
+fn terminate_waits_for_pending_placement_and_handles_unplaced_timeout() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let worker = MockWorker::start(TerminateStatus::Delivered);
+    shared_log.register_worker(WorkerSummary {
+        worker_id: 9,
+        identity: "worker-9".into(),
+        listen_addr: worker.addr.to_string(),
+        arch: HostArch::X86_64,
+        lease_term: LeaseTerm(2),
+        total_cpu_millis: 4000,
+        free_cpu_millis: 4000,
+        total_memory_mib: 8192,
+        free_memory_mib: 8192,
+        reclaimable: true,
+        draining: false,
+        active_jobs: 0,
+    });
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log.clone()),
+        )
+        .with_terminate_wait_timeout(Duration::from_millis(600)),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // Job 0:1 created, then placed 40ms later while terminate is already in flight
+    let c1 = http_send(addr, "POST", "/v1/sandboxes", &[], "");
+    assert_eq!(c1.status, 201);
+
+    let bg_log = shared_log.clone();
+    let placer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        let id = JobId::new(0, 1);
+        bg_log
+            .append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(id, 9, Attempt(1), PlacementEpoch(1), 0, 0),
+            )
+            .expect("append placement");
+        bg_log.report_ready(ReadyReport {
+            job_id: id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            ready: true,
+            control_endpoint: "unix:///run/0-1.sock".into(),
+            error_code: 0,
+            error_message: String::new(),
+        });
+    });
+
+    let t1 = http_send(addr, "POST", "/v1/sandboxes/0:1/terminate", &[], "");
+    placer.join().unwrap();
+    assert_eq!(t1.status, 200, "body={}", t1.body);
+    assert!(t1.body.contains("status=delivered"));
+    assert_eq!(worker.take_received().len(), 1);
+
+    // Job 0:2 never placed -> 409 job_not_placed after terminate_wait_timeout
+    let c2 = http_send(addr, "POST", "/v1/sandboxes", &[], "");
+    assert_eq!(c2.status, 201);
+    let t2 = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes/0:2/terminate",
+        &[("Accept", "application/json")],
+        "{}",
+    );
+    assert_eq!(t2.status, 409, "body={}", t2.body);
+    assert!(t2.body.contains(r#""error":"job_not_placed""#));
+}
+
+#[test]
+fn reserved_m2_m3_routes_return_501() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let api = ApiServer::start(ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(shared_log),
+    ))
+    .expect("start api");
+    let addr = api.local_addr();
+
+    for action in ["exec", "snapshot", "fork"] {
+        let path = format!("/v1/sandboxes/0:1/{action}");
+        let resp_json = http_send(
+            addr,
+            "POST",
+            &path,
+            &[("Content-Type", "application/json")],
+            "{}",
+        );
+        assert_eq!(resp_json.status, 501, "path={path} body={}", resp_json.body);
+        assert!(resp_json.body.contains(r#""error":"not_implemented""#));
+
+        let resp_txt = http_send(addr, "POST", &path, &[], "");
+        assert_eq!(resp_txt.status, 501, "path={path} body={}", resp_txt.body);
+        assert!(resp_txt.body.contains("error=not_implemented"));
+
+        let wrong_method = http_send(addr, "GET", &path, &[], "");
+        assert_eq!(wrong_method.status, 405);
+    }
+}
+
+#[test]
+fn bearer_auth_and_cli_env_and_explicit_log_503() {
+    // 1. In-process ApiServer with api_key
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(shared_log),
+        )
+        .with_api_key(Some("top-secret-key".into())),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // /healthz remains unauthenticated
+    assert_eq!(http_send(addr, "GET", "/healthz", &[], "").status, 200);
+
+    // Missing / wrong / bad-scheme tokens rejected with 401
+    assert_eq!(http_send(addr, "GET", "/v1/sandboxes", &[], "").status, 401);
+    assert_eq!(
+        http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[("Authorization", "Bearer wrong-key")],
+            "{}"
+        )
+        .status,
+        401
+    );
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/workers",
+            &[("Authorization", "Basic top-secret-key")],
+            ""
+        )
+        .status,
+        401
+    );
+
+    // Valid Bearer token accepted
+    let ok = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", "Bearer top-secret-key"),
+            ("Content-Type", "application/json"),
+        ],
+        "{}",
+    );
+    assert_eq!(ok.status, 201, "body={}", ok.body);
+
+    // 2. CLI binary honors RVISOR_API_KEY and --log (returns 503 when remote log is unreachable)
+    let tmp = TempDir::new("rvisor-api-cli-env");
+    let addr_file = tmp.0.join("api.addr");
+    // Bind and immediately drop a TCP listener to obtain an unused ephemeral port.
+    let dead_log_addr = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+
+    let _child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--log")
+            .arg(dead_log_addr.to_string())
+            .arg("--addr-file")
+            .arg(&addr_file)
+            .env("RVISOR_API_KEY", "env-secret-99"),
+    );
+
+    let bin_addr = wait_for_addr_file(&addr_file, Duration::from_secs(3));
+    assert_eq!(http_send(bin_addr, "GET", "/healthz", &[], "").status, 200);
+    assert_eq!(
+        http_send(bin_addr, "GET", "/v1/sandboxes", &[], "").status,
+        401
+    );
+    let unavail = http_send(
+        bin_addr,
+        "GET",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", "Bearer env-secret-99"),
+            ("Accept", "application/json"),
+        ],
+        "",
+    );
+    assert_eq!(unavail.status, 503, "body={}", unavail.body);
+    assert!(unavail.body.contains(r#""error":"log_unavailable""#));
+}
+
+#[test]
+fn http_keep_alive_pipelining_chunked_limits_and_clean_shutdown() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let mut api = ApiServer::start(ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(shared_log),
+    ))
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // 1. Sequential keep-alive requests on one TCP connection
+    {
+        let stream = TcpStream::connect(addr).expect("connect keep-alive");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+
+        for i in 1..=4u64 {
+            let body = format!(r#"{{"tenant_id":{i}}}"#);
+            let req = format!(
+                "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(req.as_bytes()).unwrap();
+            let resp = read_one_http_response(&mut reader);
+            assert_eq!(resp.status, 201);
+            assert_eq!(resp.header("connection"), Some("keep-alive"));
+            assert!(resp.body.contains(&format!(r#""job_id":"0:{i}""#)));
+        }
+
+        // 2. Pipelined requests written in a single TCP write
+        let pipelined = format!(
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\n\r\n\
+             GET /v1/sandboxes/0:2 HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        reader.get_mut().write_all(pipelined.as_bytes()).unwrap();
+
+        let p1 = read_one_http_response(&mut reader);
+        assert_eq!(p1.status, 200);
+        assert_eq!(p1.body.trim(), r#"{"status":"ok"}"#);
+
+        let p2 = read_one_http_response(&mut reader);
+        assert_eq!(p2.status, 200);
+        assert_eq!(p2.header("connection"), Some("close"));
+        assert!(p2.body.contains(r#""job_id":"0:2""#));
+    }
+
+    // 3. Chunked Transfer-Encoding request body
+    {
+        let mut stream = TcpStream::connect(addr).expect("connect chunked");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let chunked = format!(
+            "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             8\r\n{{\"tier\":\r\n\
+             7\r\n\"spot\"}}\r\n\
+             0\r\n\r\n"
+        );
+        stream.write_all(chunked.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let resp = read_one_http_response(&mut reader);
+        assert_eq!(resp.status, 201, "body={}", resp.body);
+        assert!(resp.body.contains(r#""tier":"spot""#));
+    }
+
+    // 4. Oversized Content-Length -> 413 Payload Too Large
+    {
+        let mut stream = TcpStream::connect(addr).expect("connect 413");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let req = format!(
+            "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 50000000\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let resp = read_one_http_response(&mut reader);
+        assert_eq!(resp.status, 413);
+    }
+
+    // 5. Oversized header line -> 431 Request Header Fields Too Large
+    {
+        let mut stream = TcpStream::connect(addr).expect("connect 431");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let huge = "x".repeat(20_000);
+        let req = format!(
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nX-Huge: {huge}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let resp = read_one_http_response(&mut reader);
+        assert_eq!(resp.status, 431);
+    }
+
+    // 6. Malformed request line -> 400 Bad Request
+    {
+        let mut stream = TcpStream::connect(addr).expect("connect 400");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(b"GARBAGE\r\n\r\n").unwrap();
+        let mut reader = BufReader::new(stream);
+        let resp = read_one_http_response(&mut reader);
+        assert_eq!(resp.status, 400);
+    }
+
+    // 7. Clean shutdown while an idle keep-alive socket is still open
+    let _idle_socket = TcpStream::connect(addr).expect("open idle keep-alive socket");
+    thread::sleep(Duration::from_millis(20));
+    let start = Instant::now();
+    api.shutdown();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "shutdown hung on idle keep-alive socket ({:?})",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn cli_scheduler_probe_connects_to_live_rvsc_and_pool_handles_concurrent_wait_ready() {
+    let tmp = TempDir::new("rvisor-api-sched-probe");
+    let log_dir = tmp.0.join("log-state");
+    let api_dir = tmp.0.join("api-state");
+    let addr_file = tmp.0.join("api.addr");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::create_dir_all(&api_dir).unwrap();
+
+    let shard = ShardLog::open(&log_dir, 0, LeaderTerm(2)).expect("open shard log");
+    let shared_log = SharedShardLog::new(shard);
+    let log_server = LogServer::bind("127.0.0.1:0", shared_log.clone()).expect("bind log server");
+
+    // Pass BOTH --scheduler (live RVSC server) and --state-dir, matching acceptance_i1 / local stack.
+    let _child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--scheduler")
+            .arg(log_server.local_addr().to_string())
+            .arg("--state-dir")
+            .arg(&api_dir)
+            .arg("--addr-file")
+            .arg(&addr_file),
+    );
+    let api_addr = wait_for_addr_file(&addr_file, Duration::from_secs(3));
+
+    // Start a long-poll wait_ready on one thread while another thread issues a fast GET /v1/sandboxes,
+    // verifying RemoteLogPool uses multiple connections and does not serialize behind the long-poll.
+    let slow_waiter = thread::spawn(move || {
+        http_send(
+            api_addr,
+            "POST",
+            "/v1/sandboxes",
+            &[("Content-Type", "application/json")],
+            r#"{"wait_ready":true,"wait_timeout_ms":1500}"#,
+        )
+    });
+
+    // Wait until the slow request has committed job 0:1 into the remote LogServer (proving probe chose remote!).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if shared_log.query_job(JobId::new(0, 1)).found {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        shared_log.query_job(JobId::new(0, 1)).found,
+        "CLI --scheduler probe should have routed creates to the live remote LogServer"
+    );
+
+    // Concurrent fast query must return well before the 1500ms wait_ready timeout!
+    let fast_start = Instant::now();
+    let fast_resp = http_send(
+        api_addr,
+        "GET",
+        "/v1/sandboxes/0:1",
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(fast_resp.status, 200);
+    assert!(
+        fast_start.elapsed() < Duration::from_millis(500),
+        "concurrent GET blocked behind wait_ready ({:?})",
+        fast_start.elapsed()
+    );
+
+    // Wake the slow waiter cleanly by placing and marking 0:1 ready.
+    let id = JobId::new(0, 1);
+    shared_log
+        .append_placement(
+            LeaderTerm(2),
+            PlacementRecord::assigned(id, 55, Attempt(1), PlacementEpoch(1), 0, 0),
+        )
+        .unwrap();
+    shared_log.report_ready(ReadyReport {
+        job_id: id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        ready: true,
+        control_endpoint: "unix:///run/0-1.sock".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+
+    let slow_resp = slow_waiter.join().unwrap();
+    assert_eq!(slow_resp.status, 201, "body={}", slow_resp.body);
+    assert!(slow_resp.body.contains(r#""state":"running""#));
+
+    // Also test unreachable worker returns 502 Bad Gateway on terminate.
+    let dead_worker_addr = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    shared_log.register_worker(WorkerSummary {
+        worker_id: 55,
+        identity: "dead-worker".into(),
+        listen_addr: dead_worker_addr.to_string(),
+        arch: HostArch::Arm64,
+        lease_term: LeaseTerm(1),
+        total_cpu_millis: 2000,
+        free_cpu_millis: 1000,
+        total_memory_mib: 4096,
+        free_memory_mib: 2048,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 1,
+    });
+    let term_unreach = http_send(
+        api_addr,
+        "POST",
+        "/v1/sandboxes/0:1/terminate",
+        &[("Accept", "application/json")],
+        "{}",
+    );
+    assert_eq!(term_unreach.status, 502, "body={}", term_unreach.body);
+    assert!(
+        term_unreach
+            .body
+            .contains(r#""error":"worker_unreachable""#)
+    );
+}
