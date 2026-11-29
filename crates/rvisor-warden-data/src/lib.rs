@@ -1,10 +1,44 @@
 #![forbid(unsafe_code)]
 
-//! Warden client side of data primitives: `rvisor-ring` transport and lease-expiry guardian.
+//! Warden client side of data primitives: `rvisor-ring` shared-memory transport, monotonic
+//! lease-expiry guardian, and snapshot/resume/clone hygiene.
+//!
+//! Provides:
+//! - [`client`]: [`WardenDataClient`] speaking compact `"RVDR"` binary frames over
+//!   `rvisor_ring::RingPair` with reusable TX/RX scratch buffers (zero allocation per RPC).
+//! - [`guardian`]: [`LeaseGuardian`] holding active distributed `Lock`/`RLock`/`RWLock` leases
+//!   with monotonic [`std::time::Instant`] expiry enforcement, firing a guest freeze/stop callback
+//!   strictly before server TTL expiration (`now + safety_margin >= monotonic_deadline`), and
+//!   providing a clean deadline-composition seam for `rvisor-warden-control::LeaseFence`.
+//! - [`snapshot`]: [`DataSessionSnapshot`] binary encode/decode with safe `restore_resume`
+//!   (marking held leases as requiring server verification) and `restore_clone` (stripping 100% of
+//!   held leases and in-flight queue claims while preserving read-only Ring cursor positions).
 
+pub mod client;
+pub mod error;
+pub mod guardian;
+pub mod proto;
+pub mod snapshot;
+
+pub use client::{
+    QueueHandleInfo, QueuePutAck, RingAppendAck, RingFetchBatch, RingFetchMeta, RingHandleInfo,
+    RingSeekAck, WardenDataClient,
+};
+pub use error::WardenDataError;
+pub use guardian::{
+    BreachCallback, DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian, LeaseKind,
+    LeaseWatchdogHandle, LocalLeaseStatus,
+};
+pub use proto::{
+    DEFAULT_WARDEN_SPIN_ITERS, FrameHeader, MAX_BATCH_ITEMS, MAX_NAME_LEN,
+    MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RingEntry, SeekTarget,
+    WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION, is_supported_proto_version,
+};
 pub use rvisor_infra_data::DATA_FRAME_MAGIC;
 pub use rvisor_lease::FencingToken;
 pub use rvisor_ring::RingConfig;
-
-/// Placeholder version constant for warden-side data session snapshots.
-pub const WARDEN_DATA_SNAPSHOT_VERSION: u16 = 1;
+pub use snapshot::{
+    DATA_SNAPSHOT_MAGIC, DataSessionSnapshot, MIN_WARDEN_DATA_SNAPSHOT_VERSION, RestoreMode,
+    RestoredDataSession, SnapshotHeldLease, SnapshotQueueClaim, SnapshotRingCursor,
+    WARDEN_DATA_SNAPSHOT_VERSION,
+};
