@@ -8,7 +8,7 @@
 
 ## 1. Motivation
 
-Unpatched `SeccompTrapPlatform` handles every guest `syscall` as `SECCOMP_RET_TRAP` -> host kernel builds a signal frame and delivers `SIGSYS` -> stub handler hands registers to the warden over shared memory -> `rt_sigreturn`. It measures about 1.5 µs per `getpid` at the platform layer and 1.86 µs in the full warden (`cargo xtask bench runtime`), against 2.1-2.8 µs for `runsc --platform=systrap`. How that time splits between signal delivery, the shared-memory handshake and `rt_sigreturn` has **not** been measured.
+Unpatched `SeccompTrapPlatform` handles every guest `syscall` as `SECCOMP_RET_TRAP` -> host kernel builds a signal frame and delivers `SIGSYS` -> stub handler hands registers to the warden over shared memory -> `rt_sigreturn`. It measures about 1.5 µs per `getpid` at the platform layer (`BENCHMARKS.md`, `runsc_scoreboard` and `trap_cost`, where `runsc --platform=systrap` measures 2.1 µs), and 1.86 µs in the full warden against 2.79 µs for `runsc` in one `cargo xtask bench runtime` run on a busy host (issue 172; not yet recorded in a BENCHMARKS.md). How that time splits between signal delivery, the shared-memory handshake and `rt_sigreturn` has **not** been measured.
 
 Two ways to avoid `SIGSYS` + `rt_sigreturn` without KVM:
 
@@ -39,7 +39,7 @@ Follow gVisor's `usertrap` (`pkg/sentry/platform/systrap/usertrap/usertrap_amd64
 - Patching decisions are made by the warden, never from requests read out of guest-writable memory; the vCPU thread's seccomp filter keeps `mprotect` off the vCPU thread.
 - Spin with a bound and fall back to futex, as the unpatched path does.
 
-Done when the warden's `getpid` (`cargo xtask bench runtime --warden-bin target/release/rvisor-warden`) drops well below the unpatched 1.86 µs with the existing acceptance tests passing, measured in the same run as `runsc`.
+Done when the warden's `getpid` (`cargo xtask bench runtime --warden-bin target/release/rvisor-warden`) drops well below the unpatched warden figure (1.86 µs in the one run on issue 172) with the existing acceptance tests passing, measured in the same run as `runsc`.
 
 ## 4. K4 (in-process + MPK/PKU) and its security trade-off
 
