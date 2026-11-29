@@ -50,6 +50,8 @@ const UDP_DATAGRAMS_PER_TURN: usize = 64;
 /// Destinations one UDP socket remembers; replies from any other source are dropped.
 const UDP_PEERS: usize = 32;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// How soon a full sandbox NIC is offered its frames again when nothing else wakes the loop.
+const NIC_FULL_RETRY: Duration = Duration::from_millis(1);
 
 const EAGAIN: i32 = 11;
 const TCP_NODELAY: i32 = 1;
@@ -132,6 +134,8 @@ pub(super) struct Gateway {
     touched: Vec<JobId>,
     connect_deadlines: BinaryHeap<Reverse<(Instant, u16, u64, FlowKey)>>,
     next_sweep: Option<Instant>,
+    /// A sandbox's NIC was full at the last flush.
+    nic_full_retry: bool,
     scratch: Vec<u8>,
 }
 
@@ -164,6 +168,7 @@ impl Gateway {
             touched: Vec::new(),
             connect_deadlines: BinaryHeap::new(),
             next_sweep: None,
+            nic_full_retry: false,
             scratch: vec![0u8; CHUNK],
         }
     }
@@ -215,6 +220,9 @@ impl Gateway {
         let now = Instant::now();
         let mut deadline = self.next_sweep;
         let mut sooner = |t: Instant| deadline = Some(deadline.map_or(t, |d| d.min(t)));
+        if self.nic_full_retry {
+            sooner(now + NIC_FULL_RETRY);
+        }
         if let Some(Reverse((t, ..))) = self.connect_deadlines.peek() {
             sooner(*t);
         }
@@ -390,9 +398,10 @@ impl Gateway {
         counter(self.counters()).fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Deliver a frame built outside a stack. Nothing retransmits it, so a full NIC drops it.
     fn deliver(&self, job: JobId, frame: NicFrame) {
         if let Some(ret) = self.ret.upgrade() {
-            ret.deliver(job, frame);
+            let _ = ret.deliver(job, frame);
         }
     }
 
@@ -810,6 +819,7 @@ impl Gateway {
     /// Send what the touched stacks produced to their sandboxes.
     fn flush(&mut self) {
         let now_us = self.now_us();
+        self.nic_full_retry = false;
         for job in std::mem::take(&mut self.touched) {
             let Some(sb) = self.sandboxes.get_mut(&job) else {
                 continue;
@@ -818,9 +828,14 @@ impl Gateway {
             let mut sink = ReturnSink {
                 job,
                 ret: self.ret.upgrade(),
+                nic_full: false,
             };
             let (_, actions) = sb.stack.drain_tx_batch(&mut sink, now_us);
-            drop(sink);
+            if sink.nic_full {
+                // The stack keeps what the NIC did not take; offer it again shortly.
+                self.nic_full_retry = true;
+                self.touch(job);
+            }
             if !actions.is_empty() {
                 self.after_stack(job, actions);
             }
@@ -1026,6 +1041,7 @@ fn relay_turn(
 struct ReturnSink {
     job: JobId,
     ret: Option<Arc<dyn EgressReturn>>,
+    nic_full: bool,
 }
 
 impl TxFrameSink for ReturnSink {
@@ -1049,7 +1065,7 @@ impl TxFrameSink for ReturnSink {
             0
         };
         let header = VirtNicFrameHeader::new(flags, len as u32, gso_mss);
-        ret.deliver(self.job, NicFrame { header, payload });
-        true
+        self.nic_full = ret.deliver(self.job, NicFrame { header, payload }).is_err();
+        !self.nic_full
     }
 }
