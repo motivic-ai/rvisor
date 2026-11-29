@@ -266,6 +266,10 @@ fn create_running_guest(env: &StackEnv) {
 /// stops placing creates 25 s after it starts.
 #[test]
 fn local_up_real_worker_places_a_create_after_the_default_lease() {
+    if std::env::var_os("RVISOR_REQUIRE_REAL_WORKER").is_none() {
+        eprintln!("skipping: takes 31 s; runs with RVISOR_REQUIRE_REAL_WORKER=1");
+        return;
+    }
     let Some(bin_dir) = real_bin_dir() else {
         return;
     };
