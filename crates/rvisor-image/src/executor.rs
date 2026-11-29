@@ -1,0 +1,1370 @@
+//! Step-cached `JobKind::ImageBuild` execution driver ([`ImageBuildExecutor`]) for Issue #210.
+//!
+//! Executes compiled [`BuildPlan`](crate::BuildPlan) stages from a canonical [`ImageBuildSpec`]
+//! (`RVBS`) and build context (`RVIM`):
+//! - Serves step cache hits directly from a warm [`BuildIndex`] (`RVBI`), skipping execution.
+//! - Executes metadata-only instructions (`ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD`, `ARG`,
+//!   `LABEL`, `EXPOSE`, `STOPSIGNAL`, `SHELL`, `VOLUME`, `HEALTHCHECK`, `MAINTAINER`, `ONBUILD`)
+//!   natively via [`apply_overlay_to_image`] with `0` data bytes written.
+//! - Executes `COPY` (from context, earlier build stage, or external image) and local-context
+//!   `ADD` natively via [`OverlayFileData::Extents`], sharing existing [`BlobId`] extents with
+//!   zero data re-hashing or re-uploading.
+//! - Delegates `RUN` steps to a pluggable [`StepRunner`], committing either a returned
+//!   [`ImageOverlay`] or validating a pre-committed `RVIM` image snapshot.
+//! - Supports isolating intermediate step snapshots in a per-build step store (such as a
+//!   [`FamilyOverlayStore`](rvisor_blob::FamilyOverlayStore) backed by a
+//!   [`FamilyArenaStore`](rvisor_blob::FamilyArenaStore)) and copying out ONLY the final target
+//!   stage image's live closure into the global shared [`BlobStore`], so dropping the build family
+//!   reclaims all dead intermediate steps in O(1) while leaving the final image 100%
+//!   self-contained in the shared store.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore};
+
+use crate::build::{
+    BuildIndex, BuildPlan, BuildStep, BuildStepKind, CopyFrom, CopySourceFs, ResolvedCopyEntry,
+    StepCacheKey, StepParent, compute_step_cache_key, resolve_copy_or_add_plan,
+};
+use crate::dockerfile::{CommandForm, CopySource, Dockerfile, Heredoc, StageBase};
+use crate::error::ImageError;
+use crate::format::{ImageConfig, InodeKind, MODE_PERM_MASK};
+use crate::ingest::IngestOptions;
+use crate::overlay::{ImageOverlay, OverlayNodeMeta, apply_overlay_to_image};
+use crate::reader::ImageReader;
+use crate::registry::{ImageRef, OciRegistryClient, PullOptions, TargetPlatform};
+use crate::spec::{ImageBuildBase, ImageBuildSpec};
+
+// ---------------------------------------------------------------------------
+// Pluggable Execution Traits (`StepRunner`, `BaseImageResolver`)
+// ---------------------------------------------------------------------------
+
+/// Execution context passed to [`StepRunner::run_step`] for one Dockerfile `RUN` instruction.
+pub struct RunStepContext<'a> {
+    /// 0-based Dockerfile stage index.
+    pub stage_index: usize,
+    /// 0-based step index within its stage.
+    pub step_index: usize,
+    /// Current stage rootfs `RVIM` [`BlobId`] before this `RUN` step executes.
+    pub base_image_id: BlobId,
+    /// Verified [`ImageReader`] over `base_image_id`.
+    pub base_reader: &'a ImageReader,
+    /// Active [`BlobStore`] for this build (reads from step store + shared store; writes to step
+    /// store when configured, else shared store).
+    pub store: &'a dyn BlobStore,
+    /// `RUN` command (shell form or JSON exec form).
+    pub command: &'a CommandForm,
+    /// Active normalized `WORKDIR` for this `RUN` step.
+    pub workdir: &'a str,
+    /// Active `USER` for this `RUN` step.
+    pub user: &'a str,
+    /// Active `SHELL` prefix for shell-form commands (default `["/bin/sh", "-c"]`).
+    pub shell: &'a [String],
+    /// Effective environment bindings (`base ImageConfig::env` + in-scope `ARG` + `ENV`, with
+    /// `ENV` shadowing `ARG`).
+    pub env: &'a BTreeMap<String, String>,
+    /// BuildKit heredocs attached to this `RUN` step.
+    pub heredocs: &'a [Heredoc],
+    /// Raw `--mount=...` specs declared on this `RUN` step.
+    pub mounts: &'a [String],
+    /// Optional `--network=...` flag (`default`, `none`, `host`).
+    pub network: Option<&'a str>,
+    /// Optional `--security=...` flag (`sandbox`, `insecure`).
+    pub security: Option<&'a str>,
+}
+
+impl std::fmt::Debug for RunStepContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunStepContext")
+            .field("stage_index", &self.stage_index)
+            .field("step_index", &self.step_index)
+            .field("base_image_id", &self.base_image_id)
+            .field("command", &self.command)
+            .field("workdir", &self.workdir)
+            .field("user", &self.user)
+            .field("shell", &self.shell)
+            .field("env", &self.env)
+            .field("heredocs", &self.heredocs)
+            .field("mounts", &self.mounts)
+            .field("network", &self.network)
+            .field("security", &self.security)
+            .finish()
+    }
+}
+
+/// Output produced by [`StepRunner::run_step`].
+#[derive(Clone, Debug)]
+pub enum RunStepOutput {
+    /// Dirty rootfs overlay to be committed automatically via [`apply_overlay_to_image`].
+    Overlay(ImageOverlay),
+    /// Pre-committed `RVIM` [`ImageIndex`](crate::ImageIndex) already written to `ctx.store`,
+    /// with an optional accompanying `SnapshotManifest` [`BlobId`].
+    CommittedImage {
+        image_id: BlobId,
+        snapshot_manifest: Option<BlobId>,
+    },
+}
+
+/// Pluggable executor for Dockerfile `RUN` steps (decouples `rvisor-image` from `rvisor-warden`
+/// and `rvisor-worker` while remaining directly usable by both).
+pub trait StepRunner {
+    fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError>;
+}
+
+/// Fallback [`StepRunner`] that rejects any uncached `RUN` step with [`ImageError::BuildPlan`].
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RejectRunStepRunner;
+
+impl StepRunner for RejectRunStepRunner {
+    fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        Err(ImageError::BuildPlan(format!(
+            "stage {} step {} `RUN` requires a StepRunner (command: {:?})",
+            ctx.stage_index, ctx.step_index, ctx.command
+        )))
+    }
+}
+
+/// Resolved base image (`FROM <image>` or `COPY --from=<external>`) stored in the build's store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedBaseImage {
+    /// Content-addressed `RVIM` [`ImageIndex`](crate::ImageIndex) [`BlobId`].
+    pub image_id: BlobId,
+    /// Optional OCI manifest digest (`sha256:...`), bound into [`StepParent::BaseImage`].
+    pub manifest_digest: Option<String>,
+}
+
+/// Pluggable resolver mapping a Dockerfile `FROM` reference (or `COPY --from=<external>`) to a
+/// content-addressed `RVIM` image [`BlobId`] in `store`.
+pub trait BaseImageResolver {
+    fn resolve_base_image(
+        &self,
+        image_ref: &str,
+        platform: &TargetPlatform,
+        store: &dyn BlobStore,
+    ) -> Result<ResolvedBaseImage, ImageError>;
+}
+
+/// Default [`BaseImageResolver`] resolving references from [`ImageBuildSpec::stage_base_blobs`],
+/// [`ImageBuildSpec::base_image`], and (when enabled) pulling via [`OciRegistryClient`].
+pub struct DefaultBaseImageResolver<'a> {
+    spec: &'a ImageBuildSpec,
+    oci_client: Option<&'a OciRegistryClient>,
+    pull_options: PullOptions,
+    ingest_options: IngestOptions,
+}
+
+impl<'a> DefaultBaseImageResolver<'a> {
+    /// Create a resolver backed by `spec` (hermetic/offline unless an [`OciRegistryClient`] is
+    /// attached via [`Self::with_oci_client`]).
+    pub fn new(spec: &'a ImageBuildSpec) -> Self {
+        Self {
+            spec,
+            oci_client: None,
+            pull_options: PullOptions::default(),
+            ingest_options: IngestOptions::default(),
+        }
+    }
+
+    /// Enable OCI registry pulls for references not pre-pinned in `spec`.
+    pub fn with_oci_client(
+        mut self,
+        client: &'a OciRegistryClient,
+        pull_options: PullOptions,
+    ) -> Self {
+        self.oci_client = Some(client);
+        self.pull_options = pull_options;
+        self
+    }
+
+    /// Override [`IngestOptions`] used when pulling OCI base images.
+    pub fn with_ingest_options(mut self, ingest_options: IngestOptions) -> Self {
+        self.ingest_options = ingest_options;
+        self
+    }
+
+    fn lookup_stage_base_blob(&self, image_ref: &str) -> Option<BlobId> {
+        if let Some(&id) = self.spec.stage_base_blobs.get(image_ref) {
+            return Some(id);
+        }
+        let Ok(wanted) = ImageRef::parse(image_ref) else {
+            return None;
+        };
+        for (k, &v) in &self.spec.stage_base_blobs {
+            if let Ok(parsed) = ImageRef::parse(k)
+                && parsed == wanted
+            {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+impl BaseImageResolver for DefaultBaseImageResolver<'_> {
+    fn resolve_base_image(
+        &self,
+        image_ref: &str,
+        platform: &TargetPlatform,
+        store: &dyn BlobStore,
+    ) -> Result<ResolvedBaseImage, ImageError> {
+        // 1. Pre-ingested per-stage base blob pinned in `ImageBuildSpec::stage_base_blobs`.
+        if let Some(blob_id) = self.lookup_stage_base_blob(image_ref) {
+            if store.head(&blob_id)?.is_none() {
+                return Err(ImageError::Blob(BlobError::NotFound(blob_id)));
+            }
+            return Ok(ResolvedBaseImage {
+                image_id: blob_id,
+                manifest_digest: None,
+            });
+        }
+
+        // 2. Primary `ImageBuildSpec::base_image` override.
+        let pull_ref_str = match &self.spec.base_image {
+            Some(ImageBuildBase::ImageBlob(blob_id)) => {
+                if store.head(blob_id)?.is_none() {
+                    return Err(ImageError::Blob(BlobError::NotFound(*blob_id)));
+                }
+                return Ok(ResolvedBaseImage {
+                    image_id: *blob_id,
+                    manifest_digest: None,
+                });
+            }
+            Some(ImageBuildBase::OciRef(override_ref)) => override_ref.as_str(),
+            None => image_ref,
+        };
+
+        // 3. Optional OCI registry pull via `OciRegistryClient`.
+        let Some(client) = self.oci_client else {
+            return Err(ImageError::BuildPlan(format!(
+                "unresolved base image reference {pull_ref_str:?}: not found in stage_base_blobs/base_image and OCI pull is disabled"
+            )));
+        };
+
+        let parsed = ImageRef::parse(pull_ref_str)?;
+        let mut pull_opts = self.pull_options.clone();
+        pull_opts.platform = platform.clone();
+        pull_opts.ingest = self.ingest_options.clone();
+        let pulled = client.pull_image(store, &parsed, &pull_opts)?;
+        Ok(ResolvedBaseImage {
+            image_id: pulled.image_id,
+            manifest_digest: Some(pulled.manifest_digest),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Execution Results & Records
+// ---------------------------------------------------------------------------
+
+/// Per-step execution record returned inside [`ImageBuildResult::step_records`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutedStepRecord {
+    /// 0-based Dockerfile stage index.
+    pub stage_index: usize,
+    /// 0-based step index within its stage.
+    pub step_index: usize,
+    /// Deterministic SHA-256 [`StepCacheKey`] computed for this step.
+    pub cache_key: StepCacheKey,
+    /// Resulting `RVIM` [`ImageIndex`](crate::ImageIndex) [`BlobId`] after this step.
+    pub image_id: BlobId,
+    /// Optional `SnapshotManifest` [`BlobId`] returned by [`StepRunner`].
+    pub snapshot_manifest: Option<BlobId>,
+    /// `true` iff served from warm [`BuildIndex`] without executing the step.
+    pub cache_hit: bool,
+    /// Number of new data blobs written during this step (`0` on cache hits, metadata-only steps,
+    /// and zero-copy `COPY` steps).
+    pub data_blobs_written: usize,
+    /// Number of new data bytes written during this step.
+    pub data_bytes_written: u64,
+}
+
+/// Summary returned by [`ImageBuildExecutor::execute`] / [`ImageBuildExecutor::execute_spec`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageBuildResult {
+    /// Content-addressed `RVIM` [`BlobId`] of the final target stage image (100% self-contained
+    /// in the global shared [`BlobStore`]).
+    pub final_image_id: BlobId,
+    /// Content-addressed `RVBI` [`BuildIndex`] [`BlobId`] stored in the global shared
+    /// [`BlobStore`].
+    pub build_index_id: BlobId,
+    /// Ordered execution record for every step across all reachable stages.
+    pub step_records: Vec<ExecutedStepRecord>,
+    /// Total number of steps served from cache.
+    pub cache_hits: usize,
+    /// Total number of steps executed (cache misses).
+    pub cache_misses: usize,
+    /// Total number of step snapshots written during this build.
+    pub step_snapshots_written: usize,
+    /// Number of blobs copied out from the isolated per-build step store into the global shared
+    /// store (`0` when running directly on the shared store).
+    pub copied_out_blobs: usize,
+    /// Total raw bytes copied out from the isolated per-build step store into the global shared
+    /// store.
+    pub copied_out_bytes: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Step-Cached Build Executor (`ImageBuildExecutor`)
+// ---------------------------------------------------------------------------
+
+/// Step-cached execution driver for `JobKind::ImageBuild` ([`ImageBuildSpec`]).
+pub struct ImageBuildExecutor<'a, S: BlobStore + ?Sized> {
+    shared_store: &'a S,
+    step_store: Option<&'a dyn BlobStore>,
+    step_runner: Option<&'a dyn StepRunner>,
+    base_resolver: Option<&'a dyn BaseImageResolver>,
+    oci_client: Option<&'a OciRegistryClient>,
+    pull_options: PullOptions,
+    ingest_options: IngestOptions,
+}
+
+impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
+    /// Create a new [`ImageBuildExecutor`] targeting `shared_store` as the global shared blob
+    /// store.
+    pub fn new(shared_store: &'a S) -> Self {
+        Self {
+            shared_store,
+            step_store: None,
+            step_runner: None,
+            base_resolver: None,
+            oci_client: None,
+            pull_options: PullOptions::default(),
+            ingest_options: IngestOptions::default(),
+        }
+    }
+
+    /// Configure an optional per-build step store (e.g. a
+    /// [`FamilyOverlayStore`](rvisor_blob::FamilyOverlayStore) backed by a
+    /// [`FamilyArenaStore`](rvisor_blob::FamilyArenaStore)) where intermediate step snapshots are
+    /// written before copying ONLY the final target image's live closure into `shared_store`.
+    pub fn with_step_store(mut self, step_store: &'a dyn BlobStore) -> Self {
+        self.step_store = Some(step_store);
+        self
+    }
+
+    /// Attach a [`StepRunner`] responsible for executing Dockerfile `RUN` steps.
+    pub fn with_step_runner(mut self, step_runner: &'a dyn StepRunner) -> Self {
+        self.step_runner = Some(step_runner);
+        self
+    }
+
+    /// Attach a custom [`BaseImageResolver`] for `FROM` and `COPY --from=<external>` references.
+    pub fn with_base_resolver(mut self, base_resolver: &'a dyn BaseImageResolver) -> Self {
+        self.base_resolver = Some(base_resolver);
+        self
+    }
+
+    /// Enable OCI registry pulls in the default [`BaseImageResolver`] when a referenced base image
+    /// is not pre-pinned in [`ImageBuildSpec`].
+    pub fn with_oci_client(
+        mut self,
+        client: &'a OciRegistryClient,
+        pull_options: PullOptions,
+    ) -> Self {
+        self.oci_client = Some(client);
+        self.pull_options = pull_options;
+        self
+    }
+
+    /// Override [`IngestOptions`] used when committing new overlay data blobs.
+    pub fn with_ingest_options(mut self, ingest_options: IngestOptions) -> Self {
+        self.ingest_options = ingest_options;
+        self
+    }
+
+    /// Load an [`ImageBuildSpec`] (`RVBS`) by `spec_id` from `shared_store` and execute its
+    /// compiled multi-stage build plan.
+    pub fn execute(&self, spec_id: &BlobId) -> Result<ImageBuildResult, ImageError> {
+        let spec = ImageBuildSpec::load(self.shared_store, spec_id)?;
+        self.execute_spec(&spec)
+    }
+
+    /// Execute an already-decoded [`ImageBuildSpec`].
+    pub fn execute_spec(&self, spec: &ImageBuildSpec) -> Result<ImageBuildResult, ImageError> {
+        self.ingest_options.validate()?;
+
+        let active_store = ActiveBuildStore {
+            step_store: self.step_store,
+            shared_store: self.shared_store,
+        };
+
+        // 1. Load build context (`RVIM`) and optional warm `BuildIndex` (`RVBI`).
+        let context_reader = ImageReader::load(&active_store, &spec.context_blob)?;
+        let warm_index = match spec.cache_index_blob {
+            Some(ref id) if !spec.no_cache => BuildIndex::load(&active_store, id)?,
+            _ => BuildIndex::new(),
+        };
+
+        // 2. Read `spec.dockerfile_path` from BuildContext, parse Dockerfile, and compile BuildPlan.
+        let df_lookup_path = format!("/{}", spec.dockerfile_path);
+        let df_ino = context_reader
+            .resolve_path_follow(&df_lookup_path, true)?
+            .ok_or_else(|| {
+                ImageError::BuildPlan(format!(
+                    "Dockerfile {:?} not found in build context {:?}",
+                    spec.dockerfile_path, spec.context_blob
+                ))
+            })?;
+        let df_bytes = context_reader.read_file(&active_store, df_ino)?;
+        let df_text = String::from_utf8(df_bytes).map_err(|e| {
+            ImageError::BuildPlan(format!(
+                "Dockerfile {:?} is not valid UTF-8: {e}",
+                spec.dockerfile_path
+            ))
+        })?;
+        let dockerfile = Dockerfile::parse(&df_text)?;
+        let plan = BuildPlan::compile(&dockerfile, &spec.to_build_options())?;
+
+        // 3. Prepare base image resolver, step runner, and output BuildIndex.
+        let mut default_resolver =
+            DefaultBaseImageResolver::new(spec).with_ingest_options(self.ingest_options.clone());
+        if let Some(client) = self.oci_client {
+            default_resolver = default_resolver.with_oci_client(client, self.pull_options.clone());
+        }
+        let resolver: &dyn BaseImageResolver = self.base_resolver.unwrap_or(&default_resolver);
+        let reject_runner = RejectRunStepRunner;
+        let runner: &dyn StepRunner = self.step_runner.unwrap_or(&reject_runner);
+
+        let mut output_build_index = BuildIndex::new().with_context(spec.context_blob);
+        let mut resolved_base_cache: HashMap<
+            (String, TargetPlatform),
+            (ResolvedBaseImage, ImageReader),
+        > = HashMap::new();
+        let mut stage_outputs: HashMap<usize, (BlobId, ImageReader)> = HashMap::new();
+        let mut verified_blob_presence: HashSet<BlobId> = HashSet::new();
+
+        let mut step_records: Vec<ExecutedStepRecord> = Vec::new();
+        let mut cache_hits = 0usize;
+        let mut cache_misses = 0usize;
+        let mut step_snapshots_written = 0usize;
+
+        // 4. Execute every reachable stage in topological order.
+        for stage in &plan.stages {
+            let (mut step_parent, mut current_image): (StepParent, Option<(BlobId, ImageReader)>) =
+                match &stage.base {
+                    StageBase::Scratch => (StepParent::Scratch, None),
+                    StageBase::Stage(dep_idx) => {
+                        let (dep_id, dep_reader) =
+                            stage_outputs.get(dep_idx).cloned().ok_or_else(|| {
+                                ImageError::BuildPlan(format!(
+                                    "stage {} depends on unexecuted stage {dep_idx}",
+                                    stage.stage_index
+                                ))
+                            })?;
+                        (StepParent::Snapshot(dep_id), Some((dep_id, dep_reader)))
+                    }
+                    StageBase::Image(img_ref) => {
+                        let (resolved, reader) = self.resolve_and_load_base(
+                            resolver,
+                            img_ref,
+                            &stage.platform,
+                            &active_store,
+                            &mut resolved_base_cache,
+                        )?;
+                        output_build_index.add_base_image(resolved.image_id);
+                        (
+                            StepParent::BaseImage {
+                                image_id: resolved.image_id,
+                                manifest_digest: resolved.manifest_digest,
+                            },
+                            Some((resolved.image_id, reader)),
+                        )
+                    }
+                };
+
+            for step in &stage.steps {
+                // Resolve source ImageReader for COPY/ADD (needed both for cache key & execution).
+                let copy_source_reader: Option<ImageReader> = match &step.kind {
+                    BuildStepKind::Copy { from, .. } => match from {
+                        CopyFrom::Context => Some(context_reader.clone()),
+                        CopyFrom::Stage(dep_idx) => {
+                            let (_, dep_reader) = stage_outputs.get(dep_idx).ok_or_else(|| {
+                                ImageError::BuildPlan(format!(
+                                    "COPY --from={dep_idx} references unexecuted stage"
+                                ))
+                            })?;
+                            Some(dep_reader.clone())
+                        }
+                        CopyFrom::ExternalImage(ext_ref) => {
+                            let (resolved, ext_reader) = self.resolve_and_load_base(
+                                resolver,
+                                ext_ref,
+                                &stage.platform,
+                                &active_store,
+                                &mut resolved_base_cache,
+                            )?;
+                            output_build_index.add_base_image(resolved.image_id);
+                            Some(ext_reader)
+                        }
+                    },
+                    BuildStepKind::Add { .. } => Some(context_reader.clone()),
+                    _ => None,
+                };
+
+                let copy_source_fs = copy_source_reader.as_ref().map(|reader| CopySourceFs {
+                    reader,
+                    store: &active_store,
+                });
+
+                // Compute deterministic StepCacheKey.
+                let cache_key =
+                    compute_step_cache_key(&step_parent, &stage.platform, step, copy_source_fs)?;
+
+                // Probe warm BuildIndex (unless `--no-cache`).
+                let cached_hit = if !spec.no_cache {
+                    probe_warm_cache(
+                        &warm_index,
+                        &cache_key,
+                        &active_store,
+                        &mut verified_blob_presence,
+                    )?
+                } else {
+                    None
+                };
+
+                if let Some((hit_id, hit_reader)) = cached_hit {
+                    cache_hits += 1;
+                    output_build_index.insert_step(cache_key, hit_id);
+                    step_records.push(ExecutedStepRecord {
+                        stage_index: stage.stage_index,
+                        step_index: step.step_index,
+                        cache_key,
+                        image_id: hit_id,
+                        snapshot_manifest: None,
+                        cache_hit: true,
+                        data_blobs_written: 0,
+                        data_bytes_written: 0,
+                    });
+                    step_parent = StepParent::Snapshot(hit_id);
+                    current_image = Some((hit_id, hit_reader));
+                    continue;
+                }
+
+                // Cache miss: execute step!
+                cache_misses += 1;
+                let exec_out = self.execute_step(
+                    &active_store,
+                    runner,
+                    step,
+                    current_image.as_ref(),
+                    copy_source_reader.as_ref(),
+                )?;
+                step_snapshots_written += 1;
+                output_build_index.insert_step(cache_key, exec_out.image_id);
+
+                step_records.push(ExecutedStepRecord {
+                    stage_index: stage.stage_index,
+                    step_index: step.step_index,
+                    cache_key,
+                    image_id: exec_out.image_id,
+                    snapshot_manifest: exec_out.snapshot_manifest,
+                    cache_hit: false,
+                    data_blobs_written: exec_out.data_blobs_written,
+                    data_bytes_written: exec_out.data_bytes_written,
+                });
+
+                step_parent = StepParent::Snapshot(exec_out.image_id);
+                current_image = Some((exec_out.image_id, exec_out.reader));
+            }
+
+            // Materialize an empty scratch `RVIM` image if a `FROM scratch` stage had 0 steps.
+            let stage_final = match current_image {
+                Some(pair) => pair,
+                None => {
+                    let committed = apply_overlay_to_image(
+                        &active_store,
+                        None,
+                        &ImageOverlay::new(),
+                        &self.ingest_options,
+                    )?;
+                    (committed.image_id, committed.reader)
+                }
+            };
+            stage_outputs.insert(stage.stage_index, stage_final);
+        }
+
+        // 5. Copy out ONLY the final target stage image + its live data blobs into `shared_store`
+        //    so dropping an isolated build family reclaims all dead intermediate steps in O(1)
+        //    while leaving the final image 100% self-contained in `shared_store`.
+        let (final_image_id, final_reader) = stage_outputs
+            .get(&plan.target_stage_index)
+            .cloned()
+            .ok_or_else(|| {
+            ImageError::BuildPlan(format!(
+                "target stage {} produced no output image",
+                plan.target_stage_index
+            ))
+        })?;
+
+        let mut copied_out_blobs = 0usize;
+        let mut copied_out_bytes = 0u64;
+        if self.step_store.is_some() {
+            for &ref_id in final_reader.refs() {
+                if self.shared_store.head(&ref_id)?.is_none() {
+                    let bytes = active_store.get_verified(&ref_id)?;
+                    self.shared_store.put(&ref_id, &bytes)?;
+                    copied_out_blobs += 1;
+                    copied_out_bytes = copied_out_bytes.saturating_add(bytes.len() as u64);
+                }
+            }
+            if self.shared_store.head(&final_image_id)?.is_none() {
+                let bytes = active_store.get_verified(&final_image_id)?;
+                self.shared_store.put(&final_image_id, &bytes)?;
+                copied_out_blobs += 1;
+                copied_out_bytes = copied_out_bytes.saturating_add(bytes.len() as u64);
+            }
+        }
+
+        // 6. Persist updated `BuildIndex` (`RVBI`) in the global shared store.
+        let build_index_id = output_build_index.store(self.shared_store)?;
+
+        Ok(ImageBuildResult {
+            final_image_id,
+            build_index_id,
+            step_records,
+            cache_hits,
+            cache_misses,
+            step_snapshots_written,
+            copied_out_blobs,
+            copied_out_bytes,
+        })
+    }
+
+    fn resolve_and_load_base(
+        &self,
+        resolver: &dyn BaseImageResolver,
+        image_ref: &str,
+        platform: &TargetPlatform,
+        active_store: &ActiveBuildStore<'_, S>,
+        cache: &mut HashMap<(String, TargetPlatform), (ResolvedBaseImage, ImageReader)>,
+    ) -> Result<(ResolvedBaseImage, ImageReader), ImageError> {
+        let key = (image_ref.to_owned(), platform.clone());
+        if let Some(hit) = cache.get(&key) {
+            return Ok(hit.clone());
+        }
+        // Resolve/pull base images directly against `shared_store` so pulled base layers are
+        // reusable globally and survive per-build family deletion.
+        let shared_dyn: &dyn BlobStore = &SizedStoreAdapter(self.shared_store);
+        let resolved = resolver.resolve_base_image(image_ref, platform, shared_dyn)?;
+        let reader = ImageReader::load(active_store, &resolved.image_id)?;
+        cache.insert(key, (resolved.clone(), reader.clone()));
+        Ok((resolved, reader))
+    }
+
+    fn execute_step(
+        &self,
+        active_store: &ActiveBuildStore<'_, S>,
+        runner: &dyn StepRunner,
+        step: &BuildStep,
+        current_image: Option<&(BlobId, ImageReader)>,
+        copy_source_reader: Option<&ImageReader>,
+    ) -> Result<SingleStepOutput, ImageError> {
+        let base_reader = current_image.map(|(_, r)| r);
+
+        match &step.kind {
+            BuildStepKind::Run {
+                command,
+                mounts,
+                network,
+                security,
+                heredocs,
+            } => {
+                // Materialize an empty scratch image lazily if `RUN` is the first step of
+                // `FROM scratch`, so `RunStepContext` always carries a valid `base_image_id` &
+                // `base_reader`.
+                let owned_scratch: Option<(BlobId, ImageReader)> = match current_image {
+                    Some(_) => None,
+                    None => {
+                        let committed = apply_overlay_to_image(
+                            active_store,
+                            None,
+                            &ImageOverlay::new(),
+                            &self.ingest_options,
+                        )?;
+                        Some((committed.image_id, committed.reader))
+                    }
+                };
+                let (run_base_id, run_base_reader) = match (current_image, owned_scratch.as_ref()) {
+                    (Some((id, r)), _) => (*id, r),
+                    (None, Some((id, r))) => (*id, r),
+                    (None, None) => unreachable!(),
+                };
+
+                let effective_env = build_run_env(run_base_reader.config(), step);
+                let effective_workdir = if !run_base_reader.config().working_dir.is_empty() {
+                    run_base_reader.config().working_dir.as_str()
+                } else {
+                    step.workdir.as_str()
+                };
+                let effective_user = if !run_base_reader.config().user.is_empty() {
+                    run_base_reader.config().user.as_str()
+                } else {
+                    step.user.as_str()
+                };
+
+                let ctx = RunStepContext {
+                    stage_index: step.stage_index,
+                    step_index: step.step_index,
+                    base_image_id: run_base_id,
+                    base_reader: run_base_reader,
+                    store: active_store,
+                    command,
+                    workdir: effective_workdir,
+                    user: effective_user,
+                    shell: &step.shell,
+                    env: &effective_env,
+                    heredocs,
+                    mounts,
+                    network: network.as_deref(),
+                    security: security.as_deref(),
+                };
+
+                match runner.run_step(&ctx)? {
+                    RunStepOutput::Overlay(overlay) => {
+                        let committed = apply_overlay_to_image(
+                            active_store,
+                            Some(run_base_reader),
+                            &overlay,
+                            &self.ingest_options,
+                        )?;
+                        Ok(SingleStepOutput {
+                            image_id: committed.image_id,
+                            reader: committed.reader,
+                            snapshot_manifest: None,
+                            data_blobs_written: committed.data_blobs_written,
+                            data_bytes_written: committed.data_bytes_written,
+                        })
+                    }
+                    RunStepOutput::CommittedImage {
+                        image_id,
+                        snapshot_manifest,
+                    } => {
+                        let reader = ImageReader::load(active_store, &image_id)?;
+                        Ok(SingleStepOutput {
+                            image_id,
+                            reader,
+                            snapshot_manifest,
+                            data_blobs_written: 0,
+                            data_bytes_written: 0,
+                        })
+                    }
+                }
+            }
+
+            BuildStepKind::Copy {
+                chown,
+                chmod,
+                parents,
+                exclude,
+                sources,
+                dest,
+                ..
+            } => self.execute_copy_or_add(
+                active_store,
+                false,
+                sources,
+                dest,
+                &step.workdir,
+                *parents,
+                exclude,
+                chown.as_deref(),
+                chmod.as_deref(),
+                None,
+                base_reader,
+                copy_source_reader,
+            ),
+
+            BuildStepKind::Add {
+                chown,
+                chmod,
+                checksum,
+                exclude,
+                sources,
+                dest,
+                ..
+            } => self.execute_copy_or_add(
+                active_store,
+                true,
+                sources,
+                dest,
+                &step.workdir,
+                false,
+                exclude,
+                chown.as_deref(),
+                chmod.as_deref(),
+                checksum.as_deref(),
+                base_reader,
+                copy_source_reader,
+            ),
+
+            // Metadata-only instructions: update `ImageConfig` (and ensure `WORKDIR` directory)
+            // via `apply_overlay_to_image` with 0 data bytes written!
+            other => {
+                let mut config = base_reader.map(|r| r.config().clone()).unwrap_or_default();
+                let mut overlay = ImageOverlay::new();
+
+                match other {
+                    BuildStepKind::Env(kvs) => {
+                        for (k, v) in kvs {
+                            set_env_var(&mut config.env, k, v);
+                        }
+                    }
+                    BuildStepKind::Workdir(wd) => {
+                        config.working_dir = wd.clone();
+                        if wd != "/" {
+                            let dir_exists = base_reader
+                                .and_then(|r| r.resolve_path_follow(wd, true).ok().flatten())
+                                .and_then(|ino| base_reader.and_then(|r| r.getattr(ino).ok()))
+                                .is_some_and(|inode| inode.kind.is_dir());
+                            if !dir_exists {
+                                overlay.mkdir(wd, OverlayNodeMeta::default_dir())?;
+                            }
+                        }
+                    }
+                    BuildStepKind::User(u) => {
+                        config.user = u.clone();
+                    }
+                    BuildStepKind::Entrypoint(cmd) => {
+                        config.entrypoint = command_form_to_argv(cmd, &step.shell);
+                        // Matching OCI/Docker spec: setting ENTRYPOINT clears inherited CMD.
+                        config.cmd.clear();
+                    }
+                    BuildStepKind::Cmd(cmd) => {
+                        config.cmd = command_form_to_argv(cmd, &step.shell);
+                    }
+                    BuildStepKind::Arg(_)
+                    | BuildStepKind::Expose(_)
+                    | BuildStepKind::Label(_)
+                    | BuildStepKind::Volume(_)
+                    | BuildStepKind::Stopsignal(_)
+                    | BuildStepKind::Shell(_)
+                    | BuildStepKind::Healthcheck(_)
+                    | BuildStepKind::Onbuild(_)
+                    | BuildStepKind::Maintainer(_) => {}
+                    BuildStepKind::Run { .. }
+                    | BuildStepKind::Copy { .. }
+                    | BuildStepKind::Add { .. } => unreachable!(),
+                }
+
+                overlay.set_config(config);
+                let committed = apply_overlay_to_image(
+                    active_store,
+                    base_reader,
+                    &overlay,
+                    &self.ingest_options,
+                )?;
+                Ok(SingleStepOutput {
+                    image_id: committed.image_id,
+                    reader: committed.reader,
+                    snapshot_manifest: None,
+                    data_blobs_written: committed.data_blobs_written,
+                    data_bytes_written: committed.data_bytes_written,
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_copy_or_add(
+        &self,
+        active_store: &ActiveBuildStore<'_, S>,
+        is_add: bool,
+        sources: &[CopySource],
+        dest: &str,
+        workdir: &str,
+        parents: bool,
+        excludes: &[String],
+        chown: Option<&str>,
+        chmod: Option<&str>,
+        checksum: Option<&str>,
+        base_reader: Option<&ImageReader>,
+        source_reader: Option<&ImageReader>,
+    ) -> Result<SingleStepOutput, ImageError> {
+        let abs_dest_candidate = crate::build::resolve_workdir(workdir, dest);
+        let target_exists_as_dir = base_reader
+            .and_then(|r| {
+                r.resolve_path_follow(&abs_dest_candidate, true)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|ino| base_reader.and_then(|r| r.getattr(ino).ok()))
+            .is_some_and(|inode| inode.kind.is_dir());
+
+        let copy_plan = resolve_copy_or_add_plan(
+            is_add,
+            sources,
+            dest,
+            workdir,
+            parents,
+            excludes,
+            checksum,
+            source_reader,
+            target_exists_as_dir,
+        )?;
+
+        let chown_override = match chown {
+            Some(spec) => Some(parse_chown_spec(spec, base_reader, active_store)?),
+            None => None,
+        };
+        let chmod_override = match chmod {
+            Some(spec) => Some(parse_chmod_spec(spec)?),
+            None => None,
+        };
+
+        let mut overlay = ImageOverlay::new();
+
+        // Ensure directory destination exists even when copying an empty directory.
+        if copy_plan.dest_is_dir && copy_plan.abs_dest != "/" && !target_exists_as_dir {
+            let mut dir_meta = OverlayNodeMeta::default_dir();
+            if let Some((u, g)) = chown_override {
+                if let Some(uid) = u {
+                    dir_meta.uid = uid;
+                }
+                if let Some(gid) = g {
+                    dir_meta.gid = gid;
+                }
+            }
+            overlay.mkdir(&copy_plan.abs_dest, dir_meta)?;
+        }
+
+        for (dest_path, entry) in copy_plan.entries {
+            match entry {
+                ResolvedCopyEntry::RemoteUrl { url, .. } => {
+                    return Err(ImageError::BuildPlan(format!(
+                        "remote URL ADD source {url:?} is not supported by offline ImageBuildExecutor"
+                    )));
+                }
+                ResolvedCopyEntry::Heredoc(bytes) => {
+                    let mut meta = OverlayNodeMeta::default_file();
+                    apply_copy_overrides(&mut meta, chown_override, chmod_override);
+                    overlay.write_file_with_meta(&dest_path, meta, bytes)?;
+                }
+                ResolvedCopyEntry::Inode(src_ino) => {
+                    let src_reader = source_reader.expect("Inode entry requires source_reader");
+                    let src_inode = src_reader.getattr(src_ino)?;
+                    let mut meta = OverlayNodeMeta::from_inode(src_inode);
+                    apply_copy_overrides(&mut meta, chown_override, chmod_override);
+
+                    match src_inode.kind {
+                        InodeKind::Directory => {
+                            overlay.mkdir(&dest_path, meta)?;
+                        }
+                        InodeKind::Regular => {
+                            // Zero-copy extent reuse: share existing `BlobId` extents verbatim!
+                            let extents = src_reader.file_extents(src_ino)?;
+                            overlay.put_file_extents(&dest_path, meta, src_inode.size, extents)?;
+                        }
+                        InodeKind::Symlink => {
+                            let target = src_reader.readlink(src_ino)?.to_vec();
+                            overlay.symlink_with_meta(&dest_path, meta, target)?;
+                        }
+                        InodeKind::CharDevice => {
+                            overlay.mknod_char(
+                                &dest_path,
+                                meta,
+                                src_inode.rdev_major,
+                                src_inode.rdev_minor,
+                            )?;
+                        }
+                        InodeKind::BlockDevice => {
+                            overlay.mknod_block(
+                                &dest_path,
+                                meta,
+                                src_inode.rdev_major,
+                                src_inode.rdev_minor,
+                            )?;
+                        }
+                        InodeKind::Fifo => {
+                            overlay.mknod_fifo(&dest_path, meta)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let committed =
+            apply_overlay_to_image(active_store, base_reader, &overlay, &self.ingest_options)?;
+        Ok(SingleStepOutput {
+            image_id: committed.image_id,
+            reader: committed.reader,
+            snapshot_manifest: None,
+            data_blobs_written: committed.data_blobs_written,
+            data_bytes_written: committed.data_bytes_written,
+        })
+    }
+}
+
+struct SingleStepOutput {
+    image_id: BlobId,
+    reader: ImageReader,
+    snapshot_manifest: Option<BlobId>,
+    data_blobs_written: usize,
+    data_bytes_written: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Store Routing & Cache Probing Helpers
+// ---------------------------------------------------------------------------
+
+/// Internal overlay routing writes to `step_store` (when present) and reads from `step_store`
+/// falling back to `shared_store`.
+struct ActiveBuildStore<'a, S: BlobStore + ?Sized> {
+    step_store: Option<&'a dyn BlobStore>,
+    shared_store: &'a S,
+}
+
+impl<S: BlobStore + ?Sized> BlobStore for ActiveBuildStore<'_, S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        match self.step_store {
+            Some(step) => step.put(id, data),
+            None => self.shared_store.put(id, data),
+        }
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        if let Some(step) = self.step_store {
+            match step.get(id) {
+                Ok(bytes) => return Ok(bytes),
+                Err(BlobError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.shared_store.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        if let Some(step) = self.step_store {
+            match step.get_range(id, offset, len) {
+                Ok(bytes) => return Ok(bytes),
+                Err(BlobError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.shared_store.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        if let Some(step) = self.step_store
+            && let Some(meta) = step.head(id)?
+        {
+            return Ok(Some(meta));
+        }
+        self.shared_store.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        match self.step_store {
+            Some(step) => step.delete(id, expected_version),
+            None => self.shared_store.delete(id, expected_version),
+        }
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        let Some(step) = self.step_store else {
+            return self.shared_store.list(class);
+        };
+        let mut merged: BTreeMap<BlobId, BlobMeta> = BTreeMap::new();
+        for (id, meta) in self.shared_store.list(class)? {
+            merged.insert(id, meta);
+        }
+        for (id, meta) in step.list(class)? {
+            merged.insert(id, meta);
+        }
+        Ok(merged.into_iter().collect())
+    }
+}
+
+/// Sized adapter allowing any `&S` (`S: BlobStore + ?Sized`) to coerce to `&dyn BlobStore`.
+struct SizedStoreAdapter<'a, S: BlobStore + ?Sized>(&'a S);
+
+impl<S: BlobStore + ?Sized> BlobStore for SizedStoreAdapter<'_, S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.0.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.0.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.0.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.0.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.0.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.0.list(class)
+    }
+}
+
+fn probe_warm_cache<S: BlobStore + ?Sized>(
+    warm_index: &BuildIndex,
+    cache_key: &StepCacheKey,
+    store: &S,
+    verified_presence: &mut HashSet<BlobId>,
+) -> Result<Option<(BlobId, ImageReader)>, ImageError> {
+    let Some(cached_id) = warm_index.lookup(cache_key) else {
+        return Ok(None);
+    };
+    if store.head(&cached_id)?.is_none() {
+        return Ok(None);
+    }
+    let Ok(reader) = ImageReader::load(store, &cached_id) else {
+        return Ok(None);
+    };
+    for &ref_id in reader.refs() {
+        if verified_presence.contains(&ref_id) {
+            continue;
+        }
+        if store.head(&ref_id)?.is_none() {
+            return Ok(None);
+        }
+        verified_presence.insert(ref_id);
+    }
+    Ok(Some((cached_id, reader)))
+}
+
+// ---------------------------------------------------------------------------
+// Config / ENV / Command / Chown / Chmod Helpers
+// ---------------------------------------------------------------------------
+
+fn set_env_var(env: &mut Vec<String>, key: &str, value: &str) {
+    let prefix = format!("{key}=");
+    let entry = format!("{key}={value}");
+    if let Some(slot) = env.iter_mut().find(|e| e.starts_with(&prefix)) {
+        *slot = entry;
+    } else {
+        env.push(entry);
+    }
+}
+
+fn build_run_env(base_config: &ImageConfig, step: &BuildStep) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for item in &base_config.env {
+        if let Some((k, v)) = item.split_once('=') {
+            map.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    for (k, v) in &step.args {
+        map.insert(k.clone(), v.clone());
+    }
+    // ENV strictly shadows ARG and base image ENV.
+    for (k, v) in &step.env {
+        map.insert(k.clone(), v.clone());
+    }
+    map
+}
+
+fn command_form_to_argv(cmd: &CommandForm, shell: &[String]) -> Vec<String> {
+    match cmd {
+        CommandForm::Exec(args) => args.clone(),
+        CommandForm::Shell(script) => {
+            let mut argv = if shell.is_empty() {
+                vec!["/bin/sh".to_owned(), "-c".to_owned()]
+            } else {
+                shell.to_vec()
+            };
+            argv.push(script.clone());
+            argv
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum ChmodMode {
+    Absolute(u32),
+    AddBits(u32),
+    RemoveBits(u32),
+}
+
+fn parse_chmod_spec(spec: &str) -> Result<ChmodMode, ImageError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(ImageError::BuildPlan("empty --chmod specification".into()));
+    }
+    if trimmed.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        let mode = u32::from_str_radix(trimmed, 8)
+            .map_err(|_| ImageError::BuildPlan(format!("invalid octal --chmod value {spec:?}")))?;
+        if mode & !MODE_PERM_MASK != 0 {
+            return Err(ImageError::BuildPlan(format!(
+                "--chmod mode {spec:?} exceeds POSIX permission bits 0o7777"
+            )));
+        }
+        return Ok(ChmodMode::Absolute(mode));
+    }
+
+    // Support common simple symbolic modes like `+x`, `a+rx`, `u+x`, `go-w`.
+    if let Some((who, perms)) = trimmed.split_once('+') {
+        let bits = parse_symbolic_bits(who, perms, spec)?;
+        return Ok(ChmodMode::AddBits(bits));
+    }
+    if let Some((who, perms)) = trimmed.split_once('-') {
+        let bits = parse_symbolic_bits(who, perms, spec)?;
+        return Ok(ChmodMode::RemoveBits(bits));
+    }
+
+    Err(ImageError::BuildPlan(format!(
+        "unsupported --chmod specification {spec:?}"
+    )))
+}
+
+fn parse_symbolic_bits(who: &str, perms: &str, full: &str) -> Result<u32, ImageError> {
+    let mut who_mask = 0u32;
+    if who.is_empty() {
+        who_mask = 0o777;
+    } else {
+        for c in who.chars() {
+            match c {
+                'u' => who_mask |= 0o700,
+                'g' => who_mask |= 0o070,
+                'o' => who_mask |= 0o007,
+                'a' => who_mask |= 0o777,
+                _ => {
+                    return Err(ImageError::BuildPlan(format!(
+                        "invalid symbolic --chmod target {c:?} in {full:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut perm_mask = 0u32;
+    if perms.is_empty() {
+        return Err(ImageError::BuildPlan(format!(
+            "empty symbolic --chmod permissions in {full:?}"
+        )));
+    }
+    for c in perms.chars() {
+        match c {
+            'r' => perm_mask |= 0o444,
+            'w' => perm_mask |= 0o222,
+            'x' => perm_mask |= 0o111,
+            _ => {
+                return Err(ImageError::BuildPlan(format!(
+                    "unsupported symbolic --chmod permission {c:?} in {full:?}"
+                )));
+            }
+        }
+    }
+    Ok(who_mask & perm_mask)
+}
+
+fn parse_chown_spec<S: BlobStore + ?Sized>(
+    spec: &str,
+    base_reader: Option<&ImageReader>,
+    store: &S,
+) -> Result<(Option<u32>, Option<u32>), ImageError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(ImageError::BuildPlan("empty --chown specification".into()));
+    }
+    let (user_part, group_part) = match trimmed.split_once(':') {
+        Some((u, g)) => (u.trim(), Some(g.trim())),
+        None => (trimmed, None),
+    };
+
+    let uid = if user_part.is_empty() {
+        None
+    } else {
+        Some(resolve_uid(user_part, base_reader, store)?)
+    };
+
+    let gid = match group_part {
+        Some(g) if !g.is_empty() => Some(resolve_gid(g, base_reader, store)?),
+        Some(_) => None,
+        // Docker convention: `--chown=<uid>` without `:gid` sets gid = primary gid / uid.
+        None => uid,
+    };
+
+    Ok((uid, gid))
+}
+
+fn resolve_uid<S: BlobStore + ?Sized>(
+    token: &str,
+    base_reader: Option<&ImageReader>,
+    store: &S,
+) -> Result<u32, ImageError> {
+    if let Ok(id) = token.parse::<u32>() {
+        return Ok(id);
+    }
+    if token == "root" {
+        return Ok(0);
+    }
+    if let Some(reader) = base_reader
+        && let Ok(Some(ino)) = reader.resolve_path_follow("/etc/passwd", true)
+        && let Ok(bytes) = reader.read_file(store, ino)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        for line in text.lines() {
+            let mut fields = line.split(':');
+            if fields.next() == Some(token)
+                && let Some(uid_str) = fields.nth(1)
+                && let Ok(uid) = uid_str.parse::<u32>()
+            {
+                return Ok(uid);
+            }
+        }
+    }
+    Err(ImageError::BuildPlan(format!(
+        "cannot resolve --chown user {token:?}"
+    )))
+}
+
+fn resolve_gid<S: BlobStore + ?Sized>(
+    token: &str,
+    base_reader: Option<&ImageReader>,
+    store: &S,
+) -> Result<u32, ImageError> {
+    if let Ok(id) = token.parse::<u32>() {
+        return Ok(id);
+    }
+    if token == "root" {
+        return Ok(0);
+    }
+    if let Some(reader) = base_reader
+        && let Ok(Some(ino)) = reader.resolve_path_follow("/etc/group", true)
+        && let Ok(bytes) = reader.read_file(store, ino)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        for line in text.lines() {
+            let mut fields = line.split(':');
+            if fields.next() == Some(token)
+                && let Some(gid_str) = fields.nth(1)
+                && let Ok(gid) = gid_str.parse::<u32>()
+            {
+                return Ok(gid);
+            }
+        }
+    }
+    Err(ImageError::BuildPlan(format!(
+        "cannot resolve --chown group {token:?}"
+    )))
+}
+
+fn apply_copy_overrides(
+    meta: &mut OverlayNodeMeta,
+    chown: Option<(Option<u32>, Option<u32>)>,
+    chmod: Option<ChmodMode>,
+) {
+    if let Some((uid, gid)) = chown {
+        if let Some(u) = uid {
+            meta.uid = u;
+        }
+        if let Some(g) = gid {
+            meta.gid = g;
+        }
+    }
+    if let Some(cm) = chmod {
+        meta.mode = match cm {
+            ChmodMode::Absolute(m) => m & MODE_PERM_MASK,
+            ChmodMode::AddBits(bits) => (meta.mode | bits) & MODE_PERM_MASK,
+            ChmodMode::RemoveBits(bits) => (meta.mode & !bits) & MODE_PERM_MASK,
+        };
+    }
+}

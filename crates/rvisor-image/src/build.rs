@@ -739,7 +739,7 @@ fn resolve_copy_from(
     Ok(CopyFrom::ExternalImage(trimmed.to_owned()))
 }
 
-fn resolve_workdir(current: &str, path: &str) -> String {
+pub(crate) fn resolve_workdir(current: &str, path: &str) -> String {
     let combined = if path.starts_with('/') {
         path.to_owned()
     } else if current == "/" {
@@ -1021,7 +1021,7 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
 }
 
 #[derive(Clone, Debug)]
-enum ResolvedCopyEntry {
+pub(crate) enum ResolvedCopyEntry {
     Inode(ImageInodeId),
     Heredoc(Vec<u8>),
     RemoteUrl {
@@ -1030,9 +1030,15 @@ enum ResolvedCopyEntry {
     },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedCopyPlan {
+    pub abs_dest: String,
+    pub dest_is_dir: bool,
+    pub entries: BTreeMap<String, ResolvedCopyEntry>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
-    h: &mut Sha256,
+pub(crate) fn resolve_copy_or_add_plan(
     is_add: bool,
     sources: &[CopySource],
     dest: &str,
@@ -1040,17 +1046,17 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
     parents: bool,
     excludes: &[String],
     checksum: Option<&str>,
-    copy_source: Option<CopySourceFs<'_, S>>,
-) -> Result<(), ImageError> {
-    let dest_is_dir = dest.ends_with('/') || dest == "." || dest == ".." || sources.len() > 1;
+    source_reader: Option<&ImageReader>,
+    target_exists_as_dir: bool,
+) -> Result<ResolvedCopyPlan, ImageError> {
+    let dest_is_dir = dest.ends_with('/')
+        || dest == "."
+        || dest == ".."
+        || sources.len() > 1
+        || target_exists_as_dir;
     let abs_dest = resolve_workdir(workdir, dest);
 
-    // Always bind the resolved destination path and directory-target flag so empty matches
-    // (e.g. `COPY empty_dir/ /a/` vs `/b/`) never collide on the same StepCacheKey.
-    hash_str(h, &abs_dest);
-    h.update([u8::from(dest_is_dir)]);
-
-    let mut resolved_map: BTreeMap<String, ResolvedCopyEntry> = BTreeMap::new();
+    let mut entries: BTreeMap<String, ResolvedCopyEntry> = BTreeMap::new();
 
     for src in sources {
         match src {
@@ -1060,7 +1066,7 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 } else {
                     abs_dest.clone()
                 };
-                resolved_map.insert(
+                entries.insert(
                     target,
                     ResolvedCopyEntry::Heredoc(doc.content.as_bytes().to_vec()),
                 );
@@ -1084,7 +1090,7 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                     } else {
                         abs_dest.clone()
                     };
-                    resolved_map.insert(
+                    entries.insert(
                         target,
                         ResolvedCopyEntry::RemoteUrl {
                             url: raw_src.clone(),
@@ -1094,27 +1100,63 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                     continue;
                 }
 
-                let src_fs = copy_source.as_ref().ok_or_else(|| {
+                let reader = source_reader.ok_or_else(|| {
                     ImageError::BuildPlan(format!(
                         "COPY/ADD source {raw_src:?} requires a source ImageReader"
                     ))
                 })?;
 
                 collect_matched_inodes(
-                    src_fs.reader,
+                    reader,
                     raw_src,
                     &abs_dest,
                     dest_is_dir,
                     parents,
                     excludes,
-                    &mut resolved_map,
+                    &mut entries,
                 )?;
             }
         }
     }
 
-    hash_u32(h, resolved_map.len() as u32);
-    for (dest_path, entry) in &resolved_map {
+    Ok(ResolvedCopyPlan {
+        abs_dest,
+        dest_is_dir,
+        entries,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
+    h: &mut Sha256,
+    is_add: bool,
+    sources: &[CopySource],
+    dest: &str,
+    workdir: &str,
+    parents: bool,
+    excludes: &[String],
+    checksum: Option<&str>,
+    copy_source: Option<CopySourceFs<'_, S>>,
+) -> Result<(), ImageError> {
+    let plan = resolve_copy_or_add_plan(
+        is_add,
+        sources,
+        dest,
+        workdir,
+        parents,
+        excludes,
+        checksum,
+        copy_source.as_ref().map(|fs| fs.reader),
+        false,
+    )?;
+
+    // Always bind the resolved destination path and directory-target flag so empty matches
+    // (e.g. `COPY empty_dir/ /a/` vs `/b/`) never collide on the same StepCacheKey.
+    hash_str(h, &plan.abs_dest);
+    h.update([u8::from(plan.dest_is_dir)]);
+
+    hash_u32(h, plan.entries.len() as u32);
+    for (dest_path, entry) in &plan.entries {
         hash_str(h, dest_path);
         match entry {
             ResolvedCopyEntry::Heredoc(bytes) => {
