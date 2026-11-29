@@ -533,6 +533,7 @@ impl ControlPlane {
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
+            tenant_id: 0,
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),

@@ -8,7 +8,6 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +21,6 @@ use rvisor_worker_switch::{
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
-const SWITCH_IDLE_SLEEP: Duration = Duration::from_micros(100);
 
 /// `--net*` flags of the worker personality.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,7 +60,6 @@ pub struct WorkerNet {
     free_blocks: Mutex<Vec<EgressBlock>>,
     pool_configured: bool,
     attached: Mutex<HashMap<JobId, Attached>>,
-    stop: Arc<AtomicBool>,
 }
 
 impl WorkerNet {
@@ -94,11 +91,10 @@ impl WorkerNet {
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
         let switch = Arc::new(switch);
-        let stop = Arc::new(AtomicBool::new(false));
-        let (sw, st) = (Arc::clone(&switch), Arc::clone(&stop));
+        let sw = Arc::clone(&switch);
         thread::Builder::new()
             .name("worker-switch".into())
-            .spawn(move || sw.run_until(&st, SWITCH_IDLE_SLEEP))?;
+            .spawn(move || sw.run())?;
         let free_blocks = cfg
             .egress_blocks
             .iter()
@@ -117,7 +113,6 @@ impl WorkerNet {
             free_blocks: Mutex::new(free_blocks),
             pool_configured: !cfg.egress_blocks.is_empty(),
             attached: Mutex::new(HashMap::new()),
-            stop,
         })
     }
 
@@ -204,7 +199,7 @@ impl WorkerNet {
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        self.switch.stop();
     }
 
     fn take_block(&self) -> Result<Option<EgressBlock>, String> {
@@ -296,7 +291,7 @@ mod tests {
 
     fn temp_dir(label: &str) -> TempDir {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "rvisor-worker-net-{label}-{}-{n}",
             std::process::id()

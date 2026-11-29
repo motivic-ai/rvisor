@@ -920,9 +920,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         return;
     }
     if let Some(net) = job_net(&shared, &spec) {
-        let lease = spec
-            .lease_fence_deadline
-            .unwrap_or_else(|| Instant::now() + Duration::from_millis(effective_lease_ms));
+        let lease = Instant::now() + Duration::from_millis(effective_lease_ms);
         let nic_socket = net::nic_socket_path(&spec.socket_path);
         stage_trace::emit("nic_attach", spec.item.job_id);
         if let Err(msg) = net.attach(
