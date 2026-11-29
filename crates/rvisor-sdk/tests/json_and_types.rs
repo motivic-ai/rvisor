@@ -1,0 +1,288 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use rvisor_sdk::{
+    ClientConfig, CreateMode, CreateSandboxRequest, ENV_API_KEY, ENV_API_URL, ENV_GATEWAY_URL,
+    ENV_PLATFORM_GATEWAY_URL, Error, ExecRequest, ExitReason, JobId, JobTier, JsonNumber,
+    JsonObject, JsonValue, PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, format_job_id,
+    generate_request_id, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id,
+    parse_job_tier, parse_json, parse_preemption_outcome, parse_request_id, resolve_api_key_with,
+    resolve_api_url_with,
+};
+
+#[test]
+fn json_roundtrip_unicode_surrogates_and_control_chars() {
+    let original = "hello \"world\" \\ \n\r\t\u{08}\u{0C}\u{00}\u{1F} café 🚀 日本語";
+    let mut obj = JsonObject::new();
+    obj.insert("text".into(), JsonValue::String(original.to_owned()));
+    obj.insert(
+        "u64_max".into(),
+        JsonValue::Number(JsonNumber::Uint(u64::MAX)),
+    );
+    obj.insert(
+        "i64_min".into(),
+        JsonValue::Number(JsonNumber::Int(i64::MIN)),
+    );
+    obj.insert("neg".into(), JsonValue::from(-42i32));
+    obj.insert("flag".into(), JsonValue::Bool(true));
+    obj.insert("none".into(), JsonValue::Null);
+    obj.insert(
+        "arr".into(),
+        JsonValue::Array(vec![JsonValue::from(1u32), JsonValue::from("two")]),
+    );
+    let val = JsonValue::Object(obj);
+
+    let compact = val.to_json_string();
+    assert!(!compact.contains('\u{00}'));
+    assert!(!compact.contains('\u{1F}'));
+    assert_eq!(parse_json(&compact).unwrap(), val);
+
+    let pretty = val.to_json_pretty();
+    assert_eq!(parse_json(&pretty).unwrap(), val);
+
+    // Explicit UTF-16 surrogate pair escape for U+1F680 (🚀) and escaped solidus.
+    let parsed = parse_json(r#"{"emoji":"\uD83D\uDE80","slash":"a\/b"}"#).unwrap();
+    assert_eq!(parsed.get("emoji").and_then(JsonValue::as_str), Some("🚀"));
+    assert_eq!(parsed.get("slash").and_then(JsonValue::as_str), Some("a/b"));
+}
+
+#[test]
+fn json_rejects_malformed_inputs() {
+    let bad_cases = [
+        "",
+        "   ",
+        "{",
+        "[1, 2,]",
+        r#"{"a": 1} trailing"#,
+        "01",
+        "-01",
+        "1.",
+        "1e",
+        r#""unterminated"#,
+        "\"raw\nnewline\"",
+        "\"raw\x00nul\"",
+        r#""\uD83D""#,       // lone high surrogate
+        r#""\uD83Dabc""#,    // high surrogate without low surrogate
+        r#""\uDC00""#,       // lone low surrogate
+        r#""\uD83D\u0041""#, // high surrogate + non-low surrogate
+        r#""\x41""#,         // invalid escape
+        r#""\u123""#,        // truncated \u
+    ];
+    for case in bad_cases {
+        let err = match parse_json(case) {
+            Err(e) => e,
+            Ok(v) => panic!("expected JSON parse error for `{case:?}`, got {v:?}"),
+        };
+        assert!(
+            matches!(err, Error::Protocol(_)),
+            "expected Protocol error for `{case:?}`, got {err:?}"
+        );
+    }
+
+    // Excessive nesting depth rejected instead of overflowing the stack.
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    assert!(matches!(parse_json(&deep), Err(Error::Protocol(_))));
+}
+
+#[test]
+fn env_resolution_follows_canonical_precedence() {
+    let map = BTreeMap::from([
+        (
+            ENV_PLATFORM_GATEWAY_URL,
+            "http://platform.example:8080".to_owned(),
+        ),
+        (ENV_GATEWAY_URL, "http://gateway.example:8080".to_owned()),
+        (ENV_API_URL, "http://api.example:8080".to_owned()),
+        (ENV_API_KEY, "  secret-token  ".to_owned()),
+    ]);
+    assert_eq!(
+        resolve_api_url_with(|k| map.get(k).cloned()).as_deref(),
+        Some("http://api.example:8080")
+    );
+    assert_eq!(
+        resolve_api_key_with(|k| map.get(k).cloned()).as_deref(),
+        Some("secret-token")
+    );
+
+    let fallback1 = BTreeMap::from([
+        (ENV_API_URL, "   ".to_owned()),
+        (ENV_GATEWAY_URL, "http://gateway.example:8080".to_owned()),
+        (
+            ENV_PLATFORM_GATEWAY_URL,
+            "http://platform.example:8080".to_owned(),
+        ),
+    ]);
+    assert_eq!(
+        resolve_api_url_with(|k| fallback1.get(k).cloned()).as_deref(),
+        Some("http://gateway.example:8080")
+    );
+
+    let fallback2 = BTreeMap::from([(
+        ENV_PLATFORM_GATEWAY_URL,
+        "http://platform.example:8080".to_owned(),
+    )]);
+    assert_eq!(
+        resolve_api_url_with(|k| fallback2.get(k).cloned()).as_deref(),
+        Some("http://platform.example:8080")
+    );
+
+    let empty = BTreeMap::<&str, String>::new();
+    assert!(resolve_api_url_with(|k| empty.get(k).cloned()).is_none());
+    assert!(resolve_api_key_with(|k| empty.get(k).cloned()).is_none());
+
+    let cfg = ClientConfig::from_env_with(
+        |k| fallback2.get(k).cloned(),
+        Some("http://override.local:9000"),
+        Some("override-key"),
+    )
+    .unwrap();
+    assert_eq!(cfg.base_url, "http://override.local:9000");
+    assert_eq!(cfg.api_key.as_deref(), Some("override-key"));
+
+    let missing = ClientConfig::from_env_with(|_| None, None, None);
+    assert!(matches!(missing, Err(Error::InvalidConfig(_))));
+}
+
+#[test]
+fn ids_hex_and_enums_roundtrip() {
+    let id = JobId::new(3, 42);
+    assert_eq!(format_job_id(id), "3:42");
+    assert_eq!(parse_job_id("3:42").unwrap(), id);
+    assert!(parse_job_id("invalid").is_err());
+    assert!(parse_job_id("abc:1").is_err());
+
+    let req_id = generate_request_id();
+    let req_id2 = generate_request_id();
+    assert_ne!(req_id, req_id2);
+    let hex16 = encode_hex(&req_id);
+    assert_eq!(hex16.len(), 32);
+    assert_eq!(parse_request_id(&hex16).unwrap(), req_id);
+    assert!(parse_request_id("0102").is_err());
+
+    let digest_hex = "a".repeat(64);
+    let digest = parse_digest(&digest_hex).unwrap();
+    assert_eq!(digest, [0xaa; 32]);
+    assert_eq!(decode_hex::<2>("AbCd", "test").unwrap(), [0xab, 0xcd]);
+
+    assert_eq!(parse_create_mode("create").unwrap(), CreateMode::Create);
+    assert_eq!(parse_create_mode("RESUME").unwrap(), CreateMode::Resume);
+    assert!(parse_create_mode("other").is_err());
+
+    assert_eq!(parse_job_tier("general").unwrap(), JobTier::General);
+    assert_eq!(parse_job_tier("spot").unwrap(), JobTier::Spot);
+    assert!(parse_job_tier("gold").is_err());
+
+    assert_eq!(
+        parse_preemption_outcome("move").unwrap(),
+        PreemptionOutcome::Move
+    );
+    assert_eq!(
+        parse_preemption_outcome("stop").unwrap(),
+        PreemptionOutcome::Stop
+    );
+    assert_eq!(
+        parse_preemption_outcome("terminate").unwrap(),
+        PreemptionOutcome::Terminate
+    );
+    assert!(parse_preemption_outcome("drop").is_err());
+
+    assert_eq!(parse_exit_reason("exited").unwrap(), ExitReason::Exited);
+    assert_eq!(parse_exit_reason("signaled").unwrap(), ExitReason::Signaled);
+    assert_eq!(parse_exit_reason("moved").unwrap(), ExitReason::Moved);
+    assert_eq!(parse_exit_reason("killed").unwrap(), ExitReason::Killed);
+    assert_eq!(parse_exit_reason("failed").unwrap(), ExitReason::Failed);
+    assert!(parse_exit_reason("unknown").is_err());
+
+    assert_eq!(SnapshotMode::parse("stop").unwrap(), SnapshotMode::Stop);
+    assert_eq!(SnapshotMode::parse("fork").unwrap(), SnapshotMode::Fork);
+    assert_eq!(
+        SnapshotMode::parse("template").unwrap(),
+        SnapshotMode::Template
+    );
+    assert_eq!(SnapshotMode::parse("pass").unwrap(), SnapshotMode::Pass);
+    assert!(SnapshotMode::parse("bad").is_err());
+}
+
+#[test]
+fn request_validation_and_config_errors() {
+    let bad_urls = [
+        "",
+        "https://127.0.0.1:8080",
+        "ftp://127.0.0.1:8080",
+        "http://",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:notaport",
+        "http://user:pass@127.0.0.1:8080",
+        "http://127.0.0.1:8080\r\nX-Injected: 1",
+        "http://127.0.0.1:8080/api?foo=bar",
+    ];
+    for url in bad_urls {
+        let err = rvisor_sdk::Client::connect(url)
+            .err()
+            .unwrap_or_else(|| panic!("expected invalid config for `{url}`"));
+        assert!(matches!(err, Error::InvalidConfig(_)), "got {err:?}");
+    }
+
+    let bad_key = rvisor_sdk::Client::new(
+        ClientConfig::new("http://127.0.0.1:8080").with_api_key("tok\r\nEvil: 1"),
+    );
+    assert!(matches!(bad_key, Err(Error::InvalidConfig(_))));
+
+    let empty_exec = ExecRequest::new(Vec::<String>::new());
+    assert!(matches!(
+        empty_exec.to_json_value(),
+        Err(Error::InvalidInput(_))
+    ));
+
+    let resume_without_id = CreateSandboxRequest::new().with_mode(CreateMode::Resume);
+    let client = rvisor_sdk::Client::connect("http://127.0.0.1:1").unwrap();
+    assert!(matches!(
+        client.create_sandbox(&resume_without_id),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // IPv6 loopback and default port 80 URLs parse cleanly.
+    assert_eq!(
+        rvisor_sdk::Client::connect("http://[::1]:8080/api/")
+            .unwrap()
+            .base_url(),
+        "http://[::1]:8080/api"
+    );
+    assert_eq!(
+        rvisor_sdk::Client::connect("http://127.0.0.1")
+            .unwrap()
+            .base_url(),
+        "http://127.0.0.1"
+    );
+}
+
+#[test]
+fn hostile_json_unicode_escapes_error_without_panicking() {
+    // Multibyte UTF-8 right inside \uXXXX must not panic on char-boundary slicing.
+    assert!(matches!(parse_json("\"\\u000é\""), Err(Error::Protocol(_))));
+    assert!(matches!(parse_json("\"\\ué\""), Err(Error::Protocol(_))));
+    // RFC 8259 4HEXDIG forbids leading `+` or `-`.
+    assert!(matches!(parse_json("\"\\u+041\""), Err(Error::Protocol(_))));
+    assert!(matches!(parse_json("\"\\u-041\""), Err(Error::Protocol(_))));
+}
+
+#[test]
+fn parses_pr9_active_jobs_and_legacy_sandbox_id_aliases() {
+    use rvisor_sdk::{SandboxInfo, WorkerInfo};
+
+    let sb_json = parse_json(r#"{"sandbox_id":"1:99","state":"running"}"#).unwrap();
+    let sb = SandboxInfo::from_json_value(&sb_json).unwrap();
+    assert_eq!(sb.job_id, JobId::new(1, 99));
+
+    let sb_kv = SandboxInfo::from_kv_text("sandbox_id=2:12\nstate=running\n").unwrap();
+    assert_eq!(sb_kv.job_id, JobId::new(2, 12));
+
+    let w_json = parse_json(r#"{"worker_id":5,"state":"ready","active_jobs":7}"#).unwrap();
+    let w = WorkerInfo::from_json_value(&w_json).unwrap();
+    assert_eq!(w.active_sandboxes, Some(7));
+
+    let w_legacy = parse_json(r#"{"worker_id":6,"state":"ready","active_sandboxes":3}"#).unwrap();
+    let w2 = WorkerInfo::from_json_value(&w_legacy).unwrap();
+    assert_eq!(w2.active_sandboxes, Some(3));
+}
