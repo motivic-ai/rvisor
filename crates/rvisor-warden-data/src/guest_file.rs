@@ -12,12 +12,16 @@
 //! connection (edge-triggered) and notifies that queue, which serves `poll`, `select` and
 //! `epoll` as well.
 //!
+//! With a non-zero `read_spin`, a blocking `read` first retries the socket for that long before
+//! it parks, trading CPU for the host thread wakeups a park costs. Zero parks at once, as a pipe
+//! does. The 3-column bench runs both; `BENCHMARKS.md` says what that decided.
+//!
 //! Limits:
 //! - The connection is made by the first `read`, `write` or `poll` of a description, not by
 //!   `open(2)`, because `FileOps` has no open hook for a custom kind. A dead server shows up
 //!   there (`ENOENT`, `ECONNREFUSED`, or `EAGAIN` when its accept backlog is full).
-//! - A blocked reader is woken through the wake thread, one host thread hop more than a
-//!   thread sleeping in `recv` itself.
+//! - A parked reader is woken through the wake thread, one host thread hop more than a thread
+//!   sleeping in `recv` itself.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -25,6 +29,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use mio::net::UnixStream;
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
@@ -150,6 +155,7 @@ fn wake_loop(mut poll: Poll, shared: &Shared, domain: &Arc<QuiescenceDomain>) {
 /// [`FileOps`] of the guest data file; one host connection per open file description.
 pub struct DataFile {
     socket: PathBuf,
+    read_spin: Duration,
     shared: Arc<Shared>,
     registry: Registry,
     waker: Waker,
@@ -165,8 +171,10 @@ impl DataFile {
         fs_ctx: Handle<FsContext>,
         dir: &[u8],
         socket: impl Into<PathBuf>,
+        read_spin: Duration,
     ) -> Result<Arc<Self>, Errno> {
-        let file = Arc::new(Self::new(vfs, socket.into()).map_err(|e| errno(&e))?);
+        let file = Self::new(vfs, socket.into(), read_spin).map_err(|e| errno(&e))?;
+        let file = Arc::new(file);
         vfs.register_file_ops(DATA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
 
         let mut prefix = Vec::with_capacity(dir.len());
@@ -190,7 +198,7 @@ impl DataFile {
         Ok(file)
     }
 
-    fn new(vfs: &Vfs, socket: PathBuf) -> io::Result<Self> {
+    fn new(vfs: &Vfs, socket: PathBuf, read_spin: Duration) -> io::Result<Self> {
         let poll = Poll::new()?;
         let registry = poll.registry().try_clone()?;
         let waker = Waker::new(&registry, STOP)?;
@@ -207,6 +215,7 @@ impl DataFile {
             .spawn(move || wake_loop(poll, &bg, &domain))?;
         Ok(Self {
             socket,
+            read_spin,
             shared,
             registry,
             waker,
@@ -271,7 +280,17 @@ impl Drop for DataFile {
 
 impl FileOps for DataFile {
     fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.conn(ctx)?.io(PollEvents::IN, |mut s| s.read(buf))
+        let conn = self.conn(ctx)?;
+        let spin = !ctx.flags.contains(OpenFlags::NONBLOCK) && !self.read_spin.is_zero();
+        let give_up = spin.then(|| Instant::now() + self.read_spin);
+        loop {
+            match conn.io(PollEvents::IN, |mut s| s.read(buf)) {
+                Err(Errno::EAGAIN) if give_up.is_some_and(|t| Instant::now() < t) => {
+                    std::hint::spin_loop();
+                }
+                done => return done,
+            }
+        }
     }
 
     fn write(&self, ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {

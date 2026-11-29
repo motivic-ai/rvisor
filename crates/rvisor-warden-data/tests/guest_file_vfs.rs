@@ -80,7 +80,8 @@ impl Env {
         vfs.mount_root(&thread, root.filesystem(), MountFlags::EMPTY)
             .unwrap();
         let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
-        let file = DataFile::install(&vfs, &thread, fs_ctx, DATA_FILE_DIR, sock).unwrap();
+        let spin = Duration::from_micros(50);
+        let file = DataFile::install(&vfs, &thread, fs_ctx, DATA_FILE_DIR, sock, spin).unwrap();
         Self {
             domain,
             tasks,
@@ -281,6 +282,30 @@ fn read_is_eagain_until_the_reply_and_a_blocked_poll_is_woken_offline() {
     assert_eq!(&buf[..4], b"pong");
     assert_eq!(env.read(fd, &mut buf), Err(Errno::EAGAIN));
     assert_eq!(env.ready(fd), PollEvents::OUT);
+}
+
+#[test]
+fn write_is_eagain_while_the_server_does_not_read_and_out_returns_when_it_does() {
+    let dir = TempDir::new();
+    let path = dir.0.join("data.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let env = Env::new(&path);
+    let fd = env.open();
+
+    let chunk = [0u8; 64 * 1024];
+    let mut sent = 0;
+    loop {
+        match env.write(fd, &chunk) {
+            Ok(n) => sent += n,
+            Err(e) => break assert_eq!(e, Errno::EAGAIN),
+        }
+    }
+    assert!(!env.ready(fd).contains(PollEvents::OUT));
+
+    let mut server = accept(&listener);
+    server.read_exact(&mut vec![0u8; sent]).unwrap();
+    env.wait_ready(fd, PollEvents::OUT);
+    assert_eq!(env.write(fd, b"x"), Ok(1));
 }
 
 #[test]
