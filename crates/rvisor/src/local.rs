@@ -352,6 +352,19 @@ fn pick_ephemeral_port() -> Result<u16, String> {
     Ok(port)
 }
 
+/// Install process-wide Unix `SIGTERM` and `SIGINT` handlers that set the returned
+/// flag to `true`, allowing `rvisor local up` to exit cleanly and drop every tracked
+/// [`ChildGuard`] (killing and reaping all spawned child PIDs without killing by name).
+pub fn install_termination_flag() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&flag));
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&flag));
+    }
+    flag
+}
+
 /// Running local stack handle. Dropping this handle reaps every child PID and cleans up
 /// any temporary state directory created by `LocalStack::start`.
 pub struct LocalStack {
@@ -370,6 +383,18 @@ pub struct LocalStack {
 impl LocalStack {
     /// Start the local stack according to `opts`.
     pub fn start(opts: &LocalUpOptions) -> Result<Self, String> {
+        Self::start_with_shutdown(opts, None)
+    }
+
+    /// Start the local stack according to `opts`, aborting cleanly and reaping any
+    /// already-spawned children if `shutdown` becomes `true` during startup.
+    pub fn start_with_shutdown(
+        opts: &LocalUpOptions,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err("interrupted by shutdown signal before startup".to_owned());
+        }
         let (state_dir, owned_temp_dir) = match &opts.state_dir {
             Some(dir) => {
                 fs::create_dir_all(dir).map_err(|e| {
@@ -387,8 +412,8 @@ impl LocalStack {
 
         let mut stack = match opts.mode {
             LocalMode::Sim => Self::start_sim(opts, state_dir, owned_temp_dir)?,
-            LocalMode::Real => Self::start_real(opts, state_dir, owned_temp_dir)?,
-            LocalMode::Auto => match Self::try_start_real_for_auto(opts, &state_dir) {
+            LocalMode::Real => Self::start_real(opts, state_dir, owned_temp_dir, shutdown)?,
+            LocalMode::Auto => match Self::try_start_real_for_auto(opts, &state_dir, shutdown) {
                 Ok(real_parts) => Self {
                     api_addr: real_parts.api_addr,
                     api_url: format!("http://{}", real_parts.api_addr),
@@ -401,6 +426,9 @@ impl LocalStack {
                     _owned_temp_dir: owned_temp_dir,
                 },
                 Err(reason) => {
+                    if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+                        return Err(reason);
+                    }
                     eprintln!(
                         "[rvisor local] real stack binaries not ready ({reason}); falling back to SIMULATOR mode."
                     );
@@ -470,8 +498,20 @@ impl LocalStack {
         let _ = io::Write::flush(&mut io::stdout());
     }
 
-    /// Block until a critical child exits unexpectedly or (if `exit_on_stdin_eof` is set) stdin closes.
+    /// Block until a termination signal (`SIGTERM`/`SIGINT`), an unexpected child exit,
+    /// or (if `exit_on_stdin_eof` is set) stdin closes.
     pub fn wait_foreground(&mut self, exit_on_stdin_eof: bool) -> Result<(), String> {
+        let shutdown = install_termination_flag();
+        self.wait_foreground_until(exit_on_stdin_eof, &shutdown)
+    }
+
+    /// Block until `shutdown` becomes `true`, a critical child exits unexpectedly,
+    /// or (if `exit_on_stdin_eof` is set) stdin closes.
+    pub fn wait_foreground_until(
+        &mut self,
+        exit_on_stdin_eof: bool,
+        shutdown: &AtomicBool,
+    ) -> Result<(), String> {
         let stdin_closed = Arc::new(AtomicBool::new(false));
         if exit_on_stdin_eof {
             let flag = Arc::clone(&stdin_closed);
@@ -491,11 +531,17 @@ impl LocalStack {
         }
 
         loop {
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(());
+            }
             if exit_on_stdin_eof && stdin_closed.load(Ordering::Acquire) {
                 return Ok(());
             }
             for child in &mut self.children {
                 if let Ok(Some(status)) = child.try_wait() {
+                    if shutdown.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     let stderr = child.stderr_snapshot();
                     let detail = stderr.trim();
                     return Err(format!(
@@ -509,7 +555,7 @@ impl LocalStack {
                     ));
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -559,8 +605,9 @@ impl LocalStack {
         opts: &LocalUpOptions,
         state_dir: PathBuf,
         owned_temp_dir: Option<TempDirGuard>,
+        shutdown: Option<&AtomicBool>,
     ) -> Result<Self, String> {
-        let parts = start_real_components(opts, &state_dir)?;
+        let parts = start_real_components(opts, &state_dir, shutdown)?;
         Ok(Self {
             api_addr: parts.api_addr,
             api_url: format!("http://{}", parts.api_addr),
@@ -577,13 +624,14 @@ impl LocalStack {
     fn try_start_real_for_auto(
         opts: &LocalUpOptions,
         state_dir: &Path,
+        shutdown: Option<&AtomicBool>,
     ) -> Result<RealParts, String> {
         if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
             return Err(
                 "macOS host requires `rvisor-dev:arm64` Docker container (--mode real)".into(),
             );
         }
-        start_real_components(opts, state_dir)
+        start_real_components(opts, state_dir, shutdown)
     }
 }
 
@@ -594,7 +642,11 @@ struct RealParts {
     docker_cid: Option<DockerCidGuard>,
 }
 
-fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<RealParts, String> {
+fn start_real_components(
+    opts: &LocalUpOptions,
+    state_dir: &Path,
+    shutdown: Option<&AtomicBool>,
+) -> Result<RealParts, String> {
     // On macOS (unless an explicit --bin-dir was provided for testing), delegate real mode
     // into the `rvisor-dev:arm64` Linux container.
     if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
@@ -613,6 +665,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
             &mut [(&mut child)],
             opts.startup_timeout,
             opts.api_key.as_deref(),
+            shutdown,
         )?;
         return Ok(RealParts {
             api_addr: spec.api_addr,
@@ -640,6 +693,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
             &mut child,
             "rvisor-local-stack",
             opts.startup_timeout,
+            shutdown,
         )?;
         let api_addr = client_addr_for_bind(bound_addr);
         wait_for_health(
@@ -647,6 +701,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
             &mut [&mut child],
             opts.startup_timeout,
             opts.api_key.as_deref(),
+            shutdown,
         )?;
         return Ok(RealParts {
             api_addr,
@@ -709,6 +764,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
         &mut sched_child,
         "rvisor-infra-scheduler",
         opts.startup_timeout,
+        shutdown,
     )?;
 
     let mut api_cmd = Command::new(&api_bin);
@@ -721,12 +777,16 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
         .arg(&api_state)
         .arg("--addr-file")
         .arg(&api_addr_file);
+    if let Some(ref key) = opts.api_key {
+        api_cmd.arg("--api-key").arg(key);
+    }
     let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
     let bound_api_addr = wait_for_addr_or_stdout(
         &api_addr_file,
         &mut api_child,
         "rvisor-infra-api",
         opts.startup_timeout,
+        shutdown,
     )?;
     let api_addr = client_addr_for_bind(bound_api_addr);
 
@@ -768,6 +828,7 @@ fn start_real_components(opts: &LocalUpOptions, state_dir: &Path) -> Result<Real
         &mut [&mut sched_child, &mut api_child, &mut worker_child],
         opts.startup_timeout,
         opts.api_key.as_deref(),
+        shutdown,
     )?;
 
     Ok(RealParts {
@@ -793,9 +854,15 @@ fn wait_for_addr_or_stdout(
     child: &mut ChildGuard,
     label: &str,
     timeout: Duration,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<SocketAddr, String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(format!(
+                "interrupted by shutdown signal while starting `{label}`"
+            ));
+        }
         if let Ok(content) = fs::read_to_string(addr_file)
             && let Some(addr) = parse_addr_hint(&content)
         {
@@ -862,6 +929,7 @@ fn wait_for_health(
     children: &mut [&mut ChildGuard],
     timeout: Duration,
     api_key: Option<&str>,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let mut cfg = ClientConfig::new(format!("http://{api_addr}"))
         .with_connect_timeout(Duration::from_millis(300))
@@ -873,6 +941,9 @@ fn wait_for_health(
 
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err("interrupted by shutdown signal while waiting for /healthz".to_owned());
+        }
         for child in children.iter_mut() {
             if let Ok(Some(status)) = child.try_wait() {
                 let stderr = child.stderr_snapshot();
@@ -1047,7 +1118,8 @@ impl SmokeReport {
 /// Run an end-to-end smoke suite against a fresh ephemeral local stack and cleanly tear it down.
 pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     let start = Instant::now();
-    let stack = LocalStack::start(opts)?;
+    let shutdown = install_termination_flag();
+    let stack = LocalStack::start_with_shutdown(opts, Some(&shutdown))?;
 
     if stack.backend().is_sim() {
         eprintln!(

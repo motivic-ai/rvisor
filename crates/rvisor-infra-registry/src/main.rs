@@ -3,13 +3,14 @@
 //! Runnable HTTP/1.1 daemon for `rvisor-infra-registry`.
 
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rvisor_blob::LocalDirStore;
 use rvisor_infra_registry::{
-    GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, ManifestRegistry,
-    RegistryHttpServer, SystemClock,
+    GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource,
+    LogClientLiveRootSource, ManifestRegistry, RegistryHttpServer, SystemClock,
 };
 
 struct CliArgs {
@@ -17,6 +18,7 @@ struct CliArgs {
     blob_dir: PathBuf,
     state_dir: PathBuf,
     addr_file: Option<PathBuf>,
+    log_addrs: Vec<String>,
     gc_config: GcConfig,
 }
 
@@ -45,7 +47,14 @@ fn run(args: CliArgs) -> Result<(), String> {
         ManifestRegistry::open_with_clock(&args.state_dir, clock.clone())
             .map_err(|e| e.to_string())?,
     );
-    let live_roots = Arc::new(InMemoryLiveRootSource::new());
+    let live_roots: Arc<dyn LiveRootSource> = if args.log_addrs.is_empty() {
+        Arc::new(InMemoryLiveRootSource::new())
+    } else {
+        Arc::new(LogClientLiveRootSource::new(
+            args.log_addrs,
+            LogClientLiveRootSource::DEFAULT_TIMEOUT,
+        ))
+    };
     let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
 
     let gc = Arc::new(
@@ -69,6 +78,8 @@ fn run(args: CliArgs) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
+    println!("listening={bound}");
+    let _ = std::io::stdout().flush();
     eprintln!("rvisor-infra-registry listening on {bound}");
     server.serve_forever().map_err(|e| e.to_string())
 }
@@ -78,6 +89,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut blob_dir: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
+    let mut log_addrs: Vec<String> = Vec::new();
     let mut gc_config = GcConfig::default();
 
     while let Some(arg) = iter.next() {
@@ -86,6 +98,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
             "--blob-dir" => blob_dir = Some(PathBuf::from(next_value(&mut iter, "--blob-dir")?)),
             "--state-dir" => state_dir = Some(PathBuf::from(next_value(&mut iter, "--state-dir")?)),
             "--addr-file" => addr_file = Some(PathBuf::from(next_value(&mut iter, "--addr-file")?)),
+            "--log-addr" => log_addrs.push(next_value(&mut iter, "--log-addr")?),
             "--freshness-ms" => {
                 gc_config.freshness_window_f_ms = parse_u64(&mut iter, "--freshness-ms")?;
             }
@@ -121,6 +134,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         blob_dir,
         state_dir,
         addr_file,
+        log_addrs,
         gc_config,
     })
 }
@@ -144,6 +158,7 @@ fn print_usage() {
          \x20 --blob-dir <dir>                 Local blob store directory\n\
          \x20 --state-dir <dir>                Durable registry state directory\n\
          \x20 --addr-file <path>               Atomically write bound host:port after bind\n\
+         \x20 --log-addr <host:port>           Query live job roots from rvisor-infra-log (repeatable)\n\
          \x20 --freshness-ms <u64>             GC freshness window F in ms (default: 900000)\n\
          \x20 --max-commit-ms <u64>            GC max commit time in ms (default: 300000)\n\
          \x20 --clock-slack-ms <u64>           GC clock slack in ms (default: 60000)\n\

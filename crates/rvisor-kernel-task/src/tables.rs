@@ -1,14 +1,15 @@
 //! Columnar `Task`, `ThreadGroup`, and `SignalHandlers` tables, task private
 //! ownership protocol, narrow wait integration, and R6 signal queues/handlers.
 
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SA_RESETHAND, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGKILL,
-    SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
+    KernelSigAction, SA_RESETHAND, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD,
+    SIGKILL, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
 };
 use rvisor_kernel_arch::arm64::{FpState, GeneralRegs, Regs};
 use rvisor_kernel_core::kind::{
@@ -24,7 +25,9 @@ use rvisor_kernel_table::{
     TableConfig, TableSet, define_atomic_row, define_plain,
 };
 
-use crate::clock::{ClockId, Deadline};
+use crate::clock::{ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks};
+use crate::futex::FutexTable;
+use crate::process::{ExitStatus, PROC_STATE_ALIVE, ProcessLifecycleState};
 use crate::regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 use crate::restart::{RESTART_FLAG_ACTIVE, RestartKind, RestartRecord};
 use crate::signal::{
@@ -34,7 +37,7 @@ use crate::signal::{
     is_valid_signal,
 };
 use crate::wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
-use crate::wait_queue::{DeferredAction, DeferredItem, WaitTable, WakeKind};
+use crate::wait_queue::{DeferredAction, DeferredItem, NotifyResult, WaitTable, WakeKind};
 
 /// Task atomic state flags (stored in `TaskAtomics::state_flags`).
 pub const TASK_FLAG_ALIVE: u32 = 1 << 0;
@@ -98,11 +101,13 @@ define_atomic_row! {
 
 define_plain! {
     /// Private per-task kernel state protected by `OwnershipColumn<Task>`
-    /// (88 bytes, zero padding).
+    /// (96 bytes, zero padding).
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub struct TaskPrivateState {
-        /// Guest address written/futex-woken on task exit (`set_tid_address`).
+        /// Guest address written/futex-woken on task exit (`set_tid_address` / `CLONE_CHILD_CLEARTID`).
         pub clear_child_tid: u64,
+        /// Guest address populated with child TID on clone (`CLONE_CHILD_SETTID`).
+        pub set_child_tid: u64,
         /// Robust futex list head (`set_robust_list`).
         pub robust_list_head: u64,
         /// Robust futex list length.
@@ -125,7 +130,7 @@ define_plain! {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<TaskPrivateState>() == 88);
+    assert!(core::mem::size_of::<TaskPrivateState>() == 96);
 };
 
 impl TaskPrivateState {
@@ -225,33 +230,48 @@ pub struct SpawnedTask {
     pub tgid: u32,
 }
 
-/// Complete columnar task, thread-group, signal, and wait-table subsystem.
+/// Runtime leaf-locked lookup index from numeric TID/TGID to live handles
+/// (rebuilt from table rows on snapshot restore via `rebuild_pid_index`).
+#[derive(Debug, Default)]
+pub(crate) struct PidIndex {
+    pub(crate) tids: HashMap<u32, Handle<Task>>,
+    pub(crate) tgids: HashMap<u32, Handle<ThreadGroup>>,
+}
+
+#[derive(Debug, Default)]
+struct StwGateState {
+    stop_active: bool,
+    progress_seq: u64,
+}
+
+/// Complete columnar task, thread-group, signal, wait-table, and futex subsystem.
 pub struct TaskTables {
     table_set: TableSet,
-    process_tree_lock: GlobalLock,
+    pub(crate) process_tree_lock: GlobalLock,
 
     // Task table and columns
-    tasks: Table<Task>,
-    task_meta: FrozenColumn<Task, TaskMeta>,
+    pub(crate) tasks: Table<Task>,
+    pub(crate) task_meta: FrozenColumn<Task, TaskMeta>,
     task_handles: AtomicColumn<Task, TaskHandles>,
-    task_atomics: AtomicColumn<Task, CachePadded<TaskAtomics>>,
-    task_ownership: OwnershipColumn<Task>,
+    pub(crate) task_atomics: AtomicColumn<Task, CachePadded<TaskAtomics>>,
+    pub(crate) task_ownership: OwnershipColumn<Task>,
     task_general_regs: PrivateColumn<Task, TaskGeneralRegs>,
     task_fp_state: PrivateColumn<Task, TaskFpState>,
     task_restart: PrivateColumn<Task, RestartRecord>,
     task_private: PrivateColumn<Task, TaskPrivateState>,
-    task_tg_owner: OwnerColumn<Task, ThreadGroup>,
-    task_tg_links: ContainerGuardedColumn<ThreadGroup, Task, ListLinks<Task>>,
-    task_pending: ContainerGuardedColumn<ThreadGroup, Task, PendingSignalQueue>,
+    pub(crate) task_tg_owner: OwnerColumn<Task, ThreadGroup>,
+    pub(crate) task_tg_links: ContainerGuardedColumn<ThreadGroup, Task, ListLinks<Task>>,
+    pub(crate) task_pending: ContainerGuardedColumn<ThreadGroup, Task, PendingSignalQueue>,
 
     // ThreadGroup table and columns
-    thread_groups: Table<ThreadGroup>,
-    tg_signal_lock: LockColumn<ThreadGroup>,
-    tg_meta: FrozenColumn<ThreadGroup, ThreadGroupMeta>,
-    tg_tree: GuardedColumn<ThreadGroup, ProcessTreeLinks>,
-    tg_tasks: GuardedColumn<ThreadGroup, ListHead<Task>>,
-    tg_sig_state: GuardedColumn<ThreadGroup, GroupSignalState>,
-    tg_atomics: AtomicColumn<ThreadGroup, CachePadded<ThreadGroupAtomics>>,
+    pub(crate) thread_groups: Table<ThreadGroup>,
+    pub(crate) tg_signal_lock: LockColumn<ThreadGroup>,
+    pub(crate) tg_meta: FrozenColumn<ThreadGroup, ThreadGroupMeta>,
+    pub(crate) tg_tree: GuardedColumn<ThreadGroup, ProcessTreeLinks>,
+    pub(crate) tg_lifecycle: GuardedColumn<ThreadGroup, ProcessLifecycleState>,
+    pub(crate) tg_tasks: GuardedColumn<ThreadGroup, ListHead<Task>>,
+    pub(crate) tg_sig_state: GuardedColumn<ThreadGroup, GroupSignalState>,
+    pub(crate) tg_atomics: AtomicColumn<ThreadGroup, CachePadded<ThreadGroupAtomics>>,
 
     // Shareable SignalHandlers table (`CLONE_SIGHAND`, counted)
     signal_handlers: Table<SignalHandlers>,
@@ -261,15 +281,27 @@ pub struct TaskTables {
     sh_actions: GuardedColumn<SignalHandlers, SignalActionTable>,
 
     // Table-backed pending signal items (`SigInfo`)
-    signal_items: Table<SignalQueueItem>,
-    si_owner: OwnerColumn<SignalQueueItem, ThreadGroup>,
-    si_links: ContainerGuardedColumn<ThreadGroup, SignalQueueItem, ListLinks<SignalQueueItem>>,
+    pub(crate) signal_items: Table<SignalQueueItem>,
+    pub(crate) si_owner: OwnerColumn<SignalQueueItem, ThreadGroup>,
+    pub(crate) si_links:
+        ContainerGuardedColumn<ThreadGroup, SignalQueueItem, ListLinks<SignalQueueItem>>,
     si_info: FrozenColumn<SignalQueueItem, QueuedSigInfo>,
 
-    // Runtime per-task waiter table, wait queues, and unified deferred pool
-    waiters: Arc<TaskWaiterTable>,
-    wait_table: WaitTable,
+    // Runtime per-task waiter table, wait queues, sharded futex table, and unified deferred pool
+    pub(crate) waiters: Arc<TaskWaiterTable>,
+    pub(crate) wait_table: WaitTable,
+    futex_table: FutexTable,
     deferred_pool: Arc<DeferredPool<DeferredItem>>,
+    clock_rebase: ClockRebase,
+
+    // Sandbox init (`pid 1`) handle, runtime PID/TID index, and STW coordination gate
+    pub(crate) init_tg: AtomicHandle<ThreadGroup>,
+    pub(crate) pid_index: RwLock<PidIndex>,
+    stw_active_fast: AtomicBool,
+    stw_progress_seq_fast: AtomicU64,
+    pub(crate) exiting_in_flight: AtomicUsize,
+    stw_gate: Mutex<StwGateState>,
+    stw_cv: Condvar,
 
     next_tid: AtomicU32,
     max_rt_pending: AtomicU32,
@@ -295,6 +327,8 @@ impl TaskTables {
         let tg_meta = thread_groups.add_frozen_column::<ThreadGroupMeta>()?;
         let tg_tree =
             thread_groups.add_guarded_column::<ProcessTreeLinks>(process_tree_lock.domain())?;
+        let tg_lifecycle = thread_groups
+            .add_guarded_column::<ProcessLifecycleState>(process_tree_lock.domain())?;
         let tg_tasks =
             thread_groups.add_guarded_column::<ListHead<Task>>(tg_signal_lock.domain())?;
         let tg_sig_state =
@@ -342,6 +376,7 @@ impl TaskTables {
             Arc::clone(&deferred_pool),
             config,
         )?;
+        let futex_table = FutexTable::new(&table_set, config)?;
 
         Ok(Self {
             table_set,
@@ -362,6 +397,7 @@ impl TaskTables {
             tg_signal_lock,
             tg_meta,
             tg_tree,
+            tg_lifecycle,
             tg_tasks,
             tg_sig_state,
             tg_atomics,
@@ -376,7 +412,16 @@ impl TaskTables {
             si_info,
             waiters,
             wait_table,
+            futex_table,
             deferred_pool,
+            clock_rebase: ClockRebase::new(),
+            init_tg: AtomicHandle::invalid(),
+            pid_index: RwLock::new(PidIndex::default()),
+            stw_active_fast: AtomicBool::new(false),
+            stw_progress_seq_fast: AtomicU64::new(0),
+            exiting_in_flight: AtomicUsize::new(0),
+            stw_gate: Mutex::new(StwGateState::default()),
+            stw_cv: Condvar::new(),
             next_tid: AtomicU32::new(1),
             max_rt_pending: AtomicU32::new(DEFAULT_MAX_RT_PENDING),
         })
@@ -418,6 +463,109 @@ impl TaskTables {
         &self.wait_table
     }
 
+    /// Underlying sharded [`FutexTable`] (`LockLevel::FutexBucket`).
+    #[inline]
+    pub fn futex_table(&self) -> &FutexTable {
+        &self.futex_table
+    }
+
+    /// Per-sandbox [`ClockRebase`] state (Package S5a).
+    #[inline]
+    pub fn clock_rebase(&self) -> &ClockRebase {
+        &self.clock_rebase
+    }
+
+    /// Read the rebased guest timestamp in nanoseconds for `clock`.
+    #[inline]
+    pub fn now_nanos(&self, clock: ClockId) -> u64 {
+        self.clock_rebase.now_nanos(clock)
+    }
+
+    /// Capture current guest clocks at a stop-the-world snapshot safe point.
+    #[inline]
+    pub fn capture_snapshot_clocks(&self) -> SnapshotClocks {
+        self.clock_rebase.capture_snapshot_clocks()
+    }
+
+    /// Apply S5a restore clock offsets and optionally shift armed
+    /// [`RestartRecord`] deadlines across all currently parked tasks by
+    /// `adjust_deadlines`, waking waiters to re-evaluate deadlines.
+    ///
+    /// Returns the number of parked tasks whose armed `RestartRecord` deadline
+    /// was adjusted.
+    pub fn rebase_clocks_on_restore(
+        &self,
+        offsets: ClockOffsets,
+        adjust_deadlines: Option<ClockOffsets>,
+    ) -> usize {
+        self.clock_rebase.set_offsets(offsets);
+        let mut adjusted = 0usize;
+        if let Some(delta) = adjust_deadlines {
+            let mut live_tasks = Vec::new();
+            self.tasks.for_each_live(|t| live_tasks.push(t));
+            for task in live_tasks {
+                if let Some(mut claim) = self.try_claim_task(task)
+                    && ClockRebase::adjust_restart_record(
+                        self.restart_record_claimed_mut(&mut claim),
+                        delta,
+                    )
+                {
+                    adjusted += 1;
+                }
+            }
+        }
+        self.waiters.wake_all_for_clock_change();
+        adjusted
+    }
+
+    /// Current sandbox clone epoch (starts at `1`; incremented on sandbox clone).
+    #[inline]
+    pub fn sandbox_epoch(&self) -> u64 {
+        self.wait_table.sandbox_epoch()
+    }
+
+    /// Increment and return the new sandbox clone epoch (Package S5b).
+    #[inline]
+    pub fn bump_sandbox_epoch(&self) -> u64 {
+        self.wait_table.bump_sandbox_epoch()
+    }
+
+    /// Increment `sandbox_epoch` and notify each specified wait queue for a
+    /// post-clone eager reset (e.g., reset sockets and epoll watchers).
+    pub fn bump_sandbox_epoch_and_notify(
+        &self,
+        queues: &[Handle<WaitQueue>],
+        events: u32,
+        thread: &RegisteredThread,
+        deferred: &mut DeferredList,
+    ) -> Result<(u64, NotifyResult), HostError> {
+        let new_epoch = self.wait_table.bump_sandbox_epoch();
+        let mut total = NotifyResult::default();
+        for &q in queues {
+            let r = self
+                .wait_table
+                .notify_clone_reset(q, events, thread, deferred)?;
+            total.task_wakes += r.task_wakes;
+            total.deferred_wakes += r.deferred_wakes;
+        }
+        Ok((new_epoch, total))
+    }
+
+    /// Increment `sandbox_epoch` and notify **all** live wait queues in this
+    /// sandbox's [`WaitTable`] for post-clone reset hooks.
+    pub fn bump_sandbox_epoch_and_notify_all(
+        &self,
+        events: u32,
+        thread: &RegisteredThread,
+        deferred: &mut DeferredList,
+    ) -> Result<(u64, NotifyResult), HostError> {
+        let new_epoch = self.wait_table.bump_sandbox_epoch();
+        let res = self
+            .wait_table
+            .notify_all_queues_clone_reset(events, thread, deferred)?;
+        Ok((new_epoch, res))
+    }
+
     /// Shared table-backed deferred work pool.
     #[inline]
     pub fn deferred_pool(&self) -> &Arc<DeferredPool<DeferredItem>> {
@@ -442,6 +590,100 @@ impl TaskTables {
         self.max_rt_pending.load(Ordering::Acquire)
     }
 
+    /// Snapshot every currently alive (`TASK_FLAG_ALIVE` and not `TASK_FLAG_EXITING`)
+    /// task handle in the task table.
+    pub fn alive_tasks(&self) -> Vec<Handle<Task>> {
+        let mut out = Vec::new();
+        self.tasks.for_each_live(|h| {
+            if let Some(a) = self.task_atomics.get_guarded(&self.tasks, h) {
+                let flags = a.state_flags.load(Ordering::Acquire);
+                if (flags & TASK_FLAG_ALIVE) != 0 && (flags & TASK_FLAG_EXITING) == 0 {
+                    out.push(h);
+                }
+            }
+        });
+        out
+    }
+
+    #[inline]
+    pub(crate) fn insert_tid_index(&self, tid: u32, task: Handle<Task>) {
+        self.pid_index.write().unwrap().tids.insert(tid, task);
+    }
+
+    #[inline]
+    pub(crate) fn remove_tid_index(&self, tid: u32) {
+        self.pid_index.write().unwrap().tids.remove(&tid);
+    }
+
+    #[inline]
+    pub(crate) fn insert_tgid_index(&self, tgid: u32, tg: Handle<ThreadGroup>) {
+        self.pid_index.write().unwrap().tgids.insert(tgid, tg);
+    }
+
+    #[inline]
+    pub(crate) fn remove_tgid_index(&self, tgid: u32) {
+        self.pid_index.write().unwrap().tgids.remove(&tgid);
+    }
+
+    #[inline]
+    pub(crate) fn exiting_in_flight(&self) -> usize {
+        self.exiting_in_flight.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub(crate) fn set_stw_active(&self, active: bool) {
+        let mut st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
+        st.stop_active = active;
+        self.stw_active_fast.store(active, Ordering::Release);
+        st.progress_seq = st.progress_seq.wrapping_add(1);
+        self.stw_progress_seq_fast
+            .store(st.progress_seq, Ordering::Release);
+        self.stw_cv.notify_all();
+    }
+
+    #[inline]
+    pub(crate) fn is_stw_active(&self) -> bool {
+        self.stw_active_fast.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn stw_progress_seq(&self) -> u64 {
+        self.stw_progress_seq_fast.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn notify_stw_progress(&self) {
+        let mut st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
+        st.progress_seq = st.progress_seq.wrapping_add(1);
+        self.stw_progress_seq_fast
+            .store(st.progress_seq, Ordering::Release);
+        self.stw_cv.notify_all();
+    }
+
+    #[inline]
+    pub(crate) fn wait_stw_progress(&self, observed_seq: u64, timeout: Duration) {
+        let st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if st.progress_seq != observed_seq {
+            return;
+        }
+        let _ = self
+            .stw_cv
+            .wait_timeout(st, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    pub(crate) fn clear_all_task_stop_flags(&self) {
+        let mut live = Vec::new();
+        self.tasks.for_each_live(|h| live.push(h));
+        for h in live {
+            if let Some(a) = self.task_atomics.get_guarded(&self.tasks, h) {
+                a.state_flags
+                    .fetch_and(!TASK_FLAG_STOP_REQUESTED, Ordering::AcqRel);
+            }
+        }
+        self.notify_stw_progress();
+    }
+
     // =========================================================================
     // 1. Process / Task Lifecycle & Process Tree
     // =========================================================================
@@ -454,7 +696,18 @@ impl TaskTables {
         handles: TaskHandleSet,
     ) -> Result<SpawnedTask, HostError> {
         let sh = self.alloc_signal_handlers(SignalActionTable::default(), thread)?;
-        self.spawn_process_inner(Handle::INVALID, sh, thread, handles, SigSet::EMPTY)
+        let spawned =
+            self.spawn_process_inner(Handle::INVALID, sh, SIGCHLD, thread, handles, SigSet::EMPTY)?;
+        let prev = self.init_tg.load(Ordering::Acquire);
+        if !prev.is_valid() || !self.thread_groups.is_live(prev) {
+            let _ = self.init_tg.compare_exchange(
+                prev,
+                spawned.thread_group,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        Ok(spawned)
     }
 
     /// Spawn a new child process (`ThreadGroup`) under `parent_tg`.
@@ -468,6 +721,25 @@ impl TaskTables {
         &self,
         parent_tg: Handle<ThreadGroup>,
         share_sighand: bool,
+        inherited_blocked: SigSet,
+        thread: &RegisteredThread,
+        handles: TaskHandleSet,
+    ) -> Result<SpawnedTask, HostError> {
+        self.clone_process_with_exit_signal(
+            parent_tg,
+            share_sighand,
+            SIGCHLD,
+            inherited_blocked,
+            thread,
+            handles,
+        )
+    }
+
+    pub(crate) fn clone_process_with_exit_signal(
+        &self,
+        parent_tg: Handle<ThreadGroup>,
+        share_sighand: bool,
+        exit_signal: i32,
         inherited_blocked: SigSet,
         thread: &RegisteredThread,
         handles: TaskHandleSet,
@@ -494,7 +766,14 @@ impl TaskTables {
             }
         };
 
-        self.spawn_process_inner(parent_tg, sh, thread, handles, inherited_blocked)
+        self.spawn_process_inner(
+            parent_tg,
+            sh,
+            exit_signal,
+            thread,
+            handles,
+            inherited_blocked,
+        )
     }
 
     /// Spawn a new thread (`CLONE_THREAD`) inside an existing `ThreadGroup`.
@@ -517,17 +796,36 @@ impl TaskTables {
 
         let mut task_draft = self.tasks.alloc_draft(thread)?;
         self.init_task_draft(&mut task_draft, tg, tid, tgid, handles, eff_blocked);
-        let task = task_draft.publish();
-        self.waiters.bind_task(task);
 
-        // Link into ThreadGroup under ProcessTree -> ThreadGroupSignal order.
-        {
-            let _pt_guard = self.process_tree_lock.write();
+        // Validate liveness and exiting state under ProcessTree -> ThreadGroupSignal
+        // BEFORE publishing the draft so an aborted `clone_thread` never exposes a
+        // transient live task handle.
+        let task = {
+            let pt_guard = self.process_tree_lock.write();
+            let alive = self
+                .tg_lifecycle
+                .read_with(&pt_guard, &self.thread_groups, tg)
+                .is_some_and(|lc| lc.state == PROC_STATE_ALIVE);
+            if !alive {
+                drop(pt_guard);
+                drop(task_draft);
+                return Err(HostError::NotFound);
+            }
             let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
-                self.waiters.unbind_task(task);
-                let _ = self.tasks.free(thread, task);
+                drop(pt_guard);
+                drop(task_draft);
                 return Err(HostError::NotFound);
             };
+            // Reject spawning new threads once group exit (`exit_group` / fatal signal)
+            // has begun so a concurrent `clone_thread` cannot race past `initiate_group_exit`.
+            if tg_guard.read(&self.tg_sig_state).exiting != 0 {
+                drop(tg_guard);
+                drop(pt_guard);
+                drop(task_draft);
+                return Err(HostError::NotFound);
+            }
+            let task = task_draft.publish();
+            self.waiters.bind_task(task);
             let mut list = *tg_guard.read(&self.tg_tasks);
             list.push_back_container(
                 &mut tg_guard,
@@ -540,7 +838,10 @@ impl TaskTables {
             if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
                 a.live_tasks.fetch_add(1, Ordering::AcqRel);
             }
-        }
+            task
+        };
+
+        self.insert_tid_index(tid, task);
 
         let owner = self
             .task_ownership
@@ -560,6 +861,7 @@ impl TaskTables {
         &self,
         parent_tg: Handle<ThreadGroup>,
         sh: Handle<SignalHandlers>,
+        exit_signal: i32,
         thread: &RegisteredThread,
         handles: TaskHandleSet,
         inherited_blocked: SigSet,
@@ -568,8 +870,21 @@ impl TaskTables {
         let tgid = tid;
         let eff_blocked = inherited_blocked.without_uncatchable();
 
-        let mut tg_draft = self.thread_groups.alloc_draft(thread)?;
-        let mut task_draft = self.tasks.alloc_draft(thread)?;
+        let mut tg_draft = match self.thread_groups.alloc_draft(thread) {
+            Ok(d) => d,
+            Err(e) => {
+                self.release_signal_handlers_direct(sh, thread);
+                return Err(e);
+            }
+        };
+        let mut task_draft = match self.tasks.alloc_draft(thread) {
+            Ok(d) => d,
+            Err(e) => {
+                drop(tg_draft);
+                self.release_signal_handlers_direct(sh, thread);
+                return Err(e);
+            }
+        };
 
         let tg_preview = tg_draft.preview_handle();
         let task_preview = task_draft.preview_handle();
@@ -590,6 +905,21 @@ impl TaskTables {
                 sibling_links: ListLinks::unlinked(),
                 pgid: tgid,
                 sid: tgid,
+            },
+        );
+        self.tg_lifecycle.init(
+            &mut tg_draft,
+            ProcessLifecycleState {
+                child_wait_queue: Handle::INVALID,
+                group_exit_wait_queue: Handle::INVALID,
+                exit_signal,
+                wait_status: 0,
+                state: PROC_STATE_ALIVE,
+                wait_event_flags: 0,
+                stop_signal: 0,
+                is_child_subreaper: 0,
+                tgid,
+                wait_status_explicit: 0,
             },
         );
         self.tg_tasks.init(&mut tg_draft, ListHead::empty());
@@ -613,23 +943,46 @@ impl TaskTables {
 
         self.init_task_draft(&mut task_draft, tg_preview, tid, tgid, handles, eff_blocked);
 
-        let tg = tg_draft.publish();
-        let task = task_draft.publish();
-        debug_assert_eq!(tg, tg_preview);
-        debug_assert_eq!(task, task_preview);
-
-        self.waiters.bind_task(task);
-
-        // Attach to ProcessTree and link leader task into ThreadGroup's task list.
-        {
+        // Validate parent liveness under `ProcessTree` BEFORE publishing drafts so a live
+        // child can never attach to a zombie/reaped parent, and clean up `sh` on abort.
+        let (tg, task) = {
             let mut pt_guard = self.process_tree_lock.write();
-            if parent_tg.is_valid()
-                && let Some(parent_links) =
-                    self.tg_tree
-                        .read_with(&pt_guard, &self.thread_groups, parent_tg)
-            {
-                let (pgid, sid) = (parent_links.pgid, parent_links.sid);
-                let mut parent_children = parent_links.children;
+            let parent_pgid_sid = if parent_tg.is_valid() {
+                let parent_alive = self
+                    .tg_lifecycle
+                    .read_with(&pt_guard, &self.thread_groups, parent_tg)
+                    .is_some_and(|lc| lc.state == PROC_STATE_ALIVE);
+                if !parent_alive {
+                    drop(pt_guard);
+                    drop(task_draft);
+                    drop(tg_draft);
+                    self.release_signal_handlers_direct(sh, thread);
+                    return Err(HostError::NotFound);
+                }
+                let Some(parent_links) = self
+                    .tg_tree
+                    .read_with(&pt_guard, &self.thread_groups, parent_tg)
+                    .copied()
+                else {
+                    drop(pt_guard);
+                    drop(task_draft);
+                    drop(tg_draft);
+                    self.release_signal_handlers_direct(sh, thread);
+                    return Err(HostError::NotFound);
+                };
+                Some((parent_links.pgid, parent_links.sid))
+            } else {
+                None
+            };
+
+            let tg = tg_draft.publish();
+            let task = task_draft.publish();
+            debug_assert_eq!(tg, tg_preview);
+            debug_assert_eq!(task, task_preview);
+
+            self.waiters.bind_task(task);
+
+            if let Some((pgid, sid)) = parent_pgid_sid {
                 if let Some(child_links) =
                     self.tg_tree
                         .write_with(&mut pt_guard, &self.thread_groups, tg)
@@ -637,33 +990,7 @@ impl TaskTables {
                     child_links.pgid = pgid;
                     child_links.sid = sid;
                 }
-                // Link child into parent's children list.
-                let old_tail = parent_children.tail;
-                if let Some(child_links) =
-                    self.tg_tree
-                        .write_with(&mut pt_guard, &self.thread_groups, tg)
-                {
-                    child_links.sibling_links.prev = old_tail;
-                    child_links.sibling_links.next = Handle::INVALID;
-                }
-                if old_tail.is_valid() {
-                    if let Some(tail_links) =
-                        self.tg_tree
-                            .write_with(&mut pt_guard, &self.thread_groups, old_tail)
-                    {
-                        tail_links.sibling_links.next = tg;
-                    }
-                } else {
-                    parent_children.head = tg;
-                }
-                parent_children.tail = tg;
-                parent_children.len += 1;
-                if let Some(p) =
-                    self.tg_tree
-                        .write_with(&mut pt_guard, &self.thread_groups, parent_tg)
-                {
-                    p.children = parent_children;
-                }
+                self.append_child_locked(&mut pt_guard, parent_tg, tg);
             }
 
             let mut tg_guard = self
@@ -679,7 +1006,11 @@ impl TaskTables {
                 task,
             );
             *tg_guard.write(&self.tg_tasks) = list;
-        }
+            (tg, task)
+        };
+
+        self.insert_tgid_index(tgid, tg);
+        self.insert_tid_index(tid, task);
 
         let owner = self
             .task_ownership
@@ -740,6 +1071,11 @@ impl TaskTables {
     /// Exit a task cleanly, freeing its private pending signal queue and
     /// unlinking it from its [`ThreadGroup`].
     ///
+    /// When this is the last live task in the thread group, transitions the
+    /// group to zombie (`wstatus = (exit_code & 0xff) << 8`), reparents any
+    /// surviving children to init/subreaper, wakes the parent's `wait4` queue,
+    /// and delivers `exit_signal` (`SIGCHLD`).
+    ///
     /// Returns `true` if this was the last live task in the thread group.
     pub fn exit_task(
         &self,
@@ -747,77 +1083,8 @@ impl TaskTables {
         exit_code: i32,
         thread: &RegisteredThread,
     ) -> bool {
-        let task = owner.handle();
-        let Some(meta) = self.task_meta(thread, task) else {
-            return false;
-        };
-        let tg = meta.thread_group;
-
-        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, task) {
-            a.exit_code.store(exit_code, Ordering::Release);
-            a.state_flags.store(TASK_FLAG_EXITING, Ordering::Release);
-        }
-
-        owner.unbind(&self.task_ownership, &self.tasks);
-        self.waiters.unbind_task(task);
-
-        let mut items_to_free = Vec::new();
-        let last_in_group = {
-            let _pt_guard = self.process_tree_lock.write();
-            if let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
-                // Drain all pending task-directed SignalQueueItems.
-                if let Ok(mut pending) = self
-                    .task_pending
-                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, task)
-                    .copied()
-                {
-                    while let Some(item) = pending.items.pop_front_container(
-                        &mut tg_guard,
-                        &self.si_owner,
-                        &self.signal_items,
-                        &self.si_links,
-                    ) {
-                        items_to_free.push(item);
-                    }
-                    pending.pending_std = 0;
-                    pending.pending_rt = 0;
-                    pending.rt_count = 0;
-                    *self.task_pending.write(
-                        &mut tg_guard,
-                        &self.task_tg_owner,
-                        &self.tasks,
-                        task,
-                    ) = pending;
-                }
-
-                // Unlink task from ThreadGroup's task list.
-                let mut list = *tg_guard.read(&self.tg_tasks);
-                if self.task_tg_owner.owner_of(&self.tasks, task) == Some(tg) {
-                    list.remove_container(
-                        &mut tg_guard,
-                        &self.task_tg_owner,
-                        &self.tasks,
-                        &self.task_tg_links,
-                        task,
-                    );
-                }
-                *tg_guard.write(&self.tg_tasks) = list;
-
-                let remaining = list.len();
-                if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
-                    a.live_tasks.store(remaining, Ordering::Release);
-                }
-                remaining == 0
-            } else {
-                false
-            }
-        };
-
-        for item in items_to_free {
-            let _ = self.signal_items.free(thread, item);
-        }
-        let _ = self.tasks.free(thread, task);
-        last_in_group
+        self.exit_task_with_status(owner, ExitStatus::Normal(exit_code), thread)
+            .was_last_in_group
     }
 
     /// Initiate group exit (`exit_group` or fatal signal), recording `exit_status`
@@ -849,8 +1116,9 @@ impl TaskTables {
     }
 
     /// Reap an exited [`ThreadGroup`], unlinking it from the process tree,
-    /// draining group-pending signals, and releasing its [`SignalHandlers`] ref
-    /// onto `deferred` if the refcount reaches zero.
+    /// draining group-pending signals, destroying its lifecycle wait queues,
+    /// and releasing its [`SignalHandlers`] ref onto `deferred` if the refcount
+    /// reaches zero.
     pub fn reap_thread_group(
         &self,
         tg: Handle<ThreadGroup>,
@@ -858,7 +1126,7 @@ impl TaskTables {
         deferred: &mut DeferredList,
     ) -> Result<bool, HostError> {
         let mut items_to_free = Vec::new();
-        let old_sh = {
+        let (old_sh, wqs_to_destroy, tgid_to_remove) = {
             let mut pt_guard = self.process_tree_lock.write();
             let Some(links) = self
                 .tg_tree
@@ -867,43 +1135,25 @@ impl TaskTables {
             else {
                 return Ok(false);
             };
+            let Some(lc) = self
+                .tg_lifecycle
+                .write_with(&mut pt_guard, &self.thread_groups, tg)
+            else {
+                return Ok(false);
+            };
+            // Refuse double-reap (`PROC_STATE_REAPED`) and refuse reaping a live
+            // thread group (`PROC_STATE_ALIVE`) whose tasks have not exited/reparented.
+            if lc.state != crate::process::PROC_STATE_ZOMBIE {
+                return Ok(false);
+            }
+            let tgid_to_remove = lc.tgid;
+            let wqs_to_destroy = (lc.child_wait_queue, lc.group_exit_wait_queue);
+            lc.child_wait_queue = Handle::INVALID;
+            lc.group_exit_wait_queue = Handle::INVALID;
+            lc.state = crate::process::PROC_STATE_REAPED;
             // Unlink from parent's children list.
-            if links.parent.is_valid()
-                && let Some(parent_links) = self
-                    .tg_tree
-                    .read_with(&pt_guard, &self.thread_groups, links.parent)
-                    .copied()
-            {
-                let mut children = parent_links.children;
-                let prev = links.sibling_links.prev;
-                let next = links.sibling_links.next;
-                if prev.is_valid() {
-                    if let Some(p) =
-                        self.tg_tree
-                            .write_with(&mut pt_guard, &self.thread_groups, prev)
-                    {
-                        p.sibling_links.next = next;
-                    }
-                } else {
-                    children.head = next;
-                }
-                if next.is_valid() {
-                    if let Some(n) =
-                        self.tg_tree
-                            .write_with(&mut pt_guard, &self.thread_groups, next)
-                    {
-                        n.sibling_links.prev = prev;
-                    }
-                } else {
-                    children.tail = prev;
-                }
-                children.len = children.len.saturating_sub(1);
-                if let Some(p) =
-                    self.tg_tree
-                        .write_with(&mut pt_guard, &self.thread_groups, links.parent)
-                {
-                    p.children = children;
-                }
+            if links.parent.is_valid() {
+                self.unlink_child_locked(&mut pt_guard, links.parent, tg);
             }
 
             let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
@@ -922,14 +1172,23 @@ impl TaskTables {
             st.pending = PendingSignalQueue::zeroed();
             let old_sh = st.signal_handlers;
             st.signal_handlers = Handle::INVALID;
-            old_sh
+            (old_sh, wqs_to_destroy, tgid_to_remove)
         };
 
         for item in items_to_free {
             let _ = self.signal_items.free(thread, item);
         }
+        if wqs_to_destroy.0.is_valid() {
+            let _ = self.wait_table.destroy_queue(wqs_to_destroy.0, thread);
+        }
+        if wqs_to_destroy.1.is_valid() {
+            let _ = self.wait_table.destroy_queue(wqs_to_destroy.1, thread);
+        }
         if old_sh.is_valid() {
             self.dec_signal_handlers_ref_deferred(old_sh, thread, deferred)?;
+        }
+        if tgid_to_remove != 0 {
+            self.remove_tgid_index(tgid_to_remove);
         }
         Ok(self.thread_groups.free(thread, tg))
     }
@@ -1065,7 +1324,8 @@ impl TaskTables {
 
     /// Check for a pending stop request and, if set, transition private-row
     /// ownership `Running -> Parked`, park on [`QuiescenceDomain`] until
-    /// [`Self::unpark_all`], then win ownership back (`Parked -> Running`).
+    /// [`Self::unpark_all`] / [`WorldStoppedGuard::resume`](crate::WorldStoppedGuard::resume),
+    /// then win ownership back (`Parked -> Running`).
     ///
     /// Returns `(owner, did_park)`.
     pub fn park_if_stop_requested(
@@ -1074,13 +1334,41 @@ impl TaskTables {
         thread: &mut RegisteredThread,
     ) -> (PrivateOwner<Task>, bool) {
         let task = owner.handle();
-        if !thread.is_park_requested() && !self.is_task_stop_requested(task) {
+        if !thread.is_park_requested()
+            && !self.is_task_stop_requested(task)
+            && !self.is_stw_active()
+        {
             return (owner, false);
         }
         let parked = self.park_owner(owner);
-        thread.park_with(|| {});
-        let owner = self.resume_owner(parked);
-        (owner, true)
+        loop {
+            self.waiters.set_parked_for_stop(task, true);
+            self.notify_stw_progress();
+            thread.park_with(|| {});
+            {
+                let mut st = self.stw_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if st.stop_active || thread.is_park_requested() {
+                    continue;
+                }
+                if self.is_task_stop_requested(task) {
+                    let domain = Arc::clone(thread.domain());
+                    let _offline = thread.go_offline();
+                    while self.is_task_stop_requested(task)
+                        && !st.stop_active
+                        && !domain.is_park_requested()
+                    {
+                        st = self.stw_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(_offline);
+                    if st.stop_active || thread.is_park_requested() {
+                        continue;
+                    }
+                }
+                self.waiters.set_parked_for_stop(task, false);
+            }
+            let owner = self.resume_owner(parked);
+            return (owner, true);
+        }
     }
 
     // --- Owner accessors for private columns (zero atomic overhead while Running) ---
@@ -1108,21 +1396,21 @@ impl TaskTables {
         self.task_fp_state.get_mut(owner)
     }
 
-    /// Assemble combined `rvisor_kernel_arch::arm64::Regs` from separate
+    /// Load architecture `(Regs, FpState)` values from the separate
     /// general-register and FP-state columns.
     #[inline]
-    pub fn load_regs(&self, owner: &PrivateOwner<Task>) -> Regs {
+    pub fn load_regs(&self, owner: &PrivateOwner<Task>) -> (Regs, FpState) {
         combine_regs(
             *self.task_general_regs.get(owner),
             *self.task_fp_state.get(owner),
         )
     }
 
-    /// Store combined `rvisor_kernel_arch::arm64::Regs` into the separate
+    /// Store architecture `(Regs, FpState)` values into the separate
     /// general-register and FP-state columns.
     #[inline]
-    pub fn store_regs(&self, owner: &mut PrivateOwner<Task>, regs: Regs) {
-        let (general, fp) = split_regs(regs);
+    pub fn store_regs(&self, owner: &mut PrivateOwner<Task>, regs: Regs, fp: FpState) {
+        let (general, fp) = split_regs(regs, fp);
         *self.task_general_regs.get_mut(owner) = general;
         *self.task_fp_state.get_mut(owner) = fp;
     }
@@ -1292,6 +1580,7 @@ impl TaskTables {
     pub fn request_stop_all(&self) {
         self.quiescence().request_park_all();
         self.waiters.wake_all_interruptible_for_stop();
+        self.notify_stw_progress();
     }
 
     /// Clear a global stop-the-world request and wake all parked threads.
@@ -1324,6 +1613,7 @@ impl TaskTables {
             a.state_flags
                 .fetch_and(!TASK_FLAG_STOP_REQUESTED, Ordering::AcqRel);
         }
+        self.notify_stw_progress();
     }
 
     /// Returns `true` if a per-task stop request is set on `task`.
@@ -1381,6 +1671,7 @@ impl TaskTables {
             Some(ticket),
             kind,
             deadline,
+            &self.clock_rebase,
             || domain.is_park_requested() || self.is_task_stop_requested(task),
             || self.has_deliverable_signal_fast(task, tg, blocked) || self.is_group_exiting(tg),
         )
@@ -1464,7 +1755,9 @@ impl TaskTables {
     ) -> SleepResult {
         let deadline = match self.task_restart.get(owner).deadline() {
             Some(existing) if self.task_restart.get(owner).is_active() => existing,
-            _ => fallback_clock.deadline_after(fallback_duration_nanos),
+            _ => self
+                .clock_rebase
+                .deadline_after(fallback_clock, fallback_duration_nanos),
         };
         self.sleep_interruptible_inner(owner, thread, deadline, syscall_nr, true)
     }
@@ -1502,6 +1795,7 @@ impl TaskTables {
             None,
             WaitKind::Interruptible,
             Some(deadline),
+            &self.clock_rebase,
             || domain.is_park_requested() || self.is_task_stop_requested(task),
             || self.has_deliverable_signal_fast(task, tg, blocked) || self.is_group_exiting(tg),
         );
@@ -1516,11 +1810,11 @@ impl TaskTables {
                 rec.restart_kind = RestartKind::StopTheWorld.to_u32();
                 rec.set_bypass_seccomp(true);
                 SleepResult::InterruptedByStop {
-                    remaining_nanos: deadline.remaining_nanos(),
+                    remaining_nanos: self.clock_rebase.remaining_nanos(deadline),
                 }
             }
             WaitResult::InterruptedBySignal => SleepResult::InterruptedBySignal {
-                remaining_nanos: deadline.remaining_nanos(),
+                remaining_nanos: self.clock_rebase.remaining_nanos(deadline),
             },
         }
     }
@@ -2593,6 +2887,20 @@ impl TaskTables {
         Some(prev + 1)
     }
 
+    fn release_signal_handlers_direct(
+        &self,
+        sh: Handle<SignalHandlers>,
+        thread: &RegisteredThread,
+    ) {
+        if let Some(rc) = self.sh_refcount.get_guarded(&self.signal_handlers, sh) {
+            let prev = rc.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "SignalHandlers refcount underflow");
+            if prev == 1 {
+                let _ = self.signal_handlers.free(thread, sh);
+            }
+        }
+    }
+
     /// Decrement `SignalHandlers` refcount; if it reaches 0, push
     /// `DeferredItem::release_signal_handlers` onto `deferred` (never freeing
     /// under a lock).
@@ -2625,5 +2933,6 @@ impl TaskTables {
         self.signal_handlers.flush_for_snapshot(thread);
         self.signal_items.flush_for_snapshot(thread);
         self.wait_table.flush_for_snapshot(thread);
+        self.futex_table.flush_for_snapshot(thread);
     }
 }
