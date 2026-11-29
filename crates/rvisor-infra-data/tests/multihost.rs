@@ -47,6 +47,7 @@ const BATCH: usize = 64;
 const FAILOVER_WRITERS: usize = 4;
 const KEY: &[u8] = b"k";
 const VALUE: [u8; 64] = [0x5A; 64];
+const DIRECT_GET: &str = "$JS.API.DIRECT.GET.KV_bench";
 const NATS_FALLBACKS: [&str; 3] = [
     "/usr/sbin/nats-server",
     "/usr/bin/nats-server",
@@ -84,6 +85,7 @@ const SMOKE: Config = Config {
         },
         Op::DictGet,
         Op::DictGetStale,
+        Op::DictGetReplica,
     ],
     clients: &[2],
     trials: 1,
@@ -96,12 +98,17 @@ const SMOKE: Config = Config {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Op {
     CounterAdd,
-    RingAppend { size: usize, batch: usize },
+    RingAppend {
+        size: usize,
+        batch: usize,
+    },
     DictGet,
     DictGetStale,
+    /// A stale read served by whichever member the client is connected to, spread over all three.
+    DictGetReplica,
 }
 
-const OPS: [Op; 7] = [
+const OPS: [Op; 8] = [
     Op::CounterAdd,
     Op::RingAppend { size: 64, batch: 1 },
     Op::RingAppend {
@@ -118,6 +125,7 @@ const OPS: [Op; 7] = [
     },
     Op::DictGet,
     Op::DictGetStale,
+    Op::DictGetReplica,
 ];
 
 impl Op {
@@ -127,6 +135,7 @@ impl Op {
             Op::RingAppend { .. } => "RingAppend",
             Op::DictGet => "DictGet",
             Op::DictGetStale => "DictGetStale",
+            Op::DictGetReplica => "DictGetReplica",
         }
     }
 
@@ -134,7 +143,7 @@ impl Op {
         match self {
             Op::CounterAdd => 8,
             Op::RingAppend { size, .. } => size,
-            Op::DictGet | Op::DictGetStale => VALUE.len(),
+            Op::DictGet | Op::DictGetStale | Op::DictGetReplica => VALUE.len(),
         }
     }
 
@@ -149,12 +158,14 @@ impl Op {
     fn nats_gap(self) -> Option<&'static str> {
         match self {
             Op::CounterAdd => Some(
-                "NATS 2.10 has no atomic add: a KV counter is a read plus a revision-checked \
-                 write, retried under contention (stream counters arrived in 2.12)",
+                "no NATS atomic add is driven: on 2.10 a KV counter is a read plus a revision-checked \
+                 write, retried under contention (stream counters arrived in 2.12 and are not \
+                 driven here)",
             ),
             Op::DictGet => Some(
                 "NATS has no linearizable read: MSG.GET is answered by the stream leader from \
-                 its own store without a quorum round, so it is measured as DictGetStale",
+                 its own store without a quorum round (DictGetStale), DIRECT.GET by any \
+                 replica (DictGetReplica)",
             ),
             _ => None,
         }
@@ -912,7 +923,7 @@ fn rv_cell(g: &RvGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
     let kind = match op {
         Op::CounterAdd => ObjectKind::Counter,
         Op::RingAppend { .. } => ObjectKind::Ring,
-        Op::DictGet | Op::DictGetStale => ObjectKind::Dict,
+        Op::DictGet | Op::DictGetStale | Op::DictGetReplica => ObjectKind::Dict,
     };
     let start = Arc::new(Barrier::new(clients + 1));
     let workers: Vec<_> = (0..clients)
@@ -925,6 +936,21 @@ fn rv_cell(g: &RvGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
             if kind == ObjectKind::Dict {
                 cli.call_retry("preload dict", |c| c.dict_put(obj, &[(KEY, VALUE)], true));
             }
+            if op == Op::DictGetReplica {
+                cli.target = g.addrs[t % g.addrs.len()].clone();
+                cli.conn = None;
+                let deadline = Instant::now() + RETRY_FOR;
+                while !cli
+                    .call(|c| c.dict_get(obj, &[KEY], true))
+                    .is_some_and(|v| v.first().is_some_and(Option::is_some))
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "replica never applied the preload"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             let start = Arc::clone(&start);
             let (warmup, run_for) = (cfg.warmup, cfg.run_for);
             thread::spawn(move || {
@@ -934,8 +960,8 @@ fn rv_cell(g: &RvGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
                     Op::RingAppend { .. } => cli
                         .call(|c| c.ring_append_batch(obj, &items, true))
                         .is_some(),
-                    Op::DictGet | Op::DictGetStale => {
-                        let stale = op == Op::DictGetStale;
+                    Op::DictGet | Op::DictGetStale | Op::DictGetReplica => {
+                        let stale = op != Op::DictGet;
                         match cli.call(|c| c.dict_get(obj, &[KEY], stale)) {
                             Some(v) if v.first().is_some_and(Option::is_some) => true,
                             Some(_) => {
@@ -1005,7 +1031,7 @@ impl NatsGroup {
             ),
             _ => (
                 "KV_bench",
-                r#"{"name":"KV_bench","subjects":["$KV.bench.>"],"storage":"file","num_replicas":3,"max_msgs_per_subject":1,"discard":"new","allow_rollup_hdrs":true,"deny_delete":true,"allow_direct":false}"#,
+                r#"{"name":"KV_bench","subjects":["$KV.bench.>"],"storage":"file","num_replicas":3,"max_msgs_per_subject":1,"discard":"new","allow_rollup_hdrs":true,"deny_delete":true,"allow_direct":true}"#,
             ),
         };
         let deadline = Instant::now() + RETRY_FOR;
@@ -1054,6 +1080,7 @@ impl NatsConn {
         Ok(Self { c, inbox })
     }
 
+    /// `STREAM.MSG.GET`: a JSON reply from the stream leader.
     fn get(&mut self, api: &str, body: &[u8]) -> Result<(), String> {
         self.c.write_pub_raw(api, Some(&self.inbox), body)?;
         self.c.flush()?;
@@ -1070,27 +1097,63 @@ impl NatsConn {
             _ => Err("MSG.GET: unexpected frame".into()),
         }
     }
+
+    /// `DIRECT.GET`: headers plus the raw value from whichever replica answers first.
+    fn direct_get(&mut self, api: &str, body: &[u8]) -> Result<(), String> {
+        self.c.write_pub_raw(api, Some(&self.inbox), body)?;
+        self.c.flush()?;
+        match self.c.read_frame()? {
+            NatsFrame::HMsg {
+                header_len,
+                total_len,
+            } => {
+                let hdr = self.c.payload(header_len);
+                if hdr.starts_with(b"NATS/1.0\r\n") && total_len - header_len == VALUE.len() {
+                    Ok(())
+                } else {
+                    Err(format!("DIRECT.GET: {}", String::from_utf8_lossy(hdr)))
+                }
+            }
+            _ => Err("DIRECT.GET: unexpected frame".into()),
+        }
+    }
 }
 
 /// The NATS counterpart of [`rv_cell`]: one stream (one Raft group) for all clients, a subject
-/// per client, every client on the stream leader's server. A batch is `batch` publishes in
-/// flight, then their acks. A failed call reconnects; its error lands in `errors`.
+/// per client, every client on the stream leader's server except for `DictGetReplica`, whose
+/// clients are spread over the three servers. A batch is `batch` publishes in flight, then their
+/// acks. A failed call reconnects; its error lands in `errors`.
 fn nats_cell(g: &NatsGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
-    let addr = g.stream(op);
+    let leader = g.stream(op);
     let start = Arc::new(Barrier::new(clients + 1));
     let workers: Vec<_> = (0..clients)
         .map(|t| {
+            let addr = match op {
+                Op::DictGetReplica => g.clients[t % g.clients.len()],
+                _ => leader,
+            };
             let mut conn = NatsConn::open(addr, t).expect("connect nats");
             let subject = match op {
                 Op::RingAppend { .. } => format!("ring.{t}"),
                 _ => format!("$KV.bench.k{t}"),
             };
-            if op == Op::DictGetStale {
+            let get_body = format!(r#"{{"last_by_subj":"{subject}"}}"#);
+            if matches!(op, Op::DictGetStale | Op::DictGetReplica) {
                 conn.c
                     .js_publish_batch(&subject, &conn.inbox, &VALUE, 1)
                     .expect("preload kv");
             }
-            let get_body = format!(r#"{{"last_by_subj":"{subject}"}}"#);
+            if op == Op::DictGetReplica {
+                let deadline = Instant::now() + RETRY_FOR;
+                while let Err(e) = conn.direct_get(DIRECT_GET, get_body.as_bytes()) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "replica never applied the preload: {e}"
+                    );
+                    conn = NatsConn::open(addr, t).expect("connect nats");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             let start = Arc::clone(&start);
             let (warmup, run_for) = (cfg.warmup, cfg.run_for);
             thread::spawn(move || {
@@ -1102,6 +1165,7 @@ fn nats_cell(g: &NatsGroup, op: Op, clients: usize, cfg: &Config) -> Cell {
                             conn.c
                                 .js_publish_batch(&subject, &conn.inbox, &payload, batch)
                         }
+                        Op::DictGetReplica => conn.direct_get(DIRECT_GET, get_body.as_bytes()),
                         _ => conn.get("$JS.API.STREAM.MSG.GET.KV_bench", get_body.as_bytes()),
                     };
                     if let Err(e) = r {
@@ -1172,7 +1236,6 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
     let ring = setup
         .call_retry("create ring", |c| c.create_or_open(&ring_req))
         .object_id;
-    let leader = g.node_of(&setup.target);
 
     let stop = Arc::new(AtomicBool::new(false));
     let acked = Arc::new(AtomicU64::new(0));
@@ -1220,6 +1283,9 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
     };
     wait_acks(0);
     thread::sleep(cfg.failover_run);
+    // Leadership may have moved since setup: confirm it with a ReadIndex read just before the kill.
+    setup.call_retry("find the leader", |c| c.counter_get(ctr, false));
+    let leader = g.node_of(&setup.target);
     nodes.ctl[leader as usize - 1].cmd("KILL");
     let killed = Instant::now();
     wait_acks(acked.load(Ordering::Relaxed) + FAILOVER_WRITERS as u64);
@@ -1235,7 +1301,12 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
     let value = audit.call_retry("read counter", |c| c.counter_get(ctr, false));
     let mut items: HashMap<u64, Vec<u8>> = HashMap::new();
     let mut from = 0;
+    let deadline = Instant::now() + RETRY_FOR;
     loop {
+        assert!(
+            Instant::now() < deadline,
+            "ring audit did not finish in {RETRY_FOR:?}"
+        );
         let resp = audit.call_retry("read ring", |c| c.ring_fetch(ring, "audit", from, 0, 0, 0));
         items.extend(resp.items.into_iter().map(|it| (it.seq, it.payload)));
         if resp.next_seq >= resp.tail_seq {
@@ -1277,18 +1348,21 @@ fn failover_trial(nodes: &mut Nodes, trial: usize, cfg: &Config) -> bool {
     let losses = (counter_acked - value).max(0) + ring_lost;
     let duplicates = (value - counter_acked - counter_failed).max(0) + ring_dup;
     let unknown = sum(&|l| l.unknown as i64);
+    let redirects = sum(&|l| l.redirects as i64);
+    // Killing the leader must cost the writers something; if nothing noticed, it was not the leader.
+    let disrupted = unknown + redirects > 0;
     let failover_ms = failover.map_or("none".into(), |d| format!("{:.2}", d.as_secs_f64() * 1e3));
     println!(
         "[trial={trial}] FAILOVER writers={FAILOVER_WRITERS} killed={leader} new_leader={new_leader} \
-         failover_ms={failover_ms} max_ack_gap_ms={:.2} acked={} unknown={unknown} redirects={} \
-         errors={} counter={value} ring_items={} losses={losses} duplicates={duplicates}",
+         failover_ms={failover_ms} max_ack_gap_ms={:.2} acked={} unknown={unknown} redirects={redirects} \
+         errors={} counter={value} ring_items={} losses={losses} duplicates={duplicates} \
+         disrupted={disrupted}",
         max_gap.as_secs_f64() * 1e3,
         acks.len(),
-        sum(&|l| l.redirects as i64),
         sum(&|l| l.errors as i64),
         items.len(),
     );
-    failover.is_some() && losses == 0 && duplicates == 0
+    disrupted && failover.is_some() && losses == 0 && duplicates == 0
 }
 
 fn span(cells: &[&Cell], f: impl Fn(&Cell) -> f64) -> String {
@@ -1401,7 +1475,7 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
     }
     assert!(
         failovers.iter().all(|&ok| ok),
-        "a failover trial lost or duplicated a write, or never wrote after the kill"
+        "a failover trial lost or duplicated a write, never wrote after the kill, or killed a non-leader"
     );
 }
 
@@ -1509,7 +1583,7 @@ fn multihost_local() {
 #[test]
 #[ignore = "multi-host node: see MULTIHOST.md"]
 fn multihost_node() {
-    if env_var("RVISOR_NODE_ID").is_none() {
+    if env::var_os("RVISOR_NODE_ID").is_none() {
         eprintln!("multihost_node: RVISOR_NODE_ID unset, nothing to serve");
         return;
     }
@@ -1522,10 +1596,11 @@ fn multihost_node() {
 #[test]
 #[ignore = "multi-host driver: see MULTIHOST.md"]
 fn multihost_driver() {
-    let Some(spec) = env_var("RVISOR_BENCH_NODES") else {
+    if env::var_os("RVISOR_BENCH_NODES").is_none() {
         eprintln!("multihost_driver: RVISOR_BENCH_NODES unset, nothing to drive");
         return;
-    };
+    }
+    let spec = env_var("RVISOR_BENCH_NODES").expect("RVISOR_BENCH_NODES is set but empty");
     let specs: Vec<(u64, String)> = spec
         .split(',')
         .map(|s| {
