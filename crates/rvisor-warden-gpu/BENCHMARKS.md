@@ -205,9 +205,9 @@ world-readable, which is how the q1 runs would fail). None of that exercises
 | `q1` unified memory + kernel launch, wall time, 3 runs each | native 1377–1462 ms; `runsc --nvproxy` systrap 1414–1421 ms, ptrace 1419–1426 ms, kvm 1732–1759 ms; every run `exit=0`; the three native runs print `mismatches=0`, and the program exits 1 on a mismatch, which is what the `runsc` runs' `exit=0` rests on |
 | `q2` broker hop on a real RM control (`NV0000_CTRL_CMD_SYSTEM_GET_FEATURES`, 4 B), p50, 3 rounds x 2,000 calls | direct 1.09 us (1.09–1.10); broker SHM ring 1.32 us (1.32–1.33), +0.23 us; broker UDS 10.86 us (10.63–11.13), +9.77 us |
 | `q2` same, `GET_BUILD_VERSION_V2` (1032 B) | direct 0.44 us; ring 0.68 us, +0.24 us; UDS 9.66 us (5.17–9.67) |
-| `q3` `RM_MAP_MEMORY` then `mmap` in a second process that got the descriptor over `SCM_RIGHTS` | works for system memory (`NV01_MEMORY_SYSTEM`, mapping fd `/dev/nvidiactl`) and video memory (`NV01_MEMORY_LOCAL_USER`, mapping fd `/dev/nvidia0`), with the map ioctl issued in-process and through the broker; bytes written on either side are seen on the other; a third process can map the same descriptor again |
+| `q3` `RM_MAP_MEMORY` then `mmap` in a second process that got the descriptor over `SCM_RIGHTS` | works for system memory (`NV01_MEMORY_SYSTEM`, mapping fd `/dev/nvidiactl`) and video memory (`NV01_MEMORY_LOCAL_USER`, mapping fd `/dev/nvidia0`), with the map ioctl issued in-process and through the broker; bytes cross between the issuer and the mapper in the in-process case, and between two mappers in the broker case (the broker's own mapping is not readable from the probe); a third process can map the same descriptor again |
 | `q4` UVM, `UVM_INITIALIZE` flags `0` in the issuer | the second process's `mmap(addr == offset)` fails with `EOPNOTSUPP` (95); the issuer's `UVM_VALIDATE_VA_RANGE` on that range is `NV_ERR_INVALID_ADDRESS` |
-| `q4` UVM, flags `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` (`0x2`) | the second process's `mmap(addr == offset)` succeeds and is writable; the issuer validates the range (`NV_OK`); `UVM_MM_INITIALIZE` returns `NV_WARN_NOTHING_TO_DO` from both; the issuer cannot map the same range (`EADDRINUSE`); after the mapper exits the range is invalid again. Same through the broker |
+| `q4` UVM, flags `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` (`0x2`) | the second process's `mmap(addr == offset)` succeeds and is writable; the issuer validates the range (`NV_OK`); `UVM_MM_INITIALIZE` returns `NV_WARN_NOTHING_TO_DO` from both; the issuer cannot map the same range (`EADDRINUSE`, shown in the direct rows only); after the mapper exits the range is invalid again. The broker rows show the same except the issuer's own `mmap`, which they do not attempt |
 | `q5` checkpoint driver API, child holding 256 MiB / 2048 MiB | lock 0.13 / 0.12 ms, checkpoint 170 / 452 ms, restore 97 / 197 ms, unlock 0.8 / 1.0 ms; lock-to-unlock pause 268 / 651 ms; the child verifies its memory afterwards |
 | `q5` `cuda-checkpoint` CLI, child holding 1024 MiB | `--toggle` suspend 520 ms, resume 1199 ms; `--action checkpoint` 513 ms, `restore` 1190 ms |
 | `q5` child with managed (UVM) memory | `cuCheckpointProcessCheckpoint` returns `CUDA_ERROR_NOT_SUPPORTED` (801); unlock succeeds and the child is healthy |
@@ -224,13 +224,15 @@ world-readable, which is how the q1 runs would fail). None of that exercises
 
 ### Not answered by this run
 
-- Custom Storage (needs R615+ and a 13.4 toolkit): whether the target's threads can be frozen during the copy, and peak host memory.
+- Custom Storage (the run shows the symbol absent on 580.95.05 and the toolkit headers too old; that R615 with a 13.4 toolkit has it is from NVIDIA's documentation, not from this output): whether the target's threads can be frozen during the copy, and peak host memory.
 - Bare-metal absolute latencies; a second GPU (UUID-remap restore); MIG.
 - Anything about rvisor's own proxy path: the probe does not exercise `NvidiaProxy`.
 
 ### Raw output
 
-Cargo's per-crate `Compiling` lines and its two unused-workspace-dependency warnings are removed; the two lines the setup script printed before the probe's own output are removed; one `nvidia-smi -q` line carrying the guest's PCI slot is redacted. Nothing else is changed. The complete output is on issue #134.
+Cargo's `Updating`, `Downloading`, `Downloaded` and per-crate `Compiling` lines and its two unused-workspace-dependency warnings are removed; the two lines the setup script printed before the probe's own output are removed; the `GPU ...` heading line of `nvidia-smi -q` is redacted. The `gpu_id=0x7` lines are left as printed: the driver builds that id from the virtual machine's PCI bus and device numbers, so it is the guest's virtual slot, which is also on issue #134. Nothing else is changed. The complete output is on issue #134.
+
+The command no longer reproduces on that machine as it stood: after this run the image's own upgrade replaced the system NVIDIA userspace (`580.178.04`) under the loaded `580.95.05` module and removed that module's GSP firmware. See `docs/roadmap/gpu.md`, "Traps".
 
 ```
 mode: probe
