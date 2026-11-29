@@ -71,6 +71,13 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
    - **Touches:** `crates/rvisor-kernel-platform/src/vdso/{mod.rs,x86_64.rs}`, plus coordination with `kernel` (`rvisor-kernel-sys` ELF auxv `AT_SYSINFO_EHDR`, `rvisor-warden` `VvarUpdater` periodic calibration task and M3 restore hook).
    - **Done when:** A live guest in `rvisor-warden` calling `clock_gettime(CLOCK_MONOTONIC)` 100k times executes with `0` `SYS_clock_gettime` traps in `RunLoopStats` and `< 50 ns/call`, verified by a regression test in `rvisor-warden` / `rvisor-kernel-sys`.
    - **Depends on:** Step 1 and `kernel` M2/M3 auxv seam.
+   - **Status:** PR #297 (branch `platform-x86-vdso-warden`) is the x86-64 increment on top of the arm64 lead's PR #305 and must merge after it. #305 supplies the kernel seam: immutable `Vvar`/`Vdso` VMAs, `AT_SYSINFO_EHDR`, a pooled `vvar` page, and rebased syscall clocks. #297 adds:
+     - the x86-64 image in `guest_vdso_for_host`, and TSC `calibrate_with_clocks`/`monotonic_now`;
+     - review fixes to `recalibrate_tracking`: the rate bound is centred on the whole-run measured rate, with syscall fallback when that is >1% off nominal; realtime keeps monotonic's lead; a full fence before the counter re-read;
+     - `KvmPlatform` pinning `KVM_VCPU_TSC_OFFSET = 0`, with KVM guests kept on the syscall path when it cannot;
+     - `tests/vdso_x86_64.rs`: 100,000 calls with zero exits plus snapshot/restore/clone on SeccompTrap, ptrace and KVM.
+     - Measured with `cargo bench -p rvisor-warden --bench vdso_clock`: 21.3 / 21.2 / 21.3 ns per call vs native 17.7 ns, and `runsc` systrap 509.6 ns (`crates/rvisor-warden/BENCHMARKS.md`).
+   - **Left:** #305 merges, then review and merge #297.
 
 8. **Refresh `docs/swaths/platform-x86.md` for Pass 3** — **Size: small**
    - **Goal:** Bring `docs/swaths/platform-x86.md` up to date with Steps 1–4.
