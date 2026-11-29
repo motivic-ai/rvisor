@@ -1785,6 +1785,12 @@ fn admit_fresh_item(
     };
 
     let prestarted = shared.pool.try_acquire();
+    let pool_stage = if prestarted.is_some() {
+        "pool_hit"
+    } else {
+        "pool_miss"
+    };
+    crate::stage_trace::emit(pool_stage, item.job_id);
     let (socket_path, exit_journal_path) = if let Some(ref pre) = prestarted {
         (
             pre.socket_path().to_path_buf(),

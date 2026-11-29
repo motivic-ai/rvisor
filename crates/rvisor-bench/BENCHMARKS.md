@@ -32,13 +32,13 @@ Stage breakdown: with `RVISOR_STAGE_TRACE=<file>` set, the API, scheduler and wo
 | first guest output | 0.21 .. 0.27 | 38.3 .. 40.6 | 3.1 .. 3.9 | 17.7 .. 19.9 (from POST) | 14.0 .. 25.2 |
 | exit (process exit / exit committed in log) | 0.31 .. 0.38 | 42.2 .. 45.4 | 4.4 .. 5.3 | 34.4 .. 39.9 | 28.6 .. 54.6 |
 
-The 200 ms target holds with room to spare for cold creates: p99 29–43 ms over 3 trials. A real guest created through the whole control plane prints its first output sooner (p50 18–20 ms from POST) than `runsc do` running the same binary directly (38–41 ms). These are not like-for-like: `runsc do` builds a whole gVisor sandbox from a host rootfs, while rvisor boots a static ELF. The pooled row's p99 tails (309 ms, 127 ms) appear in the log-commit and placement stages as well, not only in warden handoff, which fits host contention. Its p50 range (14–27) overlaps the cold range (18–20), so this run does not show that the pool helps.
+The 200 ms target holds with room to spare for cold creates: p99 29–43 ms over 3 trials. A real guest created through the whole control plane prints its first output sooner (p50 18–20 ms from POST) than `runsc do` running the same binary directly (38–41 ms). These are not like-for-like: `runsc do` builds a whole gVisor sandbox from a host rootfs, while rvisor boots a static ELF. The pooled row's p99 tails (309 ms, 127 ms) appear in the log-commit and placement stages as well, not only in warden handoff, which fits host contention. Its p50 range (14–27) overlaps the cold range (18–20), so this run does not show that the pool helps. The recorded run predates the pool hit counters: each control-plane row now prints `pool hits h/n`, from per-job `pool_hit` / `pool_miss` trace stamps taken at worker admission. An interim run after the counters were added (`--creates 30 --warmup 3 --trials 1 --skip-runsc`) reported pool hits 30/30 for pool=4 and 0/30 cold. In that run `worker_recv -> boot_sent` p50 was 3.27 ms pooled against 4.68 ms cold. That is one interim run and decides nothing.
 
 ### Where the cold create's ~18–20 ms goes (p50 of per-create deltas, trials 1..3)
 
 | stage | from | p50 delta ms | where |
 |---|---|---|---|
-| api_accept | post | 4.5 / 4.8 / 4.8 | API accept loop polls a non-blocking listener with a 5 ms sleep (`ACCEPT_POLL_SLEEP`), plus one thread spawn per connection |
+| api_accept | post | 4.5 / 4.8 / 4.8 | API accept loop polls a non-blocking listener with a 5 ms sleep (`ACCEPT_POLL_SLEEP`), plus one thread spawn per connection. ~4.5 ms is the worst-case phase of that poll: sequential creates arrive just after the loop starts sleeping. A separate control PR replaces it with a blocking accept |
 | create_committed | api_accept | 2.3 / 1.9 / 1.9 | shard log append + durable commit, acked to the API |
 | sched_seen | create_committed | ~0 | scheduler long-poll wakes on commit |
 | placed | sched_seen | 2.5 / 1.8 / 2.1 | placement decision + placement record commit |
@@ -47,6 +47,8 @@ The 200 ms target holds with room to spare for cold creates: p99 29–43 ms over
 | warden_ready | boot_sent | 3.5 / 3.8 / 3.4 | warden loads the image and boots the guest |
 | ready_committed + create_returned | warden_ready | 0.4 | readiness into the log, API long-poll wakes |
 | exit path | first_output -> exit_committed | ~17 | warden teardown ~5, warden exit wait ~5.6, worker journal + ExitReport ~4, exit commit ~2 |
+
+The bench's 1 ms `GET /v1/sandboxes/<job>` polling for `exit_observed` runs inside the exit window, between `create_returned` and `exit_committed`, so it competes with the exit path for the API and log. It does not overlap any stage before `create_returned`.
 
 ### Decisions and fixes from this run
 

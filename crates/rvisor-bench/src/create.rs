@@ -103,6 +103,7 @@ struct CreateSample {
     create_ms: f64,
     stages_ns: HashMap<&'static str, u64>,
     job: String,
+    pool_hit: bool,
 }
 
 enum Column {
@@ -470,6 +471,7 @@ impl Plane {
             create_ms,
             stages_ns,
             job,
+            pool_hit: false,
         })
     }
 
@@ -526,6 +528,7 @@ fn run_plane_samples(
     }
     let traces = plane.traces();
     for s in &mut samples {
+        s.pool_hit = traces.contains_key(&("pool_hit".to_owned(), s.job.clone()));
         for (stage, _) in STAGES {
             if let Some(&ns) = traces.get(&((*stage).to_owned(), s.job.clone())) {
                 s.stages_ns.insert(stage, ns);
@@ -582,9 +585,11 @@ fn format_trial(n: usize, cfg: &CreateBenchConfig, trial: &Trial) -> String {
         let p99 = percentile(&create, 99.0);
         let _ = writeln!(
             out,
-            "\n{label}: create p99 {p99:.2} ms vs {TARGET_MS:.0} ms target -> {} (n={})",
+            "\n{label}: create p99 {p99:.2} ms vs {TARGET_MS:.0} ms target -> {} (n={}, pool hits {}/{})",
             if p99 <= TARGET_MS { "within" } else { "over" },
-            cfg.creates
+            cfg.creates,
+            s.iter().filter(|x| x.pool_hit).count(),
+            s.len()
         );
         let _ = writeln!(
             out,
