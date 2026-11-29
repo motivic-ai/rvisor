@@ -5,7 +5,7 @@
 //! the build-time generated `SYSCALL_TABLE_*` arrays store plain non-generic
 //! function pointers (`fn(&mut SyscallCtx<'_>, &SyscallArgs) -> SyscallOutcome`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
@@ -232,12 +232,16 @@ pub trait GuestMm: Send + Sync {
     }
 }
 
-/// [`ProcMemory`] over a [`GuestMm`], for [`Vfs::set_proc_memory`].
-pub struct GuestMmProcView(pub Arc<dyn GuestMm>);
+/// [`ProcMemory`] over a [`GuestMm`], for [`Vfs::set_proc_memory`]. Weak, so the
+/// VFS does not keep guest memory alive after the sandbox drops its manager.
+pub struct GuestMmProcView(pub Weak<dyn GuestMm>);
 
 impl ProcMemory for GuestMmProcView {
     fn vmas(&self, space: Handle<AddressSpace>) -> Vec<VmaInfo> {
-        self.0.list_vmas(space).unwrap_or_default()
+        self.0
+            .upgrade()
+            .and_then(|mm| mm.list_vmas(space).ok())
+            .unwrap_or_default()
     }
 }
 

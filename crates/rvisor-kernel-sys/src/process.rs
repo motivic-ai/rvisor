@@ -191,7 +191,7 @@ impl Kernel {
     pub fn new(cfg: KernelConfig) -> Arc<Self> {
         let vcpus = VcpuRegistry::new(Arc::clone(&cfg.platform));
         if let Some(vfs) = &cfg.vfs {
-            vfs.set_proc_memory(Arc::new(GuestMmProcView(Arc::clone(&cfg.mm))));
+            vfs.set_proc_memory(Arc::new(GuestMmProcView(Arc::downgrade(&cfg.mm))));
         }
         let itimers = Arc::<ItimerTicker>::default();
         let (ticker, tasks, registry) = (

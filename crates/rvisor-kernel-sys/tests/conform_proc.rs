@@ -213,9 +213,8 @@ impl Env {
             .expect("MmManager"),
         );
         let vfs = Vfs::with_tasks(Arc::clone(&tasks)).expect("Vfs");
-        vfs.set_proc_memory(Arc::new(GuestMmProcView(
-            Arc::clone(&mm) as Arc<dyn GuestMm>
-        )));
+        let mm_dyn: Arc<dyn GuestMm> = Arc::clone(&mm) as _;
+        vfs.set_proc_memory(Arc::new(GuestMmProcView(Arc::downgrade(&mm_dyn))));
         let thread = quiescence.register();
         let root = MemFs::new(
             Arc::clone(&quiescence),
@@ -1314,7 +1313,8 @@ fn proc_fd_link_reopens_a_custom_pathless_kind() {
     let mut env = Env::new(ArchKind::X86_64);
     let kind = FileKind(FileKind::CUSTOM_BASE + 7);
     let sink = Arc::new(Sink(std::sync::Mutex::new(Vec::new())));
-    env.vfs.register_file_ops(kind, Arc::clone(&sink) as Arc<dyn FileOps>);
+    env.vfs
+        .register_file_ops(kind, Arc::clone(&sink) as Arc<dyn FileOps>);
     let fd = env
         .vfs
         .create_anon_fd(&env.thread, &env.fds, kind, OpenFlags::WRONLY, 1, 0)
