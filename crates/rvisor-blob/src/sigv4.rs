@@ -1,0 +1,821 @@
+//! Pure-Rust HMAC-SHA256, AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request signing,
+//! URI percent-encoding, and RFC 7231 / ISO-8601 UTC timestamp utilities.
+//!
+//! Zero extra external dependencies: built strictly on `sha2::Sha256` and `std`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use sha2::{Digest as _, Sha256};
+
+use crate::error::BlobError;
+use crate::key::hex_encode;
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// AWS / S3-compatible signing credentials.
+///
+/// [`fmt::Debug`] redacts `secret_access_key` and `session_token` so secrets are never
+/// accidentally written to logs or error displays.
+#[derive(Clone, Eq, PartialEq)]
+pub struct S3Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+impl S3Credentials {
+    /// Construct static access key credentials without a session token.
+    pub fn new(access_key_id: impl Into<String>, secret_access_key: impl Into<String>) -> Self {
+        Self {
+            access_key_id: access_key_id.into(),
+            secret_access_key: secret_access_key.into(),
+            session_token: None,
+        }
+    }
+
+    /// Attach a temporary STS `x-amz-security-token`.
+    pub fn with_session_token(mut self, token: impl Into<String>) -> Self {
+        self.session_token = Some(token.into());
+        self
+    }
+}
+
+impl fmt::Debug for S3Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Credentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Parameters for signing an HTTP request with AWS Signature Version 4.
+#[derive(Clone, Debug)]
+pub struct SigV4Request<'a> {
+    /// HTTP method (`"GET"`, `"HEAD"`, `"PUT"`, `"DELETE"`, ...).
+    pub method: &'a str,
+    /// Raw (unencoded) URI path starting with `'/'` (e.g. `"/bucket/d/0123..."`).
+    pub canonical_path: &'a str,
+    /// Raw (unencoded) query parameter `(key, value)` pairs; sorted and encoded during signing.
+    pub query: &'a [(String, String)],
+    /// HTTP `Host` header value (e.g. `"127.0.0.1:9000"` or `"bucket.s3.amazonaws.com"`).
+    pub host: &'a str,
+    /// Additional headers to include in the signature (e.g. `range`, `if-match`, `content-type`).
+    pub extra_headers: &'a [(String, String)],
+    /// Request body bytes (empty slice for `GET`/`HEAD`/`DELETE`).
+    pub payload: &'a [u8],
+    /// AWS signing region (e.g. `"us-east-1"`).
+    pub region: &'a str,
+    /// AWS service name (e.g. `"s3"`).
+    pub service: &'a str,
+    /// Credentials used to derive the signing key.
+    pub credentials: &'a S3Credentials,
+    /// UTC timestamp in basic ISO-8601 format `"YYYYMMDDTHHMMSSZ"`.
+    pub amz_date: &'a str,
+}
+
+/// Result of AWS SigV4 signing containing headers to send and intermediate artifacts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedHeaders {
+    /// Full `Authorization` header value (`AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`).
+    pub authorization: String,
+    /// `x-amz-date` header value (`YYYYMMDDTHHMMSSZ`).
+    pub x_amz_date: String,
+    /// `x-amz-content-sha256` hex payload digest.
+    pub x_amz_content_sha256: String,
+    /// Optional `x-amz-security-token` value when temporary credentials are used.
+    pub x_amz_security_token: Option<String>,
+    /// Semicolon-separated sorted lowercase header names covered by the signature.
+    pub signed_header_names: String,
+    /// Lowercase hex HMAC-SHA256 signature.
+    pub signature: String,
+    /// Canonical request string (useful for deterministic verification and debugging).
+    pub canonical_request: String,
+    /// String-to-sign fed into the final HMAC-SHA256.
+    pub string_to_sign: String,
+}
+
+/// Parsed fields from an incoming `Authorization: AWS4-HMAC-SHA256 ...` header.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedAuthorization {
+    pub access_key_id: String,
+    pub date_stamp: String,
+    pub region: String,
+    pub service: String,
+    pub signed_headers: Vec<String>,
+    pub signature: String,
+}
+
+/// Compute RFC 2104 HMAC-SHA256 over `data` using `key`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5Cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// Compute lowercase hexadecimal SHA-256 of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(data).into();
+    hex_encode(&digest)
+}
+
+/// Percent-encode `input` according to AWS SigV4 / RFC 3986 unreserved rules.
+///
+/// Unreserved bytes (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) pass through unchanged.
+/// Forward slash `'/'` passes through when `encode_slash` is `false` (canonical URI paths)
+/// and is encoded as `%2F` when `encode_slash` is `true` (query parameters).
+pub fn uri_encode(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let keep = matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+        ) || (!encode_slash && b == b'/');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decode a percent-encoded UTF-8 string (`%XX` -> byte).
+pub fn uri_decode(input: &str) -> Result<String, BlobError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(BlobError::InvalidFormat(format!(
+                    "truncated percent escape in {input:?}"
+                )));
+            }
+            let hi = decode_hex_nibble(bytes[i + 1])?;
+            let lo = decode_hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|e| BlobError::InvalidFormat(format!("invalid UTF-8 after URI decode: {e}")))
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, BlobError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(BlobError::InvalidFormat(format!(
+            "invalid hex byte {b:#04x} in percent escape"
+        ))),
+    }
+}
+
+/// Build the SigV4 canonical URI from a raw path.
+pub fn canonical_uri(path: &str) -> String {
+    if path.is_empty() {
+        "/".to_owned()
+    } else if path.starts_with('/') {
+        uri_encode(path, false)
+    } else {
+        let mut s = String::with_capacity(path.len() + 1);
+        s.push('/');
+        s.push_str(&uri_encode(path, false));
+        s
+    }
+}
+
+/// Build the SigV4 canonical query string (sorted by encoded key, then encoded value).
+pub fn canonical_query_string(query: &[(String, String)]) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(String, String)> = query
+        .iter()
+        .map(|(k, v)| (uri_encode(k, true), uri_encode(v, true)))
+        .collect();
+    pairs.sort();
+    let mut out = String::new();
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
+}
+
+/// Normalize a header value per SigV4 `trimall`: trim leading/trailing ASCII whitespace
+/// and collapse internal runs of spaces/tabs to a single space.
+fn normalize_header_value(value: &str) -> String {
+    let trimmed = value.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_ws = false;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+/// Derive the SigV4 signing key `HMAC(HMAC(HMAC(HMAC("AWS4" + secret, date), region), service), "aws4_request")`.
+fn derive_signing_key(
+    secret_access_key: &str,
+    date_stamp: &str,
+    region: &str,
+    service: &str,
+) -> [u8; 32] {
+    let mut k_secret = Vec::with_capacity(4 + secret_access_key.len());
+    k_secret.extend_from_slice(b"AWS4");
+    k_secret.extend_from_slice(secret_access_key.as_bytes());
+
+    let k_date = hmac_sha256(&k_secret, date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
+/// Sign an HTTP request using AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
+pub fn sign_request(req: &SigV4Request<'_>) -> SignedHeaders {
+    let payload_hash = sha256_hex(req.payload);
+
+    let mut header_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in req.extra_headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization"
+                | "host"
+                | "x-amz-content-sha256"
+                | "x-amz-date"
+                | "x-amz-security-token"
+        ) {
+            continue;
+        }
+        header_map
+            .entry(lower)
+            .or_default()
+            .push(normalize_header_value(v));
+    }
+
+    header_map.insert("host".into(), vec![normalize_header_value(req.host)]);
+    header_map.insert("x-amz-content-sha256".into(), vec![payload_hash.clone()]);
+    header_map.insert(
+        "x-amz-date".into(),
+        vec![normalize_header_value(req.amz_date)],
+    );
+    if let Some(tok) = &req.credentials.session_token {
+        header_map.insert(
+            "x-amz-security-token".into(),
+            vec![normalize_header_value(tok)],
+        );
+    }
+
+    let mut canonical_headers = String::new();
+    let mut signed_names = Vec::with_capacity(header_map.len());
+    for (name, values) in &header_map {
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&values.join(","));
+        canonical_headers.push('\n');
+        signed_names.push(name.as_str());
+    }
+    let signed_header_names = signed_names.join(";");
+
+    let canon_uri = canonical_uri(req.canonical_path);
+    let canon_query = canonical_query_string(req.query);
+    let method_upper = req.method.to_ascii_uppercase();
+
+    let canonical_request = format!(
+        "{method_upper}\n{canon_uri}\n{canon_query}\n{canonical_headers}\n{signed_header_names}\n{payload_hash}"
+    );
+
+    let date_stamp = if req.amz_date.len() >= 8 && req.amz_date.is_ascii() {
+        &req.amz_date[..8]
+    } else {
+        req.amz_date
+    };
+    let credential_scope = format!("{date_stamp}/{}/{}/aws4_request", req.region, req.service);
+    let canonical_hash = sha256_hex(canonical_request.as_bytes());
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{credential_scope}\n{canonical_hash}",
+        req.amz_date
+    );
+
+    let signing_key = derive_signing_key(
+        &req.credentials.secret_access_key,
+        date_stamp,
+        req.region,
+        req.service,
+    );
+    let signature = hex_encode(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_header_names}, Signature={signature}",
+        req.credentials.access_key_id
+    );
+
+    SignedHeaders {
+        authorization,
+        x_amz_date: req.amz_date.to_owned(),
+        x_amz_content_sha256: payload_hash,
+        x_amz_security_token: req.credentials.session_token.clone(),
+        signed_header_names,
+        signature,
+        canonical_request,
+        string_to_sign,
+    }
+}
+
+/// Parse an `Authorization: AWS4-HMAC-SHA256 ...` header value.
+pub fn parse_authorization_header(header: &str) -> Option<ParsedAuthorization> {
+    let rest = header.trim().strip_prefix("AWS4-HMAC-SHA256 ")?;
+    let mut credential: Option<&str> = None;
+    let mut signed_headers: Option<&str> = None;
+    let mut signature: Option<&str> = None;
+
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(val) = part.strip_prefix("Credential=") {
+            credential = Some(val);
+        } else if let Some(val) = part.strip_prefix("SignedHeaders=") {
+            signed_headers = Some(val);
+        } else if let Some(val) = part.strip_prefix("Signature=") {
+            signature = Some(val);
+        }
+    }
+
+    let cred_parts: Vec<&str> = credential?.split('/').collect();
+    if cred_parts.len() != 5 || cred_parts[4] != "aws4_request" {
+        return None;
+    }
+    let sh_str = signed_headers?;
+    if sh_str.is_empty() {
+        return None;
+    }
+    let sig = signature?;
+    if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    Some(ParsedAuthorization {
+        access_key_id: cred_parts[0].to_owned(),
+        date_stamp: cred_parts[1].to_owned(),
+        region: cred_parts[2].to_owned(),
+        service: cred_parts[3].to_owned(),
+        signed_headers: sh_str.split(';').map(str::to_owned).collect(),
+        signature: sig.to_ascii_lowercase(),
+    })
+}
+
+/// Verify an incoming HTTP request's AWS SigV4 signature against known `credentials`.
+pub fn verify_request_signature(
+    method: &str,
+    raw_path: &str,
+    query: &[(String, String)],
+    headers: &[(String, String)],
+    payload: &[u8],
+    credentials: &S3Credentials,
+) -> bool {
+    let Some(auth_val) = header_lookup(headers, "authorization") else {
+        return false;
+    };
+    let Some(parsed) = parse_authorization_header(auth_val) else {
+        return false;
+    };
+    if parsed.access_key_id != credentials.access_key_id {
+        return false;
+    }
+    let Some(amz_date) = header_lookup(headers, "x-amz-date") else {
+        return false;
+    };
+    if !amz_date.starts_with(&parsed.date_stamp) {
+        return false;
+    }
+
+    // Enforce session token match if credentials carry a session token.
+    if credentials.session_token.as_deref() != header_lookup(headers, "x-amz-security-token") {
+        return false;
+    }
+
+    let payload_hash = sha256_hex(payload);
+    if let Some(sent_hash) = header_lookup(headers, "x-amz-content-sha256")
+        && !constant_time_eq(sent_hash.as_bytes(), payload_hash.as_bytes())
+        && sent_hash != "UNSIGNED-PAYLOAD"
+    {
+        return false;
+    }
+    let effective_payload_hash =
+        header_lookup(headers, "x-amz-content-sha256").unwrap_or(&payload_hash);
+
+    // Build canonical headers strictly from the headers listed in SignedHeaders.
+    let mut header_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in headers {
+        header_map
+            .entry(k.to_ascii_lowercase())
+            .or_default()
+            .push(normalize_header_value(v));
+    }
+
+    let mut canonical_headers = String::new();
+    for name in &parsed.signed_headers {
+        let Some(vals) = header_map.get(name) else {
+            return false;
+        };
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&vals.join(","));
+        canonical_headers.push('\n');
+    }
+
+    let signed_header_names = parsed.signed_headers.join(";");
+    let canon_uri = canonical_uri(raw_path);
+    let canon_query = canonical_query_string(query);
+    let canonical_request = format!(
+        "{}\n{canon_uri}\n{canon_query}\n{canonical_headers}\n{signed_header_names}\n{effective_payload_hash}",
+        method.to_ascii_uppercase()
+    );
+    let credential_scope = format!(
+        "{}/{}/{}/aws4_request",
+        parsed.date_stamp, parsed.region, parsed.service
+    );
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let signing_key = derive_signing_key(
+        &credentials.secret_access_key,
+        &parsed.date_stamp,
+        &parsed.region,
+        &parsed.service,
+    );
+    let expected = hex_encode(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    constant_time_eq(expected.as_bytes(), parsed.signature.as_bytes())
+}
+
+fn header_lookup<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ---------------------------------------------------------------------------
+// Pure-integer UTC date/time formatting and parsing (Howard Hinnant algorithm)
+// ---------------------------------------------------------------------------
+
+/// Convert days since Unix epoch (`1970-01-01`) to proleptic Gregorian `(year, month 1..=12, day 1..=31)`.
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u32, d as u32)
+}
+
+/// Convert proleptic Gregorian `(year, month 1..=12, day 1..=31)` to days since `1970-01-01`.
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Format Unix seconds as AWS SigV4 `x-amz-date` (`"YYYYMMDDTHHMMSSZ"`).
+pub fn format_amz_date(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
+/// Format Unix seconds as RFC 7231 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`).
+pub fn format_http_date(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    let wd_str = WEEKDAYS[weekday];
+    let mon_str = MONTHS[(month - 1) as usize];
+    format!("{wd_str}, {day:02} {mon_str} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+}
+
+/// Format Unix milliseconds as ISO-8601 UTC (`"2013-05-24T00:00:00.000Z"`).
+pub fn format_iso8601_utc_ms(unix_ms: u64) -> String {
+    let unix_secs = unix_ms / 1_000;
+    let ms = unix_ms % 1_000;
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
+}
+
+/// Parse an RFC 7231 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`) into Unix milliseconds.
+pub fn parse_http_date_ms(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    let (_, rest) = trimmed.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+
+    let day: u32 = parts[0].parse().ok()?;
+    let month = MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(parts[1]))
+        .map(|idx| (idx + 1) as u32)?;
+    let year: i32 = parts[2].parse().ok()?;
+    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+
+    let time_parts: Vec<&str> = parts[3].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: u64 = time_parts[0].parse().ok()?;
+    let minute: u64 = time_parts[1].parse().ok()?;
+    let second: u64 = time_parts[2].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    secs.checked_mul(1_000)
+}
+
+/// Parse an ISO-8601 UTC timestamp (`"2013-05-24T00:00:00Z"` or `"2013-05-24T00:00:00.123Z"`)
+/// into Unix milliseconds.
+pub fn parse_iso8601_utc_ms(input: &str) -> Option<u64> {
+    let trimmed = input.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = trimmed.split_once('T')?;
+    let d: Vec<&str> = date_part.split('-').collect();
+    if d.len() != 3 {
+        return None;
+    }
+    let year: i32 = d[0].parse().ok()?;
+    let month: u32 = d[1].parse().ok()?;
+    let day: u32 = d[2].parse().ok()?;
+    if year < 1970 || !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+
+    let (hms, frac_ms) = if let Some((hms, frac)) = time_part.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // Scale fractional seconds to milliseconds (pad right with zeros or truncate beyond 3).
+        let mut ms_digits = [b'0'; 3];
+        for (dst, &src) in ms_digits.iter_mut().zip(frac.as_bytes().iter()) {
+            *dst = src;
+        }
+        let ms_str = std::str::from_utf8(&ms_digits).ok()?;
+        let ms: u64 = ms_str.parse().ok()?;
+        (hms, ms)
+    } else {
+        (time_part, 0u64)
+    };
+
+    let t: Vec<&str> = hms.split(':').collect();
+    if t.len() != 3 {
+        return None;
+    }
+    let hour: u64 = t[0].parse().ok()?;
+    let minute: u64 = t[1].parse().ok()?;
+    let second: u64 = t[2].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    secs.checked_mul(1_000)?.checked_add(frac_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc4231_hmac_sha256_vectors() {
+        // Test Case 1: Key = 20 bytes of 0x0b, Data = "Hi There"
+        let key1 = [0x0bu8; 20];
+        let mac1 = hmac_sha256(&key1, b"Hi There");
+        assert_eq!(
+            hex_encode(&mac1),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+        let mac2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            hex_encode(&mac2),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // Test Case 6: Key > 64 bytes (131 bytes of 0xaa)
+        let key6 = [0xaau8; 131];
+        let mac6 = hmac_sha256(
+            &key6,
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            hex_encode(&mac6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn official_aws_s3_sigv4_vectors() {
+        let creds = S3Credentials::new(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+
+        // Official AWS S3 SigV4 Example 1: GET Object with Range header
+        let signed_get = sign_request(&SigV4Request {
+            method: "GET",
+            canonical_path: "/test.txt",
+            query: &[],
+            host: "examplebucket.s3.amazonaws.com",
+            extra_headers: &[("Range".into(), "bytes=0-9".into())],
+            payload: b"",
+            region: "us-east-1",
+            service: "s3",
+            credentials: &creds,
+            amz_date: "20130524T000000Z",
+        });
+        assert_eq!(
+            signed_get.signature,
+            "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
+        assert_eq!(
+            signed_get.signed_header_names,
+            "host;range;x-amz-content-sha256;x-amz-date"
+        );
+
+        // Official AWS S3 SigV4 Example 2: PUT Object with special char '$' and payload
+        let signed_put = sign_request(&SigV4Request {
+            method: "PUT",
+            canonical_path: "/test$file.text",
+            query: &[],
+            host: "examplebucket.s3.amazonaws.com",
+            extra_headers: &[
+                ("Date".into(), "Fri, 24 May 2013 00:00:00 GMT".into()),
+                ("x-amz-storage-class".into(), "REDUCED_REDUNDANCY".into()),
+            ],
+            payload: b"Welcome to Amazon S3.",
+            region: "us-east-1",
+            service: "s3",
+            credentials: &creds,
+            amz_date: "20130524T000000Z",
+        });
+        assert_eq!(
+            signed_put.signature,
+            "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+        );
+
+        // Official AWS S3 SigV4 Example 3: GET Bucket (List Objects) with query params
+        let signed_list = sign_request(&SigV4Request {
+            method: "GET",
+            canonical_path: "/",
+            query: &[
+                ("prefix".into(), "J".into()),
+                ("max-keys".into(), "2".into()),
+            ],
+            host: "examplebucket.s3.amazonaws.com",
+            extra_headers: &[],
+            payload: b"",
+            region: "us-east-1",
+            service: "s3",
+            credentials: &creds,
+            amz_date: "20130524T000000Z",
+        });
+        assert_eq!(
+            signed_list.signature,
+            "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        );
+    }
+
+    #[test]
+    fn http_and_iso8601_date_roundtrips() {
+        // RFC 7231 example date: Sun, 06 Nov 1994 08:49:37 GMT == 784111777
+        let secs = 784_111_777u64;
+        let http = format_http_date(secs);
+        assert_eq!(http, "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(parse_http_date_ms(&http), Some(secs * 1_000));
+
+        // 2013-05-24T00:00:00Z == 1369353600
+        let s3_secs = 1_369_353_600u64;
+        assert_eq!(format_amz_date(s3_secs), "20130524T000000Z");
+        assert_eq!(format_http_date(s3_secs), "Fri, 24 May 2013 00:00:00 GMT");
+        let iso = format_iso8601_utc_ms(s3_secs * 1_000 + 456);
+        assert_eq!(iso, "2013-05-24T00:00:00.456Z");
+        assert_eq!(parse_iso8601_utc_ms(&iso), Some(s3_secs * 1_000 + 456));
+        assert_eq!(
+            parse_iso8601_utc_ms("2013-05-24T00:00:00Z"),
+            Some(s3_secs * 1_000)
+        );
+    }
+}

@@ -1,0 +1,198 @@
+//! Shared `Host` layer: [`BackingRegistry`], [`PortableHost`], and (on Linux) [`LinuxHost`].
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+pub mod portable;
+
+#[cfg(target_os = "linux")]
+pub use linux::LinuxHost;
+pub use portable::PortableHost;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use rvisor_kernel_core::BackingId;
+
+/// Configurable console output sink used by [`LinuxHost`] and [`PortableHost`].
+pub type ConsoleSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Kind of host backing registered in [`BackingRegistry`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum RegionKind {
+    /// Anonymous memory backed by a `memfd` mapped `MAP_SHARED` in the warden
+    /// and mapped `MAP_SHARED` into stub processes so warden and guest share
+    /// physical pages.
+    SharedMemfd,
+    /// Read-only file backing mapped `MAP_PRIVATE` (copy-on-write, never
+    /// modifying the underlying file).
+    PrivateFile,
+    /// Private anonymous host memory (not fd-backed for cross-process sharing).
+    PrivateAnon,
+}
+
+/// Descriptor stored in [`BackingRegistry`] for a host memory backing.
+///
+/// The contract `BackingId(region.id.0)` holds for all regions allocated by
+/// [`LinuxHost`], allowing `rvisor-kernel-frames` (`Host::alloc_region`) to plug
+/// directly into `Platform::map` (`ExtentRun { backing: BackingId(region.id.0), .. }`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BackingEntry {
+    /// Underlying host file descriptor (`-1` when not fd-backed).
+    pub fd: i32,
+    /// Starting byte offset inside `fd` corresponding to offset 0 of this backing.
+    pub fd_offset: u64,
+    /// Warden host virtual address (`0` for unregistered-mapping read-only file sources).
+    pub base: usize,
+    /// Length in bytes of this backing.
+    pub len: usize,
+    /// Backing kind.
+    pub kind: RegionKind,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct OwnedFd(i32);
+
+#[cfg(target_os = "linux")]
+impl OwnedFd {
+    #[inline]
+    pub(crate) const fn new(fd: i32) -> Self {
+        Self(fd)
+    }
+
+    #[inline]
+    pub(crate) const fn as_raw_fd(&self) -> i32 {
+        self.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            let _ = crate::sys::close(self.0);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StoredBacking {
+    entry: BackingEntry,
+    #[cfg(target_os = "linux")]
+    fd_guard: Option<Arc<OwnedFd>>,
+}
+
+/// Process-wide monotonic ID generator shared across all `Host` and
+/// [`BackingRegistry`] instances so `RegionId`s and source IDs never collide
+/// across parallel tests or host instances. Starts at `1` (`0` is reserved).
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Thread-safe registry mapping [`BackingId`]s to host backing descriptors.
+///
+/// Shared between [`LinuxHost`] (which registers allocated regions and read-only
+/// file sources) and `Platform` backends (which look up the underlying file
+/// descriptor during `Platform::map`).
+#[derive(Debug, Default)]
+pub struct BackingRegistry {
+    entries: RwLock<HashMap<BackingId, StoredBacking>>,
+}
+
+impl BackingRegistry {
+    /// Return the default process-wide [`BackingRegistry`] singleton.
+    pub fn global() -> Arc<Self> {
+        static GLOBAL: OnceLock<Arc<BackingRegistry>> = OnceLock::new();
+        Arc::clone(GLOBAL.get_or_init(|| Arc::new(Self::new())))
+    }
+
+    /// Create an isolated [`BackingRegistry`] instance.
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Allocate the next globally unique non-zero region/backing/source ID.
+    #[inline]
+    pub fn next_id() -> u64 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Register a backing descriptor under `id`.
+    pub fn register(&self, id: BackingId, entry: BackingEntry) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            id,
+            StoredBacking {
+                entry,
+                #[cfg(target_os = "linux")]
+                fd_guard: None,
+            },
+        );
+    }
+
+    /// Register a backing descriptor alongside an `OwnedFd` refcount guard so
+    /// concurrent `Platform::map` calls cannot race with fd closure.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_owned(
+        &self,
+        id: BackingId,
+        entry: BackingEntry,
+        fd_guard: Option<Arc<OwnedFd>>,
+    ) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(id, StoredBacking { entry, fd_guard });
+    }
+
+    /// Remove and return the backing descriptor for `id`, if present.
+    pub fn unregister(&self, id: BackingId) -> Option<BackingEntry> {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&id).map(|stored| stored.entry)
+    }
+
+    /// Look up the backing descriptor for `id`.
+    pub fn get(&self, id: BackingId) -> Option<BackingEntry> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(&id).map(|stored| stored.entry)
+    }
+
+    /// Look up a backing descriptor and clone its `OwnedFd` guard so the
+    /// underlying fd stays open while a `Platform::map` syscall runs.
+    ///
+    /// Used by `ptrace::arm64` today and shared with future Linux backends (`x86_64`).
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn get_with_guard(
+        &self,
+        id: BackingId,
+    ) -> Option<(BackingEntry, Option<Arc<OwnedFd>>)> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&id)
+            .map(|stored| (stored.entry, stored.fd_guard.clone()))
+    }
+
+    /// Return the number of currently registered backings.
+    pub fn len(&self) -> usize {
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Return `true` if no backings are registered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Clear the low `page_count` bits of `bitmap_out` without disturbing any
+/// higher bits in a partially-used trailing word.
+pub(crate) fn clear_bitmap_range(bitmap_out: &mut [u64], page_count: usize) {
+    let full_words = page_count / 64;
+    let rem_bits = page_count % 64;
+    for word in &mut bitmap_out[..full_words] {
+        *word = 0;
+    }
+    if rem_bits != 0 {
+        let mask = (1u64 << rem_bits) - 1;
+        bitmap_out[full_words] &= !mask;
+    }
+}
