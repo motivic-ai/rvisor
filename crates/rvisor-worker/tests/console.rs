@@ -387,6 +387,15 @@ impl Worker {
         }
     }
 
+    fn next_reply(&mut self) -> WorkerMessage {
+        loop {
+            match self.next() {
+                WorkerMessage::ExitReport(_) => {}
+                msg => return msg,
+            }
+        }
+    }
+
     fn spawn(&mut self, job_id: JobId) {
         let mut request_id = [0u8; 16];
         request_id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
@@ -419,11 +428,11 @@ impl Worker {
             }),
             job_id.sequence,
         );
-        match self.next() {
+        match self.next_reply() {
             WorkerMessage::SpawnAdmitReply(r) => assert_eq!(r.decision, AdmitDecision::Admitted),
             other => panic!("expected SpawnAdmitReply, got {other:?}"),
         }
-        match self.next() {
+        match self.next_reply() {
             WorkerMessage::SpawnReadyEvent(ev) => {
                 assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }), "{ev:?}")
             }
