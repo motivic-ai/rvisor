@@ -247,6 +247,38 @@ impl GuestInterface {
             .map_err(|e| GuestError::from_guest_io(&self.guest_dir, path, e))
     }
 
+    /// Read the guest-reported load score from `<guest_dir>/load` (Issue #212).
+    ///
+    /// Used by `rvisor-infra-edge`'s `least_loaded_reported` service balancing policy:
+    /// a lower numeric score indicates a less loaded replica.
+    pub fn read_load_score(&self) -> Result<u64, GuestError> {
+        let path = self.guest_dir.join("load");
+        let raw = meta::read_single_value_file(&self.guest_dir, &path)?;
+        raw.trim()
+            .parse::<u64>()
+            .map_err(|_| GuestError::ParseError {
+                path,
+                line: Some(1),
+                message: format!("invalid load score `{raw}`: expected unsigned integer u64"),
+            })
+    }
+
+    /// Write a guest-reported load score (`<score>\n`) to `<guest_dir>/load` (Issue #212).
+    pub fn set_load_score(&self, score: u64) -> Result<(), GuestError> {
+        self.verify_sandbox_dir()?;
+        let path = self.guest_dir.join("load");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|e| GuestError::from_guest_io(&self.guest_dir, path.clone(), e))?;
+        let wire = format!("{score}\n");
+        file.write_all(wire.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|e| GuestError::from_guest_io(&self.guest_dir, path, e))
+    }
+
     /// Read cgroup v2 resource limits and usage from `<cgroup_dir>`.
     pub fn read_cgroup_limits(&self) -> Result<CgroupLimits, GuestError> {
         CgroupLimits::read_from_dir(&self.cgroup_dir)
