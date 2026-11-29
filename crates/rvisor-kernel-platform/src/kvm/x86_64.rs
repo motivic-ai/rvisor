@@ -41,7 +41,7 @@
 
 use core::arch::naked_asm;
 use core::ffi::{c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -1461,6 +1461,39 @@ struct SpaceHandle {
     pml4_gpa: u64,
     tlb_gen: AtomicU64,
     alive: AtomicBool,
+    /// Non-zero while an MM operation is performing a live present `2 MiB <-> 4 KiB`
+    /// (`PS: 1 <-> 0`) page-size transition. `Platform::run` parks outside `KVM_RUN`
+    /// while non-zero so no two vCPUs can simultaneously cache overlapping 2 MiB and
+    /// 4 KiB TLB entries (x86-64 TLB multihit / AMD APM Vol. 2 §7.3.3 / Intel SDM Vol. 3A §4.10.2.3).
+    quiescing: AtomicU32,
+}
+
+/// RAII guard that quiesces every vCPU executing in `space` before a present
+/// `2 MiB <-> 4 KiB` (`PS: 1 <-> 0`) PDE page-size transition and advances
+/// `tlb_gen` before releasing parked vCPUs so every vCPU flushes its TLB before
+/// re-entering Ring 3.
+struct SpaceQuiesceGuard {
+    handle: Arc<SpaceHandle>,
+}
+
+impl SpaceQuiesceGuard {
+    fn acquire(kvm: &KvmPlatform, space: SpaceId, handle: &Arc<SpaceHandle>) -> Self {
+        handle.quiescing.fetch_add(1, Ordering::SeqCst);
+        let guard = Self {
+            handle: Arc::clone(handle),
+        };
+        kvm.shootdown_space(space, u64::MAX);
+        guard
+    }
+}
+
+impl Drop for SpaceQuiesceGuard {
+    fn drop(&mut self) {
+        // Advance `tlb_gen` BEFORE releasing `quiescing` so every re-entering vCPU
+        // sees a strictly newer generation and reloads `CR3` before touching Ring 3.
+        self.handle.tlb_gen.fetch_add(1, Ordering::SeqCst);
+        self.handle.quiescing.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct AddressSpace {
@@ -2446,20 +2479,20 @@ fn find_pd_for_va(arena: &PageTableArena, pml4_host: usize, va: u64) -> Option<u
     Some(table_host)
 }
 
-/// Split a 2 MiB leaf PDE (`PDE_PS`) at `(pd_host, pd_idx)` into a newly allocated
-/// 4 KiB PT page populated with 512 equivalent 4 KiB leaf PTEs.
+/// Allocate and populate a 4 KiB PT page containing 512 equivalent 4 KiB leaf PTEs
+/// derived from the 2 MiB leaf PDE `pde`, WITHOUT yet publishing it to `PD[pd_idx]`.
 ///
-/// The new PT page is fully initialized before the non-PS PDE is published with
-/// `Ordering::Release`. Callers splitting a present 2 MiB PDE MUST trigger a TLB
-/// shootdown so running vCPUs cannot retain stale 2 MiB TLB entries.
-fn split_huge_pde<F>(
+/// Callers apply their target sub-range update to the returned [`PtPage`] and then
+/// publish `pt.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER` into `PD[pd_idx]` with
+/// `Ordering::Release`. When `(pde & PTE_PRESENT) != 0`, callers MUST hold a
+/// [`SpaceQuiesceGuard`] before publishing so no vCPU can observe a live `PS: 1 -> 0`
+/// transition and incur an x86-64 TLB multihit.
+fn prepare_split_huge_pde<F>(
     arena: &mut PageTableArena,
     vm_fd: RawFd,
-    pd_host: usize,
-    pd_idx: usize,
     pde: u64,
     alloc_slot: &mut F,
-) -> Result<usize, PlatformError>
+) -> Result<PtPage, PlatformError>
 where
     F: FnMut() -> Result<u32, PlatformError>,
 {
@@ -2471,9 +2504,7 @@ where
         let page_gpa = base_gpa + (i as u64) * PAGE_SIZE;
         arena.pte_store(pt.host_base, i, page_gpa | leaf_flags, Ordering::Relaxed);
     }
-    let pd_entry = pt.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-    arena.pte_store(pd_host, pd_idx, pd_entry, Ordering::Release);
-    Ok(pt.host_base)
+    Ok(pt)
 }
 
 /// Record every mapped leaf PTE GPA inside a displaced 4 KiB PT page into `slot_acc`.
@@ -3179,6 +3210,7 @@ impl Platform for KvmPlatform {
             pml4_gpa: pml4.gpa,
             tlb_gen: AtomicU64::new(1),
             alive: AtomicBool::new(true),
+            quiescing: AtomicU32::new(0),
         });
         st.spaces.insert(id, AddressSpace { handle, pml4 });
         Ok(id)
@@ -3615,6 +3647,7 @@ impl Platform for KvmPlatform {
 
                 let mut slot_acc = SlotCountAcc::new(&self.memslots);
                 let mut retired_pts = Vec::new();
+                let mut quiesce_guard: Option<SpaceQuiesceGuard> = None;
                 let mut overwrote_present = false;
                 let mut installed = 0u64;
                 let mut off = 0u64;
@@ -3641,6 +3674,17 @@ impl Platform for KvmPlatform {
                         && gpa.is_multiple_of(HUGE_PAGE_SIZE)
                     {
                         let new_pde = build_huge_pde(gpa, prot, backing_writable);
+                        let cur_pde = arena.pte_load(pd_host, pd_idx, Ordering::Acquire);
+                        if !is_huge_pde(cur_pde)
+                            && (cur_pde & PTE_PRESENT) != 0
+                            && (new_pde & PTE_PRESENT) != 0
+                        {
+                            // Live `4 KiB -> 2 MiB` (`PS: 0 -> 1`) promotion: quiesce active
+                            // vCPUs first to avoid x86-64 TLB multihit.
+                            quiesce_guard.get_or_insert_with(|| {
+                                SpaceQuiesceGuard::acquire(self, space, &handle)
+                            });
+                        }
                         let prev = arena.pte_swap(pd_host, pd_idx, new_pde, Ordering::AcqRel);
                         if is_huge_pde(prev) {
                             if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
@@ -3672,13 +3716,20 @@ impl Platform for KvmPlatform {
                     // 4 KiB leaf path: ensure a PT page exists at `(pd_host, pd_idx)`,
                     // splitting an existing 2 MiB leaf PDE first when needed.
                     let pde = arena.pte_load(pd_host, pd_idx, Ordering::Acquire);
+                    let mut pending_split_pt: Option<PtPage> = None;
                     let pt_host = if is_huge_pde(pde) {
-                        match split_huge_pde(arena, vm_raw, pd_host, pd_idx, pde, &mut alloc_slot) {
-                            Ok(h) => {
-                                if (pde & PTE_PRESENT) != 0 {
-                                    overwrote_present = true;
-                                }
-                                h
+                        if (pde & PTE_PRESENT) != 0 {
+                            // Live `2 MiB -> 4 KiB` (`PS: 1 -> 0`) split: quiesce active vCPUs
+                            // before replacing the huge PDE to avoid x86-64 TLB multihit.
+                            quiesce_guard.get_or_insert_with(|| {
+                                SpaceQuiesceGuard::acquire(self, space, &handle)
+                            });
+                            overwrote_present = true;
+                        }
+                        match prepare_split_huge_pde(arena, vm_raw, pde, &mut alloc_slot) {
+                            Ok(pt) => {
+                                pending_split_pt = Some(pt);
+                                pt.host_base
                             }
                             Err(e) => {
                                 res = Err(e);
@@ -3724,18 +3775,25 @@ impl Platform for KvmPlatform {
                             overwrote_present = true;
                         }
                     }
+                    if let Some(pt) = pending_split_pt {
+                        let pd_entry = pt.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+                        arena.pte_store(pd_host, pd_idx, pd_entry, Ordering::Release);
+                    }
                     installed += batch as u64;
                     off += (batch as u64) * PAGE_SIZE;
                 }
 
                 // Always bump `tlb_gen` when any present PTE/PDE was overwritten or any PT page
                 // was replaced — even if a later iteration failed with `OutOfMemory` — so no
-                // vCPU keeps stale TLBs or paging-structure caches.
+                // vCPU keeps stale TLBs or paging-structure caches. Drop any `SpaceQuiesceGuard`
+                // strictly after all mutations finish so its `Drop` advances `tlb_gen` before
+                // releasing parked vCPUs.
                 let shootdown_gen = if overwrote_present {
                     Some(handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1)
                 } else {
                     None
                 };
+                drop(quiesce_guard);
 
                 (res, installed, shootdown_gen, slot_acc.counts, retired_pts)
             } else {
@@ -3838,6 +3896,7 @@ impl Platform for KvmPlatform {
                     .alloc_slot_id()
             };
 
+            let mut quiesce_guard: Option<SpaceQuiesceGuard> = None;
             let mut off = 0u64;
             let mut res = Ok(());
             while off < at.len {
@@ -3856,16 +3915,20 @@ impl Platform for KvmPlatform {
                                 let updated = build_huge_pde(gpa, prot, backing_writable);
                                 arena.pte_store(pd_host, pd_idx, updated, Ordering::Release);
                             } else {
-                                // Partial sub-2 MiB protect: split the 2 MiB PDE first.
-                                let pt_host = match split_huge_pde(
+                                // Partial sub-2 MiB protect: quiesce active vCPUs if splitting
+                                // a present 2 MiB PDE, populate the finished 4 KiB PT, then publish.
+                                if (pde & PTE_PRESENT) != 0 {
+                                    quiesce_guard.get_or_insert_with(|| {
+                                        SpaceQuiesceGuard::acquire(self, space, &handle)
+                                    });
+                                }
+                                let pt = match prepare_split_huge_pde(
                                     arena,
                                     vm_raw,
-                                    pd_host,
-                                    pd_idx,
                                     pde,
                                     &mut alloc_slot,
                                 ) {
-                                    Ok(h) => h,
+                                    Ok(pt) => pt,
                                     Err(e) => {
                                         res = Err(e);
                                         break;
@@ -3875,22 +3938,24 @@ impl Platform for KvmPlatform {
                                 let batch = (step_to_2m / PAGE_SIZE) as usize;
                                 for i in 0..batch {
                                     let cur = arena.pte_load(
-                                        pt_host,
+                                        pt.host_base,
                                         pt_start_idx + i,
-                                        Ordering::Acquire,
+                                        Ordering::Relaxed,
                                     );
                                     if (cur & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
                                         let gpa = cur & PTE_ADDR_MASK;
                                         let backing_writable = (cur & PTE_SW_BACKING_WRITABLE) != 0;
                                         let updated = build_leaf_pte(gpa, prot, backing_writable);
                                         arena.pte_store(
-                                            pt_host,
+                                            pt.host_base,
                                             pt_start_idx + i,
                                             updated,
-                                            Ordering::Release,
+                                            Ordering::Relaxed,
                                         );
                                     }
                                 }
+                                let pd_entry = pt.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+                                arena.pte_store(pd_host, pd_idx, pd_entry, Ordering::Release);
                             }
                         }
                     } else if (pde & PTE_PRESENT) != 0
@@ -3918,6 +3983,7 @@ impl Platform for KvmPlatform {
             }
 
             let new_gen = handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            drop(quiesce_guard);
             (res, new_gen)
         };
 
@@ -3948,6 +4014,7 @@ impl Platform for KvmPlatform {
 
             let mut slot_acc = SlotCountAcc::new(&self.memslots);
             let mut retired_pts = Vec::new();
+            let mut quiesce_guard: Option<SpaceQuiesceGuard> = None;
             let mut off = 0u64;
             let mut res = Ok(());
 
@@ -3959,35 +4026,48 @@ impl Platform for KvmPlatform {
                     let pd_idx = ((va >> 21) & 0x1ff) as usize;
                     let pde = arena.pte_load(pd_host, pd_idx, Ordering::Acquire);
                     if is_huge_pde(pde) {
-                        if va.is_multiple_of(HUGE_PAGE_SIZE) && remaining >= HUGE_PAGE_SIZE {
-                            let prev = arena.pte_swap(pd_host, pd_idx, 0, Ordering::AcqRel);
-                            if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
-                                slot_acc
-                                    .record_gpa_pages(prev & PDE_HUGE_ADDR_MASK, HUGE_PAGE_PAGES);
-                            }
-                        } else {
-                            let pt_host = match split_huge_pde(
-                                arena,
-                                vm_raw,
-                                pd_host,
-                                pd_idx,
-                                pde,
-                                &mut alloc_slot,
-                            ) {
-                                Ok(h) => h,
-                                Err(e) => {
-                                    res = Err(e);
-                                    break;
-                                }
-                            };
-                            let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
-                            let batch = (step_to_2m / PAGE_SIZE) as usize;
-                            for i in 0..batch {
-                                let prev =
-                                    arena.pte_swap(pt_host, pt_start_idx + i, 0, Ordering::AcqRel);
+                        if (pde & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                            if va.is_multiple_of(HUGE_PAGE_SIZE) && remaining >= HUGE_PAGE_SIZE {
+                                let prev = arena.pte_swap(pd_host, pd_idx, 0, Ordering::AcqRel);
                                 if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
-                                    slot_acc.record_gpa(prev & PTE_ADDR_MASK);
+                                    slot_acc.record_gpa_pages(
+                                        prev & PDE_HUGE_ADDR_MASK,
+                                        HUGE_PAGE_PAGES,
+                                    );
                                 }
+                            } else {
+                                if (pde & PTE_PRESENT) != 0 {
+                                    quiesce_guard.get_or_insert_with(|| {
+                                        SpaceQuiesceGuard::acquire(self, space, &handle)
+                                    });
+                                }
+                                let pt = match prepare_split_huge_pde(
+                                    arena,
+                                    vm_raw,
+                                    pde,
+                                    &mut alloc_slot,
+                                ) {
+                                    Ok(pt) => pt,
+                                    Err(e) => {
+                                        res = Err(e);
+                                        break;
+                                    }
+                                };
+                                let pt_start_idx = ((va >> 12) & 0x1ff) as usize;
+                                let batch = (step_to_2m / PAGE_SIZE) as usize;
+                                for i in 0..batch {
+                                    let prev = arena.pte_swap(
+                                        pt.host_base,
+                                        pt_start_idx + i,
+                                        0,
+                                        Ordering::Relaxed,
+                                    );
+                                    if (prev & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
+                                        slot_acc.record_gpa(prev & PTE_ADDR_MASK);
+                                    }
+                                }
+                                let pd_entry = pt.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+                                arena.pte_store(pd_host, pd_idx, pd_entry, Ordering::Release);
                             }
                         }
                     } else if (pde & PTE_PRESENT) != 0 {
@@ -4020,6 +4100,7 @@ impl Platform for KvmPlatform {
             }
 
             let new_gen = handle.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            drop(quiesce_guard);
             (res, new_gen, slot_acc.counts, retired_pts)
         };
 
@@ -4093,6 +4174,27 @@ impl Platform for KvmPlatform {
                 exec.sregs_ring3_synced = false;
                 exec.at_sysret_stub = false;
                 return Err(PlatformError::InvalidArgument);
+            }
+
+            // Park outside `KVM_RUN` while a concurrent `2 MiB <-> 4 KiB` (`PS: 1 <-> 0`)
+            // page-size transition is in progress (`SpaceQuiesceGuard`).
+            if space_handle.quiescing.load(Ordering::Acquire) != 0 {
+                let mut qspins = 0u32;
+                while space_handle.quiescing.load(Ordering::Acquire) != 0 {
+                    if vcpu.notify.destroyed.load(Ordering::Acquire)
+                        || !space_handle.alive.load(Ordering::Acquire)
+                        || vcpu.notify.kick_pending.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    qspins = qspins.saturating_add(1);
+                    if qspins < 16 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                }
+                continue;
             }
 
             // Non-canonical `rip` cannot enter hardware Ring 3 -> deliver Linux SIGSEGV.
@@ -4236,6 +4338,7 @@ impl Platform for KvmPlatform {
                 || vcpu_dead
                 || vcpu.notify.kick_pending.load(Ordering::SeqCst)
                 || vcpu.notify.shootdown_pending.load(Ordering::SeqCst)
+                || space_handle.quiescing.load(Ordering::SeqCst) != 0
                 || space_handle.tlb_gen.load(Ordering::SeqCst) != cur_gen
             {
                 vcpu.notify.run_tid.store(0, Ordering::SeqCst);

@@ -8,7 +8,8 @@
 //! 5. [`KvmPlatform`] (`LSTAR` + `KVM_SYNC_X86_REGS`), skipped cleanly if `/dev/kvm` is absent.
 //!
 //! Also measures `Platform::map`, `Platform::protect`, and `Platform::unmap` (4 KiB)
-//! across every available backend.
+//! across every available backend, plus `KvmPlatform` bulk MM (256 MiB and 4 GiB)
+//! comparing 4 KiB leaf PTEs against 2 MiB leaf PDEs (`PDE_PS`).
 //!
 //! Run in an optimized build with:
 //! `cargo bench -p rvisor-kernel-platform --bench trap_cost`

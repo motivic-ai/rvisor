@@ -105,6 +105,8 @@ Full commands, commits, hardware/OS details, raw outputs, and decisions live in:
 | 4 GiB (4 KiB PTEs) | 4,120.31 µs (4,091.57–4,233.44) | 672.14 µs (663.93–679.74) | 6,942.13 µs (6,868.91–7,088.61) | 8,224 KiB (2,056) |
 | **4 GiB (2 MiB PDEs)** | **11.80 µs** (11.75–12.09, **349×**) | **4.90 µs** (4.87–5.02, **137×**) | **18.05 µs** (17.90–18.48, **385×**) | **24 KiB** (6, **343×**) |
 
+*Bulk MM operations measure pure in-process host-RAM page-table updates and `tlb_gen` increments on an idle address space (zero VM entries); when a vCPU is concurrently active, `protect`/`unmap` adds one cross-thread `shootdown_space` kick.*
+
 ## Explicitly Unverified on Local Host
 
 - **Bare-metal x86-64 KVM trap latency:** local `/dev/kvm` runs nested AMD-V under WSL2/Hyper-V; bare-metal KVM timings must be measured on bare-metal Linux.
