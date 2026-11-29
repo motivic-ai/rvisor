@@ -8,6 +8,18 @@ Empirically observed Linux arm64 `strace` of the G1 fixtures (`cargo xtask fixtu
 
 Keep the crate `#![forbid(unsafe_code)]`.
 
+File and VFS syscalls (M2):
+- Shared helpers live in `src/sys/_fs.rs`: guest paths, `*at` resolution (`with_at` runs a `Vfs` call under a temporary `FsContext` whose `cwd` is `dirfd`; two-path calls use `Vfs::rename_at` / `Vfs::link_at`), byte-exact `struct stat` / `statx` / `statfs` encoders, iovecs, and arm64 syscall numbers missing from `rvisor-kernel-arch`.
+- Legacy x86-64 wrappers (`stat`, `mkdir`, `rename`, ...) call the `pub(crate) fn *_impl` in their `*at` sibling file.
+- `getdents64` `d_off` is `rvisor_kernel_fs::dir_cookie(name)`, a stable name hash; entries come back in cookie order so unlink-during-iteration (busybox `rm -r`) sees every survivor once.
+- Files without F3 `FileContent` (TmpFs/MemFs): `MAP_SHARED` is `ENODEV`; `MAP_PRIVATE` is a `MappingKind::FileSnapshot` copy that `madvise` never discards. Shared maps of a read-only fd carry `MappingFlags::NO_MAYWRITE`, so `mprotect(PROT_WRITE)` is `EACCES`.
+- Known gaps:
+  - `RENAME_EXCHANGE` is `EINVAL` (the VFS has no exchange).
+  - `MAP_SHARED` of a file without `FileContent` (TmpFs/MemFs) is `ENODEV` until those files are `FileContent`-backed.
+  - `MADV_DONTNEED` on a private snapshot keeps the guest's private writes (Linux re-reads the file); ELF-load and private-extent pages are likewise left alone.
+  - Directories list in hash-cookie order, not creation order; each `getdents64` call rebuilds and hashes the whole listing (O(n^2) over a large directory), and two names with the same 62-bit cookie could skip one across a buffer boundary.
+  - `MADV_DONTFORK`/`MADV_DONTDUMP` only validate the range.
+
 ---
 
 ## Package R6 (Sys Half): Signal Delivery, `rt_sigreturn`, and Syscall Restart
@@ -136,6 +148,26 @@ cargo xtask test rvisor-kernel-sys acceptance_r7d
 
 - **`nanosleep` must use `R4`'s interruptible wait:** Never call `std::thread::sleep` directly; `nanosleep` must wake on pending signals (writing remaining time to `rem` if non-null) and unwind cleanly on stop-the-world requests with its absolute deadline saved in the armed clock.
 - **Timespec validation:** Reject negative `tv_sec` or `tv_nsec` outside `0..1_000_000_000` with `-EINVAL`, and copy out through `rvisor-kernel-mm` so dirty pages are tracked.
+
+---
+
+## M2 process model (`src/process.rs`)
+
+- `Kernel` is the sandbox-wide state: a `TaskSpawner` (the warden or a test starts host threads; this crate never does), the `VcpuRegistry` used for kicks, vfork waits, and threads zapped by `execve`. Every task runs `run_guest_task` on its own host thread and vCPU. The task's exit path, not `exit.rs`, handles `CLONE_CHILD_CLEARTID` (write 0 + futex wake), the robust list, and the release of the address space, files, and fs context, before `exit_task_with_status` notifies the parent.
+- Kick a task through `ctx.kernel.vcpus()` whenever you queue a signal it must see while running guest code. `exit_group` and init's death already do this.
+- `execve` swaps the address space through `ctx.address_space`. The run loop picks the new space up after the syscall. It loads through F5's `load_elf64`, mapping the file's `FileContent` when there is one, and resolves `PT_INTERP` through the same VFS view.
+- Traps:
+  - A vfork parent waits at the run-loop top, not inside the syscall, so stop-the-world can park it.
+  - `execve` marks its thread group exec-in-progress (`Kernel::begin_exec`). Every other thread of the group exits at its next safe point. That includes a second exec-er and a thread cloned during the exec. Each one is woken by a task-directed `SIGKILL` that must never be delivered, so the run loop checks `is_zapped` right before each `deliver_pending_signals`.
+  - `SIGCHLD` with `SIG_DFL` is discarded, not queued.
+  - A thread exiting after `exit_group` reports the group's status, not its own.
+- A task that starts after init's death exits as `SIGKILL` at once; `kill_all` may have missed it.
+- Live snapshot refuses a sandbox with more than one task, and restore refuses a manifest with more than one task. Multi-process snapshot is M3 work.
+- Not done:
+  - `unshare_files` before exec's `close_on_exec`: a table shared via `CLONE_FILES` without `CLONE_THREAD` loses its `O_CLOEXEC` descriptors in the other process too.
+  - `__WCLONE` returns `EINVAL`.
+  - `waitid` requires `WEXITED`.
+- arm64 `SeccompTrapPlatform` runs one vCPU per address space at a time with no preemption (#298), so a spinning thread starves its siblings there. x86-64 got one stub thread per vCPU in #323.
 
 ---
 

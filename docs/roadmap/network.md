@@ -93,9 +93,11 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
 
 7. **Run multi-host real-network benchmarks & 3-node Raft failover on rented Linux VMs (Issue `#229`).**
    - **Goal:** Replace single-host WSL2 loopback-only numbers for cross-worker `RVTN` v2 tunnels, edge-to-worker RTT, 3-node `ReplicatedPortBlockGroup` WAN failover, and `runsc --network=sandbox` vs `rvisor` on real multi-machine Linux (and bare-metal KVM once available).
-   - **Touches:** `crates/rvisor-infra-edge/benches/` (env-var peer addresses for multi-host mode), `crates/rvisor-infra-edge/BENCHMARKS.md`, `crates/rvisor-worker-switch/BENCHMARKS.md`.
-   - **Done when:** Multi-host commands run cleanly from env-supplied peer addresses on rented machines via Issue `#229`, and raw 3-trial outputs + hardware descriptions are committed to `BENCHMARKS.md`.
-   - **Depends on:** Step 4, Step 5, and orchestrator hardware request under Issue `#229`.
+   - **Done so far (PR `#318`):** `crates/rvisor-infra-edge/benches/multihost_tunnel.rs` runs a real `Switch` and `EdgeUdpNode` (4 MiB buffers, HMAC) on two hosts, with native UDP/TCP between the same hosts as the baseline column: 64 B RTT p50/p99 and switch -> edge bulk goodput. Roles and addresses come from the environment (`RVISOR_NET_ROLE=switch|edge`, `RVISOR_LISTEN`, `RVISOR_NET_PEER_ADDR`); with none set it runs both roles in one process over loopback. Loopback numbers and the two-host run (Issue `#319`, two rented 4-vCPU x86-64 VMs on one subnet) are in `crates/rvisor-infra-edge/BENCHMARKS.md` section 10: across the real network the tunnel carries 1.79 [1.67-1.91] Gbit/s against native UDP 4.84 [4.11-4.84], with 24-39% of tunnel datagrams dropped at the edge's tunnel socket in two of three trials (edge receive is the limit in those two; PR `#348`; the third trial's switch sent fewer datagrams, cause not shown). The RTT column is not comparable on that shape (likely polling asymmetry) and decides nothing.
+   - **Left:** re-run on the same two machines after PR `#348` merges (default and `RVISOR_EDGE_TUNNEL_RX_THREADS=4`), and on an arm64 pair; 3-node `ReplicatedPortBlockGroup` failover across hosts (not built: needs 3 machines and a cross-process leader kill; match `bench_raft`'s `RVISOR_NODE_ID` / `RVISOR_LISTEN` / `RVISOR_RAFT_PEERS` from PR `#266`); `guest_tcp_3col` and `service_router_bench` across a real hop.
+   - **Touches:** `crates/rvisor-infra-edge/benches/`, `crates/rvisor-infra-edge/BENCHMARKS.md`, `crates/rvisor-worker-switch/BENCHMARKS.md`.
+   - **Done when:** Multi-host commands run cleanly from env-supplied peer addresses on rented machines, and raw 3-trial outputs + hardware descriptions are committed to `BENCHMARKS.md`.
+   - **Depends on:** the orchestrator run in Issue `#319`.
    - **Size:** medium.
 
 8. **M6 wide tail driven by `rvisor-conformance` gVisor socket syscall tests.**
@@ -215,6 +217,8 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
     - Key changes: re-registration keeps this state unless `rx_key` or `key_id` changes; then it resets, since old-key frames no longer authenticate. That is the recovery when a future-stamped frame (sender clock far ahead) pushed a window ahead.
     - Never re-register a retired `(key_id, rx_key)`: its replay state is gone, so every frame captured under it would be accepted once more. A rollback of a key rotation needs a fresh key.
     - Residual: a sender idle long enough to be evicted from the live table **and** pushed out of `retired` (more than 4096 other salts retired since) is bounded by the floor, and may be rejected until its `seq` passes it.
+12. **A Raft proposal that returned `Timeout` or `NotLeader` may still commit:** Retrying it as a new command applies it twice (the `replicated_port_block_raft_failover...` CI flake: `AddressAlreadyRegistered`, `PoolExhausted`; in production a double-leased chunk or a second block for one placement). Every `ReplicatedPortBlockGroup` mutation takes a `RequestId`: choose one per logical operation and reuse it on every retry. `PortBlockStateMachine` keeps, per id, the exact command bytes (without the timestamp) and the reply. A retry with the same bytes gets the original reply. The same id with different bytes gets `AllocatorError::RequestIdReused`. Never key such a table by a checksum: CRC-32 collisions are trivial to construct. The window holds the newest `RECENT_REQUEST_WINDOW` (`4096`) requests and at most `RECENT_REQUEST_BYTES` (1 MiB) of command and reply bytes, always keeping the newest one; it is part of the `RVPB` v2 snapshot. Compatibility is one way: a new binary reads v1 entries and snapshots, but an old binary decodes a v2 entry as a codec error and leaves its state alone (silent divergence) and cannot load a v2 snapshot. Every replica must run the new binary before the first v2 entry is proposed. Any new replicated state machine in the swath needs the same, or commands that are idempotent by construction.
+
 ---
 
 ## 6. Asked of others
@@ -235,12 +239,13 @@ Ordered to get real guest workloads running and measured against `runsc` soonest
   - Confirm M6 Decision 1: whether sandbox-to-sandbox networking remains IPv6 + DNS names only, or requires per-tenant private IPv4 allocation.
   - Register a dedicated production `service_domain` separate from the API domain when deploying outside local stack/tests (does not block development).
 
-### Hardware requested under Issue `#229` (not yet filed on a `[to:orchestrator]` hardware issue — next agent should file once Step 7's env-var peer-address flag is added)
+### Hardware requested under Issue `#229`
 
-1. **Three small Linux x86-64 VMs (4 vCPUs each, real private network between them, ~15 min total):**
-   - **What it verifies (currently NOT verified; WSL2 is loopback-only):** Real cross-host `RVTN` v2 UDP tunnel throughput/RTT (`rvisor-worker-switch` <-> `rvisor-infra-edge` + `guest_tcp_3col` Layer 3/4), 3-node real-network Multi-Raft `ReplicatedPortBlockGroup` failover latency, and remote-signer WAN handshake CPS (`service_router_bench` over a real hop).
-   - **Needs installed:** Rust toolchain (`1.100.0`), `musl-tools` / `x86_64-linux-musl` target, `iproute2`, `runsc`, Docker (`haproxy:2.8-alpine` for `service_router_bench`).
-   - **Shape of run:** Add env-var peer addresses (`RVISOR_NET_PEER_ADDR`, `RVISOR_EDGE_ADDR`, `RVISOR_SIGNER_URL`) in Step 7 so the orchestrator can run one command per host with zero hardcoded IPs/hostnames.
+1. **Two small Linux x86-64 VMs, 4 vCPUs each, same region and private network (filed as Issue `#319`, about 15 min):**
+   - **What it verifies (currently NOT verified; WSL2 is loopback-only):** cross-host `RVTN` v2 tunnel RTT and switch -> edge goodput through a real `Switch` and `EdgeUdpNode`, against native UDP/TCP between the same two hosts (`multihost_tunnel`). Optional in the same issue: the same two commands on two arm64 machines once one with a stock kernel exists.
+   - **Needs installed:** `build-essential`, `git`, `curl`, the toolchain pinned in `rust-toolchain.toml`; `net.core.rmem_max` / `wmem_max` raised to `4194304` so the 4 MiB buffers are not clamped.
+   - **Shape of run:** one command per machine, from a clean checkout (`main` once PR `#318` merges): the switch machine sets `RVISOR_NET_ROLE=switch RVISOR_LISTEN=0.0.0.0:$PORT`, the edge machine `RVISOR_NET_ROLE=edge RVISOR_NET_PEER_ADDR=$SWITCH_IP:$PORT`; either start order; both exit by themselves.
+   - **Still to request once built:** 3-node `ReplicatedPortBlockGroup` failover (three 4-vCPU machines), `guest_tcp_3col` Layer 3/4 across a real hop, and remote-signer WAN handshake CPS (`service_router_bench`).
 2. **One small native arm64 Linux VM (4 vCPUs, ~10 min):**
    - **What it verifies (currently NOT verified; WSL2 is x86-64):** Native arm64 `t2_tcp_bench`, `tls_split` (NEON/AES-CE), `nic_ring_bench`, `m6_e2e_bench`, and `service_router_bench` on 16 KiB / 4 KiB pages and arm64 cache lines.
    - **One command (already works from clean checkout of `main`):** `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench && cargo bench -p rvisor-kernel-net --bench tls_split && cargo bench -p rvisor-worker-switch --bench nic_ring_bench && cargo bench -p rvisor-infra-edge --bench m6_e2e_bench` (takes ~5 min).

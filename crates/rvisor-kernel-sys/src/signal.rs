@@ -4,8 +4,8 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    SA_NODEFER, SA_ONSTACK, SA_RESTART, SEGV_MAPERR, SI_KERNEL, SIGSEGV, SS_DISABLE, SS_ONSTACK,
-    SigInfo, SigSet, SignalStack,
+    SA_NODEFER, SA_ONSTACK, SA_RESTART, SEGV_MAPERR, SI_KERNEL, SIGKILL, SIGSEGV, SS_DISABLE,
+    SS_ONSTACK, SigInfo, SigSet, SignalStack,
 };
 use rvisor_kernel_arch::arm64::{
     FpState as Arm64FpState, RT_SIGFRAME_SIZE as ARM64_RT_SIGFRAME_SIZE,
@@ -124,6 +124,32 @@ pub fn deliver_pending_signals(
     thread: &RegisteredThread,
     pending_restart: Option<RestartKind>,
 ) -> SignalDeliveryResult {
+    deliver_pending_signals_sparing(
+        mm,
+        tasks,
+        owner,
+        thread_group,
+        address_space,
+        thread,
+        pending_restart,
+        &|| false,
+    )
+}
+
+/// [`deliver_pending_signals`], except that a dequeued `SIGKILL` for which
+/// `spare_kill()` is true is consumed without killing the group (the wake-up
+/// `SIGKILL` of a thread killed by a sibling's `execve`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deliver_pending_signals_sparing(
+    mm: &dyn GuestMm,
+    tasks: &TaskTables,
+    owner: &mut PrivateOwner<Task>,
+    thread_group: Handle<ThreadGroup>,
+    address_space: Handle<AddressSpace>,
+    thread: &RegisteredThread,
+    pending_restart: Option<RestartKind>,
+    spare_kill: &dyn Fn() -> bool,
+) -> SignalDeliveryResult {
     let arch = mm.arch();
 
     // Fast lock-free exit when no restart and no deliverable signal are pending.
@@ -163,6 +189,9 @@ pub fn deliver_pending_signals(
                 continue;
             }
             SignalDisposition::Default(DefaultSignalAction::Terminate) => {
+                if sig.signo == SIGKILL && spare_kill() {
+                    return SignalDeliveryResult::None;
+                }
                 tasks.restart_record_mut(owner).clear();
                 tasks
                     .initiate_group_exit(thread_group, encode_signal_exit_status(sig.signo, false));

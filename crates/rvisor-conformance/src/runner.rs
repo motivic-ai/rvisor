@@ -85,6 +85,9 @@ pub enum RunnerKind {
     Rvisor {
         warden_bin: PathBuf,
         mode: WardenMode,
+        /// `RVISOR_PLATFORM` passed to the warden (`systrap`, `kvm`, `ptrace`, `auto`);
+        /// `None` inherits the caller's environment.
+        platform: Option<String>,
     },
     /// Run static binaries via gVisor's `runsc` runtime if installed.
     Runsc {
@@ -106,7 +109,10 @@ impl RunnerKind {
     pub fn platform_label(&self) -> Option<String> {
         match self {
             Self::Native => Some("host".into()),
-            Self::Rvisor { mode, .. } => Some(mode.as_str().into()),
+            Self::Rvisor { mode, platform, .. } => Some(format!(
+                "{}, warden-mode={mode}",
+                resolve_rvisor_platform(platform.as_deref()).unwrap_or("unresolved")
+            )),
             Self::Runsc { platform, .. } => {
                 Some(platform.clone().unwrap_or_else(|| "systrap".into()))
             }
@@ -120,6 +126,28 @@ impl RunnerKind {
             Self::Rvisor { warden_bin, .. } => detect_binary_version(warden_bin),
             Self::Runsc { runsc_bin, .. } => detect_runsc_version(runsc_bin),
         }
+    }
+}
+
+/// Backend `rvisor-warden` resolves for `RVISOR_PLATFORM` (explicit value, else the
+/// inherited environment, else `auto`), matching its `resolve_auto_backend` per arch.
+pub fn resolve_rvisor_platform(explicit: Option<&str>) -> Result<&'static str, String> {
+    let raw = explicit
+        .map(str::to_owned)
+        .or_else(|| std::env::var("RVISOR_PLATFORM").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let arch = std::env::consts::ARCH;
+    match (arch, raw.as_str()) {
+        ("x86_64" | "aarch64", "" | "auto" | "systrap" | "seccomp-trap") => Ok("systrap"),
+        ("x86_64", "kvm") => Ok("kvm"),
+        ("x86_64" | "aarch64", "ptrace") => Ok("ptrace"),
+        ("x86_64" | "aarch64", other) => Err(format!(
+            "unsupported rvisor platform `{other}` on {arch} (expected auto, systrap, {}ptrace)",
+            if arch == "x86_64" { "kvm, " } else { "" }
+        )),
+        _ => Ok("ptrace"),
     }
 }
 
@@ -367,20 +395,19 @@ impl Drop for TempDir {
 
 /// RAII child-process guard that kills and reaps the tracked child (and any
 /// descendants recorded in `/proc/<pid>/task/*/children`) on drop or timeout.
-struct ChildGuard {
+pub(crate) struct ChildGuard {
     child: Option<Child>,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
+    pub(crate) fn new(child: Child) -> Self {
         Self { child: Some(child) }
     }
 
-    fn wait_with_timeout(
+    fn wait_until(
         &mut self,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<Option<std::process::ExitStatus>, String> {
-        let deadline = Instant::now() + timeout;
         loop {
             let Some(child) = self.child.as_mut() else {
                 return Ok(None);
@@ -392,7 +419,6 @@ impl ChildGuard {
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        self.terminate_tree();
                         return Ok(None);
                     }
                     thread::sleep(Duration::from_millis(10));
@@ -400,6 +426,39 @@ impl ChildGuard {
                 Err(e) => return Err(format!("wait error: {e}")),
             }
         }
+    }
+
+    fn wait_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<std::process::ExitStatus>, String> {
+        let status = self.wait_until(Instant::now() + timeout)?;
+        if status.is_none() {
+            self.terminate_tree();
+        }
+        Ok(status)
+    }
+
+    /// On timeout, kill only the descendants and give the root `grace` to exit on
+    /// its own (so a tracer root such as `strace -c` flushes its summary).
+    /// Returns `true` if the timeout was hit.
+    pub(crate) fn wait_descendants_first(
+        &mut self,
+        timeout: Duration,
+        grace: Duration,
+    ) -> Result<bool, String> {
+        if self.wait_until(Instant::now() + timeout)?.is_some() {
+            return Ok(false);
+        }
+        if let Some(child) = &self.child {
+            for (pid, starttime) in collect_descendant_pids(child.id()).into_iter().rev() {
+                kill_pid_sigkill_verified(pid, starttime);
+            }
+        }
+        if self.wait_until(Instant::now() + grace)?.is_none() {
+            self.terminate_tree();
+        }
+        Ok(true)
     }
 
     fn terminate_tree(&mut self) {
@@ -618,7 +677,12 @@ fn detect_binary_version(bin: &Path) -> Option<String> {
 pub fn validate_runner(runner: &RunnerKind) -> Result<(), String> {
     match runner {
         RunnerKind::Native => Ok(()),
-        RunnerKind::Rvisor { warden_bin, .. } => {
+        RunnerKind::Rvisor {
+            warden_bin,
+            platform,
+            ..
+        } => {
+            resolve_rvisor_platform(platform.as_deref())?;
             if !warden_bin.is_file() {
                 return Err(format!(
                     "rvisor runner: warden binary not found at {}",
@@ -779,10 +843,12 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
         RunnerKind::Rvisor {
             warden_bin,
             mode: WardenMode::Direct,
+            platform,
         } => {
             let abs_warden = fs::canonicalize(warden_bin).unwrap_or_else(|_| warden_bin.clone());
             run_rvisor_direct(
                 &abs_warden,
+                platform.as_deref(),
                 &abs_binary,
                 &args,
                 &test_tmpdir,
@@ -795,10 +861,12 @@ pub fn run_one_binary(bin: &DiscoveredBinary, cfg: &RunConfig) -> BinaryRunResul
         RunnerKind::Rvisor {
             warden_bin,
             mode: WardenMode::ControlSocket,
+            platform,
         } => {
             let abs_warden = fs::canonicalize(warden_bin).unwrap_or_else(|_| warden_bin.clone());
             run_rvisor_control_socket(
                 &abs_warden,
+                platform.as_deref(),
                 &abs_binary,
                 &bin.name,
                 &args,
@@ -979,6 +1047,7 @@ fn run_runsc(
 #[allow(clippy::too_many_arguments)]
 fn run_rvisor_direct(
     warden_bin: &Path,
+    platform: Option<&str>,
     binary: &Path,
     args: &[String],
     test_tmpdir: &Path,
@@ -991,6 +1060,9 @@ fn run_rvisor_direct(
     let stderr_file = File::create(stderr_path).map_err(|e| format!("create stderr log: {e}"))?;
 
     let mut cmd = Command::new(warden_bin);
+    if let Some(p) = platform {
+        cmd.env("RVISOR_PLATFORM", p);
+    }
     cmd.arg("--run").arg(binary);
     if !args.is_empty() {
         cmd.arg("--").args(args);
@@ -1039,6 +1111,7 @@ fn run_rvisor_direct(
 #[allow(clippy::too_many_arguments)]
 fn run_rvisor_control_socket(
     warden_bin: &Path,
+    platform: Option<&str>,
     binary: &Path,
     binary_name: &str,
     args: &[String],
@@ -1053,6 +1126,7 @@ fn run_rvisor_control_socket(
     {
         let _ = (
             warden_bin,
+            platform,
             binary,
             binary_name,
             args,
@@ -1105,7 +1179,11 @@ fn run_rvisor_control_socket(
         let stderr_file =
             File::create(stderr_path).map_err(|e| format!("create stderr log: {e}"))?;
 
-        let child = Command::new(warden_bin)
+        let mut cmd = Command::new(warden_bin);
+        if let Some(p) = platform {
+            cmd.env("RVISOR_PLATFORM", p);
+        }
+        let child = cmd
             .arg("--control-socket")
             .arg(&sock_path)
             .arg("--blob-dir")

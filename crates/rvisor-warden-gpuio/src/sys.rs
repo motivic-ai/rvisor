@@ -143,6 +143,45 @@ pub fn mmap_shared(fd: RawFd, offset: u64, len: usize, prot: i32) -> Result<*mut
     Ok(mapped.cast::<u8>())
 }
 
+/// Maps `len` private anonymous read-write bytes followed by one `PROT_NONE` guard page.
+///
+/// The caller owns the mapping and unmaps it with `munmap_region(ptr, len + page_size())`.
+pub fn mmap_anon_guarded(len: usize) -> Result<*mut u8> {
+    let page = page_size();
+    if len == 0 || !len.is_multiple_of(page) {
+        return Err(BrokerError::InvalidArgument(format!(
+            "guarded mapping length {len} must be a non-zero multiple of {page}"
+        )));
+    }
+    let total = len
+        .checked_add(page)
+        .ok_or_else(|| BrokerError::InvalidArgument("guarded mapping overflow".into()))?;
+    // SAFETY: `addr = null` asks the kernel for a fresh unused VA range; caller owns unmapping.
+    let mapped = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            total,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return Err(BrokerError::last_os_error("mmap"));
+    }
+    let base = mapped.cast::<u8>();
+    // SAFETY: `[base + len, base + total)` is the last page of the mapping created above.
+    let rc = unsafe { libc::mprotect(base.add(len).cast(), page, libc::PROT_NONE) };
+    if rc != 0 {
+        let err = BrokerError::last_os_error("mprotect");
+        // SAFETY: unmapping the mapping created above, which nothing references yet.
+        let _ = unsafe { munmap_region(base, total) };
+        return Err(err);
+    }
+    Ok(base)
+}
+
 /// Unmaps a previously `mmap`'d region.
 ///
 /// # Safety
