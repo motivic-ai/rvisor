@@ -31,7 +31,7 @@
   - `ubuntu-rootfs.sha256`: the digest of the tarball the tree was unpacked from.
   - The unpacker is `crates/xtask/src/untar.rs`: it writes only through directories it created itself, so a member cannot leave the tree through `..`, an absolute path or a symbolic link. Choice of source, sizes and times in [`crates/xtask/BENCHMARKS.md`](../../crates/xtask/BENCHMARKS.md).
 - `cargo xtask test <crate> [filter...]` / `cargo xtask linux-test <crate> [filter...]`: auto-builds fixtures, sets `RVISOR_FIXTURES_DIR` and `RVISOR_X86_64_FIXTURES_DIR`, and runs `-- --include-ignored`. When the Ubuntu fixture for the host's architecture is installed they also set `RVISOR_UBUNTU_FIXTURE_DIR` to its directory; they never download it, so a test that wants it skips when the variable is unset.
-- `cargo xtask bench <name> [args...]`: always builds and runs `rvisor-bench` in `--release` mode (`runtime`, `join --live`, `drain --sim`, `null-worker`, `loadgen`).
+- `cargo xtask bench <name> [args...]`: always builds and runs `rvisor-bench` in `--release` mode (`runtime`, `join --live`, `drain --sim`, `null-worker`, `loadgen`). `bench net` runs the network swath's `guest_tcp_3col`. `bench storage` runs the storage swath's `storage_runsc_bench` and `snapshot_runsc_bench` with their documented release commands, each under `timeout 1800` (Linux; Ctrl-C does not reach a running harness).
 - `cargo xtask conform [args...]`: builds and runs `rvisor-conformance` in `--release` mode.
 - `cargo xtask e2e [args...]` / `cargo xtask local-stack [args...]`: auto-builds the local control-plane binaries (`rvisor`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-bench`, `rvisor-infra-data`), runs Python SDK unit tests (`python/tests/`) + `e2e/run_e2e.py`, or launches the local stack via `rvisor local up`.
 
@@ -46,11 +46,27 @@
 
 ### 3. Conformance & Scoreboard Seams for Other Swaths
 - **Kernel (`#6`, `#172`):** `cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --warden-bin target/release/rvisor-warden` populates the `rvisor` column side-by-side with `native` and `runsc` once x86-64 `rvisor-warden` lands on `main`.
-- **Storage (`#140`):** Both `crates/rvisor-image/tests/storage_runsc_bench.rs` (rootfs/volume VFS workloads, pending VFS syscalls + mount flags) and `crates/rvisor-warden/tests/snapshot_runsc_bench.rs` (PR #187, live 3-column cold-start + 16 MiB full/delta snapshot + lazy `PagerClientBlobStore` restore: `24.73 ms` `rvisor KVM` vs `35.38 ms` `runsc systrap`, `0.84 ms` delta STW pause, `3.02 ms` lazy restore) are tracked for unified `rvisor-bench` integration once merged to `main`.
-- **Network (`#192`):** `crates/rvisor-infra-edge/benches/guest_tcp_3col.rs` (PR #191, live 3-column guest TCP: `23.24 us` 64 B loopback RTT on `SeccompTrap` vs `151.47 us` `runsc`, `1,809 Mbps` bulk vs `135 Mbps` `runsc`) is tracked for unified `rvisor-bench` integration once PR #183 & PR #191 merge to `main`.
+- **Storage (`#140`):** `cargo xtask bench storage` runs `crates/rvisor-image/tests/storage_runsc_bench.rs` (rootfs/volume VFS workloads) and `crates/rvisor-warden/tests/snapshot_runsc_bench.rs` (cold start, live 16 MiB full/delta snapshot, lazy/eager restore, `runsc` checkpoint/restore) unchanged. The records stay in those crates' `BENCHMARKS.md`; `crates/rvisor-bench/BENCHMARKS.md` §0c has the 3-run check on this host. The `rvisor` column of `storage_runsc_bench` stays empty until the harness passes the warden its rootfs/volume flags (`RVISOR_WARDEN_BIN`, `RVISOR_WARDEN_EXTRA_ARGS`; storage's roadmap).
+- **Network (`#192`):** `cargo xtask bench runtime` has in-sandbox loopback TCP rows (PR #345) and `cargo xtask bench net` runs `crates/rvisor-infra-edge/benches/guest_tcp_3col.rs`. The `rvisor` TCP cells stay empty until PR #265 gives `rvisor-warden --run` a `NetSubsystem`.
 - **Data (`#111`) & Control (`#98`, `#210`):** `[contract]` PR #185 (`crates/rvisor-rpc`) and `rvisor-infra-data` (PR #138) are both merged on `main`, and Issue #210 has opened the compute primitives (`Function`, `Workflow` + `Step`, `Cron`, `batch` tier, `ImageBuild`, `Service` pool) to `control` and `devex`.
 
-### 4. CI (`.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`)
+### 4. `rvisor shell` (issue #356)
+
+An interactive shell in an ephemeral sandbox, from any machine that can reach the API. The client speaks control's console transport: `GET /v1/sandboxes/<id>/attach?offset=<n>&kill_on_close=<0|1>` upgraded to `rvisor-console/1` (frames `[type: u8][len: u32 LE][payload]`: `Stdin`, `StdinEof`, `Resize` up; `Start`, `Output`, `Exit` down), and `GET /v1/sandboxes/<id>/output?offset=<n>`.
+
+- **Commands:**
+  - `rvisor shell --spec-digest <64-HEX>` (or `RVISOR_SPEC_DIGEST`): create a sandbox from a spec whose main process is a shell (waiting until it is ready), attach with `kill_on_close=1`, exit with the shell's status (`128 + N` after signal `N`), and terminate the sandbox on every way out but the shell's own exit (error, dropped stream, `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` to the client; the terminate goes over a fresh connection with short timeouts). Options: `--tier`, `--cpu-millis`, `--memory-mib`, `--no-tty`.
+  - `rvisor attach <ID> [--offset N] [--kill-on-close] [--no-tty]`: the same console, no create, no terminate.
+  - `rvisor output <ID> [--offset N] [--json]`: what the sandbox wrote, while it runs and after it exits.
+  - Every verb also answers as `rvisor sandbox <verb>`.
+- **Environment:** `RVISOR_API_URL`, `RVISOR_API_KEY` (and `RVISOR_API_KEY_FILE` once PR #380 is on `main`), `RVISOR_SPEC_DIGEST`.
+- **Terminal:** with a terminal on stdin the local terminal goes raw (`rustix::termios`) for the session, its size is sent after the first `Start` and on every `SIGWINCH`, and it is restored on every way out, panics included. Without one (or with `--no-tty`) nothing is changed and the end of stdin is sent as `StdinEof`. The client exits as soon as `Exit` arrives; no key is needed. Unix only (Linux and macOS); on other targets `shell`/`attach` print an error.
+- **SDKs:** `rvisor_sdk::Client::attach_console` → `ConsoleSession` (`recv`) + `ConsoleWriter` (`send_stdin`, `close_stdin`, `resize`, `shutdown`; `Clone`, frames written whole), `Client::sandbox_output`. Python: `Client.attach_console` / `Sandbox.attach` → `ConsoleSession`, `Sandbox.interact(kill_on_close=..., raw=...)` (stdlib `termios`/`tty`), `Client.sandbox_output` / `Sandbox.output`. `with rvisor.Sandbox(spec_digest=..., wait_ready=True) as sb: sys.exit(sb.interact(kill_on_close=True))` is `rvisor shell` in Python.
+- **Stand-in server:** `rvisor local up --mode sim` serves `attach` and `output` in front of a scripted shell (`sim$ ` prompt, echo, `echo`, `exit N`, `signal N`, `flood KIB`, `drop`), which is what `crates/rvisor/tests/shell.rs` drives on a real pty.
+- **Works today:** everything above against the sim, on Linux; `cargo check`/`clippy` for `aarch64-apple-darwin` pass, nothing has run on macOS.
+- **Waits on:** control's API handler and worker relay (PR #396) for a real console; kernel's guest pty in the warden (keyed on the spec's `tty`) for raw-mode line editing, job control and window size (until then a shell over pipes works with `--no-tty`); storage's image path (PRs #392, #273) and a dynamically linked first program for `bash` in Ubuntu; control's create with `image`/`argv`/`tty` for `rvisor shell --image ubuntu` without a digest.
+
+### 5. CI (`.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`)
 - One workflow, two jobs, `Linux (x86_64)` and `Linux (arm64)`: these names are what a branch rule would require, so they do not change.
 - Triggers: every `pull_request` (no path filter, so a docs-only pull request reports both checks too), `merge_group` (merge queue entries; inert until a queue is switched on for `main`, issue 459), and `push` to `main` (Markdown and `docs/` skipped).
 - `ci-plan.py --event` decides what a run does: a pull request diffs `HEAD^1 HEAD` of its merge commit; a queue entry diffs the current tip of its `merge_group.base_ref` (`main`, fetched) against `head_sha`, which is everything the entry would add to `main`: every pull request batched in it or queued ahead of it and not yet merged, whatever `base_sha` means (GitHub does not document it for a later entry); a push to `main` runs everything. It prints `check`, `tests`, `stack`, `warden`. When only Markdown and `docs/` change, `check=false`: both jobs check out, install the toolchain and finish without the cache, `cargo xtask check` or any test.
@@ -102,6 +118,11 @@ All x86-64 benchmark measurements below come from committed code runnable in one
   - Header overhead: `32 B/RPC` (`RVRP` with `FLAG_NO_META`) vs `48 B/RPC` (`RVDT`) = **-16 B (-33%)**.
   - Single-stream sequential `Ring`/`Queue`: `RVRP-sync` against production `mio` `RvrpServer` stays within `2.2–6.6 us/RPC` (`77.7–81.0 us` vs `73.8–76.0 us`) of a bare blocking `RVDT-24B` loop.
   - 16-stream multiplexed `RingAppend` on 1 connection (`RVRP-mux16`): **42.4k–43.9k batches/s = 2.72M–2.81M items/s (~695–719 MB/s / ~663–686 MiB/s)** — **3.3x–3.4x** single-stream `RVDT-24B`.
+
+### 6. `rvisor shell` Keystroke Echo ([`crates/rvisor/BENCHMARKS.md`](../../crates/rvisor/BENCHMARKS.md))
+- **Command:** `cargo bench -p rvisor --bench shell_echo` (3 runs at `77b6b60`, loaded host).
+- **Headline:** single-byte round trip through `rvisor shell` on a pty against the sim on loopback: p50 `61–118 us`, against `26–28 us` through the SDK alone and `10–20 us` for a pty's own echo. p99 spread `0.3–5.5 ms` follows the host's load.
+- **Decision:** none between designs (only the thread-per-direction client was built); the client is not where a remote shell's echo latency comes from.
 
 ---
 

@@ -14,6 +14,7 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **T3 & T4** | `AF_UNIX` stream throughput, 10,000-socket cycle-collector GC pause, `NETLINK_ROUTE` dump latency | `cargo test -p rvisor-kernel-net --release --test acceptance_t3_t4 bench_t3_t4 -- --nocapture` | Linux 6.18.58 (3x, re-measured from `7a9e433`) | `b9cd313` | [Below](#packages-t3--t4-af_unix-gc--netlink_route-benchmarks) |
 | **Step 2** | `NetStack` TX path: frames routed under the emitting lock so `tx_queue` keeps per-flow order (section 6 of `t2_tcp_bench`) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench` (`-- netstack` for section 6 alone) | Linux 6.18.58 (3x A/B interleaved) | `35695e6` | [Below](#network-roadmap-step-2-netstack-tx-path-and-tx_queue-order) |
 | **Window scale + RACK** | Receive window scale sized for the autotuned buffer (section 7: one flow over an emulated bandwidth-delay product), RACK on every ACK (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bdp` (`-- bulk`, `-- netstack` for sections 1 and 6) | Linux 6.18.58 (3x A/B interleaved) | `6118a2f` | [Below](#receive-window-scale-and-rack-on-every-ack) |
+| **TSval monotonic** | TCP timestamps never go backwards within a connection (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bulk` (`-- netstack`) | Linux 6.18.58 (A/B interleaved, 11 + 9 pairs) | `7c8e877` | [Below](#tcp-timestamps-monotonic-per-connection) |
 | **Native arm64** | First arm64 run of `t2_tcp_bench` and `tls_split`, one invocation each (issue `#373`) | `cargo bench -q -p rvisor-kernel-net --bench t2_tcp_bench`, then `--bench tls_split` | Linux 7.0.0 arm64, Neoverse-V1 (1x) | `3cd2f55` | [Below](#native-arm64-run-of-t2_tcp_bench-and-tls_split-issue-373) |
 
 ---
@@ -1330,6 +1331,161 @@ Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128
 
 </details>
 
+## Loopback Delivery Drains Past 64 Frames
+
+`NetStack::deliver_loopback` delivered at most 64 frames per call, and nothing else drains the
+loopback queue. The frames left behind waited for the next call that looped a frame of its own,
+so a writer and a reader waiting on each other could wait for ever. `tests/loopback.rs` stalls on
+`main` at 399,632 of 32 MiB, with writer and reader in one thread and no timers. With a send
+buffer larger than 256 KiB (branch `net-sndbuf-autotune`), a guest hung in `guest_tcp_3col`
+(`KvmPlatform` loopback, 5 of 5 invocations). It now drains until the queue is empty, with a
+65,536-frame bound against a frame storm. One call's work is bounded by one connection's
+window: once the receive buffer fills, the window closes and the ping-pong stops. In the PR #507
+review's probe (64 MiB over `lo`, single-threaded, no timers), the most frames in one call were
+271 at defaults and 20,700 at 16 MiB buffers with `TCP_MAXSEG` 88; the bound was never hit.
+What the bound does stop is a storm: an out-of-window segment, including a bare ACK, is answered
+with an ACK and no rate limit (`tcp/shard.rs`, the `!acceptable` branch), so two endpoints with
+desynchronised state could ACK each other until the bound ends the call. That missing rate limit
+is an older issue, open in the network roadmap.
+
+- **Command**: `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (Workload 1, in-sandbox
+  loopback, rvisor rows), each invocation under `timeout 1200`. Binaries built back to back on
+  base `6ca42fa`: "before" has `crates/rvisor-kernel-net/src` from `origin/main` `6ca42fa`,
+  "after" is `137b05f`. 5 interleaved pairs, 15 trials per row each, all 10 invocations exit 0.
+- **Toolchain / machine**: `rustc 1.100.0`, `bench` profile, x86-64 AMD Ryzen 9 9950X3D (16
+  cores / 32 threads), Ubuntu 24.04 under WSL2, Linux 6.18.58, nested `/dev/kvm`. Load average
+  51-64.
+
+| W1 loopback row (median [min-max]) | before: 64 B RTT p50 (us) | after | before: 4 MiB bulk (Mbps) | after |
+|---|---:|---:|---:|---:|
+| rvisor `SeccompTrapPlatform` | 27.56 [16.74-31.76] | 28.29 [25.26-798.18] | 2499.4 [630.2-8565.3] | 3947.2 [510.3-5368.4] |
+| rvisor `KvmPlatform` | 102.41 [68.54-124.96] | 106.93 [97.88-115.38] | 1686.3 [372.9-2592.2] | 2568.4 [2214.2-2754.6] |
+| rvisor `PtracePlatform` | 118.21 [92.28-293.98] | 111.93 [101.37-298.97] | 1094.2 [818.3-1424.6] | 2196.7 [1168.2-2491.2] |
+
+**What this decides**: nothing about speed. The round-trip medians do not move. Three
+SeccompTrap trials after the fix had p50 of 0.56-0.80 ms against a before maximum of 31.76 us;
+those trials also had low bulk, consistent with host load, and this run does not decide whether
+they are noise. Bulk medians are higher after in all three rows, but the spreads overlap in every
+row, so no gain is claimed. Kept for the stall it removes.
+
+<details>
+<summary>Raw output: Workload 1 rvisor trial lines of the 10 invocations</summary>
+
+```text
+# pair 1 before load 62.42 50.15 65.14
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   17.55 us p99=   66.17 us avg=   20.95 us | bulk=  6339.1 Mbps ( 755.7 MiB/s,    5.29 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=   69.51 us p99=  135.84 us avg=   77.09 us | bulk=  1579.9 Mbps ( 188.3 MiB/s,   21.24 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  214.44 us p99=  340.56 us avg=  224.75 us | bulk=   973.0 Mbps ( 116.0 MiB/s,   34.49 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   16.74 us p99=   48.72 us avg=   17.95 us | bulk=  8565.3 Mbps (1021.1 MiB/s,    3.92 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=   68.54 us p99=  132.90 us avg=   73.13 us | bulk=  1686.3 Mbps ( 201.0 MiB/s,   19.90 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  223.61 us p99=  333.92 us avg=  225.80 us | bulk=  1003.5 Mbps ( 119.6 MiB/s,   33.44 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   23.77 us p99=   70.76 us avg=   27.08 us | bulk=  1723.5 Mbps ( 205.5 MiB/s,   19.47 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=   73.77 us p99=  165.96 us avg=   85.31 us | bulk=  1071.7 Mbps ( 127.8 MiB/s,   31.31 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=   92.28 us p99=  351.45 us avg=  106.17 us | bulk=  1424.6 Mbps ( 169.8 MiB/s,   23.55 ms)
+exit=0
+# pair 1 after load 62.38 50.35 65.12
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=  561.05 us p99= 1104.59 us avg=  425.13 us | bulk=  2056.0 Mbps ( 245.1 MiB/s,   16.32 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  102.15 us p99=  209.13 us avg=  111.35 us | bulk=  2214.2 Mbps ( 264.0 MiB/s,   15.15 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  110.71 us p99=  193.95 us avg=  118.70 us | bulk=  2108.8 Mbps ( 251.4 MiB/s,   15.91 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.21 us p99=  115.75 us avg=   39.42 us | bulk=  4637.7 Mbps ( 552.9 MiB/s,    7.24 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  110.61 us p99= 2156.92 us avg=  181.08 us | bulk=  2361.8 Mbps ( 281.5 MiB/s,   14.21 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  101.37 us p99=  199.23 us avg=  109.21 us | bulk=  2196.7 Mbps ( 261.9 MiB/s,   15.28 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   32.19 us p99=  958.07 us avg=  250.47 us | bulk=   510.3 Mbps (  60.8 MiB/s,   65.76 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  108.22 us p99=  320.28 us avg=  119.74 us | bulk=  2612.8 Mbps ( 311.5 MiB/s,   12.84 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  114.02 us p99=  398.63 us avg=  147.32 us | bulk=  2210.4 Mbps ( 263.5 MiB/s,   15.18 ms)
+exit=0
+# pair 2 before load 63.65 50.99 65.17
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   26.11 us p99=  177.13 us avg=   32.31 us | bulk=  5229.3 Mbps ( 623.4 MiB/s,    6.42 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  102.41 us p99=  192.11 us avg=  116.85 us | bulk=  2401.1 Mbps ( 286.2 MiB/s,   13.97 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  110.23 us p99=  239.93 us avg=  121.24 us | bulk=  1058.4 Mbps ( 126.2 MiB/s,   31.70 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   30.54 us p99=  120.21 us avg=   50.36 us | bulk=  2499.4 Mbps ( 298.0 MiB/s,   13.43 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  111.60 us p99=  245.25 us avg=  126.52 us | bulk=  1179.1 Mbps ( 140.6 MiB/s,   28.46 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  119.69 us p99= 3092.27 us avg=  193.15 us | bulk=  1248.3 Mbps ( 148.8 MiB/s,   26.88 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.56 us p99=  915.63 us avg=  199.29 us | bulk=  1622.5 Mbps ( 193.4 MiB/s,   20.68 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  113.00 us p99=  230.53 us avg=  123.74 us | bulk=  2317.0 Mbps ( 276.2 MiB/s,   14.48 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  125.97 us p99=  267.20 us avg=  136.83 us | bulk=  1206.4 Mbps ( 143.8 MiB/s,   27.81 ms)
+exit=0
+# pair 2 after load 59.47 50.51 64.86
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.97 us p99=  838.61 us avg=   59.37 us | bulk=  4129.9 Mbps ( 492.3 MiB/s,    8.12 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  107.29 us p99=  214.13 us avg=  119.26 us | bulk=  2303.8 Mbps ( 274.6 MiB/s,   14.57 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  176.99 us p99=  387.27 us avg=  199.83 us | bulk=  2055.1 Mbps ( 245.0 MiB/s,   16.33 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.29 us p99=  164.92 us avg=   34.91 us | bulk=  4791.8 Mbps ( 571.2 MiB/s,    7.00 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=   98.27 us p99=  219.89 us avg=  112.26 us | bulk=  2357.6 Mbps ( 281.0 MiB/s,   14.23 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  111.69 us p99=  213.05 us avg=  123.21 us | bulk=  1949.0 Mbps ( 232.3 MiB/s,   17.22 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   29.23 us p99=  103.36 us avg=   32.77 us | bulk=  5368.4 Mbps ( 640.0 MiB/s,    6.25 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  106.93 us p99=  237.21 us avg=  128.25 us | bulk=  2754.6 Mbps ( 328.4 MiB/s,   12.18 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  135.50 us p99=  426.23 us avg=  185.16 us | bulk=  1212.8 Mbps ( 144.6 MiB/s,   27.67 ms)
+exit=0
+# pair 3 before load 57.03 50.15 64.67
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.06 us p99=  146.45 us avg=   33.23 us | bulk=  5041.8 Mbps ( 601.0 MiB/s,    6.66 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=   84.45 us p99=  209.51 us avg=   97.75 us | bulk=   372.9 Mbps (  44.4 MiB/s,   89.99 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  105.63 us p99=  360.01 us avg=  136.30 us | bulk=  1060.8 Mbps ( 126.5 MiB/s,   31.63 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.75 us p99=  164.62 us avg=   37.18 us | bulk=  1716.0 Mbps ( 204.6 MiB/s,   19.55 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  104.37 us p99=  170.86 us avg=  106.35 us | bulk=  1349.2 Mbps ( 160.8 MiB/s,   24.87 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  293.98 us p99=  403.97 us avg=  293.58 us | bulk=   872.9 Mbps ( 104.1 MiB/s,   38.44 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   22.77 us p99=   62.30 us avg=   25.91 us | bulk=  1871.0 Mbps ( 223.0 MiB/s,   17.93 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  124.96 us p99=  208.96 us avg=  126.18 us | bulk=  2270.7 Mbps ( 270.7 MiB/s,   14.78 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  104.77 us p99=  384.09 us avg=  141.87 us | bulk=  1094.2 Mbps ( 130.4 MiB/s,   30.67 ms)
+exit=0
+# pair 3 after load 55.57 50.04 64.48
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   25.74 us p99=  782.05 us avg=   46.15 us | bulk=  3947.2 Mbps ( 470.5 MiB/s,    8.50 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=   97.88 us p99=  194.46 us avg=  106.31 us | bulk=  2612.6 Mbps ( 311.4 MiB/s,   12.84 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  109.43 us p99=  209.72 us avg=  115.46 us | bulk=  2491.2 Mbps ( 297.0 MiB/s,   13.47 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=  798.18 us p99= 5118.20 us avg=  827.66 us | bulk=   541.4 Mbps (  64.5 MiB/s,   61.98 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  110.65 us p99=  321.25 us avg=  124.35 us | bulk=  2444.7 Mbps ( 291.4 MiB/s,   13.73 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  111.93 us p99=  184.69 us avg=  118.70 us | bulk=  2413.5 Mbps ( 287.7 MiB/s,   13.90 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.80 us p99=  183.34 us avg=   39.93 us | bulk=  1732.6 Mbps ( 206.5 MiB/s,   19.37 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  111.34 us p99=  234.54 us avg=  120.83 us | bulk=  2688.1 Mbps ( 320.4 MiB/s,   12.48 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  113.88 us p99=  190.31 us avg=  119.27 us | bulk=  2194.5 Mbps ( 261.6 MiB/s,   15.29 ms)
+exit=0
+# pair 4 before load 53.73 49.89 64.20
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   26.53 us p99=   76.61 us avg=   30.00 us | bulk=  1806.8 Mbps ( 215.4 MiB/s,   18.57 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=   95.87 us p99=  191.24 us avg=  102.60 us | bulk=  2592.2 Mbps ( 309.0 MiB/s,   12.94 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  150.93 us p99=  386.81 us avg=  193.05 us | bulk=  1248.8 Mbps ( 148.9 MiB/s,   26.87 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.89 us p99=  366.17 us avg=   41.32 us | bulk=  3812.6 Mbps ( 454.5 MiB/s,    8.80 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=   98.45 us p99=  216.47 us avg=  104.80 us | bulk=  1345.5 Mbps ( 160.4 MiB/s,   24.94 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  119.39 us p99=  325.54 us avg=  138.41 us | bulk=  1062.5 Mbps ( 126.7 MiB/s,   31.58 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   31.76 us p99=  917.47 us avg=  122.65 us | bulk=  1668.3 Mbps ( 198.9 MiB/s,   20.11 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  105.63 us p99=  195.67 us avg=  114.46 us | bulk=  1382.4 Mbps ( 164.8 MiB/s,   24.27 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  115.23 us p99=  243.90 us avg=  127.44 us | bulk=  1219.0 Mbps ( 145.3 MiB/s,   27.53 ms)
+exit=0
+# pair 4 after load 51.91 49.58 64.02
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   25.26 us p99=   81.17 us avg=   29.24 us | bulk=  3573.7 Mbps ( 426.0 MiB/s,    9.39 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  115.38 us p99=  236.47 us avg=  131.58 us | bulk=  2568.4 Mbps ( 306.2 MiB/s,   13.06 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  106.40 us p99=  234.41 us avg=  119.44 us | bulk=  2319.7 Mbps ( 276.5 MiB/s,   14.46 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   38.83 us p99= 4336.69 us avg=  406.86 us | bulk=  1529.8 Mbps ( 182.4 MiB/s,   21.93 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=   98.94 us p99= 2003.10 us avg=  157.79 us | bulk=  2660.3 Mbps ( 317.1 MiB/s,   12.61 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  110.29 us p99=  212.42 us avg=  118.56 us | bulk=  2270.7 Mbps ( 270.7 MiB/s,   14.78 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=  703.55 us p99= 6344.74 us avg=  654.74 us | bulk=   919.6 Mbps ( 109.6 MiB/s,   36.49 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  114.76 us p99=  271.14 us avg=  157.74 us | bulk=  2452.0 Mbps ( 292.3 MiB/s,   13.68 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  112.61 us p99=  258.06 us avg=  124.46 us | bulk=  2211.6 Mbps ( 263.6 MiB/s,   15.17 ms)
+exit=0
+# pair 5 before load 52.40 49.76 63.92
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   30.64 us p99=  989.19 us avg=  200.02 us | bulk=   630.2 Mbps (  75.1 MiB/s,   53.25 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  102.89 us p99=  266.31 us avg=  114.52 us | bulk=  2321.8 Mbps ( 276.8 MiB/s,   14.45 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  118.21 us p99=  722.95 us avg=  176.67 us | bulk=   818.3 Mbps (  97.6 MiB/s,   41.00 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.74 us p99=  140.67 us avg=   33.33 us | bulk=  4527.1 Mbps ( 539.7 MiB/s,    7.41 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  100.84 us p99=  283.64 us avg=  118.82 us | bulk=  2139.5 Mbps ( 255.0 MiB/s,   15.68 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  116.05 us p99=  264.58 us avg=  125.57 us | bulk=  1107.8 Mbps ( 132.1 MiB/s,   30.29 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   31.30 us p99=  157.94 us avg=   42.52 us | bulk=  3370.5 Mbps ( 401.8 MiB/s,    9.96 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  114.23 us p99=  260.20 us avg=  128.53 us | bulk=  2092.5 Mbps ( 249.4 MiB/s,   16.04 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  114.01 us p99=  398.17 us avg=  145.93 us | bulk=  1125.8 Mbps ( 134.2 MiB/s,   29.81 ms)
+exit=0
+# pair 5 after load 51.09 49.53 63.77
+  trial 1 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.75 us p99=   92.25 us avg=   32.37 us | bulk=  5271.3 Mbps ( 628.4 MiB/s,    6.37 ms)
+  trial 1 | rvisor (KvmPlatform)             | rtt p50=  103.59 us p99=  180.19 us avg=  107.81 us | bulk=  2363.6 Mbps ( 281.8 MiB/s,   14.20 ms)
+  trial 1 | rvisor (PtracePlatform)          | rtt p50=  110.30 us p99=  211.60 us avg=  121.17 us | bulk=  2358.4 Mbps ( 281.1 MiB/s,   14.23 ms)
+  trial 2 | rvisor (SeccompTrapPlatform)     | rtt p50=   28.28 us p99=   97.16 us avg=   33.82 us | bulk=  5022.1 Mbps ( 598.7 MiB/s,    6.68 ms)
+  trial 2 | rvisor (KvmPlatform)             | rtt p50=  105.64 us p99=  156.00 us avg=  111.11 us | bulk=  2571.5 Mbps ( 306.5 MiB/s,   13.05 ms)
+  trial 2 | rvisor (PtracePlatform)          | rtt p50=  298.97 us p99=  399.24 us avg=  297.74 us | bulk=  1195.3 Mbps ( 142.5 MiB/s,   28.07 ms)
+  trial 3 | rvisor (SeccompTrapPlatform)     | rtt p50=   27.54 us p99=   74.04 us avg=   31.20 us | bulk=  5176.6 Mbps ( 617.1 MiB/s,    6.48 ms)
+  trial 3 | rvisor (KvmPlatform)             | rtt p50=  104.18 us p99=  163.71 us avg=  108.42 us | bulk=  2712.7 Mbps ( 323.4 MiB/s,   12.37 ms)
+  trial 3 | rvisor (PtracePlatform)          | rtt p50=  298.74 us p99=  418.63 us avg=  300.75 us | bulk=  1168.2 Mbps ( 139.3 MiB/s,   28.72 ms)
+exit=0
+```
+
+</details>
+
 ## Receive Window Scale and RACK on Every ACK
 
 Two TCP changes, both in `src/tcp/` (`shard.rs`, `rack.rs`, one line in `engine.rs`):
@@ -1651,6 +1807,359 @@ inlined   0.732    0.561
 | 8 flows, 8 sender threads + NIC thread, Gbps | 10.52 [3.86-13.38] |
 | 64 B round trip p50, us | 0.90 [0.70-0.99] |
 | 64 B round trip p99, us | 1.21 [1.17-2.24] |
+```
+
+</details>
+
+## TCP Timestamps Monotonic per Connection
+
+Senders read the clock before they take the shard lock, so two threads sending on one connection
+could put an older TSval on a later segment. The peer's RFC 7323 PAWS check drops such a segment
+and answers with a duplicate ACK. In `guest_tcp_3col` every retransmit burst of the runs in
+`crates/rvisor-infra-edge/BENCHMARKS.md` 6a.4 coincides with such drops, and none is left after
+the change. Each connection now keeps the
+latest clock a TSval was made from (`AuxConnState::tsval_clock_us`, not serialised) and never
+goes below it. Also: a SYN cookie's TSval is no longer up to 63 ms ahead of the connection's
+clock, a `TS.Recent` outdated by 24 idle days is replaced (RFC 7323 §5.5), and a restored
+connection ages `TS.Recent` from the last ACK (`TimersRow::last_activity_us`) instead of from 0,
+so PAWS keeps working after a restore on a clock past 24 days. Tests in
+`tests/spurious_retransmit.rs`; four fail without the change.
+
+**Restore precondition, not fixed here**: a restore assumes the host monotonic clock carries on
+from the one in the snapshot (TSval, `TS.Recent` age and the absolute timer deadlines all do).
+Restored onto a host whose clock is smaller, a connection sends older TSvals than before the
+snapshot, as on `main`, and a peer that enforces PAWS drops them until the clock catches up. The
+fix (save the clock in the snapshot and rebase `ts_offset` and the deadlines on restore, as Linux
+`TCP_REPAIR` does with `TCP_TIMESTAMP`) is open in the roadmap.
+
+**Memory**: `AuxConnState` grows from 288 to 296 bytes (`size_of`, measured with a throwaway
+test), 8 bytes per connection slot; nothing is added to the snapshot. The 420 B/conn the bench
+prints is the snapshotted column bytes and excludes `AuxConnState`; the 50,000-connection RSS of
+section 3 includes it. `t2_tcp_bench --snapshot-child 50000` (section 3 at 50k), same binaries, 3
+interleaved pairs, load average 110-117: RSS delta 68.93 / 68.87 / 68.87 MiB before, 69.19 /
+69.32 / 69.19 MiB after, +0.26 to +0.45 MiB (8 B x 50,000 = 0.38 MiB). Dirty pages and bytes
+copied are identical.
+
+- **Command**: `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bulk` (section 1) and
+  `-- netstack` (section 6). Two binaries built back to back on base `079f8d3`: "before" is
+  `7aae811` (the PAWS counter only, `main`'s TCP), "after" is `7c8e877`. Interleaved: 3 rounds of
+  (section 1 before, after, section 6 before, after), then 8 more pairs of section 1 and 6 more
+  pairs of section 6.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux 6.18.58. Shared with other agents: load average 69-116 during these runs (raw
+  output), far busier than for earlier sections, so absolute numbers here are not comparable
+  with them.
+
+| 64 B round trip p50 (us), every pair | before | after |
+|---|---|---|
+| S1 software csum, 11 pairs | 1.283 1.323 1.202 1.372 1.313 1.232 1.292 1.343 1.202 1.273 1.333 | 1.132 1.172 3.045 1.302 1.313 1.233 1.212 1.182 1.212 1.172 1.253 |
+| S1 offloaded csum, 11 pairs | 0.952 1.032 1.002 1.042 1.062 0.912 1.002 1.012 0.942 0.912 1.112 | 0.882 0.962 1.002 1.032 1.032 1.001 0.962 0.972 0.972 0.942 0.951 |
+| S6, 9 pairs | 1.03 1.05 1.03 1.00 1.05 1.02 1.02 1.00 1.01 | 1.07 1.07 1.07 1.01 1.05 1.03 1.04 1.05 1.03 |
+
+| Throughput (Gbps), 3 rounds | before run 1 / 2 / 3 | after run 1 / 2 / 3 |
+|---|---:|---:|
+| S1 1500 B bulk, software csum | 14.71 / 18.92 / 23.93 | 17.22 / 19.58 / 20.16 |
+| S1 1500 B bulk, offloaded csum | 23.75 / 36.80 / 34.87 | 32.74 / 33.30 / 32.80 |
+| S1 64 KiB GSO bulk, offloaded csum | 63.56 / 105.11 / 94.99 | 90.61 / 89.63 / 49.80 |
+| S6 1 flow, 1 thread | 25.79 / 28.84 / 30.01 | 26.15 / 32.02 / 25.40 |
+| S6 1 flow, sender + NIC thread | 15.27 / 19.48 / 16.80 | 21.30 / 12.65 / 16.19 |
+| S6 8 flows, 8 senders + NIC thread | 12.79 / 11.85 / 9.39 | 9.74 / 10.13 / 11.19 |
+
+**What this decides**: throughput spreads are wider than every gap. Section 1 (engine directly)
+is lower after in 7 of 11 pairs for each checksum mode (equal in 1, higher in 3). Section 6
+(through `NetStack`) is higher after in 8 of 9 pairs and equal in 1, median +0.02 us (+0.04,
++0.02, +0.04, +0.01, 0.00, +0.01, +0.02, +0.05, +0.02). "Before" always ran first in a pair, so
+that is confounded with run order: a section 6 cost of up to 0.05 us (about 5 %) is possible and
+not separated by this run. The change adds a load and store in `aux[idx]` per segment sent.
+Kept: it removes the PAWS drops behind the `guest_tcp_3col` bursts of 6a.4.
+
+<details>
+<summary>Raw output (3 interleaved rounds of sections 1 and 6, then 8 pairs of section 1 and 6 pairs of section 6)</summary>
+
+```text
+=== run 1 bulk before loadavg: 69.17 90.41 105.53
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    14.71 |      46014 |    56.62 |     1454 |  1.283 |  3.466 |
+| Offloaded csum |    23.75 |      46014 |    63.56 |     1454 |  0.952 |  2.635 |
+
+=== run 1 bulk after loadavg: 69.17 90.41 105.53
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    17.22 |      46014 |    52.80 |     1454 |  1.132 |  3.106 |
+| Offloaded csum |    32.74 |      46014 |    90.61 |     1454 |  0.882 |  2.796 |
+
+=== run 1 netstack before loadavg: 69.17 90.41 105.53
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 25.79 [20.23-32.34] |
+| 1 flow, sender thread + NIC thread, Gbps | 15.27 [13.48-17.62] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 12.79 [10.02-15.82] |
+| 64 B round trip p50, us | 1.03 [1.01-1.06] |
+| 64 B round trip p99, us | 3.12 [2.49-3.43] |
+
+=== run 1 netstack after loadavg: 71.80 90.60 105.51
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 26.15 [21.67-30.39] |
+| 1 flow, sender thread + NIC thread, Gbps | 21.30 [9.38-26.94] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.74 [7.43-14.68] |
+| 64 B round trip p50, us | 1.07 [1.01-1.14] |
+| 64 B round trip p99, us | 2.90 [1.47-3.63] |
+
+=== run 2 bulk before loadavg: 71.80 90.60 105.51
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    18.92 |      46014 |    58.83 |     1454 |  1.323 |  3.176 |
+| Offloaded csum |    36.80 |      46014 |   105.11 |     1454 |  1.032 |  2.575 |
+
+=== run 2 bulk after loadavg: 71.80 90.60 105.51
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    19.58 |      46014 |    59.95 |     1454 |  1.172 |  3.436 |
+| Offloaded csum |    33.30 |      46014 |    89.63 |     1454 |  0.962 |  3.287 |
+
+=== run 2 netstack before loadavg: 71.80 90.60 105.51
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 28.84 [21.82-31.11] |
+| 1 flow, sender thread + NIC thread, Gbps | 19.48 [15.71-22.95] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.85 [10.73-13.00] |
+| 64 B round trip p50, us | 1.05 [1.02-1.06] |
+| 64 B round trip p99, us | 1.70 [1.28-2.80] |
+
+=== run 2 netstack after loadavg: 70.69 90.06 105.25
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 32.02 [23.46-35.99] |
+| 1 flow, sender thread + NIC thread, Gbps | 12.65 [9.56-19.54] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.13 [8.28-10.49] |
+| 64 B round trip p50, us | 1.07 [1.04-1.09] |
+| 64 B round trip p99, us | 2.62 [1.31-2.82] |
+
+=== run 3 bulk before loadavg: 68.95 89.38 104.95
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    23.93 |      46014 |    59.23 |     1454 |  1.202 |  1.703 |
+| Offloaded csum |    34.87 |      46014 |    94.99 |     1454 |  1.002 |  1.343 |
+
+=== run 3 bulk after loadavg: 68.95 89.38 104.95
+# rvisor-kernel-net Packages T2 & T8 Release Benchmark
+Plain-data table bytes/conn (V1): 420 B (Header 4 + Tuple 64 + Hot 64 + Warm 128 + BufMeta 32 + Timers 64 + Opts 32 + Stats 32)
+
+## 1. Single-Flow Bulk Throughput (64 MiB) & 64 B Ping-Pong RTT (5,000 rounds)
+| Mode | 1500 B Bulk (Gbps) | 1500 B Frames | 64 KiB GSO Bulk (Gbps) | GSO Frames | 64B RTT p50 (us) | 64B RTT p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Software 64-bit csum |    20.16 |      46014 |    48.28 |     1454 |  3.045 |  4.919 |
+| Offloaded csum |    32.80 |      46014 |    49.80 |     1454 |  1.002 |  1.313 |
+
+=== run 3 netstack before loadavg: 68.95 89.38 104.95
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 30.01 [26.07-30.53] |
+| 1 flow, sender thread + NIC thread, Gbps | 16.80 [12.52-22.81] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.39 [8.67-11.32] |
+| 64 B round trip p50, us | 1.03 [0.97-1.05] |
+| 64 B round trip p99, us | 3.00 [2.65-3.26] |
+
+=== run 3 netstack after loadavg: 68.95 89.38 104.95
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 25.40 [15.26-30.47] |
+| 1 flow, sender thread + NIC thread, Gbps | 16.19 [7.39-19.07] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.19 [9.00-13.14] |
+| 64 B round trip p50, us | 1.07 [1.05-1.10] |
+| 64 B round trip p99, us | 2.62 [1.33-3.30] |
+
+
+# 8 more pairs of section 1 (table rows only)
+=== pair 1 before loadavg: 69.93 88.57 104.43
+| Software 64-bit csum |    15.88 |      46014 |    35.01 |     1454 |  1.372 |  3.005 |
+| Offloaded csum |    28.07 |      46014 |    88.20 |     1454 |  1.042 |  1.412 |
+=== pair 1 after loadavg: 69.93 88.57 104.43
+| Software 64-bit csum |    23.09 |      46014 |    59.36 |     1454 |  1.302 |  3.236 |
+| Offloaded csum |    21.93 |      46014 |    94.99 |     1454 |  1.032 |  2.946 |
+=== pair 2 before loadavg: 69.93 88.57 104.43
+| Software 64-bit csum |    24.48 |      46014 |    41.84 |     1454 |  1.313 |  2.775 |
+| Offloaded csum |    37.22 |      46014 |    89.63 |     1454 |  1.062 |  1.493 |
+=== pair 2 after loadavg: 69.93 88.57 104.43
+| Software 64-bit csum |    19.98 |      46014 |    62.42 |     1454 |  1.313 |  1.693 |
+| Offloaded csum |    30.65 |      46014 |   103.32 |     1454 |  1.032 |  2.976 |
+=== pair 3 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    25.02 |      46014 |    61.40 |     1454 |  1.232 |  3.827 |
+| Offloaded csum |    34.77 |      46014 |    99.75 |     1454 |  0.912 |  3.035 |
+=== pair 3 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    21.37 |      46014 |    60.35 |     1454 |  1.233 |  3.106 |
+| Offloaded csum |    25.25 |      46014 |    99.83 |     1454 |  1.001 |  1.232 |
+=== pair 4 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    22.58 |      46014 |    43.26 |     1454 |  1.292 |  3.567 |
+| Offloaded csum |    27.76 |      46014 |    96.07 |     1454 |  1.002 |  2.645 |
+=== pair 4 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    23.96 |      46014 |    61.31 |     1454 |  1.212 |  3.005 |
+| Offloaded csum |    34.36 |      46014 |    97.64 |     1454 |  0.962 |  2.244 |
+=== pair 5 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    16.45 |      46014 |    37.28 |     1454 |  1.343 |  3.096 |
+| Offloaded csum |    27.59 |      46014 |    96.40 |     1454 |  1.012 |  1.292 |
+=== pair 5 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    22.98 |      46014 |    49.47 |     1454 |  1.182 |  3.376 |
+| Offloaded csum |    24.76 |      46014 |    89.32 |     1454 |  0.972 |  2.785 |
+=== pair 6 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    24.00 |      46014 |    60.46 |     1454 |  1.202 |  3.095 |
+| Offloaded csum |    26.83 |      46014 |    90.57 |     1454 |  0.942 |  1.333 |
+=== pair 6 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    22.23 |      46014 |    53.16 |     1454 |  1.212 |  1.513 |
+| Offloaded csum |    30.25 |      46014 |    97.56 |     1454 |  0.972 |  1.302 |
+=== pair 7 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    17.56 |      46014 |    62.37 |     1454 |  1.273 |  4.017 |
+| Offloaded csum |    28.47 |      46014 |    95.98 |     1454 |  0.912 |  2.655 |
+=== pair 7 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    22.30 |      46014 |    62.39 |     1454 |  1.172 |  1.493 |
+| Offloaded csum |    28.94 |      46014 |    97.59 |     1454 |  0.942 |  1.212 |
+=== pair 8 before loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    20.08 |      46014 |    58.08 |     1454 |  1.333 |  3.357 |
+| Offloaded csum |    35.87 |      46014 |    94.28 |     1454 |  1.112 |  1.232 |
+=== pair 8 after loadavg: 70.57 88.39 104.29
+| Software 64-bit csum |    25.84 |      46014 |    59.16 |     1454 |  1.253 |  2.405 |
+| Offloaded csum |    33.82 |      46014 |    97.50 |     1454 |  0.951 |  1.243 |
+
+# 6 more pairs of section 6 (table rows only)
+=== pair 1 before loadavg: 76.76 89.12 104.36
+| 1 flow, 1 thread (send + pump), Gbps | 24.79 [22.11-30.51] |
+| 1 flow, sender thread + NIC thread, Gbps | 19.94 [14.09-25.60] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.62 [7.21-10.66] |
+| 64 B round trip p50, us | 1.00 [0.99-1.03] |
+| 64 B round trip p99, us | 3.07 [2.91-3.19] |
+=== pair 1 after loadavg: 81.98 90.00 104.56
+| 1 flow, 1 thread (send + pump), Gbps | 30.19 [28.91-30.76] |
+| 1 flow, sender thread + NIC thread, Gbps | 14.99 [10.20-17.51] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.26 [9.29-12.78] |
+| 64 B round trip p50, us | 1.01 [0.98-1.04] |
+| 64 B round trip p99, us | 2.88 [2.56-3.10] |
+=== pair 2 before loadavg: 81.98 90.00 104.56
+| 1 flow, 1 thread (send + pump), Gbps | 25.24 [16.80-28.61] |
+| 1 flow, sender thread + NIC thread, Gbps | 26.36 [13.86-31.60] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 8.79 [7.35-13.19] |
+| 64 B round trip p50, us | 1.05 [1.01-1.07] |
+| 64 B round trip p99, us | 2.86 [2.52-3.16] |
+=== pair 2 after loadavg: 89.83 91.49 104.97
+| 1 flow, 1 thread (send + pump), Gbps | 26.86 [21.89-28.15] |
+| 1 flow, sender thread + NIC thread, Gbps | 18.56 [11.49-20.90] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 8.82 [8.19-10.83] |
+| 64 B round trip p50, us | 1.05 [1.00-1.08] |
+| 64 B round trip p99, us | 2.97 [2.78-3.20] |
+=== pair 3 before loadavg: 94.65 92.47 105.21
+| 1 flow, 1 thread (send + pump), Gbps | 18.74 [11.13-31.88] |
+| 1 flow, sender thread + NIC thread, Gbps | 22.08 [18.39-25.78] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.89 [7.06-11.49] |
+| 64 B round trip p50, us | 1.02 [0.98-1.04] |
+| 64 B round trip p99, us | 2.90 [2.55-3.36] |
+=== pair 3 after loadavg: 94.65 92.47 105.21
+| 1 flow, 1 thread (send + pump), Gbps | 27.44 [25.57-31.08] |
+| 1 flow, sender thread + NIC thread, Gbps | 18.78 [12.27-25.29] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.10 [7.87-13.16] |
+| 64 B round trip p50, us | 1.03 [0.99-1.04] |
+| 64 B round trip p99, us | 1.85 [1.60-2.94] |
+=== pair 4 before loadavg: 101.49 93.92 105.61
+| 1 flow, 1 thread (send + pump), Gbps | 24.32 [17.09-31.33] |
+| 1 flow, sender thread + NIC thread, Gbps | 18.18 [10.31-20.48] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.27 [5.66-10.33] |
+| 64 B round trip p50, us | 1.02 [0.98-1.06] |
+| 64 B round trip p99, us | 2.89 [2.38-3.21] |
+=== pair 4 after loadavg: 106.41 95.07 105.92
+| 1 flow, 1 thread (send + pump), Gbps | 29.61 [28.56-31.85] |
+| 1 flow, sender thread + NIC thread, Gbps | 13.22 [10.04-25.03] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.99 [8.82-15.09] |
+| 64 B round trip p50, us | 1.04 [1.03-1.10] |
+| 64 B round trip p99, us | 2.42 [2.29-2.79] |
+=== pair 5 before loadavg: 106.41 95.07 105.92
+| 1 flow, 1 thread (send + pump), Gbps | 28.37 [21.56-32.13] |
+| 1 flow, sender thread + NIC thread, Gbps | 23.47 [16.08-27.06] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 11.73 [7.48-13.19] |
+| 64 B round trip p50, us | 1.00 [0.95-1.03] |
+| 64 B round trip p99, us | 2.35 [1.39-3.00] |
+=== pair 5 after loadavg: 113.83 96.79 106.42
+| 1 flow, 1 thread (send + pump), Gbps | 21.90 [13.20-29.26] |
+| 1 flow, sender thread + NIC thread, Gbps | 13.19 [5.67-20.80] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.10 [6.80-14.25] |
+| 64 B round trip p50, us | 1.05 [1.03-1.07] |
+| 64 B round trip p99, us | 3.33 [2.62-6.17] |
+=== pair 6 before loadavg: 116.08 97.54 106.61
+| 1 flow, 1 thread (send + pump), Gbps | 28.07 [25.48-31.71] |
+| 1 flow, sender thread + NIC thread, Gbps | 11.49 [4.12-25.31] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.24 [7.58-16.18] |
+| 64 B round trip p50, us | 1.01 [0.99-1.03] |
+| 64 B round trip p99, us | 3.11 [2.78-4.48] |
+=== pair 6 after loadavg: 116.08 97.54 106.61
+| 1 flow, 1 thread (send + pump), Gbps | 29.21 [20.44-30.29] |
+| 1 flow, sender thread + NIC thread, Gbps | 19.53 [10.01-24.53] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 8.80 [7.46-16.50] |
+| 64 B round trip p50, us | 1.03 [0.99-1.06] |
+| 64 B round trip p99, us | 2.80 [2.34-3.91] |
+```
+
+</details>
+
+<details>
+<summary>Raw output: section 3 at 50,000 connections, 3 interleaved pairs (before <code>7aae811</code>, after <code>7c8e877</code>)</summary>
+
+```text
+=== 1 before loadavg: 109.65 116.48 117.80
+|  50000 | 1% dirty (hot col)      |   68.93 MiB |     8 |    32.0 KiB |   5000 |   0.805 ms |   8.826 ms |
+|  50000 | 10% dirty (hot col)     |   68.93 MiB |    79 |   316.0 KiB |   5000 |   0.423 ms |   8.573 ms |
+|  50000 | 1% dirty (scattered)    |   68.93 MiB |   500 |  2000.0 KiB |   5000 |   0.784 ms |   5.687 ms |
+|  50000 | 100% dirty (full table) |   68.93 MiB |  5131 | 20524.0 KiB |   5000 |   3.483 ms |  17.375 ms |
+=== 1 after loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   69.19 MiB |     8 |    32.0 KiB |   5000 |   0.361 ms |   1.032 ms |
+|  50000 | 10% dirty (hot col)     |   69.19 MiB |    79 |   316.0 KiB |   5000 |   0.350 ms |   0.694 ms |
+|  50000 | 1% dirty (scattered)    |   69.19 MiB |   500 |  2000.0 KiB |   5000 |   0.383 ms |   1.300 ms |
+|  50000 | 100% dirty (full table) |   69.19 MiB |  5131 | 20524.0 KiB |   5000 |   1.320 ms |  18.705 ms |
+=== 2 before loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   68.87 MiB |     8 |    32.0 KiB |   5000 |   0.408 ms |   6.544 ms |
+|  50000 | 10% dirty (hot col)     |   68.87 MiB |    79 |   316.0 KiB |   5000 |   0.379 ms |   2.737 ms |
+|  50000 | 1% dirty (scattered)    |   68.87 MiB |   500 |  2000.0 KiB |   5000 |   0.383 ms |   2.870 ms |
+|  50000 | 100% dirty (full table) |   68.87 MiB |  5131 | 20524.0 KiB |   5000 |   3.211 ms |  41.782 ms |
+=== 2 after loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   69.32 MiB |     8 |    32.0 KiB |   5000 |   0.343 ms |   4.506 ms |
+|  50000 | 10% dirty (hot col)     |   69.32 MiB |    79 |   316.0 KiB |   5000 |   0.338 ms |   1.122 ms |
+|  50000 | 1% dirty (scattered)    |   69.32 MiB |   500 |  2000.0 KiB |   5000 |   0.381 ms |   4.518 ms |
+|  50000 | 100% dirty (full table) |   69.32 MiB |  5131 | 20524.0 KiB |   5000 |  10.104 ms |  30.708 ms |
+=== 3 before loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   68.87 MiB |     8 |    32.0 KiB |   5000 |   0.367 ms |   1.347 ms |
+|  50000 | 10% dirty (hot col)     |   68.87 MiB |    79 |   316.0 KiB |   5000 |   0.390 ms |   0.690 ms |
+|  50000 | 1% dirty (scattered)    |   68.87 MiB |   500 |  2000.0 KiB |   5000 |   0.559 ms |   1.696 ms |
+|  50000 | 100% dirty (full table) |   68.87 MiB |  5131 | 20524.0 KiB |   5000 |   4.019 ms |  13.926 ms |
+=== 3 after loadavg: 110.08 116.46 117.78
+|  50000 | 1% dirty (hot col)      |   69.19 MiB |     8 |    32.0 KiB |   5000 |   0.367 ms |   1.184 ms |
+|  50000 | 10% dirty (hot col)     |   69.19 MiB |    79 |   316.0 KiB |   5000 |   0.459 ms |   1.392 ms |
+|  50000 | 1% dirty (scattered)    |   69.19 MiB |   500 |  2000.0 KiB |   5000 |   0.560 ms |   1.685 ms |
+|  50000 | 100% dirty (full table) |   69.19 MiB |  5131 | 20524.0 KiB |   5000 |   4.155 ms |  13.588 ms |
 ```
 
 </details>
