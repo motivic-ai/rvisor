@@ -1,16 +1,20 @@
 #![forbid(unsafe_code)]
 
+use rvisor_kernel_arch::{ActiveArch, AddressSpaceLayout, Arch, Regs};
 use rvisor_kernel_core::kind::{
     AddressSpace, Credentials, Dentry, Extent, FdTable, FileContent, FileDescription, Filesystem,
     FrozenStr, FsContext, Inode, Mapping, Mount, Namespace, ObjectKind, ShmSegment, SignalHandlers,
     Task, ThreadGroup, UnixEndpoint, WaitEntry, WaitQueue,
 };
 use rvisor_kernel_core::{
-    Access, Host, HostError, HostInitError, HostRegion, LockLevel, Prot, RegionId, init_host,
-    try_host,
+    Access, DirtyFrames, DirtyRange, Exit, ExtentRun, GuestRange, Host, HostError, HostInitError,
+    HostRegion, LockLevel, MapSource, Platform, PlatformCaps, PlatformError, Prot, RegionId,
+    SpaceId, VcpuConfig, VcpuId, init_host, try_host,
 };
 
-struct DummyHost;
+struct DummyHost {
+    mono: u64,
+}
 
 impl Host for DummyHost {
     fn page_size(&self) -> usize {
@@ -18,6 +22,10 @@ impl Host for DummyHost {
     }
 
     fn alloc_region(&self, _len: usize) -> Result<HostRegion, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn alloc_backing(&self, _len: usize) -> Result<HostRegion, HostError> {
         Err(HostError::Unsupported)
     }
 
@@ -34,6 +42,15 @@ impl Host for DummyHost {
         Err(HostError::Unsupported)
     }
 
+    fn discard_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), HostError> {
+        Err(HostError::Unsupported)
+    }
+
     fn dirty_pages(
         &self,
         _region: RegionId,
@@ -44,8 +61,17 @@ impl Host for DummyHost {
         Err(HostError::Unsupported)
     }
 
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        buf.fill(0x5a);
+        Ok(())
+    }
+
     fn monotonic_nanos(&self) -> u64 {
-        42
+        self.mono
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.mono + 10
     }
 
     fn realtime_nanos(&self) -> u64 {
@@ -55,14 +81,163 @@ impl Host for DummyHost {
     fn write_console(&self, _bytes: &[u8]) {}
 }
 
+struct DummyPlatform;
+
+impl Platform for DummyPlatform {
+    fn caps(&self) -> PlatformCaps {
+        PlatformCaps {
+            arch: ActiveArch::KIND,
+            cpu_feature_masking: false,
+            native_dirty_tracking: true,
+            precise_fault_access: true,
+            device_mapping: false,
+            vcpu_thread_movable: false,
+            fp_state: ActiveArch::DEFAULT_FP_LAYOUT,
+        }
+    }
+
+    fn layout(&self) -> AddressSpaceLayout {
+        ActiveArch::LAYOUT
+    }
+
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+        Ok(SpaceId(1))
+    }
+
+    fn destroy_address_space(&self, _space: SpaceId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+        Ok(cfg.id)
+    }
+
+    fn destroy_vcpu(&self, _vcpu: VcpuId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn map(
+        &self,
+        _space: SpaceId,
+        _at: GuestRange,
+        _src: MapSource,
+        _prot: Prot,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn protect(&self, _space: SpaceId, _at: GuestRange, _prot: Prot) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn unmap(&self, _space: SpaceId, _at: GuestRange) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn run(&self, _vcpu: VcpuId, _space: SpaceId, _regs: &mut Regs) -> Result<Exit, PlatformError> {
+        Ok(Exit::Syscall)
+    }
+
+    fn get_fp_state(&self, _vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
+        let sz = self.caps().fp_state.size as usize;
+        if out.len() < sz {
+            return Err(PlatformError::InvalidArgument);
+        }
+        out[..sz].fill(0);
+        Ok(())
+    }
+
+    fn set_fp_state(&self, _vcpu: VcpuId, data: &[u8]) -> Result<(), PlatformError> {
+        let sz = self.caps().fp_state.size as usize;
+        if data.len() < sz {
+            return Err(PlatformError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    fn kick(&self, _vcpu: VcpuId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn set_dirty_tracking(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn take_dirty(&self) -> Option<DirtyFrames> {
+        Some(DirtyFrames {
+            ranges: vec![DirtyRange {
+                region: RegionId(7),
+                page_offset: 2,
+                page_count: 3,
+            }],
+        })
+    }
+}
+
 #[test]
 fn host_singleton_sets_once() {
-    static HOST: DummyHost = DummyHost;
+    static HOST: DummyHost = DummyHost { mono: 42 };
     assert!(try_host().is_none());
     assert_eq!(init_host(&HOST), Ok(()));
     assert_eq!(init_host(&HOST), Err(HostInitError));
     assert_eq!(rvisor_kernel_core::host().monotonic_nanos(), 42);
+    assert_eq!(rvisor_kernel_core::host().boottime_nanos(), 52);
     assert_eq!(rvisor_kernel_core::host().page_size(), 4096);
+    let mut rnd = [0u8; 16];
+    rvisor_kernel_core::host().fill_random(&mut rnd).unwrap();
+    assert_eq!(rnd, [0x5a; 16]);
+}
+
+#[test]
+fn platform_is_object_safe_and_uses_region_ids() {
+    let plat = DummyPlatform;
+    let dyn_plat: &dyn Platform = &plat;
+    let caps = dyn_plat.caps();
+    assert_eq!(caps.arch, ActiveArch::KIND);
+    assert_eq!(caps.fp_state, ActiveArch::DEFAULT_FP_LAYOUT);
+    assert!(!caps.vcpu_thread_movable);
+    assert!(!caps.device_mapping);
+
+    let space = dyn_plat.new_address_space().unwrap();
+    let vcpu = dyn_plat
+        .new_vcpu(&VcpuConfig {
+            id: VcpuId(1),
+            cpu_features: Default::default(),
+        })
+        .unwrap();
+    dyn_plat
+        .map(
+            space,
+            GuestRange::new(0x1_0000, 4096),
+            MapSource::Extents(ExtentRun {
+                region: RegionId(7),
+                offset: 0,
+                len: 4096,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .unwrap();
+
+    let mut regs = Regs::default();
+    assert_eq!(dyn_plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+
+    let mut fp_buf = vec![0xaa; caps.fp_state.size as usize];
+    dyn_plat.get_fp_state(vcpu, &mut fp_buf).unwrap();
+    dyn_plat.set_fp_state(vcpu, &fp_buf).unwrap();
+
+    dyn_plat.set_dirty_tracking(true).unwrap();
+    let dirty = dyn_plat.take_dirty().expect("dirty ranges");
+    assert_eq!(
+        dirty.ranges,
+        vec![DirtyRange {
+            region: RegionId(7),
+            page_offset: 2,
+            page_count: 3,
+        }]
+    );
+
+    dyn_plat.destroy_vcpu(vcpu).unwrap();
+    dyn_plat.destroy_address_space(space).unwrap();
 }
 
 #[test]

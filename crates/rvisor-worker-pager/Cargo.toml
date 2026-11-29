@@ -12,5 +12,8 @@ rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-ring = { workspace = true }
 
+[dev-dependencies]
+rvisor-warden-volume = { workspace = true }
+
 [lints]
 workspace = true

@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+# Enables thread-local scoped Host overrides (`enter_scoped_host` / `with_scoped_host`)
+# so parallel tests in one binary can install isolated mock/real Host instances.
+test-host = []
+
 [dependencies]
 rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-arch = { workspace = true }

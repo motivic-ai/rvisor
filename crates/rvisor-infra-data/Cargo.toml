@@ -1,0 +1,15 @@
+[package]
+name = "rvisor-infra-data"
+description = "Data primitives service (Ring, Queue, Dict, Counter, Lock, RLock, RWLock, Future)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+rvisor-protocol = { workspace = true }
+rvisor-lease = { workspace = true }
+
+[lints]
+workspace = true

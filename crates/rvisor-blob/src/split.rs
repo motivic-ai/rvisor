@@ -34,7 +34,7 @@ fn validate_cap(cap: usize) -> Result<(), BlobError> {
 /// [`BlobClass::Data`](rvisor_protocol::BlobClass::Data) blob in `store`.
 ///
 /// Returns the ordered list of [`BlobSlice`]s covering `data` (empty when `data` is empty).
-pub fn split_fixed<S: BlobStore>(
+pub fn split_fixed<S: BlobStore + ?Sized>(
     store: &S,
     data: &[u8],
     cap: usize,
@@ -70,7 +70,7 @@ struct PendingEntry {
 /// first so each sub-cap run remains a single contiguous [`BlobSlice`]. Runs exceeding `cap`
 /// are split cleanly into `cap`-sized blobs plus any trailing remainder packed into the next
 /// batch.
-pub struct ExtentPacker<'a, S: BlobStore> {
+pub struct ExtentPacker<'a, S: BlobStore + ?Sized> {
     store: &'a S,
     cap: usize,
     buf: Vec<u8>,
@@ -79,7 +79,7 @@ pub struct ExtentPacker<'a, S: BlobStore> {
     blobs_written: usize,
 }
 
-impl<'a, S: BlobStore> ExtentPacker<'a, S> {
+impl<'a, S: BlobStore + ?Sized> ExtentPacker<'a, S> {
     /// Create a new [`ExtentPacker`] targeting `store` with maximum blob size `cap`.
     pub fn new(store: &'a S, cap: usize) -> Result<Self, BlobError> {
         validate_cap(cap)?;
