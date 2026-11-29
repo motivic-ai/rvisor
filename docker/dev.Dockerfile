@@ -2,7 +2,7 @@
 #
 # Used automatically by `cargo xtask linux-test <crate>` on macOS hosts.
 # See docker/README.md for documented run flags and kernel capability notes.
-FROM rust:1.96-slim-bookworm
+FROM rust:1.100.0-slim-bookworm
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
