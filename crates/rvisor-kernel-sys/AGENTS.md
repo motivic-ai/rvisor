@@ -167,7 +167,7 @@ cargo xtask test rvisor-kernel-sys acceptance_r7d
   - `unshare_files` before exec's `close_on_exec`: a table shared via `CLONE_FILES` without `CLONE_THREAD` loses its `O_CLOEXEC` descriptors in the other process too.
   - `__WCLONE` returns `EINVAL`.
   - `waitid` requires `WEXITED`.
-- `SeccompTrapPlatform` runs one vCPU per address space at a time with no preemption (#298). A spinning thread starves its siblings there.
+- arm64 `SeccompTrapPlatform` runs one vCPU per address space at a time with no preemption (#298), so a spinning thread starves its siblings there. x86-64 got one stub thread per vCPU in #323.
 
 ---
 

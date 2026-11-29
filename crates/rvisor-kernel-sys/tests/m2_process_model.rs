@@ -1209,9 +1209,10 @@ fn run_mode<P: Platform + 'static>(platform: Arc<P>, mode: &str) -> (TaskExit, S
     (exit, console.text())
 }
 
-/// `exit-group` exits while a sibling thread spins in guest code. Systrap runs
-/// one vCPU per address space at a time without preemption, so the spinner can
-/// starve the exiting thread there; it is checked on the other platforms only.
+/// `exit-group` exits while a sibling thread spins in guest code. arm64 systrap
+/// runs one vCPU per address space at a time without preemption (#298), so the
+/// spinner can starve the exiting thread there; x86-64 systrap has one stub
+/// thread per vCPU since #323.
 fn check_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>, spinning_siblings: bool) {
     for (mode, want_exit, want_out) in [
         ("fork", TaskExit::GroupExited(0), "fork ok\n"),
@@ -1298,7 +1299,7 @@ mod live_x86_64 {
     fn live_systrap_process_model() {
         check_modes(
             || Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()),
-            false,
+            true,
         );
     }
 
