@@ -20,7 +20,9 @@ use rvisor_infra_log::{
     CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
     MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
-use rvisor_protocol::{ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId};
+use rvisor_protocol::{
+    Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
+};
 
 use crate::router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, MultiShardBackend, MultiShardConfig, TenantQuotaMode,
@@ -281,6 +283,39 @@ impl LogBackend {
             }
         }
         Ok(Err(last.unwrap_or_default()))
+    }
+
+    /// Record in the log that `manifest` is a snapshot of `job_id`; the log reads the owning
+    /// tenant from the job.
+    pub(crate) fn record_manifest_owner(
+        &self,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<Result<(), String>, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => {
+                pool.execute(|c| c.record_manifest_owner(job_id, manifest))
+            }
+            LogBackendInner::Embedded(shared) => Ok(shared
+                .record_manifest_owner(job_id, manifest)
+                .map_err(|e| e.to_string())),
+            LogBackendInner::Multi(ms) => ms.record_manifest_owner(job_id, manifest),
+        }
+    }
+
+    /// Whether the log records `manifest` as a snapshot of one of `tenant_id`'s jobs.
+    pub(crate) fn manifest_owned(
+        &self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => {
+                pool.execute(|c| c.manifest_owned(tenant_id, manifest))
+            }
+            LogBackendInner::Embedded(shared) => Ok(shared.manifest_owned(tenant_id, &manifest)),
+            LogBackendInner::Multi(ms) => ms.manifest_owned(tenant_id, manifest),
+        }
     }
 
     pub(crate) fn wait_ready_once(

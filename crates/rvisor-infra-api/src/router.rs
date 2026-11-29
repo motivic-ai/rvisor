@@ -34,8 +34,8 @@ use rvisor_infra_log::{
     MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
 use rvisor_protocol::{
-    CreateMode, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId, TenantId,
-    WorkerId,
+    CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId,
+    TenantId, WorkerId,
 };
 
 use crate::backend::BackendError;
@@ -1108,6 +1108,30 @@ impl ShardHandle {
         }
     }
 
+    fn record_manifest_owner(
+        &self,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<Result<(), String>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.record_manifest_owner(job_id, manifest))
+            }
+            ShardClientKind::Embedded(s) => Ok(s
+                .record_manifest_owner(job_id, manifest)
+                .map_err(|e| e.to_string())),
+        }
+    }
+
+    fn manifest_owned(&self, tenant_id: TenantId, manifest: Digest) -> Result<bool, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.manifest_owned(tenant_id, manifest))
+            }
+            ShardClientKind::Embedded(s) => Ok(s.manifest_owned(tenant_id, &manifest)),
+        }
+    }
+
     fn wait_ready_once(&self, job_id: JobId, wait_ms: u64) -> Result<JobReadyStatus, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => {
@@ -1330,6 +1354,37 @@ impl MultiShardBackend {
             .get(&record.job_id.shard)
             .ok_or_else(|| BackendError::new(format!("unknown shard {}", record.job_id.shard)))?;
         handle.append_exit(term, record)
+    }
+
+    /// Record `manifest` as a snapshot of `job_id` on the job's shard.
+    pub fn record_manifest_owner(
+        &self,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<Result<(), String>, BackendError> {
+        let handle = self
+            .shards
+            .get(&job_id.shard)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {}", job_id.shard)))?;
+        handle.record_manifest_owner(job_id, manifest)
+    }
+
+    /// Whether any shard records `manifest` as a snapshot of one of `tenant_id`'s jobs.
+    /// A miss is only reported when every shard answered.
+    pub fn manifest_owned(
+        &self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, BackendError> {
+        let mut failed = None;
+        for handle in self.shards.values() {
+            match handle.manifest_owned(tenant_id, manifest) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(err) => failed = Some(err),
+            }
+        }
+        failed.map_or(Ok(false), Err)
     }
 
     /// Perform one bounded `WaitReady` RPC on `job_id.shard`.
