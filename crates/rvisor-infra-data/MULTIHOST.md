@@ -41,16 +41,23 @@ same cells run and `CounterAdd` still has no NATS cell. A second run on 2.12 is 
 ## Shape
 
 - 4 machines, x86-64, Ubuntu 24.04, not bare metal, no KVM or GPU: nodes 1, 2 and 3 with 2 vCPU
-  each, and a driver (machine 4) with 4 vCPU, so that 16 client threads are not short of CPU in
-  the read cells. 10 vCPU at once.
+  and 16 GiB RAM each, and a driver (machine 4) with 4 vCPU and 4 GiB or more, so that 16 client
+  threads are not short of CPU in the read cells. 10 vCPU at once.
+- Why 16 GiB: a node's server memory grows with what a cell writes. Rings are capped at 1 GiB of
+  payload per member per cell, split over the cell's rings (16 rings of 64 MiB at 16 clients), and
+  the Raft log holds entries in memory as well, which nothing here caps. In the loopback baseline
+  the busiest cell (`RingAppend` 1 KiB x 64 at 16 clients, 35378-65789 msgs/s) peaked at 1112 MiB
+  RSS in one server; no other cell passed 227 MiB. NVMe can write faster than that host, and node
+  1's `local` step runs three servers on one machine. Peak RSS was not measured on NVMe; the
+  output's `peak_rss_mib` column records it per cell.
 - Nodes 1, 2 and 3 each need a local NVMe disk (instance storage), ideally freshly formatted ext4
   and mounted `noatime`, with `DIR` on it. The driver needs no NVMe.
 - One zone, one private subnet, all TCP open between the four machines (the servers listen on
   ephemeral ports), nothing open from outside.
-- Time: with the defaults, the driver's run took 16 min 46 s on the loopback baseline host (a
-  shared 32-thread host at load average 91-152; see `BENCHMARKS.md`). Node 1 runs the benchmark a
-  second time after that, on its own (the `local` step, 2 trials instead of 4); that step was not
-  timed separately. Before either comes the prelude: package and toolchain install and a release
+- Time: with the defaults, the driver's run took 14 min 8 s on the loopback baseline host (a
+  shared 32-thread host; see `BENCHMARKS.md`). Node 1 runs the benchmark a second time after that,
+  on its own (the `local` step, 2 trials instead of 4); that step was not timed separately. Before
+  either comes the prelude: waiting for cloud-init, package and toolchain install and a release
   build, not timed on 2 vCPU. The `local` step is last, so a rental that ends early loses only it.
   Ask for 45 minutes per machine, and 60 for node 1 if that is possible.
 
