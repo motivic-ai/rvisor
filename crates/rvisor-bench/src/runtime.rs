@@ -375,6 +375,7 @@ static int run_main(int argc, char **argv) {
 
     if (str_eq(argv[1], "pagefault")) {
         uint64_t pages = (argc >= 3) ? parse_u64(argv[2], 1024ULL) : 1024ULL;
+        if (pages > (1ULL << 40)) return 3;
         uint64_t len = pages * 4096ULL;
         uint64_t t_mmap0 = mono_ns();
         int64_t mapped = raw_syscall6(
@@ -541,6 +542,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "pagefault") == 0) {
         long pages = (argc >= 3) ? strtol(argv[2], NULL, 10) : 1024;
         if (pages < 1) pages = 1;
+        if ((unsigned long long)pages > (1ULL << 40)) return 3;
         size_t len = (size_t)pages * 4096ULL;
         uint64_t t0 = now_ns();
         char *buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1615,10 +1617,37 @@ fn parse_kv_f64(stdout: &str, prefix: &str) -> Option<f64> {
         for tok in line.split_whitespace() {
             if let Some(val) = tok.strip_prefix(prefix)
                 && let Ok(parsed) = val.parse::<f64>()
+                && parsed.is_finite()
             {
                 return Some(parsed);
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_kv_f64_handles_multi_token_lines_and_rejects_non_finite() {
+        assert_eq!(
+            parse_kv_f64(
+                "syscall_ns=81.20 iters=100000 total_ns=8120000\n",
+                "syscall_ns="
+            ),
+            Some(81.20)
+        );
+        assert_eq!(
+            parse_kv_f64(
+                "page_fault_us=1.226 mmap_and_fault_us=1.289 pages=1024\n",
+                "mmap_and_fault_us="
+            ),
+            Some(1.289)
+        );
+        assert_eq!(parse_kv_f64("syscall_ns=NaN\n", "syscall_ns="), None);
+        assert_eq!(parse_kv_f64("syscall_ns=inf\n", "syscall_ns="), None);
+        assert_eq!(parse_kv_f64("syscall_ns=-inf\n", "syscall_ns="), None);
+    }
 }
