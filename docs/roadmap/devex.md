@@ -44,7 +44,7 @@ Snapshot at `origin/main` `12ef452` (2026-11-29). Swath owns: `crates/rvisor`, `
 Ordered to get a real x86-64 guest workload running and measured 3-column (`native | runsc | rvisor`) soonest, then down `design-notes/milestones.md` in decreasing detail.
 
 1. **x86-64 6-row 3-column runtime scoreboard** — **Done in PR #251** except the quiet-machine rerun
-   - All six `rvisor` rows measured on x86-64 for systrap, kvm (nested) and ptrace in one invocation (`--rvisor-platforms`), 3 runs recorded in `crates/rvisor-bench/BENCHMARKS.md` §0; CI requires all six rows on both arches.
+   - All six `rvisor` rows measured on x86-64 for systrap, kvm (nested) and ptrace in one invocation (`--rvisor-platforms`), 3 runs recorded in `crates/rvisor-bench/BENCHMARKS.md` §0; CI requires all six rows on both arches (arm64 snapshot rows first verified by this PR's CI run).
    - Left: issue 272 (one quiet 8-vCPU x86-64 rented run of the same command). Commit its raw output to §0 when posted.
    - Done when: `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace` exits 0 with every `rvisor` row measured (verified here at `f5133cf`).
 

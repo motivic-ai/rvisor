@@ -40,7 +40,7 @@ done
 
 What the spreads settle (gap wider than spread, all three runs):
 
-- `rvisor` start-up (systrap or ptrace) is about 10–20x faster than `runsc`, host PSS about 5–10x lower, and lazy restore about 10–20x faster than `runsc`'s background restore.
+- `rvisor` start-up (systrap or ptrace) is roughly 9–24x faster than `runsc`, host PSS 5–11x lower, and lazy restore roughly 9–29x faster than `runsc`'s background restore. The direction is settled; the magnitude is not, on this loaded host.
 - On x86-64, systrap is the fastest warden platform for syscalls (`1.9–2.4 us` vs `9.7–13.6 us` nested KVM and `15–23 us` ptrace), which supports the warden's `auto` -> SeccompTrap default on this host. Not settled for bare-metal KVM (not available, issue 229).
 - Page faults under `rvisor` are 5–80x slower than under `runsc` on every platform: the clearest gap in the table, reported to the kernel and platform swaths.
 
