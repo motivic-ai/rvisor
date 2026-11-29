@@ -13,7 +13,12 @@ File and VFS syscalls (M2):
 - Legacy x86-64 wrappers (`stat`, `mkdir`, `rename`, ...) call the `pub(crate) fn *_impl` in their `*at` sibling file.
 - `getdents64` `d_off` is `rvisor_kernel_fs::dir_cookie(name)`, a stable name hash; entries come back in cookie order so unlink-during-iteration (busybox `rm -r`) sees every survivor once.
 - Files without F3 `FileContent` (TmpFs/MemFs): `MAP_SHARED` is `ENODEV`; `MAP_PRIVATE` is a `MappingKind::FileSnapshot` copy that `madvise` never discards. Shared maps of a read-only fd carry `MappingFlags::NO_MAYWRITE`, so `mprotect(PROT_WRITE)` is `EACCES`.
-- Known gaps: `RENAME_EXCHANGE` is `EINVAL` (the VFS has no exchange); `MADV_DONTFORK`/`MADV_DONTDUMP` only validate the range.
+- Known gaps:
+  - `RENAME_EXCHANGE` is `EINVAL` (the VFS has no exchange).
+  - `MAP_SHARED` of a file without `FileContent` (TmpFs/MemFs) is `ENODEV` until those files are `FileContent`-backed.
+  - `MADV_DONTNEED` on a private snapshot keeps the guest's private writes (Linux re-reads the file); ELF-load and private-extent pages are likewise left alone.
+  - Directories list in hash-cookie order, not creation order; each `getdents64` call rebuilds and hashes the whole listing (O(n^2) over a large directory), and two names with the same 62-bit cookie could skip one across a buffer boundary.
+  - `MADV_DONTFORK`/`MADV_DONTDUMP` only validate the range.
 
 ---
 
@@ -143,3 +148,16 @@ cargo xtask test rvisor-kernel-sys acceptance_r7d
 
 - **`nanosleep` must use `R4`'s interruptible wait:** Never call `std::thread::sleep` directly; `nanosleep` must wake on pending signals (writing remaining time to `rem` if non-null) and unwind cleanly on stop-the-world requests with its absolute deadline saved in the armed clock.
 - **Timespec validation:** Reject negative `tv_sec` or `tv_nsec` outside `0..1_000_000_000` with `-EINVAL`, and copy out through `rvisor-kernel-mm` so dirty pages are tracked.
+
+---
+
+## M2 Task, Signal, Identity and System-Query Syscalls (`tests/m2_task_syscalls.rs`)
+
+- **Futex value checks never walk the active map under `FutexBucket`:** `futex.rs` resolves the word to its backing extent outside all locks (`GuestMm::resolve_guest_word`), loads it through the extent under the bucket lock, and `GuestFutexMemory::still_current` re-resolves it after queueing so a CoW break or remap in between retries instead of losing a wake-up.
+- **Restart records belong to a call site:** blocking calls (`futex`, `clock_nanosleep`, `rt_sigsuspend`, `rt_sigtimedwait`) reuse a saved deadline or decoded argument only when `restart_record_matches(rec, nr, post_syscall_pc)`. A call made from a signal handler puts the interrupted outer syscall's record back when it completes; if the nested call is itself interrupted it takes over the task's single record (Linux has one `restart_block`, and never carries it across a handler at all: a handler turns `ERESTART_RESTARTBLOCK` into `-EINTR` and `rt_sigreturn` resets it; rvisor's put-back only matters for its own stop-the-world restarts), and the outer syscall later restarts from its guest arguments.
+- **`rt_sigtimedwait` must keep its waited set visible to senders** (`TaskTables::set_sigwait_set`, Linux `real_blocked`): it unblocks that set while sleeping, and a default-ignored signal (`SIGCHLD`) that is not blocked is otherwise discarded at send time.
+- **`FUTEX_CMP_REQUEUE` never blocks, so it compares under `GuestMm::with_resident_u32_reader`** (active map held shared, then the bucket locks), which rules out a stale copy after a CoW break.
+- **`rt_sigsuspend`/`pause` return `ERESTARTNOHAND` with the old mask parked in `saved_sigmask`;** delivery writes it into the frame, so it comes back only through `rt_sigreturn`. `rt_sigtimedwait` instead swaps the mask itself and restores it before returning (Linux `real_blocked`).
+- **Fixed root identity:** `set*id` accept only `0` or `-1`; anything else is `EPERM` so privilege-dropping code fails loudly.
+- **Callers outside this file:** `clone`/`fork` copy `comm` inside `rvisor-kernel-task`; `execve` and the warden's first exec must call `TaskTables::set_comm_from_exec_path`.
+- **Not done yet:** `prlimit64(RLIMIT_NOFILE)` on another process is recorded but not pushed into that process's `FdTable`; `alarm`/`setitimer`/`getitimer` (need an asynchronous timer that can kick a running vCPU), parent-death signal delivery (stored only), CPU-time accounting (`getrusage`/`times` report zero), futexes shared between address spaces, `FUTEX_WAKE_OP` and PI futexes.
