@@ -1425,6 +1425,48 @@ fn raft_cli_three_process_leader_kill_failover() {
     }
 }
 
+/// A follower's local session table goes stale once it stops replaying; on taking over it must
+/// sync before reaping, or it closes a session that later heartbeats kept alive.
+#[test]
+fn raft_cli_new_leader_reaps_only_after_sync() {
+    let mut cluster = CliCluster::start("cli-reap-sync");
+    let mut cli = FailoverClient::new(cluster.addrs());
+    let (sid, _) = cli
+        .call(|c| c.open_session(2_000, "test"))
+        .expect("open session");
+    let obj = cli
+        .call(|c| c.create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Counter, "app", sid)))
+        .expect("create session-ephemeral counter")
+        .object_id;
+    cli.call(|c| c.counter_add(obj, 4, true))
+        .expect("write session-ephemeral counter");
+    let leader = cli.target.clone();
+    for addr in cluster.addrs().into_iter().filter(|a| *a != leader) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut fc = DataClient::connect_str(&addr).expect("connect follower");
+        while fc.counter_get(obj, true) != Ok(4) {
+            assert!(Instant::now() < deadline, "follower {addr} never caught up");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let until = Instant::now() + Duration::from_millis(3_500);
+    while Instant::now() < until {
+        cli.call_idempotent(|c| c.heartbeat_session(sid, 30_000));
+        thread::sleep(Duration::from_millis(200));
+    }
+    let idx = cluster
+        .nodes
+        .iter()
+        .position(|n| n.client_addr == leader)
+        .expect("leader is a cluster member");
+    cluster.nodes[idx].child.kill();
+    thread::sleep(Duration::from_millis(2_500));
+
+    cli.call_idempotent(|c| c.heartbeat_session(sid, 30_000));
+    assert_eq!(cli.call_idempotent(|c| c.counter_get(obj, false)), 4);
+    assert_ne!(cli.target, leader);
+}
+
 const LOCK_TTL_MS: u64 = 15_000;
 const LAPSE_TTL_MS: u64 = 5_000;
 

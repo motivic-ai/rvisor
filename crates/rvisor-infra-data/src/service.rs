@@ -61,8 +61,9 @@ const WAL_CMD_FUTURE_SUBSCRIBE: u8 = 18;
 const WAL_CMD_FUTURE_ACK: u8 = 19;
 const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
 thread_local! {
-    /// Whether the request running on this thread handed a log entry to `DataLog::append`.
-    static PROPOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the request running on this thread is already backed by the log: it handed an
+    /// entry to `DataLog::append`, or confirmed leadership itself.
+    static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // Session commands are written only in Raft mode.
@@ -754,8 +755,11 @@ impl DataService {
     /// Periodic maintenance tick: expire sessions + ephemeral objects, queue visibility timeouts,
     /// and lock TTL leases.
     pub fn tick_reaper(&self) {
-        // Only the Raft leader reaps; its deletions reach followers through the log.
-        if self.log.is_replicated() && !self.log.is_leader() {
+        // Only a Raft leader that has synced its term reaps: until then its local session
+        // expiries and object set may predate committed heartbeats.
+        if self.log.is_replicated()
+            && (!self.log.is_leader() || self.ensure_leader_synced().is_err())
+        {
             return;
         }
         let now_ms = self.clock.now_ms();
@@ -899,7 +903,7 @@ impl DataService {
     }
 
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
-        PROPOSED.set(true);
+        CONFIRMED.set(true);
         let idx = self.log.append(wal_payload)?;
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -1156,10 +1160,10 @@ impl DataService {
         }
         // A mutation answered without proposing (a CAS mismatch, a contended lock, an existing
         // object) was judged on local state, which a deposed leader may hold stale.
-        PROPOSED.set(false);
+        CONFIRMED.set(false);
         let (res, payload) =
             self.dispatch_frame_inner(conn_id, opcode, flags, stream_id, req_payload, out);
-        if !PROPOSED.get()
+        if !CONFIRMED.get()
             && !matches!(res, Err(DataError::NotLeader { .. }))
             && let Err(err) = self.log.linearize_barrier()
         {
@@ -2150,10 +2154,16 @@ impl DataService {
             w.write_u64(exp);
             self.commit_wal_bytes(w.as_slice())?;
         }
-        self.sessions
+        let exp = self
+            .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_expiry(session_id, ttl_ms, exp);
+        if exp == 0 {
+            return Err(DataError::NotFound(format!(
+                "session {session_id} not found"
+            )));
+        }
         out.write_u64(exp);
         Ok(())
     }
@@ -3024,7 +3034,7 @@ impl DataService {
             }
         }
 
-        let _delivered_seqs = queue.get_into_writer(
+        let delivery_ids = queue.get_into_writer(
             consumer_id,
             max_items,
             wait_ms,
@@ -3036,6 +3046,14 @@ impl DataService {
             cancel_ref,
             out,
         )?;
+        // A delivery from a deposed leader must not hide the message until visibility timeout.
+        if self.log.is_replicated() && !delivery_ids.is_empty() {
+            if let Err(err) = self.log.linearize_barrier() {
+                queue.nack(&delivery_ids);
+                return Err(err);
+            }
+            CONFIRMED.set(true);
+        }
         Ok(())
     }
 

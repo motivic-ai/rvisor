@@ -317,8 +317,7 @@ impl SessionTable {
         now_ms: u64,
     ) -> Result<u64, DataError> {
         let (ttl_ms, expires_at_ms) = self.renewal(session_id, ttl_ms, now_ms)?;
-        self.set_expiry(session_id, ttl_ms, expires_at_ms);
-        Ok(expires_at_ms)
+        Ok(self.set_expiry(session_id, ttl_ms, expires_at_ms))
     }
 
     /// The `(ttl_ms, expires_at_ms)` a heartbeat at `now_ms` would set, without setting it.
@@ -341,11 +340,17 @@ impl SessionTable {
         Ok((ttl_ms, now_ms.saturating_add(ttl_ms)))
     }
 
-    pub fn set_expiry(&mut self, session_id: u64, ttl_ms: u64, expires_at_ms: u64) {
-        if let Some(entry) = self.sessions.get_mut(&session_id) {
+    /// Extend a session's expiry and return the resulting one (`0` if the session is gone). A
+    /// heartbeat applied out of order never shortens it.
+    pub fn set_expiry(&mut self, session_id: u64, ttl_ms: u64, expires_at_ms: u64) -> u64 {
+        let Some(entry) = self.sessions.get_mut(&session_id) else {
+            return 0;
+        };
+        if expires_at_ms >= entry.expires_at_ms {
             entry.ttl_ms = ttl_ms;
             entry.expires_at_ms = expires_at_ms;
         }
+        entry.expires_at_ms
     }
 
     pub fn contains(&self, session_id: u64) -> bool {

@@ -183,7 +183,11 @@ trial=3 op=CounterGetStale clients=16 ops/s=721276 p50_us=16 p99_us=109 redirect
 
 ## Raft Leader Reads: Coalesced vs Per-Read ReadIndex (decided: per-read, coalescer removed)
 
-- **Commit:** `7eed393eca8fdb2cfc2d66d642de548420ed86b1`, the head of the `data-raft-reads` PR. The commit after it removed the coalescer. To reproduce, check out that commit and run the `replication_bench` command above.
+- **Commit:** `7eed393eca8fdb2cfc2d66d642de548420ed86b1`. The commit after it removed the coalescer. It stays reachable from PR #329 (`refs/pull/329/head`) and the kept `data-raft-reads` branch:
+  ```sh
+  git fetch origin refs/pull/329/head && git checkout 7eed393eca8fdb2cfc2d66d642de548420ed86b1
+  ```
+  then run the `replication_bench` command above.
 - **Toolchain, machine:** as in the sections above. Load average 23-34 on 32 threads during the run.
 - **What it measures:** the same group and loop as above.
   - `CounterGet`: `RaftDataLog` shares one `ReadIndex` round among concurrent reads. A read waits for the first round that starts after it arrives, and only one round runs at a time.
