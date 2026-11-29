@@ -373,3 +373,47 @@ fn device_mapping_is_not_inherited_by_fork_and_teardown_releases_after_unmap() {
         .any(|ev| ev.kind == PlatformOpKind::Unmap && ev.range.start == BASE);
     assert!(unmapped, "teardown never unmapped the device range");
 }
+
+#[test]
+fn device_mapping_refused_install_takes_out_only_its_own_vma() {
+    let e = env();
+    let (map, hold) = device();
+    e.platform
+        .fail_next_device_map
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        e.map_with(2, RW, true, map),
+        Err(MmError::Platform(_))
+    ));
+    assert_eq!(
+        e.kind_at(e.space, BASE),
+        None,
+        "a refused install left its VMA"
+    );
+    assert!(hold.upgrade().is_none());
+
+    // Another guest thread maps the range while the refused install is in the platform:
+    // its mapping stays.
+    let (map, hold) = device();
+    e.platform
+        .fail_next_device_map
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (inside, entered) = std::sync::mpsc::channel();
+    e.platform.on_next_device_map(move || {
+        inside.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| e.map_with(2, RW, true, map));
+        entered.recv().unwrap();
+        let thread = e.mm.quiescence().register();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+        let b =
+            e.mm.mmap_anonymous(&thread, e.space, BASE, 2 * PAGE, RW, anon);
+        assert_eq!(b, Ok(BASE));
+        assert!(matches!(a.join().unwrap(), Err(MmError::Platform(_))));
+    });
+    assert_eq!(e.kind_at(e.space, BASE), Some(MappingKind::Anonymous));
+    assert_eq!(e.runs(e.space), Ok(0));
+    assert!(hold.upgrade().is_none());
+}

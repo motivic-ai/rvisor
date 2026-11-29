@@ -2608,9 +2608,14 @@ impl Vfs {
                 self.pins.lock().unwrap().push(pinned);
                 let pin = self.thread.pin();
                 let meta = files.meta_lockfree(&pin, file).ok_or(Errno::EBADF)?;
+                let flags = files.status_flags(&pin, file).ok_or(Errno::EBADF)?;
+                // As `fget`: an `O_PATH` description names no open device.
+                if flags.contains(OpenFlags::PATH) {
+                    return Err(Errno::EBADF);
+                }
                 Ok(CallerFile {
                     kind: FileKind::from_raw(meta.kind),
-                    flags: files.status_flags(&pin, file).ok_or(Errno::EBADF)?,
+                    flags,
                     backend_id: meta.backend_id,
                     backend_aux: meta.backend_aux,
                 })

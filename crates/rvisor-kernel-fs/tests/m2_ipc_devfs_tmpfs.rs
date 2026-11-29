@@ -4088,9 +4088,8 @@ fn devfs_custom_char_dev_ioctl_pins_caller_descriptors_until_it_returns() {
     };
     assert_eq!(pin(dev, other_dup), (Ok(0), Ok(seam(101, OpenFlags::RDWR))));
     assert_eq!(pin(dev, dev), (Ok(0), Ok(seam(100, OpenFlags::RDWR))));
-    // An `O_PATH` descriptor never went through `on_open`: the device tells by the flags.
-    let (_, path_file) = pin(dev, path_fd);
-    assert!(path_file.unwrap().flags.contains(OpenFlags::PATH));
+    // An `O_PATH` descriptor never went through `on_open`: `pin_fd` refuses it, as `fget`.
+    assert_eq!(pin(dev, path_fd), (Err(Errno::EBADF), Err(Errno::EBADF)));
     assert_eq!(pin(dev, null_fd).1.unwrap().kind, FileKind::CHAR_DEV);
     for closed in [other, 9999] {
         assert_eq!(pin(dev, closed), (Err(Errno::EBADF), Err(Errno::EBADF)));

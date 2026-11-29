@@ -76,7 +76,9 @@ pub trait GuestMemoryIo: Send + Sync {
 
     /// The open file description behind descriptor `fd` of the calling task, for
     /// parameter blocks that name other descriptors. It stays pinned (a concurrent
-    /// `close` or `dup2` cannot release it) until the ioctl returns.
+    /// `close` or `dup2` cannot release it) until the ioctl returns. An `O_PATH`
+    /// description is `EBADF`. Call it only while the calling thread is online, and check
+    /// `kind` before trusting `backend_id`: any kind of file can be named.
     fn pin_fd(&self, _fd: u32) -> Result<CallerFile, Errno> {
         Err(Errno::EBADF)
     }

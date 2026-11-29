@@ -289,6 +289,8 @@ pub struct MockPlatform {
     enforce_no_mapping_lock: AtomicBool,
     /// Runs once inside the next `MapSource::Device` map, as a second guest thread would.
     on_device_map: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Makes the next `MapSource::Device` map fail, as a driver refusing the descriptor.
+    pub fail_next_device_map: AtomicBool,
 }
 
 impl MockPlatform {
@@ -313,6 +315,7 @@ impl MockPlatform {
             events: Mutex::new(Vec::new()),
             enforce_no_mapping_lock: AtomicBool::new(true),
             on_device_map: Mutex::new(None),
+            fail_next_device_map: AtomicBool::new(false),
         })
     }
 
@@ -332,6 +335,7 @@ impl MockPlatform {
             events: Mutex::new(Vec::new()),
             enforce_no_mapping_lock: AtomicBool::new(true),
             on_device_map: Mutex::new(None),
+            fail_next_device_map: AtomicBool::new(false),
         })
     }
 
@@ -511,6 +515,9 @@ impl Platform for MockPlatform {
         };
         if let Some(hook) = hook {
             hook();
+        }
+        if device.is_some() && self.fail_next_device_map.swap(false, Ordering::SeqCst) {
+            return Err(PlatformError::Backend(19));
         }
         if len != at.len {
             return Err(PlatformError::InvalidArgument);

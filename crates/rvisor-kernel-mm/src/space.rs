@@ -1050,10 +1050,11 @@ impl<P: Platform> MmManager<P> {
         let Some(device) = device else {
             return Ok(());
         };
-        let active_w = self
-            .active_lock
-            .write(&self.as_table, as_handle)
-            .ok_or(MmError::InvalidAddressSpace)?;
+        let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
+            // The space is being freed: its hold must not drop under the mapping lock.
+            drop(map_w);
+            return Err(MmError::InvalidAddressSpace);
+        };
         drop(map_w);
         let install = Some((DeviceRun::new(start, end, device.map), prot));
         let released = self
@@ -1063,7 +1064,8 @@ impl<P: Platform> MmManager<P> {
         Ok(())
     }
 
-    /// A device VMA whose mapping the platform refused is taken out again.
+    /// A device VMA whose mapping the platform refused is taken out again, but only if it
+    /// is still there and uninstalled: another thread may have mapped the range since.
     fn undo_device_vma(
         &self,
         thread: &RegisteredThread,
@@ -1073,9 +1075,46 @@ impl<P: Platform> MmManager<P> {
         end: u64,
         err: MmError,
     ) -> MmError {
-        if is_device {
-            let _ = self.munmap(thread, as_handle, start, end - start);
+        if !is_device {
+            return err;
         }
+        let Ok(slot) = self.get_slot(as_handle) else {
+            return err;
+        };
+        let Some(mut map_w) = self.mapping_lock.write(&self.as_table, as_handle) else {
+            return err;
+        };
+        let ours = slot
+            .vma_index
+            .try_read()
+            .expect("mapping_lock guarantees exclusivity")
+            .lookup(start)
+            .is_some_and(|v| v.kind == MappingKind::Device && v.start == start && v.end == end);
+        let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
+            return err;
+        };
+        let installed = !slot
+            .devices
+            .try_read()
+            .expect("active_lock guarantees exclusivity")
+            .overlapping(start, end)
+            .is_empty();
+        if !ours || installed {
+            return err;
+        }
+        // A device VMA has no extents or rmap entries: only the row and the platform range go.
+        if let Ok((true, _)) =
+            self.unmap_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end)
+        {
+            map_w.write(&self.mapping_meta).mapping_seq =
+                map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+        }
+        drop(map_w);
+        // The driver may have replaced the range before refusing (platform `AGENTS.md` (3)).
+        let _ = self
+            .platform
+            .unmap(slot.platform_space, GuestRange::new(start, end - start));
+        drop(active_w);
         err
     }
 
