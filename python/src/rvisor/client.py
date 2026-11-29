@@ -18,20 +18,36 @@ from .errors import (
 )
 from .transport import HttpTransport, RawHttpResponse
 from .types import (
+    AliasBinding,
+    AliasListResponse,
+    ApiKeyMetadata,
     CreateMode,
+    CustomDomainRecord,
+    DeleteAliasResponse,
+    DeleteIngressRouteResponse,
     ExecResult,
+    FrontendQuotasResponse,
+    FrontendSandboxResponse,
+    FrontendSandboxesResponse,
+    FrontendWorkersResponse,
     HealthStatus,
+    IngressLookupResponse,
+    IngressRouteRecord,
+    IssuedApiKey,
     JobTier,
     PreemptionOutcome,
     SandboxInfo,
     Snapshot,
     SnapshotMode,
+    TenantQuotaSnapshot,
+    TenantRecord,
     TerminateOutcome,
     TerminateResponse,
     WorkerInfo,
     parse_kv_lines,
     validate_digest,
     validate_job_id,
+    validate_path_segment,
     validate_request_id,
 )
 
@@ -471,6 +487,294 @@ class Client:
             idempotent=True,
         )
         return self._parse_sandbox_response(resp)
+
+    def frontend_sandboxes(self) -> FrontendSandboxesResponse:
+        """Read-only JSON display summary of sandboxes (`GET /v1/frontend/sandboxes`)."""
+        resp = self._request("GET", "/v1/frontend/sandboxes")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/frontend/sandboxes")
+        return FrontendSandboxesResponse.from_dict(parsed)
+
+    def frontend_sandbox(self, job_id: str) -> FrontendSandboxResponse:
+        """Read-only JSON display view of one sandbox (`GET /v1/frontend/sandboxes/<id>`)."""
+        jid = validate_job_id(job_id)
+        resp = self._request("GET", f"/v1/frontend/sandboxes/{jid}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/frontend/sandboxes/<id>")
+        return FrontendSandboxResponse.from_dict(parsed)
+
+    def frontend_workers(self) -> FrontendWorkersResponse:
+        """Read-only JSON display summary of workers (`GET /v1/frontend/workers`)."""
+        resp = self._request("GET", "/v1/frontend/workers")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/frontend/workers")
+        return FrontendWorkersResponse.from_dict(parsed)
+
+    def frontend_quotas(self, *, tenant_id: int | None = None) -> FrontendQuotasResponse:
+        """Read-only JSON display of tenant quotas (`GET /v1/frontend/quotas`)."""
+        if tenant_id is not None:
+            if (
+                not isinstance(tenant_id, int)
+                or isinstance(tenant_id, bool)
+                or tenant_id < 0
+                or tenant_id > 0xFFFF_FFFF_FFFF_FFFF
+            ):
+                raise ValueError(
+                    f"tenant_id must be a u64 integer (0..2^64-1), got {tenant_id!r}"
+                )
+            path = f"/v1/frontend/quotas?tenant_id={tenant_id}"
+        else:
+            path = "/v1/frontend/quotas"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/frontend/quotas")
+        return FrontendQuotasResponse.from_dict(parsed)
+
+    # ------------------------------------------------------------------
+    # M5 Control-Plane Surface: Aliases, Tenants/Keys/Quotas, & Ingress
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_u64(value: int, field_name: str, *, non_zero: bool = False) -> int:
+        if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < (1 if non_zero else 0)
+            or value > 0xFFFF_FFFF_FFFF_FFFF
+        ):
+            bound = "1..2^64-1" if non_zero else "0..2^64-1"
+            raise ValueError(f"{field_name} must be a u64 integer ({bound}), got {value!r}")
+        return value
+
+    def list_aliases(self) -> AliasListResponse:
+        """List alias bindings (`GET /v1/aliases`)."""
+        resp = self._request("GET", "/v1/aliases")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/aliases")
+        return AliasListResponse.from_dict(parsed)
+
+    def get_alias(self, alias: str) -> AliasBinding:
+        """Inspect one alias binding (`GET /v1/aliases/<alias>`)."""
+        seg = validate_path_segment(alias, "alias")
+        resp = self._request("GET", f"/v1/aliases/{seg}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/aliases/<alias>")
+        return AliasBinding.from_dict(parsed)
+
+    def set_alias(
+        self,
+        alias: str,
+        job_id: str,
+        *,
+        network_id: int | None = None,
+    ) -> AliasBinding:
+        """Bind or re-point an alias (`PUT /v1/aliases/<alias>`)."""
+        seg = validate_path_segment(alias, "alias")
+        payload: dict[str, Any] = {"job_id": validate_job_id(job_id)}
+        if network_id is not None:
+            payload["network_id"] = self._validate_u64(network_id, "network_id")
+        resp = self._request("PUT", f"/v1/aliases/{seg}", json_body=payload, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from PUT /v1/aliases/<alias>")
+        return AliasBinding.from_dict(parsed)
+
+    def delete_alias(self, alias: str) -> DeleteAliasResponse:
+        """Delete an alias binding (`DELETE /v1/aliases/<alias>`)."""
+        seg = validate_path_segment(alias, "alias")
+        resp = self._request("DELETE", f"/v1/aliases/{seg}", idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/aliases/<alias>")
+        return DeleteAliasResponse.from_dict(parsed)
+
+    def create_tenant(
+        self,
+        tenant_id: int,
+        *,
+        name: str | None = None,
+        quota_mode: str | None = None,
+        enabled: bool | None = None,
+        issue_key: bool = False,
+        api_key: str | None = None,
+    ) -> TenantRecord:
+        """Create a tenant (`POST /v1/tenants`, admin-only)."""
+        payload: dict[str, Any] = {
+            "tenant_id": self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        }
+        if name is not None:
+            payload["name"] = str(name)
+        if quota_mode is not None:
+            payload["quota_mode"] = str(quota_mode)
+        if enabled is not None:
+            payload["enabled"] = bool(enabled)
+        if issue_key:
+            payload["issue_key"] = True
+        if api_key is not None:
+            payload["api_key"] = str(api_key)
+        resp = self._request("POST", "/v1/tenants", json_body=payload)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/tenants")
+        return TenantRecord.from_dict(parsed)
+
+    def list_tenants(self) -> list[TenantRecord]:
+        """List visible tenants (`GET /v1/tenants`)."""
+        resp = self._request("GET", "/v1/tenants")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("tenants"), list):
+            raise TransportError("expected JSON object with 'tenants' array from GET /v1/tenants")
+        return [TenantRecord.from_dict(t) for t in parsed["tenants"]]
+
+    def get_tenant(self, tenant_id: int) -> TenantRecord:
+        """Fetch one tenant record and its key metadata (`GET /v1/tenants/<id>`)."""
+        tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        resp = self._request("GET", f"/v1/tenants/{tid}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/tenants/<id>")
+        return TenantRecord.from_dict(parsed)
+
+    def issue_tenant_key(
+        self,
+        tenant_id: int,
+        *,
+        label: str | None = None,
+        api_key: str | None = None,
+    ) -> IssuedApiKey:
+        """Issue or register a tenant API key (`POST /v1/tenants/<id>/keys`, admin-only)."""
+        tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        payload: dict[str, Any] = {}
+        if label is not None:
+            payload["label"] = str(label)
+        if api_key is not None:
+            payload["api_key"] = str(api_key)
+        resp = self._request("POST", f"/v1/tenants/{tid}/keys", json_body=payload)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/tenants/<id>/keys")
+        return IssuedApiKey.from_dict(parsed)
+
+    def list_tenant_keys(self, tenant_id: int) -> list[ApiKeyMetadata]:
+        """List API key metadata for a tenant (`GET /v1/tenants/<id>/keys`)."""
+        tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        resp = self._request("GET", f"/v1/tenants/{tid}/keys")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("keys"), list):
+            raise TransportError("expected JSON object with 'keys' array")
+        return [ApiKeyMetadata.from_dict(k) for k in parsed["keys"]]
+
+    def get_tenant_quotas(self, tenant_id: int) -> TenantQuotaSnapshot:
+        """Fetch live quota snapshot for one tenant (`GET /v1/tenants/<id>/quotas`)."""
+        tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        resp = self._request("GET", f"/v1/tenants/{tid}/quotas")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/tenants/<id>/quotas")
+        return TenantQuotaSnapshot.from_dict(parsed)
+
+    def upsert_ingress_route(
+        self,
+        hostname: str,
+        *,
+        job_id: str,
+        port: int = 8080,
+        network_id: int | None = None,
+        exposure_mode: str = "shared_proxy",
+        tls_mode: str = "terminate",
+        cert_id: int | None = None,
+        tenant_id: int | None = None,
+    ) -> IngressRouteRecord:
+        """Upsert a shared-address ingress route (`POST /v1/ingress/routes`)."""
+        host = validate_path_segment(hostname, "hostname")
+        if not isinstance(port, int) or isinstance(port, bool) or port < 0 or port > 65535:
+            raise ValueError(f"port must be in 0..65535, got {port!r}")
+        target: dict[str, Any] = {
+            "kind": "single_job",
+            "job_id": validate_job_id(job_id),
+            "port": port,
+            "tls_mode": str(tls_mode),
+        }
+        if network_id is not None:
+            target["network_id"] = self._validate_u64(network_id, "network_id")
+        payload: dict[str, Any] = {
+            "hostname": host,
+            "exposure_mode": str(exposure_mode),
+            "target": target,
+        }
+        if cert_id is not None:
+            payload["cert_id"] = self._validate_u64(cert_id, "cert_id")
+        if tenant_id is not None:
+            payload["tenant_id"] = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        resp = self._request("POST", "/v1/ingress/routes", json_body=payload)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/ingress/routes")
+        return IngressRouteRecord.from_dict(parsed)
+
+    def delete_ingress_route(self, hostname: str) -> DeleteIngressRouteResponse:
+        """Delete an ingress route (`DELETE /v1/ingress/routes?host=<hostname>`)."""
+        host = validate_path_segment(hostname, "hostname")
+        resp = self._request("DELETE", f"/v1/ingress/routes?host={host}", idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/ingress/routes")
+        return DeleteIngressRouteResponse.from_dict(parsed)
+
+    def lookup_ingress(self, hostname: str) -> IngressLookupResponse:
+        """Resolve a hostname in the ingress directory (`GET /v1/ingress/lookup?host=...`)."""
+        host = validate_path_segment(hostname, "hostname")
+        resp = self._request("GET", f"/v1/ingress/lookup?host={host}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/ingress/lookup")
+        return IngressLookupResponse.from_dict(parsed)
+
+    def register_ingress_domain(self, hostname: str) -> CustomDomainRecord:
+        """Register a custom domain (`POST /v1/ingress/domains`)."""
+        host = validate_path_segment(hostname, "hostname")
+        resp = self._request("POST", "/v1/ingress/domains", json_body={"hostname": host})
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/ingress/domains")
+        return CustomDomainRecord.from_dict(parsed)
+
+    def get_ingress_domain(self, hostname: str) -> CustomDomainRecord:
+        """Fetch custom domain ownership state (`GET /v1/ingress/domains/<hostname>`)."""
+        host = validate_path_segment(hostname, "hostname")
+        resp = self._request("GET", f"/v1/ingress/domains/{host}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/ingress/domains/<host>")
+        return CustomDomainRecord.from_dict(parsed)
+
+    def verify_ingress_domain(self, hostname: str, txt_token: str) -> CustomDomainRecord:
+        """Verify custom domain DNS TXT token (`POST /v1/ingress/domains/<host>/verify`, admin)."""
+        host = validate_path_segment(hostname, "hostname")
+        resp = self._request(
+            "POST",
+            f"/v1/ingress/domains/{host}/verify",
+            json_body={"txt_token": str(txt_token)},
+        )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/ingress/domains/<host>/verify")
+        return CustomDomainRecord.from_dict(parsed)
+
+    def revoke_ingress_domain(self, hostname: str) -> CustomDomainRecord:
+        """Revoke a custom domain (`POST /v1/ingress/domains/<hostname>/revoke`)."""
+        host = validate_path_segment(hostname, "hostname")
+        resp = self._request("POST", f"/v1/ingress/domains/{host}/revoke", idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/ingress/domains/<host>/revoke")
+        return CustomDomainRecord.from_dict(parsed)
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:

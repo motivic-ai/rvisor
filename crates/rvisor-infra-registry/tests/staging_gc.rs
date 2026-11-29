@@ -1912,3 +1912,185 @@ fn local_staging_tier_migrates_and_purges_leaf_manifest_sidecars() {
     assert!(!main_lm.exists(), "no leaked sidecar in main/lm");
     assert!(!staging_lm.exists(), "no leaked sidecar in staging/lm");
 }
+
+// -----------------------------------------------------------------------------
+// 11. S3StagingTier (Server-Side CopyObject: Zero Payload Transfer + Lifecycle)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn s3_staging_tier_copy_object_zero_payload_version_race_and_lifecycle() {
+    use rvisor_blob::{HttpRequest, HttpResponse, HttpTransport, PlainHttpTransport};
+    use rvisor_infra_registry::{CondemnOutcome, S3StagingTier, StagingTier};
+
+    struct WireCountingTransport {
+        inner: PlainHttpTransport,
+        tx_bytes: AtomicU64,
+        rx_bytes: AtomicU64,
+        copy_reqs: AtomicU64,
+    }
+
+    impl WireCountingTransport {
+        fn new() -> Self {
+            Self {
+                inner: PlainHttpTransport::default(),
+                tx_bytes: AtomicU64::new(0),
+                rx_bytes: AtomicU64::new(0),
+                copy_reqs: AtomicU64::new(0),
+            }
+        }
+        fn reset(&self) {
+            self.tx_bytes.store(0, Ordering::SeqCst);
+            self.rx_bytes.store(0, Ordering::SeqCst);
+            self.copy_reqs.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl HttpTransport for WireCountingTransport {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, BlobError> {
+            self.tx_bytes
+                .fetch_add(req.body.len() as u64, Ordering::SeqCst);
+            if req.method == "PUT"
+                && req
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("x-amz-copy-source"))
+            {
+                assert_eq!(
+                    req.body.len(),
+                    0,
+                    "S3 CopyObject request must carry 0 payload bytes"
+                );
+                self.copy_reqs.fetch_add(1, Ordering::SeqCst);
+            }
+            let resp = self.inner.send(req)?;
+            self.rx_bytes
+                .fetch_add(resp.body.len() as u64, Ordering::SeqCst);
+            Ok(resp)
+        }
+    }
+
+    let server = MockS3Server::start().expect("start MockS3Server");
+    let transport = Arc::new(WireCountingTransport::new());
+
+    let mut main_cfg = S3Config::new(server.endpoint(), "us-east-1", "s3stg-bkt", "ak", "sk");
+    main_cfg.prefix = Some("main".into());
+    main_cfg.versioned = true;
+    let main_s3 = Arc::new(S3Store::with_transport(main_cfg.clone(), transport.clone()).unwrap());
+
+    let mut stg_cfg = main_cfg;
+    stg_cfg.prefix = Some("staging".into());
+    let stg_s3 = Arc::new(S3Store::with_transport(stg_cfg, transport.clone()).unwrap());
+
+    main_s3.create_bucket().unwrap();
+    main_s3.put_bucket_versioning(true).unwrap();
+
+    let tier = Arc::new(S3StagingTier::new(main_s3.clone(), stg_s3.clone()));
+    assert!(!tier.delete_staging_on_resurrect());
+    assert!(!tier.cleans_staging_on_resurrect());
+
+    // Lifecycle helper installs rule targeting `staging/` prefix and rejects days == 0.
+    assert!(
+        tier.install_staging_expiration_lifecycle("bad", 0, None)
+            .is_err()
+    );
+    let xml = tier
+        .install_staging_expiration_lifecycle("expire-staging", 1, Some(1))
+        .unwrap();
+    assert!(xml.contains("<Prefix>staging/</Prefix>"));
+    assert!(xml.contains("<NoncurrentDays>1</NoncurrentDays>"));
+    let fetched_xml = stg_s3.get_bucket_lifecycle().unwrap().unwrap();
+    assert!(fetched_xml.contains("expire-staging"));
+
+    let payload = vec![0x42u8; 256 * 1024];
+    let (live_id, _) = main_s3.put_data(&vec![0x11u8; 32 * 1024]).unwrap();
+    let (dead_id, dead_meta) = main_s3.put_data(&payload).unwrap();
+
+    // VersionRace check: stale expected_main_version cleans up redundant staging copy.
+    transport.reset();
+    let race_out = tier.condemn(&dead_id, Some("stale-version-id")).unwrap();
+    assert_eq!(race_out, CondemnOutcome::VersionRace);
+    assert_eq!(transport.tx_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.copy_reqs.load(Ordering::SeqCst), 1);
+    assert!(main_s3.head(&dead_id).unwrap().is_some());
+    assert!(
+        stg_s3.head(&dead_id).unwrap().is_none(),
+        "VersionRace must remove redundant staged copy"
+    );
+
+    // Full StagingGarbageCollector Phase 1 condemn via server-side CopyObject:
+    // ZERO payload bytes sent or received for the 256 KiB dead blob!
+    let now = SystemClock::current_unix_ms() + 100_000;
+    let clock = Arc::new(ManualClock::new(now));
+    let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+    let manifest_env = IndexEnvelope::new(IndexKind::Manifest, vec![live_id], b"m".to_vec());
+    let (manifest_id, _) = main_s3.put_index(&manifest_env).unwrap();
+    reg.register_template("tmpl", manifest_id, 1).unwrap();
+    let cfg = StagingGcConfig::new(0, 5_000, 1_000, 0, 10_000).unwrap();
+    let gc = StagingGarbageCollector::new(
+        cfg.clone(),
+        reg,
+        tier.clone(),
+        Arc::new(InMemoryLiveRootSource::new()),
+        Arc::new(InMemoryVolumeRootSource::new()),
+        clock.clone(),
+    )
+    .unwrap();
+
+    transport.reset();
+    let rep1 = gc.collect().unwrap();
+    assert_eq!(rep1.condemned_count, 1);
+    assert_eq!(
+        rep1.condemned_bytes,
+        payload.len() as u64,
+        "sweep_phase1_condemn must record exact bytes from main listing"
+    );
+    assert_eq!(rep1.purged_count, 0);
+    assert_eq!(transport.copy_reqs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        transport.tx_bytes.load(Ordering::SeqCst),
+        0,
+        "P1 condemn via CopyObject must transmit 0 request body bytes"
+    );
+    assert!(
+        transport.rx_bytes.load(Ordering::SeqCst) < 16 * 1024,
+        "P1 condemn via CopyObject must NOT download the 256 KiB blob (rx={})",
+        transport.rx_bytes.load(Ordering::SeqCst)
+    );
+    assert!(main_s3.head(&dead_id).unwrap().is_none());
+    assert!(stg_s3.head(&dead_id).unwrap().is_some());
+
+    // Range resurrection via StagingBlobStore: CopyObject + 4 KiB ranged GET (NOT 256 KiB GET+PUT!)
+    let stg_store = StagingBlobStore::new(tier.clone());
+    transport.reset();
+    let slice = stg_store.get_range(&dead_id, 4096, 4096).unwrap();
+    assert_eq!(slice.len(), 4096);
+    assert_eq!(slice, payload[4096..8192]);
+    assert_eq!(transport.copy_reqs.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.tx_bytes.load(Ordering::SeqCst), 0);
+    assert!(
+        transport.rx_bytes.load(Ordering::SeqCst) < 16 * 1024,
+        "range resurrection must NOT download full 256 KiB blob (rx={})",
+        transport.rx_bytes.load(Ordering::SeqCst)
+    );
+    assert!(main_s3.head(&dead_id).unwrap().is_some());
+
+    // Re-condemn and let Phase 2 purge after staging_grace_ms.
+    // Note: because `staging` is versioned and `lazy-del` kept `v1` in `staging` during
+    // resurrection, re-condemning stacked `v2` on top of `v1`. Deleting `v2` by `?versionId=v2`
+    // exposes `v1` as latest until the subsequent sweep (or S3 `NoncurrentVersionExpiration`)
+    // removes `v1` as well — a real versioned-S3 interaction with lazy staging cleanup.
+    let _ = dead_meta;
+    let rep_recondemn = gc.collect().unwrap();
+    assert_eq!(rep_recondemn.condemned_count, 1);
+    clock.advance(cfg.staging_grace_ms + 5_000);
+    let rep2 = gc.collect().unwrap();
+    assert_eq!(rep2.purged_count, 1);
+    assert_eq!(rep2.purged_bytes, payload.len() as u64);
+    assert!(main_s3.head(&dead_id).unwrap().is_none());
+    // Prior version `v1` resurfaced after `v2` was deleted by versionId; next cycle purges `v1`.
+    assert!(stg_s3.head(&dead_id).unwrap().is_some());
+    let rep3 = gc.collect().unwrap();
+    assert_eq!(rep3.purged_count, 1);
+    assert!(main_s3.head(&dead_id).unwrap().is_none());
+    assert!(stg_s3.head(&dead_id).unwrap().is_none());
+}
