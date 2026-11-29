@@ -141,7 +141,24 @@ Ordered to get a real x86-64 guest workload running and measured 3-column (`nati
 - **Pre-started warden pool vs fresh fork-exec on M3/M5 create path (200 ms target):** Settled by `cargo xtask bench create-breakdown --worker real` (Step 10).
 
 ## Traps
-_(writing next)_
+
+- **Backticks inside double quotes on shell commands (`gh ... --body "..."`):** Never put backticks inside double-quoted shell arguments; bash executes them, and `x86_64` is a real Linux command (`setarch`) that waits on the terminal forever. Always use `--body-file - <<'EOF'` (single-quoted heredoc delimiter).
+- **Unbounded blocking processes on shared hosts:** Always wrap servers, `docker run`, `strace`, and E2E runs in explicit `timeout` and clean up child process groups (`setsid`/`start_new_session=True` + `killpg` in an RAII guard). Never use `pkill`/`killall` by name (other leads share this host).
+- **Host & measurement limits (this WSL2 x86-64 machine):**
+  - `/dev/kvm` is nested virtualization (unrepresentative KVM numbers); `/dev/dxg` only (no native `/dev/nvidia*`).
+  - Concurrent agent builds cause wide benchmark spikes (e.g., `runsc` checkpoint jumped from `14–16 ms` to `592.64 ms` on Run 3 during background compilation); always run 3 back-to-back trials and report min–max spread.
+  - No local `aarch64` host; arm64 runtime numbers come only from `ubuntu-24.04-arm` CI and must never be mixed into x86-64 tables.
+  - Host packages manually installed here (not guaranteed on fresh machines): `/usr/local/bin/runsc` (`release-20261123.2`), `zstd`, `protobuf-compiler`, `python3-venv`, `rustup` `1.100.0` (`rustfmt`, `clippy`, `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl`).
+- **Tool & runtime quirks:**
+  - `runsc` fails without `--rootless --ignore-cgroups` on non-root hosts (`cgroup.subtree_control: permission denied`); checkpoint/restore also requires `unshare -Urm` + a full OCI bundle (not `runsc do`).
+  - GoogleTest 1.18 prints a `[  SKIPPED ] N tests, listed below:` footer that double-counts skips if parsed naively (`rvisor-conformance` filters it to match `gtest_json`).
+  - Always pass `PYTHONDONTWRITEBYTECODE=1` to `python3` commands so `__pycache__/*.pyc` does not dirty worktrees.
+  - `rustls` under 32-stream TLS load stalls if plaintext/ciphertext drain loops exit early (`025c418`); Python reader threads hit FD-reuse races on rapid TLS reconnect unless joined before socket close (`4f86aa3`).
+  - Occasional unrelated CI flake on `main`: `live_snapshot_restore` (`67 ExtentPool frames live after teardown`, Issue #227; fix in open PR #236).
+- **Recurring review findings (check before asking for review):**
+  - `rvisor-rpc`: `GOAWAY` vs `FRAME_OPEN` race (`SeqCst` Dekker pair on `draining` / `last_accepted_stream_id`), checking duplicate active `stream_id` *before* side-effecting inline handler execution, flushing staged unary replies before direct writes (`PING`, oversize errors, streaming `OPEN`) + capping/shrinking `reply_slab`, poisoning `SyncClientConn` on partial I/O/timeout/framing errors, calling `flush_durable_batch()` on non-inline `FLAG_DURABLE` unary calls, and `#[cfg(unix)]` gating Unix-socket tests.
+  - Python SDK / E2E: exact `data.py` signatures (`Dict.cas(new_value=...)`, `Queue.get(timeout=...)`, `Ring.seek_earliest`/`read`, `FutureHandle` reattach requiring `future_read_token`), check-then-act races on worker dicts/cron CAS (register under lock; validate & write state before CAS; clean up on CAS loss), `shlex.quote` + newline rejection in `Image` builders, and process-group teardown on subprocess timeout.
+  - Repo hygiene: `"general"` job tier is rejected everywhere (`on-demand`/`spot` only; Python adds `batch`); never use fixed `/tmp` paths or fixed ports in tests; NEVER self-merge `[contract]` PRs (orchestrator merges them).
 
 ## Asked of others
 _(writing next)_
