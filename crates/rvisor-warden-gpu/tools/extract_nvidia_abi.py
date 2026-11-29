@@ -509,6 +509,10 @@ EXTRA_NON_UVM_MACRO_CONSTS: List[str] = [
     "NV0000_CTRL_GPU_ATTACH_ALL_PROBED_IDS",
     "NV0000_CTRL_GPU_DETACH_ALL_ATTACHED_IDS",
     "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_V2_MAX_STRING_SIZE",
+    "NVOS02_FLAGS_ALLOC_NONE",
+    "NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES",
+    "NVOS02_FLAGS_MAPPING_NO_MAP",
+    "NV01_MEMORY_SYSTEM_OS_DESCRIPTOR",
 ]
 
 # Extra non-UVM enum constants (e.g. `NV_STATUS` codes) to extract from real headers
@@ -519,12 +523,23 @@ EXTRA_NON_UVM_ENUM_CONSTS: List[str] = [
     "NV_ERR_NOT_SUPPORTED",
     "NV_ERR_INVALID_CLASS",
     "NV_ERR_INVALID_CLIENT",
+    "NV_ERR_INVALID_OBJECT_HANDLE",
+    "NV_ERR_INVALID_LIMIT",
+    "NV_ERR_INVALID_ADDRESS",
 ]
 
 # Constants read as literal `#define NAME <integer>` lines from headers that do not
 # compile on their own: (name, path in the driver tree).
 HEADER_LITERAL_CONSTS: List[Tuple[str, str]] = [
     ("RM_GSS_LEGACY_MASK", "src/nvidia/interface/deprecated/rmapi_deprecated.h"),
+]
+
+# `#define NAME hi:lo` bit fields read from headers, emitted as `NAME_SHIFT` (lo) and
+# `NAME_MASK` (unshifted): (name, path in the driver tree).
+HEADER_DRF_FIELDS: List[Tuple[str, str]] = [
+    ("NVOS02_FLAGS_ALLOC", "src/common/sdk/nvidia/inc/nvos.h"),
+    ("NVOS02_FLAGS_ALLOC_USER_READ_ONLY", "src/common/sdk/nvidia/inc/nvos.h"),
+    ("NVOS02_FLAGS_MAPPING", "src/common/sdk/nvidia/inc/nvos.h"),
 ]
 
 # Byte offsets of members nested inside anonymous unions/structs, emitted as
@@ -1684,6 +1699,14 @@ def extract_tag(tag: str, checkout: Path) -> Dict[str, Any]:
         if m is None:
             raise RuntimeError(f"[{tag}] no literal `#define {name}` in {rel}")
         all_consts[name] = int(m.group(1), 0)
+    for name, rel in HEADER_DRF_FIELDS:
+        text = (checkout / rel).read_text(encoding="utf-8", errors="replace")
+        m = re.search(rf"^#define\s+{name}\s+(\d+):(\d+)\s*$", text, re.MULTILINE)
+        if m is None:
+            raise RuntimeError(f"[{tag}] no bit field `#define {name} hi:lo` in {rel}")
+        hi, lo = int(m.group(1)), int(m.group(2))
+        all_consts[f"{name}_SHIFT"] = lo
+        all_consts[f"{name}_MASK"] = (1 << (hi - lo + 1)) - 1
     all_structs = {**non_uvm["structs"], **uvm["structs"]}
     cmd_struct_map = {**non_uvm["cmd_struct_map"], **uvm["cmd_struct_map"]}
 
