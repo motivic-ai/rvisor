@@ -165,8 +165,14 @@ impl WakeReceiver {
         drain_fd(self.fd.as_fd())
     }
 
-    pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<bool, RingError> {
-        poll_readable(self.fd.as_fd(), timeout)
+    /// Like [`poll_readable`], but returns [`RingError::Closed`] once `hangup` (the peer's socket)
+    /// reports `POLLHUP`/`POLLERR`, so a peer that died without closing its ring is noticed.
+    pub(crate) fn wait(
+        &self,
+        timeout: Option<Duration>,
+        hangup: Option<BorrowedFd<'_>>,
+    ) -> Result<bool, RingError> {
+        poll_wake(self.fd.as_fd(), hangup, timeout)
     }
 
     pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
@@ -364,6 +370,14 @@ pub(crate) fn poll_readable(
     fd: BorrowedFd<'_>,
     timeout: Option<Duration>,
 ) -> Result<bool, RingError> {
+    poll_wake(fd, None, timeout)
+}
+
+fn poll_wake(
+    fd: BorrowedFd<'_>,
+    hangup: Option<BorrowedFd<'_>>,
+    timeout: Option<Duration>,
+) -> Result<bool, RingError> {
     let deadline = timeout.map(|d| Instant::now() + d);
 
     loop {
@@ -387,14 +401,22 @@ pub(crate) fn poll_readable(
             }
         };
 
-        let mut pfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: hangup.map_or(-1, |h| h.as_raw_fd()),
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if hangup.is_some() { 2 } else { 1 };
 
-        // SAFETY: `pfd` is a valid writable `pollfd` array of length 1.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        // SAFETY: `pfds` is a valid writable `pollfd` array of at least `nfds` entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -410,9 +432,12 @@ pub(crate) fn poll_readable(
             }
             return Ok(false);
         }
-        if (pfd.revents & libc::POLLNVAL) != 0 {
+        if ((pfds[0].revents | pfds[1].revents) & libc::POLLNVAL) != 0 {
             return Err(RingError::Io(io::Error::from_raw_os_error(libc::EBADF)));
         }
-        return Ok(true);
+        if pfds[0].revents != 0 {
+            return Ok(true);
+        }
+        return Err(RingError::Closed);
     }
 }
