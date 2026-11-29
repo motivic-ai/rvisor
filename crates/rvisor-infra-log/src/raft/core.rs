@@ -1332,18 +1332,21 @@ impl RaftCore {
         }
 
         let ack_match = last_new_index.min(self.last_log_index());
+        let need_new_persist =
+            hard_state_changed || truncate_after.is_some() || !appended_entries.is_empty();
         let resp = RaftRpc::AppendEntriesResp {
             term: self.current_term,
             from: self.cfg.id,
             success: true,
-            match_index: ack_match,
+            match_index: if need_new_persist {
+                ack_match
+            } else {
+                ack_match.min(self.persisted_index)
+            },
             conflict_term: LeaderTerm(0),
             conflict_index: 0,
             read_ctx,
         };
-
-        let need_new_persist =
-            hard_state_changed || truncate_after.is_some() || !appended_entries.is_empty();
 
         // Emit Persist / AppendEntriesResp BEFORE ApplyCommitted so the follower's
         // WAL writer thread and leader quorum RTT overlap with follower state-machine apply.
@@ -1364,11 +1367,11 @@ impl RaftCore {
                 vec![(cur_term, leader_id, resp)],
                 effects,
             );
-        } else if ack_match > self.persisted_index || !self.is_hard_state_durable() {
-            // Entries or HardState are already queued to WAL; wait for that persist before ACKing!
+        } else if !self.is_hard_state_durable() {
             self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
         } else {
-            // Everything <= ack_match is already durable (e.g. heartbeat / ReadIndex).
+            // Heartbeat, ReadIndex probe or resend: answer now, claiming only what is durable.
+            // The append that wrote any newer entries acknowledges them once they are synced.
             effects.push(RaftEffect::SendRpc {
                 to: leader_id,
                 rpc: resp,

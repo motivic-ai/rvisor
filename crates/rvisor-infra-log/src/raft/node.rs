@@ -1348,13 +1348,20 @@ impl<S: StateMachine> RaftActor<S> {
                                                 ready_batch_replies.push((tx, Ok(out)));
                                             }
                                         } else if let Some(tx) = guard.reply.take() {
-                                            ready_batch_replies.push((
-                                                tx,
-                                                Err(RaftError::NotLeader {
-                                                    leader_hint: self.core.leader_id(),
-                                                    current_term: self.core.current_term(),
-                                                }),
-                                            ));
+                                            let leader_hint = self.core.leader_id();
+                                            let current_term = self.core.current_term();
+                                            let err = if guard.remaining < guard.receipts.len() {
+                                                RaftError::OutcomeUnknown {
+                                                    leader_hint,
+                                                    current_term,
+                                                }
+                                            } else {
+                                                RaftError::NotLeader {
+                                                    leader_hint,
+                                                    current_term,
+                                                }
+                                            };
+                                            ready_batch_replies.push((tx, Err(err)));
                                         }
                                     }
                                 }

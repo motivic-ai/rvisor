@@ -236,7 +236,9 @@ struct Simulator {
     completed_reads: u64,
     committed_normal_count: u64,
     leadership_lost: Vec<NodeId>,
-    slow_sync_ms: HashMap<NodeId, u64>,
+    disk_stall_until: HashMap<NodeId, u64>,
+    disk_stall_pct: u64,
+    durable_checked: u64,
 }
 
 impl Simulator {
@@ -307,7 +309,9 @@ impl Simulator {
             completed_reads: 0,
             committed_normal_count: 0,
             leadership_lost: Vec::new(),
-            slow_sync_ms: HashMap::new(),
+            disk_stall_until: HashMap::new(),
+            disk_stall_pct: 0,
+            durable_checked: 0,
         }
     }
 
@@ -354,6 +358,29 @@ impl Simulator {
         self.blocked.insert((b, a), true);
     }
 
+    fn stall_disk(&mut self, id: NodeId, for_ms: u64) {
+        self.disk_stall_until.insert(id, self.now_ms + for_ms);
+    }
+
+    fn disk_stalled(&self, id: NodeId) -> bool {
+        self.disk_stall_until
+            .get(&id)
+            .is_some_and(|&until| self.now_ms < until)
+    }
+
+    fn on_disk(&self, id: NodeId, index: u64, term: LeaderTerm) -> bool {
+        let disk = &self.nodes[&id].disk;
+        let first = disk.entries.first().map_or(u64::MAX, |e| e.index);
+        disk.snapshot
+            .as_ref()
+            .is_some_and(|s| s.last_included_index >= index)
+            || (index >= first
+                && disk
+                    .entries
+                    .get((index - first) as usize)
+                    .is_some_and(|e| e.term == term))
+    }
+
     fn is_blocked(&self, from: NodeId, to: NodeId) -> bool {
         *self.blocked.get(&(from, to)).unwrap_or(&false)
     }
@@ -371,9 +398,7 @@ impl Simulator {
                     }
                 }
                 RaftEffect::Persist(req) => {
-                    let delay = if let Some(&stall) = self.slow_sync_ms.get(&from) {
-                        stall
-                    } else if self.scenario.max_wal_delay_ms == 0 {
+                    let delay = if self.scenario.max_wal_delay_ms == 0 {
                         0
                     } else {
                         self.rng.range(self.scenario.max_wal_delay_ms + 1)
@@ -382,7 +407,7 @@ impl Simulator {
                         .nodes
                         .get(&from)
                         .is_none_or(|n| n.disk.pending_wal.is_empty());
-                    if delay == 0 && queue_empty {
+                    if delay == 0 && queue_empty && !self.disk_stalled(from) {
                         let pid = req.persist_id;
                         let mut next_eff = Vec::new();
                         if let Some(node) = self.nodes.get_mut(&from) {
@@ -534,6 +559,9 @@ impl Simulator {
     fn deliver_ready_wal(&mut self) {
         let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in node_ids {
+            if self.disk_stalled(id) {
+                continue;
+            }
             let mut last_pid: Option<u64> = None;
             let mut effects = Vec::new();
             if let Some(node) = self.nodes.get_mut(&id) {
@@ -916,6 +944,12 @@ impl Simulator {
             }
         }
 
+        if self.rng.chance_pct(self.disk_stall_pct) {
+            let target = all_ids[self.rng.range(all_ids.len() as u64) as usize];
+            let for_ms = 100 + self.rng.range(700);
+            self.stall_disk(target, for_ms);
+        }
+
         // Periodic snapshots.
         if self.scenario.enable_snapshots && self.rng.chance_pct(18) {
             self.maybe_inject_snapshot();
@@ -1086,6 +1120,33 @@ impl Simulator {
                 }
             }
         }
+
+        // 6. Durable Commit: whatever a leader counts as committed is on the disk of a quorum
+        // of its voters, so no crash of a minority can lose it.
+        if !self.scenario.enable_reconfig {
+            for &id in &live_ids {
+                let core = self.nodes[&id].core.as_ref().unwrap();
+                if core.role() != Role::Leader {
+                    continue;
+                }
+                let start = (self.durable_checked + 1).max(core.snapshot_index() + 1);
+                for idx in start..=core.commit_index() {
+                    let term = core.term_at(idx).unwrap();
+                    let durable = core
+                        .config()
+                        .voters
+                        .iter()
+                        .filter(|&&v| self.on_disk(v, idx, term))
+                        .count();
+                    assert!(
+                        durable >= core.config().quorum_size(),
+                        "seed {}: Durable Commit violation: leader {id} committed idx {idx} durable on only {durable} voters",
+                        self.seed
+                    );
+                }
+                self.durable_checked = self.durable_checked.max(core.commit_index());
+            }
+        }
     }
 
     fn run(mut self) {
@@ -1101,6 +1162,7 @@ impl Simulator {
 
         // Phase 2: Heal everything and verify Liveness + Convergence!
         self.blocked.clear();
+        self.disk_stall_until.clear();
         self.scenario.drop_pct = 0;
         self.scenario.dup_pct = 0;
         self.scenario.max_net_delay_ms = 4;
@@ -2008,4 +2070,133 @@ fn dst_entry_of_deposed_leader_commits_under_next_leader() {
         Some(&(term, EntryKind::Normal, payload)),
         "the deposed leader's entry committed under the next leader"
     );
+}
+
+fn others(leader: NodeId) -> Vec<NodeId> {
+    (1..=3).filter(|&id| id != leader).collect()
+}
+
+fn settle(sim: &mut Simulator, leader: NodeId) {
+    for _ in 0..50 {
+        sim.step();
+        if sim.core(leader).commit_index() >= sim.core(leader).last_log_index() {
+            return;
+        }
+    }
+    panic!("seed {}: leader {leader} did not catch up", sim.seed);
+}
+
+/// A follower whose disk stalls for five check-quorum windows still answers heartbeats at
+/// once, so neither one stalled follower nor a stalled majority deposes a healthy leader;
+/// with a majority stalled nothing commits until a follower's sync lands.
+#[test]
+fn dst_stalled_follower_disks_do_not_depose_leader() {
+    let mut sim = Simulator::new(301_002, quiet_scenario());
+    let leader = sim.run_until_leader();
+    let term = sim.core(leader).current_term();
+    let followers = others(leader);
+    let stall_ms = 1_000;
+
+    sim.stall_disk(followers[0], stall_ms);
+    let before = sim.core(leader).commit_index();
+    for _ in 0..stall_ms / 20 {
+        sim.propose_on(leader, b"one-stalled");
+        sim.step();
+    }
+    assert_eq!(sim.current_leaders(), vec![leader]);
+    assert_eq!(sim.core(leader).current_term(), term);
+    assert!(sim.core(leader).commit_index() > before);
+    settle(&mut sim, leader);
+
+    let frozen = sim.core(leader).commit_index();
+    sim.stall_disk(followers[0], stall_ms);
+    sim.stall_disk(followers[1], stall_ms);
+    let mut last = 0;
+    for _ in 0..stall_ms / 20 - 1 {
+        last = sim.propose_on(leader, b"majority-stalled");
+        sim.step();
+        assert_eq!(
+            sim.core(leader).commit_index(),
+            frozen,
+            "committed an entry no follower has synced"
+        );
+    }
+    assert_eq!(sim.current_leaders(), vec![leader]);
+    assert_eq!(sim.core(leader).current_term(), term);
+    assert!(sim.leadership_lost.is_empty());
+
+    settle(&mut sim, leader);
+    assert!(sim.core(leader).commit_index() >= last);
+    assert_eq!(sim.core(leader).current_term(), term);
+}
+
+/// Every node crashes while both followers' disks are stalled and heartbeats are being
+/// answered: no entry the leader committed before the crash is lost after restart.
+#[test]
+fn dst_crash_with_stalled_follower_disks_loses_no_committed_entry() {
+    let mut sim = Simulator::new(301_003, quiet_scenario());
+    let leader = sim.run_until_leader();
+    let followers = others(leader);
+    for _ in 0..5 {
+        sim.propose_on(leader, b"durable");
+        sim.step();
+    }
+    settle(&mut sim, leader);
+    let committed = sim.committed_truth.clone();
+    let commit_before = sim.core(leader).commit_index();
+    assert!(committed.len() as u64 >= commit_before);
+
+    sim.stall_disk(followers[0], 10_000);
+    sim.stall_disk(followers[1], 10_000);
+    for _ in 0..20 {
+        sim.propose_on(leader, b"in-doubt");
+        sim.step();
+    }
+    assert_eq!(sim.current_leaders(), vec![leader]);
+    assert_eq!(sim.core(leader).commit_index(), commit_before);
+
+    for id in 1..=3 {
+        sim.crash_node(id);
+    }
+    sim.disk_stall_until.clear();
+    for id in 1..=3 {
+        sim.restart_node(id);
+    }
+    let new_leader = sim.run_until_leader();
+    assert!(sim.core(new_leader).commit_index() >= commit_before);
+    for (&idx, (term, kind, payload)) in &committed {
+        let e = sim
+            .core(new_leader)
+            .entry_at(idx)
+            .expect("committed entry kept");
+        assert_eq!((&e.term, &e.kind, &e.payload), (term, kind, payload));
+    }
+}
+
+/// Random disk stalls on top of crashes, partitions, snapshots and reads, with the Durable
+/// Commit invariant checked on every step.
+#[test]
+fn dst_disk_stalls_with_crashes_1000_seeds() {
+    for seed in 20_000..21_000 {
+        let mut sim = Simulator::new(
+            seed,
+            Scenario {
+                node_count: if seed % 2 == 0 { 3 } else { 5 },
+                pre_vote: true,
+                check_quorum: true,
+                drop_pct: 5,
+                dup_pct: 5,
+                max_net_delay_ms: 20,
+                max_wal_delay_ms: 20,
+                enable_partitions: seed % 2 == 0,
+                enable_crashes: true,
+                enable_snapshots: seed % 3 == 0,
+                enable_reconfig: false,
+                enable_read_index: true,
+                chaos_steps: 80,
+            },
+        );
+        sim.disk_stall_pct = 10;
+        sim.run();
+    }
 }
