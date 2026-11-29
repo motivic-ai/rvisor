@@ -90,6 +90,12 @@ unsafe extern "C" {
         status: *mut core::ffi::c_int,
         options: core::ffi::c_int,
     ) -> core::ffi::c_int;
+    fn waitid(
+        idtype: core::ffi::c_int,
+        id: core::ffi::c_uint,
+        infop: *mut [u64; 16],
+        options: core::ffi::c_int,
+    ) -> core::ffi::c_int;
 }
 
 #[test]
@@ -937,10 +943,14 @@ fn systrap_x86_64_clean_stub_reap_on_destroy_and_drop() {
             .is_some_and(|ppid| ppid == std::process::id())
     }
 
-    /// `/proc/<pid>/stat` state of `pid`, if it still exists.
-    fn proc_state(pid: i32) -> Option<char> {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        stat.rsplit_once(')')?.1.trim_start().chars().next()
+    /// Whether our child `pid` has exited and can be reaped, without reaping it.
+    fn reapable(pid: i32) -> bool {
+        let mut info = [0u64; 16];
+        // SAFETY: `waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT)` only reads the
+        // child's state into the 128-byte `siginfo_t` buffer.
+        let rc = unsafe { waitid(1, pid as u32, &raw mut info, 4 | 1 | 0x0100_0000) };
+        // `si_pid` is the `i32` at byte offset 16; it stays 0 while the child runs.
+        rc == 0 && info[2] as u32 as i32 == pid
     }
 
     // 1. destroy_address_space kills the stub at once; the next space creation reaps it.
@@ -950,7 +960,7 @@ fn systrap_x86_64_clean_stub_reap_on_destroy_and_drop() {
     assert!(std::path::Path::new(&format!("/proc/{pid1}")).exists());
     plat.destroy_address_space(space1).expect("destroy space 1");
     let start = std::time::Instant::now();
-    while !matches!(proc_state(pid1), None | Some('Z' | 'X')) {
+    while !reapable(pid1) {
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
             "stub pid {pid1} still alive 2 s after destroy"
