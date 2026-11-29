@@ -39,8 +39,17 @@ pub enum Role {
 }
 
 /// Errors surfaced by `RaftCore`, `RaftNode`, and `ReplicatedLog`.
+///
+/// For a proposal or membership change, the variant says whether a resend can apply it twice:
+///
+/// - Will never commit, safe to resend: `NotLeader`, `StaleLeaderTerm`, `ConfChangeInProgress`,
+///   `InvalidConfig`, `NodeStopped`, and `Wire` (payload too large).
+/// - Appended, fate unknown: `OutcomeUnknown` and `Timeout`. The entry may still commit, under
+///   this leader or the next. Resend only what the state machine deduplicates; otherwise read
+///   the outcome back first.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RaftError {
+    /// The proposal is not in the log and never will be.
     NotLeader {
         leader_hint: Option<NodeId>,
         current_term: LeaderTerm,
@@ -49,9 +58,17 @@ pub enum RaftError {
         expected: LeaderTerm,
         actual: LeaderTerm,
     },
+    /// The proposal was appended to this node's log, then the node lost leadership or stopped
+    /// before learning whether it committed. It may still commit under the next leader.
+    OutcomeUnknown {
+        leader_hint: Option<NodeId>,
+        current_term: LeaderTerm,
+    },
     ConfChangeInProgress,
     InvalidConfig(String),
+    /// The node was already stopped; nothing was appended.
     NodeStopped,
+    /// The caller stopped waiting; the proposal may have been appended and may still commit.
     Timeout,
     Corruption(String),
     Snapshot(String),
@@ -75,6 +92,14 @@ impl fmt::Display for RaftError {
                 f,
                 "stale leader term: expected={}, actual={}",
                 expected.0, actual.0
+            ),
+            Self::OutcomeUnknown {
+                leader_hint,
+                current_term,
+            } => write!(
+                f,
+                "proposal outcome unknown: appended, then leadership was lost (term={}, hint={leader_hint:?})",
+                current_term.0
             ),
             Self::ConfChangeInProgress => {
                 write!(

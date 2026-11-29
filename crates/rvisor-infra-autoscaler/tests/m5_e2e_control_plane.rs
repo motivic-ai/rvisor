@@ -618,12 +618,12 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                         error: Some(err_msg),
                     }
                 }
-                Err(RaftError::Timeout | RaftError::NodeStopped) => {
-                    ControlMessage::AppendCreateReply {
-                        outcome: None,
-                        error: Some("NotLeader: leader unavailable".into()),
-                    }
-                }
+                Err(
+                    RaftError::Timeout | RaftError::NodeStopped | RaftError::OutcomeUnknown { .. },
+                ) => ControlMessage::AppendCreateReply {
+                    outcome: None,
+                    error: Some("NotLeader: leader unavailable".into()),
+                },
                 Err(other) => ControlMessage::AppendCreateReply {
                     outcome: None,
                     error: Some(other.to_string()),

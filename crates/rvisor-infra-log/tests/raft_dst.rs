@@ -235,6 +235,7 @@ struct Simulator {
     pending_read_min_index: HashMap<u64, u64>,
     completed_reads: u64,
     committed_normal_count: u64,
+    leadership_lost: Vec<NodeId>,
 }
 
 impl Simulator {
@@ -304,7 +305,51 @@ impl Simulator {
             pending_read_min_index: HashMap::new(),
             completed_reads: 0,
             committed_normal_count: 0,
+            leadership_lost: Vec::new(),
         }
+    }
+
+    fn step(&mut self) {
+        self.now_ms += 20;
+        self.deliver_ready_wal();
+        self.deliver_ready_net();
+        self.tick_all();
+        self.assert_invariants();
+    }
+
+    fn core(&self, id: NodeId) -> &RaftCore {
+        self.nodes[&id].core.as_ref().expect("node is up")
+    }
+
+    fn run_until_leader(&mut self) -> NodeId {
+        for _ in 0..100 {
+            self.step();
+            if let Some(&lid) = self.current_leaders().first()
+                && self.core(lid).commit_index() >= self.core(lid).last_log_index()
+            {
+                return lid;
+            }
+        }
+        panic!("seed {}: no leader elected", self.seed);
+    }
+
+    fn propose_on(&mut self, id: NodeId, payload: &[u8]) -> u64 {
+        let mut effects = Vec::new();
+        let now = self.now_ms;
+        let assigned = self
+            .nodes
+            .get_mut(&id)
+            .and_then(|n| n.core.as_mut())
+            .expect("node is up")
+            .propose_batch(vec![payload.to_vec()], None, now, &mut effects)
+            .expect("propose on leader");
+        self.process_effects(id, effects);
+        assigned[0].0
+    }
+
+    fn block_both(&mut self, a: NodeId, b: NodeId) {
+        self.blocked.insert((a, b), true);
+        self.blocked.insert((b, a), true);
     }
 
     fn is_blocked(&self, from: NodeId, to: NodeId) -> bool {
@@ -418,7 +463,8 @@ impl Simulator {
                         self.completed_reads += 1;
                     }
                 }
-                RaftEffect::ConfigChanged(_) | RaftEffect::LeadershipLost { .. } => {}
+                RaftEffect::ConfigChanged(_) => {}
+                RaftEffect::LeadershipLost { .. } => self.leadership_lost.push(from),
             }
         }
     }
@@ -1903,4 +1949,59 @@ fn dst_blocker4_crash_between_snap_rename_and_wal_rotate_recovers_cleanly() {
     assert_eq!(recovered2.entries[0].index, 4);
     assert_eq!(recovered2.entries[0].term, LeaderTerm(4));
     assert_eq!(recovered2.entries[0].payload, b"fresh-entry-4");
+}
+
+// --- Issue 301: outcome-unknown proposals, replies off the sync path ---
+
+fn quiet_scenario() -> Scenario {
+    Scenario {
+        node_count: 3,
+        pre_vote: true,
+        check_quorum: true,
+        drop_pct: 0,
+        dup_pct: 0,
+        max_net_delay_ms: 4,
+        max_wal_delay_ms: 2,
+        enable_partitions: false,
+        enable_crashes: false,
+        enable_snapshots: false,
+        enable_reconfig: false,
+        enable_read_index: false,
+        chaos_steps: 0,
+    }
+}
+
+/// Why a proposal that was appended before its leader was deposed cannot be answered with a
+/// clean rejection: the entry reached one follower, the leader lost leadership without ever
+/// seeing an acknowledgement, and the entry then committed under the next leader.
+#[test]
+fn dst_entry_of_deposed_leader_commits_under_next_leader() {
+    let mut sim = Simulator::new(301_001, quiet_scenario());
+    let leader = sim.run_until_leader();
+    let term = sim.core(leader).current_term();
+    let others: Vec<NodeId> = (1..=3).filter(|&id| id != leader).collect();
+    let (reached, cut_off) = (others[0], others[1]);
+
+    sim.block_both(leader, cut_off);
+    sim.blocked.insert((reached, leader), true);
+    let payload = b"in-doubt".to_vec();
+    let idx = sim.propose_on(leader, &payload);
+
+    for _ in 0..200 {
+        sim.step();
+        if sim.committed_truth.contains_key(&idx) {
+            break;
+        }
+    }
+    assert!(
+        sim.leadership_lost.contains(&leader),
+        "the leader must report LeadershipLost for its pending proposal"
+    );
+    assert_ne!(sim.core(leader).role(), Role::Leader);
+    assert!(sim.core(leader).commit_index() < idx);
+    assert_eq!(
+        sim.committed_truth.get(&idx),
+        Some(&(term, EntryKind::Normal, payload)),
+        "the deposed leader's entry committed under the next leader"
+    );
 }

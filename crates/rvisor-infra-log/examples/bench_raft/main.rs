@@ -401,6 +401,7 @@ fn run_throughput_trial(
     let stop = Arc::new(AtomicBool::new(false));
     let total_batches = Arc::new(AtomicU64::new(0));
     let total_creates = Arc::new(AtomicU64::new(0));
+    let total_errors = Arc::new(AtomicU64::new(0));
     let total_workers = shards * concurrency;
     let start_barrier = Arc::new(Barrier::new(total_workers + 1));
 
@@ -408,14 +409,15 @@ fn run_throughput_trial(
     let mut leaders = Vec::with_capacity(shards);
     for (shard_idx, cluster) in clusters.iter().enumerate() {
         let shard_id = (shard_idx + 1) as ShardId;
-        let (leader, _) = current_leader(&**cluster, None).expect("shard leader");
-        leaders.push((Arc::clone(cluster), leader));
+        let (leader, term) = current_leader(&**cluster, None).expect("shard leader");
+        leaders.push((Arc::clone(cluster), leader, term));
 
         for worker_idx in 0..concurrency {
             let mut appender = cluster.appender(leader);
             let stop_w = Arc::clone(&stop);
             let batches_w = Arc::clone(&total_batches);
             let creates_w = Arc::clone(&total_creates);
+            let errors_w = Arc::clone(&total_errors);
             let barrier_w = Arc::clone(&start_barrier);
 
             handles.push(thread::spawn(move || {
@@ -438,11 +440,16 @@ fn run_throughput_trial(
                     stamp_packed_batch(&mut template, seq, now + 60_000);
                     seq += 1;
                     let t0 = Instant::now();
-                    if let Ok(out) = appender.append(now, &template, Duration::from_secs(5), false)
-                    {
-                        tracker.record(t0.elapsed());
-                        batches_w.fetch_add(1, Ordering::Relaxed);
-                        creates_w.fetch_add(u64::from(out.created), Ordering::Relaxed);
+                    match appender.append(now, &template, Duration::from_secs(5), false) {
+                        Ok(out) => {
+                            tracker.record(t0.elapsed());
+                            batches_w.fetch_add(1, Ordering::Relaxed);
+                            creates_w.fetch_add(u64::from(out.created), Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            errors_w.fetch_add(1, Ordering::Relaxed);
+                            thread::sleep(Duration::from_millis(1));
+                        }
                     }
                 }
                 tracker
@@ -450,7 +457,7 @@ fn run_throughput_trial(
         }
     }
 
-    let wal_syncs = || -> u64 { leaders.iter().map(|(c, l)| c.status(*l).wal_syncs).sum() };
+    let wal_syncs = || -> u64 { leaders.iter().map(|(c, l, _)| c.status(*l).wal_syncs).sum() };
     let syncs_before = wal_syncs();
     start_barrier.wait();
     let t_start = Instant::now();
@@ -463,6 +470,14 @@ fn run_throughput_trial(
     }
     let elapsed = t_start.elapsed().as_secs_f64();
     let leader_syncs = wal_syncs().saturating_sub(syncs_before);
+    let leader_changes: u64 = leaders
+        .iter()
+        .map(|(c, _, term)| {
+            let now = c.node_ids().into_iter().map(|id| c.status(id).term.0).max();
+            now.unwrap_or(term.0).saturating_sub(term.0)
+        })
+        .sum();
+    let errors = total_errors.load(Ordering::Relaxed);
 
     let batches = total_batches.load(Ordering::Relaxed);
     let creates = total_creates.load(Ordering::Relaxed);
@@ -472,7 +487,7 @@ fn run_throughput_trial(
     let (p50_us, p95_us, p99_us, max_us) = merged.summary_us();
 
     println!(
-        "[trial={trial}] BENCH shards={shards} dur={} batch={batch_size} conc={concurrency} secs={elapsed:.3} batches={batches} creates={creates} creates_per_s={creates_per_s:.0} batches_per_s={batches_per_s:.1} mb_per_s={mb_per_s:.1} p50_us={p50_us:.1} p95_us={p95_us:.1} p99_us={p99_us:.1} max_us={max_us:.1} leader_syncs={leader_syncs}",
+        "[trial={trial}] BENCH shards={shards} dur={} batch={batch_size} conc={concurrency} secs={elapsed:.3} batches={batches} creates={creates} creates_per_s={creates_per_s:.0} batches_per_s={batches_per_s:.1} mb_per_s={mb_per_s:.1} p50_us={p50_us:.1} p95_us={p95_us:.1} p99_us={p99_us:.1} max_us={max_us:.1} leader_syncs={leader_syncs} leader_changes={leader_changes} errors={errors}",
         durability.as_str()
     );
 }
@@ -550,7 +565,10 @@ fn run_failover_trial(backend: &dyn Backend, trial: usize, durability: WalDurabi
                                 }
                                 break;
                             }
+                            // A create is deduplicated by its RequestId, so resending after an
+                            // unknown outcome is safe; `duplicates=0` below checks exactly that.
                             Err(RaftError::NotLeader { .. })
+                            | Err(RaftError::OutcomeUnknown { .. })
                             | Err(RaftError::NodeStopped)
                             | Err(RaftError::Timeout) => {
                                 retries += 1;
@@ -644,6 +662,11 @@ fn run_all(backend: &dyn Backend) {
     println!("--- 1-shard (3 nodes) wal-fdatasync batch=1024 conc=8 (3 trials x 1.5s) ---");
     for trial in 1..=3 {
         run_throughput_trial(backend, trial, 1, WalDurability::Fdatasync, 1024, 8, 1.5);
+    }
+
+    println!("--- 1-shard (3 nodes) wal-fdatasync batch=1 conc=16 (3 trials x 5s) ---");
+    for trial in 1..=3 {
+        run_throughput_trial(backend, trial, 1, WalDurability::Fdatasync, 1, 16, 5.0);
     }
 
     println!("--- 16-shard (48 nodes) mem batch=1024 conc=8 (3 trials x 1.5s) ---");

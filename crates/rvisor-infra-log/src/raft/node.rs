@@ -79,6 +79,9 @@ pub struct CommitReceipt {
 
 /// Generic replicated log interface shared across C1 request-log shards,
 /// C0 membership, and M9 volume metadata.
+///
+/// A failed `propose` is either a clean rejection or an unknown outcome; [`RaftError`] says
+/// which, and only the first is safe to resend blindly.
 pub trait ReplicatedLog: Send + Sync {
     fn propose(&self, payload: Vec<u8>) -> Result<CommitReceipt, RaftError>;
     fn propose_batch(&self, payloads: Vec<Vec<u8>>) -> Result<Vec<CommitReceipt>, RaftError>;
@@ -445,7 +448,14 @@ impl<S: StateMachine> RaftNode<S> {
         match reply_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(RaftError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RaftError::NodeStopped),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.outcome_unknown()),
+        }
+    }
+
+    fn outcome_unknown(&self) -> RaftError {
+        RaftError::OutcomeUnknown {
+            leader_hint: None,
+            current_term: LeaderTerm(self.current_term.load(Ordering::Acquire)),
         }
     }
 
@@ -482,7 +492,7 @@ impl<S: StateMachine> RaftNode<S> {
         match reply_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(RaftError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RaftError::NodeStopped),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.outcome_unknown()),
         }
     }
 
@@ -918,6 +928,10 @@ impl<S: StateMachine> RaftActor<S> {
         // on the final loop iteration when halting on a fatal WAL/snapshot error).
         let fatal = self.fatal_error.take();
         let exit_err = fatal.clone().unwrap_or(RaftError::NodeStopped);
+        self.fail_proposal_waiters(RaftError::OutcomeUnknown {
+            leader_hint: None,
+            current_term: self.core.current_term(),
+        });
         for p in queued_proposes.drain(..) {
             let _ = p.reply.send(Err(exit_err.clone()));
         }
@@ -1398,11 +1412,10 @@ impl<S: StateMachine> RaftActor<S> {
                         leader_hint,
                         current_term,
                     } => {
-                        let err = RaftError::NotLeader {
+                        self.fail_proposal_waiters(RaftError::OutcomeUnknown {
                             leader_hint,
                             current_term,
-                        };
-                        self.fail_proposal_waiters(err);
+                        });
                     }
                 }
             }
@@ -1436,7 +1449,7 @@ impl<S: StateMachine> RaftActor<S> {
     }
 
     fn fail_waiters_up_to(&mut self, max_index: u64) {
-        let err = RaftError::NotLeader {
+        let err = RaftError::OutcomeUnknown {
             leader_hint: self.core.leader_id(),
             current_term: self.core.current_term(),
         };

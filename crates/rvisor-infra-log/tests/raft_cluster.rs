@@ -183,7 +183,11 @@ impl ShardCluster {
             if let Some(leader) = self.wait_for_leader(Duration::from_secs(2), None) {
                 match f(&leader) {
                     Ok(v) => return v,
-                    Err(RaftError::NotLeader { .. } | RaftError::Timeout) => {
+                    Err(
+                        RaftError::NotLeader { .. }
+                        | RaftError::OutcomeUnknown { .. }
+                        | RaftError::Timeout,
+                    ) => {
                         last_err = Some("transient leader change".to_string());
                         thread::sleep(Duration::from_millis(10));
                         continue;
@@ -320,6 +324,7 @@ fn cluster_failover_leader_kill_fdatasync_zero_dups_zero_losses() {
                                 break;
                             }
                             Err(RaftError::NotLeader { .. })
+                            | Err(RaftError::OutcomeUnknown { .. })
                             | Err(RaftError::NodeStopped)
                             | Err(RaftError::Timeout) => {
                                 thread::sleep(Duration::from_millis(5));
@@ -1156,4 +1161,67 @@ fn cluster_safety_wal_error_halts_node_and_bad_snapshot_never_acks() {
             "expected StateMachine error, got {err:?}"
         );
     }
+}
+
+fn spawn_noop_cluster(
+    tweak: impl Fn(&mut RaftConfig),
+) -> HashMap<NodeId, Arc<RaftNode<NoopStateMachine>>> {
+    let bounds: Vec<BoundRaftNode<NoopStateMachine>> = (0..3)
+        .map(|_| BoundRaftNode::bind_ephemeral().expect("bind"))
+        .collect();
+    let cfg = ClusterConfig::voters_only((1..=3u64).zip(bounds.iter().map(|b| b.addr)).collect());
+    (1..=3u64)
+        .zip(bounds)
+        .map(|(id, b)| {
+            let mut rcfg = RaftConfig::new(id, cfg.clone(), WalDurability::InMemory, None);
+            tweak(&mut rcfg);
+            let node = RaftNode::spawn(rcfg, NoopStateMachine, Some(b)).expect("spawn");
+            (id, Arc::new(node))
+        })
+        .collect()
+}
+
+fn wait_noop_leader(
+    nodes: &HashMap<NodeId, Arc<RaftNode<NoopStateMachine>>>,
+    exclude: Option<NodeId>,
+) -> Arc<RaftNode<NoopStateMachine>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(l) = nodes
+            .iter()
+            .filter(|&(&id, n)| Some(id) != exclude && n.is_leader())
+            .map(|(_, n)| n)
+            .max_by_key(|n| n.leader_term())
+        {
+            return Arc::clone(l);
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    panic!("timed out waiting for leader");
+}
+
+/// A proposal the leader appended and then could not commit before it was deposed must come
+/// back as `OutcomeUnknown`, never as the clean `NotLeader` a client is free to resend on.
+#[test]
+fn cluster_appended_proposal_on_deposed_leader_reports_outcome_unknown() {
+    let nodes = spawn_noop_cluster(|c| c.check_quorum_timeout_ms = 240);
+    let old_leader = wait_noop_leader(&nodes, None);
+    old_leader.propose(b"committed".to_vec()).expect("commit");
+
+    old_leader.set_partitioned(true);
+    let appended =
+        old_leader.propose_with_timeout(b"in-doubt".to_vec(), None, Duration::from_secs(10));
+    assert!(
+        matches!(appended, Err(RaftError::OutcomeUnknown { .. })),
+        "appended proposal on a deposed leader must be OutcomeUnknown, got {appended:?}"
+    );
+
+    let rejected = old_leader.propose(b"rejected".to_vec());
+    assert!(
+        matches!(rejected, Err(RaftError::NotLeader { .. })),
+        "a proposal a follower never appended must be NotLeader, got {rejected:?}"
+    );
+
+    let new_leader = wait_noop_leader(&nodes, Some(old_leader.node_id()));
+    new_leader.propose(b"after".to_vec()).expect("new leader");
 }
