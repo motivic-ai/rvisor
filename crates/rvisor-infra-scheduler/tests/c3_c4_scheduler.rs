@@ -65,6 +65,7 @@ fn make_request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -
         policy_id: 1,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
     }
 }
 

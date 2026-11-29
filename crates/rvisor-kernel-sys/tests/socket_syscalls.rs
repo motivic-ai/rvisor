@@ -468,6 +468,7 @@ impl SocketTestEnv {
             fd_table: Some(&self.fds),
             fs_ctx: Some(self.fs_ctx),
             net: Some(&self.net),
+            kernel: None,
         };
         let args = SyscallArgs { args: a };
         match self.arch {

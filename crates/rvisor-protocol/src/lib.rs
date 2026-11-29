@@ -13,14 +13,18 @@ pub mod warden;
 pub mod worker;
 
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, Digest, HashAlgorithm, JobId, LeaderTerm, LeaseTerm,
-    PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId, WorkerId,
+    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm, JobId,
+    LeaderTerm, LeaseTerm, PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId,
+    WorkerId, deterministic_cron_firing_id,
 };
 pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
     JobRuntime, JobTier, PlacementKind, PlacementRecord, PreemptionOutcome,
 };
-pub use warden::{WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate};
+pub use warden::{
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate,
+};
 pub use worker::{
     AdmitDecision, CancelRequest, CancelResponse, CancelStatus, DrainRequest, DrainResponse,
     ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse,

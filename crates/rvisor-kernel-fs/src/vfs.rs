@@ -34,7 +34,9 @@ use crate::fs_context::FsContextTable;
 use crate::lock::FileLocks;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
-use crate::ops::{FileKind, FileOpContext, FileOps, FileOpsRegistry, ReadinessListener};
+use crate::ops::{
+    FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, ReadinessListener,
+};
 use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
 use crate::pty::{
@@ -1196,6 +1198,16 @@ impl Vfs {
                     return Err(e);
                 }
             }
+        } else if kind.raw() >= FileKind::CUSTOM_BASE
+            && let Some(ops) = self.ops.get(kind)
+        {
+            match ops.on_open(thread, meta.backend_id, flags) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    self.unpin_path(thread, target);
+                    return Err(e);
+                }
+            }
         } else {
             (meta.backend_id, 0)
         };
@@ -1235,6 +1247,10 @@ impl Vfs {
                         self.ptys.release_master(backend_id, thread);
                     } else if kind == FileKind::PTY_SLAVE {
                         self.ptys.release_slave(backend_id, thread);
+                    } else if kind.raw() >= FileKind::CUSTOM_BASE
+                        && let Some(ops) = self.ops.get(kind)
+                    {
+                        ops.abort_open(thread, backend_id, backend_aux);
                     }
                 }
                 self.unpin_path(thread, target);
@@ -2280,6 +2296,24 @@ impl Vfs {
                 return Err(Errno::EBADF);
             }
             ops.ioctl(ctx, cmd, arg)
+        })
+    }
+
+    /// [`Self::ioctl`] with the caller's guest memory, for devices that copy a parameter block.
+    pub fn ioctl_with_memory(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        cmd: u64,
+        arg: u64,
+        mem: &dyn GuestMemoryIo,
+    ) -> Result<u64, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            ops.ioctl_with_memory(ctx, cmd, arg, mem)
         })
     }
 

@@ -119,7 +119,8 @@ pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps, dir_cooki
 pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
-    FileKind, FileOpContext, FileOps, FileOpsRegistry, MAX_FILE_KINDS, ReadinessListener,
+    FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, MAX_FILE_KINDS,
+    ReadinessListener,
 };
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,

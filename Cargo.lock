@@ -937,6 +937,7 @@ dependencies = [
 name = "rvisor"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
@@ -946,6 +947,7 @@ dependencies = [
 name = "rvisor-bench"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
  "rvisor-protocol",
 ]
 
@@ -1221,6 +1223,9 @@ dependencies = [
 [[package]]
 name = "rvisor-protocol"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.11.2",
+]
 
 [[package]]
 name = "rvisor-ring"
@@ -1264,6 +1269,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-warden-control",
  "rvisor-warden-snapshot",
+ "rvisor-worker",
  "rvisor-worker-pager",
  "signal-hook",
 ]
@@ -1288,7 +1294,15 @@ dependencies = [
 name = "rvisor-warden-gpu"
 version = "0.1.0"
 dependencies = [
+ "rvisor-kernel-abi",
  "rvisor-kernel-core",
+ "rvisor-kernel-frames",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-mm",
+ "rvisor-kernel-platform",
+ "rvisor-kernel-sys",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-warden-gpuio",
 ]
