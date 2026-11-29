@@ -946,7 +946,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --image-digest <64-HEX>                 Content digest of image\n\
              \x20 --spec-digest <64-HEX>                  Content digest of spec\n\
              \x20 --manifest-digest <64-HEX>              Content digest of manifest\n\
-             \x20 --tier <general|spot>                   Scheduling tier (default: general)\n\
+             \x20 --tier <on-demand|spot>                 Scheduling tier (default: on-demand)\n\
              \x20 --preemption-outcome <move|stop|terminate>\n\
              \x20 --cpu-millis <N>                        CPU allocation in millicores\n\
              \x20 --memory-mib <N>                        Memory allocation in MiB\n\
@@ -972,7 +972,7 @@ fn print_subcommand_help(cmd: &str) {
             "Usage: rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass] [--json]"
         ),
         "fork" => println!(
-            "Usage: rvisor fork <shard:sequence> [--request-id 32-HEX] [--tier general|spot] [--preemption-outcome move|stop|terminate] [--wait|--no-wait] [--json]"
+            "Usage: rvisor fork <shard:sequence> [--request-id 32-HEX] [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--wait|--no-wait] [--json]"
         ),
         "workers" => println!("Usage: rvisor workers [--url URL] [--api-key KEY] [--json]"),
         "local" | "up" | "local up" | "local smoke" => println!(

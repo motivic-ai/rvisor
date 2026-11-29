@@ -240,7 +240,7 @@ impl Default for ParsedCreate {
             job_id: None,
             spec_digest: [0u8; 32],
             manifest_digest: [0u8; 32],
-            tier: JobTier::General,
+            tier: JobTier::OnDemand,
             preemption_outcome: PreemptionOutcome::Move,
             cpu_millis: DEFAULT_CPU_MILLIS,
             memory_mib: DEFAULT_MEMORY_MIB,
@@ -1445,10 +1445,10 @@ fn parse_create_mode(s: &str) -> Result<CreateMode, String> {
 
 fn parse_job_tier(s: &str) -> Result<JobTier, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "general" => Ok(JobTier::General),
+        "on-demand" => Ok(JobTier::OnDemand),
         "spot" => Ok(JobTier::Spot),
         other => Err(format!(
-            "invalid tier `{other}`: expected `general` or `spot`"
+            "invalid tier `{other}`: expected `on-demand` or `spot`"
         )),
     }
 }
@@ -1466,7 +1466,7 @@ fn parse_preemption_outcome(s: &str) -> Result<PreemptionOutcome, String> {
 
 const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
-        JobTier::General => "general",
+        JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
     }
 }
