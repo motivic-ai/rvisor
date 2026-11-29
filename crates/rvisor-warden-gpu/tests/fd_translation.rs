@@ -776,19 +776,16 @@ fn uvm_register_family_translates_rm_ctrl_fd_and_uuid_and_restores_guest_bytes()
     map.per_gpu_attributes[0].gpu_uuid = NvUuid { uuid: MIG_UUID };
     let map = map.to_bytes();
 
-    // Guest VAs in the broker's va_space: denied until the native probe, even when valid.
+    // Forwarded as gVisor forwards them: the VAs are the guest's, in the UVM VA space.
     let before = rig.dispatched();
     for (cmd, bytes) in [
         (c::UVM_REGISTER_CHANNEL, channel),
         (c::UVM_MAP_EXTERNAL_ALLOCATION, map),
     ] {
         rig.put(A, &bytes);
-        assert!(matches!(
-            rig.ioctl(&rig.uvm, u64::from(cmd), bytes.len()),
-            Err(PassthroughError::IoctlDenied { .. })
-        ));
+        assert_eq!(rig.ioctl(&rig.uvm, u64::from(cmd), bytes.len()), Ok(0));
     }
-    assert_eq!(rig.dispatched(), before);
+    assert_eq!(rig.dispatched(), before + 2);
 
     for (cmd, bytes, fd_off) in [
         (

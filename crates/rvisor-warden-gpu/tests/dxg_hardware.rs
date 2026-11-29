@@ -2730,8 +2730,8 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
         "copy-out must not leak the translated host_uuid into guest memory"
     );
 
-    // 4. `UVM_UNREGISTER_CHANNEL` is excluded from `is_safe_uvm_simple` (R550..R580
-    // carries untranslated `gpu_uuid`), so it fails closed on R550.
+    // 4. `UVM_UNREGISTER_CHANNEL` carries `gpu_uuid` (R550..R580): a UUID that is not
+    // an assigned GPU's fails closed.
     let proxy_550 = NvidiaProxy::with_driver_version_str(
         MockNvidiaBroker::new(vec![gpu.clone()]),
         vec![gpu],
@@ -2741,6 +2741,7 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
     )
     .unwrap();
     let uvm_550 = proxy_550.open_uvm(2).unwrap();
+    mem.write_bytes(0x56_1000, &[0x77; 16]).unwrap();
     assert!(matches!(
         proxy_550.ioctl(
             IoctlCaller::Guest,
@@ -2750,7 +2751,7 @@ fn nvidia_proxy_uvm_register_gpu_rm_ctrl_fd_and_ioc_size_hardening() {
             28,
             &mem,
         ),
-        Err(PassthroughError::IoctlDenied { .. })
+        Err(PassthroughError::DeviceNotAssigned(_))
     ));
 
     // 5. `_IOC`-encoded frontend request whose `_IOC_SIZE` exceeds `param_len`

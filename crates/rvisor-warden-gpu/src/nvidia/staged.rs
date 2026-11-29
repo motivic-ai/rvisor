@@ -16,7 +16,7 @@ use crate::abi::structs::{
     Nv0000CtrlOsUnixImportObjectFromFdParams, NvIoctlAllocOsEvent, NvIoctlCardInfo,
     NvIoctlFreeOsEvent, NvIoctlNvos02ParametersWithFd, NvIoctlNvos33ParametersWithFd,
     NvIoctlRegisterFd, NvIoctlXfer, Nvos00Parameters, Nvos21Parameters, Nvos32Parameters,
-    Nvos54Parameters, Nvos55Parameters, Nvos56Parameters, Nvos64Parameters,
+    Nvos34Parameters, Nvos54Parameters, Nvos55Parameters, Nvos56Parameters, Nvos64Parameters,
     UvmGpuMappingAttributes, UvmMapExternalAllocationParams, UvmMmInitializeParams,
     UvmRegisterChannelParams, UvmRegisterGpuParams, UvmRegisterGpuVaspaceParams,
 };
@@ -160,6 +160,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                             | HandlerKind::RmFree
                             | HandlerKind::FrontendNumaInfo
                             | HandlerKind::RmUpdateDeviceMappingInfo
+                            | HandlerKind::RmUnmapMemory
                     )
                 {
                     return None;
@@ -241,6 +242,19 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                                 // The driver compares the CPU addresses with the mappings it
                                 // recorded and dereferences neither (gVisor forwards it as
                                 // `frontendIoctlSimple[NVOS56_PARAMETERS]`).
+                                // `pLinearAddress` names a mapping the driver recorded
+                                // and is not dereferenced (gVisor
+                                // `frontendIoctlSimple[NVOS34_PARAMETERS]`).
+                                HandlerKind::RmUnmapMemory => {
+                                    layout(Nvos34Parameters::C_NAME, Nvos34Parameters::SIZE)?;
+                                    exact_frontend_len(request, len, Nvos34Parameters::SIZE)?;
+                                    let mut staged = StagedIoctl {
+                                        primary: read_guest(mem, addr, len)?,
+                                        nested: None,
+                                        fd_patch: None,
+                                    };
+                                    self.finish(fd, request, addr, mem, &mut staged, 0)
+                                }
                                 HandlerKind::RmUpdateDeviceMappingInfo => {
                                     layout(Nvos56Parameters::C_NAME, Nvos56Parameters::SIZE)?;
                                     exact_frontend_len(request, len, Nvos56Parameters::SIZE)?;
@@ -263,24 +277,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             VirtualDeviceKind::NvidiaUvm => {
                 let cmd = u32::try_from(request).ok()?;
                 let spec = abi.uvm_ioctl(cmd)?;
+                let caps = capability_mask_to_driver_caps(fd.capabilities);
                 let IoctlKind::Custom(
                     kind @ (HandlerKind::UvmHasFrontendFd | HandlerKind::UvmMmInitialize),
                 ) = spec.kind
                 else {
-                    return None;
+                    super::uvm::uuid_layout(cmd)?;
+                    return match abi.check_uvm_ioctl(cmd, caps, len as u32) {
+                        Ok(spec) => self.uvm_uuid_ioctl(spec, fd, cmd, request, addr, len, mem),
+                        Err(e) => Some(Err(map_abi_error(request, e))),
+                    };
                 };
-                // Guest VAs interpreted in the broker's va_space: denied until the native
-                // probe shows broker/stub address-space semantics.
-                if matches!(
-                    cmd,
-                    c::UVM_REGISTER_CHANNEL | c::UVM_MAP_EXTERNAL_ALLOCATION
-                ) {
-                    return Some(Err(PassthroughError::IoctlDenied {
-                        request,
-                        required: crate::passthrough::CapabilityMask::NONE,
-                    }));
-                }
-                let caps = capability_mask_to_driver_caps(fd.capabilities);
                 Some(
                     abi.check_uvm_ioctl(cmd, caps, len as u32)
                         .map_err(|e| map_abi_error(request, e))
@@ -409,7 +416,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         Ok(entry)
     }
 
-    fn host_uuid(&self, guest: &NvUuid) -> Result<NvUuid> {
+    pub(super) fn host_uuid(&self, guest: &NvUuid) -> Result<NvUuid> {
         let requested = GpuUuid(guest.uuid);
         let gpu = self
             .assigned_gpus
