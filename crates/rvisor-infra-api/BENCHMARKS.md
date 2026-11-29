@@ -414,3 +414,30 @@ inline, same spec  n=2000: p50 470.3 us, p95 1073.7 us, p99 3212.9 us, mean 598.
 ```
 
 **What it says:** writing a new spec blob (`LocalDirStore::put`: create a temp file, write about 110 bytes, rename; no fsync) adds 146–196 µs to the p50 of a create on this disk, and roughly doubles p95; within each trial the order is the same, though the `spec_digest` p50 itself moved by 90 µs between trials. A create whose spec is already stored (a retry, or the same shell body again) costs two `stat`s (image and spec), the encode and the hash more than a `spec_digest` create, +22–35 µs at p50, which is inside the between-trial spread, so that gap is not settled. **Decision:** the API checks `head` before `put` and writes only a spec it does not have; the write stays synchronous on the request thread, before the log append, because the worker must find the spec when the job is placed. The store does not fsync, and the create path does not add one: an API crash leaves the spec in the page cache, and only a host crash between the write and a later flush can lose a spec whose job was committed, which then fails at spawn with the spec not found. Durable specs come with a registry-backed `BlobStore`. **Reopen if:** inline creates become a throughput path (many distinct specs per second), where writing off the request thread or batching the renames would be measured.
+
+### Arm 7 rerun after the review of #409: a verified read instead of `head`
+
+**Commit:** `9560dde1` (same command, build, toolchain and machine as above). The "same spec" form now reads the stored spec back and compares the bytes (rewriting it when they differ) instead of a `head`, so a file torn by a host crash is not trusted; the lookup and the write now run after the rate limit and the quota. Load average 49–56, lower than the first run, so these are not comparable with the table above; compare only within this table.
+
+| trial | `spec_digest` p50 | inline, new spec p50 | inline, same spec p50 | new − digest | same − digest |
+|---|---|---|---|---|---|
+| 1 | 521.2 µs | 619.8 µs | 544.7 µs | +98.6 µs | +23.5 µs |
+| 2 | 494.4 µs | 589.1 µs | 518.6 µs | +94.7 µs | +24.2 µs |
+| 3 | 508.0 µs | 604.7 µs | 532.4 µs | +96.7 µs | +24.4 µs |
+
+```
+--- trial 1
+spec_digest        n=2000: p50 521.2 us, p95 623.9 us, p99 694.8 us, mean 529.9 us
+inline, new spec   n=2000: p50 619.8 us, p95 800.8 us, p99 1052.0 us, mean 639.9 us
+inline, same spec  n=2000: p50 544.7 us, p95 653.3 us, p99 733.3 us, mean 552.2 us
+--- trial 2
+spec_digest        n=2000: p50 494.4 us, p95 586.0 us, p99 650.2 us, mean 502.2 us
+inline, new spec   n=2000: p50 589.1 us, p95 747.1 us, p99 978.9 us, mean 616.3 us
+inline, same spec  n=2000: p50 518.6 us, p95 620.2 us, p99 712.2 us, mean 529.6 us
+--- trial 3
+spec_digest        n=2000: p50 508.0 us, p95 698.3 us, p99 1129.4 us, mean 543.4 us
+inline, new spec   n=2000: p50 604.7 us, p95 928.4 us, p99 1590.4 us, mean 677.7 us
+inline, same spec  n=2000: p50 532.4 us, p95 743.9 us, p99 1715.0 us, mean 593.5 us
+```
+
+**What it says:** with the verified read, a create whose spec is stored costs +23.5 to +24.4 µs at p50 over `spec_digest`, and one that writes a new spec +94.7 to +98.6 µs; the `spec_digest` p50 moved by 27 µs between trials, so the write's cost is settled and the read's is at the edge of the spread (same sign and size in all three). **Decision:** keep the verified read: correctness first (a torn file is rewritten), and it costs about a quarter of an unconditional write here. Not measured: an unconditional `put` of an already-stored spec as its own column; the "new spec" column (a read that misses plus a write) is the nearest same-run figure.
