@@ -1,0 +1,1273 @@
+//! x86-64 (`amd64`) Linux architecture definitions.
+//!
+//! Peer implementation of [`Arch`] alongside [`crate::arm64::Arm64`], covering:
+//! - Rule H2 guest address-space layout ([`X86_64_LAYOUT`]) within the 47-bit canonical user VA ceiling
+//! - Exact Linux UAPI `struct user_regs_struct` ([`UserRegs`], 216 bytes) and 16-byte-aligned
+//!   512-byte FXSAVE area ([`FpState`]) with zero implicit padding
+//! - Linux x86-64 syscall numbers ([`syscall`]) verified against `uapi/asm/unistd_64.h`
+//! - Signal-return trampoline bytes ([`SIGRETURN_TRAMPOLINE`]: `movq $15, %rax; syscall`)
+//! - Linux x86-64 `rt_sigframe` construction and parsing ([`build_rt_sigframe`], [`parse_rt_sigframe`])
+//! - Syscall restart helpers (`orig_rax` capture and 2-byte `rip` rewind)
+
+use rvisor_kernel_abi::elf::EM_X86_64;
+use rvisor_kernel_abi::signal::{
+    KernelSigAction, SA_ONSTACK, SA_RESTORER, SIGBUS, SIGSEGV, SS_DISABLE, SigInfo, SigSet,
+    SignalStack,
+};
+
+use crate::layout::{AddressRange, AddressSpaceLayout};
+use crate::{Arch, ArchKind, RestoredSignalState, SignalFrameError};
+
+/// Guest page size on x86-64 (4 KiB).
+pub const PAGE_SIZE: u64 = 4096;
+
+/// Width in bytes of an x86-64 `syscall` instruction (`0x0f 0x05`).
+pub const SYSCALL_INSN_LEN: u64 = 2;
+
+/// `AT_PLATFORM` string on Linux x86-64.
+pub const PLATFORM_NAME: &str = "x86_64";
+
+/// System V AMD64 ABI red zone size below `%rsp` (128 bytes).
+pub const RED_ZONE_SIZE: u64 = 128;
+
+/// Exclusive 47-bit canonical user virtual address ceiling on x86-64 (`1 << 47`).
+pub const CANONICAL_USER_MAX: u64 = 0x0000_8000_0000_0000;
+
+/// Guest ring-3 64-bit code segment selector (`__USER_CS`).
+pub const USER_CS: u64 = 0x33;
+/// Guest ring-3 data/stack segment selector (`__USER_DS`).
+pub const USER_DS: u64 = 0x2b;
+/// Guest ring-3 32-bit compatibility code segment selector (`__USER32_CS`).
+pub const USER32_CS: u64 = 0x23;
+
+/// Machine code bytes mapped at `X86_64_LAYOUT.sigreturn_trampoline_addr`:
+/// `movq $15, %rax` (`48 c7 c0 0f 00 00 00`); `syscall` (`0f 05`).
+///
+/// Matches the canonical glibc/Linux x86-64 signal restorer sequence recognized
+/// by GDB and `libgcc` unwinders.
+pub const SIGRETURN_TRAMPOLINE: &[u8] = &[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05];
+
+/// Returns `true` if `addr` is a canonical 47-bit x86-64 user virtual address
+/// (`addr < 0x0000_8000_0000_0000`).
+pub const fn is_canonical_user_addr(addr: u64) -> bool {
+    addr < CANONICAL_USER_MAX
+}
+
+/// x86-64 `RFLAGS` / `EFLAGS` bit definitions (`uapi/asm/processor-flags.h`).
+pub mod eflags {
+    /// Carry Flag (bit 0).
+    pub const CF: u64 = 1 << 0;
+    /// Architectural reserved bit 1 (always set in x86 EFLAGS).
+    pub const FIXED: u64 = 1 << 1;
+    /// Parity Flag (bit 2).
+    pub const PF: u64 = 1 << 2;
+    /// Auxiliary Carry Flag (bit 4).
+    pub const AF: u64 = 1 << 4;
+    /// Zero Flag (bit 6).
+    pub const ZF: u64 = 1 << 6;
+    /// Sign Flag (bit 7).
+    pub const SF: u64 = 1 << 7;
+    /// Trap Flag (bit 8).
+    pub const TF: u64 = 1 << 8;
+    /// Interrupt Enable Flag (bit 9).
+    pub const IF: u64 = 1 << 9;
+    /// Direction Flag (bit 10).
+    pub const DF: u64 = 1 << 10;
+    /// Overflow Flag (bit 11).
+    pub const OF: u64 = 1 << 11;
+    /// I/O Privilege Level (bits 12..=13).
+    pub const IOPL: u64 = 3 << 12;
+    /// Nested Task Flag (bit 14).
+    pub const NT: u64 = 1 << 14;
+    /// Resume Flag (bit 16).
+    pub const RF: u64 = 1 << 16;
+    /// Virtual-8086 Mode Flag (bit 17).
+    pub const VM: u64 = 1 << 17;
+    /// Alignment Check / Access Control Flag (bit 18).
+    pub const AC: u64 = 1 << 18;
+    /// Virtual Interrupt Flag (bit 19).
+    pub const VIF: u64 = 1 << 19;
+    /// Virtual Interrupt Pending Flag (bit 20).
+    pub const VIP: u64 = 1 << 20;
+    /// CPUID Detection Flag (bit 21).
+    pub const ID: u64 = 1 << 21;
+
+    /// Initial `RFLAGS` for a freshly started 64-bit user task (`IF | FIXED = 0x202`).
+    pub const DEFAULT_USER_EFLAGS: u64 = IF | FIXED;
+
+    /// Mask of `RFLAGS` bits restorable by `rt_sigreturn` (Linux `FIX_EFLAGS`).
+    pub const RESTORABLE_MASK: u64 = AC | OF | DF | TF | SF | ZF | AF | PF | CF | RF;
+
+    /// Alias for [`RESTORABLE_MASK`] matching the Linux kernel macro name `FIX_EFLAGS`.
+    pub const FIX_EFLAGS: u64 = RESTORABLE_MASK;
+
+    /// Mask of `RFLAGS` bits mutable via `ptrace(PTRACE_SETREGS)` (Linux `FLAG_MASK`).
+    pub const PTRACE_MUTABLE_MASK: u64 = CF | PF | AF | ZF | SF | TF | DF | OF | RF | AC | NT;
+
+    /// Strictly sanitize `saved` `RFLAGS` from a guest signal frame during `rt_sigreturn`.
+    ///
+    /// Restores only [`FIX_EFLAGS`] bits from `saved`, preserves `ID` from
+    /// `current`, enforces `IF | FIXED`, and clears `IOPL`, `NT`, `VM`, `VIF`,
+    /// `VIP`, and all architectural reserved bits.
+    pub const fn sanitize_for_sigreturn(current: u64, saved: u64) -> u64 {
+        (current & ID) | IF | FIXED | (saved & FIX_EFLAGS)
+    }
+
+    /// Strictly sanitize `requested` `RFLAGS` during `ptrace(PTRACE_SETREGS)`.
+    pub const fn sanitize_for_ptrace(current: u64, requested: u64) -> u64 {
+        ((current & (ID | PTRACE_MUTABLE_MASK)) & !PTRACE_MUTABLE_MASK)
+            | IF
+            | FIXED
+            | (requested & PTRACE_MUTABLE_MASK)
+    }
+}
+
+/// Linux `arch_prctl(2)` subfunction codes (`uapi/asm/prctl.h`).
+pub mod arch_prctl {
+    pub const ARCH_SET_GS: u64 = 0x1001;
+    pub const ARCH_SET_FS: u64 = 0x1002;
+    pub const ARCH_GET_FS: u64 = 0x1003;
+    pub const ARCH_GET_GS: u64 = 0x1004;
+    pub const ARCH_GET_CPUID: u64 = 0x1011;
+    pub const ARCH_SET_CPUID: u64 = 0x1012;
+}
+
+/// Linux `NT_*` ptrace regset identifiers on x86-64 (`uapi/linux/elf.h`).
+pub mod regset {
+    pub const NT_PRSTATUS: usize = 1;
+    pub const NT_PRFPREG: usize = 2;
+    pub const NT_X86_XSTATE: usize = 0x202;
+}
+
+/// Rule H2 guest address-space layout for x86-64.
+///
+/// Mirrors the arm64 guest address-space layout up to `0x0000_7f00_0000_0000`
+/// (127 TiB), with `stub_reserved` bounded at the 47-bit canonical user VA
+/// ceiling `0x0000_8000_0000_0000`:
+/// - `[0x0, 0x1_0000)`: 64 KiB low null-guard hole.
+/// - `[0x1_0000, 0x7eff_ffff_0000)`: guest-mappable user region.
+/// - `[0x7eff_ffff_0000, 0x7f00_0000_0000)`: 64 KiB fixed vDSO / signal-return trampoline hole,
+///   with the read+exec trampoline page fixed at `0x7eff_ffff_0000`.
+/// - `[0x7f00_0000_0000, 0x0000_8000_0000_0000)`: 1 TiB upper stub-reserved hole below the
+///   47-bit canonical user VA ceiling.
+pub const X86_64_LAYOUT: AddressSpaceLayout = AddressSpaceLayout {
+    page_size: PAGE_SIZE,
+    low_reserved: AddressRange::new(0x0000_0000_0000_0000, 0x0000_0000_0001_0000),
+    user_mappable: AddressRange::new(0x0000_0000_0001_0000, 0x0000_7EFF_FFFF_0000),
+    vdso_reserved: AddressRange::new(0x0000_7EFF_FFFF_0000, 0x0000_7F00_0000_0000),
+    sigreturn_trampoline_page: 0x0000_7EFF_FFFF_0000,
+    sigreturn_trampoline_addr: 0x0000_7EFF_FFFF_0000,
+    stub_reserved: AddressRange::new(0x0000_7F00_0000_0000, CANONICAL_USER_MAX),
+    guest_max_addr: 0x0000_7F00_0000_0000,
+    default_stack_top: 0x0000_7EFF_FF00_0000,
+    default_mmap_top: 0x0000_7EFE_0000_0000,
+    default_pie_base: 0x0000_5555_5555_0000,
+};
+
+/// Exact Linux x86-64 `struct user_regs_struct` layout transferred by
+/// `PTRACE_GETREGS` / `PTRACE_GETREGSET(NT_PRSTATUS)` (216 bytes, zero implicit padding).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct UserRegs {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rax: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub orig_rax: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub eflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+    pub ds: u64,
+    pub es: u64,
+    pub fs: u64,
+    pub gs: u64,
+}
+
+impl UserRegs {
+    pub const SIZE: usize = 216;
+}
+
+/// Magic placed in `FpxSwBytes::magic1` to mark an xstate-format signal FP frame (`"FPXS"`).
+pub const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
+/// Trailing 32-bit sentinel at `fpstate + extended_size - 4` (`"FPXE"`).
+pub const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
+/// Byte size of `FP_XSTATE_MAGIC2`.
+pub const FP_XSTATE_MAGIC2_SIZE: usize = 4;
+/// Byte offset of `struct _fpx_sw_bytes` inside the 512-byte FXSAVE area.
+pub const FP_SW_FRAME_OFFSET: usize = 464;
+/// Required alignment of `_fpstate` on the x86-64 signal stack (64 bytes for XSAVE compatibility).
+pub const FP_STATE_ALIGN: u64 = 64;
+
+/// XSTATE component bitmap bits (`arch/x86/include/asm/fpu/types.h`).
+pub const XFEATURE_MASK_FP: u64 = 1 << 0;
+pub const XFEATURE_MASK_SSE: u64 = 1 << 1;
+pub const XFEATURE_MASK_FPSSE: u64 = XFEATURE_MASK_FP | XFEATURE_MASK_SSE;
+
+/// `ucontext.uc_flags` bits (`uapi/asm/ucontext.h`).
+pub const UC_FP_XSTATE: u64 = 0x1;
+pub const UC_SIGCONTEXT_SS: u64 = 0x2;
+pub const UC_STRICT_RESTORE_SS: u64 = 0x4;
+
+/// Linux `struct _fpx_sw_bytes` stored at bytes `464..512` of `_fpstate` in a signal frame (48 bytes).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct FpxSwBytes {
+    pub magic1: u32,
+    pub extended_size: u32,
+    pub xfeatures: u64,
+    pub xstate_size: u32,
+    pub padding: [u32; 7],
+}
+
+impl FpxSwBytes {
+    pub const SIZE: usize = 48;
+
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.magic1.to_le_bytes());
+        out[4..8].copy_from_slice(&self.extended_size.to_le_bytes());
+        out[8..16].copy_from_slice(&self.xfeatures.to_le_bytes());
+        out[16..20].copy_from_slice(&self.xstate_size.to_le_bytes());
+        for (i, &w) in self.padding.iter().enumerate() {
+            let off = 20 + i * 4;
+            out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+        let mut padding = [0u32; 7];
+        for (i, slot) in padding.iter_mut().enumerate() {
+            *slot = read_u32_le(bytes, 20 + i * 4);
+        }
+        Self {
+            magic1: read_u32_le(bytes, 0),
+            extended_size: read_u32_le(bytes, 4),
+            xfeatures: read_u64_le(bytes, 8),
+            xstate_size: read_u32_le(bytes, 16),
+            padding,
+        }
+    }
+}
+
+/// x86-64 512-byte FXSAVE area matching Linux `struct user_fpregs_struct` / `NT_PRFPREG`.
+///
+/// 16-byte aligned with explicit `_reserved` and `sw_reserved` fields so there
+/// are zero implicit padding bytes for deterministic snapshot hashing.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C, align(16))]
+pub struct FpState {
+    /// x87 FPU Control Word (`FCW` / `cwd`). Default user value: `0x037f`.
+    pub fcw: u16,
+    /// x87 FPU Status Word (`FSW` / `swd`).
+    pub fsw: u16,
+    /// Abridged x87 FPU Tag Word (`FTW` / `twd`).
+    pub ftw: u16,
+    /// x87 FPU Last Instruction Opcode (`FOP`).
+    pub fop: u16,
+    /// x87 FPU Instruction Pointer (`RIP`).
+    pub rip: u64,
+    /// x87 FPU Data Pointer (`RDP`).
+    pub rdp: u64,
+    /// SSE MXCSR control/status register. Default user value: `0x1f80`.
+    pub mxcsr: u32,
+    /// Supported MXCSR bit mask (`MXCSR_MASK`). Default user value: `0xffff`.
+    pub mxcsr_mask: u32,
+    /// 8 × 128-bit x87/MMX register slots (`st0..=st7`).
+    pub st_space: [[u64; 2]; 8],
+    /// 16 × 128-bit SSE XMM registers (`xmm0..=xmm15`).
+    pub xmm_space: [[u64; 2]; 16],
+    /// Hardware reserved area (`bytes 416..464`; must stay zero).
+    pub _reserved: [u32; 12],
+    /// Software reserved area (`bytes 464..512`, `_fpx_sw_bytes` in signal frames; zero here).
+    pub sw_reserved: [u32; 12],
+}
+
+impl FpState {
+    pub const FXSAVE_SIZE: usize = 512;
+    pub const DEFAULT_FCW: u16 = 0x037f;
+    pub const DEFAULT_MXCSR: u32 = 0x1f80;
+    pub const DEFAULT_MXCSR_MASK: u32 = 0xffff;
+    /// Intel SDM fallback `MXCSR_MASK` when hardware reports 0 (`0x0000_ffbf`).
+    pub const FALLBACK_MXCSR_MASK: u32 = 0xffbf;
+
+    /// Construct the architectural initial x86-64 user-mode FPU/SSE state
+    /// (`fcw = 0x037f`, `mxcsr = 0x1f80`, `mxcsr_mask = 0xffff`).
+    pub const fn default_user() -> Self {
+        Self {
+            fcw: Self::DEFAULT_FCW,
+            fsw: 0,
+            ftw: 0,
+            fop: 0,
+            rip: 0,
+            rdp: 0,
+            mxcsr: Self::DEFAULT_MXCSR,
+            mxcsr_mask: Self::DEFAULT_MXCSR_MASK,
+            st_space: [[0; 2]; 8],
+            xmm_space: [[0; 2]; 16],
+            _reserved: [0; 12],
+            sw_reserved: [0; 12],
+        }
+    }
+
+    /// Mask reserved upper bits in `mxcsr` and `mxcsr_mask` so `FXRSTOR` cannot `#GP`.
+    ///
+    /// Upper bits `16..=31` of MXCSR are architecturally reserved on x86-64 and
+    /// always stripped; if `mxcsr_mask` is 0, Intel SDM Vol. 1 §11.6.6 specifies
+    /// `0x0000_ffbf` as the effective mask.
+    pub fn sanitize_mxcsr(&mut self) {
+        let clamped_mask = self.mxcsr_mask & Self::DEFAULT_MXCSR_MASK;
+        let effective_mask = if clamped_mask == 0 {
+            Self::FALLBACK_MXCSR_MASK
+        } else {
+            clamped_mask
+        };
+        self.mxcsr &= effective_mask;
+        self.mxcsr_mask = clamped_mask;
+    }
+
+    pub fn to_le_bytes(&self) -> [u8; Self::FXSAVE_SIZE] {
+        let mut out = [0u8; Self::FXSAVE_SIZE];
+        out[0..2].copy_from_slice(&self.fcw.to_le_bytes());
+        out[2..4].copy_from_slice(&self.fsw.to_le_bytes());
+        out[4..6].copy_from_slice(&self.ftw.to_le_bytes());
+        out[6..8].copy_from_slice(&self.fop.to_le_bytes());
+        out[8..16].copy_from_slice(&self.rip.to_le_bytes());
+        out[16..24].copy_from_slice(&self.rdp.to_le_bytes());
+        out[24..28].copy_from_slice(&self.mxcsr.to_le_bytes());
+        out[28..32].copy_from_slice(&self.mxcsr_mask.to_le_bytes());
+        for (i, reg) in self.st_space.iter().enumerate() {
+            let off = 32 + i * 16;
+            out[off..off + 8].copy_from_slice(&reg[0].to_le_bytes());
+            out[off + 8..off + 16].copy_from_slice(&reg[1].to_le_bytes());
+        }
+        for (i, reg) in self.xmm_space.iter().enumerate() {
+            let off = 160 + i * 16;
+            out[off..off + 8].copy_from_slice(&reg[0].to_le_bytes());
+            out[off + 8..off + 16].copy_from_slice(&reg[1].to_le_bytes());
+        }
+        for (i, &w) in self._reserved.iter().enumerate() {
+            let off = 416 + i * 4;
+            out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        for (i, &w) in self.sw_reserved.iter().enumerate() {
+            let off = 464 + i * 4;
+            out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+        let mut st_space = [[0u64; 2]; 8];
+        for (i, reg) in st_space.iter_mut().enumerate() {
+            let off = 32 + i * 16;
+            reg[0] = read_u64_le(bytes, off);
+            reg[1] = read_u64_le(bytes, off + 8);
+        }
+        let mut xmm_space = [[0u64; 2]; 16];
+        for (i, reg) in xmm_space.iter_mut().enumerate() {
+            let off = 160 + i * 16;
+            reg[0] = read_u64_le(bytes, off);
+            reg[1] = read_u64_le(bytes, off + 8);
+        }
+        let mut _reserved = [0u32; 12];
+        for (i, slot) in _reserved.iter_mut().enumerate() {
+            *slot = read_u32_le(bytes, 416 + i * 4);
+        }
+        let mut sw_reserved = [0u32; 12];
+        for (i, slot) in sw_reserved.iter_mut().enumerate() {
+            *slot = read_u32_le(bytes, 464 + i * 4);
+        }
+        Self {
+            fcw: read_u16_le(bytes, 0),
+            fsw: read_u16_le(bytes, 2),
+            ftw: read_u16_le(bytes, 4),
+            fop: read_u16_le(bytes, 6),
+            rip: read_u64_le(bytes, 8),
+            rdp: read_u64_le(bytes, 16),
+            mxcsr: read_u32_le(bytes, 24),
+            mxcsr_mask: read_u32_le(bytes, 28),
+            st_space,
+            xmm_space,
+            _reserved,
+            sw_reserved,
+        }
+    }
+}
+
+/// Complete x86-64 guest CPU register state passed across `Platform::run`.
+///
+/// Includes an explicit 8-byte `_pad` field between the 216-byte [`UserRegs`]
+/// and 16-byte-aligned 512-byte [`FpState`] so the struct contains zero
+/// implicit padding bytes (total 736 bytes).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct Regs {
+    pub general: UserRegs,
+    /// Explicit alignment padding between 216-byte `general` and 16-byte-aligned `fp` (must stay 0).
+    pub _pad: u64,
+    pub fp: FpState,
+}
+
+impl Regs {
+    /// Construct a `Regs` container with `_pad` deterministically zeroed.
+    pub const fn new(general: UserRegs, fp: FpState) -> Self {
+        Self {
+            general,
+            _pad: 0,
+            fp,
+        }
+    }
+
+    /// Snapshot `rax` into `orig_rax` upon syscall entry for potential restart.
+    pub fn save_orig_rax(&mut self) {
+        self.general.orig_rax = self.general.rax;
+    }
+
+    /// Rewind `rip` by one `syscall` instruction (2 bytes) and restore `rax = orig_rax`.
+    pub fn prepare_syscall_restart(&mut self) {
+        self.general.rip = self.general.rip.wrapping_sub(SYSCALL_INSN_LEN);
+        self.general.rax = self.general.orig_rax;
+    }
+
+    /// Rewind `rip` by one `syscall` instruction (2 bytes) and set `rax = SYS_RESTART_SYSCALL` (219).
+    pub fn prepare_restart_syscall_block(&mut self) {
+        self.general.rip = self.general.rip.wrapping_sub(SYSCALL_INSN_LEN);
+        self.general.rax = syscall::SYS_RESTART_SYSCALL;
+    }
+}
+
+/// Zero-sized marker type implementing [`Arch`] for Linux x86-64 (`amd64`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct X86_64;
+
+impl Arch for X86_64 {
+    const KIND: ArchKind = ArchKind::X86_64;
+    const ELF_MACHINE: u16 = EM_X86_64;
+    const PAGE_SIZE: u64 = PAGE_SIZE;
+    const SYSCALL_INSN_LEN: u64 = SYSCALL_INSN_LEN;
+    const LAYOUT: AddressSpaceLayout = X86_64_LAYOUT;
+    const PLATFORM_NAME: &'static str = PLATFORM_NAME;
+    const SIGRETURN_TRAMPOLINE: &'static [u8] = SIGRETURN_TRAMPOLINE;
+    const RED_ZONE_SIZE: u64 = RED_ZONE_SIZE;
+
+    type Regs = Regs;
+    type FpState = FpState;
+
+    fn init_user_regs(entry: u64, sp: u64) -> Self::Regs {
+        let general = UserRegs {
+            rip: entry,
+            rsp: sp,
+            cs: USER_CS,
+            ss: USER_DS,
+            eflags: eflags::DEFAULT_USER_EFLAGS,
+            orig_rax: u64::MAX,
+            ..UserRegs::default()
+        };
+        Regs::new(general, FpState::default_user())
+    }
+
+    fn syscall_nr(regs: &Self::Regs) -> u64 {
+        regs.general.orig_rax
+    }
+
+    fn syscall_args(regs: &Self::Regs) -> [u64; 6] {
+        [
+            regs.general.rdi,
+            regs.general.rsi,
+            regs.general.rdx,
+            regs.general.r10,
+            regs.general.r8,
+            regs.general.r9,
+        ]
+    }
+
+    fn syscall_ret(regs: &Self::Regs) -> u64 {
+        regs.general.rax
+    }
+
+    fn set_syscall_ret(regs: &mut Self::Regs, value: u64) {
+        regs.general.rax = value;
+    }
+
+    fn ip(regs: &Self::Regs) -> u64 {
+        regs.general.rip
+    }
+
+    fn set_ip(regs: &mut Self::Regs, value: u64) {
+        regs.general.rip = value;
+    }
+
+    fn sp(regs: &Self::Regs) -> u64 {
+        regs.general.rsp
+    }
+
+    fn set_sp(regs: &mut Self::Regs, value: u64) {
+        regs.general.rsp = value;
+    }
+
+    fn tls(regs: &Self::Regs) -> u64 {
+        regs.general.fs_base
+    }
+
+    fn set_tls(regs: &mut Self::Regs, value: u64) {
+        regs.general.fs_base = value;
+        regs.general.fs = 0;
+    }
+
+    fn save_syscall_restart_state(regs: &mut Self::Regs) {
+        regs.save_orig_rax();
+    }
+
+    fn prepare_syscall_restart(regs: &mut Self::Regs) {
+        regs.prepare_syscall_restart();
+    }
+
+    fn prepare_restart_syscall_block(regs: &mut Self::Regs) {
+        regs.prepare_restart_syscall_block();
+    }
+
+    fn fp_state(regs: &Self::Regs) -> &Self::FpState {
+        &regs.fp
+    }
+
+    fn fp_state_mut(regs: &mut Self::Regs) -> &mut Self::FpState {
+        &mut regs.fp
+    }
+}
+
+/// Exact Linux x86-64 `struct sigcontext` (`uapi/asm/sigcontext.h`, 256 bytes, zero implicit padding).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct SigContext {
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rdx: u64,
+    pub rax: u64,
+    pub rcx: u64,
+    pub rsp: u64,
+    pub rip: u64,
+    pub eflags: u64,
+    pub cs: u16,
+    pub gs: u16,
+    pub fs: u16,
+    pub ss: u16,
+    pub err: u64,
+    pub trapno: u64,
+    pub oldmask: u64,
+    pub cr2: u64,
+    pub fpstate: u64,
+    pub reserved1: [u64; 8],
+}
+
+impl SigContext {
+    pub const SIZE: usize = 256;
+
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        let words = [
+            self.r8,
+            self.r9,
+            self.r10,
+            self.r11,
+            self.r12,
+            self.r13,
+            self.r14,
+            self.r15,
+            self.rdi,
+            self.rsi,
+            self.rbp,
+            self.rbx,
+            self.rdx,
+            self.rax,
+            self.rcx,
+            self.rsp,
+            self.rip,
+            self.eflags,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out[144..146].copy_from_slice(&self.cs.to_le_bytes());
+        out[146..148].copy_from_slice(&self.gs.to_le_bytes());
+        out[148..150].copy_from_slice(&self.fs.to_le_bytes());
+        out[150..152].copy_from_slice(&self.ss.to_le_bytes());
+        out[152..160].copy_from_slice(&self.err.to_le_bytes());
+        out[160..168].copy_from_slice(&self.trapno.to_le_bytes());
+        out[168..176].copy_from_slice(&self.oldmask.to_le_bytes());
+        out[176..184].copy_from_slice(&self.cr2.to_le_bytes());
+        out[184..192].copy_from_slice(&self.fpstate.to_le_bytes());
+        for (i, &w) in self.reserved1.iter().enumerate() {
+            let off = 192 + i * 8;
+            out[off..off + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+        let mut reserved1 = [0u64; 8];
+        for (i, slot) in reserved1.iter_mut().enumerate() {
+            *slot = read_u64_le(bytes, 192 + i * 8);
+        }
+        Self {
+            r8: read_u64_le(bytes, 0),
+            r9: read_u64_le(bytes, 8),
+            r10: read_u64_le(bytes, 16),
+            r11: read_u64_le(bytes, 24),
+            r12: read_u64_le(bytes, 32),
+            r13: read_u64_le(bytes, 40),
+            r14: read_u64_le(bytes, 48),
+            r15: read_u64_le(bytes, 56),
+            rdi: read_u64_le(bytes, 64),
+            rsi: read_u64_le(bytes, 72),
+            rbp: read_u64_le(bytes, 80),
+            rbx: read_u64_le(bytes, 88),
+            rdx: read_u64_le(bytes, 96),
+            rax: read_u64_le(bytes, 104),
+            rcx: read_u64_le(bytes, 112),
+            rsp: read_u64_le(bytes, 120),
+            rip: read_u64_le(bytes, 128),
+            eflags: read_u64_le(bytes, 136),
+            cs: read_u16_le(bytes, 144),
+            gs: read_u16_le(bytes, 146),
+            fs: read_u16_le(bytes, 148),
+            ss: read_u16_le(bytes, 150),
+            err: read_u64_le(bytes, 152),
+            trapno: read_u64_le(bytes, 160),
+            oldmask: read_u64_le(bytes, 168),
+            cr2: read_u64_le(bytes, 176),
+            fpstate: read_u64_le(bytes, 184),
+            reserved1,
+        }
+    }
+}
+
+/// Exact Linux kernel x86-64 `struct ucontext` (`uapi/asm-generic/ucontext.h`, 304 bytes).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct UContext {
+    pub uc_flags: u64,
+    pub uc_link: u64,
+    pub uc_stack: SignalStack,
+    pub uc_mcontext: SigContext,
+    pub uc_sigmask: SigSet,
+}
+
+impl UContext {
+    pub const SIZE: usize = 304;
+
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.uc_flags.to_le_bytes());
+        out[8..16].copy_from_slice(&self.uc_link.to_le_bytes());
+        out[16..24].copy_from_slice(&self.uc_stack.sp.to_le_bytes());
+        out[24..28].copy_from_slice(&self.uc_stack.flags.to_le_bytes());
+        out[28..32].copy_from_slice(&self.uc_stack._pad.to_le_bytes());
+        out[32..40].copy_from_slice(&self.uc_stack.size.to_le_bytes());
+        out[40..296].copy_from_slice(&self.uc_mcontext.to_le_bytes());
+        out[296..304].copy_from_slice(&self.uc_sigmask.0.to_le_bytes());
+        out
+    }
+
+    pub fn from_le_bytes(bytes: &[u8]) -> Self {
+        Self {
+            uc_flags: read_u64_le(bytes, 0),
+            uc_link: read_u64_le(bytes, 8),
+            uc_stack: SignalStack {
+                sp: read_u64_le(bytes, 16),
+                flags: read_u32_le(bytes, 24),
+                _pad: read_u32_le(bytes, 28),
+                size: read_u64_le(bytes, 32),
+            },
+            uc_mcontext: SigContext::from_le_bytes(&bytes[40..296]),
+            uc_sigmask: SigSet(read_u64_le(bytes, 296)),
+        }
+    }
+}
+
+/// Fixed header size of Linux x86-64 `struct rt_sigframe`:
+/// `pretcode` (8) + `ucontext` (304) + `siginfo` (128) = 440 bytes.
+pub const RT_SIGFRAME_HEADER_SIZE: usize = 8 + UContext::SIZE + SigInfo::SIZE;
+
+/// Total size of the FXSAVE signal FP frame including trailing `FP_XSTATE_MAGIC2` (516 bytes).
+pub const FPSTATE_TOTAL_SIZE: usize = FpState::FXSAVE_SIZE + FP_XSTATE_MAGIC2_SIZE;
+
+/// Built Linux x86-64 `rt_sigframe` ready to write into guest stack memory at `frame_sp`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuiltSignalFrame {
+    /// Handler entry `%rsp` (`(frame_sp + 8) % 16 == 0`); points to `pretcode`.
+    pub frame_sp: u64,
+    /// Guest address of `ucontext_t` (`frame_sp + 8`, 16-byte aligned; passed in `%rdx`).
+    pub ucontext_addr: u64,
+    /// Guest address of `siginfo_t` (`frame_sp + 8 + 304`; passed in `%rsi`).
+    pub siginfo_addr: u64,
+    /// Guest address of 64-byte-aligned `_fpstate` (stored in `uc_mcontext.fpstate`).
+    pub fpstate_addr: u64,
+    /// Contiguous frame bytes covering `[frame_sp, fpstate_addr + 516)`.
+    pub bytes: Vec<u8>,
+    /// Register state prepared for entering the signal handler.
+    pub handler_regs: Regs,
+}
+
+/// Build a Linux x86-64 `rt_sigframe` and compute handler-entry registers.
+///
+/// Layout on the guest stack from lowest address (`frame_sp`) upward:
+/// - `[frame_sp .. frame_sp + 8)`: `pretcode` return address (`action.restorer` if `SA_RESTORER`,
+///   else `X86_64_LAYOUT.sigreturn_trampoline_addr`)
+/// - `[frame_sp + 8 .. frame_sp + 312)`: `ucontext_t` (`UContext`, 304 bytes)
+/// - `[frame_sp + 312 .. frame_sp + 440)`: `siginfo_t` (`SigInfo`, 128 bytes)
+/// - `[fpstate_addr .. fpstate_addr + 516)`: 64-byte-aligned `_fpstate` with `_fpx_sw_bytes`
+///   (`FP_XSTATE_MAGIC1`) and trailing `FP_XSTATE_MAGIC2`
+///
+/// Respects the 128-byte System V AMD64 red zone on the normal stack (skipping
+/// the red zone when starting at the top of an enabled `altstack`), enforces
+/// `(handler_rsp + 8) % 16 == 0`, clears `DF`/`TF`/`RF` in `eflags`, and resets
+/// handler FPU state to [`FpState::default_user`].
+pub fn build_rt_sigframe(
+    regs: &Regs,
+    action: &KernelSigAction,
+    info: &SigInfo,
+    sigmask: SigSet,
+    altstack: SignalStack,
+) -> Result<BuiltSignalFrame, SignalFrameError> {
+    if !is_canonical_user_addr(action.handler) {
+        return Err(SignalFrameError::InvalidAddress);
+    }
+
+    let pretcode = if (action.flags & SA_RESTORER) != 0 {
+        action.restorer
+    } else {
+        X86_64_LAYOUT.sigreturn_trampoline_addr
+    };
+    if !is_canonical_user_addr(pretcode) {
+        return Err(SignalFrameError::InvalidAddress);
+    }
+
+    let alt_enabled = (altstack.flags & SS_DISABLE) == 0 && altstack.size > 0;
+    let alt_end = if alt_enabled {
+        altstack
+            .sp
+            .checked_add(altstack.size)
+            .ok_or(SignalFrameError::StackOverflow)?
+    } else {
+        0
+    };
+    let on_altstack = alt_enabled && regs.general.rsp >= altstack.sp && regs.general.rsp < alt_end;
+    let switch_to_altstack = (action.flags & SA_ONSTACK) != 0 && alt_enabled && !on_altstack;
+    let starting_at_alt_top = switch_to_altstack || (alt_enabled && regs.general.rsp == alt_end);
+
+    let base_sp = if switch_to_altstack {
+        alt_end
+    } else if starting_at_alt_top {
+        regs.general.rsp
+    } else {
+        regs.general
+            .rsp
+            .checked_sub(RED_ZONE_SIZE)
+            .ok_or(SignalFrameError::StackOverflow)?
+    };
+
+    // Place 64-byte-aligned _fpstate + trailing FP_XSTATE_MAGIC2 below base_sp.
+    let fpstate_raw = base_sp
+        .checked_sub(FPSTATE_TOTAL_SIZE as u64)
+        .ok_or(SignalFrameError::StackOverflow)?;
+    let fpstate_addr = fpstate_raw & !(FP_STATE_ALIGN - 1);
+    let fpstate_end = fpstate_addr
+        .checked_add(FPSTATE_TOTAL_SIZE as u64)
+        .ok_or(SignalFrameError::StackOverflow)?;
+
+    // Place pretcode + ucontext + siginfo below fpstate with (frame_sp + 8) % 16 == 0.
+    let frame_raw = fpstate_addr
+        .checked_sub(RT_SIGFRAME_HEADER_SIZE as u64)
+        .ok_or(SignalFrameError::StackOverflow)?;
+    let frame_sp = (frame_raw & !15u64)
+        .checked_sub(8)
+        .ok_or(SignalFrameError::StackOverflow)?;
+
+    if (switch_to_altstack || on_altstack) && frame_sp < altstack.sp {
+        return Err(SignalFrameError::StackOverflow);
+    }
+
+    let total_len_u64 = fpstate_end
+        .checked_sub(frame_sp)
+        .ok_or(SignalFrameError::StackOverflow)?;
+    if !X86_64_LAYOUT.is_user_mappable(frame_sp, total_len_u64) {
+        return Err(SignalFrameError::StackOverflow);
+    }
+
+    let ucontext_addr = frame_sp + 8;
+    let siginfo_addr = ucontext_addr + UContext::SIZE as u64;
+
+    let cr2 = if info.signo == SIGSEGV || info.signo == SIGBUS {
+        info.addr()
+    } else {
+        0
+    };
+
+    let sigcontext = SigContext {
+        r8: regs.general.r8,
+        r9: regs.general.r9,
+        r10: regs.general.r10,
+        r11: regs.general.r11,
+        r12: regs.general.r12,
+        r13: regs.general.r13,
+        r14: regs.general.r14,
+        r15: regs.general.r15,
+        rdi: regs.general.rdi,
+        rsi: regs.general.rsi,
+        rbp: regs.general.rbp,
+        rbx: regs.general.rbx,
+        rdx: regs.general.rdx,
+        rax: regs.general.rax,
+        rcx: regs.general.rcx,
+        rsp: regs.general.rsp,
+        rip: regs.general.rip,
+        eflags: regs.general.eflags,
+        cs: regs.general.cs as u16,
+        gs: 0,
+        fs: 0,
+        ss: regs.general.ss as u16,
+        err: 0,
+        trapno: 0,
+        oldmask: sigmask.0,
+        cr2,
+        fpstate: fpstate_addr,
+        reserved1: [0; 8],
+    };
+
+    let ucontext = UContext {
+        uc_flags: UC_FP_XSTATE | UC_SIGCONTEXT_SS,
+        uc_link: 0,
+        uc_stack: altstack,
+        uc_mcontext: sigcontext,
+        uc_sigmask: sigmask,
+    };
+
+    let total_len = usize::try_from(total_len_u64).map_err(|_| SignalFrameError::StackOverflow)?;
+    let mut bytes = vec![0u8; total_len];
+
+    // Write pretcode, ucontext, siginfo.
+    bytes[0..8].copy_from_slice(&pretcode.to_le_bytes());
+    bytes[8..8 + UContext::SIZE].copy_from_slice(&ucontext.to_le_bytes());
+    let siginfo_off = 8 + UContext::SIZE;
+    bytes[siginfo_off..siginfo_off + 4].copy_from_slice(&info.signo.to_le_bytes());
+    bytes[siginfo_off + 4..siginfo_off + 8].copy_from_slice(&info.errno.to_le_bytes());
+    bytes[siginfo_off + 8..siginfo_off + 12].copy_from_slice(&info.code.to_le_bytes());
+    bytes[siginfo_off + 12..siginfo_off + 16].copy_from_slice(&info._pad.to_le_bytes());
+    bytes[siginfo_off + 16..siginfo_off + SigInfo::SIZE].copy_from_slice(&info.fields);
+
+    // Write _fpstate (FXSAVE bytes 0..464, _fpx_sw_bytes 464..512, FP_XSTATE_MAGIC2 512..516).
+    let fp_off = (fpstate_addr - frame_sp) as usize;
+    let fp_raw = regs.fp.to_le_bytes();
+    bytes[fp_off..fp_off + FP_SW_FRAME_OFFSET].copy_from_slice(&fp_raw[..FP_SW_FRAME_OFFSET]);
+    let sw_bytes = FpxSwBytes {
+        magic1: FP_XSTATE_MAGIC1,
+        extended_size: FPSTATE_TOTAL_SIZE as u32,
+        xfeatures: XFEATURE_MASK_FPSSE,
+        xstate_size: FpState::FXSAVE_SIZE as u32,
+        padding: [0; 7],
+    };
+    bytes[fp_off + FP_SW_FRAME_OFFSET..fp_off + FpState::FXSAVE_SIZE]
+        .copy_from_slice(&sw_bytes.to_le_bytes());
+    bytes[fp_off + FpState::FXSAVE_SIZE..fp_off + FPSTATE_TOTAL_SIZE]
+        .copy_from_slice(&FP_XSTATE_MAGIC2.to_le_bytes());
+
+    // Prepare handler entry registers (preserving TLS fs_base/gs_base).
+    let mut handler_regs = *regs;
+    handler_regs.general.rdi = info.signo as u64;
+    handler_regs.general.rsi = siginfo_addr;
+    handler_regs.general.rdx = ucontext_addr;
+    handler_regs.general.rax = 0;
+    handler_regs.general.rip = action.handler;
+    handler_regs.general.rsp = frame_sp;
+    handler_regs.general.orig_rax = u64::MAX;
+    handler_regs.general.cs = USER_CS;
+    handler_regs.general.ss = USER_DS;
+    handler_regs.general.ds = USER_DS;
+    handler_regs.general.es = USER_DS;
+    handler_regs.general.eflags =
+        eflags::sanitize_for_sigreturn(regs.general.eflags, regs.general.eflags)
+            & !(eflags::DF | eflags::TF | eflags::RF);
+    handler_regs.fp = FpState::default_user();
+
+    Ok(BuiltSignalFrame {
+        frame_sp,
+        ucontext_addr,
+        siginfo_addr,
+        fpstate_addr,
+        bytes,
+        handler_regs,
+    })
+}
+
+/// Parse a Linux x86-64 `rt_sigframe` starting at `ucontext_addr` (`%rsp` at
+/// `SYS_RT_SIGRETURN` entry, immediately after the handler's `ret` popped `pretcode`).
+///
+/// `frame_bytes` must contain the guest stack bytes beginning at `ucontext_addr`
+/// through at least the end of the referenced `_fpstate` (when `uc_mcontext.fpstate != 0`).
+/// If a guest relocated `uc_mcontext.fpstate` outside the contiguous frame slice,
+/// read the `ucontext` and `_fpstate` regions separately and call [`parse_rt_sigframe_split`].
+pub fn parse_rt_sigframe(
+    current_regs: &Regs,
+    ucontext_addr: u64,
+    frame_bytes: &[u8],
+) -> Result<RestoredSignalState<Regs>, SignalFrameError> {
+    if frame_bytes.len() < UContext::SIZE {
+        return Err(SignalFrameError::BufferTooSmall);
+    }
+
+    let uc = UContext::from_le_bytes(&frame_bytes[..UContext::SIZE]);
+    let fpstate_ptr = uc.uc_mcontext.fpstate;
+
+    let fp_slice = if fpstate_ptr == 0 {
+        None
+    } else {
+        if !is_canonical_user_addr(fpstate_ptr) {
+            return Err(SignalFrameError::InvalidAddress);
+        }
+        if !fpstate_ptr.is_multiple_of(16) {
+            return Err(SignalFrameError::MisalignedAddress);
+        }
+        let fp_off_u64 = fpstate_ptr
+            .checked_sub(ucontext_addr)
+            .ok_or(SignalFrameError::InvalidFpState)?;
+        let fp_off = usize::try_from(fp_off_u64).map_err(|_| SignalFrameError::InvalidFpState)?;
+        if fp_off
+            .checked_add(FpState::FXSAVE_SIZE)
+            .is_none_or(|end| end > frame_bytes.len())
+        {
+            return Err(SignalFrameError::InvalidFpState);
+        }
+        Some(&frame_bytes[fp_off..])
+    };
+
+    parse_rt_sigframe_split(current_regs, &frame_bytes[..UContext::SIZE], fp_slice)
+}
+
+/// Parse a Linux x86-64 `rt_sigframe` from separate `ucontext` and optional `_fpstate` slices.
+///
+/// Strictly validates canonical user addresses for `rip`/`rsp`, sanitizes
+/// `eflags` via [`eflags::FIX_EFLAGS`] (preserving `IF` and never allowing
+/// `IOPL`, `VM`, `VIF`, `VIP`, `NT`, or reserved bits), enforces CPL=3
+/// (`cs = USER_CS`, `ss = USER_DS`), sets `orig_rax = u64::MAX`, validates
+/// `_fpx_sw_bytes` and trailing `FP_XSTATE_MAGIC2` when present, sanitizes
+/// `mxcsr`, and strips uncatchable signals (`SIGKILL`/`SIGSTOP`) from `sigmask`.
+pub fn parse_rt_sigframe_split(
+    current_regs: &Regs,
+    ucontext_bytes: &[u8],
+    fpstate_bytes: Option<&[u8]>,
+) -> Result<RestoredSignalState<Regs>, SignalFrameError> {
+    if ucontext_bytes.len() < UContext::SIZE {
+        return Err(SignalFrameError::BufferTooSmall);
+    }
+
+    let uc = UContext::from_le_bytes(&ucontext_bytes[..UContext::SIZE]);
+    let mc = &uc.uc_mcontext;
+
+    if !is_canonical_user_addr(mc.rip) || !is_canonical_user_addr(mc.rsp) {
+        return Err(SignalFrameError::InvalidAddress);
+    }
+
+    // Preserve TLS bases and segment registers not stored in sigcontext.
+    let mut restored = *current_regs;
+    restored._pad = 0;
+    restored.general.r8 = mc.r8;
+    restored.general.r9 = mc.r9;
+    restored.general.r10 = mc.r10;
+    restored.general.r11 = mc.r11;
+    restored.general.r12 = mc.r12;
+    restored.general.r13 = mc.r13;
+    restored.general.r14 = mc.r14;
+    restored.general.r15 = mc.r15;
+    restored.general.rdi = mc.rdi;
+    restored.general.rsi = mc.rsi;
+    restored.general.rbp = mc.rbp;
+    restored.general.rbx = mc.rbx;
+    restored.general.rdx = mc.rdx;
+    restored.general.rax = mc.rax;
+    restored.general.rcx = mc.rcx;
+    restored.general.rsp = mc.rsp;
+    restored.general.rip = mc.rip;
+    restored.general.eflags =
+        eflags::sanitize_for_sigreturn(current_regs.general.eflags, mc.eflags);
+    // Strictly enforce CPL=3 standard 64-bit user selectors.
+    restored.general.cs = USER_CS;
+    restored.general.ss = USER_DS;
+    restored.general.orig_rax = u64::MAX;
+
+    restored.fp = match fpstate_bytes {
+        None => FpState::default_user(),
+        Some(fp_bytes) => parse_and_sanitize_fpstate(fp_bytes)?,
+    };
+
+    Ok(RestoredSignalState {
+        regs: restored,
+        sigmask: uc.uc_sigmask.without_uncatchable(),
+        altstack: uc.uc_stack,
+    })
+}
+
+fn parse_and_sanitize_fpstate(fp_bytes: &[u8]) -> Result<FpState, SignalFrameError> {
+    if fp_bytes.len() < FpState::FXSAVE_SIZE {
+        return Err(SignalFrameError::InvalidFpState);
+    }
+
+    let sw = FpxSwBytes::from_le_bytes(&fp_bytes[FP_SW_FRAME_OFFSET..FpState::FXSAVE_SIZE]);
+    if sw.magic1 == FP_XSTATE_MAGIC1 {
+        let xstate_size = sw.xstate_size as usize;
+        let extended_size = sw.extended_size as usize;
+        if xstate_size < FpState::FXSAVE_SIZE {
+            return Err(SignalFrameError::InvalidFpState);
+        }
+        let min_ext = xstate_size
+            .checked_add(FP_XSTATE_MAGIC2_SIZE)
+            .ok_or(SignalFrameError::InvalidFpState)?;
+        if extended_size < min_ext || extended_size > fp_bytes.len() {
+            return Err(SignalFrameError::InvalidFpState);
+        }
+        let magic2_off = extended_size - FP_XSTATE_MAGIC2_SIZE;
+        let magic2 = read_u32_le(fp_bytes, magic2_off);
+        if magic2 != FP_XSTATE_MAGIC2 {
+            return Err(SignalFrameError::InvalidFpState);
+        }
+    } else if sw.magic1 != 0 {
+        return Err(SignalFrameError::InvalidFpState);
+    }
+
+    let mut fp = FpState::from_le_bytes(&fp_bytes[..FpState::FXSAVE_SIZE]);
+    // Keep hardware- and software-reserved areas zero for deterministic snapshot bytes.
+    fp._reserved = [0; 12];
+    fp.sw_reserved = [0; 12];
+    fp.sanitize_mxcsr();
+    Ok(fp)
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
+/// Linux x86-64 (`arch/x86/include/uapi/asm/unistd_64.h`) syscall numbers.
+///
+/// Covers all core syscalls shared with [`crate::arm64::syscall`] plus the
+/// legacy x86-64 syscalls (`open`, `stat`, `lstat`, `poll`, `access`, `pipe`,
+/// `select`, `dup2`, `pause`, `alarm`, `fork`, `vfork`, `rename`, `mkdir`,
+/// `rmdir`, `creat`, `link`, `unlink`, `symlink`, `readlink`, `chmod`, `chown`,
+/// `lchown`, `time`, `utime`, `utimes`, `arch_prctl`, `epoll_create`,
+/// `epoll_wait`, `getdents`, etc.) omitted on arm64.
+pub mod syscall {
+    pub const SYS_READ: u64 = 0;
+    pub const SYS_WRITE: u64 = 1;
+    pub const SYS_OPEN: u64 = 2;
+    pub const SYS_CLOSE: u64 = 3;
+    pub const SYS_STAT: u64 = 4;
+    pub const SYS_FSTAT: u64 = 5;
+    pub const SYS_LSTAT: u64 = 6;
+    pub const SYS_POLL: u64 = 7;
+    pub const SYS_LSEEK: u64 = 8;
+    pub const SYS_MMAP: u64 = 9;
+    pub const SYS_MPROTECT: u64 = 10;
+    pub const SYS_MUNMAP: u64 = 11;
+    pub const SYS_BRK: u64 = 12;
+    pub const SYS_RT_SIGACTION: u64 = 13;
+    pub const SYS_RT_SIGPROCMASK: u64 = 14;
+    pub const SYS_RT_SIGRETURN: u64 = 15;
+    pub const SYS_IOCTL: u64 = 16;
+    pub const SYS_PREAD64: u64 = 17;
+    pub const SYS_PWRITE64: u64 = 18;
+    pub const SYS_READV: u64 = 19;
+    pub const SYS_WRITEV: u64 = 20;
+    pub const SYS_ACCESS: u64 = 21;
+    pub const SYS_PIPE: u64 = 22;
+    pub const SYS_SELECT: u64 = 23;
+    pub const SYS_SCHED_YIELD: u64 = 24;
+    pub const SYS_MREMAP: u64 = 25;
+    pub const SYS_MSYNC: u64 = 26;
+    pub const SYS_MINCORE: u64 = 27;
+    pub const SYS_MADVISE: u64 = 28;
+    pub const SYS_DUP: u64 = 32;
+    pub const SYS_DUP2: u64 = 33;
+    pub const SYS_PAUSE: u64 = 34;
+    pub const SYS_NANOSLEEP: u64 = 35;
+    pub const SYS_ALARM: u64 = 37;
+    pub const SYS_GETPID: u64 = 39;
+    pub const SYS_SENDFILE: u64 = 40;
+    pub const SYS_SOCKET: u64 = 41;
+    pub const SYS_CONNECT: u64 = 42;
+    pub const SYS_ACCEPT: u64 = 43;
+    pub const SYS_SENDTO: u64 = 44;
+    pub const SYS_RECVFROM: u64 = 45;
+    pub const SYS_SENDMSG: u64 = 46;
+    pub const SYS_RECVMSG: u64 = 47;
+    pub const SYS_SHUTDOWN: u64 = 48;
+    pub const SYS_BIND: u64 = 49;
+    pub const SYS_LISTEN: u64 = 50;
+    pub const SYS_GETSOCKNAME: u64 = 51;
+    pub const SYS_GETPEERNAME: u64 = 52;
+    pub const SYS_SOCKETPAIR: u64 = 53;
+    pub const SYS_SETSOCKOPT: u64 = 54;
+    pub const SYS_GETSOCKOPT: u64 = 55;
+    pub const SYS_CLONE: u64 = 56;
+    pub const SYS_FORK: u64 = 57;
+    pub const SYS_VFORK: u64 = 58;
+    pub const SYS_EXECVE: u64 = 59;
+    pub const SYS_EXIT: u64 = 60;
+    pub const SYS_WAIT4: u64 = 61;
+    pub const SYS_KILL: u64 = 62;
+    pub const SYS_UNAME: u64 = 63;
+    pub const SYS_FCNTL: u64 = 72;
+    pub const SYS_FLOCK: u64 = 73;
+    pub const SYS_FSYNC: u64 = 74;
+    pub const SYS_FDATASYNC: u64 = 75;
+    pub const SYS_TRUNCATE: u64 = 76;
+    pub const SYS_FTRUNCATE: u64 = 77;
+    pub const SYS_GETDENTS: u64 = 78;
+    pub const SYS_GETCWD: u64 = 79;
+    pub const SYS_CHDIR: u64 = 80;
+    pub const SYS_FCHDIR: u64 = 81;
+    pub const SYS_RENAME: u64 = 82;
+    pub const SYS_MKDIR: u64 = 83;
+    pub const SYS_RMDIR: u64 = 84;
+    pub const SYS_CREAT: u64 = 85;
+    pub const SYS_LINK: u64 = 86;
+    pub const SYS_UNLINK: u64 = 87;
+    pub const SYS_SYMLINK: u64 = 88;
+    pub const SYS_READLINK: u64 = 89;
+    pub const SYS_CHMOD: u64 = 90;
+    pub const SYS_FCHMOD: u64 = 91;
+    pub const SYS_CHOWN: u64 = 92;
+    pub const SYS_FCHOWN: u64 = 93;
+    pub const SYS_LCHOWN: u64 = 94;
+    pub const SYS_UMASK: u64 = 95;
+    pub const SYS_GETTIMEOFDAY: u64 = 96;
+    pub const SYS_GETRLIMIT: u64 = 97;
+    pub const SYS_GETRUSAGE: u64 = 98;
+    pub const SYS_SYSINFO: u64 = 99;
+    pub const SYS_GETUID: u64 = 102;
+    pub const SYS_GETGID: u64 = 104;
+    pub const SYS_SETUID: u64 = 105;
+    pub const SYS_SETGID: u64 = 106;
+    pub const SYS_GETEUID: u64 = 107;
+    pub const SYS_GETEGID: u64 = 108;
+    pub const SYS_SETPGID: u64 = 109;
+    pub const SYS_GETPPID: u64 = 110;
+    pub const SYS_GETPGRP: u64 = 111;
+    pub const SYS_SETSID: u64 = 112;
+    pub const SYS_GETPGID: u64 = 121;
+    pub const SYS_GETSID: u64 = 124;
+    pub const SYS_RT_SIGPENDING: u64 = 127;
+    pub const SYS_RT_SIGTIMEDWAIT: u64 = 128;
+    pub const SYS_RT_SIGQUEUEINFO: u64 = 129;
+    pub const SYS_RT_SIGSUSPEND: u64 = 130;
+    pub const SYS_SIGALTSTACK: u64 = 131;
+    pub const SYS_UTIME: u64 = 132;
+    pub const SYS_MKNOD: u64 = 133;
+    pub const SYS_STATFS: u64 = 137;
+    pub const SYS_FSTATFS: u64 = 138;
+    pub const SYS_PRCTL: u64 = 157;
+    pub const SYS_ARCH_PRCTL: u64 = 158;
+    pub const SYS_SETRLIMIT: u64 = 160;
+    pub const SYS_GETTID: u64 = 186;
+    pub const SYS_TKILL: u64 = 200;
+    pub const SYS_TIME: u64 = 201;
+    pub const SYS_FUTEX: u64 = 202;
+    pub const SYS_SCHED_SETAFFINITY: u64 = 203;
+    pub const SYS_SCHED_GETAFFINITY: u64 = 204;
+    pub const SYS_EPOLL_CREATE: u64 = 213;
+    pub const SYS_GETDENTS64: u64 = 217;
+    pub const SYS_SET_TID_ADDRESS: u64 = 218;
+    pub const SYS_RESTART_SYSCALL: u64 = 219;
+    pub const SYS_CLOCK_SETTIME: u64 = 227;
+    pub const SYS_CLOCK_GETTIME: u64 = 228;
+    pub const SYS_CLOCK_GETRES: u64 = 229;
+    pub const SYS_CLOCK_NANOSLEEP: u64 = 230;
+    pub const SYS_EXIT_GROUP: u64 = 231;
+    pub const SYS_EPOLL_WAIT: u64 = 232;
+    pub const SYS_EPOLL_CTL: u64 = 233;
+    pub const SYS_TGKILL: u64 = 234;
+    pub const SYS_UTIMES: u64 = 235;
+    pub const SYS_WAITID: u64 = 247;
+    pub const SYS_OPENAT: u64 = 257;
+    pub const SYS_MKDIRAT: u64 = 258;
+    pub const SYS_MKNODAT: u64 = 259;
+    pub const SYS_FCHOWNAT: u64 = 260;
+    pub const SYS_NEWFSTATAT: u64 = 262;
+    pub const SYS_UNLINKAT: u64 = 263;
+    pub const SYS_RENAMEAT: u64 = 264;
+    pub const SYS_LINKAT: u64 = 265;
+    pub const SYS_SYMLINKAT: u64 = 266;
+    pub const SYS_READLINKAT: u64 = 267;
+    pub const SYS_FCHMODAT: u64 = 268;
+    pub const SYS_FACCESSAT: u64 = 269;
+    pub const SYS_PSELECT6: u64 = 270;
+    pub const SYS_PPOLL: u64 = 271;
+    pub const SYS_SET_ROBUST_LIST: u64 = 273;
+    pub const SYS_GET_ROBUST_LIST: u64 = 274;
+    pub const SYS_UTIMENSAT: u64 = 280;
+    pub const SYS_EPOLL_PWAIT: u64 = 281;
+    pub const SYS_EVENTFD: u64 = 284;
+    pub const SYS_ACCEPT4: u64 = 288;
+    pub const SYS_EVENTFD2: u64 = 290;
+    pub const SYS_EPOLL_CREATE1: u64 = 291;
+    pub const SYS_DUP3: u64 = 292;
+    pub const SYS_PIPE2: u64 = 293;
+    pub const SYS_PREADV: u64 = 295;
+    pub const SYS_PWRITEV: u64 = 296;
+    pub const SYS_PRLIMIT64: u64 = 302;
+    pub const SYS_RENAMEAT2: u64 = 316;
+    pub const SYS_GETRANDOM: u64 = 318;
+    pub const SYS_MEMFD_CREATE: u64 = 319;
+    pub const SYS_STATX: u64 = 332;
+    pub const SYS_RSEQ: u64 = 334;
+    pub const SYS_CLONE3: u64 = 435;
+    pub const SYS_CLOSE_RANGE: u64 = 436;
+    pub const SYS_OPENAT2: u64 = 437;
+    pub const SYS_FACCESSAT2: u64 = 439;
+    pub const SYS_EPOLL_PWAIT2: u64 = 441;
+}

@@ -15,6 +15,16 @@ pub const PAGE_SIZE: u64 = 4096;
 /// Width in bytes of an AArch64 `svc #0` instruction.
 pub const SYSCALL_INSN_LEN: u64 = 4;
 
+/// `AT_PLATFORM` string on Linux arm64.
+pub const PLATFORM_NAME: &str = "aarch64";
+
+/// AArch64 has no ABI red zone below `sp`.
+pub const RED_ZONE_SIZE: u64 = 0;
+
+/// Machine code bytes mapped at `ARM64_LAYOUT.sigreturn_trampoline_addr`:
+/// `mov x8, #139` (`0xd2801168`); `svc #0` (`0xd4000001`).
+pub const SIGRETURN_TRAMPOLINE: &[u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+
 /// AArch64 `PSTATE` / `SPSR_EL1` mode and interrupt mask bits.
 pub mod pstate {
     pub const MODE_EL0T: u64 = 0x0000_0000;
@@ -138,9 +148,20 @@ impl Arch for Arm64 {
     const PAGE_SIZE: u64 = PAGE_SIZE;
     const SYSCALL_INSN_LEN: u64 = SYSCALL_INSN_LEN;
     const LAYOUT: AddressSpaceLayout = ARM64_LAYOUT;
+    const PLATFORM_NAME: &'static str = PLATFORM_NAME;
+    const SIGRETURN_TRAMPOLINE: &'static [u8] = SIGRETURN_TRAMPOLINE;
+    const RED_ZONE_SIZE: u64 = RED_ZONE_SIZE;
 
     type Regs = Regs;
     type FpState = FpState;
+
+    fn init_user_regs(entry: u64, sp: u64) -> Self::Regs {
+        let mut regs = Regs::default();
+        regs.general.pt.pc = entry;
+        regs.general.pt.sp = sp;
+        regs.general.pt.pstate = pstate::MODE_EL0T;
+        regs
+    }
 
     fn syscall_nr(regs: &Self::Regs) -> u64 {
         regs.general.pt.x[8]
@@ -187,6 +208,26 @@ impl Arch for Arm64 {
 
     fn set_tls(regs: &mut Self::Regs, value: u64) {
         regs.general.tpidr_el0 = value;
+    }
+
+    fn save_syscall_restart_state(regs: &mut Self::Regs) {
+        regs.save_orig_x0();
+    }
+
+    fn prepare_syscall_restart(regs: &mut Self::Regs) {
+        regs.prepare_syscall_restart();
+    }
+
+    fn prepare_restart_syscall_block(regs: &mut Self::Regs) {
+        regs.prepare_restart_syscall_block();
+    }
+
+    fn fp_state(regs: &Self::Regs) -> &Self::FpState {
+        &regs.fp
+    }
+
+    fn fp_state_mut(regs: &mut Self::Regs) -> &mut Self::FpState {
+        &mut regs.fp
     }
 }
 
