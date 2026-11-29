@@ -715,6 +715,8 @@ fn run() {
     }
     drop(veth);
     println!("uplink stats: {:?}", world.stats());
+    println!("switch stats: {:?}", world.switch.stats());
+    println!("pump stats: {:?}", sandbox.pump.stats());
     println!("runsc: {}", runsc.as_deref().unwrap_or("not found"));
 
     let heads = [
