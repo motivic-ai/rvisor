@@ -34,12 +34,12 @@ use crate::tenancy::{
 use crate::worker_rpc::send_terminate_request;
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
-const DEFAULT_CPU_MILLIS: u32 = 1000;
-const DEFAULT_MEMORY_MIB: u32 = 512;
+pub(crate) const DEFAULT_CPU_MILLIS: u32 = 1000;
+pub(crate) const DEFAULT_MEMORY_MIB: u32 = 512;
 const DEFAULT_MAX_PIDS: u32 = 256;
 const DEFAULT_MAX_OPEN_FDS: u32 = 1024;
 const DEFAULT_EGRESS_KBPS: u32 = 0;
-const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
+pub(crate) const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 const TERMINATE_PLACE_SLICE_MS: u64 = 500;
@@ -346,6 +346,7 @@ fn is_authorized(req: &HttpRequest, expected_key: &str) -> bool {
 }
 
 struct ParsedCreate {
+    kind: JobKind,
     request_id: Option<RequestId>,
     tenant_id: u64,
     explicit_tenant_id: bool,
@@ -367,6 +368,7 @@ struct ParsedCreate {
 impl Default for ParsedCreate {
     fn default() -> Self {
         Self {
+            kind: JobKind::Sandbox,
             request_id: None,
             tenant_id: DEFAULT_TENANT_ID,
             explicit_tenant_id: false,
@@ -387,11 +389,25 @@ impl Default for ParsedCreate {
     }
 }
 
-fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, String> {
+enum CreateParseError {
+    InvalidRequest(String),
+    InvalidJobKind(String),
+    UnsupportedJobKind(String),
+}
+
+impl From<String> for CreateParseError {
+    fn from(msg: String) -> Self {
+        Self::InvalidRequest(msg)
+    }
+}
+
+fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseError> {
     let mut out = ParsedCreate::default();
 
     let body_str = std::str::from_utf8(&req.body)
-        .map_err(|_| "request body must be valid UTF-8".to_owned())?
+        .map_err(|_| {
+            CreateParseError::InvalidRequest("request body must be valid UTF-8".to_owned())
+        })?
         .trim();
 
     let content_is_json = req
@@ -412,10 +428,10 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, String> {
             let parsed_hdr = parse_request_id(trimmed)?;
             if let Some(existing) = out.request_id {
                 if existing != parsed_hdr {
-                    return Err(
+                    return Err(CreateParseError::InvalidRequest(
                         "conflicting `request_id` body field or duplicate `Idempotency-Key` headers"
                             .to_owned(),
-                    );
+                    ));
                 }
             } else {
                 out.request_id = Some(parsed_hdr);
@@ -427,12 +443,9 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, String> {
         out.wait_ready = Some(parse_bool_str(wait_q, "wait")?);
     }
     if let Some(timeout_q) = req.query_param("wait_timeout_ms") {
-        out.wait_timeout_ms = Some(
-            timeout_q
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("invalid wait_timeout_ms `{timeout_q}`"))?,
-        );
+        out.wait_timeout_ms = Some(timeout_q.trim().parse::<u64>().map_err(|_| {
+            CreateParseError::InvalidRequest(format!("invalid wait_timeout_ms `{timeout_q}`"))
+        })?);
     }
 
     match out.mode {
@@ -440,15 +453,21 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, String> {
             if let Some(id) = out.job_id
                 && !id.is_zero()
             {
-                return Err("job_id must be omitted or 0:0 when mode is `create`".to_owned());
+                return Err(CreateParseError::InvalidRequest(
+                    "job_id must be omitted or 0:0 when mode is `create`".to_owned(),
+                ));
             }
         }
         CreateMode::Resume => {
             let Some(id) = out.job_id else {
-                return Err("job_id is required when mode is `resume`".to_owned());
+                return Err(CreateParseError::InvalidRequest(
+                    "job_id is required when mode is `resume`".to_owned(),
+                ));
             };
             if id.is_zero() {
-                return Err("job_id must be non-zero when mode is `resume`".to_owned());
+                return Err(CreateParseError::InvalidRequest(
+                    "job_id must be non-zero when mode is `resume`".to_owned(),
+                ));
             }
         }
     }
@@ -456,12 +475,20 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, String> {
     Ok(out)
 }
 
-fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), String> {
+fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
     let val = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let obj = val
         .as_object()
         .ok_or_else(|| "create body must be a JSON object".to_owned())?;
 
+    if let Some(v) = get_non_null(obj, "kind") {
+        let Some(s) = v.as_str() else {
+            return Err(CreateParseError::InvalidJobKind(
+                "`kind` must be a string (`sandbox`)".to_owned(),
+            ));
+        };
+        out.kind = parse_job_kind(s)?;
+    }
     if let Some(v) = get_non_null(obj, "request_id") {
         let s = v
             .as_str()
@@ -505,12 +532,12 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), String> {
     if let Some(v) = get_non_null(obj, "image")
         && v.as_str().is_none()
     {
-        return Err("`image` must be a string".to_owned());
+        return Err("`image` must be a string".to_owned().into());
     }
     if let Some(v) = get_non_null(obj, "image_digest")
         && v.as_str().is_none()
     {
-        return Err("`image_digest` must be a string".to_owned());
+        return Err("`image_digest` must be a string".to_owned().into());
     }
     if let Some(v) = get_non_null(obj, "tier") {
         let s = v
@@ -568,8 +595,11 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), String> {
+fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParseError> {
     let kv = parse_kv_lines(body)?;
+    if let Some(s) = kv.get("kind") {
+        out.kind = parse_job_kind(s)?;
+    }
     if let Some(s) = kv.get("request_id") {
         out.request_id = Some(parse_request_id(s)?);
     }
@@ -675,8 +705,20 @@ fn handle_create_sandbox(
 ) -> HttpResponse {
     let parsed = match parse_create_request(req) {
         Ok(p) => p,
-        Err(msg) => {
+        Err(CreateParseError::InvalidRequest(msg)) => {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+        }
+        Err(CreateParseError::InvalidJobKind(msg)) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_kind", &msg);
+        }
+        Err(CreateParseError::UnsupportedJobKind(msg)) => {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "unsupported_job_kind",
+                &msg,
+            );
         }
     };
 
@@ -728,7 +770,7 @@ fn handle_create_sandbox(
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-        kind: JobKind::Sandbox,
+        kind: parsed.kind,
         shape_class: parsed.shape_class,
         tenant_id: effective_tenant_id,
         request_id: raw_request_id,
@@ -1245,6 +1287,22 @@ fn parse_terminate_grace_ms(req: &HttpRequest) -> Result<u32, String> {
     }
 }
 
+pub(crate) struct TerminateOpSuccess {
+    pub(crate) status: TerminateStatus,
+    pub(crate) exit_code: i32,
+}
+
+pub(crate) enum TerminateOpError {
+    NotFound,
+    JobNotPlaced,
+    WorkerNotFound(String),
+    WorkerJobNotFound,
+    StaleTerm,
+    WorkerUnreachable(String),
+    BackendUnavailable(BackendError),
+    DeadlineExceeded,
+}
+
 fn handle_terminate(
     id_str: &str,
     req: &HttpRequest,
@@ -1266,19 +1324,87 @@ fn handle_terminate(
         }
     };
 
-    let initial = match state.backend.query_job(job_id) {
-        Ok(st) => st,
-        Err(err) => return backend_unavailable_response(&err, wants_json),
-    };
-
-    if !initial.found {
-        return HttpResponse::error(
+    match execute_terminate(job_id, grace_ms, auth, state, None) {
+        Ok(success) => {
+            let status_str = match success.status {
+                TerminateStatus::Delivered => "delivered",
+                TerminateStatus::AlreadyExited => "already_exited",
+                TerminateStatus::NotFound | TerminateStatus::StaleTerm => "delivered",
+            };
+            terminate_ok_response(job_id, status_str, wants_json)
+        }
+        Err(TerminateOpError::NotFound) => HttpResponse::error(
             wants_json,
             404,
             "Not Found",
             "not_found",
             &format!("sandbox {} not found", format_job_id(job_id)),
-        );
+        ),
+        Err(TerminateOpError::JobNotPlaced | TerminateOpError::DeadlineExceeded) => {
+            HttpResponse::error(
+                wants_json,
+                409,
+                "Conflict",
+                "job_not_placed",
+                "sandbox has not been placed on a worker yet",
+            )
+        }
+        Err(TerminateOpError::WorkerNotFound(msg)) => HttpResponse::error(
+            wants_json,
+            503,
+            "Service Unavailable",
+            "worker_not_found",
+            &msg,
+        ),
+        Err(TerminateOpError::WorkerJobNotFound) => HttpResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "worker_job_not_found",
+            "hosting worker reported sandbox not found",
+        ),
+        Err(TerminateOpError::StaleTerm) => HttpResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "stale_term",
+            "worker rejected terminate due to stale leader_term, lease_term, or placement epoch",
+        ),
+        Err(TerminateOpError::WorkerUnreachable(msg)) => {
+            HttpResponse::error(wants_json, 502, "Bad Gateway", "worker_unreachable", &msg)
+        }
+        Err(TerminateOpError::BackendUnavailable(err)) => {
+            backend_unavailable_response(&err, wants_json)
+        }
+    }
+}
+
+/// Shared terminate workflow used by both HTTP `POST /v1/sandboxes/<id>/terminate`
+/// and `RVRP` `METHOD_TERMINATE_SANDBOX`.
+///
+/// Enforces fail-closed tenant ownership, waits for placement up to
+/// `min(state.terminate_wait_timeout, remaining_deadline)`, delivers direct
+/// `WorkerMessage::TerminateRequest` to the hosting worker (with race-guard retry
+/// if the worker has not yet processed `SpawnBatch`), and returns the authoritative
+/// [`TerminateStatus`] and terminal `exit_code`.
+pub(crate) fn execute_terminate(
+    job_id: JobId,
+    grace_ms: u32,
+    auth: AuthIdentity,
+    state: &ApiState,
+    deadline_at: Option<Instant>,
+) -> Result<TerminateOpSuccess, TerminateOpError> {
+    if deadline_at.is_some_and(|d| Instant::now() >= d) {
+        return Err(TerminateOpError::DeadlineExceeded);
+    }
+
+    let initial = state
+        .backend
+        .query_job(job_id)
+        .map_err(TerminateOpError::BackendUnavailable)?;
+
+    if !initial.found {
+        return Err(TerminateOpError::NotFound);
     }
 
     if let AuthIdentity::Tenant(auth_tid) = auth
@@ -1286,91 +1412,96 @@ fn handle_terminate(
             .create_request
             .is_none_or(|r| r.tenant_id != auth_tid)
     {
-        return HttpResponse::error(
-            wants_json,
-            404,
-            "Not Found",
-            "not_found",
-            &format!("sandbox {} not found", format_job_id(job_id)),
-        );
+        return Err(TerminateOpError::NotFound);
     }
 
     if initial.state == JobState::Exited {
-        return terminate_ok_response(job_id, "already_exited", wants_json);
+        return Ok(TerminateOpSuccess {
+            status: TerminateStatus::AlreadyExited,
+            exit_code: initial.exit.map_or(0, |e| e.exit_code),
+        });
     }
 
     let (placement, was_running) = if let Some(p) = initial.placement {
         (p, initial.state == JobState::Running || initial.ready)
     } else {
-        match wait_for_placement_for_terminate(job_id, state) {
-            Ok(TerminateWait::Placed(p, ready)) => (p, ready),
-            Ok(TerminateWait::AlreadyExited) => {
-                return terminate_ok_response(job_id, "already_exited", wants_json);
+        match wait_for_placement_for_terminate(job_id, state, deadline_at)
+            .map_err(TerminateOpError::BackendUnavailable)?
+        {
+            TerminateWait::Placed(p, ready) => (p, ready),
+            TerminateWait::AlreadyExited(exit_code) => {
+                return Ok(TerminateOpSuccess {
+                    status: TerminateStatus::AlreadyExited,
+                    exit_code,
+                });
             }
-            Ok(TerminateWait::NotFound) => {
-                return HttpResponse::error(
-                    wants_json,
-                    404,
-                    "Not Found",
-                    "not_found",
-                    &format!("sandbox {} not found", format_job_id(job_id)),
-                );
-            }
-            Ok(TerminateWait::TimedOut) => {
-                return HttpResponse::error(
-                    wants_json,
-                    409,
-                    "Conflict",
-                    "job_not_placed",
-                    "sandbox has not been placed on a worker yet",
-                );
-            }
-            Err(err) => return backend_unavailable_response(&err, wants_json),
+            TerminateWait::NotFound => return Err(TerminateOpError::NotFound),
+            TerminateWait::TimedOut => return Err(TerminateOpError::JobNotPlaced),
+            TerminateWait::DeadlineExceeded => return Err(TerminateOpError::DeadlineExceeded),
         }
     };
 
-    let resp = deliver_terminate_to_worker(job_id, placement, grace_ms, state, wants_json);
-    if let TerminateDeliveryOutcome::WorkerNotFound = resp
+    let outcome = deliver_terminate_to_worker(job_id, placement, grace_ms, state, deadline_at);
+    if let TerminateDeliveryOutcome::WorkerNotFound = outcome
         && !was_running
     {
         // Race guard: the scheduler committed PlacementRecord in the log moments
         // before SpawnBatch reached the worker. Wait briefly for readiness/exit
         // and retry once with the refreshed placement.
-        let retry_wait_ms =
+        let base_retry_ms =
             (state.terminate_wait_timeout.as_millis() as u64).min(TERMINATE_NOT_FOUND_RETRY_MS);
-        match state.backend.wait_ready(job_id, retry_wait_ms, &state.stop) {
-            Ok(st) => {
-                if st.state == JobState::Exited {
-                    return terminate_ok_response(job_id, "already_exited", wants_json);
+        let retry_wait_ms = match deadline_at {
+            Some(d) => {
+                let rem = d.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(TerminateOpError::DeadlineExceeded);
                 }
-                if let Some(refreshed) = st.placement {
-                    return finalize_terminate_outcome(
-                        job_id,
-                        deliver_terminate_to_worker(job_id, refreshed, grace_ms, state, wants_json),
-                        state,
-                        wants_json,
-                    );
-                }
+                base_retry_ms.min(u64::try_from(rem.as_millis()).unwrap_or(u64::MAX))
             }
-            Err(err) => return backend_unavailable_response(&err, wants_json),
+            None => base_retry_ms,
+        };
+        let st = state
+            .backend
+            .wait_ready(job_id, retry_wait_ms, &state.stop)
+            .map_err(TerminateOpError::BackendUnavailable)?;
+        if st.state == JobState::Exited {
+            return Ok(TerminateOpSuccess {
+                status: TerminateStatus::AlreadyExited,
+                exit_code: st.exit.map_or(0, |e| e.exit_code),
+            });
+        }
+        if let Some(refreshed) = st.placement {
+            let retried =
+                deliver_terminate_to_worker(job_id, refreshed, grace_ms, state, deadline_at);
+            return finalize_terminate_outcome(job_id, retried, state);
         }
     }
 
-    finalize_terminate_outcome(job_id, resp, state, wants_json)
+    finalize_terminate_outcome(job_id, outcome, state)
 }
 
 enum TerminateWait {
     Placed(PlacementRecord, bool),
-    AlreadyExited,
+    AlreadyExited(i32),
     NotFound,
     TimedOut,
+    DeadlineExceeded,
 }
 
 fn wait_for_placement_for_terminate(
     job_id: JobId,
     state: &ApiState,
+    call_deadline: Option<Instant>,
 ) -> Result<TerminateWait, BackendError> {
-    let deadline = Instant::now() + state.terminate_wait_timeout;
+    let now = Instant::now();
+    if call_deadline.is_some_and(|d| now >= d) {
+        return Ok(TerminateWait::DeadlineExceeded);
+    }
+    let service_deadline = now + state.terminate_wait_timeout;
+    let deadline = match call_deadline {
+        Some(d) => service_deadline.min(d),
+        None => service_deadline,
+    };
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
@@ -1384,7 +1515,9 @@ fn wait_for_placement_for_terminate(
             return Ok(TerminateWait::NotFound);
         }
         if st.state == JobState::Exited {
-            return Ok(TerminateWait::AlreadyExited);
+            return Ok(TerminateWait::AlreadyExited(
+                st.exit.map_or(0, |e| e.exit_code),
+            ));
         }
         if let Some(placement) = st.placement {
             return Ok(TerminateWait::Placed(
@@ -1392,14 +1525,18 @@ fn wait_for_placement_for_terminate(
                 st.ready || st.state == JobState::Running,
             ));
         }
-        if state.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+        let now = Instant::now();
+        if state.stop.load(Ordering::Acquire) || now >= deadline {
+            if call_deadline.is_some_and(|d| now >= d) {
+                return Ok(TerminateWait::DeadlineExceeded);
+            }
             return Ok(TerminateWait::TimedOut);
         }
     }
 }
 
 enum TerminateDeliveryOutcome {
-    Response(HttpResponse),
+    Done(Result<TerminateOpSuccess, TerminateOpError>),
     WorkerNotFound,
 }
 
@@ -1408,23 +1545,23 @@ fn deliver_terminate_to_worker(
     placement: PlacementRecord,
     grace_ms: u32,
     state: &ApiState,
-    wants_json: bool,
+    deadline_at: Option<Instant>,
 ) -> TerminateDeliveryOutcome {
+    if deadline_at.is_some_and(|d| Instant::now() >= d) {
+        return TerminateDeliveryOutcome::Done(Err(TerminateOpError::DeadlineExceeded));
+    }
+
     let (_, leader_term, _) = match state.backend.ping_shard(job_id.shard) {
         Ok(p) => p,
         Err(err) => {
-            return TerminateDeliveryOutcome::Response(backend_unavailable_response(
-                &err, wants_json,
-            ));
+            return TerminateDeliveryOutcome::Done(Err(TerminateOpError::BackendUnavailable(err)));
         }
     };
 
     let shard_workers = match state.backend.list_workers_for_shard(job_id.shard) {
         Ok(w) => w,
         Err(err) => {
-            return TerminateDeliveryOutcome::Response(backend_unavailable_response(
-                &err, wants_json,
-            ));
+            return TerminateDeliveryOutcome::Done(Err(TerminateOpError::BackendUnavailable(err)));
         }
     };
 
@@ -1451,28 +1588,30 @@ fn deliver_terminate_to_worker(
         });
 
     let Some(worker) = worker else {
-        return TerminateDeliveryOutcome::Response(HttpResponse::error(
-            wants_json,
-            503,
-            "Service Unavailable",
-            "worker_not_found",
-            &format!(
-                "hosting worker {} for sandbox {} is not registered",
-                placement.worker_id,
-                format_job_id(job_id)
-            ),
-        ));
+        return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(format!(
+            "hosting worker {} for sandbox {} is not registered",
+            placement.worker_id,
+            format_job_id(job_id)
+        ))));
     };
 
     if worker.listen_addr.trim().is_empty() {
-        return TerminateDeliveryOutcome::Response(HttpResponse::error(
-            wants_json,
-            503,
-            "Service Unavailable",
-            "worker_not_found",
-            &format!("worker {} has no listen_addr registered", worker.worker_id),
-        ));
+        return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(format!(
+            "worker {} has no listen_addr registered",
+            worker.worker_id
+        ))));
     }
+
+    let rpc_timeout = match deadline_at {
+        Some(d) => {
+            let rem = d.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return TerminateDeliveryOutcome::Done(Err(TerminateOpError::DeadlineExceeded));
+            }
+            state.worker_rpc_timeout.min(rem)
+        }
+        None => state.worker_rpc_timeout,
+    };
 
     let term_req = TerminateRequest {
         leader_term,
@@ -1482,30 +1621,38 @@ fn deliver_terminate_to_worker(
         grace_ms,
     };
 
-    match send_terminate_request(&worker.listen_addr, term_req, state.worker_rpc_timeout) {
+    match send_terminate_request(&worker.listen_addr, term_req, rpc_timeout) {
         Ok(reply) => match reply.status {
-            TerminateStatus::Delivered => TerminateDeliveryOutcome::Response(
-                terminate_ok_response(job_id, "delivered", wants_json),
-            ),
-            TerminateStatus::AlreadyExited => TerminateDeliveryOutcome::Response(
-                terminate_ok_response(job_id, "already_exited", wants_json),
-            ),
-            TerminateStatus::StaleTerm => TerminateDeliveryOutcome::Response(HttpResponse::error(
-                wants_json,
-                409,
-                "Conflict",
-                "stale_term",
-                "worker rejected terminate due to stale leader_term, lease_term, or placement epoch",
-            )),
+            TerminateStatus::Delivered => TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
+                status: TerminateStatus::Delivered,
+                exit_code: 0,
+            })),
+            TerminateStatus::AlreadyExited => {
+                let exit_code = state
+                    .backend
+                    .query_job(job_id)
+                    .ok()
+                    .and_then(|q| q.exit)
+                    .map_or(0, |e| e.exit_code);
+                TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
+                    status: TerminateStatus::AlreadyExited,
+                    exit_code,
+                }))
+            }
+            TerminateStatus::StaleTerm => {
+                TerminateDeliveryOutcome::Done(Err(TerminateOpError::StaleTerm))
+            }
             TerminateStatus::NotFound => TerminateDeliveryOutcome::WorkerNotFound,
         },
-        Err(err) => TerminateDeliveryOutcome::Response(HttpResponse::error(
-            wants_json,
-            502,
-            "Bad Gateway",
-            "worker_unreachable",
-            &err.to_string(),
-        )),
+        Err(err) => {
+            if deadline_at.is_some_and(|d| Instant::now() >= d) {
+                TerminateDeliveryOutcome::Done(Err(TerminateOpError::DeadlineExceeded))
+            } else {
+                TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerUnreachable(
+                    err.to_string(),
+                )))
+            }
+        }
     }
 }
 
@@ -1513,24 +1660,20 @@ fn finalize_terminate_outcome(
     job_id: JobId,
     outcome: TerminateDeliveryOutcome,
     state: &ApiState,
-    wants_json: bool,
-) -> HttpResponse {
+) -> Result<TerminateOpSuccess, TerminateOpError> {
     match outcome {
-        TerminateDeliveryOutcome::Response(resp) => resp,
+        TerminateDeliveryOutcome::Done(res) => res,
         TerminateDeliveryOutcome::WorkerNotFound => {
             if let Ok(q) = state.backend.query_job(job_id)
                 && q.found
                 && q.state == JobState::Exited
             {
-                return terminate_ok_response(job_id, "already_exited", wants_json);
+                return Ok(TerminateOpSuccess {
+                    status: TerminateStatus::AlreadyExited,
+                    exit_code: q.exit.map_or(0, |e| e.exit_code),
+                });
             }
-            HttpResponse::error(
-                wants_json,
-                409,
-                "Conflict",
-                "worker_job_not_found",
-                "hosting worker reported sandbox not found",
-            )
+            Err(TerminateOpError::WorkerJobNotFound)
         }
     }
 }
@@ -1719,7 +1862,7 @@ impl SandboxView {
     }
 }
 
-fn extract_placement_ids(
+pub(crate) fn extract_placement_ids(
     placement: Option<PlacementRecord>,
     exit: Option<ExitRecord>,
 ) -> (Option<WorkerId>, Option<Attempt>, Option<PlacementEpoch>) {
@@ -1941,6 +2084,18 @@ fn parse_bool_str(input: &str, field: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_job_kind(s: &str) -> Result<JobKind, CreateParseError> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "sandbox" => Ok(JobKind::Sandbox),
+        "image-build" | "image_build" => Err(CreateParseError::UnsupportedJobKind(
+            "JobKind::ImageBuild execution is not yet enabled on workers".to_owned(),
+        )),
+        other => Err(CreateParseError::InvalidJobKind(format!(
+            "invalid job kind `{other}`: expected `sandbox`"
+        ))),
+    }
+}
+
 fn parse_create_mode(s: &str) -> Result<CreateMode, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "create" => Ok(CreateMode::Create),
@@ -1972,7 +2127,7 @@ fn parse_preemption_outcome(s: &str) -> Result<PreemptionOutcome, String> {
     }
 }
 
-const fn job_tier_str(tier: JobTier) -> &'static str {
+pub(crate) const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
         JobTier::OnDemand => "on-demand",
         JobTier::Spot => "spot",
@@ -2011,7 +2166,7 @@ pub(crate) fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn generate_request_id() -> RequestId {
+pub(crate) fn generate_request_id() -> RequestId {
     #[cfg(unix)]
     {
         use std::fs::File;
@@ -2146,5 +2301,67 @@ mod tests {
             &make_req(vec![("Authorization", "Bearer secret-key extra")]),
             "secret-key"
         ));
+    }
+
+    #[test]
+    fn parse_create_request_validates_explicit_job_kind() {
+        let make_json_req = |body: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/v1/sandboxes".into(),
+            query: None,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: body.as_bytes().to_vec(),
+            keep_alive: false,
+        };
+
+        // Omitted and explicit `"sandbox"` both resolve to `JobKind::Sandbox`.
+        let omitted = parse_create_request(&make_json_req(r#"{"tier":"on-demand"}"#))
+            .ok()
+            .expect("omitted kind should succeed");
+        assert_eq!(omitted.kind, JobKind::Sandbox);
+
+        let explicit = parse_create_request(&make_json_req(r#"{"kind":"sandbox"}"#))
+            .ok()
+            .expect("sandbox kind should succeed");
+        assert_eq!(explicit.kind, JobKind::Sandbox);
+
+        // `"image-build"` and `"image_build"` return `UnsupportedJobKind` (501).
+        for raw in [
+            r#"{"kind":"image-build"}"#,
+            r#"{"kind":"image_build"}"#,
+            r#"{"kind":"Image-Build"}"#,
+        ] {
+            match parse_create_request(&make_json_req(raw)) {
+                Err(CreateParseError::UnsupportedJobKind(msg)) => {
+                    assert!(
+                        msg.contains("JobKind::ImageBuild"),
+                        "expected JobKind::ImageBuild in `{msg}`"
+                    );
+                }
+                Ok(_) => panic!("expected UnsupportedJobKind for {raw}"),
+                Err(CreateParseError::InvalidRequest(m))
+                | Err(CreateParseError::InvalidJobKind(m)) => {
+                    panic!("expected UnsupportedJobKind for {raw}, got {m}");
+                }
+            }
+        }
+
+        // Unknown strings and non-strings return `InvalidJobKind` (400).
+        for raw in [
+            r#"{"kind":"bogus"}"#,
+            r#"{"kind":""}"#,
+            r#"{"kind":123}"#,
+            r#"{"kind":true}"#,
+            r#"{"kind":[]}"#,
+        ] {
+            match parse_create_request(&make_json_req(raw)) {
+                Err(CreateParseError::InvalidJobKind(_)) => {}
+                Ok(_) => panic!("expected InvalidJobKind for {raw}"),
+                Err(CreateParseError::InvalidRequest(m))
+                | Err(CreateParseError::UnsupportedJobKind(m)) => {
+                    panic!("expected InvalidJobKind for {raw}, got {m}");
+                }
+            }
+        }
     }
 }

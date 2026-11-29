@@ -24,7 +24,10 @@ pub use ptrace::PtracePlatform;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use kvm::{KvmPageTableStats, KvmPlatform};
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub use systrap::SeccompTrapPlatform;
 
 pub use vdso::arm64::{

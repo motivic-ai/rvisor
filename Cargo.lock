@@ -994,9 +994,11 @@ dependencies = [
 name = "rvisor-infra-api"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-protocol",
+ "rvisor-rpc",
 ]
 
 [[package]]
@@ -1119,7 +1121,9 @@ name = "rvisor-kernel-fs"
 version = "0.1.0"
 dependencies = [
  "rvisor-kernel-abi",
+ "rvisor-kernel-arch",
  "rvisor-kernel-core",
+ "rvisor-kernel-frames",
  "rvisor-kernel-mm",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
@@ -1168,7 +1172,9 @@ dependencies = [
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
+ "rvisor-kernel-fs",
  "rvisor-kernel-mm",
+ "rvisor-kernel-net",
  "rvisor-kernel-platform",
  "rvisor-kernel-table",
  "rvisor-kernel-task",

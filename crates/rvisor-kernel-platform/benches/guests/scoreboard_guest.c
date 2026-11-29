@@ -17,6 +17,7 @@
  *   scoreboard_guest noop                 (immediate exit 0; startup latency probe)
  *   scoreboard_guest syscall [iters]      (default iters=100000, warmup=500)
  *   scoreboard_guest pagefault [pages]    (default pages=1024 -> 4 MiB anonymous mmap)
+ *   scoreboard_guest writeio [iters]      (default iters=20000, warmup=500; 16B write to fd 2)
  */
 
 #include <stdint.h>
@@ -204,6 +205,37 @@ static int run_main(int argc, char **argv) {
         /* syscall_ns with 2 fractional digits */
         uint64_t ns_x100 = (dt * 100ULL + (iters / 2ULL)) / iters;
         p = append_str(p, "syscall_ns=");
+        p = append_fixed(p, ns_x100, 2);
+        p = append_str(p, " iters=");
+        p = append_u64(p, iters);
+        p = append_str(p, " total_ns=");
+        p = append_u64(p, dt);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+        return 0;
+    }
+
+    if (str_eq(argv[1], "writeio")) {
+        uint64_t iters = (argc >= 3) ? parse_u64(argv[2], 20000ULL) : 20000ULL;
+        const char payload[16] = "rvisor-k2-io!!!\n";
+        uint64_t sink = 0;
+        for (uint64_t i = 0; i < 500ULL; i++) {
+            int64_t n = raw_syscall3(SYS_WRITE, 2, (int64_t)payload, 16);
+            if (n != 16) return 3;
+            sink += (uint64_t)n;
+        }
+        uint64_t t0 = mono_ns();
+        for (uint64_t i = 0; i < iters; i++) {
+            int64_t n = raw_syscall3(SYS_WRITE, 2, (int64_t)payload, 16);
+            if (n != 16) return 4;
+            sink += (uint64_t)n;
+        }
+        uint64_t dt = mono_ns() - t0;
+        if (sink == 0ULL) {
+            return 98;
+        }
+        uint64_t ns_x100 = (dt * 100ULL + (iters / 2ULL)) / iters;
+        p = append_str(p, "writeio_ns=");
         p = append_fixed(p, ns_x100, 2);
         p = append_str(p, " iters=");
         p = append_u64(p, iters);
