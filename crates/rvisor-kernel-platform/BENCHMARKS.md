@@ -4,6 +4,124 @@ Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/thr
 
 ---
 
+## Native arm64 Linux: `trap_cost` and `dirty_pages` incl. `UFFD_FEATURE_WP_ASYNC` (rented VM, not Docker)
+
+Run by the orchestrator on request (issue #14), raw output posted there unedited.
+
+### Environment
+
+- **Machine:** rented arm64 virtual machine, 4 vCPUs (Arm Neoverse-V1, one thread per core), 16 GiB, network block storage. Not bare metal, not in a container; nothing else running.
+- **OS / kernel:** Ubuntu 24.04, `Linux 7.0.0-1018-aws aarch64`, 4 KiB pages, THP `madvise`, `vm.unprivileged_userfaultfd=1`, shell with `Seccomp: 0`, `Seccomp_filters: 0` (no outer filter, so the `USER_NOTIF` preemption trap does not apply).
+- **Commit / toolchain:** `main` at `7e57eda`, `rustc 1.100.0`, `bench` profile, unprivileged user.
+
+### Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --no-run
+for i in 1 2 3 4 5; do
+  echo "=== RUN $i ==="
+  timeout 600 cargo bench -p rvisor-kernel-platform --bench dirty_pages
+  timeout 600 cargo bench -p rvisor-kernel-platform --bench trap_cost
+done
+```
+
+### Five-run summary (median, min–max)
+
+Syscall trap round trip (`SYS_getpid`, 10,000 traps per run; native: 100,000 raw `svc #0`):
+
+| Backend | p50 µs | p99 µs |
+|---|---:|---:|
+| native Linux `svc #0` | 0.228 (0.227–0.230) mean | — |
+| `PtracePlatform` | 35.62 (34.38–36.94) | 41.82 (41.26–43.29) |
+| `SeccompTrapPlatform` `spin_ns=0` | 9.93 (9.84–10.14) | 12.72 (12.53–13.47) |
+| `SeccompTrapPlatform` `spin_ns=50us` (default) | 2.36 (2.30–2.39) | 2.71 (2.66–2.75) |
+
+Page-fault round trip (`#PF -> Platform::map 4 KiB -> resume`, 2,560 faults per run):
+
+| Backend | p50 µs | p99 µs |
+|---|---:|---:|
+| `PtracePlatform` | 53.89 (39.29–61.49) | 63.88 (53.22–74.62) |
+| `SeccompTrapPlatform` `spin_ns=0` | 24.03 (23.98–24.24) | 30.03 (29.37–30.66) |
+| `SeccompTrapPlatform` `spin_ns=50us` | 8.50 (8.28–8.69) | 12.55 (11.99–12.91) |
+
+4 KiB MM operations, p50 µs (`map` / `protect` / `unmap`): `PtracePlatform` 18.66 / 18.01 / 18.48; `SeccompTrapPlatform` `spin_ns=0` 12.79 / 8.27 / 8.71; `spin_ns=50us` 5.08 / 0.99 / 1.40 (each 5-run range within ±4 %).
+
+Non-destructive dirty scan, 64 MiB, µs (`pread64` vs `PAGEMAP_SCAN`): `PrivateAnon` clean 64.5 vs 0.8, 1 % sparse 106.4 vs 26.1, 100 % dense 161.6 vs 106.7; `SharedMemfd` clean 62.0 vs 1.3, 100 % dense 158.2 vs 106.6; `PrivateFile` clean 221.1 (177.7–279.4) vs 138.3 (103.3–187.6), 100 % dense 160.7 vs 153.8.
+
+`UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` incremental scan (first measurement on arm64):
+
+| Region | Backing | 1 % dirty | Clean scan µs | 1 % dirty scan+rearm µs | First-write WP fault ns/page |
+|---|---|---:|---:|---:|---:|
+| 16 MiB | `PrivateAnon` | 41 | 5.8 (5.8–5.8) | 661.2 (660.1–663.4) | 1077.9 (1013.6–1151.9) |
+| 64 MiB | `PrivateAnon` | 164 | 20.9 (20.9–21.0) | 2824.6 (2817.4–2828.3) | 1121.7 (1079.9–1140.5) |
+| 16 MiB | `SharedMemfd` | 41 | 5.8 (5.8–5.9) | 665.9 (660.9–666.3) | 1164.3 (1142.7–1308.8) |
+| 64 MiB | `SharedMemfd` | 164 | 21.0 (20.9–21.1) | 2843.0 (2822.6–2947.7) | 1190.3 (1137.6–1251.3) |
+
+### Representative raw output (run 1 of 5, cargo warnings removed)
+
+```text
+=== RUN 1 ===
+     Running benches/dirty_pages.rs (target/release/build/rvisor-kernel-platform/0d03c9e69fa9e0e0/out/dirty_pages-0d03c9e69fa9e0e0)
+=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     44.1 us (  92.9 Mp/s) | scan:     26.2 us ( 156.2 Mp/s) |  1.68x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     43.3 us (  94.6 Mp/s) | scan:     26.1 us ( 156.7 Mp/s) |  1.66x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     43.8 us (  93.6 Mp/s) | scan:     36.2 us ( 113.2 Mp/s) |  1.21x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     45.7 us (  89.7 Mp/s) | scan:     32.1 us ( 127.6 Mp/s) |  1.42x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     43.0 us (  95.3 Mp/s) | scan:     42.1 us (  97.3 Mp/s) |  1.02x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     16.2 us ( 253.1 Mp/s) | scan:      0.7 us (5816.1 Mp/s) | 22.98x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     26.7 us ( 153.4 Mp/s) | scan:      7.0 us ( 585.8 Mp/s) |  3.82x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     27.9 us ( 147.0 Mp/s) | scan:     17.2 us ( 238.1 Mp/s) |  1.62x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     22.9 us ( 179.0 Mp/s) | scan:      7.4 us ( 554.4 Mp/s) |  3.10x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     43.9 us (  93.4 Mp/s) | scan:     27.2 us ( 150.8 Mp/s) |  1.62x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     15.8 us ( 259.8 Mp/s) | scan:      0.9 us (4413.6 Mp/s) | 16.99x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     26.0 us ( 157.5 Mp/s) | scan:      7.0 us ( 581.3 Mp/s) |  3.69x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     27.1 us ( 150.9 Mp/s) | scan:     17.3 us ( 237.1 Mp/s) |  1.57x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     27.2 us ( 150.4 Mp/s) | scan:      8.1 us ( 504.7 Mp/s) |  3.36x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     42.6 us (  96.2 Mp/s) | scan:     27.3 us ( 150.2 Mp/s) |  1.56x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:    279.4 us (  58.6 Mp/s) | scan:    187.6 us (  87.4 Mp/s) |  1.49x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:    210.5 us (  77.8 Mp/s) | scan:    132.8 us ( 123.4 Mp/s) |  1.59x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:    172.0 us (  95.3 Mp/s) | scan:    148.3 us ( 110.5 Mp/s) |  1.16x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:    167.5 us (  97.8 Mp/s) | scan:    111.0 us ( 147.5 Mp/s) |  1.51x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:    162.6 us ( 100.8 Mp/s) | scan:    153.8 us ( 106.5 Mp/s) |  1.06x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     64.6 us ( 253.6 Mp/s) | scan:      0.8 us (19903.5 Mp/s) | 78.48x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:    106.5 us ( 153.8 Mp/s) | scan:     26.1 us ( 628.6 Mp/s) |  4.09x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:    110.4 us ( 148.4 Mp/s) | scan:     69.6 us ( 235.5 Mp/s) |  1.59x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     88.3 us ( 185.6 Mp/s) | scan:     27.3 us ( 600.1 Mp/s) |  3.23x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:    161.6 us ( 101.4 Mp/s) | scan:    106.7 us ( 153.6 Mp/s) |  1.52x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     61.6 us ( 266.2 Mp/s) | scan:      1.1 us (15565.3 Mp/s) | 58.47x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:    103.8 us ( 157.8 Mp/s) | scan:     26.0 us ( 630.1 Mp/s) |  3.99x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:    107.5 us ( 152.4 Mp/s) | scan:     69.4 us ( 236.1 Mp/s) |  1.55x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     86.8 us ( 188.8 Mp/s) | scan:     28.1 us ( 583.7 Mp/s) |  3.09x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:    158.7 us ( 103.2 Mp/s) | scan:    106.7 us ( 153.5 Mp/s) |  1.49x
+=== Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
+16 MiB | PrivateAnon | clean_scan:     5.8 us | 1%_dirty( 41p) scan+rearm:   661.6 us | wp_fault:  1077.9 ns/page
+64 MiB | PrivateAnon | clean_scan:    20.9 us | 1%_dirty(164p) scan+rearm:  2826.5 us | wp_fault:  1121.7 ns/page
+16 MiB | SharedMemfd | clean_scan:     5.8 us | 1%_dirty( 41p) scan+rearm:   665.2 us | wp_fault:  1142.7 ns/page
+64 MiB | SharedMemfd | clean_scan:    21.1 us | 1%_dirty(164p) scan+rearm:  2843.0 us | wp_fault:  1190.3 ns/page
+     Running benches/trap_cost.rs (target/release/build/rvisor-kernel-platform/c93fce79987b362e/out/trap_cost-c93fce79987b362e)
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.228 us (227.9 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   32.15 us | p50=   34.38 us | p95=   37.23 us | p99=   41.26 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   10.25 us | p50=   10.14 us | p95=   10.51 us | p99=   13.47 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    2.32 us | p50=    2.30 us | p95=    2.35 us | p99=    2.66 us
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   54.49 us | p50=   61.49 us | p95=   67.75 us | p99=   74.62 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   24.26 us | p50=   24.02 us | p95=   25.10 us | p99=   30.66 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    8.62 us | p50=    8.38 us | p95=    9.20 us | p99=   12.55 us
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  18.93 us (mean   19.21) | protect p50=  18.26 us (mean   18.52) | unmap p50=  18.76 us (mean   19.03)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  12.79 us (mean   12.95) | protect p50=   8.27 us (mean    8.32) | unmap p50=   8.71 us (mean    8.89)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   5.08 us (mean    5.13) | protect p50=   1.02 us (mean    1.04) | unmap p50=   1.40 us (mean    1.51)
+```
+
+### Decisions
+
+1. **Spin-then-futex default stands on native arm64:** `spin_ns=50us` is 4.2× faster than `spin_ns=0` on syscalls (2.36 vs 9.93 µs) and 2.8× on page faults (8.50 vs 24.03 µs), and 15× faster than `PtracePlatform` on syscalls. The trap costs about 2× the M3 Pro Docker figure (1.21 µs); this is a different core in a cloud VM, so the two are not compared as a gain or loss.
+2. **`LinuxHost::dirty_pages` stays non-destructive `PAGEMAP_SCAN` on arm64:** it wins every `PrivateAnon`/`SharedMemfd` row. Unlike the x86-64 WSL run below, `PrivateFile` is also faster on `PAGEMAP_SCAN` here (1.02×–1.68×); the `pread64` choice for `PrivateFile` is kept (simpler, same on both arches) until a snapshot profile shows it matters.
+3. **`UFFD_FEATURE_WP_ASYNC` re-arm is expensive on this arm64 VM:** re-protecting only the written pages (`PM_SCAN_WP_MATCHING`) costs about 16–17 µs per dirty page (661 µs for 41 pages; 2,825 µs for 164), against 43.9 µs for 164 pages on the x86-64 host, and the first write after re-arm costs about 1.1 µs per page. Incremental snapshot passes on arm64 should not assume a cheap re-arm; the cause (per-page TLB invalidation in a guest VM is the likely suspect) is not established, and bare metal was not measured.
+
+---
+
 ## Package K3: Hardened Arm64 `trap_cost` (`native` vs. `PtracePlatform` vs. `SeccompTrapPlatform`)
 
 Recorded per Issue #51 and root `AGENTS.md` after Package K3 parity & security hardening (Issue #20 object-safe `Platform` API, two-thread MM/vCPU split with dual `SECCOMP_RET_KILL_PROCESS` BPF filters, sealed `code_memfd`, read-only `MmReqPage`, lazy FPSIMD transfer, and hybrid `SECCOMP_RET_TRAP | tag` + `SECCOMP_RET_USER_NOTIF` `-514`/`-516` recovery).
