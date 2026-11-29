@@ -94,18 +94,13 @@ impl Env {
         }
     }
 
+    fn try_open(&self, flags: OpenFlags) -> Result<u32, Errno> {
+        let (t, fds) = (&self.thread, &self.fds);
+        self.vfs.open(t, self.fs_ctx, fds, DATA_FILE_PATH, flags, 0)
+    }
+
     fn open(&self) -> u32 {
-        let flags = OpenFlags::RDWR;
-        self.vfs
-            .open(
-                &self.thread,
-                self.fs_ctx,
-                &self.fds,
-                DATA_FILE_PATH,
-                flags,
-                0,
-            )
-            .unwrap()
+        self.try_open(OpenFlags::RDWR).unwrap()
     }
 
     fn read(&self, fd: u32, buf: &mut [u8]) -> Result<usize, Errno> {
@@ -183,21 +178,27 @@ fn accept(listener: &UnixListener) -> UnixStream {
 }
 
 #[test]
-fn first_use_fails_when_server_is_down() {
+fn open_fails_when_server_is_down() {
     let dir = TempDir::new();
     let env = Env::new(&dir.0.join("absent.sock"));
-    let fd = env.open();
-    assert_eq!(env.write(fd, b"x"), Err(Errno::ENOENT));
-    assert_eq!(env.read(fd, &mut [0u8; 4]), Err(Errno::ENOENT));
-    assert_eq!(env.ready(fd), PollEvents::ERR);
+    assert_eq!(env.try_open(OpenFlags::RDWR), Err(Errno::ENOENT));
     assert_eq!(env.file.open_count(), 0);
 
     let path = dir.0.join("closed.sock");
     drop(UnixListener::bind(&path).unwrap());
     let env = Env::new(&path);
-    let fd = env.open();
-    assert_eq!(env.write(fd, b"x"), Err(ECONNREFUSED));
+    assert_eq!(env.try_open(OpenFlags::RDWR), Err(ECONNREFUSED));
     assert_eq!(env.file.open_count(), 0);
+}
+
+#[test]
+fn o_path_open_makes_no_connection_and_does_no_io() {
+    let dir = TempDir::new();
+    let env = Env::new(&dir.0.join("absent.sock"));
+    let fd = env.try_open(OpenFlags::PATH).unwrap();
+    assert_eq!(env.file.open_count(), 0);
+    assert_eq!(env.read(fd, &mut [0u8; 4]), Err(Errno::EBADF));
+    assert_eq!(env.write(fd, b"x"), Err(Errno::EBADF));
 }
 
 #[test]
@@ -370,5 +371,7 @@ fn positional_io_is_espipe_and_the_node_is_a_character_device() {
     );
     let stat = env.vfs.fstat(t, fds, fd).unwrap();
     assert_eq!(stat.mode & S_IFMT, S_IFCHR);
-    assert_eq!(env.file.open_count(), 0, "no I/O yet, so no connection");
+    assert_eq!(env.file.open_count(), 1);
+    env.vfs.close(t, fds, fd).unwrap();
+    assert_eq!(env.file.open_count(), 0);
 }

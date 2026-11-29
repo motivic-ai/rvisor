@@ -16,17 +16,16 @@
 //! it parks, trading CPU for the host thread wakeups a park costs. Zero parks at once, as a pipe
 //! does. The 3-column bench runs both; `BENCHMARKS.md` says what that decided.
 //!
-//! Limits:
-//! - The connection is made by the first `read`, `write` or `poll` of a description, not by
-//!   `open(2)`, because `FileOps` has no open hook for a custom kind. A dead server shows up
-//!   there (`ENOENT`, `ECONNREFUSED`, or `EAGAIN` when its accept backlog is full).
-//! - A parked reader is woken through the wake thread, one host thread hop more than a thread
-//!   sleeping in `recv` itself.
+//! `open(2)` makes the connection ([`FileOps::on_open`]), so a dead server fails the open
+//! (`ENOENT`, `ECONNREFUSED`, or `EAGAIN` when its accept backlog is full).
+//!
+//! Limit: a parked reader is woken through the wake thread, one host thread hop more than a
+//! thread sleeping in `recv` itself.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -52,7 +51,7 @@ pub const DATA_FILE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 24);
 const NODE_NAME: &[u8] = b"data";
 /// Major 240 is the first of Linux's local/experimental character majors.
 const NODE_RDEV: u64 = makedev(240, 0);
-/// Never a live file description (`Handle::INVALID`).
+/// Never a connection id: ids start at 1, and `O_PATH` descriptions carry 0.
 const STOP: Token = Token(0);
 
 struct Conn {
@@ -91,16 +90,28 @@ struct Shared {
     tasks: Arc<TaskTables>,
     epoll: Arc<EpollRegistry>,
     conns: RwLock<HashMap<u64, Arc<Conn>>>,
+    next_id: AtomicU64,
     stop: AtomicBool,
 }
 
 impl Shared {
-    fn conn(&self, key: u64) -> Option<Arc<Conn>> {
+    fn conn(&self, id: u64) -> Option<Arc<Conn>> {
         self.conns
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .get(&id)
             .cloned()
+    }
+
+    fn remove(&self, id: u64, thread: &RegisteredThread) {
+        let conn = self
+            .conns
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        if let Some(conn) = conn {
+            self.tasks.wait_table().destroy_queue(conn.queue, thread);
+        }
     }
 }
 
@@ -206,6 +217,7 @@ impl DataFile {
             tasks: Arc::clone(vfs.tasks()),
             epoll: Arc::clone(vfs.epoll_registry()),
             conns: RwLock::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
             stop: AtomicBool::new(false),
         });
         let bg = Arc::clone(&shared);
@@ -232,39 +244,8 @@ impl DataFile {
             .len()
     }
 
-    /// The description's connection, made on first use.
     fn conn(&self, ctx: &FileOpContext<'_>) -> Result<Arc<Conn>, Errno> {
-        if ctx.flags.contains(OpenFlags::PATH) {
-            return Err(Errno::EBADF);
-        }
-        let key = ctx.file.to_u64();
-        if let Some(conn) = self.shared.conn(key) {
-            return Ok(conn);
-        }
-        // Registered and inserted under the write lock: the wake thread looks a token up under
-        // the read lock, so it cannot drop the first event of a connection it does not see yet.
-        let mut conns = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(conn) = conns.get(&key) {
-            return Ok(Arc::clone(conn));
-        }
-        let mut stream = UnixStream::connect(&self.socket).map_err(|e| errno(&e))?;
-        let waits = self.shared.tasks.wait_table();
-        let queue = waits.create_queue(ctx.thread).map_err(|_| Errno::ENOMEM)?;
-        let interest = Interest::READABLE | Interest::WRITABLE;
-        if let Err(e) = self
-            .registry
-            .register(&mut stream, Token(key as usize), interest)
-        {
-            waits.destroy_queue(queue, ctx.thread);
-            return Err(errno(&e));
-        }
-        let conn = Arc::new(Conn {
-            stream,
-            queue,
-            ready: Mutex::new(PollEvents::OUT),
-        });
-        conns.insert(key, Arc::clone(&conn));
-        Ok(conn)
+        self.shared.conn(ctx.backend_aux).ok_or(Errno::EBADF)
     }
 }
 
@@ -314,16 +295,42 @@ impl FileOps for DataFile {
         ctx.fs.ok_or(Errno::EBADF)?.stat_inode(ctx.inode)
     }
 
-    fn release(&self, ctx: &FileOpContext<'_>) {
-        let conn = self
-            .shared
-            .conns
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&ctx.file.to_u64());
-        if let Some(conn) = conn {
-            let waits = self.shared.tasks.wait_table();
-            waits.destroy_queue(conn.queue, ctx.thread);
+    fn on_open(
+        &self,
+        thread: &RegisteredThread,
+        inode_backend_id: u64,
+        _flags: OpenFlags,
+    ) -> Result<(u64, u64), Errno> {
+        let mut stream = UnixStream::connect(&self.socket).map_err(|e| errno(&e))?;
+        let waits = self.shared.tasks.wait_table();
+        let queue = waits.create_queue(thread).map_err(|_| Errno::ENOMEM)?;
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        // Registered and inserted under the write lock: the wake thread looks a token up under
+        // the read lock, so it cannot drop the first event of a connection it does not see yet.
+        let mut conns = self.shared.conns.write().unwrap_or_else(|e| e.into_inner());
+        let interest = Interest::READABLE | Interest::WRITABLE;
+        if let Err(e) = self
+            .registry
+            .register(&mut stream, Token(id as usize), interest)
+        {
+            drop(conns);
+            waits.destroy_queue(queue, thread);
+            return Err(errno(&e));
         }
+        let conn = Conn {
+            stream,
+            queue,
+            ready: Mutex::new(PollEvents::OUT),
+        };
+        conns.insert(id, Arc::new(conn));
+        Ok((inode_backend_id, id))
+    }
+
+    fn abort_open(&self, thread: &RegisteredThread, _backend_id: u64, backend_aux: u64) {
+        self.shared.remove(backend_aux, thread);
+    }
+
+    fn release(&self, ctx: &FileOpContext<'_>) {
+        self.shared.remove(ctx.backend_aux, ctx.thread);
     }
 }
