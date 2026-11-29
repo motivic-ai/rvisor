@@ -1409,3 +1409,35 @@ fn standby_attach_rollback_leaves_ring_untouched_and_commit_hands_over_cleanly()
         Err(RingError::InvalidConfig(_))
     ));
 }
+
+#[test]
+fn endpoint_blocking_calls_fail_fast_when_peer_dies_without_closing_rings() {
+    let cfg = RingPairConfig::symmetric(RingConfig::new(8 * 1024, 2048).unwrap());
+    let (mut a, mut b) = RingPair::create(cfg).unwrap();
+    b.try_send(b"last words").unwrap();
+
+    // A SIGKILLed peer closes its socket but never sets the rings' CLOSED bit.
+    let (b_tx, b_rx, b_sock) = b.split();
+    std::mem::forget(b_tx);
+    std::mem::forget(b_rx);
+    drop(b_sock);
+
+    let timeout = Some(Duration::from_secs(10));
+    let mut buf = Vec::new();
+    a.recv_blocking(&mut buf, timeout).unwrap();
+    assert_eq!(buf, b"last words");
+
+    let t0 = Instant::now();
+    assert!(matches!(
+        a.recv_blocking(&mut buf, timeout),
+        Err(RingError::Closed)
+    ));
+    let big = vec![0u8; 2048];
+    let sent = (0..16).try_for_each(|_| a.send_blocking(&big, timeout));
+    assert!(matches!(sent, Err(RingError::Closed)));
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        t0.elapsed()
+    );
+}

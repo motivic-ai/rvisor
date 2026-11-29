@@ -29,7 +29,7 @@ mod worker_rpc;
 
 use std::fmt;
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -75,7 +75,8 @@ use routes::{AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_request};
 /// Default maximum number of concurrently handled HTTP/1.1 client connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
-const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(5);
+const ACCEPT_WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_LOG_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -372,11 +373,6 @@ impl ApiServer {
                 return Err(err);
             }
         };
-        if let Err(err) = listener.set_nonblocking(true) {
-            backend.shutdown();
-            return Err(err);
-        }
-
         let stop = Arc::new(AtomicBool::new(false));
         let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
         let max_connections = config.max_connections.max(1);
@@ -462,6 +458,7 @@ impl ApiServer {
             .spawn(move || {
                 while !accept_stop.load(Ordering::Acquire) {
                     match listener.accept() {
+                        Ok(_) if accept_stop.load(Ordering::Acquire) => break,
                         Ok((stream, _peer)) => {
                             let (lock, _) = &*accept_clients;
                             let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -482,14 +479,12 @@ impl ApiServer {
                                     let _slot = ClientSlotGuard {
                                         active_clients: client_slots,
                                     };
-                                    if stream.set_nonblocking(false).is_ok() {
-                                        http::serve_connection(
-                                            stream,
-                                            &client_stop,
-                                            request_read_timeout,
-                                            |req| dispatch_request(req, &client_state),
-                                        );
-                                    }
+                                    http::serve_connection(
+                                        stream,
+                                        &client_stop,
+                                        request_read_timeout,
+                                        |req| dispatch_request(req, &client_state),
+                                    );
                                 });
                             if spawn_res.is_err() {
                                 let (lock, cv) = &*accept_clients;
@@ -498,15 +493,12 @@ impl ApiServer {
                                 cv.notify_all();
                             }
                         }
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(ACCEPT_POLL_SLEEP);
-                        }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(_) => {
                             if accept_stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            thread::sleep(ACCEPT_POLL_SLEEP);
+                            thread::sleep(ACCEPT_ERROR_BACKOFF);
                         }
                     }
                 }
@@ -583,7 +575,9 @@ impl ApiServer {
         if let Some(mut rpc) = self.rpc_server.take() {
             rpc.shutdown();
         }
-        if let Some(handle) = self.accept_thread.take() {
+        if let Some(handle) = self.accept_thread.take()
+            && wake_accept(self.addr)
+        {
             let _ = handle.join();
         }
         let (lock, cv) = &*self.active_clients;
@@ -606,6 +600,22 @@ impl ApiServer {
     }
 }
 
+/// Unblock the accept loop by connecting to it once; false if the connect failed.
+fn wake_accept(addr: SocketAddr) -> bool {
+    let port = addr.port();
+    let targets: Vec<SocketAddr> = match addr {
+        SocketAddr::V4(a) if a.ip().is_unspecified() => vec![(Ipv4Addr::LOCALHOST, port).into()],
+        SocketAddr::V6(a) if a.ip().is_unspecified() => vec![
+            (Ipv6Addr::LOCALHOST, port).into(),
+            (Ipv4Addr::LOCALHOST, port).into(),
+        ],
+        _ => vec![addr],
+    };
+    targets
+        .iter()
+        .any(|t| TcpStream::connect_timeout(t, ACCEPT_WAKE_TIMEOUT).is_ok())
+}
+
 impl Drop for ApiServer {
     fn drop(&mut self) {
         self.shutdown();
@@ -617,6 +627,24 @@ mod tests {
     use super::*;
     use rvisor_infra_log::{ShardLog, SharedShardLog};
     use rvisor_protocol::LeaderTerm;
+
+    #[test]
+    fn shutdown_wakes_blocking_accept_on_unspecified_bind() {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let mut srv = ApiServer::start(ApiConfig::new(
+            "0.0.0.0:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log),
+        ))
+        .expect("start api");
+        let port = srv.local_addr().port();
+        let started = Instant::now();
+        srv.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2), "shutdown hung");
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "listener still open"
+        );
+    }
 
     #[test]
     fn start_rejects_rpc_tls_pem_without_rpc_listen_addr() {

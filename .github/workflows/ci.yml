@@ -56,25 +56,22 @@ jobs:
       - name: Run repository checks (policies, fmt, check, clippy)
         run: cargo xtask check
 
-      - name: Cache the pinned busybox source tarball
-        uses: actions/cache@v4
-        with:
-          path: target/fixtures/src/busybox-1.36.1.tar.bz2
-          key: busybox-src-1.36.1
+      - name: Build musl-static arm64 and x86_64 gate fixtures
+        run: cargo xtask fixtures --arch all
 
-      - name: Build static musl busybox for the M2 acceptance (musl-gcc)
-        timeout-minutes: 8
+      - name: Verify static busybox fixture runs natively
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools
-          cargo xtask busybox
+          set -euo pipefail
+          case "${{ matrix.arch }}" in
+            x86_64) dir=x86_64-linux-musl ;;
+            arm64) dir=aarch64-linux-musl ;;
+          esac
+          out=$(timeout 30 "target/fixtures/$dir/busybox" sh -c 'sleep 1; echo ok')
+          test "$out" = ok
 
       - name: Run default workspace tests (main stays green)
         timeout-minutes: 10
         run: cargo test --workspace
-
-      - name: Build musl-static arm64 and x86_64 gate fixtures
-        run: cargo xtask fixtures --arch all
 
       - name: Run join scoreboard
         run: cargo xtask bench join
