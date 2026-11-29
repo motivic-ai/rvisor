@@ -95,6 +95,46 @@ mod guest {
         }
         ret
     }
+
+    /// `mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)` in this process.
+    pub fn mmap_shared(fd: i32, len: u64) -> isize {
+        let ret: isize;
+        // SAFETY: a fresh mapping at an address the kernel picks replaces nothing.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inlateout("rax") 9isize => ret,
+                in("rdi") 0usize,
+                in("rsi") len,
+                in("rdx") 3usize,
+                in("r10") 1usize,
+                in("r8") fd as usize,
+                in("r9") 0usize,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        ret
+    }
+
+    /// `munmap(addr, len)`.
+    pub fn munmap(addr: u64, len: u64) -> isize {
+        let ret: isize;
+        // SAFETY: the caller no longer uses the range.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inlateout("rax") 11isize => ret,
+                in("rdi") addr,
+                in("rsi") len,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        ret
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -683,4 +723,203 @@ fn device_mmio_nvidia_uvm_maps_in_the_stub_at_offset_equal_to_address() {
     assert!(uvm_vmas().is_empty());
     assert_eq!(sb.load(sb.space, UVM_VA), Err(fault(UVM_VA)));
     assert_eq!(validate(&shared), NV_ERR_INVALID_ADDRESS);
+}
+
+/// On a host with the NVIDIA driver loaded: a `/dev/nvidiactl` descriptor that
+/// the warden issued `NV_ESC_RM_MAP_MEMORY` on for a system-memory object maps
+/// in a stub, and the guest's writes reach the warden's own mapping of it.
+/// Skipped where `/dev/nvidiactl` is absent; uses GPU 0 (`/dev/nvidia0`).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn device_mmio_nvidia_rm_map_memory_descriptor_maps_in_the_stub() {
+    const NV01_ROOT_CLIENT: u32 = 0x41;
+    const NV01_DEVICE_0: u32 = 0x80;
+    const NV20_SUBDEVICE_0: u32 = 0x2080;
+    const NV01_MEMORY_SYSTEM: u32 = 0x3e;
+    const LEN: u64 = 2 << 20;
+    const AT: u64 = 0x2000_0000;
+
+    /// `_IOWR('F', nr, size)`.
+    const fn nv_iowr(nr: u64, size: usize) -> u64 {
+        (3 << 30) | ((size as u64) << 16) | ((b'F' as u64) << 8) | nr
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Nvos21 {
+        h_root: u32,
+        h_parent: u32,
+        h_new: u32,
+        h_class: u32,
+        p_alloc_parms: u64,
+        params_size: u32,
+        status: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Nv0080Alloc {
+        device_id: u32,
+        h_client_share: u32,
+        h_target_client: u32,
+        h_target_device: u32,
+        flags: u32,
+        va_space_size: u64,
+        va_start_internal: u64,
+        va_limit_internal: u64,
+        va_mode: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryAlloc {
+        owner: u32,
+        type_: u32,
+        flags: u32,
+        width: u32,
+        height: u32,
+        pitch: i32,
+        attr: u32,
+        attr2: u32,
+        format: u32,
+        compr_covg: u32,
+        zcull_covg: u32,
+        range_lo: u64,
+        range_hi: u64,
+        size: u64,
+        alignment: u64,
+        offset: u64,
+        limit: u64,
+        address: u64,
+        ctag_offset: u32,
+        h_va_space: u32,
+        internal_flags: u32,
+        tag: u32,
+        numa_node: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Nvos33WithFd {
+        h_client: u32,
+        h_device: u32,
+        h_memory: u32,
+        offset: u64,
+        length: u64,
+        p_linear_address: u64,
+        status: u32,
+        flags: u32,
+        fd: i32,
+    }
+    const _: () = assert!(size_of::<Nvos21>() == 32);
+    const _: () = assert!(size_of::<Nv0080Alloc>() == 56);
+    const _: () = assert!(size_of::<MemoryAlloc>() == 128);
+    const _: () = assert!(size_of::<Nvos33WithFd>() == 56);
+
+    let open = |path: &str| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()
+    };
+    let Some(ctl) = open("/dev/nvidiactl") else {
+        eprintln!("skipped: no /dev/nvidiactl on this host");
+        return;
+    };
+    let alloc = |root: u32, parent: u32, class: u32, params: Option<&mut [u8]>| {
+        let mut p = Nvos21 {
+            h_root: root,
+            h_parent: parent,
+            h_class: class,
+            ..Nvos21::default()
+        };
+        if let Some(params) = params {
+            p.p_alloc_parms = params.as_mut_ptr() as u64;
+            p.params_size = params.len() as u32;
+        }
+        // SAFETY: `Nvos21` is `NVOS21_PARAMETERS`; the nested block outlives the call.
+        let rc = unsafe { guest::ioctl(ctl.as_raw_fd(), nv_iowr(0x2b, 32), &mut p) };
+        assert_eq!((rc, p.status), (0, 0), "RM_ALLOC class {class:#x}");
+        p.h_new
+    };
+    fn bytes<T>(v: &mut T) -> &mut [u8] {
+        // SAFETY: a plain `repr(C)` parameter block viewed as its bytes.
+        unsafe { core::slice::from_raw_parts_mut((v as *mut T).cast(), size_of::<T>()) }
+    }
+
+    let root = alloc(0, 0, NV01_ROOT_CLIENT, None);
+    let gpu = open("/dev/nvidia0").expect("open /dev/nvidia0");
+    let mut ctl_fd = ctl.as_raw_fd();
+    // SAFETY: `NV_ESC_REGISTER_FD` takes the control descriptor as one `int`.
+    let rc = unsafe { guest::ioctl(gpu.as_raw_fd(), nv_iowr(0xc9, 4), &mut ctl_fd) };
+    assert_eq!(rc, 0, "REGISTER_FD");
+    let mut device_params = Nv0080Alloc {
+        h_client_share: root,
+        ..Nv0080Alloc::default()
+    };
+    let h_device = alloc(root, root, NV01_DEVICE_0, Some(bytes(&mut device_params)));
+    let mut sub_device_id = 0u32;
+    alloc(
+        root,
+        h_device,
+        NV20_SUBDEVICE_0,
+        Some(bytes(&mut sub_device_id)),
+    );
+    let mut memory_params = MemoryAlloc {
+        owner: root,
+        type_: 13,
+        flags: 0x1 | 0x100 | 0x4000 | 0x8000,
+        attr: (3 << 27) | (1 << 25),
+        attr2: (2 << 2) | 1,
+        format: 6,
+        size: LEN,
+        alignment: PAGE,
+        limit: LEN - 1,
+        ..MemoryAlloc::default()
+    };
+    let memory = alloc(
+        root,
+        h_device,
+        NV01_MEMORY_SYSTEM,
+        Some(bytes(&mut memory_params)),
+    );
+
+    let mapfd = open("/dev/nvidiactl").expect("open the mapping descriptor");
+    let mut map = Nvos33WithFd {
+        h_client: root,
+        h_device,
+        h_memory: memory,
+        length: LEN,
+        fd: mapfd.as_raw_fd(),
+        ..Nvos33WithFd::default()
+    };
+    // SAFETY: `Nvos33WithFd` is `nv_ioctl_nvos33_parameters_with_fd`.
+    let rc = unsafe { guest::ioctl(ctl.as_raw_fd(), nv_iowr(0x4e, 56), &mut map) };
+    assert_eq!((rc, map.status), (0, 0), "RM_MAP_MEMORY");
+
+    let own = guest::mmap_shared(mapfd.as_raw_fd(), LEN);
+    assert!(own > 0, "warden mmap: {own}");
+    let own = own as *mut u64;
+    // SAFETY: `own` is a live shared mapping of `LEN` bytes until the `munmap` below.
+    unsafe { own.write_volatile(0x1111) };
+
+    let sb = Sandbox::new();
+    let id = sb
+        .plat
+        .registry()
+        .register_device(mapfd.try_clone().expect("dup mapfd").into())
+        .expect("register /dev/nvidiactl");
+    let at = GuestRange::new(AT, LEN);
+    sb.plat
+        .map(sb.space, at, device(id, 0, LEN), RW)
+        .expect("map the RM_MAP_MEMORY descriptor");
+    assert_eq!(sb.load(sb.space, AT), Ok(0x1111));
+    assert_eq!(sb.store(sb.space, AT + 8, 0x2222), Exit::Syscall);
+    assert_eq!(sb.store(sb.space, AT + LEN - 8, 0x3333), Exit::Syscall);
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(own.add(1).read_volatile(), 0x2222);
+        assert_eq!(own.add((LEN / 8 - 1) as usize).read_volatile(), 0x3333);
+    }
+
+    sb.plat.unmap(sb.space, at).expect("unmap");
+    assert_eq!(sb.load(sb.space, AT), Err(fault(AT)));
+    assert_eq!(guest::munmap(own as u64, LEN), 0);
 }
