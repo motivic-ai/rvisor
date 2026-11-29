@@ -154,4 +154,29 @@ Baseline `origin/main` at handover: `12ef452`.
 
 ## Traps
 
+- **Backticks inside double-quoted shell strings (`gh ... --body "..."`, `git commit -m "..."`):** Bash executes backticked tokens as commands, and `x86_64` is a real Linux command (`setarch` alias) that opens an interactive shell and hangs waiting on the terminal forever. Always use `--body-file` or a heredoc with a single-quoted delimiter (`<<'EOF'`).
+- **Commands without timeouts hang indefinitely:** Always wrap `gh pr checks --watch`, `gh run watch`, `runsc`, `unshare`, `docker run`, conformance runs, and benchmark runs in `timeout <secs> ...`. In Rust test harnesses spawning `runsc`/`unshare`, enforce per-command timeouts both in the helper shell and via a Rust reader thread + `recv_timeout`, and never call unbounded `read_line` inside `Drop` on a potentially stalled child pipe.
+- **Known CI test flakes (do not misattribute to unrelated PRs):**
+  - `crates/rvisor-warden/tests/live_snapshot_restore.rs:932` (`live_frames_after_teardown: left 35, right 0`): guest sleeps `300 ms` before exiting; if Phase-2 `frozen.commit_to_store` (holding 35 frozen `ExtentSlice` refs outside STW) exceeds `300 ms` on a slow CI disk, `warden-vcpu-0` tears down and samples `pool.live_frames() == 35` before `frozen` drops. Fix in Next Step 3.
+  - `crates/rvisor-kernel-task/tests/f7_threads_futex_and_s3_stw.rs:2354` (`regression_futex_unqueue_vs_concurrent_requeue_stress`: `waiter_unqueues > 0` failed on 4-core CI when 4 requeue threads finished 400 iters before any waiter started). Fixed in PR #237.
+  - Unrelated cross-swath CI flakes observed on kernel PRs: `rvisor-infra-membership` (`fenced_cloud_termination_atomic_across_rejoins_and_leader_failover`, 60 ms timeout on 4-core arm64) and `rvisor-infra-registry` (`dedupe_vs_gc_chaos_stress_short_lived_passes`, `passes_committed > 20` on slow x86-64). Always inspect job logs before assuming a kernel regression; re-trigger failed jobs with `gh run rerun <run_id> --failed`.
+  - `cargo xtask test rvisor-warden` executes `#[ignore = "benchmark"]` `snapshot_runsc_bench` in debug mode, where unoptimized 16 MiB Full snapshot hashing outlives the guest sleep window; run `snapshot_runsc_bench` only in `--release -- --ignored --nocapture --test-threads=1`.
+- **Linux 6.18.58 `PAGEMAP_SCAN` kernel bug:** Passing `vec_len > 512` when `>512` regions match returns all regions in one ioctl while leaving `arg.walk_end` at the 512-entry `PAGEMAP_WALK_SIZE` boundary, causing callers looping on `walk_end < end` to double-count the tail (`1128` vs `820`). Every `PAGEMAP_SCAN` caller MUST cap `vec_len <= 512` (enforced in `rvisor-kernel-table`).
+- **Host & environment limits (x86-64 WSL2 Linux `6.18.58.1-microsoft-standard-WSL2`, 16C/32T, 78 GiB RAM):**
+  - `/dev/kvm` is nested AMD-V: valid for correctness, NOT realistic bare-metal KVM timings for `rvisor` or `runsc --platform=kvm`.
+  - Native `arm64` execution, 128-byte cache lines, arm64 Dekker `SeqCst` fences, and arm64 Linux 6.10+ `UFFD_FEATURE_WP_ASYNC`/`PAGEMAP_SCAN` cannot be verified locally (`CI/Linux (arm64)` covers functional tests on `ubuntu-24.04-arm` without KVM).
+  - `runsc release-20261123.2` rejects `--rootless` with `create`/`restore`; unprivileged OCI checkpoint/restore requires `unshare -Urm` with file-redirected stdio (`</dev/null >out 2>err`) so daemonized sentry/gofer processes do not hold parent pipes open.
+  - `ExtentPool::new()` (without `with_min_slab_pages(512)`) allocates 1 `memfd` per 4 KiB page and hits `EMFILE` (`errno 24`) at 4 MiB under `ulimit -n = 1024` (and KVM memslot limits); `rvisor-warden` uses 2 MiB slabs (`WARDEN_EXTENT_SLAB_PAGES = 512`).
+  - x86-64 `PtracePlatform` has `vcpu_thread_movable == false`: `new_vcpu`, `run`, and `destroy_vcpu` MUST stay on the same OS thread (`warden-vcpu-0`).
+- **Recurring review/audit bug classes in kernel crates:**
+  - *Lock order & `held_lock_count() == 0`:* Never hold `OrderedLock` (`FsRename`/`DentryRow`/`MountTable`/`AddressSpaceMapping`/`FileContent`) across `Platform` calls, blocking `Host`/blob I/O, `AttrNotifier::notify`, `WaitQueue` wakes, or `Condvar::wait`. Unpin dentries strictly after releasing parent locks.
+  - *STW & blocking syscalls:* Persist absolute `Deadline` or phase in `RestartRecord` so STW never resets relative timeouts or re-executes side effects (e.g., `connect(2)`); never put `RDHUP` in `OUT`-only wake masks (half-closed write busy-spin livelock); return `EAGAIN` if `wait_queues` is empty.
+  - *VFS eviction & overlay races:* Keep materialized base dentries pinned across `unlink`/`rename` locks; re-check whiteouts under `parent_guard` after cold lookup; consult `FileContentHost::has_dirty_pages` before evicting clean-looking base files (`MAP_SHARED` writes); pass `FileKind` + `nlink` to `on_inode_free_with_thread`; block guest namespace mutations on virtual mounts (`/proc`, `/sys`, `/sys/fs/cgroup`).
+  - *Dual-column & dual-arch ABI traps:* Mutate `blocked_mask` only through `TaskTables::set_blocked_mask` (never direct `task_private` field assignment); watch `aarch64` vs `x86_64` ABI differences (`struct stat` 128 B vs 144 B with swapped `st_nlink`/`st_mode`, packed `epoll_event` on x86-64 only, `O_DIRECTORY`/`O_NOFOLLOW` constants, `SA_RESTORER` mandatory on native Linux x86-64 so `spinloop-raw-sigaction` runs only inside rvisor on x86-64).
+  - *Shared worktrees & `gh pr merge`:* Never edit another lead's active worktree, and omit `--delete-branch` when merging a branch checked out in any local worktree (`gh pr merge` succeeds remotely then exits 1 failing local branch deletion).
+
+---
+
+## Asked of others
+
 *(Writing next...)*
