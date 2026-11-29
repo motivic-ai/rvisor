@@ -1021,6 +1021,7 @@ fn execve_inner(
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
     spec.execfn = Some(&path);
+    spec.vdso_base = ctx.mm.vdso_base();
     if let Some(h) = rvisor_kernel_core::try_host() {
         let _ = h.fill_random(&mut spec.random);
     }
