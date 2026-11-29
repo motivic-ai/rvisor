@@ -31,10 +31,12 @@ use rvisor_protocol::{
 };
 use rvisor_rpc::edge::{
     CreateSandboxRequest, EdgeServiceClient, ExecStreamChunk, ExecStreamRequest, GetSandboxRequest,
-    JobTier, ListSandboxesRequest, PreemptionOutcome, SandboxState, TerminateSandboxRequest,
+    JobTier, ListSandboxesRequest, METHOD_TERMINATE_SANDBOX, PreemptionOutcome, SandboxState,
+    TerminateSandboxRequest, TerminateSandboxResponse,
 };
 use rvisor_rpc::{
-    CallOptions, ClientConn, ClientConnectConfig, RecvItem, StatusCode, build_client_tls_config,
+    CallOptions, ClientConn, ClientConnectConfig, RecvItem, StatusCode, SyncClientConn,
+    build_client_tls_config,
 };
 
 // ============================================================================
@@ -1621,4 +1623,372 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
             resp.body
         );
     }
+}
+
+// ============================================================================
+// 8. Adversarial Regressions: M1 Auth Smuggling, M2 Alias ABA, M3 HoL, m1 Flood
+// ============================================================================
+
+#[test]
+fn auth_dual_channel_smuggling_open_mode_signer_and_control_chars() {
+    // 8a. Authenticated mode: dual-channel smuggling, duplicate metadata, and control chars.
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let api_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(shared_log),
+    )
+    .with_api_key(Some("valid-admin-key".to_owned()))
+    .with_ingress_signer_token(Some("signer-key-xyz".to_owned()))
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let server = ApiServer::start(api_cfg).expect("start auth ApiServer");
+    let conn =
+        ClientConn::connect(server.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap();
+    let client = EdgeServiceClient::new(conn);
+
+    // Dual-channel smuggling: BOTH auth_token AND authorization metadata (even if valid!).
+    let dual_opts = CallOptions::with_auth("valid-admin-key")
+        .with_meta("Authorization", "Bearer valid-admin-key");
+    let err_dual = client
+        .list_sandboxes(&ListSandboxesRequest { limit: 10 }, &dual_opts)
+        .expect_err("dual-channel auth must be rejected");
+    assert_eq!(err_dual.code, StatusCode::Unauthenticated);
+
+    // Duplicate authorization metadata.
+    let dup_opts = CallOptions::default()
+        .with_meta("authorization", "Bearer valid-admin-key")
+        .with_meta("Authorization", "Bearer valid-admin-key");
+    assert_eq!(
+        client
+            .list_sandboxes(&ListSandboxesRequest { limit: 10 }, &dup_opts)
+            .unwrap_err()
+            .code,
+        StatusCode::Unauthenticated
+    );
+
+    // Control characters, whitespace, DEL, and non-ASCII rejected on both channels.
+    for bad in [
+        "valid-admin-key\r\n",
+        "valid\0key",
+        "valid\x1fkey",
+        "valid\x7fkey",
+        "valid key",
+        "valid\u{00A0}key",
+    ] {
+        assert_eq!(
+            client
+                .list_sandboxes(
+                    &ListSandboxesRequest { limit: 10 },
+                    &CallOptions::with_auth(bad)
+                )
+                .unwrap_err()
+                .code,
+            StatusCode::Unauthenticated,
+            "expected Unauthenticated for auth_token={bad:?}"
+        );
+        assert_eq!(
+            client
+                .list_sandboxes(
+                    &ListSandboxesRequest { limit: 10 },
+                    &CallOptions::default().with_meta("authorization", format!("Bearer {bad}")),
+                )
+                .unwrap_err()
+                .code,
+            StatusCode::Unauthenticated,
+            "expected Unauthenticated for authorization metadata={bad:?}"
+        );
+    }
+
+    // 8b. Open mode (no admin key, no tenants, ingress_signer_token configured):
+    // rejects ingress_signer_token on BOTH channels and on dual-channel smuggling.
+    let open_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let open_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(open_log),
+    )
+    .with_ingress_signer_token(Some("open-signer-secret".to_owned()))
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let open_srv = ApiServer::start(open_cfg).expect("start open ApiServer");
+    let open_conn =
+        ClientConn::connect(open_srv.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap();
+    let open_cli = EdgeServiceClient::new(open_conn);
+
+    // Plain open-mode call succeeds.
+    assert!(
+        open_cli
+            .list_sandboxes(&ListSandboxesRequest { limit: 10 }, &CallOptions::default())
+            .is_ok()
+    );
+
+    // Signer token in auth_token -> Unauthenticated.
+    assert_eq!(
+        open_cli
+            .list_sandboxes(
+                &ListSandboxesRequest { limit: 10 },
+                &CallOptions::with_auth("open-signer-secret"),
+            )
+            .unwrap_err()
+            .code,
+        StatusCode::Unauthenticated
+    );
+
+    // Signer token in authorization metadata -> Unauthenticated.
+    assert_eq!(
+        open_cli
+            .list_sandboxes(
+                &ListSandboxesRequest { limit: 10 },
+                &CallOptions::default().with_meta("Authorization", "Bearer open-signer-secret"),
+            )
+            .unwrap_err()
+            .code,
+        StatusCode::Unauthenticated
+    );
+
+    // Signer token smuggled in authorization metadata alongside a dummy auth_token -> Unauthenticated.
+    assert_eq!(
+        open_cli
+            .list_sandboxes(
+                &ListSandboxesRequest { limit: 10 },
+                &CallOptions::with_auth("dummy")
+                    .with_meta("Authorization", "Bearer open-signer-secret"),
+            )
+            .unwrap_err()
+            .code,
+        StatusCode::Unauthenticated
+    );
+}
+
+#[test]
+fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    let mut t50 = TenantRecord::new(50, "alias-aba-tenant", TenantQuotaMode::HomeShard);
+    t50.on_demand = TierQuota::unlimited();
+    tenants.create_tenant(t50).unwrap();
+    let t50_key = tenants.issue_api_key(50, "k50").unwrap().plaintext_key;
+
+    let api_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(shared_log.clone()),
+    )
+    .with_tenants(tenants)
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let server = ApiServer::start(api_cfg).expect("start ApiServer");
+
+    let conn =
+        ClientConn::connect(server.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap();
+    let client = EdgeServiceClient::new(conn);
+    let opts = CallOptions::with_auth(&t50_key);
+
+    // Invalid alias syntax must fail fast BEFORE creating a job in the shard log.
+    let bad_name_err = client
+        .create_sandbox(&base_create_req([0xA0; 16], "bad_alias!"), &opts)
+        .expect_err("invalid alias must fail");
+    assert_eq!(bad_name_err.code, StatusCode::InvalidArgument);
+    assert!(
+        shared_log.list_jobs().is_empty(),
+        "invalid alias must not create an orphan sandbox"
+    );
+
+    // 1. Create sandbox A with name="web".
+    let req_a = base_create_req([0xA1; 16], "web");
+    let resp_a = client.create_sandbox(&req_a, &opts).expect("create A");
+    assert!(!resp_a.deduplicated);
+    let job_a = JobId::new(resp_a.job_shard, resp_a.job_seq);
+    assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_a);
+
+    // 2. Rebind "web" to sandbox B.
+    let req_b = base_create_req([0xB2; 16], "web");
+    let resp_b = client.create_sandbox(&req_b, &opts).expect("create B");
+    assert!(!resp_b.deduplicated);
+    let job_b = JobId::new(resp_b.job_shard, resp_b.job_seq);
+    assert_ne!(job_a, job_b);
+    assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_b);
+
+    // 3. Replay A's CreateSandbox request_id with name="web": must return deduplicated A
+    //    WITHOUT rolling back "web" -> A!
+    let replay_a1 = client
+        .create_sandbox(&req_a, &opts)
+        .expect("idempotent replay A #1");
+    assert!(replay_a1.deduplicated);
+    assert_eq!(JobId::new(replay_a1.job_shard, replay_a1.job_seq), job_a);
+    assert_eq!(
+        server.aliases().get(50, "web").unwrap().job_id,
+        job_b,
+        "stale idempotent retry rolled back rebound alias!"
+    );
+
+    // 4. Delete "web" and replay A again: must NOT resurrect "web" -> A!
+    assert!(server.aliases().delete(50, "web").is_some());
+    assert!(server.aliases().get(50, "web").is_none());
+
+    let replay_a2 = client
+        .create_sandbox(&req_a, &opts)
+        .expect("idempotent replay A #2");
+    assert!(replay_a2.deduplicated);
+    assert_eq!(JobId::new(replay_a2.job_shard, replay_a2.job_seq), job_a);
+    assert!(
+        server.aliases().get(50, "web").is_none(),
+        "stale idempotent retry resurrected deleted alias!"
+    );
+}
+
+#[test]
+fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(2)));
+    let worker = MockWorker::start(TerminateStatus::Delivered);
+    shared_log.register_worker(WorkerSummary {
+        worker_id: 88,
+        identity: "worker-88".to_owned(),
+        listen_addr: worker.addr.to_string(),
+        arch: HostArch::X86_64,
+        lease_term: LeaseTerm(4),
+        total_cpu_millis: 8000,
+        free_cpu_millis: 8000,
+        total_memory_mib: 16384,
+        free_memory_mib: 16384,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 0,
+    });
+
+    let api_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(shared_log.clone()),
+    )
+    .with_terminate_wait_timeout(Duration::from_millis(800))
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let server = ApiServer::start(api_cfg).expect("start ApiServer");
+    let rpc_addr = server.rpc_addr().unwrap();
+
+    let conn = ClientConn::connect(rpc_addr, ClientConnectConfig::default()).unwrap();
+    let client = Arc::new(EdgeServiceClient::new(conn));
+    let opts = CallOptions::default().with_deadline(Duration::from_secs(5));
+
+    // Create an unplaced sandbox whose TerminateSandbox will wait ~500ms for placement,
+    // plus a sibling sandbox for concurrent queries.
+    let sb_unplaced = client
+        .create_sandbox(&base_create_req([0xC1; 16], "slow-term"), &opts)
+        .unwrap();
+    let sb_other = client
+        .create_sandbox(&base_create_req([0xC2; 16], "fast-sibling"), &opts)
+        .unwrap();
+
+    // Launch slow TerminateSandbox (waiting 500ms on placement) on the shared multiplexed ClientConn.
+    let cli_bg = Arc::clone(&client);
+    let term_handle = thread::spawn(move || {
+        let t0 = Instant::now();
+        let res = cli_bg.terminate_sandbox(
+            &TerminateSandboxRequest {
+                job_shard: sb_unplaced.job_shard,
+                job_seq: sb_unplaced.job_seq,
+                grace_ms: 500,
+            },
+            &CallOptions::default().with_deadline(Duration::from_millis(500)),
+        );
+        (res, t0.elapsed())
+    });
+
+    // Give TerminateSandbox time to enter its placement-wait loop on its stream thread.
+    thread::sleep(Duration::from_millis(40));
+
+    // Sibling PING, GetSandbox, and CreateSandbox on the EXACT SAME ClientConn must finish
+    // in milliseconds while TerminateSandbox is still blocked!
+    let t_siblings = Instant::now();
+    let ping_rtt = client
+        .conn()
+        .ping(Duration::from_secs(2))
+        .expect("sibling PING must succeed promptly");
+    let got = client
+        .get_sandbox(
+            &GetSandboxRequest {
+                job_shard: sb_other.job_shard,
+                job_seq: sb_other.job_seq,
+            },
+            &opts,
+        )
+        .expect("sibling GetSandbox must succeed promptly");
+    assert_eq!(got.name, "fast-sibling");
+    let created = client
+        .create_sandbox(&base_create_req([0xC3; 16], "sibling-create"), &opts)
+        .expect("sibling CreateSandbox must succeed promptly");
+    let sibling_elapsed = t_siblings.elapsed();
+
+    assert!(
+        sibling_elapsed < Duration::from_millis(250),
+        "sibling RPCs were head-of-line blocked by TerminateSandbox! elapsed={sibling_elapsed:?}, ping={ping_rtt:?}"
+    );
+
+    let (term_res, term_elapsed) = term_handle.join().unwrap();
+    assert_eq!(term_res.unwrap_err().code, StatusCode::DeadlineExceeded);
+    assert!(
+        term_elapsed >= Duration::from_millis(450),
+        "expected slow terminate to wait ~500ms, waited {term_elapsed:?}"
+    );
+
+    // Also verify SyncClientConn::call_unary_slice works seamlessly with stream-dispatched TerminateSandbox.
+    let job_placed = JobId::new(created.job_shard, created.job_seq);
+    shared_log
+        .append_placement(
+            LeaderTerm(2),
+            PlacementRecord::assigned(job_placed, 88, Attempt(1), PlacementEpoch(1), 1, 0),
+        )
+        .unwrap();
+    let mut sync_conn =
+        SyncClientConn::connect(rpc_addr, ClientConnectConfig::default()).expect("sync connect");
+    let req_bytes = TerminateSandboxRequest {
+        job_shard: job_placed.shard,
+        job_seq: job_placed.sequence,
+        grace_ms: 1234,
+    }
+    .encode();
+    let raw_resp = sync_conn
+        .call_unary_slice(METHOD_TERMINATE_SANDBOX, &req_bytes, &opts)
+        .expect("SyncClientConn terminate must succeed");
+    let term_resp = TerminateSandboxResponse::decode(raw_resp).expect("decode terminate resp");
+    assert_eq!(term_resp.status, TerminateStatus::Delivered as u8);
+    assert_eq!(worker.take_received()[0].grace_ms, 1234);
+}
+
+#[test]
+fn stream_exec_bounds_infinite_empty_frames_with_resource_exhausted() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let api_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(shared_log),
+    )
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let server = ApiServer::start(api_cfg).expect("start ApiServer");
+
+    let conn =
+        ClientConn::connect(server.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap();
+    let client = EdgeServiceClient::new(conn);
+    let opts = CallOptions::default().with_deadline(Duration::from_secs(10));
+
+    let sb = client
+        .create_sandbox(&base_create_req([0xD9; 16], "empty-flood"), &opts)
+        .unwrap();
+
+    let empty_frame = ExecStreamRequest {
+        job_shard: sb.job_shard,
+        job_seq: sb.job_seq,
+        chunk_count: 0,
+        chunk_bytes: 0,
+        delay_ms: 0,
+        stdin_chunk: Vec::new(),
+    }
+    .encode();
+
+    let mut st = client.open_stream_exec(&opts).unwrap();
+    // Send 16,385 empty frames (exceeding MAX_EXEC_TOTAL_CHUNKS = 16,384).
+    for _ in 0..16_385 {
+        if st.send(&empty_frame).is_err() {
+            break;
+        }
+    }
+    let _ = st.close_send();
+
+    let err = st
+        .recv_next()
+        .expect_err("empty ExecStreamRequest flood must be capped");
+    assert_eq!(err.code, StatusCode::ResourceExhausted);
 }

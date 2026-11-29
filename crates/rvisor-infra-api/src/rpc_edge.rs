@@ -5,6 +5,21 @@
 //! with fail-closed multi-tenant authentication, domain-separated `RequestId` deduplication,
 //! per-tier rate/quota enforcement, strict deadline bounding, and bounded bidirectional
 //! `StreamExec`.
+//!
+//! ## Dispatch Model (`RvrpServer` per-method inline vs streaming)
+//! - `METHOD_CREATE_SANDBOX`, `METHOD_GET_SANDBOX`, and `METHOD_LIST_SANDBOXES` run inline
+//!   on the connection's `mio` event loop (`handle_unary`, zero thread spawn) for minimal
+//!   steady-state unary latency. Note that `CreateSandbox` with `wait_ready: true` blocks
+//!   while waiting for placement/readiness up to `min(call_deadline, default_wait_timeout_ms)`;
+//!   multiplexed callers expecting long readiness waits on a shared `ClientConn` should set
+//!   a tight `CallOptions::deadline` or use a dedicated connection to avoid head-of-line
+//!   blocking sibling streams on that connection.
+//! - `METHOD_TERMINATE_SANDBOX` and `METHOD_STREAM_EXEC` return `true` from `is_streaming`
+//!   so `RvrpServer` dispatches them on dedicated per-stream handler threads (`handle_stream`).
+//!   Moving `METHOD_TERMINATE_SANDBOX` off the event loop prevents placement-wait or direct
+//!   worker TCP RPCs from head-of-line blocking sibling `GetSandbox`, `CreateSandbox`, or
+//!   `PING` calls on the same multiplexed `ClientConn` while staying 100% wire-compatible
+//!   with both `ClientConn::call_unary` and `SyncClientConn::call_unary_slice`.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -24,7 +39,7 @@ use rvisor_rpc::edge::{
 };
 use rvisor_rpc::{RequestContext, RpcError, RpcHandler, ServerStream, StatusCode};
 
-use crate::directory::normalize_dns_label;
+use crate::directory::{DirectoryError, normalize_dns_label};
 use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
@@ -35,6 +50,7 @@ use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
 const MAX_LIST_SANDBOXES: usize = 10_000;
 const LIST_ENRICH_QUERY_CAP: usize = 256;
+const MAX_TERMINATE_REQ_BYTES: usize = 4096;
 
 const MAX_EXEC_CHUNK_COUNT: u32 = 4096;
 const MAX_EXEC_CHUNK_BYTES: u32 = 256 * 1024;
@@ -194,21 +210,21 @@ impl ApiRpcHandler {
                 Err(err) => return Err(RpcError::new(StatusCode::Unavailable, err.message)),
             };
 
-        if let Some(ref alias) = normalized_name {
-            let already_matches = outcome.deduplicated
-                && self
-                    .state
-                    .aliases
-                    .get(effective_tenant_id, alias)
-                    .is_some_and(|b| b.job_id == outcome.job_id);
-            if !already_matches {
-                let _ = self.state.aliases.set(
+        // Never mutate `state.aliases` on an idempotent retry (`outcome.deduplicated == true`):
+        // replaying an older create request must not roll back or resurrect an alias that was
+        // subsequently rebound to another sandbox or deleted (ABA prevention).
+        if !outcome.deduplicated
+            && let Some(ref alias) = normalized_name
+        {
+            self.state
+                .aliases
+                .set(
                     effective_tenant_id,
                     effective_tenant_id,
                     alias,
                     outcome.job_id,
-                );
-            }
+                )
+                .map_err(map_directory_error_rpc)?;
         }
 
         if req.wait_ready {
@@ -402,13 +418,15 @@ impl ApiRpcHandler {
         let enrich = jobs.len() <= LIST_ENRICH_QUERY_CAP;
 
         let mut sandboxes = Vec::with_capacity(jobs.len());
-        for job in jobs {
+        for (idx, job) in jobs.into_iter().enumerate() {
+            if enrich || idx.is_multiple_of(64) {
+                check_deadline(ctx.deadline_at)?;
+            }
             let name = alias_map
                 .get(&(job.tenant_id, job.job_id))
                 .cloned()
                 .unwrap_or_default();
             if enrich
-                && Instant::now() < ctx.deadline_at
                 && let Ok(q) = self.state.backend.query_job(job.job_id)
                 && q.found
             {
@@ -491,6 +509,30 @@ impl ApiRpcHandler {
         }
     }
 
+    fn handle_stream_terminate(
+        &self,
+        ctx: &RequestContext,
+        auth: AuthIdentity,
+        stream: &mut ServerStream,
+    ) -> Result<(), RpcError> {
+        check_deadline(ctx.deadline_at)?;
+        let mut req_buf = Vec::with_capacity(64);
+        while let Some(chunk) = stream.recv_next()? {
+            if req_buf.len().saturating_add(chunk.len()) > MAX_TERMINATE_REQ_BYTES {
+                return Err(RpcError::new(
+                    StatusCode::ResourceExhausted,
+                    format!("TerminateSandbox request exceeds max {MAX_TERMINATE_REQ_BYTES} bytes"),
+                ));
+            }
+            req_buf.extend_from_slice(&chunk);
+        }
+        check_stream_active(stream, &self.state)?;
+        let resp = self.handle_terminate_sandbox(ctx, auth, &req_buf)?;
+        check_stream_active(stream, &self.state)?;
+        stream.send_data(&resp)?;
+        Ok(())
+    }
+
     fn handle_stream_exec(
         &self,
         ctx: &RequestContext,
@@ -532,6 +574,7 @@ impl ApiRpcHandler {
 
         let mut seq_out = 0u32;
         let mut total_output_bytes = 0usize;
+        let mut inbound_frames: u32 = 1;
 
         process_exec_request(
             first_req,
@@ -549,6 +592,15 @@ impl ApiRpcHandler {
                 return Err(RpcError::new(
                     StatusCode::DeadlineExceeded,
                     "exec stream deadline exceeded",
+                ));
+            }
+            inbound_frames = inbound_frames.saturating_add(1);
+            if inbound_frames > MAX_EXEC_TOTAL_CHUNKS {
+                return Err(RpcError::new(
+                    StatusCode::ResourceExhausted,
+                    format!(
+                        "exec stream inbound frame count exceeded cap of {MAX_EXEC_TOTAL_CHUNKS}"
+                    ),
                 ));
             }
             let req = ExecStreamRequest::decode(&raw)?;
@@ -574,7 +626,7 @@ impl ApiRpcHandler {
 
 impl RpcHandler for ApiRpcHandler {
     fn is_streaming(&self, method_id: u16) -> bool {
-        method_id == METHOD_STREAM_EXEC
+        matches!(method_id, METHOD_STREAM_EXEC | METHOD_TERMINATE_SANDBOX)
     }
 
     fn handle_unary(&self, ctx: &RequestContext, req_body: &[u8]) -> Result<Vec<u8>, RpcError> {
@@ -601,14 +653,14 @@ impl RpcHandler for ApiRpcHandler {
         check_deadline(ctx.deadline_at)?;
         let auth = authenticate_rpc(ctx, &self.state)?;
 
-        if ctx.method_id != METHOD_STREAM_EXEC {
-            return Err(RpcError::new(
+        match ctx.method_id {
+            METHOD_STREAM_EXEC => self.handle_stream_exec(ctx, auth, stream),
+            METHOD_TERMINATE_SANDBOX => self.handle_stream_terminate(ctx, auth, stream),
+            other => Err(RpcError::new(
                 StatusCode::Unimplemented,
-                format!("unknown streaming RPC method {}", ctx.method_id),
-            ));
+                format!("unknown streaming RPC method {other}"),
+            )),
         }
-
-        self.handle_stream_exec(ctx, auth, stream)
     }
 }
 
@@ -762,32 +814,11 @@ fn check_deadline(deadline_at: Instant) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn extract_rpc_token(ctx: &RequestContext) -> Result<Option<&str>, RpcError> {
-    if let Some(ref raw) = ctx.auth_token {
-        let trimmed = trim_ascii_ows(raw);
-        if trimmed.is_empty() || trimmed.bytes().any(|b| b == b' ' || b == b'\t') {
-            return Err(RpcError::new(
-                StatusCode::Unauthenticated,
-                "invalid auth_token",
-            ));
-        }
-        return Ok(Some(trimmed));
-    }
+fn is_valid_token_syntax(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
+}
 
-    let mut auth_entries = ctx
-        .metadata
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-        .map(|(_, v)| v.as_str());
-    let Some(raw) = auth_entries.next() else {
-        return Ok(None);
-    };
-    if auth_entries.next().is_some() {
-        return Err(RpcError::new(
-            StatusCode::Unauthenticated,
-            "duplicate authorization metadata",
-        ));
-    }
+fn parse_bearer_metadata_value(raw: &str) -> Result<&str, RpcError> {
     let trimmed = trim_ascii_ows(raw);
     let Some((scheme, rest)) = trimmed.split_once([' ', '\t']) else {
         return Err(RpcError::new(
@@ -802,36 +833,100 @@ fn extract_rpc_token(ctx: &RequestContext) -> Result<Option<&str>, RpcError> {
         ));
     }
     let token = trim_ascii_ows(rest);
-    if token.is_empty() || token.bytes().any(|b| b == b' ' || b == b'\t') {
+    if !is_valid_token_syntax(token) {
         return Err(RpcError::new(
             StatusCode::Unauthenticated,
             "empty or malformed bearer token",
         ));
     }
-    Ok(Some(token))
+    Ok(token)
+}
+
+fn any_channel_matches_signer_key(ctx: &RequestContext, state: &ApiState) -> bool {
+    let Some(ref signer_key) = state.ingress_signer_key else {
+        return false;
+    };
+    if let Some(ref raw) = ctx.auth_token
+        && signer_key.verify(trim_ascii_ows(raw))
+    {
+        return true;
+    }
+    for (k, v) in &ctx.metadata {
+        if !k.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        let trimmed = trim_ascii_ows(v);
+        if signer_key.verify(trimmed) {
+            return true;
+        }
+        if let Some((scheme, rest)) = trimmed.split_once([' ', '\t'])
+            && scheme.eq_ignore_ascii_case("bearer")
+            && signer_key.verify(trim_ascii_ows(rest))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_rpc_token(ctx: &RequestContext) -> Result<Option<&str>, RpcError> {
+    let mut auth_meta = ctx
+        .metadata
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v.as_str());
+    let first_meta = auth_meta.next();
+    let has_duplicate_meta = auth_meta.next().is_some();
+
+    if has_duplicate_meta {
+        return Err(RpcError::new(
+            StatusCode::Unauthenticated,
+            "duplicate authorization metadata",
+        ));
+    }
+
+    if let Some(ref raw) = ctx.auth_token {
+        if first_meta.is_some() {
+            return Err(RpcError::new(
+                StatusCode::Unauthenticated,
+                "cannot supply both auth_token and authorization metadata",
+            ));
+        }
+        let trimmed = trim_ascii_ows(raw);
+        if !is_valid_token_syntax(trimmed) {
+            return Err(RpcError::new(
+                StatusCode::Unauthenticated,
+                "invalid auth_token",
+            ));
+        }
+        return Ok(Some(trimmed));
+    }
+
+    match first_meta {
+        None => Ok(None),
+        Some(raw) => parse_bearer_metadata_value(raw).map(Some),
+    }
 }
 
 fn authenticate_rpc(ctx: &RequestContext, state: &ApiState) -> Result<AuthIdentity, RpcError> {
+    // Reject the dedicated internal ingress signer key across ALL auth channels in BOTH
+    // open mode and authenticated mode (strict privilege-domain separation).
+    if any_channel_matches_signer_key(ctx, state) {
+        return Err(RpcError::new(
+            StatusCode::Unauthenticated,
+            "ingress signer token is not accepted on SDK RPC edge",
+        ));
+    }
+
+    let extracted = extract_rpc_token(ctx)?;
+
     let has_admin = state.admin_key.is_some();
     let has_tenants = state.tenants.has_tenants();
     if !has_admin && !has_tenants {
-        // Even in open mode, explicitly reject the dedicated internal ingress signer token
-        // to enforce strict privilege-domain separation.
-        if let Ok(Some(token)) = extract_rpc_token(ctx)
-            && state
-                .ingress_signer_key
-                .as_ref()
-                .is_some_and(|signer_key| signer_key.verify(token))
-        {
-            return Err(RpcError::new(
-                StatusCode::Unauthenticated,
-                "ingress signer token is not accepted on SDK RPC edge",
-            ));
-        }
-        return Ok(AuthIdentity::Admin);
+        return Ok(AuthIdentity::Unauthenticated);
     }
 
-    let Some(token) = extract_rpc_token(ctx)? else {
+    let Some(token) = extracted else {
         return Err(RpcError::new(
             StatusCode::Unauthenticated,
             "missing bearer token",
@@ -856,20 +951,23 @@ fn authenticate_rpc(ctx: &RequestContext, state: &ApiState) -> Result<AuthIdenti
         return Ok(AuthIdentity::Tenant(tenant_id));
     }
 
-    // Never accept `ingress_signer_key` on the SDK RPC edge.
-    if let Some(ref signer_key) = state.ingress_signer_key
-        && signer_key.verify(token)
-    {
-        return Err(RpcError::new(
-            StatusCode::Unauthenticated,
-            "ingress signer token is not accepted on SDK RPC edge",
-        ));
-    }
-
     Err(RpcError::new(
         StatusCode::Unauthenticated,
         "invalid bearer token",
     ))
+}
+
+fn map_directory_error_rpc(err: DirectoryError) -> RpcError {
+    match err {
+        DirectoryError::Forbidden(msg) => RpcError::new(StatusCode::PermissionDenied, msg),
+        DirectoryError::InvalidAlias(msg)
+        | DirectoryError::InvalidInput(msg)
+        | DirectoryError::InvalidHostname(msg)
+        | DirectoryError::InvalidPlatformLabel(msg) => {
+            RpcError::new(StatusCode::InvalidArgument, msg)
+        }
+        other => RpcError::new(StatusCode::Internal, other.to_string()),
+    }
 }
 
 fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRecord {
@@ -1013,5 +1111,156 @@ const fn to_rpc_state(s: JobState) -> SandboxState {
         JobState::Pending | JobState::Placed => SandboxState::Pending,
         JobState::Running => SandboxState::Running,
         JobState::Exited => SandboxState::Exited,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    use rvisor_infra_log::{ShardLog, SharedShardLog};
+    use rvisor_protocol::LeaderTerm;
+
+    use crate::backend::{ApiBackend, LogBackend};
+    use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
+    use crate::internal_ingress::{IngressSignRateLimit, SignRateLimiter};
+    use crate::routes::AdminKeyHash;
+    use crate::tenancy::TenantRegistry;
+
+    fn make_state(admin_key: Option<&str>, signer_key: Option<&str>) -> ApiState {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        ApiState {
+            backend: LogBackend::from_config(ApiBackend::EmbeddedLog(log), Duration::from_secs(1))
+                .expect("embedded backend"),
+            admin_key: admin_key.map(|k| AdminKeyHash::from_plaintext(k).unwrap()),
+            ingress_signer_key: signer_key.map(|k| AdminKeyHash::from_plaintext(k).unwrap()),
+            tenants: TenantRegistry::new(),
+            aliases: TenantAliasDirectory::new(),
+            ingress: IngressDirectory::default(),
+            certs: CertificateKeySource::new(),
+            ingress_wakeup_handler: None,
+            ingress_remote_signer: None,
+            ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
+            membership: None,
+            worker_rpc_timeout: Duration::from_secs(1),
+            terminate_wait_timeout: Duration::from_secs(1),
+            default_wait_timeout_ms: 1000,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn make_ctx(auth_token: Option<&str>, meta: Vec<(&str, &str)>) -> RequestContext {
+        RequestContext {
+            method_id: METHOD_LIST_SANDBOXES,
+            stream_id: 1,
+            flags: 0,
+            deadline_at: Instant::now() + Duration::from_secs(5),
+            auth_token: auth_token.map(ToOwned::to_owned),
+            metadata: meta
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn open_mode_returns_unauthenticated_and_rejects_signer_key_and_smuggling() {
+        let state = make_state(None, Some("signer-tok-123"));
+
+        // Open mode with no auth returns Unauthenticated (never Admin).
+        let id = authenticate_rpc(&make_ctx(None, vec![]), &state).expect("open mode allowed");
+        assert_eq!(id, AuthIdentity::Unauthenticated);
+
+        // Signer key in auth_token -> Unauthenticated.
+        assert_eq!(
+            authenticate_rpc(&make_ctx(Some("signer-tok-123"), vec![]), &state)
+                .unwrap_err()
+                .code,
+            StatusCode::Unauthenticated
+        );
+
+        // Signer key in authorization metadata -> Unauthenticated.
+        assert_eq!(
+            authenticate_rpc(
+                &make_ctx(None, vec![("authorization", "Bearer signer-tok-123")]),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            StatusCode::Unauthenticated
+        );
+
+        // Signer key smuggled alongside another auth_token -> Unauthenticated.
+        assert_eq!(
+            authenticate_rpc(
+                &make_ctx(
+                    Some("other-tok"),
+                    vec![("Authorization", "Bearer signer-tok-123")]
+                ),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            StatusCode::Unauthenticated
+        );
+
+        // Dual auth smuggling even without signer key -> Unauthenticated.
+        assert_eq!(
+            authenticate_rpc(
+                &make_ctx(Some("tok-a"), vec![("authorization", "Bearer tok-a")]),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            StatusCode::Unauthenticated
+        );
+    }
+
+    #[test]
+    fn auth_mode_rejects_dual_auth_and_non_graphic_tokens() {
+        let state = make_state(Some("admin-secret"), None);
+
+        // Dual auth with matching admin token in both channels -> Unauthenticated.
+        assert_eq!(
+            authenticate_rpc(
+                &make_ctx(
+                    Some("admin-secret"),
+                    vec![("authorization", "Bearer admin-secret")]
+                ),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            StatusCode::Unauthenticated
+        );
+
+        // Control chars, internal space, DEL, and non-ASCII -> Unauthenticated.
+        for bad in [
+            "admin-secret\r\n",
+            "admin\0secret",
+            "admin\x1fsecret",
+            "admin\x7fsecret",
+            "admin secret",
+            "admin\u{00A0}secret",
+        ] {
+            assert_eq!(
+                authenticate_rpc(&make_ctx(Some(bad), vec![]), &state)
+                    .unwrap_err()
+                    .code,
+                StatusCode::Unauthenticated,
+                "expected rejection for auth_token={bad:?}"
+            );
+            assert_eq!(
+                authenticate_rpc(
+                    &make_ctx(None, vec![("authorization", &format!("Bearer {bad}"))]),
+                    &state
+                )
+                .unwrap_err()
+                .code,
+                StatusCode::Unauthenticated,
+                "expected rejection for metadata={bad:?}"
+            );
+        }
     }
 }

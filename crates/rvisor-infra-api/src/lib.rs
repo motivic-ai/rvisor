@@ -350,6 +350,13 @@ impl ApiServer {
     /// Bind `config.listen_addr` (and optional `config.rpc_listen_addr`) and start serving
     /// HTTP/1.1 API v1 (and optional `RVRP` binary SDK edge) requests.
     pub fn start(config: ApiConfig) -> io::Result<Self> {
+        if config.rpc_tls_pem.is_some() && config.rpc_listen_addr.is_none() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "rpc_tls_pem requires rpc_listen_addr to be set",
+            ));
+        }
+
         let backend = LogBackend::from_config(config.backend, config.log_rpc_timeout)?;
         let listener = match TcpListener::bind(config.listen_addr) {
             Ok(l) => l,
@@ -602,5 +609,28 @@ impl ApiServer {
 impl Drop for ApiServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_infra_log::{ShardLog, SharedShardLog};
+    use rvisor_protocol::LeaderTerm;
+
+    #[test]
+    fn start_rejects_rpc_tls_pem_without_rpc_listen_addr() {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+            .with_rpc_tls_pem(b"cert".to_vec(), b"key".to_vec());
+        let err = match ApiServer::start(cfg) {
+            Ok(_) => panic!("expected InvalidInput error when rpc_tls_pem set without rpc_listen"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("rpc_listen_addr"),
+            "unexpected error: {err}"
+        );
     }
 }
