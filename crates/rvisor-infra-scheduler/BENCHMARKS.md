@@ -220,3 +220,59 @@ Determinism check: PASS (Native == Wasmtime pack & spread bit-for-bit, W=1000, B
 - Native `arm64` Linux Cranelift JIT execution and cache-line behavior (this host is `x86_64` WSL2).
 - Bare-metal Linux minor page-fault latency (WSL2 virtualizes memory management; pre-growing and pre-touching linear memory off the hot path mitigates page-fault jitter regardless).
 - Multi-shard scaling on server CPUs with smaller per-socket L3 caches (this CPU has a 96 MiB shared L3 cache; on smaller L3 caches with >32 concurrent shards at `W=20,000`, full `1.28 MiB` copies may become DRAM-bandwidth-bound).
+
+---
+
+## Batch backlog: placement throughput with 100,000 waiting `JobTier::Batch` jobs
+
+```sh
+cargo bench -p rvisor-infra-scheduler --bench batch_backlog
+```
+
+Source: [`benches/batch_backlog.rs`](benches/batch_backlog.rs). It runs a real `SchedulerServer` (embedded in-memory log, its log poller and placement loop, the built-in `spread` Wasm plugin) with 64 loopback mock workers of 1,000,000 CPU millis and 1,000,000 MiB each. Every arm starts a fresh scheduler, pre-fills the fleet to 60% with one on-demand job per worker, then times 20,000 on-demand creates (1 milli, 1 MiB each) from the first append to the last `SpawnItem` received by the workers. The arms differ only in what is in the scheduler and log before the timed creates:
+
+- **no backlog**: nothing else.
+- **100k batch waiting**: 100,000 batch creates with a start deadline an hour away, ingested and deferred (the 60% fill leaves no room above the 50% batch headroom, which the arm asserts: no batch job starts, and the backlog is still 100,000 at the end).
+- **100k placed**: 100,000 on-demand creates placed (the same number of live jobs in the log and the scheduler's job table, with no batch job). This is the control.
+- **batch fill**: no pre-fill; 100,000 batch creates on the idle fleet, timed until all are spawned by the fill pass.
+
+- **Commit:** `9619f09` (branch `control-batch-tier`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised)
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, shared with other agents: load average 51–108 during the two invocations
+- **Runs:** two back-to-back invocations of the command, 3 trials each
+
+| arm (placements/s) | invocation 1 | invocation 2 | all 6 trials |
+|---|---:|---:|---:|
+| on-demand, no backlog | 48,065–236,195 | 87,892–251,844 | 48,065–251,844 |
+| on-demand, 100k batch waiting | 55,837–79,630 | 73,173–85,334 | 55,837–85,334 |
+| on-demand, 100k placed (control) | 39,795–96,618 | 82,343–107,259 | 39,795–107,259 |
+| batch fill, idle fleet | 72,273–126,134 | 108,387–161,516 | 72,273–161,516 |
+
+Raw output:
+
+```text
+=== rvisor-infra-scheduler batch backlog benchmark (W=64, N=20000, backlog=100000) ===
+trial 1: no backlog     48065/s | 100k batch waiting     55837/s | 100k placed     39795/s | batch fill     72273/s
+trial 2: no backlog    236195/s | 100k batch waiting     79630/s | 100k placed     96618/s | batch fill    126134/s
+trial 3: no backlog    125171/s | 100k batch waiting     62972/s | 100k placed     80987/s | batch fill     72906/s
+on-demand, no backlog            placements/s min      48065 max     236195
+on-demand, 100k batch waiting    placements/s min      55837 max      79630
+on-demand, 100k placed           placements/s min      39795 max      96618
+batch fill, idle fleet           placements/s min      72273 max     126134
+
+=== rvisor-infra-scheduler batch backlog benchmark (W=64, N=20000, backlog=100000) ===
+trial 1: no backlog    150264/s | 100k batch waiting     74658/s | 100k placed     98064/s | batch fill    161516/s
+trial 2: no backlog     87892/s | 100k batch waiting     73173/s | 100k placed     82343/s | batch fill    114218/s
+trial 3: no backlog    251844/s | 100k batch waiting     85334/s | 100k placed    107259/s | batch fill    108387/s
+on-demand, no backlog            placements/s min      87892 max     251844
+on-demand, 100k batch waiting    placements/s min      73173 max      85334
+on-demand, 100k placed           placements/s min      82343 max    107259
+batch fill, idle fleet           placements/s min     108387 max     161516
+```
+
+What it shows, and what it does not:
+
+- A waiting batch job is not in the placement queue. It sits in a deadline-ordered `BatchBacklog`, and a pass touches it only to promote what is due (`O(1)` when nothing is) or, when no other job is left waiting, to offer one window of at most 1,024 entries within the fleet's room (`O(W + window)`). The pass never scans the backlog. In every trial, the 100k-waiting arm sits inside the spread of the 100k-placed control, so with this spread no cost of waiting batch jobs beyond that of the same number of live jobs can be seen.
+- Both 100k arms ran slower than no backlog in 5 of 6 trials, but the no-backlog spread (48k–252k) overlaps both, so nothing is decided about that gap either. One likely contributor, found by reading the code and not measured: the embedded log's `collect_pending_creates` (`rvisor-infra-log/src/server.rs`) iterates every job in the log under the log's lock on each poll, whatever its state. That cost grows with live jobs of any tier, not only with batch jobs.
+- The fill pass drained 100,000 batch jobs onto an idle fleet at 72k–162k placements/s.
+- Decided: nothing beyond "the backlog is not scanned per pass", which comes from the structure of the code and not from these numbers. Settle the gaps on a quiet machine.
