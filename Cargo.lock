@@ -1035,6 +1035,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ring",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rvisor-infra-log",
