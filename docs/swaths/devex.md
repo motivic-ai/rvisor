@@ -39,23 +39,27 @@
 - **Live arm64 Gate G1 Package I1 suite (wired in CI):** `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` boots real `rvisor-infra-scheduler` + `rvisor-infra-api` + `rvisor-worker` + `rvisor-warden` against both arm64 musl fixtures (`spinloop` and `spinloop-raw-sigaction`) on `ubuntu-24.04-arm`.
 
 ### 3. Remote client to a local stack (issue 356)
-The control plane, worker and warden run on one Linux machine; the SDK or CLI runs on a second machine on the same private network. Only the API's listener faces the network; scheduler, log, worker, warden and data service stay on loopback. `--listen` without a key on a non-loopback address is refused unless `--insecure-no-auth`. The key is read from the file and handed to `rvisor-infra-api` in its environment, never on a command line; the env file names the key file, never the key. `192.0.2.10` stands for the server's private address.
+The control plane, worker and warden run on one Linux machine (the stack machine); the SDK or CLI runs on a second machine that can reach one TCP port of the first. Only the API's listener faces the network; scheduler, log, worker, warden and data service stay on loopback. A non-loopback `--listen` without a key is refused unless `--insecure-no-auth`. The key is read from the file and handed to `rvisor-infra-api` in its environment, never on a command line; nothing the stack prints or writes holds the key, only the key file's path. The API speaks plain HTTP, so the key crosses the network in the clear: use a private network or a tunnel, and a key made for the run. `192.0.2.10` stands for the stack machine's address and `7411` for a port the client can reach.
 
-Server (x86-64 Linux, clean checkout, Rust toolchain from `rust-toolchain.toml` with the musl targets):
-
-```sh
-cargo xtask fixtures --arch x86_64 && cargo build --release --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-worker --bin rvisor-warden && (umask 077; [ -s ~/.rvisor-api.key ] || od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > ~/.rvisor-api.key) && target/release/rvisor local up --worker real --listen 192.0.2.10 --api-key-file ~/.rvisor-api.key --env-file ~/rvisor-stack.env
-```
-
-It prints and writes `RVISOR_API_URL=http://192.0.2.10:<port>`, `RVISOR_API_KEY_FILE=<path>`, and the seeded guest's `RVISOR_SPEC_DIGEST` / `RVISOR_IMAGE_DIGEST`. Copy `~/rvisor-stack.env` and `~/.rvisor-api.key` to the client over a channel you trust.
-
-Client (any OS, clean checkout, Python 3.10+ and no packages): with the env file sourced and `RVISOR_API_KEY_FILE` pointing at the client's copy of the key,
+Stack machine (x86-64 Linux, clean checkout; `rustup`, `gcc` and `curl` installed, and network access for crates and the `busybox` fixture; the toolchain and musl targets come from `rust-toolchain.toml`):
 
 ```sh
-set -a && . ./rvisor-stack.env && set +a && export RVISOR_API_KEY_FILE=$PWD/rvisor-api.key && PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --api-url "$RVISOR_API_URL" --api-key-file "$RVISOR_API_KEY_FILE" --tier remote
+cargo xtask local-stack --release --worker real --listen 192.0.2.10:7411 --api-key-file ~/rvisor-api.key
 ```
 
-The `remote` tier checks that an unauthenticated `GET /v1/sandboxes` gets `401`, boots the seeded `spinloop` five times (`--remote-iters`), SIGTERMs it and reads exit code `0` through the API, and prints one `remote_summary=<json>` line with create->ready, terminate->exit and `GET /v1/sandboxes/<id>` round-trip timings. The guest's own output is not readable through the API yet, so the tier checks exit status only and says so. The Rust CLI takes the same environment: `cargo run -p rvisor -- create --wait --spec-digest "$RVISOR_SPEC_DIGEST" --image-digest "$RVISOR_IMAGE_DIGEST"`.
+It builds the release binaries and the guest fixtures, writes `~/rvisor-api.key` (mode `0600`, a fresh random key) if the file does not exist, starts the stack and stays in the foreground until Ctrl-C. On stdout it prints `RVISOR_API_URL=http://192.0.2.10:7411`, `RVISOR_API_KEY_FILE=<path>` and `RVISOR_SPEC_DIGEST=<64 hex>`, the cold-boot spec of the seeded `spinloop` guest. `--listen 0.0.0.0:7411` serves every interface (a rented machine whose public address is not on an interface needs it). Without the build step: `target/release/rvisor local up --worker real --listen ... --api-key-file ...`.
+
+A client needs three things from the stack machine: the address and port, a copy of the key file, and the spec digest. The digest is not a secret; it is needed because the API cannot name the seeded guest yet, and a create without a spec the worker holds never becomes ready.
+
+Client (any OS, clean checkout, Python 3.10+ and no packages):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --api-url http://192.0.2.10:7411 --api-key-file ~/rvisor-api.key --spec-digest <RVISOR_SPEC_DIGEST> --tier remote
+```
+
+The `remote` tier checks that an unauthenticated `GET /v1/sandboxes` gets `401`, then five times (`--remote-iters`) boots the guest, checks it is `running`, does ten `GET /v1/sandboxes/<id>` round trips, SIGTERMs it and reads exit code `0` through the API. It prints one `remote_summary=<json>` line with create->ready, terminate->exit and GET round-trip timings, and exits non-zero on any failure, after terminating the sandbox it was working on. The guest's own output is not readable through the API yet, so the tier checks exit status only and says so. The SDKs and the CLI take the same three values as `RVISOR_API_URL`, `RVISOR_API_KEY_FILE` and a digest argument: `cargo run -p rvisor -- create --wait --spec-digest <RVISOR_SPEC_DIGEST>`.
+
+`rvisor local up` gives the scheduler a 30-day worker lease: nothing renews a real worker's lease yet (issue 393), and on the default 30 s lease the worker fences itself 25 s after the stack starts.
 
 ### 4. Conformance & Scoreboard Seams for Other Swaths
 - **Kernel (`#6`, `#172`):** `cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --warden-bin target/release/rvisor-warden` populates the `rvisor` column side-by-side with `native` and `runsc` once x86-64 `rvisor-warden` lands on `main`.

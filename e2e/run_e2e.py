@@ -27,7 +27,7 @@ Tiers:
                 regression tracking, plus optional 3-column (`native | runsc | rvisor`) runtime comparison
                 (`--runtime-bench`) per `AGENTS.md` Benchmarks policy.
   - `remote`:   Only when named (not in `all`). Against a stack this run did not start (`--api-url`,
-                `--api-key-file`; guest digests from `RVISOR_SPEC_DIGEST` / `RVISOR_IMAGE_DIGEST`):
+                `--api-key-file`, `--spec-digest`: the three values the stack prints):
                 unauthenticated GET -> 401, boot the seeded fixture, SIGTERM it, read exit status,
                 with create->ready, terminate->exit and GET round-trip timings in a one-line
                 `remote_summary=<json>`. Guest output is not readable through the API yet.
@@ -1355,26 +1355,31 @@ def run_remote_tier(
             raise AssertionError("no worker joined the stack")
         return f"workers={len(workers)}"
 
-    def boot_and_exit() -> int:
+    def boot_and_exit(settle_s: float = _GUEST_SIGTERM_SETTLE_S) -> None:
         nonlocal sigterm_retries
         assert guest is not None
-        t0 = time.perf_counter()
-        sb = rvisor.Sandbox.create(image=guest, wait_ready=True)
-        ready = (time.perf_counter() - t0) * 1000.0
+        req_id = rvisor.generate_request_id()
+        sb: rvisor.Sandbox | None = None
         try:
+            t0 = time.perf_counter()
+            sb = rvisor.Sandbox.create(image=guest, request_id=req_id, wait_ready=True)
+            ready = (time.perf_counter() - t0) * 1000.0
+            if sb.state != "running":
+                raise AssertionError(f"guest {sb.id} is `{sb.state}` after create, expected `running`")
             for _ in range(10):
                 t0 = time.perf_counter()
                 if sb.status().is_exited:
                     raise AssertionError(f"guest {sb.id} exited before SIGTERM: {sb.info}")
                 get_ms.append((time.perf_counter() - t0) * 1000.0)
-            time.sleep(_GUEST_SIGTERM_SETTLE_S)
+            time.sleep(settle_s)
             t0 = time.perf_counter()
             sb.terminate()
             final = sb.wait(timeout=10.0, poll_interval=0.005)
             done = (time.perf_counter() - t0) * 1000.0
         except BaseException:
+            # The request id names the sandbox even when the create call itself failed.
             try:
-                sb.terminate()
+                (sb or rvisor.Sandbox.create(image=guest, request_id=req_id, wait_ready=False)).terminate()
             except rvisor.RvisorError:
                 pass
             raise
@@ -1382,19 +1387,18 @@ def run_remote_tier(
             raise AssertionError(f"guest {sb.id} has no exit record")
         if final.exit.exit_code == _SIGTERM_DEFAULT_EXIT and sigterm_retries == 0:
             sigterm_retries += 1
-            return boot_and_exit()
+            return boot_and_exit(_GUEST_SIGTERM_RETRY_SETTLE_S)
         ready_ms.append(ready)
         exit_ms.append(done)
         exit_codes.append(final.exit.exit_code)
         if final.exit.exit_code != 0 or final.exit.exit_count != 1:
             raise AssertionError(f"expected exit_code=0 exit_count=1, got {final.exit}")
-        return final.exit.exit_code
 
     def case_guest_lifecycle() -> str:
         if guest is None:
             raise RuntimeError(
-                "no guest: set RVISOR_SPEC_DIGEST and RVISOR_IMAGE_DIGEST (source the env file "
-                "`rvisor local up --worker real --env-file` wrote)"
+                "no guest: pass --spec-digest <hex>, the RVISOR_SPEC_DIGEST value "
+                "`rvisor local up --worker real` prints"
             )
         for _ in range(iterations):
             boot_and_exit()
@@ -1989,6 +1993,11 @@ def main(argv: list[str] | None = None) -> int:
         help="File holding that API's key (sets RVISOR_API_KEY_FILE; RVISOR_API_KEY is ignored)",
     )
     parser.add_argument(
+        "--spec-digest",
+        metavar="HEX",
+        help="Cold-boot spec of the guest that stack seeded (its RVISOR_SPEC_DIGEST; default: that env var)",
+    )
+    parser.add_argument(
         "--remote-iters",
         type=_positive_int,
         default=5,
@@ -1997,8 +2006,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.self_test and args.local_stack:
         parser.error("--self-test and --local-stack are mutually exclusive")
-    if (args.api_url or args.api_key_file) and (args.self_test or args.local_stack):
-        parser.error("--api-url/--api-key-file target an existing stack; not with --self-test or --local-stack")
+    if (args.api_url or args.api_key_file or args.spec_digest) and (args.self_test or args.local_stack):
+        parser.error(
+            "--api-url/--api-key-file/--spec-digest target an existing stack; not with --self-test or --local-stack"
+        )
     tiers: list[str] = args.tiers
     needs_api = any(t in tiers for t in ("g1", "frontend", "m2", "m3", "m5", "perf", "remote"))
     needs_data = any(t in tiers for t in ("data", "compute"))
@@ -2068,7 +2079,7 @@ def main(argv: list[str] | None = None) -> int:
         all_results: list[CaseResult] = []
         scoreboard: dict[str, Any] | None = None
 
-        spec_digest = os.environ.get("RVISOR_SPEC_DIGEST")
+        spec_digest = args.spec_digest or os.environ.get("RVISOR_SPEC_DIGEST")
         image_digest = os.environ.get("RVISOR_IMAGE_DIGEST")
         if local_stack is not None:
             spec_digest, image_digest = local_stack.spec_digest, local_stack.image_digest

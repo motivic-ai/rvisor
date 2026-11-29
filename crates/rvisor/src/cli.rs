@@ -13,7 +13,10 @@ use rvisor_sdk::{
     parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
-use crate::local::{LocalMode, LocalStack, LocalUpOptions, WorkerKind, run_local_smoke};
+use crate::local::{
+    LocalMode, LocalStack, LocalUpOptions, WorkerKind, create_api_key_file_if_missing,
+    run_local_smoke,
+};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
@@ -1776,6 +1779,7 @@ fn parse_local_opts(
                 "pass only one of `--api-key` and `--api-key-file`",
             ));
         }
+        create_api_key_file_if_missing(path).map_err(CliExit::usage)?;
         opts.api_key = Some(rvisor_sdk::read_api_key_file(path).map_err(CliExit::from_sdk)?);
     }
     Ok(Some(opts))
@@ -2031,7 +2035,8 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --fixtures-dir <DIR>         Musl guest fixtures seeded for --worker real (default: target/fixtures/<arch>-linux-musl)\n\
              \x20 --strict-g1                  Return HTTP 501 for M2/M3 endpoints in sim mode\n\
              \x20 --api-key <KEY>              Require Bearer auth key (API, sim, smoke client)\n\
-             \x20 --api-key-file <PATH>        Read that key from PATH; the env file names PATH, never the key\n\
+             \x20 --api-key-file <PATH>        Read that key from PATH, written with a fresh random key (mode 0600) if missing;\n\
+             \x20                              the env file names PATH, never the key\n\
              \x20 --insecure-no-auth           Allow a non-loopback --listen without a key\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\

@@ -10,7 +10,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -763,6 +763,29 @@ impl LocalGuest {
     }
 }
 
+/// Write `path` (mode 0600) with a fresh random key unless it already exists.
+pub fn create_api_key_file_if_missing(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if path.exists() {
+        return Ok(());
+    }
+    let fail = |e: io::Error| format!("cannot create API key file `{}`: {e}", path.display());
+    let mut raw = [0u8; 24];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .map_err(fail)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "rvk_{}", hex_encode(&raw)))
+        .map_err(fail)?;
+    eprintln!("[rvisor local] wrote a new API key to {}", path.display());
+    Ok(())
+}
+
 /// Fixture booted by `--worker real` creates (built by `cargo xtask fixtures`).
 pub const DEFAULT_GUEST: &str = "spinloop";
 
@@ -980,7 +1003,9 @@ fn start_real_components(
         .arg("--state-dir")
         .arg(&sched_state)
         .arg("--addr-file")
-        .arg(&sched_addr_file);
+        .arg(&sched_addr_file)
+        // Issue 393: nothing renews the worker's lease, and the default one fences it after 25 s.
+        .args(["--lease-duration-ms", "2592000000"]);
     let mut sched_child = ChildGuard::spawn(&mut sched_cmd, "rvisor-infra-scheduler")?;
     let sched_addr = wait_for_addr_or_stdout(
         &sched_addr_file,

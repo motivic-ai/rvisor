@@ -2,7 +2,7 @@
 
 //! `rvisor local up --listen <ip> --api-key-file <path>`: the API faces `<ip>` behind a key read
 //! from a file, everything else stays on loopback, and a non-loopback address without a key is
-//! refused. `127.0.0.2` stands in for a second NIC.
+//! refused. A missing key file is written with a fresh key. `127.0.0.2` stands in for a second NIC.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -181,7 +181,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     };
     let tmp = TempDir::new("serve");
     let key_file = tmp.0.join("api.key");
-    fs::write(&key_file, format!("{KEY}\n")).unwrap();
+    let stderr_file = tmp.0.join("stderr.log");
     let env_file = tmp.0.join("stack.env");
     let state_dir = tmp.0.join("state");
     let mut child = local_up(&[
@@ -201,7 +201,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     .arg("--env-file")
     .arg(&env_file)
     .args(["--startup-timeout-ms", "15000", "--exit-on-stdin-eof"])
-    .stderr(Stdio::null())
+    .stderr(fs::File::create(&stderr_file).unwrap())
     .spawn()
     .expect("spawn rvisor local up");
     let stdout = child.stdout.take().expect("stdout");
@@ -219,13 +219,19 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         }
     }
     let env_text = fs::read_to_string(&env_file).expect("env file");
-    let key_path = fs::canonicalize(&key_file).unwrap();
+    let key_path = fs::canonicalize(&key_file).expect("local up wrote the missing key file");
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&key_path).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600, "key file mode {mode:o}");
+    let key = fs::read_to_string(&key_path).unwrap();
+    let key = key.trim();
+    assert!(key.len() >= 32, "generated key is {} chars", key.len());
     for text in [&banner, &env_text] {
         assert!(
             text.contains(&format!("RVISOR_API_KEY_FILE={}\n", key_path.display())),
             "{text}"
         );
-        assert!(!text.contains(KEY), "key leaked: {text}");
+        assert!(!text.contains(key), "key leaked: {text}");
     }
     let url = env_text
         .lines()
@@ -242,14 +248,14 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     for pid in descendants(rvisor_pid) {
         let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         assert!(
-            !String::from_utf8_lossy(&argv).contains(KEY),
+            !String::from_utf8_lossy(&argv).contains(key),
             "key in argv of pid {pid}"
         );
     }
 
     assert_eq!(http_status(addr, None), 401);
     assert_eq!(http_status(addr, Some("wrong-key")), 401);
-    assert_eq!(http_status(addr, Some(KEY)), 200);
+    assert_eq!(http_status(addr, Some(key)), 200);
 
     let created = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .env_remove("RVISOR_API_KEY")
@@ -277,6 +283,25 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         .wait_exit(Duration::from_secs(10))
         .expect("local up ignored stdin EOF");
     assert!(exit.success(), "rvisor local up exited with {exit}");
+
+    let mut written = vec![stderr_file];
+    let mut dirs = vec![state_dir];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(entry.path()),
+                _ => written.push(entry.path()),
+            }
+        }
+    }
+    for path in written {
+        let bytes = fs::read(&path).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(key),
+            "key in {}",
+            path.display()
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
