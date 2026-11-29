@@ -40,7 +40,76 @@ Snapshot at `origin/main` `12ef452` (2026-11-29). Swath owns: `crates/rvisor`, `
   - **PR #233 (`[storage][kernel]` `snapshot_runsc_bench`, open, `MERGEABLE`):** Standalone 16 MiB checkpoint/restore comparator benchmark.
 
 ## Next steps, in order
-_(writing next)_
+
+Ordered to get a real x86-64 guest workload running and measured 3-column (`native | runsc | rvisor`) soonest, then down `design-notes/milestones.md` in decreasing detail.
+
+1. **Populate x86-64 6-row 3-column runtime scoreboard (`native | runsc | rvisor`) & CI gate** — **Size: small**
+   - **Goal:** Measure live x86-64 `rvisor-warden` across all 6 metrics (startup, `getpid`, page fault, host PSS, 4 MiB snapshot, restore) in the same invocation as `native` and `runsc`, record 3-run spreads, and mirror the arm64 CI runtime scoreboard check on `Linux (x86_64)`.
+   - **Touches:** `crates/rvisor-bench/BENCHMARKS.md`, `.github/workflows/ci.yml`, `docs/swaths/devex.md`.
+   - **Depends on:** PR #217 (`rvisor-warden` x86-64 Gate G1) and PR #236 (`rvisor-warden --run --snapshot-roundtrip`) merged on `main`.
+   - **Done when:** `cargo build --release --bin rvisor-warden && cargo xtask bench runtime --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --warden-bin target/release/rvisor-warden` exits 0 with all 6 `rvisor` rows `measured` alongside `native` and `runsc`, and 3-run raw output + spread is committed to `crates/rvisor-bench/BENCHMARKS.md`.
+
+2. **Populate x86-64 `rvisor` column in `rvisor-conformance` (kernel work queue)** — **Size: small**
+   - **Goal:** Run the 3-column (`native | runsc | rvisor`) gVisor syscall conformance harness against live x86-64 `rvisor-warden` (`g1-adjacent`, `vfs-proc`, and full 263-bin sweep) and commit baselines.
+   - **Touches:** `crates/rvisor-conformance/BENCHMARKS.md`, `crates/rvisor-conformance/src/runner.rs` (only if warden invocation flags need adjustment), `docs/swaths/devex.md`.
+   - **Depends on:** PR #217 merged on `main` (PR #215 M2 VFS/procfs for `vfs-proc` pass rate).
+   - **Done when:** `cargo build --release --bin rvisor-warden && cargo xtask conform run --bins-dir target/conformance-bins/x86_64 --preset g1-adjacent --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --jobs 16 --timeout 60` exits 0 with non-empty `rvisor` binary/subtest counts and latency committed to `crates/rvisor-conformance/BENCHMARKS.md`.
+
+3. **Mark `[contract]` PR #231 ready for orchestrator merge** — **Size: small**
+   - **Goal:** Confirm 2/2 CI green on `contract-rvisor-rpc-hooks` (`b42017a`), mark PR #231 ready, and notify orchestrator + `data` lead (unblocking `rvisor-infra-data` migration onto unified `RVRP` v2).
+   - **Touches:** PR #231 (`crates/rvisor-rpc/`, already approved by reviewer `de80c244`).
+   - **Depends on:** CI completion on `b42017a` (orchestrator merges `[contract]` PRs).
+   - **Done when:** `gh pr checks 231` shows both `Linux (x86_64)` and `Linux (arm64)` `pass`, and `gh pr view 231 --json isDraft` returns `{"isDraft":false}` (or PR #231 is `MERGED`).
+
+4. **Wire production `rvisor-rpc` (`RVRP` v2) into `rvisor-sdk`, `rvisor` CLI + local stack, Python SDK, and live E2E** — **Size: medium**
+   - **Goal:** Route `create`/`get`/`list`/`terminate`, `stream_exec`, and `ping` over `RVRP` v2 (`rvrp://`/`rvrps://`, `RVISOR_RPC_URL`, `RVISOR_RPC_CA_CERT`, `RVISOR_RPC_SERVER_NAME`) against `rvisor-infra-api --rpc-listen` while keeping HTTP/1.1 for `/v1/frontend/*`, `/v1/aliases*`, `/v1/tenants*`, `/v1/ingress/*`, and legacy servers; export `RVISOR_RPC_URL` from `rvisor local up`.
+   - **Touches:** `crates/rvisor-sdk/{Cargo.toml,src/{lib,client,rpc,types}.rs,tests/}`, `crates/rvisor/{src/{main,local}.rs,tests/}`, `python/src/rvisor/{rvrpc.py,client.py,sdk.py,__init__.py}`, `python/tests/test_rpc_edge.py`, `e2e/run_e2e.py`, `.github/workflows/ci.yml`.
+   - **Depends on:** PR #224 (`rvisor-infra-api --rpc-listen` — **already merged on `main` at `12ef452`**; no external blocker).
+   - **Done when:** `cargo xtask check && cargo test -p rvisor-sdk -p rvisor && cargo xtask e2e && PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,rpc,frontend,m5,data,compute,perf --perf-iters 15` exits 0 with live binary `RVRP` calls exercised against `rvisor-infra-api --rpc-listen`.
+
+5. **Wire `rvisor local up --worker real` (`rvisor-worker` + `rvisor-warden`) and live real-guest Python SDK E2E** — **Size: medium**
+   - **Goal:** Support `--worker real` in `rvisor local up`/`smoke` (initializing a blob dir with built musl fixtures and launching real `rvisor-worker` + `rvisor-warden`) so `e2e/run_e2e.py` boots and terminates a real guest binary end-to-end through the Python SDK.
+   - **Touches:** `crates/rvisor/src/local.rs`, `crates/rvisor/tests/cli_and_local_stack.rs`, `e2e/run_e2e.py`, `.github/workflows/ci.yml`.
+   - **Depends on:** PR #217 on x86-64 (already unblocked on arm64 CI).
+   - **Done when:** `PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1` exits 0, proving real sandbox boot, readiness, and `SIGTERM` exit 0 via the Python SDK.
+
+6. **Unify 3-column storage (#140) and network (#192) guest benchmarks into `rvisor-bench`** — **Size: medium**
+   - **Goal:** Add `rvisor-bench net` (live guest TCP 64 B RTT & bulk throughput from PR #191) and `rvisor-bench storage` (rootfs/volume VFS & 16 MiB checkpoint/lazy-restore from PR #233/#236) emitting the standard 3-column `native | runsc | rvisor` table and `--save`/`--compare` JSON.
+   - **Touches:** `crates/rvisor-bench/{Cargo.toml,src/{main,net,storage}.rs,tests/scoreboards.rs,BENCHMARKS.md}`.
+   - **Depends on:** PR #191 (network), PR #233/#236 (storage), and PR #215 (M2 VFS for rootfs storage benchmarks).
+   - **Done when:** `cargo xtask bench net` and `cargo xtask bench storage` exit 0 with 3-run `native | runsc | rvisor` spreads recorded in `crates/rvisor-bench/BENCHMARKS.md`.
+
+7. **M2 SDK/CLI `exec` + PTY attach & `ubuntu-slim` / busybox E2E** — **Size: medium**
+   - **Goal:** Expose `Sandbox.exec()` and interactive PTY attach in `rvisor-sdk`, `rvisor` CLI, and `python/`, add static busybox fixture support in `xtask`, and un-skip the `m2` tier in `e2e/run_e2e.py` (`busybox sh -c 'sleep 1; echo ok'`, `ubuntu-slim` PTY, 4 KiB extent copy-up).
+   - **Touches:** `crates/rvisor-sdk/`, `crates/rvisor/`, `python/src/rvisor/`, `e2e/run_e2e.py`, `crates/xtask/src/main.rs`.
+   - **Depends on:** M2 packages F1–F11 (especially F9 exec/PTY over warden/worker/API, PR #215 VFS, PR #232 `ImageOverlay`).
+   - **Done when:** `PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,m2` exits 0 with `0` skipped `m2` cases.
+
+8. **M3 Snapshot, clone, fork SDK/CLI, `m3` E2E, and S7 fork-pause/density scoreboards** — **Size: medium**
+   - **Goal:** Expose `snapshot`/`fork`/`resume` in `rvisor-sdk`, `rvisor`, and `python/`; un-skip `m3` tier in `e2e/run_e2e.py`; implement package S7 in `rvisor-bench` measuring template clone start, fork parent pause (table dirty pages + write-protect walk at 256 MiB / 4 GiB / 64 GiB), and multi-clone unique PSS vs `runsc`; test `rvisor-guest` S8 knobs (`events`, `snapshot`, `fork`) live.
+   - **Touches:** `crates/rvisor-sdk/`, `crates/rvisor/`, `python/src/rvisor/`, `crates/rvisor-guest/`, `crates/rvisor-bench/`, `e2e/run_e2e.py`.
+   - **Depends on:** M3 packages S1–S9 + control-plane snapshot/fork endpoints.
+   - **Done when:** `PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,m2,m3` and `cargo xtask bench snapshot --sizes 256m,4g` exit 0 with 3-column results committed.
+
+9. **Compute primitives server-side control-plane wiring (Issues #210, #212, #216)** — **Size: medium**
+   - **Goal:** Wire `rvisor-sdk`, `rvisor` CLI, and `python/src/rvisor/compute.py` to server-side `/v1/functions`, `/v1/workflows`, `/v1/services`, `/v1/builds`, and `JobTier::Batch` (replacing client-side-only shim calls where the control plane takes over) and add live `ServiceRouter` + `rvisor-guest load` E2E.
+   - **Touches:** `crates/rvisor-sdk/`, `crates/rvisor/`, `python/src/rvisor/`, `e2e/run_e2e.py`.
+   - **Depends on:** `control` landing Issue #216 endpoints and `[contract]` `JobTier::Batch`.
+   - **Done when:** `PYTHONDONTWRITEBYTECODE=1 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier compute` exits 0 against live control-plane compute endpoints.
+
+10. **M4–M5 Cross-host pager, real-worker create-latency breakdown, & live spot drain scoreboards** — **Size: large**
+    - **Goal:** Add multi-worker local stack support in `rvisor local up`, M4 cold/warm lazy-clone + working-set prefetch + pager-restart E2E, and M5 real-worker per-stage create latency breakdown (vs 200 ms target), scheduler plugin live swap/shadow replay, and live (non-`--sim`) spot reclaim drain scoreboard in `rvisor-bench`.
+    - **Touches:** `crates/rvisor/src/local.rs`, `crates/rvisor-bench/`, `e2e/run_e2e.py`.
+    - **Depends on:** M4 (`rvisor-worker-pager` P2/P4/P5/P6) and M5 (`rvisor-infra-membership` C0, Raft `rvisor-infra-log` C1, Wasm scheduler C4, autoscaler C5).
+    - **Done when:** `cargo xtask bench create-breakdown --worker real` and `cargo xtask bench drain --live --worker real` exit 0 and record 3-run spreads in `crates/rvisor-bench/BENCHMARKS.md`.
+
+11. **M6–M11 Long-horizon E2E tiers, compatibility CI, and scoreboards** — **Size: large (split one PR per milestone when unlocked)**
+    - **M6 (Network/Ingress):** Add live guest egress/ingress + TLS + single-label service URL E2E tier (`--tier net`; depends on M6 switch + PR #228/#235).
+    - **M7 (Fast Platforms/vDSO):** Add `--platform systrap|kvm|ptrace` matrix to `rvisor-bench runtime` and `rvisor-conformance` (depends on K1/K2/K3/K5 + bare-metal KVM hardware).
+    - **M8 (Live Upgrades — Package U2):** Add previous-release snapshot corpus restore-on-HEAD CI job in `.github/workflows/ci.yml` + blue-green warden/worker upgrade E2E tier (depends on U1/U3/U5).
+    - **M9 (Shared Volumes — Package V7):** Add SDK `Volume` close-to-open, SQLite rollback-journal vs WAL refusal, and bucket import/export E2E + V7 I/O benchmark vs local & NFS (depends on V1–V8).
+    - **M10 (GPUs & MIG — Package D10):** Add SDK GPU/MIG specs, PyTorch inference/training + GPU snapshot/clone E2E, and D10 3-column GPU proxy/snapshot scoreboard (depends on D1–D12b + native Linux NVIDIA GPU host).
+    - **M11 (Live Migration & Evacuation — Package L9):** Add continuous-load migration loop with per-step fault injection, live drain scoreboard, and cross-region evacuation E2E/bench (depends on L1–L11 + multi-node rented Linux machines).
 
 ## Decisions
 _(writing next)_
