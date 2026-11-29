@@ -1022,6 +1022,14 @@ exit 139
         busybox: None,
     };
     assert!(validate_runner(&bogus).is_err());
+    let no_busybox = RunnerKind::Rvisor {
+        warden_bin: mock_warden.clone(),
+        mode: WardenMode::Direct,
+        platform: None,
+        busybox: Some(tmp.path().join("no-busybox")),
+    };
+    let err = validate_runner(&no_busybox).unwrap_err();
+    assert!(err.contains("busybox"), "{err}");
     let cli = |extra: &[&str]| {
         let mut args: Vec<String> = ["run", "--bins-dir"].map(String::from).to_vec();
         args.push(bins.display().to_string());
@@ -1040,6 +1048,18 @@ exit 139
     ])
     .unwrap_err();
     assert!(err.contains("unsupported rvisor platform"), "{err}");
+    let err = cli(&["--busybox", &busybox.display().to_string()]).unwrap_err();
+    assert!(err.contains("only applies to the rvisor runner"), "{err}");
+    let err = cli(&[
+        "--runner",
+        "rvisor",
+        "--warden-bin",
+        "/x",
+        "--busybox",
+        "/nonexistent/busybox",
+    ])
+    .unwrap_err();
+    assert!(err.contains("no file at"), "{err}");
     let (results, _wall_ms) = run_suite(&cfg).expect("run direct warden suite");
     assert_eq!(results.len(), 2);
 

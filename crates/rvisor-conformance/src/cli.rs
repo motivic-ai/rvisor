@@ -314,13 +314,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut warden_bin: Option<PathBuf> = None;
     let mut warden_mode = WardenMode::Direct;
     let mut rvisor_platform: Option<String> = None;
-    let mut busybox = Some(
-        default_target_dir()
-            .join("fixtures")
-            .join(format!("{}-linux-musl", arch.as_str()))
-            .join("busybox"),
-    )
-    .filter(|p| p.is_file());
+    let mut busybox = default_target_dir()
+        .join("fixtures")
+        .join(format!("{}-linux-musl", arch.as_str()))
+        .join("busybox");
+    let mut busybox_flag = false;
     let mut runsc_bin = PathBuf::from("runsc");
     let mut runsc_platform: Option<String> = None;
     let mut jobs = std::thread::available_parallelism()
@@ -360,7 +358,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 rvisor_platform = Some(next_arg(args, &mut i, "--rvisor-platform")?.to_string());
             }
             "--busybox" => {
-                busybox = Some(PathBuf::from(next_arg(args, &mut i, "--busybox")?));
+                busybox = PathBuf::from(next_arg(args, &mut i, "--busybox")?);
+                busybox_flag = true;
             }
             "--runsc-bin" => {
                 runsc_bin = PathBuf::from(next_arg(args, &mut i, "--runsc-bin")?);
@@ -418,15 +417,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
 
+    let wants_rvisor = match &compare_runners {
+        Some(spec) => parse_runner_list(spec)?.iter().any(|r| r == "rvisor"),
+        None => runner_name == "rvisor",
+    };
     if let Some(p) = &rvisor_platform {
-        let wants_rvisor = match &compare_runners {
-            Some(spec) => parse_runner_list(spec)?.iter().any(|r| r == "rvisor"),
-            None => runner_name == "rvisor",
-        };
         if !wants_rvisor {
             return Err("`--rvisor-platform` only applies to the rvisor runner".into());
         }
         resolve_rvisor_platform(Some(p))?;
+    }
+    if busybox_flag {
+        if !wants_rvisor || warden_mode != WardenMode::Direct {
+            return Err("`--busybox` only applies to the rvisor runner in direct mode".into());
+        }
+        if !busybox.is_file() {
+            return Err(format!("`--busybox`: no file at {}", busybox.display()));
+        }
     }
 
     if let Some(spec) = compare_runners {
@@ -484,7 +491,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                         warden_bin: wb,
                         mode: warden_mode,
                         platform: rvisor_platform.clone(),
-                        busybox: busybox.clone(),
+                        busybox: Some(busybox.clone()),
                     })
                 },
             ),
@@ -535,7 +542,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 warden_bin: wb,
                 mode: warden_mode,
                 platform: rvisor_platform,
-                busybox,
+                busybox: Some(busybox),
             }
         }
         "runsc" => RunnerKind::Runsc {

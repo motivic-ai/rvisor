@@ -688,13 +688,22 @@ pub fn validate_runner(runner: &RunnerKind) -> Result<(), String> {
         RunnerKind::Rvisor {
             warden_bin,
             platform,
-            ..
+            mode,
+            busybox,
         } => {
             resolve_rvisor_platform(platform.as_deref())?;
             if !warden_bin.is_file() {
                 return Err(format!(
                     "rvisor runner: warden binary not found at {}",
                     warden_bin.display()
+                ));
+            }
+            if *mode == WardenMode::Direct && !busybox.as_deref().is_some_and(Path::is_file) {
+                return Err(format!(
+                    "rvisor runner: no static busybox for the guest's /bin at {} (run `cargo xtask fixtures` or pass `--busybox <path>`)",
+                    busybox
+                        .as_deref()
+                        .map_or("<none>".into(), |p| p.display().to_string())
                 ));
             }
             Ok(())
