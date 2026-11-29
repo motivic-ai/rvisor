@@ -21,10 +21,11 @@ use crate::dockerfile::DockerIgnore;
 use crate::error::ImageError;
 use crate::format::{
     ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, InodeKind,
-    MODE_PERM_MASK, ROOT_INODE_ID,
+    MAX_NAME_LEN, MAX_PATH_LEN, MODE_PERM_MASK, ROOT_INODE_ID,
 };
 use crate::json::JsonValue;
 use crate::reader::{MAX_SYMLINK_DEPTH, ResolvedExtent};
+use crate::registry::TargetPlatform;
 
 /// Default file-size threshold below which regular files are packed via [`ExtentPacker`] when
 /// [`IngestOptions::pack_small_files`] is enabled (`64 KiB`, matching [`DEFAULT_LEAF_SIZE`]).
@@ -61,6 +62,9 @@ pub struct IngestOptions {
     /// OCI `index.json` (`org.opencontainers.image.ref.name`). When `None`, selects the first
     /// image entry.
     pub repo_tag: Option<String>,
+    /// Platform to pick from a multi-platform OCI layout (defaults to the host's). A registry
+    /// pull picks by [`PullOptions::platform`](crate::PullOptions::platform) instead.
+    pub platform: TargetPlatform,
 }
 
 impl Default for IngestOptions {
@@ -70,6 +74,7 @@ impl Default for IngestOptions {
             pack_small_files: true,
             small_file_threshold: DEFAULT_SMALL_FILE_THRESHOLD,
             repo_tag: None,
+            platform: TargetPlatform::host_linux(),
         }
     }
 }
@@ -96,6 +101,12 @@ impl IngestOptions {
     /// Select a specific image by repository tag or OCI reference name.
     pub fn with_repo_tag(mut self, repo_tag: impl Into<String>) -> Self {
         self.repo_tag = Some(repo_tag.into());
+        self
+    }
+
+    /// Select the platform taken from a multi-platform OCI layout.
+    pub fn with_platform(mut self, platform: TargetPlatform) -> Self {
+        self.platform = platform;
         self
     }
 
@@ -327,8 +338,6 @@ pub(crate) fn ingest_dir_filtered<S: BlobStore + ?Sized>(
     walk_host_dir(
         &store_ref,
         root,
-        "",
-        ROOT_NODE_IDX,
         &mut tree,
         &mut hardlinks,
         ignore,
@@ -416,8 +425,13 @@ fn ingest_oci_source<S: BlobStore + ?Sized, A: ArchiveSource>(
         .map_err(|_| ImageError::InvalidArchive("OCI layout missing index.json".into()))?;
     let index_json = JsonValue::parse_bytes(&index_bytes)?;
 
-    let manifest_json =
-        resolve_oci_image_manifest(source, &index_json, opts.repo_tag.as_deref(), 0)?;
+    let manifest_json = resolve_oci_image_manifest(
+        source,
+        &index_json,
+        opts.repo_tag.as_deref(),
+        &opts.platform,
+        0,
+    )?;
 
     let config = match manifest_json.get("config") {
         Some(cfg_desc) if !cfg_desc.is_null() => {
@@ -459,6 +473,7 @@ fn resolve_oci_image_manifest<A: ArchiveSource>(
     source: &A,
     index_json: &JsonValue,
     repo_tag: Option<&str>,
+    platform: &TargetPlatform,
     depth: usize,
 ) -> Result<JsonValue, ImageError> {
     if depth > MAX_OCI_INDEX_DEPTH {
@@ -476,7 +491,7 @@ fn resolve_oci_image_manifest<A: ArchiveSource>(
         ));
     }
 
-    let selected = select_oci_descriptor(manifests, repo_tag)?;
+    let selected = select_oci_descriptor(manifests, repo_tag, platform)?;
     let digest = selected.get_str("digest").ok_or_else(|| {
         ImageError::InvalidArchive("OCI manifest descriptor missing digest".into())
     })?;
@@ -488,45 +503,69 @@ fn resolve_oci_image_manifest<A: ArchiveSource>(
 
     // Support nested OCI image indexes / Docker manifest lists.
     if doc.get_array("manifests").is_some() && doc.get_array("layers").is_none() {
-        return resolve_oci_image_manifest(source, &doc, None, depth + 1);
+        return resolve_oci_image_manifest(source, &doc, None, platform, depth + 1);
     }
 
     Ok(doc)
 }
 
+/// Pick the descriptor carrying `repo_tag` (when given) that best matches `platform`, ahead of
+/// one that names no platform at all; attestations and other platforms are never picked.
 fn select_oci_descriptor<'a>(
     manifests: &'a [JsonValue],
     repo_tag: Option<&str>,
+    platform: &TargetPlatform,
 ) -> Result<&'a JsonValue, ImageError> {
-    if let Some(tag) = repo_tag {
-        for desc in manifests {
-            if let Some(ann) = desc.get_object("annotations") {
-                let ref_name = ann
-                    .get("org.opencontainers.image.ref.name")
-                    .and_then(JsonValue::as_str);
-                let containerd_name = ann
-                    .get("io.containerd.image.name")
-                    .and_then(JsonValue::as_str);
-                if ref_name == Some(tag) || containerd_name == Some(tag) {
-                    return Ok(desc);
+    fn annotation<'a>(desc: &'a JsonValue, key: &str) -> Option<&'a str> {
+        desc.get_object("annotations")?.get(key)?.as_str()
+    }
+    let mut tagged = false;
+    let mut best: Option<(u8, &JsonValue)> = None;
+    let mut available = Vec::new();
+    for desc in manifests {
+        if let Some(tag) = repo_tag
+            && annotation(desc, "org.opencontainers.image.ref.name") != Some(tag)
+            && annotation(desc, "io.containerd.image.name") != Some(tag)
+        {
+            continue;
+        }
+        tagged = true;
+        if annotation(desc, "vnd.docker.reference.type") == Some("attestation-manifest") {
+            continue;
+        }
+        let score = match desc.get("platform") {
+            None => 1,
+            Some(plat) => {
+                let os = plat.get_str("os").unwrap_or_default();
+                let arch = plat.get_str("architecture").unwrap_or_default();
+                let variant = plat.get_str("variant").filter(|v| !v.is_empty());
+                if os == "unknown" || arch == "unknown" {
+                    continue;
+                }
+                available.push(match variant {
+                    Some(v) => format!("{os}/{arch}/{v}"),
+                    None => format!("{os}/{arch}"),
+                });
+                match platform.match_score(os, arch, variant) {
+                    Some(score) => 1 + score,
+                    None => continue,
                 }
             }
+        };
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, desc));
         }
+    }
+    if let Some(tag) = repo_tag
+        && !tagged
+    {
         return Err(ImageError::TagNotFound(tag.to_owned()));
     }
-
-    // Prefer the first non-attestation descriptor when no explicit tag is requested.
-    for desc in manifests {
-        let is_attestation = desc
-            .get_object("annotations")
-            .and_then(|a| a.get("vnd.docker.reference.type"))
-            .and_then(JsonValue::as_str)
-            == Some("attestation-manifest");
-        if !is_attestation {
-            return Ok(desc);
-        }
-    }
-    Ok(&manifests[0])
+    best.map(|(_, desc)| desc)
+        .ok_or_else(|| ImageError::PlatformNotFound {
+            platform: platform.to_string(),
+            available,
+        })
 }
 
 fn select_docker_manifest_entry<'a>(
@@ -1127,22 +1166,19 @@ impl TreeState {
     /// Apply OCI opaque whiteout (`.wh..wh..opq`) to `dir_idx` for `layer`: removes all lower-
     /// layer entries while preserving any entries added or touched in `layer` itself.
     fn apply_opaque_whiteout(&mut self, dir_idx: usize, layer: u32) {
-        let mut dirs_to_prune = Vec::new();
-        if let NodeBody::Directory(children) = &mut self.nodes[dir_idx].body {
-            children.retain(|_, slot| {
-                if slot.created_layer >= layer {
-                    true
-                } else if slot.touched_layer >= layer {
-                    dirs_to_prune.push(slot.node);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        for child_dir in dirs_to_prune {
-            if self.nodes[child_dir].kind.is_dir() {
-                self.apply_opaque_whiteout(child_dir, layer);
+        let mut dirs_to_prune = vec![dir_idx];
+        while let Some(dir) = dirs_to_prune.pop() {
+            if let NodeBody::Directory(children) = &mut self.nodes[dir].body {
+                children.retain(|_, slot| {
+                    if slot.created_layer >= layer {
+                        true
+                    } else if slot.touched_layer >= layer {
+                        dirs_to_prune.push(slot.node);
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
     }
@@ -1295,6 +1331,7 @@ impl TreeState {
                             ImageError::InvalidArchive("symlink tar entry missing target".into())
                         })?
                         .into_owned();
+                    check_symlink_target(&target)?;
                     let node_id = self.alloc_node(Node {
                         kind: InodeKind::Symlink,
                         mode: meta.mode,
@@ -1394,13 +1431,7 @@ impl TreeState {
         ordered_nodes.push(ROOT_NODE_IDX);
         nlinks.push(2); // '.' and '..'
 
-        self.assign_inodes_dfs(
-            ROOT_NODE_IDX,
-            ROOT_INODE_ID,
-            &mut node_to_ino,
-            &mut ordered_nodes,
-            &mut nlinks,
-        )?;
+        self.assign_inodes_dfs(&mut node_to_ino, &mut ordered_nodes, &mut nlinks)?;
 
         // Phase 2: Store file contents (deduplicated small-file packing or deterministic fixed
         // splitting at `blob_cap` multiples).
@@ -1582,18 +1613,23 @@ impl TreeState {
         })
     }
 
+    /// Pre-order walk, iterative so that the depth of the tree never reaches the call stack.
     fn assign_inodes_dfs(
         &self,
-        dir_node: usize,
-        dir_ino: ImageInodeId,
         node_to_ino: &mut HashMap<usize, ImageInodeId>,
         ordered_nodes: &mut Vec<usize>,
         nlinks: &mut Vec<u32>,
     ) -> Result<(), ImageError> {
-        let NodeBody::Directory(children) = &self.nodes[dir_node].body else {
-            return Ok(());
+        let NodeBody::Directory(root_children) = &self.nodes[ROOT_NODE_IDX].body else {
+            unreachable!("root is a directory");
         };
-        for slot in children.values() {
+        let mut stack = vec![(0usize, root_children.values())];
+        while let Some((parent_idx, children)) = stack.last_mut() {
+            let parent_idx = *parent_idx;
+            let Some(slot) = children.next() else {
+                stack.pop();
+                continue;
+            };
             if let Some(&existing_ino) = node_to_ino.get(&slot.node) {
                 let idx = (existing_ino.0 - 1) as usize;
                 nlinks[idx] = nlinks[idx]
@@ -1608,13 +1644,12 @@ impl TreeState {
             node_to_ino.insert(slot.node, child_ino);
             ordered_nodes.push(slot.node);
 
-            if self.nodes[slot.node].kind.is_dir() {
+            if let NodeBody::Directory(grandchildren) = &self.nodes[slot.node].body {
                 nlinks.push(2);
-                let parent_idx = (dir_ino.0 - 1) as usize;
                 nlinks[parent_idx] = nlinks[parent_idx]
                     .checked_add(1)
                     .ok_or_else(|| ImageError::InvalidFormat("directory nlink overflow".into()))?;
-                self.assign_inodes_dfs(slot.node, child_ino, node_to_ino, ordered_nodes, nlinks)?;
+                stack.push((ordered_nodes.len() - 1, grandchildren.values()));
             } else {
                 nlinks.push(1);
             }
@@ -1687,42 +1722,43 @@ pub(crate) struct TarMeta {
 }
 
 /// One filesystem mutation extracted from an OCI/Docker tar layer with its file payloads already
-/// persisted into a [`BlobStore`].
+/// persisted into a [`BlobStore`]. Paths are held joined by `/` (see [`split_path`]), so an op
+/// costs memory in proportion to its path bytes rather than its depth.
 #[derive(Clone, Debug)]
 pub(crate) enum LayerOp {
     RootMeta(TarMeta),
     OpaqueWhiteout {
-        parents: Vec<Vec<u8>>,
+        parents: Vec<u8>,
     },
     SingleWhiteout {
-        parents: Vec<Vec<u8>>,
+        parents: Vec<u8>,
         target_name: Vec<u8>,
     },
     Directory {
-        parents: Vec<Vec<u8>>,
+        parents: Vec<u8>,
         name: Vec<u8>,
         meta: TarMeta,
     },
     Regular {
-        parents: Vec<Vec<u8>>,
+        parents: Vec<u8>,
         name: Vec<u8>,
         meta: TarMeta,
         size: u64,
         slices: Vec<BlobSlice>,
     },
     Symlink {
-        parents: Vec<Vec<u8>>,
+        parents: Vec<u8>,
         name: Vec<u8>,
         meta: TarMeta,
         target: Vec<u8>,
     },
     Hardlink {
-        parents: Vec<Vec<u8>>,
+        parents: Vec<u8>,
         name: Vec<u8>,
-        target_components: Vec<Vec<u8>>,
+        target: Vec<u8>,
     },
     Special {
-        parents: Vec<Vec<u8>>,
+        parents: Vec<u8>,
         name: Vec<u8>,
         kind: InodeKind,
         meta: TarMeta,
@@ -1872,7 +1908,7 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                 "tar layer has non-directory entry at root path".into(),
             ));
         };
-        let parents = parents_slice.to_vec();
+        let parents = parents_slice.join(&b'/');
 
         if name == b".wh..wh..opq" {
             ops.push(LayerOp::OpaqueWhiteout { parents });
@@ -1973,6 +2009,7 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                         ImageError::InvalidArchive("symlink tar entry missing target".into())
                     })?
                     .into_owned();
+                check_symlink_target(&target)?;
                 ops.push(LayerOp::Symlink {
                     parents,
                     name: name.clone(),
@@ -1987,11 +2024,11 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                         ImageError::InvalidArchive("hardlink tar entry missing target".into())
                     })?
                     .into_owned();
-                let target_components = normalize_path_components(&link_raw)?;
+                let target = normalize_path_components(&link_raw)?.join(&b'/');
                 ops.push(LayerOp::Hardlink {
                     parents,
                     name: name.clone(),
-                    target_components,
+                    target,
                 });
             }
             EntryType::Char | EntryType::Block => {
@@ -2070,14 +2107,14 @@ impl TreeState {
                     root.mtime_nsec = meta.mtime_nsec;
                 }
                 LayerOp::OpaqueWhiteout { parents } => {
-                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let parent_dir = self.ensure_parent_dir(&split_path(parents), layer_idx)?;
                     self.apply_opaque_whiteout(parent_dir, layer_idx);
                 }
                 LayerOp::SingleWhiteout {
                     parents,
                     target_name,
                 } => {
-                    if let Some(parent_dir) = self.lookup_existing_dir(parents)? {
+                    if let Some(parent_dir) = self.lookup_existing_dir(&split_path(parents))? {
                         self.apply_single_whiteout(parent_dir, target_name, layer_idx);
                     }
                 }
@@ -2086,7 +2123,7 @@ impl TreeState {
                     name,
                     meta,
                 } => {
-                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let parent_dir = self.ensure_parent_dir(&split_path(parents), layer_idx)?;
                     let existing_dir = match &self.nodes[parent_dir].body {
                         NodeBody::Directory(children) => children
                             .get(name)
@@ -2128,7 +2165,7 @@ impl TreeState {
                     size,
                     slices,
                 } => {
-                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let parent_dir = self.ensure_parent_dir(&split_path(parents), layer_idx)?;
                     let node_id = self.alloc_node(Node {
                         kind: InodeKind::Regular,
                         mode: meta.mode,
@@ -2151,7 +2188,7 @@ impl TreeState {
                     meta,
                     target,
                 } => {
-                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let parent_dir = self.ensure_parent_dir(&split_path(parents), layer_idx)?;
                     let node_id = self.alloc_node(Node {
                         kind: InodeKind::Symlink,
                         mode: meta.mode,
@@ -2168,10 +2205,10 @@ impl TreeState {
                 LayerOp::Hardlink {
                     parents,
                     name,
-                    target_components,
+                    target,
                 } => {
-                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
-                    let Some(target_node) = self.lookup_node_nofollow(target_components)? else {
+                    let parent_dir = self.ensure_parent_dir(&split_path(parents), layer_idx)?;
+                    let Some(target_node) = self.lookup_node_nofollow(&split_path(target))? else {
                         return Err(ImageError::InvalidArchive(
                             "hardlink target does not exist in image tree".into(),
                         ));
@@ -2191,7 +2228,7 @@ impl TreeState {
                     rdev_major,
                     rdev_minor,
                 } => {
-                    let parent_dir = self.ensure_parent_dir(parents, layer_idx)?;
+                    let parent_dir = self.ensure_parent_dir(&split_path(parents), layer_idx)?;
                     let node_id = self.alloc_node(Node {
                         kind: *kind,
                         mode: meta.mode,
@@ -2377,26 +2414,40 @@ fn normalize_path_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, ImageError> {
         }
         parts.push(seg.to_vec());
     }
+    let too_long = parts.iter().any(|p| p.len() > MAX_NAME_LEN)
+        || parts.iter().map(|p| p.len() + 1).sum::<usize>() > MAX_PATH_LEN;
+    if too_long {
+        return Err(ImageError::InvalidPath(format!(
+            "path starting {:?} is longer than {MAX_PATH_LEN} bytes or has a name longer than {MAX_NAME_LEN}",
+            String::from_utf8_lossy(&raw[..raw.len().min(64)])
+        )));
+    }
     Ok(parts)
+}
+
+/// The components of a [`LayerOp`] path (normalized, joined by `/`; empty for the root).
+fn split_path(joined: &[u8]) -> Vec<Vec<u8>> {
+    joined
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn check_symlink_target(target: &[u8]) -> Result<(), ImageError> {
+    if target.len() > MAX_PATH_LEN {
+        return Err(ImageError::InvalidPath(format!(
+            "symlink target is longer than {MAX_PATH_LEN} bytes"
+        )));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Host Directory Walk (`ingest_dir`)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn walk_host_dir<S: BlobStore + ?Sized>(
-    store: &S,
-    host_dir: &Path,
-    rel_prefix: &str,
-    dir_node_idx: usize,
-    tree: &mut TreeState,
-    hardlinks: &mut HashMap<(u64, u64), usize>,
-    ignore: Option<&DockerIgnore>,
-    normalize_owner: bool,
-    ignored_entries: &mut u64,
-    opts: &IngestOptions,
-) -> Result<(), ImageError> {
+fn read_host_dir_sorted(host_dir: &Path) -> Result<Vec<(Vec<u8>, PathBuf)>, ImageError> {
     let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
     for entry_res in fs::read_dir(host_dir)? {
         let entry = entry_res?;
@@ -2409,13 +2460,60 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
         entries.push((name_bytes, entry.path()));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
 
-    for (name_bytes, path) in entries {
+/// A directory being walked: its remaining entries, its path relative to the walk's root, its
+/// node, and the parent and name it is linked under once its walk is done.
+struct HostDirFrame {
+    entries: std::vec::IntoIter<(Vec<u8>, PathBuf)>,
+    rel: String,
+    node: usize,
+    link: Option<(usize, Vec<u8>)>,
+}
+
+/// Depth-first, in sorted order, with an explicit stack so the depth of the host tree never
+/// reaches the call stack.
+#[allow(clippy::too_many_arguments)]
+fn walk_host_dir<S: BlobStore + ?Sized>(
+    store: &S,
+    host_root: &Path,
+    tree: &mut TreeState,
+    hardlinks: &mut HashMap<(u64, u64), usize>,
+    ignore: Option<&DockerIgnore>,
+    normalize_owner: bool,
+    ignored_entries: &mut u64,
+    opts: &IngestOptions,
+) -> Result<(), ImageError> {
+    let mut stack = vec![HostDirFrame {
+        entries: read_host_dir_sorted(host_root)?.into_iter(),
+        rel: String::new(),
+        node: ROOT_NODE_IDX,
+        link: None,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some((name_bytes, path)) = frame.entries.next() else {
+            let done = stack.pop().expect("stack non-empty");
+            if let Some((parent, name)) = done.link {
+                let dir_is_ignored = ignore.is_some_and(|ig| ig.is_ignored(&done.rel));
+                let has_kept_children = match &tree.nodes[done.node].body {
+                    NodeBody::Directory(children) => !children.is_empty(),
+                    _ => false,
+                };
+                if dir_is_ignored && !has_kept_children {
+                    *ignored_entries += 1;
+                } else {
+                    tree.insert_entry(parent, name, done.node, 1);
+                }
+            }
+            continue;
+        };
+        let dir_node_idx = frame.node;
         let name_lossy = String::from_utf8_lossy(&name_bytes);
-        let child_rel = if rel_prefix.is_empty() {
+        let child_rel = if frame.rel.is_empty() {
             name_lossy.into_owned()
         } else {
-            format!("{rel_prefix}/{name_lossy}")
+            format!("{}/{name_lossy}", frame.rel)
         };
 
         let meta = fs::symlink_metadata(&path)?;
@@ -2445,28 +2543,12 @@ fn walk_host_dir<S: BlobStore + ?Sized>(
                 node.gid = 0;
             }
             let child_idx = tree.alloc_node(node);
-            walk_host_dir(
-                store,
-                &path,
-                &child_rel,
-                child_idx,
-                tree,
-                hardlinks,
-                ignore,
-                normalize_owner,
-                ignored_entries,
-                opts,
-            )?;
-            let dir_is_ignored = ignore.is_some_and(|ig| ig.is_ignored(&child_rel));
-            let has_kept_children = match &tree.nodes[child_idx].body {
-                NodeBody::Directory(children) => !children.is_empty(),
-                _ => false,
-            };
-            if dir_is_ignored && !has_kept_children {
-                *ignored_entries += 1;
-                continue;
-            }
-            tree.insert_entry(dir_node_idx, name_bytes, child_idx, 1);
+            stack.push(HostDirFrame {
+                entries: read_host_dir_sorted(&path)?.into_iter(),
+                rel: child_rel,
+                node: child_idx,
+                link: Some((dir_node_idx, name_bytes)),
+            });
             continue;
         }
 

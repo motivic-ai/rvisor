@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 const USAGE: &str = "\
 Usage:
   rvisor-image pull <ref> --blob-dir <dir> [--platform <os/arch>] [--insecure-http] [--env K=V]... [-- <argv>...]
-  rvisor-image import <path> --blob-dir <dir> [--format <f>] [--tag <repo:tag>] [--env K=V]... [-- <argv>...]
+  rvisor-image import <path> --blob-dir <dir> [--format <f>] [--tag <repo:tag>] [--platform <os/arch>] [--env K=V]... [-- <argv>...]
   rvisor-image spec <image-id> --blob-dir <dir> [--env K=V]... [-- <argv>...]
   rvisor-image inspect <image-id> --blob-dir <dir>
   rvisor-image ls <image-id> --blob-dir <dir> [--hash]
@@ -31,15 +31,20 @@ import   reads <path> as --format says: docker-save (the default for a file), oc
          tarball of a root filesystem) or dir (a directory tree; the default for a directory).
 spec     writes a cold-boot spec for an image already in the blob directory.
 inspect  prints the image's config and sizes.
-ls       prints one line per path: mode uid gid size nlink sha256 path [-> target] [dev=maj:min]
-         (sha256 is `-` unless --hash is given, and for anything but a regular file; a control
-         byte or backslash in a name or target is written as \\xNN).
+ls       prints one line per path, its fields separated by single spaces:
+           mode uid gid size nlink sha256 path [-> target] [dev=maj:min]
+         sha256 is `-` unless --hash is given, and for anything but a regular file. A byte up to
+         and including space, a backslash or DEL in a path or target is written as \\xNN, so
+         neither holds a space: a line splits on spaces into 7 fields, 9 for a symlink and 8 for
+         a device.
 
+--platform picks one image of a multi-platform index or OCI layout (default: the host's).
 pull, import and spec print three lines on stdout:
   image_id=<66 hex>      for `rvisor-warden --image`
   image_digest=<64 hex>
   spec_digest=<64 hex>   for a create request's `spec_digest`
-An empty <argv> boots the image's entrypoint and cmd; an image with neither needs an <argv>.
+An empty <argv> boots the image's entrypoint and cmd. If the image has neither, no spec is
+written and the command fails, naming the stored image_id for a later `spec <id> -- <argv>`.
 Exit status: 0, 1 for a failure, 2 for a bad command line.";
 
 const FORMATS: [&str; 4] = ["docker-save", "oci", "rootfs", "dir"];
@@ -95,7 +100,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     let allowed: &[&str] = match command.as_str() {
         "pull" => &["--platform", "--insecure-http", "--env", "--"],
-        "import" => &["--format", "--tag", "--env", "--"],
+        "import" => &["--format", "--tag", "--platform", "--env", "--"],
         "spec" => &["--env", "--"],
         "ls" => &["--hash"],
         _ => &[],
@@ -192,6 +197,9 @@ fn run(args: &Args) -> Result<(), String> {
             if let Some(tag) = &args.tag {
                 opts = opts.with_repo_tag(tag);
             }
+            if let Some(platform) = &args.platform {
+                opts = opts.with_platform(platform.clone());
+            }
             let ingested = import(
                 &store,
                 Path::new(&args.target),
@@ -224,7 +232,11 @@ fn run(args: &Args) -> Result<(), String> {
         return list(&mut out, &store, &reader, args.hash);
     }
     if args.argv.is_empty() && config.entrypoint.is_empty() && config.cmd.is_empty() {
-        return Err("the image has no entrypoint or cmd: give `-- <argv>...`".into());
+        return Err(format!(
+            "image {} is stored but has no entrypoint or cmd, so no spec was written: \
+             run `rvisor-image spec {0} --blob-dir <dir> -- <argv>...`",
+            hex_encode(&image_id.to_bytes())
+        ));
     }
     let spec = ColdBootSpec {
         image: image_id,
@@ -325,7 +337,7 @@ fn list(
 
 fn push_escaped(line: &mut Vec<u8>, bytes: &[u8]) {
     for &b in bytes {
-        if b < 0x20 || b == b'\\' || b == 0x7f {
+        if b <= b' ' || b == b'\\' || b == 0x7f {
             line.extend_from_slice(format!("\\x{b:02x}").as_bytes());
         } else {
             line.push(b);

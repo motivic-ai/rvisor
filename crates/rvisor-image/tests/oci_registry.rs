@@ -1418,6 +1418,90 @@ fn cli_pull_writes_the_image_and_a_spec_for_it() {
     assert_eq!(spec.argv, ["/bin/app", "x"]);
 }
 
+fn add_image(b: &mut MockOciRegistryBuilder, repo: &str, layers: &[Vec<u8>]) {
+    let cfg = br#"{"config":{"Cmd":["/g"]}}"#.to_vec();
+    let cfg_digest = sha256_oci(&cfg);
+    b.add_blob(&cfg_digest, cfg.clone());
+    let descs: Vec<(String, usize)> = layers
+        .iter()
+        .map(|layer| {
+            let digest = sha256_oci(layer);
+            b.add_blob(&digest, layer.clone());
+            (digest, layer.len())
+        })
+        .collect();
+    let gz = "application/vnd.oci.image.layer.v1.tar+gzip";
+    let descs: Vec<(&str, usize, &str)> = descs.iter().map(|(d, n)| (d.as_str(), *n, gz)).collect();
+    let manifest = make_image_manifest(&cfg_digest, cfg.len(), &descs);
+    b.add_manifest(
+        repo,
+        "v1",
+        "application/vnd.oci.image.manifest.v1+json",
+        manifest,
+    );
+}
+
+#[test]
+fn pull_refuses_a_tree_deeper_than_path_max_and_walks_a_deep_one_on_a_small_stack() {
+    let too_deep = format!("{}/f", vec!["d"; 6000].join("/"));
+    let deep = vec!["d"; 2000].join("/");
+    let mut links = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::Link);
+    header.set_size(0);
+    links
+        .append_link(&mut header, format!("{deep}/h"), format!("{deep}/g"))
+        .unwrap();
+    let links = links.into_inner().unwrap();
+    let mut b = MockOciRegistryBuilder::new("tok-deep");
+    add_image(
+        &mut b,
+        "deep/refused",
+        &[build_gzip_layer(&[(&too_deep, b"f", 0o644)])],
+    );
+    add_image(
+        &mut b,
+        "deep/ok",
+        &[
+            build_gzip_layer(&[(&format!("{deep}/f"), b"f", 0o644)]),
+            build_gzip_layer(&[
+                (&format!("{deep}/g"), b"g", 0o644),
+                (".wh..wh..opq", b"", 0o644),
+            ]),
+            links,
+        ],
+    );
+    let server = b.start();
+    let tmp = TempDir::new("pull-deep");
+    let blobs = tmp.path().to_path_buf();
+    let addr = server.registry_addr;
+    let opts = PullOptions::default().with_insecure_http(true);
+
+    let store = LocalDirStore::open(&blobs).expect("open store");
+    let err = pull_oci_image(&store, &format!("{addr}/deep/refused:v1"), &opts).unwrap_err();
+    assert!(matches!(err, ImageError::InvalidPath(_)), "{err:?}");
+
+    thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let store = LocalDirStore::open(&blobs).expect("open store");
+            let pulled = pull_oci_image(&store, &format!("{addr}/deep/ok:v1"), &opts).unwrap();
+            let reader = ImageReader::load(&store, &pulled.image_id).unwrap();
+            assert!(
+                reader
+                    .resolve_path(&format!("/{deep}/f"))
+                    .unwrap()
+                    .is_none()
+            );
+            let g = reader.resolve_path(&format!("/{deep}/g")).unwrap().unwrap();
+            let h = reader.resolve_path(&format!("/{deep}/h")).unwrap().unwrap();
+            assert_eq!((g, reader.getattr(g).unwrap().nlink), (h, 2));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Optional live HTTPS pull verification against Docker Hub (`registry-1.docker.io`).
 ///
 /// Gated behind `RVISOR_LIVE_REGISTRY_TEST=1` so offline `cargo xtask test rvisor-image` runs stay
