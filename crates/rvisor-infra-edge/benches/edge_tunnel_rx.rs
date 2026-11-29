@@ -8,10 +8,9 @@
 //! cargo bench -p rvisor-infra-edge --bench edge_tunnel_rx
 //! ```
 //! Optional: `RVISOR_EDGE_TRIALS` (3), `RVISOR_EDGE_SECS` (2), `RVISOR_EDGE_WORKERS` (8, one
-//! UDP socket and one thread each), `RVISOR_EDGE_VARIANTS` (`1,32,32m,32t4,32ut2,32ut4`: the
-//! `tunnel_rx_batch`, then `m` for `tunnel_tx_mmsg`, `u` for `tunnel_verify_unlocked`, and
-//! `t<n>` last for `tunnel_rx_threads`).
-//! Everything is on `127.0.0.1` with port 0.
+//! UDP socket and one thread each), `RVISOR_EDGE_VARIANTS` (`1x1,32x1,32x4`, each
+//! `<tunnel_rx_batch>x<tunnel_rx_threads>`; `1x1` is one receive, verify and send at a time
+//! on one thread, as before batching). Everything is on `127.0.0.1` with port 0.
 
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -63,7 +62,7 @@ fn main() {
     let secs = env_num("RVISOR_EDGE_SECS", 2);
     let workers = env_num("RVISOR_EDGE_WORKERS", 8) as usize;
     let variants: Vec<String> = env::var("RVISOR_EDGE_VARIANTS")
-        .unwrap_or_else(|_| "1,32,32m,32t4,32ut2,32ut4".to_owned())
+        .unwrap_or_else(|_| "1x1,32x1,32x4".to_owned())
         .split(',')
         .map(|b| b.trim().to_owned())
         .collect();
@@ -127,22 +126,16 @@ fn udp() -> UdpSocket {
 }
 
 fn run(variant: &str, secs: u64, workers: usize) -> Run {
+    let (batch, threads) = variant
+        .split_once('x')
+        .and_then(|(b, t)| Some((b.parse().ok()?, t.parse().ok()?)))
+        .expect("RVISOR_EDGE_VARIANTS: <batch>x<threads>,...");
     let dir = std::sync::Arc::new(InMemoryDirectory::new(1024, 64));
     let router = EdgeRouter::new(
         EdgeRouterConfig {
             intra_region_key: Some(KEY),
-            tunnel_rx_batch: variant
-                .split(['m', 't', 'u'])
-                .next()
-                .unwrap()
-                .parse()
-                .expect("batch"),
-            tunnel_tx_mmsg: variant.contains('m'),
-            tunnel_verify_unlocked: variant.contains('u'),
-            tunnel_rx_threads: variant
-                .split('t')
-                .nth(1)
-                .map_or(1, |t| t.parse().expect("threads")),
+            tunnel_rx_batch: batch,
+            tunnel_rx_threads: threads,
             ..EdgeRouterConfig::default()
         },
         dir.clone(),

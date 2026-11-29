@@ -34,8 +34,8 @@ use rvisor_infra_edge::port_blocks::{
     AllocatorPortBlockLookup, PoolConfig, PoolId, PortBlockAllocator,
 };
 use rvisor_infra_edge::router::{
-    DEFAULT_TUNNEL_RX_BATCH, EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory,
-    LookupResult, SandboxLocation,
+    DEFAULT_TUNNEL_RX_BATCH, DEFAULT_TUNNEL_RX_THREADS, EdgeRouter, EdgeRouterConfig, EdgeUdpNode,
+    InMemoryDirectory, LookupResult, SandboxLocation,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::NicFrameMeta;
@@ -559,13 +559,18 @@ fn drive(switch_ctl: SocketAddr, mode: &str) -> Res<()> {
         "RVISOR_EDGE_TUNNEL_RX_BATCH",
         DEFAULT_TUNNEL_RX_BATCH as u64,
     )? as usize;
-    println!("edge tunnel_rx_batch={tunnel_rx_batch}");
+    let tunnel_rx_threads = env_num(
+        "RVISOR_EDGE_TUNNEL_RX_THREADS",
+        DEFAULT_TUNNEL_RX_THREADS as u64,
+    )? as usize;
+    println!("edge tunnel_rx_batch={tunnel_rx_batch} tunnel_rx_threads={tunnel_rx_threads}");
     let router = EdgeRouter::new(
         EdgeRouterConfig {
             local_region_id: REGION,
             shared_egress_ips: HashSet::from([SHARED_IP]),
             intra_region_key: Some(INTRA_KEY),
             tunnel_rx_batch,
+            tunnel_rx_threads,
             ..EdgeRouterConfig::default()
         },
         dir.clone(),
