@@ -943,6 +943,7 @@ impl TaskTables {
             ProcessLifecycleState {
                 child_wait_queue: Handle::INVALID,
                 group_exit_wait_queue: Handle::INVALID,
+                parent_task: Handle::INVALID,
                 exit_signal,
                 wait_status: 0,
                 state: PROC_STATE_ALIVE,

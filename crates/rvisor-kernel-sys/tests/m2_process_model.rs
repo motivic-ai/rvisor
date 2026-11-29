@@ -947,17 +947,86 @@ fn wait_wnohang_reparents_orphans_to_init_and_waitid_reports_siginfo() {
             env.sys(&mut init, "waitid", [0, 0, page, 0, 0, 0]),
             SyscallOutcome::Error(Errno::EINVAL)
         );
-        const WSTOPPED: u64 = 2;
-        const WCLONE: u64 = 0x8000_0000;
+        env.teardown(init);
+    }
+}
+
+/// gVisor `WaitSpecificChildTest.{CloneNoSIGCHLD,CloneWCLONE,ForkWCLONE,SiblingChildrenWNOTHREAD}`
+/// and `WaitTest.WaitidNoWEXITED`; Linux `eligible_child`, `wait_task_zombie`, `reparent_leader`.
+#[test]
+fn wait_selects_children_by_exit_signal_thread_and_state() {
+    const WEXITED: u64 = 4;
+    const WSTOPPED: u64 = 2;
+    const WNOWAIT: u64 = 0x0100_0000;
+    const WNOTHREAD: u64 = 0x2000_0000;
+    const WALL: u64 = 0x4000_0000;
+    const WCLONE: u64 = 0x8000_0000;
+    let wnohang = u64::from(WNOHANG);
+    let sigchld = SIGCHLD as u64;
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let wait4 = |env: &mut Env, t: &mut NewTask, pid: u64, options: u64| {
+            env.sys(t, "wait4", [pid, 0, options, 0, 0, 0])
+        };
+        let echild = SyscallOutcome::Error(Errno::ECHILD);
+
+        let quiet = ret(env.clone(&mut init, 0, 0, 0, 0, 0));
+        let q = env.take_spawned();
+        let forked = ret(env.clone(&mut init, sigchld, 0, 0, 0, 0));
+        let f = env.take_spawned();
+        env.exit(q, TaskExit::GroupExited(1));
+        env.exit(f, TaskExit::GroupExited(2));
+        assert_eq!(wait4(&mut env, &mut init, quiet, 0), echild, "clone child");
+        assert_eq!(wait4(&mut env, &mut init, forked, wnohang | WCLONE), echild);
         assert_eq!(
-            env.sys(&mut init, "waitid", [0, 0, page, WSTOPPED, 0, 0]),
-            SyscallOutcome::Error(Errno::EINVAL),
-            "WEXITED is required"
+            env.sys(&mut init, "waitid", [0, 0, 0, WSTOPPED, 0, 0]),
+            echild,
+            "zombies only count for WEXITED"
         );
+        assert_eq!(ret(wait4(&mut env, &mut init, quiet, WCLONE)), quiet);
+        assert_eq!(ret(wait4(&mut env, &mut init, u64::MAX, WALL)), forked);
+        assert_eq!(wait4(&mut env, &mut init, u64::MAX, WALL | wnohang), echild);
+
+        let threads = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+        ret(env.clone(&mut init, threads, 0, 0, 0, 0));
+        let mut t = env.take_spawned();
+        let mine = ret(env.clone(&mut t, sigchld, 0, 0, 0, 0));
+        let c = env.take_spawned();
+        env.exit(c, TaskExit::GroupExited(0));
+        assert_eq!(wait4(&mut env, &mut init, mine, WNOTHREAD), echild);
+        assert_eq!(ret(wait4(&mut env, &mut t, mine, WNOTHREAD)), mine);
+        let left = ret(env.clone(&mut t, sigchld, 0, 0, 0, 0));
+        let c = env.take_spawned();
+        env.exit(c, TaskExit::GroupExited(0));
+        env.exit(t, TaskExit::Exited(0));
         assert_eq!(
-            env.sys(&mut init, "wait4", [u64::MAX, 0, WCLONE, 0, 0, 0]),
-            SyscallOutcome::Error(Errno::EINVAL),
-            "__WCLONE is not supported"
+            ret(wait4(&mut env, &mut init, left, WNOTHREAD)),
+            left,
+            "a child of an exited thread is any thread's"
+        );
+
+        let p_pid = ret(env.clone(&mut init, sigchld, 0, 0, 0, 0));
+        let mut p = env.take_spawned();
+        let orphan = ret(env.clone(&mut p, 0, 0, 0, 0, 0));
+        let o = env.take_spawned();
+        env.exit(p, TaskExit::GroupExited(0));
+        assert_eq!(ret(wait4(&mut env, &mut init, p_pid, 0)), p_pid);
+        env.exit(o, TaskExit::GroupExited(0));
+        assert_eq!(
+            ret(wait4(&mut env, &mut init, orphan, 0)),
+            orphan,
+            "a reparented child reports with SIGCHLD"
+        );
+
+        for (options, want) in [(WNOWAIT, Errno::EINVAL), (WEXITED, Errno::EINVAL)] {
+            assert_eq!(
+                wait4(&mut env, &mut init, u64::MAX, options),
+                SyscallOutcome::Error(want)
+            );
+        }
+        assert_eq!(
+            wait4(&mut env, &mut init, i32::MIN as u32 as u64, 0),
+            SyscallOutcome::Error(Errno::ESRCH)
         );
         env.teardown(init);
     }

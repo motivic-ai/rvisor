@@ -1373,10 +1373,6 @@ fn execve_inner(
 // wait4 / waitid
 // ============================================================================
 
-const WNOTHREAD: u32 = 0x2000_0000;
-const WALL: u32 = 0x4000_0000;
-const WCLONE: u32 = 0x8000_0000;
-
 /// Shared blocking child wait for `wait4` and `waitid`.
 ///
 /// `Ok(None)` means `WNOHANG` found no reportable child.
@@ -1386,12 +1382,6 @@ pub(crate) fn wait_child(
     options: u32,
 ) -> Result<Option<rvisor_kernel_task::WaitChildResult>, SyscallOutcome> {
     use rvisor_kernel_task::WaitChildError;
-    // `__WALL` (wait for every child) is what `wait_for_child` does anyway.
-    // `__WCLONE` (only children with a non-`SIGCHLD` exit signal) is not tracked.
-    if options & WCLONE != 0 {
-        return Err(SyscallOutcome::Error(Errno::EINVAL));
-    }
-    let options = options & !(WNOTHREAD | WALL);
     match ctx
         .tasks
         .wait_for_child(ctx.owner, pid, options, ctx.thread, ctx.deferred)
