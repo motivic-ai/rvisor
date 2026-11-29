@@ -16,8 +16,9 @@ rvisor-lease = { workspace = true }
 rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-table = { workspace = true }
+rvisor-kernel-task = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
-rustix = { workspace = true }
+mio = { workspace = true }
 
 [lints]
 workspace = true

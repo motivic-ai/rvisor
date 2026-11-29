@@ -42,7 +42,7 @@ mod bench {
 
     use rvisor_infra_data::{DataServer, DataService, ListenEndpoint};
     use rvisor_kernel_core::Platform;
-    use rvisor_warden_data::{DATA_FILE_PATH, DataFile, WriteMode};
+    use rvisor_warden_data::DATA_FILE_PATH;
 
     use crate::guest_harness::{
         ChildGuard, TempDir, compile_guest, kvm, ptrace, run_bounded, run_bounded_with, run_rvisor,
@@ -216,11 +216,9 @@ mod bench {
         platform: Result<Arc<P>, String>,
         elf: &[u8],
         sock: &Path,
-        mode: WriteMode,
         tag: &str,
     ) -> Result<Sample, String> {
         let platform = platform?;
-        let file = DataFile::new(sock, mode);
         let mut argv = vec!["/bin/data_guest".to_string()];
         argv.extend(guest_args(
             "file",
@@ -228,7 +226,7 @@ mod bench {
             tag,
         ));
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-        parse(&run_rvisor(platform, elf, &argv, file, RUN_TIMEOUT)?)
+        parse(&run_rvisor(platform, elf, &argv, sock, RUN_TIMEOUT)?)
     }
 
     pub fn run() {
@@ -272,10 +270,9 @@ mod bench {
         let labels = [
             "native Linux",
             "runsc --platform=systrap",
-            "rvisor SeccompTrap Forward",
-            "rvisor SeccompTrap Coalesce",
-            "rvisor Ptrace Forward",
-            "rvisor KVM Forward",
+            "rvisor SeccompTrap",
+            "rvisor Ptrace",
+            "rvisor KVM (nested)",
         ];
         let mut cols: Vec<Column> = labels
             .iter()
@@ -320,10 +317,9 @@ mod bench {
                         ),
                         Err(e) => Err(format!("runsc unavailable: {e}")),
                     },
-                    2 => rvisor_run(systrap(), &elf, &sock, WriteMode::Forward, &tag),
-                    3 => rvisor_run(systrap(), &elf, &sock, WriteMode::Coalesce, &tag),
-                    4 => rvisor_run(ptrace(), &elf, &sock, WriteMode::Forward, &tag),
-                    _ => rvisor_run(kvm(), &elf, &sock, WriteMode::Forward, &tag),
+                    2 => rvisor_run(systrap(), &elf, &sock, &tag),
+                    3 => rvisor_run(ptrace(), &elf, &sock, &tag),
+                    _ => rvisor_run(kvm(), &elf, &sock, &tag),
                 };
                 drop(server);
                 match res {

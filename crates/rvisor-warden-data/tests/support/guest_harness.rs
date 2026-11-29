@@ -30,7 +30,7 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
-use rvisor_warden_data::{DATA_FILE_DIR, DataFile, mount_data_file};
+use rvisor_warden_data::{DATA_FILE_DIR, DataFile};
 
 pub const GUEST_SRC: &str = include_str!("../../guest/data_guest.rs");
 pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -225,32 +225,45 @@ impl FileOps for StdioFileOps {
     }
 }
 
+/// Kills the guest at `timeout`. Before it does, it records whether the guest's task was parked
+/// in an interruptible wait and whether the quiescence domain's epoch still advanced.
 struct Watchdog {
     done: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<JoinHandle<bool>>,
+    handle: Option<JoinHandle<Option<String>>>,
 }
 
 impl Watchdog {
-    fn spawn(control: TaskControl, quiescence: Arc<QuiescenceDomain>, timeout: Duration) -> Self {
+    fn spawn(
+        control: TaskControl,
+        tasks: Arc<TaskTables>,
+        task: Handle<Task>,
+        timeout: Duration,
+    ) -> Self {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_bg = Arc::clone(&done);
         let handle = thread::spawn(move || {
-            let ctrl_thread = quiescence.register();
+            let mut ctrl_thread = tasks.quiescence().register();
             let deadline = Instant::now() + timeout;
             let (lock, cv) = &*done_bg;
             let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*finished {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
+                    let parked = tasks.waiters().is_in_interruptible_wait(task);
+                    let first = ctrl_thread.quiesce_and_advance();
+                    let last = (0..3).map(|_| ctrl_thread.quiesce_and_advance()).last();
                     let _ = control.send_sigkill(&ctrl_thread);
-                    return true;
+                    return Some(format!(
+                        "interruptible wait: {parked}, epoch advancing: {}",
+                        last > Some(first)
+                    ));
                 }
                 finished = cv
                     .wait_timeout(finished, rem.min(Duration::from_millis(50)))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
-            false
+            None
         });
         Self {
             done,
@@ -258,20 +271,17 @@ impl Watchdog {
         }
     }
 
-    fn disarm(mut self) -> bool {
+    fn disarm(mut self) -> Option<String> {
         self.stop()
     }
 
-    fn stop(&mut self) -> bool {
+    fn stop(&mut self) -> Option<String> {
         {
             let (lock, cv) = &*self.done;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
             cv.notify_all();
         }
-        self.handle
-            .take()
-            .map(|h| h.join().unwrap_or(false))
-            .unwrap_or(false)
+        self.handle.take().and_then(|h| h.join().unwrap_or(None))
     }
 }
 
@@ -324,13 +334,13 @@ impl<P: Platform> Drop for Teardown<'_, P> {
     }
 }
 
-/// Run `elf` on `platform` with `data_file` mounted at `/run/rvisor/data`, returning the
-/// guest's stdout once it exits 0.
+/// Run `elf` on `platform` with `/run/rvisor/data` forwarding to the data server at `sock`,
+/// returning the guest's stdout once it exits 0.
 pub fn run_rvisor<P: Platform + 'static>(
     platform: Arc<P>,
     elf: &[u8],
     argv: &[&str],
-    data_file: Arc<DataFile>,
+    sock: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
     let _console = console_lock();
@@ -362,7 +372,6 @@ pub fn run_rvisor<P: Platform + 'static>(
         .create_root_fs_context(&thread, 0o022)
         .map_err(|e| err("create_root_fs_context", &e))?;
     let fds = FdTable::with_default_limit();
-    let data_mount;
     let mut td = Teardown {
         thread,
         vfs: &vfs,
@@ -381,14 +390,15 @@ pub fn run_rvisor<P: Platform + 'static>(
         vfs.create_anon_fd(&td.thread, &fds, stdio_kind, OpenFlags::RDWR, 0, 0)
             .map_err(|e| err("install stdio fd", &e))?;
     }
-    data_mount = mount_data_file(&vfs, &td.thread, fs_ctx, DATA_FILE_DIR, data_file)
-        .map_err(|e| err("mount_data_file", &e))?;
+    let data_file = DataFile::install(&vfs, &td.thread, fs_ctx, DATA_FILE_DIR, sock)
+        .map_err(|e| err("DataFile::install", &e))?;
 
     let as_handle = mm
         .create_address_space(&td.thread)
         .map_err(|e| err("create_address_space", &e))?;
     td.space = Some(as_handle);
     let SpawnedTask {
+        task,
         thread_group,
         owner,
         ..
@@ -443,12 +453,13 @@ pub fn run_rvisor<P: Platform + 'static>(
         thread_group,
         vcpu,
     );
-    let watchdog = Watchdog::spawn(control.clone(), Arc::clone(&quiescence), timeout);
+    let watchdog = Watchdog::spawn(control.clone(), Arc::clone(&tasks), task, timeout);
     let services = RunLoopServices {
         vfs: Some(&vfs),
         fd_table: Some(&fds),
         fs_ctx: Some(fs_ctx),
         net: None,
+        kernel: None,
     };
     let owner = td.owner.take().expect("owner installed above");
     let outcome = run_task_loop_with_services(
@@ -468,22 +479,27 @@ pub fn run_rvisor<P: Platform + 'static>(
     let _ = platform.destroy_vcpu(vcpu);
     let outcome = outcome.map_err(|e| err("run_task_loop_with_services", &e))?;
     control.notify_exited(outcome.exit);
-    let fired = watchdog.disarm();
+    let killed = watchdog.disarm();
     let stdout =
         String::from_utf8_lossy(&console.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
 
     td.owner = Some(outcome.owner);
     drop(td);
-    drop(data_mount);
     drop(mm);
 
-    if fired {
+    if let Some(state) = killed {
         return Err(format!(
-            "guest killed by watchdog after {timeout:?}\n{stdout}"
+            "guest killed by watchdog after {timeout:?} ({state})\n{stdout}"
         ));
     }
     if outcome.exit != TaskExit::GroupExited(0) {
         return Err(format!("guest exit {:?}\n{stdout}", outcome.exit));
+    }
+    if data_file.open_count() != 0 {
+        return Err(format!(
+            "{} host connections not released",
+            data_file.open_count()
+        ));
     }
     if pool.live_frames() != 0 {
         return Err(format!("{} ExtentPool frames leaked", pool.live_frames()));

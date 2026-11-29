@@ -1282,7 +1282,7 @@ dependencies = [
 name = "rvisor-warden-data"
 version = "0.1.0"
 dependencies = [
- "rustix",
+ "mio",
  "rvisor-infra-data",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
@@ -1371,11 +1371,12 @@ dependencies = [
 name = "rvisor-worker-data"
 version = "0.1.0"
 dependencies = [
- "rustix",
+ "mio",
  "rvisor-kernel-abi",
  "rvisor-kernel-core",
  "rvisor-kernel-fs",
  "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-lease",
  "rvisor-ring",
 ]
