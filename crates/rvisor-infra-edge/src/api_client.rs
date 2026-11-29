@@ -79,6 +79,11 @@ impl ApiClientConfig {
         self
     }
 
+    /// Alias for [`Self::with_signer_token`] matching `rvisor-infra-api`'s `--ingress-signer-token`.
+    pub fn with_ingress_signer_token(self, token: impl Into<String>) -> Self {
+        self.with_signer_token(token)
+    }
+
     pub fn with_timeouts(mut self, connect_timeout: Duration, io_timeout: Duration) -> Self {
         self.connect_timeout = connect_timeout;
         self.io_timeout = io_timeout;
@@ -505,6 +510,27 @@ impl ApiIngressDirectory {
         network_id: u64,
         alias: &str,
     ) -> Result<Option<JobId>, ApiClientError> {
+        Ok(self
+            .lookup_network_alias_with_owner(network_id, alias)?
+            .map(|(_, job_id)| job_id))
+    }
+
+    /// Alias for [`Self::lookup_network_alias`].
+    pub fn lookup_alias(
+        &self,
+        network_id: u64,
+        alias: &str,
+    ) -> Result<Option<JobId>, ApiClientError> {
+        self.lookup_network_alias(network_id, alias)
+    }
+
+    /// Query `GET /v1/internal/aliases?network_id=<u64>&alias=<name>` and return both the
+    /// optional owning `tenant_id` (always returned by `rvisor-infra-api`) and target [`JobId`].
+    pub fn lookup_network_alias_with_owner(
+        &self,
+        network_id: u64,
+        alias: &str,
+    ) -> Result<Option<(Option<TenantId>, JobId)>, ApiClientError> {
         let trimmed = alias.trim();
         if trimmed.is_empty() {
             return Err(ApiClientError::InvalidInput("empty network alias".into()));
@@ -537,9 +563,10 @@ impl ApiIngressDirectory {
         let obj = val.as_object().ok_or_else(|| {
             ApiClientError::InvalidResponse("alias response is not a JSON object".into())
         })?;
+        let owner_tenant_id = optional_u64(obj, "tenant_id")?;
         let job_id_str = required_str(obj, "job_id")?;
         let job_id = parse_job_id(job_id_str)?;
-        Ok(Some(job_id))
+        Ok(Some((owner_tenant_id, job_id)))
     }
 
     /// Reconcile a fresh [`ApiIngressLookup`] into the cache and live [`ServicePool`] map.
@@ -719,6 +746,15 @@ impl IngressDirectory for ApiIngressDirectory {
         // 2. Cache miss / expired: query API outside any cache lock.
         match self.lookup_raw(&key) {
             Ok(lookup) => self.apply_lookup_to_cache(&key, lookup),
+            Err(ApiClientError::ApiError {
+                status: 403,
+                ref code,
+                ..
+            }) if code == "forbidden" => {
+                // Auth/RBAC rejection (e.g., wrong bearer token): fail closed without
+                // misclassifying as `CustomDomainUnverified` or polluting the negative cache.
+                Err(IngressResolveError::NotFound)
+            }
             Err(ApiClientError::ApiError {
                 status,
                 code,
@@ -1663,10 +1699,16 @@ impl HttpCertFetchClient {
             ));
         }
 
+        let resp_hostname = optional_str(map, "hostname")?
+            .and_then(normalize_cache_key)
+            .unwrap_or(normalized_host);
+        let resp_tenant_id = optional_u64(map, "tenant_id")?.unwrap_or(tenant_id);
+        let resp_cert_id = optional_u64(map, "cert_id")?.unwrap_or(cert_id);
+
         Ok(FetchedCertMaterial {
-            hostname: normalized_host,
-            tenant_id,
-            cert_id,
+            hostname: resp_hostname,
+            tenant_id: resp_tenant_id,
+            cert_id: resp_cert_id,
             cert_chain_pem,
             private_key_bytes,
         })
@@ -1911,7 +1953,9 @@ fn parse_balancing_policy(
         "least_in_flight" => Ok(BalancingPolicy::LeastInFlight),
         "bounded_consistent_hash" => {
             let key_source = match optional_str(obj, "key")? {
-                None | Some("client_addr") | Some("client_ip") => HashKeySource::ClientAddr,
+                None | Some("default") | Some("client_addr") | Some("client_ip") => {
+                    HashKeySource::ClientAddr
+                }
                 Some("header") => {
                     let name = optional_str(obj, "header_name")?
                         .or(optional_str(obj, "key_name")?)
@@ -3098,6 +3142,48 @@ mod tests {
                 assert_eq!(pool.replicas[0].state, ApiReplicaState::Healthy);
                 assert_eq!(pool.replicas[0].reported_load_score, Some(150));
                 assert_eq!(pool.replicas[1].state, ApiReplicaState::Draining);
+            }
+            other => panic!("expected replica_pool, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_rvisor_infra_api_bounded_consistent_hash_default_key() {
+        let body = br#"{
+            "routable": true,
+            "hostname": "bch.apps.rvisor.local",
+            "directory_version": 8,
+            "tenant_id": 10,
+            "domain_kind": "platform_wildcard",
+            "exposure_mode": "shared_proxy",
+            "cert_id": 1,
+            "cert_tenant_id": 0,
+            "ownership_state": "platform_wildcard",
+            "target": {
+                "kind": "replica_pool",
+                "service_id": "svc-bch",
+                "tenant_id": 10,
+                "network_id": 10,
+                "balancing_policy": {
+                    "kind": "bounded_consistent_hash",
+                    "key": "default",
+                    "load_bound": 125
+                },
+                "scale_from_zero": false,
+                "drain_timeout_ms": 10000,
+                "replicas": []
+            }
+        }"#;
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000).unwrap();
+        match parsed.target {
+            ApiIngressTarget::ReplicaPool(pool) => {
+                assert_eq!(
+                    pool.balancing_policy,
+                    BalancingPolicy::BoundedConsistentHash {
+                        key_source: HashKeySource::ClientAddr,
+                        load_bound_pct: 125,
+                    }
+                );
             }
             other => panic!("expected replica_pool, got {other:?}"),
         }
