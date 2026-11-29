@@ -26,8 +26,8 @@ use crate::file_content::{FileContentSlot, PendingRmapUnpin, RmapEntry};
 use crate::platform_ops::PlatformOps;
 use crate::trampoline::{TrampolineConfig, resolve_and_validate_trampoline};
 use crate::types::{
-    AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, MappingFlags, MappingKind,
-    MappingRow, VmaInfo, align_down, align_up, prot_from_abi,
+    AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, Madvise, MappingFlags,
+    MappingKind, MappingRow, VmaInfo, align_down, align_up, prot_from_abi,
 };
 use crate::vma::{VmaEntry, VmaIndex, validate_and_align_len, validate_user_range};
 
@@ -829,6 +829,54 @@ impl<P: Platform> MmManager<P> {
         prot: Prot,
         flags: u32,
     ) -> Result<u64, MmError> {
+        self.mmap_anonymous_kind(
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot,
+            flags,
+            MappingKind::Anonymous,
+        )
+    }
+
+    /// Anonymous `MAP_PRIVATE` mapping recorded as [`MappingKind::FileSnapshot`]; the caller
+    /// fills it with the file bytes.
+    pub fn mmap_file_snapshot_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+    ) -> Result<u64, MmError> {
+        let prot = prot_from_abi(prot_bits)?;
+        if flags & MAP_SHARED != 0 {
+            return Err(MmError::InvalidArgument);
+        }
+        self.mmap_anonymous_kind(
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot,
+            flags | MAP_PRIVATE | MAP_ANONYMOUS,
+            MappingKind::FileSnapshot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_anonymous_kind(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        flags: u32,
+        kind: MappingKind,
+    ) -> Result<u64, MmError> {
         let aligned_len = validate_and_align_len(&self.layout, len)?;
 
         // Validate sharing mode: exactly one of MAP_PRIVATE or MAP_SHARED.
@@ -880,14 +928,7 @@ impl<P: Platform> MmManager<P> {
                     return Err(MmError::Exists);
                 }
                 self.insert_vma_locked(
-                    thread,
-                    &mut map_w,
-                    &slot,
-                    start,
-                    end,
-                    prot,
-                    MappingKind::Anonymous,
-                    vma_flags,
+                    thread, &mut map_w, &slot, start, end, prot, kind, vma_flags,
                 )?;
                 map_w.write(&self.mapping_meta).mapping_seq =
                     map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
@@ -907,16 +948,9 @@ impl<P: Platform> MmManager<P> {
                     (false, Vec::new())
                 }
             };
-            if let Err(e) = self.insert_vma_locked(
-                thread,
-                &mut map_w,
-                &slot,
-                start,
-                end,
-                prot,
-                MappingKind::Anonymous,
-                vma_flags,
-            ) {
+            if let Err(e) =
+                self.insert_vma_locked(thread, &mut map_w, &slot, start, end, prot, kind, vma_flags)
+            {
                 if had_overlap {
                     self.finish_fixed_unmap_on_error(
                         as_handle,
@@ -990,7 +1024,7 @@ impl<P: Platform> MmManager<P> {
             chosen_start,
             chosen_end,
             prot,
-            MappingKind::Anonymous,
+            kind,
             vma_flags,
         )?;
         let meta = map_w.write(&self.mapping_meta);
@@ -1166,6 +1200,72 @@ impl<P: Platform> MmManager<P> {
     ) -> Result<(), MmError> {
         let prot = prot_from_abi(prot_bits)?;
         self.mprotect(thread, as_handle, addr, len, prot)
+    }
+
+    /// Linux `madvise(2)` over `[addr, align_up(addr + len))`. Every op returns `NotMapped`
+    /// (`ENOMEM`) if the range has a hole, after doing its work on the mapped parts.
+    /// `DontNeed` drops pages that refault correctly (anonymous, brk, `FileContent`) and
+    /// leaves ELF, private-extent and snapshot pages alone. `Free` is anonymous-only.
+    pub fn madvise(
+        &self,
+        _thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        op: Madvise,
+    ) -> Result<(), MmError> {
+        if !addr.is_multiple_of(self.layout.page_size) {
+            return Err(MmError::InvalidArgument);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let range = validate_user_range(&self.layout, addr, len)?;
+        let start = range.start;
+        let end = start + range.len;
+
+        let slot = self.get_slot(as_handle)?;
+        let map_w = self
+            .mapping_lock
+            .write(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let (covered, discard) = {
+            let idx = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees exclusivity");
+            let vmas = &idx.entries()[idx.overlapping_range(start, end)];
+            if op != Madvise::Check && idx.overlaps_immutable(start, end) {
+                return Err(MmError::InvalidArgument);
+            }
+            let anon = |k| matches!(k, MappingKind::Anonymous | MappingKind::Brk);
+            if op == Madvise::Free && vmas.iter().any(|v| !anon(v.kind)) {
+                return Err(MmError::InvalidArgument);
+            }
+            let covered: u64 = vmas
+                .iter()
+                .map(|v| v.end.min(end) - v.start.max(start))
+                .sum();
+            let discard: Vec<(u64, u64)> = vmas
+                .iter()
+                .filter(|v| op != Madvise::Check && (anon(v.kind) || v.kind == MappingKind::File))
+                .map(|v| (v.start.max(start), v.end.min(end)))
+                .collect();
+            (covered, discard)
+        };
+        if !discard.is_empty() {
+            let active_w = self
+                .active_lock
+                .write(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+            drop(map_w);
+            let released = self.unmap_active_ranges_locked(active_w, &slot, &discard)?;
+            self.release_slices(released);
+        }
+        if covered < end - start {
+            return Err(MmError::NotMapped);
+        }
+        Ok(())
     }
 
     // =========================================================================
@@ -3103,17 +3203,30 @@ impl<P: Platform> MmManager<P> {
     /// runs, dropping `active_w`, and returning displaced `ExtentSlice`s for lock-free release.
     pub(crate) fn unmap_active_range_locked(
         &self,
-        mut active_w: RowWriteGuard<'_, AddressSpace>,
+        active_w: RowWriteGuard<'_, AddressSpace>,
         slot: &SpaceSlot,
         start: u64,
         end: u64,
+    ) -> Result<Vec<ExtentSlice>, MmError> {
+        self.unmap_active_ranges_locked(active_w, slot, &[(start, end)])
+    }
+
+    /// [`Self::unmap_active_range_locked`] over several disjoint `[start, end)` ranges.
+    pub(crate) fn unmap_active_ranges_locked(
+        &self,
+        mut active_w: RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot,
+        ranges: &[(u64, u64)],
     ) -> Result<Vec<ExtentSlice>, MmError> {
         let removed = {
             let mut active = slot
                 .active
                 .try_write()
                 .expect("active_lock guarantees exclusivity");
-            let extracted = active.extract_range(start, end);
+            let mut extracted = Vec::new();
+            for &(start, end) in ranges {
+                extracted.extend(active.extract_range(start, end));
+            }
             let backed = active.backed_pages();
             let installed = active.installed_pages();
             drop(active);
@@ -3594,6 +3707,13 @@ impl<P: Platform> MmManager<P> {
             }
             if !idx.is_fully_covered(start, end) {
                 return Err(MmError::NotMapped);
+            }
+            if new_prot.write()
+                && idx.entries()[idx.overlapping_range(start, end)]
+                    .iter()
+                    .any(|v| v.flags.contains(MappingFlags::NO_MAYWRITE))
+            {
+                return Err(MmError::PermissionDenied);
             }
         }
 

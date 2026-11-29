@@ -11,10 +11,13 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
-use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
-use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager, ResolvedGuestWord};
+use rvisor_kernel_mm::{
+    FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager, ResolvedGuestWord,
+    prot_from_abi,
+};
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
@@ -73,6 +76,49 @@ pub trait GuestMm: Send + Sync {
         len: u64,
         prot_bits: u32,
     ) -> Result<(), MmError>;
+
+    /// Linux file-backed `mmap(2)` over an F3 `FileContent` (raw `PROT_*` / `MAP_*` bits).
+    /// `may_write == false` (a shared map of a read-only fd) makes `mprotect(PROT_WRITE)` fail.
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_file_abi(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _prot_bits: u32,
+        _flags: u32,
+        _file_content: Handle<FileContent>,
+        _file_offset: u64,
+        _may_write: bool,
+    ) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Anonymous private mapping that stands in for a file without a `FileContent`.
+    fn mmap_file_snapshot_abi(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _prot_bits: u32,
+        _flags: u32,
+    ) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Linux `madvise(2)` range operations (see [`MmManager::madvise`]).
+    fn madvise(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _op: Madvise,
+    ) -> Result<(), MmError> {
+        Err(MmError::Unsupported)
+    }
 
     /// Copy bytes from guest virtual memory into `dst`.
     fn copy_in(
@@ -198,6 +244,63 @@ impl<P: Platform> GuestMm for MmManager<P> {
         prot_bits: u32,
     ) -> Result<(), MmError> {
         MmManager::mprotect_abi(self, thread, as_handle, addr, len, prot_bits)
+    }
+
+    #[inline]
+    fn mmap_file_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+        may_write: bool,
+    ) -> Result<u64, MmError> {
+        let extra = if may_write {
+            MappingFlags::default()
+        } else {
+            MappingFlags::NO_MAYWRITE
+        };
+        MmManager::mmap_file_ext(
+            self,
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot_from_abi(prot_bits)?,
+            flags,
+            file_content,
+            file_offset,
+            extra,
+        )
+    }
+
+    #[inline]
+    fn mmap_file_snapshot_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+    ) -> Result<u64, MmError> {
+        MmManager::mmap_file_snapshot_abi(self, thread, as_handle, addr, len, prot_bits, flags)
+    }
+
+    #[inline]
+    fn madvise(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        op: Madvise,
+    ) -> Result<(), MmError> {
+        MmManager::madvise(self, thread, as_handle, addr, len, op)
     }
 
     #[inline]
