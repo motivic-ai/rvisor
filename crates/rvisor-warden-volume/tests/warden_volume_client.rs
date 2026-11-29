@@ -1,0 +1,2695 @@
+//! Comprehensive integration test suite for `rvisor-warden-volume` (M9 V2 + V3).
+//!
+//! Covers:
+//! - Uncontended exclusive-lease writes & local POSIX byte-range locks with ZERO service RPCs
+//! - Strict publish-on-unlock without fsync under `VolumeFsyncMode::LocalOnly` (`B:F14.1`)
+//! - Writable shared mapping gating for SQLite WAL safety (`B:F14.3`)
+//! - Chunked recall with strictly decreasing `ReportRecallProgress` + `HandoverLocks` (`B:F16.3`)
+//! - Stale-epoch rejection after partition & revocation preserving dirty data + base versions
+//! - Directory lease batching (1,000 creates + nested subdirs, batch caps, age, fsync, recall)
+//! - Deadlock-free concurrent opposed cross-directory renames (`B:F15.2`)
+//! - `RingVolumeTransport` end-to-end over real `rvisor-ring::RingPair` (including recalls + demux)
+//! - Session reconnect on relay restart / live-move epoch bump with exactly-once `seq` replay
+//! - Clone vs Resume manifest snapshot restore (`A:F9.4`)
+//! - Sparse holes, partial-extent read-modify-write, and truncation
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use rvisor_protocol::{
+    BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LeaderTerm, PlacementEpoch,
+};
+use rvisor_ring::{RingConfig, RingPair, RingPairConfig};
+use rvisor_warden_volume::{
+    BlobReader, BlobUploader, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseConfig, DirLeaseEpoch,
+    DirRecallOutcome, EXTENT_ALIGN, Extent, ExtentBacking, ExtentDelta, FileKind,
+    FileRecallOutcome, HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode, LocalLockTable,
+    LockKind, LockResult, MountConfig, OpenFlags, ROOT_INODE, RecallNotice, RecallOutcome,
+    RecallReason, RingVolumePeer, RingVolumeTransport, SessionId, SharedMmapRecallPolicy,
+    SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId, VolumeMountSnapshot,
+    VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeTransport,
+};
+
+// ---------------------------------------------------------------------------
+// In-process mock blob store implementing BlobUploader + BlobReader
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MockBlobStore {
+    blobs: Mutex<HashMap<BlobId, Vec<u8>>>,
+    next_id: AtomicUsize,
+    upload_calls: AtomicUsize,
+    read_calls: AtomicUsize,
+    sync_durable_calls: AtomicUsize,
+}
+
+impl MockBlobStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn upload_count(&self) -> usize {
+        self.upload_calls.load(Ordering::Acquire)
+    }
+
+    fn sync_durable_count(&self) -> usize {
+        self.sync_durable_calls.load(Ordering::Acquire)
+    }
+}
+
+impl BlobUploader for MockBlobStore {
+    fn upload_extent_data(&self, bytes: &[u8]) -> Result<(BlobId, u32, u32), VolumeClientError> {
+        self.upload_calls.fetch_add(1, Ordering::AcqRel);
+        let id_num = self.next_id.fetch_add(1, Ordering::AcqRel) as u64 + 1;
+        let mut digest = [0u8; 32];
+        digest[0..8].copy_from_slice(&id_num.to_le_bytes());
+        digest[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        let blob_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            digest,
+        );
+        self.blobs.lock().unwrap().insert(blob_id, bytes.to_vec());
+        Ok((blob_id, 0, bytes.len() as u32))
+    }
+
+    fn sync_durable(&self) -> Result<(), VolumeClientError> {
+        self.sync_durable_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+impl BlobReader for MockBlobStore {
+    fn read_extent(
+        &self,
+        blob: &BlobId,
+        offset: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, VolumeClientError> {
+        self.read_calls.fetch_add(1, Ordering::AcqRel);
+        let guard = self.blobs.lock().unwrap();
+        let data = guard
+            .get(blob)
+            .ok_or_else(|| VolumeClientError::BlobIo(format!("missing blob {blob:?}")))?;
+        let start = offset as usize;
+        let end = start + len as usize;
+        if end > data.len() {
+            return Err(VolumeClientError::BlobIo(format!(
+                "blob slice out of range: {start}..{end} > {}",
+                data.len()
+            )));
+        }
+        Ok(data[start..end].to_vec())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-process mock volume metadata service implementing VolumeTransport
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct RecordedRpc {
+    _session_id: SessionId,
+    seq: u64,
+    request: VolumeRequest,
+}
+
+#[derive(Clone, Debug)]
+struct ServerInode {
+    attr: InodeAttr,
+    extents: BTreeMap<u64, Extent>,
+    children: BTreeMap<String, InodeId>,
+    locks: LocalLockTable,
+}
+
+#[derive(Clone, Debug)]
+struct ServerFileLease {
+    mode: LeaseMode,
+    epoch: LeaseEpoch,
+}
+
+#[derive(Clone, Debug)]
+struct ServerDirLease {
+    job_id: JobId,
+    epoch: DirLeaseEpoch,
+    ino_start: InodeId,
+    ino_end: InodeId,
+    nested_dirs: BTreeSet<InodeId>,
+}
+
+#[derive(Clone, Debug)]
+struct ServerSession {
+    job_id: JobId,
+}
+
+struct MockVolumeState {
+    volume_id: VolumeId,
+    leader_term: LeaderTerm,
+    next_session_id: SessionId,
+    next_inode: InodeId,
+    next_lease_epoch: LeaseEpoch,
+    sessions: HashMap<SessionId, ServerSession>,
+    active_job_epoch: HashMap<JobId, (PlacementEpoch, SessionId)>,
+    /// Per-job idempotency cache `(job_id, seq) -> VolumeResponse` (survives session reopen!).
+    applied_seqs: HashMap<(JobId, u64), VolumeResponse>,
+    inodes: HashMap<InodeId, ServerInode>,
+    file_leases: HashMap<InodeId, HashMap<JobId, ServerFileLease>>,
+    dir_leases: HashMap<InodeId, ServerDirLease>,
+    recalls: HashMap<JobId, VecDeque<RecallNotice>>,
+    rpc_log: Vec<RecordedRpc>,
+    /// Fault injection: return `Disconnected` BEFORE applying the next `n` non-OpenSession RPCs.
+    disconnect_before_apply: usize,
+    /// Fault injection: apply the next non-OpenSession RPC, cache its seq reply, THEN return
+    /// `Disconnected` (simulates relay crash right after commit before client receives ack!).
+    disconnect_after_apply: usize,
+    /// Optional delay inside `Rename` and `PublishDirBatch` to stress concurrent interleaving.
+    rename_delay: Option<Duration>,
+}
+
+impl MockVolumeState {
+    fn new(volume_id: VolumeId) -> Self {
+        let mut inodes = HashMap::new();
+        inodes.insert(
+            ROOT_INODE,
+            ServerInode {
+                attr: InodeAttr {
+                    inode: ROOT_INODE,
+                    parent: ROOT_INODE,
+                    kind: FileKind::Directory,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    mtime_unix_ms: 1,
+                    atime_unix_ms: 1,
+                    nlink: 2,
+                },
+                extents: BTreeMap::new(),
+                children: BTreeMap::new(),
+                locks: LocalLockTable::new(),
+            },
+        );
+        Self {
+            volume_id,
+            leader_term: LeaderTerm(1),
+            next_session_id: 1,
+            next_inode: 10,
+            next_lease_epoch: 1,
+            sessions: HashMap::new(),
+            active_job_epoch: HashMap::new(),
+            applied_seqs: HashMap::new(),
+            inodes,
+            file_leases: HashMap::new(),
+            dir_leases: HashMap::new(),
+            recalls: HashMap::new(),
+            rpc_log: Vec::new(),
+            disconnect_before_apply: 0,
+            disconnect_after_apply: 0,
+            rename_delay: None,
+        }
+    }
+
+    fn extent_version_at(extents: &BTreeMap<u64, Extent>, offset: u64) -> u64 {
+        extents
+            .range(..=offset)
+            .next_back()
+            .filter(|(_, e)| offset < e.file_offset + e.len)
+            .map(|(_, e)| e.version)
+            .unwrap_or(0)
+    }
+
+    fn extent_versions_list(extents: &BTreeMap<u64, Extent>) -> Vec<(u64, u64)> {
+        extents
+            .values()
+            .map(|e| (e.file_offset, e.version))
+            .collect()
+    }
+
+    fn apply_extent_delta(extents: &mut BTreeMap<u64, Extent>, delta: ExtentDelta) -> (u64, u64) {
+        let prev_ver = Self::extent_version_at(extents, delta.file_offset);
+        let new_ver = prev_ver + 1;
+        let off = delta.file_offset;
+        extents.insert(
+            off,
+            Extent {
+                file_offset: delta.file_offset,
+                len: delta.len,
+                backing: delta.backing,
+                version: new_ver,
+            },
+        );
+        (off, new_ver)
+    }
+}
+
+struct MockVolumeServer {
+    state: Mutex<MockVolumeState>,
+    rpc_count: AtomicUsize,
+}
+
+impl MockVolumeServer {
+    fn new(volume_id: VolumeId) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(MockVolumeState::new(volume_id)),
+            rpc_count: AtomicUsize::new(0),
+        })
+    }
+
+    fn rpc_count(&self) -> usize {
+        self.rpc_count.load(Ordering::Acquire)
+    }
+
+    fn rpc_log(&self) -> Vec<RecordedRpc> {
+        self.state.lock().unwrap().rpc_log.clone()
+    }
+
+    fn set_disconnect_before_apply(&self, n: usize) {
+        self.state.lock().unwrap().disconnect_before_apply = n;
+    }
+
+    fn set_disconnect_after_apply(&self, n: usize) {
+        self.state.lock().unwrap().disconnect_after_apply = n;
+    }
+
+    fn set_rename_delay(&self, delay: Option<Duration>) {
+        self.state.lock().unwrap().rename_delay = delay;
+    }
+
+    fn bump_leader_term(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.leader_term = LeaderTerm(st.leader_term.0 + 1);
+    }
+
+    fn force_revoke_file_lease(&self, inode: InodeId, job_id: JobId) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(m) = st.file_leases.get_mut(&inode) {
+            m.remove(&job_id);
+        }
+    }
+
+    fn queue_recall(&self, job_id: JobId, notice: RecallNotice) {
+        self.state
+            .lock()
+            .unwrap()
+            .recalls
+            .entry(job_id)
+            .or_default()
+            .push_back(notice);
+    }
+
+    fn server_locks(&self, inode: InodeId) -> Vec<ByteRangeLock> {
+        self.state
+            .lock()
+            .unwrap()
+            .inodes
+            .get(&inode)
+            .map(|n| n.locks.export_locks())
+            .unwrap_or_default()
+    }
+
+    fn handle_envelope(
+        &self,
+        env: VolumeRequestEnvelope,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        self.rpc_count.fetch_add(1, Ordering::AcqRel);
+
+        let delay = {
+            let st = self.state.lock().unwrap();
+            match env.request {
+                VolumeRequest::Rename { .. } | VolumeRequest::PublishDirBatch { .. } => {
+                    st.rename_delay
+                }
+                _ => None,
+            }
+        };
+        if let Some(d) = delay {
+            thread::sleep(d);
+        }
+
+        let mut st = self.state.lock().unwrap();
+        st.rpc_log.push(RecordedRpc {
+            _session_id: env.session_id,
+            seq: env.seq,
+            request: env.request.clone(),
+        });
+
+        // OpenSession does not require an existing session_id.
+        if let VolumeRequest::OpenSession {
+            volume_id,
+            job_id,
+            placement_epoch,
+            held_leases,
+        } = env.request
+        {
+            if volume_id != st.volume_id {
+                return Err(VolumeClientError::NoSuchVolume(volume_id));
+            }
+            if let Some(&(cur_epoch, old_sid)) = st.active_job_epoch.get(&job_id) {
+                if placement_epoch < cur_epoch {
+                    return Err(VolumeClientError::StalePlacementEpoch {
+                        current: cur_epoch,
+                        offered: placement_epoch,
+                    });
+                }
+                st.sessions.remove(&old_sid);
+            }
+
+            let sid = st.next_session_id;
+            st.next_session_id += 1;
+            st.sessions.insert(sid, ServerSession { job_id });
+            st.active_job_epoch.insert(job_id, (placement_epoch, sid));
+
+            let mut revoked_leases = Vec::new();
+            for lease in held_leases {
+                match lease {
+                    HeldLease::File { inode, epoch, .. } => {
+                        let valid = st
+                            .file_leases
+                            .get(&inode)
+                            .and_then(|m| m.get(&job_id))
+                            .is_some_and(|l| l.epoch == epoch);
+                        if !valid {
+                            revoked_leases.push(lease);
+                        }
+                    }
+                    HeldLease::Dir { dir_inode, epoch } => {
+                        let valid = st
+                            .dir_leases
+                            .get(&dir_inode)
+                            .is_some_and(|dl| dl.job_id == job_id && dl.epoch == epoch);
+                        if !valid {
+                            revoked_leases.push(lease);
+                        }
+                    }
+                }
+            }
+
+            return Ok(VolumeResponse::SessionOpened {
+                session_id: sid,
+                leader_term: st.leader_term,
+                revoked_leases,
+            });
+        }
+
+        // Fault injection before applying request.
+        if st.disconnect_before_apply > 0 {
+            st.disconnect_before_apply -= 1;
+            return Err(VolumeClientError::Disconnected(
+                "injected transient disconnect before apply".into(),
+            ));
+        }
+
+        let session = st
+            .sessions
+            .get(&env.session_id)
+            .cloned()
+            .ok_or(VolumeClientError::StaleSession(env.session_id))?;
+        let job_id = session.job_id;
+
+        // Idempotent sequence replay deduplication (survives session reopen!).
+        if env.seq > 0
+            && let Some(cached) = st.applied_seqs.get(&(job_id, env.seq)).cloned()
+        {
+            return Ok(cached);
+        }
+
+        let res = Self::dispatch_locked(&mut st, job_id, env.request);
+        if let Ok(ref resp) = res
+            && env.seq > 0
+        {
+            st.applied_seqs.insert((job_id, env.seq), resp.clone());
+        }
+
+        // Fault injection AFTER applying request (proves exactly-once replay!).
+        if res.is_ok() && st.disconnect_after_apply > 0 {
+            st.disconnect_after_apply -= 1;
+            return Err(VolumeClientError::Disconnected(
+                "injected disconnect after apply".into(),
+            ));
+        }
+
+        res
+    }
+
+    fn dispatch_locked(
+        st: &mut MockVolumeState,
+        job_id: JobId,
+        req: VolumeRequest,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        match req {
+            VolumeRequest::OpenSession { .. } => unreachable!(),
+            VolumeRequest::Lookup { parent, name } => {
+                let p = st
+                    .inodes
+                    .get(&parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {parent}")))?;
+                let child_ino = *p
+                    .children
+                    .get(&name)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("{parent}/{name}")))?;
+                let attr = st.inodes[&child_ino].attr.clone();
+                Ok(VolumeResponse::Attr { attr })
+            }
+            VolumeRequest::Readdir { dir } => {
+                let d = st
+                    .inodes
+                    .get(&dir)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {dir}")))?;
+                let entries = d
+                    .children
+                    .iter()
+                    .map(|(name, &ino)| DirEntry {
+                        name: name.clone(),
+                        inode: ino,
+                        kind: st.inodes[&ino].attr.kind,
+                    })
+                    .collect();
+                Ok(VolumeResponse::Readdir { entries })
+            }
+            VolumeRequest::Getattr { inode } => {
+                let n = st
+                    .inodes
+                    .get(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                Ok(VolumeResponse::Getattr {
+                    attr: n.attr.clone(),
+                    extents: n.extents.values().cloned().collect(),
+                })
+            }
+            VolumeRequest::Setattr {
+                inode,
+                mode,
+                uid,
+                gid,
+                size,
+                mtime_unix_ms,
+                atime_unix_ms,
+            } => {
+                let n = st
+                    .inodes
+                    .get_mut(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                if let Some(m) = mode {
+                    n.attr.mode = m;
+                }
+                if let Some(u) = uid {
+                    n.attr.uid = u;
+                }
+                if let Some(g) = gid {
+                    n.attr.gid = g;
+                }
+                if let Some(s) = size {
+                    n.attr.size = s;
+                }
+                if let Some(t) = mtime_unix_ms {
+                    n.attr.mtime_unix_ms = t;
+                }
+                if let Some(t) = atime_unix_ms {
+                    n.attr.atime_unix_ms = t;
+                }
+                Ok(VolumeResponse::Attr {
+                    attr: n.attr.clone(),
+                })
+            }
+            VolumeRequest::Create {
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+                ..
+            } => {
+                let p = st
+                    .inodes
+                    .get(&parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {parent}")))?;
+                if p.children.contains_key(&name) {
+                    return Err(VolumeClientError::AlreadyExists(format!("{parent}/{name}")));
+                }
+                let ino = st.next_inode;
+                st.next_inode += 1;
+                let attr = InodeAttr {
+                    inode: ino,
+                    parent,
+                    kind: FileKind::Regular,
+                    mode,
+                    uid,
+                    gid,
+                    size: 0,
+                    mtime_unix_ms: 1,
+                    atime_unix_ms: 1,
+                    nlink: 1,
+                };
+                st.inodes.insert(
+                    ino,
+                    ServerInode {
+                        attr: attr.clone(),
+                        extents: BTreeMap::new(),
+                        children: BTreeMap::new(),
+                        locks: LocalLockTable::new(),
+                    },
+                );
+                st.inodes
+                    .get_mut(&parent)
+                    .unwrap()
+                    .children
+                    .insert(name, ino);
+                Ok(VolumeResponse::Attr { attr })
+            }
+            VolumeRequest::Mkdir {
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+            } => {
+                let p = st
+                    .inodes
+                    .get(&parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {parent}")))?;
+                if p.children.contains_key(&name) {
+                    return Err(VolumeClientError::AlreadyExists(format!("{parent}/{name}")));
+                }
+                let ino = st.next_inode;
+                st.next_inode += 1;
+                let attr = InodeAttr {
+                    inode: ino,
+                    parent,
+                    kind: FileKind::Directory,
+                    mode,
+                    uid,
+                    gid,
+                    size: 0,
+                    mtime_unix_ms: 1,
+                    atime_unix_ms: 1,
+                    nlink: 2,
+                };
+                st.inodes.insert(
+                    ino,
+                    ServerInode {
+                        attr: attr.clone(),
+                        extents: BTreeMap::new(),
+                        children: BTreeMap::new(),
+                        locks: LocalLockTable::new(),
+                    },
+                );
+                st.inodes
+                    .get_mut(&parent)
+                    .unwrap()
+                    .children
+                    .insert(name, ino);
+                Ok(VolumeResponse::Attr { attr })
+            }
+            VolumeRequest::Unlink {
+                parent,
+                name,
+                is_dir,
+            } => {
+                let child_ino = *st
+                    .inodes
+                    .get(&parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {parent}")))?
+                    .children
+                    .get(&name)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("{parent}/{name}")))?;
+                let child = &st.inodes[&child_ino];
+                if is_dir && child.attr.kind != FileKind::Directory {
+                    return Err(VolumeClientError::NotDir(child_ino));
+                }
+                if !is_dir && child.attr.kind == FileKind::Directory {
+                    return Err(VolumeClientError::IsDir(child_ino));
+                }
+                if is_dir && !child.children.is_empty() {
+                    return Err(VolumeClientError::NotEmpty(child_ino));
+                }
+                st.inodes.get_mut(&parent).unwrap().children.remove(&name);
+                st.inodes.remove(&child_ino);
+                Ok(VolumeResponse::Unit)
+            }
+            VolumeRequest::Rename {
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+            } => {
+                let moved_ino = *st
+                    .inodes
+                    .get(&old_parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {old_parent}")))?
+                    .children
+                    .get(&old_name)
+                    .ok_or_else(|| {
+                        VolumeClientError::NotFound(format!("{old_parent}/{old_name}"))
+                    })?;
+                if !st.inodes.contains_key(&new_parent) {
+                    return Err(VolumeClientError::NotFound(format!("inode {new_parent}")));
+                }
+                st.inodes
+                    .get_mut(&old_parent)
+                    .unwrap()
+                    .children
+                    .remove(&old_name);
+                if let Some(replaced) = st
+                    .inodes
+                    .get_mut(&new_parent)
+                    .unwrap()
+                    .children
+                    .insert(new_name, moved_ino)
+                    && replaced != moved_ino
+                {
+                    st.inodes.remove(&replaced);
+                }
+                let node = st.inodes.get_mut(&moved_ino).unwrap();
+                node.attr.parent = new_parent;
+                Ok(VolumeResponse::Attr {
+                    attr: node.attr.clone(),
+                })
+            }
+            VolumeRequest::Truncate {
+                inode,
+                new_size,
+                mtime_unix_ms,
+                ..
+            } => {
+                let n = st
+                    .inodes
+                    .get_mut(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                n.attr.size = new_size;
+                n.attr.mtime_unix_ms = mtime_unix_ms.max(n.attr.mtime_unix_ms);
+                n.extents.retain(|&off, ext| {
+                    if off >= new_size {
+                        return false;
+                    }
+                    if off + ext.len > new_size {
+                        let keep = new_size - off;
+                        ext.len = keep;
+                        if let ExtentBacking::Blob(ref mut slice) = ext.backing {
+                            slice.len = keep as u32;
+                        }
+                    }
+                    true
+                });
+                Ok(VolumeResponse::Attr {
+                    attr: n.attr.clone(),
+                })
+            }
+            VolumeRequest::AcquireLease { inode, mode } => {
+                if !st.inodes.contains_key(&inode) {
+                    return Err(VolumeClientError::NotFound(format!("inode {inode}")));
+                }
+                if let Some(holders) = st.file_leases.get(&inode) {
+                    for (&other_job, other_lease) in holders {
+                        if other_job != job_id
+                            && (mode == LeaseMode::Exclusive
+                                || other_lease.mode == LeaseMode::Exclusive)
+                        {
+                            st.recalls.entry(other_job).or_default().push_back(
+                                RecallNotice::FileRecall {
+                                    volume_id: st.volume_id,
+                                    inode,
+                                    epoch: other_lease.epoch,
+                                    reason: RecallReason::ExclusiveConflict,
+                                },
+                            );
+                            return Ok(VolumeResponse::LeasePendingRecall {
+                                holder_job_id: other_job,
+                            });
+                        }
+                    }
+                }
+                let epoch = st.next_lease_epoch;
+                st.next_lease_epoch += 1;
+                st.file_leases
+                    .entry(inode)
+                    .or_default()
+                    .insert(job_id, ServerFileLease { mode, epoch });
+                let node = &st.inodes[&inode];
+                Ok(VolumeResponse::LeaseGranted {
+                    epoch,
+                    extent_versions: MockVolumeState::extent_versions_list(&node.extents),
+                    size: node.attr.size,
+                    extents: node.extents.values().cloned().collect(),
+                })
+            }
+            VolumeRequest::ReleaseLease { inode, epoch } => {
+                if let Some(holders) = st.file_leases.get_mut(&inode)
+                    && let Some(l) = holders.get(&job_id)
+                {
+                    if l.epoch != epoch {
+                        return Err(VolumeClientError::StaleLeaseEpoch {
+                            inode,
+                            expected: Some(l.epoch),
+                            provided: epoch,
+                        });
+                    }
+                    holders.remove(&job_id);
+                }
+                Ok(VolumeResponse::Unit)
+            }
+            VolumeRequest::Publish {
+                inode,
+                lease_epoch,
+                deltas,
+                mtime_unix_ms,
+                expected_base_versions,
+            } => {
+                let expected_epoch = st
+                    .file_leases
+                    .get(&inode)
+                    .and_then(|m| m.get(&job_id))
+                    .map(|l| l.epoch);
+                if expected_epoch != Some(lease_epoch) {
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode,
+                        expected: expected_epoch,
+                        provided: lease_epoch,
+                    });
+                }
+                let node = st
+                    .inodes
+                    .get_mut(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                if let Some(expected_vers) = expected_base_versions {
+                    for (off, expected_ver) in expected_vers {
+                        let actual_ver = MockVolumeState::extent_version_at(&node.extents, off);
+                        if actual_ver != expected_ver {
+                            return Err(VolumeClientError::ExtentVersionConflict {
+                                inode,
+                                file_offset: off,
+                                expected: expected_ver,
+                                actual: actual_ver,
+                            });
+                        }
+                    }
+                }
+                let mut committed_versions = Vec::with_capacity(deltas.len());
+                let mut max_end = node.attr.size;
+                for delta in deltas {
+                    assert_eq!(delta.file_offset % EXTENT_ALIGN, 0);
+                    max_end = max_end.max(delta.file_offset + delta.len);
+                    committed_versions.push(MockVolumeState::apply_extent_delta(
+                        &mut node.extents,
+                        delta,
+                    ));
+                }
+                node.attr.size = node.attr.size.max(max_end);
+                node.attr.mtime_unix_ms = mtime_unix_ms.max(node.attr.mtime_unix_ms);
+                Ok(VolumeResponse::Publish {
+                    new_size: node.attr.size,
+                    committed_versions,
+                })
+            }
+            VolumeRequest::Lock {
+                inode,
+                owner,
+                kind,
+                start,
+                len,
+            } => {
+                let node = st
+                    .inodes
+                    .get_mut(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                let result = node.locks.lock(owner, kind, start, len);
+                let extent_versions = MockVolumeState::extent_versions_list(&node.extents);
+                Ok(VolumeResponse::Lock {
+                    result,
+                    revalidated_size: node.attr.size,
+                    extent_versions,
+                })
+            }
+            VolumeRequest::HandoverLocks {
+                inode,
+                lease_epoch,
+                locks,
+            } => {
+                let expected = st
+                    .file_leases
+                    .get(&inode)
+                    .and_then(|m| m.get(&job_id))
+                    .map(|l| l.epoch);
+                if expected != Some(lease_epoch) {
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode,
+                        expected,
+                        provided: lease_epoch,
+                    });
+                }
+                let node = st
+                    .inodes
+                    .get_mut(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                for l in locks {
+                    let _ = node.locks.lock(l.owner, l.kind, l.start, l.len);
+                }
+                Ok(VolumeResponse::Unit)
+            }
+            VolumeRequest::AcquireDirLease {
+                dir_inode,
+                reserved_ino_count,
+            } => {
+                if let Some(existing) = st.dir_leases.get(&dir_inode)
+                    && existing.job_id != job_id
+                {
+                    return Ok(VolumeResponse::DirLeasePendingRecall {
+                        holder_job_id: existing.job_id,
+                    });
+                }
+                let epoch = st.next_lease_epoch;
+                st.next_lease_epoch += 1;
+                let ino_start = st.next_inode;
+                st.next_inode += u64::from(reserved_ino_count);
+                st.dir_leases.insert(
+                    dir_inode,
+                    ServerDirLease {
+                        job_id,
+                        epoch,
+                        ino_start,
+                        ino_end: ino_start + u64::from(reserved_ino_count),
+                        nested_dirs: BTreeSet::new(),
+                    },
+                );
+                Ok(VolumeResponse::DirLeaseGranted {
+                    epoch,
+                    ino_start,
+                    ino_count: reserved_ino_count,
+                })
+            }
+            VolumeRequest::ReleaseDirLease { dir_inode, epoch } => {
+                if let Some(dl) = st.dir_leases.get(&dir_inode)
+                    && dl.job_id == job_id
+                {
+                    if dl.epoch != epoch {
+                        return Err(VolumeClientError::StaleLeaseEpoch {
+                            inode: dir_inode,
+                            expected: Some(dl.epoch),
+                            provided: epoch,
+                        });
+                    }
+                    st.dir_leases.remove(&dir_inode);
+                }
+                Ok(VolumeResponse::Unit)
+            }
+            VolumeRequest::PublishDirBatch {
+                dir_inode,
+                epoch,
+                ops,
+            } => {
+                let (ino_start, ino_end) = {
+                    let dl = st.dir_leases.get(&dir_inode).filter(|d| d.job_id == job_id);
+                    match dl {
+                        Some(d) if d.epoch == epoch => (d.ino_start, d.ino_end),
+                        Some(d) => {
+                            return Err(VolumeClientError::StaleLeaseEpoch {
+                                inode: dir_inode,
+                                expected: Some(d.epoch),
+                                provided: epoch,
+                            });
+                        }
+                        None => {
+                            return Err(VolumeClientError::StaleLeaseEpoch {
+                                inode: dir_inode,
+                                expected: None,
+                                provided: epoch,
+                            });
+                        }
+                    }
+                };
+                let mut applied = 0u32;
+                for op in ops {
+                    match op {
+                        DirBatchOp::CreateFile {
+                            parent,
+                            inode,
+                            name,
+                            mode,
+                            uid,
+                            gid,
+                            extents,
+                            size,
+                            mtime_unix_ms,
+                        } => {
+                            assert!(inode >= ino_start && inode < ino_end);
+                            let mut ext_map = BTreeMap::new();
+                            for d in extents {
+                                MockVolumeState::apply_extent_delta(&mut ext_map, d);
+                            }
+                            let attr = InodeAttr {
+                                inode,
+                                parent,
+                                kind: FileKind::Regular,
+                                mode,
+                                uid,
+                                gid,
+                                size,
+                                mtime_unix_ms,
+                                atime_unix_ms: mtime_unix_ms,
+                                nlink: 1,
+                            };
+                            st.inodes.insert(
+                                inode,
+                                ServerInode {
+                                    attr,
+                                    extents: ext_map,
+                                    children: BTreeMap::new(),
+                                    locks: LocalLockTable::new(),
+                                },
+                            );
+                            st.inodes
+                                .get_mut(&parent)
+                                .unwrap()
+                                .children
+                                .insert(name, inode);
+                            applied += 1;
+                        }
+                        DirBatchOp::Mkdir {
+                            parent,
+                            inode,
+                            name,
+                            mode,
+                            uid,
+                            gid,
+                            mtime_unix_ms,
+                        } => {
+                            assert!(inode >= ino_start && inode < ino_end);
+                            let attr = InodeAttr {
+                                inode,
+                                parent,
+                                kind: FileKind::Directory,
+                                mode,
+                                uid,
+                                gid,
+                                size: 0,
+                                mtime_unix_ms,
+                                atime_unix_ms: mtime_unix_ms,
+                                nlink: 2,
+                            };
+                            st.inodes.insert(
+                                inode,
+                                ServerInode {
+                                    attr,
+                                    extents: BTreeMap::new(),
+                                    children: BTreeMap::new(),
+                                    locks: LocalLockTable::new(),
+                                },
+                            );
+                            st.inodes
+                                .get_mut(&parent)
+                                .unwrap()
+                                .children
+                                .insert(name, inode);
+                            st.dir_leases
+                                .get_mut(&dir_inode)
+                                .unwrap()
+                                .nested_dirs
+                                .insert(inode);
+                            applied += 1;
+                        }
+                        DirBatchOp::Unlink { parent, name, .. } => {
+                            if let Some(child_ino) = st
+                                .inodes
+                                .get_mut(&parent)
+                                .and_then(|p| p.children.remove(&name))
+                            {
+                                st.inodes.remove(&child_ino);
+                            }
+                            applied += 1;
+                        }
+                        DirBatchOp::Setattr { inode, mode, .. } => {
+                            if let Some(n) = st.inodes.get_mut(&inode)
+                                && let Some(m) = mode
+                            {
+                                n.attr.mode = m;
+                            }
+                            applied += 1;
+                        }
+                    }
+                }
+                Ok(VolumeResponse::PublishDirBatch { applied })
+            }
+            VolumeRequest::ReportRecallProgress { inode, epoch, .. } => {
+                let expected = st
+                    .file_leases
+                    .get(&inode)
+                    .and_then(|m| m.get(&job_id))
+                    .map(|l| l.epoch);
+                if expected != Some(epoch) {
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode,
+                        expected,
+                        provided: epoch,
+                    });
+                }
+                Ok(VolumeResponse::Unit)
+            }
+            VolumeRequest::AnnouncePause { .. } => Ok(VolumeResponse::Unit),
+            VolumeRequest::PollRecalls { job_id: qjob, .. } => {
+                let notices = st
+                    .recalls
+                    .entry(qjob)
+                    .or_default()
+                    .drain(..)
+                    .collect::<Vec<_>>();
+                Ok(VolumeResponse::Recalls { notices })
+            }
+            VolumeRequest::CheckWritableSharedMmap { inode } => {
+                let holder_epoch = st
+                    .file_leases
+                    .get(&inode)
+                    .and_then(|m| m.get(&job_id))
+                    .filter(|l| l.mode == LeaseMode::Exclusive)
+                    .map(|l| l.epoch);
+                Ok(VolumeResponse::WritableSharedMmapAllowed {
+                    allowed: holder_epoch.is_some(),
+                    holder_epoch,
+                })
+            }
+        }
+    }
+}
+
+impl VolumeTransport for MockVolumeServer {
+    fn send_request(
+        &self,
+        envelope: VolumeRequestEnvelope,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        self.handle_envelope(envelope)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exclusive_lease_writes_and_local_locks_zero_rpcs() {
+    let srv = MockVolumeServer::new(1);
+    let blobs = MockBlobStore::new();
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(1, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(1, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let attr = mount_a
+        .create(ROOT_INODE, "sqlite.db", 0o644, 0, 0)
+        .unwrap();
+    let h_a = mount_a.open(attr.inode, OpenFlags::READ_WRITE).unwrap();
+    assert_eq!(
+        mount_a.file_lease(attr.inode).map(|(m, _)| m),
+        Some(LeaseMode::Exclusive)
+    );
+
+    // Baseline RPC count right after acquiring the Exclusive lease.
+    let rpcs_before = srv.rpc_count();
+
+    // Perform multiple writes + local POSIX byte-range lock/conflict/unlock transactions:
+    // MUST execute with ZERO service RPCs!
+    assert_eq!(
+        mount_a
+            .lock(attr.inode, 101, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    assert_eq!(
+        mount_a
+            .lock(attr.inode, 202, LockKind::Shared, 0, 4096)
+            .unwrap(),
+        LockResult::Contended
+    );
+    let payload_a = vec![0xABu8; 6000];
+    assert_eq!(mount_a.write(h_a, 0, &payload_a).unwrap(), 6000);
+    assert_eq!(mount_a.read(h_a, 0, 6000).unwrap(), payload_a);
+
+    // Unlock locally, re-lock with a second local process owner, overwrite a sub-range.
+    mount_a.unlock(attr.inode, 101, 0, 4096).unwrap();
+    assert_eq!(
+        mount_a
+            .lock(attr.inode, 202, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    assert_eq!(mount_a.write(h_a, 100, b"patched").unwrap(), 7);
+    mount_a.unlock(attr.inode, 202, 0, 4096).unwrap();
+
+    // ASSERT ZERO SERVICE RPCs DURING ALL WRITES, READS, LOCKS, AND UNLOCKS!
+    assert_eq!(
+        srv.rpc_count(),
+        rpcs_before,
+        "expected ZERO service RPCs while holding Exclusive lease"
+    );
+
+    // Close publishes dirty extents and releases the lease cleanly.
+    mount_a.close(h_a).unwrap();
+    assert!(mount_a.file_lease(attr.inode).is_none());
+    assert_eq!(mount_a.dirty_bytes(attr.inode), 0);
+
+    // Mount B opens and reads exact published bytes.
+    let h_b = mount_b.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+    let read_b = mount_b.read(h_b, 0, 6000).unwrap();
+    let mut expected = payload_a;
+    expected[100..107].copy_from_slice(b"patched");
+    assert_eq!(read_b, expected);
+    mount_b.close(h_b).unwrap();
+}
+
+#[test]
+fn unlock_publishes_without_fsync_under_local_only_f14_1() {
+    let srv = MockVolumeServer::new(2);
+    let blobs = MockBlobStore::new();
+
+    // Both sandboxes use LocalOnly fsync mode (simulating PRAGMA synchronous = OFF).
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(2, JobId::new(0, 10), PlacementEpoch(1))
+            .with_fsync_mode(VolumeFsyncMode::LocalOnly),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(2, JobId::new(0, 20), PlacementEpoch(1))
+            .with_fsync_mode(VolumeFsyncMode::LocalOnly),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let attr = mount_a
+        .create(ROOT_INODE, "shared.db", 0o644, 0, 0)
+        .unwrap();
+    let h_a = mount_a.open(attr.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let h_b = mount_b.open(attr.inode, OpenFlags::SHARED_WRITE).unwrap();
+    assert_eq!(
+        mount_a.file_lease(attr.inode).map(|(m, _)| m),
+        Some(LeaseMode::SharedWrite)
+    );
+
+    // Sandbox A acquires exclusive byte-range lock, writes dirty bytes, calls fsync (LocalOnly:
+    // does NOT publish remotely!), then calls unlock.
+    assert_eq!(
+        mount_a
+            .lock(attr.inode, 1, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    mount_a.write(h_a, 0, b"sqlite-commit-v1").unwrap();
+    mount_a.fsync(h_a).unwrap();
+    assert_eq!(
+        blobs.upload_count(),
+        0,
+        "LocalOnly fsync must not force remote upload"
+    );
+    assert_eq!(
+        blobs.sync_durable_count(),
+        0,
+        "LocalOnly fsync must not force remote sync_durable"
+    );
+    assert!(mount_a.dirty_bytes(attr.inode) > 0);
+
+    let log_len_before_unlock = srv.rpc_log().len();
+    mount_a.unlock(attr.inode, 1, 0, 4096).unwrap();
+
+    // Verify Publish RPC arrived STRICTLY BEFORE Lock(Unlock) on the service!
+    let log = srv.rpc_log();
+    let unlock_slice = &log[log_len_before_unlock..];
+    let publish_idx = unlock_slice
+        .iter()
+        .position(
+            |r| matches!(r.request, VolumeRequest::Publish { inode, .. } if inode == attr.inode),
+        )
+        .expect("Publish RPC must occur on unlock even under LocalOnly");
+    let unlock_idx = unlock_slice
+        .iter()
+        .position(|r| {
+            matches!(
+                r.request,
+                VolumeRequest::Lock {
+                    inode,
+                    kind: LockKind::Unlock,
+                    ..
+                } if inode == attr.inode
+            )
+        })
+        .expect("Lock(Unlock) RPC must follow Publish");
+    assert!(
+        publish_idx < unlock_idx,
+        "Publish (idx {publish_idx}) must precede Unlock (idx {unlock_idx})"
+    );
+    assert_eq!(mount_a.dirty_bytes(attr.inode), 0);
+
+    // Sandbox B acquires lock (revalidates!) and reads exact bytes committed by Sandbox A.
+    assert_eq!(
+        mount_b
+            .lock(attr.inode, 2, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    assert_eq!(mount_b.read(h_b, 0, 64).unwrap(), b"sqlite-commit-v1");
+
+    // Sandbox B writes transaction v2 WITHOUT calling fsync at all, then unlocks.
+    mount_b.write(h_b, 0, b"sqlite-commit-v2-extended").unwrap();
+    mount_b.unlock(attr.inode, 2, 0, 4096).unwrap();
+
+    // Sandbox A re-locks and immediately reads v2!
+    assert_eq!(
+        mount_a
+            .lock(attr.inode, 1, LockKind::Shared, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    assert_eq!(
+        mount_a.read(h_a, 0, 64).unwrap(),
+        b"sqlite-commit-v2-extended"
+    );
+    mount_a.unlock(attr.inode, 1, 0, 4096).unwrap();
+    mount_a.close(h_a).unwrap();
+    mount_b.close(h_b).unwrap();
+}
+
+#[test]
+fn writable_shared_mmap_gate_sqlite_wal_safety_f14_3() {
+    let srv = MockVolumeServer::new(3);
+    let blobs = MockBlobStore::new();
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(3, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(3, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let attr = mount_a.create(ROOT_INODE, "wal.shm", 0o644, 0, 0).unwrap();
+
+    // 1. No lease -> refused loudly!
+    assert_eq!(
+        mount_a.mmap_shared_writable(attr.inode),
+        Err(VolumeClientError::SharedMmapRefused)
+    );
+
+    // 2. SharedWrite lease -> refused loudly!
+    let h_sw = mount_a.open(attr.inode, OpenFlags::SHARED_WRITE).unwrap();
+    assert_eq!(
+        mount_a.mmap_shared_writable(attr.inode),
+        Err(VolumeClientError::SharedMmapRefused)
+    );
+    mount_a.close(h_sw).unwrap();
+
+    // 3. Exclusive lease -> allowed!
+    let h_ex = mount_a
+        .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, ex_epoch) = mount_a.file_lease(attr.inode).unwrap();
+    assert_eq!(mount_a.mmap_shared_writable(attr.inode), Ok(()));
+    assert!(mount_a.has_writable_shared_mmap(attr.inode));
+
+    // msync publishes immediately while mapping remains open.
+    mount_a.write(h_ex, 0, b"wal-frame-1").unwrap();
+    mount_a.msync(attr.inode).unwrap();
+    assert_eq!(mount_a.dirty_bytes(attr.inode), 0);
+
+    // Write more dirty data, then recall Exclusive lease under default RevokeAfterPublish:
+    // publishes dirty data, revokes shared mapping cleanly, releases lease.
+    mount_a.write(h_ex, 0, b"wal-frame-2").unwrap();
+    let outcome = mount_a.handle_file_recall(attr.inode, ex_epoch).unwrap();
+    assert!(matches!(
+        outcome,
+        FileRecallOutcome::Released {
+            shared_mmap_revoked: true,
+            ..
+        }
+    ));
+    assert!(!mount_a.has_writable_shared_mmap(attr.inode));
+    assert!(mount_a.was_shared_mmap_revoked(attr.inode));
+    assert_eq!(
+        mount_a.mmap_shared_writable(attr.inode),
+        Err(VolumeClientError::SharedMmapRefused)
+    );
+
+    // Mount B reads published wal-frame-2.
+    let h_b = mount_b.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(h_b, 0, 64).unwrap(), b"wal-frame-2");
+    mount_b.close(h_b).unwrap();
+    mount_a.close(h_ex).unwrap();
+
+    // 4. RefuseDowngrade policy: refuses recall while writable shared mapping is active.
+    let mount_strict = SharedVolumeMount::mount(
+        MountConfig::new(3, JobId::new(0, 3), PlacementEpoch(1))
+            .with_shared_mmap_recall_policy(SharedMmapRecallPolicy::RefuseDowngrade),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let h_s = mount_strict
+        .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, s_epoch) = mount_strict.file_lease(attr.inode).unwrap();
+    mount_strict.mmap_shared_writable(attr.inode).unwrap();
+    mount_strict.write(h_s, 0, b"wal-frame-3").unwrap();
+    assert_eq!(
+        mount_strict.handle_file_recall(attr.inode, s_epoch),
+        Err(VolumeClientError::SharedMmapRefused)
+    );
+    // Dirty data was still published before refusing downgrade, and munmap_shared cleans up.
+    assert_eq!(mount_strict.dirty_bytes(attr.inode), 0);
+    mount_strict.munmap_shared(attr.inode).unwrap();
+    assert!(!mount_strict.has_writable_shared_mmap(attr.inode));
+    mount_strict.close(h_s).unwrap();
+}
+
+#[test]
+fn recall_large_dirty_set_progress_heartbeats_and_lock_handover_f16_3() {
+    let srv = MockVolumeServer::new(4);
+    let blobs = MockBlobStore::new();
+
+    let chunk_bytes = 16 * 1024; // 16 KiB chunks
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(4, JobId::new(0, 1), PlacementEpoch(1))
+            .with_recall_chunk_bytes(chunk_bytes),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(4, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let attr = mount_a.create(ROOT_INODE, "big.bin", 0o644, 0, 0).unwrap();
+    let h_a = mount_a
+        .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, epoch) = mount_a.file_lease(attr.inode).unwrap();
+
+    let rpcs_before = srv.rpc_count();
+
+    // Write 128 KiB (32 pages -> 8 chunks of 16 KiB) + acquire 2 local locks: ZERO RPCs!
+    let total_len = 128 * 1024usize;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    mount_a.write(h_a, 0, &payload).unwrap();
+    assert_eq!(
+        mount_a
+            .lock(attr.inode, 11, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    assert_eq!(
+        mount_a
+            .lock(attr.inode, 22, LockKind::Shared, 8192, 0)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    assert_eq!(srv.rpc_count(), rpcs_before);
+
+    // Queue recall from server and process via `poll_and_handle_recalls(true)`.
+    srv.queue_recall(
+        JobId::new(0, 1),
+        RecallNotice::FileRecall {
+            volume_id: 4,
+            inode: attr.inode,
+            epoch,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+    let log_start = srv.rpc_log().len();
+    let outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes,
+        vec![RecallOutcome::File(FileRecallOutcome::Released {
+            inode: attr.inode,
+            epoch,
+            chunks_published: 8,
+            bytes_published: total_len as u64,
+            progress_reports_sent: 8,
+            locks_handed_over: 2,
+            shared_mmap_revoked: false,
+        })]
+    );
+
+    // Verify ReportRecallProgress heartbeats had strictly decreasing `bytes_remaining` -> 0.
+    let log = srv.rpc_log();
+    let slice = &log[log_start..];
+    let progress_values: Vec<u64> = slice
+        .iter()
+        .filter_map(|r| match r.request {
+            VolumeRequest::ReportRecallProgress {
+                inode,
+                epoch: ep,
+                bytes_remaining,
+            } if inode == attr.inode && ep == epoch => Some(bytes_remaining),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        progress_values,
+        vec![
+            112 * 1024,
+            96 * 1024,
+            80 * 1024,
+            64 * 1024,
+            48 * 1024,
+            32 * 1024,
+            16 * 1024,
+            0,
+        ]
+    );
+    for pair in progress_values.windows(2) {
+        assert!(
+            pair[0] > pair[1],
+            "bytes_remaining must strictly decrease: {progress_values:?}"
+        );
+    }
+
+    // Verify HandoverLocks occurred strictly before ReleaseLease.
+    let handover_idx = slice
+        .iter()
+        .position(|r| matches!(r.request, VolumeRequest::HandoverLocks { .. }))
+        .expect("HandoverLocks must be sent on recall");
+    let release_idx = slice
+        .iter()
+        .position(|r| matches!(r.request, VolumeRequest::ReleaseLease { .. }))
+        .expect("ReleaseLease must follow HandoverLocks");
+    assert!(handover_idx < release_idx);
+
+    // Verify handed-over locks are live on the service and Mount A seamlessly uses service RPCs now!
+    assert!(mount_a.local_locks(attr.inode).is_empty());
+    assert_eq!(srv.server_locks(attr.inode).len(), 2);
+    assert_eq!(
+        mount_b
+            .lock(attr.inode, 99, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Contended
+    );
+    mount_a.unlock(attr.inode, 11, 0, 4096).unwrap();
+    assert_eq!(
+        mount_b
+            .lock(attr.inode, 99, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+
+    // Mount B reads all 128 KiB intact!
+    let h_b = mount_b.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(h_b, 0, total_len).unwrap(), payload);
+    mount_b.unlock(attr.inode, 99, 0, 4096).unwrap();
+    mount_b.close(h_b).unwrap();
+    mount_a.close(h_a).unwrap();
+}
+
+#[test]
+fn stale_lease_epoch_on_recall_preserves_dirty_data_and_base_versions() {
+    let srv = MockVolumeServer::new(5);
+    let blobs = MockBlobStore::new();
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(5, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(5, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Seed file at version 1.
+    let attr = mount_a.create(ROOT_INODE, "doc.txt", 0o644, 0, 0).unwrap();
+    let h0 = mount_a
+        .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(h0, 0, b"initial-v1").unwrap();
+    mount_a.close(h0).unwrap();
+
+    // Mount A opens exclusively and writes dirty data based on version 1.
+    let h_a = mount_a
+        .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, epoch_a) = mount_a.file_lease(attr.inode).unwrap();
+    mount_a.write(h_a, 0, b"partitioned-write-from-a").unwrap();
+
+    // Simulate partition: server revokes Mount A's lease and lets Mount B write version 2!
+    srv.force_revoke_file_lease(attr.inode, JobId::new(0, 1));
+    let h_b = mount_b
+        .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_b.write(h_b, 0, b"authoritative-v2-from-b").unwrap();
+    mount_b.close(h_b).unwrap();
+
+    // Mount A tries to handle recall -> server rejects Publish with StaleLeaseEpoch!
+    let outcome = mount_a.handle_file_recall(attr.inode, epoch_a).unwrap();
+    assert!(outcome.is_revoked());
+    assert_eq!(
+        outcome,
+        FileRecallOutcome::RevokedPreservedDirty {
+            inode: attr.inode,
+            epoch: epoch_a,
+            preserved_dirty_bytes: 24,
+            preserved_dirty_pages: 1,
+        }
+    );
+    assert!(mount_a.is_lease_revoked(attr.inode));
+    assert!(mount_a.file_lease(attr.inode).is_none());
+    assert_eq!(mount_a.dirty_bytes(attr.inode), 24);
+    assert_eq!(
+        mount_a.read(h_a, 0, 64).unwrap(),
+        b"partitioned-write-from-a"
+    );
+
+    // Subsequent publish attempt MUST NOT clobber Mount B's v2 — fails with ExtentVersionConflict!
+    let err = mount_a.publish_dirty(attr.inode).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VolumeClientError::ExtentVersionConflict {
+                inode,
+                file_offset: 0,
+                expected: 1,
+                actual: 2,
+            } if inode == attr.inode
+        ),
+        "expected ExtentVersionConflict(1 vs 2), got {err:?}"
+    );
+
+    // Mount B's data on the service remains completely intact!
+    let h_b2 = mount_b.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount_b.read(h_b2, 0, 64).unwrap(),
+        b"authoritative-v2-from-b"
+    );
+    mount_b.close(h_b2).unwrap();
+}
+
+#[test]
+fn dir_lease_1000_creates_nested_subdirs_batch_cap_fsync_and_recall_v3() {
+    let srv = MockVolumeServer::new(6);
+    let blobs = MockBlobStore::new();
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(6, JobId::new(0, 1), PlacementEpoch(1)).with_dir_lease_config(
+            DirLeaseConfig {
+                reserved_ino_count: 2048,
+                max_batch_ops: 256,
+                max_batch_age: Duration::from_secs(10),
+            },
+        ),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(6, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Acquire directory lease on ROOT_INODE.
+    let dir_epoch = mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    assert_eq!(mount_a.dir_lease(ROOT_INODE), Some(dir_epoch));
+
+    let log_start = srv.rpc_log().len();
+
+    // Create 10 nested subdirectories + 1,000 files across them (1,010 namespace creates total),
+    // writing data into the first 50 files locally before closing!
+    let mut subdirs = Vec::new();
+    for d in 0..10 {
+        let sub = mount_a
+            .mkdir(ROOT_INODE, &format!("pkg_{d}"), 0o755, 0, 0)
+            .unwrap();
+        subdirs.push(sub.inode);
+        // Nested dir automatically inherits the root dir lease (`B:F15.2`).
+        assert_eq!(mount_a.dir_lease(sub.inode), Some(dir_epoch));
+    }
+
+    let mut created_files = Vec::new();
+    for i in 0..1000usize {
+        let parent = subdirs[i % subdirs.len()];
+        let f = mount_a
+            .create(parent, &format!("mod_{i}.rs"), 0o644, 0, 0)
+            .unwrap();
+        if i < 50 {
+            let h = mount_a.open(f.inode, OpenFlags::READ_WRITE).unwrap();
+            let text = format!("// file {i}");
+            mount_a.write(h, 0, text.as_bytes()).unwrap();
+            mount_a.close(h).unwrap();
+        }
+        created_files.push((parent, f.inode, format!("mod_{i}.rs")));
+    }
+
+    // Verify ZERO per-file Create / Mkdir / AcquireLease / Publish RPCs!
+    // Only bounded PublishDirBatch RPCs (1010 / 256 = 3 full batches flushed, 242 pending).
+    let log = srv.rpc_log();
+    let delta_log = &log[log_start..];
+    for r in delta_log {
+        assert!(
+            matches!(r.request, VolumeRequest::PublishDirBatch { .. }),
+            "unexpected non-batch RPC under directory lease: {:?}",
+            r.request
+        );
+    }
+    assert_eq!(
+        delta_log.len(),
+        3,
+        "expected exactly 3 bounded PublishDirBatch RPCs for 1,010 creates with max_batch_ops=256"
+    );
+    assert_eq!(mount_a.pending_dir_ops(ROOT_INODE), 1010 - 3 * 256);
+
+    // Local lookup and readdir see unpublished nested files immediately with ZERO RPCs.
+    let rpcs_before_local_lookup = srv.rpc_count();
+    let (last_parent, last_ino, ref last_name) = created_files[999];
+    assert_eq!(
+        mount_a.lookup(last_parent, last_name).unwrap().inode,
+        last_ino
+    );
+    assert_eq!(srv.rpc_count(), rpcs_before_local_lookup);
+
+    // SQLite journal requirement (`B:F15.2`): fsync on a newly created unpublished file MUST
+    // flush its creation batch immediately so Mount B can see and read it!
+    let journal = mount_a
+        .create(subdirs[0], "sqlite-journal", 0o644, 0, 0)
+        .unwrap();
+    let hj = mount_a.open(journal.inode, OpenFlags::READ_WRITE).unwrap();
+    mount_a.write(hj, 0, b"rollback-journal-page").unwrap();
+    mount_a.fsync(hj).unwrap();
+    mount_a.close(hj).unwrap();
+
+    // Mount B immediately sees and reads `sqlite-journal`!
+    let jb = mount_b.lookup(subdirs[0], "sqlite-journal").unwrap();
+    assert_eq!(jb.inode, journal.inode);
+    let hjb = mount_b.open(jb.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hjb, 0, 64).unwrap(), b"rollback-journal-page");
+    mount_b.close(hjb).unwrap();
+
+    // Create one more file, unlink locally, then trigger handle_dir_recall!
+    let temp = mount_a
+        .create(subdirs[1], "ephemeral.tmp", 0o644, 0, 0)
+        .unwrap();
+    mount_a.unlink(subdirs[1], "ephemeral.tmp", false).unwrap();
+    let extra = mount_a
+        .create(subdirs[2], "final.txt", 0o644, 0, 0)
+        .unwrap();
+    let _ = temp;
+
+    let recall_out = mount_a.handle_dir_recall(ROOT_INODE, dir_epoch).unwrap();
+    assert_eq!(
+        recall_out,
+        DirRecallOutcome::Released {
+            dir_inode: ROOT_INODE,
+            epoch: dir_epoch,
+            ops_flushed: 3,
+        }
+    );
+    assert!(mount_a.dir_lease(ROOT_INODE).is_none());
+    assert!(mount_a.dir_lease(subdirs[0]).is_none());
+
+    // Mount B sees `final.txt`, sees `ephemeral.tmp` gone, and reads file #0's batched content!
+    assert_eq!(
+        mount_b.lookup(subdirs[2], "final.txt").unwrap().inode,
+        extra.inode
+    );
+    assert!(matches!(
+        mount_b.lookup(subdirs[1], "ephemeral.tmp"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    let f0 = mount_b.lookup(subdirs[0], "mod_0.rs").unwrap();
+    let hf0 = mount_b.open(f0.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hf0, 0, 32).unwrap(), b"// file 0");
+    mount_b.close(hf0).unwrap();
+}
+
+#[test]
+fn dir_lease_max_batch_age_triggers_flush() {
+    let srv = MockVolumeServer::new(61);
+    let blobs = MockBlobStore::new();
+
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(61, JobId::new(0, 1), PlacementEpoch(1)).with_dir_lease_config(
+            DirLeaseConfig {
+                reserved_ino_count: 128,
+                max_batch_ops: 100,
+                max_batch_age: Duration::from_millis(20),
+            },
+        ),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount.create(ROOT_INODE, "old.txt", 0o644, 0, 0).unwrap();
+    assert_eq!(mount.pending_dir_ops(ROOT_INODE), 1);
+
+    thread::sleep(Duration::from_millis(30));
+
+    // Next create observes batch age >= max_batch_age and flushes `old.txt` first!
+    mount.create(ROOT_INODE, "new.txt", 0o644, 0, 0).unwrap();
+    assert_eq!(mount.pending_dir_ops(ROOT_INODE), 1);
+
+    // `old.txt` is now visible on the service while `new.txt` is in the new batch.
+    let reader_mount = SharedVolumeMount::mount(
+        MountConfig::new(61, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert!(reader_mount.lookup(ROOT_INODE, "old.txt").is_ok());
+}
+
+#[test]
+fn opposed_cross_directory_renames_no_deadlock_f15_2() {
+    let srv = MockVolumeServer::new(7);
+    srv.set_rename_delay(Some(Duration::from_millis(2)));
+    let blobs = MockBlobStore::new();
+
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(7, JobId::new(0, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    let dir_a = mount.mkdir(ROOT_INODE, "dir_a", 0o755, 0, 0).unwrap().inode;
+    let dir_b = mount.mkdir(ROOT_INODE, "dir_b", 0o755, 0, 0).unwrap().inode;
+
+    mount.acquire_dir_lease(dir_a).unwrap();
+    mount.acquire_dir_lease(dir_b).unwrap();
+
+    let count = 16usize;
+    for i in 0..count {
+        mount.create(dir_a, &format!("a_{i}"), 0o644, 0, 0).unwrap();
+        mount.create(dir_b, &format!("b_{i}"), 0o644, 0, 0).unwrap();
+    }
+
+    // Launch two threads concurrently issuing opposed cross-directory renames
+    // (dir_a -> dir_b and dir_b -> dir_a) plus a third thread creating/flushing concurrently.
+    let m1 = Arc::clone(&mount);
+    let t1 = thread::spawn(move || {
+        for i in 0..count {
+            m1.rename(dir_a, &format!("a_{i}"), dir_b, &format!("from_a_{i}"))
+                .unwrap();
+        }
+    });
+
+    let m2 = Arc::clone(&mount);
+    let t2 = thread::spawn(move || {
+        for i in 0..count {
+            m2.rename(dir_b, &format!("b_{i}"), dir_a, &format!("from_b_{i}"))
+                .unwrap();
+        }
+    });
+
+    let m3 = Arc::clone(&mount);
+    let t3 = thread::spawn(move || {
+        for i in 0..count {
+            m3.create(dir_a, &format!("extra_a_{i}"), 0o644, 0, 0)
+                .unwrap();
+            m3.create(dir_b, &format!("extra_b_{i}"), 0o644, 0, 0)
+                .unwrap();
+            let _ = m3.flush_dir_batch(dir_a).unwrap();
+            let _ = m3.flush_dir_batch(dir_b).unwrap();
+        }
+    });
+
+    t1.join().expect("rename A->B thread panicked");
+    t2.join().expect("rename B->A thread panicked");
+    t3.join()
+        .expect("concurrent creator/flusher thread panicked");
+
+    mount.flush_dir_batch(dir_a).unwrap();
+    mount.flush_dir_batch(dir_b).unwrap();
+
+    let entries_a = mount.readdir(dir_a).unwrap();
+    let entries_b = mount.readdir(dir_b).unwrap();
+    assert_eq!(entries_a.len(), count * 2);
+    assert_eq!(entries_b.len(), count * 2);
+    for i in 0..count {
+        assert!(entries_a.iter().any(|e| e.name == format!("from_b_{i}")));
+        assert!(entries_b.iter().any(|e| e.name == format!("from_a_{i}")));
+    }
+}
+
+#[test]
+fn ring_volume_transport_end_to_end_over_real_ring_pair() {
+    let srv = MockVolumeServer::new(8);
+    let blobs = MockBlobStore::new();
+
+    let ring_cfg = RingPairConfig::symmetric(RingConfig::new(256 * 1024, 64 * 1024).unwrap());
+    let (client_ep, peer_ep) = RingPair::create(ring_cfg).unwrap();
+
+    let transport = Arc::new(RingVolumeTransport::with_timeout(
+        client_ep,
+        Some(Duration::from_secs(5)),
+    ));
+
+    // Spawn a real relay thread running `RingVolumePeer` over the paired shared-memory ring.
+    let srv_relay = Arc::clone(&srv);
+    let (push_recall_tx, push_recall_rx) = std::sync::mpsc::channel::<RecallNotice>();
+    let relay_thread = thread::spawn(move || {
+        let mut peer = RingVolumePeer::new(peer_ep);
+        loop {
+            while let Ok(notice) = push_recall_rx.try_recv() {
+                if peer
+                    .push_recall(notice, Some(Duration::from_secs(2)))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            match peer.serve_one(Some(Duration::from_millis(50)), |env| {
+                srv_relay.handle_envelope(env)
+            }) {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(VolumeClientError::Timeout) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. Version negotiation handshake over RingPair.
+    let negotiated = transport.handshake().unwrap();
+    assert_eq!(negotiated, rvisor_warden_volume::VOLUME_PROTO_VERSION);
+    assert_eq!(transport.protocol_version(), negotiated);
+
+    // 2. Mount SharedVolumeMount directly over RingVolumeTransport!
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(8, JobId::new(0, 77), PlacementEpoch(1)),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    // 3. Exercise multi-threaded concurrent RPC correlation_id demuxing over the single RingPair!
+    let mut handles = Vec::new();
+    for t in 0..4usize {
+        let m = Arc::clone(&mount);
+        handles.push(thread::spawn(move || {
+            for j in 0..8usize {
+                let name = format!("ring_t{t}_f{j}.txt");
+                let attr = m.create(ROOT_INODE, &name, 0o644, 0, 0).unwrap();
+                let h = m.open(attr.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+                let msg = format!("hello-from-ring-t{t}-f{j}");
+                m.write(h, 0, msg.as_bytes()).unwrap();
+                m.close(h).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // 4. Open one file exclusively, push an unsolicited RecallNotice out-of-band on the ring,
+    //    and handle it cleanly via `poll_and_handle_recalls(false)`!
+    let f = mount.lookup(ROOT_INODE, "ring_t0_f0.txt").unwrap();
+    let hf = mount.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, ep) = mount.file_lease(f.inode).unwrap();
+    mount.write(hf, 0, b"updated-over-ring").unwrap();
+
+    push_recall_tx
+        .send(RecallNotice::FileRecall {
+            volume_id: 8,
+            inode: f.inode,
+            epoch: ep,
+            reason: RecallReason::WriteConflict,
+        })
+        .unwrap();
+
+    // Wait briefly for relay thread to push the recall frame into the response ring.
+    let mut handled = Vec::new();
+    for _ in 0..50 {
+        let out = mount.poll_and_handle_recalls(false).unwrap();
+        if !out.is_empty() {
+            handled = out;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(handled.len(), 1);
+    assert!(matches!(
+        handled[0],
+        RecallOutcome::File(FileRecallOutcome::Released { .. })
+    ));
+    assert!(mount.file_lease(f.inode).is_none());
+    mount.close(hf).unwrap();
+
+    // Verify a second mount sees the exact bytes published over the ring!
+    let mount_verify = SharedVolumeMount::mount(
+        MountConfig::new(8, JobId::new(0, 78), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let hv = mount_verify.open(f.inode, OpenFlags::READ_ONLY).unwrap();
+    // Overwriting 17 bytes of the 21-byte "hello-from-ring-t0-f0" preserves trailing "0-f0".
+    assert_eq!(
+        mount_verify.read(hv, 0, 64).unwrap(),
+        b"updated-over-ring0-f0"
+    );
+    mount_verify.close(hv).unwrap();
+
+    // Clean shutdown of ring and relay thread.
+    transport.close();
+    drop(push_recall_tx);
+    relay_thread.join().unwrap();
+}
+
+#[test]
+fn session_reconnect_relay_restart_move_epoch_and_exactly_once_seq_replay() {
+    let srv = MockVolumeServer::new(9);
+    let blobs = MockBlobStore::new();
+
+    // Part A: Automatic reconnect & exactly-once sequence replay on relay crash AFTER apply.
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(9, JobId::new(0, 42), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Hold a file lease so we verify held leases are re-presented across reconnect!
+    let seed = mount.create(ROOT_INODE, "leased.txt", 0o644, 0, 0).unwrap();
+    let h_leased = mount.open(seed.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, leased_epoch) = mount.file_lease(seed.inode).unwrap();
+    let old_sid = mount.session_info().session_id;
+
+    // Simulate leader failover + relay crash RIGHT AFTER the server applied `Create("once.txt")`
+    // (before client received the response!).
+    srv.bump_leader_term();
+    srv.set_disconnect_after_apply(1);
+    let created = mount.create(ROOT_INODE, "once.txt", 0o644, 0, 0).unwrap();
+    assert_eq!(created.parent, ROOT_INODE);
+
+    // Session must have opened a fresh session_id at the new leader term, re-presented the
+    // held file lease, AND replayed `Create("once.txt")` with the EXACT SAME `seq`!
+    let new_info = mount.session_info();
+    assert_ne!(new_info.session_id, old_sid);
+    assert_eq!(new_info.leader_term, LeaderTerm(2));
+    assert_eq!(
+        mount.file_lease(seed.inode),
+        Some((LeaseMode::Exclusive, leased_epoch))
+    );
+
+    let log = srv.rpc_log();
+    let create_seqs: Vec<u64> = log
+        .iter()
+        .filter_map(|r| match &r.request {
+            VolumeRequest::Create { name, .. } if name == "once.txt" => Some(r.seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        create_seqs.len(),
+        2,
+        "expected initial call + 1 retry for once.txt"
+    );
+    assert_eq!(
+        create_seqs[0], create_seqs[1],
+        "retry MUST reuse exact original seq for exactly-once application"
+    );
+
+    // Verify OpenSession during reconnect re-presented `leased.txt`'s Exclusive lease.
+    let saw_represented_lease = log.iter().any(|r| match &r.request {
+        VolumeRequest::OpenSession { held_leases, .. } => held_leases.contains(&HeldLease::File {
+            inode: seed.inode,
+            mode: LeaseMode::Exclusive,
+            epoch: leased_epoch,
+        }),
+        _ => false,
+    });
+    assert!(saw_represented_lease);
+
+    // Part B: Explicit `reconnect(new_epoch)` after live move with unacknowledged call replay.
+    let mount_manual = SharedVolumeMount::mount(
+        MountConfig::new(9, JobId::new(0, 43), PlacementEpoch(2)).with_max_reconnect_retries(0),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Inject disconnect before apply -> call fails and remains in `pending_unacked`.
+    srv.set_disconnect_before_apply(1);
+    let err = mount_manual
+        .create(ROOT_INODE, "replayed_on_move.txt", 0o644, 0, 0)
+        .unwrap_err();
+    assert!(err.is_transient_disconnect());
+    let pending = mount_manual.session().pending_unacked_seqs();
+    assert_eq!(pending.len(), 1);
+    let expected_replay_seq = pending[0];
+
+    // Stale placement epoch (< 2) is rejected.
+    assert!(matches!(
+        mount_manual.reconnect(PlacementEpoch(1)),
+        Err(VolumeClientError::StalePlacementEpoch { .. })
+    ));
+
+    // Live move bumps placement epoch to 5 -> opens fresh session and replays unacked call with same seq!
+    let outcome = mount_manual.reconnect(PlacementEpoch(5)).unwrap();
+    assert_eq!(outcome.placement_epoch, PlacementEpoch(5));
+    assert_eq!(outcome.replayed.len(), 1);
+    assert_eq!(outcome.replayed[0].0, expected_replay_seq);
+    assert!(outcome.replayed[0].1.is_ok());
+    assert!(mount_manual.session().pending_unacked_seqs().is_empty());
+    assert!(
+        mount_manual
+            .lookup(ROOT_INODE, "replayed_on_move.txt")
+            .is_ok()
+    );
+
+    mount.close(h_leased).unwrap();
+}
+
+#[test]
+fn snapshot_resume_vs_clone_state_restore_a_f9_4() {
+    let srv = MockVolumeServer::new(10);
+    let blobs = MockBlobStore::new();
+
+    let parent = SharedVolumeMount::mount(
+        MountConfig::new(10, JobId::new(0, 100), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create two files seeded at version 1 on the service.
+    let f_changed = parent
+        .create(ROOT_INODE, "changed.bin", 0o644, 0, 0)
+        .unwrap();
+    let f_stable = parent
+        .create(ROOT_INODE, "stable.bin", 0o644, 0, 0)
+        .unwrap();
+    for ino in [f_changed.inode, f_stable.inode] {
+        let h = parent.open(ino, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        parent.write(h, 0, b"base-v1-content").unwrap();
+        parent.close(h).unwrap();
+    }
+
+    // Parent acquires Exclusive leases on both files, writes unpublished dirty bytes, acquires
+    // a local lock, and holds an active dir lease with a pending file create.
+    let h_chg = parent
+        .open(f_changed.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let h_stb = parent
+        .open(f_stable.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, chg_epoch) = parent.file_lease(f_changed.inode).unwrap();
+    parent
+        .write(h_chg, 0, b"unpublished-delta-changed")
+        .unwrap();
+    parent.write(h_stb, 0, b"unpublished-delta-stable").unwrap();
+    assert_eq!(
+        parent
+            .lock(f_changed.inode, 7, LockKind::Exclusive, 0, 4096)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    let dir_ep = parent.acquire_dir_lease(ROOT_INODE).unwrap();
+    parent
+        .create(ROOT_INODE, "pending_dir_file.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Export mount state & verify deterministic binary manifest round-trip.
+    let snap = parent.export_mount_state();
+    let encoded = snap.encode().unwrap();
+    let decoded = VolumeMountSnapshot::decode(&encoded).unwrap();
+    assert_eq!(decoded, snap);
+
+    // 1. RESUME: keeps job_id, held leases, local locks, dir lease, and dirty data at epoch 2!
+    let (resumed, revoked) = SharedVolumeMount::restore_resume(
+        &decoded,
+        PlacementEpoch(2),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+    assert_eq!(resumed.session_info().job_id, JobId::new(0, 100));
+    assert_eq!(resumed.session_info().placement_epoch, PlacementEpoch(2));
+    assert_eq!(
+        resumed.file_lease(f_changed.inode),
+        Some((LeaseMode::Exclusive, chg_epoch))
+    );
+    assert_eq!(resumed.dir_lease(ROOT_INODE), Some(dir_ep));
+    assert_eq!(resumed.local_locks(f_changed.inode).len(), 1);
+    assert_eq!(
+        resumed.read(h_chg, 0, 64).unwrap(),
+        b"unpublished-delta-changed"
+    );
+
+    // Resumed parent unlocks & closes `f_changed` (publishing version 2 on the service!),
+    // releases `f_stable` without publishing (leaving `f_stable` at version 1 on the service!).
+    resumed.unlock(f_changed.inode, 7, 0, 4096).unwrap();
+    resumed.close(h_chg).unwrap();
+    let (_, stb_epoch) = resumed.file_lease(f_stable.inode).unwrap();
+    // Simulate parent releasing f_stable without publishing dirty data so f_stable stays at v1.
+    srv.force_revoke_file_lease(f_stable.inode, JobId::new(0, 100));
+    let _ = stb_epoch;
+    resumed.handle_dir_recall(ROOT_INODE, dir_ep).unwrap();
+
+    // 2. CLONE: strips ALL leases & locks, preserves base_extent_version with strict check!
+    let clone = SharedVolumeMount::restore_clone(
+        &decoded,
+        JobId::new(0, 200),
+        PlacementEpoch(1),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert_eq!(clone.session_info().job_id, JobId::new(0, 200));
+    assert!(clone.file_lease(f_changed.inode).is_none());
+    assert!(clone.file_lease(f_stable.inode).is_none());
+    assert!(clone.dir_lease(ROOT_INODE).is_none());
+    assert!(clone.local_locks(f_changed.inode).is_empty());
+    assert_eq!(
+        clone.mmap_shared_writable(f_changed.inode),
+        Err(VolumeClientError::SharedMmapRefused)
+    );
+
+    // Clone still sees its inherited dirty data locally.
+    assert_eq!(
+        clone.read(h_chg, 0, 64).unwrap(),
+        b"unpublished-delta-changed"
+    );
+
+    // Clone tries to publish `f_changed` (whose underlying extent advanced to version 2!):
+    // MUST acquire a fresh lease and FAIL CLEANLY with ExtentVersionConflict (never clobbers!).
+    let err = clone.publish_dirty(f_changed.inode).unwrap_err();
+    assert_eq!(
+        err,
+        VolumeClientError::ExtentVersionConflict {
+            inode: f_changed.inode,
+            file_offset: 0,
+            expected: 1,
+            actual: 2,
+        }
+    );
+
+    // Clone publishes `f_stable` (whose underlying extent is STILL at version 1!): SUCCEEDS!
+    let published = clone.publish_dirty(f_stable.inode).unwrap();
+    assert_eq!(published, b"unpublished-delta-stable".len() as u64);
+    assert_eq!(clone.dirty_bytes(f_stable.inode), 0);
+
+    // Verify `f_changed` on the service still holds the parent's v2 data untouched, while
+    // `f_stable` now holds the clone's published bytes!
+    let reader = SharedVolumeMount::mount(
+        MountConfig::new(10, JobId::new(0, 300), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let r_chg = reader.open(f_changed.inode, OpenFlags::READ_ONLY).unwrap();
+    let r_stb = reader.open(f_stable.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        reader.read(r_chg, 0, 64).unwrap(),
+        b"unpublished-delta-changed"
+    );
+    assert_eq!(
+        reader.read(r_stb, 0, 64).unwrap(),
+        b"unpublished-delta-stable"
+    );
+    reader.close(r_chg).unwrap();
+    reader.close(r_stb).unwrap();
+}
+
+#[test]
+fn sparse_holes_partial_extent_rmw_and_truncate() {
+    let srv = MockVolumeServer::new(11);
+    let blobs = MockBlobStore::new();
+
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(11, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let attr = mount.create(ROOT_INODE, "sparse.dat", 0o644, 0, 0).unwrap();
+    let h = mount.open(attr.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+
+    // Write at offset 8192 leaving [0..8192) as a sparse hole.
+    mount.write(h, 8192, b"0123456789abcdef").unwrap();
+    let full = mount.read(h, 0, 8208).unwrap();
+    assert_eq!(full.len(), 8208);
+    assert!(full[..8192].iter().all(|&b| b == 0));
+    assert_eq!(&full[8192..8208], b"0123456789abcdef");
+    mount.close(h).unwrap();
+
+    // Re-open on a fresh mount, perform partial-page RMW at [8196..8200], then close.
+    let mount2 = SharedVolumeMount::mount(
+        MountConfig::new(11, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let h2 = mount2.open(attr.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount2.write(h2, 8196, b"WXYZ").unwrap();
+    assert_eq!(mount2.read(h2, 8192, 16).unwrap(), b"0123WXYZ89abcdef");
+    mount2.close(h2).unwrap();
+
+    // Verify published RMW + truncate shrinking cleanly.
+    let h3 = mount.open(attr.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    assert_eq!(mount.read(h3, 8192, 16).unwrap(), b"0123WXYZ89abcdef");
+    mount.truncate(attr.inode, 8200).unwrap();
+    assert_eq!(mount.read(h3, 8192, 16).unwrap(), b"0123WXYZ");
+
+    // Publish write at offset 0 (size 4) must NOT lower file size below 8200 (`B:F14.4`).
+    mount.write(h3, 0, b"HEAD").unwrap();
+    mount.close(h3).unwrap();
+
+    let h4 = mount2.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+    let final_bytes = mount2.read(h4, 0, 9000).unwrap();
+    assert_eq!(final_bytes.len(), 8200);
+    assert_eq!(&final_bytes[0..4], b"HEAD");
+    assert!(final_bytes[4..8192].iter().all(|&b| b == 0));
+    assert_eq!(&final_bytes[8192..8200], b"0123WXYZ");
+    mount2.close(h4).unwrap();
+}
+
+#[test]
+fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
+    use rvisor_protocol::WireError;
+    use rvisor_warden_volume::{
+        BlobSlice, ExternalExtentRef, ExternalPin, MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION,
+        VolumeFrameHeader, VolumeMessage, WireVolumeError, negotiate_volume_version,
+    };
+
+    assert_eq!(
+        negotiate_volume_version(MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION),
+        Some(VOLUME_PROTO_VERSION)
+    );
+    assert_eq!(negotiate_volume_version(5, 2), None);
+    assert_eq!(negotiate_volume_version(99, 100), None);
+
+    let blob_id = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+        [0x42u8; 32],
+    );
+
+    let messages = vec![
+        VolumeMessage::Hello {
+            min_version: 1,
+            max_version: 1,
+        },
+        VolumeMessage::HelloAck {
+            negotiated_version: 1,
+        },
+        VolumeMessage::Recall(RecallNotice::FileRecall {
+            volume_id: 7,
+            inode: 42,
+            epoch: 9,
+            reason: RecallReason::WriteConflict,
+        }),
+        VolumeMessage::Recall(RecallNotice::DirRecall {
+            volume_id: 7,
+            dir_inode: 1,
+            epoch: 3,
+            reason: RecallReason::DirLookup,
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 11,
+            seq: 22,
+            request: VolumeRequest::Publish {
+                inode: 42,
+                lease_epoch: 9,
+                deltas: vec![
+                    ExtentDelta {
+                        file_offset: 0,
+                        len: 4096,
+                        backing: ExtentBacking::Blob(BlobSlice {
+                            blob_id,
+                            offset: 0,
+                            len: 4096,
+                        }),
+                    },
+                    ExtentDelta {
+                        file_offset: 4096,
+                        len: 1024,
+                        backing: ExtentBacking::External(ExternalExtentRef {
+                            grant_id: 5,
+                            bucket: "my-bucket".into(),
+                            key: "prefix/obj".into(),
+                            pin: ExternalPin::ETag("\"abc\"".into()),
+                            offset: 0,
+                            len: 1024,
+                        }),
+                    },
+                ],
+                mtime_unix_ms: 123_456,
+                expected_base_versions: Some(vec![(0, 1), (4096, 0)]),
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 11,
+            seq: 23,
+            request: VolumeRequest::HandoverLocks {
+                inode: 42,
+                lease_epoch: 9,
+                locks: vec![ByteRangeLock {
+                    owner: 100,
+                    kind: LockKind::Exclusive,
+                    start: 0,
+                    len: 0,
+                }],
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 11,
+            seq: 24,
+            request: VolumeRequest::PublishDirBatch {
+                dir_inode: 1,
+                epoch: 3,
+                ops: vec![
+                    DirBatchOp::Mkdir {
+                        parent: 1,
+                        inode: 100,
+                        name: "sub".into(),
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        mtime_unix_ms: 10,
+                    },
+                    DirBatchOp::CreateFile {
+                        parent: 100,
+                        inode: 101,
+                        name: "a.txt".into(),
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        extents: vec![],
+                        size: 0,
+                        mtime_unix_ms: 10,
+                    },
+                    DirBatchOp::Unlink {
+                        parent: 1,
+                        name: "old".into(),
+                        is_dir: false,
+                    },
+                    DirBatchOp::Setattr {
+                        inode: 101,
+                        mode: Some(0o600),
+                        uid: None,
+                        gid: None,
+                        mtime_unix_ms: Some(20),
+                    },
+                ],
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 11,
+            seq: 25,
+            request: VolumeRequest::ReportRecallProgress {
+                inode: 42,
+                epoch: 9,
+                bytes_remaining: 65536,
+            },
+        }),
+        VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 11,
+            seq: 26,
+            request: VolumeRequest::AnnouncePause {
+                job_id: JobId::new(1, 99),
+                until_unix_ms: 999_999,
+            },
+        }),
+        VolumeMessage::Response(Ok(VolumeResponse::SessionOpened {
+            session_id: 77,
+            leader_term: LeaderTerm(3),
+            revoked_leases: vec![HeldLease::File {
+                inode: 42,
+                mode: LeaseMode::Exclusive,
+                epoch: 9,
+            }],
+        })),
+        VolumeMessage::Response(Err(WireVolumeError {
+            code: rvisor_warden_volume::wire_code::STALE_LEASE_EPOCH,
+            message: "stale epoch".into(),
+        })),
+    ];
+
+    for (idx, msg) in messages.into_iter().enumerate() {
+        let corr = (idx as u64) + 1;
+        let frame = msg.encode_frame(corr).unwrap();
+        let (hdr, decoded) = VolumeMessage::decode_frame(&frame).unwrap();
+        assert_eq!(hdr.correlation_id, corr);
+        assert_eq!(hdr.version, VOLUME_PROTO_VERSION);
+        assert_eq!(decoded, msg);
+    }
+
+    // Malformed frame checks.
+    assert!(matches!(
+        VolumeMessage::decode_frame(&[0u8; 4]),
+        Err(WireError::BufferTooShort { .. })
+    ));
+    let mut bad_magic = [0u8; VolumeFrameHeader::WIRE_LEN];
+    bad_magic[0..4].copy_from_slice(b"NOPE");
+    assert!(matches!(
+        VolumeMessage::decode_frame(&bad_magic),
+        Err(WireError::InvalidMagic(_))
+    ));
+    let mut bad_ver = VolumeFrameHeader {
+        version: 99,
+        msg_type: 1,
+        payload_len: 0,
+        correlation_id: 1,
+    }
+    .encode();
+    assert!(matches!(
+        VolumeMessage::decode_frame(&bad_ver),
+        Err(WireError::UnsupportedVersion(99))
+    ));
+    bad_ver[4..6].copy_from_slice(&VOLUME_PROTO_VERSION.to_le_bytes());
+    let mut with_trailing = VolumeMessage::Hello {
+        min_version: 1,
+        max_version: 1,
+    }
+    .encode_frame(1)
+    .unwrap();
+    with_trailing.push(0xFF);
+    assert!(matches!(
+        VolumeMessage::decode_frame(&with_trailing),
+        Err(WireError::TrailingBytes(1))
+    ));
+}
+
+#[test]
+fn ring_volume_transport_hot_swap_after_relay_restart() {
+    let srv = MockVolumeServer::new(12);
+    let blobs = MockBlobStore::new();
+
+    let ring_cfg = RingPairConfig::symmetric(RingConfig::new(256 * 1024, 64 * 1024).unwrap());
+    let (client_ep_1, peer_ep_1) = RingPair::create(ring_cfg).unwrap();
+    let transport = Arc::new(RingVolumeTransport::with_timeout(
+        client_ep_1,
+        Some(Duration::from_secs(5)),
+    ));
+
+    let srv1 = Arc::clone(&srv);
+    let relay1 = thread::spawn(move || {
+        let mut peer = RingVolumePeer::new(peer_ep_1);
+        while let Ok(true) = peer.serve_one(Some(Duration::from_secs(2)), |env| {
+            srv1.handle_envelope(env)
+        }) {}
+    });
+
+    assert_eq!(transport.handshake().unwrap(), 1);
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(12, JobId::new(0, 500), PlacementEpoch(1)),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let attr = mount
+        .create(ROOT_INODE, "survives_relay.txt", 0o644, 0, 0)
+        .unwrap();
+    let h = mount.open(attr.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount.write(h, 0, b"before-relay-restart").unwrap();
+
+    // Simulate relay crash: close old ring pair and spin up a fresh relay on RingPair #2!
+    transport.close();
+    relay1.join().unwrap();
+
+    let (client_ep_2, peer_ep_2) = RingPair::create(ring_cfg).unwrap();
+    let srv2 = Arc::clone(&srv);
+    let relay2 = thread::spawn(move || {
+        let mut peer = RingVolumePeer::new(peer_ep_2);
+        while let Ok(true) = peer.serve_one(Some(Duration::from_secs(2)), |env| {
+            srv2.handle_envelope(env)
+        }) {}
+    });
+
+    transport.replace_endpoint(client_ep_2);
+    assert_eq!(transport.handshake().unwrap(), 1);
+    let rec = mount.reconnect(PlacementEpoch(2)).unwrap();
+    assert!(rec.revoked_leases.is_empty());
+
+    // Continue writing & close cleanly over the new relay!
+    mount.write(h, 20, b"+after-relay-restart").unwrap();
+    mount.close(h).unwrap();
+
+    let h_r = mount.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount.read(h_r, 0, 64).unwrap(),
+        b"before-relay-restart+after-relay-restart"
+    );
+    mount.close(h_r).unwrap();
+
+    transport.close();
+    relay2.join().unwrap();
+}
+
+#[test]
+fn dir_lease_inode_range_replenishment_on_nested_subdir() {
+    let srv = MockVolumeServer::new(13);
+    let blobs = MockBlobStore::new();
+
+    // Small reserved_ino_count=16 forces multiple replenishments while creating 40 files in a nested subdir!
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(13, JobId::new(0, 1), PlacementEpoch(1)).with_dir_lease_config(
+            DirLeaseConfig {
+                reserved_ino_count: 16,
+                max_batch_ops: 32,
+                max_batch_age: Duration::from_secs(10),
+            },
+        ),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let sub = mount.mkdir(ROOT_INODE, "nested", 0o755, 0, 0).unwrap();
+
+    let log_start = srv.rpc_log().len();
+    for i in 0..40usize {
+        mount
+            .create(sub.inode, &format!("f_{i}.txt"), 0o644, 0, 0)
+            .unwrap();
+    }
+    mount.flush_dir_batch(sub.inode).unwrap();
+
+    // Ensure ZERO individual unbatched `VolumeRequest::Create` RPCs were emitted!
+    let log = srv.rpc_log();
+    for r in &log[log_start..] {
+        assert!(
+            !matches!(r.request, VolumeRequest::Create { .. }),
+            "replenished nested subdir must keep using batched dir leases, got {:?}",
+            r.request
+        );
+    }
+    assert_eq!(mount.readdir(sub.inode).unwrap().len(), 40);
+}
+
+#[test]
+fn write_open_auto_falls_back_to_shared_write_and_resume_reconciles_revoked_leases() {
+    let srv = MockVolumeServer::new(14);
+    let blobs = MockBlobStore::new();
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(14, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(14, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let attr = mount_a
+        .create(ROOT_INODE, "contended.dat", 0o644, 0, 0)
+        .unwrap();
+
+    // Mount A opens with SharedWrite; Mount B opens with READ_WRITE (auto: tries Exclusive,
+    // gets LeasePendingRecall, automatically falls back to SharedWrite!).
+    let ha = mount_a.open(attr.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let hb = mount_b.open(attr.inode, OpenFlags::READ_WRITE).unwrap();
+    assert_eq!(
+        mount_b.file_lease(attr.inode).map(|(m, _)| m),
+        Some(LeaseMode::SharedWrite)
+    );
+    mount_a.close(ha).unwrap();
+    mount_b.close(hb).unwrap();
+
+    // Test restore_resume when a held lease was revoked while the sandbox was paused/stopped!
+    let ha2 = mount_a
+        .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(ha2, 0, b"dirty-before-stop").unwrap();
+    let snap = mount_a.export_mount_state();
+
+    // Server revokes Mount A's lease while stopped.
+    srv.force_revoke_file_lease(attr.inode, JobId::new(0, 1));
+
+    let (resumed, revoked) = SharedVolumeMount::restore_resume(
+        &snap,
+        PlacementEpoch(3),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    assert_eq!(revoked.len(), 1);
+    assert!(resumed.is_lease_revoked(attr.inode));
+    assert!(resumed.file_lease(attr.inode).is_none());
+    // Dirty bytes were safely preserved rather than silently dropped!
+    assert_eq!(
+        resumed.dirty_bytes(attr.inode),
+        b"dirty-before-stop".len() as u64
+    );
+    assert_eq!(resumed.read(ha2, 0, 32).unwrap(), b"dirty-before-stop");
+}

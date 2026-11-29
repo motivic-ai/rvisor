@@ -101,7 +101,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
         )
     }
 
-    /// Open a session with an explicit automatic-reconnect retry budget.
+    /// Open a session with an explicit automatic-reconnect retry budget and starting `next_seq`.
     pub fn open_with_retries(
         volume_id: VolumeId,
         job_id: JobId,
@@ -109,6 +109,28 @@ impl<T: VolumeTransport> VolumeSession<T> {
         initial_leases: Vec<HeldLease>,
         transport: T,
         max_reconnect_retries: usize,
+    ) -> Result<(Self, Vec<HeldLease>), VolumeClientError> {
+        Self::open_with_options(
+            volume_id,
+            job_id,
+            placement_epoch,
+            initial_leases,
+            transport,
+            max_reconnect_retries,
+            1,
+        )
+    }
+
+    /// Open a session with explicit retry budget and starting monotonic sequence counter
+    /// (used by `restore_resume` so resumed RPCs never collide with previously applied sequences).
+    pub fn open_with_options(
+        volume_id: VolumeId,
+        job_id: JobId,
+        placement_epoch: PlacementEpoch,
+        initial_leases: Vec<HeldLease>,
+        transport: T,
+        max_reconnect_retries: usize,
+        initial_next_seq: u64,
     ) -> Result<(Self, Vec<HeldLease>), VolumeClientError> {
         let resp = transport.send_request(VolumeRequestEnvelope {
             session_id: 0,
@@ -142,7 +164,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
             volume_id,
             job_id,
             transport,
-            next_seq: AtomicU64::new(1),
+            next_seq: AtomicU64::new(initial_next_seq.max(1)),
             max_reconnect_retries,
             state: Mutex::new(SessionState {
                 placement_epoch,

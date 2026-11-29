@@ -442,7 +442,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     self.flush_dir_batch(root_dir)?;
                 }
                 LocalMutationOutcome::NeedsInodeReplenish { root_dir, epoch } => {
-                    self.replenish_dir_lease(root_dir, epoch)?;
+                    self.replenish_dir_lease(root_dir, epoch, parent)?;
                 }
                 LocalMutationOutcome::Err(err) => return Err(err),
                 LocalMutationOutcome::NotLeased => break,
@@ -507,7 +507,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     self.flush_dir_batch(root_dir)?;
                 }
                 LocalMutationOutcome::NeedsInodeReplenish { root_dir, epoch } => {
-                    self.replenish_dir_lease(root_dir, epoch)?;
+                    self.replenish_dir_lease(root_dir, epoch, parent)?;
                 }
                 LocalMutationOutcome::Err(err) => return Err(err),
                 LocalMutationOutcome::NotLeased => break,
@@ -809,6 +809,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         &self,
         root_dir: InodeId,
         epoch: DirLeaseEpoch,
+        target_dir: InodeId,
     ) -> Result<(), VolumeClientError> {
         self.flush_dir_batch(root_dir)?;
         let _ = self.rpc(VolumeRequest::ReleaseDirLease {
@@ -825,7 +826,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 }
             }
         }
-        let _ = self.acquire_dir_lease(root_dir)?;
+        let _ = self.acquire_dir_lease(target_dir)?;
         Ok(())
     }
 
@@ -1764,6 +1765,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             volume_id: session_info.volume_id,
             job_id: session_info.job_id,
             placement_epoch: session_info.placement_epoch,
+            next_seq: session_info.next_seq,
             fsync_mode: self.config.fsync_mode,
             held_file_leases,
             held_dir_leases,
@@ -1791,13 +1793,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         config.placement_epoch = new_epoch;
 
         let initial_leases = state.held_leases();
-        let (session, revoked_leases) = VolumeSession::open_with_retries(
+        let (session, revoked_leases) = VolumeSession::open_with_options(
             state.volume_id,
             state.job_id,
             new_epoch,
             initial_leases,
             transport,
             config.max_reconnect_retries,
+            state.next_seq.max(1),
         )?;
 
         let mut revoked_files = HashSet::new();
