@@ -6,20 +6,25 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error, ExecRequest,
-    ForkRequest, JsonObject, JsonValue, SandboxInfo, SnapshotMode, SnapshotRequest,
+    AttachOptions, Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error,
+    ExecRequest, ForkRequest, JsonObject, JsonValue, SandboxInfo, SnapshotMode, SnapshotRequest,
     UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str, format_job_id,
     job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
     parse_preemption_outcome, parse_request_id, preemption_outcome_str,
 };
 
 use crate::local::{LocalMode, LocalStack, LocalUpOptions, WorkerKind, run_local_smoke};
+#[cfg(unix)]
+use crate::shell;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_NOT_IMPLEMENTED: i32 = 4;
+
+/// Digest of the spec `rvisor shell` starts when `--spec-digest` is not given.
+pub const ENV_SPEC_DIGEST: &str = "RVISOR_SPEC_DIGEST";
 
 #[derive(Default)]
 struct GlobalOpts {
@@ -37,6 +42,18 @@ impl GlobalOpts {
         if let Some(ms) = self.request_timeout_ms {
             cfg = cfg.with_request_timeout(Duration::from_millis(ms));
         }
+        Client::new(cfg).map_err(CliExit::from_sdk)
+    }
+
+    /// A client for the way out of `rvisor shell`: it must not hold the terminal for long
+    /// when the server has gone.
+    #[cfg(unix)]
+    fn build_exit_client(&self) -> Result<Client, CliExit> {
+        let cfg =
+            ClientConfig::from_env_with_overrides(self.url.as_deref(), self.api_key.as_deref())
+                .map_err(CliExit::from_sdk)?
+                .with_connect_timeout(Duration::from_secs(2))
+                .with_request_timeout(Duration::from_secs(5));
         Client::new(cfg).map_err(CliExit::from_sdk)
     }
 }
@@ -134,6 +151,10 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         return Ok(EXIT_USAGE);
     };
     let rest = &args[i + 1..];
+    let (cmd, rest) = match rest.split_first() {
+        Some((sub, rest)) if cmd == "sandbox" => (sub.as_str(), rest),
+        _ => (cmd, rest),
+    };
 
     match cmd {
         "help" => {
@@ -151,6 +172,9 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "wait" => cmd_wait(&mut global, rest),
         "terminate" => cmd_terminate(&mut global, rest),
         "exec" => cmd_exec(&mut global, rest),
+        "shell" => cmd_shell(&mut global, rest),
+        "attach" => cmd_attach(&mut global, rest),
+        "output" => cmd_output(&mut global, rest),
         "snapshot" => cmd_snapshot(&mut global, rest),
         "fork" => cmd_fork(&mut global, rest),
         "workers" => cmd_workers(&mut global, rest),
@@ -475,6 +499,193 @@ fn cmd_terminate(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExi
             rvisor_sdk::format_job_id(resp.job_id),
             resp.status.as_str()
         );
+    }
+    Ok(EXIT_OK)
+}
+
+#[cfg(not(unix))]
+fn cmd_shell(_: &mut GlobalOpts, _: &[String]) -> Result<i32, CliExit> {
+    Err(CliExit::err("`rvisor shell` needs a Unix terminal"))
+}
+
+#[cfg(not(unix))]
+fn cmd_attach(_: &mut GlobalOpts, _: &[String]) -> Result<i32, CliExit> {
+    Err(CliExit::err("`rvisor attach` needs a Unix terminal"))
+}
+
+#[cfg(unix)]
+fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut req = CreateSandboxRequest::new();
+    let mut no_tty = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("shell");
+                return Ok(EXIT_OK);
+            }
+            "--spec-digest" => {
+                let raw = next_value(args, &mut i, "--spec-digest")?;
+                req.spec_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--tier" => {
+                let raw = next_value(args, &mut i, "--tier")?;
+                req.tier = parse_job_tier(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--cpu-millis" => {
+                let raw = next_value(args, &mut i, "--cpu-millis")?;
+                req.cpu_millis = Some(parse_u32(&raw, "--cpu-millis")?);
+            }
+            "--memory-mib" => {
+                let raw = next_value(args, &mut i, "--memory-mib")?;
+                req.memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
+            }
+            "--no-tty" => no_tty = true,
+            "--image" | "--" => {
+                return Err(CliExit::usage(format!(
+                    "`{}` is not available for `shell` yet: the control plane starts a sandbox from a spec digest, and the spec names the image and the command",
+                    args[i]
+                )));
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unknown option for `shell`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+    if req.spec_digest.is_none() {
+        let raw = std::env::var(ENV_SPEC_DIGEST)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                CliExit::usage(format!(
+                    "`rvisor shell` needs the digest of a spec that runs a shell: pass --spec-digest <64-HEX> or set {ENV_SPEC_DIGEST}"
+                ))
+            })?;
+        req.spec_digest = Some(parse_digest(raw.trim()).map_err(CliExit::from_sdk)?);
+    }
+
+    let client = global.build_client()?;
+    let exit_client = global.build_exit_client()?;
+    let signals = shell::Signals::install().map_err(|e| CliExit::err(e.to_string()))?;
+    let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
+    let ephemeral = shell::Ephemeral::new(exit_client, info.job_id);
+    if let Some(signal) = signals.exit_signal() {
+        ephemeral.terminate();
+        return Ok(128 + signal);
+    }
+    let options = AttachOptions {
+        offset: 0,
+        kill_on_close: true,
+    };
+    let raw = !no_tty && shell::stdin_is_tty();
+    shell::interact(
+        &client,
+        info.job_id,
+        &options,
+        raw,
+        signals,
+        Some(ephemeral),
+    )
+    .map_err(CliExit::from_sdk)
+}
+
+#[cfg(unix)]
+fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut options = AttachOptions::default();
+    let mut no_tty = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("attach");
+                return Ok(EXIT_OK);
+            }
+            "--offset" => {
+                let raw = next_value(args, &mut i, "--offset")?;
+                options.offset = parse_u64(&raw, "--offset")?;
+            }
+            "--kill-on-close" => options.kill_on_close = true,
+            "--no-tty" => no_tty = true,
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `attach`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor attach <shard:sequence>"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let signals = shell::Signals::install().map_err(|e| CliExit::err(e.to_string()))?;
+    let raw = !no_tty && shell::stdin_is_tty();
+    shell::interact(&client, id, &options, raw, signals, None).map_err(CliExit::from_sdk)
+}
+
+fn cmd_output(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut offset = 0u64;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("output");
+                return Ok(EXIT_OK);
+            }
+            "--offset" => {
+                let raw = next_value(args, &mut i, "--offset")?;
+                offset = parse_u64(&raw, "--offset")?;
+            }
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `output`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor output <shard:sequence>"))?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    let client = global.build_client()?;
+    let out = client
+        .sandbox_output(id, offset)
+        .map_err(CliExit::from_sdk)?;
+    if global.json {
+        let mut obj = JsonObject::new();
+        obj.insert("offset".into(), JsonValue::from(out.offset));
+        obj.insert("next".into(), JsonValue::from(out.next));
+        obj.insert(
+            "output".into(),
+            JsonValue::from(String::from_utf8_lossy(&out.data).into_owned()),
+        );
+        println!("{}", JsonValue::Object(obj).to_json_string());
+    } else {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(&out.data)
+            .and_then(|()| stdout.flush())
+            .map_err(|e| CliExit::err(e.to_string()))?;
     }
     Ok(EXIT_OK)
 }
@@ -1891,6 +2102,9 @@ fn print_root_help() {
          \x20 wait <ID>                    Wait for a sandbox to exit\n\
          \x20 terminate <ID>               Terminate a sandbox (POST /v1/sandboxes/<id>/terminate)\n\
          \x20 exec <ID> -- <CMD...>        Execute a command in a sandbox (M2+)\n\
+         \x20 shell                        Start an ephemeral sandbox and attach this terminal to its console\n\
+         \x20 attach <ID>                  Attach this terminal to a running sandbox's console\n\
+         \x20 output <ID>                  Print what a sandbox has written (GET /v1/sandboxes/<id>/output)\n\
          \x20 snapshot <ID>                Snapshot a sandbox (M2+)\n\
          \x20 fork <ID>                    Fork a sandbox (M3+)\n\
          \x20 workers                      List workers (GET /v1/workers)\n\
@@ -1906,7 +2120,8 @@ fn print_root_help() {
          \x20 1  API, transport, or runtime error\n\
          \x20 2  CLI usage or invalid argument\n\
          \x20 3  Resource not found (HTTP 404)\n\
-         \x20 4  Endpoint not implemented (HTTP 501)"
+         \x20 4  Endpoint not implemented (HTTP 501)\n\
+         \x20 `shell` and `attach` exit with the status of the sandbox's main process (128 + N after signal N)"
     );
 }
 
@@ -1944,6 +2159,30 @@ fn print_subcommand_help(cmd: &str) {
         ),
         "exec" => println!(
             "Usage: rvisor exec <shard:sequence> [-e KEY=VAL]... [--workdir DIR] [--timeout-ms MS] [--snapshot] [--json] -- <CMD> [ARGS...]"
+        ),
+        "shell" => println!(
+            "Usage: rvisor shell --spec-digest <64-HEX> [OPTIONS]\n\n\
+             Creates a sandbox from a spec whose main process is a shell, attaches this terminal to\n\
+             its console, exits with the shell's status and terminates the sandbox on the way out.\n\
+             With a terminal on stdin the terminal is put in raw mode for the session and its size\n\
+             is forwarded; otherwise stdin is sent as it is read and its end is forwarded.\n\n\
+             Options:\n\
+             \x20 --spec-digest <64-HEX>      Spec to start (env: RVISOR_SPEC_DIGEST)\n\
+             \x20 --tier <on-demand|spot>     Scheduling tier (default: on-demand)\n\
+             \x20 --cpu-millis <N>            CPU allocation in millicores\n\
+             \x20 --memory-mib <N>            Memory allocation in MiB\n\
+             \x20 --no-tty                    Leave the local terminal in line mode (for a console that is not a terminal)"
+        ),
+        "attach" => println!(
+            "Usage: rvisor attach <shard:sequence> [--offset N] [--kill-on-close] [--no-tty]\n\n\
+             Attaches this terminal to the console of a running sandbox and exits with the status\n\
+             of its main process. The sandbox is left alone when the command ends first, unless\n\
+             --kill-on-close is given. --offset replays output from that byte offset."
+        ),
+        "output" => println!(
+            "Usage: rvisor output <shard:sequence> [--offset N] [--json]\n\n\
+             Prints what the sandbox has written to its console from byte offset N (default 0),\n\
+             while it runs and after it has exited."
         ),
         "snapshot" => println!(
             "Usage: rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass] [--json]"

@@ -1,0 +1,233 @@
+//! A sandbox's console on the local terminal: the mechanism under `rvisor shell` and
+//! `rvisor attach`.
+//!
+//! Three threads, each blocking on one thing: this one reads console frames and writes
+//! stdout, one reads stdin and sends it, one waits for signals. Nothing is buffered beyond
+//! one frame, so a guest that prints faster than the terminal takes it is slowed by TCP, and
+//! input never waits behind output.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use rustix::termios::{self, OptionalActions, Termios};
+use rvisor_sdk::{
+    AttachOptions, Client, ConsoleEvent, ConsoleWriter, Error, ExitReason, JobId, format_job_id,
+};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
+
+const EXIT_SIGNALS: [i32; 4] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+
+static SAVED_TERMIOS: Mutex<Option<Termios>> = Mutex::new(None);
+
+/// Put the terminal back as [`RawMode::enter`] found it. Safe to call from any thread, twice.
+fn restore_terminal() {
+    let saved = SAVED_TERMIOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(saved) = saved {
+        let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, &saved);
+    }
+}
+
+struct RawMode;
+
+impl RawMode {
+    fn enter() -> io::Result<Self> {
+        let saved = termios::tcgetattr(io::stdin())?;
+        let mut raw = saved.clone();
+        raw.make_raw();
+        *SAVED_TERMIOS.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved);
+        let guard = Self;
+        termios::tcsetattr(io::stdin(), OptionalActions::Now, &raw)?;
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            hook(info);
+        }));
+        Ok(guard)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// A sandbox that must not outlive this command.
+pub(crate) struct Ephemeral {
+    client: Client,
+    id: JobId,
+}
+
+impl Ephemeral {
+    /// `client` should have short timeouts: it is used on the way out.
+    pub(crate) fn new(client: Client, id: JobId) -> Self {
+        Self { client, id }
+    }
+
+    pub(crate) fn terminate(&self) {
+        match self.client.terminate_sandbox(self.id, None) {
+            Ok(_) => {}
+            Err(e) if e.is_not_found() => {}
+            Err(e) => {
+                let id = format_job_id(self.id);
+                eprintln!(
+                    "warning: could not terminate sandbox {id}: {e}; run `rvisor terminate {id}`"
+                );
+            }
+        }
+    }
+}
+
+struct TerminateOnDrop(Arc<Ephemeral>);
+
+impl Drop for TerminateOnDrop {
+    fn drop(&mut self) {
+        self.0.terminate();
+    }
+}
+
+/// Signals noted since [`Signals::install`]; a thread started by [`Signals::watch`] acts on
+/// them.
+pub(crate) struct Signals {
+    wake: UnixStream,
+    winch: Arc<AtomicBool>,
+    exit: Vec<(i32, Arc<AtomicBool>)>,
+}
+
+impl Signals {
+    /// From here on the exit signals no longer end the process by themselves.
+    pub(crate) fn install() -> io::Result<Self> {
+        let (wake, notify) = UnixStream::pair()?;
+        let flag = |signal: i32| -> io::Result<Arc<AtomicBool>> {
+            let flag = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(signal, Arc::clone(&flag))?;
+            signal_hook::low_level::pipe::register(signal, notify.try_clone()?)?;
+            Ok(flag)
+        };
+        let winch = flag(SIGWINCH)?;
+        let exit = EXIT_SIGNALS
+            .iter()
+            .map(|&signal| Ok((signal, flag(signal)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Self { wake, winch, exit })
+    }
+
+    /// The exit signal received so far, if any.
+    pub(crate) fn exit_signal(&self) -> Option<i32> {
+        self.exit
+            .iter()
+            .find(|(_, flag)| flag.load(Ordering::Acquire))
+            .map(|(signal, _)| *signal)
+    }
+
+    /// Forward window-size changes; on an exit signal restore the terminal, terminate
+    /// `ephemeral` and exit with 128 + the signal.
+    fn watch(mut self, writer: ConsoleWriter, ephemeral: Option<Arc<Ephemeral>>) {
+        thread::spawn(move || {
+            loop {
+                if let Some(signal) = self.exit_signal() {
+                    restore_terminal();
+                    writer.shutdown();
+                    if let Some(ephemeral) = &ephemeral {
+                        ephemeral.terminate();
+                    }
+                    process::exit(128 + signal);
+                }
+                if self.winch.swap(false, Ordering::AcqRel) {
+                    send_window_size(&writer);
+                }
+                let mut woken = [0u8; 64];
+                match self.wake.read(&mut woken) {
+                    Ok(0) => return,
+                    Err(e) if e.kind() != io::ErrorKind::Interrupted => return,
+                    _ => {}
+                }
+            }
+        });
+    }
+}
+
+fn send_window_size(writer: &ConsoleWriter) {
+    if let Ok(size) = termios::tcgetwinsize(io::stdin()) {
+        let _ = writer.resize(size.ws_row, size.ws_col);
+    }
+}
+
+fn pump_stdin(writer: ConsoleWriter) {
+    thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    let _ = writer.close_stdin();
+                    return;
+                }
+                Ok(n) => {
+                    if writer.send_stdin(&buf[..n]).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    });
+}
+
+pub(crate) fn stdin_is_tty() -> bool {
+    termios::isatty(io::stdin())
+}
+
+/// Attach to `id` and stay until its main process exits; returns the status to exit with.
+///
+/// `raw` puts the local terminal in raw mode for the session, which is right when both it
+/// and the guest's console are terminals. Without it the local terminal keeps its line
+/// editing and its Ctrl-C. `ephemeral` is terminated on every way out.
+pub(crate) fn interact(
+    client: &Client,
+    id: JobId,
+    options: &AttachOptions,
+    raw: bool,
+    signals: Signals,
+    ephemeral: Option<Ephemeral>,
+) -> Result<i32, Error> {
+    let ephemeral = ephemeral.map(Arc::new);
+    let _terminate = ephemeral.clone().map(TerminateOnDrop);
+    let mut session = client.attach_console(id, options)?;
+    let writer = session.writer();
+    let raw_mode = if raw { Some(RawMode::enter()?) } else { None };
+    signals.watch(writer.clone(), ephemeral);
+    pump_stdin(writer.clone());
+
+    let mut stdout = io::stdout().lock();
+    loop {
+        match session.recv()? {
+            ConsoleEvent::Start { .. } => send_window_size(&writer),
+            ConsoleEvent::Output(bytes) => {
+                stdout.write_all(bytes)?;
+                stdout.flush()?;
+            }
+            ConsoleEvent::Exit(exit) => {
+                drop(raw_mode);
+                if exit.reason != ExitReason::Exited as u8
+                    && exit.reason != ExitReason::Signaled as u8
+                {
+                    eprintln!(
+                        "rvisor: sandbox {} ended without exiting (reason {})",
+                        format_job_id(id),
+                        exit.reason
+                    );
+                }
+                return Ok(exit.status());
+            }
+        }
+    }
+}
