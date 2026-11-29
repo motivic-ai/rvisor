@@ -815,3 +815,105 @@ fn the_denial_counter_keeps_a_bounded_number_of_distinct_calls() {
     assert_eq!(denied.iter().map(|&(_, k)| k).sum::<u64>(), u64::from(n));
     assert!(denied.contains(&(DeniedCall::Other, 50)));
 }
+
+#[test]
+fn bus_info_hides_the_interrupt_line_and_shows_the_guest_pci_location() {
+    use rvisor_warden_gpu::abi::structs::{
+        Nv2080CtrlBusGetInfoParams, Nv2080CtrlBusGetInfoV2Params,
+    };
+    use rvisor_warden_gpu::nvidia::PciLocation;
+    use rvisor_warden_gpu::passthrough::CapabilityMask;
+    let indices = [
+        c::NV2080_CTRL_BUS_INFO_INDEX_INTLINE,
+        c::NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER,
+        c::NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER,
+        c::NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER,
+        0x3, // any other index keeps the driver's answer
+    ];
+    let entries: Vec<u8> = indices
+        .iter()
+        .flat_map(|&i| [i, 0])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let answered = |buf: &[u8]| -> Vec<u32> {
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|b| u32::from_le_bytes(*b))
+            .collect()
+    };
+    for (pci, want) in [
+        (None, [0, 0x77, 0x77, 0x77, 0x77]),
+        (
+            Some(PciLocation {
+                domain: 2,
+                bus: 0x41,
+                slot: 0,
+                function: 0,
+            }),
+            [0, 0x41, 0, 2, 0x77],
+        ),
+    ] {
+        let rig = Rig::configured(
+            CapabilityMask::DEFAULT_COMPUTE,
+            real_rm::DRIVER_VERSION,
+            |g| {
+                g.guest_pci = pci;
+            },
+        );
+        let client = rig.client();
+        rig.proxy.with_object_tree_mut(|t| {
+            t.alloc_object(
+                RmClientHandle(client),
+                RmObjectHandle(client),
+                RmObjectHandle(0x5D),
+                RmObjectKind::SubDevice {
+                    virtual_gpu_index: 0,
+                },
+            )
+            .unwrap();
+        });
+        // The driver answers 0x77 for every index, in both layouts.
+        rig.hook(|req, buf| {
+            if (req & 0xFF) as u32 != c::NV_ESC_RM_CONTROL {
+                return None;
+            }
+            let params = u64_at(buf, offset_of!(Nvos54Parameters, params)) - ARENA_BASE;
+            let cmd = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+            let at = if cmd == c::NV2080_CTRL_CMD_BUS_GET_INFO {
+                let list = offset_of!(Nv2080CtrlBusGetInfoParams, bus_info_list);
+                let at = params as usize + list;
+                (u64_at(buf, at) - ARENA_BASE) as usize
+            } else {
+                params as usize + offset_of!(Nv2080CtrlBusGetInfoV2Params, bus_info_list)
+            };
+            for e in 0..5 {
+                buf[at + 8 * e + 4..at + 8 * e + 8].copy_from_slice(&0x77u32.to_le_bytes());
+            }
+            Some(0)
+        });
+        rig.put(C, &entries);
+        let q = Nv2080CtrlBusGetInfoParams {
+            bus_info_list_size: 5,
+            bus_info_list: NvP64(C),
+        };
+        rig.control(client, 0x5D, c::NV2080_CTRL_CMD_BUS_GET_INFO, &q.to_bytes())
+            .ok();
+        assert_eq!(answered(&rig.get(C, entries.len())), want, "{pci:?}");
+
+        let mut v2 = vec![0u8; Nv2080CtrlBusGetInfoV2Params::SIZE];
+        v2[..4].copy_from_slice(&5u32.to_le_bytes());
+        let list = offset_of!(Nv2080CtrlBusGetInfoV2Params, bus_info_list);
+        v2[list..list + entries.len()].copy_from_slice(&entries);
+        let out = rig
+            .control(client, 0x5D, c::NV2080_CTRL_CMD_BUS_GET_INFO_V2, &v2)
+            .ok();
+        assert_eq!(
+            answered(&out[list..list + entries.len()]),
+            want,
+            "V2 {pci:?}"
+        );
+    }
+}

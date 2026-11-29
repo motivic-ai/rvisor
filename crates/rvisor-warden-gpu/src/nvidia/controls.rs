@@ -21,15 +21,15 @@ use crate::abi::structs::{
     Nv0000CtrlSystemGetP2pCapsMatrixParams, Nv0000SyncGpuBoostGroupConfig,
     Nv0000SyncGpuBoostGroupInfoParams, Nv0041CtrlGetSurfaceInfoParams,
     Nv0080CtrlFifoGetChannellistParams, Nv0080CtrlGpuGetClasslistParams,
-    Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams, Nv2080CtrlFifoDisableChannelsParams,
-    Nv2080CtrlGpuGetGidInfoParams, Nv2080CtrlGpuGetIdParams, Nv2080CtrlGrGetInfoParams,
-    Nvos54Parameters, NvxxxxCtrlXxxInfo,
+    Nv2080CtrlBiosGetInfoParams, Nv2080CtrlBusGetInfoParams, Nv2080CtrlBusGetInfoV2Params,
+    Nv2080CtrlFifoDisableChannelsParams, Nv2080CtrlGpuGetGidInfoParams, Nv2080CtrlGpuGetIdParams,
+    Nv2080CtrlGrGetInfoParams, Nvos54Parameters, NvxxxxCtrlXxxInfo,
 };
 use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use crate::passthrough::{BrokerTransport, GuestMemory, PassthroughFd, StagedBlock};
 
 use super::staged::{Result, check_layout, invalid, read_guest, read_u64};
-use super::{AssignedGpu, GpuUuid, NvidiaProxy};
+use super::{AssignedGpu, GpuUuid, NvidiaProxy, PciLocation};
 
 const PARAMS_OFF: usize = offset_of!(Nvos54Parameters, params);
 const STATUS_OFF: usize = offset_of!(Nvos54Parameters, status);
@@ -202,52 +202,39 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             }
             c::NV2080_CTRL_CMD_GR_GET_INFO => {
                 type P = Nv2080CtrlGrGetInfoParams;
-                self.list_control(
-                    &call,
-                    mem,
-                    P::C_NAME,
-                    P::SIZE,
-                    INFO,
-                    &[offset_of!(P, gr_info_list)],
-                )
+                let (n, list) = (
+                    offset_of!(P, gr_info_list_size),
+                    offset_of!(P, gr_info_list),
+                );
+                self.list_control(&call, mem, (P::C_NAME, P::SIZE), n, INFO, &[list])
             }
             c::NV2080_CTRL_CMD_BUS_GET_INFO => {
                 type P = Nv2080CtrlBusGetInfoParams;
-                self.list_control(
-                    &call,
-                    mem,
-                    P::C_NAME,
-                    P::SIZE,
-                    INFO,
-                    &[offset_of!(P, bus_info_list)],
-                )
+                let (n, list) = (
+                    offset_of!(P, bus_info_list_size),
+                    offset_of!(P, bus_info_list),
+                );
+                self.list_control(&call, mem, (P::C_NAME, P::SIZE), n, INFO, &[list])
             }
+            c::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => self.bus_info_v2(&call, mem),
             c::NV2080_CTRL_CMD_BIOS_GET_INFO => {
                 type P = Nv2080CtrlBiosGetInfoParams;
-                self.list_control(
-                    &call,
-                    mem,
-                    P::C_NAME,
-                    P::SIZE,
-                    INFO,
-                    &[offset_of!(P, bios_info_list)],
-                )
+                let (n, list) = (
+                    offset_of!(P, bios_info_list_size),
+                    offset_of!(P, bios_info_list),
+                );
+                self.list_control(&call, mem, (P::C_NAME, P::SIZE), n, INFO, &[list])
             }
             c::NV0041_CTRL_CMD_GET_SURFACE_INFO => {
                 type P = Nv0041CtrlGetSurfaceInfoParams;
+                let n = offset_of!(P, surface_info_list_size);
                 let list = offset_of!(P, surface_info_list);
-                self.list_control(&call, mem, P::C_NAME, P::SIZE, INFO, &[list])
+                self.list_control(&call, mem, (P::C_NAME, P::SIZE), n, INFO, &[list])
             }
             c::NV0080_CTRL_CMD_GPU_GET_CLASSLIST => {
                 type P = Nv0080CtrlGpuGetClasslistParams;
-                self.list_control(
-                    &call,
-                    mem,
-                    P::C_NAME,
-                    P::SIZE,
-                    4,
-                    &[offset_of!(P, class_list)],
-                )
+                let (n, list) = (offset_of!(P, num_classes), offset_of!(P, class_list));
+                self.list_control(&call, mem, (P::C_NAME, P::SIZE), n, 4, &[list])
             }
             c::NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST => {
                 type P = Nv0080CtrlFifoGetChannellistParams;
@@ -255,7 +242,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     offset_of!(P, p_channel_handle_list),
                     offset_of!(P, p_channel_list),
                 ];
-                self.list_control(&call, mem, P::C_NAME, P::SIZE, 4, &lists)
+                let n = offset_of!(P, num_channels);
+                self.list_control(&call, mem, (P::C_NAME, P::SIZE), n, 4, &lists)
             }
             _ => return None,
         };
@@ -778,6 +766,44 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         })
     }
 
+    /// The GPU of the device or subdevice a control names, if the tree knows it.
+    fn queried_gpu(&self, p: &Nvos54Parameters) -> Option<&AssignedGpu> {
+        let object = (RmClientHandle(p.h_client.0), RmObjectHandle(p.h_object.0));
+        let index = self.with_object_tree(|t| match t.get(object.0, object.1)?.kind {
+            RmObjectKind::Device { virtual_gpu_index }
+            | RmObjectKind::SubDevice { virtual_gpu_index } => Some(virtual_gpu_index),
+            _ => None,
+        })?;
+        self.assigned_gpus.get(index as usize)
+    }
+
+    /// The PCI location to show for the GPU a control names: its guest location, or all
+    /// zero when the GPU is unknown and some assigned GPU's location is hidden; `None`
+    /// keeps the driver's.
+    fn guest_pci_of(&self, p: &Nvos54Parameters) -> Option<PciLocation> {
+        match self.queried_gpu(p) {
+            Some(g) => g.guest_pci,
+            None if self.assigned_gpus.iter().any(|g| g.guest_pci.is_some()) => {
+                Some(PciLocation::default())
+            }
+            None => None,
+        }
+    }
+
+    /// `NV2080_CTRL_CMD_BUS_GET_INFO_V2`: the inline list gets the guest's PCI location.
+    fn bus_info_v2<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
+        type P = Nv2080CtrlBusGetInfoV2Params;
+        let guest = self.control_params(call, mem, P::C_NAME, P::SIZE)?;
+        let pci = self.guest_pci_of(call.p);
+        self.run_nested(call, mem, Ok(guest), |out| {
+            let list = offset_of!(P, bus_info_list);
+            let max = (P::SIZE - list) / INFO;
+            let n = (u32_at(out, offset_of!(P, bus_info_list_size)) as usize).min(max);
+            guest_bus_info(pci, &mut out[list..list + n * INFO]);
+            Ok(0)
+        })
+    }
+
     /// Controls whose parameters start with an element count followed by pointers to
     /// arrays of that many `elem`-byte elements (gVisor `ctrlIoctlHasInfoList`,
     /// `ctrlGetNvU32List`, `ctrlDevFIFOGetChannelList`). Each array is staged with the
@@ -787,13 +813,13 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         &self,
         call: &Call<'_>,
         mem: &M,
-        c_name: &str,
-        size: usize,
+        (c_name, size): (&str, usize),
+        count: usize,
         elem: usize,
         ptrs: &[usize],
     ) -> Result<i32> {
         let guest = self.control_params(call, mem, c_name, size)?;
-        let count = u32_at(&guest, 0) as usize;
+        let count = u32_at(&guest, count) as usize;
         let bytes = count * elem;
         if bytes > crate::abi::MAX_IOCTL_PAYLOAD_SIZE as usize {
             self.record_denied(super::DeniedCall::Control(call.p.cmd));
@@ -818,8 +844,13 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             return Ok(ret);
         }
         if u32_at(&block.bytes, STATUS_OFF) == 0 {
+            let pci = self.guest_pci_of(call.p);
             for &(ptr, off) in &lists {
-                mem.write_bytes(ptr, &block.bytes[off..off + bytes])?;
+                let list = &mut block.bytes[off..off + bytes];
+                if call.p.cmd == c::NV2080_CTRL_CMD_BUS_GET_INFO {
+                    guest_bus_info(pci, list);
+                }
+                mem.write_bytes(ptr, list)?;
             }
             let mut out = block.bytes[at..at + size].to_vec();
             for &field in ptrs {
@@ -924,4 +955,28 @@ fn replace_uuid(buf: &mut [u8], from: GpuUuid, to: GpuUuid) -> bool {
         }
     }
     found
+}
+
+/// `NVXXXX_CTRL_XXX_INFO` entries of a bus-info answer: the interrupt line is never
+/// shown (as in `CARD_INFO`), and the PCI location is `pci` when the config gives one.
+fn guest_bus_info(pci: Option<PciLocation>, list: &mut [u8]) {
+    let (index, data) = (
+        offset_of!(NvxxxxCtrlXxxInfo, index),
+        offset_of!(NvxxxxCtrlXxxInfo, data),
+    );
+    for e in list.chunks_exact_mut(INFO) {
+        let location: fn(PciLocation) -> u32 = match u32_at(e, index) {
+            c::NV2080_CTRL_BUS_INFO_INDEX_INTLINE => {
+                put_u32(e, data, 0);
+                continue;
+            }
+            c::NV2080_CTRL_BUS_INFO_INDEX_BUS_NUMBER => |p| u32::from(p.bus),
+            c::NV2080_CTRL_BUS_INFO_INDEX_DEVICE_NUMBER => |p| u32::from(p.slot),
+            c::NV2080_CTRL_BUS_INFO_INDEX_DOMAIN_NUMBER => |p| p.domain,
+            _ => continue,
+        };
+        if let Some(p) = pci {
+            put_u32(e, data, location(p));
+        }
+    }
 }
