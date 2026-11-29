@@ -26,6 +26,7 @@ use rvisor_warden_control::{
 
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
 use crate::pool::PrestartedWarden;
+use crate::stage_trace;
 use crate::wire::{FrameRead, FrameWriter, WardenFrameReader, write_warden_frame_with_version};
 use crate::worker::WorkerShared;
 
@@ -681,6 +682,7 @@ pub struct FreshLaunchSpec {
     pub socket_path: PathBuf,
     pub exit_journal_path: PathBuf,
     pub warden_bin: PathBuf,
+    pub inherit_warden_stdout: bool,
     pub blob_dir: PathBuf,
     pub correlation_id: u64,
     pub reply_writer: Arc<FrameWriter>,
@@ -825,7 +827,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             .arg("--exit-journal")
             .arg(&spec.exit_journal_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(warden_stdout(spec.inherit_warden_stdout))
             .stderr(Stdio::inherit())
             .spawn()
         {
@@ -923,6 +925,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         );
         return;
     }
+    stage_trace::emit("boot_sent", spec.item.job_id);
 
     let write_half = match stream.try_clone() {
         Ok(s) => s,
@@ -966,6 +969,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         }
         match reader.read_next(&mut stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Ready)) => {
+                stage_trace::emit("warden_ready", spec.item.job_id);
                 // Fence check #3: never emit `Ready` if self-fenced concurrently!
                 if spec.control.was_force_fence_killed() {
                     fail_startup(
@@ -1097,6 +1101,14 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     );
 }
 
+pub(crate) fn warden_stdout(inherit: bool) -> Stdio {
+    if inherit {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    }
+}
+
 fn connect_warden_socket(
     socket_path: &Path,
     child: &mut Child,
@@ -1208,6 +1220,7 @@ fn monitor_warden_until_exit(
 
         match reader.read_next(&mut read_stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
+                stage_trace::emit("warden_exited", rec.job_id);
                 socket_exit = Some(rec);
                 break;
             }
@@ -1279,6 +1292,8 @@ fn monitor_warden_until_exit(
     }
 
     control.mark_closed();
+    // The warden lingers until its clients disconnect, so close before waiting on it.
+    drop(read_stream);
     if child.is_some() {
         child_status = wait_child_with_grace(child, CHILD_EXIT_GRACE_AFTER_MSG).or(child_status);
     }
@@ -1364,7 +1379,7 @@ fn wait_child_with_grace(child: Option<Child>, grace: Duration) -> Option<ExitSt
     loop {
         match c.try_wait() {
             Ok(Some(status)) => return Some(status),
-            Ok(None) if start.elapsed() < grace => thread::sleep(Duration::from_millis(10)),
+            Ok(None) if start.elapsed() < grace => thread::sleep(Duration::from_millis(1)),
             _ => {
                 let _ = c.kill();
                 return c.wait().ok();
