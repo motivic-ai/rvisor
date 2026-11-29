@@ -168,6 +168,8 @@ pub struct SwitchConfig {
     pub tx_batch_size: usize,
     /// Maximum UDP tunnel datagrams processed per poll cycle.
     pub rx_batch_size: usize,
+    /// How long [`Switch::run`] keeps polling after its last frame before it blocks in epoll.
+    pub idle_spin: Duration,
     /// Region-id -> edge UDP tunnel address for outbound internet egress.
     pub edge_addrs: HashMap<u16, SocketAddr>,
     /// Fallback edge address when a region has no dedicated mapping.
@@ -199,6 +201,7 @@ impl SwitchConfig {
             target_move_buffer_cap: 4096,
             tx_batch_size: 64,
             rx_batch_size: 256,
+            idle_spin: Duration::ZERO,
             edge_addrs: HashMap::new(),
             default_edge_addr: None,
             authenticated_edges: HashSet::new(),
@@ -989,8 +992,9 @@ impl Switch {
     ///
     /// One epoll set holds every sandbox's TX ring wake fd, the tunnel socket, and a waker for
     /// registration changes and stop. Ports or transports without a wake fd are polled every
-    /// [`POLLED_PORT_INTERVAL`] while idle. The switch has no timers of its own: lease fences,
-    /// TTLs and straggler grace are checked against the clock on the packet path.
+    /// [`POLLED_PORT_INTERVAL`] while idle, and [`SwitchConfig::idle_spin`] keeps it polling for
+    /// a while after the last frame. The switch has no timers of its own: lease fences, TTLs and
+    /// straggler grace are checked against the clock on the packet path.
     /// Concurrent callers serialize; after [`Self::stop`] it returns immediately.
     pub fn run(&self) {
         let mut poll = self.poll.lock().unwrap_or_else(|e| e.into_inner());
@@ -999,10 +1003,14 @@ impl Switch {
         let mut woken: Vec<Token> = Vec::new();
         let mut tunnel_ready = true;
         let rx_batch = self.config.rx_batch_size;
+        let idle_spin = self.config.idle_spin;
         let mut has_polled = true;
+        let mut spin_until: Option<Instant> = None;
 
         while !self.stop.load(Ordering::Acquire) {
-            let idle = ready.is_empty() && !tunnel_ready;
+            let idle = ready.is_empty()
+                && !tunnel_ready
+                && !spin_until.is_some_and(|t| Instant::now() < t);
             let timeout = match (idle, has_polled) {
                 (false, _) => Some(Duration::ZERO),
                 (true, true) => Some(POLLED_PORT_INTERVAL),
@@ -1036,9 +1044,14 @@ impl Switch {
                 }
                 has_polled = self.tunnel_polled || !st.polled.is_empty();
             }
-            self.service_tx(&mut ready);
-            if (tunnel_ready || self.tunnel_polled) && self.poll_tunnel_rx() < rx_batch {
-                tunnel_ready = false;
+            let mut work = self.service_tx(&mut ready);
+            if tunnel_ready || self.tunnel_polled {
+                let rx = self.poll_tunnel_rx();
+                tunnel_ready = rx >= rx_batch;
+                work += rx;
+            }
+            if work > 0 && !idle_spin.is_zero() {
+                spin_until = Some(Instant::now() + idle_spin);
             }
         }
     }

@@ -19,3 +19,7 @@ workspace = true
 [[bench]]
 name = "nic_ring_bench"
 harness = false
+
+[[bench]]
+name = "switch_loop_bench"
+harness = false
