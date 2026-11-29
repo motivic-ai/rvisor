@@ -7,13 +7,13 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::IntoRawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::mm::{MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
-use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, CLOCK_REALTIME};
-use rvisor_kernel_core::{BackingId, Host, HostError, HostRegion, RegionId};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
+use rvisor_kernel_abi::time::{CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME};
+use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId};
 
 use crate::sys;
 
@@ -29,12 +29,53 @@ const PM_PRESENT: u64 = 1u64 << 63;
 /// Number of pagemap entries read per `pread64` batch (1024 entries = 8 KiB = 4 MiB on 4K pages).
 const PAGEMAP_BATCH_ENTRIES: usize = 1024;
 
+/// Linux 6.7+ `PAGEMAP_SCAN` ioctl (`_IOWR('f', 16, struct pm_scan_arg)`).
+const PAGEMAP_SCAN: usize = 0xc060_6610;
+const PAGE_IS_PRESENT: u64 = 1 << 3;
+const PAGE_IS_SWAPPED: u64 = 1 << 4;
+const PAGEMAP_SCAN_VEC_LEN: usize = 256;
+
+const SCAN_STATE_UNKNOWN: u8 = 0;
+const SCAN_STATE_SUPPORTED: u8 = 1;
+const SCAN_STATE_UNSUPPORTED: u8 = 2;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct PageRegion {
+    start: u64,
+    end: u64,
+    categories: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct PmScanArg {
+    size: u64,
+    flags: u64,
+    start: u64,
+    end: u64,
+    walk_end: u64,
+    vec: u64,
+    vec_len: u64,
+    max_pages: u64,
+    category_inverted: u64,
+    category_mask: u64,
+    category_anyof_mask: u64,
+    return_mask: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PageRegion>() == 24);
+    assert!(core::mem::size_of::<PmScanArg>() == 96);
+};
+
 struct OwnedRegion {
     base: usize,
     len: usize,
     kind: RegionKind,
-    /// Keeps the backing file descriptor open for the lifetime of this region.
-    _fd: Arc<OwnedFd>,
+    /// Keeps the backing file descriptor open for the lifetime of fd-backed regions
+    /// (`SharedMemfd` and `PrivateFile`). `None` for fd-free `PrivateAnon` regions.
+    fd: Option<Arc<OwnedFd>>,
 }
 
 struct ReadonlySource {
@@ -44,19 +85,26 @@ struct ReadonlySource {
 
 /// Linux implementation of [`rvisor_kernel_core::Host`].
 ///
-/// - [`Host::alloc_region`] creates a zero-initialized `memfd` (`MFD_CLOEXEC`),
+/// - [`Host::alloc_region`] maps private zero-initialized anonymous memory
+///   (`MAP_PRIVATE | MAP_ANONYMOUS`) consuming zero host file descriptors; it is
+///   not registered in [`BackingRegistry`] and is rejected by `Platform::map`.
+/// - [`Host::alloc_backing`] creates a zero-initialized `memfd` (`MFD_CLOEXEC`),
 ///   sizes it with `ftruncate`, maps it `MAP_SHARED | PROT_READ | PROT_WRITE`,
-///   and registers it under `BackingId(region.id.0)` in [`BackingRegistry`].
+///   and registers it under `region.id` in [`BackingRegistry`].
 /// - [`LinuxHost::register_readonly_file`] / [`LinuxHost::register_readonly_path`]
 ///   registers read-only file descriptors so [`Host::map_readonly_private`] maps
 ///   them copy-on-write (`MAP_PRIVATE`) without modifying the underlying file.
-/// - [`Host::dirty_pages`] queries `/proc/self/pagemap` in batched `pread64` calls.
+/// - [`Host::dirty_pages`] uses Linux 6.7+ `PAGEMAP_SCAN` ioctl for `SharedMemfd`
+///   and `PrivateAnon` on 4 KiB-page hosts (cached runtime fallback to batched
+///   `pread64` on `< 6.7` kernels or `> 4 KiB` host pages), and batched `pread64`
+///   for `PrivateFile`. See `BENCHMARKS.md`.
 pub struct LinuxHost {
     registry: Arc<BackingRegistry>,
     page_size: usize,
     regions: RwLock<HashMap<RegionId, OwnedRegion>>,
     sources: RwLock<HashMap<u64, ReadonlySource>>,
     pagemap_fd: AtomicI32,
+    pagemap_scan_state: AtomicU8,
     console_sink: RwLock<Option<ConsoleSink>>,
 }
 
@@ -80,6 +128,7 @@ impl LinuxHost {
             regions: RwLock::new(HashMap::new()),
             sources: RwLock::new(HashMap::new()),
             pagemap_fd: AtomicI32::new(-1),
+            pagemap_scan_state: AtomicU8::new(SCAN_STATE_UNKNOWN),
             console_sink: RwLock::new(None),
         }
     }
@@ -101,7 +150,7 @@ impl LinuxHost {
     }
 
     /// Register a read-only [`File`] descriptor for use with [`Host::map_readonly_private`]
-    /// and read-only/private `Platform::map` backings (`BackingId(source_id)`).
+    /// and read-only/private `Platform::map` backings (`RegionId(source_id)`).
     pub fn register_readonly_file(&self, file: File) -> Result<u64, HostError> {
         let meta = file.metadata().map_err(io_err_to_host)?;
         let file_len = usize::try_from(meta.len()).map_err(|_| HostError::InvalidArgument)?;
@@ -109,8 +158,9 @@ impl LinuxHost {
         let owned_fd = Arc::new(OwnedFd::new(raw_fd));
         let source_id = BackingRegistry::next_id();
 
+        let mut sources = self.sources.write().unwrap_or_else(|e| e.into_inner());
         self.registry.register_owned(
-            BackingId(source_id),
+            RegionId(source_id),
             BackingEntry {
                 fd: raw_fd,
                 fd_offset: 0,
@@ -120,16 +170,13 @@ impl LinuxHost {
             },
             Some(Arc::clone(&owned_fd)),
         );
-        self.sources
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                source_id,
-                ReadonlySource {
-                    fd: owned_fd,
-                    _len: file_len,
-                },
-            );
+        sources.insert(
+            source_id,
+            ReadonlySource {
+                fd: owned_fd,
+                _len: file_len,
+            },
+        );
         Ok(source_id)
     }
 
@@ -144,15 +191,12 @@ impl LinuxHost {
     /// Existing private mappings created from this source retain their own
     /// reference to the underlying descriptor until released.
     pub fn unregister_source(&self, source_id: u64) -> Result<(), HostError> {
-        let removed = self
-            .sources
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&source_id);
+        let mut sources = self.sources.write().unwrap_or_else(|e| e.into_inner());
+        let removed = sources.remove(&source_id);
         if removed.is_none() {
             return Err(HostError::NotFound);
         }
-        self.registry.unregister(BackingId(source_id));
+        self.registry.unregister(RegionId(source_id));
         Ok(())
     }
 
@@ -187,7 +231,9 @@ impl Drop for LinuxHost {
         {
             let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
             for (id, owned) in regions.drain() {
-                self.registry.unregister(BackingId(id.0));
+                if owned.kind != RegionKind::PrivateAnon {
+                    self.registry.unregister(id);
+                }
                 // SAFETY: `owned.base` / `owned.len` came from `sys::mmap` and
                 // no live references remain once the host is being dropped.
                 let _ = unsafe { sys::munmap(owned.base, owned.len) };
@@ -197,7 +243,7 @@ impl Drop for LinuxHost {
         {
             let mut sources = self.sources.write().unwrap_or_else(|e| e.into_inner());
             for (id, src) in sources.drain() {
-                self.registry.unregister(BackingId(id));
+                self.registry.unregister(RegionId(id));
                 drop(src);
             }
         }
@@ -220,10 +266,52 @@ impl Host for LinuxHost {
         let aligned_len = len
             .checked_next_multiple_of(self.page_size)
             .ok_or(HostError::InvalidArgument)?;
+
+        // SAFETY: `addr == 0` requests a fresh private anonymous kernel mapping.
+        let base = unsafe {
+            sys::mmap(
+                0,
+                aligned_len,
+                (PROT_READ | PROT_WRITE) as usize,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as usize,
+                -1,
+                0,
+            )
+        }
+        .map_err(errno_to_host)?;
+
+        let id = RegionId(BackingRegistry::next_id());
+        self.regions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                OwnedRegion {
+                    base,
+                    len: aligned_len,
+                    kind: RegionKind::PrivateAnon,
+                    fd: None,
+                },
+            );
+
+        Ok(HostRegion {
+            id,
+            base,
+            len: aligned_len,
+        })
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        if len == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        let aligned_len = len
+            .checked_next_multiple_of(self.page_size)
+            .ok_or(HostError::InvalidArgument)?;
         let len_i64 = i64::try_from(aligned_len).map_err(|_| HostError::InvalidArgument)?;
 
         let raw_fd =
-            sys::memfd_create(b"rvisor-region\0", sys::MFD_CLOEXEC).map_err(errno_to_host)?;
+            sys::memfd_create(b"rvisor-backing\0", sys::MFD_CLOEXEC).map_err(errno_to_host)?;
         let owned_fd = Arc::new(OwnedFd::new(raw_fd));
 
         sys::ftruncate(raw_fd, len_i64).map_err(errno_to_host)?;
@@ -242,8 +330,9 @@ impl Host for LinuxHost {
         .map_err(errno_to_host)?;
 
         let id = RegionId(BackingRegistry::next_id());
+        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
         self.registry.register_owned(
-            BackingId(id.0),
+            id,
             BackingEntry {
                 fd: raw_fd,
                 fd_offset: 0,
@@ -253,18 +342,15 @@ impl Host for LinuxHost {
             },
             Some(Arc::clone(&owned_fd)),
         );
-        self.regions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id,
-                OwnedRegion {
-                    base,
-                    len: aligned_len,
-                    kind: RegionKind::SharedMemfd,
-                    _fd: owned_fd,
-                },
-            );
+        regions.insert(
+            id,
+            OwnedRegion {
+                base,
+                len: aligned_len,
+                kind: RegionKind::SharedMemfd,
+                fd: Some(owned_fd),
+            },
+        );
 
         Ok(HostRegion {
             id,
@@ -315,8 +401,9 @@ impl Host for LinuxHost {
         .map_err(errno_to_host)?;
 
         let id = RegionId(BackingRegistry::next_id());
+        let mut regions = self.regions.write().unwrap_or_else(|e| e.into_inner());
         self.registry.register_owned(
-            BackingId(id.0),
+            id,
             BackingEntry {
                 fd: raw_fd,
                 fd_offset: offset,
@@ -326,18 +413,15 @@ impl Host for LinuxHost {
             },
             Some(Arc::clone(&fd_arc)),
         );
-        self.regions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id,
-                OwnedRegion {
-                    base,
-                    len: aligned_len,
-                    kind: RegionKind::PrivateFile,
-                    _fd: fd_arc,
-                },
-            );
+        regions.insert(
+            id,
+            OwnedRegion {
+                base,
+                len: aligned_len,
+                kind: RegionKind::PrivateFile,
+                fd: Some(fd_arc),
+            },
+        );
 
         Ok(HostRegion {
             id,
@@ -352,7 +436,9 @@ impl Host for LinuxHost {
             let owned = regions.remove(&region).ok_or(HostError::NotFound)?;
             // Deregister before unmapping or dropping the fd so no concurrent
             // `Platform::map` can discover a region being torn down.
-            self.registry.unregister(BackingId(region.0));
+            if owned.kind != RegionKind::PrivateAnon {
+                self.registry.unregister(region);
+            }
             owned
         };
 
@@ -361,6 +447,63 @@ impl Host for LinuxHost {
         let unmap_res = unsafe { sys::munmap(owned.base, owned.len) };
         drop(owned);
         unmap_res.map_err(errno_to_host)
+    }
+
+    fn discard_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+    ) -> Result<(), HostError> {
+        let regions = self.regions.read().unwrap_or_else(|e| e.into_inner());
+        let owned = regions.get(&region).ok_or(HostError::NotFound)?;
+
+        let total_pages = owned.len / GUEST_PAGE_SIZE;
+        let end_page = page_offset
+            .checked_add(page_count)
+            .ok_or(HostError::InvalidArgument)?;
+        if end_page > total_pages {
+            return Err(HostError::InvalidArgument);
+        }
+
+        if owned.kind == RegionKind::PrivateFile {
+            return Err(HostError::Unsupported);
+        }
+        if page_count == 0 {
+            return Ok(());
+        }
+
+        let byte_off = page_offset
+            .checked_mul(GUEST_PAGE_SIZE)
+            .ok_or(HostError::InvalidArgument)?;
+        let byte_len = page_count
+            .checked_mul(GUEST_PAGE_SIZE)
+            .ok_or(HostError::InvalidArgument)?;
+        if !byte_off.is_multiple_of(self.page_size) || !byte_len.is_multiple_of(self.page_size) {
+            return Err(HostError::InvalidArgument);
+        }
+
+        match owned.kind {
+            RegionKind::PrivateAnon => {
+                // SAFETY: `[owned.base + byte_off, owned.base + byte_off + byte_len)`
+                // lies within the live private anonymous region locked by `regions`.
+                unsafe { sys::madvise(owned.base + byte_off, byte_len, sys::MADV_DONTNEED) }
+                    .map_err(errno_to_host)
+            }
+            RegionKind::SharedMemfd => {
+                let fd = owned.fd.as_ref().ok_or(HostError::Unsupported)?.as_raw_fd();
+                let off_i64 = i64::try_from(byte_off).map_err(|_| HostError::InvalidArgument)?;
+                let len_i64 = i64::try_from(byte_len).map_err(|_| HostError::InvalidArgument)?;
+                sys::fallocate(
+                    fd,
+                    sys::FALLOC_FL_PUNCH_HOLE | sys::FALLOC_FL_KEEP_SIZE,
+                    off_i64,
+                    len_i64,
+                )
+                .map_err(errno_to_host)
+            }
+            RegionKind::PrivateFile => Err(HostError::Unsupported),
+        }
     }
 
     fn dirty_pages(
@@ -394,6 +537,23 @@ impl Host for LinuxHost {
         let base_va = owned.base;
         let kind = owned.kind;
         let host_ps = self.page_size;
+
+        // Linux 6.7+ PAGEMAP_SCAN fast path for SharedMemfd and PrivateAnon on
+        // 4 KiB-page hosts (see BENCHMARKS.md). PrivateFile stays on pread64 so
+        // it avoids per-PTE PAGE_IS_FILE folio lookups.
+        if host_ps == GUEST_PAGE_SIZE
+            && matches!(kind, RegionKind::SharedMemfd | RegionKind::PrivateAnon)
+            && self.pagemap_scan_state.load(Ordering::Relaxed) != SCAN_STATE_UNSUPPORTED
+            && let Some(count) = try_pagemap_scan(
+                pm_fd,
+                base_va + page_offset * GUEST_PAGE_SIZE,
+                page_count,
+                bitmap_out,
+                &self.pagemap_scan_state,
+            )?
+        {
+            return Ok(count);
+        }
 
         let mut buf = [0u64; PAGEMAP_BATCH_ENTRIES];
         let mut dirty_count = 0usize;
@@ -452,8 +612,19 @@ impl Host for LinuxHost {
         Ok(dirty_count)
     }
 
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        sys::getrandom(buf, 0).map_err(errno_to_host)
+    }
+
     fn monotonic_nanos(&self) -> u64 {
         match sys::clock_gettime(CLOCK_MONOTONIC) {
+            Ok(ts) => timespec_to_nanos(ts),
+            Err(_) => 0,
+        }
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        match sys::clock_gettime(CLOCK_BOOTTIME) {
             Ok(ts) => timespec_to_nanos(ts),
             Err(_) => 0,
         }
@@ -479,6 +650,101 @@ impl Host for LinuxHost {
             let _ = sys::write_all(2, bytes);
         }
     }
+}
+
+#[inline]
+fn set_bitmap_range(bitmap: &mut [u64], start_page: usize, end_page: usize) -> usize {
+    let mut p = start_page;
+    let count = end_page - start_page;
+    while p < end_page {
+        let word = p / 64;
+        let bit = p % 64;
+        let span = (end_page - p).min(64 - bit);
+        let mask = if span == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << span) - 1) << bit
+        };
+        bitmap[word] |= mask;
+        p += span;
+    }
+    count
+}
+
+/// Attempt a Linux 6.7+ `PAGEMAP_SCAN` ioctl scan for `SharedMemfd` or `PrivateAnon`
+/// on 4 KiB-page hosts. Returns `Ok(Some(count))` on success, `Ok(None)` if the
+/// running kernel does not support `PAGEMAP_SCAN` (`ENOTTY`/`EINVAL`/`ENOSYS`).
+fn try_pagemap_scan(
+    pm_fd: i32,
+    start_addr: usize,
+    page_count: usize,
+    bitmap_out: &mut [u64],
+    scan_state: &AtomicU8,
+) -> Result<Option<usize>, HostError> {
+    let start_u64 = start_addr as u64;
+    let byte_len = (page_count as u64)
+        .checked_mul(GUEST_PAGE_SIZE as u64)
+        .ok_or(HostError::InvalidArgument)?;
+    let end_u64 = start_u64
+        .checked_add(byte_len)
+        .ok_or(HostError::InvalidArgument)?;
+
+    let mut vec_buf = [PageRegion::default(); PAGEMAP_SCAN_VEC_LEN];
+    let mut cursor = start_u64;
+    let mut dirty_count = 0usize;
+
+    while cursor < end_u64 {
+        let mut arg = PmScanArg {
+            size: core::mem::size_of::<PmScanArg>() as u64,
+            flags: 0,
+            start: cursor,
+            end: end_u64,
+            walk_end: 0,
+            vec: vec_buf.as_mut_ptr() as u64,
+            vec_len: PAGEMAP_SCAN_VEC_LEN as u64,
+            max_pages: 0,
+            category_inverted: 0,
+            category_mask: 0,
+            category_anyof_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+            return_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+        };
+
+        // SAFETY: `pm_fd` is a valid open `/proc/self/pagemap` descriptor, `arg`
+        // matches Linux UAPI `struct pm_scan_arg`, and `vec_buf` holds `vec_len` entries.
+        let count = match unsafe { sys::ioctl(pm_fd, PAGEMAP_SCAN, (&raw mut arg) as usize) } {
+            Ok(n) => n.min(PAGEMAP_SCAN_VEC_LEN),
+            Err(e)
+                if e == Errno::ENOTTY.raw()
+                    || e == Errno::EINVAL.raw()
+                    || e == Errno::ENOSYS.raw() =>
+            {
+                scan_state.store(SCAN_STATE_UNSUPPORTED, Ordering::Relaxed);
+                clear_bitmap_range(bitmap_out, page_count);
+                return Ok(None);
+            }
+            Err(e) => return Err(errno_to_host(e)),
+        };
+
+        if scan_state.load(Ordering::Relaxed) == SCAN_STATE_UNKNOWN {
+            scan_state.store(SCAN_STATE_SUPPORTED, Ordering::Relaxed);
+        }
+
+        for reg in &vec_buf[..count] {
+            let r_start = reg.start.max(start_u64).min(end_u64);
+            let r_end = reg.end.max(r_start).min(end_u64);
+            if r_end > r_start {
+                let rel_start = ((r_start - start_u64) as usize) / GUEST_PAGE_SIZE;
+                let rel_end = ((r_end - start_u64) as usize) / GUEST_PAGE_SIZE;
+                dirty_count += set_bitmap_range(bitmap_out, rel_start, rel_end);
+            }
+        }
+        if arg.walk_end <= cursor || arg.walk_end >= end_u64 {
+            break;
+        }
+        cursor = arg.walk_end;
+    }
+
+    Ok(Some(dirty_count))
 }
 
 #[inline]

@@ -11,7 +11,7 @@ use rvisor_kernel_abi::mm::{
 };
 use rvisor_kernel_arch::AddressSpaceLayout;
 use rvisor_kernel_core::kind::{AddressSpace, Mapping};
-use rvisor_kernel_core::{Access, GuestRange, LockLevel, Platform, Prot};
+use rvisor_kernel_core::{Access, GuestRange, LockLevel, Platform, Prot, SpaceId};
 use rvisor_kernel_frames::{ExtentPool, ExtentSlice, GuestAccessError, PAGE_SIZE};
 use rvisor_kernel_table::{
     AtomicColumn, ContainerGuardedColumn, GuardedColumn, Handle, ListHead, ListLinks, LockColumn,
@@ -60,9 +60,9 @@ impl Default for MmConfig {
 /// - `vma_index` is accessed ONLY while holding `AddressSpace`'s `mapping_lock` (Level 40).
 /// - `active` is accessed ONLY while holding `AddressSpace`'s `active_lock` (Level 100).
 /// - Neither inner `RwLock` is ever held across external `Platform::*` or `ExtentPool::*` calls.
-struct SpaceSlot<P: Platform> {
+struct SpaceSlot {
     generation: u32,
-    platform_space: Arc<P::AddressSpace>,
+    platform_space: SpaceId,
     vma_index: RwLock<VmaIndex>,
     active: RwLock<ActiveState>,
 }
@@ -85,7 +85,7 @@ pub struct MmManager<P: Platform> {
     mapping_links: ContainerGuardedColumn<AddressSpace, Mapping, ListLinks<Mapping>>,
     mapping_row: ContainerGuardedColumn<AddressSpace, Mapping, MappingRow>,
 
-    slots: RwLock<Vec<Option<Arc<SpaceSlot<P>>>>>,
+    slots: RwLock<Vec<Option<Arc<SpaceSlot>>>>,
 
     pool: Arc<ExtentPool>,
     platform: PlatformOps<P>,
@@ -274,13 +274,10 @@ impl<P: Platform> MmManager<P> {
         self.trampoline_slice
     }
 
-    /// Retrieve the platform-side `AddressSpace` backing a live `Handle<AddressSpace>`.
-    pub fn platform_space(
-        &self,
-        as_handle: Handle<AddressSpace>,
-    ) -> Result<Arc<P::AddressSpace>, MmError> {
+    /// Retrieve the platform-side [`SpaceId`] backing a live `Handle<AddressSpace>`.
+    pub fn platform_space(&self, as_handle: Handle<AddressSpace>) -> Result<SpaceId, MmError> {
         let slot = self.get_slot(as_handle)?;
-        Ok(Arc::clone(&slot.platform_space))
+        Ok(slot.platform_space)
     }
 
     /// Current shared-ownership reference count of `as_handle`, or `None` if stale.
@@ -332,14 +329,21 @@ impl<P: Platform> MmManager<P> {
         &self,
         thread: &RegisteredThread,
     ) -> Result<Handle<AddressSpace>, MmError> {
-        let platform_space = Arc::new(self.platform.new_address_space()?);
+        let platform_space = self.platform.new_address_space()?;
 
         // Acquire a dedicated refcount on the shared trampoline extent for this address space.
-        let tramp_slice = self.pool.share_range(self.trampoline_slice)?;
+        let tramp_slice = match self.pool.share_range(self.trampoline_slice) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = self.platform.destroy_address_space(platform_space);
+                return Err(MmError::from(e));
+            }
+        };
         let tramp_run = match self.pool.extent_run(tramp_slice) {
             Ok(r) => r,
             Err(e) => {
                 let _ = self.pool.release_range(tramp_slice);
+                let _ = self.platform.destroy_address_space(platform_space);
                 return Err(MmError::from(e));
             }
         };
@@ -348,11 +352,12 @@ impl<P: Platform> MmManager<P> {
         let tramp_prot = Prot::READ.union(Prot::EXEC);
 
         // Map the trampoline eagerly into the platform backend with no locks held.
-        if let Err(e) =
-            self.platform
-                .map_extent(&platform_space, tramp_range, tramp_run, tramp_prot)
+        if let Err(e) = self
+            .platform
+            .map_extent(platform_space, tramp_range, tramp_run, tramp_prot)
         {
             let _ = self.pool.release_range(tramp_slice);
+            let _ = self.platform.destroy_address_space(platform_space);
             return Err(MmError::from(e));
         }
 
@@ -360,7 +365,8 @@ impl<P: Platform> MmManager<P> {
         let mut draft = match self.as_table.alloc_draft(thread) {
             Ok(d) => d,
             Err(e) => {
-                let _ = self.platform.unmap(&platform_space, tramp_range);
+                let _ = self.platform.unmap(platform_space, tramp_range);
+                let _ = self.platform.destroy_address_space(platform_space);
                 let _ = self.pool.release_range(tramp_slice);
                 return Err(MmError::from(e));
             }
@@ -494,17 +500,17 @@ impl<P: Platform> MmManager<P> {
             }
             for run in &runs {
                 if run.installed_prot.is_some() {
-                    let _ = self.platform.unmap(&slot.platform_space, run.guest_range());
+                    let _ = self.platform.unmap(slot.platform_space, run.guest_range());
                 }
             }
             drop(active_w);
-            (runs, Arc::clone(&slot.platform_space))
+            (runs, slot.platform_space)
         };
 
-        // Detach slot and free AddressSpace row, then release extents with zero locks held.
-        let _ = platform_space;
+        // Detach slot and free AddressSpace row, destroy platform space, then release extents with zero locks held.
         self.remove_slot(as_handle);
         self.as_table.free(thread, as_handle);
+        let _ = self.platform.destroy_address_space(platform_space);
         for run in removed_runs {
             let _ = self.pool.release_range(run.slice);
         }
@@ -975,7 +981,7 @@ impl<P: Platform> MmManager<P> {
         // Apply Platform::protect with AddressSpaceMapping already released.
         for &(_, guest_range, safe_prot) in &updates {
             self.platform
-                .protect(&slot.platform_space, guest_range, safe_prot)?;
+                .protect(slot.platform_space, guest_range, safe_prot)?;
         }
 
         // Commit updated vma_prot and installed_prot into ActiveState.
@@ -1111,7 +1117,7 @@ impl<P: Platform> MmManager<P> {
             let run = self.pool.extent_run(slice)?;
             if let Err(e) = self
                 .platform
-                .map_extent(&slot.platform_space, range, run, prot)
+                .map_extent(slot.platform_space, range, run, prot)
             {
                 drop(active_w);
                 let _ = self.munmap(thread, as_handle, start, range.len);
@@ -1388,7 +1394,7 @@ impl<P: Platform> MmManager<P> {
         for &(guest_range, ro_prot) in &protect_ops {
             if let Err(e) = self
                 .platform
-                .protect(&parent_slot.platform_space, guest_range, ro_prot)
+                .protect(parent_slot.platform_space, guest_range, ro_prot)
             {
                 drop(parent_active_w);
                 for cr in child_runs {
@@ -1593,7 +1599,7 @@ impl<P: Platform> MmManager<P> {
                 let map_prot = vma.prot;
                 if let Err(e) =
                     self.platform
-                        .map_extent(&slot.platform_space, page_range, extent_run, map_prot)
+                        .map_extent(slot.platform_space, page_range, extent_run, map_prot)
                 {
                     let _ = self.pool.release_range(new_slice);
                     return Err(FaultError::from(e));
@@ -1628,7 +1634,7 @@ impl<P: Platform> MmManager<P> {
                     if access == Access::WRITE || ro_prot == Prot::NONE {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
                         if let Err(e) = self.platform.map_extent(
-                            &slot.platform_space,
+                            slot.platform_space,
                             page_range,
                             new_run,
                             vma.prot,
@@ -1655,7 +1661,7 @@ impl<P: Platform> MmManager<P> {
                         // map WITHOUT WRITE so reads never break sharing!
                         let extent_run = self.pool.extent_run(page_slice)?;
                         self.platform.map_extent(
-                            &slot.platform_space,
+                            slot.platform_space,
                             page_range,
                             extent_run,
                             ro_prot,
@@ -1678,7 +1684,7 @@ impl<P: Platform> MmManager<P> {
                     // Unshared, non-writable, or MAP_SHARED: map directly with full VMA prot.
                     let extent_run = self.pool.extent_run(page_slice)?;
                     self.platform.map_extent(
-                        &slot.platform_space,
+                        slot.platform_space,
                         page_range,
                         extent_run,
                         vma.prot,
@@ -1710,7 +1716,7 @@ impl<P: Platform> MmManager<P> {
                     if vma.flags.is_private() && self.pool.is_shared(page_slice) {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
                         if let Err(e) = self.platform.map_extent(
-                            &slot.platform_space,
+                            slot.platform_space,
                             page_range,
                             new_run,
                             vma.prot,
@@ -1735,7 +1741,7 @@ impl<P: Platform> MmManager<P> {
                     } else {
                         // Already unshared (refcount == 1) or MAP_SHARED: upgrade in place!
                         self.platform
-                            .protect(&slot.platform_space, page_range, vma.prot)?;
+                            .protect(slot.platform_space, page_range, vma.prot)?;
                         let (backed, installed) = {
                             let mut active = slot
                                 .active
@@ -1755,7 +1761,7 @@ impl<P: Platform> MmManager<P> {
                     if !cur_prot.contains(safe_prot) {
                         // Upgrade missing non-write permissions (e.g. PROT_NONE -> READ, READ -> READ|EXEC).
                         self.platform
-                            .protect(&slot.platform_space, page_range, safe_prot)?;
+                            .protect(slot.platform_space, page_range, safe_prot)?;
                         let (backed, installed) = {
                             let mut active = slot
                                 .active
@@ -2242,7 +2248,7 @@ impl<P: Platform> MmManager<P> {
     // Internal helpers
     // =========================================================================
 
-    fn get_slot(&self, as_handle: Handle<AddressSpace>) -> Result<Arc<SpaceSlot<P>>, MmError> {
+    fn get_slot(&self, as_handle: Handle<AddressSpace>) -> Result<Arc<SpaceSlot>, MmError> {
         if !as_handle.is_valid() {
             return Err(MmError::InvalidAddressSpace);
         }
@@ -2257,7 +2263,7 @@ impl<P: Platform> MmManager<P> {
         Ok(Arc::clone(slot))
     }
 
-    fn install_slot(&self, as_handle: Handle<AddressSpace>, slot: Arc<SpaceSlot<P>>) {
+    fn install_slot(&self, as_handle: Handle<AddressSpace>, slot: Arc<SpaceSlot>) {
         let mut slots = self.slots.write().expect("slots lock poisoned");
         let idx = as_handle.index as usize;
         if slots.len() <= idx {
@@ -2316,7 +2322,7 @@ impl<P: Platform> MmManager<P> {
 
     fn commit_cow_page(
         &self,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         page_va: u64,
         new_slice: ExtentSlice,
         vma_prot: Prot,
@@ -2367,7 +2373,7 @@ impl<P: Platform> MmManager<P> {
     #[allow(clippy::too_many_arguments)]
     fn break_cow_and_write(
         &self,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         as_handle: Handle<AddressSpace>,
         start_va: u64,
         page_count: u32,
@@ -2444,7 +2450,7 @@ impl<P: Platform> MmManager<P> {
                 Some(Prot::NONE) => {
                     // Unmap the stale PROT_NONE platform mapping that still points at the
                     // old shared extent before releasing `old_slices_to_release`!
-                    if let Err(e) = self.platform.unmap(&slot.platform_space, sub.guest_range()) {
+                    if let Err(e) = self.platform.unmap(slot.platform_space, sub.guest_range()) {
                         drop(active_w);
                         let _ = self.pool.release_range(new_slice);
                         self.release_slices(old_slices_to_release);
@@ -2463,7 +2469,7 @@ impl<P: Platform> MmManager<P> {
                         }
                     };
                     if let Err(e) = self.platform.map_extent(
-                        &slot.platform_space,
+                        slot.platform_space,
                         sub.guest_range(),
                         run,
                         sub.vma_prot,
@@ -2558,7 +2564,7 @@ impl<P: Platform> MmManager<P> {
     fn unmap_active_range_locked(
         &self,
         mut active_w: RowWriteGuard<'_, AddressSpace>,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         start: u64,
         end: u64,
     ) -> Result<Vec<ExtentSlice>, MmError> {
@@ -2579,7 +2585,7 @@ impl<P: Platform> MmManager<P> {
         let mut first_err = None;
         for run in removed {
             if run.installed_prot.is_some()
-                && let Err(e) = self.platform.unmap(&slot.platform_space, run.guest_range())
+                && let Err(e) = self.platform.unmap(slot.platform_space, run.guest_range())
                 && first_err.is_none()
             {
                 first_err = Some(MmError::from(e));
@@ -2610,7 +2616,7 @@ impl<P: Platform> MmManager<P> {
         &self,
         thread: &RegisteredThread,
         map_w: &mut RowWriteGuard<'_, AddressSpace>,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         start: u64,
         end: u64,
         prot: Prot,
@@ -2682,7 +2688,7 @@ impl<P: Platform> MmManager<P> {
         &self,
         thread: &RegisteredThread,
         map_w: &mut RowWriteGuard<'_, AddressSpace>,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         start: u64,
         end: u64,
     ) -> Result<bool, MmError> {
@@ -2844,7 +2850,7 @@ impl<P: Platform> MmManager<P> {
         &self,
         thread: &RegisteredThread,
         map_w: &mut RowWriteGuard<'_, AddressSpace>,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         start: u64,
         end: u64,
         new_prot: Prot,
@@ -2899,7 +2905,7 @@ impl<P: Platform> MmManager<P> {
         &self,
         thread: &RegisteredThread,
         map_w: &mut RowWriteGuard<'_, AddressSpace>,
-        slot: &SpaceSlot<P>,
+        slot: &SpaceSlot,
         boundary: u64,
     ) -> Result<(), MmError> {
         let hit = {
@@ -3010,10 +3016,11 @@ impl<P: Platform> Drop for MmManager<P> {
             };
             for run in runs {
                 if run.installed_prot.is_some() {
-                    let _ = self.platform.unmap(&slot.platform_space, run.guest_range());
+                    let _ = self.platform.unmap(slot.platform_space, run.guest_range());
                 }
                 let _ = self.pool.release_range(run.slice);
             }
+            let _ = self.platform.destroy_address_space(slot.platform_space);
         }
         let _ = self.pool.release_range(self.trampoline_slice);
     }

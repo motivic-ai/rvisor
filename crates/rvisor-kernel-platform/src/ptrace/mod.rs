@@ -7,7 +7,13 @@
 pub mod arm64;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use arm64::{PtraceAddressSpace, PtracePlatform, PtraceVcpu};
+pub use arm64::PtracePlatform;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod x86_64;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use x86_64::PtracePlatform;
 
 use rvisor_kernel_abi::mm::{PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
 use rvisor_kernel_arch::AddressSpaceLayout;
@@ -27,14 +33,19 @@ use crate::host::{BackingRegistry, OwnedFd, RegionKind};
 /// Validate a guest virtual address range against Rule H2 [`AddressSpaceLayout`].
 ///
 /// Permits:
-/// - Any non-empty page-aligned range strictly within `layout.user_mappable`, or
+/// - Any non-empty page-aligned range strictly within `layout.user_mappable`,
 /// - The exact signal-return trampoline page (`layout.sigreturn_trampoline_page`,
-///   length `layout.page_size`) inside `layout.vdso_reserved`.
+///   length `layout.page_size`) inside `layout.vdso_reserved` (Page 0),
+/// - The exact `vvar` data page (Page 2 of `layout.vdso_reserved`, separated from
+///   the trampoline by an unmapped guard page at Page 1), or
+/// - The exact `vdso` ELF code page (Page 3 of `layout.vdso_reserved`, immediately
+///   following `vvar` so position-independent `vvar = vdso - page_size` holds).
 ///
 /// Rejects zero-length ranges with [`PlatformError::InvalidArgument`] and any
-/// misaligned, overflowing, or reserved-overlapping range (including
-/// `low_reserved`, `stub_reserved`, and non-trampoline portions of `vdso_reserved`)
-/// with [`PlatformError::InvalidAddress`].
+/// misaligned, overflowing, multi-page reserved, or unallocated reserved range
+/// (including `low_reserved`, `stub_reserved`, the Page 1 guard page, and the
+/// remaining unallocated tail of `vdso_reserved`) with
+/// [`PlatformError::InvalidAddress`].
 pub fn validate_guest_range(
     layout: &AddressSpaceLayout,
     at: GuestRange,
@@ -46,7 +57,11 @@ pub fn validate_guest_range(
         return Err(PlatformError::InvalidAddress);
     }
     let is_trampoline = at.start == layout.sigreturn_trampoline_page && at.len == layout.page_size;
-    if layout.is_user_mappable(at.start, at.len) || is_trampoline {
+    let is_vvar = crate::vdso::vvar_page_for_layout(layout)
+        .is_some_and(|addr| at.start == addr && at.len == layout.page_size);
+    let is_vdso = crate::vdso::vdso_page_for_layout(layout)
+        .is_some_and(|addr| at.start == addr && at.len == layout.page_size);
+    if layout.is_user_mappable(at.start, at.len) || is_trampoline || is_vvar || is_vdso {
         Ok(())
     } else {
         Err(PlatformError::InvalidAddress)
@@ -101,7 +116,7 @@ pub(crate) fn resolve_map_source(
     }
 
     let (entry, fd_guard) = registry
-        .get_with_guard(run.backing)
+        .get_with_guard(run.region)
         .ok_or(PlatformError::InvalidArgument)?;
 
     if entry.fd < 0 || entry.len == 0 {
@@ -193,7 +208,7 @@ mod tests {
             validate_guest_range(&ARM64_LAYOUT, GuestRange::new(0xF000, 0x2000)),
             Err(PlatformError::InvalidAddress)
         );
-        // Non-trampoline vdso_reserved -> InvalidAddress.
+        // Page 1 guard page inside vdso_reserved -> InvalidAddress.
         assert_eq!(
             validate_guest_range(
                 &ARM64_LAYOUT,
