@@ -323,10 +323,12 @@ fn blob_roots_pages_cover_the_live_set_in_order() {
     assert_eq!(c.blob_roots_page(want[6], 0).unwrap(), (vec![], true));
 }
 
+type PutHook = Box<dyn FnOnce(&BlobId) + Send>;
+
 /// Runs `hook` once, inside the first `put`, after the blob is written and before `put` returns.
 struct HookStore {
     inner: Arc<LocalDirStore>,
-    hook: Mutex<Option<Box<dyn FnOnce(&BlobId) + Send>>>,
+    hook: Mutex<Option<PutHook>>,
 }
 
 impl BlobStore for HookStore {
@@ -378,7 +380,7 @@ fn sweep_between_spill_and_reference_keeps_the_new_blob() {
     let value = big(7);
     let x = hash_data(&value);
 
-    let seen: Arc<Mutex<Option<(GcReport, Vec<BlobId>)>>> = Arc::default();
+    let seen = Arc::new(Mutex::new(None::<(GcReport, Vec<BlobId>)>));
     {
         let (gc, seen, disk) = (Arc::clone(&gc), Arc::clone(&seen), Arc::clone(&disk));
         *hooked.hook.lock().unwrap() = Some(Box::new(move |id: &BlobId| {
