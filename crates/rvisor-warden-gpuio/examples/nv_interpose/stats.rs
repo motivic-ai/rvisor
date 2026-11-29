@@ -14,8 +14,9 @@ use crate::state::{Node, Spin};
 type Kind = (&'static str, u64, u32);
 
 static SAMPLES: Spin<Option<HashMap<Kind, Vec<u64>>>> = Spin::new(None);
-/// `[count, ns]` of guest-memory copies, device `mmap`s, device opens and broker starts.
-static EXTRA: [[AtomicU64; 2]; 4] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 4];
+/// `[count, ns]` of guest-memory copies, device `mmap`s, device opens, broker starts and
+/// stand-in region backings (the last inside the ioctl that asked for it).
+static EXTRA: [[AtomicU64; 2]; 5] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 5];
 
 fn path() -> Option<&'static str> {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
@@ -50,6 +51,10 @@ pub fn note_open(took: Duration) {
 
 pub fn note_start(took: Duration) {
     note(3, took);
+}
+
+pub fn note_standin(took: Duration) {
+    note(4, took);
 }
 
 pub fn record(node: Node, request: u64, sub: u32, ns: u64) {
@@ -96,7 +101,13 @@ pub extern "C" fn write() {
         kinds.iter().map(|(_, v)| v.len()).sum::<usize>(),
         kinds.iter().map(|(_, v)| total(v)).sum::<u64>(),
     );
-    for (name, slot) in [("copy", 0), ("mmap", 1), ("open", 2), ("broker_start", 3)] {
+    for (name, slot) in [
+        ("copy", 0),
+        ("mmap", 1),
+        ("open", 2),
+        ("broker_start", 3),
+        ("standin", 4),
+    ] {
         let (count, ns) = extra(slot);
         let _ = writeln!(out, "X {name} count={count} total_ns={ns}");
     }

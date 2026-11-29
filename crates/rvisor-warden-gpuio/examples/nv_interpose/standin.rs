@@ -68,6 +68,7 @@ pub fn backing(
             )));
         }
     }
+    let t0 = std::time::Instant::now();
     let prots = anonymous_prots(addr, end, write)?;
     let file = memfd(addr, len)?;
     let broker_fd = broker.import_borrowed_fd(file.as_fd())?;
@@ -98,6 +99,7 @@ pub fn backing(
     let region = RegionId(NEXT.fetch_add(1, Relaxed));
     broker.register_region_fd(region, broker_fd);
     backed.push(Backed { addr, len, region });
+    crate::stats::note_standin(t0.elapsed());
     crate::state::log(format_args!(
         "stand-in region {:#x} for {addr:#x}+{len:#x}",
         region.0
