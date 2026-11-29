@@ -1,0 +1,1076 @@
+#![forbid(unsafe_code)]
+
+//! Snapshot manifest (`IndexKind::Manifest`) and table image index
+//! (`IndexKind::TableImageIndex`) binary codecs and validation (Package S1 & Issue #100).
+//!
+//! # Envelope Reference Rule
+//! Every referenced [`BlobId`] (`table_images`, `memory_tree_root`,
+//! `parent_manifest`, `fs_roots`, `gpu_meta`, and every data blob inside a
+//! [`TableImageIndex`]) MUST live in [`IndexEnvelope::refs`] and be addressed by
+//! `u32` `ref_index` inside the payload so garbage collection and replication
+//! traverse blob graphs from envelope headers alone.
+
+use std::collections::HashMap;
+
+use rvisor_blob::{BlobId, BlobMeta, BlobSlice, BlobStore, IndexEnvelope, IndexKind, split_fixed};
+use rvisor_kernel_task::SnapshotClocks;
+use rvisor_protocol::{HostArch, JobId};
+
+use crate::error::SnapshotError;
+
+/// Binary magic header for a [`SnapshotManifest`] payload (`"RVSM"`).
+pub const SNAPSHOT_MANIFEST_MAGIC: [u8; 4] = *b"RVSM";
+
+/// Current wire version for [`SnapshotManifest`] payloads.
+pub const SNAPSHOT_MANIFEST_VERSION: u16 = 1;
+
+/// Minimum supported wire version for [`SnapshotManifest`] payloads.
+pub const MIN_SNAPSHOT_MANIFEST_VERSION: u16 = 1;
+
+/// Binary magic header for a [`TableImageIndex`] payload (`"RVTI"`).
+pub const TABLE_IMAGE_INDEX_MAGIC: [u8; 4] = *b"RVTI";
+
+/// Current wire version for [`TableImageIndex`] payloads.
+pub const TABLE_IMAGE_INDEX_VERSION: u16 = 1;
+
+const NO_REF: u32 = u32::MAX;
+
+/// Bitflags selecting which logical parts are carried by a snapshot manifest.
+///
+/// - [`Self::FILESYSTEM`] is **always required**.
+/// - [`Self::MEMORY`] is optional; without it, the manifest represents a
+///   filesystem-only image (cold boot).
+/// - [`Self::GPU`] is optional and **must** fail validation unless
+///   [`Self::MEMORY`] is also set.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(transparent)]
+pub struct SnapshotParts(pub u32);
+
+impl SnapshotParts {
+    /// Filesystem roots and table images (always required).
+    pub const FILESYSTEM: Self = Self(1 << 0);
+    /// Guest address-space and file-cache memory extent tree.
+    pub const MEMORY: Self = Self(1 << 1);
+    /// GPU device driver state and GPU memory extent tree (requires [`Self::MEMORY`]).
+    pub const GPU: Self = Self(1 << 2);
+
+    /// Bitmask of all defined part flags.
+    pub const KNOWN_MASK: Self = Self(Self::FILESYSTEM.0 | Self::MEMORY.0 | Self::GPU.0);
+
+    /// Filesystem-only image (`FILESYSTEM`).
+    pub const FS_ONLY: Self = Self::FILESYSTEM;
+
+    /// Standard memory + filesystem snapshot (`FILESYSTEM | MEMORY`).
+    pub const FS_AND_MEMORY: Self = Self(Self::FILESYSTEM.0 | Self::MEMORY.0);
+
+    /// Full GPU sandbox snapshot (`FILESYSTEM | MEMORY | GPU`).
+    pub const ALL: Self = Self::KNOWN_MASK;
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if this manifest is a filesystem-only image (valid
+    /// `FILESYSTEM` without `MEMORY` or `GPU`).
+    #[inline]
+    pub const fn is_filesystem_only_image(self) -> bool {
+        self.0 == Self::FILESYSTEM.0
+    }
+
+    /// Enforce Issue #100 part invariants:
+    /// 1. Reject unknown bits.
+    /// 2. Require [`Self::FILESYSTEM`].
+    /// 3. Reject [`Self::GPU`] without [`Self::MEMORY`].
+    pub const fn validate(self) -> Result<(), SnapshotError> {
+        if (self.0 & !Self::KNOWN_MASK.0) != 0 {
+            return Err(SnapshotError::InvalidParts(
+                "unknown SnapshotParts bits set",
+            ));
+        }
+        if !self.contains(Self::FILESYSTEM) {
+            return Err(SnapshotError::InvalidParts(
+                "SnapshotParts::FILESYSTEM is always required",
+            ));
+        }
+        if self.contains(Self::GPU) && !self.contains(Self::MEMORY) {
+            return Err(SnapshotError::InvalidParts(
+                "SnapshotParts::GPU requires SnapshotParts::MEMORY",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot capture / layout mode recorded in a manifest.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum SnapshotMode {
+    /// Incremental write (only dirty extents packed into new data blobs and
+    /// changed CoW tree paths rewritten), still read as a whole without walking
+    /// parent manifests.
+    #[default]
+    Delta = 0,
+    /// Self-contained rewrite of all live data into fresh blobs starting a new
+    /// family arena with zero dependency on earlier families.
+    Full = 1,
+}
+
+impl SnapshotMode {
+    pub const fn from_u8(v: u8) -> Result<Self, SnapshotError> {
+        match v {
+            0 => Ok(Self::Delta),
+            1 => Ok(Self::Full),
+            _ => Err(SnapshotError::InvalidManifest(String::new())),
+        }
+    }
+}
+
+/// Persistence representation used for a table inside a snapshot.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum TablePersistMode {
+    #[default]
+    Full = 0,
+    Delta = 1,
+}
+
+impl TablePersistMode {
+    fn from_u8(v: u8) -> Result<Self, SnapshotError> {
+        match v {
+            0 => Ok(Self::Full),
+            1 => Ok(Self::Delta),
+            other => Err(SnapshotError::InvalidManifest(format!(
+                "unknown TablePersistMode discriminant {other}"
+            ))),
+        }
+    }
+}
+
+/// Guest clock snapshot captured at a stop-the-world safe point.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct SavedClocks {
+    pub monotonic_ns: u64,
+    pub realtime_ns: u64,
+    pub boottime_ns: u64,
+}
+
+impl From<SnapshotClocks> for SavedClocks {
+    #[inline]
+    fn from(c: SnapshotClocks) -> Self {
+        Self {
+            monotonic_ns: c.monotonic_ns,
+            realtime_ns: c.realtime_ns,
+            boottime_ns: c.boottime_ns,
+        }
+    }
+}
+
+impl From<SavedClocks> for SnapshotClocks {
+    #[inline]
+    fn from(c: SavedClocks) -> Self {
+        Self {
+            monotonic_ns: c.monotonic_ns,
+            realtime_ns: c.realtime_ns,
+            boottime_ns: c.boottime_ns,
+        }
+    }
+}
+
+/// Reference to a single columnar table's [`TableImageIndex`] blob inside a
+/// [`SnapshotManifest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableImageRef {
+    pub table_name: String,
+    pub kind_id: u16,
+    pub schema_version: u32,
+    pub schema_digest: u64,
+    pub persist_mode: TablePersistMode,
+    /// `IndexKind::TableImageIndex` blob stored in the manifest's `refs` list.
+    pub image_blob: BlobId,
+}
+
+/// Filesystem mount root reference inside a [`SnapshotManifest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FsRootRef {
+    pub mount_path: String,
+    pub fs_kind: String,
+    /// Root index or image blob stored in the manifest's `refs` list.
+    pub root_blob: BlobId,
+    /// Held volume lease epoch (`0` for non-volume local mounts).
+    pub lease_epoch: u64,
+}
+
+/// GPU device and memory metadata carried when [`SnapshotParts::GPU`] is set.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpuSnapshotMeta {
+    pub card_model: String,
+    pub driver_version: String,
+    pub slice_profile: String,
+    pub config_flags: u64,
+    /// Opaque driver checkpoint bytes stored as a data/index blob in `refs`.
+    pub driver_state_blob: BlobId,
+    /// Optional GPU memory [`IndexKind::ExtentTreeNode`] root in `refs`.
+    pub gpu_memory_tree_root: Option<BlobId>,
+}
+
+/// Serialized VMA descriptor stored in a memory manifest so lazy restore
+/// recreates exact virtual address layout and protections.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct VmaSnapshotDesc {
+    pub start: u64,
+    pub len: u64,
+    pub prot: u8,
+    pub kind: u8,
+    pub flags: u32,
+    /// Backing `FileContent` logical `object_id` when file-backed (`None` for anonymous).
+    pub file_object_id: Option<u64>,
+    pub file_offset: u64,
+}
+
+/// Serialized address-space descriptor stored in a memory manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemorySpaceDesc {
+    pub object_id: u64,
+    pub brk_start: u64,
+    pub brk_current: u64,
+    pub vmas: Vec<VmaSnapshotDesc>,
+}
+
+/// Serialized `FileContent` descriptor stored in a snapshot manifest.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FileContentDesc {
+    pub object_id: u64,
+    pub size: u64,
+}
+
+/// Complete snapshot manifest persisted as [`IndexEnvelope`] of kind
+/// [`IndexKind::Manifest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotManifest {
+    pub format_version: u16,
+    pub schema_epoch: u32,
+    pub min_build: u32,
+    pub arch: HostArch,
+    pub job_id: JobId,
+    pub parts: SnapshotParts,
+    pub mode: SnapshotMode,
+    /// `true` for durable manifests (stop, fork, template, pass) which MUST NOT
+    /// contain TLS session secrets; `false` for one-shot transient manifests
+    /// (move, in-place upgrade).
+    pub durable: bool,
+    /// Family arena identifier (Issue #100). `Full` snapshots start a fresh
+    /// family and release any hold on earlier families.
+    pub family_id: u64,
+    /// Optional parent manifest for provenance/lineage only — **NEVER read on
+    /// restore**. Always `None` on `Full` snapshots.
+    pub parent_manifest: Option<BlobId>,
+    pub sandbox_epoch: u64,
+    pub saved_clocks: SavedClocks,
+    pub table_entries: Vec<TableImageRef>,
+    /// Single self-contained [`IndexKind::ExtentTreeNode`] root naming every
+    /// live memory/file extent directly (present when `parts` includes `MEMORY`,
+    /// or `Some` for file extents when present).
+    pub memory_tree_root: Option<BlobId>,
+    pub memory_spaces: Vec<MemorySpaceDesc>,
+    pub file_contents: Vec<FileContentDesc>,
+    pub fs_roots: Vec<FsRootRef>,
+    /// Present if and only if `parts.contains(SnapshotParts::GPU)`.
+    pub gpu_meta: Option<GpuSnapshotMeta>,
+    /// Ephemeral TLS / session secrets allowed ONLY when `durable == false`.
+    pub transient_secrets: Option<Vec<u8>>,
+}
+
+impl SnapshotManifest {
+    /// Validate all structural, part-flag, durability, and mode invariants.
+    pub fn validate(&self) -> Result<(), SnapshotError> {
+        if !(MIN_SNAPSHOT_MANIFEST_VERSION..=SNAPSHOT_MANIFEST_VERSION)
+            .contains(&self.format_version)
+        {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "unsupported manifest format_version {}",
+                self.format_version
+            )));
+        }
+        self.parts.validate()?;
+
+        if self.durable && self.transient_secrets.is_some() {
+            return Err(SnapshotError::TransientSecretsForbiddenInDurable);
+        }
+
+        if self.parts.contains(SnapshotParts::GPU) && self.gpu_meta.is_none() {
+            return Err(SnapshotError::InvalidManifest(
+                "SnapshotParts::GPU is set but gpu_meta is None".into(),
+            ));
+        }
+        if !self.parts.contains(SnapshotParts::GPU) && self.gpu_meta.is_some() {
+            return Err(SnapshotError::InvalidManifest(
+                "gpu_meta is present but SnapshotParts::GPU is not set".into(),
+            ));
+        }
+
+        if !self.parts.contains(SnapshotParts::MEMORY) && !self.memory_spaces.is_empty() {
+            return Err(SnapshotError::InvalidManifest(
+                "memory_spaces present without SnapshotParts::MEMORY".into(),
+            ));
+        }
+
+        if self.mode == SnapshotMode::Full && self.parent_manifest.is_some() {
+            return Err(SnapshotError::InvalidManifest(
+                "Full snapshot manifest must not reference parent_manifest (fresh family)".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Encode this manifest into an [`IndexEnvelope`] of kind
+    /// [`IndexKind::Manifest`]. Every referenced [`BlobId`] is placed in
+    /// `envelope.refs` and referenced by `u32` `ref_index` inside the payload.
+    pub fn to_envelope(&self) -> Result<IndexEnvelope, SnapshotError> {
+        self.validate()?;
+
+        let mut refs = RefTable::new();
+        let mut p = Vec::new();
+        p.extend_from_slice(&SNAPSHOT_MANIFEST_MAGIC);
+        p.extend_from_slice(&self.format_version.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes()); // reserved flags
+        p.extend_from_slice(&self.schema_epoch.to_le_bytes());
+        p.extend_from_slice(&self.min_build.to_le_bytes());
+        p.push(self.arch as u8);
+        p.push(self.mode as u8);
+        p.push(u8::from(self.durable));
+        p.push(0u8); // reserved
+        p.extend_from_slice(&self.job_id.to_le_bytes());
+        p.extend_from_slice(&self.parts.0.to_le_bytes());
+        p.extend_from_slice(&self.family_id.to_le_bytes());
+        p.extend_from_slice(&self.sandbox_epoch.to_le_bytes());
+
+        // Saved clocks
+        p.extend_from_slice(&self.saved_clocks.monotonic_ns.to_le_bytes());
+        p.extend_from_slice(&self.saved_clocks.realtime_ns.to_le_bytes());
+        p.extend_from_slice(&self.saved_clocks.boottime_ns.to_le_bytes());
+
+        // Optional parent_manifest & memory_tree_root as u32 ref_index (NO_REF when None).
+        let parent_ref = refs.intern_opt(self.parent_manifest)?;
+        let mem_tree_ref = refs.intern_opt(self.memory_tree_root)?;
+        p.extend_from_slice(&parent_ref.to_le_bytes());
+        p.extend_from_slice(&mem_tree_ref.to_le_bytes());
+
+        // Table entries
+        write_len_u32(&mut p, self.table_entries.len(), "table_entries")?;
+        for entry in &self.table_entries {
+            write_str(&mut p, &entry.table_name, "table_name")?;
+            p.extend_from_slice(&entry.kind_id.to_le_bytes());
+            p.extend_from_slice(&entry.schema_version.to_le_bytes());
+            p.extend_from_slice(&entry.schema_digest.to_le_bytes());
+            p.push(entry.persist_mode as u8);
+            let idx = refs.intern(entry.image_blob)?;
+            p.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        // Memory space descriptors
+        write_len_u32(&mut p, self.memory_spaces.len(), "memory_spaces")?;
+        for space in &self.memory_spaces {
+            p.extend_from_slice(&space.object_id.to_le_bytes());
+            p.extend_from_slice(&space.brk_start.to_le_bytes());
+            p.extend_from_slice(&space.brk_current.to_le_bytes());
+            write_len_u32(&mut p, space.vmas.len(), "vmas")?;
+            for vma in &space.vmas {
+                p.extend_from_slice(&vma.start.to_le_bytes());
+                p.extend_from_slice(&vma.len.to_le_bytes());
+                p.push(vma.prot);
+                p.push(vma.kind);
+                p.extend_from_slice(&vma.flags.to_le_bytes());
+                match vma.file_object_id {
+                    Some(fid) => {
+                        p.push(1u8);
+                        p.extend_from_slice(&fid.to_le_bytes());
+                    }
+                    None => {
+                        p.push(0u8);
+                        p.extend_from_slice(&0u64.to_le_bytes());
+                    }
+                }
+                p.extend_from_slice(&vma.file_offset.to_le_bytes());
+            }
+        }
+
+        // File content descriptors
+        write_len_u32(&mut p, self.file_contents.len(), "file_contents")?;
+        for fc in &self.file_contents {
+            p.extend_from_slice(&fc.object_id.to_le_bytes());
+            p.extend_from_slice(&fc.size.to_le_bytes());
+        }
+
+        // Filesystem roots
+        write_len_u32(&mut p, self.fs_roots.len(), "fs_roots")?;
+        for root in &self.fs_roots {
+            write_str(&mut p, &root.mount_path, "fs_root.mount_path")?;
+            write_str(&mut p, &root.fs_kind, "fs_root.fs_kind")?;
+            let idx = refs.intern(root.root_blob)?;
+            p.extend_from_slice(&idx.to_le_bytes());
+            p.extend_from_slice(&root.lease_epoch.to_le_bytes());
+        }
+
+        // GPU metadata (optional)
+        match &self.gpu_meta {
+            None => p.push(0u8),
+            Some(gpu) => {
+                p.push(1u8);
+                write_str(&mut p, &gpu.card_model, "gpu.card_model")?;
+                write_str(&mut p, &gpu.driver_version, "gpu.driver_version")?;
+                write_str(&mut p, &gpu.slice_profile, "gpu.slice_profile")?;
+                p.extend_from_slice(&gpu.config_flags.to_le_bytes());
+                let state_idx = refs.intern(gpu.driver_state_blob)?;
+                let mem_idx = refs.intern_opt(gpu.gpu_memory_tree_root)?;
+                p.extend_from_slice(&state_idx.to_le_bytes());
+                p.extend_from_slice(&mem_idx.to_le_bytes());
+            }
+        }
+
+        // Transient secrets (only ever present when durable == false)
+        match &self.transient_secrets {
+            None => p.push(0u8),
+            Some(bytes) => {
+                p.push(1u8);
+                write_len_u32(&mut p, bytes.len(), "transient_secrets")?;
+                p.extend_from_slice(bytes);
+            }
+        }
+
+        Ok(IndexEnvelope::new(IndexKind::Manifest, refs.into_vec(), p))
+    }
+
+    /// Decode and validate a [`SnapshotManifest`] from an [`IndexEnvelope`].
+    pub fn from_envelope(env: &IndexEnvelope) -> Result<Self, SnapshotError> {
+        if env.kind != IndexKind::Manifest {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "expected IndexKind::Manifest, got {:?}",
+                env.kind
+            )));
+        }
+        let mut r = PayloadReader::new(&env.payload);
+        let magic = r.read_bytes(4)?;
+        if magic != SNAPSHOT_MANIFEST_MAGIC {
+            return Err(SnapshotError::InvalidManifest(
+                "invalid SnapshotManifest magic".into(),
+            ));
+        }
+        let format_version = r.read_u16()?;
+        if !(MIN_SNAPSHOT_MANIFEST_VERSION..=SNAPSHOT_MANIFEST_VERSION).contains(&format_version) {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "unsupported SnapshotManifest version {format_version}"
+            )));
+        }
+        let flags = r.read_u16()?;
+        if flags != 0 {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "non-zero SnapshotManifest reserved flags {flags:#x}"
+            )));
+        }
+        let schema_epoch = r.read_u32()?;
+        let min_build = r.read_u32()?;
+        let arch = match r.read_u8()? {
+            1 => HostArch::Arm64,
+            2 => HostArch::X86_64,
+            other => {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "unknown HostArch discriminant {other}"
+                )));
+            }
+        };
+        let mode = match r.read_u8()? {
+            0 => SnapshotMode::Delta,
+            1 => SnapshotMode::Full,
+            other => {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "unknown SnapshotMode discriminant {other}"
+                )));
+            }
+        };
+        let durable = read_bool(&mut r, "durable")?;
+        let reserved = r.read_u8()?;
+        if reserved != 0 {
+            return Err(SnapshotError::InvalidManifest(
+                "non-zero reserved byte in manifest header".into(),
+            ));
+        }
+        let job_bytes: [u8; JobId::WIRE_LEN] = r
+            .read_bytes(JobId::WIRE_LEN)?
+            .try_into()
+            .expect("JobId::WIRE_LEN bytes");
+        let job_id = JobId::from_le_bytes(job_bytes);
+        let parts = SnapshotParts(r.read_u32()?);
+        let family_id = r.read_u64()?;
+        let sandbox_epoch = r.read_u64()?;
+
+        let saved_clocks = SavedClocks {
+            monotonic_ns: r.read_u64()?,
+            realtime_ns: r.read_u64()?,
+            boottime_ns: r.read_u64()?,
+        };
+
+        let parent_manifest = resolve_opt_ref(&env.refs, r.read_u32()?, "parent_manifest")?;
+        let memory_tree_root = resolve_opt_ref(&env.refs, r.read_u32()?, "memory_tree_root")?;
+
+        let table_count = r.read_u32()? as usize;
+        let mut table_entries = Vec::with_capacity(table_count.min(1024));
+        for _ in 0..table_count {
+            let table_name = r.read_str()?;
+            let kind_id = r.read_u16()?;
+            let schema_version = r.read_u32()?;
+            let schema_digest = r.read_u64()?;
+            let persist_mode = TablePersistMode::from_u8(r.read_u8()?)?;
+            let image_blob = resolve_ref(&env.refs, r.read_u32()?, "table.image_blob")?;
+            table_entries.push(TableImageRef {
+                table_name,
+                kind_id,
+                schema_version,
+                schema_digest,
+                persist_mode,
+                image_blob,
+            });
+        }
+
+        let space_count = r.read_u32()? as usize;
+        let mut memory_spaces = Vec::with_capacity(space_count.min(256));
+        for _ in 0..space_count {
+            let object_id = r.read_u64()?;
+            let brk_start = r.read_u64()?;
+            let brk_current = r.read_u64()?;
+            let vma_count = r.read_u32()? as usize;
+            let mut vmas = Vec::with_capacity(vma_count.min(1024));
+            for _ in 0..vma_count {
+                let start = r.read_u64()?;
+                let len = r.read_u64()?;
+                let prot = r.read_u8()?;
+                let kind = r.read_u8()?;
+                let vma_flags = r.read_u32()?;
+                let has_file = read_bool(&mut r, "vma.has_file")?;
+                let raw_fid = r.read_u64()?;
+                let file_offset = r.read_u64()?;
+                vmas.push(VmaSnapshotDesc {
+                    start,
+                    len,
+                    prot,
+                    kind,
+                    flags: vma_flags,
+                    file_object_id: has_file.then_some(raw_fid),
+                    file_offset,
+                });
+            }
+            memory_spaces.push(MemorySpaceDesc {
+                object_id,
+                brk_start,
+                brk_current,
+                vmas,
+            });
+        }
+
+        let fc_count = r.read_u32()? as usize;
+        let mut file_contents = Vec::with_capacity(fc_count.min(1024));
+        for _ in 0..fc_count {
+            let object_id = r.read_u64()?;
+            let size = r.read_u64()?;
+            file_contents.push(FileContentDesc { object_id, size });
+        }
+
+        let fs_count = r.read_u32()? as usize;
+        let mut fs_roots = Vec::with_capacity(fs_count.min(256));
+        for _ in 0..fs_count {
+            let mount_path = r.read_str()?;
+            let fs_kind = r.read_str()?;
+            let root_blob = resolve_ref(&env.refs, r.read_u32()?, "fs_root.root_blob")?;
+            let lease_epoch = r.read_u64()?;
+            fs_roots.push(FsRootRef {
+                mount_path,
+                fs_kind,
+                root_blob,
+                lease_epoch,
+            });
+        }
+
+        let gpu_meta = if read_bool(&mut r, "has_gpu_meta")? {
+            let card_model = r.read_str()?;
+            let driver_version = r.read_str()?;
+            let slice_profile = r.read_str()?;
+            let config_flags = r.read_u64()?;
+            let driver_state_blob = resolve_ref(&env.refs, r.read_u32()?, "gpu.driver_state_blob")?;
+            let gpu_memory_tree_root =
+                resolve_opt_ref(&env.refs, r.read_u32()?, "gpu.gpu_memory_tree_root")?;
+            Some(GpuSnapshotMeta {
+                card_model,
+                driver_version,
+                slice_profile,
+                config_flags,
+                driver_state_blob,
+                gpu_memory_tree_root,
+            })
+        } else {
+            None
+        };
+
+        let transient_secrets = if read_bool(&mut r, "has_transient_secrets")? {
+            let len = r.read_u32()? as usize;
+            let bytes = r.read_bytes(len)?.to_vec();
+            Some(bytes)
+        } else {
+            None
+        };
+
+        if r.remaining() != 0 {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "SnapshotManifest has {} trailing bytes",
+                r.remaining()
+            )));
+        }
+
+        let manifest = Self {
+            format_version,
+            schema_epoch,
+            min_build,
+            arch,
+            job_id,
+            parts,
+            mode,
+            durable,
+            family_id,
+            parent_manifest,
+            sandbox_epoch,
+            saved_clocks,
+            table_entries,
+            memory_tree_root,
+            memory_spaces,
+            file_contents,
+            fs_roots,
+            gpu_meta,
+            transient_secrets,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Encode directly into [`IndexEnvelope`] wire bytes.
+    pub fn encode(&self) -> Result<Vec<u8>, SnapshotError> {
+        Ok(self.to_envelope()?.encode()?)
+    }
+
+    /// Decode directly from [`IndexEnvelope`] wire bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let env = IndexEnvelope::decode(bytes)?;
+        Self::from_envelope(&env)
+    }
+
+    /// Commit this manifest to `store` as an [`IndexKind::Manifest`] index blob.
+    pub fn commit(&self, store: &dyn BlobStore) -> Result<(BlobId, BlobMeta), SnapshotError> {
+        let env = self.to_envelope()?;
+        Ok(store.put_index(&env)?)
+    }
+
+    /// Load, verify, and decode a [`SnapshotManifest`] from `store`.
+    pub fn load(store: &dyn BlobStore, id: &BlobId) -> Result<Self, SnapshotError> {
+        let env = store.get_index(id)?;
+        Self::from_envelope(&env)
+    }
+
+    /// Look up a table image reference by `table_name`.
+    pub fn table_entry(&self, table_name: &str) -> Option<&TableImageRef> {
+        self.table_entries
+            .iter()
+            .find(|t| t.table_name == table_name)
+    }
+}
+
+// ===========================================================================
+// TableImageIndex (`IndexKind::TableImageIndex`)
+// ===========================================================================
+
+/// Index blob describing one columnar table's `Full` base image slices plus
+/// zero or more `DirtyDelta` layer slices (`IndexKind::TableImageIndex`).
+///
+/// Storing the base slices + delta slices directly inside a single
+/// `TableImageIndex` guarantees that:
+/// - Every data blob respects `blob_cap` via [`split_fixed`].
+/// - Every referenced data [`BlobId`] lives in [`IndexEnvelope::refs`].
+/// - Restoring a table NEVER reads any parent manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableImageIndex {
+    pub table_name: String,
+    pub kind_id: u16,
+    pub schema_version: u32,
+    pub schema_digest: u64,
+    pub persist_mode: TablePersistMode,
+    /// `Full` `RVTB0001` table image split across one or more data blobs.
+    pub base_slices: Vec<BlobSlice>,
+    /// Ordered `DirtyDelta` `RVTB0001` layers applied over `base_slices`.
+    pub delta_layers: Vec<Vec<BlobSlice>>,
+}
+
+impl TableImageIndex {
+    /// Store a full `RVTB0001` table image into `store` (cut via `split_fixed`
+    /// at `blob_cap`) and return the persisted [`TableImageIndex`], its
+    /// [`BlobId`], and `(data_bytes_written, index_bytes_written)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_full(
+        store: &dyn BlobStore,
+        blob_cap: usize,
+        table_name: impl Into<String>,
+        kind_id: u16,
+        schema_version: u32,
+        schema_digest: u64,
+        full_bytes: &[u8],
+    ) -> Result<(Self, BlobId, u64, u64), SnapshotError> {
+        let base_slices = split_fixed(store, full_bytes, blob_cap)?;
+        let data_bytes: u64 = base_slices.iter().map(|s| s.len as u64).sum();
+        let idx = Self {
+            table_name: table_name.into(),
+            kind_id,
+            schema_version,
+            schema_digest,
+            persist_mode: TablePersistMode::Full,
+            base_slices,
+            delta_layers: Vec::new(),
+        };
+        let (id, meta) = idx.store_to(store)?;
+        Ok((idx, id, data_bytes, meta.size))
+    }
+
+    /// Append a `DirtyDelta` `RVTB0001` layer on top of an existing
+    /// [`TableImageIndex`], writing only the new delta bytes + updated index
+    /// blob while reusing all existing base/prior-delta data blobs untouched.
+    pub fn append_delta(
+        &self,
+        store: &dyn BlobStore,
+        blob_cap: usize,
+        delta_bytes: &[u8],
+    ) -> Result<(Self, BlobId, u64, u64), SnapshotError> {
+        let new_layer = split_fixed(store, delta_bytes, blob_cap)?;
+        let data_bytes: u64 = new_layer.iter().map(|s| s.len as u64).sum();
+        let mut next = self.clone();
+        next.persist_mode = TablePersistMode::Delta;
+        next.delta_layers.push(new_layer);
+        let (id, meta) = next.store_to(store)?;
+        Ok((next, id, data_bytes, meta.size))
+    }
+
+    /// Reassemble the `Full` base image bytes from `store`.
+    pub fn load_base_bytes(&self, store: &dyn BlobStore) -> Result<Vec<u8>, SnapshotError> {
+        read_blob_slices(store, &self.base_slices)
+    }
+
+    /// Reassemble every `DirtyDelta` layer's bytes in order from `store`.
+    pub fn load_delta_layers(&self, store: &dyn BlobStore) -> Result<Vec<Vec<u8>>, SnapshotError> {
+        let mut out = Vec::with_capacity(self.delta_layers.len());
+        for layer in &self.delta_layers {
+            out.push(read_blob_slices(store, layer)?);
+        }
+        Ok(out)
+    }
+
+    /// Encode this [`TableImageIndex`] into an [`IndexEnvelope`] of kind
+    /// [`IndexKind::TableImageIndex`].
+    pub fn to_envelope(&self) -> Result<IndexEnvelope, SnapshotError> {
+        let mut refs = RefTable::new();
+        let mut p = Vec::new();
+        p.extend_from_slice(&TABLE_IMAGE_INDEX_MAGIC);
+        p.extend_from_slice(&TABLE_IMAGE_INDEX_VERSION.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes()); // reserved flags
+        write_str(&mut p, &self.table_name, "table_image_index.table_name")?;
+        p.extend_from_slice(&self.kind_id.to_le_bytes());
+        p.extend_from_slice(&self.schema_version.to_le_bytes());
+        p.extend_from_slice(&self.schema_digest.to_le_bytes());
+        p.push(self.persist_mode as u8);
+
+        encode_slice_list(&mut p, &mut refs, &self.base_slices)?;
+        write_len_u32(&mut p, self.delta_layers.len(), "delta_layers")?;
+        for layer in &self.delta_layers {
+            encode_slice_list(&mut p, &mut refs, layer)?;
+        }
+
+        Ok(IndexEnvelope::new(
+            IndexKind::TableImageIndex,
+            refs.into_vec(),
+            p,
+        ))
+    }
+
+    /// Decode a [`TableImageIndex`] from an [`IndexEnvelope`].
+    pub fn from_envelope(env: &IndexEnvelope) -> Result<Self, SnapshotError> {
+        if env.kind != IndexKind::TableImageIndex {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "expected IndexKind::TableImageIndex, got {:?}",
+                env.kind
+            )));
+        }
+        let mut r = PayloadReader::new(&env.payload);
+        let magic = r.read_bytes(4)?;
+        if magic != TABLE_IMAGE_INDEX_MAGIC {
+            return Err(SnapshotError::InvalidManifest(
+                "invalid TableImageIndex magic".into(),
+            ));
+        }
+        let version = r.read_u16()?;
+        if version != TABLE_IMAGE_INDEX_VERSION {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "unsupported TableImageIndex version {version}"
+            )));
+        }
+        let flags = r.read_u16()?;
+        if flags != 0 {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "non-zero TableImageIndex flags {flags:#x}"
+            )));
+        }
+        let table_name = r.read_str()?;
+        let kind_id = r.read_u16()?;
+        let schema_version = r.read_u32()?;
+        let schema_digest = r.read_u64()?;
+        let persist_mode = TablePersistMode::from_u8(r.read_u8()?)?;
+
+        let base_slices = decode_slice_list(&mut r, &env.refs)?;
+        let delta_count = r.read_u32()? as usize;
+        let mut delta_layers = Vec::with_capacity(delta_count.min(256));
+        for _ in 0..delta_count {
+            delta_layers.push(decode_slice_list(&mut r, &env.refs)?);
+        }
+
+        if r.remaining() != 0 {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "TableImageIndex has {} trailing bytes",
+                r.remaining()
+            )));
+        }
+
+        Ok(Self {
+            table_name,
+            kind_id,
+            schema_version,
+            schema_digest,
+            persist_mode,
+            base_slices,
+            delta_layers,
+        })
+    }
+
+    /// Persist this [`TableImageIndex`] into `store`.
+    pub fn store_to(&self, store: &dyn BlobStore) -> Result<(BlobId, BlobMeta), SnapshotError> {
+        let env = self.to_envelope()?;
+        Ok(store.put_index(&env)?)
+    }
+
+    /// Load, verify, and decode a [`TableImageIndex`] from `store`.
+    pub fn load_from(store: &dyn BlobStore, id: &BlobId) -> Result<Self, SnapshotError> {
+        let env = store.get_index(id)?;
+        Self::from_envelope(&env)
+    }
+}
+
+fn read_blob_slices(store: &dyn BlobStore, slices: &[BlobSlice]) -> Result<Vec<u8>, SnapshotError> {
+    let total: usize = slices.iter().map(|s| s.len as usize).sum();
+    let mut out = Vec::with_capacity(total);
+    for s in slices {
+        let chunk = store.get_range(&s.blob_id, s.offset as u64, s.len as usize)?;
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn encode_slice_list(
+    out: &mut Vec<u8>,
+    refs: &mut RefTable,
+    slices: &[BlobSlice],
+) -> Result<(), SnapshotError> {
+    write_len_u32(out, slices.len(), "blob_slices")?;
+    for s in slices {
+        let ref_idx = refs.intern(s.blob_id)?;
+        out.extend_from_slice(&ref_idx.to_le_bytes());
+        out.extend_from_slice(&s.offset.to_le_bytes());
+        out.extend_from_slice(&s.len.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn decode_slice_list(
+    r: &mut PayloadReader<'_>,
+    refs: &[BlobId],
+) -> Result<Vec<BlobSlice>, SnapshotError> {
+    let count = r.read_u32()? as usize;
+    if count > r.remaining() / 12 {
+        return Err(SnapshotError::InvalidManifest(
+            "blob_slice count exceeds remaining payload bytes".into(),
+        ));
+    }
+    let mut slices = Vec::with_capacity(count);
+    for _ in 0..count {
+        let ref_idx = r.read_u32()?;
+        let blob_id = resolve_ref(refs, ref_idx, "blob_slice.blob_id")?;
+        let offset = r.read_u32()?;
+        let len = r.read_u32()?;
+        slices.push(BlobSlice {
+            blob_id,
+            offset,
+            len,
+        });
+    }
+    Ok(slices)
+}
+
+// ===========================================================================
+// Envelope ref-table & payload codec helpers
+// ===========================================================================
+
+struct RefTable {
+    refs: Vec<BlobId>,
+    index: HashMap<BlobId, u32>,
+}
+
+impl RefTable {
+    fn new() -> Self {
+        Self {
+            refs: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, id: BlobId) -> Result<u32, SnapshotError> {
+        if id.is_zero() {
+            return Err(SnapshotError::InvalidManifest(
+                "manifest cannot reference zero BlobId".into(),
+            ));
+        }
+        if let Some(&idx) = self.index.get(&id) {
+            return Ok(idx);
+        }
+        let idx = u32::try_from(self.refs.len()).map_err(|_| {
+            SnapshotError::InvalidManifest("manifest ref_count exceeds u32::MAX - 1".into())
+        })?;
+        if idx == NO_REF {
+            return Err(SnapshotError::InvalidManifest(
+                "manifest ref_count reached reserved NO_REF sentinel".into(),
+            ));
+        }
+        self.refs.push(id);
+        self.index.insert(id, idx);
+        Ok(idx)
+    }
+
+    fn intern_opt(&mut self, id: Option<BlobId>) -> Result<u32, SnapshotError> {
+        match id {
+            Some(b) => self.intern(b),
+            None => Ok(NO_REF),
+        }
+    }
+
+    fn into_vec(self) -> Vec<BlobId> {
+        self.refs
+    }
+}
+
+fn resolve_ref(refs: &[BlobId], idx: u32, field: &'static str) -> Result<BlobId, SnapshotError> {
+    refs.get(idx as usize).copied().ok_or_else(|| {
+        SnapshotError::InvalidManifest(format!(
+            "{field} ref_index {idx} out of bounds (refs.len() == {})",
+            refs.len()
+        ))
+    })
+}
+
+fn resolve_opt_ref(
+    refs: &[BlobId],
+    idx: u32,
+    field: &'static str,
+) -> Result<Option<BlobId>, SnapshotError> {
+    if idx == NO_REF {
+        Ok(None)
+    } else {
+        resolve_ref(refs, idx, field).map(Some)
+    }
+}
+
+fn write_len_u32(out: &mut Vec<u8>, len: usize, field: &'static str) -> Result<(), SnapshotError> {
+    let n = u32::try_from(len)
+        .map_err(|_| SnapshotError::InvalidManifest(format!("{field} length exceeds u32")))?;
+    out.extend_from_slice(&n.to_le_bytes());
+    Ok(())
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str, field: &'static str) -> Result<(), SnapshotError> {
+    write_len_u32(out, s.len(), field)?;
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+struct PayloadReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PayloadReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], SnapshotError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| SnapshotError::InvalidManifest("payload cursor overflow".into()))?;
+        if end > self.buf.len() {
+            return Err(SnapshotError::InvalidManifest(
+                "unexpected EOF decoding manifest payload".into(),
+            ));
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, SnapshotError> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, SnapshotError> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, SnapshotError> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, SnapshotError> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_str(&mut self) -> Result<String, SnapshotError> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| SnapshotError::InvalidManifest("invalid UTF-8 string in manifest".into()))
+    }
+}
+
+fn read_bool(r: &mut PayloadReader<'_>, field: &'static str) -> Result<bool, SnapshotError> {
+    match r.read_u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(SnapshotError::InvalidManifest(format!(
+            "invalid bool byte {other} for {field}"
+        ))),
+    }
+}

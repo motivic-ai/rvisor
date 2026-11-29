@@ -1,5 +1,50 @@
 #![forbid(unsafe_code)]
 
-//! Snapshot manifests, passes, restore, clone, and schema upgrade steps.
-//!
-//! Step 0 workspace stub.
+//! Snapshot manifests, persistent copy-on-write extent trees, `BlobProfile`
+//! working-set hints, schema upgrade registry, stop-the-world memory capture
+//! with frozen extent holds and background commit, same-host in-memory fork,
+//! lazy restore (`Resume` & `Clone`), and periodic/threshold pass scheduling
+//! (`rvisor-warden-snapshot`, M3 Packages S1, S4, S5a, S5b, S9 & Issue #100).
+
+pub mod capture;
+pub mod error;
+pub mod extent_tree;
+pub mod manifest;
+pub mod passes;
+pub mod profile;
+pub mod restore;
+pub mod schema;
+
+pub use capture::{
+    BackgroundCommitHandle, CaptureInput, CaptureOptions, CleanPageRecord, CommittedSnapshot,
+    FrozenExtentHold, FrozenSnapshot, InMemoryForkResult, SnapshotCommitStats, SnapshotEngine,
+    SnapshotLineage, SnapshotTableSource, TableLineage, TableSource, TransientSecretsProvider,
+    alloc_family_id,
+};
+pub use error::SnapshotError;
+pub use extent_tree::{
+    DEFAULT_MAX_INTERNAL_CHILDREN, DEFAULT_MAX_LEAF_ENTRIES, EXTENT_TREE_MAGIC,
+    EXTENT_TREE_VERSION, ExtentBacking, ExtentEntry, ExtentKey, ExtentTreeConfig, ExtentTreeNode,
+    ExtentTreeReader, ExtentTreeWriteStats, ExtentTreeWriter, ExtentUpdate, InternalChild,
+    OBJECT_NS_ADDRESS_SPACE, OBJECT_NS_FILE_CONTENT, OBJECT_NS_GPU_MEMORY, address_space_object_id,
+    file_content_object_id, gpu_memory_object_id,
+};
+pub use manifest::{
+    FileContentDesc, FsRootRef, GpuSnapshotMeta, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc,
+    SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest,
+    SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC, TABLE_IMAGE_INDEX_VERSION,
+    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
+};
+pub use passes::{ExposureTracker, PassMetrics, PassPolicy, PassScheduler, PassTrigger};
+pub use profile::{
+    BLOB_PROFILE_MAGIC, BLOB_PROFILE_VERSION, BlobProfile, BlobProfileRecorder, CoalescedBlobRead,
+    LogicalPageRange, ResolvedProfileRange,
+};
+pub use restore::{
+    BackingStatsSnapshot, CloneContext, CloneResetHook, DEFAULT_PRELOAD_MAX_GAP_BYTES,
+    DEFAULT_PRELOAD_MAX_READ_BYTES, HostResourceRebuilder, IdentityRewriteHook, PreloadReport,
+    RebuildContext, RestoreInput, RestoreMode, RestoreOptions, RestoreResult,
+    SnapshotExtentBacking, SnapshotTableTarget, TableTarget, WAN_PRELOAD_MAX_GAP_BYTES,
+    WarmPageCache, WarmPageSlice,
+};
+pub use schema::{MigrationRowView, MultiHopSchemaStep, SchemaRegistry, table_schema_digest};
