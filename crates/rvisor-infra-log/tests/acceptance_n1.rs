@@ -7,25 +7,25 @@
 
 #[test]
 #[ignore = "acceptance: G1 N1"]
-fn n1_create_assigns_monotonic_sandbox_id_and_deduplicates_retries() {
+fn n1_create_assigns_monotonic_job_id_and_deduplicates_retries() {
     // Required behaviour:
-    // Append SandboxCreateRequest records (CreateMode::Create) at a valid
+    // Append JobCreateRequest records (CreateMode::Create) at a valid
     // LeaderTerm. Verify each distinct RequestId receives a strictly increasing
-    // shard-local SandboxId { shard, sequence }. Re-submit the same RequestId
-    // before its deadline and assert the EXACT same SandboxId is returned
-    // without allocating a new sandbox; re-submit after its deadline and assert
+    // shard-local JobId { shard, sequence }. Re-submit the same RequestId
+    // before its deadline and assert the EXACT same JobId is returned
+    // without allocating a new job; re-submit after its deadline and assert
     // it is refused.
     unimplemented!("N1: implement create append, shard sequence assignment, and RequestId dedup");
 }
 
 #[test]
 #[ignore = "acceptance: G1 N1"]
-fn n1_resume_prevents_concurrent_duplicate_live_sandbox() {
+fn n1_resume_prevents_concurrent_duplicate_live_job() {
     // Required behaviour:
-    // Append a CreateMode::Resume record naming a SandboxId that is currently
+    // Append a CreateMode::Resume record naming a JobId that is currently
     // live in this shard -> assert it is rejected. Record a valid terminal
-    // ExitRecord for that SandboxId, then append CreateMode::Resume again ->
-    // assert it succeeds and preserves the same SandboxId.
+    // ExitRecord for that JobId, then append CreateMode::Resume again ->
+    // assert it succeeds and preserves the same JobId.
     unimplemented!("N1: enforce single-live-instance check for CreateMode::Resume");
 }
 
@@ -33,11 +33,11 @@ fn n1_resume_prevents_concurrent_duplicate_live_sandbox() {
 #[ignore = "acceptance: G1 N1"]
 fn n1_placement_lookup_and_stale_leader_term_fencing() {
     // Required behaviour:
-    // Commit a PlacementRecord for an assigned SandboxId and verify placement
-    // lookup by SandboxId returns the current (worker_id, attempt, epoch,
+    // Commit a PlacementRecord for an assigned JobId and verify placement
+    // lookup by JobId returns the current (worker_id, attempt, epoch,
     // network_id, egress_block). Advance the shard's LeaderTerm and assert any
     // subsequent append carrying the older LeaderTerm is rejected.
-    unimplemented!("N1: implement placement lookup by SandboxId and LeaderTerm fencing");
+    unimplemented!("N1: implement placement lookup by JobId and LeaderTerm fencing");
 }
 
 #[test]
@@ -45,12 +45,10 @@ fn n1_placement_lookup_and_stale_leader_term_fencing() {
 fn n1_exit_accepted_only_for_current_placement_and_recorded_once() {
     // Required behaviour:
     // (1) Commit an ExitRecord with wrong worker_id or stale PlacementEpoch ->
-    //     assert rejected (sandbox remains live).
+    //     assert rejected (job remains live).
     // (2) Commit an ExitRecord matching current (worker_id, attempt, epoch) ->
     //     assert accepted and persisted.
     // (3) Commit the same ExitRecord a second time (outbox retry) -> assert
     //     deduplicated cleanly so the exit is recorded exactly once.
-    unimplemented!(
-        "N1: validate ExitRecord against current placement and deduplicate by SandboxId"
-    );
+    unimplemented!("N1: validate ExitRecord against current placement and deduplicate by JobId");
 }

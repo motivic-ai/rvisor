@@ -1,6 +1,6 @@
 //! Join scoreboard reporting the three headline metrics and per-phase breakdown
 //! for bringing a fresh worker from shell access to first accepted job and first
-//! interactive sandbox.
+//! interactive job.
 
 use std::time::Duration;
 
@@ -150,7 +150,7 @@ impl JoinReport {
                     status: PhaseStatus::Pending("spawn push/admit not yet implemented (N3, N4)"),
                 },
                 JoinPhase {
-                    id: "first_sandbox_interactive",
+                    id: "first_job_interactive",
                     description: "Emit SpawnReadyEvent::Ready (warden control socket accepting exec)",
                     status: PhaseStatus::Pending(
                         "warden cold-boot ready path not yet implemented (R8, N4)",
@@ -257,7 +257,7 @@ mod tests {
                 "membership_commit",
                 "scheduler_push",
                 "first_spawn_accept",
-                "first_sandbox_interactive",
+                "first_job_interactive",
             ]
         );
         let table = report.format_table();
@@ -265,6 +265,6 @@ mod tests {
         assert!(table.contains("join_rpc_round_trip"));
         let json = report.format_json();
         assert!(json.contains("\"scoreboard\":\"join\""));
-        assert!(json.contains("\"first_sandbox_interactive\""));
+        assert!(json.contains("\"first_job_interactive\""));
     }
 }
