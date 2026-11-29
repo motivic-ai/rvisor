@@ -1520,7 +1520,13 @@ impl FileOps for ExtentFileStore {
             return Err(Errno::EBADF);
         }
         let fh = self.get(ctx.backend_id).ok_or(Errno::EIO)?;
-        let (written, _write_size) = fh.write_at(offset, src)?;
+        // Linux appends on `O_APPEND` regardless of the `pwrite` offset.
+        let (written, _write_size) = if ctx.flags.contains(OpenFlags::APPEND) {
+            let (_, n, sz) = fh.write_append(src)?;
+            (n, sz)
+        } else {
+            fh.write_at(offset, src)?
+        };
         if let Some(fs) = ctx.fs {
             let now = host().realtime_nanos();
             let _ = fs.update_inode_meta(ctx.inode, |m| {
