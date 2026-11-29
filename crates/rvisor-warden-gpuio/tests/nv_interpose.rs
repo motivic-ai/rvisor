@@ -246,6 +246,29 @@ fn stand_in_backing() {
         libc::EINVAL,
         "file-backed memory"
     );
+    // SAFETY: a fresh shared anonymous mapping, as libcuda gives OS-descriptor memory.
+    let shared = unsafe {
+        let flags = libc::MAP_SHARED | libc::MAP_ANONYMOUS;
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            flags,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(shared, libc::MAP_FAILED);
+    // SAFETY: `shared` is a writable page.
+    unsafe { *shared.cast::<u8>() = 42 };
+    assert_eq!(
+        back(shared as u64, PAGE as u64, 1),
+        0,
+        "shared anonymous memory"
+    );
+    assert!(mapping_of(shared as usize).contains("rvisor-nv-standin"));
+    // SAFETY: as above.
+    assert_eq!(unsafe { *shared.cast::<u8>() }, 42);
 }
 
 fn victim(root: &Path) {

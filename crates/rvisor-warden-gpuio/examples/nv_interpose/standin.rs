@@ -6,8 +6,9 @@
 //! first request for a range replaces it in place by a shared mapping of a memory file
 //! holding the same bytes, imported into the broker as a region. That costs what rvisor
 //! does not: a write by another thread between the copy and the remap is lost, and after
-//! `fork` the range is shared with the child instead of copied. Off the hot path: once per
-//! range.
+//! `fork` a private range is shared with the child instead of copied (a shared anonymous
+//! range, which libcuda uses, stays shared with this process only). Off the hot path: once
+//! per range.
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -71,7 +72,7 @@ pub fn backing(
     let file = memfd(addr, len)?;
     let broker_fd = broker.import_borrowed_fd(file.as_fd())?;
     let all = libc::PROT_READ | libc::PROT_WRITE;
-    // SAFETY: replaces whole pages of this process's own anonymous private memory, which
+    // SAFETY: replaces whole pages of this process's own anonymous memory, which
     // `anonymous_prots` checked, by a shared mapping of a file holding the same bytes.
     let remapped = unsafe {
         libc::mmap(
@@ -108,8 +109,8 @@ pub fn backing(
     })
 }
 
-/// Protection of each mapping covering `[addr, end)`; all must be anonymous, private and
-/// readable (writable when `write`), with no hole.
+/// Protection of each mapping covering `[addr, end)`; all must be anonymous (private, or
+/// shared memory of `/dev/zero`) and readable (writable when `write`), with no hole.
 fn anonymous_prots(
     addr: u64,
     end: u64,
@@ -142,10 +143,12 @@ fn anonymous_prots(
             return Err(fault);
         }
         let p = perms.as_bytes();
-        let anonymous = inode == "0" && (path.is_empty() || path.starts_with('['));
-        if !anonymous || p.get(3) != Some(&b'p') || p[0] != b'r' || (write && p[1] != b'w') {
+        let private =
+            inode == "0" && (path.is_empty() || path.starts_with('[')) && p.get(3) == Some(&b'p');
+        let shared = path == "/dev/zero" && p.get(3) == Some(&b's');
+        if !(private || shared) || p[0] != b'r' || (write && p[1] != b'w') {
             return Err(invalid(format!(
-                "range {addr:#x}+{:#x} is not anonymous private memory ({perms} {path})",
+                "range {addr:#x}+{:#x} is not anonymous memory ({perms} {path})",
                 end - addr
             )));
         }

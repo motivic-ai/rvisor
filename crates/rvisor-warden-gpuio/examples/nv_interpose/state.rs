@@ -472,6 +472,16 @@ impl State {
                 log(format_args!("errno {} errno={errno}", call()));
             }
             Err(e) => log(format_args!("refused {}: {e}", call())),
+            Ok(_) if node == Node::Uvm && request == u64::from(c::UVM_PAGEABLE_MEM_ACCESS) => {
+                let mut out = [0u8; 8];
+                let _ = SelfMemory(None).read_bytes(arg, &mut out);
+                let status = u32::from_le_bytes(out[4..].try_into().unwrap());
+                log(format_args!(
+                    "ok {} pageableMemAccess={} status={status:#x}",
+                    call(),
+                    out[0]
+                ));
+            }
             Ok(ret) if config().log_all => log(format_args!("ok {} ret={ret} ns={ns}", call())),
             Ok(_) => {}
         }
