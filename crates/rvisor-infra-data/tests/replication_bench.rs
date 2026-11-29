@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    CreateOrOpenReq, DataClient, DataRaftStateMachine, DataServer, DataServerHandle, DataService,
-    DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog, ObjectKind, RaftDataLog,
-    SystemClock,
+    CreateOrOpenReq, DataClient, DataError, DataRaftStateMachine, DataServer, DataServerHandle,
+    DataService, DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog, ObjectKind,
+    RaftDataLog, SystemClock,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
@@ -70,6 +70,7 @@ enum Op {
 /// A running 3-node group; `leader` is the client address that accepts writes.
 struct Group {
     leader: String,
+    addrs: Vec<String>,
     servers: Vec<DataServerHandle>,
     rafts: Vec<Arc<RaftNode<DataRaftStateMachine>>>,
     _dir: TempDirGuard,
@@ -128,6 +129,7 @@ fn start_hand_rolled() -> Group {
     let leader_addr = leader.bound_addr().to_string();
     servers.push(leader);
     Group {
+        addrs: vec![leader_addr.clone()],
         leader: leader_addr,
         servers,
         rafts: Vec::new(),
@@ -181,6 +183,7 @@ fn start_raft() -> Group {
     };
     Group {
         leader,
+        addrs: (1..=3u64).map(|id| addrs[&id].clone()).collect(),
         servers,
         rafts,
         _dir: dir,
@@ -191,43 +194,82 @@ struct Cell {
     ops_per_s: f64,
     p50_us: u64,
     p99_us: u64,
+    redirects: u64,
+}
+
+/// One client on its own object; follows `NotLeader` to the new leader if leadership moves.
+struct Writer {
+    addrs: Vec<String>,
+    target: String,
+    conn: DataClient,
+    redirects: u64,
+}
+
+impl Writer {
+    fn new(addrs: Vec<String>, leader: String) -> Self {
+        let conn = DataClient::connect_str(&leader).expect("connect leader");
+        Self {
+            addrs,
+            target: leader,
+            conn,
+            redirects: 0,
+        }
+    }
+
+    fn call<T>(&mut self, mut f: impl FnMut(&mut DataClient) -> Result<T, DataError>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match f(&mut self.conn) {
+                Ok(v) => return v,
+                Err(DataError::NotLeader { leader_addr, .. }) if Instant::now() < deadline => {
+                    self.redirects += 1;
+                    if leader_addr.is_empty() {
+                        let i = self
+                            .addrs
+                            .iter()
+                            .position(|a| *a == self.target)
+                            .unwrap_or(0);
+                        self.target = self.addrs[(i + 1) % self.addrs.len()].clone();
+                        thread::sleep(Duration::from_millis(5));
+                    } else {
+                        self.target = leader_addr;
+                    }
+                    self.conn = DataClient::connect_str(&self.target).expect("connect node");
+                }
+                Err(err) => panic!("bench op failed: {err}"),
+            }
+        }
+    }
 }
 
 /// `clients` threads, each on its own object, issue one durable op at a time.
-fn run_cell(leader: &str, op: Op, clients: usize) -> Cell {
+fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
     let start = Arc::new(Barrier::new(clients + 1));
     let workers: Vec<_> = (0..clients)
         .map(|t| {
-            let leader = leader.to_owned();
+            let mut w = Writer::new(group.addrs.clone(), group.leader.clone());
             let start = Arc::clone(&start);
             thread::spawn(move || {
-                let mut c = DataClient::connect_str(&leader).expect("connect leader");
                 let kind = match op {
                     Op::CounterAdd => ObjectKind::Counter,
                     Op::RingAppend => ObjectKind::Ring,
                 };
-                let obj = c
-                    .create_or_open(&CreateOrOpenReq::named(
-                        kind,
-                        "bench",
-                        format!("{op:?}-{t}"),
-                    ))
-                    .expect("create object")
-                    .object_id;
-                let mut one = || match op {
+                let req = CreateOrOpenReq::named(kind, "bench", format!("{op:?}-{t}"));
+                let obj = w.call(|c| c.create_or_open(&req)).object_id;
+                let one = |w: &mut Writer| match op {
                     Op::CounterAdd => {
-                        c.counter_add(obj, 1, true).expect("counter add");
+                        w.call(|c| c.counter_add(obj, 1, true));
                     }
                     Op::RingAppend => {
-                        c.ring_append_batch(obj, &[PAYLOAD], true)
-                            .expect("ring append");
+                        w.call(|c| c.ring_append_batch(obj, &[PAYLOAD], true));
                     }
                 };
                 start.wait();
                 let warm_until = Instant::now() + WARMUP;
                 while Instant::now() < warm_until {
-                    one();
+                    one(&mut w);
                 }
+                w.redirects = 0;
                 let mut lat = Vec::with_capacity(16_384);
                 let began = Instant::now();
                 let end = began + RUN_FOR;
@@ -236,19 +278,21 @@ fn run_cell(leader: &str, op: Op, clients: usize) -> Cell {
                     if t0 >= end {
                         break;
                     }
-                    one();
+                    one(&mut w);
                     lat.push(t0.elapsed().as_micros() as u64);
                 }
-                (lat, began.elapsed())
+                (lat, began.elapsed(), w.redirects)
             })
         })
         .collect();
     start.wait();
     let mut lat = Vec::new();
     let mut ops_per_s = 0.0;
+    let mut redirects = 0;
     for w in workers {
-        let (l, elapsed) = w.join().expect("bench worker");
+        let (l, elapsed, r) = w.join().expect("bench worker");
         ops_per_s += l.len() as f64 / elapsed.as_secs_f64();
+        redirects += r;
         lat.extend(l);
     }
     lat.sort_unstable();
@@ -257,6 +301,7 @@ fn run_cell(leader: &str, op: Op, clients: usize) -> Cell {
         ops_per_s,
         p50_us: pct(0.50),
         p99_us: pct(0.99),
+        redirects,
     }
 }
 
@@ -276,10 +321,10 @@ fn bench_durable_3node_replication_paths() {
                         ReplPath::HandRolled => start_hand_rolled(),
                         ReplPath::Raft => start_raft(),
                     };
-                    let cell = run_cell(&group.leader, op, clients);
+                    let cell = run_cell(&group, op, clients);
                     println!(
-                        "trial={trial} path={path:?} op={op:?} clients={clients} ops/s={:.0} p50_us={} p99_us={}",
-                        cell.ops_per_s, cell.p50_us, cell.p99_us
+                        "trial={trial} path={path:?} op={op:?} clients={clients} ops/s={:.0} p50_us={} p99_us={} redirects={}",
+                        cell.ops_per_s, cell.p50_us, cell.p99_us, cell.redirects
                     );
                     results.entry((path, op, clients)).or_default().push(cell);
                 }
