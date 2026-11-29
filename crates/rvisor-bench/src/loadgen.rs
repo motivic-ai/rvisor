@@ -46,11 +46,11 @@ impl LoadgenTier {
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "on-demand" => Ok(Self::OnDemand),
             "spot" => Ok(Self::Spot),
-            other => Err(format!(
-                "invalid --tier `{other}`: expected `on-demand` or `spot`"
+            _ => Err(format!(
+                "invalid --tier `{s}`: expected `on-demand` or `spot`"
             )),
         }
     }

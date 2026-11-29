@@ -39,6 +39,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
   - `tests/broker_acceptance.rs` — multi-process acceptance suite (`#![cfg(target_os = "linux")]`).
   - `examples/ipc_bench` — cross-process IPC transport benchmark (`examples/ipc_bench/linux.rs`;
     non-Linux stub exits `1`).
+  - `examples/dxg_bench` — live `/dev/dxg` direct vs. broker benchmark (`examples/dxg_bench/linux.rs`;
+    non-Linux stub exits `1`).
 
 ## Commands
 

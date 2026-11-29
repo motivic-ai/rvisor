@@ -37,6 +37,7 @@ pub mod wire_code {
     pub const WIRE: u16 = 24;
     pub const BLOB: u16 = 25;
     pub const IO: u16 = 26;
+    pub const NOT_LEADER: u16 = 27;
 }
 
 /// Errors produced by `rvisor-warden-volume` transport, session, caching, locking, and mount
@@ -119,6 +120,8 @@ pub enum VolumeClientError {
     Wire(WireError),
     /// Shared-memory ring transport error.
     Ring(String),
+    /// Remote volume replica is not currently the consensus leader.
+    NotLeader(String),
     /// Structured remote error returned by the volume metadata service.
     Remote { code: u16, message: String },
 }
@@ -128,6 +131,11 @@ impl VolumeClientError {
     /// recovered by opening a new session and retrying the RPC with the same sequence number.
     pub const fn is_transient_disconnect(&self) -> bool {
         matches!(self, Self::Disconnected(_) | Self::StaleSession(_))
+    }
+
+    /// Returns `true` if the remote volume replica reported it is not the consensus leader.
+    pub const fn is_not_leader(&self) -> bool {
+        matches!(self, Self::NotLeader(_))
     }
 
     /// Returns `true` if the error indicates a stale or revoked lease epoch.
@@ -198,6 +206,7 @@ impl VolumeClientError {
             wire_code::INVALID_ARGUMENT => Self::InvalidArgument(err.message),
             wire_code::EXTERNAL_PIN_MISMATCH => Self::ExternalPinMismatch(err.message),
             wire_code::BLOB => Self::BlobIo(err.message),
+            wire_code::NOT_LEADER => Self::NotLeader(err.message),
             code => Self::Remote {
                 code,
                 message: err.message,
@@ -233,6 +242,7 @@ impl VolumeClientError {
             Self::BlobIo(_) => wire_code::BLOB,
             Self::Wire(_) | Self::UnexpectedResponse(_) => wire_code::WIRE,
             Self::Disconnected(_) | Self::Timeout | Self::Ring(_) => wire_code::IO,
+            Self::NotLeader(_) => wire_code::NOT_LEADER,
             Self::Remote { code, .. } => *code,
         };
         WireVolumeError {
@@ -330,6 +340,7 @@ impl fmt::Display for VolumeClientError {
             }
             Self::Wire(err) => write!(f, "volume wire error: {err}"),
             Self::Ring(msg) => write!(f, "volume ring error: {msg}"),
+            Self::NotLeader(msg) => write!(f, "volume replica is not leader: {msg}"),
             Self::Remote { code, message } => write!(f, "remote volume error ({code}): {message}"),
         }
     }
