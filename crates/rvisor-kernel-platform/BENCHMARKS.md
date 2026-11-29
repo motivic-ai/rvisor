@@ -2399,6 +2399,249 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero
 
 ---
 
+# x86-64 `SeccompTrapPlatform` syscall-site patching (`usertrap`): off vs on
+
+Production K3 patching (`docs/designs/k3-patching-and-k4-mpk.md` section 3): hot `mov $nr, %eax; syscall` sites jump to stub code that hands the syscall to the warden over shared memory without `SIGSYS` + `rt_sigreturn`. Patching off is `SeccompTrapConfig::patch_threshold = 0` (`RVISOR_SYSTRAP_PATCH=0` for the warden); on is the default threshold of 16 traps.
+
+## Environment
+
+- **Host hardware:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, two CCDs), 80 GiB RAM
+- **Host environment:** Ubuntu 24.04 under WSL2 (Hyper-V guest VM), `Linux 6.18.58.1-microsoft-standard-WSL2`, `FSGSBASE` on
+- **Load:** shared with other agents' builds and tests; 1-minute load average 25–55 during these runs (recorded per run below), root filesystem 92% full. This is a noisy host.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` / `release` profile
+- **Commit:** `00810a1` (branch `platform-x86-usertrap`, on top of PR #323 and `origin/main` `f4d0762`)
+- **Comparator:** `runsc version release-20261123.2` (`--platform=systrap`), in the same `cargo xtask bench runtime` invocations
+
+## Reproducible commands
+
+```sh
+# Five runs; each runs the whole suite with patching off, then on, in one process.
+for i in 1 2 3 4 5; do cargo bench -p rvisor-kernel-platform --bench systrap_mt; done
+
+# Five interleaved pairs (off, on, off, on, ...) of the three-column scoreboard.
+cargo build --release --bin rvisor-warden
+RVISOR_SYSTRAP_PATCH=0 cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
+cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024
+```
+
+## Platform (`systrap_mt`), five runs: median (min–max)
+
+Load average at the start of runs 1–5: 25.1, 25.6, 36.3, 55.1, 50.9. Latency in µs, throughput in M syscalls/s.
+
+| Row | Patching off | Patching on |
+|---|---|---|
+| single-vCPU `getpid` p50 | 2.01 (1.85–2.05) | **0.58** (0.34–1.07) |
+| single-vCPU `getpid` p99 | 4.01 (3.13–161.61) | 2.48 (1.17–129.68) |
+| 1 vCPU, one space | 0.37 (0.12–0.51) | 1.09 (0.22–2.19) |
+| 2 vCPUs, one space | 0.31 (0.18–0.93) | 1.24 (0.03–4.46) |
+| 4 vCPUs, one space | 0.32 (0.05–0.73) | **2.33** (0.85–3.51) |
+| 8 vCPUs, one space | 0.59 (0.29–0.67) | 2.52 (0.63–4.98) |
+| 8 vCPUs, one space each | 0.43 (0.07–3.27) | 3.99 (0.32–6.00) |
+| 4 KiB `map` p50, idle space | 2.01 (1.86–2.54) | 2.25 (1.80–2.44) |
+| 4 KiB `protect` p50, idle space | 1.09 (0.87–1.33) | 1.06 (0.92–1.36) |
+| 4 KiB `unmap` p50, idle space | 1.64 (1.42–2.02) | 1.81 (1.39–2.00) |
+| 4 KiB `map` p50, another vCPU spinning | 2.14 (1.87–116.56) | 2.25 (1.80–3.13) |
+
+Per-run single-vCPU p50 (off / on): 1.96 / 0.79, 2.05 / 1.07, 2.01 / 0.34, 2.01 / 0.58, 1.85 / 0.38. With patching on, the `usertrap counters` line of the first space shows 24–32 `SIGSYS` exits against 1.9–11.0 M patched exits per run: 16 traps of the `getpid` site before it is patched, plus the spinner site, which traps only a few times per run (it was patched in run 5 only). With patching off every exit is a `SIGSYS` (0.7–2.1 M per run).
+
+A pinned spot check before these runs at the same code (`taskset -c 0-7` and `taskset -c 0,8`, one run each, load ~27): single-vCPU p50 off 1.55 / 1.53 µs, on 0.29 / 0.31 µs.
+
+```text
+== taskset -c 0-7 target/release/build/rvisor-kernel-platform/1c5ce6b6c6458a0f/out/systrap_mt-1c5ce6b6c6458a0f   (load 36.77 at start, then ~27)
+single-vCPU getpid trap                      | p50=    1.55 us | p99=    7.61 us | mean=    1.98 us | n=10000   # off
+1-vCPU getpid throughput (one space)         | aggregate=   0.501 Mtraps/s | per-vCPU=   0.501 Mtraps/s | traps=250606
+single-vCPU getpid trap                      | p50=    0.29 us | p99=    0.40 us | mean=    0.33 us | n=10000   # on
+1-vCPU getpid throughput (one space)         | aggregate=   2.027 Mtraps/s | per-vCPU=   2.027 Mtraps/s | traps=1013324
+== taskset -c 0,8
+single-vCPU getpid trap                      | p50=    1.53 us | p99=    8.16 us | mean=    1.69 us | n=10000   # off
+1-vCPU getpid throughput (one space)         | aggregate=   0.515 Mtraps/s | per-vCPU=   0.515 Mtraps/s | traps=257561
+single-vCPU getpid trap                      | p50=    0.31 us | p99=    0.44 us | mean=    0.33 us | n=10000   # on
+1-vCPU getpid throughput (one space)         | aggregate=   2.060 Mtraps/s | per-vCPU=   2.060 Mtraps/s | traps=1029830
+```
+
+(Only these rows were kept from the pinned runs; the full output was not saved.)
+
+### Raw output, all five runs
+
+```text
+run 1 13:20:24 load: 25.13 27.01 23.60 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    1.96 us | p99=    3.13 us | mean=    2.09 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    1.92 us p99=    5.92 | protect p50=    1.09 us p99=    1.61 | unmap p50=    1.55 us p99=    3.68 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.87 us p99=    5.20 | protect p50=    1.07 us p99=    1.28 | unmap p50=    1.52 us p99=    1.77 | n=200
+                                             | spinner traps during window = 13
+1-vCPU getpid throughput (one space)         | aggregate=   0.507 Mtraps/s | per-vCPU=   0.507 Mtraps/s | traps=253568
+2-vCPU getpid throughput (one space)         | aggregate=   0.925 Mtraps/s | per-vCPU=   0.462 Mtraps/s | traps=462447
+4-vCPU getpid throughput (one space)         | aggregate=   0.732 Mtraps/s | per-vCPU=   0.183 Mtraps/s | traps=366185
+8-vCPU getpid throughput (one space)         | aggregate=   0.671 Mtraps/s | per-vCPU=   0.084 Mtraps/s | traps=335379
+1-vCPU getpid throughput (one space each)    | aggregate=   0.494 Mtraps/s | per-vCPU=   0.494 Mtraps/s | traps=247088
+2-vCPU getpid throughput (one space each)    | aggregate=   0.932 Mtraps/s | per-vCPU=   0.466 Mtraps/s | traps=465969
+4-vCPU getpid throughput (one space each)    | aggregate=   1.605 Mtraps/s | per-vCPU=   0.401 Mtraps/s | traps=802610
+8-vCPU getpid throughput (one space each)    | aggregate=   0.428 Mtraps/s | per-vCPU=   0.054 Mtraps/s | traps=214030
+usertrap counters (first space)              | patched sites=0 sigsys exits=2141517 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.79 us | p99=    1.44 us | mean=    0.85 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.44 us p99=   22.56 | protect p50=    1.36 us p99=    3.15 | unmap p50=    2.00 us p99=    4.28 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.85 us p99=    7.79 | protect p50=    0.96 us p99=    4.14 | unmap p50=    1.46 us p99=    4.96 | n=200
+                                             | spinner traps during window = 12
+1-vCPU getpid throughput (one space)         | aggregate=   1.751 Mtraps/s | per-vCPU=   1.751 Mtraps/s | traps=875325
+2-vCPU getpid throughput (one space)         | aggregate=   2.996 Mtraps/s | per-vCPU=   1.498 Mtraps/s | traps=1497906
+4-vCPU getpid throughput (one space)         | aggregate=   3.366 Mtraps/s | per-vCPU=   0.841 Mtraps/s | traps=1682863
+8-vCPU getpid throughput (one space)         | aggregate=   2.521 Mtraps/s | per-vCPU=   0.315 Mtraps/s | traps=1260656
+1-vCPU getpid throughput (one space each)    | aggregate=   1.738 Mtraps/s | per-vCPU=   1.738 Mtraps/s | traps=869227
+2-vCPU getpid throughput (one space each)    | aggregate=   1.686 Mtraps/s | per-vCPU=   0.843 Mtraps/s | traps=843025
+4-vCPU getpid throughput (one space each)    | aggregate=   1.831 Mtraps/s | per-vCPU=   0.458 Mtraps/s | traps=915633
+8-vCPU getpid throughput (one space each)    | aggregate=   3.990 Mtraps/s | per-vCPU=   0.499 Mtraps/s | traps=1995059
+usertrap counters (first space)              | patched sites=1 sigsys exits=28 patched exits=6888597
+```
+
+```text
+run 2 13:20:32 load: 25.60 27.07 23.64 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    2.05 us | p99=    4.01 us | mean=    2.16 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    1.86 us p99=    6.83 | protect p50=    0.87 us p99=    3.82 | unmap p50=    1.42 us p99=    4.72 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.52 us p99=   35.43 | protect p50=    1.28 us p99=    3.56 | unmap p50=    2.04 us p99=    5.30 | n=200
+                                             | spinner traps during window = 12
+1-vCPU getpid throughput (one space)         | aggregate=   0.373 Mtraps/s | per-vCPU=   0.373 Mtraps/s | traps=186394
+2-vCPU getpid throughput (one space)         | aggregate=   0.557 Mtraps/s | per-vCPU=   0.279 Mtraps/s | traps=278605
+4-vCPU getpid throughput (one space)         | aggregate=   0.675 Mtraps/s | per-vCPU=   0.169 Mtraps/s | traps=337446
+8-vCPU getpid throughput (one space)         | aggregate=   0.590 Mtraps/s | per-vCPU=   0.074 Mtraps/s | traps=294915
+1-vCPU getpid throughput (one space each)    | aggregate=   0.474 Mtraps/s | per-vCPU=   0.474 Mtraps/s | traps=236951
+2-vCPU getpid throughput (one space each)    | aggregate=   0.244 Mtraps/s | per-vCPU=   0.122 Mtraps/s | traps=122038
+4-vCPU getpid throughput (one space each)    | aggregate=   0.228 Mtraps/s | per-vCPU=   0.057 Mtraps/s | traps=115020
+8-vCPU getpid throughput (one space each)    | aggregate=   0.074 Mtraps/s | per-vCPU=   0.009 Mtraps/s | traps=37078
+usertrap counters (first space)              | patched sites=0 sigsys exits=1420959 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    1.07 us | p99=  129.68 us | mean=   44.65 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.19 us p99=    8.20 | protect p50=    1.09 us p99=    3.27 | unmap p50=    1.74 us p99=    4.41 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.25 us p99=   13.99 | protect p50=    1.23 us p99=    3.80 | unmap p50=    1.76 us p99=    5.37 | n=200
+                                             | spinner traps during window = 8
+1-vCPU getpid throughput (one space)         | aggregate=   0.223 Mtraps/s | per-vCPU=   0.223 Mtraps/s | traps=111471
+2-vCPU getpid throughput (one space)         | aggregate=   0.616 Mtraps/s | per-vCPU=   0.308 Mtraps/s | traps=308176
+4-vCPU getpid throughput (one space)         | aggregate=   1.006 Mtraps/s | per-vCPU=   0.251 Mtraps/s | traps=502916
+8-vCPU getpid throughput (one space)         | aggregate=   0.892 Mtraps/s | per-vCPU=   0.112 Mtraps/s | traps=448398
+1-vCPU getpid throughput (one space each)    | aggregate=   1.138 Mtraps/s | per-vCPU=   1.138 Mtraps/s | traps=569344
+2-vCPU getpid throughput (one space each)    | aggregate=   0.397 Mtraps/s | per-vCPU=   0.199 Mtraps/s | traps=198623
+4-vCPU getpid throughput (one space each)    | aggregate=   0.301 Mtraps/s | per-vCPU=   0.075 Mtraps/s | traps=150837
+8-vCPU getpid throughput (one space each)    | aggregate=   0.319 Mtraps/s | per-vCPU=   0.040 Mtraps/s | traps=159998
+usertrap counters (first space)              | patched sites=1 sigsys exits=24 patched exits=2045074
+```
+
+```text
+run 3 13:20:41 load: 36.30 29.30 24.40 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    2.01 us | p99=  161.61 us | mean=   49.30 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.54 us p99=   13.01 | protect p50=    1.33 us p99=    3.15 | unmap p50=    2.02 us p99=    5.78 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=  116.56 us p99= 3902.65 | protect p50=  113.86 us p99= 1060.42 | unmap p50=  115.46 us p99= 4049.20 | n=200
+                                             | spinner traps during window = 190
+1-vCPU getpid throughput (one space)         | aggregate=   0.119 Mtraps/s | per-vCPU=   0.119 Mtraps/s | traps=59458
+2-vCPU getpid throughput (one space)         | aggregate=   0.182 Mtraps/s | per-vCPU=   0.091 Mtraps/s | traps=91048
+4-vCPU getpid throughput (one space)         | aggregate=   0.052 Mtraps/s | per-vCPU=   0.013 Mtraps/s | traps=26025
+8-vCPU getpid throughput (one space)         | aggregate=   0.299 Mtraps/s | per-vCPU=   0.037 Mtraps/s | traps=149411
+1-vCPU getpid throughput (one space each)    | aggregate=   0.245 Mtraps/s | per-vCPU=   0.245 Mtraps/s | traps=122520
+2-vCPU getpid throughput (one space each)    | aggregate=   0.385 Mtraps/s | per-vCPU=   0.192 Mtraps/s | traps=192552
+4-vCPU getpid throughput (one space each)    | aggregate=   0.673 Mtraps/s | per-vCPU=   0.168 Mtraps/s | traps=336468
+8-vCPU getpid throughput (one space each)    | aggregate=   0.487 Mtraps/s | per-vCPU=   0.061 Mtraps/s | traps=244720
+usertrap counters (first space)              | patched sites=0 sigsys exits=699450 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.34 us | p99=    2.48 us | mean=    0.86 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.25 us p99=   12.02 | protect p50=    1.06 us p99=    2.50 | unmap p50=    1.81 us p99=    5.23 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.27 us p99=   21.65 | protect p50=    1.08 us p99=   15.33 | unmap p50=    1.82 us p99=    4.65 | n=200
+                                             | spinner traps during window = 11
+1-vCPU getpid throughput (one space)         | aggregate=   0.946 Mtraps/s | per-vCPU=   0.946 Mtraps/s | traps=472855
+2-vCPU getpid throughput (one space)         | aggregate=   0.032 Mtraps/s | per-vCPU=   0.016 Mtraps/s | traps=15970
+4-vCPU getpid throughput (one space)         | aggregate=   0.849 Mtraps/s | per-vCPU=   0.212 Mtraps/s | traps=424643
+8-vCPU getpid throughput (one space)         | aggregate=   0.629 Mtraps/s | per-vCPU=   0.079 Mtraps/s | traps=314789
+1-vCPU getpid throughput (one space each)    | aggregate=   0.212 Mtraps/s | per-vCPU=   0.212 Mtraps/s | traps=105873
+2-vCPU getpid throughput (one space each)    | aggregate=   0.574 Mtraps/s | per-vCPU=   0.287 Mtraps/s | traps=286992
+4-vCPU getpid throughput (one space each)    | aggregate=   1.145 Mtraps/s | per-vCPU=   0.286 Mtraps/s | traps=572861
+8-vCPU getpid throughput (one space each)    | aggregate=   1.530 Mtraps/s | per-vCPU=   0.191 Mtraps/s | traps=772366
+usertrap counters (first space)              | patched sites=1 sigsys exits=27 patched exits=1937050
+```
+
+```text
+run 4 13:20:51 load: 55.12 33.60 25.86 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    2.01 us | p99=  118.04 us | mean=    7.92 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.11 us p99=   23.18 | protect p50=    0.97 us p99=    3.36 | unmap p50=    1.69 us p99=    4.30 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    2.14 us p99=  126.48 | protect p50=    0.93 us p99=  131.16 | unmap p50=    1.72 us p99=  148.08 | n=200
+                                             | spinner traps during window = 26
+1-vCPU getpid throughput (one space)         | aggregate=   0.156 Mtraps/s | per-vCPU=   0.156 Mtraps/s | traps=78044
+2-vCPU getpid throughput (one space)         | aggregate=   0.186 Mtraps/s | per-vCPU=   0.093 Mtraps/s | traps=92825
+4-vCPU getpid throughput (one space)         | aggregate=   0.318 Mtraps/s | per-vCPU=   0.079 Mtraps/s | traps=158858
+8-vCPU getpid throughput (one space)         | aggregate=   0.618 Mtraps/s | per-vCPU=   0.077 Mtraps/s | traps=309181
+1-vCPU getpid throughput (one space each)    | aggregate=   0.567 Mtraps/s | per-vCPU=   0.567 Mtraps/s | traps=283404
+2-vCPU getpid throughput (one space each)    | aggregate=   1.014 Mtraps/s | per-vCPU=   0.507 Mtraps/s | traps=507049
+4-vCPU getpid throughput (one space each)    | aggregate=   1.873 Mtraps/s | per-vCPU=   0.468 Mtraps/s | traps=936573
+8-vCPU getpid throughput (one space each)    | aggregate=   3.272 Mtraps/s | per-vCPU=   0.409 Mtraps/s | traps=1635823
+usertrap counters (first space)              | patched sites=0 sigsys exits=1610330 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.58 us | p99=    1.17 us | mean=    0.62 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    1.80 us p99=    8.71 | protect p50=    0.92 us p99=    1.73 | unmap p50=    1.39 us p99=    9.28 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.80 us p99=    8.68 | protect p50=    0.92 us p99=    3.45 | unmap p50=    1.39 us p99=    8.31 | n=200
+                                             | spinner traps during window = 13
+1-vCPU getpid throughput (one space)         | aggregate=   2.190 Mtraps/s | per-vCPU=   2.190 Mtraps/s | traps=1094888
+2-vCPU getpid throughput (one space)         | aggregate=   4.456 Mtraps/s | per-vCPU=   2.228 Mtraps/s | traps=2227885
+4-vCPU getpid throughput (one space)         | aggregate=   3.510 Mtraps/s | per-vCPU=   0.878 Mtraps/s | traps=1755014
+8-vCPU getpid throughput (one space)         | aggregate=   4.977 Mtraps/s | per-vCPU=   0.622 Mtraps/s | traps=2489018
+1-vCPU getpid throughput (one space each)    | aggregate=   2.481 Mtraps/s | per-vCPU=   2.481 Mtraps/s | traps=1240394
+2-vCPU getpid throughput (one space each)    | aggregate=   3.440 Mtraps/s | per-vCPU=   1.720 Mtraps/s | traps=1720065
+4-vCPU getpid throughput (one space each)    | aggregate=   5.887 Mtraps/s | per-vCPU=   1.472 Mtraps/s | traps=2943391
+8-vCPU getpid throughput (one space each)    | aggregate=   5.998 Mtraps/s | per-vCPU=   0.750 Mtraps/s | traps=2998981
+usertrap counters (first space)              | patched sites=1 sigsys exits=29 patched exits=11020535
+```
+
+```text
+run 5 13:21:00 load: 50.88 33.39 25.87 df: 92%
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching off ===
+single-vCPU getpid trap                      | p50=    1.85 us | p99=    3.96 us | mean=    2.03 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.01 us p99=    5.84 | protect p50=    1.09 us p99=    2.17 | unmap p50=    1.64 us p99=    3.53 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    1.93 us p99=    7.10 | protect p50=    1.08 us p99=    2.63 | unmap p50=    1.52 us p99=    2.13 | n=200
+                                             | spinner traps during window = 14
+1-vCPU getpid throughput (one space)         | aggregate=   0.500 Mtraps/s | per-vCPU=   0.500 Mtraps/s | traps=249815
+2-vCPU getpid throughput (one space)         | aggregate=   0.308 Mtraps/s | per-vCPU=   0.154 Mtraps/s | traps=154154
+4-vCPU getpid throughput (one space)         | aggregate=   0.296 Mtraps/s | per-vCPU=   0.074 Mtraps/s | traps=147911
+8-vCPU getpid throughput (one space)         | aggregate=   0.293 Mtraps/s | per-vCPU=   0.037 Mtraps/s | traps=146540
+1-vCPU getpid throughput (one space each)    | aggregate=   0.273 Mtraps/s | per-vCPU=   0.273 Mtraps/s | traps=136417
+2-vCPU getpid throughput (one space each)    | aggregate=   0.851 Mtraps/s | per-vCPU=   0.426 Mtraps/s | traps=425653
+4-vCPU getpid throughput (one space each)    | aggregate=   0.884 Mtraps/s | per-vCPU=   0.221 Mtraps/s | traps=442283
+8-vCPU getpid throughput (one space each)    | aggregate=   0.169 Mtraps/s | per-vCPU=   0.021 Mtraps/s | traps=84794
+usertrap counters (first space)              | patched sites=0 sigsys exits=1221761 patched exits=0
+=== SeccompTrapPlatform (spin_ns=50us) multi-vCPU benchmark, patching on ===
+single-vCPU getpid trap                      | p50=    0.38 us | p99=   43.72 us | mean=    2.01 us | n=10000
+4 KiB mm ops, no vCPU running                | map p50=    2.27 us p99=   11.18 | protect p50=    1.03 us p99=    3.81 | unmap p50=    1.81 us p99=    6.10 | n=500
+4 KiB mm ops, another vCPU spinning          | map p50=    3.13 us p99=  623.67 | protect p50=    1.51 us p99=  655.88 | unmap p50=    2.50 us p99=  604.77 | n=200
+                                             | spinner traps during window = 24
+1-vCPU getpid throughput (one space)         | aggregate=   1.088 Mtraps/s | per-vCPU=   1.088 Mtraps/s | traps=543989
+2-vCPU getpid throughput (one space)         | aggregate=   1.244 Mtraps/s | per-vCPU=   0.622 Mtraps/s | traps=622678
+4-vCPU getpid throughput (one space)         | aggregate=   2.325 Mtraps/s | per-vCPU=   0.581 Mtraps/s | traps=1162724
+8-vCPU getpid throughput (one space)         | aggregate=   4.730 Mtraps/s | per-vCPU=   0.591 Mtraps/s | traps=2365633
+1-vCPU getpid throughput (one space each)    | aggregate=   1.807 Mtraps/s | per-vCPU=   1.807 Mtraps/s | traps=903499
+2-vCPU getpid throughput (one space each)    | aggregate=   3.251 Mtraps/s | per-vCPU=   1.625 Mtraps/s | traps=1625280
+4-vCPU getpid throughput (one space each)    | aggregate=   4.624 Mtraps/s | per-vCPU=   1.156 Mtraps/s | traps=2311772
+8-vCPU getpid throughput (one space each)    | aggregate=   5.598 Mtraps/s | per-vCPU=   0.700 Mtraps/s | traps=2798891
+usertrap counters (first space)              | patched sites=2 sigsys exits=32 patched exits=7378173
+```
+
+## Warden (`cargo xtask bench runtime`)
+
+Full record (command, machine, raw output) in `crates/rvisor-bench/BENCHMARKS.md`, section "Runtime scoreboard with the libc-shaped `getpid` row" (commit `6edcb41`, five interleaved off/on pairs, load 19–20). `getpid` ns/call, median (min–max):
+
+| Row | native | runsc | rvisor off | rvisor on |
+|---|---|---|---|---|
+| `getpid` (`mov %rsi,%rax; syscall` at this commit, not patchable) | 87.3 (84.1–93.6) | 2,574.9 (2,478.6–2,729.8) | 1,796.9 (1,616.6–1,945.6) | 1,925.8 (1,839.0–1,998.5) |
+| `getpid`, libc-shaped `mov $39, %eax; syscall` | 86.8 (84.5–89.9) | 534.4 (456.6–693.3) | 1,724.2 (1,692.2–1,790.0) | **350.3 (319.2–576.7)** |
+
+`runsc --platform=systrap` patches the libc-shaped site too (534 ns against 2,575 ns on the unpatchable row), so that row is like-for-like: patched against patched.
+
+## Decisions driven by these measurements
+
+1. **Adopt syscall-site patching, on by default on `FSGSBASE` hosts**, with two known correctness limits until kernel-mm changes (issue #360; design doc section 3, "Limitation"): (1) a kernel `write(2)` or `ftruncate` into a mapped page-cache frame is not seen through a patched page; (2) a private page that is writable and executable in its VMA but write-protected by kernel-mm (fork, live snapshot) and unshared again, with a hot libc-shaped site, does not show the guest what kernel-mm `copy_out`/`zero_user` then write into that same page (syscall out-buffers, signal frames). The guest's own writes are fine (they fault and drop the patch). `RVISOR_SYSTRAP_PATCH=0` avoids both. Platform single-vCPU `getpid` p50 drops from 2.01 µs (1.85–2.05) to 0.58 µs (0.34–1.07); the ranges do not overlap in any run. Throughput of several vCPUs in one space, which flattened near 0.6 M/s with one `SIGSYS` + `rt_sigreturn` per syscall (process-wide `sighand->siglock`), rises to a median of 2.5 M/s at 8 vCPUs. The worst on-run (0.63) still overlaps the best off-run (0.67) at 8 vCPUs, so the size of the multi-vCPU gain is not settled on this host.
+2. **`map` / `protect` / `unmap` cost is unchanged within spread** (the patched-page index adds a mutex and a range lookup to writable `map`s once a space has patched pages).
+3. **Warden `getpid` through a patchable site: 1,724 → 350 ns (median), against 534 ns for patched `runsc`** in the same runs. The off/on ranges are far apart. rvisor's worst on-run (577 ns) overlaps `runsc`'s range (457–693 ns), so "faster than patched `runsc`" holds for the medians and four of five runs, not every run.
+4. **The fast path is still about 0.3 µs pinned, not the prototype's tens of ns.** Each syscall moves the full register block (four cache lines) plus the state line between cores, both ways, and runs the warden's `run` bookkeeping. Not profiled on this host.
+5. **Unpatchable sites may pay a little for hit counting** (rvisor `mov %rsi,%rax; syscall` row: 1,797 ns off, 1,926 ns on; the ranges overlap). Each `SIGSYS` exit takes the space's usertrap mutex and a hash lookup, even after a site is marked unpatchable. Not settled; a per-thread cache of unpatchable sites would remove it if a quieter run confirms the gap.
+
 # Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` (`device_map`)
 
 Recorded for the gpu swath's device-mmap piece. It answers two questions for a guest `mmap` of a GPU device file: what a device mapping costs next to an extent mapping of the same size, and whether the device descriptor should be passed to the stub with every map request or installed in the stub once. This replaces the record made at `67a4ebe`: the bench changed after review (the two alternatives now swap order every iteration, and `register_device` is measured on `/dev/zero` because it now refuses anything that is not a character device), so every number below is from new runs.
@@ -2560,3 +2803,337 @@ These numbers are the `PtracePlatform` half of the open decision "how a host dev
    - **A real driver.** A `memfd` stands in for the device, so the cost of the NVIDIA driver's own `mmap` handler is not in any row. That a real descriptor can be mapped from a second process at all is answered elsewhere, on a KVM virtual machine with driver 580.95.05 (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation probe: first run").
    - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache, and it is the platform leads' to settle.
 5. **Reopen if** a real CUDA workload shows device `mmap` calls frequent enough for one or two microseconds each to matter, or if the platform leads prefer the held descriptor for `systrap`.
+
+---
+
+# Second nested host: Intel Xeon 6975P-C virtual machine, Linux 7.0 (`5d0fd5f`, issue 261)
+
+One run of the x86-64 platform tests and of `k2_ring0`, `runsc_scoreboard` and `k3_patch_and_k4` on a rented Intel virtual machine with nested virtualisation, made by the orchestrator for issue 261. It is the first Intel host and the first Linux 7.0 kernel these tests and benchmarks have run on. **It is nested KVM, not bare metal**, so it settles none of the bare-metal questions of issue 261 (K2 arrangement (a) against (b), `KvmPlatform` as a default, bare-metal `WRPKRU` cost). What it adds is a second nested host under an unrelated hypervisor, where columns of one run can be put in order.
+
+## Environment
+
+- **Machine:** one rented x86-64 virtual machine, 8 vCPUs of an Intel Xeon 6975P-C (4 cores, 2 threads each, as the guest sees them), 16 GiB RAM, network block storage. Nested virtualisation switched on: `/dev/kvm` is KVM inside a virtual machine (VT-x and EPT exposed to the guest). `pku` and `ospke` present. Nothing else ran on it.
+- **OS and kernel:** Ubuntu 24.04, `Linux 7.0.0-1018-aws`.
+- **Comparator:** `runsc version release-20261123.2; spec: 1.2.1` from gVisor's package repository, run by the benchmarks as `runsc --rootless --network=none --platform=<systrap|kvm|ptrace> do`.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`; tests in the `test` profile, benchmarks in the `bench` profile.
+- **Commit:** `main` at `5d0fd5f`.
+- **Runs:** `k2_ring0` and `runsc_scoreboard` three times each, back to back; `k3_patch_and_k4` once.
+
+## Command
+
+```sh
+set -x
+uname -a; lscpu | head -25; grep -o -m1 ospke /proc/cpuinfo; runsc --version; ls -l /dev/kvm
+cargo xtask fixtures --arch x86_64
+timeout 1200 cargo test -p rvisor-kernel-platform -- --include-ignored --test-threads=4 2>&1 | grep -E '^test |test result|panicked'
+for b in k2_ring0 runsc_scoreboard; do for i in 1 2 3; do timeout 900 cargo bench -p rvisor-kernel-platform --bench $b; done; done
+timeout 900 cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4
+```
+
+## Test results
+
+| Test binary | Result |
+|---|---|
+| unit tests (`--lib`) | 11 passed, 0 failed |
+| `acceptance_k5_vdso` | 6 passed, 0 failed |
+| `acceptance_k5_vdso_x86_64` | 6 passed, 0 failed (the live `clock_gettime` tests included) |
+| `acceptance_kvm_x86_64` | 22 tests printed `ok`; `kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault` printed `has been running for over 60 seconds` and nothing after it; no `test result` line |
+| `acceptance_r3` (1 test on x86-64), `acceptance_r3_x86_64` (ptrace), `acceptance_systrap_arm64` (no tests on x86-64), `acceptance_systrap_x86_64`, `r3_edge_cases` (4 tests on x86-64), doc-tests | **did not run** (cargo runs the test binaries one after another, and these come after `acceptance_kvm_x86_64`) |
+
+The output has no line from `cargo test` after the 60-second notice, and the filter in the command would have dropped cargo's own error line, so the exit status of the test step is not known, and whether the step ended at its 1200-second limit cannot be read from the output (it has no timestamps; the orchestrator posted the result about 23 minutes after announcing the start). The ptrace and systrap suites therefore have still not run on an Intel host or on Linux 7.0.
+
+**Why the test did not finish (not confirmed on that host).** The test's second half restarted the guest with `run` after every `Exit::Kicked` while another thread kicked the vCPU in a loop with no pause. A kick latched before entry makes `run` return before the guest runs, and the guest needs an uninterrupted stretch from entry to its first fault to get there; on the development host (nested AMD-V) the test as changed here measures that stretch at about 7 to 15 µs (the delay at which the fault arrives). So `run` reached the fault only when the kicking thread was held up for about that long. On a shared host other work preempts the kicker; on an idle 8-vCPU machine nothing may. That is the likely cause, inferred from the code and not reproduced: on the development host at load average 90 to 107, the test as it is on `main` before this change (as at `5d0fd5f` plus a 30-second assert from pull request #262) passed 3 of 3 runs (2.9 to 4.5 s) and 2 of 2 pinned to one CPU. An Intel-only or Linux-7.0-only cause is not excluded. A guest that is resumed with its own registers after each kick does keep advancing with at least 100 µs between kicks, and between TLB shootdowns (`kvm_x86_64_kicks_and_shootdowns_100us_apart_leave_a_guest_loop_advancing`, added with this section), so the starvation needs kicks closer together than the stretch from entry to the progress the caller waits for. The pull request that added this section also changed the test: each kick is sent a growing delay after `run` returned for the one before, the rounds share one 60-second deadline that fails the test as "starved" or "stuck in `run`" with the kick count and delay, a 90-second watchdog covers the waits the test cannot bound itself (`protect`), and each round prints its kick count and time. The suites that did not run are asked for again in issue 261.
+
+## Three-run summary (min–max; one invocation holds all rows of a table)
+
+`k2_ring0` (`scoreboard_guest`, 20,000 `getpid`, 1,024 demand faults, 20,000 `write(2, 16 B)`):
+
+| Runtime / Backend | `getpid` ns/call | Demand `#PF` µs/4 KiB | Host `write` ns/call | VMEXITs (sys / `#PF` / io) |
+|---|---:|---:|---:|---:|
+| native Linux | 78.3–79.1 | 0.86–0.94 | 105.4–106.0 | — |
+| `runsc --platform=kvm` (nested) | 423.2–461.3 | 14.68–15.16 | 19,368.2–21,647.3 | — |
+| `runsc --platform=systrap` | 2,737.3–2,974.8 | 1.29–1.31 | 3,044.7–3,196.1 | — |
+| rvisor K1 (`KvmPlatform`, host warden, nested) | 18,465.4–20,607.6 | 101.56–103.93 | 18,712.8–20,839.9 | 20,504 / 1,031 / 20,504 |
+| rvisor K2(a) (hosted Rust in Ring 0, nested) | 47.6–48.8 | 11.19–11.32 | 16,000.4–18,175.3 | 2 / 2 / 20,502 |
+| rvisor K2(b) (freestanding Ring 0 + shm ring, nested) | 47.4–47.8 | 11.04–11.34 | 536.7–621.5 | 1 / 1 / 1 |
+
+`runsc_scoreboard` (same guest; 20,000 `getpid`, 1,024 pages):
+
+| Runtime / Platform | `getpid` ns | lazy 4 KiB `#PF` µs/page (`mmap`+fault) | eager anon `mmap`+touch µs/page |
+|---|---:|---:|---:|
+| native Linux | 78.09–78.75 | 0.878–1.012 | — |
+| `runsc --platform=systrap` | 2,848.22–2,990.04 | 1.295–1.538 | — |
+| `runsc --platform=kvm` (nested) | 421.94–430.21 | 14.774–15.114 | — |
+| `runsc --platform=ptrace` | 32,637.99–35,234.18 | 1.226–1.632 | — |
+| rvisor `SeccompTrap` (`spin_ns=50us`) | 1,537.33–1,567.07 | 7.374–7.476 | 1.100–1.232 |
+| rvisor `SeccompTrap` (`spin_ns=0`) | 5,900.89–6,002.73 | 44.414–56.646 | 1.199–1.370 |
+| rvisor `KvmPlatform` (nested) | 20,515.25–20,550.75 | 103.903–104.085 | 13.863–13.940 |
+| rvisor `PtracePlatform` | 12,115.52–12,182.86 | 49.552–54.024 | 1.084–1.151 |
+
+For the native and `runsc` rows the middle column is their one `mmap`+fault figure.
+
+The raw `k2_ring0` output below says "nested AMD-V under WSL2/Hyper-V if virtualized" in its `NOTE` line: at `5d0fd5f` that line was a fixed string written for the development host, not a detection. The KVM rows' own notes ("nested KVM") come from the benchmark's detection, and the line now prints the same.
+
+`k3_patch_and_k4` (**one run, no spread**):
+
+| Runtime / Mechanism | `getpid` ns/call |
+|---|---:|
+| native Linux | 79.4 |
+| `runsc --platform=systrap` | 2,874.6 |
+| rvisor K3 unpatched (`SeccompTrapPlatform`) | 1,669.6 |
+| rvisor K3 + syscall-site patching (prototype, unbounded spin) | 507.2 |
+| rvisor K4 (in-process, hardware `WRPKRU`) | 28.6 |
+
+## What the numbers decide and what they do not
+
+Columns are compared within one run only. The development host's recorded numbers for the same benchmarks (sections above, at `e10260e`, `8aac470` and `931ae5a`) are another host on another day; they are named below only to say whether an ordering is the same there.
+
+1. **Nothing about bare metal.** Every KVM row here pays a nested exit: K1 costs 18.5–20.6 µs per `getpid` and 102–104 µs per demand fault. The three questions of issue 261 stay open and not measured.
+2. **K2 over K1 (roadmap: made): same ordering.** K2(a) and K2(b) run `getpid` in 47.4–48.8 ns against K1's 18,465–20,608 ns in the same runs (about 390 to 430 times in each run), and a demand fault in 11.0–11.3 µs against 101.6–103.9 µs. `runsc --platform=kvm` is at 423–461 ns and 14.7–15.2 µs. K2(a) and K2(b) overlap on `getpid` and on faults, so those two are not ordered against each other.
+3. **K2 arrangement (a) against (b) (roadmap: open): same direction as on the development host, still open.** On host-crossing `write`, K2(b)'s ring takes 537–622 ns and K2(a)'s exit 16,000–18,175 ns (26 to 34 times in each run). The development host, under a different hypervisor, has the same order (337 against 6,219 ns). Two nested hosts agreeing says the direction is not an artefact of one hypervisor; the size of the gap is the nested exit on both, which is the thing a bare-metal run has to price. K2(a) is below K1 on `write` in each run (ranges do not overlap); K1 and `runsc --platform=kvm` overlap there.
+4. **`SeccompTrapPlatform` as the default over `PtracePlatform` (roadmap: made): same ordering.** 1,537–1,567 ns against 12,116–12,183 ns per `getpid` (7.8 to 7.9 times in each run). `SeccompTrap` is ahead of `runsc --platform=systrap` (2,848–2,990 ns) by 1.83 to 1.91 times in each run, and the 50 µs spin is ahead of no spin (5,901–6,003 ns). Nested `KvmPlatform` (K1) is 13 times slower than `SeccompTrap` here, so on this host as on the development host there is no case for KVM as the default; on bare metal that is open.
+5. **Eager anonymous `mmap` on the non-KVM platforms (roadmap: made): same ordering.** `mmap`+touch per page is 1.100–1.232 µs eager against 7.374–7.476 µs lazy on `SeccompTrap`, and 1.084–1.151 µs against 49.552–54.024 µs on ptrace. Eager `SeccompTrap` is below `runsc --platform=systrap` (1.295–1.538 µs) in each of the three runs, by 0.19 to 0.40 µs; with three runs and ranges 0.06 µs apart that is at most "not behind". Eager nested `KvmPlatform` (13.86–13.94 µs) is below `runsc --platform=kvm` (14.77–15.11 µs) in each run.
+6. **K3 patching and K4: one run, so nothing is decided.** The order is K4 with hardware `WRPKRU` (28.6 ns), native (79.4 ns), patched K3 prototype (507.2 ns), unpatched K3 (1,669.6 ns), `runsc --platform=systrap` (2,874.6 ns). This is the first K4 row measured with `WRPKRU` switched on; the benchmark prints either that row or the no-`WRPKRU` lower bound, never both, so the cost of `WRPKRU` itself cannot be read from it. `WRPKRU` does not cause a VM exit, so nesting should not inflate this row the way it inflates the KVM rows; that is reasoning, not a bare-metal measurement. Patched below unpatched below `runsc` agrees with the interim decision to build patching; the prototype's caveats (not like for like, both sides spin) apply, and the patched row is 507.2 ns here against 78.6 ns on the development host (this file's K3 section at `931ae5a`). The roadmap says K4 "gains little" over patched K3; that rests on the development host's no-`WRPKRU` lower bound (3.6 ns) against patched K3 (78.6 ns), both from the same section; in this run the gap is 478.6 ns (507.2 against 28.6 ns), so "gains little" is not what this run shows. The reason K4 is rejected for multi-tenant hosts (unprivileged `WRPKRU`, guest and warden in one process) is not a measurement and is untouched.
+
+<details><summary>Raw output (cargo's repeated workspace warnings, the hostname and one local path removed)</summary>
+
+```text
+ref main commit 5d0fd5fa1a0cb5a9230daf157601ec1f328917ff
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+               total        used        free      shared  buff/cache   available
+Mem:              15           1          11           0           3          14
++ uname -a
+Linux <host> 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
++ lscpu
++ head -25
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           48 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  8
+On-line CPU(s) list:                     0-7
+Vendor ID:                               GenuineIntel
+Model name:                              Intel(R) Xeon(R) 6975P-C
+CPU family:                              6
+Model:                                   173
+Thread(s) per core:                      2
+Core(s) per socket:                      4
+Socket(s):                               1
+Stepping:                                1
+BogoMIPS:                                5400.00
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq monitor vmx ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd ida arat vnmi avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq rdpid bus_lock_detect cldemote movdiri movdir64b md_clear serialize amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities
+Virtualization:                          VT-x
+Hypervisor vendor:                       KVM
+Virtualization type:                     full
+L1d cache:                               192 KiB (4 instances)
+L1i cache:                               256 KiB (4 instances)
+L2 cache:                                8 MiB (4 instances)
+L3 cache:                                480 MiB (1 instance)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-7
++ grep -o -m1 ospke /proc/cpuinfo
+ospke
++ runsc --version
+runsc version release-20261123.2
+spec: 1.2.1
++ ls -l /dev/kvm
+crw-rw-rw- 1 root kvm 10, 232 Nov 29 18:57 /dev/kvm
++ cargo xtask fixtures --arch x86_64
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.37s
+     Running `target/debug/xtask fixtures --arch x86_64`
+==> Built musl-static x86_64 fixtures
++ timeout 1200 cargo test -p rvisor-kernel-platform -- --include-ignored --test-threads=4
++ grep -E '^test |test result|panicked'
+test host::linux::tests::pagemap_scan_enotty_caches_unsupported_state ... ok
+test ptrace::tests::validate_guest_range_enforces_rule_h2 ... ok
+test systrap::tests::config_constructors_and_default ... ok
+test systrap::x86_64::tests::decode_rpc_i64_and_stub_dead_error_handle_hostile_extremes ... ok
+test systrap::x86_64::tests::mm_bpf_enforces_exact_ip_bounds_and_kills_on_any_violation ... ok
+test vdso::x86_64::tests::cpuid_leaf15_crystal_clock_hz_exact_and_edge_cases ... ok
+test systrap::x86_64::tests::vcpu_bpf_enforces_exact_ip_bounds_and_disallows_mm_syscalls ... ok
+test vdso::x86_64::tests::resolve_tsc_freq_hz_injection_covers_leaf15_non_invariant_and_brackets ... ok
+test vdso::x86_64::tests::vvar_x86_64_non_invariant_tsc_fallback_preserves_cntvct_and_skips_rdtsc ... ok
+test systrap::x86_64::tests::drain_kick_loop_drains_multiple_queued_rt_kicks_in_one_rpc ... ok
+test host::linux::tests::dirty_pages_pread64_fallback_matches_live_pagemap_scan_byte_for_byte ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test k5_rule_h2_vdso_reserved_layout_and_range_validation ... ok
+test k5_vvar_calibration_precision_and_overflow_across_frequencies ... ok
+test k5_vdso_elf64_headers_dynamic_hash_and_symbol_resolution ... ok
+test k5_vvar_cross_host_snapshot_restore_prevents_clock_corruption ... ok
+test k5_vvar_monotonic_clamping_never_steps_backward ... ok
+test k5_vvar_clone_generation_and_odd_seqlock_torn_read_prevention ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test k5_x86_64_rule_h2_vdso_reserved_layout_and_range_validation ... ok
+test k5_x86_64_vdso_elf64_headers_dynamic_hash_and_symbol_resolution ... ok
+test x86_64_live_tests::k5_x86_64_live_clock_gettime_monotonic_10000_zero_traps ... ok
+test x86_64_live_tests::k5_x86_64_live_realtime_coarse_time_getres_gettimeofday_and_fallbacks ... ok
+test x86_64_live_tests::k5_x86_64_live_concurrent_recalibration_and_clone_gen_stress ... ok
+test x86_64_live_tests::bench_k5_x86_64_vdso_vs_ptrace_vs_native ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test kvm_x86_64_cve_2012_0217_noncanonical_and_high_canonical_rip_after_syscall ... ok
+test kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap ... ok
+test kvm_x86_64_concurrent_multi_vcpu_shared_space_isolation ... ok
+test kvm_x86_64_cross_thread_kick_inflight_and_prelatched ... ok
+test kvm_x86_64_dirty_tracking_nonzero_extent_offset ... ok
+test kvm_x86_64_fp_state_round_trip_xmm_paddq ... ok
+test kvm_x86_64_gs_base_read_write_and_preservation_across_syscalls_and_faults ... ok
+test kvm_x86_64_huge_2m_concurrent_vcpu_live_split_and_promote_stress ... ok
+test kvm_x86_64_huge_2m_dirty_tracking_and_readonly_private_file_invariant ... ok
+test kvm_x86_64_huge_2m_mapping_execution_protect_unmap_and_reclaim ... ok
+test kvm_x86_64_huge_2m_transparent_split_on_sub_2m_protect_unmap_remap_and_promote ... ok
+test kvm_x86_64_huge_2m_edge_cases_prot_none_split_ro_split_and_mixed_alignment ... ok
+test kvm_x86_64_precise_pf_fault_access_and_signals ... ok
+test kvm_x86_64_native_dirty_tracking_two_regions ... ok
+test kvm_x86_64_no_sync_regs_ioctl_fallback_full_lifecycle ... ok
+test kvm_x86_64_protect_rejects_write_on_readonly_private_file_after_prot_none ... ok
+test kvm_x86_64_protect_unmap_tlb_invalidation_and_shootdown ... ok
+test kvm_x86_64_rflags_sanitization_strips_privileged_bits_and_blocks_port_io ... ok
+test kvm_x86_64_rule_h2_layout_readonly_sources_and_sigreturn_trampoline ... ok
+test kvm_x86_64_set_fp_state_sanitizes_invalid_upper_mxcsr_bits ... ok
+test kvm_x86_64_syscall_trap_fs_base_tls_and_thread_movability ... ok
+test kvm_x86_64_multi_space_isolation_recycling_and_concurrent_destroy_stress ... ok
+test kvm_x86_64_revoke_and_kick_racing_a_faulting_vcpu_report_the_real_fault has been running for over 60 seconds
++ for b in k2_ring0 runsc_scoreboard
++ for i in 1 2 3
++ timeout 900 cargo bench -p rvisor-kernel-platform --bench k2_ring0
+    Finished `bench` profile [optimized] target(s) in 2.61s
+     Running benches/k2_ring0.rs (target/release/build/rvisor-kernel-platform/791566fe8b50ed15/out/k2_ring0-791566fe8b50ed15)
+=== Package K2 Same-Run Comparison (K1 vs K2(a) vs K2(b) vs runsc vs native) ===
+guest: freestanding scoreboard_guest.c (9760 B) | syscall_iters=20000 | pagefault_pages=1024 | writeio_iters=20000
+runsc: runsc version release-20261123.2; spec: 1.2.1
+NOTE: All KVM rows (runsc --platform=kvm, K1, K2a, K2b) reflect this host's KVM (nested AMD-V under WSL2/Hyper-V if virtualized).
+
+| Runtime / Backend | `getpid` (ns/call) | Demand `#PF` (us/4KiB) | Host `write(2,16B)` (ns/call) | VMEXITs (sys / #PF / io) | Notes |
+|---|---:|---:|---:|---:|---|
+| native Linux | 78.3 ns | 0.93 us | 106.0 ns | - / - / - | host kernel directly |
+| runsc --platform=kvm | 437.1 ns | 15.16 us | 21642.6 ns | - / - / - | gVisor Ring-0 Sentry (nested KVM); runsc version release-20261123.2; spec: 1.2.1 |
+| runsc --platform=systrap | 2737.3 ns | 1.29 us | 3196.1 ns | - / - / - | gVisor systrap (non-KVM comparator); runsc version release-20261123.2; spec: 1.2.1 |
+| rvisor K1 (KvmPlatform, host warden) | 18465.4 ns | 101.56 us | 18712.8 ns | 20504 / 1031 / 20504 | nested KVM; 1 VMEXIT per syscall, #PF, and write |
+| rvisor K2(a) (hosted Rust Ring-0, bluepill) | 47.6 ns | 11.24 us | 16000.4 ns | 2 / 2 / 20502 | nested KVM; Ring-0 Rust (+XMM save) syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=10.21us), 500k-wall=24.16ms/guest=23.38ms |
+| rvisor K2(b) (freestanding Ring-0 + shm ring) | 47.4 ns | 11.04 us | 621.5 ns | 1 / 1 / 1 | nested KVM; Ring-0 (-mno-sse) syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=10.10us), ring-IOs=20501, k2b=2815B, 500k-wall=24.35ms/guest=23.68ms |
++ for i in 1 2 3
++ timeout 900 cargo bench -p rvisor-kernel-platform --bench k2_ring0
+    Finished `bench` profile [optimized] target(s) in 0.02s
+     Running benches/k2_ring0.rs (target/release/build/rvisor-kernel-platform/791566fe8b50ed15/out/k2_ring0-791566fe8b50ed15)
+=== Package K2 Same-Run Comparison (K1 vs K2(a) vs K2(b) vs runsc vs native) ===
+guest: freestanding scoreboard_guest.c (9760 B) | syscall_iters=20000 | pagefault_pages=1024 | writeio_iters=20000
+runsc: runsc version release-20261123.2; spec: 1.2.1
+NOTE: All KVM rows (runsc --platform=kvm, K1, K2a, K2b) reflect this host's KVM (nested AMD-V under WSL2/Hyper-V if virtualized).
+
+| Runtime / Backend | `getpid` (ns/call) | Demand `#PF` (us/4KiB) | Host `write(2,16B)` (ns/call) | VMEXITs (sys / #PF / io) | Notes |
+|---|---:|---:|---:|---:|---|
+| native Linux | 79.1 ns | 0.86 us | 105.6 ns | - / - / - | host kernel directly |
+| runsc --platform=kvm | 461.3 ns | 14.74 us | 21647.3 ns | - / - / - | gVisor Ring-0 Sentry (nested KVM); runsc version release-20261123.2; spec: 1.2.1 |
+| runsc --platform=systrap | 2957.0 ns | 1.31 us | 3119.6 ns | - / - / - | gVisor systrap (non-KVM comparator); runsc version release-20261123.2; spec: 1.2.1 |
+| rvisor K1 (KvmPlatform, host warden) | 20607.6 ns | 103.70 us | 20839.9 ns | 20504 / 1031 / 20504 | nested KVM; 1 VMEXIT per syscall, #PF, and write |
+| rvisor K2(a) (hosted Rust Ring-0, bluepill) | 47.9 ns | 11.19 us | 18175.3 ns | 2 / 2 / 20502 | nested KVM; Ring-0 Rust (+XMM save) syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=10.31us), 500k-wall=24.07ms/guest=23.37ms |
+| rvisor K2(b) (freestanding Ring-0 + shm ring) | 47.8 ns | 11.34 us | 612.4 ns | 1 / 1 / 1 | nested KVM; Ring-0 (-mno-sse) syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=10.09us), ring-IOs=20501, k2b=2815B, 500k-wall=24.39ms/guest=23.74ms |
++ for i in 1 2 3
++ timeout 900 cargo bench -p rvisor-kernel-platform --bench k2_ring0
+    Finished `bench` profile [optimized] target(s) in 0.02s
+     Running benches/k2_ring0.rs (target/release/build/rvisor-kernel-platform/791566fe8b50ed15/out/k2_ring0-791566fe8b50ed15)
+=== Package K2 Same-Run Comparison (K1 vs K2(a) vs K2(b) vs runsc vs native) ===
+guest: freestanding scoreboard_guest.c (9760 B) | syscall_iters=20000 | pagefault_pages=1024 | writeio_iters=20000
+runsc: runsc version release-20261123.2; spec: 1.2.1
+NOTE: All KVM rows (runsc --platform=kvm, K1, K2a, K2b) reflect this host's KVM (nested AMD-V under WSL2/Hyper-V if virtualized).
+
+| Runtime / Backend | `getpid` (ns/call) | Demand `#PF` (us/4KiB) | Host `write(2,16B)` (ns/call) | VMEXITs (sys / #PF / io) | Notes |
+|---|---:|---:|---:|---:|---|
+| native Linux | 78.7 ns | 0.94 us | 105.4 ns | - / - / - | host kernel directly |
+| runsc --platform=kvm | 423.2 ns | 14.68 us | 19368.2 ns | - / - / - | gVisor Ring-0 Sentry (nested KVM); runsc version release-20261123.2; spec: 1.2.1 |
+| runsc --platform=systrap | 2974.8 ns | 1.30 us | 3044.7 ns | - / - / - | gVisor systrap (non-KVM comparator); runsc version release-20261123.2; spec: 1.2.1 |
+| rvisor K1 (KvmPlatform, host warden) | 20574.1 ns | 103.93 us | 20838.8 ns | 20504 / 1031 / 20504 | nested KVM; 1 VMEXIT per syscall, #PF, and write |
+| rvisor K2(a) (hosted Rust Ring-0, bluepill) | 48.8 ns | 11.32 us | 18161.3 ns | 2 / 2 / 20502 | nested KVM; Ring-0 Rust (+XMM save) syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=10.42us), 500k-wall=24.16ms/guest=23.38ms |
+| rvisor K2(b) (freestanding Ring-0 + shm ring) | 47.7 ns | 11.27 us | 536.7 ns | 1 / 1 / 1 | nested KVM; Ring-0 (-mno-sse) syscalls=20504/7/20504, #PFs=1024 (warm-slab #PF=10.23us), ring-IOs=20501, k2b=2815B, 500k-wall=24.38ms/guest=23.71ms |
++ for b in k2_ring0 runsc_scoreboard
++ for i in 1 2 3
++ timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+    Finished `bench` profile [optimized] target(s) in 0.60s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/7caf8c2d331e2967/out/runsc_scoreboard-7caf8c2d331e2967)
+=== 3-Column x86-64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 9760 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 iters (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=    78.69 ns ( 0.079 us) | page_fault=  1.011 us (mmap+fault=  1.012 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  2990.04 ns ( 2.990 us) | page_fault=  1.259 us (mmap+fault=  1.295 us)
+runsc --platform=kvm (nested)        | syscall=   430.21 ns ( 0.430 us) | page_fault= 14.724 us (mmap+fault= 15.114 us)
+runsc --platform=ptrace              | syscall= 35234.18 ns (35.234 us) | page_fault=  1.188 us (mmap+fault=  1.226 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  1567.07 ns ( 1.567 us) | lazy_pf=  7.467 us (mmap+pf=  7.476 us, faults=1024) | eager_mmap= 1.085 us (mmap+pf= 1.100 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  6002.73 ns ( 6.003 us) | lazy_pf= 44.236 us (mmap+pf= 44.414 us, faults=1024) | eager_mmap= 1.114 us (mmap+pf= 1.199 us, faults=0)
+rvisor KvmPlatform (nested)          | syscall= 20518.53 ns (20.519 us) | lazy_pf=103.856 us (mmap+pf=103.903 us, faults=1024) | eager_mmap=13.813 us (mmap+pf=13.885 us, faults=0)
+rvisor PtracePlatform                | syscall= 12162.91 ns (12.163 us) | lazy_pf= 49.497 us (mmap+pf= 49.552 us, faults=1024) | eager_mmap= 1.067 us (mmap+pf= 1.151 us, faults=0)
++ for i in 1 2 3
++ timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+    Finished `bench` profile [optimized] target(s) in 0.02s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/7caf8c2d331e2967/out/runsc_scoreboard-7caf8c2d331e2967)
+=== 3-Column x86-64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 9760 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 iters (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=    78.09 ns ( 0.078 us) | page_fault=  0.935 us (mmap+fault=  0.936 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  2869.92 ns ( 2.870 us) | page_fault=  1.467 us (mmap+fault=  1.538 us)
+runsc --platform=kvm (nested)        | syscall=   422.45 ns ( 0.422 us) | page_fault= 14.404 us (mmap+fault= 14.774 us)
+runsc --platform=ptrace              | syscall= 33233.69 ns (33.234 us) | page_fault=  1.576 us (mmap+fault=  1.632 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  1537.33 ns ( 1.537 us) | lazy_pf=  7.441 us (mmap+pf=  7.450 us, faults=1024) | eager_mmap= 1.124 us (mmap+pf= 1.138 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  5903.17 ns ( 5.903 us) | lazy_pf= 56.586 us (mmap+pf= 56.646 us, faults=1024) | eager_mmap= 1.264 us (mmap+pf= 1.363 us, faults=0)
+rvisor KvmPlatform (nested)          | syscall= 20550.75 ns (20.551 us) | lazy_pf=104.026 us (mmap+pf=104.085 us, faults=1024) | eager_mmap=13.776 us (mmap+pf=13.863 us, faults=0)
+rvisor PtracePlatform                | syscall= 12115.52 ns (12.116 us) | lazy_pf= 50.005 us (mmap+pf= 50.061 us, faults=1024) | eager_mmap= 1.049 us (mmap+pf= 1.126 us, faults=0)
++ for i in 1 2 3
++ timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+    Finished `bench` profile [optimized] target(s) in 0.02s
+     Running benches/runsc_scoreboard.rs (target/release/build/rvisor-kernel-platform/7caf8c2d331e2967/out/runsc_scoreboard-7caf8c2d331e2967)
+=== 3-Column x86-64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 9760 bytes)
+runsc comparator: runsc (runsc version release-20261123.2; spec: 1.2.1)
+workload args: syscall 20000 iters (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=    78.75 ns ( 0.079 us) | page_fault=  0.876 us (mmap+fault=  0.878 us)
+
+--- Column 2: gVisor runsc ---
+runsc --platform=systrap             | syscall=  2848.22 ns ( 2.848 us) | page_fault=  1.370 us (mmap+fault=  1.419 us)
+runsc --platform=kvm (nested)        | syscall=   421.94 ns ( 0.422 us) | page_fault= 14.577 us (mmap+fault= 14.986 us)
+runsc --platform=ptrace              | syscall= 32637.99 ns (32.638 us) | page_fault=  1.408 us (mmap+fault=  1.519 us)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  1559.51 ns ( 1.560 us) | lazy_pf=  7.366 us (mmap+pf=  7.374 us, faults=1024) | eager_mmap= 1.207 us (mmap+pf= 1.232 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall=  5900.89 ns ( 5.901 us) | lazy_pf= 56.155 us (mmap+pf= 56.225 us, faults=1024) | eager_mmap= 1.279 us (mmap+pf= 1.370 us, faults=0)
+rvisor KvmPlatform (nested)          | syscall= 20515.25 ns (20.515 us) | lazy_pf=103.912 us (mmap+pf=103.962 us, faults=1024) | eager_mmap=13.846 us (mmap+pf=13.940 us, faults=0)
+rvisor PtracePlatform                | syscall= 12182.86 ns (12.183 us) | lazy_pf= 53.975 us (mmap+pf= 54.024 us, faults=1024) | eager_mmap= 1.002 us (mmap+pf= 1.084 us, faults=0)
++ timeout 900 cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4
+    Finished `bench` profile [optimized] target(s) in 0.72s
+     Running benches/k3_patch_and_k4.rs (target/release/build/rvisor-kernel-platform/05eff6d094bdbc9e/out/k3_patch_and_k4-05eff6d094bdbc9e)
+=== Without-KVM Syscall Comparison: K3 Patching vs K4 (MPK/PKU) vs runsc ===
+guest: freestanding scoreboard_guest.c (9760 B) | workload: SYS_getpid (20000 iters, 500 warmup)
+runsc: runsc version release-20261123.2; spec: 1.2.1
+PKU/MPK hardware probe: CPUID(7,0).ECX PKU=1 OSPKE=1 | SYS_pkey_alloc(0,0)=1 (errno=0) | usable=true
+
+| Runtime / Mechanism | `getpid` latency | Trust Boundary | Notes |
+|---|---:|---|---|
+| native Linux | 79.4 ns (0.079 us) | host kernel | host kernel directly |
+| runsc --platform=systrap | 2874.6 ns (2.875 us) | separate stub process | runsc version release-20261123.2; spec: 1.2.1 |
+| rvisor K3 unpatched (`SeccompTrapPlatform`) | 1669.6 ns (1.670 us) | separate stub process | SECCOMP_RET_TRAP (SIGSYS + rt_sigreturn + shm spin) |
+| rvisor K3 + syscall-site patching (`usertrap`) | 507.2 ns (0.507 us) | forked prototype stub (not production isolation) | prototype (not like-for-like, unbounded spin); patched_sites=2, sigsys_traps=12, patched_calls=20492, MAP_PRIVATE CoW verified=true, 100k-wall=52.21ms/guest=50.86ms |
+| rvisor K4 (in-process + hardware WRPKRU) | 28.6 ns (0.029 us) | **SINGLE process (guest+warden shared)** | in-process patched trampoline WITH hardware WRPKRU; patched_sites=16, calls=20504, 500k-wall=14.51ms/guest=14.43ms |
+
+K4 Security Trade-Off (B:F7.1, B:F7.3):
+  - WRPKRU (0f 01 ef) is an unprivileged Ring-3 instruction; any guest JIT, native extension,
+    or ROP gadget can execute WRPKRU(0) and gain full R/W access to warden memory.
+  - Guest and warden share one OS process/address space: one compromised thread compromises
+    the whole sandbox kernel, and M8 live upgrades must replace warden code inside every guest.
+  - Not suitable for multi-tenant hosts without an outer VM boundary.
+```
+
+</details>
