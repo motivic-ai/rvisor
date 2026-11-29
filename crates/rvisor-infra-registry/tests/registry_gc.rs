@@ -1754,9 +1754,8 @@ fn unversioned_reservation_concurrent_stress() {
     let live_roots = Arc::new(InMemoryLiveRootSource::new());
     let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
 
-    // Short grace period so unreferenced blobs become deletable rapidly while leaving
-    // generous headroom for freshly written dirty/manifest blobs on loaded hosts.
-    let cfg = GcConfig::new(10, 50, 15, 80).expect("valid config");
+    // Short grace period so unreferenced blobs become deletable rapidly.
+    let cfg = GcConfig::new(10, 40, 10, 80).expect("valid config");
     let gc = Arc::new(
         GarbageCollector::new(
             cfg.clone(),
@@ -2104,4 +2103,265 @@ fn reservation_released_between_mark_and_sweep_protects_newly_committed_blob() {
     let r2 = gc.collect().expect("second gc");
     assert_eq!(r2.deleted_count, 2); // manifest + old_blob
     assert!(store.head(&old_blob).unwrap().is_none());
+}
+
+#[test]
+fn pre_upload_reservation_of_absent_blob_is_not_dangling_ref() {
+    let dir = TempDir::new("pre-upload-res");
+    let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
+    let t0 = SystemClock::current_unix_ms();
+    let clock = Arc::new(ManualClock::new(t0));
+    let timed_store = Arc::new(ManualClockBlobStore::new(raw_store, clock.clone()));
+    let store = Arc::new(UnversionedStore::new(timed_store));
+    let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+    let live_roots = Arc::new(InMemoryLiveRootSource::new());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
+
+    // One existing aged blob, one present reserved index blob referencing an aged existing
+    // child + an absent child, and two not-yet-uploaded blobs (data + index) reserved before upload.
+    let existing_blob = put_data_bytes(&*store, b"already-present-and-reserved");
+    let aged_child = put_data_bytes(&*store, b"aged-child-of-present-reserved-idx");
+    let absent_data = hash_data(b"not-yet-uploaded-data-blob");
+    let present_reserved_idx = put_index_opaque(
+        &*store,
+        IndexKind::ExtentTreeNode,
+        vec![aged_child, absent_data],
+        b"present-reserved-idx",
+    );
+    let absent_idx_env =
+        IndexEnvelope::new(IndexKind::Manifest, vec![absent_data], b"pending".to_vec());
+    let absent_idx = hash_index(&absent_idx_env.encode().unwrap());
+
+    let cfg = test_gc_config();
+    let gc = GarbageCollector::new(
+        cfg.clone(),
+        registry.clone(),
+        store.clone(),
+        live_roots.clone(),
+        volume_roots,
+        clock.clone(),
+    )
+    .expect("gc");
+
+    clock.advance(cfg.grace_period_g_ms + 5_000);
+
+    // Uploader acquires pre-upload reservations BEFORE checking head / putting absent blobs.
+    let res = registry
+        .reserve_blobs(
+            &[existing_blob, present_reserved_idx, absent_data, absent_idx],
+            10_000,
+        )
+        .expect("reserve");
+
+    // GC runs right between reserve_blobs and store.put:
+    // - Must NOT report false DanglingRef or abort mark on absent reserved blobs (#62 / #68)
+    // - Must protect existing_blob AND transitively protect aged_child under present_reserved_idx!
+    let report = gc.collect().expect("gc must succeed cleanly");
+    assert!(
+        report.dangling_refs.is_empty(),
+        "pre-upload reservations must not trigger false dangling refs: {:?}",
+        report.dangling_refs
+    );
+    assert_eq!(report.deleted_count, 0);
+    assert!(store.head(&existing_blob).unwrap().is_some());
+    assert!(store.head(&present_reserved_idx).unwrap().is_some());
+    assert!(store.head(&aged_child).unwrap().is_some());
+
+    // Conversely, if a COMMITTED root references an absent data blob (even if also reserved),
+    // GC MUST still detect and report the genuine DanglingRef!
+    let bad_manifest = put_index_opaque(&*store, IndexKind::Manifest, vec![absent_data], b"bad");
+    live_roots.set_job_manifest(JobId::new(1, 77), bad_manifest);
+    let report2 = gc.collect().expect("gc");
+    assert_eq!(report2.dangling_refs.len(), 1);
+    assert_eq!(report2.dangling_refs[0].missing, absent_data);
+    assert_eq!(report2.dangling_refs[0].parent, Some(bad_manifest));
+    assert_eq!(
+        report2.dangling_refs[0].reason,
+        DanglingReason::MissingDataBlob
+    );
+
+    // And if a COMMITTED root references an absent INDEX blob that is also reserved,
+    // GC MUST still abort fail-closed (`MarkAborted`) rather than masking it!
+    let bad_idx_manifest =
+        put_index_opaque(&*store, IndexKind::Manifest, vec![absent_idx], b"bad-idx");
+    live_roots.set_job_manifest(JobId::new(1, 77), bad_idx_manifest);
+    let err = gc
+        .collect()
+        .expect_err("missing committed index blob must still abort even if reserved");
+    match err {
+        RegistryError::MarkAborted { dangling_refs } => {
+            assert_eq!(dangling_refs.len(), 1);
+            assert_eq!(dangling_refs[0].missing, absent_idx);
+            assert_eq!(dangling_refs[0].parent, Some(bad_idx_manifest));
+            assert_eq!(dangling_refs[0].reason, DanglingReason::MissingIndexBlob);
+        }
+        other => panic!("expected MarkAborted, got {other:?}"),
+    }
+
+    registry.release_reservation(res).expect("release");
+}
+
+type DeleteHook = Box<dyn FnOnce(&BlobId) + Send>;
+
+/// Wrapper around a `BlobStore` that fires a synchronous hook right when `delete` executes
+/// (while `ManifestRegistry::delete_if_unreserved_for_mark` holds the per-blob stripe lock).
+struct DeleteHookStore<S> {
+    inner: Arc<S>,
+    on_delete: Arc<Mutex<Option<DeleteHook>>>,
+}
+
+impl<S: BlobStore> BlobStore for DeleteHookStore<S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(id)
+    }
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+    fn list(&self, prefix: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(prefix)
+    }
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        if let Some(hook) = self.on_delete.lock().unwrap().take() {
+            hook(id);
+        }
+        self.inner.delete(id, expected_version)
+    }
+}
+
+/// Deterministic schedule-exploring test for all critical unversioned reservation-vs-GC
+/// interleavings (zero sleeps, barrier/channel synchronized).
+#[test]
+fn reservation_protocol_deterministic_interleavings() {
+    let dir = TempDir::new("det-interleavings");
+    let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
+    let t0 = SystemClock::current_unix_ms();
+    let clock = Arc::new(ManualClock::new(t0));
+    let timed_store = Arc::new(ManualClockBlobStore::new(raw_store, clock.clone()));
+    let unv_store = Arc::new(UnversionedStore::new(timed_store));
+    let hook_slot: Arc<Mutex<Option<DeleteHook>>> = Arc::new(Mutex::new(None));
+    let store = Arc::new(DeleteHookStore {
+        inner: unv_store,
+        on_delete: hook_slot.clone(),
+    });
+    let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
+    let live_roots = Arc::new(InMemoryLiveRootSource::new());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
+    let cfg = test_gc_config();
+    let gc = Arc::new(
+        GarbageCollector::new(
+            cfg.clone(),
+            registry.clone(),
+            store.clone(),
+            live_roots.clone(),
+            volume_roots.clone(),
+            clock.clone(),
+        )
+        .expect("gc"),
+    );
+
+    // Interleaving 1 (delete wins stripe before reserve_blobs):
+    // GC starts sweep and enters `store.delete(blob)` under the per-blob stripe lock.
+    // While delete is mid-flight, uploader calls `reserve_blobs(&[blob])`.
+    // Because both acquire the same stripe lock, `reserve_blobs` MUST block until delete
+    // finishes on disk, so uploader's subsequent `store.head(blob)` observes `None` and
+    // re-uploads `blob` before committing!
+    let payload1 = b"interleaving-1-delete-before-reserve";
+    let blob1 = put_data_bytes(&*store, payload1);
+    clock.advance(cfg.grace_period_g_ms + 5_000);
+    let mark1 = gc.mark().expect("mark1");
+    assert!(!mark1.marked.contains(&blob1));
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    *hook_slot.lock().unwrap() = Some(Box::new(move |_| {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    }));
+
+    let gc_for_sweep = gc.clone();
+    let sweep_handle = thread::spawn(move || gc_for_sweep.sweep(&mark1).expect("sweep1"));
+    // Wait until GC is inside `delete_if_unreserved_for_mark` holding the stripe lock.
+    entered_rx.recv().unwrap();
+
+    let reg_for_up = registry.clone();
+    let store_for_up = store.clone();
+    let (res_started_tx, res_started_rx) = std::sync::mpsc::channel::<()>();
+    let (res_returned_tx, res_returned_rx) = std::sync::mpsc::channel::<()>();
+    let up_handle = thread::spawn(move || {
+        res_started_tx.send(()).unwrap();
+        let res = reg_for_up.reserve_blobs(&[blob1], 10_000).expect("reserve");
+        res_returned_tx.send(()).unwrap();
+        // After reserve_blobs returns, delete MUST already have completed -> head is None!
+        assert!(
+            store_for_up.head(&blob1).unwrap().is_none(),
+            "delete held stripe before reserve_blobs; head must observe deletion"
+        );
+        store_for_up.put(&blob1, payload1).expect("re-put");
+        res
+    });
+
+    res_started_rx.recv().unwrap();
+    // Verify `reserve_blobs` has NOT bypassed the stripe lock while delete is blocked.
+    assert!(
+        res_returned_rx
+            .recv_timeout(Duration::from_millis(25))
+            .is_err(),
+        "reserve_blobs must block on stripe lock while delete is in flight"
+    );
+
+    // Let delete finish; reserve_blobs unblocks, observes None, re-uploads.
+    release_tx.send(()).unwrap();
+    let sweep_rep = sweep_handle.join().expect("sweep join");
+    assert_eq!(sweep_rep.deleted_count, 1);
+    let res1 = up_handle.join().expect("uploader join");
+    let m1 = put_index_opaque(&*store, IndexKind::Manifest, vec![blob1], b"m1");
+    live_roots.set_job_manifest(JobId::new(9, 1), m1);
+    registry.release_reservation(res1).expect("release1");
+    assert!(
+        verify_reachable_closure(&*store, &[m1])
+            .expect("verify1")
+            .is_empty()
+    );
+
+    // Interleaving 2 (reserve wins stripe before delete, with template commit + release
+    // while mark is active):
+    // GC completes `mark` before uploader reserves; uploader reserves, confirms head == Some,
+    // commits template into registry AND releases reservation before sweep runs.
+    let blob2 = put_data_bytes(&*store, b"interleaving-2-template-commit-release");
+    clock.advance(cfg.grace_period_g_ms + 5_000);
+    let mark2 = gc.mark().expect("mark2");
+    assert!(!mark2.marked.contains(&blob2));
+
+    let res2 = registry.reserve_blobs(&[blob2], 10_000).expect("reserve2");
+    assert!(store.head(&blob2).unwrap().is_some());
+    let m2 = put_index_opaque(&*store, IndexKind::Manifest, vec![blob2], b"m2");
+    registry
+        .register_template("det-tpl", m2, 1)
+        .expect("register_template");
+    registry.release_reservation(res2).expect("release2");
+
+    let sweep2 = gc.sweep(&mark2).expect("sweep2");
+    assert!(sweep2.dangling_refs.is_empty());
+    assert!(
+        sweep2.skipped_reserved_count >= 1,
+        "released_protection must shield blob2 from active mark2 sweep"
+    );
+    assert!(store.head(&blob2).unwrap().is_some());
+    drop(mark2);
+
+    // Subsequent GC cycle sees `det-tpl` directly and keeps both m2 and blob2 intact.
+    clock.advance(cfg.grace_period_g_ms + 5_000);
+    let rep3 = gc.collect().expect("gc3");
+    assert!(rep3.dangling_refs.is_empty());
+    assert!(
+        verify_reachable_closure(&*store, &[m1, m2])
+            .expect("verify3")
+            .is_empty()
+    );
 }

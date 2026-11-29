@@ -1,0 +1,230 @@
+//! Error types for [`crate::ShardLog`] operations, WAL persistence, and snapshot recovery.
+
+use std::fmt;
+
+use rvisor_protocol::{
+    Attempt, JobId, JobKind, LeaderTerm, PlacementEpoch, RequestId, ShardId, WireError, WorkerId,
+};
+
+/// Errors returned by [`crate::ShardLog`] mutations, recovery, and compaction.
+#[derive(Debug)]
+pub enum LogError {
+    /// Mutation or term advance carried a stale [`LeaderTerm`].
+    StaleLeaderTerm {
+        current: LeaderTerm,
+        got: LeaderTerm,
+    },
+    /// Mutation carried a [`LeaderTerm`] ahead of the shard's current term
+    /// (call [`crate::ShardLog::advance_leader_term`] first).
+    FutureLeaderTerm {
+        current: LeaderTerm,
+        got: LeaderTerm,
+    },
+    /// Request targeted a [`ShardId`] that does not match this shard.
+    WrongShard { expected: ShardId, got: ShardId },
+    /// Create or resume request arrived after its `deadline_unix_ms`.
+    RequestExpired {
+        request_id: RequestId,
+        deadline_unix_ms: u64,
+        now_unix_ms: u64,
+    },
+    /// A retried `RequestId` conflicted with the original mapped `JobId`.
+    RequestIdConflict {
+        request_id: RequestId,
+        existing_job_id: JobId,
+        requested_job_id: JobId,
+    },
+    /// `CreateMode::Resume` targeted a `JobId` that is already live in this shard.
+    JobAlreadyLive(JobId),
+    /// `CreateMode::Resume` carried a different [`JobKind`] than the job was created with.
+    JobKindMismatch {
+        job_id: JobId,
+        expected: JobKind,
+        got: JobKind,
+    },
+    /// Referenced `JobId` is invalid (for example, sequence 0).
+    InvalidJobId(JobId),
+    /// Referenced `JobId` does not exist in this shard.
+    JobNotFound(JobId),
+    /// Placement or move attempted on a job that is not live (already exited).
+    JobNotLive(JobId),
+    /// Move intent attempted on a job that does not yet have a current placement.
+    JobNotPlaced(JobId),
+    /// Placement or move epoch was lower than the job's `next_epoch` counter.
+    StalePlacementEpoch {
+        job_id: JobId,
+        expected_min: PlacementEpoch,
+        got: PlacementEpoch,
+    },
+    /// Attempted to open a second `MoveIntent` or bypass an open `MoveIntent`.
+    MoveIntentAlreadyOpen {
+        job_id: JobId,
+        open_epoch: PlacementEpoch,
+    },
+    /// Attempted to commit or abort a `MoveIntent` whose worker/attempt/epoch did not match.
+    MoveIntentMismatch {
+        job_id: JobId,
+        expected_worker: WorkerId,
+        expected_attempt: Attempt,
+        expected_epoch: PlacementEpoch,
+        got_worker: WorkerId,
+        got_attempt: Attempt,
+        got_epoch: PlacementEpoch,
+    },
+    /// `MoveAborted` submitted when no move intent is open for the job.
+    NoOpenMoveIntent(JobId),
+    /// `ExitRecord` did not match the job's current `(worker_id, attempt, epoch)`.
+    StaleExit {
+        job_id: JobId,
+        expected: Option<(WorkerId, Attempt, PlacementEpoch)>,
+        got: (WorkerId, Attempt, PlacementEpoch),
+    },
+    /// Monotonic counter overflow (sequence or placement epoch reached `u64::MAX`).
+    CounterOverflow(&'static str),
+    /// Fixed-layout record encoding or decoding failed.
+    Wire(WireError),
+    /// On-disk WAL or snapshot file was corrupt or inconsistent.
+    Corruption(String),
+    /// Underlying filesystem I/O error.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for LogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleLeaderTerm { current, got } => {
+                write!(f, "stale leader term: current={}, got={}", current.0, got.0)
+            }
+            Self::FutureLeaderTerm { current, got } => {
+                write!(
+                    f,
+                    "future leader term: current={}, got={} (advance leader term explicitly)",
+                    current.0, got.0
+                )
+            }
+            Self::WrongShard { expected, got } => {
+                write!(f, "wrong shard: expected={expected}, got={got}")
+            }
+            Self::RequestExpired {
+                deadline_unix_ms,
+                now_unix_ms,
+                ..
+            } => write!(
+                f,
+                "request expired: now={now_unix_ms} > deadline={deadline_unix_ms}"
+            ),
+            Self::RequestIdConflict {
+                existing_job_id,
+                requested_job_id,
+                ..
+            } => write!(
+                f,
+                "request_id conflict: existing={}:{}, requested={}:{}",
+                existing_job_id.shard,
+                existing_job_id.sequence,
+                requested_job_id.shard,
+                requested_job_id.sequence
+            ),
+            Self::JobAlreadyLive(id) => {
+                write!(f, "job {}:{} is already live", id.shard, id.sequence)
+            }
+            Self::JobKindMismatch {
+                job_id,
+                expected,
+                got,
+            } => write!(
+                f,
+                "job kind mismatch for {}:{}: expected={expected:?}, got={got:?}",
+                job_id.shard, job_id.sequence
+            ),
+            Self::InvalidJobId(id) => {
+                write!(f, "invalid job_id {}:{}", id.shard, id.sequence)
+            }
+            Self::JobNotFound(id) => {
+                write!(f, "job {}:{} not found", id.shard, id.sequence)
+            }
+            Self::JobNotLive(id) => {
+                write!(f, "job {}:{} is not live", id.shard, id.sequence)
+            }
+            Self::JobNotPlaced(id) => {
+                write!(
+                    f,
+                    "job {}:{} has no active placement",
+                    id.shard, id.sequence
+                )
+            }
+            Self::StalePlacementEpoch {
+                job_id,
+                expected_min,
+                got,
+            } => write!(
+                f,
+                "stale placement epoch for {}:{}: expected >= {}, got {}",
+                job_id.shard, job_id.sequence, expected_min.0, got.0
+            ),
+            Self::MoveIntentAlreadyOpen { job_id, open_epoch } => write!(
+                f,
+                "move intent already open for {}:{} at epoch {}",
+                job_id.shard, job_id.sequence, open_epoch.0
+            ),
+            Self::MoveIntentMismatch {
+                job_id,
+                expected_worker,
+                expected_attempt,
+                expected_epoch,
+                got_worker,
+                got_attempt,
+                got_epoch,
+            } => write!(
+                f,
+                "move intent mismatch for {}:{}: expected (worker={}, attempt={}, epoch={}), got (worker={}, attempt={}, epoch={})",
+                job_id.shard,
+                job_id.sequence,
+                expected_worker,
+                expected_attempt.0,
+                expected_epoch.0,
+                got_worker,
+                got_attempt.0,
+                got_epoch.0
+            ),
+            Self::NoOpenMoveIntent(id) => {
+                write!(f, "no open move intent for {}:{}", id.shard, id.sequence)
+            }
+            Self::StaleExit {
+                job_id,
+                expected,
+                got,
+            } => write!(
+                f,
+                "stale exit for {}:{}: expected={expected:?}, got=(worker={}, attempt={}, epoch={})",
+                job_id.shard, job_id.sequence, got.0, got.1.0, got.2.0
+            ),
+            Self::CounterOverflow(name) => write!(f, "counter overflow: {name}"),
+            Self::Wire(e) => write!(f, "wire error: {e}"),
+            Self::Corruption(msg) => write!(f, "log corruption: {msg}"),
+            Self::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LogError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wire(e) => Some(e),
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<WireError> for LogError {
+    fn from(err: WireError) -> Self {
+        Self::Wire(err)
+    }
+}
+
+impl From<std::io::Error> for LogError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
