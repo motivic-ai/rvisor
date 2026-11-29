@@ -30,7 +30,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
   - `arena` — size-sealed `memfd` fixed-address shared parameter arena (`SharedArena`, `ArenaLease`).
   - `ring` — per-epoch lock-free Vyukov submission ring + 64-bit completion bitmap + cross-process
     `SYS_futex` wakeup (`IoctlRing`, `IoctlJobRequest`).
-  - `poll` — generation-tokened edge-triggered `epoll` poll monitor (`PollMonitor`).
+  - `poll` — generation-tokened edge-triggered `epoll` poll monitor (`PollMonitor`); writes a
+    byte to the `Active` warden's `PollNotifier` pipe (protocol `N` = 3 only) per latch.
   - `server` — multi-threaded broker server, bounded ioctl worker pool, `IoctlExecutor`,
     `RealIoctlExecutor`, and two-phase `Standby`/`CommitActive` upgrade state (`BrokerServer`,
     `BrokerShutdownHandle`).
@@ -41,6 +42,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
     non-Linux stub exits `1`).
   - `examples/dxg_bench` — live `/dev/dxg` direct vs. broker benchmark (`examples/dxg_bench/linux.rs`;
     non-Linux stub exits `1`).
+  - `examples/wake_bench` — cross-process pipe vs. `eventfd` vs. futex wakeup latency
+    (`examples/wake_bench/linux.rs`; non-Linux stub exits `1`).
 
 ## Commands
 
@@ -53,4 +56,7 @@ cargo xtask test rvisor-warden-gpuio
 
 # Cross-process IPC transport benchmark (Linux, see BENCHMARKS.md):
 cargo run --release -p rvisor-warden-gpuio --example ipc_bench
+
+# Readiness-notification wakeup primitives (Linux, see BENCHMARKS.md):
+cargo run --release -p rvisor-warden-gpuio --example wake_bench
 ```

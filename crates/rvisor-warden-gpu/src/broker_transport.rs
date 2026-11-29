@@ -564,17 +564,17 @@ impl BrokerTransport for GpuioBrokerTransport {
             .map_err(|e| map_broker_error("arm_poll", e, self.arena_capacity()))
     }
 
-    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
-        let pipe = self.client.poll_notifier().ok()??;
-        Some(Box::new(PipeNotifier(File::from(pipe))))
-    }
-
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError> {
         let latch = self
             .client
             .take_poll_latch(BrokerFd(fd.0))
             .map_err(|e| map_broker_error("take_poll_latch", e, self.arena_capacity()))?;
         Ok(latch.events)
+    }
+
+    fn poll_notifier(&self) -> Option<Box<dyn PollNotifier>> {
+        let pipe = self.client.poll_notifier().ok()??;
+        Some(Box::new(PipeNotifier(File::from(pipe))))
     }
 
     fn arena_base(&self) -> u64 {
