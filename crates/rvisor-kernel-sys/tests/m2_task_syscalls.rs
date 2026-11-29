@@ -1053,6 +1053,11 @@ fn kill_tkill_tgkill_argument_and_target_checks() {
             .tasks
             .dequeue_signal_in_set(owner, &env.thread, SigSet::of(SIGUSR2));
         assert_eq!(got.map(|i| i.signo), Some(SIGUSR2));
+        assert_eq!(
+            call(&mut env, "setpgid", a(&[ptid, 0])),
+            err(Errno::EINVAL),
+            "setpgid on a non-leader thread"
+        );
         retire(&env, peer);
 
         // kill(0, sig) reaches the caller's process group; -pgid names another group.

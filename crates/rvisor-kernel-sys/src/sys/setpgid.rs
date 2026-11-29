@@ -25,6 +25,10 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         Ok(tg) => tg,
         Err(err) => return err.into(),
     };
+    // Unlike kill/getpgid, setpgid on a non-leader thread's TID is EINVAL.
+    if pid > 0 && ctx.tasks.find_thread_group_by_pid(pid as u32).is_none() {
+        return Errno::EINVAL.into();
+    }
     if tg != ctx.thread_group {
         let is_child = ctx
             .tasks

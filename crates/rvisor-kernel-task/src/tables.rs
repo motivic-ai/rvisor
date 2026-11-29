@@ -2233,12 +2233,16 @@ impl TaskTables {
             .map_or(SigSet::EMPTY, |a| {
                 SigSet(a.blocked_mask.load(Ordering::Acquire)).without_uncatchable()
             });
-        let sigwait = self
-            .task_atomics
-            .get_guarded(&self.tasks, task)
-            .map_or(SigSet::EMPTY, |a| {
-                SigSet(a.sigwait_mask.load(Ordering::Acquire))
-            });
+        // Load `blocked_mask` again after `sigwait_mask`: a waiter ending
+        // `rt_sigtimedwait` restores `blocked_mask` before clearing `sigwait_mask`,
+        // so seeing the cleared sigwait set orders the second load after the restore.
+        let (sigwait, blocked_after) = self.task_atomics.get_guarded(&self.tasks, task).map_or(
+            (SigSet::EMPTY, SigSet::EMPTY),
+            |a| {
+                let sigwait = SigSet(a.sigwait_mask.load(Ordering::Acquire));
+                (sigwait, SigSet(a.blocked_mask.load(Ordering::Acquire)))
+            },
+        );
 
         if force && !is_uncatchable(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
@@ -2267,6 +2271,7 @@ impl TaskTables {
             && !is_uncatchable(signo)
             && !blocked.contains(signo)
             && !sigwait.contains(signo)
+            && !blocked_after.contains(signo)
         {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
             let bit = SigSet::of(signo).0;
@@ -2399,7 +2404,8 @@ impl TaskTables {
                     if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur)
                         && SigSet(
                             a.blocked_mask.load(Ordering::Acquire)
-                                | a.sigwait_mask.load(Ordering::Acquire),
+                                | a.sigwait_mask.load(Ordering::Acquire)
+                                | a.blocked_mask.load(Ordering::Acquire),
                         )
                         .contains(signo)
                     {
