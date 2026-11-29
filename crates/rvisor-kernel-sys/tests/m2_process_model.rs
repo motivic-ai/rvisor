@@ -30,7 +30,7 @@ use rvisor_kernel_core::{
     VcpuConfig, VcpuId, init_host,
 };
 use rvisor_kernel_frames::ExtentPool;
-use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, Vfs};
+use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, ProcProcessProvider, Vfs};
 use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink, LinuxHost};
 use rvisor_kernel_sys::process::{
@@ -1078,6 +1078,14 @@ fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
             "comm is the exec path's basename"
         );
         assert_eq!(usr2.handler, SIG_IGN, "ignored stays ignored");
+        let tgid = env
+            .tasks
+            .task_meta(&env.thread, init.owner.handle())
+            .unwrap()
+            .tgid;
+        let info = env.vfs.proc_processes().process_info(tgid).unwrap();
+        assert_eq!(info.exe.as_deref(), Some("/proc-model"), "/proc/<pid>/exe");
+        assert_eq!(info.cmdline, ["/proc-model", "x"], "/proc/<pid>/cmdline");
         assert!(files.get_fd_flags(keep_fd).is_ok());
         assert_eq!(files.get_fd_flags(cloexec_fd), Err(Errno::EBADF));
         drop(files);
