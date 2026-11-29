@@ -613,7 +613,7 @@ fn t6_inter_region_encrypted_tunnel_and_tamper_rejection() {
         inter_region_key_id: 0,
         intra_region_key: Some(intra_key),
     };
-    let nonce_gen = NonceGenerator::new(999, 1);
+    let nonce_gen = NonceGenerator::new();
 
     // (a) Unencrypted inter-region datagram (src_region=1 -> dst_region=2 without ENCRYPTED flag)
     let raw_unenc_hdr = TunnelHeader::data(
@@ -1702,7 +1702,7 @@ fn t6_demo7_cross_tenant_silent_drop_forged_tunnel_and_control_prefix() {
         inter_region_key_id: 0,
         intra_region_key: None,
     };
-    let nonce_gen = NonceGenerator::new(88, 1);
+    let nonce_gen = NonceGenerator::new();
     let forged_payload =
         build_ipv6_udp_packet(ip_t1_a, ip_t2_remote, 5000, 5000, b"forged-cross-tenant");
     let forged_hdr = TunnelHeader::data(
@@ -1942,7 +1942,7 @@ fn l4_live_migration_cutover_zero_double_delivery_and_worker_eviction() {
         inter_region_key_id: 0,
         intra_region_key: None,
     };
-    let nonce_gen = NonceGenerator::new(77, 1);
+    let nonce_gen = NonceGenerator::new();
     let stale_pkt = make_pkt(99);
     let stale_hdr = TunnelHeader::data(
         moving_id,

@@ -7,19 +7,23 @@
 //! M2 first acceptance: static musl busybox runs `sh -c 'sleep 1; echo ok'`
 //! through `rvisor-warden`, exits 0, prints `ok\n`, and leaves zero live frames.
 //!
-//! Busybox is built from pinned source by `cargo xtask busybox`
-//! (`fixtures/busybox/build.sh`); this test runs that script when the binary is
-//! missing.
+//! Busybox is the static musl fixture from `cargo xtask fixtures` (CI builds it
+//! before the tests). Without it these tests skip loudly (fail under `CI`).
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rvisor_kernel_sys::TaskExit;
+use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 
-fn busybox() -> Vec<u8> {
+/// The busybox fixture, or `None` (test skipped) when it has not been built.
+/// Under CI (`CI` set) a missing fixture fails instead.
+fn busybox() -> Option<Vec<u8>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let subdir = if cfg!(target_arch = "x86_64") {
         "x86_64-linux-musl"
@@ -27,19 +31,54 @@ fn busybox() -> Vec<u8> {
         "aarch64-linux-musl"
     };
     let bin = root.join("target/fixtures").join(subdir).join("busybox");
-    if !bin.is_file() {
-        let status = std::process::Command::new("bash")
-            .arg(root.join("fixtures/busybox/build.sh"))
-            .arg(root.join("target/fixtures/src"))
-            .arg(&bin)
-            .status()
-            .expect("run fixtures/busybox/build.sh (or `cargo xtask busybox`)");
-        assert!(status.success(), "busybox build failed: {status}");
+    match std::fs::read(&bin) {
+        Ok(b) => Some(b),
+        Err(_) if std::env::var_os("CI").is_some() => {
+            panic!(
+                "{} missing: CI must run `cargo xtask fixtures` first",
+                bin.display()
+            )
+        }
+        Err(_) => {
+            eprintln!(
+                "SKIPPED: {} not built; run `cargo xtask fixtures` to enable the M2 busybox acceptance",
+                bin.display()
+            );
+            None
+        }
     }
-    std::fs::read(&bin).expect("read busybox")
 }
 
-fn run_sh(backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
+/// Host directory with `/bin/busybox` and `/bin/<applet> -> busybox` symlinks.
+struct RootDir(PathBuf);
+
+impl RootDir {
+    fn with_busybox(elf: &[u8], applets: &[&str]) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-m2-busybox-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("busybox"), elf).unwrap();
+        std::fs::set_permissions(bin.join("busybox"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        for applet in applets {
+            std::os::unix::fs::symlink("busybox", bin.join(applet)).unwrap();
+        }
+        Self(dir)
+    }
+}
+
+impl Drop for RootDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_sh(root: &RootDir, backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
     // The console sink is process-wide: one guest at a time.
     static CONSOLE: Mutex<()> = Mutex::new(());
     let _console = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -50,7 +89,7 @@ fn run_sh(backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
     })));
     let boot = ResolvedColdBoot {
         rootfs: None,
-        elf_bytes: busybox(),
+        elf_bytes: Vec::new(),
         argv: vec![
             b"/bin/sh".to_vec(),
             b"-c".to_vec(),
@@ -59,7 +98,8 @@ fn run_sh(backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
         envp: vec![b"PATH=/bin".to_vec(), b"HOME=/".to_vec()],
         execfn: b"/bin/sh".to_vec(),
     };
-    let mut sandbox = RunningSandbox::launch_on_backend(backend, boot).expect("launch busybox");
+    let fs = SandboxFsConfig::with_root(RootSource::HostDir(root.0.clone()));
+    let mut sandbox = RunningSandbox::launch_with_fs(backend, boot, fs).expect("launch busybox");
     let done = sandbox
         .recv_completion_timeout(Duration::from_secs(60))
         .expect("busybox finished within 60 s");
@@ -72,10 +112,14 @@ fn run_sh(backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
     )
 }
 
+/// `sleep` is not an ash builtin: ash finds `/bin/sleep` on `PATH` in a root
+/// populated from a host directory, forks and execs it.
 #[test]
 fn busybox_sh_sleep_echo_ok() {
+    let Some(elf) = busybox() else { return };
+    let root = RootDir::with_busybox(&elf, &["sh", "sleep"]);
     for backend in [PlatformBackend::Auto, PlatformBackend::Ptrace] {
-        let (exit, out, frames) = run_sh(backend, "sleep 1; echo ok");
+        let (exit, out, frames) = run_sh(&root, backend, "sleep 1; echo ok");
         assert_eq!(exit, TaskExit::GroupExited(0), "{backend:?}");
         assert_eq!(out, "ok\n", "{backend:?}");
         assert_eq!(frames, 0, "{backend:?}");
@@ -85,7 +129,13 @@ fn busybox_sh_sleep_echo_ok() {
 /// A subshell forks; the parent reaps it with `wait4` and reports its status.
 #[test]
 fn busybox_sh_subshell_fork_and_wait() {
-    let (exit, out, frames) = run_sh(PlatformBackend::Auto, "(exit 3); echo $?; (echo sub)");
+    let Some(elf) = busybox() else { return };
+    let root = RootDir::with_busybox(&elf, &["sh"]);
+    let (exit, out, frames) = run_sh(
+        &root,
+        PlatformBackend::Auto,
+        "(exit 3); echo $?; (echo sub)",
+    );
     assert_eq!(
         (exit, out.as_str(), frames),
         (TaskExit::GroupExited(0), "3\nsub\n", 0)

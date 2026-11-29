@@ -29,13 +29,14 @@ use rvisor_kernel_fs::{
 };
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, JobId, JobTier, PlacementEpoch, WardenControlMessage,
-    WardenStartColdBoot,
+    Attempt, ExitReason, FrameHeader, HostArch, JobId, JobTier, PlacementEpoch,
+    WardenControlMessage, WardenStartColdBoot,
 };
 use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
 use rvisor_warden::image::resolve_rootfs_elf;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 use rvisor_warden_guestfs::GuestFsConfig;
+use rvisor_warden_snapshot::CaptureOptions;
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -414,11 +415,7 @@ fn direct_run_platform_flag_selects_backend_and_rejects_unknown() {
     fs::set_permissions(&elf, fs::Permissions::from_mode(0o755)).unwrap();
     let elf = elf.to_str().unwrap();
 
-    let mut platforms = vec!["auto", "ptrace"];
-    if cfg!(target_arch = "x86_64") {
-        platforms.push("systrap");
-    }
-    for p in platforms {
+    for p in ["auto", "ptrace", "systrap"] {
         let mut cmd = warden(&["--platform", p, "--run", elf, "--", "noroot"]);
         cmd.env("RVISOR_PLATFORM", "bogus");
         let (status, out, err) = run_warden(cmd, b"");
@@ -587,4 +584,45 @@ fn stdin_read_blocks_until_sigterm_interrupts_it() {
         "SIGTERM must interrupt the blocked read"
     );
     reader.join().unwrap();
+}
+
+#[test]
+fn live_snapshot_is_refused_after_the_guest_changes_tmp() {
+    let tmp = TempDir::new("rvisor-m2-snapshot-refusal");
+    make_rootfs(&tmp.0);
+    let console = Console::capture();
+    let boot = resolve_rootfs_elf(Path::new("/bin/probe"), &["hold".into()]);
+    let fs = SandboxFsConfig::with_root(RootSource::HostDir(tmp.0.clone()));
+    let mut sandbox =
+        RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, fs).expect("launch");
+    let deadline = Instant::now() + GUEST_TIMEOUT;
+    while !console.text().lines().any(|l| l == "held") {
+        assert!(
+            Instant::now() < deadline,
+            "probe never reached hold: {}",
+            console.text()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let err = sandbox
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(1, 1), native_arch()),
+        )
+        .expect_err("snapshot must be refused after a /tmp write");
+    assert!(err.to_string().contains("tmpfs"), "{err}");
+    sandbox.send_sigkill().unwrap();
+    let done = sandbox
+        .recv_completion_timeout(GUEST_TIMEOUT)
+        .expect("killed");
+    assert_eq!(done.live_frames_after_teardown, 0);
+}
+
+fn native_arch() -> HostArch {
+    if cfg!(target_arch = "aarch64") {
+        HostArch::Arm64
+    } else {
+        HostArch::X86_64
+    }
 }

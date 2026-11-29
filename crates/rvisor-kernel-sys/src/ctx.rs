@@ -11,17 +11,22 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
-use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
-use rvisor_kernel_mm::{FaultError, FaultResolution, MmError, MmManager};
+use rvisor_kernel_mm::{
+    FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager, ResolvedGuestWord,
+    prot_from_abi,
+};
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
-use crate::elf::{ElfLoadError, ElfLoadSpec, LoadedElf};
 use crate::process::Kernel;
+
+/// Non-faulting `u32` reader handed out by [`GuestMm::with_resident_u32_reader`].
+pub type GuestU32Reader<'a> = dyn Fn(u64) -> Option<u32> + 'a;
 
 /// Object-safe interface to guest virtual memory management (`rvisor-kernel-mm`).
 ///
@@ -73,6 +78,49 @@ pub trait GuestMm: Send + Sync {
         len: u64,
         prot_bits: u32,
     ) -> Result<(), MmError>;
+
+    /// Linux file-backed `mmap(2)` over an F3 `FileContent` (raw `PROT_*` / `MAP_*` bits).
+    /// `may_write == false` (a shared map of a read-only fd) makes `mprotect(PROT_WRITE)` fail.
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_file_abi(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _prot_bits: u32,
+        _flags: u32,
+        _file_content: Handle<FileContent>,
+        _file_offset: u64,
+        _may_write: bool,
+    ) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Anonymous private mapping that stands in for a file without a `FileContent`.
+    fn mmap_file_snapshot_abi(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _prot_bits: u32,
+        _flags: u32,
+    ) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Linux `madvise(2)` range operations (see [`MmManager::madvise`]).
+    fn madvise(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _op: Madvise,
+    ) -> Result<(), MmError> {
+        Err(MmError::Unsupported)
+    }
 
     /// Copy bytes from guest virtual memory into `dst`.
     fn copy_in(
@@ -147,16 +195,35 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
-    /// Load an executable image into a fresh `as_handle` (`execve`).
-    fn load_exec_image(
+    /// Resolve the guest `u32` at `uaddr` to its resident backing (`None` if not
+    /// resident) for a futex value check. Call with no kernel lock held.
+    /// The default (no extent-backed memory) fails futex value checks with `EINVAL`.
+    fn resolve_guest_word(
         &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        image: &[u8],
-        spec: &ElfLoadSpec<'_>,
-    ) -> Result<LoadedElf, ElfLoadError> {
-        let _ = (thread, as_handle, image, spec);
-        Err(ElfLoadError::Mm(MmError::Unsupported))
+        _as_handle: Handle<AddressSpace>,
+        _uaddr: u64,
+    ) -> Result<Option<ResolvedGuestWord>, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Non-faulting load of a resolved word, safe under `LockLevel::FutexBucket`.
+    fn load_resolved_u32(&self, _word: &ResolvedGuestWord) -> Option<u32> {
+        None
+    }
+
+    /// Run `f` with a non-faulting `u32` reader while the address space's active
+    /// map is held shared (no remap or CoW break interleaves); `f` must not block.
+    fn with_resident_u32_reader(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _f: &mut dyn FnMut(&GuestU32Reader<'_>),
+    ) -> Result<(), MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// The ELF loader's view of this memory manager (for `execve`).
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        None
     }
 }
 
@@ -220,6 +287,63 @@ impl<P: Platform> GuestMm for MmManager<P> {
         prot_bits: u32,
     ) -> Result<(), MmError> {
         MmManager::mprotect_abi(self, thread, as_handle, addr, len, prot_bits)
+    }
+
+    #[inline]
+    fn mmap_file_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+        may_write: bool,
+    ) -> Result<u64, MmError> {
+        let extra = if may_write {
+            MappingFlags::default()
+        } else {
+            MappingFlags::NO_MAYWRITE
+        };
+        MmManager::mmap_file_ext(
+            self,
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot_from_abi(prot_bits)?,
+            flags,
+            file_content,
+            file_offset,
+            extra,
+        )
+    }
+
+    #[inline]
+    fn mmap_file_snapshot_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+    ) -> Result<u64, MmError> {
+        MmManager::mmap_file_snapshot_abi(self, thread, as_handle, addr, len, prot_bits, flags)
+    }
+
+    #[inline]
+    fn madvise(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        op: Madvise,
+    ) -> Result<(), MmError> {
+        MmManager::madvise(self, thread, as_handle, addr, len, op)
     }
 
     #[inline]
@@ -293,14 +417,32 @@ impl<P: Platform> GuestMm for MmManager<P> {
         MmManager::dec_ref(self, thread, as_handle).map(|_| ())
     }
 
-    fn load_exec_image(
+    #[inline]
+    fn resolve_guest_word(
         &self,
-        thread: &RegisteredThread,
         as_handle: Handle<AddressSpace>,
-        image: &[u8],
-        spec: &ElfLoadSpec<'_>,
-    ) -> Result<LoadedElf, ElfLoadError> {
-        crate::elf::load_static_elf64(self, thread, as_handle, image, spec)
+        uaddr: u64,
+    ) -> Result<Option<ResolvedGuestWord>, MmError> {
+        MmManager::resolve_guest_word(self, as_handle, uaddr)
+    }
+
+    #[inline]
+    fn load_resolved_u32(&self, word: &ResolvedGuestWord) -> Option<u32> {
+        MmManager::load_resolved_u32(self, word)
+    }
+
+    #[inline]
+    fn with_resident_u32_reader(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        f: &mut dyn FnMut(&GuestU32Reader<'_>),
+    ) -> Result<(), MmError> {
+        MmManager::with_resident_u32_reader(self, as_handle, |load| f(load))
+    }
+
+    #[inline]
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        Some(self)
     }
 }
 

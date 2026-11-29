@@ -650,25 +650,34 @@ mod live {
         assert_eq!(done.live_frames_after_teardown, 0);
     }
 
-    /// The pinned static busybox (`fixtures/busybox/build.sh`, as `m2_busybox_acceptance`).
-    fn busybox() -> Vec<u8> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    /// The static musl busybox from `cargo xtask fixtures`, or `None` (test skipped) when it
+    /// has not been built; under `CI` a missing fixture fails (as `m2_busybox_acceptance`).
+    fn busybox() -> Option<Vec<u8>> {
         let subdir = if cfg!(target_arch = "x86_64") {
             "x86_64-linux-musl"
         } else {
             "aarch64-linux-musl"
         };
-        let bin = root.join("target/fixtures").join(subdir).join("busybox");
-        if !bin.is_file() {
-            let status = Command::new("bash")
-                .arg(root.join("fixtures/busybox/build.sh"))
-                .arg(root.join("target/fixtures/src"))
-                .arg(&bin)
-                .status()
-                .expect("run fixtures/busybox/build.sh (or `cargo xtask busybox`)");
-            assert!(status.success(), "busybox build failed: {status}");
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures")
+            .join(subdir)
+            .join("busybox");
+        match fs::read(&bin) {
+            Ok(b) => Some(b),
+            Err(_) if std::env::var_os("CI").is_some() => {
+                panic!(
+                    "{} missing: CI must run `cargo xtask fixtures` first",
+                    bin.display()
+                )
+            }
+            Err(_) => {
+                eprintln!(
+                    "SKIPPED: {} not built; run `cargo xtask fixtures`",
+                    bin.display()
+                );
+                None
+            }
         }
-        fs::read(&bin).expect("read busybox")
     }
 
     /// Real busybox from the image: `/bin/sh -> busybox` in working dir `/etc`; `sh` forks
@@ -676,8 +685,9 @@ mod live {
     /// symlink.
     #[test]
     fn busybox_sh_from_rvim_root() {
+        let Some(busybox) = busybox() else { return };
         let tmp = TempDir::new("busybox");
-        let (store, source) = ingest_tree(&tmp, &[("bin/busybox", &busybox())], "/etc");
+        let (store, source) = ingest_tree(&tmp, &[("bin/busybox", &busybox)], "/etc");
         // `/bin/cat` by path: a bare `cat` exits 127 until the stat syscalls PATH search
         // needs are handled.
         let argv = ["sh", "-c", "sleep 1; /bin/cat greeting /etc/link; echo ok"]

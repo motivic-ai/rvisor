@@ -48,6 +48,7 @@ pub mod clock;
 pub mod futex;
 pub mod process;
 pub mod regs;
+pub mod resources;
 pub mod restart;
 pub mod signal;
 pub mod stw;
@@ -76,6 +77,12 @@ pub use process::{
     wstatus_exited, wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
 };
 pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
+pub use resources::{
+    GroupResources, NR_OPEN_MAX, RLIM_INFINITY, RLIM_NLIMITS, RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU,
+    RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NICE,
+    RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO, RLIMIT_RTTIME, RLIMIT_SIGPENDING,
+    RLIMIT_STACK, RLimit, SUID_DUMP_USER, TASK_COMM_LEN, TaskIdentity,
+};
 pub use restart::{
     RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED,
     RESTART_FLAG_SAVED_SIGMASK, RestartKind, RestartRecord,

@@ -30,3 +30,11 @@ harness = false
 [[bench]]
 name = "k2_ring0"
 harness = false
+
+[[bench]]
+name = "k3_patch_and_k4"
+harness = false
+
+[[bench]]
+name = "systrap_mt"
+harness = false

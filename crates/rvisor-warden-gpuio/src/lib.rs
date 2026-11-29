@@ -40,6 +40,8 @@ pub mod arena;
 pub mod cli;
 #[cfg(target_os = "linux")]
 pub mod client;
+#[cfg(target_os = "linux")]
+pub mod devcgroup;
 pub mod error;
 #[cfg(target_os = "linux")]
 pub mod poll;
@@ -58,13 +60,19 @@ pub use arena::{ARENA_SLOT_ALIGN, ArenaLease, MIN_ARENA_SIZE, SharedArena};
 pub use cli::{BrokerConfig, CliOptions, USAGE, parse_cli_args, run_broker, run_broker_cli};
 #[cfg(target_os = "linux")]
 pub use client::BrokerClient;
+#[cfg(target_os = "linux")]
+pub use devcgroup::{
+    ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DeviceCgroup, DeviceRule, current_cgroup_dir,
+};
 pub use error::{BrokerError, BrokerErrorCode, Result};
 pub use protocol::{
     AttachReply, AttachRole, BROKER_MAGIC, BrokerFd, BrokerFdInfo, BrokerStateSnapshot,
     CommitReply, DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN,
-    DEFAULT_WORKER_COUNT, FdKind, FrameHeader, IoctlResult, MAX_CONTROL_PAYLOAD_LEN,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PollLatchResult, Request, Response,
-    TransientMapInfo, TransientMappingId, WardenRole, is_supported_version, negotiate_version,
+    DEFAULT_WORKER_COUNT, FdKind, FrameHeader, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind,
+    IoctlResult, MAX_CONTROL_PAYLOAD_LEN, MAX_IOCTL_PATCHES, MAX_PATCH_OFFSET,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION, PROTOCOL_VERSION, PollLatchResult,
+    Request, Response, TransientMapInfo, TransientMappingId, WardenRole, is_supported_version,
+    negotiate_version,
 };
 #[cfg(target_os = "linux")]
 pub use ring::{IOCTL_RING_CAPACITY, IoctlJobRequest, IoctlRing};

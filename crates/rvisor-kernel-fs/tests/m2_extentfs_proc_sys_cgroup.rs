@@ -2574,7 +2574,7 @@ fn extentfs_edge_cases_o_trunc_o_append_cross_extent_sparse_write_and_hardlink_u
             env.fs_ctx,
             &env.fds,
             b"/edge/multi.bin",
-            OpenFlags::RDWR | OpenFlags::APPEND,
+            OpenFlags::RDWR,
             0,
         )
         .unwrap();
@@ -2584,9 +2584,22 @@ fn extentfs_edge_cases_o_trunc_o_append_cross_extent_sparse_write_and_hardlink_u
     assert_eq!(efs.stats().data_extents_copied_up, 2);
     assert_eq!(efs.stats().data_bytes_copied_up, 2 * EXT);
     // O_APPEND writes at EOF without touching extent 2 (still only 2 copied-up extents!).
-    env.vfs
-        .write(&env.thread, &env.fds, fd_multi, b"appended-tail")
+    // A separate descriptor: Linux `pwrite` on an `O_APPEND` file also appends.
+    let fd_append = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/edge/multi.bin",
+            OpenFlags::WRONLY | OpenFlags::APPEND,
+            0,
+        )
         .unwrap();
+    env.vfs
+        .write(&env.thread, &env.fds, fd_append, b"appended-tail")
+        .unwrap();
+    env.vfs.close(&env.thread, &env.fds, fd_append).unwrap();
     assert_eq!(efs.stats().data_extents_copied_up, 2);
     let mut tail = [0u8; 13];
     env.vfs

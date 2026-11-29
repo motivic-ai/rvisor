@@ -8,6 +8,7 @@
 //! - `spin`: two threads blocked in `futex`, a spinning child process, and `waitpid` (killed by the host).
 //! - `exec`: fork, child execs `/bin/proc-model exec-target hello`, parent expects 42.
 //! - `exec-threaded`: a thread blocks in `futex` while the main thread execs `exec-target`.
+//! - `exec-race`: two threads call `execve` at once; exactly one image runs.
 //! - `exec-target`: prints `target <argv[2]> <envp[0]>` and exits 42.
 
 #![no_main]
@@ -190,6 +191,20 @@ fn mode_exec_threaded() -> c_int {
     71
 }
 
+extern "C" fn exec_thread(_: *mut c_void) -> *mut c_void {
+    exec_target();
+    std::ptr::null_mut()
+}
+
+fn mode_exec_race() -> c_int {
+    let mut t = 0usize;
+    if unsafe { pthread_create(&mut t, std::ptr::null(), exec_thread, std::ptr::null_mut()) } != 0 {
+        return 80;
+    }
+    exec_target();
+    81
+}
+
 fn mode_exec_target(argv: &[&[u8]], envp: *const *const c_char) -> c_int {
     let env0 = unsafe { CStr::from_ptr(*envp) }.to_bytes();
     say(b"target ");
@@ -217,6 +232,7 @@ pub extern "C" fn main(
         Some(b"spin") => mode_spin(),
         Some(b"exec") => mode_exec(),
         Some(b"exec-threaded") => mode_exec_threaded(),
+        Some(b"exec-race") => mode_exec_race(),
         Some(b"exec-target") => mode_exec_target(&args, envp),
         _ => 2,
     }
