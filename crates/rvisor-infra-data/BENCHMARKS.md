@@ -572,122 +572,190 @@ Future create+resolve+await (WAL fdatasync):        443 ops/s
 Counter add (durable=true fdatasync, 16-thread group-commit):       5237 ops/s (6.80x over 1-thread)
 ```
 
-## WAL Checksum: Slice-by-16 vs CRC32C Instructions (nothing decided end to end; stays on software)
+## WAL Checksum: Slice-by-16 vs the `crc32c` Crate (not settled; waits for a quiet machine)
 
-- **Commit:** `56109b3c917f9e72fb81c73eb0e9777a8d86efd6`
-- **Toolchain, profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (inherits `release`, `opt-level = 3`).
-- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86_64, SSE4.2), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2` (virtualized WSL2 guest, shared host). Load average 160-190 on 32 threads during the three runs; it did not fall below 70 in the following 40 minutes.
-- **Command:**
+- **Commit:** `64ac0c3a888391b9ee809169b56002f00f7bec3b`
+- **Toolchain, profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (inherits `release`, `opt-level = 3`), `--features crc-bench`.
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86_64, SSE4.2), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2` (virtualized WSL2 guest, shared host). Load average 36-44 on 32 threads during the three runs.
+- **Command** (three back-to-back invocations, 16 s each):
   ```sh
-  cargo bench -p rvisor-infra-data --bench crc32c -- hw=<hw build> stub=<stub build>
+  cargo bench -p rvisor-infra-data --features crc-bench --bench crc32c
   ```
-  Without arguments only `this build` (slice-by-16, what ships) runs in part 2.
-- **The alternative builds:** the `rvisor-infra-data` binary built with `cargo build --release -p rvisor-infra-data --bin rvisor-infra-data` from this tree with one change each, then the change reverted. They are not committed code, so the end-to-end comparison is a claim in the sense of the root `AGENTS.md`.
-  - `hw`: `crc32c = { workspace = true }` under `[dependencies]`, and the first statement of `util::crc32c_update` is `return crc32c::crc32c_append(initial, data);`.
-  - `stub`: the first statement of `util::crc32c_update` is `return initial ^ data.len() as u32;` (no checksum at all; the ceiling).
+- **The two implementations:**
+  - `slice-by-16`: `util::crc32c_slice16`, what ships.
+  - `crc32c-crate`: `crc32c::crc32c_append` from `crc32c` 0.6.9, which uses SSE4.2 `crc32` on this CPU after run-time detection (arm64: `crc32c` when `crc` is detected; otherwise its own software fallback).
+  - The off-by-default `crc-bench` feature makes `crc32c` an optional dependency and makes `util::crc32c_update` choose between the two from `RVISOR_DATA_CRC32C` (`slice-by-16`, the default, or `crc32c-crate`), read once on first use. Without the feature, `crc32c_update` is a re-export of `crc32c_slice16`: no dispatch and no dependency.
 - **What it measures:**
-  - Part 1: `util::crc32c_update` against `crc32c::crc32c_append` (`crc32c` 0.6.9, a dev-dependency: SSE4.2 `crc32` after run-time detection here, arm64 `crc32c` when the `crc` feature is detected) on the same buffer, five alternating 100 ms windows each, median. Both agree on every size.
-  - Part 2: the comparator's `RingAppend 4 KiB B=1024 WAL buf` shape: one client over TCP loopback, `--durability buffered`, `durable=true`, 1024 items of 4096 B per batch, 64 timed batches after 2 warm-up, one fresh server per trial, the three builds in rotating order within each of 3 trials. `server cpu/batch` is the server's on-CPU time over the timed batches (sum of `/proc/<pid>/task/*/schedstat`) divided by 64. The WAL write path frames each record with one CRC32C over header and payload, so a batch checksums at least its 4 MiB of items.
+  - Part 1: both functions on the same buffer, five alternating 100 ms windows each, median.
+  - Part 2: the server binary of the same build, started once per implementation per trial in rotating order, `--durability buffered`, state under `TMPDIR`. One client over TCP loopback appends `B=1024` batches with `durable=true`: the comparator's `RingAppend 4 KiB B=1024 WAL buf` row, and the same at 1 KiB and 64 B. Each trial moves 256 MiB of items (64 batches at 4 KiB, 256 at 1 KiB, 4096 at 64 B) after 2 warm-up batches.
+  - `server cpu/batch` is the server's on-CPU time over the timed batches (sum of `/proc/<pid>/task/*/schedstat`) divided by the batch count.
+  - `checksum of one batch's items` times one call per item over the batch in-process, for scale.
 
 ### Part 1, GB/s (1e9 bytes), min-max of the 3 runs
 
 | bytes | slice-by-16 | `crc32c` crate | ratio within a run |
 |---:|---:|---:|---:|
-| 64 | 0.52-1.00 | 1.16-2.91 | 2.2-2.9x |
-| 1 KiB | 0.44-1.80 | 2.68-10.47 | 5.8-11.5x |
-| 4 KiB | 0.42-2.35 | 4.07-18.18 | 7.7-10.8x |
-| 64 KiB | 0.43-1.54 | 5.04-17.99 | 11.7-15.6x |
-| 4 MiB | 0.49-0.63 | 4.81-5.45 | 7.6-10.5x |
+| 64 | 2.72-2.79 | 9.71-10.11 | 3.5-3.6x |
+| 1 KiB | 2.72-2.78 | 22.40-22.93 | 8.1-8.3x |
+| 4 KiB | 2.67-2.75 | 26.71-28.58 | 10.0-10.4x |
+| 64 KiB | 2.51-2.79 | 30.65-35.60 | 12.1-12.8x |
+| 4 MiB | 2.60-2.74 | 32.65-34.72 | 12.6-12.7x |
 
-The instructions win outside the spread at every size. Three earlier runs at `6d74aecb183bc40ccfd84c00b99fce3ab4af19a2` (same bench without the CPU column, load average about 100) gave ratios 2.2-2.4x at 64 B and 6.6-12.7x from 1 KiB up, with slice-by-16 at up to 2.53 GB/s and the instructions at up to 30.18 GB/s.
+### Part 2, `RingAppend B=1024 WAL buf`, min-max of the 3 trials within each run
 
-### Part 2, `RingAppend 4 KiB B=1024 WAL buf`, min-max of 3 trials per run
+| run | items | implementation | msgs/s | batch p50 us | server cpu/batch us | one batch's checksum us |
+|---|---|---|---:|---:|---:|---:|
+| 1 | 4 KiB | slice-by-16 | 103433-142361 | 7339.3-9089.2 | 6204.0-8484.2 | 1629.8 |
+| 1 | 4 KiB | crc32c-crate | 137182-206395 | 4636.7-6073.2 | 4324.1-5339.9 | 165.9 |
+| 2 | 4 KiB | slice-by-16 | 139339-163234 | 5935.4-7403.1 | 5603.5-6781.2 | 1830.6 |
+| 2 | 4 KiB | crc32c-crate | 129097-256361 | 3909.1-8412.3 | 3593.2-6414.5 | 175.5 |
+| 3 | 4 KiB | slice-by-16 | 118363-216475 | 4704.5-8258.0 | 4387.8-7790.4 | 1507.5 |
+| 3 | 4 KiB | crc32c-crate | 213865-293440 | 3505.5-4692.3 | 3186.7-4027.8 | 150.2 |
+| 1 | 1 KiB | slice-by-16 | 708001-738439 | 1371.0-1420.9 | 1193.1-1226.8 | 397.1 |
+| 1 | 1 KiB | crc32c-crate | 890952-972579 | 1048.0-1218.0 | 849.6-928.6 | 54.6 |
+| 2 | 1 KiB | slice-by-16 | 380353-800844 | 1299.4-1860.5 | 1100.4-1651.5 | 404.4 |
+| 2 | 1 KiB | crc32c-crate | 929619-999126 | 1010.8-1093.6 | 822.8-881.1 | 53.1 |
+| 3 | 1 KiB | slice-by-16 | 819470-923715 | 1115.5-1198.7 | 953.5-1099.5 | 386.7 |
+| 3 | 1 KiB | crc32c-crate | 1076609-1137585 | 900.7-950.9 | 733.4-781.9 | 45.7 |
+| 1 | 64 B | slice-by-16 | 4154166-5437467 | 162.0-242.6 | 138.8-171.8 | 23.5 |
+| 1 | 64 B | crc32c-crate | 4500512-6106117 | 138.5-221.7 | 121.1-150.8 | 6.6 |
+| 2 | 64 B | slice-by-16 | 3907814-4238145 | 238.2-254.7 | 168.0-180.1 | 23.9 |
+| 2 | 64 B | crc32c-crate | 4448823-4974275 | 186.9-232.7 | 136.9-155.5 | 7.9 |
+| 3 | 64 B | slice-by-16 | 4430980-4683729 | 214.1-225.4 | 151.8-160.6 | 23.7 |
+| 3 | 64 B | crc32c-crate | 4556484-5025339 | 199.4-220.0 | 136.0-151.0 | 8.6 |
 
-| run | build | msgs/s | batch p50 us | server cpu/batch us |
-|---|---|---:|---:|---:|
-| 1 | this build (slice-by-16) | 35084-71064 | 11297.0-24645.5 | 7057.9-9885.0 |
-| 1 | hw | 48113-124666 | 6292.7-18396.8 | 5119.3-8168.7 |
-| 1 | stub | 62237-145090 | 6229.8-12604.8 | 4631.9-6797.5 |
-| 2 | this build (slice-by-16) | 44879-101472 | 8435.1-14552.0 | 6567.2-12379.4 |
-| 2 | hw | 15938-125286 | 6944.6-61808.2 | 4785.3-9105.2 |
-| 2 | stub | 73151-113632 | 7715.3-11994.1 | 5539.1-5912.7 |
-| 3 | this build (slice-by-16) | 31035-81236 | 11347.7-27268.9 | 6856.3-13257.6 |
-| 3 | hw | 60142-128996 | 6638.5-16958.6 | 5277.8-6128.1 |
-| 3 | stub | 77072-105190 | 7591.5-9923.0 | 5739.5-8343.9 |
-
-- **Spread against gap:** msgs/s and batch p50 overlap between every pair of builds in every run. Server CPU per batch separates `hw` from `this build` in run 3 only (5277.8-6128.1 against 6856.3-13257.6 us) and overlaps in runs 1 and 2. Paired within a trial, `hw / this build` msgs/s is 0.36-2.49 over the 9 trials (above 1 in 8), and server CPU per batch `hw / this build` is 0.40-0.95 (below 1 in all 9). The `stub` build, which does no checksum, came out below `this build` in 1 of these 9 trials and in 3 of the 9 earlier ones, so host noise is larger than the whole checksum here.
-- **Decision:** nothing decided end to end on this host. The WAL path stays on slice-by-16; no production change. The cost of one 4 MiB batch's checksum, timed in the same runs, was 3597.9-6710.9 us in slice-by-16 and 368.7-769.8 us with the instructions, against batch p50s of 6229.8-61808.2 us, so the question is open, not answered no: re-run the command on a quiet host before deciding.
-- **Where hardware CRC32C could live (rustc 1.100.0, checked with the compiler):** a safe `#[target_feature(enable = "sse4.2")]` function may call `_mm_crc32_u64` without `unsafe`, but calling that function from any function without the feature is `E0133` (needs `unsafe`), also after `is_x86_feature_detected!`, and also when the whole build has `-C target-feature=+sse4.2` or `-C target-cpu=x86-64-v2` (rustc: "the sse4.2 target feature being enabled in the build configuration does not remove the requirement to list it in `#[target_feature]`"). Such a function does not coerce to a safe `fn` pointer, and `main` may not carry `#[target_feature]`. The same holds on arm64 for `crc` and `__crc32cd`. The workspace sets no `target-cpu` or `rustflags`; `x86_64-unknown-linux-gnu` enables only `fxsr`, `sse`, `sse2` and the arm64 Linux targets only `neon`. No existing dependency computes CRC32C (`crc32fast` is CRC-32/IEEE) and no crate on the unsafe allowlist does. So first-party hardware CRC32C needs one `unsafe` call and belongs in an allowlisted crate; the other route is the `crc32c` crate, whose `unsafe` stays inside it, as a reviewed dependency.
-- **Not run:** arm64 (no arm64 machine here); macOS.
+- **Spread against gap, within each run:**
+  - **1 KiB:** `crc32c-crate` is outside the spread on msgs/s, batch p50 and server CPU in all three runs.
+  - **4 KiB (the comparator row):** msgs/s overlaps in all three runs. Batch p50 and server CPU are outside the spread in runs 1 and 3, and overlap in run 2.
+  - **64 B:** msgs/s, p50 and CPU are outside the spread in run 2 only. CPU is barely outside in run 3 (151.0 against 151.8 us). Everything else overlaps.
+- **Decision:** not settled. The 4 KiB msgs/s spreads overlap on this shared host, and the row the question is about is the 4 KiB one, so the WAL stays on slice-by-16 for now. The command is to be re-run on a quiet machine, and that run decides. The 1 KiB row is the one consistent result here. The one-batch checksum (1507.5-1830.6 us of slice-by-16 against 150.2-175.5 us at 4 KiB) is the right size to explain the 4 KiB p50 and CPU gaps.
+- **Earlier runs:** six runs at load average 100-190 (commits `6d74aecb183bc40ccfd84c00b99fce3ab4af19a2` and `56109b3c917f9e72fb81c73eb0e9777a8d86efd6`, the 4 KiB row only, with server builds swapped by hand) overlapped on every end-to-end metric. They are superseded by this section and their raw output is not reproduced.
+- **Where hardware CRC32C could live (rustc 1.100.0, checked with the compiler):**
+  - A safe `#[target_feature(enable = "sse4.2")]` function may call `_mm_crc32_u64` without `unsafe`.
+  - Calling that function from any function without the feature is `E0133` (needs `unsafe`). That holds after `is_x86_feature_detected!`, and also when the whole build has `-C target-feature=+sse4.2` or `-C target-cpu=x86-64-v2`. rustc: "the sse4.2 target feature being enabled in the build configuration does not remove the requirement to list it in `#[target_feature]`".
+  - Such a function does not coerce to a safe `fn` pointer, and `main` may not carry `#[target_feature]`.
+  - The same holds on arm64 for `crc` and `__crc32cd`.
+  - The workspace sets no `target-cpu` or `rustflags`. `x86_64-unknown-linux-gnu` enables only `fxsr`, `sse` and `sse2`, and the arm64 Linux targets only `neon`.
+  - No other dependency computes CRC32C (`crc32fast` is CRC-32/IEEE), and no crate on the unsafe allowlist does.
+  - So first-party hardware CRC32C needs one `unsafe` call and belongs in an allowlisted crate. The other route is the `crc32c` crate as a reviewed dependency, with its `unsafe` inside it.
+- **Not run:** arm64 and macOS. `crc32c` was type-checked for `aarch64-unknown-linux-musl` here; its build script turned on its arm64 instruction path. `rvisor-infra-data` itself was not built for arm64 here: `ring` needs a cross C compiler that this host lacks.
 
 ```text
 === RUN 1 ===
 --- CRC32C, GB/s (1e9 bytes), median of 5 alternating 100 ms windows ---
 instructions: x86-64 SSE4.2 crc32
     bytes   slice-by-16  crc32c crate   ratio
-       64          0.94          2.50    2.6x
-     1024          1.80         10.47    5.8x
-     4096          1.35         14.64   10.8x
-    65536          1.54         17.99   11.7x
-  4194304          0.55          5.45   10.0x
+       64          2.72          9.82    3.6x
+     1024          2.72         22.40    8.2x
+     4096          2.67         26.71   10.0x
+    65536          2.51         30.65   12.2x
+  4194304          2.60         32.65   12.6x
 --- RingAppend 4096 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 64 waves after 2 warm-up, 3 trials ---
-trial 1  this build       35084 msgs/s  batch p50 24645.5 us  server cpu/batch 9885.0 us
-trial 1  hw               62302 msgs/s  batch p50 14222.8 us  server cpu/batch 5277.2 us
-trial 1  stub            145090 msgs/s  batch p50  6229.8 us  server cpu/batch 4631.9 us
-trial 2  hw               48113 msgs/s  batch p50 18396.8 us  server cpu/batch 8168.7 us
-trial 2  stub             62237 msgs/s  batch p50 12604.8 us  server cpu/batch 6797.5 us
-trial 2  this build       43040 msgs/s  batch p50 21139.2 us  server cpu/batch 8642.5 us
-trial 3  stub             93000 msgs/s  batch p50  9781.1 us  server cpu/batch 6295.2 us
-trial 3  this build       71064 msgs/s  batch p50 11297.0 us  server cpu/batch 7057.9 us
-trial 3  hw              124666 msgs/s  batch p50  6292.7 us  server cpu/batch 5119.3 us
-this build   35084-71064 msgs/s  batch p50 11297.0-24645.5 us  server cpu/batch 7057.9-9885.0 us (min-max of 3)
-hw           48113-124666 msgs/s  batch p50 6292.7-18396.8 us  server cpu/batch 5119.3-8168.7 us (min-max of 3)
-stub         62237-145090 msgs/s  batch p50 6229.8-12604.8 us  server cpu/batch 4631.9-6797.5 us (min-max of 3)
-checksum of one 4 MiB batch: slice-by-16 4289.6 us, crc32c crate 368.7 us
+trial 1  slice-by-16     103433 msgs/s  batch p50   9089.2 us  server cpu/batch 8484.2 us
+trial 1  crc32c-crate    203218 msgs/s  batch p50   4946.6 us  server cpu/batch 4324.1 us
+trial 2  crc32c-crate    206395 msgs/s  batch p50   4636.7 us  server cpu/batch 4329.0 us
+trial 2  slice-by-16     142361 msgs/s  batch p50   7339.3 us  server cpu/batch 6301.7 us
+trial 3  slice-by-16     129410 msgs/s  batch p50   8035.7 us  server cpu/batch 6204.0 us
+trial 3  crc32c-crate    137182 msgs/s  batch p50   6073.2 us  server cpu/batch 5339.9 us
+slice-by-16  103433-142361 msgs/s  batch p50 7339.3-9089.2 us  server cpu/batch 6204.0-8484.2 us (min-max of 3)
+crc32c-crate 137182-206395 msgs/s  batch p50 4636.7-6073.2 us  server cpu/batch 4324.1-5339.9 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 1629.8 us, crc32c crate 165.9 us
+--- RingAppend 1024 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 256 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     738439 msgs/s  batch p50   1371.0 us  server cpu/batch 1193.1 us
+trial 1  crc32c-crate    972579 msgs/s  batch p50   1048.0 us  server cpu/batch 857.5 us
+trial 2  crc32c-crate    942262 msgs/s  batch p50   1153.8 us  server cpu/batch 849.6 us
+trial 2  slice-by-16     723919 msgs/s  batch p50   1420.9 us  server cpu/batch 1195.0 us
+trial 3  slice-by-16     708001 msgs/s  batch p50   1406.6 us  server cpu/batch 1226.8 us
+trial 3  crc32c-crate    890952 msgs/s  batch p50   1218.0 us  server cpu/batch 928.6 us
+slice-by-16  708001-738439 msgs/s  batch p50 1371.0-1420.9 us  server cpu/batch 1193.1-1226.8 us (min-max of 3)
+crc32c-crate 890952-972579 msgs/s  batch p50 1048.0-1218.0 us  server cpu/batch 849.6-928.6 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 397.1 us, crc32c crate 54.6 us
+--- RingAppend 64 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 4096 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16    5437467 msgs/s  batch p50    162.0 us  server cpu/batch 138.8 us
+trial 1  crc32c-crate   6106117 msgs/s  batch p50    138.5 us  server cpu/batch 121.1 us
+trial 2  crc32c-crate   4912560 msgs/s  batch p50    220.1 us  server cpu/batch 144.0 us
+trial 2  slice-by-16    5384593 msgs/s  batch p50    163.4 us  server cpu/batch 144.5 us
+trial 3  slice-by-16    4154166 msgs/s  batch p50    242.6 us  server cpu/batch 171.8 us
+trial 3  crc32c-crate   4500512 msgs/s  batch p50    221.7 us  server cpu/batch 150.8 us
+slice-by-16  4154166-5437467 msgs/s  batch p50 162.0-242.6 us  server cpu/batch 138.8-171.8 us (min-max of 3)
+crc32c-crate 4500512-6106117 msgs/s  batch p50 138.5-221.7 us  server cpu/batch 121.1-150.8 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 23.5 us, crc32c crate 6.6 us
 === RUN 2 ===
 --- CRC32C, GB/s (1e9 bytes), median of 5 alternating 100 ms windows ---
 instructions: x86-64 SSE4.2 crc32
     bytes   slice-by-16  crc32c crate   ratio
-       64          1.00          2.91    2.9x
-     1024          0.83          9.59   11.5x
-     4096          2.35         18.18    7.7x
-    65536          1.01         15.66   15.6x
-  4194304          0.63          4.81    7.6x
+       64          2.77          9.71    3.5x
+     1024          2.78         22.93    8.3x
+     4096          2.75         28.58   10.4x
+    65536          2.79         35.60   12.8x
+  4194304          2.74         34.72   12.7x
 --- RingAppend 4096 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 64 waves after 2 warm-up, 3 trials ---
-trial 1  this build       44879 msgs/s  batch p50 14552.0 us  server cpu/batch 12379.4 us
-trial 1  hw               15938 msgs/s  batch p50 61808.2 us  server cpu/batch 9105.2 us
-trial 1  stub            108301 msgs/s  batch p50  7715.3 us  server cpu/batch 5912.7 us
-trial 2  hw              125286 msgs/s  batch p50  7737.8 us  server cpu/batch 4785.3 us
-trial 2  stub            113632 msgs/s  batch p50  9013.4 us  server cpu/batch 5539.1 us
-trial 2  this build      101472 msgs/s  batch p50  8435.1 us  server cpu/batch 6622.3 us
-trial 3  stub             73151 msgs/s  batch p50 11994.1 us  server cpu/batch 5611.8 us
-trial 3  this build       71536 msgs/s  batch p50 12849.5 us  server cpu/batch 6567.2 us
-trial 3  hw              118047 msgs/s  batch p50  6944.6 us  server cpu/batch 5950.3 us
-this build   44879-101472 msgs/s  batch p50 8435.1-14552.0 us  server cpu/batch 6567.2-12379.4 us (min-max of 3)
-hw           15938-125286 msgs/s  batch p50 6944.6-61808.2 us  server cpu/batch 4785.3-9105.2 us (min-max of 3)
-stub         73151-113632 msgs/s  batch p50 7715.3-11994.1 us  server cpu/batch 5539.1-5912.7 us (min-max of 3)
-checksum of one 4 MiB batch: slice-by-16 6710.9 us, crc32c crate 769.8 us
+trial 1  slice-by-16     139339 msgs/s  batch p50   7403.1 us  server cpu/batch 6781.2 us
+trial 1  crc32c-crate    256361 msgs/s  batch p50   3909.1 us  server cpu/batch 3593.2 us
+trial 2  crc32c-crate    233874 msgs/s  batch p50   4265.9 us  server cpu/batch 3844.9 us
+trial 2  slice-by-16     160264 msgs/s  batch p50   6075.7 us  server cpu/batch 5611.5 us
+trial 3  slice-by-16     163234 msgs/s  batch p50   5935.4 us  server cpu/batch 5603.5 us
+trial 3  crc32c-crate    129097 msgs/s  batch p50   8412.3 us  server cpu/batch 6414.5 us
+slice-by-16  139339-163234 msgs/s  batch p50 5935.4-7403.1 us  server cpu/batch 5603.5-6781.2 us (min-max of 3)
+crc32c-crate 129097-256361 msgs/s  batch p50 3909.1-8412.3 us  server cpu/batch 3593.2-6414.5 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 1830.6 us, crc32c crate 175.5 us
+--- RingAppend 1024 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 256 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     615647 msgs/s  batch p50   1585.7 us  server cpu/batch 1403.7 us
+trial 1  crc32c-crate    929619 msgs/s  batch p50   1093.6 us  server cpu/batch 881.1 us
+trial 2  crc32c-crate    958508 msgs/s  batch p50   1038.4 us  server cpu/batch 846.4 us
+trial 2  slice-by-16     380353 msgs/s  batch p50   1860.5 us  server cpu/batch 1651.5 us
+trial 3  slice-by-16     800844 msgs/s  batch p50   1299.4 us  server cpu/batch 1100.4 us
+trial 3  crc32c-crate    999126 msgs/s  batch p50   1010.8 us  server cpu/batch 822.8 us
+slice-by-16  380353-800844 msgs/s  batch p50 1299.4-1860.5 us  server cpu/batch 1100.4-1651.5 us (min-max of 3)
+crc32c-crate 929619-999126 msgs/s  batch p50 1010.8-1093.6 us  server cpu/batch 822.8-881.1 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 404.4 us, crc32c crate 53.1 us
+--- RingAppend 64 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 4096 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16    3907814 msgs/s  batch p50    254.7 us  server cpu/batch 180.1 us
+trial 1  crc32c-crate   4974275 msgs/s  batch p50    186.9 us  server cpu/batch 136.9 us
+trial 2  crc32c-crate   4448823 msgs/s  batch p50    232.7 us  server cpu/batch 155.5 us
+trial 2  slice-by-16    4229066 msgs/s  batch p50    243.3 us  server cpu/batch 168.1 us
+trial 3  slice-by-16    4238145 msgs/s  batch p50    238.2 us  server cpu/batch 168.0 us
+trial 3  crc32c-crate   4588767 msgs/s  batch p50    217.7 us  server cpu/batch 148.1 us
+slice-by-16  3907814-4238145 msgs/s  batch p50 238.2-254.7 us  server cpu/batch 168.0-180.1 us (min-max of 3)
+crc32c-crate 4448823-4974275 msgs/s  batch p50 186.9-232.7 us  server cpu/batch 136.9-155.5 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 23.9 us, crc32c crate 7.9 us
 === RUN 3 ===
 --- CRC32C, GB/s (1e9 bytes), median of 5 alternating 100 ms windows ---
 instructions: x86-64 SSE4.2 crc32
     bytes   slice-by-16  crc32c crate   ratio
-       64          0.52          1.16    2.2x
-     1024          0.44          2.68    6.1x
-     4096          0.42          4.07    9.6x
-    65536          0.43          5.04   11.7x
-  4194304          0.49          5.09   10.5x
+       64          2.79         10.11    3.6x
+     1024          2.78         22.49    8.1x
+     4096          2.71         27.35   10.1x
+    65536          2.75         33.33   12.1x
+  4194304          2.71         34.06   12.6x
 --- RingAppend 4096 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 64 waves after 2 warm-up, 3 trials ---
-trial 1  this build       31035 msgs/s  batch p50 27268.9 us  server cpu/batch 13257.6 us
-trial 1  hw               77428 msgs/s  batch p50 11575.6 us  server cpu/batch 5277.8 us
-trial 1  stub            104638 msgs/s  batch p50  7591.5 us  server cpu/batch 5852.7 us
-trial 2  hw               60142 msgs/s  batch p50 16958.6 us  server cpu/batch 5485.9 us
-trial 2  stub            105190 msgs/s  batch p50  7837.8 us  server cpu/batch 5739.5 us
-trial 2  this build       53769 msgs/s  batch p50 19019.7 us  server cpu/batch 6869.4 us
-trial 3  stub             77072 msgs/s  batch p50  9923.0 us  server cpu/batch 8343.9 us
-trial 3  this build       81236 msgs/s  batch p50 11347.7 us  server cpu/batch 6856.3 us
-trial 3  hw              128996 msgs/s  batch p50  6638.5 us  server cpu/batch 6128.1 us
-this build   31035-81236 msgs/s  batch p50 11347.7-27268.9 us  server cpu/batch 6856.3-13257.6 us (min-max of 3)
-hw           60142-128996 msgs/s  batch p50 6638.5-16958.6 us  server cpu/batch 5277.8-6128.1 us (min-max of 3)
-stub         77072-105190 msgs/s  batch p50 7591.5-9923.0 us  server cpu/batch 5739.5-8343.9 us (min-max of 3)
-checksum of one 4 MiB batch: slice-by-16 3597.9 us, crc32c crate 733.0 us
+trial 1  slice-by-16     118363 msgs/s  batch p50   8258.0 us  server cpu/batch 7790.4 us
+trial 1  crc32c-crate    213865 msgs/s  batch p50   4692.3 us  server cpu/batch 4027.8 us
+trial 2  crc32c-crate    293440 msgs/s  batch p50   3505.5 us  server cpu/batch 3186.7 us
+trial 2  slice-by-16     181499 msgs/s  batch p50   5345.7 us  server cpu/batch 5296.9 us
+trial 3  slice-by-16     216475 msgs/s  batch p50   4704.5 us  server cpu/batch 4387.8 us
+trial 3  crc32c-crate    269765 msgs/s  batch p50   3722.4 us  server cpu/batch 3431.2 us
+slice-by-16  118363-216475 msgs/s  batch p50 4704.5-8258.0 us  server cpu/batch 4387.8-7790.4 us (min-max of 3)
+crc32c-crate 213865-293440 msgs/s  batch p50 3505.5-4692.3 us  server cpu/batch 3186.7-4027.8 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 1507.5 us, crc32c crate 150.2 us
+--- RingAppend 1024 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 256 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     819470 msgs/s  batch p50   1198.7 us  server cpu/batch 1099.5 us
+trial 1  crc32c-crate   1076609 msgs/s  batch p50    930.4 us  server cpu/batch 781.9 us
+trial 2  crc32c-crate   1092654 msgs/s  batch p50    950.9 us  server cpu/batch 752.6 us
+trial 2  slice-by-16     878906 msgs/s  batch p50   1192.4 us  server cpu/batch 1010.7 us
+trial 3  slice-by-16     923715 msgs/s  batch p50   1115.5 us  server cpu/batch 953.5 us
+trial 3  crc32c-crate   1137585 msgs/s  batch p50    900.7 us  server cpu/batch 733.4 us
+slice-by-16  819470-923715 msgs/s  batch p50 1115.5-1198.7 us  server cpu/batch 953.5-1099.5 us (min-max of 3)
+crc32c-crate 1076609-1137585 msgs/s  batch p50 900.7-950.9 us  server cpu/batch 733.4-781.9 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 386.7 us, crc32c crate 45.7 us
+--- RingAppend 64 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 4096 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16    4430980 msgs/s  batch p50    225.4 us  server cpu/batch 160.6 us
+trial 1  crc32c-crate   4616438 msgs/s  batch p50    214.1 us  server cpu/batch 148.6 us
+trial 2  crc32c-crate   4556484 msgs/s  batch p50    220.0 us  server cpu/batch 151.0 us
+trial 2  slice-by-16    4496129 msgs/s  batch p50    220.8 us  server cpu/batch 157.7 us
+trial 3  slice-by-16    4683729 msgs/s  batch p50    214.1 us  server cpu/batch 151.8 us
+trial 3  crc32c-crate   5025339 msgs/s  batch p50    199.4 us  server cpu/batch 136.0 us
+slice-by-16  4430980-4683729 msgs/s  batch p50 214.1-225.4 us  server cpu/batch 151.8-160.6 us (min-max of 3)
+crc32c-crate 4556484-5025339 msgs/s  batch p50 199.4-220.0 us  server cpu/batch 136.0-151.0 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 23.7 us, crc32c crate 8.6 us
 ```
