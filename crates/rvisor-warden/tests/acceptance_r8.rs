@@ -8,9 +8,8 @@
 //!
 //! Launches the `rvisor-warden` binary with fresh temporary directories and
 //! speaks `rvisor_protocol::WardenControlMessage` over its listening Unix socket.
-//! Runs live on Linux `aarch64` (`PtracePlatform` + `LinuxHost`) and Linux
-//! `x86_64` (default `SeccompTrapPlatform`, plus explicit `PtracePlatform` and
-//! `KvmPlatform` coverage).
+//! Runs live on Linux `aarch64` and `x86_64` (default `SeccompTrapPlatform`, plus
+//! explicit `PtracePlatform`, and `KvmPlatform` on `x86_64`).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -433,6 +432,16 @@ fn r8_cold_boot_raw_sigaction_trampoline_exits_zero() {
 #[test]
 fn r8_cold_boot_spinloop_sigterm_on_ptrace() {
     run_fixture_cold_boot_and_sigterm("spinloop", Some("ptrace"));
+}
+
+#[test]
+fn r8_cold_boot_raw_sigaction_trampoline_on_ptrace() {
+    run_fixture_cold_boot_and_sigterm("spinloop-raw-sigaction", Some("ptrace"));
+}
+
+#[test]
+fn r8_cold_boot_spinloop_sigterm_on_systrap() {
+    run_fixture_cold_boot_and_sigterm("spinloop", Some("systrap"));
 }
 
 #[cfg(target_arch = "x86_64")]

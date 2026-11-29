@@ -21,8 +21,8 @@ use rvisor_blob::{
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_infra_registry::{
-    CompositeLiveRootSource, FAMILY_STATE_FILE_NAME, FAMILY_STATE_MAGIC, FAMILY_STATE_VERSION,
-    FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, HttpRequest,
+    Clock, CompositeLiveRootSource, FAMILY_STATE_FILE_NAME, FAMILY_STATE_MAGIC,
+    FAMILY_STATE_VERSION, FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, HttpRequest,
     InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LocalStagingTier,
     MAX_LEASE_TTL_MS, ManifestRegistry, ManualClock, ProfileHintKey, RegistryError,
     RegistryHttpHandler, RegistryHttpServer, ShardLogLiveRootSource, StagingGarbageCollector,
@@ -1979,7 +1979,7 @@ fn delete_profile_unblocks_gc_after_its_blob_is_lost() {
 }
 
 /// Round-2 review H1: a family whose mark fails is reported and left alone; the other families
-/// are still swept.
+/// are still swept. Round-3 review F8: the run then answers 500, with the report as its body.
 #[test]
 fn family_gc_sweeps_healthy_families_past_a_broken_one() {
     let r = rig("h1-bad-family");
@@ -2007,7 +2007,7 @@ fn family_gc_sweeps_healthy_families_past_a_broken_one() {
     r.clock.advance(10_000);
 
     let (status, body) = call_body(&r.handler, "POST", "/v1/gc/families/run", None, "");
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 500, "{body}");
     let failed = format!("\"failed_families\":[{{\"family_id\":{},", bad.0.0);
     assert!(body.contains(&failed), "{body}");
     assert!(body.contains("\"live_families_swept\":1"), "{body}");
@@ -2019,4 +2019,323 @@ fn family_gc_sweeps_healthy_families_past_a_broken_one() {
         bad.1.head(&bad.2).unwrap().is_some(),
         "broken family untouched"
     );
+}
+
+/// Round-3 review F1: a snapshot whose lease lapsed, and whose shared closure global GC then
+/// swept, is not registered again (leased or pinned) until that closure is uploaded again.
+#[test]
+fn a_lapsed_snapshot_is_not_revived_over_a_swept_closure() {
+    let r = rig("f1-swept");
+    let h = &r.handler;
+    let parent = put_index_blob(&r.shared, vec![], b"parent");
+    let fid = r.families.try_create_family(None).unwrap();
+    let fam_store = r.arena.family_store(fid).unwrap();
+    let snap = put_index_blob(&fam_store, vec![parent], b"family-snapshot");
+    let path = format!("/v1/families/{}/snapshots", fid.0);
+    let key = format_key(&snap).unwrap();
+    let leased = format!("{{\"snapshot_id\":\"{key}\",\"pinned\":false,\"ttl_ms\":1000}}");
+    let pinned = format!("{{\"snapshot_id\":\"{key}\",\"pinned\":true}}");
+    assert_eq!(call(h, "POST", &path, None, &leased), 200);
+
+    r.clock.advance(2_000);
+    r.gc.collect().unwrap();
+    assert!(
+        r.shared.head(&parent).unwrap().is_none(),
+        "lapsed closure swept"
+    );
+    assert!(
+        fam_store.head(&snap).unwrap().is_some(),
+        "snapshot still in its arena"
+    );
+
+    // The first refusal prunes the lapsed lease; the next registration is new and finds the
+    // swept parent.
+    for (body, why) in [(&leased, "lapsed"), (&pinned, "not in the store")] {
+        let (status, resp) = call_body(h, "POST", &path, None, body);
+        assert_eq!(status, 409, "{body}: {resp}");
+        assert!(resp.contains(why), "{resp}");
+    }
+    assert!(r.families.get_snapshot_lease(&snap).is_none());
+    r.gc.collect().expect("nothing dangling was registered");
+
+    put_index_blob(&r.shared, vec![], b"parent");
+    assert_eq!(call(h, "POST", &path, None, &pinned), 200);
+    r.gc.collect().expect("the closure is whole again");
+    assert!(r.shared.head(&parent).unwrap().is_some());
+}
+
+/// Round-3 review F1: a lapsed lease is refused even while its closure is still there (a mark
+/// that did not root it may be sweeping it), and the retry registers it as new.
+#[test]
+fn a_lapsed_lease_is_refused_once_then_registers_as_new() {
+    let r = rig("f1-lapsed");
+    let fid = r.families.try_create_family(None).unwrap();
+    let snap = put_index_blob(&r.arena.family_store(fid).unwrap(), vec![], b"snapshot");
+    r.families
+        .register_leased_snapshot(snap, Some(fid), 1_000, 0)
+        .unwrap();
+    r.clock.advance(1_000);
+    assert!(matches!(
+        r.families.register_pinned_snapshot(snap, Some(fid), 0),
+        Err(RegistryError::LeaseLapsed(id)) if id == snap
+    ));
+    assert!(r.families.get_snapshot_lease(&snap).is_none());
+    assert!(
+        r.families
+            .get_family(fid)
+            .unwrap()
+            .live_snapshots
+            .is_empty()
+    );
+    r.families
+        .register_pinned_snapshot(snap, Some(fid), 0)
+        .unwrap();
+    assert!(r.families.get_snapshot_lease(&snap).unwrap().pinned);
+}
+
+/// Round-3 review F3: a lost base image can be unpinned, which is what lets global GC run again.
+/// A whole one is refused, with or without live snapshots (the pin keeps it for snapshots not
+/// yet registered), and an error while deciding "lost" is an error.
+#[test]
+fn delete_base_image_unblocks_gc_after_it_is_lost() {
+    let r = rig("f3-base");
+    let h = &r.handler;
+    let base = put_index_blob(&r.shared, vec![], b"base");
+    let fid = r.families.try_create_family(Some(base)).unwrap();
+    let snap = put_index_blob(&r.arena.family_store(fid).unwrap(), vec![], b"snapshot");
+    r.families
+        .register_pinned_snapshot(snap, Some(fid), 0)
+        .unwrap();
+    let path = format!("/v1/families/{}/base_image", fid.0);
+
+    assert_eq!(call(h, "DELETE", &path, None, ""), 409);
+    r.gc.collect().unwrap();
+    assert!(r.shared.head(&base).unwrap().is_some(), "still pinned");
+
+    assert!(r.shared.delete(&base, None).unwrap());
+    assert!(matches!(
+        r.gc.collect(),
+        Err(RegistryError::MarkAborted { .. })
+    ));
+    let (status, body) = call_body(h, "DELETE", &path, None, "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        format!("{{\"family_id\":{},\"base_image\":null}}\n", fid.0)
+    );
+    assert_eq!(r.families.get_family(fid).unwrap().base_image, None);
+    r.gc.collect().expect("the lost base is no longer a root");
+    assert!(r.families.get_snapshot_lease(&snap).is_some());
+    assert_eq!(call(h, "DELETE", &path, None, ""), 200);
+
+    let idle_base = put_index_blob(&r.shared, vec![], b"idle-base");
+    let idle = r.families.try_create_family(Some(idle_base)).unwrap();
+    let idle_path = format!("/v1/families/{}/base_image", idle.0);
+    assert_eq!(call(h, "DELETE", &idle_path, None, ""), 409);
+    r.gc.collect().unwrap();
+    assert!(
+        r.shared.head(&idle_base).unwrap().is_some(),
+        "idle base pinned"
+    );
+
+    let tree = put_index_blob(&r.shared, vec![], b"tree");
+    let broken_base = put_index_blob(&r.shared, vec![tree], b"broken-base");
+    let broken = r.families.try_create_family(Some(broken_base)).unwrap();
+    assert!(r.shared.delete(&tree, None).unwrap());
+    let broken_path = format!("/v1/families/{}/base_image", broken.0);
+    assert_eq!(
+        call(h, "DELETE", &broken_path, None, ""),
+        200,
+        "lost below the root"
+    );
+    assert_eq!(r.families.get_family(broken).unwrap().base_image, None);
+
+    for (method, path, want) in [
+        ("GET", path.as_str(), 405),
+        ("POST", path.as_str(), 405),
+        ("DELETE", "/v1/families/99/base_image", 404),
+        ("DELETE", "/v1/families/0/base_image", 400),
+        ("DELETE", "/v1/families/+1/base_image", 400),
+        ("DELETE", "/v1/families/1/base_image/x", 404),
+    ] {
+        assert_eq!(call(h, method, path, None, ""), want, "{method} {path}");
+    }
+
+    // Not in the shared store, and every stat of a family directory fails: an error, still pinned.
+    assert!(r.shared.delete(&idle_base, None).unwrap());
+    let families_dir = r.arena.family_dir(fid).parent().unwrap().to_path_buf();
+    fs::remove_dir_all(&families_dir).unwrap();
+    fs::write(&families_dir, b"not a directory").unwrap();
+    assert_eq!(call(h, "DELETE", &idle_path, None, ""), 500);
+    assert_eq!(
+        r.families.get_family(idle).unwrap().base_image,
+        Some(idle_base)
+    );
+}
+
+/// Round-3 review F4: a stat error on a family arena directory is an error, never "absent". With
+/// `abort_on_missing_index` off, treating it as absent left a live snapshot's shared closure
+/// unmarked, and it was swept.
+#[test]
+fn stat_errors_on_a_family_arena_fail_closed() {
+    let r = rig("f4-stat");
+    let parent = put_index_blob(&r.shared, vec![], b"parent");
+    let fid = r.families.try_create_family(None).unwrap();
+    let snap = put_index_blob(
+        &r.arena.family_store(fid).unwrap(),
+        vec![parent],
+        b"snapshot",
+    );
+    r.families
+        .register_pinned_snapshot(snap, Some(fid), 0)
+        .unwrap();
+    let mut config = GcConfig::new(100, 100, 100, 1_000).unwrap();
+    config.abort_on_missing_index = false;
+    let gc = GarbageCollector::new(
+        config,
+        Arc::new(
+            ManifestRegistry::open_with_clock(r._tmp.path().join("f4-state"), r.clock.clone())
+                .unwrap(),
+        ),
+        r.shared.clone(),
+        Arc::new(InMemoryLiveRootSource::new()),
+        Arc::new(InMemoryVolumeRootSource::new()),
+        r.clock.clone(),
+    )
+    .unwrap()
+    .with_family_registry(Arc::clone(&r.families), Arc::clone(&r.arena));
+
+    // Every stat of a family directory now fails with ENOTDIR.
+    let families_dir = r.arena.family_dir(fid).parent().unwrap().to_path_buf();
+    fs::remove_dir_all(&families_dir).unwrap();
+    fs::write(&families_dir, b"not a directory").unwrap();
+
+    assert!(gc.collect().is_err());
+    assert!(r.shared.head(&parent).unwrap().is_some(), "closure kept");
+    let other = hash_index(b"not-uploaded");
+    assert!(matches!(
+        r.families.register_pinned_snapshot(other, Some(fid), 0),
+        Err(RegistryError::Io(_))
+    ));
+
+    // Phase A: a dead family whose arena holds a running job's blob is not purged either.
+    let tmp = TempDir::new("f4-phase-a");
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let family_reg = Arc::new(FamilyRegistry::new(clock.clone()));
+    let dead = family_reg.try_create_family(None).unwrap();
+    let (job_blob, _) = arena.family_store(dead).unwrap().put_data(b"job").unwrap();
+    clock.advance(10_000);
+    let live = Arc::new(InMemoryLiveRootSource::new());
+    live.set_job_roots(JobId::new(1, 1), vec![job_blob]);
+    let collector =
+        FamilyCollector::new(Arc::clone(&family_reg), Arc::clone(&arena), clock, 500, 0.2)
+            .unwrap()
+            .with_live_roots(live);
+    let families_dir = arena.family_dir(dead).parent().unwrap().to_path_buf();
+    fs::remove_dir_all(&families_dir).unwrap();
+    fs::write(&families_dir, b"not a directory").unwrap();
+    assert!(collector.collect_direct().is_err());
+    assert!(family_reg.get_family(dead).is_some(), "family must survive");
+}
+
+/// Round-3 review F8: `DELETE /v1/profiles` answers an expired hint as `GET` does, with 404.
+#[test]
+fn delete_profile_of_an_expired_hint_is_not_found() {
+    let r = rig("f8-expired");
+    let target = format_key(&hash_index(b"target")).unwrap();
+    let profile = format_key(&put_index_blob(&r.shared, vec![], b"RVBP")).unwrap();
+    let body = put_profile_body(&target, "fn", &profile, 1_000);
+    assert_eq!(call(&r.handler, "PUT", "/v1/profiles", None, &body), 200);
+    r.clock.advance(1_000);
+    let query = format!(
+        "target_blob={}&workload_key=fn&tenant_id=7",
+        target.replace('/', "%2F")
+    );
+    let q = Some(query.as_str());
+    assert_eq!(call(&r.handler, "GET", "/v1/profiles", q, ""), 404);
+    assert_eq!(call(&r.handler, "DELETE", "/v1/profiles", q, ""), 404);
+}
+
+/// Advances by `step` on every read, so that a lease can lapse between two reads of one call.
+struct SteppingClock {
+    now: AtomicU64,
+    step: AtomicU64,
+}
+
+impl SteppingClock {
+    fn set(&self, now: u64, step: u64) {
+        self.now.store(now, Ordering::SeqCst);
+        self.step.store(step, Ordering::SeqCst);
+    }
+}
+
+impl Clock for SteppingClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.now
+            .fetch_add(self.step.load(Ordering::SeqCst), Ordering::SeqCst)
+    }
+}
+
+/// Round-3 follow-up FU1: a lease that lapses after a registration's first look but before it
+/// takes the write lock is judged at the lock, so it is refused, not revived.
+#[test]
+fn a_lease_lapsing_before_the_write_lock_is_not_revived() {
+    let clock = Arc::new(SteppingClock {
+        now: AtomicU64::new(1_000),
+        step: AtomicU64::new(0),
+    });
+    let families = FamilyRegistry::new(clock.clone());
+    let fid = families.try_create_family(None).unwrap();
+    let leased = hash_index(b"leased");
+    let pinned = hash_index(b"pinned");
+    for id in [leased, pinned] {
+        families
+            .register_leased_snapshot(id, Some(fid), 100, 0)
+            .unwrap();
+    }
+
+    // A registration reads the clock before the lock (1_099: live) and under it (1_101: lapsed
+    // at 1_100).
+    clock.set(1_099, 2);
+    assert!(matches!(
+        families.register_leased_snapshot(leased, Some(fid), 100, 0),
+        Err(RegistryError::LeaseLapsed(_))
+    ));
+    clock.set(1_099, 2);
+    assert!(matches!(
+        families.register_pinned_snapshot(pinned, Some(fid), 0),
+        Err(RegistryError::LeaseLapsed(_))
+    ));
+    assert!(families.get_family(fid).unwrap().live_snapshots.is_empty());
+}
+
+/// Round-3 follow-up FU3: registering into an unknown family is refused before anything is
+/// checked, not reported as checked.
+#[test]
+fn registering_into_an_unknown_family_is_refused() {
+    let r = rig("fu3-unknown");
+    let snap = put_index_blob(&r.shared, vec![], b"snapshot");
+    for res in [
+        r.families
+            .register_leased_snapshot(snap, Some(FamilyId(42)), 1_000, 0),
+        r.families
+            .register_pinned_snapshot(snap, Some(FamilyId(42)), 0),
+    ] {
+        assert!(
+            matches!(res, Err(RegistryError::InvalidInput(_))),
+            "{res:?}"
+        );
+    }
+    let (status, _) = call_body(
+        &r.handler,
+        "POST",
+        "/v1/families/42/snapshots",
+        None,
+        &format!(
+            "{{\"snapshot_id\":\"{}\",\"pinned\":true}}",
+            format_key(&snap).unwrap()
+        ),
+    );
+    assert_eq!(status, 400);
 }

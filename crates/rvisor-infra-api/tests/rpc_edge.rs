@@ -1659,9 +1659,13 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
         http_addr,
         "/v1/sandboxes",
         Some("cli-secret-key"),
-        r#"{"kind":"sandbox","tier":"batch"}"#,
+        r#"{"kind":"sandbox","tier":"batch","within_ms":60000}"#,
     );
-    assert_eq!(batch.status, 501, "tier=batch: {}", batch.body);
+    assert_eq!(
+        batch.status, 501,
+        "tier=batch without --enable-batch-tier: {}",
+        batch.body
+    );
     assert!(
         batch.body.contains(r#""error":"unsupported_job_tier""#),
         "{}",

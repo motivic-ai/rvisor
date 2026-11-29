@@ -39,7 +39,7 @@ const MAX_KNOWN_REQUEST_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 /// Hard upper bound on `known_requests` entries to prevent unbounded memory growth.
 const MAX_KNOWN_REQUESTS: usize = 100_000;
 
-/// Per-tier resource and rate quota configuration (`JobTier::OnDemand` or `JobTier::Spot`).
+/// Per-tier resource and rate quota configuration (one per [`JobTier`]).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TierQuota {
     /// Maximum concurrent live (non-exited) jobs allowed in this tier.
@@ -91,6 +91,13 @@ impl TierQuota {
     /// Sensible default quota for `JobTier::Spot`.
     pub const fn default_spot() -> Self {
         Self::new(200, 100, 131_072)
+    }
+
+    /// Default quota for `JobTier::Batch`: the same as spot's (interim; whether a promoted batch
+    /// job is charged to the spot line is the owner's open question). A waiting batch job counts
+    /// against it from acceptance, not from start.
+    pub const fn default_batch() -> Self {
+        Self::default_spot()
     }
 
     /// Effective token-bucket burst size.
@@ -155,6 +162,7 @@ pub struct TenantRecord {
     pub enabled: bool,
     pub on_demand: TierQuota,
     pub spot: TierQuota,
+    pub batch: TierQuota,
     /// Optional overall per-tenant create rate limit across all tiers (`(rate_per_sec, burst)`).
     pub global_rate_limit: Option<(u32, u32)>,
     pub created_at_unix_ms: u64,
@@ -170,6 +178,7 @@ impl TenantRecord {
             enabled: true,
             on_demand: TierQuota::default_on_demand(),
             spot: TierQuota::default_spot(),
+            batch: TierQuota::default_batch(),
             global_rate_limit: None,
             created_at_unix_ms: now_unix_ms(),
         }
@@ -180,7 +189,7 @@ impl TenantRecord {
         match tier {
             JobTier::OnDemand => self.on_demand,
             JobTier::Spot => self.spot,
-            JobTier::Batch => TierQuota::new(0, 0, 0),
+            JobTier::Batch => self.batch,
         }
     }
 }
@@ -325,6 +334,7 @@ pub struct TenantQuotaSnapshot {
     pub home_shard: Option<ShardId>,
     pub on_demand: TierQuotaUsage,
     pub spot: TierQuotaUsage,
+    pub batch: TierQuotaUsage,
 }
 
 /// Fixed-point integer micro-token bucket (`1 token = 1_000_000` micro-tokens).
@@ -755,6 +765,7 @@ impl TenantRegistry {
         for (tier, quota) in [
             (JobTier::OnDemand, record.on_demand),
             (JobTier::Spot, record.spot),
+            (JobTier::Batch, record.batch),
         ] {
             let burst = quota.effective_burst();
             rl.per_tier
@@ -1422,6 +1433,7 @@ impl TenantRegistry {
             home_shard: assigned_home,
             on_demand: build_tier(JobTier::OnDemand, tenant.on_demand),
             spot: build_tier(JobTier::Spot, tenant.spot),
+            batch: build_tier(JobTier::Batch, tenant.batch),
         })
     }
 }
@@ -1693,14 +1705,15 @@ mod tests {
     }
 
     #[test]
-    fn batch_tier_quota_fails_closed_until_it_is_configured() {
-        let rec = TenantRecord::new(10, "acme", TenantQuotaMode::HomeShard);
-        let q = rec.quota_for_tier(JobTier::Batch);
-        assert_eq!(q, TierQuota::new(0, 0, 0));
+    fn batch_tier_has_its_own_quota_line() {
+        let mut rec = TenantRecord::new(10, "acme", TenantQuotaMode::HomeShard);
         assert_eq!(
-            q.per_shard_max_concurrent_jobs(TenantQuotaMode::HomeShard, 4),
-            0
+            rec.quota_for_tier(JobTier::Batch),
+            TierQuota::default_batch()
         );
+        rec.batch = TierQuota::new(3, 1, 64);
+        assert_eq!(rec.quota_for_tier(JobTier::Batch), TierQuota::new(3, 1, 64));
+        assert_eq!(rec.quota_for_tier(JobTier::Spot), TierQuota::default_spot());
     }
 
     #[test]

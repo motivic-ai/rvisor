@@ -11,17 +11,19 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use rvisor_blob::{BlobClass, BlobId, BlobStore};
 use rvisor_image::{ImageError, ImageInodeId, ImageReader, InodeKind};
 
 use crate::error::WardenError;
+use crate::rootfs::RvimExtentImageSource;
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEFAULT_ARGV0: &[u8] = b"/init";
 
 /// Resolved executable image bytes and process startup vectors ready for `load_static_elf64`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ResolvedColdBoot {
     /// Raw static ELF64 binary bytes; empty means "load `execfn` from the sandbox root".
     pub elf_bytes: Vec<u8>,
@@ -31,13 +33,15 @@ pub struct ResolvedColdBoot {
     pub envp: Vec<Vec<u8>>,
     /// Path emitted as `AT_EXECFN`.
     pub execfn: Vec<u8>,
+    /// `RVIM` image served as the guest's `/` (overrides the launch's `RootSource`).
+    pub rootfs: Option<Arc<RvimExtentImageSource>>,
 }
 
 /// Load and hash-verify `spec_blob` from `store`, resolve `spec.image` (supporting both
 /// raw ELF `BlobClass::Data` and `IndexKind::ImageIndex` `RVIM` images), and return the
 /// executable ELF bytes, `argv`, `envp`, and `execfn`.
-pub fn resolve_cold_boot_from_store<S: BlobStore + ?Sized>(
-    store: &S,
+pub fn resolve_cold_boot_from_store(
+    store: &Arc<dyn BlobStore>,
     spec_blob: &BlobId,
 ) -> Result<ResolvedColdBoot, WardenError> {
     let spec = store.get_cold_boot_spec(spec_blob)?;
@@ -62,47 +66,53 @@ pub fn resolve_cold_boot_from_store<S: BlobStore + ?Sized>(
                 argv,
                 envp,
                 execfn,
+                rootfs: None,
             })
         }
-        BlobClass::Index => {
-            let reader = ImageReader::load(store, &spec.image)?;
-            let cfg = reader.config();
-            let merged_env = merge_env(&cfg.env, &spec.env);
-
-            let effective_argv: Vec<String> = if !spec.argv.is_empty() {
-                spec.argv
-            } else {
-                let mut combined = Vec::with_capacity(cfg.entrypoint.len() + cfg.cmd.len());
-                combined.extend(cfg.entrypoint.iter().cloned());
-                combined.extend(cfg.cmd.iter().cloned());
-                combined
-            };
-
-            let Some(prog) = effective_argv.first() else {
-                return Err(WardenError::ImageResolve(
-                    "image defines no entrypoint or cmd and spec.argv is empty".into(),
-                ));
-            };
-
-            let (ino, resolved_path) =
-                resolve_executable_in_image(&reader, prog, &cfg.working_dir, &merged_env)?;
-            let elf_bytes = reader.read_file(store, ino)?;
-            if elf_bytes.is_empty() {
-                return Err(WardenError::ImageResolve(format!(
-                    "resolved executable `{resolved_path}` inside image is empty"
-                )));
-            }
-
-            let argv = effective_argv.into_iter().map(String::into_bytes).collect();
-            let envp = merged_env.into_iter().map(String::into_bytes).collect();
-            Ok(ResolvedColdBoot {
-                elf_bytes,
-                argv,
-                envp,
-                execfn: resolved_path.into_bytes(),
-            })
-        }
+        BlobClass::Index => resolve_image_boot(store, &spec.image, spec.argv, &spec.env),
     }
+}
+
+/// Resolve the entry program of `RVIM` image `image_id` (`argv`, or the image `entrypoint` +
+/// `cmd` when `argv` is empty) and keep the image to serve as the guest's `/`. The ELF is
+/// loaded from that root at launch (empty `elf_bytes`).
+pub fn resolve_image_boot(
+    store: &Arc<dyn BlobStore>,
+    image_id: &BlobId,
+    argv: Vec<String>,
+    env: &[String],
+) -> Result<ResolvedColdBoot, WardenError> {
+    let source = RvimExtentImageSource::load(Arc::clone(store), image_id)?;
+    let reader = source.reader();
+    let cfg = reader.config();
+    let merged_env = merge_env(&cfg.env, env);
+
+    let effective_argv: Vec<String> = if !argv.is_empty() {
+        argv
+    } else {
+        let mut combined = Vec::with_capacity(cfg.entrypoint.len() + cfg.cmd.len());
+        combined.extend(cfg.entrypoint.iter().cloned());
+        combined.extend(cfg.cmd.iter().cloned());
+        combined
+    };
+
+    let Some(prog) = effective_argv.first() else {
+        return Err(WardenError::ImageResolve(
+            "image defines no entrypoint or cmd and spec.argv is empty".into(),
+        ));
+    };
+
+    let (_, resolved_path) =
+        resolve_executable_in_image(reader, prog, &cfg.working_dir, &merged_env)?;
+    let argv = effective_argv.into_iter().map(String::into_bytes).collect();
+    let envp = merged_env.into_iter().map(String::into_bytes).collect();
+    Ok(ResolvedColdBoot {
+        elf_bytes: Vec::new(),
+        argv,
+        envp,
+        execfn: resolved_path.into_bytes(),
+        rootfs: Some(Arc::new(source)),
+    })
 }
 
 /// Boot vectors for `--rootfs <dir> --run <guest-path>`: the ELF is loaded from the
@@ -164,6 +174,7 @@ fn direct_vectors(elf_path: &Path, guest_args: &[OsString]) -> ResolvedColdBoot 
         argv,
         envp,
         execfn: argv0,
+        rootfs: None,
     }
 }
 
@@ -321,7 +332,7 @@ mod tests {
     #[test]
     fn resolves_raw_elf_data_blob_spec() {
         let tmp = TempDir::new("raw");
-        let store = LocalDirStore::open(&tmp.0).unwrap();
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
 
         let elf_payload = b"\x7fELF-raw-payload";
         let (elf_id, _) = store.put_data(elf_payload).unwrap();
@@ -346,7 +357,7 @@ mod tests {
     #[test]
     fn resolves_rvim_image_index_entrypoint_and_path_lookup() {
         let tmp = TempDir::new("rvim");
-        let store = LocalDirStore::open(&tmp.0).unwrap();
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
 
         let elf_payload = b"\x7fELF-rvim-payload";
         let cfg = ImageConfig {
@@ -357,7 +368,7 @@ mod tests {
             user: "0:0".into(),
         };
         let ingested = ingest_single_binary(
-            &store,
+            store.as_ref(),
             "/usr/bin/app",
             elf_payload,
             cfg,
@@ -374,7 +385,8 @@ mod tests {
         };
         let (spec_default_id, _) = store.put_cold_boot_spec(&spec_default).unwrap();
         let resolved_default = resolve_cold_boot_from_store(&store, &spec_default_id).unwrap();
-        assert_eq!(resolved_default.elf_bytes, elf_payload);
+        assert!(resolved_default.elf_bytes.is_empty());
+        assert!(resolved_default.rootfs.is_some());
         assert_eq!(
             resolved_default.argv,
             vec![b"/usr/bin/app".to_vec(), b"--default".to_vec()]
@@ -398,7 +410,7 @@ mod tests {
         };
         let (spec_bare_id, _) = store.put_cold_boot_spec(&spec_bare).unwrap();
         let resolved_bare = resolve_cold_boot_from_store(&store, &spec_bare_id).unwrap();
-        assert_eq!(resolved_bare.elf_bytes, elf_payload);
+        assert!(resolved_bare.rootfs.is_some());
         assert_eq!(resolved_bare.argv, vec![b"app".to_vec(), b"arg1".to_vec()]);
         assert_eq!(resolved_bare.execfn, b"/usr/bin/app".to_vec());
 
@@ -428,7 +440,7 @@ mod tests {
             user: "0:0".into(),
         };
         let ingested_rel = ingest_single_binary(
-            &store,
+            store.as_ref(),
             "/usr/bin/app",
             elf_payload,
             cfg_rel,
