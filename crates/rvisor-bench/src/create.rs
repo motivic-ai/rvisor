@@ -416,10 +416,11 @@ fn run_plane_snapshot(
     let traces = plane.traces();
     for s in &mut clones {
         for (stage, _) in &STAGES[..CREATE_STAGES] {
-            let ns = traces
-                .get(&((*stage).to_owned(), s.job.clone()))
-                .ok_or_else(|| format!("stage trace `{stage}` missing for clone {}", s.job))?;
-            s.stages_ns.insert(stage, *ns);
+            if let Some(&ns) = traces.get(&((*stage).to_owned(), s.job.clone())) {
+                s.stages_ns.insert(stage, ns);
+            } else if !s.stages_ns.contains_key(stage) {
+                return Err(format!("stage trace `{stage}` missing for clone {}", s.job));
+            }
         }
     }
     Ok((clones, stop, resume))
