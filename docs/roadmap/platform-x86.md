@@ -29,6 +29,78 @@ Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via
 - **Branch `lead-platform-x86` (pushed at `19dc837`):** Coordinator branch containing only `origin/main` merges (no unmerged code). All other 15 local `platform-x86-*` worktrees are clean and already merged on `main`.
 - **Peer `platform-arm64` PRs (reference only, not ours):** PR #77 (`platform-arm64-k3`) and PR #214 (`platform-arm64-scoreboard`); maintain symmetric APIs (`SeccompTrapConfig`, `VvarData`, `BackingRegistry`).
 ## Next steps, in order
+
+1. **Finish landing PR #217 (x86-64 Gate G1 in `rvisor-warden` + CI live 3-column scoreboard)** — **Size: small**
+   - **Goal:** Get x86-64 `rvisor-warden` (defaulting to `SeccompTrapPlatform`), `acceptance_r8`, `acceptance_i1`, 3-platform `linux_x86_64_ptrace`, and CI 3-column `rvisor-bench runtime` merged onto `main`.
+   - **Touches:** `crates/rvisor-warden/src/runtime.rs`, `crates/rvisor-warden/tests/acceptance_r8.rs`, `crates/rvisor-conformance/tests/acceptance_i1.rs`, `crates/rvisor-kernel-sys/tests/linux_x86_64_ptrace.rs`, `fixtures/spinloop_raw_sigaction.rs`, `crates/xtask/src/main.rs`, `.github/workflows/ci.yml` (all already on PR #217 `8f1ad8a`).
+   - **Done when:** `gh pr checks 217` shows both `CI/Linux (x86_64)` and `CI/Linux (arm64)` green, `kernel` lead merges PR #217, and on `main` `cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture` prints `test result: ok. 2 passed; 0 failed` and `cargo xtask bench runtime --warden-bin target/release/rvisor-warden --startup-iters 5 --syscall-iters 20000 --pagefault-pages 1024` exits `0` with all 3 columns (`native | runsc | rvisor`) populated.
+   - **Depends on:** `kernel` lead approval/merge (PR #217; `devex` already `+1`).
+
+2. **Merge PR #226 (Package K2 Ring-0 KVM design + prototypes)** — **Size: small**
+   - **Goal:** Land the reviewed, CI-green K2 design doc and `K1` vs `K2(a)` vs `K2(b)` vs `runsc` benchmark onto `main`.
+   - **Touches:** `docs/designs/k2-ring0-kvm.md`, `crates/rvisor-kernel-platform/{Cargo.toml,BENCHMARKS.md,benches/k2_ring0.rs,benches/guests/k2b_kernel.c,benches/guests/scoreboard_guest.c}`.
+   - **Done when:** `gh pr merge 226 --merge` succeeds and on `main` `cargo bench -p rvisor-kernel-platform --bench k2_ring0` exits `0`, printing all 6 rows with K2(a)/K2(b) `getpid` `< 50 ns` and VMEXITs `2/2/20502` and `1/1/1`.
+   - **Depends on:** None (already CI-green and reviewer-`APPROVE`d).
+
+3. **Review and merge `platform-x86-k3-patch-and-k4` (Without-KVM K3 patching + K4 probe/lower bound)** — **Size: small**
+   - **Goal:** Land K3 syscall-site patching prototype (`78.6 ns` preserving the separate seccomp stub process), K4 PKU hardware probe + lower bound (`3.6 ns` without `WRPKRU`), and K4 security trade-off on `main`.
+   - **Touches:** `docs/designs/k3-patching-and-k4-mpk.md`, `crates/rvisor-kernel-platform/{Cargo.toml,BENCHMARKS.md,benches/k3_patch_and_k4.rs}`.
+   - **Done when:** `origin/main` (post-Step 2) is merged into `platform-x86-k3-patch-and-k4`, `cargo xtask check` exits `0`, `cargo clippy --target aarch64-unknown-linux-musl -p rvisor-kernel-platform --all-targets -- -D warnings` exits `0`, `cargo bench -p rvisor-kernel-platform --bench k3_patch_and_k4` exits `0` with `MAP_PRIVATE CoW verified=true`, independent reviewer approves, CI is green, and PR is merged.
+   - **Depends on:** Step 2 (avoids trivial merge conflict in `Cargo.toml` and `BENCHMARKS.md`).
+
+4. **Build Package K7 6-workload M7 guest microbenchmark suite & 3-column scoreboard + hand off to `devex`** — **Size: medium**
+   - **Goal:** Commit the 6 M7 microbenchmarks (`getpid` loop, `pipe` read/write, `futex` 2-thread ping-pong, `mmap`/`munmap`, `fork`+`exec`+`wait`, page-fault storm) as static x86-64 guest programs with a single-run 3-column (`native Linux | runsc --platform=<systrap,kvm,ptrace> | rvisor`) harness and 5-run baselines.
+   - **Touches:** `crates/rvisor-kernel-platform/{Cargo.toml,BENCHMARKS.md,benches/guests/m7_microbench.c,benches/k7_microbench.rs}` plus a `[to:devex]` handoff issue linking the guest source/results for `rvisor-bench` integration.
+   - **Done when:** `cargo bench -p rvisor-kernel-platform --bench k7_microbench` exits `0`, prints 3-column rows for all 6 workloads (running `rvisor` on every workload whose syscalls exist on `main`, and leaving M2-dependent `rvisor` cells explicitly empty with the exact missing syscall names until `kernel` M2 lands), 5-run medians + min–max spreads are recorded in `BENCHMARKS.md` at a committed SHA, `cargo xtask check` exits `0`, and PR is reviewed & merged.
+   - **Depends on:** Step 1 (for live `rvisor-warden` execution) and `kernel` M2 syscalls (`pipe2`, `clone`/`futex`, `fork`/`execve`/`wait4`) to fill the remaining `rvisor` cells once M2 merges.
+
+5. **Request and record bare-metal x86-64 KVM + PKU measurements on rented hardware (Issue #229)** — **Size: small**
+   - **Goal:** Settle bare-metal KVM latency (`K1`, `K2(a)` vs `K2(b)`, `runsc --platform=kvm`) and real hardware `WRPKRU` (`K4`) on a non-nested x86-64 Linux machine with `OSPKE=1`.
+   - **Touches:** New `[to:orchestrator]` hardware request issue (per Issue #229 format: 1 bare-metal x86-64 Linux host with `/dev/kvm`, `runsc`, `cc`, ~10 min), followed by committing raw output into `crates/rvisor-kernel-platform/BENCHMARKS.md` and updating `docs/designs/k2-ring0-kvm.md` & `docs/designs/k3-patching-and-k4-mpk.md`.
+   - **Done when:** Raw bare-metal outputs from `cargo bench -p rvisor-kernel-platform --bench k2_ring0` and `--bench k3_patch_and_k4` (and `--bench k7_microbench` if Step 4 is merged) are committed to `BENCHMARKS.md` with hardware description (no hostname) and K2(a)-vs-K2(b) decision is updated from interim to settled.
+   - **Depends on:** Steps 2, 3 (and ideally Step 4), plus bare-metal quota grant tracked in Issue #229.
+
+6. **Productionize K3 syscall-site patching (`usertrap`) inside `SeccompTrapPlatform`** — **Size: medium**
+   - **Goal:** Bring the `19.3×` non-KVM syscall-trap win (`78.6 ns` vs `1,513.8 ns`) into production `SeccompTrapPlatform` so full `rvisor-warden` beats `runsc --platform=systrap` by >5× on syscall-heavy workloads without KVM and without weakening process isolation.
+   - **Touches:** First a small `[contract]` PR in `crates/rvisor-kernel-arch/src/x86_64.rs` reserving a fixed `< 2 GiB`-reachable trampoline hole in `X86_64_LAYOUT` (or documenting stub-private `MAP_PRIVATE` text mapping under Rule H2 `B:F7.2`); then `crates/rvisor-kernel-platform/src/systrap/x86_64.rs` and `tests/acceptance_systrap_x86_64.rs`.
+   - **Done when:** `cargo test -p rvisor-kernel-platform --test acceptance_systrap_x86_64` passes including a new test proving hot-site patching, unpatchable-site fallback (`syscall; nop`), and zero mutation of the backing `memfd` (`B:F7.2`), AND `cargo xtask bench runtime --warden-bin target/release/rvisor-warden --syscall-iters 20000` shows `rvisor-warden` syscall latency drops below `500 ns` on `SeccompTrapPlatform`.
+   - **Depends on:** Step 1, Step 3, and `[contract]` merge by orchestrator.
+
+7. **Wire K5 vDSO (`vvar` + `vdso` pages + `AT_SYSINFO_EHDR` + calibration timer) end-to-end in `rvisor-warden`** — **Size: small**
+   - **Goal:** Eliminate trap overhead for `clock_gettime`/`gettimeofday`/`time` inside real musl/glibc guests running under `rvisor-warden`, and bump `VvarData` clone generation on M3 restore/clone.
+   - **Touches:** `crates/rvisor-kernel-platform/src/vdso/{mod.rs,x86_64.rs}`, plus coordination with `kernel` (`rvisor-kernel-sys` ELF auxv `AT_SYSINFO_EHDR`, `rvisor-warden` `VvarUpdater` periodic calibration task and M3 restore hook).
+   - **Done when:** A live guest in `rvisor-warden` calling `clock_gettime(CLOCK_MONOTONIC)` 100k times executes with `0` `SYS_clock_gettime` traps in `RunLoopStats` and `< 50 ns/call`, verified by a regression test in `rvisor-warden` / `rvisor-kernel-sys`.
+   - **Depends on:** Step 1 and `kernel` M2/M3 auxv seam.
+
+8. **Refresh `docs/swaths/platform-x86.md` for Pass 3** — **Size: small**
+   - **Goal:** Bring `docs/swaths/platform-x86.md` up to date with Steps 1–4.
+   - **Touches:** `docs/swaths/platform-x86.md`.
+   - **Done when:** `docs/swaths/platform-x86.md` links every merged PR and benchmark table from Steps 1–4, `cargo xtask check` exits `0`, reviewed & merged.
+   - **Depends on:** Steps 1–4.
+
+9. **Implement production Package K2 (Warden in KVM Guest Ring 0, Arrangement (a) or (b) per Step 5)** — **Size: large**
+   - **Goal:** Move hot syscalls and slab-backed `#PF` out of host-mode `KvmPlatform` (K1) into guest Ring 0 with a host half owning memslots, `KVM_GET_DIRTY_LOG`, host I/O ring (if hybrid/K2b), and multi-vCPU LAPIC IPI TLB shootdowns.
+   - **Touches:** New module `crates/rvisor-kernel-platform/src/kvm/ring0/` (and host-half contract seam in `rvisor-kernel-core` / `rvisor-warden` via `[contract]` PR).
+   - **Done when:** Gate G1 (`spinloop`, `spinloop-raw-sigaction`) and M7 K7 suite run on K2 with `0` VMEXITs on pure syscalls and slab `#PF`, beating `runsc --platform=kvm` on bare-metal KVM across `getpid` and `#PF`.
+   - **Depends on:** Step 5 (bare-metal KVM decision) and `kernel` M2/M3 readiness.
+
+10. **M8 (U3) live warden upgrade platform handover** — **Size: medium**
+    - **Goal:** Hand live `SeccompTrapPlatform` stub (`pidfd`, control/shm `memfd`s, `BackingRegistry` fds) and `KvmPlatform` VM/vCPU state from an old warden process to a standby warden over `SCM_RIGHTS` with atomic commit/abort and zero guest exit.
+    - **Touches:** `crates/rvisor-kernel-core` (`[contract]` handover trait), `crates/rvisor-kernel-platform/src/{host/linux.rs,systrap/x86_64.rs,kvm/x86_64.rs}` + handover acceptance test.
+    - **Done when:** Acceptance test upgrades a live running x86-64 guest across two warden binaries with `0` dropped syscalls and `live_frames_after_teardown == 0`.
+    - **Depends on:** `kernel` M8 U3 upgrade protocol.
+
+11. **M10 (D12a/D12b) GPU brokered stub / device-`mmap` seam on `SeccompTrapPlatform` (K3)** — **Size: medium**
+    - **Goal:** Support GPU sandboxes on K3 (and plain CUDA on K1) by letting the M10 device broker pass device fds / unified-memory `mmap` ranges into the stub process without weakening seccomp filters, plus broker re-attach across M8 upgrades.
+    - **Touches:** `crates/rvisor-kernel-platform/src/systrap/x86_64.rs`, `crates/rvisor-kernel-core` (`[contract]` if device-backing kind is needed).
+    - **Done when:** Brokered device-fd mapping and standby re-attach tests pass on native Linux with NVIDIA hardware (tracked under Issue #134 / #229).
+    - **Depends on:** `gpu` swath (D12a/D12b) and native Linux GPU host (Issue #229).
+
+12. **M11 (L3 + L6) live migration dirty tracking & CPU feature baseline** — **Size: large**
+    - **Goal:** Deliver L3 iterative dirty tracking (`KVM_GET_DIRTY_LOG` on KVM, `PAGEMAP_SCAN` + `UFFD_FEATURE_WP_ASYNC` on K3/ptrace, always keeping driver-pinned ranges in the freeze residue set) and L6 CPU feature baseline (per-platform CPUID masking, clock refresh on resume, refusal when target cannot honor baseline, KVM <-> K3 cross-platform move).
+    - **Touches:** `crates/rvisor-kernel-arch/src/x86_64.rs`, `crates/rvisor-kernel-platform/src/{host/linux.rs,kvm/x86_64.rs,systrap/x86_64.rs,ptrace/x86_64.rs}`.
+    - **Done when:** Live x86-64 guest migrates between a KVM worker and a non-KVM K3 worker (and back) preserving CPUID fingerprint, monotonic clock, and memory contents.
+    - **Depends on:** Steps 6, 9, 10 and `kernel`/`control` M11 L1 protocol.
 ## Decisions
 ## Traps
 ## Asked of others
