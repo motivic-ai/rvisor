@@ -158,6 +158,11 @@ pub trait GuestMm: Send + Sync {
         let _ = (thread, as_handle, image, spec);
         Err(ElfLoadError::Mm(MmError::Unsupported))
     }
+
+    /// The ELF loader's view of this memory manager (for `execve`).
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        None
+    }
 }
 
 impl<P: Platform> GuestMm for MmManager<P> {
@@ -301,6 +306,11 @@ impl<P: Platform> GuestMm for MmManager<P> {
         spec: &ElfLoadSpec<'_>,
     ) -> Result<LoadedElf, ElfLoadError> {
         crate::elf::load_static_elf64(self, thread, as_handle, image, spec)
+    }
+
+    #[inline]
+    fn elf_mm(&self) -> Option<&dyn crate::elf::ElfMm> {
+        Some(self)
     }
 }
 

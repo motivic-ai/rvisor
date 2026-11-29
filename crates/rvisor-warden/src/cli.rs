@@ -443,7 +443,10 @@ mod tests {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             assert!(parse_args(["--run", "/bin/guest", "--platform=kvm"]).is_err());
-            assert_eq!(run(&["--platform", "systrap"]).platform, PlatformBackend::SeccompTrap);
+            assert_eq!(
+                run(&["--platform", "systrap"]).platform,
+                PlatformBackend::SeccompTrap
+            );
             assert_eq!(control("--platform=systrap"), PlatformBackend::SeccompTrap);
         }
     }

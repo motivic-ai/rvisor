@@ -1373,6 +1373,7 @@ dependencies = [
 name = "rvisor-worker-switch"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rvisor-protocol",
  "rvisor-ring",
  "socket2",

@@ -7,6 +7,13 @@ on:
   push:
     branches: [main, step-0]
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -100,9 +107,10 @@ jobs:
           data = json.load(open(sys.argv[1]))
           arch = sys.argv[2]
           rv = data["columns"]["rvisor"]
-          for metric in ("startup_ms", "syscall_ns", "page_fault_us", "memory_kib"):
+          metrics = ("startup_ms", "syscall_ns", "page_fault_us", "memory_kib", "snapshot_ms", "restore_ms")
+          for metric in metrics:
               assert rv[metric]["status"] == "measured", f"expected measured {metric} on {arch}, got {rv[metric]}"
-          print(f"Verified live {arch} rvisor-warden runtime scoreboard: startup_ms, syscall_ns, page_fault_us, memory_kib all measured.")
+          print(f"Verified live {arch} rvisor-warden runtime scoreboard: {', '.join(metrics)} all measured.")
           PY
 
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
