@@ -214,9 +214,12 @@ impl TmpFs {
             return Err(Errno::ENOSPC);
         }
         let backing = TmpFsBacking::new(Arc::clone(&store), config);
+        // Small table chunks/magazines with the default child hash: every sandbox mounts
+        // three tmpfs instances (`/`, `/tmp`, `/dev/shm`), so per-mount setup cost matters.
         let fs_cfg = FilesystemConfig {
-            fs_type: "tmpfs",
-            ..FilesystemConfig::default()
+            hash_buckets: FilesystemConfig::default().hash_buckets,
+            hash_lock_shards: FilesystemConfig::default().hash_lock_shards,
+            ..FilesystemConfig::compact("tmpfs")
         };
         let fs = Filesystem::new(
             quiescence,

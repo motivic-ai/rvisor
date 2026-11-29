@@ -13,8 +13,10 @@ File and VFS syscalls (M2):
 - Legacy x86-64 wrappers (`stat`, `mkdir`, `rename`, ...) call the `pub(crate) fn *_impl` in their `*at` sibling file.
 - `getdents64` `d_off` is `rvisor_kernel_fs::dir_cookie(name)`, a stable name hash; entries come back in cookie order so unlink-during-iteration (busybox `rm -r`) sees every survivor once.
 - `mmap` of a regular file maps its F3 `FileContent` (`Vfs::file_content_for_fd`). TmpFs/MemFs files keep bytes inline until their first `mmap` moves them into the VFS's content host, which must be the sandbox `MmManager` (`Vfs::with_content_host`); under plain `Vfs::with_tasks` they have none and `mmap` is `ENODEV`. Teardown calls `Vfs::release_file_contents` after the address spaces are gone and before the `MmManager` drops. Shared maps of a read-only fd carry `MappingFlags::NO_MAYWRITE`, so `mprotect(PROT_WRITE)` is `EACCES`.
+- FIFOs (`mknodat` `S_IFIFO`) open as `FileKind::PIPE` descriptions on a per-inode pipe (`PipeStore::fifo_open`); `openat` goes through `Vfs::open_waiting`, which blocks a partnerless open *before* allocating the description and, when interrupted, undoes its reader/writer count under the pipe lock, so a stop-the-world restart re-runs the open with no side effect left behind. `Vfs::open` / `open_file_description` never wait.
+- `Pipe::write_blocking` queues `SIGPIPE` itself when readers vanish after a partial write (the full-`EPIPE` case is queued by the syscall layer).
 - Known gaps:
-  - `RENAME_EXCHANGE` is `EINVAL` (the VFS has no exchange).
+  - `RENAME_EXCHANGE` is `EINVAL` on read-through filesystems (`ExtentFs`), whose backing keeps the old names; tmpfs/memfs swap the two dentries in place.
   - `MADV_DONTNEED` leaves ELF-load and private-extent pages alone (Linux re-reads the file).
   - Directories list in hash-cookie order, not creation order; each `getdents64` call rebuilds and hashes the whole listing (O(n^2) over a large directory), and two names with the same 62-bit cookie could skip one across a buffer boundary.
   - `MADV_DONTFORK`/`MADV_DONTDUMP` only validate the range.

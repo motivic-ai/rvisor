@@ -503,6 +503,7 @@ fn every_vfs_syscall_is_registered_at_its_linux_number() {
         ("eventfd2", 19, 290),
         ("dup", 23, 32),
         ("dup3", 24, 292),
+        ("mknodat", 33, 259),
         ("mkdirat", 34, 258),
         ("unlinkat", 35, 263),
         ("symlinkat", 36, 266),
@@ -558,6 +559,7 @@ fn every_vfs_syscall_is_registered_at_its_linux_number() {
         ("chmod", 90),
         ("chown", 92),
         ("lchown", 94),
+        ("mknod", 133),
         ("eventfd", 284),
     ];
     let spec = |name: &str| {
@@ -705,7 +707,8 @@ fn statx_writes_exact_256_byte_struct() {
         assert!(raw[256..].iter().all(|&b| b == 0xAA));
         let le32 = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
         let le64 = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
-        assert_eq!(le32(0), 0x7ff);
+        // STATX_BASIC_STATS | STATX_MNT_ID, as Linux always reports.
+        assert_eq!(le32(0), 0x17ff);
         assert_eq!(le32(4), 4096);
         assert_eq!(le32(16), 1);
         assert_eq!(
@@ -1152,12 +1155,10 @@ fn renameat2_flags_and_cross_dirfd_paths() {
             env.err("renameat2", &[afd, one, bfd, two, 1]),
             Errno::EEXIST
         );
-        // RENAME_EXCHANGE is not supported by the VFS yet: EINVAL, as Linux returns for
-        // filesystems without exchange support.
-        assert_eq!(
-            env.err("renameat2", &[afd, one, bfd, two, 2]),
-            Errno::EINVAL
-        );
+        // RENAME_EXCHANGE swaps the two names (twice, back to where they were).
+        env.ok("renameat2", &[afd, one, bfd, two, 2]);
+        assert_eq!(env.stat_path("/tmp/a/one", 0).1, 2);
+        env.ok("renameat2", &[afd, one, bfd, two, 2]);
         env.ok("renameat2", &[afd, one, bfd, two, 0]);
         assert_eq!(env.stat_path("/tmp/b/two", 0).1, 1);
         env.create("/tmp/a/one", b"22");
@@ -2086,5 +2087,722 @@ fn open_excl_and_creat_paths_still_work_with_dirfd() {
             Errno::EEXIST
         );
         assert_eq!(env.stat_path("/tmp/excl", 0).0, S_IFREG | 0o600);
+    });
+}
+
+// ============================================================================
+// gVisor conformance: FIFOs, SIGPIPE, pipe ESPIPE, directory errnos, statx mount
+// root, RENAME_EXCHANGE (expectations from gVisor's `pipe`, `mknod`, `open`,
+// `unlink`, `stat` and `rename` syscall tests, which match Linux).
+// ============================================================================
+
+const O_TRUNC: u64 = 0o1000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFBLK: u32 = 0o060000;
+const S_IFSOCK: u32 = 0o140000;
+const F_GETFL: u64 = 3;
+const F_GETPIPE_SZ: u64 = 1032;
+const RENAME_NOREPLACE: u64 = 1;
+const RENAME_EXCHANGE: u64 = 2;
+const SIGPIPE: i32 = 13;
+
+impl Env {
+    fn arch_flag(&self, arm64: u32, x86_64: u32) -> u64 {
+        u64::from(match self.arch {
+            ArchKind::Arm64 => arm64,
+            ArchKind::X86_64 => x86_64,
+        })
+    }
+
+    fn o_largefile(&self) -> u64 {
+        self.arch_flag(
+            rvisor_kernel_abi::arm64::O_LARGEFILE,
+            rvisor_kernel_abi::x86_64::O_LARGEFILE,
+        )
+    }
+
+    fn o_nofollow(&self) -> u64 {
+        self.arch_flag(
+            rvisor_kernel_abi::arm64::O_NOFOLLOW,
+            rvisor_kernel_abi::x86_64::O_NOFOLLOW,
+        )
+    }
+
+    fn o_direct(&self) -> u64 {
+        self.arch_flag(
+            rvisor_kernel_abi::arm64::O_DIRECT,
+            rvisor_kernel_abi::x86_64::O_DIRECT,
+        )
+    }
+
+    fn mknod(&mut self, path: &str, mode: u32, dev: u64) -> SyscallOutcome {
+        let p = self.cstr(path);
+        self.call("mknodat", &[AT_FDCWD, p, u64::from(mode), dev])
+    }
+
+    fn open_err(&mut self, path: &str, flags: u64) -> Errno {
+        let p = self.cstr(path);
+        self.err("openat", &[AT_FDCWD, p, flags, 0o644])
+    }
+
+    /// `(stx_mask, stx_attributes, stx_attributes_mask, stx_mnt_id, rdev major, rdev minor)`.
+    fn statx_mount(
+        &mut self,
+        dirfd: u64,
+        path: &str,
+        flags: u64,
+    ) -> (u32, u64, u64, u64, u32, u32) {
+        let p = self.cstr(path);
+        let buf = self.alloc(256);
+        self.ok("statx", &[dirfd, p, flags, 0x7ff, buf]);
+        (
+            self.u32_at(buf),
+            self.u64_at(buf + 8),
+            self.u64_at(buf + 56),
+            self.u64_at(buf + 144),
+            self.u32_at(buf + 128),
+            self.u32_at(buf + 132),
+        )
+    }
+
+    fn take_signal(&self) -> Option<i32> {
+        self.tasks
+            .dequeue_deliverable_signal(self.owner.as_ref().unwrap(), &self.thread)
+            .map(|s| s.signo)
+    }
+
+    fn peer_parts(&self) -> PeerParts {
+        PeerParts {
+            arch: self.arch,
+            quiescence: Arc::clone(&self._quiescence),
+            tasks: Arc::clone(&self.tasks),
+            mm: Arc::clone(&self.mm),
+            vfs: Arc::clone(&self.vfs),
+            fds: Arc::clone(&self.fds),
+            fs_ctx: self.fs_ctx,
+            as_handle: self.as_handle,
+        }
+    }
+}
+
+/// What a second task of `Env`'s sandbox shares with it.
+struct PeerParts {
+    arch: ArchKind,
+    quiescence: Arc<QuiescenceDomain>,
+    tasks: Arc<TaskTables>,
+    mm: Arc<MmManager<TestPlatform>>,
+    vfs: Arc<Vfs>,
+    fds: Arc<FdTable>,
+    fs_ctx: Handle<FsContext>,
+    as_handle: Handle<AddressSpace>,
+}
+
+/// A second task, same fd table and address space, issuing syscalls on its own host thread.
+struct Peer {
+    p: PeerParts,
+    thread: RegisteredThread,
+    task: Handle<Task>,
+    thread_group: Handle<ThreadGroup>,
+    owner: Option<PrivateOwner<Task>>,
+    deferred: DeferredList,
+}
+
+impl Peer {
+    fn new(p: PeerParts) -> Self {
+        let thread = p.quiescence.register();
+        let SpawnedTask {
+            task,
+            thread_group,
+            owner,
+            ..
+        } = p
+            .tasks
+            .spawn_init_process(
+                &thread,
+                TaskHandleSet {
+                    address_space: p.as_handle,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .unwrap();
+        Self {
+            p,
+            thread,
+            task,
+            thread_group,
+            owner: Some(owner),
+            deferred: DeferredList::new(),
+        }
+    }
+
+    fn call(&mut self, name: &str, a: &[u64]) -> SyscallOutcome {
+        let spec = sys::REGISTERED_SYSCALLS
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap();
+        let nr = match self.p.arch {
+            ArchKind::Arm64 => spec.nr_arm64,
+            ArchKind::X86_64 => spec.nr_x86_64,
+        }
+        .unwrap();
+        let mut args = [0u64; 6];
+        args[..a.len()].copy_from_slice(a);
+        let mut ctx = SyscallCtx {
+            mm: &*self.p.mm,
+            tasks: &self.p.tasks,
+            owner: self.owner.as_mut().unwrap(),
+            thread_group: self.thread_group,
+            address_space: self.p.as_handle,
+            thread: &mut self.thread,
+            deferred: &mut self.deferred,
+            syscall_nr: nr as u64,
+            orig_arg0: args[0],
+            fp_restored: false,
+            vfs: Some(&self.p.vfs),
+            fd_table: Some(&self.p.fds),
+            fs_ctx: Some(self.p.fs_ctx),
+            net: None,
+            kernel: None,
+        };
+        let args = SyscallArgs { args };
+        match self.p.arch {
+            ArchKind::Arm64 => dispatch_syscall_arm64(nr, &mut ctx, &args),
+            ArchKind::X86_64 => dispatch_syscall_x86_64(nr, &mut ctx, &args),
+        }
+    }
+
+    fn sigpipe_pending(&self) -> bool {
+        self.p
+            .tasks
+            .dequeue_deliverable_signal(self.owner.as_ref().unwrap(), &self.thread)
+            .is_some_and(|s| s.signo == SIGPIPE)
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            self.p.tasks.exit_task(owner, 0, &self.thread);
+        }
+        let _ = self
+            .p
+            .tasks
+            .reap_thread_group(self.thread_group, &self.thread, &mut self.deferred);
+        self.p
+            .tasks
+            .drain_deferred_list(&mut self.deferred, &self.thread, |_| {});
+    }
+}
+
+/// Run `f` as a [`Peer`] on a new host thread; returns once the peer task is created.
+fn spawn_peer<T: Send + 'static>(
+    env: &Env,
+    f: impl FnOnce(&mut Peer) -> T + Send + 'static,
+) -> (Handle<Task>, std::thread::JoinHandle<T>) {
+    let parts = env.peer_parts();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let join = std::thread::spawn(move || {
+        let mut peer = Peer::new(parts);
+        tx.send(peer.task).unwrap();
+        f(&mut peer)
+    });
+    (rx.recv().unwrap(), join)
+}
+
+/// Wait (bounded) until `task` sleeps in an interruptible wait.
+fn wait_until_blocked(env: &Env, task: Handle<Task>) {
+    for _ in 0..5_000 {
+        if env.tasks.waiters().is_in_interruptible_wait(task) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("peer task never blocked");
+}
+
+#[track_caller]
+fn ret(outcome: SyscallOutcome) -> u64 {
+    match outcome {
+        SyscallOutcome::Return(v) => v,
+        other => panic!("expected success, got {other:?}"),
+    }
+}
+
+#[test]
+fn mknodat_creates_fifos_regular_files_and_device_nodes() {
+    each_arch(|env| {
+        ret(env.mknod("/tmp/fifo", S_IFIFO | 0o666, 0));
+        assert_eq!(env.stat_path("/tmp/fifo", 0).0, S_IFIFO | 0o644);
+        ret(env.mknod("/tmp/reg0", 0o777, 0));
+        assert_eq!(env.stat_path("/tmp/reg0", 0).0, S_IFREG | 0o755);
+        ret(env.mknod("/tmp/reg1", S_IFREG | 0o600, 0));
+        assert_eq!(
+            env.stat_path("/tmp/reg1", 0),
+            (S_IFREG | 0o600, 0, 1, env.stat_path("/tmp/reg1", 0).3)
+        );
+        let fd = env.open("/tmp/reg1", O_RDWR, 0);
+        assert_eq!(env.write_fd(fd, b"abc"), 3);
+        env.ok("close", &[fd]);
+        ret(env.mknod("/tmp/sock", S_IFSOCK | 0o600, 0));
+        assert_eq!(env.stat_path("/tmp/sock", 0).0, S_IFSOCK | 0o600);
+
+        // Root may create device nodes; /dev/null's number opens /dev/null.
+        ret(env.mknod("/tmp/null", S_IFCHR | 0o666, (1 << 8) | 3));
+        let (_, _, _, _, maj, min) = env.statx_mount(AT_FDCWD, "/tmp/null", 0);
+        assert_eq!((maj, min), (1, 3));
+        assert_eq!(env.stat_path("/tmp/null", 0).0, S_IFCHR | 0o644);
+        let fd = env.open("/tmp/null", O_RDWR, 0);
+        assert_eq!(env.write_fd(fd, b"gone"), 4);
+        assert!(env.read_fd(fd, 8).is_empty());
+        env.ok("close", &[fd]);
+        // A device number nothing implements, and block devices, open as ENXIO.
+        ret(env.mknod("/tmp/nodev", S_IFCHR | 0o666, 42 << 8));
+        assert_eq!(env.open_err("/tmp/nodev", O_RDWR), Errno::ENXIO);
+        ret(env.mknod("/tmp/blk", S_IFBLK | 0o600, 7 << 8));
+        assert_eq!(env.stat_path("/tmp/blk", 0).0, S_IFBLK | 0o600);
+        assert_eq!(env.open_err("/tmp/blk", O_RDONLY), Errno::ENXIO);
+        assert_eq!(env.open_err("/tmp/sock", O_RDONLY), Errno::ENXIO);
+
+        let p = env.cstr("/tmp/d");
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        let dirfd = env.open("/tmp/d", O_RDONLY | env.o_directory(), 0);
+        let rel = env.cstr("relfifo");
+        env.ok("mknodat", &[dirfd, rel, u64::from(S_IFIFO | 0o600), 0]);
+        assert_eq!(env.stat_path("/tmp/d/relfifo", 0).0, S_IFIFO | 0o600);
+        let empty = env.cstr("");
+        assert_eq!(
+            env.err("mknodat", &[dirfd, empty, u64::from(S_IFREG | 0o777), 0]),
+            Errno::ENOENT
+        );
+
+        let sym_target = env.cstr("/tmp");
+        let sym = env.cstr("/tmp/sym");
+        env.ok("symlinkat", &[sym_target, AT_FDCWD, sym]);
+        for path in ["/tmp/reg1", "/tmp/sym"] {
+            for mode in [S_IFREG, S_IFIFO] {
+                assert_eq!(
+                    env.mknod(path, mode, 0),
+                    SyscallOutcome::Error(Errno::EEXIST)
+                );
+            }
+        }
+        assert_eq!(
+            env.mknod("/tmp/x", S_IFDIR | 0o755, 0),
+            SyscallOutcome::Error(Errno::EPERM)
+        );
+        assert_eq!(
+            env.mknod("/tmp/x", S_IFLNK | 0o777, 0),
+            SyscallOutcome::Error(Errno::EINVAL)
+        );
+        assert_eq!(
+            env.mknod("/tmp/x/", S_IFIFO, 0),
+            SyscallOutcome::Error(Errno::ENOENT)
+        );
+        assert_eq!(
+            env.mknod("/tmp/reg1/", S_IFIFO, 0),
+            SyscallOutcome::Error(Errno::EEXIST)
+        );
+
+        if env.arch == ArchKind::X86_64 {
+            let p = env.cstr("/tmp/legacy");
+            env.ok("mknod", &[p, u64::from(S_IFIFO | 0o640), 0]);
+            assert_eq!(env.stat_path("/tmp/legacy", 0).0, S_IFIFO | 0o640);
+        }
+        env.ok("close", &[dirfd]);
+    });
+}
+
+#[test]
+fn fifo_nonblocking_opens_io_and_errnos() {
+    each_arch(|env| {
+        ret(env.mknod("/tmp/fifo", S_IFIFO | 0o644, 0));
+        let ino = env.stat_path("/tmp/fifo", 0).3;
+        // No reader: a non-blocking write open is ENXIO; a non-blocking read open is fine.
+        assert_eq!(
+            env.open_err("/tmp/fifo", O_WRONLY | O_NONBLOCK),
+            Errno::ENXIO
+        );
+        let r = env.open("/tmp/fifo", O_RDONLY | O_NONBLOCK, 0);
+        // No writer has ever opened it: EOF, not EAGAIN, and no POLLHUP until one has come
+        // and gone.
+        assert!(env.read_fd(r, 4).is_empty());
+        let hup = |env: &Env, fd: u64| {
+            env.vfs
+                .poll_readiness(&env.thread, &env.fds, fd as u32)
+                .unwrap()
+                .contains(rvisor_kernel_fs::PollEvents::HUP)
+        };
+        assert!(!hup(env, r));
+        let w = env.open("/tmp/fifo", O_WRONLY | O_NONBLOCK, 0);
+        env.ok("close", &[w]);
+        assert!(hup(env, r));
+        let w = env.open("/tmp/fifo", O_WRONLY | O_NONBLOCK, 0);
+        assert!(!hup(env, r));
+        let buf = env.alloc(8);
+        assert_eq!(env.err("read", &[r, buf, 4]), Errno::EAGAIN);
+        assert_eq!(env.write_fd(w, b"ping"), 4);
+        assert_eq!(env.read_fd(r, 8), b"ping");
+
+        let lf = env.o_largefile();
+        assert_eq!(env.ok("fcntl", &[r, F_GETFL]), lf | O_NONBLOCK);
+        assert_eq!(env.ok("fcntl", &[w, F_GETFL]), lf | O_NONBLOCK | O_WRONLY);
+        assert!(env.ok("fcntl", &[r, F_GETPIPE_SZ]) >= 4096);
+        let size = env.stat_size() as u64;
+        for fd in [r, w] {
+            let st = env.alloc(size);
+            env.ok("fstat", &[fd, st]);
+            assert_eq!(env.stat_fields(st).0 & S_IFMT, S_IFIFO);
+            assert_eq!(env.stat_fields(st).3, ino);
+            assert_eq!(env.err("lseek", &[fd, 0, SEEK_SET]), Errno::ESPIPE);
+        }
+        assert_eq!(env.err("pread64", &[w, buf, 4, 0]), Errno::ESPIPE);
+        assert_eq!(env.err("pwrite64", &[r, buf, 4, 0]), Errno::ESPIPE);
+        assert_eq!(env.err("write", &[r, buf, 4]), Errno::EBADF);
+        assert_eq!(env.err("read", &[w, buf, 4]), Errno::EBADF);
+
+        // O_RDWR never waits and is both ends; O_TRUNC is ignored, truncation is EINVAL.
+        let rw = env.open("/tmp/fifo", O_RDWR | O_NONBLOCK | O_TRUNC, 0);
+        assert_eq!(env.write_fd(rw, b"xy"), 2);
+        assert_eq!(env.read_fd(r, 8), b"xy");
+        let p = env.cstr("/tmp/fifo");
+        assert_eq!(env.err("truncate", &[p, 0]), Errno::EINVAL);
+        assert_eq!(env.err("ftruncate", &[rw, 0]), Errno::EINVAL);
+
+        // The last writer closing is EOF for the reader.
+        env.ok("close", &[w]);
+        env.ok("close", &[rw]);
+        assert!(env.read_fd(r, 4).is_empty());
+        // Once every end closes, the next opener gets a fresh, empty pipe.
+        let rw = env.open("/tmp/fifo", O_RDWR | O_NONBLOCK, 0);
+        assert_eq!(env.write_fd(rw, b"stale"), 5);
+        env.ok("close", &[rw]);
+        env.ok("close", &[r]);
+        let rw = env.open("/tmp/fifo", O_RDWR | O_NONBLOCK, 0);
+        assert_eq!(env.err("read", &[rw, buf, 8]), Errno::EAGAIN);
+        // A blocking read or write open does not wait while the other end is open.
+        let r = env.open("/tmp/fifo", O_RDONLY, 0);
+        let w = env.open("/tmp/fifo", O_WRONLY, 0);
+        assert_eq!(env.ok("fcntl", &[r, F_GETFL]), lf);
+        for fd in [r, w, rw] {
+            env.ok("close", &[fd]);
+        }
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+    });
+}
+
+#[test]
+fn fifo_blocking_open_waits_for_partner_and_restarts_without_side_effects() {
+    each_arch(|env| {
+        ret(env.mknod("/tmp/fifo", S_IFIFO | 0o644, 0));
+        let path = env.cstr("/tmp/fifo");
+
+        // A signal interrupts a partnerless blocking open (ERESTARTSYS) and undoes it:
+        // there is no reader left behind, so a non-blocking writer still gets ENXIO.
+        let me = env.owner.as_ref().unwrap().handle();
+        env.tasks
+            .queue_task_signal(
+                me,
+                10,
+                rvisor_kernel_abi::signal::SigInfo::default(),
+                &env.thread,
+            )
+            .unwrap();
+        assert_eq!(
+            env.call("openat", &[AT_FDCWD, path, O_RDONLY, 0]),
+            SyscallOutcome::Restart(rvisor_kernel_sys::RestartKind::Sys)
+        );
+        assert_eq!(env.take_signal(), Some(10));
+        assert_eq!(
+            env.open_err("/tmp/fifo", O_WRONLY | O_NONBLOCK),
+            Errno::ENXIO
+        );
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+
+        // A blocked writer is released by a reader arriving, and vice versa.
+        for (peer_flags, my_flags) in [(O_WRONLY, O_RDONLY), (O_RDONLY, O_WRONLY)] {
+            let (task, join) = spawn_peer(env, move |peer| {
+                ret(peer.call("openat", &[AT_FDCWD, path, peer_flags, 0]))
+            });
+            wait_until_blocked(env, task);
+            let mine = env.ok("openat", &[AT_FDCWD, path, my_flags, 0]);
+            let theirs = join.join().unwrap();
+            let (r, w) = if my_flags == O_RDONLY {
+                (mine, theirs)
+            } else {
+                (theirs, mine)
+            };
+            assert_eq!(env.write_fd(w, b"hi"), 2);
+            assert_eq!(env.read_fd(r, 4), b"hi");
+            env.ok("close", &[r]);
+            env.ok("close", &[w]);
+        }
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+    });
+}
+
+#[test]
+fn pipe_write_cut_short_by_reader_close_raises_sigpipe() {
+    each_arch(|env| {
+        let fds = env.alloc(8);
+        env.ok("pipe2", &[fds, 0]);
+        let (r, w) = (u64::from(env.u32_at(fds)), u64::from(env.u32_at(fds + 4)));
+        let cap = env.ok("fcntl", &[w, F_GETPIPE_SZ]);
+        let data = env.alloc(2 * cap);
+        let (task, join) = spawn_peer(env, move |peer| {
+            // Fills the pipe, blocks, then returns the partial count once readers vanish.
+            let first = ret(peer.call("write", &[w, data, 2 * cap]));
+            let first_sig = peer.sigpipe_pending();
+            let second = peer.call("write", &[w, data, 2 * cap]);
+            (first, first_sig, second, peer.sigpipe_pending())
+        });
+        wait_until_blocked(env, task);
+        env.ok("close", &[r]);
+        let (first, first_sig, second, second_sig) = join.join().unwrap();
+        assert_eq!(first, cap);
+        assert!(
+            first_sig,
+            "a partial write that loses its readers still raises SIGPIPE"
+        );
+        assert_eq!(second, SyscallOutcome::Error(Errno::EPIPE));
+        assert!(second_sig);
+        env.ok("close", &[w]);
+    });
+}
+
+#[test]
+fn positional_io_on_pipes_is_espipe_before_access_mode() {
+    each_arch(|env| {
+        let fds = env.alloc(8);
+        env.ok("pipe2", &[fds, 0]);
+        let (r, w) = (u64::from(env.u32_at(fds)), u64::from(env.u32_at(fds + 4)));
+        let buf = env.alloc(8);
+        let iov = put_iovecs(env, &[(buf, 4)]);
+        assert_eq!(env.err("pread64", &[w, buf, 4, 0]), Errno::ESPIPE);
+        assert_eq!(env.err("pwrite64", &[r, buf, 4, 0]), Errno::ESPIPE);
+        assert_eq!(env.err("preadv", &[w, iov, 1, 0]), Errno::ESPIPE);
+        assert_eq!(env.err("pwritev", &[r, iov, 1, 0]), Errno::ESPIPE);
+        // Seekable files still check the access mode.
+        env.create("/tmp/f", b"data");
+        let ro = env.open("/tmp/f", O_RDONLY, 0);
+        assert_eq!(env.err("pwrite64", &[ro, buf, 4, 0]), Errno::EBADF);
+        let dir = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        assert_eq!(env.err("pread64", &[dir, buf, 4, 0]), Errno::EISDIR);
+        for fd in [r, w, ro, dir] {
+            env.ok("close", &[fd]);
+        }
+    });
+}
+
+#[test]
+fn open_directory_and_truncate_errnos_match_linux() {
+    each_arch(|env| {
+        let p = env.cstr("/tmp/d");
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        for flags in [O_TRUNC, O_RDONLY | O_TRUNC, O_WRONLY, O_RDWR] {
+            assert_eq!(env.open_err("/tmp/d", flags), Errno::EISDIR, "{flags:o}");
+        }
+        for path in ["/tmp/d", "/tmp/d/", "/tmp/d/missing/", "/tmp/d/."] {
+            assert_eq!(
+                env.open_err(path, O_RDONLY | O_CREAT),
+                Errno::EISDIR,
+                "{path}"
+            );
+        }
+        let direct = env.o_direct();
+        assert_eq!(env.open_err("/tmp/d", O_RDONLY | direct), Errno::EINVAL);
+
+        let (dir_flag, nofollow) = (env.o_directory(), env.o_nofollow());
+        env.create("/tmp/f", b"contents");
+        assert_eq!(env.open_err("/tmp/f", O_RDONLY | dir_flag), Errno::ENOTDIR);
+        let (target, link) = (env.cstr("/tmp/d"), env.cstr("/tmp/link"));
+        env.ok("symlinkat", &[target, AT_FDCWD, link]);
+        assert_eq!(
+            env.open_err("/tmp/link", O_RDONLY | dir_flag | nofollow),
+            Errno::ENOTDIR
+        );
+        assert_eq!(env.open_err("/tmp/link", O_RDONLY | nofollow), Errno::ELOOP);
+        let fd = env.open("/tmp/d", O_RDONLY | dir_flag | nofollow, 0);
+        env.ok("close", &[fd]);
+
+        // O_RDONLY | O_TRUNC truncates a regular file; the fd stays read-only.
+        let fd = env.open("/tmp/f", O_RDONLY | O_TRUNC, 0);
+        assert_eq!(env.stat_path("/tmp/f", 0).1, 0);
+        let buf = env.put(b"x");
+        assert_eq!(env.err("write", &[fd, buf, 1]), Errno::EBADF);
+        // Opened files report O_LARGEFILE, as on 64-bit Linux.
+        assert_eq!(env.ok("fcntl", &[fd, F_GETFL]), env.o_largefile());
+        env.ok("close", &[fd]);
+    });
+}
+
+#[test]
+fn unlink_with_trailing_slash_names_what_is_there() {
+    each_arch(|env| {
+        let p = env.cstr("/tmp/d");
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        env.create("/tmp/f", b"");
+        let dirfd = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        let unlink = |env: &mut Env, path: &str, flags: u64| {
+            let p = env.cstr(path);
+            env.err("unlinkat", &[AT_FDCWD, p, flags])
+        };
+        assert_eq!(unlink(env, "/tmp/missing", 0), Errno::ENOENT);
+        assert_eq!(unlink(env, "/tmp/missing/", 0), Errno::ENOENT);
+        assert_eq!(unlink(env, "/tmp/d/", 0), Errno::EISDIR);
+        assert_eq!(unlink(env, "/tmp/d", 0), Errno::EISDIR);
+        assert_eq!(unlink(env, "/tmp/f/", 0), Errno::ENOTDIR);
+        assert_eq!(unlink(env, "/tmp/f", AT_REMOVEDIR), Errno::ENOTDIR);
+        let rel = env.cstr("f/");
+        assert_eq!(env.err("unlinkat", &[dirfd, rel, 0]), Errno::ENOTDIR);
+        if env.arch == ArchKind::X86_64 {
+            let p = env.cstr("/tmp/missing/");
+            assert_eq!(env.err("unlink", &[p]), Errno::ENOENT);
+        }
+        // Nothing was removed on the way.
+        assert_eq!(env.stat_path("/tmp/f", 0).0, S_IFREG | 0o644);
+        let f = env.cstr("f");
+        env.ok("unlinkat", &[dirfd, f, 0]);
+        env.ok("close", &[dirfd]);
+    });
+}
+
+#[test]
+fn statx_reports_mount_root_and_mount_id() {
+    const STATX_MNT_ID: u32 = 0x1000;
+    const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+    each_arch(|env| {
+        env.create("/tmp/a", b"");
+        env.create("/tmp/b", b"");
+        let root = env.statx_mount(AT_FDCWD, "/", 0);
+        let tmp = env.statx_mount(AT_FDCWD, "/tmp", 0);
+        let a = env.statx_mount(AT_FDCWD, "/tmp/a", 0);
+        let b = env.statx_mount(AT_FDCWD, "/tmp/b", 0);
+        let etc = env.statx_mount(AT_FDCWD, "/dev", 0);
+        for st in [root, tmp, a, b, etc] {
+            assert_ne!(st.0 & STATX_MNT_ID, 0);
+            assert_eq!(st.2 & STATX_ATTR_MOUNT_ROOT, STATX_ATTR_MOUNT_ROOT);
+            assert_ne!(st.3, 0);
+        }
+        assert_eq!(root.1 & STATX_ATTR_MOUNT_ROOT, STATX_ATTR_MOUNT_ROOT);
+        assert_eq!(tmp.1 & STATX_ATTR_MOUNT_ROOT, STATX_ATTR_MOUNT_ROOT);
+        assert_eq!(a.1 & STATX_ATTR_MOUNT_ROOT, 0);
+        assert_eq!(a.3, b.3);
+        assert_eq!(a.3, tmp.3);
+        assert_ne!(tmp.3, root.3);
+        assert_ne!(etc.3, tmp.3);
+
+        // AT_EMPTY_PATH on an fd agrees with the path.
+        for (path, want_root) in [("/tmp", true), ("/tmp/a", false)] {
+            let fd = env.open(path, O_RDONLY, 0);
+            let st = env.statx_mount(fd, "", AT_EMPTY_PATH);
+            assert_eq!(st.1 & STATX_ATTR_MOUNT_ROOT != 0, want_root, "{path}");
+            assert_eq!(st.3, tmp.3);
+            env.ok("close", &[fd]);
+        }
+    });
+}
+
+#[test]
+fn renameat2_exchange_swaps_entries_and_rejects_ancestors() {
+    each_arch(|env| {
+        for d in ["/tmp/p1", "/tmp/p2", "/tmp/p1/dir"] {
+            let p = env.cstr(d);
+            env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        }
+        env.create("/tmp/p1/f1", b"xyz");
+        env.create("/tmp/p2/f2", b"abc");
+        env.create("/tmp/p1/dir/child", b"");
+        let rename = |env: &mut Env, a: &str, b: &str, flags: u64| {
+            let (a, b) = (env.cstr(a), env.cstr(b));
+            env.call("renameat2", &[AT_FDCWD, a, AT_FDCWD, b, flags])
+        };
+        let contents = |env: &mut Env, path: &str| {
+            let fd = env.open(path, O_RDONLY, 0);
+            let data = env.read_fd(fd, 16);
+            env.ok("close", &[fd]);
+            data
+        };
+
+        // Files in different parents; an open fd follows its file.
+        let held = env.open("/tmp/p1/f1", O_RDONLY, 0);
+        ret(rename(env, "/tmp/p1/f1", "/tmp/p2/f2", RENAME_EXCHANGE));
+        assert_eq!(contents(env, "/tmp/p1/f1"), b"abc");
+        assert_eq!(contents(env, "/tmp/p2/f2"), b"xyz");
+        assert_eq!(env.read_fd(held, 16), b"xyz");
+        env.ok("close", &[held]);
+        // Same parent.
+        env.create("/tmp/p1/g", b"g");
+        ret(rename(env, "/tmp/p1/f1", "/tmp/p1/g", RENAME_EXCHANGE));
+        assert_eq!(contents(env, "/tmp/p1/f1"), b"g");
+        assert_eq!(contents(env, "/tmp/p1/g"), b"abc");
+
+        // A non-empty directory and a file swap; each parent's link count follows.
+        let (p1_links, p2_links) = (env.stat_path("/tmp/p1", 0).2, env.stat_path("/tmp/p2", 0).2);
+        ret(rename(env, "/tmp/p1/dir", "/tmp/p2/f2", RENAME_EXCHANGE));
+        assert_eq!(env.stat_path("/tmp/p1/dir", 0).0 & S_IFMT, S_IFREG);
+        assert_eq!(contents(env, "/tmp/p1/dir"), b"xyz");
+        assert_eq!(env.stat_path("/tmp/p2/f2", 0).0 & S_IFMT, S_IFDIR);
+        assert_eq!(env.stat_path("/tmp/p2/f2/child", 0).0 & S_IFMT, S_IFREG);
+        assert_eq!(env.stat_path("/tmp/p1", 0).2, p1_links - 1);
+        assert_eq!(env.stat_path("/tmp/p2", 0).2, p2_links + 1);
+        // `..` of the moved directory is its new parent.
+        assert_eq!(
+            env.stat_path("/tmp/p2/f2/..", 0).3,
+            env.stat_path("/tmp/p2", 0).3
+        );
+
+        // A cwd moved by an exchange reports its new path.
+        let (short, long) = ("/tmp/p1/a", "/tmp/p1/bbbbbbbb");
+        for d in [short, long] {
+            let p = env.cstr(d);
+            env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        }
+        let p = env.cstr(short);
+        env.ok("chdir", &[p]);
+        ret(rename(env, short, long, RENAME_EXCHANGE));
+        let buf = env.alloc(64);
+        let n = env.ok("getcwd", &[buf, 64]) as usize;
+        assert_eq!(&env.read(buf, n)[..n - 1], long.as_bytes());
+        let root = env.cstr("/");
+        env.ok("chdir", &[root]);
+
+        // Both names must exist; an ancestor never swaps with its descendant.
+        let missing = SyscallOutcome::Error(Errno::ENOENT);
+        assert_eq!(
+            rename(env, "/tmp/p1", "/tmp/nope", RENAME_EXCHANGE),
+            missing
+        );
+        assert_eq!(
+            rename(env, "/tmp/nope", "/tmp/p1", RENAME_EXCHANGE),
+            missing
+        );
+        let p = env.cstr("/tmp/p1/a/deep");
+        env.ok("mkdirat", &[AT_FDCWD, p, 0o755]);
+        for (x, y) in [
+            ("/tmp/p1", "/tmp/p1/a"),
+            ("/tmp/p1/a", "/tmp/p1"),
+            ("/tmp/p1", "/tmp/p1/a/deep"),
+            ("/tmp/p1/a/deep", "/tmp/p1"),
+        ] {
+            assert_eq!(
+                rename(env, x, y, RENAME_EXCHANGE),
+                SyscallOutcome::Error(Errno::EINVAL),
+                "{x} {y}"
+            );
+        }
+        assert_eq!(
+            rename(
+                env,
+                "/tmp/p1/g",
+                "/tmp/p2/f2",
+                RENAME_EXCHANGE | RENAME_NOREPLACE
+            ),
+            SyscallOutcome::Error(Errno::EINVAL)
+        );
+        // RENAME_NOREPLACE onto `dir/.` names an existing entry.
+        assert_eq!(
+            rename(env, "/tmp/p1/a", "/tmp/p2/.", RENAME_NOREPLACE),
+            SyscallOutcome::Error(Errno::EEXIST)
+        );
     });
 }
