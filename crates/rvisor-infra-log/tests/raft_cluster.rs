@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,14 +17,15 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, CreateBatchItem, NodeId, NoopStateMachine, RaftConfig, RaftError,
-    RaftNode, ReplicatedLog, ReplicatedShardLog, ShardStateMachine, WalDurability,
+    BoundRaftNode, ClusterConfig, CreateBatchItem, MAX_PROPOSAL_BYTES, NodeId, NoopStateMachine,
+    RaftConfig, RaftError, RaftNode, RaftRpc, ReplicatedLog, ReplicatedShardLog, ShardStateMachine,
+    StateMachine, WalDurability, read_raft_frame, write_raft_frame,
 };
 use rvisor_infra_log::{ExitOutcome, JobState};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
-    HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, PlacementEpoch, PlacementRecord,
-    PreemptionOutcome, RECORD_VERSION, RequestId, ShardId,
+    HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, LeaderTerm, PlacementEpoch,
+    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, ShardId,
 };
 
 // --- Isolation helpers ---
@@ -241,6 +242,8 @@ fn cluster_failover_leader_kill_fdatasync_zero_dups_zero_losses() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let acked: Arc<Mutex<HashMap<RequestId, JobId>>> = Arc::new(Mutex::new(HashMap::new()));
+    let retry_samples: Arc<Mutex<Vec<(JobCreateRequest, JobId)>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(32)));
     let duplicates = Arc::new(AtomicU64::new(0));
     let post_failover_commits = Arc::new(AtomicU64::new(0));
 
@@ -249,6 +252,7 @@ fn cluster_failover_leader_kill_fdatasync_zero_dups_zero_losses() {
         let cluster_c = Arc::clone(&cluster);
         let stop_c = Arc::clone(&stop);
         let acked_c = Arc::clone(&acked);
+        let samples_c = Arc::clone(&retry_samples);
         let dup_c = Arc::clone(&duplicates);
         let post_c = Arc::clone(&post_failover_commits);
 
@@ -276,6 +280,7 @@ fn cluster_failover_leader_kill_fdatasync_zero_dups_zero_losses() {
                                 }
                                 assert_eq!(outcome.error_count, 0);
                                 let mut map = acked_c.lock().unwrap();
+                                let mut samples = samples_c.lock().unwrap();
                                 for (req, item) in reqs.iter().zip(outcome.items.iter()) {
                                     let job_id = match *item {
                                         CreateBatchItem::Created(id)
@@ -284,10 +289,12 @@ fn cluster_failover_leader_kill_fdatasync_zero_dups_zero_losses() {
                                             panic!("unexpected create error: {e}")
                                         }
                                     };
-                                    if let Some(prev) = map.insert(req.request_id, job_id)
-                                        && prev != job_id
-                                    {
-                                        dup_c.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(prev) = map.insert(req.request_id, job_id) {
+                                        if prev != job_id {
+                                            dup_c.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    } else if samples.len() < 32 {
+                                        samples.push((*req, job_id));
                                     }
                                 }
                                 break;
@@ -339,6 +346,28 @@ fn cluster_failover_leader_kill_fdatasync_zero_dups_zero_losses() {
     // Explicitly retry 32 already-acked requests against the new leader -> 100% deduplicated!
     let acked_map = acked.lock().unwrap().clone();
     assert!(acked_map.len() >= 256);
+    let samples = retry_samples.lock().unwrap().clone();
+    assert_eq!(samples.len(), 32);
+    let retry_reqs: Vec<JobCreateRequest> = samples.iter().map(|(r, _)| *r).collect();
+    let retry_out = new_leader
+        .append_creates(now_unix_ms(), retry_reqs)
+        .expect("retry 32 already-acked creates against new leader");
+    assert_eq!(
+        retry_out.created_count, 0,
+        "retries must not create new jobs"
+    );
+    assert_eq!(
+        retry_out.deduplicated_count, 32,
+        "all 32 retries must deduplicate"
+    );
+    assert_eq!(retry_out.error_count, 0);
+    for ((_, expected_job_id), item) in samples.iter().zip(retry_out.items.iter()) {
+        assert_eq!(
+            *item,
+            CreateBatchItem::Deduplicated(*expected_job_id),
+            "deduplicated retry must return exact original JobId"
+        );
+    }
 
     let survivors: Vec<NodeId> = [1u64, 2, 3]
         .into_iter()
@@ -571,7 +600,8 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
         }
     }
 
-    // Place 5 jobs so active placements are also carried in the snapshot.
+    // Place 5 jobs and run a full MoveBegin + MoveCommit on job 1 so both active
+    // placements AND `control_ports` are verified across compaction + InstallSnapshot.
     for seq in 1..=5u64 {
         let jid = JobId::new(3, seq);
         leader
@@ -585,6 +615,19 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
             ))
             .expect("place job");
     }
+    let moved_job = JobId::new(3, 1);
+    leader
+        .move_begin(moved_job, 501, 601, Attempt(2), PlacementEpoch(2))
+        .expect("move_begin job 1");
+    leader
+        .move_commit(moved_job, 601, Attempt(2), PlacementEpoch(2), 2001, 9191)
+        .expect("move_commit job 1");
+    assert_eq!(
+        leader
+            .read_control_port(moved_job)
+            .expect("read control port"),
+        Some(9191)
+    );
 
     // Compact at `base_ms + 5_000`: prunes the 128 short-deadline entries, retains 2,432 unexpired entries!
     let compact_ts = base_ms + 5_000;
@@ -625,7 +668,15 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
     let snap4 = node4.snapshot_state().expect("node4 state");
     assert_eq!(snap4.job_count(), 2_576);
     assert_eq!(snap4.dedup_len(), 2_576 - 128);
-    for seq in 1..=5u64 {
+    let p1 = snap4.placement(moved_job).expect("moved job 1 placement");
+    assert_eq!(p1.worker_id, 601);
+    assert_eq!(p1.egress_block, 2001);
+    assert_eq!(
+        node4.control_port(moved_job).expect("node4 control port"),
+        Some(9191),
+        "control_ports must survive compaction and InstallSnapshot"
+    );
+    for seq in 2..=5u64 {
         let jid = JobId::new(3, seq);
         let p = snap4.placement(jid).expect("active placement preserved");
         assert_eq!(p.worker_id, 500 + seq);
@@ -885,4 +936,194 @@ fn cluster_wal_crash_restart_recovery_and_torn_tail_truncation() {
         victim_sm.placement(JobId::new(5, 1)),
         leader_sm.placement(JobId::new(5, 1))
     );
+}
+
+// --- Test 6: Critic safety regressions (WAL error halt, bad snapshot never ACKs, oversized reject, noop intent abort) ---
+
+#[test]
+fn cluster_safety_wal_error_halts_node_and_bad_snapshot_never_acks() {
+    // 1. Blocker #3 + Major #2: WAL persistence error halts node cleanly & fails pending waiters;
+    //    oversized proposals (> MAX_PROPOSAL_BYTES) are rejected cleanly without breaking the node.
+    {
+        let dir = TempDirGuard::new("wal-halt");
+        let state_dir = dir.path().join("node-1");
+        let bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().expect("bind");
+        let cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+        let mut rcfg = RaftConfig::new(1, cfg, WalDurability::Fdatasync, Some(state_dir.clone()));
+        rcfg.election_timeout_min_ms = 40;
+        rcfg.election_timeout_max_ms = 80;
+        let node = RaftNode::spawn(rcfg, NoopStateMachine, Some(bound)).expect("spawn");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !node.is_leader() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(node.is_leader(), "single-node cluster elects leader");
+
+        // Major #2: Oversized proposal must be rejected cleanly, leaving node healthy!
+        let oversized = vec![0u8; MAX_PROPOSAL_BYTES + 1];
+        let err = node
+            .propose(oversized)
+            .expect_err("must reject oversized proposal");
+        assert!(matches!(err, RaftError::Wire(_)), "got: {err:?}");
+
+        let ok = node.propose(b"valid-entry".to_vec()).expect("valid entry");
+        assert!(ok.index >= 1);
+
+        // Blocker #3: Placing a directory at `raft.snap.tmp` forces a guaranteed EISDIR I/O
+        // error in `WalWriter::apply_persist_group` (even under root!).
+        fs::create_dir(state_dir.join("raft.snap.tmp")).expect("create blocking dir");
+        let compact_err = node
+            .compact_up_to(ok.index)
+            .expect_err("compact must fail with WAL I/O error");
+        assert!(
+            matches!(compact_err, RaftError::Io(_)),
+            "expected RaftError::Io, got {compact_err:?}"
+        );
+
+        let halt_deadline = Instant::now() + Duration::from_secs(2);
+        while !node.is_stopped() && Instant::now() < halt_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(node.is_stopped(), "node MUST halt cleanly after WAL error");
+        assert!(!node.is_leader(), "halted node must not report is_leader()");
+        assert!(matches!(
+            node.propose(b"after-halt".to_vec()),
+            Err(RaftError::NodeStopped)
+        ));
+    }
+
+    // 2. Blocker #5: Wrong-shard `InstallSnapshot` fails restore, halts node cleanly,
+    //    never writes `raft.snap`, and NEVER sends `InstallSnapshotResp { success: true }`.
+    {
+        let dir = TempDirGuard::new("bad-snap");
+        let state_dir = dir.path().join("node-2");
+
+        // Mock peer 1 listener to capture any RPC replies sent by node 2.
+        let mock_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock peer 1");
+        let mock_addr = mock_listener.local_addr().expect("mock addr");
+        mock_listener.set_nonblocking(true).unwrap();
+
+        let bound2 = BoundRaftNode::<ShardStateMachine>::bind_ephemeral().expect("bind node 2");
+        let addr2 = bound2.addr;
+        let cfg = ClusterConfig::voters_only(vec![(1, mock_addr), (2, addr2)]);
+        let mut rcfg = RaftConfig::new(
+            2,
+            cfg.clone(),
+            WalDurability::Fdatasync,
+            Some(state_dir.clone()),
+        );
+        rcfg.election_timeout_min_ms = 5_000;
+        rcfg.election_timeout_max_ms = 6_000;
+        let node2 = RaftNode::spawn(rcfg, ShardStateMachine::new(1), Some(bound2)).expect("spawn");
+
+        // Build a valid snapshot encoded from a DIFFERENT shard (shard_id = 99).
+        let wrong_shard_snap = ShardStateMachine::new(99)
+            .encode_snapshot()
+            .expect("encode shard 99 snapshot");
+
+        let rpc = RaftRpc::InstallSnapshot {
+            term: LeaderTerm(5),
+            leader_id: 1,
+            last_included_index: 10,
+            last_included_term: LeaderTerm(5),
+            config: cfg,
+            data: wrong_shard_snap,
+        };
+        let mut stream = TcpStream::connect(addr2).expect("connect to node 2");
+        write_raft_frame(&mut stream, &rpc).expect("send bad InstallSnapshot");
+        drop(stream);
+
+        // Node 2 MUST observe restore_snapshot error and halt cleanly!
+        let halt_deadline = Instant::now() + Duration::from_secs(3);
+        while !node2.is_stopped() && Instant::now() < halt_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            node2.is_stopped(),
+            "node 2 MUST halt cleanly when InstallSnapshot restore_snapshot fails"
+        );
+        assert!(
+            !state_dir.join("raft.snap").exists(),
+            "failed InstallSnapshot MUST NOT persist raft.snap"
+        );
+
+        // Drain any inbound connection on mock peer 1 and assert ZERO `InstallSnapshotResp { success: true }`.
+        let check_until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < check_until {
+            if let Ok((mut conn, _)) = mock_listener.accept() {
+                conn.set_read_timeout(Some(Duration::from_millis(50))).ok();
+                while let Ok(msg) = read_raft_frame(&mut conn) {
+                    assert!(
+                        !matches!(msg, RaftRpc::InstallSnapshotResp { success: true, .. }),
+                        "node MUST NEVER ACK a failed InstallSnapshot with success=true: {msg:?}"
+                    );
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // 3. Minor #2 + Major #4: Leader takeover `Noop` commits and immediately aborts open
+    //    `MoveIntent`s BEFORE any new client command arrives; subsequent `move_commit` fails!
+    {
+        let cluster = ShardCluster::start_3node("noop-abort", 6, WalDurability::WriteOnly);
+        let old_leader = cluster
+            .wait_for_leader(Duration::from_secs(5), None)
+            .expect("leader");
+        let old_leader_id = old_leader.node_id();
+        let old_term = old_leader.leader_term();
+
+        let now_ms = now_unix_ms();
+        old_leader
+            .append_creates(now_ms, vec![make_request(6, 1, now_ms + 60_000, 0)])
+            .expect("create job 1");
+        let job1 = JobId::new(6, 1);
+        old_leader
+            .append_placement(PlacementRecord::assigned(
+                job1,
+                100,
+                Attempt(1),
+                PlacementEpoch(1),
+                10,
+                20,
+            ))
+            .expect("place job 1");
+        old_leader
+            .move_begin(job1, 100, 200, Attempt(2), PlacementEpoch(2))
+            .expect("open move_intent");
+        let intent_idx = old_leader.commit_index();
+        cluster.wait_all_applied(&[1, 2, 3], intent_idx, Duration::from_secs(5));
+
+        // Hard-kill old leader and wait for a new leader in a strictly higher term.
+        old_leader.kill();
+        let new_leader = cluster
+            .wait_for_leader(Duration::from_secs(5), Some(old_leader_id))
+            .expect("new leader elected");
+        assert!(new_leader.leader_term() > old_term);
+
+        // Wait for the new leader's election Noop to apply (WITHOUT proposing any client command!).
+        let wait_noop = Instant::now() + Duration::from_secs(3);
+        while new_leader.applied_index() <= intent_idx && Instant::now() < wait_noop {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(new_leader.applied_index() > intent_idx);
+
+        // Open MoveIntent from the old term MUST already be aborted by the Noop commit!
+        let snap = new_leader.snapshot_state().expect("new leader snapshot");
+        assert!(
+            snap.open_move_intent(job1).is_none(),
+            "leader takeover Noop must abort stale open MoveIntent immediately"
+        );
+        assert_eq!(snap.leader_term(), new_leader.leader_term());
+
+        // Attempting `move_commit` without an open MoveIntent MUST fail!
+        let err = new_leader
+            .move_commit(job1, 200, Attempt(2), PlacementEpoch(2), 30, 8080)
+            .expect_err("move_commit after aborted intent must fail");
+        assert!(
+            matches!(err, RaftError::StateMachine(_)),
+            "expected StateMachine error, got {err:?}"
+        );
+    }
 }

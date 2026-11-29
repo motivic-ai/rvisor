@@ -30,8 +30,10 @@ const SNAP_FILE_NAME: &str = "raft.snap";
 const SNAP_TMP_NAME: &str = "raft.snap.tmp";
 
 const WAL_MAGIC: [u8; 4] = *b"RVLW";
-const WAL_VERSION: u16 = 1;
-const WAL_HEADER_LEN: usize = 16;
+const WAL_VERSION: u16 = 2;
+/// Fixed 24-byte WAL file header:
+/// `magic[4] + version[2] + reserved[2] + base_index[8] + base_term[8]`.
+const WAL_HEADER_LEN: usize = 24;
 
 const REC_MAGIC: [u8; 4] = *b"RREC";
 const REC_PREFIX_LEN: usize = 12; // magic[4] + body_len[4] + crc32[4]
@@ -41,7 +43,7 @@ const REC_KIND_ENTRY: u8 = 2;
 const REC_KIND_TRUNCATE: u8 = 3;
 
 const SNAP_MAGIC: [u8; 4] = *b"RVLS";
-const SNAP_VERSION: u16 = 1;
+const SNAP_VERSION: u16 = 2;
 const SNAP_HEADER_LEN: usize = 24; // magic[4] + ver[2] + res[2] + payload_len[8] + crc32[4] + res[4]
 
 /// Maximum size of a single WAL record body (32 MiB + record metadata headroom).
@@ -104,22 +106,56 @@ impl RaftWal {
         }
 
         let snap_path = dir.join(SNAP_FILE_NAME);
-        let snapshot = if snap_path.is_file() {
+        let snap_with_hs = if snap_path.is_file() {
             let raw = fs::read(&snap_path).map_err(io_err)?;
             Some(decode_snapshot_file(&raw)?)
         } else {
             None
         };
-        let snap_index = snapshot.as_ref().map_or(0, |s| s.last_included_index);
+        let (snapshot, snap_hs) = match snap_with_hs {
+            Some((s, hs)) => (Some(s), hs),
+            None => (None, HardState::default()),
+        };
 
         let wal_path = dir.join(WAL_FILE_NAME);
-        let (file, committed_len, hard_state, entries) = if wal_path.is_file() {
-            recover_existing_wal(&wal_path, snap_index)?
-        } else {
-            let f = create_fresh_wal(&wal_path)?;
-            sync_dir(&dir)?;
-            (f, WAL_HEADER_LEN as u64, HardState::default(), Vec::new())
-        };
+        let (mut file, mut committed_len, wal_hs, entries, needs_wal_rotation) =
+            if wal_path.is_file() {
+                recover_existing_wal(&wal_path, snapshot.as_ref())?
+            } else {
+                let (base_idx, base_term) = snapshot.as_ref().map_or((0, LeaderTerm(0)), |s| {
+                    (s.last_included_index, s.last_included_term)
+                });
+                let f = create_fresh_wal(&wal_path, base_idx, base_term)?;
+                sync_dir(&dir)?;
+                (
+                    f,
+                    WAL_HEADER_LEN as u64,
+                    HardState::default(),
+                    Vec::new(),
+                    false,
+                )
+            };
+
+        let mut hard_state = merge_hard_state(wal_hs, snap_hs)?;
+        if let Some(ref snap) = snapshot
+            && hard_state.term < snap.last_included_term
+        {
+            hard_state = HardState {
+                term: snap.last_included_term,
+                voted_for: None,
+            };
+        }
+
+        // If a prior crash happened between `raft.snap` rename and `raft.wal` rotation,
+        // complete the interrupted atomic WAL rotation now so subsequent appends start
+        // from a clean `(snap.last_included_index, snap.last_included_term)` base.
+        if needs_wal_rotation && let Some(ref snap) = snapshot {
+            drop(file);
+            let (rotated_file, rotated_len) =
+                rotate_wal_file(&dir, durability, snap, hard_state, &entries)?;
+            file = rotated_file;
+            committed_len = rotated_len;
+        }
 
         let wal = Self {
             dir,
@@ -161,7 +197,9 @@ impl RaftWal {
             if let Some(snap) = &req.snapshot {
                 // Snapshot + WAL rotation supersedes any earlier staged WAL writes in this group.
                 self.stage.clear();
-                let hs = req.hard_state.unwrap_or_default();
+                let hs = req.hard_state.ok_or_else(|| {
+                    RaftError::Corruption("snapshot persist request missing HardState".into())
+                })?;
                 self.write_snapshot_and_rotate(snap, hs, &req.snapshot_suffix)?;
                 continue;
             }
@@ -206,7 +244,15 @@ impl RaftWal {
         hs: HardState,
         suffix: &[LogEntry],
     ) -> Result<(), RaftError> {
-        let snap_bytes = encode_snapshot_file(snap)?;
+        let effective_hs = if hs.term < snap.last_included_term {
+            HardState {
+                term: snap.last_included_term,
+                voted_for: None,
+            }
+        } else {
+            hs
+        };
+        let snap_bytes = encode_snapshot_file(snap, effective_hs)?;
         let snap_tmp = self.dir.join(SNAP_TMP_NAME);
         let snap_path = self.dir.join(SNAP_FILE_NAME);
         {
@@ -229,46 +275,14 @@ impl RaftWal {
         self.bytes_written
             .fetch_add(snap_bytes.len() as u64, Ordering::Relaxed);
 
-        // Atomically rotate `raft.wal` preserving `HardState` and any suffix entries > snapshot_index.
-        let mut rotated_buf = Vec::with_capacity(WAL_HEADER_LEN + 64 + suffix.len() * 128);
-        rotated_buf.extend_from_slice(&wal_header_bytes());
-        encode_hard_state_record(&mut rotated_buf, hs);
-        for entry in suffix {
-            if entry.index > snap.last_included_index {
-                encode_entry_record(&mut rotated_buf, entry)?;
-            }
-        }
-
-        let wal_tmp = self.dir.join(WAL_TMP_NAME);
-        let wal_path = self.dir.join(WAL_FILE_NAME);
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&wal_tmp)
-                .map_err(io_err)?;
-            f.write_all(&rotated_buf).map_err(io_err)?;
-            if self.durability == WalDurability::Fdatasync {
-                f.sync_all().map_err(io_err)?;
-                self.sync_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        fs::rename(&wal_tmp, &wal_path).map_err(io_err)?;
+        let (new_file, new_len) =
+            rotate_wal_file(&self.dir, self.durability, snap, effective_hs, suffix)?;
         if self.durability == WalDurability::Fdatasync {
-            sync_dir(&self.dir)?;
+            self.sync_count.fetch_add(1, Ordering::Relaxed);
         }
-
-        let mut new_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&wal_path)
-            .map_err(io_err)?;
-        let new_len = new_file.seek(SeekFrom::End(0)).map_err(io_err)?;
         self.file = new_file;
         self.committed_len = new_len;
-        self.bytes_written
-            .fetch_add(rotated_buf.len() as u64, Ordering::Relaxed);
+        self.bytes_written.fetch_add(new_len, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -282,6 +296,7 @@ enum WalCmd {
 pub struct WalWriter {
     tx: Option<mpsc::Sender<WalCmd>>,
     abort: Arc<AtomicBool>,
+    poisoned: Arc<AtomicBool>,
     bytes_written: Arc<AtomicU64>,
     sync_count: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
@@ -293,16 +308,21 @@ impl WalWriter {
     /// Every coalesced persist group invokes `on_ack(Ok(PersistAck))` (or `Err`)
     /// so the Raft actor advances `persisted_index` and releases deferred RPCs
     /// strictly after durability is confirmed.
+    ///
+    /// On any `apply_persist_group` failure, the writer immediately poisons itself
+    /// and terminates without persisting any subsequent queued batch.
     pub fn spawn<F>(mut wal: RaftWal, on_ack: F) -> Self
     where
         F: Fn(Result<PersistAck, RaftError>) -> bool + Send + 'static,
     {
         let (tx, rx) = mpsc::channel::<WalCmd>();
         let abort = Arc::new(AtomicBool::new(false));
+        let poisoned = Arc::new(AtomicBool::new(false));
         let bytes_written = Arc::clone(&wal.bytes_written);
         let sync_count = Arc::clone(&wal.sync_count);
 
         let abort_bg = Arc::clone(&abort);
+        let poisoned_bg = Arc::clone(&poisoned);
         let handle = thread::spawn(move || {
             let mut batch = Vec::with_capacity(32);
             while !abort_bg.load(Ordering::Acquire) {
@@ -337,7 +357,14 @@ impl WalWriter {
                     let res = wal.apply_persist_group(&batch).map(|()| PersistAck {
                         persist_id: last_id,
                     });
-                    if !on_ack(res) {
+                    let failed = res.is_err();
+                    let keep_going = on_ack(res);
+                    if failed {
+                        poisoned_bg.store(true, Ordering::Release);
+                        abort_bg.store(true, Ordering::Release);
+                        break;
+                    }
+                    if !keep_going {
                         break;
                     }
                 }
@@ -350,6 +377,7 @@ impl WalWriter {
         Self {
             tx: Some(tx),
             abort,
+            poisoned,
             bytes_written,
             sync_count,
             thread: Some(handle),
@@ -357,11 +385,22 @@ impl WalWriter {
     }
 
     pub fn enqueue(&self, req: PersistRequest) -> Result<(), RaftError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(RaftError::Io(
+                "WAL writer halted after persistence error".into(),
+            ));
+        }
         self.tx
             .as_ref()
             .ok_or(RaftError::NodeStopped)?
             .send(WalCmd::Persist(Box::new(req)))
-            .map_err(|_| RaftError::NodeStopped)
+            .map_err(|_| {
+                if self.poisoned.load(Ordering::Acquire) {
+                    RaftError::Io("WAL writer halted after persistence error".into())
+                } else {
+                    RaftError::NodeStopped
+                }
+            })
     }
 
     pub fn bytes_written(&self) -> u64 {
@@ -404,15 +443,21 @@ fn io_err(err: std::io::Error) -> RaftError {
     RaftError::Io(err.to_string())
 }
 
-fn wal_header_bytes() -> [u8; WAL_HEADER_LEN] {
+fn wal_header_bytes(base_index: u64, base_term: LeaderTerm) -> [u8; WAL_HEADER_LEN] {
     let mut hdr = [0u8; WAL_HEADER_LEN];
     hdr[0..4].copy_from_slice(&WAL_MAGIC);
     hdr[4..6].copy_from_slice(&WAL_VERSION.to_le_bytes());
-    // hdr[6..16] reserved zero
+    // hdr[6..8] reserved zero
+    hdr[8..16].copy_from_slice(&base_index.to_le_bytes());
+    hdr[16..24].copy_from_slice(&base_term.0.to_le_bytes());
     hdr
 }
 
-fn create_fresh_wal(path: &Path) -> Result<File, RaftError> {
+fn create_fresh_wal(
+    path: &Path,
+    base_index: u64,
+    base_term: LeaderTerm,
+) -> Result<File, RaftError> {
     let mut f = OpenOptions::new()
         .create(true)
         .read(true)
@@ -420,9 +465,78 @@ fn create_fresh_wal(path: &Path) -> Result<File, RaftError> {
         .truncate(true)
         .open(path)
         .map_err(io_err)?;
-    f.write_all(&wal_header_bytes()).map_err(io_err)?;
+    f.write_all(&wal_header_bytes(base_index, base_term))
+        .map_err(io_err)?;
     f.sync_all().map_err(io_err)?;
     Ok(f)
+}
+
+fn rotate_wal_file(
+    dir: &Path,
+    durability: WalDurability,
+    snap: &Snapshot,
+    hs: HardState,
+    suffix: &[LogEntry],
+) -> Result<(File, u64), RaftError> {
+    let mut rotated_buf = Vec::with_capacity(WAL_HEADER_LEN + 64 + suffix.len() * 128);
+    rotated_buf.extend_from_slice(&wal_header_bytes(
+        snap.last_included_index,
+        snap.last_included_term,
+    ));
+    encode_hard_state_record(&mut rotated_buf, hs);
+    for entry in suffix {
+        if entry.index > snap.last_included_index {
+            encode_entry_record(&mut rotated_buf, entry)?;
+        }
+    }
+
+    let wal_tmp = dir.join(WAL_TMP_NAME);
+    let wal_path = dir.join(WAL_FILE_NAME);
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&wal_tmp)
+            .map_err(io_err)?;
+        f.write_all(&rotated_buf).map_err(io_err)?;
+        if durability == WalDurability::Fdatasync {
+            f.sync_all().map_err(io_err)?;
+        }
+    }
+    fs::rename(&wal_tmp, &wal_path).map_err(io_err)?;
+    if durability == WalDurability::Fdatasync {
+        sync_dir(dir)?;
+    }
+
+    let mut new_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&wal_path)
+        .map_err(io_err)?;
+    let new_len = new_file.seek(SeekFrom::End(0)).map_err(io_err)?;
+    Ok((new_file, new_len))
+}
+
+fn merge_hard_state(wal_hs: HardState, snap_hs: HardState) -> Result<HardState, RaftError> {
+    match wal_hs.term.cmp(&snap_hs.term) {
+        std::cmp::Ordering::Greater => Ok(wal_hs),
+        std::cmp::Ordering::Less => Ok(snap_hs),
+        std::cmp::Ordering::Equal => {
+            if let (Some(w), Some(s)) = (wal_hs.voted_for, snap_hs.voted_for)
+                && w != s
+            {
+                return Err(RaftError::Corruption(format!(
+                    "conflicting HardState votes in term {}: wal={w}, snap={s}",
+                    wal_hs.term.0
+                )));
+            }
+            Ok(HardState {
+                term: wal_hs.term,
+                voted_for: wal_hs.voted_for.or(snap_hs.voted_for),
+            })
+        }
+    }
 }
 
 fn push_framed_record(buf: &mut Vec<u8>, body: &[u8]) {
@@ -476,8 +590,8 @@ fn encode_entry_record(buf: &mut Vec<u8>, entry: &LogEntry) -> Result<(), RaftEr
 
 fn recover_existing_wal(
     path: &Path,
-    snap_index: u64,
-) -> Result<(File, u64, HardState, Vec<LogEntry>), RaftError> {
+    snapshot: Option<&Snapshot>,
+) -> Result<(File, u64, HardState, Vec<LogEntry>, bool), RaftError> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -486,15 +600,21 @@ fn recover_existing_wal(
     let mut raw = Vec::new();
     file.read_to_end(&mut raw).map_err(io_err)?;
 
+    let (snap_index, snap_term) = snapshot.map_or((0, LeaderTerm(0)), |s| {
+        (s.last_included_index, s.last_included_term)
+    });
+
     if raw.is_empty() {
         file.seek(SeekFrom::Start(0)).map_err(io_err)?;
-        file.write_all(&wal_header_bytes()).map_err(io_err)?;
+        file.write_all(&wal_header_bytes(snap_index, snap_term))
+            .map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
         return Ok((
             file,
             WAL_HEADER_LEN as u64,
             HardState::default(),
             Vec::new(),
+            false,
         ));
     }
 
@@ -516,14 +636,22 @@ fn recover_existing_wal(
             "unsupported raft WAL version: {version}"
         )));
     }
-    if raw[6..16].iter().any(|&b| b != 0) {
+    if raw[6..8] != [0, 0] {
         return Err(RaftError::Corruption(
             "non-zero reserved bytes in raft WAL header".into(),
         ));
     }
+    let wal_base_index = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let wal_base_term = LeaderTerm(u64::from_le_bytes(raw[16..24].try_into().unwrap()));
+    if (wal_base_index == 0) != (wal_base_term.0 == 0) {
+        return Err(RaftError::Corruption(format!(
+            "inconsistent raft WAL base header: base_index={wal_base_index}, base_term={}",
+            wal_base_term.0
+        )));
+    }
 
     let mut hard_state = HardState::default();
-    let mut entries: Vec<LogEntry> = Vec::new();
+    let mut raw_entries: Vec<LogEntry> = Vec::new();
     let mut offset = WAL_HEADER_LEN;
     let mut truncated_tail = false;
 
@@ -596,7 +724,7 @@ fn recover_existing_wal(
                     )));
                 }
                 let keep_up_to = u64::from_le_bytes(body[1..9].try_into().unwrap());
-                entries.retain(|e| e.index <= keep_up_to);
+                raw_entries.retain(|e| e.index <= keep_up_to);
             }
             REC_KIND_ENTRY => {
                 if body.len() < 22 {
@@ -622,18 +750,15 @@ fn recover_existing_wal(
                         "Entry WAL record has invalid index 0".into(),
                     ));
                 }
-                if index <= snap_index {
-                    // Already folded into `raft.snap` (crash between snap rename & WAL rotate).
-                    offset = frame_end;
-                    continue;
-                }
-                let expected_idx = entries.last().map_or(snap_index + 1, |prev| prev.index + 1);
+                let expected_idx = raw_entries
+                    .last()
+                    .map_or(wal_base_index + 1, |prev| prev.index + 1);
                 if index != expected_idx {
                     return Err(RaftError::Corruption(format!(
                         "non-contiguous raft WAL entry index: expected {expected_idx}, got {index}"
                     )));
                 }
-                entries.push(LogEntry {
+                raw_entries.push(LogEntry {
                     index,
                     term,
                     kind,
@@ -656,21 +781,70 @@ fn recover_existing_wal(
         file.sync_all().map_err(io_err)?;
     }
     file.seek(SeekFrom::Start(valid_len)).map_err(io_err)?;
-    Ok((file, valid_len, hard_state, entries))
+
+    // Reconcile WAL lineage against `raft.snap` (handles crash between `raft.snap`
+    // rename and `raft.wal` rotation without ever retaining stale conflicting entries).
+    let (entries, needs_rotation) = match snapshot {
+        None => {
+            if wal_base_index != 0 {
+                return Err(RaftError::Corruption(format!(
+                    "raft WAL has non-zero base_index {wal_base_index} without raft.snap"
+                )));
+            }
+            (raw_entries, false)
+        }
+        Some(snap) => {
+            if wal_base_index > snap.last_included_index {
+                return Err(RaftError::Corruption(format!(
+                    "raft WAL base_index {wal_base_index} exceeds snapshot index {}",
+                    snap.last_included_index
+                )));
+            }
+            if wal_base_index == snap.last_included_index
+                && wal_base_term == snap.last_included_term
+            {
+                (raw_entries, false)
+            } else if wal_base_index == snap.last_included_index {
+                // Unrotated WAL from a different snapshot term at the same index: discard stale suffix.
+                (Vec::new(), true)
+            } else {
+                // `wal_base_index < snap.last_included_index`: unrotated pre-snapshot WAL.
+                // Retain entries > snap_index ONLY if the WAL has an entry at `snap_index`
+                // with matching term == `snap.last_included_term`.
+                let matches_snap = raw_entries
+                    .iter()
+                    .find(|e| e.index == snap.last_included_index)
+                    .is_some_and(|e| e.term == snap.last_included_term);
+                if matches_snap {
+                    let suffix = raw_entries
+                        .into_iter()
+                        .filter(|e| e.index > snap.last_included_index)
+                        .collect();
+                    (suffix, true)
+                } else {
+                    (Vec::new(), true)
+                }
+            }
+        }
+    };
+
+    Ok((file, valid_len, hard_state, entries, needs_rotation))
 }
 
-fn encode_snapshot_file(snap: &Snapshot) -> Result<Vec<u8>, RaftError> {
+fn encode_snapshot_file(snap: &Snapshot, hs: HardState) -> Result<Vec<u8>, RaftError> {
     let cfg_bytes = snap.config.encode();
     let cfg_len = u32::try_from(cfg_bytes.len())
         .map_err(|_| RaftError::Snapshot("snapshot config too large".into()))?;
     let data_len = u32::try_from(snap.data.len())
         .map_err(|_| RaftError::Snapshot("snapshot data too large".into()))?;
-    let payload_len = 24usize + cfg_bytes.len() + snap.data.len();
+    let payload_len = 40usize + cfg_bytes.len() + snap.data.len();
 
     let mut out = Vec::with_capacity(SNAP_HEADER_LEN + payload_len);
     out.resize(SNAP_HEADER_LEN, 0);
     out.extend_from_slice(&snap.last_included_index.to_le_bytes());
     out.extend_from_slice(&snap.last_included_term.0.to_le_bytes());
+    out.extend_from_slice(&hs.term.0.to_le_bytes());
+    out.extend_from_slice(&hs.voted_for.unwrap_or(0).to_le_bytes());
     out.extend_from_slice(&cfg_len.to_le_bytes());
     out.extend_from_slice(&cfg_bytes);
     out.extend_from_slice(&data_len.to_le_bytes());
@@ -686,7 +860,7 @@ fn encode_snapshot_file(snap: &Snapshot) -> Result<Vec<u8>, RaftError> {
     Ok(out)
 }
 
-fn decode_snapshot_file(raw: &[u8]) -> Result<Snapshot, RaftError> {
+fn decode_snapshot_file(raw: &[u8]) -> Result<(Snapshot, HardState), RaftError> {
     if raw.len() < SNAP_HEADER_LEN {
         return Err(RaftError::Corruption(format!(
             "raft snapshot header truncated: {} bytes",
@@ -733,15 +907,25 @@ fn decode_snapshot_file(raw: &[u8]) -> Result<Snapshot, RaftError> {
         )));
     }
 
-    if payload.len() < 24 {
+    if payload.len() < 40 {
         return Err(RaftError::Corruption(
             "raft snapshot payload too short".into(),
         ));
     }
     let last_included_index = u64::from_le_bytes(payload[0..8].try_into().unwrap());
     let last_included_term = LeaderTerm(u64::from_le_bytes(payload[8..16].try_into().unwrap()));
-    let cfg_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
-    let cfg_end = 20usize
+    let hs_term = LeaderTerm(u64::from_le_bytes(payload[16..24].try_into().unwrap()));
+    let hs_voted_raw = u64::from_le_bytes(payload[24..32].try_into().unwrap());
+    let hard_state = HardState {
+        term: hs_term,
+        voted_for: if hs_voted_raw == 0 {
+            None
+        } else {
+            Some(hs_voted_raw)
+        },
+    };
+    let cfg_len = u32::from_le_bytes(payload[32..36].try_into().unwrap()) as usize;
+    let cfg_end = 36usize
         .checked_add(cfg_len)
         .ok_or_else(|| RaftError::Corruption("snapshot cfg_len overflow".into()))?;
     if cfg_end + 4 > payload.len() {
@@ -749,7 +933,7 @@ fn decode_snapshot_file(raw: &[u8]) -> Result<Snapshot, RaftError> {
             "raft snapshot config truncated".into(),
         ));
     }
-    let config = ClusterConfig::decode(&payload[20..cfg_end])
+    let config = ClusterConfig::decode(&payload[36..cfg_end])
         .map_err(|e| RaftError::Corruption(e.to_string()))?;
     let data_len = u32::from_le_bytes(payload[cfg_end..cfg_end + 4].try_into().unwrap()) as usize;
     let data_start = cfg_end + 4;
@@ -763,12 +947,15 @@ fn decode_snapshot_file(raw: &[u8]) -> Result<Snapshot, RaftError> {
         )));
     }
 
-    Ok(Snapshot {
-        last_included_index,
-        last_included_term,
-        config,
-        data: payload[data_start..data_end].to_vec(),
-    })
+    Ok((
+        Snapshot {
+            last_included_index,
+            last_included_term,
+            config,
+            data: payload[data_start..data_end].to_vec(),
+        },
+        hard_state,
+    ))
 }
 
 #[cfg(unix)]
@@ -954,5 +1141,220 @@ mod tests {
         assert_eq!(rec.hard_state.term, LeaderTerm(4));
         assert_eq!(rec.hard_state.voted_for, Some(1));
         assert_eq!(rec.entries, vec![make_entry(3, 4, b"after-snap")]);
+    }
+
+    #[test]
+    fn wal_crash_between_snap_rename_and_wal_rotate_discards_conflicting_suffix() {
+        let dir = TempDir::new("crash-conflict");
+        let cfg = ClusterConfig::voters_only(vec![(1, "127.0.0.1:9001".parse().unwrap())]);
+
+        // 1. Write an old-term WAL with entries 1..=6 in term 1 and HardState (term=1, voted_for=1).
+        {
+            let (mut wal, _) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+            wal.apply_persist_group(&[PersistRequest {
+                persist_id: 1,
+                hard_state: Some(HardState {
+                    term: LeaderTerm(1),
+                    voted_for: Some(1),
+                }),
+                truncate_after: None,
+                entries: (1..=6)
+                    .map(|i| make_entry(i, 1, format!("old-{i}").as_bytes()))
+                    .collect(),
+                snapshot: None,
+                snapshot_suffix: Vec::new(),
+            }])
+            .unwrap();
+        }
+
+        // 2. Simulate crash right after renaming `raft.snap` (index=3, term=2, hs=(5, Some(2)))
+        //    BEFORE `raft.wal` was rotated.
+        let snap = Snapshot {
+            last_included_index: 3,
+            last_included_term: LeaderTerm(2),
+            config: cfg,
+            data: b"new-leader-snap".to_vec(),
+        };
+        let snap_hs = HardState {
+            term: LeaderTerm(5),
+            voted_for: Some(2),
+        };
+        let snap_bytes = encode_snapshot_file(&snap, snap_hs).unwrap();
+        fs::write(dir.0.join(SNAP_FILE_NAME), &snap_bytes).unwrap();
+
+        // 3. Recovery must discard stale conflicting entries 4..=6, preserve snap's HardState,
+        //    and finish rotating `raft.wal` so a subsequent append at index 4 succeeds cleanly.
+        {
+            let (mut wal, rec) =
+                RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+            assert_eq!(rec.snapshot, Some(snap.clone()));
+            assert_eq!(rec.hard_state, snap_hs);
+            assert!(
+                rec.entries.is_empty(),
+                "stale conflicting WAL entries must be discarded, got {:?}",
+                rec.entries
+            );
+
+            wal.apply_persist_group(&[PersistRequest {
+                persist_id: 2,
+                hard_state: None,
+                truncate_after: None,
+                entries: vec![make_entry(4, 5, b"new-entry-4")],
+                snapshot: None,
+                snapshot_suffix: Vec::new(),
+            }])
+            .unwrap();
+        }
+
+        // 4. Second restart verifies the rotated WAL + appended entry 4 recover cleanly.
+        let (_, rec2) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+        assert_eq!(rec2.snapshot, Some(snap));
+        assert_eq!(rec2.hard_state, snap_hs);
+        assert_eq!(rec2.entries, vec![make_entry(4, 5, b"new-entry-4")]);
+    }
+
+    #[test]
+    fn wal_crash_between_snap_rename_and_wal_rotate_keeps_matching_suffix() {
+        let dir = TempDir::new("crash-match");
+        let cfg = ClusterConfig::voters_only(vec![(1, "127.0.0.1:9001".parse().unwrap())]);
+
+        // 1. Write WAL with entries 1..=5 in term 2.
+        {
+            let (mut wal, _) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+            wal.apply_persist_group(&[PersistRequest {
+                persist_id: 1,
+                hard_state: Some(HardState {
+                    term: LeaderTerm(2),
+                    voted_for: Some(1),
+                }),
+                truncate_after: None,
+                entries: (1..=5)
+                    .map(|i| make_entry(i, 2, format!("ok-{i}").as_bytes()))
+                    .collect(),
+                snapshot: None,
+                snapshot_suffix: Vec::new(),
+            }])
+            .unwrap();
+        }
+
+        // 2. Simulate crash after renaming `raft.snap` for local compaction at (3, term=2).
+        let snap = Snapshot {
+            last_included_index: 3,
+            last_included_term: LeaderTerm(2),
+            config: cfg,
+            data: b"compact-at-3".to_vec(),
+        };
+        let snap_hs = HardState {
+            term: LeaderTerm(2),
+            voted_for: Some(1),
+        };
+        fs::write(
+            dir.0.join(SNAP_FILE_NAME),
+            encode_snapshot_file(&snap, snap_hs).unwrap(),
+        )
+        .unwrap();
+
+        // 3. Recovery must keep matching suffix entries 4..=5 and allow appending entry 6.
+        {
+            let (mut wal, rec) =
+                RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+            assert_eq!(rec.snapshot, Some(snap.clone()));
+            assert_eq!(rec.hard_state, snap_hs);
+            assert_eq!(
+                rec.entries,
+                vec![make_entry(4, 2, b"ok-4"), make_entry(5, 2, b"ok-5")]
+            );
+            wal.apply_persist_group(&[PersistRequest {
+                persist_id: 2,
+                hard_state: None,
+                truncate_after: None,
+                entries: vec![make_entry(6, 2, b"ok-6")],
+                snapshot: None,
+                snapshot_suffix: Vec::new(),
+            }])
+            .unwrap();
+        }
+
+        let (_, rec2) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+        assert_eq!(rec2.snapshot, Some(snap));
+        assert_eq!(
+            rec2.entries,
+            vec![
+                make_entry(4, 2, b"ok-4"),
+                make_entry(5, 2, b"ok-5"),
+                make_entry(6, 2, b"ok-6"),
+            ]
+        );
+    }
+
+    #[test]
+    fn wal_rejects_snapshot_without_hard_state_and_writer_poisons_on_error() {
+        let dir = TempDir::new("writer-poison");
+        let cfg = ClusterConfig::voters_only(vec![(1, "127.0.0.1:9001".parse().unwrap())]);
+        let (wal, _) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+
+        let (ack_tx, ack_rx) = mpsc::channel::<Result<PersistAck, RaftError>>();
+        let mut writer = WalWriter::spawn(wal, move |res| ack_tx.send(res).is_ok());
+
+        // Batch 1: invalid snapshot request missing HardState -> MUST fail and poison writer.
+        let bad_snap = Snapshot {
+            last_included_index: 1,
+            last_included_term: LeaderTerm(1),
+            config: cfg,
+            data: vec![1, 2, 3],
+        };
+        writer
+            .enqueue(PersistRequest {
+                persist_id: 1,
+                hard_state: None,
+                truncate_after: None,
+                entries: Vec::new(),
+                snapshot: Some(bad_snap),
+                snapshot_suffix: Vec::new(),
+            })
+            .unwrap();
+
+        let first_ack = ack_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive error ack");
+        assert!(
+            matches!(first_ack, Err(RaftError::Corruption(_))),
+            "missing HardState on snapshot must error, got {first_ack:?}"
+        );
+
+        // Wait briefly for the writer thread to observe poisoning and exit, then verify
+        // a subsequent valid batch is rejected and NEVER persisted.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut rejected = false;
+        while std::time::Instant::now() < deadline {
+            if writer
+                .enqueue(PersistRequest {
+                    persist_id: 2,
+                    hard_state: Some(HardState {
+                        term: LeaderTerm(2),
+                        voted_for: Some(1),
+                    }),
+                    truncate_after: None,
+                    entries: vec![make_entry(1, 2, b"must-not-persist")],
+                    snapshot: None,
+                    snapshot_suffix: Vec::new(),
+                })
+                .is_err()
+            {
+                rejected = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            rejected,
+            "poisoned WalWriter must reject subsequent enqueues"
+        );
+        writer.shutdown_graceful();
+
+        // Disk state must NOT contain the entry from batch 2.
+        let (_, rec) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+        assert!(rec.entries.is_empty());
+        assert_eq!(rec.hard_state, HardState::default());
     }
 }
