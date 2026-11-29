@@ -101,6 +101,12 @@ impl NullWorkerConfig {
             gpu_count: 0,
             kernel_major: 6,
             kernel_minor: 12,
+            page_size_bytes: 4096,
+            user_va_bits: if matches!(arch, HostArch::Arm64) {
+                48
+            } else {
+                47
+            },
             warden_build_digest: [0x57; 32],
         }
     }
@@ -313,8 +319,17 @@ impl NullWorkerState {
             WorkerMessage::DrainRequest(req) => {
                 self.handle_drain(hdr.correlation_id, req, now, out);
             }
-            WorkerMessage::ExitAck { job_id } => {
-                self.exit_outbox.remove(&job_id);
+            WorkerMessage::ExitAck {
+                job_id,
+                attempt,
+                epoch,
+            } => {
+                if let Some(pending) = self.exit_outbox.get(&job_id)
+                    && pending.report.record.attempt == attempt
+                    && pending.report.record.epoch == epoch
+                {
+                    self.exit_outbox.remove(&job_id);
+                }
             }
             // Control-plane should not send worker-originated or duplicate join frames
             // after handshake; ignore safely without mutating state.
@@ -850,6 +865,8 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
 
     // 1. One-round-trip join.
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: config.identity.clone(),
         listen_addr: bound_listen.clone(),
         probe: config.host_probe(),
@@ -1007,7 +1024,7 @@ pub fn read_frame_or_eof(
 
     let mut payload = vec![0u8; payload_len];
     stream.read_exact(&mut payload)?;
-    let msg = WorkerMessage::decode_payload(hdr.msg_type, &payload)
+    let msg = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     Ok(Some((hdr, msg)))
 }
@@ -1036,6 +1053,7 @@ mod tests {
 
     fn make_state(cfg: NullWorkerConfig) -> NullWorkerState {
         let join = JoinResponse {
+            negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             worker_id: 7,
             lease_term: LeaseTerm(3),
             lease_duration_ms: 30_000,
@@ -1052,9 +1070,11 @@ mod tests {
             job_id: JobId::new(0, seq),
             attempt: Attempt(attempt),
             epoch: PlacementEpoch(1),
-            source: SpawnSource::Manifest(BlobId::ZERO),
+            source: SpawnSource::Manifest {
+                manifest: BlobId::ZERO,
+                spec: BlobId::ZERO,
+            },
             mode: SpawnMode::Clone,
-            spec_digest: [0; 32],
             limits: JobLimits {
                 cpu_millis: cpu,
                 memory_mib: mem,
@@ -1271,6 +1291,7 @@ mod tests {
                 lease_term: LeaseTerm(3),
                 request_id: [9; 16],
                 attempt: Attempt(1),
+                deadline_unix_ms: 4_000_000_000_000,
             }),
             t0,
             &mut out,
@@ -1394,6 +1415,8 @@ mod tests {
             hdr(3),
             WorkerMessage::ExitAck {
                 job_id: JobId::new(0, 1),
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
             },
             t0 + Duration::from_millis(70),
             &mut out,

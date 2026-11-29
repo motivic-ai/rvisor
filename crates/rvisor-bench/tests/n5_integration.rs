@@ -87,7 +87,8 @@ fn read_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
     let hdr = FrameHeader::decode(&hdr_buf).expect("decode header");
     let mut payload = vec![0u8; hdr.payload_len as usize];
     stream.read_exact(&mut payload).expect("read payload");
-    let msg = WorkerMessage::decode_payload(hdr.msg_type, &payload).expect("decode payload");
+    let msg =
+        WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload).expect("decode payload");
     (hdr, msg)
 }
 
@@ -97,9 +98,11 @@ fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: 
         job_id: JobId::new(0, seq),
         attempt: Attempt(attempt),
         epoch: PlacementEpoch(1),
-        source: SpawnSource::Manifest(BlobId::ZERO),
+        source: SpawnSource::Manifest {
+            manifest: BlobId::ZERO,
+            spec: BlobId::ZERO,
+        },
         mode: SpawnMode::Clone,
-        spec_digest: [0; 32],
         limits: JobLimits {
             cpu_millis,
             memory_mib,
@@ -150,6 +153,7 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
     }
 
     let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         worker_id: 42,
         lease_term: LeaseTerm(5),
         lease_duration_ms: 30_000,
@@ -235,6 +239,7 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
         lease_term: LeaseTerm(5),
         request_id: [1; 16],
         attempt: Attempt(1),
+        deadline_unix_ms: 4_000_000_000_000,
     });
     conn.write_all(&cancel_live.encode_frame(15).unwrap())
         .unwrap();
@@ -248,6 +253,7 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
         lease_term: LeaseTerm(5),
         request_id: [9; 16],
         attempt: Attempt(1),
+        deadline_unix_ms: 4_000_000_000_000,
     });
     conn.write_all(&cancel_unknown.encode_frame(16).unwrap())
         .unwrap();
@@ -312,6 +318,8 @@ fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
     // Acknowledge ExitReport -> DrainResponse must report pending_exits == 0.
     let ack = WorkerMessage::ExitAck {
         job_id: JobId::new(0, 1),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
     };
     conn.write_all(&ack.encode_frame(20).unwrap()).unwrap();
 
@@ -374,6 +382,7 @@ fn null_worker_async_startup_delay_does_not_block_batch_admission() {
     let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
     let (hdr, _) = read_frame(&mut conn);
     let join_resp = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         worker_id: 1,
         lease_term: LeaseTerm(1),
         lease_duration_ms: 30_000,
