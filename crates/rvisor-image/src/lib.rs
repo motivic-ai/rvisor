@@ -8,6 +8,7 @@
 //! flat, fixed-layout inode/dirent/extent tables with image-local inode IDs (`1..=N`, root `1`).
 
 pub mod build;
+pub mod delta;
 pub mod dockerfile;
 pub mod error;
 pub mod executor;
@@ -25,6 +26,7 @@ pub use build::{
     CopyFrom, CopySourceFs, MIN_BUILD_INDEX_VERSION, STEP_CACHE_KEY_DOMAIN, StepCacheKey,
     StepParent, compute_step_cache_key, ingest_build_context, ingest_build_context_with_ignore,
 };
+pub use delta::{DeltaContent, DeltaInode, DeltaNode, ImageDelta, commit_image_delta};
 pub use dockerfile::{
     AddInstruction, ArgDecl, CommandForm, CopyInstruction, CopySource, DockerIgnore, Dockerfile,
     Healthcheck, Heredoc, Instruction, InstructionKind, KeyValue, ParserDirectives, RunInstruction,
