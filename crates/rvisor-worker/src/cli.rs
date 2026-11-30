@@ -7,7 +7,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::hooks::{JobLifecycleHook, SnapshotCommittedHook, SpecValidatorHook};
+use crate::gpu_broker::GpuBrokerManager;
+use crate::hooks::{GpuScrubAdapter, JobLifecycleHook, SnapshotCommittedHook, SpecValidatorHook};
 use crate::net::{EgressUplinkMode, NetConfig};
 
 /// Execution personalities bundled inside the single static `rvisor-worker` binary.
@@ -92,6 +93,10 @@ impl Personality {
                    --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
                    --cgroup-root <path>          Writable cgroup v2 directory for per-job limits and kill\n\
                    --pager-admin-sock <path>     Worker-only pager admin Unix socket for job registration\n\
+                   --gpu-broker-cgroup-parent <dir> Parent cgroup v2 dir for confined gpuio brokers\n\
+                   --gpu-broker-uid <uid>        Non-root UID for confined gpuio broker processes\n\
+                   --gpu-broker-gid <gid>        Non-root GID for confined gpuio broker processes\n\
+                   --nvidia-driver-layer <dir>   Host-matching NVIDIA userspace driver layer directory\n\
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
@@ -196,6 +201,18 @@ pub struct WorkerConfig {
     /// `JobRuntime::Rvisor` sandbox (with `SO_PEERCRED` UID/PID) before guest start and
     /// unregistering it on `on_exit_committed`.
     pub pager_admin_sock: Option<PathBuf>,
+    /// Optional parent cgroup v2 directory for confined `gpuio` brokers
+    /// (`--gpu-broker-cgroup-parent`). When set together with non-root
+    /// `gpu_broker_uid` / `gpu_broker_gid`, `worker::run` constructs a
+    /// [`GpuBrokerManager`] and reconciles orphaned brokers at startup.
+    pub gpu_broker_cgroup_parent: Option<PathBuf>,
+    /// Optional non-root UID for confined `gpuio` broker processes (`--gpu-broker-uid`).
+    pub gpu_broker_uid: Option<u32>,
+    /// Optional non-root GID for confined `gpuio` broker processes (`--gpu-broker-gid`).
+    pub gpu_broker_gid: Option<u32>,
+    /// Optional host-matching NVIDIA userspace driver layer directory
+    /// (`--nvidia-driver-layer`) propagated to `rvisor-warden`.
+    pub nvidia_driver_layer: Option<PathBuf>,
     /// `--net`: sandboxes get an `eth0` on the worker's switch.
     pub net: Option<NetConfig>,
     /// Optional admission-time spec validator invoked before reserving capacity
@@ -209,6 +226,12 @@ pub struct WorkerConfig {
     /// Composable per-job lifecycle hooks invoked after process spawn (before
     /// `StartColdBoot` / `StartFromManifest`) and on every job-ending path.
     pub job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
+    /// Optional injected [`GpuBrokerManager`] (overrides `--gpu-broker-*` flags,
+    /// enabling deterministic testing without root/BPF).
+    pub gpu_broker_manager: Option<Arc<GpuBrokerManager>>,
+    /// Optional injected [`GpuScrubAdapter`] (overrides default/persisted scrub
+    /// initialization in `worker::run`).
+    pub gpu_scrub_adapter: Option<Arc<dyn GpuScrubAdapter>>,
 }
 
 impl fmt::Debug for WorkerConfig {
@@ -236,6 +259,10 @@ impl fmt::Debug for WorkerConfig {
             .field("peer_key_file", &self.peer_key_file)
             .field("cgroup_root", &self.cgroup_root)
             .field("pager_admin_sock", &self.pager_admin_sock)
+            .field("gpu_broker_cgroup_parent", &self.gpu_broker_cgroup_parent)
+            .field("gpu_broker_uid", &self.gpu_broker_uid)
+            .field("gpu_broker_gid", &self.gpu_broker_gid)
+            .field("nvidia_driver_layer", &self.nvidia_driver_layer)
             .field("net", &self.net)
             .field(
                 "spec_validator",
@@ -249,6 +276,14 @@ impl fmt::Debug for WorkerConfig {
                     .map(|_| CustomHookDebug),
             )
             .field("job_lifecycle_hooks", &self.job_lifecycle_hooks.len())
+            .field(
+                "gpu_broker_manager",
+                &self.gpu_broker_manager.as_ref().map(|_| CustomHookDebug),
+            )
+            .field(
+                "gpu_scrub_adapter",
+                &self.gpu_scrub_adapter.as_ref().map(|_| CustomHookDebug),
+            )
             .finish()
     }
 }
@@ -277,6 +312,10 @@ impl PartialEq for WorkerConfig {
             && self.peer_key_file == other.peer_key_file
             && self.cgroup_root == other.cgroup_root
             && self.pager_admin_sock == other.pager_admin_sock
+            && self.gpu_broker_cgroup_parent == other.gpu_broker_cgroup_parent
+            && self.gpu_broker_uid == other.gpu_broker_uid
+            && self.gpu_broker_gid == other.gpu_broker_gid
+            && self.nvidia_driver_layer == other.nvidia_driver_layer
             && self.net == other.net
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
@@ -284,6 +323,8 @@ impl PartialEq for WorkerConfig {
                 &other.snapshot_committed_hook,
             )
             && vec_arc_ptr_eq(&self.job_lifecycle_hooks, &other.job_lifecycle_hooks)
+            && opt_arc_ptr_eq(&self.gpu_broker_manager, &other.gpu_broker_manager)
+            && opt_arc_ptr_eq(&self.gpu_scrub_adapter, &other.gpu_scrub_adapter)
     }
 }
 
@@ -319,6 +360,18 @@ impl WorkerConfig {
     /// (before `StartColdBoot` / `StartFromManifest`) and on every job-ending path.
     pub fn with_job_lifecycle_hook(mut self, hook: Arc<dyn JobLifecycleHook>) -> Self {
         self.job_lifecycle_hooks.push(hook);
+        self
+    }
+
+    /// Inject a custom [`GpuBrokerManager`] (used in tests without root/BPF).
+    pub fn with_gpu_broker_manager(mut self, manager: Arc<GpuBrokerManager>) -> Self {
+        self.gpu_broker_manager = Some(manager);
+        self
+    }
+
+    /// Inject a custom [`GpuScrubAdapter`] (e.g. a pre-opened [`crate::PersistedGpuScrubAdapter`]).
+    pub fn with_gpu_scrub_adapter(mut self, adapter: Arc<dyn GpuScrubAdapter>) -> Self {
+        self.gpu_scrub_adapter = Some(adapter);
         self
     }
 
@@ -438,6 +491,10 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut peer_key_file: Option<PathBuf> = None;
     let mut cgroup_root: Option<PathBuf> = None;
     let mut pager_admin_sock: Option<PathBuf> = None;
+    let mut gpu_broker_cgroup_parent: Option<PathBuf> = None;
+    let mut gpu_broker_uid: Option<u32> = None;
+    let mut gpu_broker_gid: Option<u32> = None;
+    let mut nvidia_driver_layer: Option<PathBuf> = None;
     let mut net = false;
     let mut net_config = NetConfig::default();
 
@@ -535,6 +592,27 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
             }
             "--pager-admin-sock" => {
                 pager_admin_sock = Some(PathBuf::from(next_val("--pager-admin-sock")?));
+            }
+            "--gpu-broker-cgroup-parent" => {
+                gpu_broker_cgroup_parent =
+                    Some(PathBuf::from(next_val("--gpu-broker-cgroup-parent")?));
+            }
+            "--gpu-broker-uid" => {
+                let raw = next_val("--gpu-broker-uid")?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --gpu-broker-uid value `{raw}`: {e}"))?;
+                gpu_broker_uid = Some(parsed);
+            }
+            "--gpu-broker-gid" => {
+                let raw = next_val("--gpu-broker-gid")?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --gpu-broker-gid value `{raw}`: {e}"))?;
+                gpu_broker_gid = Some(parsed);
+            }
+            "--nvidia-driver-layer" => {
+                nvidia_driver_layer = Some(PathBuf::from(next_val("--nvidia-driver-layer")?));
             }
             "--region-id" => {
                 let raw = next_val("--region-id")?;
@@ -637,10 +715,16 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         peer_key_file,
         cgroup_root,
         pager_admin_sock,
+        gpu_broker_cgroup_parent,
+        gpu_broker_uid,
+        gpu_broker_gid,
+        nvidia_driver_layer,
         net: net.then_some(net_config),
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
+        gpu_broker_manager: None,
+        gpu_scrub_adapter: None,
     })
 }
 
@@ -826,10 +910,16 @@ mod tests {
                 peer_key_file: None,
                 cgroup_root: None,
                 pager_admin_sock: None,
+                gpu_broker_cgroup_parent: None,
+                gpu_broker_uid: None,
+                gpu_broker_gid: None,
+                nvidia_driver_layer: None,
                 net: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
                 job_lifecycle_hooks: Vec::new(),
+                gpu_broker_manager: None,
+                gpu_scrub_adapter: None,
             })
         );
     }
@@ -1029,10 +1119,16 @@ mod tests {
                 peer_key_file: None,
                 cgroup_root: Some(PathBuf::from("/sys/fs/cgroup/rvisor.slice")),
                 pager_admin_sock: None,
+                gpu_broker_cgroup_parent: None,
+                gpu_broker_uid: None,
+                gpu_broker_gid: None,
+                nvidia_driver_layer: None,
                 net: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
                 job_lifecycle_hooks: Vec::new(),
+                gpu_broker_manager: None,
+                gpu_scrub_adapter: None,
             })
         );
     }

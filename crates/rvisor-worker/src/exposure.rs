@@ -269,6 +269,14 @@ impl ExposureTracker {
         }
     }
 
+    /// Update live tracked GPU VRAM exposure bytes for `job_id` while preserving
+    /// any `pending_upload_bytes`.
+    pub fn set_job_gpu_bytes(&mut self, job_id: JobId, gpu_bytes: u64) {
+        if let Some(entry) = self.jobs.get_mut(&job_id) {
+            entry.gpu_bytes = gpu_bytes;
+        }
+    }
+
     /// Fold one measured upload throughput sample `(bytes, duration)` into the
     /// fixed-point EWMA drain rate.
     pub fn record_upload_sample(&mut self, bytes: u64, duration: Duration) {

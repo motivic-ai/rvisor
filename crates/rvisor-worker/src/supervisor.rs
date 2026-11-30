@@ -383,6 +383,13 @@ impl SandboxControl {
         write_warden_frame_with_version(stream, ver, &msg, corr).is_ok()
     }
 
+    /// Detach the current control socket write half without closing the control
+    /// handle (used before retrying a failed GPU warden launch).
+    pub(crate) fn detach_stream(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.write_stream = None;
+    }
+
     pub fn mark_closed(&self) {
         self.pending_resize.store(0, Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -749,6 +756,8 @@ pub struct FreshLaunchSpec {
     pub prestarted: Option<PrestartedWarden>,
     /// The job's console, already bound to the pipes of `prestarted` if there is one.
     pub console: Option<Arc<Console>>,
+    /// Number of GPU slots requested for this sandbox (`0` for non-GPU sandboxes).
+    pub gpu_count: u16,
 }
 
 /// Spawn a dedicated supervisor thread for a newly admitted sandbox.
@@ -851,10 +860,37 @@ pub fn spawn_reattached_supervisor(
     }
 }
 
+enum LaunchAttemptOutcome {
+    Ready {
+        child: Child,
+        stream: UnixStream,
+        reader: WardenFrameReader,
+    },
+    RetryableFailure {
+        child: Option<Child>,
+        code: i32,
+        message: String,
+        after_spawn_ran: bool,
+    },
+    TerminalFailure {
+        child: Option<Child>,
+        code: i32,
+        message: String,
+    },
+    ExitedBeforeReady {
+        child: Child,
+        record: ExitRecord,
+    },
+}
+
 fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     // The create deadline, read once and kept on the monotonic clock: it bounds start-up.
     let start_deadline = Instant::now()
         + Duration::from_millis(spec.item.deadline_unix_ms.saturating_sub(now_unix_ms()));
+    // GPU jobs must never use a pre-started non-GPU warden from the idle pool.
+    if spec.gpu_count > 0 {
+        drop(spec.prestarted.take());
+    }
     // Fence check #1: abort immediately before launching or handing off a pre-started warden
     // if the worker self-fenced while this supervisor thread was being scheduled.
     if spec.control.was_force_fence_killed() {
@@ -882,6 +918,209 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         return;
     }
 
+    let runtime = if spec.bare_job_dir.is_some() {
+        JobRuntime::Bare
+    } else {
+        JobRuntime::Rvisor
+    };
+
+    // For GPU sandboxes with a configured `GpuBrokerManager`, acquire clean GPU slot(s),
+    // spawn the confined `gpuio` broker, propagate checkpointability and initial GPU
+    // exposure, and prepare the exact warden CLI GPU flags.
+    let mut gpu_slots = None;
+    let mut gpu_warden_args: Vec<String> = Vec::new();
+    if spec.gpu_count > 0
+        && runtime == JobRuntime::Rvisor
+        && let Some(broker_mgr) = shared.gpu_broker()
+    {
+        let slots = match shared
+            .hooks()
+            .gpu_cleanup
+            .acquire_clean_slots(spec.item.job_id, spec.gpu_count)
+        {
+            Ok(slots) => slots,
+            Err(msg) => {
+                fail_startup(
+                    &shared,
+                    &spec,
+                    None,
+                    -1,
+                    format!("failed to acquire clean GPU slots: {msg}"),
+                );
+                return;
+            }
+        };
+        let handle = match broker_mgr.spawn_for_job(spec.item.job_id, &slots) {
+            Ok(handle) => handle,
+            Err(err) => {
+                fail_startup(
+                    &shared,
+                    &spec,
+                    None,
+                    -1,
+                    format!("failed to spawn confined gpuio broker: {err}"),
+                );
+                return;
+            }
+        };
+        shared
+            .hooks()
+            .gpu_cleanup
+            .register_gpuio_broker(spec.item.job_id, handle.socket_path.clone());
+        shared.set_job_checkpointable(spec.item.job_id, handle.is_checkpointable);
+        shared.update_job_gpu_bytes(spec.item.job_id, handle.initial_gpu_bytes);
+        gpu_warden_args = handle.warden_flags.to_args();
+        gpu_slots = Some(slots);
+    }
+
+    let mut gpu_retries_left: u8 = u8::from(gpu_slots.is_some());
+    let (child, stream, reader) = loop {
+        match try_launch_warden_until_ready(
+            &shared,
+            &mut spec,
+            runtime,
+            &gpu_warden_args,
+            start_deadline,
+            gpu_retries_left > 0,
+        ) {
+            LaunchAttemptOutcome::Ready {
+                child,
+                stream,
+                reader,
+            } => break (child, stream, reader),
+            LaunchAttemptOutcome::RetryableFailure {
+                child,
+                code,
+                message,
+                after_spawn_ran,
+            } => {
+                if gpu_retries_left > 0
+                    && let Some(ref slots) = gpu_slots
+                    && let Some(broker_mgr) = shared.gpu_broker()
+                    && !spec.control.was_force_fence_killed()
+                    && !spec.control.was_terminated()
+                    && Instant::now() < start_deadline
+                {
+                    gpu_retries_left -= 1;
+                    kill_supervised(&spec.control, runtime, child);
+                    spec.control.detach_stream();
+                    let _ = fs::remove_file(&spec.socket_path);
+                    let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
+                    let _ = fs::remove_file(&spec.exit_journal_path);
+                    if after_spawn_ran {
+                        shared.run_on_exit_committed_hooks(
+                            spec.item.job_id,
+                            spec.item.attempt.0,
+                            spec.item.epoch,
+                        );
+                    }
+                    match broker_mgr.restart_for_job(spec.item.job_id, slots) {
+                        Ok(new_handle) => {
+                            shared.hooks().gpu_cleanup.register_gpuio_broker(
+                                spec.item.job_id,
+                                new_handle.socket_path.clone(),
+                            );
+                            shared.set_job_checkpointable(
+                                spec.item.job_id,
+                                new_handle.is_checkpointable,
+                            );
+                            shared.update_job_gpu_bytes(
+                                spec.item.job_id,
+                                new_handle.initial_gpu_bytes,
+                            );
+                            gpu_warden_args = new_handle.warden_flags.to_args();
+                            continue;
+                        }
+                        Err(err) => {
+                            fail_startup(
+                                &shared,
+                                &spec,
+                                None,
+                                -1,
+                                format!(
+                                    "failed to restart confined gpuio broker before warden retry: {err}"
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                }
+                fail_startup(&shared, &spec, child, code, message);
+                return;
+            }
+            LaunchAttemptOutcome::TerminalFailure {
+                child,
+                code,
+                message,
+            } => {
+                fail_startup(&shared, &spec, child, code, message);
+                return;
+            }
+            LaunchAttemptOutcome::ExitedBeforeReady { child, record } => {
+                let _ = wait_child_with_grace(Some(child), CHILD_EXIT_GRACE_AFTER_MSG);
+                spec.control.mark_closed();
+                let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    request_id: spec.item.request_id,
+                    job_id: spec.item.job_id,
+                    attempt: spec.item.attempt,
+                    epoch: spec.item.epoch,
+                    outcome: ReadyOutcome::Failed {
+                        code: record.exit_code,
+                        message: format!("warden exited before ready ({:?})", record.reason),
+                    },
+                });
+                let _ = spec.reply_writer.send(&failed_event, spec.correlation_id);
+                shared.record_sandbox_exit(
+                    &spec.control,
+                    record,
+                    &spec.socket_path,
+                    &spec.exit_journal_path,
+                );
+                return;
+            }
+        }
+    };
+
+    let active_rec = ActiveSandboxRecord {
+        job_id: spec.item.job_id,
+        request_id: spec.item.request_id,
+        attempt: spec.item.attempt,
+        epoch: spec.item.epoch,
+        worker_id: spec.worker_id,
+        limits: spec.item.limits,
+        deadline_unix_ms: spec.item.deadline_unix_ms,
+        control_socket_path: spec.socket_path,
+        exit_journal_path: spec.exit_journal_path,
+        runtime,
+    };
+
+    // Upgrade fresh rvisor wardens above DEFAULT_FRAME_VERSION (e.g. v2 -> v3 for
+    // ConsoleResize) via v1-framed Hello; older wardens ignore it or reply with their max.
+    if active_rec.runtime == JobRuntime::Rvisor
+        && spec.max_warden_protocol_version > spec.warden_protocol_version
+    {
+        spec.control
+            .send_hello_negotiate(spec.max_warden_protocol_version);
+    }
+
+    monitor_warden_until_exit(
+        shared,
+        active_rec,
+        Some(child),
+        stream,
+        reader,
+        spec.control,
+    );
+}
+
+fn try_launch_warden_until_ready(
+    shared: &WorkerShared,
+    spec: &mut FreshLaunchSpec,
+    runtime: JobRuntime,
+    gpu_warden_args: &[String],
+    start_deadline: Instant,
+    can_retry_gpu: bool,
+) -> LaunchAttemptOutcome {
     let (mut child, mut stream, is_prestarted_pool) =
         if let Some(prestarted) = spec.prestarted.take() {
             let (child, stream, _sock, _ej) = prestarted.into_parts();
@@ -897,9 +1136,10 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             let console_hub = shared.consoles().filter(|_| spec.console.is_some());
             let mut child = match cmd
                 .args(net::warden_nic_args(
-                    job_net(&shared, &spec).is_some(),
+                    job_net(shared, spec).is_some(),
                     &spec.socket_path,
                 ))
+                .args(gpu_warden_args)
                 .arg("--control-socket")
                 .arg(&spec.socket_path)
                 .arg("--blob-dir")
@@ -921,25 +1161,27 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     c
                 }
                 Err(err) => {
-                    fail_startup(
-                        &shared,
-                        &spec,
-                        None,
-                        -1,
-                        format!(
+                    return LaunchAttemptOutcome::RetryableFailure {
+                        child: None,
+                        code: -1,
+                        message: format!(
                             "failed to spawn warden `{}`: {err}",
                             spec.warden_bin.display()
                         ),
-                    );
-                    return;
+                        after_spawn_ran: false,
+                    };
                 }
             };
 
             let stream = match connect_warden_socket(&spec.socket_path, &mut child, &spec.control) {
                 Ok(s) => s,
                 Err((code, msg)) => {
-                    fail_startup(&shared, &spec, Some(child), code, msg);
-                    return;
+                    return LaunchAttemptOutcome::RetryableFailure {
+                        child: Some(child),
+                        code,
+                        message: msg,
+                        after_spawn_ran: false,
+                    };
                 }
             };
             (child, stream, false)
@@ -949,27 +1191,21 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     // Fence check #2: abort before sending the start message, and read the worker's lease
     // as it stands now: a renewal since admission counts, startup delay never inflates it.
     if spec.control.was_force_fence_killed() {
-        fail_startup(
-            &shared,
-            &spec,
-            Some(child),
-            -1,
-            "worker self-fenced before StartColdBoot".into(),
-        );
-        return;
+        return LaunchAttemptOutcome::TerminalFailure {
+            child: Some(child),
+            code: -1,
+            message: "worker self-fenced before StartColdBoot".into(),
+        };
     }
     let effective_lease_ms = shared.remaining_fenced_lease_ms();
     if effective_lease_ms == 0 {
-        fail_startup(
-            &shared,
-            &spec,
-            Some(child),
-            -1,
-            "lease fence expired before StartColdBoot".into(),
-        );
-        return;
+        return LaunchAttemptOutcome::TerminalFailure {
+            child: Some(child),
+            code: -1,
+            message: "lease fence expired before StartColdBoot".into(),
+        };
     }
-    if let Some(net) = job_net(&shared, &spec) {
+    if let Some(net) = job_net(shared, spec) {
         let lease = Instant::now() + Duration::from_millis(effective_lease_ms);
         let nic_socket = net::nic_socket_path(&spec.socket_path);
         stage_trace::emit("nic_attach", spec.item.job_id);
@@ -981,8 +1217,11 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             &nic_socket,
             child.id(),
         ) {
-            fail_startup(&shared, &spec, Some(child), -1, msg);
-            return;
+            return LaunchAttemptOutcome::TerminalFailure {
+                child: Some(child),
+                code: -1,
+                message: msg,
+            };
         }
         stage_trace::emit("nic_attached", spec.item.job_id);
     }
@@ -991,11 +1230,6 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     // strictly after the process exists with a known PID/UID and BEFORE sending
     // `StartColdBoot` / `StartFromManifest`. Any hook error aborts startup cleanly so
     // an uncapped or unregistered warden never starts guest code.
-    let runtime = if spec.bare_job_dir.is_some() {
-        JobRuntime::Bare
-    } else {
-        JobRuntime::Rvisor
-    };
     let spawn_ctx = JobSpawnContext {
         job_id: spec.item.job_id,
         tenant_id: spec.item.tenant_id,
@@ -1009,14 +1243,11 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         is_prestarted_pool,
     };
     if let Err(err) = shared.run_after_spawn_hooks(&spawn_ctx) {
-        fail_startup(
-            &shared,
-            &spec,
-            Some(child),
-            -1,
-            format!("job lifecycle hook after_spawn failed: {err}"),
-        );
-        return;
+        return LaunchAttemptOutcome::TerminalFailure {
+            child: Some(child),
+            code: -1,
+            message: format!("job lifecycle hook after_spawn failed: {err}"),
+        };
     }
 
     let start_msg = match spec.item.source {
@@ -1047,40 +1278,34 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     if let Err(err) =
         write_warden_frame_with_version(&mut stream, spec.warden_protocol_version, &start_msg, 1)
     {
-        fail_startup(
-            &shared,
-            &spec,
-            Some(child),
-            -1,
-            format!("failed to send start to warden: {err}"),
-        );
-        return;
+        return LaunchAttemptOutcome::RetryableFailure {
+            child: Some(child),
+            code: -1,
+            message: format!("failed to send start to warden: {err}"),
+            after_spawn_ran: true,
+        };
     }
     stage_trace::emit("boot_sent", spec.item.job_id);
 
     let write_half = match stream.try_clone() {
         Ok(s) => s,
         Err(err) => {
-            fail_startup(
-                &shared,
-                &spec,
-                Some(child),
-                -1,
-                format!("failed to clone warden socket: {err}"),
-            );
-            return;
+            return LaunchAttemptOutcome::RetryableFailure {
+                child: Some(child),
+                code: -1,
+                message: format!("failed to clone warden socket: {err}"),
+                after_spawn_ran: true,
+            };
         }
     };
     let _ = write_half.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
     if let Err(err) = spec.control.attach_stream(write_half) {
-        fail_startup(
-            &shared,
-            &spec,
-            Some(child),
-            -1,
-            format!("failed to attach warden control stream: {err}"),
-        );
-        return;
+        return LaunchAttemptOutcome::RetryableFailure {
+            child: Some(child),
+            code: -1,
+            message: format!("failed to attach warden control stream: {err}"),
+            after_spawn_ran: true,
+        };
     }
 
     let _ = stream.set_read_timeout(Some(MONITOR_TERMINATING_POLL));
@@ -1089,28 +1314,22 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     // Wait for `Ready` (or `Error` / premature exit / termination / self-fence).
     loop {
         if spec.control.was_force_fence_killed() {
-            fail_startup(
-                &shared,
-                &spec,
-                Some(child),
-                -1,
-                "worker self-fenced before warden became Ready".into(),
-            );
-            return;
+            return LaunchAttemptOutcome::TerminalFailure {
+                child: Some(child),
+                code: -1,
+                message: "worker self-fenced before warden became Ready".into(),
+            };
         }
         match reader.read_next(&mut stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Ready)) => {
                 stage_trace::emit("warden_ready", spec.item.job_id);
                 // Fence check #3: never emit `Ready` if self-fenced concurrently!
                 if spec.control.was_force_fence_killed() {
-                    fail_startup(
-                        &shared,
-                        &spec,
-                        Some(child),
-                        -1,
-                        "worker self-fenced before emitting Ready".into(),
-                    );
-                    return;
+                    return LaunchAttemptOutcome::TerminalFailure {
+                        child: Some(child),
+                        code: -1,
+                        message: "worker self-fenced before emitting Ready".into(),
+                    };
                 }
                 let endpoint = spec.socket_path.to_string_lossy().into_owned();
                 spec.control.mark_ready();
@@ -1121,14 +1340,11 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     spec.item.epoch,
                     endpoint.clone(),
                 ) {
-                    fail_startup(
-                        &shared,
-                        &spec,
-                        Some(child),
-                        -1,
-                        "worker self-fenced while marking sandbox Running".into(),
-                    );
-                    return;
+                    return LaunchAttemptOutcome::TerminalFailure {
+                        child: Some(child),
+                        code: -1,
+                        message: "worker self-fenced while marking sandbox Running".into(),
+                    };
                 }
                 let ready_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
                     request_id: spec.item.request_id,
@@ -1140,33 +1356,30 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     },
                 });
                 let _ = spec.reply_writer.send(&ready_event, spec.correlation_id);
-                break;
+                return LaunchAttemptOutcome::Ready {
+                    child,
+                    stream,
+                    reader,
+                };
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::Error { code, message })) => {
-                fail_startup(&shared, &spec, Some(child), code, message);
-                return;
+                return LaunchAttemptOutcome::RetryableFailure {
+                    child: Some(child),
+                    code,
+                    message,
+                    after_spawn_ran: true,
+                };
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
-                let _ = wait_child_with_grace(Some(child), CHILD_EXIT_GRACE_AFTER_MSG);
-                spec.control.mark_closed();
-                let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
-                    request_id: spec.item.request_id,
-                    job_id: spec.item.job_id,
-                    attempt: spec.item.attempt,
-                    epoch: spec.item.epoch,
-                    outcome: ReadyOutcome::Failed {
+                if can_retry_gpu {
+                    return LaunchAttemptOutcome::RetryableFailure {
+                        child: Some(child),
                         code: rec.exit_code,
                         message: format!("warden exited before ready ({:?})", rec.reason),
-                    },
-                });
-                let _ = spec.reply_writer.send(&failed_event, spec.correlation_id);
-                shared.record_sandbox_exit(
-                    &spec.control,
-                    rec,
-                    &spec.socket_path,
-                    &spec.exit_journal_path,
-                );
-                return;
+                        after_spawn_ran: true,
+                    };
+                }
+                return LaunchAttemptOutcome::ExitedBeforeReady { child, record: rec };
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
                 spec.control.record_renew_ack();
@@ -1177,88 +1390,47 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                 if let Some(deadline) = spec.control.terminate_deadline()
                     && Instant::now() >= deadline
                 {
-                    fail_startup(
-                        &shared,
-                        &spec,
-                        Some(child),
-                        -1,
-                        "terminated before warden became ready".into(),
-                    );
-                    return;
+                    return LaunchAttemptOutcome::TerminalFailure {
+                        child: Some(child),
+                        code: -1,
+                        message: "terminated before warden became ready".into(),
+                    };
                 }
                 if let Ok(Some(status)) = child.try_wait() {
                     let (code, msg) = format_premature_exit(status);
-                    fail_startup(&shared, &spec, None, code, msg);
-                    return;
+                    return LaunchAttemptOutcome::RetryableFailure {
+                        child: None,
+                        code,
+                        message: msg,
+                        after_spawn_ran: true,
+                    };
                 }
                 if Instant::now() >= start_deadline {
-                    fail_startup(
-                        &shared,
-                        &spec,
-                        Some(child),
-                        -1,
-                        "warden did not become ready before the create deadline".into(),
-                    );
-                    return;
+                    return LaunchAttemptOutcome::TerminalFailure {
+                        child: Some(child),
+                        code: -1,
+                        message: "warden did not become ready before the create deadline".into(),
+                    };
                 }
             }
             Ok(FrameRead::Eof) => {
-                fail_startup(
-                    &shared,
-                    &spec,
-                    Some(child),
-                    -1,
-                    "warden closed control socket before Ready".into(),
-                );
-                return;
+                return LaunchAttemptOutcome::RetryableFailure {
+                    child: Some(child),
+                    code: -1,
+                    message: "warden closed control socket before Ready".into(),
+                    after_spawn_ran: true,
+                };
             }
             Err(err) => {
-                fail_startup(
-                    &shared,
-                    &spec,
-                    Some(child),
-                    -1,
-                    format!("warden control socket read error before Ready: {err}"),
-                );
-                return;
+                return LaunchAttemptOutcome::RetryableFailure {
+                    child: Some(child),
+                    code: -1,
+                    message: format!("warden control socket read error before Ready: {err}"),
+                    after_spawn_ran: true,
+                };
             }
         }
     }
-
-    let active_rec = ActiveSandboxRecord {
-        job_id: spec.item.job_id,
-        request_id: spec.item.request_id,
-        attempt: spec.item.attempt,
-        epoch: spec.item.epoch,
-        worker_id: spec.worker_id,
-        limits: spec.item.limits,
-        deadline_unix_ms: spec.item.deadline_unix_ms,
-        control_socket_path: spec.socket_path,
-        exit_journal_path: spec.exit_journal_path,
-        runtime: if spec.bare_job_dir.is_some() {
-            JobRuntime::Bare
-        } else {
-            JobRuntime::Rvisor
-        },
-    };
-
-    // Upgrade fresh rvisor wardens above DEFAULT_FRAME_VERSION (e.g. v2 -> v3 for
-    // ConsoleResize) via v1-framed Hello; older wardens ignore it or reply with their max.
-    if active_rec.runtime == JobRuntime::Rvisor
-        && spec.max_warden_protocol_version > spec.warden_protocol_version
-    {
-        spec.control
-            .send_hello_negotiate(spec.max_warden_protocol_version);
-    }
-
-    monitor_warden_until_exit(
-        shared,
-        active_rec,
-        Some(child),
-        stream,
-        reader,
-        spec.control,
-    );
 }
 
 fn connect_warden_socket(
