@@ -1112,6 +1112,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
