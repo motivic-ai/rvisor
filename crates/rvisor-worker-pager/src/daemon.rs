@@ -18,7 +18,7 @@ use rvisor_blob::{
     BlobId, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_LEAF_SIZE, ExternalRangeStore,
     LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
 };
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch, TenantId};
 use rvisor_ring::{DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig};
 
 use crate::cache::{
@@ -1048,7 +1048,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "rvisor-worker-pager (v{})\n\n\
+                    "rvisor-worker-pager ({BINARY_VERSION_TAG})\n\n\
                      USAGE:\n  \
                      rvisor-worker-pager --cache-dir <PATH> [--socket <PATH>] [--admin-socket <PATH>] [--addr-file <PATH>]\n                      \
                      [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT|unix:///PATH>]\n                      \
@@ -1056,7 +1056,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      [--max-cache-bytes <N>] [--max-job-bytes <N>] [--max-tenant-bytes <N>] [--sparse-accounting]\n                      \
                      [--max-ext-cache-bytes <N>] [--max-ext-tenant-bytes <N>]\n                      \
                      [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
-                     [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]\n\n\
+                     [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]\n                      \
+                     [-V | --version] [-h | --help]\n\n\
                      --max-job-bytes <N>     bytes of cache files one job may be handed over its whole life\n\
                                              (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
                                              up to whole fetch units, plus 8 KiB; nothing is refunded until the job is unregistered,\n\
@@ -1064,12 +1065,11 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      --max-tenant-bytes <N>  per-tenant byte budget across active jobs of a tenant (default: unlimited).\n\
                                              Shared (BlobId, generation) files across jobs of the same tenant are charged once.\n\
                      --sparse-accounting     charge per-job and per-tenant budgets by materialized fetch units instead of full blob size.",
-                    env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("rvisor-worker-pager {}", env!("CARGO_PKG_VERSION"));
+                println!("rvisor-worker-pager {BINARY_VERSION_TAG}");
                 return Ok(());
             }
             "--cache-dir" => {

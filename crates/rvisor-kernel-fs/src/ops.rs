@@ -293,7 +293,7 @@ pub trait FileOps: Send + Sync {
 
     /// Query current non-blocking `POLL*` readiness events.
     fn poll_readiness(&self, _ctx: &FileOpContext<'_>) -> PollEvents {
-        PollEvents::IN | PollEvents::OUT
+        PollEvents::IN | PollEvents::RDNORM | PollEvents::OUT | PollEvents::WRNORM
     }
 
     /// Device / socket / file-specific `ioctl`.

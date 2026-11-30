@@ -368,3 +368,25 @@ fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation
     assert!(status.success(), "--exit-on-stdin-eof should exit 0");
     assert!(t0.elapsed() < Duration::from_secs(15));
 }
+
+#[test]
+fn binary_reports_monotonic_version_tag() {
+    let bin = env!("CARGO_BIN_EXE_rvisor-worker-pager");
+    let expected = format!(
+        "rvisor-worker-pager {}\n",
+        rvisor_protocol::BINARY_VERSION_TAG
+    );
+    for flag in ["-V", "--version"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run rvisor-worker-pager version");
+        assert!(
+            out.status.success(),
+            "flag {flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    }
+}
