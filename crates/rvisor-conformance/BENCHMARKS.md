@@ -2,6 +2,72 @@
 
 This file records reproducible harness measurements and three-column (`native` | `runsc` | `rvisor`) pass rates for `rvisor-conformance` per the repository's `Benchmarks` rule.
 
+## x86-64 Tier 0 / Tier 1 / Tier 2 re-measurement (`main` `9e836b29`)
+
+Post-#430 (Ubuntu userland), #265 (sockets), and #515 (adaptive spin) two-run baseline for the three curated presets (`g1-adjacent`, `vfs-proc`, `threads-readiness-pty`). Same counting rule, staged guest root, gVisor test source (`bed29d1`), machine, and toolchains as `1b8be57` below. Raw output is in [`benchmarks/x86_64-9e836b29/`](benchmarks/x86_64-9e836b29/): `repeat-<name>.out` (run 1), `<name>.out` (run 2), run 2's `g1.json`, and `triage.out` (Tier 2). Local paths in committed files are replaced with `<repo>`, `<out>`, and `<gvisor-checkout>`.
+
+### Environment
+
+- **Tree:** `origin/main` `9e836b29` (179 syscalls registered in `rvisor-kernel-sys` for `x86_64`, up from 161 at `1b8be57`).
+- **gVisor test source commit:** `bed29d1` (27 preset test binaries + `helpers/` built statically).
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86-64, 78 GiB RAM), Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM).
+- **Host load** (1-minute average, start and end of each run, 32 threads): `2.5` to `7.5` (quiet compared to `1b8be57`'s `23` to `69`).
+- **Rust toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **C++ toolchain (static test build):** `g++ 13.3.0`, `cmake 3.28.3`, `ninja 1.11.1`, `strace 6.8`.
+- **`runsc`:** `release-20261123.2`, `--platform=systrap`.
+- **`rvisor`:** `target/release/rvisor-warden` (`0.1.0`), `--rvisor-platform systrap`, direct mode with staged guest root (`--rootfs`).
+
+### Commands
+
+```sh
+cargo xtask fixtures --arch x86_64
+cargo build --release -p rvisor-conformance -p rvisor-warden
+target/release/rvisor-conformance build --gvisor-dir <gvisor-checkout> --arch x86_64 --preset g1-adjacent --jobs 12
+target/release/rvisor-conformance build --gvisor-dir <gvisor-checkout> --arch x86_64 --preset vfs-proc --jobs 12
+target/release/rvisor-conformance build --gvisor-dir <gvisor-checkout> --arch x86_64 --preset threads-readiness-pty --jobs 12
+
+# Run 1 (repeat-*.out) and Run 2 (*.out, with g1.json) back to back:
+target/release/rvisor-conformance run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --preset g1-adjacent --jobs 9 --timeout 60 --matrix-json <out>/g1.json
+target/release/rvisor-conformance run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --preset vfs-proc --jobs 8 --timeout 25 --matrix-json <out>/tier1.json
+target/release/rvisor-conformance run --bins-dir target/conformance-bins/x86_64 --compare-runners all --runsc-platform systrap --warden-bin target/release/rvisor-warden --preset threads-readiness-pty --jobs 8 --timeout 25 --matrix-json <out>/tier2.json
+
+# Tier 2 work queue (run 2):
+target/release/rvisor-conformance triage --bins-dir target/conformance-bins/x86_64 --preset threads-readiness-pty --rvisor-json <out>/tier2.json --jobs 8 --timeout 25 --top 40
+```
+
+Every command exited `0`.
+
+### Three-column summary
+
+Passing binaries, passing cases of the listed total, `not_run`, wall time. Run 1 / run 2.
+
+| Suite / Preset | Timeout | Load (start, end) | native (`platform=host`) | runsc (`release-20261123.2`, `systrap`) | rvisor (`systrap`, direct, guest root) |
+|---|---:|---|---|---|---|
+| Tier 0 (`g1-adjacent`, 9 bins) | 60s | 4.16, 7.53 / 2.54, 5.36 | 9/9, 200/201, not_run 0, 21.02s / same (21.02s) | 9/9, 200/201, not_run 0, 21.18s / same (21.10s) | **5/9, 97/201**, not_run 96, 12.08s / same (12.07s) |
+| Tier 1 (`vfs-proc`, 11 bins) | 25s | 7.53, 3.73 / 5.36, 5.93 | 9/11, 369/521, not_run 115, 25.05s / same (25.05s) | 8/11, 396/521, not_run 115, 25.11s / same (25.11s) | **1/11, 264/521**, not_run 196, 25.07s / same (25.07s) |
+| Tier 2 (`threads-readiness-pty`, 7 bins) | 25s | 3.73, 2.54 / 5.93, 2.92 | 4/7, 167/277, not_run 101, 25.02s / same (25.02s) | 4/7, 231/277, not_run 38, 25.03s / same (25.02s) | **1/7, 26/277**, not_run 71, 25.03s / same (25.03s) |
+
+Of the cases that pass natively in the same run:
+
+| Suite | runsc | rvisor |
+|---|---|---|
+| Tier 0 | 200/200 / same | **97/200 / same** |
+| Tier 1 | 365/369 / same | **255/369 / same** |
+| Tier 2 | 165/167 / same | **26/167 / same** |
+
+**2-run determinism / spread:** Zero spread across Run 1 and Run 2 in all three columns for all three presets (every binary pass count, subtest pass count, and `not_run` count matched identically between runs).
+
+### Delta vs `1b8be57`
+
+- **Tier 0 (`g1-adjacent`):** `rvisor` **+2 cases** (`95/201` -> `97/201`; `95/200` -> `97/200` of native-passing). In `g1.json`, `mmap_test` improved from 29 pass / 2 fail (`MMapDeathTest.TruncateAfterCOWBreak`, `MMapTest.MapLocked`) to **31 pass / 0 fail** before still crashing in `MMapTest.ProtWriteOnlyReadable` (87 `not_run`). The other 8 binaries are unchanged (`brk`, `clock_getres`, `sigaction`, `sigaltstack`, `sigprocmask` pass; `write` 33/36; `clock_nanosleep` 11/14; `clock_gettime` crashes in `ClockGettime.CputimeId` with 9 `not_run`).
+- **Tier 1 (`vfs-proc`):** `rvisor` **+8 to +9 cases** (`255-256/521` -> `264/521`; `247/368-369` -> `255/369` of native-passing) and `not_run` fell from `205-206` to `196`. Driven by `fork_test` (`11 pass / 4 fail / 10 not_run` -> **`17 pass / 7 fail / 1 not_run`**, +6 cases) and `wait_test` (`18 pass / 19 fail` -> **`20 pass / 17 fail`**, +2 cases).
+- **Tier 2 (`threads-readiness-pty`):** `rvisor` **+0** (`26/277`, `not_run 71`, unchanged). `triage.out` (6 non-passing Tier 2 binaries vs 179 registered x86-64 syscalls) lists the remaining missing syscalls blocking Tier 2: `sched_getparam` (4), `sched_getscheduler` (4), `epoll_create` (2), `capget` (1), `epoll_pwait2` (1), `signalfd4` (1), with 1 binary failing despite all native syscalls being registered.
+
+### Not run here
+
+- `arm64`, bare-metal KVM (`--rvisor-platform kvm`), `ptrace` backend, and `--warden-mode control-socket`.
+- Full 263-binary suite, `tier3`, and `net-sockets` (tracked separately in `#903`).
+
 ## x86-64 with a staged guest root (`main` `1b8be57`)
 
 The current table. Same counting rule, binaries, machine and toolchains as the section below; what changed is the `rvisor` runner (issue 371). Raw output in [`benchmarks/x86_64-1b8be57/`](benchmarks/x86_64-1b8be57/), laid out as below (`<name>.out` run 2, `repeat-<name>.out` run 1, `triage.out`, run 2's `g1.json`).
