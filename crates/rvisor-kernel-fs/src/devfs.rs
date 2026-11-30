@@ -15,7 +15,7 @@ use rvisor_kernel_table::{QuiescenceDomain, RegisteredThread};
 use crate::abi::{PollEvents, SeekFrom, Stat, makedev};
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig};
 use crate::name::host_to_errno;
-use crate::ops::{FileKind, FileOpContext, FileOps};
+use crate::ops::{FileKind, FileOpContext, FileOps, ReadinessListener};
 
 /// Character device backend tag: `/dev/null` (`1:3`).
 pub const CHAR_DEV_NULL: u64 = 1;
@@ -107,7 +107,23 @@ impl FileOps for CharDevFileOps {
     }
 
     fn poll_readiness(&self, _ctx: &FileOpContext<'_>) -> PollEvents {
-        PollEvents::IN | PollEvents::OUT
+        PollEvents::IN | PollEvents::RDNORM | PollEvents::OUT | PollEvents::WRNORM
+    }
+
+    fn supports_epoll(&self, ctx: &FileOpContext<'_>) -> bool {
+        matches!(ctx.backend_id, CHAR_DEV_RANDOM | CHAR_DEV_URANDOM)
+    }
+
+    fn register_waiter(
+        &self,
+        ctx: &FileOpContext<'_>,
+        _listener: Arc<dyn ReadinessListener>,
+    ) -> Result<u64, Errno> {
+        if matches!(ctx.backend_id, CHAR_DEV_RANDOM | CHAR_DEV_URANDOM) {
+            Ok(0)
+        } else {
+            Err(Errno::EOPNOTSUPP)
+        }
     }
 
     fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {

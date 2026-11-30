@@ -3583,3 +3583,23 @@ fn audit_7_8_posix_semantics_multimount_o_path_and_cleanups() {
     thread.quiesce();
     vfs.unpin_fs_context(&thread, ctx);
 }
+
+#[test]
+fn vfs_drop_breaks_task_tables_signalfd_cycle() {
+    let _ = test_host();
+    let domain = QuiescenceDomain::new();
+    let tasks = Arc::new(rvisor_kernel_task::TaskTables::new(Arc::clone(&domain)).unwrap());
+    assert_eq!(Arc::strong_count(&tasks), 1);
+
+    {
+        let vfs = Vfs::with_tasks(Arc::clone(&tasks)).unwrap();
+        assert!(Arc::strong_count(&tasks) > 1);
+        drop(vfs);
+    }
+
+    assert_eq!(
+        Arc::strong_count(&tasks),
+        1,
+        "dropping Vfs must release all strong references to TaskTables (no SignalFdStore cycle)"
+    );
+}
