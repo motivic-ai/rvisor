@@ -136,9 +136,144 @@ struct ActiveSandboxEntry {
     /// `None` for a warden re-attached after a worker restart: its pipes died with
     /// the old worker process.
     console: Option<Arc<Console>>,
+    /// Tenant that owns this job, used for fair eviction of exited console rings.
+    /// Zero for jobs re-attached after a worker restart (which have `console: None`).
+    tenant_id: u64,
 }
 
 type ExitOutboxKey = (JobId, Attempt, PlacementEpoch);
+
+struct ExitedConsoleEntry {
+    epoch: PlacementEpoch,
+    tenant_id: u64,
+    console: Arc<Console>,
+    bytes: usize,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct TenantExitedConsoles {
+    bytes: usize,
+    count: usize,
+    order: VecDeque<(JobId, u64)>,
+}
+
+/// Exited-job console output cache bounded by a global byte budget with
+/// per-tenant fairness: when over budget, evicts the oldest exited console
+/// belonging to the tenant currently holding the most exited bytes (breaking
+/// ties by globally oldest entry), so one noisy tenant cannot evict a quiet
+/// tenant's exited output.
+struct ExitedConsoleCache {
+    budget_bytes: usize,
+    total_bytes: usize,
+    next_seq: u64,
+    entries: HashMap<JobId, ExitedConsoleEntry>,
+    tenants: HashMap<u64, TenantExitedConsoles>,
+}
+
+impl ExitedConsoleCache {
+    fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            total_bytes: 0,
+            next_seq: 0,
+            entries: HashMap::new(),
+            tenants: HashMap::new(),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        tenant_id: u64,
+        console: Arc<Console>,
+    ) {
+        self.remove(job_id);
+        let bytes = console.held_bytes();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.total_bytes += bytes;
+        self.entries.insert(
+            job_id,
+            ExitedConsoleEntry {
+                epoch,
+                tenant_id,
+                console,
+                bytes,
+                seq,
+            },
+        );
+        let tenant = self.tenants.entry(tenant_id).or_default();
+        tenant.bytes += bytes;
+        tenant.count += 1;
+        tenant.order.push_back((job_id, seq));
+
+        while self.total_bytes > self.budget_bytes && self.entries.len() > 1 {
+            let Some(victim) = self.pick_eviction_victim(job_id) else {
+                break;
+            };
+            self.remove(victim);
+        }
+    }
+
+    fn pick_eviction_victim(&self, protect: JobId) -> Option<JobId> {
+        let mut best: Option<(usize, std::cmp::Reverse<u64>, JobId)> = None;
+        for tenant in self.tenants.values() {
+            let oldest = tenant.order.iter().find_map(|&(jid, seq)| {
+                (jid != protect && self.entries.get(&jid).is_some_and(|entry| entry.seq == seq))
+                    .then_some((jid, seq))
+            });
+            if let Some((jid, seq)) = oldest {
+                let candidate = (tenant.bytes, std::cmp::Reverse(seq), jid);
+                if best.is_none_or(|cur| {
+                    candidate.0 > cur.0 || (candidate.0 == cur.0 && candidate.1 > cur.1)
+                }) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best.map(|(_, _, jid)| jid)
+    }
+
+    fn remove(&mut self, job_id: JobId) {
+        let Some(entry) = self.entries.remove(&job_id) else {
+            return;
+        };
+        self.total_bytes -= entry.bytes;
+        if let Some(tenant) = self.tenants.get_mut(&entry.tenant_id) {
+            tenant.bytes -= entry.bytes;
+            tenant.count -= 1;
+            if tenant.count == 0 {
+                self.tenants.remove(&entry.tenant_id);
+            } else {
+                while let Some(&(front_jid, front_seq)) = tenant.order.front() {
+                    if self
+                        .entries
+                        .get(&front_jid)
+                        .is_some_and(|e| e.seq == front_seq)
+                    {
+                        break;
+                    }
+                    tenant.order.pop_front();
+                }
+                if tenant.order.len() > tenant.count * 2 + 16 {
+                    let entries = &self.entries;
+                    tenant
+                        .order
+                        .retain(|&(jid, seq)| entries.get(&jid).is_some_and(|e| e.seq == seq));
+                }
+            }
+        }
+    }
+
+    fn get(&self, job_id: JobId, epoch: PlacementEpoch) -> Option<Arc<Console>> {
+        self.entries
+            .get(&job_id)
+            .filter(|e| e.epoch == epoch)
+            .map(|e| Arc::clone(&e.console))
+    }
+}
 
 struct WorkerState {
     worker_id: WorkerId,
@@ -166,9 +301,7 @@ struct WorkerState {
     request_index: HashMap<(RequestId, Attempt), RequestOutcome>,
     exited_sandboxes: HashMap<JobId, PlacementEpoch>,
     exited_sandbox_order: VecDeque<JobId>,
-    exited_consoles: HashMap<JobId, (PlacementEpoch, Arc<Console>)>,
-    exited_console_order: VecDeque<JobId>,
-    exited_console_bytes: usize,
+    exited_consoles: ExitedConsoleCache,
     exit_outbox: HashMap<ExitOutboxKey, ExitRecord>,
     /// Minimum `ExitReport` correlation ID required to retire an outbox entry whose
     /// `ExitReason::Moved` was rewritten to `ExitReason::Killed` by a racing terminate,
@@ -299,32 +432,20 @@ impl WorkerState {
     }
 
     /// Keep an exited job's output for as long as the job is remembered, within
-    /// [`EXITED_CONSOLE_BUDGET_BYTES`] across all exited jobs.
-    fn keep_exited_console(&mut self, job_id: JobId, epoch: PlacementEpoch, console: Arc<Console>) {
-        self.drop_exited_console(job_id);
-        self.exited_console_bytes += console.held_bytes();
-        self.exited_consoles.insert(job_id, (epoch, console));
-        self.exited_console_order.push_back(job_id);
-        while self.exited_console_bytes > EXITED_CONSOLE_BUDGET_BYTES
-            && self.exited_consoles.len() > 1
-            && let Some(oldest) = self.exited_console_order.pop_front()
-        {
-            if oldest == job_id {
-                self.exited_console_order.push_back(job_id);
-            } else {
-                self.drop_exited_console(oldest);
-            }
-        }
-        if self.exited_console_order.len() > 2 * MAX_EXITED_SANDBOXES {
-            let kept = &self.exited_consoles;
-            self.exited_console_order.retain(|j| kept.contains_key(j));
-        }
+    /// [`EXITED_CONSOLE_BUDGET_BYTES`] across all exited jobs with per-tenant fairness.
+    fn keep_exited_console(
+        &mut self,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        tenant_id: u64,
+        console: Arc<Console>,
+    ) {
+        self.exited_consoles
+            .insert(job_id, epoch, tenant_id, console);
     }
 
     fn drop_exited_console(&mut self, job_id: JobId) {
-        if let Some((_, console)) = self.exited_consoles.remove(&job_id) {
-            self.exited_console_bytes -= console.held_bytes();
-        }
+        self.exited_consoles.remove(job_id);
     }
 
     /// Check the fence a `TerminateRequest` passes, without advancing any term, and find
@@ -352,10 +473,9 @@ impl WorkerState {
         if self.exited_sandboxes.get(&job_id) != Some(&epoch) {
             return Err(ConsoleStatus::NotFound);
         }
-        match self.exited_consoles.get(&job_id) {
-            Some((e, console)) if *e == epoch => Ok(Arc::clone(console)),
-            _ => Err(ConsoleStatus::NoConsole),
-        }
+        self.exited_consoles
+            .get(job_id, epoch)
+            .ok_or(ConsoleStatus::NoConsole)
     }
 
     fn lease_expired(&self, now: Instant) -> bool {
@@ -792,7 +912,7 @@ impl WorkerShared {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             control.finalize_exit(&mut record);
             let now_ms = now_unix_ms();
-            if let Some(entry) = state.sandboxes.remove(&record.job_id) {
+            let tenant_id = if let Some(entry) = state.sandboxes.remove(&record.job_id) {
                 state.release(entry.record.limits);
                 if entry.record.deadline_unix_ms > now_ms {
                     state.request_index.insert(
@@ -808,12 +928,15 @@ impl WorkerShared {
                         .request_index
                         .remove(&(entry.record.request_id, entry.record.attempt));
                 }
-            }
+                entry.tenant_id
+            } else {
+                0
+            };
             state.exposure.unregister_job(record.job_id);
             state.prune_expired_entries(now_ms);
             state.record_exited_sandbox(record.job_id, record.epoch);
             if let Some(console) = console.clone() {
-                state.keep_exited_console(record.job_id, record.epoch, console);
+                state.keep_exited_console(record.job_id, record.epoch, tenant_id, console);
             }
             state
                 .exit_outbox
@@ -891,9 +1014,36 @@ impl WorkerShared {
     }
 }
 
+/// Raise the process's `RLIMIT_NOFILE` soft limit up to its hard limit so the
+/// worker can hold console pipes and sockets for many concurrent sandboxes.
+/// Best-effort: logs a warning and continues if raising is denied.
+#[cfg(target_os = "linux")]
+fn raise_nofile_soft_limit_to_hard() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let current = getrlimit(Resource::Nofile);
+    if current.current == current.maximum {
+        return;
+    }
+    let desired = Rlimit {
+        current: current.maximum,
+        maximum: current.maximum,
+    };
+    if let Err(err) = setrlimit(Resource::Nofile, desired) {
+        eprintln!(
+            "rvisor-worker: warning: failed to raise RLIMIT_NOFILE soft limit from {:?} to {:?}: {err}",
+            current.current, current.maximum
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_nofile_soft_limit_to_hard() {}
+
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
 pub fn run(config: WorkerConfig) -> io::Result<()> {
     let total_start = Instant::now();
+    raise_nofile_soft_limit_to_hard();
     let peer_key = config
         .peer_key_file
         .as_deref()
@@ -1012,6 +1162,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                         record: active,
                         control: Arc::clone(&reattached.control),
                         console: None,
+                        tenant_id: 0,
                     },
                 );
                 reattached_wardens.push(reattached);
@@ -1181,9 +1332,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         request_index,
         exited_sandboxes,
         exited_sandbox_order,
-        exited_consoles: HashMap::new(),
-        exited_console_order: VecDeque::new(),
-        exited_console_bytes: 0,
+        exited_consoles: ExitedConsoleCache::new(EXITED_CONSOLE_BUDGET_BYTES),
         exit_outbox,
         rewritten_exit_min_corr: HashMap::new(),
         outbox_revision: 0,
@@ -2089,9 +2238,17 @@ fn admit_fresh_item(
         .min(DEFAULT_FRAME_VERSION);
     let control = Arc::new(SandboxControl::new_with_version(warden_protocol_version));
     let key = (item.request_id, item.attempt);
-    let console = match &prestarted {
-        Some(pre) => pre.console(),
-        None => shared.consoles.as_ref().map(|_| Console::new()),
+    let runtime = if bare {
+        JobRuntime::Bare
+    } else {
+        JobRuntime::Rvisor
+    };
+    let console = match runtime {
+        JobRuntime::Rvisor => match &prestarted {
+            Some(pre) => pre.console(),
+            None => shared.consoles.as_ref().map(|_| Console::new()),
+        },
+        JobRuntime::Bare => None,
     };
 
     let record = ActiveSandboxRecord {
@@ -2104,11 +2261,7 @@ fn admit_fresh_item(
         deadline_unix_ms: item.deadline_unix_ms,
         control_socket_path: socket_path.clone(),
         exit_journal_path: exit_journal_path.clone(),
-        runtime: if bare {
-            JobRuntime::Bare
-        } else {
-            JobRuntime::Rvisor
-        },
+        runtime,
     };
 
     if leader_term_advanced {
@@ -2121,6 +2274,7 @@ fn admit_fresh_item(
             record,
             control: Arc::clone(&control),
             console: console.clone(),
+            tenant_id: item.tenant_id,
         },
     );
     state.request_index.insert(key, RequestOutcome::Starting);
@@ -3621,9 +3775,7 @@ mod tests {
             request_index: HashMap::new(),
             exited_sandboxes: HashMap::new(),
             exited_sandbox_order: VecDeque::new(),
-            exited_consoles: HashMap::new(),
-            exited_console_order: VecDeque::new(),
-            exited_console_bytes: 0,
+            exited_consoles: ExitedConsoleCache::new(EXITED_CONSOLE_BUDGET_BYTES),
             exit_outbox: HashMap::new(),
             rewritten_exit_min_corr: HashMap::new(),
             outbox_revision: 0,
@@ -3866,6 +4018,7 @@ mod tests {
                 },
                 control: Arc::new(SandboxControl::new()),
                 console: None,
+                tenant_id: 0,
             },
         );
         let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
@@ -3940,6 +4093,7 @@ mod tests {
                 },
                 control: Arc::clone(&control),
                 console: None,
+                tenant_id: 0,
             },
         );
         let initial_dirty = 64 * 1024 * 1024;
@@ -4048,6 +4202,7 @@ mod tests {
                 },
                 control: Arc::clone(&control),
                 console: None,
+                tenant_id: 0,
             },
         );
         let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
@@ -4138,6 +4293,7 @@ mod tests {
                     },
                     control: Arc::clone(&control),
                     console: None,
+                    tenant_id: 0,
                 },
             );
             st.exposure
@@ -4324,6 +4480,7 @@ mod tests {
                     },
                     control: Arc::clone(&control),
                     console: None,
+                    tenant_id: 0,
                 },
             );
             st.exposure.register_job(
@@ -4460,6 +4617,7 @@ mod tests {
                 exit_journal_path: PathBuf::from("/nonexistent/exit"),
                 runtime: JobRuntime::Rvisor,
             },
+            tenant_id: 1,
             control: Arc::new(SandboxControl::new()),
             console: None,
         }
@@ -4569,5 +4727,136 @@ mod tests {
             ))
         ));
         assert_failure_recorded(&tmp, &shared, job_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raise_nofile_soft_limit_restores_lowered_soft_to_hard() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::tests::raise_nofile_soft_limit_child",
+                "--nocapture",
+            ])
+            .env("RVISOR_TEST_NOFILE_CHILD", "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raise_nofile_soft_limit_child() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        if std::env::var_os("RVISOR_TEST_NOFILE_CHILD").is_none() {
+            return;
+        }
+        let initial = getrlimit(Resource::Nofile);
+        let lowered_soft = match initial.maximum {
+            Some(hard) => {
+                if hard <= 64 {
+                    // Hard limit is too small to lower safely; still verify helper doesn't panic.
+                    raise_nofile_soft_limit_to_hard();
+                    assert_eq!(getrlimit(Resource::Nofile).current, initial.maximum);
+                    return;
+                }
+                hard.saturating_sub(1).max(64)
+            }
+            None => 4096,
+        };
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(lowered_soft),
+                maximum: initial.maximum,
+            },
+        )
+        .expect("lower soft RLIMIT_NOFILE in child");
+        assert_eq!(getrlimit(Resource::Nofile).current, Some(lowered_soft));
+
+        raise_nofile_soft_limit_to_hard();
+        let after = getrlimit(Resource::Nofile);
+        assert_eq!(after.current, initial.maximum);
+        assert_eq!(after.maximum, initial.maximum);
+    }
+
+    #[test]
+    fn exited_console_cache_noisy_tenant_does_not_evict_quiet_tenant() {
+        let mut cache = ExitedConsoleCache::new(4096);
+        let epoch = PlacementEpoch(1);
+
+        let make_console = |len: usize, fill: u8| {
+            let c = Console::new();
+            c.push_for_test(&vec![fill; len]);
+            c
+        };
+
+        // Quiet tenant 1 exits one job holding 1024 bytes.
+        let quiet_job = JobId::new(1, 1);
+        cache.insert(quiet_job, epoch, 1, make_console(1024, b'q'));
+        assert_eq!(cache.total_bytes, 1024);
+
+        // Noisy tenant 2 churns 50 exited jobs of 1024 bytes each (50 KiB >> 4 KiB budget).
+        for seq in 2..=51 {
+            let noisy_job = JobId::new(1, seq);
+            cache.insert(noisy_job, epoch, 2, make_console(1024, b'n'));
+            assert!(
+                cache.total_bytes <= 4096,
+                "global budget exceeded at seq={seq}: {}",
+                cache.total_bytes
+            );
+            assert!(
+                cache.get(quiet_job, epoch).is_some(),
+                "quiet tenant's exited console was evicted at seq={seq}"
+            );
+        }
+
+        // Quiet tenant still has its full output; noisy tenant kept only its newest 3 jobs.
+        let quiet = cache.get(quiet_job, epoch).expect("quiet job retained");
+        assert_eq!(quiet.read(0, 2048), (0, vec![b'q'; 1024]));
+        assert!(cache.get(JobId::new(1, 2), epoch).is_none());
+        assert!(cache.get(JobId::new(1, 48), epoch).is_none());
+        for seq in 49..=51 {
+            assert!(
+                cache.get(JobId::new(1, seq), epoch).is_some(),
+                "expected newest noisy job {seq} to be retained"
+            );
+        }
+        assert_eq!(cache.total_bytes, 4096);
+
+        // Removing the quiet job cleans up its tenant accounting cleanly.
+        cache.remove(quiet_job);
+        assert!(cache.get(quiet_job, epoch).is_none());
+        assert_eq!(cache.total_bytes, 3072);
+        assert!(!cache.tenants.contains_key(&1));
+    }
+
+    #[test]
+    fn exited_console_cache_equal_tenants_evict_globally_oldest() {
+        let mut cache = ExitedConsoleCache::new(3072);
+        let epoch = PlacementEpoch(1);
+
+        let make_console = |len: usize| {
+            let c = Console::new();
+            c.push_for_test(&vec![b'x'; len]);
+            c
+        };
+
+        // Four distinct tenants each insert one 1024-byte exited console under a 3072-byte cap.
+        for tid in 1..=4u64 {
+            cache.insert(JobId::new(1, tid), epoch, tid, make_console(1024));
+        }
+        assert_eq!(cache.total_bytes, 3072);
+        assert!(cache.get(JobId::new(1, 1), epoch).is_none());
+        for tid in 2..=4u64 {
+            assert!(cache.get(JobId::new(1, tid), epoch).is_some());
+        }
     }
 }

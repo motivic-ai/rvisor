@@ -602,6 +602,46 @@ fn kill_on_close_terminates_when_the_client_goes_away() {
 }
 
 #[test]
+fn kill_on_close_does_not_terminate_a_job_that_moved() {
+    let stack = Stack::start(Mode::Echo, None);
+    let moved_worker = MockWorker::start(Mode::Echo);
+    stack.log.register_worker(WorkerSummary {
+        worker_id: 43,
+        identity: "worker-43".into(),
+        listen_addr: moved_worker.addr.to_string(),
+        arch: HostArch::X86_64,
+        lease_term: LEASE,
+        total_cpu_millis: 8000,
+        free_cpu_millis: 8000,
+        total_memory_mib: 8192,
+        free_memory_mib: 8192,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 0,
+    });
+    let job_id = stack.create_placed(None);
+
+    // Attach against the initial placement (worker 42, EPOCH).
+    let (s, status, _) = attach(stack.addr(), "?kill_on_close=1", None, b"");
+    assert_eq!(status, 101);
+
+    // Move the job to worker 43 at epoch + 1 before the attach stream closes.
+    stack
+        .log
+        .append_placement(
+            LEADER,
+            PlacementRecord::assigned(job_id, 43, Attempt(1), PlacementEpoch(EPOCH.0 + 1), 0, 0),
+        )
+        .unwrap();
+
+    // Closing the old attach stream must not terminate the moved job at either worker.
+    drop(s);
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(stack.worker.terminates(), 0);
+    assert_eq!(moved_worker.terminates(), 0);
+}
+
+#[test]
 fn attaches_are_capped_below_the_connection_limit() {
     let stack = Stack::start_with(Mode::Echo, |c| c.with_max_connections(4));
     stack.create_placed(None);

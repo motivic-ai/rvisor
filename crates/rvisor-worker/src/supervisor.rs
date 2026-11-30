@@ -844,6 +844,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         if let Some(ref dir) = spec.bare_job_dir {
             cmd.args(["--personality", "bare", "--job-dir"]).arg(dir);
         }
+        let console_hub = shared.consoles().filter(|_| spec.console.is_some());
         let mut child = match cmd
             .arg("--control-socket")
             .arg(&spec.socket_path)
@@ -851,16 +852,16 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             .arg(&spec.blob_dir)
             .arg("--exit-journal")
             .arg(&spec.exit_journal_path)
-            .stdin(console::warden_stdin(shared.consoles()))
+            .stdin(console::warden_stdin(console_hub))
             .stdout(console::warden_stdout(
-                shared.consoles(),
+                console_hub,
                 spec.inherit_warden_stdout,
             ))
             .stderr(Stdio::inherit())
             .spawn()
         {
             Ok(mut c) => {
-                if let (Some(hub), Some(console)) = (shared.consoles(), &spec.console) {
+                if let (Some(hub), Some(console)) = (console_hub, &spec.console) {
                     hub.adopt(&mut c, console);
                 }
                 c
