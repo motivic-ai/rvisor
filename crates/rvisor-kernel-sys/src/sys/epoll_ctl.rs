@@ -1,6 +1,6 @@
 //! `epoll_ctl(2)` — add, modify, or remove an interest entry on an `epoll` descriptor.
 
-use rvisor_kernel_abi::epoll::{EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD};
+use rvisor_kernel_abi::epoll::EPOLL_CTL_DEL;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::arm64::syscall::SYS_EPOLL_CTL as SYS_EPOLL_CTL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_EPOLL_CTL as SYS_EPOLL_CTL_X86_64;
@@ -17,29 +17,31 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         Ok(v) => v,
         Err(err) => return err.into(),
     };
+    let op = args.args[1] as i32;
+    let event_ptr = args.args[3];
+
+    // Linux `SYSCALL_DEFINE4(epoll_ctl)` copies `struct epoll_event` whenever
+    // `ep_op_has_event(op)` (`op != EPOLL_CTL_DEL`) BEFORE validating `epfd`, `fd`,
+    // or `op`, so a bad event pointer always returns `EFAULT` first.
+    let event = if op != EPOLL_CTL_DEL {
+        if event_ptr == 0 {
+            return Errno::EFAULT.into();
+        }
+        match ctx.read_epoll_event(event_ptr) {
+            Ok(ev) => Some(ev),
+            Err(err) => return err.into(),
+        }
+    } else {
+        None
+    };
+
     let epfd = match fd_from_arg(args.args[0]) {
         Ok(f) => f,
         Err(err) => return err.into(),
     };
-    let op = args.args[1] as i32;
     let fd = match fd_from_arg(args.args[2]) {
         Ok(f) => f,
         Err(err) => return err.into(),
-    };
-    let event_ptr = args.args[3];
-
-    let event = match op {
-        EPOLL_CTL_DEL => None,
-        EPOLL_CTL_ADD | EPOLL_CTL_MOD => {
-            if event_ptr == 0 {
-                return Errno::EFAULT.into();
-            }
-            match ctx.read_epoll_event(event_ptr) {
-                Ok(ev) => Some(ev),
-                Err(err) => return err.into(),
-            }
-        }
-        _ => return Errno::EINVAL.into(),
     };
 
     match vfs.epoll_ctl_for_task(ctx.thread, fd_table, ctx.owner, epfd, op, fd, event) {

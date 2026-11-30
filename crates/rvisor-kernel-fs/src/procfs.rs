@@ -1415,18 +1415,51 @@ impl ProcContext {
         let exit_code = self.tasks.thread_group_wait_status(tg).unwrap_or(0);
         let vsize = self.vm_size_bytes(thread, pid, &info);
         let rss_pages = info.vm_rss_bytes / PAGE_SIZE as u64;
+        let (tty_nr, tpgid) = self.task_controlling_tty_and_tpgid(thread, pid, task);
 
         // Exact 52 space-separated Linux fields (fields 1..=52).
         let _ = writeln!(
             out,
             "{tid} ({comm}) {state_ch} {ppid} {pgid} {sid} \
-             0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {num_threads} \
+             {tty_nr} {tpgid} 4194304 0 0 0 0 0 0 0 0 20 0 {num_threads} \
              0 {starttime} {vsize} {rss_pages} {rsslim} \
              0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 {exit_code}",
             starttime = info.starttime_ticks,
             rsslim = u64::MAX,
         );
         Ok(())
+    }
+
+    /// Resolve Linux `/proc/<pid>/stat` fields 7 (`tty_nr`, `new_encode_dev`) and 8 (`tpgid`).
+    fn task_controlling_tty_and_tpgid(
+        &self,
+        thread: &RegisteredThread,
+        pid: u32,
+        task: Option<Handle<Task>>,
+    ) -> (i32, i32) {
+        let Some(t) = task.or_else(|| self.leader(thread, pid)) else {
+            return (0, -1);
+        };
+        let Some(handles) = self.tasks.task_handles(thread, t) else {
+            return (0, -1);
+        };
+        if !handles.fs_context.is_valid() {
+            return (0, -1);
+        }
+        let Some(vfs) = self.vfs.as_ref().and_then(Weak::upgrade) else {
+            return (0, -1);
+        };
+        let Some(pty_id) = vfs.controlling_tty(handles.fs_context).ok().flatten() else {
+            return (0, -1);
+        };
+        let Some(pty) = vfs.pty_registry().get(pty_id) else {
+            return (0, -1);
+        };
+        let index = pty.index();
+        let (_, fg) = vfs.pty_registry().session(pty_id).unwrap_or((0, 0));
+        let major = crate::pty::UNIX98_PTY_SLAVE_MAJOR;
+        let tty_nr = ((major & 0xfff) << 8) | (index & 0xff) | ((index & !0xff) << 12);
+        (tty_nr as i32, fg)
     }
 
     fn format_pid_stat(
