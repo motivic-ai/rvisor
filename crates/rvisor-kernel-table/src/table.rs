@@ -3003,9 +3003,7 @@ impl<K: ObjectKind> Table<K> {
         for col in &st.columns {
             let len = col.chunk_byte_len();
             let offset = total_len;
-            total_len = total_len
-                .checked_add(len)
-                .ok_or(HostError::OutOfMemory)?;
+            total_len = total_len.checked_add(len).ok_or(HostError::OutOfMemory)?;
             col_slices.push((offset, len));
         }
 
@@ -3033,8 +3031,12 @@ impl<K: ObjectKind> Table<K> {
                     .attach_slab_zeroed_chunk(chunk_idx, Arc::clone(&slab), 0, hdr_len)
             }
         } else {
-            self.headers
-                .attach_slab_chunk_with(chunk_idx, Arc::clone(&slab), 0, hdr_len, |hdr_ptr, _| {
+            self.headers.attach_slab_chunk_with(
+                chunk_idx,
+                Arc::clone(&slab),
+                0,
+                hdr_len,
+                |hdr_ptr, _| {
                     // SAFETY: `hdr_ptr` points to freshly allocated unshared memory.
                     unsafe {
                         ptr::write(
@@ -3044,7 +3046,8 @@ impl<K: ObjectKind> Table<K> {
                             },
                         );
                     }
-                })
+                },
+            )
         };
         if let Err(err) = hdr_res {
             for col in &st.columns {

@@ -495,7 +495,7 @@ impl<T> ChunkedArray<T> {
         assert!(slice_base != 0, "slab slice base is null");
         let align = core::mem::align_of::<T>();
         assert!(
-            slice_base % align == 0,
+            slice_base.is_multiple_of(align),
             "slab slice base {slice_base:#x} not aligned to {align}"
         );
 
@@ -1040,7 +1040,9 @@ impl<A: AtomicRow> ChunkedArray<A> {
     ) -> Result<*mut A, HostError> {
         if is_atomic_zero_fill_init::<A>() {
             // SAFETY: the crate certifies all-zero bytes as `A::new_zeroed()`.
-            return unsafe { self.attach_slab_zeroed_chunk(chunk_idx, slab, byte_offset, byte_len) };
+            return unsafe {
+                self.attach_slab_zeroed_chunk(chunk_idx, slab, byte_offset, byte_len)
+            };
         }
         self.attach_slab_chunk_with(chunk_idx, slab, byte_offset, byte_len, |slot_ptr, _| {
             // SAFETY: fresh unshared region slot.
@@ -1077,7 +1079,9 @@ impl<T: Plain> ChunkedArray<UnsafeCell<T>> {
         if is_plain_zero_fill_init::<T>() {
             // SAFETY: the crate certifies all-zero bytes as `T::zeroed()`, and
             // `UnsafeCell<T>` has the layout of `T`.
-            return unsafe { self.attach_slab_zeroed_chunk(chunk_idx, slab, byte_offset, byte_len) };
+            return unsafe {
+                self.attach_slab_zeroed_chunk(chunk_idx, slab, byte_offset, byte_len)
+            };
         }
         self.attach_slab_chunk_with(chunk_idx, slab, byte_offset, byte_len, |slot_ptr, _| {
             // SAFETY: fresh unshared region slot.

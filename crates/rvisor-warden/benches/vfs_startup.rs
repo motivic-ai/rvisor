@@ -346,9 +346,7 @@ mod linux {
         println!(
             "## Part 1: Full SandboxFs::build + drop ({SANDBOXES_PER_ROUND} live sandboxes/round, {ROUNDS} rounds)"
         );
-        println!(
-            "| metric | median | min..max |"
-        );
+        println!("| metric | median | min..max |");
         println!("|---|---|---|");
         println!("| build time (us/sandbox) | {b_med:.1} | {b_min:.1}..{b_max:.1} |");
         println!("| drop time (us/sandbox) | {d_med:.1} | {d_min:.1}..{d_max:.1} |");
@@ -585,7 +583,10 @@ mod linux {
             }
         });
 
-        println!("| **TOTAL** | **{total_calls}** | **{}** |", total_bytes / 1024);
+        println!(
+            "| **TOTAL** | **{total_calls}** | **{}** |",
+            total_bytes / 1024
+        );
 
         // Clean teardown.
         vfs.close_all_fds(&thread, &fds);

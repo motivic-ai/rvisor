@@ -386,5 +386,8 @@ fn packed_chunk_slab_and_aborted_draft_rezero() {
         .add_atomic_column::<rvisor_kernel_table::AtomicHandle<Dentry>>()
         .unwrap();
     let pin = thread.pin();
-    assert!(hash.lookup(&pin, &table, &next_col, 12345, |_| true).is_none());
+    assert!(
+        hash.lookup(&pin, &table, &next_col, 12345, |_| true)
+            .is_none()
+    );
 }

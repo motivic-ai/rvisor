@@ -1,5 +1,137 @@
 # Benchmarks (`rvisor-warden`)
 
+## Sandbox VFS Start-Up Cost (`vfs_startup`)
+
+Measures creating and tearing down a fresh sandbox VFS (`SandboxFs::build` with standard mounts `/`, `/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/tmp`, `/run/rvisor`, plus console FDs 0/1/2) on real `LinuxHost` (`mmap` + `madvise(MADV_NOHUGEPAGE)` + `alloc_region_zero_filled() == true`), comparing:
+- **BEFORE (`15a0f1fe`):** One `Host::alloc_region` per table header and per column (200 regions/sandbox), `alloc_draft` zero-writes every column even on never-used slots of fresh zero-filled chunks, and `ChainedHashTable::new` eagerly writes `AtomicHandle::invalid()` across all bucket pages.
+- **AFTER (`98e087ba`):**
+  1. `Table::allocate_chunk` packs the header chunk and all currently registered column chunks into **one** page-aligned `Host::alloc_region` slab (`ChunkBacking::Shared`), preserving 4 KiB per-column page isolation, CoW granularity, and the `RVTB0001` snapshot format (`query_region_dirty_pages` passes each column's `page_offset` to `Host::dirty_pages`).
+  2. `Table::alloc_draft` skips redundant zero-writes on never-used (`cur_even == 0`) slots of fresh zero-filled direct chunks for zero-fill-certified columns (`abort_draft_slot` re-zeros on draft abort).
+  3. `ChainedHashTable::new` and `AtomicCellMap::alloc_block` skip eager zero-writes when `Host::alloc_region_zero_filled()` is `true`.
+
+- **Command:** `cargo bench -p rvisor-warden --bench vfs_startup` (`[[bench]] harness = false`, `bench` profile), compiled at `15a0f1fe` (BEFORE) and `98e087ba` (AFTER) and executed in 3 interleaved back-to-back pairs (`BEFORE 1`, `AFTER 1`, `BEFORE 2`, `AFTER 2`, `BEFORE 3`, `AFTER 3`) in one session.
+- **Commits:** BEFORE `15a0f1fe`, AFTER `98e087ba`.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (`--release` optimizations).
+- **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL 3.0.5, **Linux `6.18.58.1-microsoft-standard-WSL2`**.
+- **Host load:** 1-minute load average `15.97` at start, `17.73` at end (32 hardware threads).
+- **Exit status:** `0` across all 6 runs (`leaked=0` in every run).
+- **Not verified here:** Bare-metal Linux and native `arm64` timings (WSL2 virtualizes `mmap`/`munmap` and page faults).
+
+### Headline A/B Summary (3 interleaved runs × 5 rounds × 20 live sandboxes)
+
+| Metric | BEFORE (`15a0f1fe`) — 3-run medians (all-rounds min..max) | AFTER (`98e087ba`) — 3-run medians (all-rounds min..max) | Delta |
+|---|---|---|---|
+| `Host::alloc_region` calls / sandbox | `200` (exact, `leaked=0`) | `43` (exact, `leaked=0`) | **4.65× fewer** (`-78.5%`) |
+| `SandboxFs::build` (us/sandbox) | `1515.7` / `1653.3` / `1647.8` (`1457.1..1775.8`) | `959.9` / `1042.0` / `973.5` (`800.0..1276.6`) | **1.58×–1.69× faster** (`-556` to `-674 us`, zero overlap) |
+| `SandboxFs::drop` (us/sandbox) | `1193.6` / `1236.9` / `1507.9` (`931.6..1925.6`) | `542.4` / `642.1` / `554.2` (`390.5..731.2`) | **1.93×–2.72× faster** (`-595` to `-954 us`, zero overlap) |
+| `build + drop` (us/sandbox) | `2709.3` / `2939.0` / `3211.5` (`2447.5..3536.0`) | `1510.7` / `1741.1` / `1552.0` (`1291.0..1845.1`) | **1.69×–2.07× faster** (`-1.20` to `-1.66 ms`, zero overlap) |
+| `smaps_rollup` `Pss` (KiB/sandbox) | `900.0` / `900.0` / `900.0` | `744.1` / `744.0` / `744.0` | **-156 KiB/sandbox (-17.3%)** |
+| `smaps_rollup` `Pss_Anon` / `RssAnon` | `900.0` / `900.0` / `900.0` | `744.0` / `744.0` / `744.0` | **-156 KiB/sandbox (-17.3%)** |
+| Allocated virtual bytes / sandbox | `1532 KiB` (`1.50 MiB`) | `1532 KiB` (`1.50 MiB`) | unchanged |
+
+### Raw Output (3 interleaved BEFORE / AFTER runs)
+
+```text
+================ BEFORE (15a0f1fe) RUN 1 ================
+## Part 1: Full SandboxFs::build + drop (20 live sandboxes/round, 5 rounds)
+| metric | median | min..max |
+|---|---|---|
+| build time (us/sandbox) | 1515.7 | 1463.3..1700.1 |
+| drop time (us/sandbox) | 1193.6 | 931.6..1331.9 |
+| build + drop (us/sandbox) | 2709.3 | 2447.5..3032.0 |
+| Host::alloc_region calls / sandbox | 200 | exact (leaked=0) |
+| allocated virtual bytes / sandbox | 1532 KiB (1.50 MiB) | exact |
+| smaps_rollup Pss (KiB/sandbox) | 900.0 | 900.0..1347.2 |
+| smaps_rollup Pss_Anon (KiB/sandbox) | 900.0 | 900.0..1347.2 |
+| status RssAnon (KiB/sandbox) | 900.0 | 900.0..1347.2 |
+
+## Part 2: Per-component Host::alloc_region breakdown (1 sandbox)
+| step | alloc_region calls | virtual KiB |
+|---|---|---|
+| TaskTables::new + stdin wait queue | 6 | 60 |
+| Vfs::with_content_host (core tables + IPC) | 1 | 4 |
+| / (TmpFs root + mount_root + fs_ctx + 6 mountpoints) | 29 | 236 |
+| /dev (DevFs + shm dir + mount_at) | 20 | 132 |
+| /dev/pts (DevPtsFs + mount_at) | 20 | 132 |
+| /dev/shm (mount_tmpfs) | 20 | 160 |
+| /proc (mount_procfs + sys/net dirs) | 20 | 132 |
+| /sys (mount_sysfs) | 20 | 132 |
+| /sys/fs/cgroup (mount_cgroupfs) | 20 | 132 |
+| /tmp (mount_tmpfs) | 20 | 160 |
+| /run/rvisor (GuestFs + mount_at) | 20 | 132 |
+| console FDs 0/1/2 (create_anon_fd x3) | 4 | 120 |
+| **TOTAL** | **200** | **1532** |
+
+================ AFTER (98e087ba) RUN 1 ================
+## Part 1: Full SandboxFs::build + drop (20 live sandboxes/round, 5 rounds)
+| metric | median | min..max |
+|---|---|---|
+| build time (us/sandbox) | 959.9 | 800.0..1180.0 |
+| drop time (us/sandbox) | 542.4 | 390.5..665.1 |
+| build + drop (us/sandbox) | 1510.7 | 1291.0..1845.1 |
+| Host::alloc_region calls / sandbox | 43 | exact (leaked=0) |
+| allocated virtual bytes / sandbox | 1532 KiB (1.50 MiB) | exact |
+| smaps_rollup Pss (KiB/sandbox) | 744.1 | 744.0..1185.2 |
+| smaps_rollup Pss_Anon (KiB/sandbox) | 744.0 | 744.0..1185.2 |
+| status RssAnon (KiB/sandbox) | 744.0 | 744.0..1185.2 |
+
+## Part 2: Per-component Host::alloc_region breakdown (1 sandbox)
+| step | alloc_region calls | virtual KiB |
+|---|---|---|
+| TaskTables::new + stdin wait queue | 2 | 60 |
+| Vfs::with_content_host (core tables + IPC) | 1 | 4 |
+| / (TmpFs root + mount_root + fs_ctx + 6 mountpoints) | 6 | 236 |
+| /dev (DevFs + shm dir + mount_at) | 4 | 132 |
+| /dev/pts (DevPtsFs + mount_at) | 4 | 132 |
+| /dev/shm (mount_tmpfs) | 4 | 160 |
+| /proc (mount_procfs + sys/net dirs) | 4 | 132 |
+| /sys (mount_sysfs) | 4 | 132 |
+| /sys/fs/cgroup (mount_cgroupfs) | 4 | 132 |
+| /tmp (mount_tmpfs) | 4 | 160 |
+| /run/rvisor (GuestFs + mount_at) | 4 | 132 |
+| console FDs 0/1/2 (create_anon_fd x3) | 2 | 120 |
+| **TOTAL** | **43** | **1532** |
+
+================ BEFORE (15a0f1fe) RUN 2 ================
+| build time (us/sandbox) | 1653.3 | 1457.5..1775.8 |
+| drop time (us/sandbox) | 1236.9 | 1225.9..1317.3 |
+| build + drop (us/sandbox) | 2939.0 | 2694.5..3073.9 |
+| Host::alloc_region calls / sandbox | 200 | exact (leaked=0) |
+| smaps_rollup Pss (KiB/sandbox) | 900.0 | 899.9..1347.3 |
+| smaps_rollup Pss_Anon / RssAnon | 900.0 | 900.0..1347.2 |
+
+================ AFTER (98e087ba) RUN 2 ================
+| build time (us/sandbox) | 1042.0 | 1015.5..1276.6 |
+| drop time (us/sandbox) | 642.1 | 563.6..731.2 |
+| build + drop (us/sandbox) | 1741.1 | 1591.9..1840.1 |
+| Host::alloc_region calls / sandbox | 43 | exact (leaked=0) |
+| smaps_rollup Pss (KiB/sandbox) | 744.0 | 744.0..1185.2 |
+| smaps_rollup Pss_Anon / RssAnon | 744.0 | 744.0..1185.2 |
+
+================ BEFORE (15a0f1fe) RUN 3 ================
+| build time (us/sandbox) | 1647.8 | 1457.1..1769.9 |
+| drop time (us/sandbox) | 1507.9 | 973.0..1925.6 |
+| build + drop (us/sandbox) | 3211.5 | 2620.8..3536.0 |
+| Host::alloc_region calls / sandbox | 200 | exact (leaked=0) |
+| smaps_rollup Pss (KiB/sandbox) | 900.0 | 900.0..1347.2 |
+| smaps_rollup Pss_Anon / RssAnon | 900.0 | 900.0..1347.2 |
+
+================ AFTER (98e087ba) RUN 3 ================
+| build time (us/sandbox) | 973.5 | 833.9..1074.0 |
+| drop time (us/sandbox) | 554.2 | 480.4..624.5 |
+| build + drop (us/sandbox) | 1552.0 | 1356.7..1698.5 |
+| Host::alloc_region calls / sandbox | 43 | exact (leaked=0) |
+| smaps_rollup Pss (KiB/sandbox) | 744.0 | 743.9..1185.3 |
+| smaps_rollup Pss_Anon / RssAnon | 744.0 | 744.0..1185.2 |
+```
+
+### Decision
+
+**Adopted (settled for region count, start-up/teardown latency, and resident memory):**
+- Packing a `Table`'s chunk headers + columns into one page-aligned `Host::alloc_region` slab (`ChunkBacking::Shared`), skipping redundant zero-writes on never-used slots of fresh zero-filled direct chunks, and skipping eager bucket zero-writes in `ChainedHashTable`/`AtomicCellMap` on zero-filled hosts cuts per-sandbox `Host::alloc_region` calls by **4.65×** (`200 -> 43`), `SandboxFs::build` latency by **~0.6 ms** (`1.52–1.65 ms -> 0.96–1.04 ms`), `SandboxFs::drop` latency by **~0.6–0.95 ms** (`1.19–1.51 ms -> 0.54–0.64 ms`), and steady-state `Pss`/`RssAnon` by **156 KiB/sandbox** (`900 -> 744 KiB`) with **zero overlap** across all 15 rounds of 3 interleaved runs and **zero change** to the `RVTB0001` snapshot format.
+
+---
+
 ## Platform Dispatch Strategy (`platform_dispatch`)
 
 Compares three strategies for how kernel crates hold and invoke `rvisor_kernel_core::Platform::run`:
