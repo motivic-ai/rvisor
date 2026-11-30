@@ -293,11 +293,18 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         size: usize,
     ) -> Result<Vec<u8>> {
         let spec = call.spec;
-        check_layout(spec.name, spec.struct_name, spec.max_payload, c_name, size)?;
+        check_layout(
+            spec.name(),
+            spec.struct_name(),
+            spec.max_payload,
+            c_name,
+            size,
+        )?;
         if call.p.params_size as usize != size || call.p.params.0 == 0 {
             return Err(invalid(format!(
                 "{}: paramsSize {} must be {size}, with parameters",
-                spec.name, call.p.params_size
+                spec.name(),
+                call.p.params_size
             )));
         }
         read_guest(mem, call.p.params.0, size)
@@ -801,18 +808,18 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     /// `hClientTarget`, when non-zero, belongs to this sandbox.
     fn exec_reg_ops<M: GuestMemory>(&self, call: &Call<'_>, mem: &M) -> Result<i32> {
         type P = Nv2080CtrlGpuExecRegOpsParams;
-        if call.spec.struct_name != Some(P::C_NAME) {
+        if call.spec.struct_name() != Some(P::C_NAME) {
             return Err(invalid(format!(
                 "{}: ABI table struct {:?} does not match {}",
-                call.spec.name,
-                call.spec.struct_name,
+                call.spec.name(),
+                call.spec.struct_name(),
                 P::C_NAME
             )));
         }
         if call.p.params_size as usize != P::SIZE || call.p.params.0 == 0 {
             return Err(invalid(format!(
                 "{}: paramsSize {} must be {}, with parameters",
-                call.spec.name,
+                call.spec.name(),
                 call.p.params_size,
                 P::SIZE
             )));
