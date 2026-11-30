@@ -24,6 +24,7 @@ mod http;
 pub mod internal_ingress;
 mod json;
 pub mod membership_bridge;
+pub mod mtls;
 pub mod router;
 pub mod router_tokens;
 mod routes;

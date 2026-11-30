@@ -21,6 +21,7 @@ pub mod membership_adapter;
 pub mod policy;
 pub mod pool_scaler;
 pub mod reconcile;
+pub mod region_blackout;
 pub mod rollout;
 pub mod shadow;
 pub mod signals;
@@ -113,6 +114,13 @@ pub use pool_scaler::{
     DEFAULT_QUEUE_POLL_TIMEOUT, FunctionPoolTarget, FunctionQueueSource, MAX_POOL_WINDOW,
     PoolAutoscaler, PoolDecision, PoolLoad, PoolReason, PoolScaler, PoolScalerConfig, PoolSignals,
     PoolSpec, QueuePollBatch, QueueSignalPoller,
+};
+pub use region_blackout::{
+    BPS_SCALE, DEFAULT_BLACKOUT_SPILLOVER_FACTOR_BPS, DEFAULT_DEGRADED_SCALE_CAP_BPS,
+    DEFAULT_MAX_SPILLOVER_PER_TICK, DEFAULT_RECOVERING_SCALE_CAP_BPS, RegionBlackoutCloudGuard,
+    RegionBlackoutScaler, RegionBlackoutStats, RegionHealthEntry, RegionScalerTransition,
+    RegionScalingPolicy, RegionalLaunchPlan, SpilloverAllocation, SpilloverReason,
+    plan_fleet_requests,
 };
 pub use rollout::{
     EventClassification, RolloutAction, RolloutConfig, RolloutController, RolloutPhase,

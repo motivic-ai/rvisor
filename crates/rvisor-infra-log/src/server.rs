@@ -105,6 +105,7 @@ pub struct JobQueryStatus {
     pub exit: Option<ExitRecord>,
     pub exit_count: u64,
     pub last_snapshot: Option<Digest>,
+    pub incarnation: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -399,9 +400,9 @@ impl SharedShardLog {
     pub fn query_job(&self, job_id: JobId) -> JobQueryStatus {
         let guard = self.lock_state();
         let (status, _) = snapshot_ready_status(&guard, job_id);
-        let (create_request, last_snapshot) = match guard.log.job(job_id) {
-            Some(e) => (Some(e.create_request), e.last_snapshot),
-            None => (None, None),
+        let (create_request, last_snapshot, incarnation) = match guard.log.job(job_id) {
+            Some(e) => (Some(e.create_request), e.last_snapshot, e.incarnation),
+            None => (None, None, 0),
         };
         JobQueryStatus {
             found: status.found,
@@ -416,6 +417,7 @@ impl SharedShardLog {
             exit: status.exit,
             exit_count: status.exit_count,
             last_snapshot,
+            incarnation,
         }
     }
 
@@ -626,6 +628,7 @@ impl SharedShardLog {
                     exit: st.exit,
                     exit_count: st.exit_count,
                     last_snapshot: st.last_snapshot,
+                    incarnation: st.incarnation,
                 }
             }
             ControlMessage::ListJobs => ControlMessage::ListJobsReply {
@@ -1275,6 +1278,7 @@ impl LogClient {
                 exit,
                 exit_count,
                 last_snapshot,
+                incarnation,
             } => Ok(JobQueryStatus {
                 found,
                 job_id,
@@ -1288,6 +1292,7 @@ impl LogClient {
                 exit,
                 exit_count,
                 last_snapshot,
+                incarnation,
             }),
             _ => Err(RpcError::Wire(WireError::InvalidField("query_job_reply"))),
         }

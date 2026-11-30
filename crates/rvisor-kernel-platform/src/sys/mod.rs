@@ -24,6 +24,7 @@ pub const O_RDONLY: usize = 0;
 pub const O_CLOEXEC: usize = 0o200_0000;
 pub const O_ACCMODE: usize = 3;
 pub const F_GETFL: usize = 3;
+pub const F_DUPFD_CLOEXEC: usize = 1030;
 pub const MFD_CLOEXEC: usize = 0x0001;
 pub const MADV_DONTNEED: usize = 4;
 pub const MADV_NOHUGEPAGE: usize = 15;
@@ -145,6 +146,13 @@ pub fn ftruncate(fd: i32, len: i64) -> Result<(), i32> {
 pub fn fcntl_getfl(fd: i32) -> Result<usize, i32> {
     // SAFETY: `F_GETFL` takes no pointer argument.
     decode_ret(unsafe { syscall2(SYS_FCNTL, fd as isize as usize, F_GETFL) })
+}
+
+/// Duplicate `fd` with `FD_CLOEXEC` set atomically (`fcntl(F_DUPFD_CLOEXEC, 0)`).
+pub fn fcntl_dupfd_cloexec(fd: i32) -> Result<i32, i32> {
+    // SAFETY: `F_DUPFD_CLOEXEC` takes only the minimum target fd number (`0`).
+    decode_ret(unsafe { syscall3(SYS_FCNTL, fd as isize as usize, F_DUPFD_CLOEXEC, 0) })
+        .map(|new_fd| new_fd as i32)
 }
 
 /// Map memory via `mmap(2)`.

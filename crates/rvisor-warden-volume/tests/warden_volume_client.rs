@@ -2744,3 +2744,230 @@ fn review_fixes_dir_lease_lookup_fresh_size_and_unlock_releases_idle_lease() {
         "releasing the final local lock after close must release the idle Exclusive lease"
     );
 }
+
+#[test]
+fn cross_lease_dir_rename_detaches_nested_subtree_from_old_root() {
+    let srv = MockVolumeServer::new(16);
+    let blobs = MockBlobStore::new();
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(16, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(16, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create sibling directories: `/leased`, `/outside`, and `/leased2`.
+    let leased = mount_a.mkdir(ROOT_INODE, "leased", 0o755, 0, 0).unwrap();
+    let outside = mount_a.mkdir(ROOT_INODE, "outside", 0o755, 0, 0).unwrap();
+    let leased2 = mount_a.mkdir(ROOT_INODE, "leased2", 0o755, 0, 0).unwrap();
+
+    // Mount A acquires a dir lease on `/leased` only (not `/outside`).
+    mount_a.acquire_dir_lease(leased.inode).unwrap();
+
+    // Create nested subtree `/leased/a/b/c.txt` and `/leased/a/root_file.txt`.
+    let dir_a = mount_a.mkdir(leased.inode, "a", 0o755, 0, 0).unwrap();
+    let dir_b = mount_a.mkdir(dir_a.inode, "b", 0o755, 0, 0).unwrap();
+    let file_c = mount_a.create(dir_b.inode, "c.txt", 0o644, 0, 0).unwrap();
+    let hc = mount_a.open(file_c.inode, OpenFlags::READ_WRITE).unwrap();
+    mount_a.write(hc, 0, b"v1").unwrap();
+    mount_a.close(hc).unwrap();
+    let _root_file = mount_a
+        .create(dir_a.inode, "root_file.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Flush `/leased` so `a` and `b` transition from unpublished to `complete_dirs`.
+    mount_a.flush_dir_batch(leased.inode).unwrap();
+
+    // Rename `/leased/a` out of `/leased` into unleased `/outside/a`.
+    mount_a
+        .rename(leased.inode, "a", outside.inode, "a")
+        .unwrap();
+    assert!(matches!(
+        mount_a.lookup(leased.inode, "a"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    // Mount B modifies the now-unleased subtree `/outside/a/b` without recalling `/leased`.
+    let file_d = mount_b.create(dir_b.inode, "d.txt", 0o644, 0, 0).unwrap();
+    let hd = mount_b.open(file_d.inode, OpenFlags::READ_WRITE).unwrap();
+    mount_b.write(hd, 0, b"from-b").unwrap();
+    mount_b.close(hd).unwrap();
+
+    let hc_b = mount_b.open(file_c.inode, OpenFlags::READ_WRITE).unwrap();
+    mount_b.write(hc_b, 0, b"v2-from-b").unwrap();
+    mount_b.close(hc_b).unwrap();
+
+    mount_b.unlink(dir_a.inode, "root_file.txt", false).unwrap();
+
+    // Mount A (still holding `/leased`'s dir lease!) MUST see Mount B's changes in `a` and `b`:
+    // zero stale `complete_dirs`, zero misrouted `dir_to_root`, zero stale `local_entries`.
+    let looked_d = mount_a.lookup(dir_b.inode, "d.txt").unwrap();
+    assert_eq!(looked_d.inode, file_d.inode);
+
+    let b_entries: Vec<String> = mount_a
+        .readdir(dir_b.inode)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(b_entries, vec!["c.txt".to_owned(), "d.txt".to_owned()]);
+
+    let hc_a = mount_a.open(file_c.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_a.read(hc_a, 0, 32).unwrap(), b"v2-from-b");
+    mount_a.close(hc_a).unwrap();
+
+    assert!(matches!(
+        mount_a.lookup(dir_a.inode, "root_file.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    let a_entries: Vec<String> = mount_a
+        .readdir(dir_a.inode)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(a_entries, vec!["b".to_owned()]);
+
+    // Also verify cross-lease rename between TWO distinct dir leases (`/leased` -> `/leased2`)
+    // detaches the moved subtree from `/leased` and does NOT mark it `complete_dirs` under `/leased2`.
+    mount_a.acquire_dir_lease(leased2.inode).unwrap();
+    let dir_x = mount_a.mkdir(leased.inode, "x", 0o755, 0, 0).unwrap();
+    let dir_y = mount_a.mkdir(dir_x.inode, "y", 0o755, 0, 0).unwrap();
+    mount_a.flush_dir_batch(leased.inode).unwrap();
+    mount_a
+        .rename(leased.inode, "x", leased2.inode, "x")
+        .unwrap();
+
+    // Mount B creates `/leased2/x/y/z.txt` (server recalls `/leased2` or updates directly);
+    // Mount A must see `z.txt` when looking up `dir_y`.
+    let file_z = mount_b.create(dir_y.inode, "z.txt", 0o644, 0, 0).unwrap();
+    assert_eq!(
+        mount_a.lookup(dir_y.inode, "z.txt").unwrap().inode,
+        file_z.inode
+    );
+
+    // Same-lease rename (`/leased/m1/sub` -> `/leased/m2/sub`) keeps `complete_dirs` consistent.
+    let m1 = mount_a.mkdir(leased.inode, "m1", 0o755, 0, 0).unwrap();
+    let m2 = mount_a.mkdir(leased.inode, "m2", 0o755, 0, 0).unwrap();
+    let sub = mount_a.mkdir(m1.inode, "sub", 0o755, 0, 0).unwrap();
+    let leaf = mount_a.create(sub.inode, "leaf.txt", 0o644, 0, 0).unwrap();
+    mount_a.rename(m1.inode, "sub", m2.inode, "sub").unwrap();
+    assert!(matches!(
+        mount_a.lookup(m1.inode, "sub"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert_eq!(mount_a.lookup(m2.inode, "sub").unwrap().inode, sub.inode);
+    assert_eq!(
+        mount_a.lookup(sub.inode, "leaf.txt").unwrap().inode,
+        leaf.inode
+    );
+}
+
+#[test]
+fn post_flush_unlink_and_rmdir_in_complete_dir_rejects_missing_without_poisoning_batch() {
+    let srv = MockVolumeServer::new(17);
+    let blobs = MockBlobStore::new();
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(17, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(17, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+
+    // Create nested subdir `sub`, empty subdir `sub/empty_sub`, and two files inside `sub`.
+    let sub = mount_a.mkdir(ROOT_INODE, "sub", 0o755, 0, 0).unwrap();
+    let _empty_sub = mount_a.mkdir(sub.inode, "empty_sub", 0o755, 0, 0).unwrap();
+    let _keep = mount_a.create(sub.inode, "keep.txt", 0o644, 0, 0).unwrap();
+    let _remove_me = mount_a
+        .create(sub.inode, "remove_me.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Intermediate flush: `sub` and `empty_sub` are now published (`complete_dirs`, no longer
+    // in `unpublished_dirs`).
+    mount_a.flush_dir_batch(ROOT_INODE).unwrap();
+
+    // Nonexistent unlink & rmdir inside `complete_dirs` parent MUST fail locally with NotFound
+    // and MUST NOT queue a failing `DirBatchOp::Unlink` that poisons the next batch.
+    assert!(matches!(
+        mount_a.unlink(sub.inode, "does-not-exist", false),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        mount_a.unlink(sub.inode, "does-not-exist-dir", true),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    // Kind & non-empty validation on `complete_dirs` entries.
+    assert!(matches!(
+        mount_a.unlink(sub.inode, "keep.txt", true),
+        Err(VolumeClientError::NotDir(_))
+    ));
+    assert!(matches!(
+        mount_a.unlink(sub.inode, "empty_sub", false),
+        Err(VolumeClientError::IsDir(_))
+    ));
+    assert!(matches!(
+        mount_a.unlink(ROOT_INODE, "sub", true),
+        Err(VolumeClientError::NotEmpty(_))
+    ));
+
+    // Deleting an existing entry in a `complete_dirs` directory succeeds locally and is
+    // immediately reflected in `lookup` and `readdir`.
+    mount_a.unlink(sub.inode, "remove_me.txt", false).unwrap();
+    assert!(matches!(
+        mount_a.lookup(sub.inode, "remove_me.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    mount_a.unlink(sub.inode, "empty_sub", true).unwrap();
+    assert!(matches!(
+        mount_a.lookup(sub.inode, "empty_sub"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    let local_names: Vec<String> = mount_a
+        .readdir(sub.inode)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(local_names, vec!["keep.txt".to_owned()]);
+
+    // Subsequent create + flush MUST commit cleanly with zero error.
+    let after = mount_a.create(sub.inode, "after.txt", 0o644, 0, 0).unwrap();
+    mount_a.flush_dir_batch(ROOT_INODE).unwrap();
+
+    // Verify server state via second mount: `keep.txt` and `after.txt` exist; deleted entries gone.
+    let server_names: Vec<String> = mount_b
+        .readdir(sub.inode)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        server_names,
+        vec!["after.txt".to_owned(), "keep.txt".to_owned()]
+    );
+    assert_eq!(
+        mount_b.lookup(sub.inode, "after.txt").unwrap().inode,
+        after.inode
+    );
+}
