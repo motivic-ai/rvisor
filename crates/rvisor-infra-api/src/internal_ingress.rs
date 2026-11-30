@@ -624,6 +624,10 @@ pub(crate) fn dispatch_internal_admin(
         return handle_internal_alias_lookup(req, state);
     }
 
+    if req.path == "/v1/internal/triggers/cron" {
+        return crate::cron::dispatch_internal_cron_triggers(req, state);
+    }
+
     if req.path == "/v1/internal/ingress/wakeup" {
         if req.method != "POST" {
             return HttpResponse::error(
@@ -640,6 +644,10 @@ pub(crate) fn dispatch_internal_admin(
 
     if req.path.starts_with("/v1/internal/services/") {
         return dispatch_internal_router_tokens(req, auth, state);
+    }
+
+    if req.path == "/v1/internal/functions" {
+        return crate::functions::handle_internal_list_functions(req, state);
     }
 
     HttpResponse::error(

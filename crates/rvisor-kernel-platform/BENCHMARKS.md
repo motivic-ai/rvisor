@@ -3564,7 +3564,7 @@ Full record (command, machine, raw output) in `crates/rvisor-bench/BENCHMARKS.md
 4. **The fast path is still about 0.3 µs pinned, not the prototype's tens of ns.** Each syscall moves the full register block (four cache lines) plus the state line between cores, both ways, and runs the warden's `run` bookkeeping. Not profiled on this host.
 5. **Unpatchable sites may pay a little for hit counting** (rvisor `mov %rsi,%rax; syscall` row: 1,797 ns off, 1,926 ns on; the ranges overlap). Each `SIGSYS` exit takes the space's usertrap mutex and a hash lookup, even after a site is marked unpatchable. Not settled; a per-thread cache of unpatchable sites would remove it if a quieter run confirms the gap.
 
-# Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` (`device_map`)
+# Device-descriptor mappings: `MapSource::Device` on the x86-64 `PtracePlatform` and `SeccompTrapPlatform` (`device_map`)
 
 Recorded for the gpu swath's device-mmap piece. It answers two questions for a guest `mmap` of a GPU device file: what a device mapping costs next to an extent mapping of the same size, and whether the device descriptor should be passed to the stub with every map request or installed in the stub once. This replaces the record made at `67a4ebe`: the bench changed after review (the two alternatives now swap order every iteration, and `register_device` is measured on `/dev/zero` because it now refuses anything that is not a character device), so every number below is from new runs.
 
@@ -3723,8 +3723,162 @@ These numbers are the `PtracePlatform` half of the open decision "how a host dev
 4. **Not decided here:**
    - **Absolute cost.** The host is a Hyper-V guest (WSL2) under load, and the cost of one stub round trip moves by a factor of five between two regimes on it. Neither regime is a bare-metal number, and what share of a map the gap is on bare metal is not known.
    - **A real driver.** A `memfd` stands in for the device, so the cost of the NVIDIA driver's own `mmap` handler is not in any row. That a real descriptor can be mapped from a second process at all is answered elsewhere, on a KVM virtual machine with driver 580.95.05 (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation probe: first run").
-   - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache, and it is the platform leads' to settle.
+   - **The stub itself and the `systrap` backends.** The hand-off comparison is a model process. `SeccompTrapPlatform` was not measured here; on x86-64 it already keeps extent descriptors in the stub (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`), so the same question there is whether a device descriptor joins that cache. Measured and settled for now in the next section.
 5. **Reopen if** a real CUDA workload shows device `mmap` calls frequent enough for one or two microseconds each to matter, or if the platform leads prefer the held descriptor for `systrap`.
+
+## x86-64 `SeccompTrapPlatform` rows (`e1b24359`, branch `platform-x86-device`)
+
+Added when x86-64 systrap gained `MapSource::Device`. The same bench, which now runs the platform table for `SeccompTrapPlatform` too, right after the `PtracePlatform` one, in the same invocation. On systrap an extent's descriptor is installed in the stub's descriptor cache by its first map and every later map of it sends no descriptor (`CMD_MMAP_FD`); a device descriptor is sent with every map (`CMD_MMAP`: `sendmsg`, the stub's `recvmsg`, `mmap`, `close`). So the systrap device-against-extents gap is the measured cost of passing the descriptor on the real stub, which the hand-off model above only modelled.
+
+- **Machine:** as above (AMD Ryzen 9 9950X3D, 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, 4 KiB pages), shared with other agents' builds and tests. 1-minute load average 52.7 to 57.9 at the start and end of each run (`uptime`); earlier the same day it was above 100.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile, default `SeccompTrapConfig` (50 µs spin, patching on; nothing here executes guest code).
+- **Command:** `cargo bench -p rvisor-kernel-platform --bench device_map`, five back-to-back unpinned invocations, all exit 0. Runs 2 to 5 were each preceded by one more invocation of the bench binary whose output was not kept. Not pinned.
+
+`map` p50 µs, every run (run 3 was in the slow regime for systrap and not for `ptrace`):
+
+| Backend | Size | Source | run 1 | 2 | 3 | 4 | 5 | median |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| systrap | 4 KiB | extents | 2.83 | 3.53 | 116.49 | 3.72 | 3.39 | 3.53 |
+| systrap | 4 KiB | device | 7.05 | 10.56 | 126.33 | 10.95 | 9.23 | 10.56 |
+| systrap | 2 MiB | extents | 2.87 | 3.27 | 114.86 | 3.40 | 3.48 | 3.40 |
+| systrap | 2 MiB | device | 6.91 | 9.43 | 123.11 | 9.88 | 9.66 | 9.66 |
+| systrap | 256 MiB | extents | 2.81 | 3.54 | 113.26 | 3.40 | 3.39 | 3.40 |
+| systrap | 256 MiB | device | 7.01 | 10.22 | 119.04 | 9.94 | 9.48 | 9.94 |
+| ptrace | 4 KiB | extents | 95.82 | 73.25 | 14.85 | 15.77 | 14.94 | 15.77 |
+| ptrace | 4 KiB | device | 96.16 | 73.69 | 14.84 | 15.75 | 15.12 | 15.75 |
+
+Same-run `map` p50 difference, device minus extents, at 4 KiB / 2 MiB / 256 MiB:
+
+- **systrap:** 4.22 / 4.04 / 4.20, 7.03 / 6.16 / 6.68, 9.84 / 8.25 / 5.78 (slow regime), 7.23 / 6.48 / 6.54, 5.84 / 6.18 / 6.09 µs. Device slower in all 15 pairs, by 4.0 to 9.8 µs.
+- **ptrace:** 0.34 / −0.04 / 0.33, 0.44 / 0.50 / −0.11, −0.01 / 0.09 / 0.15, −0.02 / −0.06 / 0.11, 0.18 / −0.04 / −0.03 µs: no gap, as recorded above.
+
+systrap `unmap` p50 (both sources take the same `CMD_MUNMAP`): medians 7.20 / 7.32 (4 KiB extents / device), 6.36 / 6.49 (2 MiB), 7.03 / 7.15 (256 MiB) µs; the same-run difference is −1.13 to +0.22 µs (negative only in the slow-regime run 3).
+
+Raw output, run 4 of 5 in full (cargo warnings removed):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      15.77 |      67.47 |        17.47 |        73.95
+4 KiB    | device                         |      15.75 |      73.17 |        17.44 |        70.86
+2 MiB    | extents                        |      15.50 |      51.77 |        17.45 |        51.32
+2 MiB    | device                         |      15.44 |      51.91 |        17.44 |        54.89
+256 MiB  | extents                        |      15.33 |      83.88 |        16.99 |        72.76
+256 MiB  | device                         |      15.44 |      71.26 |        17.03 |        66.09
+
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.72 |     148.74 |         7.36 |       174.61
+4 KiB    | device                         |      10.95 |     190.19 |         7.49 |       152.00
+2 MiB    | extents                        |       3.40 |     132.34 |         7.36 |       138.12
+2 MiB    | device                         |       9.88 |     156.63 |         7.45 |       137.04
+256 MiB  | extents                        |       3.40 |      18.60 |         7.43 |        35.59
+256 MiB  | device                         |       9.94 |      40.20 |         7.59 |        33.07
+
+=== BackingRegistry device registration (n=10240) ===
+register_device: 581.4 ns/op | unregister_device (closes the descriptor): 229.7 ns/op
+
+=== Descriptor hand-off model: one seqpacket round trip to a helper process (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | passed with each map           |      15.52 |      51.11 |        19.66 |        62.35
+4 KiB    | held by the mapping process    |      13.90 |      40.80 |        19.72 |        52.42
+2 MiB    | passed with each map           |      50.37 |     136.20 |        65.23 |       141.88
+2 MiB    | held by the mapping process    |      63.68 |     147.48 |        70.14 |       153.43
+256 MiB  | passed with each map           |      18.06 |     143.59 |        22.90 |       141.49
+256 MiB  | held by the mapping process    |      15.64 |     144.94 |        22.73 |       148.96
+install one held descriptor in one process (replacing the last): p50 14.41 us | p99 129.83 us
+```
+
+Run 1 of 5, platform tables (1-minute load average 57.90 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      95.82 |     160.68 |        94.86 |       146.92
+4 KiB    | device                         |      96.16 |     146.77 |        94.88 |       154.40
+2 MiB    | extents                        |      94.70 |     140.48 |        93.01 |       145.14
+2 MiB    | device                         |      94.66 |     134.73 |        93.59 |       136.47
+256 MiB  | extents                        |      94.54 |     144.61 |        94.11 |       153.11
+256 MiB  | device                         |      94.87 |     149.26 |        93.96 |       141.73
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       2.83 |       4.83 |         3.62 |        11.85
+4 KiB    | device                         |       7.05 |      18.18 |         3.73 |        10.12
+2 MiB    | extents                        |       2.87 |       5.90 |         5.32 |        10.99
+2 MiB    | device                         |       6.91 |      18.87 |         5.41 |        14.55
+256 MiB  | extents                        |       2.81 |       6.58 |         4.43 |        10.71
+256 MiB  | device                         |       7.01 |      19.70 |         4.53 |        14.55
+```
+
+Run 2 of 5, platform tables (1-minute load average 55.72 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      73.25 |     136.52 |        72.19 |       151.33
+4 KiB    | device                         |      73.69 |     137.13 |        72.47 |       147.93
+2 MiB    | extents                        |      84.20 |     141.39 |        84.12 |       136.74
+2 MiB    | device                         |      84.70 |     147.99 |        84.77 |       147.42
+256 MiB  | extents                        |      15.47 |      46.45 |        19.93 |        48.30
+256 MiB  | device                         |      15.36 |      41.46 |        19.87 |        53.87
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.53 |     128.69 |         7.20 |       132.55
+4 KiB    | device                         |      10.56 |     141.71 |         7.32 |       133.49
+2 MiB    | extents                        |       3.27 |     131.75 |         6.36 |       142.10
+2 MiB    | device                         |       9.43 |     149.32 |         6.49 |       136.43
+256 MiB  | extents                        |       3.54 |     134.06 |         7.03 |       176.55
+256 MiB  | device                         |      10.22 |     158.73 |         7.15 |       147.67
+```
+
+Run 3 of 5, platform tables (1-minute load average 52.78 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      14.85 |      48.08 |        16.30 |        53.56
+4 KiB    | device                         |      14.84 |      62.71 |        16.25 |        46.52
+2 MiB    | extents                        |      15.48 |      58.69 |        16.59 |        50.29
+2 MiB    | device                         |      15.57 |      51.23 |        16.60 |        49.86
+256 MiB  | extents                        |      15.51 |      51.29 |        16.77 |        72.16
+256 MiB  | device                         |      15.66 |      60.25 |        16.72 |        53.21
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |     116.49 |    3835.72 |       120.41 |      4695.06
+4 KiB    | device                         |     126.33 |    3579.76 |       120.21 |      4602.77
+2 MiB    | extents                        |     114.86 |    5150.31 |       118.48 |      3591.67
+2 MiB    | device                         |     123.11 |    3994.36 |       117.35 |      3062.38
+256 MiB  | extents                        |     113.26 |     167.19 |        79.63 |       416.74
+256 MiB  | device                         |     119.04 |     577.65 |        78.78 |      3230.16
+```
+
+Run 5 of 5, platform tables (1-minute load average 53.68 at the start):
+
+```text
+=== PtracePlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |      14.94 |      40.12 |        16.21 |        44.34
+4 KiB    | device                         |      15.12 |      50.08 |        16.22 |        46.73
+2 MiB    | extents                        |      15.17 |      68.98 |        16.82 |        72.91
+2 MiB    | device                         |      15.13 |      45.59 |        16.83 |        48.48
+256 MiB  | extents                        |      16.56 |     137.89 |        19.19 |       141.69
+256 MiB  | device                         |      16.53 |     138.72 |        19.17 |       143.37
+=== SeccompTrapPlatform map + unmap, untouched shared memfd (warmup=200, n=2000) ===
+size     | source                         | map p50 us | map p99 us | unmap p50 us | unmap p99 us
+4 KiB    | extents                        |       3.39 |      10.68 |         6.30 |        19.78
+4 KiB    | device                         |       9.23 |      30.64 |         6.49 |        24.80
+2 MiB    | extents                        |       3.48 |       7.31 |         6.04 |        22.36
+2 MiB    | device                         |       9.66 |      29.19 |         6.26 |        21.90
+256 MiB  | extents                        |       3.39 |      19.13 |         5.98 |        22.18
+256 MiB  | device                         |       9.48 |      38.32 |         6.10 |        22.66
+```
+
+Decisions:
+
+1. **Measured: on systrap, passing the device descriptor with each map costs 4 to 10 µs more than a map whose descriptor is cached in the stub,** roughly three times a 3.4 to 3.7 µs cached map (fast-regime medians). The sign never changes across 15 pairs; the size of the gap moves with load more than with mapping size.
+2. **Chosen, as an interim choice: a device descriptor stays out of the systrap stub's descriptor cache and goes with each map.** The cache's entries are closed only at the next eviction or after an `unmap`, so a cached device descriptor would stay open in the stub after the warden closed its own and the driver's `release` would wait for it; keeping it out also means no `device_id` can alias a `RegionId` in the cache. It rests, as decision 3 above does, on device mappings being made at GPU-context or unified-memory-range setup, not per fault; that is asserted, not measured.
+3. **Not decided here:** a real driver's `mmap` handler (none on this host); bare-metal numbers; pinned runs.
+4. **Reopen if** a real CUDA workload makes device `map` calls often enough for 4 to 10 µs each to show.
 
 ---
 
@@ -4569,6 +4723,72 @@ Pair 2 BEFORE (load 7.65->12.70): 0/0 wall=1529.4 (1362.4-4551.1) cpu=2500.0 | 6
 Pair 2 AFTER  (load 12.70->10.77):0/0 wall=988.2  (969.7-1008.5)  cpu=1800.0 | 64/4 wall=1095.0 (1089.7-1130.2) cpu=2066.7 | 1024/16 wall=1330.6 (1267.4-2129.8) cpu=2500.0
 Pair 3 BEFORE (load 10.77->13.94):0/0 wall=1295.0 (1263.6-1465.4) cpu=2100.0 | 64/4 wall=1541.6 (1399.0-1553.0) cpu=2700.0 | 1024/16 wall=1982.6 (1656.2-3486.2) cpu=3633.3
 Pair 3 AFTER  (load 13.94->16.44):0/0 wall=2472.0 (1212.1-4829.0) cpu=3100.0 | 64/4 wall=1563.9 (1364.3-4714.1) cpu=2900.0 | 1024/16 wall=1419.6 (1228.8-1571.4) cpu=2633.3
+```
+
+</details>
+
+---
+
+# LinuxHost vDSO Clock Reads (`trap_cost`, issue #479)
+
+`LinuxHost::monotonic_nanos`, `LinuxHost::boottime_nanos`, and `LinuxHost::realtime_nanos` (as well as `systrap::{arm64,x86_64}::monotonic_nanos`) previously issued raw `SYS_clock_gettime` syscalls. `sys::clock_gettime` now calls the host C library `clock_gettime(2)` symbol via `extern "C"` (zero new dependencies; glibc and musl dispatch directly into the host kernel vDSO on both arm64 and x86-64), falling back to `sys::clock_gettime_raw` only on error so callers still receive the exact kernel errno.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release`).
+- **Commit:** `35674e39` (branch `arm64-linuxhost-vdso-clock`).
+- **Not run:** x86-64 Linux execution (compiled cleanly via `cargo clippy -p rvisor-kernel-platform --target x86_64-unknown-linux-musl --all-targets -- -D warnings`; x86-64 CI and `platform-x86` review will verify runtime).
+
+## Reproducible Command
+
+```sh
+for i in 1 2 3; do echo "=== RUN $i ==="; cargo bench -p rvisor-kernel-platform --bench trap_cost; done
+```
+
+## Three-run summary at `35674e39` (mean ns/call: median (min–max), warmup=10,000, n=500,000)
+
+| Clock / operation | `LinuxHost` (vDSO) | raw `SYS_clock_gettime` | Speedup (medians) |
+|---|---:|---:|---:|
+| `CLOCK_MONOTONIC` | 16.2 (16.2–16.8) | 151.3 (149.9–160.6) | 9.3x |
+| `CLOCK_BOOTTIME` | 16.0 (15.9–17.0) | 154.0 (152.5–163.8) | 9.6x |
+| `CLOCK_REALTIME` | 16.1 (15.9–17.4) | 149.0 (147.7–158.0) | 9.3x |
+| `std::time::Instant::now()` (ref) | 14.2 (14.0–15.0) | — | — |
+
+## Decision
+
+Keep the `extern "C"` `clock_gettime` wrapper over `Instant`-plus-epoch: it achieves within ~2 ns of `std::time::Instant::now()`, speeds up all three clocks (`CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`, `CLOCK_REALTIME`) by >9x with non-overlapping spreads, adds zero external dependencies, and preserves the exact kernel clock epochs (verified by `linux_host_vdso_clocks_match_raw_syscall_epoch_and_fallback`).
+
+<details><summary>Raw output, 3 runs (<code>35674e39</code>)</summary>
+
+```text
+=== RUN 1 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   151.3 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   154.0 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.1 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   149.0 ns/call
+std::time::Instant::now() (ref)      | mean=    14.2 ns/call
+=== RUN 2 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.8 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   160.6 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    17.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   163.8 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    17.4 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   158.0 ns/call
+std::time::Instant::now() (ref)      | mean=    15.0 ns/call
+=== RUN 3 ===
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   149.9 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    15.9 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   152.5 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    15.9 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   147.7 ns/call
+std::time::Instant::now() (ref)      | mean=    14.0 ns/call
 ```
 
 </details>
