@@ -157,6 +157,7 @@ pub struct SocketOptions {
     pub tcp_user_timeout: u32,
     // IP / IPv6 options
     pub ip_ttl: i32,
+    pub ip_recverr: bool,
     pub ip_multicast_ttl: u8,
     pub ip_multicast_loop: bool,
     pub ip_multicast_if: [u8; 4],
@@ -164,6 +165,7 @@ pub struct SocketOptions {
     pub ip_recvorigdstaddr: bool,
     pub ipv6_v6only: bool,
     pub ipv6_unicast_hops: i32,
+    pub ipv6_recverr: bool,
     pub ipv6_recvpktinfo: bool,
     pub ipv6_recvorigdstaddr: bool,
 }
@@ -195,6 +197,7 @@ impl Default for SocketOptions {
             tcp_maxseg: DEFAULT_TCP_MAXSEG,
             tcp_user_timeout: 0,
             ip_ttl: DEFAULT_IP_TTL,
+            ip_recverr: false,
             ip_multicast_ttl: 1,
             ip_multicast_loop: true,
             ip_multicast_if: [0; 4],
@@ -202,6 +205,7 @@ impl Default for SocketOptions {
             ip_recvorigdstaddr: false,
             ipv6_v6only: false,
             ipv6_unicast_hops: DEFAULT_IPV6_UNICAST_HOPS,
+            ipv6_recverr: false,
             ipv6_recvpktinfo: false,
             ipv6_recvorigdstaddr: false,
         }

@@ -17,7 +17,7 @@ use rvisor_worker_switch::{
     AliasDirectory, DedicatedIngressIp, DnsError, EgressBlock, EgressPolicy, HostSocketUplink,
     HostUplinkConfig, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationLookup,
     MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, Switch,
-    SwitchConfig, UdpTunnelTransport, UpstreamResolver, derive_subkey,
+    SwitchConfig, SystemUpstreamResolver, UdpTunnelTransport, UpstreamResolver, derive_subkey,
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -118,13 +118,22 @@ impl WorkerNet {
         }
         let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
             .map_err(|e| io::Error::other(format!("switch tunnel bind: {e}")))?;
+        let upstream_dns: Arc<dyn UpstreamResolver> = match cfg.egress_uplink {
+            EgressUplinkMode::None => Arc::new(NoUpstream),
+            EgressUplinkMode::Host => {
+                match SystemUpstreamResolver::from_resolv_conf(Duration::from_secs(2)) {
+                    Ok(resolver) => Arc::new(resolver),
+                    Err(_) => Arc::new(NoUpstream),
+                }
+            }
+        };
         let clock = Arc::new(WorkerClock(Instant::now()));
         let switch = Switch::new(
             config,
             Arc::new(transport),
             Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
             Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
-            Arc::new(NoUpstream) as Arc<dyn UpstreamResolver>,
+            upstream_dns,
             Arc::clone(&clock) as Arc<dyn MonotonicClock>,
             None,
         )

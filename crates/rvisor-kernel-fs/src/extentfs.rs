@@ -2141,6 +2141,18 @@ impl ExtentFsBacking {
 }
 
 impl FsBacking for ExtentFsBacking {
+    fn usage(&self) -> crate::fs::FsUsage {
+        // ExtentFs has a writable copy-on-write overlay without a hard disk quota;
+        // report 256 MiB / 65,536 inodes free (matching unlimited TmpFs) so tools
+        // like `apt-get` that check `statfs` free space before downloading succeed.
+        crate::fs::FsUsage {
+            total_bytes: 256 * 1024 * 1024,
+            free_bytes: 256 * 1024 * 1024,
+            total_inodes: 65_536,
+            free_inodes: 65_536,
+        }
+    }
+
     fn supports_lookup_miss(&self) -> bool {
         true
     }
