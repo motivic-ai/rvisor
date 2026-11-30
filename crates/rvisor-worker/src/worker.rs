@@ -565,9 +565,13 @@ impl WorkerShared {
         true
     }
 
+    /// Journal the failure and its `Failed` exit in one write, then send the failed ready
+    /// event, then wake the outbox: the scheduler logs why before it logs the exit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_startup_failure(
         &self,
+        reply_writer: &FrameWriter,
+        correlation_id: u64,
         job_id: JobId,
         request_id: RequestId,
         attempt: Attempt,
@@ -576,6 +580,16 @@ impl WorkerShared {
         code: i32,
         message: String,
     ) {
+        let failed_event = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id,
+            job_id,
+            attempt,
+            epoch,
+            outcome: ReadyOutcome::Failed {
+                code,
+                message: message.clone(),
+            },
+        });
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
@@ -601,12 +615,26 @@ impl WorkerShared {
                 state.request_index.remove(&(request_id, attempt));
             }
             state.prune_expired_entries(now_ms);
+            state.record_exited_sandbox(job_id, epoch);
+            let exit = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Failed,
+                worker_id: state.worker_id,
+                epoch,
+                attempt,
+                exit_code: code,
+                exited_at_unix_ms: now_ms,
+            };
+            state.exit_outbox.insert((job_id, attempt, epoch), exit);
             if let Err(err) = self.persist_locked(&state) {
                 eprintln!(
                     "rvisor-worker: failed to persist worker journal on startup failure: {err}"
                 );
             }
         }
+        let _ = reply_writer.send(&failed_event, correlation_id);
+        self.outbox_cv.notify_all();
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
             .hooks
@@ -1224,7 +1252,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         cp_stream,
         Arc::clone(&cp_writer),
         Arc::clone(&shared),
-        false,
+        Peer::ControlPlane,
     );
 
     // Clean shutdown without killing live active wardens (active wardens survive
@@ -1285,10 +1313,11 @@ fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protoc
             break;
         }
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, addr)) => {
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
+                let peer = inbound_peer(addr);
                 reap_finished_peers(&mut peers);
                 if peers.len() >= MAX_INBOUND_PEERS {
                     // Enforce bounded concurrency by dropping excess connections cleanly.
@@ -1314,7 +1343,7 @@ fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protoc
                 if let Ok(handle) = thread::Builder::new()
                     .name(format!("worker-peer-{next_peer_id}"))
                     .spawn(move || {
-                        let _ = run_connection_loop(stream, peer_writer, conn_shared, true);
+                        let _ = run_connection_loop(stream, peer_writer, conn_shared, peer);
                     })
                 {
                     peers.push((writer, handle));
@@ -1372,12 +1401,30 @@ fn reap_finished_peers(peers: &mut Vec<(Arc<FrameWriter>, JoinHandle<()>)>) {
     }
 }
 
+/// Who sent a frame: the control-plane session the worker opened, or an unauthenticated
+/// inbound `--listen` peer, on this host or not.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Peer {
+    ControlPlane,
+    Loopback,
+    Remote,
+}
+
+fn inbound_peer(addr: SocketAddr) -> Peer {
+    if addr.ip().to_canonical().is_loopback() {
+        Peer::Loopback
+    } else {
+        Peer::Remote
+    }
+}
+
 fn run_connection_loop(
     mut stream: TcpStream,
     writer: Arc<FrameWriter>,
     shared: Arc<WorkerShared>,
-    is_inbound_peer: bool,
+    peer: Peer,
 ) -> io::Result<()> {
+    let is_inbound_peer = peer != Peer::ControlPlane;
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
             return Ok(());
@@ -1405,10 +1452,15 @@ fn run_connection_loop(
         };
 
         let (hdr, msg) = frame;
-        // An inbound `--listen` peer is unauthenticated: it may only deliver a direct
-        // `TerminateRequest` (the API's path). Everything else arrives on the outbound
+        // An inbound `--listen` peer is unauthenticated: it may only deliver the API's direct
+        // `TerminateRequest` and `SnapshotRequest`. Everything else arrives on the outbound
         // control-plane session the worker opened itself.
-        if is_inbound_peer && !matches!(msg, WorkerMessage::TerminateRequest(_)) {
+        if is_inbound_peer
+            && !matches!(
+                msg,
+                WorkerMessage::TerminateRequest(_) | WorkerMessage::SnapshotRequest(_)
+            )
+        {
             continue;
         }
         match msg {
@@ -1458,7 +1510,7 @@ fn run_connection_loop(
             WorkerMessage::SnapshotRequest(req) => {
                 if writer.protocol_version() >= 2
                     && let Err(err) =
-                        handle_snapshot_request(&shared, &writer, hdr.correlation_id, req)
+                        handle_snapshot_request(&shared, &writer, hdr.correlation_id, req, peer)
                 {
                     eprintln!(
                         "rvisor-worker: journal persistence error during SnapshotRequest: {err}"
@@ -2275,11 +2327,15 @@ fn try_acquire_snapshot_slot_below(
     None
 }
 
+/// A snapshot from an inbound peer is taken only when the peer is on this host (issue 419:
+/// the `--listen` port is not authenticated); any other peer is answered like an unknown job.
+/// An inbound peer never raises the leader term, and a wrong lease term reads as an unknown job.
 fn handle_snapshot_request(
     shared: &Arc<WorkerShared>,
     writer: &Arc<FrameWriter>,
     correlation_id: u64,
     req: SnapshotRequest,
+    peer: Peer,
 ) -> io::Result<()> {
     enum Lookup {
         Immediate(SnapshotStatus, String),
@@ -2290,10 +2346,15 @@ fn handle_snapshot_request(
         },
     }
 
-    let lookup = {
+    let not_found = || Lookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into());
+    let lookup = if peer == Peer::Remote {
+        not_found()
+    } else {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if state.shutdown
+        if peer == Peer::Loopback && req.lease_term != state.lease_term {
+            not_found()
+        } else if state.shutdown
             || state.self_fenced
             || req.lease_term != state.lease_term
             || state.lease_expired(now)
@@ -2308,7 +2369,7 @@ fn handle_snapshot_request(
                 },
             )
         } else {
-            if req.leader_term > state.highest_leader_term {
+            if peer == Peer::ControlPlane && req.leader_term > state.highest_leader_term {
                 let prev = state.highest_leader_term;
                 state.highest_leader_term = req.leader_term;
                 if let Err(err) = shared.persist_locked(&state) {
@@ -2345,7 +2406,7 @@ fn handle_snapshot_request(
                     Lookup::Immediate(SnapshotStatus::StaleTerm, "stale placement epoch".into())
                 }
             } else {
-                Lookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into())
+                not_found()
             }
         }
     };
@@ -3358,6 +3419,82 @@ mod tests {
     }
 
     #[test]
+    fn inbound_snapshot_from_another_host_reads_like_an_unknown_job() {
+        for (addr, peer) in [
+            ("127.0.0.1:1", Peer::Loopback),
+            ("[::1]:1", Peer::Loopback),
+            ("[::ffff:127.0.0.1]:1", Peer::Loopback),
+            ("10.1.2.3:1", Peer::Remote),
+            ("[::ffff:10.1.2.3]:1", Peer::Remote),
+            ("[fd00::1]:1", Peer::Remote),
+        ] {
+            assert_eq!(inbound_peer(addr.parse().unwrap()), peer, "{addr}");
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-snap-peer");
+        let job_id = JobId::new(1, 42);
+        let unknown = JobId::new(1, 43);
+        let epoch = PlacementEpoch(3);
+        let mut state = test_worker_state(30_000, 5_000);
+        state.sandboxes.insert(
+            job_id,
+            ActiveSandboxEntry {
+                record: ActiveSandboxRecord {
+                    job_id,
+                    request_id: [0xAB; 16],
+                    attempt: Attempt(1),
+                    epoch,
+                    worker_id: 1,
+                    limits: JobLimits {
+                        cpu_millis: 100,
+                        memory_mib: 64,
+                    },
+                    deadline_unix_ms: 4_000_000_000_000,
+                    control_socket_path: tmp.0.join("s.sock"),
+                    exit_journal_path: tmp.0.join("s.exit"),
+                    runtime: JobRuntime::Rvisor,
+                },
+                control: Arc::new(SandboxControl::new()),
+            },
+        );
+        let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let writer = Arc::new(FrameWriter::with_protocol_version(client, 2));
+        let mut ask = |peer, job_id, lease_term, leader_term| {
+            let req = SnapshotRequest {
+                leader_term: LeaderTerm(leader_term),
+                lease_term: LeaseTerm(lease_term),
+                job_id,
+                epoch,
+                mode: SnapshotMode::Stop,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            };
+            handle_snapshot_request(&shared, &writer, 7, req, peer).unwrap();
+            match read_worker_frame(&mut server).unwrap() {
+                Some((_, WorkerMessage::SnapshotResponse(r))) => (r.status, r.message),
+                other => panic!("expected a SnapshotResponse, got {other:?}"),
+            }
+        };
+
+        let unknown_job = ask(Peer::ControlPlane, unknown, 1, 1);
+        assert_eq!(unknown_job.0, SnapshotStatus::NotFound);
+        assert_eq!(ask(Peer::Remote, job_id, 1, 1), unknown_job);
+        assert_eq!(ask(Peer::Remote, unknown, 1, 1), unknown_job);
+        assert_eq!(ask(Peer::Loopback, job_id, 2, 1), unknown_job);
+        assert_eq!(ask(Peer::Loopback, unknown, 1, u64::MAX), unknown_job);
+        assert_eq!(
+            shared.state.lock().unwrap().highest_leader_term,
+            LeaderTerm(1),
+            "an inbound peer must not raise the leader term"
+        );
+    }
+
+    #[test]
     fn execute_snapshot_fenced_rejects_commit_if_worker_fences_mid_flight() {
         struct CountingHook(AtomicUsize);
         impl SnapshotCommittedHook for CountingHook {
@@ -3889,5 +4026,132 @@ mod tests {
             resolved,
             Some(ItemAdmission::Refuse(RefusalReason::Draining))
         ));
+    }
+
+    fn starting_entry(job_id: JobId, epoch: PlacementEpoch) -> ActiveSandboxEntry {
+        ActiveSandboxEntry {
+            record: ActiveSandboxRecord {
+                job_id,
+                request_id: [0x5A; 16],
+                attempt: Attempt(1),
+                epoch,
+                worker_id: 1,
+                limits: JobLimits {
+                    cpu_millis: 100,
+                    memory_mib: 64,
+                },
+                deadline_unix_ms: now_unix_ms() + 60_000,
+                control_socket_path: PathBuf::from("/nonexistent/sock"),
+                exit_journal_path: PathBuf::from("/nonexistent/exit"),
+                runtime: JobRuntime::Rvisor,
+            },
+            control: Arc::new(SandboxControl::new()),
+        }
+    }
+
+    /// The job leaves the active table, its `Failed` exit enters the outbox and the exited
+    /// table in the same journal write, and a terminate then answers `AlreadyExited`.
+    fn assert_failure_recorded(tmp: &TestTempDir, shared: &WorkerShared, job_id: JobId) {
+        let epoch = PlacementEpoch(1);
+        {
+            let state = shared.state.lock().unwrap();
+            assert!(!state.sandboxes.contains_key(&job_id));
+            assert_eq!(state.exited_sandboxes.get(&job_id), Some(&epoch));
+            let exit = state.exit_outbox[&(job_id, Attempt(1), epoch)];
+            assert_eq!((exit.reason, exit.worker_id), (ExitReason::Failed, 1));
+        }
+        let journaled = JournalStore::open(tmp.0.join("journal"))
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(
+            journaled
+                .exit_outbox
+                .iter()
+                .any(|r| r.job_id == job_id && r.reason == ExitReason::Failed),
+            "the exit must be durable with the failure"
+        );
+        assert!(journaled.active_jobs.iter().all(|r| r.job_id != job_id));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        let req = TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id,
+            epoch,
+            grace_ms: 0,
+        };
+        handle_terminate_request(shared, &writer, 9, req, false).unwrap();
+        match crate::wire::read_worker_frame(&mut peer).unwrap() {
+            Some((_, WorkerMessage::TerminateResponse(resp))) => {
+                assert_eq!(resp.status, TerminateStatus::AlreadyExited);
+            }
+            other => panic!("expected TerminateResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_failure_records_its_exit_in_one_journal_write() {
+        let tmp = TestTempDir::new("rvisor-unit-startup-exit");
+        let job_id = JobId::new(1, 77);
+        let mut state = test_worker_state(30_000, 5_000);
+        state
+            .sandboxes
+            .insert(job_id, starting_entry(job_id, PlacementEpoch(1)));
+        let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (_peer, _) = listener.accept().unwrap();
+        shared.record_startup_failure(
+            &writer,
+            5,
+            job_id,
+            [0x5A; 16],
+            Attempt(1),
+            PlacementEpoch(1),
+            now_unix_ms() + 60_000,
+            -10,
+            "blob error".into(),
+        );
+        assert_failure_recorded(&tmp, &shared, job_id);
+    }
+
+    #[test]
+    fn supervisor_spawn_failure_rollback_records_its_exit() {
+        let tmp = TestTempDir::new("rvisor-unit-rollback-exit");
+        let job_id = JobId::new(1, 78);
+        let mut state = test_worker_state(30_000, 5_000);
+        let entry = starting_entry(job_id, PlacementEpoch(1));
+        let control = Arc::clone(&entry.control);
+        state.sandboxes.insert(job_id, entry);
+        let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (mut peer, _) = listener.accept().unwrap();
+        crate::supervisor::rollback_fresh_supervisor_spawn_failure(
+            &shared,
+            &control,
+            &writer,
+            5,
+            job_id,
+            [0x5A; 16],
+            Attempt(1),
+            PlacementEpoch(1),
+            now_unix_ms() + 60_000,
+            "thread spawn failed".into(),
+        );
+        assert!(matches!(
+            crate::wire::read_worker_frame(&mut peer).unwrap(),
+            Some((
+                _,
+                WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { .. },
+                    ..
+                })
+            ))
+        ));
+        assert_failure_recorded(&tmp, &shared, job_id);
     }
 }

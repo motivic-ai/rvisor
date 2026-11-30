@@ -18,8 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementKind,
-    PlacementRecord, ShardId, WireError, WorkerId,
+    Attempt, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
+    PlacementKind, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
 use crate::error::LogError;
@@ -468,6 +468,21 @@ impl SharedShardLog {
         roots
     }
 
+    /// Record `manifest` as a snapshot of `job_id`, owned by the job's tenant (idempotent).
+    pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), LogError> {
+        let mut guard = self.lock_state();
+        let term = guard.log.leader_term();
+        guard
+            .log
+            .record_manifest_owner(term, job_id, manifest)
+            .map(|_| ())
+    }
+
+    /// Whether `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
+    pub fn manifest_owned(&self, tenant_id: TenantId, manifest: &Digest) -> bool {
+        self.lock_state().log.manifest_owned(tenant_id, manifest)
+    }
+
     /// Dispatch one incoming [`ControlMessage`] request and construct its reply.
     pub fn handle_control_message(&self, msg: ControlMessage) -> Result<ControlMessage, RpcError> {
         let reply = match msg {
@@ -598,6 +613,20 @@ impl SharedShardLog {
             ControlMessage::LiveJobRoots => ControlMessage::LiveJobRootsReply {
                 roots: self.live_job_roots(),
             },
+            ControlMessage::RecordManifestOwner { job_id, manifest } => {
+                ControlMessage::RecordManifestOwnerReply {
+                    error: self
+                        .record_manifest_owner(job_id, manifest)
+                        .err()
+                        .map(|e| e.to_string()),
+                }
+            }
+            ControlMessage::ManifestOwned {
+                tenant_id,
+                manifest,
+            } => ControlMessage::ManifestOwnedReply {
+                owned: self.manifest_owned(tenant_id, &manifest),
+            },
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -608,7 +637,9 @@ impl SharedShardLog {
             | ControlMessage::QueryJobReply { .. }
             | ControlMessage::ListJobsReply { .. }
             | ControlMessage::ListWorkersReply { .. }
-            | ControlMessage::LiveJobRootsReply { .. } => {
+            | ControlMessage::LiveJobRootsReply { .. }
+            | ControlMessage::RecordManifestOwnerReply { .. }
+            | ControlMessage::ManifestOwnedReply { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",
                 )));
@@ -1250,6 +1281,37 @@ impl LogClient {
             ControlMessage::LiveJobRootsReply { roots } => Ok(roots),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "live_job_roots_reply",
+            ))),
+        }
+    }
+
+    /// Record `manifest` as a snapshot of `job_id`, owned by the job's tenant.
+    pub fn record_manifest_owner(
+        &mut self,
+        job_id: JobId,
+        manifest: Digest,
+    ) -> Result<Result<(), String>, RpcError> {
+        match self.round_trip(&ControlMessage::RecordManifestOwner { job_id, manifest })? {
+            ControlMessage::RecordManifestOwnerReply { error } => Ok(error.map_or(Ok(()), Err)),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "record_manifest_owner_reply",
+            ))),
+        }
+    }
+
+    /// Whether `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
+    pub fn manifest_owned(
+        &mut self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, RpcError> {
+        match self.round_trip(&ControlMessage::ManifestOwned {
+            tenant_id,
+            manifest,
+        })? {
+            ControlMessage::ManifestOwnedReply { owned } => Ok(owned),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "manifest_owned_reply",
             ))),
         }
     }

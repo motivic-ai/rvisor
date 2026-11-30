@@ -183,6 +183,8 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
         uuid: crate::nvidia::GpuUuid([0; 16]),
         total_vram_bytes: 0,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     };
     let mut seen: Vec<&str> = Vec::new();
     for field in spec.split(',') {

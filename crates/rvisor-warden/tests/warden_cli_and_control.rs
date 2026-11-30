@@ -929,6 +929,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
         gpus: None,
     };
@@ -1038,6 +1039,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
         gpus: None,
     };
@@ -1138,6 +1140,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
             gpus: None,
         };
@@ -1224,6 +1227,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
             gpus: None,
         };
@@ -1287,6 +1291,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
             gpus: None,
         };
@@ -1473,6 +1478,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
         gpus: None,
     };

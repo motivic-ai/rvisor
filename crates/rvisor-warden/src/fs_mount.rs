@@ -67,6 +67,10 @@ pub struct SandboxFsConfig {
     pub guest: GuestFsConfig,
     /// GPU device files in `/dev`, through the sandbox's broker; `None` adds nothing.
     pub gpus: Option<SandboxGpus>,
+    /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
+    pub arm64_hwcap: u64,
+    /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
+    pub arm64_hwcap2: u64,
 }
 
 impl Default for SandboxFsConfig {
@@ -76,6 +80,8 @@ impl Default for SandboxFsConfig {
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
             gpus: None,
+            arm64_hwcap: 0,
+            arm64_hwcap2: 0,
         }
     }
 }
@@ -193,7 +199,12 @@ impl SandboxFs {
         if let RootSource::HostDir(dir) = &config.root {
             sandbox.populate_from_host_dir(thread, dir)?;
         }
-        sandbox.mount_standard(thread, config.gpus.as_ref())?;
+        sandbox.mount_standard(
+            thread,
+            config.gpus.as_ref(),
+            config.arm64_hwcap,
+            config.arm64_hwcap2,
+        )?;
         sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)
@@ -203,6 +214,8 @@ impl SandboxFs {
         &mut self,
         thread: &RegisteredThread,
         gpus: Option<&SandboxGpus>,
+        arm64_hwcap: u64,
+        arm64_hwcap2: u64,
     ) -> Result<(), WardenError> {
         let vfs = &self.vfs;
         let ctx = self.fs_ctx;
@@ -249,6 +262,8 @@ impl SandboxFs {
                 ctx,
                 b"/proc",
                 ProcFsConfig {
+                    arm64_hwcap,
+                    arm64_hwcap2,
                     process_provider: Some(Arc::clone(&self.processes) as _),
                     ..ProcFsConfig::default()
                 },

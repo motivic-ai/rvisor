@@ -61,6 +61,7 @@ ENV_API_URL_KEYS = (
     "RVISOR_PLATFORM_GATEWAY_URL",
 )
 ENV_API_KEY = "RVISOR_API_KEY"
+ENV_API_KEY_FILE = "RVISOR_API_KEY_FILE"
 DEFAULT_TERMINATE_GRACE_MS = 5000
 
 
@@ -83,13 +84,25 @@ def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None
 
 
 def resolve_api_key(api_key: str | None = None, env: Mapping[str, str] | None = None) -> str | None:
-    """Resolve an optional Bearer API key."""
+    """Resolve an optional Bearer API key: argument, `RVISOR_API_KEY`, then `RVISOR_API_KEY_FILE`."""
     if api_key is not None:
         trimmed = api_key.strip()
         return trimmed or None
     source = os.environ if env is None else env
     val = source.get(ENV_API_KEY, "").strip()
-    return val or None
+    if val:
+        return val
+    path = source.get(ENV_API_KEY_FILE, "").strip()
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            key = fh.read().strip()
+    except OSError as exc:
+        raise ConfigurationError(f"cannot read API key file {path!r}: {exc}") from exc
+    if not key or any(ch.isspace() for ch in key):
+        raise ConfigurationError(f"API key file {path!r} must hold one key without whitespace")
+    return key
 
 
 def generate_request_id() -> str:
@@ -341,6 +354,7 @@ class Client:
         image_digest: str | None = None,
         image: str | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
+        within_ms: int | None = None,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
@@ -356,6 +370,20 @@ class Client:
 
         if mode_enum == CreateMode.RESUME and not job_id:
             raise ValueError("job_id is required when mode='resume'")
+        if within_ms is not None:
+            if (
+                not isinstance(within_ms, int)
+                or isinstance(within_ms, bool)
+                or within_ms <= 0
+                or within_ms > 0xFFFF_FFFF_FFFF_FFFF
+            ):
+                raise ValueError(
+                    f"within_ms must be a positive u64 integer (1..2^64-1), got {within_ms!r}"
+                )
+            if tier_enum != JobTier.BATCH:
+                raise ValueError(
+                    f"within_ms is only valid when tier is 'batch' (got tier={tier_enum.value!r})"
+                )
 
         # RVRP CreateSandbox has no resume mode, manifest digest, shape class, deadline, or batch tier.
         if (
@@ -365,6 +393,7 @@ class Client:
             and manifest_digest is None
             and shape_class is None
             and deadline_unix_ms is None
+            and within_ms is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
         ):
             return self._rpc.create_sandbox(
@@ -402,6 +431,8 @@ class Client:
             payload["shape_class"] = int(shape_class)
         if deadline_unix_ms is not None:
             payload["deadline_unix_ms"] = int(deadline_unix_ms)
+        if within_ms is not None:
+            payload["within_ms"] = int(within_ms)
         if wait_ready is not None:
             payload["wait_ready"] = bool(wait_ready)
 
@@ -487,11 +518,13 @@ class Client:
         *,
         offset: int = 0,
         kill_on_close: bool = False,
+        heartbeat_timeout: float | None = None,
     ) -> ConsoleSession:
         """`GET /v1/sandboxes/<id>/attach`, upgraded to `rvisor-console/1`, on its own connection.
 
         `kill_on_close` asks the server to terminate the sandbox when the stream ends without
-        an exit. A sandbox without a console or not yet placed answers `409`.
+        an exit. A sandbox without a console or not yet placed answers `409`; a busy or
+        restarting worker `503` (retryable). `heartbeat_timeout`: see `ConsoleSession`.
         """
         jid = validate_job_id(job_id)
         off = self._validate_u64(offset, "offset")
@@ -508,7 +541,7 @@ class Client:
                 raise TransportError(f"HTTP {result.status} instead of switching protocols")
             self._raise_api_error(result)
         sock, rest = result  # type: ignore[misc]
-        return ConsoleSession(sock, rest)
+        return ConsoleSession(sock, rest, heartbeat_timeout=heartbeat_timeout)
 
     def sandbox_output(self, job_id: str, *, offset: int = 0) -> SandboxOutput:
         """`GET /v1/sandboxes/<id>/output`: what the sandbox wrote from `offset`, while it
