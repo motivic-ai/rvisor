@@ -82,9 +82,10 @@ pub const MAX_CONNS: usize = 64;
 /// Receive buffer per connection.
 pub const RX_BUF: usize = 64 << 10;
 
-const NODE_NAME: &[u8] = b"data";
-/// Major 240 is the first of Linux's local/experimental character majors.
-const NODE_RDEV: u64 = makedev(240, 0);
+/// Node name of the data file inside [`DATA_FILE_DIR`] (`/run/rvisor`).
+pub const DATA_FILE_NAME: &[u8] = b"data";
+/// Device number of the data file character node (major 240: Linux local/experimental char).
+pub const DATA_FILE_RDEV: u64 = makedev(240, 0);
 /// Never a connection id: ids start at 1, and `O_PATH` descriptions carry 0.
 const STOP: Token = Token(0);
 const INTEREST: Interest = Interest::READABLE.add(Interest::WRITABLE);
@@ -341,8 +342,7 @@ impl DataFile {
         dir: &[u8],
         socket: impl Into<PathBuf>,
     ) -> Result<Arc<Self>, Errno> {
-        let file = Self::new(vfs, socket.into()).map_err(|e| errno(&e))?;
-        let file = Arc::new(file);
+        let file = Self::new(vfs, socket).map_err(|e| errno(&e))?;
         vfs.register_file_ops(DATA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
 
         let mut prefix = Vec::with_capacity(dir.len());
@@ -355,18 +355,21 @@ impl DataFile {
             }
         }
         let at = vfs.lookup_path(thread, fs_ctx, dir, LookupFlags::MUST_BE_DIR)?;
-        let spec = CreateInodeSpec::char_dev(0o666, NODE_RDEV, DATA_FILE_KIND, 0);
+        let spec = CreateInodeSpec::char_dev(0o666, DATA_FILE_RDEV, DATA_FILE_KIND, 0);
         let created = vfs
             .mounts()
             .get_fs_for_thread(thread, at.mount)
             .ok_or(Errno::ENOENT)
-            .and_then(|fs| fs.create_entry(thread, at.dentry, NODE_NAME, &spec, false));
+            .and_then(|fs| fs.create_entry(thread, at.dentry, DATA_FILE_NAME, &spec, false));
         vfs.unpin_path(thread, at);
         created?;
         Ok(file)
     }
 
-    fn new(vfs: &Vfs, socket: PathBuf) -> io::Result<Self> {
+    /// Construct a [`DataFile`] backed by the host Unix socket at `socket`, without creating a
+    /// directory entry. Intended for callers (such as `rvisor-warden`) that attach the node into
+    /// an already-mounted [`rvisor_warden_guestfs::GuestFs`] tree.
+    pub fn new(vfs: &Vfs, socket: impl Into<PathBuf>) -> io::Result<Arc<Self>> {
         let poll = Poll::new()?;
         let registry = poll.registry().try_clone()?;
         let waker = Waker::new(&registry, STOP)?;
@@ -383,13 +386,13 @@ impl DataFile {
         let wake_thread = thread::Builder::new()
             .name("data-file-wake".into())
             .spawn(move || wake_loop(poll, &bg, &domain))?;
-        Ok(Self {
-            socket,
+        Ok(Arc::new(Self {
+            socket: socket.into(),
             shared,
             registry,
             waker,
             wake_thread: Some(wake_thread),
-        })
+        }))
     }
 
     /// Number of open file descriptions holding a host connection.

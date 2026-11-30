@@ -24,7 +24,8 @@ use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
-use rvisor_warden_guestfs::{GuestFs, GuestFsConfig};
+use rvisor_warden_data::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile};
+use rvisor_warden_guestfs::{CustomNodeSpec, GuestFs, GuestFsConfig};
 use rvisor_warden_snapshot::SnapshotError;
 
 use crate::error::WardenError;
@@ -68,6 +69,9 @@ pub struct SandboxFsConfig {
     pub arm64_hwcap: u64,
     /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
     pub arm64_hwcap2: u64,
+    /// Optional host Unix socket path for `/run/rvisor/data`. When `None`, `/run/rvisor/data`
+    /// is not created.
+    pub data_socket: Option<PathBuf>,
 }
 
 impl Default for SandboxFsConfig {
@@ -78,6 +82,7 @@ impl Default for SandboxFsConfig {
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
             arm64_hwcap: 0,
             arm64_hwcap2: 0,
+            data_socket: None,
         }
     }
 }
@@ -116,6 +121,7 @@ pub struct SandboxFs {
     tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
+    data_file: Option<Arc<DataFile>>,
     live: bool,
 }
 
@@ -189,6 +195,7 @@ impl SandboxFs {
             tmpfs: tmpfs_root.into_iter().collect(),
             processes,
             guestfs,
+            data_file: None,
             live: true,
         };
 
@@ -196,6 +203,28 @@ impl SandboxFs {
             sandbox.populate_from_host_dir(thread, dir)?;
         }
         sandbox.mount_standard(thread, config.arm64_hwcap, config.arm64_hwcap2)?;
+        if let Some(ref sock) = config.data_socket {
+            let file =
+                DataFile::new(&sandbox.vfs, sock.clone()).map_err(|source| WardenError::Io {
+                    context: "create /run/rvisor/data",
+                    source,
+                })?;
+            sandbox
+                .guestfs
+                .add_custom_node(
+                    &sandbox.vfs,
+                    thread,
+                    DATA_FILE_NAME,
+                    CustomNodeSpec {
+                        mode: 0o666,
+                        rdev: DATA_FILE_RDEV,
+                        kind: DATA_FILE_KIND,
+                    },
+                    Arc::clone(&file) as Arc<dyn FileOps>,
+                )
+                .map_err(fs_err("install /run/rvisor/data"))?;
+            sandbox.data_file = Some(file);
+        }
         sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)

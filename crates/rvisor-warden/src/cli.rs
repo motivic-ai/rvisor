@@ -32,6 +32,10 @@ pub struct ControlSocketArgs {
     pub pager_socket: Option<PathBuf>,
     /// `--platform`; [`PlatformBackend::Auto`] when absent (falls back to `RVISOR_PLATFORM`).
     pub platform: PlatformBackend,
+    /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
+    /// socket. Absent by default; untrusted multi-tenant jobs must pass a per-sandbox scoped
+    /// endpoint.
+    pub data_socket: Option<PathBuf>,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -42,6 +46,9 @@ pub struct DirectRunArgs {
     /// `--rootfs <dir>`: host directory copied into the sandbox's in-memory root.
     pub rootfs: Option<PathBuf>,
     pub platform: PlatformBackend,
+    /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
+    /// socket. Absent by default.
+    pub data_socket: Option<PathBuf>,
     /// Optional local blob directory for `--snapshot-roundtrip <dir>`: launches the guest,
     /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
     /// original, lazily restores from the snapshot, and prints timing metrics.
@@ -64,6 +71,9 @@ pub struct DirectImageArgs {
     pub image: BlobId,
     pub blobs: BlobSource,
     pub platform: PlatformBackend,
+    /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
+    /// socket. Absent by default.
+    pub data_socket: Option<PathBuf>,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
 }
@@ -99,6 +109,7 @@ where
     let mut run_elf: Option<PathBuf> = None;
     let mut rootfs: Option<PathBuf> = None;
     let mut platform: Option<PathBuf> = None;
+    let mut data_socket: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut image: Option<PathBuf> = None;
     let mut pager_socket: Option<PathBuf> = None;
@@ -148,6 +159,11 @@ where
                     set_once(&mut platform, "--platform", val)?;
                     continue;
                 }
+                "--data-socket" => {
+                    let val = take_path_value("--data-socket", iter.next())?;
+                    set_once(&mut data_socket, "--data-socket", val)?;
+                    continue;
+                }
                 "--snapshot-roundtrip" => {
                     let val = take_path_value("--snapshot-roundtrip", iter.next())?;
                     set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
@@ -184,6 +200,8 @@ where
             set_once(&mut rootfs, "--rootfs", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--platform=") {
             set_once(&mut platform, "--platform", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--data-socket=") {
+            set_once(&mut data_socket, "--data-socket", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--snapshot-roundtrip=") {
             set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--image=") {
@@ -241,6 +259,7 @@ where
             image,
             blobs,
             platform,
+            data_socket,
             guest_args,
         }));
     }
@@ -263,6 +282,7 @@ where
             elf_path,
             rootfs,
             platform,
+            data_socket,
             snapshot_roundtrip_dir,
             guest_args,
         }));
@@ -310,6 +330,7 @@ where
         exit_journal: exit_journal.expect("checked"),
         pager_socket,
         platform,
+        data_socket,
     }))
 }
 
@@ -374,9 +395,9 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\n  \
-     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\n  \
+     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--data-socket <unix-socket-path>] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n"
 }
@@ -415,6 +436,7 @@ mod tests {
                 exit_journal: PathBuf::from("/tmp/exit.journal"),
                 pager_socket: None,
                 platform: PlatformBackend::Auto,
+                data_socket: None,
             })
         );
     }
@@ -428,6 +450,7 @@ mod tests {
                 elf_path: PathBuf::from("/bin/guest"),
                 rootfs: None,
                 platform: PlatformBackend::Auto,
+                data_socket: None,
                 snapshot_roundtrip_dir: None,
                 guest_args: vec![],
             })
@@ -435,6 +458,7 @@ mod tests {
 
         let with_args = parse_args([
             "--run=/bin/guest",
+            "--data-socket=/tmp/data.sock",
             "--snapshot-roundtrip=/tmp/snap-blobs",
             "--",
             "--gtest_filter=Read.*",
@@ -448,6 +472,7 @@ mod tests {
                 elf_path: PathBuf::from("/bin/guest"),
                 rootfs: None,
                 platform: PlatformBackend::Auto,
+                data_socket: Some(PathBuf::from("/tmp/data.sock")),
                 snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
                 guest_args: vec![
                     OsString::from("--gtest_filter=Read.*"),
@@ -583,8 +608,38 @@ mod tests {
                 image: BlobId::from_bytes(wire),
                 blobs: BlobSource::Dir(PathBuf::from("/b")),
                 platform: PlatformBackend::Auto,
+                data_socket: None,
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
+        );
+        let with_data = parse_args([
+            "--image",
+            &hex,
+            "--blob-dir",
+            "/b",
+            "--data-socket",
+            "/tmp/d.sock",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_data,
+            WardenCommand::DirectImage(DirectImageArgs {
+                image: BlobId::from_bytes(wire),
+                blobs: BlobSource::Dir(PathBuf::from("/b")),
+                platform: PlatformBackend::Auto,
+                data_socket: Some(PathBuf::from("/tmp/d.sock")),
+                guest_args: vec![],
+            })
+        );
+        assert!(parse_args(["--run", "/bin/a", "--data-socket"]).is_err());
+        assert!(
+            parse_args([
+                "--run",
+                "/bin/a",
+                "--data-socket=/tmp/1",
+                "--data-socket=/tmp/2"
+            ])
+            .is_err()
         );
         assert!(parse_args(["--image", &hex]).is_err());
         assert!(parse_args(["--image", "zz", "--blob-dir", "/b"]).is_err());
@@ -607,6 +662,7 @@ mod tests {
                     job_id: JobId::new(3, 42),
                 },
                 platform: PlatformBackend::Auto,
+                data_socket: None,
                 guest_args: vec![],
             })
         );
