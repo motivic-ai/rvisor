@@ -72,6 +72,8 @@ pub enum ControlCommand {
         client_id: u64,
         correlation_id: u64,
     },
+    /// Update the guest console terminal window size (`rows`, `cols`).
+    ConsoleResize { rows: u16, cols: u16 },
 }
 
 /// Cloneable handle for reporting warden lifecycle transitions from any runtime thread.
@@ -925,6 +927,17 @@ fn handle_client_message(
                     )
                     .is_ok(),
             }
+        }
+        WardenControlMessage::ConsoleResize { rows, cols } => {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                state.lifecycle,
+                LifecycleState::Starting { .. } | LifecycleState::Running
+            ) && let Some(tx) = state.cmd_tx.as_ref()
+            {
+                let _ = tx.send(ControlCommand::ConsoleResize { rows, cols });
+            }
+            true
         }
         WardenControlMessage::HelloAck { .. }
         | WardenControlMessage::RenewLeaseAck

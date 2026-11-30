@@ -33,7 +33,7 @@ use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
-    SIG_SETMASK, SIGBUS, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SigInfo,
+    SIG_SETMASK, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SigInfo,
 };
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64, FpState, UserPtRegs, regset};
 use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
@@ -1828,7 +1828,10 @@ fn run_guest_once(
         drain_pending_signal(exec_tid, SIG_KICK)?;
     }
 
-    if stop_sig == SIGSEGV || stop_sig == SIGBUS {
+    // Only `SIGSEGV` produces `Exit::Fault`. Every `SIGBUS` (`BUS_ADRERR` past the end of a
+    // device or a shrunk file, `BUS_ADRALN` alignment faults, etc.) is reported as
+    // `Exit::Signal`, matching arm64 `SeccompTrapPlatform` and both x86-64 non-KVM backends.
+    if stop_sig == SIGSEGV {
         return Ok(Exit::Fault {
             addr: siginfo.addr(),
             access: Access::UNKNOWN,

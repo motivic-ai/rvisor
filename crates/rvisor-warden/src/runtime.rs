@@ -41,7 +41,7 @@ use crate::guestfs_bridge::{
 };
 use crate::image::ResolvedColdBoot;
 use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
-use crate::services::NetServices;
+use crate::services::{NetServices, NicSource};
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
 
@@ -441,8 +441,28 @@ impl RunningSandbox {
         )
     }
 
-    /// Same as [`Self::restore_on_backend`], applying data-mount configuration from `fs`
-    /// (`data_socket`, `data_worker_socket`, `data_namespace`, `data_lease_guardian`,
+    /// [`Self::restore_on_backend`] with `eth0` attached to the NIC received over `nic`.
+    pub fn restore_on_backend_with_nic(
+        backend: PlatformBackend,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+        nic: Option<NicSource>,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Self::restore_on_backend_with_fs(
+            backend,
+            store,
+            manifest_id,
+            options,
+            SandboxFsConfig {
+                nic,
+                ..SandboxFsConfig::default()
+            },
+        )
+    }
+
+    /// Same as [`Self::restore_on_backend`], applying NIC and data-mount configuration from `fs`
+    /// (`nic`, `data_socket`, `data_worker_socket`, `data_namespace`, `data_lease_guardian`,
     /// `data_lease_safety_margin`) to the restored sandbox's fresh `/run/rvisor`.
     pub fn restore_on_backend_with_fs(
         backend: PlatformBackend,
@@ -608,7 +628,7 @@ impl RunningSandbox {
         )?);
 
         let setup_thread = quiescence.register();
-        let net_config = (fs_config.guest.job_id, fs_config.nic_socket.clone());
+        let net_config = (fs_config.guest.job_id, fs_config.nic.clone());
         let fs = SandboxFs::build(
             &setup_thread,
             &tasks,
@@ -749,13 +769,17 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
+        nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         Self::restore_with_platform_and_fs(
             platform,
             store,
             manifest_id,
             options,
-            SandboxFsConfig::default(),
+            SandboxFsConfig {
+                nic,
+                ..SandboxFsConfig::default()
+            },
         )
     }
 
@@ -823,6 +847,7 @@ impl RunningSandbox {
         // Note: `template`, `region`, `tier`, and `lifetime` currently use placeholder
         // defaults matching cold-boot launch (`SandboxFsConfig::default()`) until real
         // sandbox metadata is carried in the snapshot manifest.
+        let nic = fs_override.nic;
         let fs_cfg = SandboxFsConfig {
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
                 .with_sandbox_epoch(restored.sandbox_epoch),
@@ -990,7 +1015,7 @@ impl RunningSandbox {
             restored.profile_recorder,
             restored.backings,
             Some(restore_event),
-            (info.effective_job_id, None),
+            (info.effective_job_id, nic),
         )?;
 
         Ok((sandbox, info))
@@ -1017,14 +1042,13 @@ impl RunningSandbox {
         profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
         restore_event: Option<RestoreGuestfsEvent>,
-        (job_id, nic_socket): (rvisor_protocol::JobId, Option<std::path::PathBuf>),
+        (job_id, nic): (rvisor_protocol::JobId, Option<NicSource>),
     ) -> Result<Self, WardenError> {
         let net = match mm
             .platform_space(as_handle)
             .map_err(WardenError::Mm)
-            .and_then(|_| {
-                NetServices::attach(&fs, &mut setup_thread, job_id, nic_socket.as_deref())
-            }) {
+            .and_then(|_| NetServices::attach(&fs, &mut setup_thread, job_id, nic.as_ref()))
+        {
             Ok(net) => net,
             Err(err) => {
                 teardown_task_and_mm(

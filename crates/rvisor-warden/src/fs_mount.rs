@@ -36,6 +36,7 @@ use rvisor_warden_snapshot::SnapshotError;
 use crate::cli::validate_data_namespace;
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
+use crate::services::NicSource;
 
 /// Guest-visible `/run/rvisor/data` backend installed on a sandbox.
 #[derive(Clone)]
@@ -199,8 +200,8 @@ pub struct SandboxFsConfig {
     pub guest: GuestFsConfig,
     /// GPU device files in `/dev`, through the sandbox's broker; `None` adds nothing.
     pub gpus: Option<SandboxGpus>,
-    /// Unix socket to receive the switch's shared-memory NIC from (`eth0`).
-    pub nic_socket: Option<PathBuf>,
+    /// Where to receive the switch's shared-memory NIC from (`eth0`).
+    pub nic: Option<NicSource>,
     /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
     pub arm64_hwcap: u64,
     /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
@@ -231,7 +232,7 @@ impl Default for SandboxFsConfig {
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
             gpus: None,
-            nic_socket: None,
+            nic: None,
             arm64_hwcap: 0,
             arm64_hwcap2: 0,
             data_socket: None,
