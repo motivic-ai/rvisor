@@ -89,6 +89,7 @@ from .errors import (
     ConfigurationError,
     DataError,
     DataTimeoutError,
+    DrainingError,
     FutureError,
     FutureResolvedError,
     LockContendedError,
@@ -1420,6 +1421,7 @@ class _RvisorNamespace:
     TimeoutError = TimeoutError
     DataError = DataError
     DataTimeoutError = DataTimeoutError
+    DrainingError = DrainingError
     NotLeaderError = NotLeaderError
     RingLaggedError = RingLaggedError
     LockError = LockError
