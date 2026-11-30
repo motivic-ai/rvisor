@@ -43,8 +43,9 @@ pub use hash::{
 pub use key::{format_key, hex_decode_32, hex_encode, parse_key};
 pub use mock_s3::MockS3Server;
 pub use s3::{
-    HeadObjectResponse, HttpRequest, HttpResponse, HttpTransport, ListPageStats, ObjectVersion,
-    PlainHttpTransport, S3Config, S3Store,
+    DELETE_OBJECTS_MAX, HeadObjectResponse, HttpRequest, HttpResponse, HttpTransport,
+    ListPageStats, ObjectVersion, PlainHttpTransport, S3Api, S3Config, S3RequestCounter,
+    S3RequestCounts, S3Store,
 };
 pub use sigv4::{
     ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sign_request,

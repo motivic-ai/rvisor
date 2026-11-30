@@ -3,12 +3,12 @@
 
 use crate::ids::{
     Attempt, BlobId, Digest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, RequestId, ShardId,
-    WorkerId,
+    TenantId, WorkerId,
 };
 use crate::records::ExitRecord;
 use crate::{
     DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION,
-    WireError, is_supported_version,
+    SPAWN_TENANT_PROTOCOL_VERSION, WireError, is_supported_version,
 };
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
@@ -156,6 +156,11 @@ pub struct SpawnItem {
     pub mode: SpawnMode,
     pub limits: JobLimits,
     pub deadline_unix_ms: u64,
+    /// Tenant that owns the job (`JobCreateRequest::tenant_id`), so the worker can
+    /// place the sandbox on its tenant's network without trusting the spec. On the
+    /// wire from [`SPAWN_TENANT_PROTOCOL_VERSION`]; an older frame decodes it as `0`, which
+    /// therefore means "not named" there (it is also the operator tenant of bare jobs).
+    pub tenant_id: TenantId,
 }
 
 /// Batched spawn push from a shard leader to a worker.
@@ -615,6 +620,9 @@ impl WorkerMessage {
                     put_u32(&mut payload, item.limits.cpu_millis);
                     put_u32(&mut payload, item.limits.memory_mib);
                     put_u64(&mut payload, item.deadline_unix_ms);
+                    if version >= SPAWN_TENANT_PROTOCOL_VERSION {
+                        put_u64(&mut payload, item.tenant_id);
+                    }
                 }
                 Self::MSG_SPAWN_BATCH
             }
@@ -930,6 +938,11 @@ impl WorkerMessage {
                         memory_mib: cur.get_u32()?,
                     };
                     let deadline_unix_ms = cur.get_u64()?;
+                    let tenant_id = if version >= SPAWN_TENANT_PROTOCOL_VERSION {
+                        cur.get_u64()?
+                    } else {
+                        0
+                    };
                     items.push(SpawnItem {
                         request_id,
                         job_id,
@@ -939,6 +952,7 @@ impl WorkerMessage {
                         mode,
                         limits,
                         deadline_unix_ms,
+                        tenant_id,
                     });
                 }
                 Self::SpawnBatch(SpawnBatch {

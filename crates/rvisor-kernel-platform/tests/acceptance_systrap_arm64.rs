@@ -337,9 +337,18 @@ fn systrap_arm64_syscall_trap_regs_tls_and_thread_movability() {
         open_fds.sort();
         assert_eq!(
             open_fds,
-            vec!["3".to_owned()],
+            vec!["3".to_owned(), "4".to_owned()],
             "stub must close fds 0, 1, 2, notif_fd, and all inherited warden fds"
         );
+        // fd 4 is the MM reply memfd, which the stub holds but never maps.
+        let reply = fs::read_link(format!("/proc/{stub_pid}/fd/4")).expect("readlink fd 4");
+        assert!(
+            reply
+                .to_string_lossy()
+                .contains("rvisor-arm64-systrap-reply"),
+            "fd 4 must be the MM reply memfd, got {reply:?}"
+        );
+        assert!(!maps.contains("rvisor-arm64-systrap-reply"));
 
         let mem = host
             .alloc_backing(2 * PAGE_SIZE as usize)
@@ -2136,6 +2145,8 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
         (215, "SYS_MUNMAP", None, 7),
         (212, "SYS_RECVMSG", None, 7),
         (57, "SYS_CLOSE", None, 7),
+        (68, "SYS_PWRITE64(reply fd 4)", Some((4, 0)), 1),
+        (24, "SYS_DUP3(fd 3 -> cache fd 16)", Some((3, 16)), 0),
         (167, "SYS_PRCTL", None, 7),
         (56, "SYS_OPENAT", None, 7),
         (277, "SYS_SECCOMP", None, 7),
@@ -2455,6 +2466,7 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
                 .expect("read /proc/self/fd")
                 .count()
         };
+        let _fds = FD_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
         // Warm up once before measuring baseline fd count.
         let warm = plat.new_address_space().expect("warm space");
         plat.destroy_address_space(warm).expect("destroy warm");
@@ -3553,4 +3565,227 @@ fn systrap_arm64_guest_blocking_kick_signal_fails_closed() {
     );
     assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
     let _ = plat.destroy_address_space(space);
+}
+
+/// Held by tests that count the warden's fds or hold many backings at once, so neither
+/// skews the other.
+static FD_HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn stub_fds(pid: i32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("stub /proc/fd")
+        .count()
+}
+
+/// The stub keeps backing fds across `map` calls (64-entry fd cache). A released backing is
+/// never served again, even when the warden reuses its fd number; a released region cannot
+/// be mapped from the cache; with more live backings than cache entries every map still gets
+/// its own backing; and the stub's fd table stays bounded and drops released backings.
+#[test]
+fn systrap_arm64_map_fd_cache_is_never_stale_and_bounded() {
+    let _fds = FD_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let pid = plat.stub_pid(space).expect("pid");
+    let load = |va: u64| run_at(&plat, vcpu, space, H_CODE + H_OFF_LOAD, [va, 0]);
+    let page = |value: u64| {
+        let p = host.alloc_backing(PAGE_SIZE as usize).expect("page");
+        write_region_bytes(p.base, 0, &value.to_le_bytes());
+        p
+    };
+    let map = |va: u64, region: RegionId| {
+        map_backing(plat.as_ref(), space, va, region, 0, PAGE_SIZE, Prot::READ)
+    };
+    let va = 0x0100_0000u64;
+
+    // Map, hit, unmap, release: the next backing (often on the same host fd) is never stale.
+    for round in 0..100u64 {
+        let p = page(0x5eed_0000 + round);
+        for _ in 0..2 {
+            map(va, p.id).expect("map");
+            assert_eq!(
+                load(va),
+                (Ok(Exit::Syscall), 0x5eed_0000 + round),
+                "round {round}"
+            );
+        }
+        plat.unmap(space, GuestRange::new(va, PAGE_SIZE))
+            .expect("unmap");
+        host.release_region(p.id).expect("release");
+    }
+    assert!(
+        stub_fds(pid) <= 4,
+        "dead cache fds stay open: {}",
+        stub_fds(pid)
+    );
+
+    // Released while still mapped: the guest keeps its pages, but the region cannot be
+    // mapped again, and the next backing at the same address is its own.
+    let p = page(0xdead);
+    map(va, p.id).expect("map");
+    host.release_region(p.id).expect("release");
+    assert!(map(va + PAGE_SIZE, p.id).is_err(), "released region mapped");
+    assert!(
+        matches!(load(va + PAGE_SIZE).0, Ok(Exit::Fault { addr, .. }) if addr == va + PAGE_SIZE),
+        "nothing may be mapped from a released region"
+    );
+    assert_eq!(load(va), (Ok(Exit::Syscall), 0xdead));
+    let q = page(0xbeef);
+    map(va, q.id).expect("map q");
+    assert_eq!(load(va), (Ok(Exit::Syscall), 0xbeef));
+
+    // More live backings than cache entries: eviction never mixes them up.
+    let pages: Vec<_> = (0..80u64).map(|i| page(0xc000 + i)).collect();
+    for round in 0..2 {
+        for (i, p) in pages.iter().enumerate() {
+            let at = 0x0200_0000 + i as u64 * 0x1_0000;
+            map(at, p.id).expect("map");
+            assert_eq!(
+                load(at),
+                (Ok(Exit::Syscall), 0xc000 + i as u64),
+                "round {round} page {i}"
+            );
+        }
+        assert!(
+            stub_fds(pid) <= 2 + 64,
+            "fd cache unbounded: {}",
+            stub_fds(pid)
+        );
+    }
+    for p in &pages {
+        host.release_region(p.id).expect("release");
+    }
+    host.release_region(q.id).expect("release q");
+    let r = page(0x1234);
+    map(va, r.id).expect("map r");
+    assert_eq!(load(va), (Ok(Exit::Syscall), 0x1234));
+    assert!(
+        stub_fds(pid) <= 4,
+        "released backings still pinned: {}",
+        stub_fds(pid)
+    );
+    plat.destroy_address_space(space).expect("destroy");
+    host.release_region(r.id).expect("release r");
+}
+
+unsafe extern "C" {
+    fn prlimit(
+        pid: core::ffi::c_int,
+        resource: core::ffi::c_int,
+        new_limit: *const [u64; 2],
+        old_limit: *mut [u64; 2],
+    ) -> core::ffi::c_int;
+}
+
+/// Set the soft limit only (raising a hard limit needs `CAP_SYS_RESOURCE`).
+fn set_stub_rlimit(pid: i32, resource: i32, cur: u64) {
+    let mut old = [0u64; 2];
+    // SAFETY: `old` is a valid writable `struct rlimit`; no new value is passed.
+    let rc = unsafe { prlimit(pid, resource, std::ptr::null(), &mut old) };
+    assert_eq!(rc, 0, "prlimit({pid}, {resource}) get");
+    let lim = [cur.min(old[1]), old[1]];
+    // SAFETY: `lim` is a valid `struct rlimit`; no old value is requested.
+    let rc = unsafe { prlimit(pid, resource, &lim, std::ptr::null_mut()) };
+    assert_eq!(rc, 0, "prlimit({pid}, {resource}, {cur})");
+}
+
+fn stub_fd_numbers(pid: i32) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("stub /proc/fd")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Review m1 of #485: a cache install whose `dup3` succeeds but whose `mmap` fails (here
+/// the stub's `RLIMIT_AS` is its current size) must not leave the backing at a cache fd the
+/// warden records as free.
+#[test]
+fn systrap_arm64_failed_cache_install_leaves_no_untracked_fd() {
+    const RLIMIT_AS: i32 = 9;
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let pid = plat.stub_pid(space).expect("pid");
+    let before = stub_fd_numbers(pid);
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+    let vm_kib: u64 = status_field(&status, "VmSize:")
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse().ok())
+        .expect("VmSize");
+
+    let a = host.alloc_backing(PAGE_SIZE as usize).expect("a");
+    set_stub_rlimit(pid, RLIMIT_AS, vm_kib * 1024);
+    let res = map_backing(
+        plat.as_ref(),
+        space,
+        0x0100_0000,
+        a.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    );
+    set_stub_rlimit(pid, RLIMIT_AS, u64::MAX);
+    assert!(res.is_err(), "map under RLIMIT_AS = VmSize: {res:?}");
+    assert_eq!(
+        stub_fd_numbers(pid),
+        before,
+        "untracked cache fd left in the stub"
+    );
+
+    let b = host.alloc_backing(PAGE_SIZE as usize).expect("b");
+    write_region_bytes(b.base, 0, &0xbbbbu64.to_le_bytes());
+    map_backing(
+        plat.as_ref(),
+        space,
+        0x0100_0000,
+        b.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ,
+    )
+    .expect("map b");
+    assert_eq!(
+        run_at(&plat, vcpu, space, H_CODE + H_OFF_LOAD, [0x0100_0000, 0]),
+        (Ok(Exit::Syscall), 0xbbbb)
+    );
+    plat.destroy_address_space(space).expect("destroy");
+    host.release_region(a.id).expect("release a");
+    host.release_region(b.id).expect("release b");
+}
+
+/// Review m2 of #485: with the stub's `RLIMIT_NOFILE` below the cache fds, `dup3` fails;
+/// every map must then fall back to the uncached path instead of failing for good.
+#[test]
+fn systrap_arm64_low_nofile_limit_falls_back_to_uncached_map() {
+    const RLIMIT_NOFILE: i32 = 7;
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, _, _) = hostile_space(&plat, &host);
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let pid = plat.stub_pid(space).expect("pid");
+    set_stub_rlimit(pid, RLIMIT_NOFILE, 18);
+    let mut pages = Vec::new();
+    for i in 0..6u64 {
+        let p = host.alloc_backing(PAGE_SIZE as usize).expect("page");
+        write_region_bytes(p.base, 0, &(0x100 + i).to_le_bytes());
+        let va = 0x0100_0000 + i * 0x1_0000;
+        map_backing(plat.as_ref(), space, va, p.id, 0, PAGE_SIZE, Prot::READ)
+            .unwrap_or_else(|e| panic!("map {i} with RLIMIT_NOFILE=18: {e:?}"));
+        assert_eq!(
+            run_at(&plat, vcpu, space, H_CODE + H_OFF_LOAD, [va, 0]),
+            (Ok(Exit::Syscall), 0x100 + i)
+        );
+        pages.push(p);
+    }
+    plat.destroy_address_space(space).expect("destroy");
+    for p in pages {
+        host.release_region(p.id).expect("release");
+    }
 }

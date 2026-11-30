@@ -51,6 +51,7 @@ pub mod regs;
 pub mod resources;
 pub mod restart;
 pub mod signal;
+pub mod snapshot;
 pub mod stw;
 pub mod tables;
 pub mod wait;
@@ -93,6 +94,7 @@ pub use signal::{
     SignalQueueItem, default_signal_action, is_disposition_ignored, is_rt_signal, is_std_signal,
     is_uncatchable, is_valid_signal,
 };
+pub use snapshot::ProcessSnapshotState;
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{
     GroupSignalState, ProcessTreeLinks, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING,
