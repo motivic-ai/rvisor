@@ -675,6 +675,52 @@ fn warden_mountpoints_are_left_out_unless_the_guest_uses_them() {
 }
 
 #[test]
+fn base_entry_replaced_by_socket_does_not_resurrect() {
+    let tmp = TempDir::new("sock-over-base");
+    let (store, base) = ingest_base(&tmp, true);
+    assert!(base.resolve_path("/etc/doomed").unwrap().is_some());
+    assert!(base.resolve_path("/empty_base_dir").unwrap().is_some());
+
+    let sb = Sandbox::mount(&store, &base.image_id());
+    let (v, t, c) = (sb.vfs(), &sb.thread, sb.ctx);
+
+    // Unlink a base file and replace it with a Unix domain socket at the same path.
+    v.unlink(t, c, b"/etc/doomed").unwrap();
+    v.mknod(t, c, b"/etc/doomed", S_IFSOCK | 0o644, 0).unwrap();
+
+    // Also remove an empty base directory and replace it with a Unix domain socket.
+    v.rmdir(t, c, b"/empty_base_dir").unwrap();
+    v.mknod(t, c, b"/empty_base_dir", S_IFSOCK | 0o644, 0)
+        .unwrap();
+
+    let out = sb.export(&base, &store);
+    assert_ne!(out.image_id, base.image_id());
+    assert!(
+        out.reader.resolve_path("/etc/doomed").unwrap().is_none(),
+        "deleted base file replaced by S_IFSOCK must not resurrect"
+    );
+    assert!(
+        out.reader
+            .resolve_path("/empty_base_dir")
+            .unwrap()
+            .is_none(),
+        "deleted base dir replaced by S_IFSOCK must not resurrect"
+    );
+
+    let again = Sandbox::mount(&store, &out.image_id);
+    assert_eq!(
+        again.vfs().lstat(&again.thread, again.ctx, b"/etc/doomed"),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        again
+            .vfs()
+            .lstat(&again.thread, again.ctx, b"/empty_base_dir"),
+        Err(Errno::ENOENT)
+    );
+}
+
+#[test]
 fn a_second_export_after_more_writes_still_sees_the_first_ones() {
     let tmp = TempDir::new("twice");
     let (store, base) = ingest_base(&tmp, true);

@@ -16,8 +16,7 @@ use rvisor_image::{
 };
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_fs::abi::{
-    S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, major, minor,
-    mode_to_dtype,
+    S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, major, minor, mode_to_dtype,
 };
 use rvisor_kernel_fs::{
     EXTENT_ROOT_INO, ExtentDataChange, ExtentDirChange, ExtentFs, ExtentImageSource,
@@ -217,8 +216,17 @@ pub fn image_delta(
         changes.dirs.into_iter().map(|d| (d.ino, d)).collect();
     let kind = |ino: u64| inodes.get(&ino).map(|i| i.mode & S_IFMT);
     for d in dirs.values_mut() {
-        d.entries
-            .retain(|&(_, c)| kind(c).is_none_or(|k| k != S_IFSOCK));
+        let mut skipped = Vec::new();
+        d.entries.retain(|(name, c)| {
+            let keep = kind(*c).is_none_or(|k| {
+                matches!(k, S_IFREG | S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO)
+            });
+            if !keep {
+                skipped.push(name.clone());
+            }
+            keep
+        });
+        d.removed.extend(skipped);
     }
 
     let mut paths = scaffold.to_vec();

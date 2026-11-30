@@ -2769,6 +2769,11 @@ impl ExtentFs {
     /// pages were seen written through a mapping). Call with the guest stopped: nothing may
     /// change this file system meanwhile. Only overlay state is visited, never the base image's
     /// untouched inodes, so the cost follows the size of the change.
+    ///
+    /// Note: `seen_writable` preserves pages already observed by an earlier `overlay_changes()`
+    /// call across a later snapshot write-protect, but a `MAP_SHARED`-only dirty base page
+    /// write-protected by a snapshot before the first `overlay_changes()` call will not be
+    /// reported as writable by `resident_page_runs` and would not be in `seen_writable`.
     pub fn overlay_changes(
         &self,
         thread: &RegisteredThread,
