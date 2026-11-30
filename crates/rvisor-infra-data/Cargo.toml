@@ -23,6 +23,9 @@ name = "crc32c"
 harness = false
 required-features = ["crc-bench"]
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
 [dev-dependencies]
 rvisor-infra-registry = { workspace = true }
 
