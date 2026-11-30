@@ -9,13 +9,13 @@ use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_core::kind::FsContext;
 use rvisor_kernel_fs::{
-    FdTable, FileDescMeta, FileKind, MountFlags, OpenFlags, PATH_MAX, PathHandle, PinnedPath, Stat,
-    Vfs, major, minor,
+    FdTable, FileDescMeta, FileKind, FsUsage, LookupFlags, MountFlags, OpenFlags, PATH_MAX,
+    PathHandle, PinnedPath, Stat, Vfs, major, minor,
 };
 use rvisor_kernel_table::{Handle, RegisteredThread};
 
-use crate::SyscallCtx;
-use crate::sys::_sock::{MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, require_vfs};
+use crate::sys::_sock::{MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, fd_from_arg, require_vfs};
+use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 // Linux arm64 (`include/uapi/asm-generic/unistd.h`) numbers missing from `rvisor-kernel-arch`.
 pub(crate) const ARM64_SYS_MKNODAT: usize = 33;
@@ -366,12 +366,22 @@ pub(crate) fn anon_magic(kind: FileKind) -> i64 {
 }
 
 /// Encode a Linux `struct statfs` (120 B on both 64-bit architectures).
-pub(crate) fn encode_statfs(magic: i64, dev: u64, mount_flags: MountFlags) -> [u8; STATFS_SIZE] {
+pub(crate) fn encode_statfs(
+    magic: i64,
+    dev: u64,
+    mount_flags: MountFlags,
+    usage: FsUsage,
+) -> [u8; STATFS_SIZE] {
     const ST_VALID: i64 = 0x20;
     let mut b = [0u8; STATFS_SIZE];
     let mut put = |off: usize, bytes: &[u8]| b[off..off + bytes.len()].copy_from_slice(bytes);
     put(0, &magic.to_le_bytes());
     put(8, &4096i64.to_le_bytes());
+    put(16, &(usage.total_bytes / 4096).to_le_bytes());
+    put(24, &(usage.free_bytes / 4096).to_le_bytes());
+    put(32, &(usage.free_bytes / 4096).to_le_bytes());
+    put(40, &usage.total_inodes.to_le_bytes());
+    put(48, &usage.free_inodes.to_le_bytes());
     put(56, &(dev as u32).to_le_bytes());
     put(60, &((dev >> 32) as u32).to_le_bytes());
     put(64, &255i64.to_le_bytes());
@@ -469,4 +479,116 @@ pub(crate) fn scatter_iovecs(
 #[inline]
 pub(crate) fn offset_from_arg(raw: u64) -> Result<u64, Errno> {
     u64::try_from(raw as i64).map_err(|_| Errno::EINVAL)
+}
+
+/// What a `*xattr(2)` call names: a path (following a final symlink or not) or an fd.
+pub(crate) enum XattrTarget {
+    Path { follow: bool },
+    Fd,
+}
+
+/// Linux `ENODATA` (61 on both architectures), not yet in `rvisor-kernel-abi`.
+const ENODATA: Errno = Errno(61);
+const XATTR_NAME_MAX: usize = 255;
+const XATTR_SIZE_MAX: u64 = 65_536;
+const XATTR_CREATE: u64 = 1;
+const XATTR_REPLACE: u64 = 2;
+
+#[derive(Clone, Copy)]
+pub(crate) enum XattrOp {
+    List,
+    Get,
+    Set,
+    Remove,
+}
+
+/// The attribute name at `ptr`, as Linux `strncpy_from_user` into
+/// `char[XATTR_NAME_MAX + 1]` takes it: empty or unterminated is `ERANGE`.
+fn read_xattr_name(ctx: &SyscallCtx<'_>, ptr: u64) -> Result<Vec<u8>, Errno> {
+    match ctx.read_c_string(ptr, XATTR_NAME_MAX) {
+        Ok(name) if name.is_empty() => Err(Errno::ERANGE),
+        Err(Errno::ENAMETOOLONG) => Err(Errno::ERANGE),
+        other => other,
+    }
+}
+
+/// Linux `xattr_resolve_name` over tmpfs's handlers: a known namespace needs a
+/// non-empty suffix (`EINVAL`), anything else is `EOPNOTSUPP`.
+fn check_xattr_namespace(name: &[u8]) -> Result<(), Errno> {
+    if matches!(
+        name,
+        b"system.posix_acl_access" | b"system.posix_acl_default"
+    ) {
+        return Ok(());
+    }
+    for prefix in [&b"security."[..], b"trusted.", b"user."] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return if rest.is_empty() {
+                Err(Errno::EINVAL)
+            } else {
+                Ok(())
+            };
+        }
+    }
+    Err(Errno::EOPNOTSUPP)
+}
+
+/// `*xattr(2)`: no filesystem here stores extended attributes. Arguments are
+/// checked in Linux's order; then lists are empty, every name in a known
+/// namespace is absent (`ENODATA`, which coreutils `ls -l` and `cp -a` take as
+/// "no ACL, no label"; removing one is `ENODATA` too) and set is `EOPNOTSUPP`.
+pub(crate) fn xattr_impl(
+    ctx: &mut SyscallCtx<'_>,
+    target: XattrTarget,
+    op: XattrOp,
+    args: &SyscallArgs,
+) -> SyscallOutcome {
+    let fd_first = matches!(target, XattrTarget::Fd);
+    if fd_first {
+        let (vfs, fd_table) = tri!(require_vfs(ctx));
+        let fd = tri!(fd_from_arg(args.args[0]));
+        tri!(file_info(vfs, ctx.thread, fd_table, fd));
+    }
+    // Linux copies set/remove arguments before the path walk, get's after it.
+    let early_name = match op {
+        XattrOp::Set => {
+            let (size, value, flags) = (args.args[3], args.args[2], args.args[4]);
+            if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
+                return Errno::EINVAL.into();
+            }
+            let name = tri!(read_xattr_name(ctx, args.args[1]));
+            if size > XATTR_SIZE_MAX {
+                return Errno::E2BIG.into();
+            }
+            let mut buf = vec![0u8; size as usize];
+            tri!(ctx.copy_in(value, &mut buf));
+            Some(name)
+        }
+        XattrOp::Remove => Some(tri!(read_xattr_name(ctx, args.args[1]))),
+        XattrOp::Get | XattrOp::List => None,
+    };
+    if let XattrTarget::Path { follow } = target {
+        let path = tri!(read_path(ctx, args.args[0]));
+        let flags = if follow {
+            LookupFlags::FOLLOW_LAST_SYMLINK
+        } else {
+            LookupFlags::EMPTY
+        };
+        let thread = &*ctx.thread;
+        tri!(with_at(ctx, AT_FDCWD, &path, |vfs, c| {
+            let found = vfs.lookup_path(thread, c, &path, flags)?;
+            vfs.unpin_path(thread, found);
+            Ok(())
+        }));
+    }
+    let name = match (op, early_name) {
+        (XattrOp::List, _) => return SyscallOutcome::Return(0),
+        (_, Some(name)) => name,
+        (_, None) => tri!(read_xattr_name(ctx, args.args[1])),
+    };
+    tri!(check_xattr_namespace(&name));
+    match op {
+        XattrOp::Set => Errno::EOPNOTSUPP.into(),
+        _ => ENODATA.into(),
+    }
 }

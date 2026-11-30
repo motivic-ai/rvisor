@@ -18,8 +18,8 @@ use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
-    ElfLoadSpec, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats, TaskControl,
-    TaskExit, TaskSpawner, load_static_elf64, run_guest_task,
+    ElfLoadSpec, Executable, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats,
+    SyscallTrace, TaskControl, TaskExit, TaskSpawner, load_static_elf64, run_guest_task,
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables};
@@ -621,26 +621,53 @@ impl RunningSandbox {
             }
         };
 
-        let argv_slices: Vec<&[u8]> = boot.argv.iter().map(Vec::as_slice).collect();
-        let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
-        let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
-        elf_spec.execfn = Some(&boot.execfn);
-        elf_spec.vdso_base = mm.vdso_base();
-        (elf_spec.hwcap, elf_spec.hwcap2) = (hwcap, hwcap2);
-        if let Some(h) = try_host() {
-            let mut random = [0u8; 16];
-            if h.fill_random(&mut random).is_ok() {
-                elf_spec.random = random;
+        let loaded = {
+            let mut argv = boot.argv.clone();
+            let vfs = fs.vfs();
+            let exe = if boot.elf_bytes.is_empty() {
+                Some(Executable::open(
+                    vfs,
+                    &setup_thread,
+                    fs.fs_ctx(),
+                    &boot.execfn,
+                    &mut argv,
+                ))
+            } else {
+                None
+            };
+            let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+            let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
+            let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
+            elf_spec.execfn = Some(&boot.execfn);
+            elf_spec.vdso_base = mm.vdso_base();
+            (elf_spec.hwcap, elf_spec.hwcap2) = (hwcap, hwcap2);
+            if let Some(h) = try_host() {
+                let mut random = [0u8; 16];
+                if h.fill_random(&mut random).is_ok() {
+                    elf_spec.random = random;
+                }
             }
-        }
 
-        let loaded = match load_static_elf64(
-            mm.as_ref(),
-            &setup_thread,
-            as_handle,
-            &boot.elf_bytes,
-            &elf_spec,
-        ) {
+            match exe {
+                Some(exe) => exe
+                    .and_then(|exe| exe.load(mm.as_ref(), as_handle, &elf_spec))
+                    .map_err(|errno| {
+                        WardenError::ImageResolve(format!(
+                            "cannot load `{}` from the sandbox root: {errno:?}",
+                            String::from_utf8_lossy(&boot.execfn)
+                        ))
+                    }),
+                None => load_static_elf64(
+                    mm.as_ref(),
+                    &setup_thread,
+                    as_handle,
+                    &boot.elf_bytes,
+                    &elf_spec,
+                )
+                .map_err(WardenError::Elf),
+            }
+        };
+        let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(err) => {
                 teardown_task_and_mm(
@@ -655,13 +682,13 @@ impl RunningSandbox {
                     &setup_thread,
                 );
                 drop(mm);
-                return Err(WardenError::Elf(err));
+                return Err(err);
             }
         };
 
         loaded.install_into_task(&tasks, &mut owner);
         tasks.set_comm_from_exec_path(owner.handle(), &boot.execfn);
-        fs.register_init_process(tgid, Some(&boot));
+        fs.register_init_process(tgid, Some(&boot), loaded.auxv_bytes());
 
         Self::spawn_runner(
             platform,
@@ -907,7 +934,7 @@ impl RunningSandbox {
             preload_report: restored.preload_report,
         };
         let as_raw_id = as_oid & OBJECT_ID_RAW_MASK;
-        fs.register_init_process(tgid, None);
+        fs.register_init_process(tgid, None, Vec::new());
 
         let sandbox = Self::spawn_runner(
             platform,
@@ -1018,6 +1045,9 @@ impl RunningSandbox {
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
             guest_cpu,
         });
+        if let Some(trace) = syscall_trace_from_env() {
+            kernel.set_syscall_trace(trace);
+        }
         let vcpus = Arc::clone(kernel.vcpus());
         guestfs.set_signal_sink(Some(WardenGuestSignalSink::new(
             Arc::downgrade(&tasks),
@@ -1743,6 +1773,38 @@ impl<P: Platform> Drop for VcpuCleanupGuard<P> {
     fn drop(&mut self) {
         let _ = self.platform.destroy_vcpu(self.vcpu);
     }
+}
+
+/// `RVISOR_TRACE_SYSCALLS=all|fail|enosys`: one stderr line per guest syscall, per
+/// failed syscall, or per syscall that returned `ENOSYS` (a debugging aid).
+fn syscall_trace_from_env() -> Option<SyscallTrace> {
+    use rvisor_kernel_abi::errno::Errno;
+    use rvisor_kernel_sys::{SyscallArgs, SyscallOutcome, lookup_syscall};
+
+    let mode = std::env::var("RVISOR_TRACE_SYSCALLS").ok()?;
+    let (all, fail) = match mode.as_str() {
+        "all" => (true, true),
+        "fail" => (false, true),
+        "enosys" => (false, false),
+        _ => return None,
+    };
+    Some(Arc::new(
+        move |tid: u32, nr: u64, args: &SyscallArgs, outcome: SyscallOutcome| {
+            let wanted = match outcome {
+                SyscallOutcome::Error(Errno::ENOSYS) => true,
+                SyscallOutcome::Error(_) => fail,
+                _ => all,
+            };
+            if wanted {
+                let name = lookup_syscall(nr as usize).map_or("?", |e| e.name);
+                let shown = match outcome {
+                    SyscallOutcome::Return(v) => format!("{v:#x}"),
+                    other => format!("{other:?}"),
+                };
+                eprintln!("[{tid}] {name}#{nr}{:x?} = {shown}", args.args);
+            }
+        },
+    ))
 }
 
 /// Guest-visible CPU feature descriptor for a newly booted sandbox.
