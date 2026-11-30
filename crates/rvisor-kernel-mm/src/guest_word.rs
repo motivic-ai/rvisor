@@ -23,7 +23,79 @@ pub struct ResolvedGuestWord {
     offset: u64,
 }
 
+/// Stable backing identity for a non-private (`!FUTEX_PRIVATE_FLAG`) futex word.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SharedFutexBacking {
+    /// `MAP_PRIVATE` mapping: scoped to `(address_space, uaddr)` so it survives
+    /// CoW breaks, does not match across `fork()`, and stays distinct from
+    /// `FUTEX_PRIVATE_FLAG`.
+    PrivateMapping,
+    /// `MAP_SHARED` file-backed mapping: keyed by `(FileContent::to_u64(), file_offset)`.
+    File { file_content_id: u64, offset: u64 },
+    /// `MAP_SHARED | MAP_ANONYMOUS` mapping: keyed by materialized `(ExtentId, byte_offset)`.
+    SharedAnon { extent_id: u64, offset: u64 },
+}
+
 impl<P: Platform> MmManager<P> {
+    /// Resolve the stable backing identity for a non-private (`!FUTEX_PRIVATE_FLAG`)
+    /// futex at `uaddr`.
+    ///
+    /// Returns:
+    /// - `Err(MmError::InvalidArgument)` if `uaddr` is not 4-byte aligned.
+    /// - `Err(MmError::Fault { addr: uaddr, copied: 0 })` if `uaddr` is unmapped.
+    /// - `Ok(None)` if `uaddr` is in an anonymous `MAP_SHARED` VMA whose page is
+    ///   not yet materialized; the caller should fault it in (outside all locks)
+    ///   and retry.
+    /// - `Ok(Some(backing))` otherwise.
+    ///
+    /// Takes and drops `AddressSpaceMapping` (and `AddressSpaceActive` for
+    /// anonymous `MAP_SHARED` VMAs), so call with no kernel lock held.
+    pub fn resolve_shared_futex_key(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        uaddr: u64,
+    ) -> Result<Option<SharedFutexBacking>, MmError> {
+        if !uaddr.is_multiple_of(4) {
+            return Err(MmError::InvalidArgument);
+        }
+        let vma = {
+            let slot = self.get_slot(as_handle)?;
+            let _map_r = self
+                .mapping_lock
+                .read(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+            let idx = slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees reader safety");
+            idx.lookup(uaddr)
+        };
+        let Some(vma) = vma else {
+            return Err(MmError::Fault {
+                addr: uaddr,
+                copied: 0,
+            });
+        };
+        if !vma.flags.is_shared() {
+            return Ok(Some(SharedFutexBacking::PrivateMapping));
+        }
+        if vma.is_file_backed() {
+            return Ok(Some(SharedFutexBacking::File {
+                file_content_id: vma.file_content.to_u64(),
+                offset: vma.file_offset_at(uaddr),
+            }));
+        }
+        let page_size = self.layout().page_size;
+        let page_va = uaddr & !(page_size - 1);
+        let Some(slice) = self.backing_slice_for_page(as_handle, page_va)? else {
+            return Ok(None);
+        };
+        Ok(Some(SharedFutexBacking::SharedAnon {
+            extent_id: slice.extent.0,
+            offset: slice.byte_offset() + (uaddr - page_va),
+        }))
+    }
+
     /// Resolve the 4-byte-aligned word at `uaddr` to its resident backing.
     ///
     /// Returns `Ok(None)` if the page is not resident; the caller faults it in
