@@ -249,6 +249,11 @@ impl NetStack {
         self.tcp.listen(sock, backlog)
     }
 
+    /// [`TcpEngine::listen_any_destination`]. Not reachable from guest syscalls.
+    pub fn tcp_listen_any_destination(&self, sock: TcpSocketId, backlog: u32) -> Result<(), Errno> {
+        self.tcp.listen_any_destination(sock, backlog)
+    }
+
     pub fn tcp_accept(&self, sock: TcpSocketId) -> Result<(TcpSocketId, SocketAddr), Errno> {
         self.tcp.accept(sock)
     }

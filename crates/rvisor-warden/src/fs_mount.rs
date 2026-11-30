@@ -101,7 +101,7 @@ impl SandboxFsConfig {
     }
 }
 
-const CONSOLE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE);
+const CONSOLE_KIND: FileKind = FileKind::CONSOLE;
 const STDIN: u64 = 0;
 const STDOUT: u64 = 1;
 const STDERR: u64 = 2;

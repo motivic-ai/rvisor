@@ -882,7 +882,7 @@ impl TaskTables {
         })
     }
 
-    fn spawn_process_inner(
+    pub(crate) fn spawn_process_inner(
         &self,
         parent_tg: Handle<ThreadGroup>,
         sh: Handle<SignalHandlers>,
@@ -2985,7 +2985,7 @@ impl TaskTables {
     // 5. SignalHandlers Refcounting Helpers & Snapshot Flush
     // =========================================================================
 
-    fn alloc_signal_handlers(
+    pub(crate) fn alloc_signal_handlers(
         &self,
         actions: SignalActionTable,
         thread: &RegisteredThread,
@@ -3000,14 +3000,14 @@ impl TaskTables {
         Ok(draft.publish())
     }
 
-    fn inc_signal_handlers_ref(&self, sh: Handle<SignalHandlers>) -> Option<u32> {
+    pub(crate) fn inc_signal_handlers_ref(&self, sh: Handle<SignalHandlers>) -> Option<u32> {
         let rc = self.sh_refcount.get_guarded(&self.signal_handlers, sh)?;
         let prev = rc.fetch_add(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "inc_signal_handlers_ref on zero refcount");
         Some(prev + 1)
     }
 
-    fn release_signal_handlers_direct(
+    pub(crate) fn release_signal_handlers_direct(
         &self,
         sh: Handle<SignalHandlers>,
         thread: &RegisteredThread,
