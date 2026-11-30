@@ -1934,6 +1934,69 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             self.assertIn("simulated bench boom", res_fail["rvisor"]["reason"])
             self.assertIn("simulated bench boom", mod._format_runtime_table(res_fail))
 
+    def test_inline_spec_create_argv_env_tty(self) -> None:
+        captured: list[dict[str, Any]] = []
+
+        class _CaptureHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured.append(body)
+                resp = json.dumps(
+                    {
+                        "job_id": "0:9",
+                        "state": "running",
+                        "image": body.get("image"),
+                        "spec_digest": "cd" * 32,
+                    }
+                ).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            with rvisor.Client(url=url) as client:
+                info = client.create_sandbox(
+                    image="ubuntu",
+                    argv=["/bin/bash", "-i"],
+                    env={"TERM": "xterm-256color"},
+                    tty=True,
+                    wait_ready=True,
+                )
+                self.assertEqual(info.job_id, "0:9")
+                self.assertEqual(info.image, "ubuntu")
+                self.assertEqual(info.spec_digest, "cd" * 32)
+                self.assertEqual(captured[-1]["image"], "ubuntu")
+                self.assertEqual(captured[-1]["argv"], ["/bin/bash", "-i"])
+                self.assertEqual(captured[-1]["env"], {"TERM": "xterm-256color"})
+                self.assertIs(captured[-1]["tty"], True)
+
+                sb = rvisor.Sandbox.create(client=client, image="ubuntu", tty=False, wait_ready=True)
+                self.assertEqual(sb.id, "0:9")
+                self.assertIs(captured[-1]["tty"], False)
+
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(tty=True)
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(image="ubuntu", spec_digest="ab" * 32, tty=True)
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(image="ubuntu", argv="/bin/bash")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

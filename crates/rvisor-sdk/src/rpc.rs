@@ -361,6 +361,7 @@ fn placement(worker_id: u64, attempt: u32, epoch: u64) -> SandboxInfo {
         batch_start_deadline_unix_ms: None,
         preemption_outcome: None,
         image: None,
+        spec_digest: None,
         exit: None,
     }
 }

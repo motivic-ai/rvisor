@@ -1138,8 +1138,9 @@ impl Client {
     }
 }
 
-/// `RVRP` `CreateSandbox` carries no resume/clone mode, manifest digest, shape class, deadline, or
-/// batch `within_ms`; requests using those stay on HTTP or route to `RestoreSandbox`.
+/// `RVRP` `CreateSandbox` carries no resume/clone mode, manifest digest, shape class, deadline,
+/// batch `within_ms`, or inline spec (`argv`/`env`/`tty`); requests using those stay on HTTP or
+/// route to `RestoreSandbox`.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     matches!(req.mode, CreateMode::Create)
         && req.job_id.is_none()
@@ -1147,10 +1148,14 @@ fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
         && req.shape_class.is_none()
         && req.deadline_unix_ms.is_none()
         && req.within_ms.is_none()
+        && req.argv.is_none()
+        && req.env.is_none()
+        && req.tty.is_none()
 }
 
 /// `RVRP` `RestoreSandbox` handles `clone` and `resume` requests that carry a `manifest_digest`
-/// and no HTTP-only fields (`spec_digest`, `image_digest`, `image`, `shape_class`, `deadline_unix_ms`, `within_ms`).
+/// and no HTTP-only fields (`spec_digest`, `image_digest`, `image`, `shape_class`,
+/// `deadline_unix_ms`, `within_ms`, `argv`, `env`, `tty`).
 fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
     let valid_mode_and_id = match req.mode {
         CreateMode::Clone => req.job_id.is_none(),
@@ -1165,6 +1170,9 @@ fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
         && req.shape_class.is_none()
         && req.deadline_unix_ms.is_none()
         && req.within_ms.is_none()
+        && req.argv.is_none()
+        && req.env.is_none()
+        && req.tty.is_none()
 }
 
 fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {
