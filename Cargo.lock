@@ -1041,6 +1041,7 @@ dependencies = [
  "rvisor-infra-membership",
  "rvisor-protocol",
  "rvisor-rpc",
+ "socket2",
 ]
 
 [[package]]
@@ -1278,6 +1279,7 @@ dependencies = [
 name = "rvisor-protocol"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "sha2 0.11.2",
 ]
 
@@ -1429,8 +1431,12 @@ dependencies = [
 name = "rvisor-worker"
 version = "0.1.0"
 dependencies = [
+ "mio",
+ "ring",
  "rustix",
  "rvisor-blob",
+ "rvisor-infra-api",
+ "rvisor-infra-log",
  "rvisor-kernel-arch",
  "rvisor-kernel-platform",
  "rvisor-protocol",
@@ -1440,6 +1446,7 @@ dependencies = [
  "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "socket2",
 ]
 
 [[package]]
