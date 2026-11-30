@@ -1375,3 +1375,186 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         );
     }
 }
+
+#[test]
+fn console_messages_and_frames_roundtrip() {
+    use rvisor_protocol::console::{
+        CONSOLE_EXIT, CONSOLE_FRAME_HEADER_LEN, CONSOLE_MAX_PAYLOAD, CONSOLE_OUTPUT,
+        console_exit_payload, console_frame_header, parse_console_exit, parse_console_frame_header,
+        put_console_frame,
+    };
+    use rvisor_protocol::{
+        ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse,
+        ConsoleStatus,
+    };
+
+    let job_id = JobId::new(3, 77);
+    let messages = [
+        WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
+            leader_term: LeaderTerm(4),
+            lease_term: LeaseTerm(9),
+            job_id,
+            epoch: PlacementEpoch(2),
+            offset: u64::MAX - 1,
+            auth: [0xA5; 32],
+        }),
+        WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
+            job_id,
+            status: ConsoleStatus::NoConsole,
+        }),
+        WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
+            leader_term: LeaderTerm(4),
+            lease_term: LeaseTerm(9),
+            job_id,
+            epoch: PlacementEpoch(2),
+            offset: 5,
+            max_len: 1 << 20,
+            auth: [7; 32],
+        }),
+        WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
+            job_id,
+            status: ConsoleStatus::Ok,
+            offset: 5,
+            data: vec![0, 1, 2, 255],
+        }),
+        WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
+            job_id,
+            status: ConsoleStatus::NotFound,
+            offset: 0,
+            data: Vec::new(),
+        }),
+    ];
+    for (i, msg) in messages.iter().enumerate() {
+        let frame = msg.encode_frame_with_version(3, i as u64).unwrap();
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
+        assert_eq!(hdr.correlation_id, i as u64);
+        assert_eq!(&decoded, msg);
+    }
+    let tags: Vec<u16> = messages[..4]
+        .iter()
+        .map(|m| {
+            FrameHeader::decode(&m.encode_frame_with_version(3, 0).unwrap())
+                .unwrap()
+                .msg_type
+        })
+        .collect();
+    assert_eq!(tags, [19, 20, 21, 22]);
+
+    for (i, msg) in messages.iter().enumerate() {
+        assert_eq!(
+            msg.encode_frame(i as u64),
+            Err(WireError::UnsupportedVersion(2)),
+            "console messages exist only from version 3"
+        );
+    }
+    let mut old = messages[0].encode_frame_with_version(3, 0).unwrap();
+    old[4..6].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(
+        WorkerMessage::decode_frame(&old),
+        Err(WireError::InvalidDiscriminant {
+            field: "frame_header.msg_type",
+            value: 19
+        })
+    ));
+
+    let mut bad = messages[1].encode_frame_with_version(3, 0).unwrap();
+    *bad.last_mut().unwrap() = 9;
+    assert_eq!(
+        WorkerMessage::decode_frame(&bad),
+        Err(WireError::InvalidDiscriminant {
+            field: "console.status",
+            value: 9
+        })
+    );
+
+    let mut out = Vec::new();
+    put_console_frame(&mut out, CONSOLE_OUTPUT, b"hi");
+    assert_eq!(out, [17, 2, 0, 0, 0, b'h', b'i']);
+    let header: [u8; CONSOLE_FRAME_HEADER_LEN] = out[..5].try_into().unwrap();
+    assert_eq!(parse_console_frame_header(&header), Ok((CONSOLE_OUTPUT, 2)));
+    assert_eq!(
+        parse_console_frame_header(&console_frame_header(200, CONSOLE_MAX_PAYLOAD)),
+        Ok((200, CONSOLE_MAX_PAYLOAD))
+    );
+    let mut over = console_frame_header(CONSOLE_OUTPUT, 0);
+    over[1..].copy_from_slice(&(CONSOLE_MAX_PAYLOAD as u32 + 1).to_le_bytes());
+    assert!(matches!(
+        parse_console_frame_header(&over),
+        Err(WireError::FrameTooLarge { .. })
+    ));
+
+    let exit = console_exit_payload(ExitReason::Killed, -9);
+    assert_eq!(exit, [3, 0xF7, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(parse_console_exit(&exit), Ok((ExitReason::Killed, -9)));
+    assert!(parse_console_exit(&exit[..4]).is_err());
+    assert!(parse_console_exit(&[5, 0, 0, 0, 0]).is_err());
+    assert_eq!(CONSOLE_EXIT, 18);
+}
+
+#[test]
+fn peer_auth_input_and_mac_test_vector() {
+    use rvisor_protocol::peer_auth::{PEER_AUTH_DOMAIN, parse_peer_key};
+    use rvisor_protocol::{ConsoleAttachRequest, ConsoleReadRequest};
+
+    let mut attach = WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
+        leader_term: LeaderTerm(4),
+        lease_term: LeaseTerm(9),
+        job_id: JobId::new(3, 77),
+        epoch: PlacementEpoch(2),
+        offset: 5,
+        auth: [0xEE; 32],
+    });
+    let input = attach.peer_auth_input().unwrap();
+    assert_eq!(
+        hex(&input),
+        "727669736f722e706565722e763113000400000000000000090000000000000003004d000000000000000200\
+         00000000000005000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    );
+    assert!(input.starts_with(PEER_AUTH_DOMAIN));
+    let key = parse_peer_key("  test-peer-key\n").unwrap();
+    let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key), &input);
+    assert_eq!(
+        hex(tag.as_ref()),
+        "252315a408f7d246dcf0ae6d779b1784dcc45fe1025b40009ab2c921e7b96eb9"
+    );
+    assert!(attach.set_peer_auth(tag.as_ref().try_into().unwrap()));
+    assert_eq!(
+        attach.peer_auth_input().unwrap(),
+        input,
+        "auth is not covered"
+    );
+    let frame = attach.encode_frame_with_version(3, 1).unwrap();
+    assert_eq!(&frame[frame.len() - 32..], tag.as_ref());
+
+    let mut other_job = attach.clone();
+    if let WorkerMessage::ConsoleAttachRequest(m) = &mut other_job {
+        m.job_id = JobId::new(3, 78);
+    }
+    assert_ne!(other_job.peer_auth_input(), Some(input.clone()));
+    let read = WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
+        leader_term: LeaderTerm(4),
+        lease_term: LeaseTerm(9),
+        job_id: JobId::new(3, 77),
+        epoch: PlacementEpoch(2),
+        offset: 5,
+        max_len: 0,
+        auth: [0; 32],
+    });
+    assert_ne!(read.peer_auth_input().unwrap()[..16], input[..16]);
+    assert!(
+        WorkerMessage::DrainRequest(rvisor_protocol::DrainRequest {
+            lease_term: LeaseTerm(1),
+            deadline_ms: 1,
+        })
+        .peer_auth_input()
+        .is_none()
+    );
+
+    assert_eq!(parse_peer_key(""), None);
+    assert_eq!(parse_peer_key("two words"), None);
+    assert_eq!(parse_peer_key("a\tb"), None);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
