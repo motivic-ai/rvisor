@@ -272,11 +272,18 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         size: usize,
     ) -> Result<Vec<u8>> {
         let spec = call.spec;
-        check_layout(spec.name, spec.struct_name, spec.max_payload, c_name, size)?;
+        check_layout(
+            spec.name(),
+            spec.struct_name(),
+            spec.max_payload,
+            c_name,
+            size,
+        )?;
         if call.p.params_size as usize != size || call.p.params.0 == 0 {
             return Err(invalid(format!(
                 "{}: paramsSize {} must be {size}, with parameters",
-                spec.name, call.p.params_size
+                spec.name(),
+                call.p.params_size
             )));
         }
         read_guest(mem, call.p.params.0, size)
