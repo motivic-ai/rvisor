@@ -47,6 +47,7 @@ pub use events::{EventChange, EventDelta, EventWatcher, Events};
 pub use hold::{HoldGuard, HoldRequest};
 pub use maintenance::{MaintenanceEvent, MaintenanceKind};
 pub use meta::{SandboxInfo, parse_job_id, parse_job_tier};
+pub use rvisor_protocol::{BINARY_VERSION, BINARY_VERSION_TAG};
 pub use signal::{
     SignalEvent, SignalRegistration, SignalTable, format_signal_batch, format_signal_command,
     validate_signal_spec,
