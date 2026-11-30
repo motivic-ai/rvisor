@@ -1742,7 +1742,6 @@ def run_shell_tier(
 
             cmd = [bin_path, "shell", "--spec-digest", effective_digest]
             env = os.environ.copy()
-            # Ensure console attach goes over HTTP even if RVRP is also set.
             t0 = time.monotonic()
             proc = subprocess.Popen(
                 cmd,
@@ -1762,16 +1761,24 @@ def run_shell_tier(
                 first_prompt_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 summary["first_prompt_ms"] = first_prompt_ms
                 os.write(master_fd, f"echo {state['marker']}\r".encode("utf-8"))
-                _pty_read_until(master_fd, proc, (state["marker"].encode("utf-8"),), buf, deadline)
+                # Wait for the echoed response line, not just the typed command echo.
+                _pty_read_until(
+                    master_fd,
+                    proc,
+                    (f"\r\n{state['marker']}\r\n".encode("utf-8"),),
+                    buf,
+                    deadline,
+                )
                 os.write(master_fd, b"exit 7\r")
             else:
-                # Wait for any first output from the shell (prompt or banner), or nudge with echo.
+                # Wait for any first output from the shell (prompt or banner).
                 _pty_read_until(master_fd, proc, (b"#", b"$", b"\n"), buf, deadline)
                 first_prompt_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 summary["first_prompt_ms"] = first_prompt_ms
+                # Build the marker dynamically so raw PTY input echo cannot satisfy the check.
                 os.write(
                     master_fd,
-                    f"echo {state['marker']}; cat /etc/os-release\r".encode("utf-8"),
+                    b"printf '%s-%s\\n' rvisor shell-e2e-ok; cat /etc/os-release\r",
                 )
                 _pty_read_until(master_fd, proc, (state["marker"].encode("utf-8"),), buf, deadline)
                 _pty_read_until(master_fd, proc, (b"Ubuntu",), buf, deadline)
@@ -1823,11 +1830,22 @@ def run_shell_tier(
     def case_ephemeral_cleanup_and_output() -> str:
         client = rvisor.Client()
         try:
-            after = client.list_sandboxes()
-            created = [sb for sb in after if sb.job_id not in state["before_ids"]]
-            if not created:
+            # `rvisor shell` exits as soon as the console Exit frame arrives; poll briefly
+            # for the worker's exit record to settle in the control plane.
+            poll_deadline = time.monotonic() + min(step_timeout, 5.0)
+            sb = None
+            while True:
+                after = client.list_sandboxes()
+                created = [s for s in after if s.job_id not in state["before_ids"]]
+                if created:
+                    sb = created[-1]
+                    if sb.state == "exited":
+                        break
+                if time.monotonic() >= poll_deadline:
+                    break
+                time.sleep(0.05)
+            if sb is None:
                 raise AssertionError("shell session created no visible sandbox record")
-            sb = created[-1]
             state["job_id"] = sb.job_id
             summary["job_id"] = sb.job_id
             if sb.state != "exited":
@@ -2477,6 +2495,15 @@ def main(argv: list[str] | None = None) -> int:
     if api_url and urlsplit(api_url).hostname in ("0.0.0.0", "::"):
         parser.error(f"the stack listens on every interface ({api_url}); pass --api-url http://<its address>:<port>")
     tiers: list[str] = args.tiers
+    if (
+        args.local_stack
+        and args.local_mode != "sim"
+        and args.worker == "null"
+        and (args.shell or args.ubuntu_tarball or "shell" in tiers)
+    ):
+        parser.error(
+            "`--tier shell` / `--shell` with `--local-stack` requires `--worker real` or `--local-mode sim`"
+        )
     needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "perf", "remote", "shell"))
     needs_data = any(t in tiers for t in ("data", "compute"))
 

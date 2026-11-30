@@ -87,17 +87,19 @@ fn seed_ubuntu_shell_blob_imports_rootfs_and_stores_bash_spec() {
 fn local_up_shell_validation_and_sim_mode() {
     let tmp = TempDirGuard::new("rvisor-local-shell-val").expect("tempdir");
 
-    // `--shell` with `--mode real --worker null` is refused cleanly.
-    let err = LocalStack::start(&LocalUpOptions {
-        mode: LocalMode::Real,
-        worker: WorkerKind::Null,
-        shell: true,
-        state_dir: Some(tmp.path().join("null-state")),
-        ..LocalUpOptions::default()
-    })
-    .err()
-    .expect("null worker with --shell must fail");
-    assert!(err.contains("--worker real"), "unexpected error: {err}");
+    // `--shell` with `--worker null` is refused cleanly in both `real` and default `auto` modes.
+    for mode in [LocalMode::Real, LocalMode::Auto] {
+        let err = LocalStack::start(&LocalUpOptions {
+            mode,
+            worker: WorkerKind::Null,
+            shell: true,
+            state_dir: Some(tmp.path().join(format!("null-state-{mode:?}"))),
+            ..LocalUpOptions::default()
+        })
+        .err()
+        .expect("null worker with --shell must fail");
+        assert!(err.contains("--worker real"), "unexpected error: {err}");
+    }
 
     // `--mode sim --shell` starts cleanly (sim serves its scripted shell without a tarball).
     let mut sim = LocalStack::start(&LocalUpOptions {

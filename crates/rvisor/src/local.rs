@@ -440,7 +440,7 @@ impl LocalStack {
             ));
         }
         let want_shell = opts.shell || opts.ubuntu_tarball.is_some();
-        if want_shell && opts.mode == LocalMode::Real && opts.worker == WorkerKind::Null {
+        if want_shell && opts.mode != LocalMode::Sim && opts.worker == WorkerKind::Null {
             return Err(
                 "`--shell` requires `--worker real` (or `--mode sim`); the null worker cannot boot Ubuntu"
                     .to_owned(),
@@ -1091,7 +1091,14 @@ fn start_real_components(
 ) -> Result<RealParts, String> {
     // On macOS (unless an explicit --bin-dir was provided for testing), delegate real mode
     // into the `rvisor-dev:arm64` Linux container.
+    let want_shell = opts.shell || opts.ubuntu_tarball.is_some();
     if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
+        if want_shell {
+            return Err(
+                "`--shell` / `--ubuntu-tarball` is not supported via macOS Docker delegation; run `rvisor local up --shell` on Linux (or `--mode sim`)"
+                    .to_owned(),
+            );
+        }
         if !opts.bind_host.is_loopback() || opts.api_key.is_some() {
             return Err(
                 "the macOS Docker stack serves the host's loopback without a key; --listen beyond loopback and API keys need a Linux stack machine"
@@ -1128,7 +1135,6 @@ fn start_real_components(
     }
 
     // 1. Prefer `rvisor-local-stack` binary when present (and using default warden worker).
-    let want_shell = opts.shell || opts.ubuntu_tarball.is_some();
     if opts.worker == WorkerKind::Warden
         && opts.api_key.is_none()
         && !want_shell
