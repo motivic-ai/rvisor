@@ -72,6 +72,7 @@ fn sample_probe(reclaimable: bool, idx: u8) -> HostProbe {
         page_size_bytes: 4096,
         user_va_bits: if idx.is_multiple_of(2) { 48 } else { 47 },
         warden_build_digest: [idx.wrapping_add(0x40); 32],
+        gpu_classes: Vec::new(),
     }
 }
 

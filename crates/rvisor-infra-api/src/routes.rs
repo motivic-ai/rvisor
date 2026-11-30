@@ -88,6 +88,7 @@ pub(crate) struct ApiState {
     pub(crate) service_tokens: ServiceTokenStore,
     pub(crate) router_tokens: RouterTokenStore,
     pub(crate) functions: std::sync::Arc<FunctionPoolStore>,
+    pub(crate) workflows: crate::workflows::WorkflowStore,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
@@ -183,6 +184,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
     }
     if req.path == "/v1/functions" || req.path.starts_with("/v1/functions/") {
         return functions::dispatch_functions(req, auth, state);
+    }
+
+    if req.path == "/v1/workflows" || req.path.starts_with("/v1/workflows/") {
+        return crate::workflows::dispatch_workflows(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {

@@ -33,6 +33,7 @@ pub mod service_auth;
 pub mod spec;
 pub mod tenancy;
 mod worker_rpc;
+pub mod workflows;
 
 use std::fmt;
 use std::io::{self, ErrorKind};
@@ -99,6 +100,15 @@ pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
     TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry, TierQuota, TierQuotaUsage,
 };
+pub use workflows::{
+    CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
+    MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_HISTORICAL_RUNS_PER_WORKFLOW,
+    MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN, MAX_RUNS_PER_WORKFLOW, MAX_STEP_ERROR_LEN,
+    MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES,
+    MAX_WORKFLOW_TIMEOUT_MS, MAX_WORKFLOWS_PER_TENANT, PatchWorkflowInput, StepCheckpointInput,
+    WorkflowDefinition, WorkflowError, WorkflowRun, WorkflowRunStatus, WorkflowStepRecord,
+    WorkflowStepStatus, WorkflowStore,
+};
 
 use backend::LogBackend;
 use internal_ingress::SignRateLimiter;
@@ -150,6 +160,8 @@ pub struct ApiConfig {
     pub router_tokens: RouterTokenStore,
     /// Tenant-scoped 5-field UTC cron triggers (Roadmap Step 4).
     pub cron_triggers: CronTriggerStore,
+    /// Tenant-isolated workflow definitions and durable step-state run store (Step 4).
+    pub workflows: WorkflowStore,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -203,6 +215,7 @@ impl fmt::Debug for ApiConfig {
             .field("service_tokens", &self.service_tokens)
             .field("router_tokens", &self.router_tokens)
             .field("cron_triggers", &self.cron_triggers)
+            .field("workflows", &self.workflows)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -246,6 +259,7 @@ impl ApiConfig {
             service_tokens: ServiceTokenStore::new(),
             router_tokens: RouterTokenStore::new(),
             cron_triggers: CronTriggerStore::new(),
+            workflows: WorkflowStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -327,6 +341,12 @@ impl ApiConfig {
     /// Supply a pre-populated [`RouterTokenStore`] for scoped service router credentials.
     pub fn with_router_tokens(mut self, tokens: RouterTokenStore) -> Self {
         self.router_tokens = tokens;
+        self
+    }
+
+    /// Supply a pre-populated [`WorkflowStore`] for `/v1/workflows`.
+    pub fn with_workflows(mut self, workflows: WorkflowStore) -> Self {
+        self.workflows = workflows;
         self
     }
 
@@ -501,6 +521,7 @@ impl ApiServer {
             service_tokens: config.service_tokens,
             router_tokens: config.router_tokens,
             functions: Arc::new(FunctionPoolStore::default()),
+            workflows: config.workflows,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
@@ -686,6 +707,11 @@ impl ApiServer {
     /// Access the server's live [`FunctionPoolStore`].
     pub fn functions(&self) -> &FunctionPoolStore {
         &self.state.functions
+    }
+
+    /// Access the server's live [`WorkflowStore`].
+    pub fn workflows(&self) -> &WorkflowStore {
+        &self.state.workflows
     }
 
     /// Block until the accept loop terminates (used by the standalone CLI binary).

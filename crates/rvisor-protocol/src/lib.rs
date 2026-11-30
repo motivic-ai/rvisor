@@ -36,6 +36,7 @@ pub use worker::{
     SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
     TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
+pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 
 /// Current wire protocol version.
 ///
@@ -77,6 +78,20 @@ pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
+
+/// Frame version of a `JoinRequest` that ends with `HostProbe::gpu_classes`.
+///
+/// It is above [`PROTOCOL_VERSION`] on purpose. No frame is built at it unless the sender
+/// names it, no session negotiates it, and `JoinRequest` is the only message that has it. It
+/// is not 3: that is the session version of [`SpawnSource::Bare`], where a join keeps the v2
+/// layout.
+///
+/// Only [`FrameHeader::decode_worker`] passes such a header; `FrameHeader::decode`, the
+/// warden channel and every reader built before this constant refuse it. A sender must expect
+/// an old peer to drop the connection at the header with the payload unread, which the sender
+/// usually sees as a connection reset rather than a clean close, and must fall back to the
+/// default framing on either.
+pub const JOIN_GPU_CLASSES_VERSION: u16 = 4;
 
 /// Current fixed-layout persisted log record version.
 pub const RECORD_VERSION: u16 = 1;
