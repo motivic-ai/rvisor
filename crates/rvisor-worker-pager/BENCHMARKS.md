@@ -1035,7 +1035,7 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ### Decisions Confirmed on Native `arm64`
 
 1. **`VerifyMode::Eager` remains the right default on `arm64`:** Cold `256 KiB` eager resolve adds only `+45.1 µs` mean (`574.31` vs `529.18 µs`, `+8.5%`) / `+113.3 µs` p50 (`417.70` vs `304.42 µs`) over `Lazy`, and identical `p99` (`957.32` vs `942.83 µs`), which is negligible relative to remote S3 RTT while preventing unverified cache poisoning.
-2. **Warm cache hits & concurrency scale cleanly on 4-vCPU Graviton3:** Single-client warm resolve over `RingPair` + `SCM_RIGHTS` takes **`19.98 µs` p50** (`25.97 µs` p99); concurrent warm resolves saturate 4 vCPUs at **`158k–170k resolves/s`** over `RingPair` (`32` jobs) and **`705k–749k resolves/s`** (`3.52–5.45 µs` p50) direct, with no contention cliff between shared-blob (`one`) and distinct-blob (`one each`) workloads.
+2. **Warm cache hits & concurrency scale cleanly on 4-vCPU Graviton3:** Single-client warm resolve over `RingPair` + `SCM_RIGHTS` takes **`19.98 µs` p50** (`25.97 µs` p99); concurrent warm resolves saturate 4 vCPUs at **`158k–170k resolves/s`** over `RingPair` at `8` jobs (`150k–158k resolves/s` at `32` jobs) and **`705k–749k resolves/s`** (`3.52–5.45 µs` p50) direct at `32` jobs, with no contention cliff between shared-blob (`one`) and distinct-blob (`one each`) workloads.
 3. **`WorkingSetList` prefetch delivers `106.0×` speedup (`46.09 ms -> 0.43 ms`)** against 2 ms RTT S3 on native `arm64`.
 4. **Not measured in this run:** Real WAN AWS S3 cross-host `BlobProfile` prefetch (Run 3a) and 64-core bare-metal Linux scaling (run used a 4-vCPU `c7g.xlarge` instance).
 
