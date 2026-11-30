@@ -10,6 +10,7 @@ pub mod client;
 mod codec;
 pub mod error;
 pub mod events;
+pub mod mtls;
 pub mod node;
 pub mod server;
 pub mod state_machine;
@@ -19,6 +20,10 @@ pub mod wire;
 pub use client::{MembershipClient, PingReply, RemoteEventStream};
 pub use error::{MembershipError, RpcErrorCode, RpcErrorInfo};
 pub use events::{EventHub, EventSubscription, MAX_SUBSCRIBER_QUEUE_LEN, RecvTimeoutError};
+pub use mtls::{
+    DEFAULT_MEMBERSHIP_MTLS_TIMEOUT, MembershipMtlsConfig, MembershipMtlsConnector,
+    MembershipMtlsError, MembershipMtlsListener, MembershipPeerRole, VerifiedMembershipPeer,
+};
 pub use node::MembershipNode;
 pub use server::{
     DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_IDLE_READ_TIMEOUT, DEFAULT_MAX_CONNECTIONS,
@@ -31,8 +36,10 @@ pub use state_machine::{
 pub use types::{
     DEFAULT_FENCE_MARGIN_MS, DEFAULT_LEASE_DURATION_MS, DEFAULT_SWEEP_INTERVAL_MS,
     DEFAULT_TELEMETRY_INTERVAL_MS, DepartureReason, GroupId, GroupKind, JoinOutcome, Locality,
-    MAX_GROUP_REPLICAS, MAX_LEASE_DURATION_MS, MembershipConfig, MembershipEvent,
+    MAX_GROUP_REPLICAS, MAX_LEASE_DURATION_MS, MAX_REGION_ID_LEN, MAX_REGION_REASON_LEN,
+    MembershipConfig, MembershipEvent, RegionState, RegionStatusEvent, RegionStatusRecord,
     RenewLeaseOutcome, ReplicaEndpoint, ReplicaRole, WorkerRecord, WorkerStatus,
+    validate_region_id, validate_region_reason,
 };
 pub use wire::{
     MAX_MEMBERSHIP_FRAME_PAYLOAD, MEMBERSHIP_FRAME_HEADER_LEN, MEMBERSHIP_FRAME_MAGIC,

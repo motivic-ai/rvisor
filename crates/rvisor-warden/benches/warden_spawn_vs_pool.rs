@@ -822,6 +822,7 @@ mod linux_x86_64 {
                 image,
                 argv: vec!["clone4m".into()],
                 env: vec![],
+                tty: false,
             })
             .expect("put 4 MiB cold boot spec");
 
@@ -960,6 +961,7 @@ mod linux_x86_64 {
                     image,
                     argv: vec!["tiny".into()],
                     env: vec![],
+                    tty: false,
                 })
                 .expect("put cold boot spec");
             spec

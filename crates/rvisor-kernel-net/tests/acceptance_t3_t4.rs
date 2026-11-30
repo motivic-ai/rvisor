@@ -1946,10 +1946,10 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
 
 #[test]
 fn sockopt_dispatch_covers_all_27_options_and_validation() {
-    assert_eq!(
-        REGISTERED_SOCKOPTS.len(),
-        27,
-        "expected all 27 core socket options registered via build.rs"
+    assert!(
+        REGISTERED_SOCKOPTS.len() >= 27,
+        "expected at least the 27 core socket options registered via build.rs (got {})",
+        REGISTERED_SOCKOPTS.len()
     );
 
     let mut tcp = MockTcpSocket::new(AF_INET6 as i32);

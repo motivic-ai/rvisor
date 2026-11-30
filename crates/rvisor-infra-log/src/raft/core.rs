@@ -945,6 +945,27 @@ impl RaftCore {
         }
     }
 
+    /// Compute the exact `(term, committed_config)` at `index` if `index` is currently
+    /// covered by the in-memory log or equals `snapshot_index`.
+    ///
+    /// Used by off-loop snapshot compaction to capture consistent snapshot metadata on the
+    /// Raft actor thread at the exact instant `StateMachine::begin_async_snapshot()` runs.
+    pub fn snapshot_meta_at(&self, index: u64) -> Option<(LeaderTerm, ClusterConfig)> {
+        let term = self.term_at(index)?;
+        let mut cfg = self.snapshot_config.clone();
+        if index > self.snapshot_index {
+            let count = (index - self.snapshot_index) as usize;
+            for entry in self.log.iter().take(count) {
+                if entry.kind == EntryKind::ConfChange
+                    && let Ok(decoded) = ClusterConfig::decode(&entry.payload)
+                {
+                    cfg = decoded;
+                }
+            }
+        }
+        Some((term, cfg))
+    }
+
     /// Compact the log prefix up through `compact_index`, persisting `snapshot_data`
     /// atomically and retaining any log suffix `> compact_index`.
     ///
@@ -974,23 +995,14 @@ impl RaftCore {
             )));
         }
         let target = compact_index;
-        let Some(new_snap_term) = self.term_at(target) else {
+        let Some((new_snap_term, new_snap_cfg)) = self.snapshot_meta_at(target) else {
             return Err(RaftError::Snapshot(format!(
                 "cannot compact to index {target}: term unavailable (snapshot_index={})",
                 self.snapshot_index
             )));
         };
 
-        // Compute exact committed membership config at `target`.
-        let mut new_snap_cfg = self.snapshot_config.clone();
         let drop_count = (target - self.snapshot_index) as usize;
-        for entry in self.log.iter().take(drop_count) {
-            if entry.kind == EntryKind::ConfChange
-                && let Ok(decoded) = ClusterConfig::decode(&entry.payload)
-            {
-                new_snap_cfg = decoded;
-            }
-        }
         for _ in 0..drop_count {
             self.log.pop_front();
         }

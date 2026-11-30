@@ -49,6 +49,7 @@ pub mod error;
 pub mod family;
 pub mod gc;
 pub mod http;
+pub mod region;
 pub mod registry;
 pub mod roots;
 pub mod staging;
@@ -64,6 +65,10 @@ pub use family::{
 };
 pub use gc::{GarbageCollector, GcConfig, GcReport, MarkResult, verify_reachable_closure};
 pub use http::{HttpRequest, HttpResponse, RegistryHttpHandler, RegistryHttpServer};
+pub use region::{
+    RegionHealthState, RegionReplicationController, RegionStateTransition, ReplicationStatus,
+    SweepGate, SweepPauseGuard, SweepRunGuard,
+};
 pub use registry::{ManifestRegistry, MarkLease};
 pub use roots::{
     CompositeLiveRootSource, CompositeVolumeRootSource, DataServiceLiveRootSource,
