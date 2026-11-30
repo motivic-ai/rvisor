@@ -71,6 +71,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
+use super::guardian::LeaseGuardian;
 use super::scope::{ConnFilter, DataScope, ScopeState, read_and_observe};
 
 /// Default guest directory of the data file.
@@ -628,6 +629,11 @@ impl DataFile {
         self.scope.as_ref().map_or((0, 0), |s| s.grant_counts())
     }
 
+    /// Attached [`LeaseGuardian`] when scoped with a guardian, or `None` otherwise.
+    pub fn guardian(&self) -> Option<&Arc<LeaseGuardian>> {
+        self.scope.as_ref().and_then(|s| s.guardian())
+    }
+
     /// Detach every open `/run/rvisor/data` host connection and wipe all scoped object/session
     /// grants and per-connection buffers for snapshot/clone hygiene.
     ///
@@ -699,11 +705,12 @@ impl DataFile {
     }
 
     /// Create a fresh [`DataFile`] for a cloned sandbox backed by the same upstream socket path,
-    /// with zero inherited host connections, buffers, or session/object grants.
+    /// with zero inherited host connections, buffers, session/object grants, or [`LeaseGuardian`].
     ///
     /// If `new_scope` is `Some(scope)`, installs that fresh [`DataScope`]; if `None` and `self`
-    /// was scoped, preserves only the pinned `namespace` with empty `allowed_objects` and
-    /// `allowed_sessions` so a clone never drops namespace pinning or inherits parent grants.
+    /// was scoped, preserves only the pinned `namespace` with empty `allowed_objects`, empty
+    /// `allowed_sessions`, and `guardian: None` so a clone never drops namespace pinning, inherits
+    /// parent grants, or aliases the parent's [`LeaseGuardian`].
     pub fn clone_for_new_sandbox(
         &self,
         vfs: &Vfs,

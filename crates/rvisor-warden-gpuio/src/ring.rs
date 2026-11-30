@@ -21,11 +21,13 @@
 //! - **Sealed `memfd` backing:** Created via `sys::create_memfd` with
 //!   `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` so no peer can shrink the ring to induce `SIGBUS`.
 
+use std::cell::Cell;
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{BrokerError, BrokerErrorCode, Result};
 use crate::protocol::{BrokerFd, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlResult, MAX_IOCTL_PATCHES};
@@ -43,6 +45,38 @@ const RING_VERSION: u32 = 2;
 /// Bounded adaptive spin iterations before entering cross-process `FUTEX_WAIT`
 /// (0% idle CPU when quiescent; eliminates kernel wakeup latency under bursts).
 const SPIN_ITERS: u32 = 256;
+
+/// [`SPIN_ITERS`], or `RVISOR_GPUIO_SPIN` read once per process: a knob for measuring the
+/// spin budget on both sides of the ring, not a tuning interface. An operator value of
+/// `u32::MAX` makes waiting threads busy-spin.
+fn spin_iters() -> u32 {
+    static SPIN: OnceLock<u32> = OnceLock::new();
+    *SPIN.get_or_init(|| {
+        std::env::var("RVISOR_GPUIO_SPIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(SPIN_ITERS)
+    })
+}
+
+thread_local! {
+    static RING_TIMING: Cell<bool> = const { Cell::new(false) };
+    static RING_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Enables or disables per-thread ring submission timing on the current thread.
+///
+/// Off by default so the normal warden/broker hot path pays only one TLS load and no
+/// clock reads.
+pub fn set_thread_ring_timing(enabled: bool) {
+    RING_TIMING.with(|on| on.set(enabled));
+}
+
+/// Nanoseconds this thread spent in ring submissions (submit to completion) since the last
+/// call, for callers that opt in with [`set_thread_ring_timing`].
+pub fn take_thread_ring_ns() -> u64 {
+    RING_NS.with(|ns| ns.replace(0))
+}
 
 /// How long a client sleeps on a slot before asking whether the broker connection ended.
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -320,6 +354,20 @@ impl IoctlRing {
         req: IoctlJobRequest,
         peer_alive: impl Fn() -> bool,
     ) -> Result<IoctlResult> {
+        let t0 = RING_TIMING.with(Cell::get).then(Instant::now);
+        let res = self.submit_and_wait_inner(req, peer_alive);
+        if let Some(t0) = t0 {
+            let ns = t0.elapsed().as_nanos() as u64;
+            RING_NS.with(|total| total.set(total.get() + ns));
+        }
+        res
+    }
+
+    fn submit_and_wait_inner(
+        &self,
+        req: IoctlJobRequest,
+        peer_alive: impl Fn() -> bool,
+    ) -> Result<IoctlResult> {
         let hdr = self.header();
 
         // 1. Allocate a free completion slot (`0..64`) from the atomic bitmap.
@@ -406,7 +454,7 @@ impl IoctlRing {
         }
 
         // 5. Short adaptive spin before entering `FUTEX_WAIT`.
-        for _ in 0..SPIN_ITERS {
+        for _ in 0..spin_iters() {
             if slot.state.load(Ordering::Acquire) == SLOT_DONE {
                 return Self::consume_completion(hdr, slot, slot_mask);
             }
@@ -622,7 +670,7 @@ impl IoctlRing {
         F: Fn() -> bool,
     {
         let hdr = self.header();
-        for _ in 0..SPIN_ITERS {
+        for _ in 0..spin_iters() {
             if Self::has_queued_work(hdr)
                 || self.local_revoked.load(Ordering::SeqCst)
                 || should_wake()
@@ -732,13 +780,28 @@ mod tests {
             }
         });
 
-        for i in 1..=8u64 {
+        // Timing is off by default so the hot path pays no clock reads.
+        set_thread_ring_timing(false);
+        take_thread_ring_ns();
+        for i in 1..=4u64 {
             let res = client_ring
                 .submit_and_wait(IoctlJobRequest::plain(BrokerFd(5), i, 0, 64))
                 .unwrap();
             assert_eq!(res.ret, i as i32 * 10);
         }
+        assert_eq!(take_thread_ring_ns(), 0, "default hot path does not time");
+
+        set_thread_ring_timing(true);
+        for i in 5..=8u64 {
+            let res = client_ring
+                .submit_and_wait(IoctlJobRequest::plain(BrokerFd(5), i, 0, 64))
+                .unwrap();
+            assert_eq!(res.ret, i as i32 * 10);
+        }
+        set_thread_ring_timing(false);
         worker.join().unwrap();
+        assert!(take_thread_ring_ns() > 0, "opt-in submissions were timed");
+        assert_eq!(take_thread_ring_ns(), 0, "and taking resets");
 
         // Broker revokes ring; even if hostile client overwrites `hdr.revoked` back to 0 in SHM,
         // broker's process-private `local_revoked` remains true and `try_claim` refuses work.

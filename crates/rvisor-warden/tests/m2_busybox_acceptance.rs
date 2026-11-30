@@ -79,6 +79,11 @@ impl Drop for RootDir {
 }
 
 fn run_sh(root: &RootDir, backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
+    let argv = ["/bin/sh", "-c", script];
+    run(root, backend, &argv)
+}
+
+fn run(root: &RootDir, backend: PlatformBackend, argv: &[&str]) -> (TaskExit, String, usize) {
     // The console sink is process-wide: one guest at a time.
     static CONSOLE: Mutex<()> = Mutex::new(());
     let _console = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -90,13 +95,9 @@ fn run_sh(root: &RootDir, backend: PlatformBackend, script: &str) -> (TaskExit, 
     let boot = ResolvedColdBoot {
         rootfs: None,
         elf_bytes: Vec::new(),
-        argv: vec![
-            b"/bin/sh".to_vec(),
-            b"-c".to_vec(),
-            script.as_bytes().to_vec(),
-        ],
+        argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
         envp: vec![b"PATH=/bin".to_vec(), b"HOME=/".to_vec()],
-        execfn: b"/bin/sh".to_vec(),
+        execfn: argv[0].as_bytes().to_vec(),
     };
     let fs = SandboxFsConfig::with_root(RootSource::HostDir(root.0.clone()));
     let mut sandbox = RunningSandbox::launch_with_fs(backend, boot, fs).expect("launch busybox");
@@ -139,5 +140,21 @@ fn busybox_sh_subshell_fork_and_wait() {
     assert_eq!(
         (exit, out.as_str(), frames),
         (TaskExit::GroupExited(0), "3\nsub\n", 0)
+    );
+}
+
+/// A `#!` script as init runs under its interpreter, as `execve` would run it:
+/// `argv` becomes `interp [arg] script argv[1..]`.
+#[test]
+fn busybox_script_as_init_runs_under_its_interpreter() {
+    let Some(elf) = busybox() else { return };
+    let root = RootDir::with_busybox(&elf, &["sh"]);
+    let init = root.0.join("init.sh");
+    std::fs::write(&init, "#!/bin/sh -e\necho \"$0 $*\"\nexit 4\n").unwrap();
+    std::fs::set_permissions(&init, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (exit, out, frames) = run(&root, PlatformBackend::Auto, &["/init.sh", "a", "b"]);
+    assert_eq!(
+        (exit, out.as_str(), frames),
+        (TaskExit::GroupExited(4), "/init.sh a b\n", 0)
     );
 }

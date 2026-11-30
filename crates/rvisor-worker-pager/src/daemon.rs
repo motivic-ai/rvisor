@@ -22,7 +22,8 @@ use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 use rvisor_ring::{DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig};
 
 use crate::cache::{
-    CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore, PagerCache, VerifyMode,
+    CacheAccountingMode, CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore,
+    PagerCache, VerifyMode,
 };
 use crate::client::default_pager_ring_config;
 use crate::error::{ErrorCode, PagerError};
@@ -57,6 +58,12 @@ pub struct PagerConfig {
     /// Most bytes of cache files one job may be handed over its life (default `None`:
     /// `max_cache_bytes`); see [`CacheConfig::max_job_bytes`].
     pub max_job_bytes: Option<u64>,
+    /// Optional per-tenant byte budget for the main blob cache (default `None` = unlimited);
+    /// see [`CacheConfig::max_tenant_bytes`].
+    pub max_tenant_bytes: Option<u64>,
+    /// Accounting mode for per-job and per-tenant cache budgets (default
+    /// [`CacheAccountingMode::FullBlob`]).
+    pub accounting_mode: CacheAccountingMode,
     /// Optional global byte budget for the external bucket cache (`<cache_dir>/ext/`; default
     /// `None` = unlimited).
     pub max_ext_cache_bytes: Option<u64>,
@@ -91,6 +98,8 @@ impl fmt::Debug for PagerConfig {
             .field("cache_dir", &self.cache_dir)
             .field("max_cache_bytes", &self.max_cache_bytes)
             .field("max_job_bytes", &self.max_job_bytes)
+            .field("max_tenant_bytes", &self.max_tenant_bytes)
+            .field("accounting_mode", &self.accounting_mode)
             .field("max_ext_cache_bytes", &self.max_ext_cache_bytes)
             .field("max_ext_tenant_bytes", &self.max_ext_tenant_bytes)
             .field("fetch_unit_bytes", &self.fetch_unit_bytes)
@@ -117,6 +126,8 @@ impl PagerConfig {
             cache_dir: cache_dir.into(),
             max_cache_bytes: 256 * 1024 * 1024,
             max_job_bytes: None,
+            max_tenant_bytes: None,
+            accounting_mode: CacheAccountingMode::FullBlob,
             max_ext_cache_bytes: None,
             max_ext_tenant_bytes: None,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
@@ -169,6 +180,7 @@ impl DaemonShared {
 
     fn register_sandbox(&self, reg: SandboxRegistration) -> Result<(), PagerError> {
         self.external.register_sandbox_grants(&reg)?;
+        self.cache.register_job_tenant(reg.job_id, reg.tenant_id);
         self.sandboxes
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -246,6 +258,8 @@ impl PagerDaemon {
             cache_dir: config.cache_dir.clone(),
             max_cache_bytes: config.max_cache_bytes,
             max_job_bytes: config.max_job_bytes,
+            max_tenant_bytes: config.max_tenant_bytes,
+            accounting_mode: config.accounting_mode,
             fetch_unit_bytes: config.fetch_unit_bytes,
             verify_mode: config.verify_mode,
             boot_id_override: config.boot_id_override.clone(),
@@ -1019,6 +1033,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut s3_secret_key: String = String::new();
     let mut max_cache_bytes: u64 = 256 * 1024 * 1024;
     let mut max_job_bytes: Option<u64> = None;
+    let mut max_tenant_bytes: Option<u64> = None;
+    let mut accounting_mode = CacheAccountingMode::FullBlob;
     let mut max_ext_cache_bytes: Option<u64> = None;
     let mut max_ext_tenant_bytes: Option<u64> = None;
     let mut fetch_unit_bytes: usize = DEFAULT_FETCH_UNIT;
@@ -1037,13 +1053,17 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      rvisor-worker-pager --cache-dir <PATH> [--socket <PATH>] [--admin-socket <PATH>] [--addr-file <PATH>]\n                      \
                      [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT|unix:///PATH>]\n                      \
                      [--s3-endpoint <URL> --s3-bucket <NAME> --s3-region <REG> --s3-access-key <ID> --s3-secret-key <KEY>]\n                      \
-                     [--max-cache-bytes <N>] [--max-job-bytes <N>] [--max-ext-cache-bytes <N>] [--max-ext-tenant-bytes <N>]\n                      \
+                     [--max-cache-bytes <N>] [--max-job-bytes <N>] [--max-tenant-bytes <N>] [--sparse-accounting]\n                      \
+                     [--max-ext-cache-bytes <N>] [--max-ext-tenant-bytes <N>]\n                      \
                      [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
                      [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]\n\n\
-                     --max-job-bytes <N>  bytes of cache files one job may be handed over its whole life\n\
-                     (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
-                     up to whole fetch units, plus 8 KiB; nothing is refunded until the job is unregistered,\n\
-                     and a resolve past the bound fails.",
+                     --max-job-bytes <N>     bytes of cache files one job may be handed over its whole life\n\
+                                             (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
+                                             up to whole fetch units, plus 8 KiB; nothing is refunded until the job is unregistered,\n\
+                                             and a resolve past the bound fails.\n\
+                     --max-tenant-bytes <N>  per-tenant byte budget across active jobs of a tenant (default: unlimited).\n\
+                                             Shared (BlobId, generation) files across jobs of the same tenant are charged once.\n\
+                     --sparse-accounting     charge per-job and per-tenant budgets by materialized fetch units instead of full blob size.",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -1097,6 +1117,15 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 max_job_bytes = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --max-job-bytes {raw:?}: {e}"))
                 })?);
+            }
+            "--max-tenant-bytes" => {
+                let raw = next_arg(args, &mut i, "--max-tenant-bytes")?;
+                max_tenant_bytes = Some(raw.parse().map_err(|e| {
+                    PagerError::InvalidConfig(format!("invalid --max-tenant-bytes {raw:?}: {e}"))
+                })?);
+            }
+            "--sparse-accounting" => {
+                accounting_mode = CacheAccountingMode::PresentUnits;
             }
             "--max-ext-cache-bytes" => {
                 let raw = next_arg(args, &mut i, "--max-ext-cache-bytes")?;
@@ -1198,6 +1227,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut cfg = PagerConfig::new(cache_dir);
     cfg.max_cache_bytes = max_cache_bytes;
     cfg.max_job_bytes = max_job_bytes;
+    cfg.max_tenant_bytes = max_tenant_bytes;
+    cfg.accounting_mode = accounting_mode;
     cfg.max_ext_cache_bytes = max_ext_cache_bytes;
     cfg.max_ext_tenant_bytes = max_ext_tenant_bytes;
     cfg.fetch_unit_bytes = fetch_unit_bytes;
@@ -1737,6 +1768,8 @@ fn encode_stats(s: &CacheStats) -> String {
         ("held_blobs", s.held_blobs as u64),
         ("held_bytes", s.held_bytes),
         ("quota_denials", s.quota_denials),
+        ("tenant_budget_rejections", s.tenant_budget_rejections),
+        ("active_tenants", s.active_tenants as u64),
         ("metadata_entries", s.metadata_entries as u64),
         ("recovered_blobs", s.recovered_blobs as u64),
         ("recovered_units", s.recovered_units),
@@ -1775,6 +1808,8 @@ fn decode_stats(body: &str) -> Result<CacheStats, PagerError> {
             "held_blobs" => s.held_blobs = n as usize,
             "held_bytes" => s.held_bytes = n,
             "quota_denials" => s.quota_denials = n,
+            "tenant_budget_rejections" => s.tenant_budget_rejections = n,
+            "active_tenants" => s.active_tenants = n as usize,
             "metadata_entries" => s.metadata_entries = n as usize,
             "recovered_blobs" => s.recovered_blobs = n as usize,
             "recovered_units" => s.recovered_units = n,
@@ -1819,6 +1854,8 @@ mod tests {
             held_blobs: 14,
             held_bytes: 15,
             quota_denials: 18,
+            tenant_budget_rejections: 20,
+            active_tenants: 21,
             metadata_entries: 19,
             recovered_blobs: 16,
             recovered_units: 17,

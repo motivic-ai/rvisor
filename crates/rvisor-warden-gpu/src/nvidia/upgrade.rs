@@ -71,6 +71,7 @@ pub struct NvidiaUpgradeState {
     pub object_tree: RmObjectTreeSnapshot,
     pub uvm_initialized_with_sharing: bool,
     pub uvm_sharing_added: Vec<GuestFd>,
+    pub dev_dir: String,
     pub device_instances: BTreeMap<u32, u32>,
     pub mmap_contexts: BTreeMap<GuestFd, u64>,
     pub client_fds: BTreeMap<u32, BrokerFdId>,
@@ -172,6 +173,8 @@ impl NvidiaUpgradeState {
                 enc.u32(obj);
             }
         }
+
+        enc.str(&self.dev_dir, "dev_dir")?;
 
         Ok(enc.buf)
     }
@@ -295,6 +298,8 @@ impl NvidiaUpgradeState {
             });
         }
 
+        let dev_dir = dec.string("dev_dir")?;
+
         if dec.remaining() != 0 {
             return Err(invalid_upgrade(format!(
                 "trailing {} byte(s) in upgrade state",
@@ -310,6 +315,7 @@ impl NvidiaUpgradeState {
             object_tree,
             uvm_initialized_with_sharing,
             uvm_sharing_added,
+            dev_dir,
             device_instances,
             mmap_contexts,
             client_fds,
@@ -468,6 +474,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             object_tree,
             uvm_initialized_with_sharing,
             uvm_sharing_added,
+            dev_dir: self.dev_dir.clone(),
             device_instances,
             mmap_contexts,
             client_fds,
@@ -780,6 +787,10 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             }
         }
 
+        if state.dev_dir.is_empty() {
+            return Err(invalid_upgrade("dev_dir must not be empty"));
+        }
+
         Ok(Self {
             passthrough,
             assigned_gpus: state.assigned_gpus,
@@ -792,6 +803,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 state.uvm_initialized_with_sharing,
             ),
             uvm_sharing_added: Mutex::new(uvm_sharing_added),
+            dev_dir: state.dev_dir,
             device_instances: Mutex::new(state.device_instances),
             denied: Mutex::new(BTreeMap::new()),
             mmap_contexts: Mutex::new(mmap_contexts),

@@ -86,4 +86,6 @@ pub use protocol::{
 #[cfg(target_os = "linux")]
 pub use ring::{IOCTL_RING_CAPACITY, IoctlJobRequest, IoctlRing};
 #[cfg(target_os = "linux")]
-pub use server::{BrokerServer, BrokerShutdownHandle, IoctlExecutor, RealIoctlExecutor};
+pub use server::{
+    BrokerServer, BrokerShutdownHandle, FnExecutor, IoctlExecutor, RealIoctlExecutor,
+};
