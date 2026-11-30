@@ -1502,12 +1502,11 @@ fn rollback_restores_and_pokes_blue_tx_and_timer_wakers() {
 
     // 3. Prove the restored wakers remain installed on `NetSubsystem` and actually fire on
     //    subsequent live dataplane activity after rollback (no stalled `WardenShmNicPump`).
-    //    Flush any residual delayed-ACK timer so `park_timers()` parks at `None` (`u64::MAX`).
-    let _ = fx
-        .blue_state
-        .net
-        .stack()
-        .poll_timers(next_now_us() + 100_000);
+    //    Flush any residual delayed-ACK timer on both stacks so the peer's ACK
+    //    disarms Blue's RTO and `park_timers()` parks at `None` (`u64::MAX`).
+    let flush_now = next_now_us() + 100_000;
+    let _ = fx.peer_stack.poll_timers(flush_now);
+    let _ = fx.blue_state.net.stack().poll_timers(flush_now);
     let blue_nic = fx.blue_state.nic.as_mut().expect("blue NIC retained");
     pump_until_quiescent(
         &fx.switch,
