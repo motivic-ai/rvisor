@@ -2,7 +2,7 @@
 
 use rvisor_kernel_arch::x86_64::syscall::SYS_FTRUNCATE as SYS_FTRUNCATE_X86_64;
 
-use crate::sys::_fs::{ARM64_SYS_FTRUNCATE, offset_from_arg, tri};
+use crate::sys::_fs::{ARM64_SYS_FTRUNCATE, caller_cred, offset_from_arg, tri};
 use crate::sys::_sock::{fd_from_arg, require_vfs};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -14,7 +14,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let (vfs, fd_table) = tri!(require_vfs(ctx));
     let fd = tri!(fd_from_arg(args.args[0]));
     let len = tri!(offset_from_arg(args.args[1]));
-    vfs.ftruncate(ctx.thread, fd_table, fd, len)
+    let cred = caller_cred(ctx);
+    vfs.ftruncate_with_cred(ctx.thread, fd_table, fd, len, cred)
         .map(|()| 0)
         .into()
 }

@@ -2,7 +2,9 @@
 
 use rvisor_kernel_arch::x86_64::syscall::SYS_TRUNCATE as SYS_TRUNCATE_X86_64;
 
-use crate::sys::_fs::{ARM64_SYS_TRUNCATE, offset_from_arg, read_path, require_fs, tri};
+use crate::sys::_fs::{
+    ARM64_SYS_TRUNCATE, caller_cred, offset_from_arg, read_path, require_fs, tri,
+};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "truncate";
@@ -13,7 +15,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let (vfs, _, fs_ctx) = tri!(require_fs(ctx));
     let len = tri!(offset_from_arg(args.args[1]));
     let path = tri!(read_path(ctx, args.args[0]));
-    vfs.truncate(ctx.thread, fs_ctx, &path, len)
+    let cred = caller_cred(ctx);
+    vfs.truncate_with_cred(ctx.thread, fs_ctx, &path, len, cred)
         .map(|()| 0)
         .into()
 }
