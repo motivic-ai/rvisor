@@ -35,6 +35,12 @@ Tiers:
                 unauthenticated GET -> 401, boot the seeded fixture, SIGTERM it, read exit status,
                 with create->ready, terminate->exit and GET round-trip timings in a one-line
                 `remote_summary=<json>`. Guest output is not readable through the API yet.
+  - `shell`:    Only when named (not in `all`). Drives `rvisor shell` on a real Unix pty against either
+                `--local-stack` (sim or `--worker real --shell`) or a running stack (`--client-env` /
+                `--api-url` + `--api-key-file` + `--spec-digest`): measures time to first prompt, runs a
+                command (`echo` in sim, `cat /etc/os-release` in Ubuntu), verifies `exit 7` propagates,
+                verifies ephemeral cleanup (no live sandbox left) and `GET /v1/sandboxes/<id>/output`,
+                and emits `shell_summary=<json>`.
 """
 
 from __future__ import annotations
@@ -778,6 +784,8 @@ class _ManagedLocalStack:
         capacity: int = 256,
         strict_g1: bool = False,
         api_key: str | None = None,
+        shell: bool = False,
+        ubuntu_tarball: str | None = None,
         startup_timeout: float = 15.0,
     ) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="rvisor-e2e-stack-")
@@ -790,6 +798,8 @@ class _ManagedLocalStack:
         self.data_url: str | None = None
         self.spec_digest: str | None = None
         self.image_digest: str | None = None
+        self.shell_spec_digest: str | None = None
+        self.ubuntu_image_id: str | None = None
         try:
             state_dir = os.path.join(self._tmpdir.name, "state")
             env_file = os.path.join(self._tmpdir.name, "stack.env")
@@ -824,6 +834,10 @@ class _ManagedLocalStack:
                 cmd.append("--strict-g1")
             if api_key:
                 cmd.extend(["--api-key", api_key])
+            if shell:
+                cmd.append("--shell")
+            if ubuntu_tarball:
+                cmd.extend(["--ubuntu-tarball", ubuntu_tarball])
 
             self._log_fh = open(self._log_path, "wb")
             self._proc = subprocess.Popen(
@@ -851,6 +865,8 @@ class _ManagedLocalStack:
                         self.data_url = parsed.get("RVISOR_DATA_URL") or None
                         self.spec_digest = parsed.get("RVISOR_SPEC_DIGEST") or None
                         self.image_digest = parsed.get("RVISOR_IMAGE_DIGEST") or None
+                        self.shell_spec_digest = parsed.get("RVISOR_SHELL_SPEC_DIGEST") or None
+                        self.ubuntu_image_id = parsed.get("RVISOR_UBUNTU_IMAGE_ID") or None
                         break
                 if self._proc.poll() is not None:
                     break
@@ -1611,6 +1627,249 @@ def run_remote_tier(
     return results, summary
 
 
+_SIM_SHELL_DUMMY_SPEC_DIGEST = "0" * 64
+
+
+def _pty_read_until(
+    master_fd: int,
+    proc: subprocess.Popen[bytes],
+    needles: tuple[bytes, ...],
+    buf: bytearray,
+    deadline: float,
+) -> bytes:
+    """Read from `master_fd` until any needle appears in `buf` or deadline/exit."""
+    import select
+
+    while True:
+        for n in needles:
+            if n in buf:
+                return n
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise AssertionError(
+                f"timed out waiting for {[n.decode('utf-8', 'replace') for n in needles]!r}; "
+                f"captured={buf[-600:].decode('utf-8', 'replace')!r}"
+            )
+        rlist, _, _ = select.select([master_fd], [], [], min(0.05, rem))
+        if rlist:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                chunk = b""
+            if chunk:
+                buf.extend(chunk)
+                continue
+            # PTY EOF (slave closed)
+            for n in needles:
+                if n in buf:
+                    return n
+            raise AssertionError(
+                f"rvisor shell closed pty before {[n.decode('utf-8', 'replace') for n in needles]!r} "
+                f"(rc={proc.poll()}); captured={buf[-600:].decode('utf-8', 'replace')!r}"
+            )
+        if proc.poll() is not None:
+            # Drain any remaining bytes buffered in the pty.
+            while True:
+                r2, _, _ = select.select([master_fd], [], [], 0.01)
+                if not r2:
+                    break
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            for n in needles:
+                if n in buf:
+                    return n
+            raise AssertionError(
+                f"rvisor shell exited early (rc={proc.returncode}) before "
+                f"{[n.decode('utf-8', 'replace') for n in needles]!r}; "
+                f"captured={buf[-600:].decode('utf-8', 'replace')!r}"
+            )
+
+
+def run_shell_tier(
+    *,
+    rvisor_bin: str | None,
+    spec_digest: str | None,
+    is_sim: bool,
+    step_timeout: float = 20.0,
+) -> tuple[list[CaseResult], dict[str, Any]]:
+    """Drive `rvisor shell` on a real Unix pty, check exit status, ephemeral cleanup, and output."""
+    summary: dict[str, Any] = {
+        "api_url": _safe_api_url(),
+        "mode": "sim" if is_sim else "real",
+        "first_prompt_ms": None,
+        "exit_code": None,
+        "job_id": None,
+        "ok": False,
+    }
+    state: dict[str, Any] = {"before_ids": set(), "job_id": None, "marker": "rvisor-shell-e2e-ok"}
+
+    def case_pty_interactive_and_exit_status() -> str:
+        if os.name != "posix":
+            raise _SkipCase("pty shell tier requires a POSIX host")
+        import fcntl
+        import pty
+        import struct
+        import termios
+
+        bin_path = rvisor_bin or _find_workspace_binary("rvisor")
+        if not bin_path:
+            raise AssertionError(
+                "could not find `rvisor` binary (run `cargo build -p rvisor` or pass `--rvisor-bin`)"
+            )
+        effective_digest = spec_digest or (_SIM_SHELL_DUMMY_SPEC_DIGEST if is_sim else None)
+        if not effective_digest:
+            raise AssertionError(
+                "shell tier requires RVISOR_SHELL_SPEC_DIGEST / --spec-digest (or `--local-stack --worker real --shell`)"
+            )
+
+        client = rvisor.Client()
+        try:
+            state["before_ids"] = {sb.job_id for sb in client.list_sandboxes()}
+        finally:
+            client.close()
+
+        master_fd, slave_fd = pty.openpty()
+        proc: subprocess.Popen[bytes] | None = None
+        buf = bytearray()
+        try:
+            winsz = struct.pack("HHHH", 24, 80, 0, 0)
+            fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsz)
+
+            cmd = [bin_path, "shell", "--spec-digest", effective_digest]
+            env = os.environ.copy()
+            t0 = time.monotonic()
+            proc = subprocess.Popen(
+                cmd,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+
+            deadline = time.monotonic() + step_timeout
+            if is_sim:
+                _pty_read_until(master_fd, proc, (b"sim$ ",), buf, deadline)
+                first_prompt_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                summary["first_prompt_ms"] = first_prompt_ms
+                os.write(master_fd, f"echo {state['marker']}\r".encode("utf-8"))
+                # Wait for the echoed response line, not just the typed command echo.
+                _pty_read_until(
+                    master_fd,
+                    proc,
+                    (f"\r\n{state['marker']}\r\n".encode("utf-8"),),
+                    buf,
+                    deadline,
+                )
+                os.write(master_fd, b"exit 7\r")
+            else:
+                # Wait for any first output from the shell (prompt or banner).
+                _pty_read_until(master_fd, proc, (b"#", b"$", b"\n"), buf, deadline)
+                first_prompt_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                summary["first_prompt_ms"] = first_prompt_ms
+                # Build the marker dynamically so raw PTY input echo cannot satisfy the check.
+                os.write(
+                    master_fd,
+                    b"printf '%s-%s\\n' rvisor shell-e2e-ok; cat /etc/os-release\r",
+                )
+                _pty_read_until(master_fd, proc, (state["marker"].encode("utf-8"),), buf, deadline)
+                _pty_read_until(master_fd, proc, (b"Ubuntu",), buf, deadline)
+                os.write(master_fd, b"exit 7\r")
+
+            # Drain pty while waiting for exit.
+            exit_deadline = time.monotonic() + step_timeout
+            import select
+
+            while proc.poll() is None:
+                rem = exit_deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise AssertionError(
+                        f"rvisor shell did not exit after `exit 7`; captured={buf[-400:].decode('utf-8', 'replace')!r}"
+                    )
+                rlist, _, _ = select.select([master_fd], [], [], min(0.05, rem))
+                if rlist:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        chunk = b""
+                    if chunk:
+                        buf.extend(chunk)
+
+            rc = proc.returncode
+            summary["exit_code"] = rc
+            if rc != 7:
+                raise AssertionError(
+                    f"expected `rvisor shell` exit code 7 after `exit 7`, got {rc}; "
+                    f"captured={buf[-600:].decode('utf-8', 'replace')!r}"
+                )
+            return (
+                f"mode={summary['mode']} first_prompt_ms={summary['first_prompt_ms']:.2f} "
+                f"exit_code={rc}"
+            )
+        finally:
+            if proc is not None and proc.poll() is None:
+                _terminate_process_group(proc)
+            if slave_fd >= 0:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+
+    def case_ephemeral_cleanup_and_output() -> str:
+        client = rvisor.Client()
+        try:
+            # `rvisor shell` exits as soon as the console Exit frame arrives; poll briefly
+            # for the worker's exit record to settle in the control plane.
+            poll_deadline = time.monotonic() + min(step_timeout, 5.0)
+            sb = None
+            while True:
+                after = client.list_sandboxes()
+                created = [s for s in after if s.job_id not in state["before_ids"]]
+                if created:
+                    sb = created[-1]
+                    if sb.state == "exited":
+                        break
+                if time.monotonic() >= poll_deadline:
+                    break
+                time.sleep(0.05)
+            if sb is None:
+                raise AssertionError("shell session created no visible sandbox record")
+            state["job_id"] = sb.job_id
+            summary["job_id"] = sb.job_id
+            if sb.state != "exited":
+                raise AssertionError(
+                    f"ephemeral shell sandbox {sb.job_id} expected state=exited, got {sb.state!r}"
+                )
+            out = client.sandbox_output(sb.job_id)
+            text = out.data.decode("utf-8", errors="replace")
+            if state["marker"] not in text:
+                raise AssertionError(
+                    f"sandbox_output({sb.job_id}) missing marker {state['marker']!r}; got {text[-300:]!r}"
+                )
+            return f"job_id={sb.job_id} state={sb.state} output_bytes={len(out.data)}"
+        finally:
+            client.close()
+
+    results = [
+        _run_case("shell", "pty_interactive_and_exit_status", case_pty_interactive_and_exit_status, strict=True),
+        _run_case("shell", "ephemeral_cleanup_and_output", case_ephemeral_cleanup_and_output, strict=True),
+    ]
+    summary["ok"] = all(r.status != "fail" for r in results)
+    return results, summary
+
+
 def run_perf_tier(
     *,
     iterations: int,
@@ -2050,7 +2309,7 @@ def _format_runtime_table(rc: dict[str, Any]) -> str:
 
 
 _ALL_TIERS = ("g1", "rpc", "frontend", "m2", "m3", "m5", "data", "compute", "perf")
-_NAMED_ONLY_TIERS = ("remote",)
+_NAMED_ONLY_TIERS = ("remote", "shell")
 
 
 def _positive_int(raw: str) -> int:
@@ -2196,6 +2455,27 @@ def main(argv: list[str] | None = None) -> int:
         default=5,
         help="Guest boot/SIGTERM/exit iterations for the remote tier (default: 5)",
     )
+    parser.add_argument(
+        "--shell",
+        action="store_true",
+        help="Pass `--shell` to `rvisor local up` when `--local-stack` is set (imports Ubuntu rootfs tarball)",
+    )
+    parser.add_argument(
+        "--ubuntu-tarball",
+        metavar="PATH",
+        help="Pass `--ubuntu-tarball PATH` to `rvisor local up` when `--local-stack` is set",
+    )
+    parser.add_argument(
+        "--rvisor-bin",
+        metavar="PATH",
+        help="Explicit path to the `rvisor` CLI binary (used by `--local-stack` and `--tier shell`)",
+    )
+    parser.add_argument(
+        "--shell-timeout",
+        type=float,
+        default=20.0,
+        help="Per-step timeout in seconds for `--tier shell` (default: 20.0)",
+    )
     args = parser.parse_args(argv)
     if args.self_test and args.local_stack:
         parser.error("--self-test and --local-stack are mutually exclusive")
@@ -2215,7 +2495,16 @@ def main(argv: list[str] | None = None) -> int:
     if api_url and urlsplit(api_url).hostname in ("0.0.0.0", "::"):
         parser.error(f"the stack listens on every interface ({api_url}); pass --api-url http://<its address>:<port>")
     tiers: list[str] = args.tiers
-    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "perf", "remote"))
+    if (
+        args.local_stack
+        and args.local_mode != "sim"
+        and args.worker == "null"
+        and (args.shell or args.ubuntu_tarball or "shell" in tiers)
+    ):
+        parser.error(
+            "`--tier shell` / `--shell` with `--local-stack` requires `--worker real` or `--local-mode sim`"
+        )
+    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "perf", "remote", "shell"))
     needs_data = any(t in tiers for t in ("data", "compute"))
 
     mock_srv = None
@@ -2228,6 +2517,7 @@ def main(argv: list[str] | None = None) -> int:
     old_rpc_url = os.environ.get("RVISOR_RPC_URL")
     managed_env = bool(args.self_test or args.local_stack or remote_flags)
     remote_summary: dict[str, Any] | None = None
+    shell_summary: dict[str, Any] | None = None
 
     try:
         if args.self_test or args.local_stack:
@@ -2272,7 +2562,7 @@ def main(argv: list[str] | None = None) -> int:
             os.environ.pop("RVISOR_API_KEY", None)
             os.environ.pop("RVISOR_DATA_URL", None)
             os.environ.pop("RVISOR_RPC_URL", None)
-            rvisor_bin = _find_workspace_binary("rvisor")
+            rvisor_bin = args.rvisor_bin or _find_workspace_binary("rvisor")
             if not rvisor_bin:
                 raise RuntimeError(
                     "could not find `rvisor` binary for --local-stack (run `cargo build -p rvisor` or use `cargo xtask e2e --local-stack`)"
@@ -2280,6 +2570,7 @@ def main(argv: list[str] | None = None) -> int:
             local_api_key = (
                 f"rvk_e2e_{secrets.token_hex(12)}" if ("m5" in tiers or "rpc" in tiers or "remote" in tiers) else None
             )
+            want_local_shell = bool(args.shell or args.ubuntu_tarball or ("shell" in tiers and args.local_mode != "sim"))
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
@@ -2287,6 +2578,9 @@ def main(argv: list[str] | None = None) -> int:
                 capacity=max(256, args.perf_iters + 64),
                 strict_g1=False,
                 api_key=local_api_key,
+                shell=want_local_shell,
+                ubuntu_tarball=args.ubuntu_tarball,
+                startup_timeout=45.0 if (want_local_shell and args.worker != "null") else 15.0,
             )
             assert local_stack.api_url is not None
             os.environ["RVISOR_API_URL"] = local_stack.api_url
@@ -2348,6 +2642,23 @@ def main(argv: list[str] | None = None) -> int:
         if "remote" in tiers:
             remote_res, remote_summary = run_remote_tier(guest=guest, iterations=args.remote_iters)
             all_results.extend(remote_res)
+        if "shell" in tiers:
+            shell_spec_digest = (
+                args.spec_digest
+                or (local_stack.shell_spec_digest if local_stack is not None else None)
+                or client_env.get("RVISOR_SHELL_SPEC_DIGEST")
+                or client_env.get("RVISOR_SPEC_DIGEST")
+                or os.environ.get("RVISOR_SHELL_SPEC_DIGEST")
+                or os.environ.get("RVISOR_SPEC_DIGEST")
+            )
+            shell_is_sim = bool(args.local_stack and args.local_mode == "sim")
+            shell_res, shell_summary = run_shell_tier(
+                rvisor_bin=args.rvisor_bin,
+                spec_digest=shell_spec_digest,
+                is_sim=shell_is_sim,
+                step_timeout=args.shell_timeout,
+            )
+            all_results.extend(shell_res)
 
         if args.save and scoreboard is not None:
             with open(args.save, "w", encoding="utf-8") as fh:
@@ -2392,6 +2703,8 @@ def main(argv: list[str] | None = None) -> int:
             report["comparison"] = comparison_lines
         if remote_summary is not None:
             report["remote"] = remote_summary
+        if shell_summary is not None:
+            report["shell"] = shell_summary
 
         if args.json:
             print(json.dumps(report, indent=2))
@@ -2420,6 +2733,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(line)
             if remote_summary is not None:
                 print(f"remote_summary={json.dumps(remote_summary, sort_keys=True)}")
+            if shell_summary is not None:
+                print(f"shell_summary={json.dumps(shell_summary, sort_keys=True)}")
             print(f"\nSummary: {passed} passed, {skipped} skipped, {failed} failed ({len(all_results)} total)")
 
         return 0 if failed == 0 else 1
