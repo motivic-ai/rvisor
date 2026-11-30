@@ -320,6 +320,7 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
     run_boot_with_launcher(boot, None, |boot| {
         let fs = SandboxFsConfig {
             data_socket: args.data_socket.clone(),
+            gpus: args.gpus.clone(),
             ..SandboxFsConfig::default()
         };
         RunningSandbox::launch_with_fs(args.platform, boot, fs)

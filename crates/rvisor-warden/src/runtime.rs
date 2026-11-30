@@ -5,7 +5,7 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,7 @@ use rvisor_kernel_sys::{
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables};
 use rvisor_protocol::{HostArch, JobId, JobTier};
+use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
 use rvisor_warden_guestfs::{GuestFs, GuestFsConfig, MaintenanceKind, with_calling_thread_group};
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, PassPolicy, RestoreInput,
@@ -255,6 +256,7 @@ pub struct RunningSandbox {
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
     tty: Option<TtyHandle>,
+    installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     guest_tx: Option<WardenGuestTxHandle>,
     pass_driver: Option<BackgroundPassHandle>,
 }
@@ -1046,6 +1048,7 @@ impl RunningSandbox {
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
         let fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
+        let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
         let guestfs = Arc::clone(fs.guestfs());
 
         // Release the setup thread's quiescence registration before spawning the runner
@@ -1301,6 +1304,7 @@ impl RunningSandbox {
             completed: false,
             live_snapshot,
             tty,
+            installed_gpus,
             guest_tx: None,
             pass_driver: None,
         })
@@ -1397,6 +1401,15 @@ impl RunningSandbox {
     /// Read-only accessor to the sandbox's `/run/rvisor` [`GuestFs`] coordinator.
     pub fn guestfs(&self) -> &Arc<GuestFs> {
         &self.guestfs
+    }
+
+    /// Tracked GPU bytes (device VRAM + UVM) across attached GPUs, or `0` when none
+    /// or after teardown.
+    pub fn tracked_gpu_bytes(&self) -> u64 {
+        self.installed_gpus
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0, |g| g.tracked_gpu_bytes())
     }
 
     /// Attach a non-blocking [`WardenGuestTxBackend`] handling guest writes to
