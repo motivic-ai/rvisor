@@ -4042,3 +4042,100 @@ ceiling saving at the platform layer, spin (F1 - P1)          724.9
 2. **The filters and the FP state are not where the time goes:** the vCPU-shaped filter costs about 14 ns on a native `svc` and a second one about 2 ns, both inside the spread; the frame carries one 528-byte `fpsimd` record whether or not the guest has just written `v0`-`v31` (no SVE here, so no `sve` record), and writing them changes the trap by 10 ns, inside the spread. The stub handler's own register copying is about 22 ns, also inside the spread.
 3. **The ceiling:** a patched site that keeps the same hand-off measures 282 ns (P1) against 950 ns for the whole trap (F1), 3.4× less and 668 ns saved per syscall at the platform layer. That is the loose bound: P1 has no `Platform::run` bookkeeping, which stays with patching, so by this section's own accounting the ceiling is 950 / (282 + 120) ≈ 2.4×. P1 is indistinguishable from the bare hand-off (H1), so the trampoline's register save, `x8` check and trylock cost nothing measurable here. P1 also leaves out the per-thread lookup that multi-threaded guests need (design note section 2); with one extra filtered `svc` for it (`gettid`, about K2 = 159 ns) a real patched site would be about 560 ns, 41 % under F1. These are ceilings on a Docker VM, not a prediction of the warden's number.
 4. **Open:** all of it on native hardware (the rented Neoverse-V1 machine of the section "Native arm64 Linux" above measured `trap_cost` at 2.36 µs p50 there, with a 0.23 µs native `svc`, so the split may differ a lot); whether an SVE CPU puts an `sve` record with register payload in the `SIGSYS` frame when the guest has just used SVE (K0s / K3s, SVE hosts only); and the futex rows (22 to 36 µs, wake-up latency of a busy VM; the spread swallows every difference between them, so nothing is decided by them).
+
+---
+
+# Guest `fork` Cost & Non-Blocking Stub Reap (`fork_cost`)
+
+Measures (Part 1) the address-space life cycle across `SeccompTrapPlatform` (default `spin_ns = 50 us` and `spin_ns = 0`), `PtracePlatform`, and `KvmPlatform`, and (Part 2) an end-to-end 300-fork loop (`benches/guests/fork_guest.c`: `fork`, child exits, parent `wait4`s) across native Linux, `runsc --platform=systrap`, and `rvisor-warden` (`systrap`, `kvm`, `ptrace`) in interleaved rounds.
+
+Two `SeccompTrapPlatform` changes on `platform-x86-fork-cost` (`23f7c459` / `7be0d438`):
+1. **Slot-0 thread creation without `/proc` inside `StubProcess::spawn`**: before `spawn` returns, no guest code has ever executed in the stub, so Thread 0's `clone` return in `mm_ret` gives the tid and `STATE_STUB_READY` (published only after `prctl(PR_SET_SECCOMP)`) proves the vCPU filter without scanning `/proc/<pid>/task`. Subsequent threads created via `PoolStep::Create` keep the full `/proc` check.
+2. **Non-blocking stub reap sweep (`DyingStubs`)**: `destroy_address_space` unmaps `[0, stub_base)` on Thread 0 (synchronous TLB flush, guaranteeing no guest frame stays mapped when `destroy_address_space` returns), sends `SIGKILL`, and queues the killed stub for non-blocking reaping on later `new_address_space` / `destroy_address_space` calls (capped at `MAX_DYING_STUBS = 8`, synchronous fallback when another holder exists, drained completely on platform drop). An earlier prototype with a background keeper thread and pre-spawned spare stub (`943e5666`, `a4946a10`) was dropped in `23f7c459`: forking the warden in the background slowed concurrent threads and cost extra CPU with no end-to-end win, and kept an extra idle stub per sandbox.
+
+- **Commands:**
+  - Full 3-run record (Part 1 + Part 2): `cargo build --release -p rvisor-warden --bin rvisor-warden && cargo bench -p rvisor-kernel-platform --bench fork_cost` (3 invocations at `549ec8d6`).
+  - Back-to-back interleaved before/after (Part 2): `FORK_COST_ONLY=e2e FORK_COST_ROUNDS=3 RVISOR_WARDEN=<main|branch> cargo bench -p rvisor-kernel-platform --bench fork_cost` (3 interleaved pairs comparing `origin/main` `681a1881` vs `platform-x86-fork-cost` `549ec8d6`).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`bench` profile); `runsc version release-20261123.2` (`--rootless --network=none --platform=systrap do`).
+- **Machine:** AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`), shared busy host (1-min load average `10.80–12.33` during the 3 full runs; `7.65–16.44` during the 3 interleaved A/B pairs).
+- **Not measured here:** bare-metal KVM (nested AMD-V only), idle host (shared machine), arm64 (cross-compiled with clippy only), shell subshell row (`FORK_COST_SHELL` unset).
+
+## Part 1: Address-Space Life Cycle (`549ec8d6`, median of 3 runs' p50s, and range; µs)
+
+| Phase (`n = 200`, `warmup = 10`) | `SeccompTrap` (50 µs spin) | `SeccompTrap` (`spin_ns = 0`) | `Ptrace` | `Kvm` (nested) |
+|---|---:|---:|---:|---:|
+| `new_address_space` | `405.3` (`382.1–558.4`) | `664.2` (`573.0–999.4`) | `241.9` (`213.8–353.8`) | `0.2` (`0.2–0.3`) |
+| `map x32` | `122.0` (`116.2–208.0`) | `2,213.0` (`1,926.2–2,742.7`) | `2,290.0` (`2,107.4–2,351.6`) | `3.3` (`3.2–4.3`) |
+| `new_vcpu` | `0.3` (`0.3–0.5`) | `0.6` (`0.4–1.2`) | `2.6` (`2.4–3.7`) | `48.7` (`44.5–60.3`) |
+| `first run (to trap)` | `41.6` (`36.7–53.3`) | `128.3` (`113.0–167.7`) | `219.3` (`194.5–262.4`) | `58.7` (`58.6–140.9`) |
+| `second run` | `2.2` (`2.1–2.9`) | `60.2` (`53.2–74.1`) | `38.3` (`36.8–42.4`) | `9.7` (`9.2–14.1`) |
+| `unmap x32` | `87.9` (`82.7–141.0`) | `2,125.7` (`1,873.0–2,595.6`) | `2,131.4` (`1,979.4–2,164.4`) | `4.6` (`4.4–6.1`) |
+| `destroy_vcpu` | `0.2` (`0.2–0.5`) | `0.6` (`0.5–1.3`) | `66.8` (`62.3–70.0`) | `12.2` (`9.4–16.7`) |
+| `destroy_address_space` | `69.4` (`66.9–91.1`) | `146.0` (`130.5–200.4`) | `81.8` (`76.2–94.5`) | `2.0` (`1.9–3.4`) |
+| **whole life cycle** | **`738.5`** (`683.9–1,057.8`) | **`5,334.6`** (`4,692.8–6,883.9`) | **`5,133.8`** (`4,700.3–5,380.6`) | **`149.0`** (`131.8–268.2`) |
+
+## Part 2: End-to-End 300-Fork Loop (`549ec8d6`, median of 3 runs' 5-round medians, and range; µs/fork)
+
+| Workload | Metric | Native Linux | `runsc --platform=systrap` | `rvisor-warden systrap` | `rvisor-warden kvm` (nested) | `rvisor-warden ptrace` |
+|---|---|---:|---:|---:|---:|---:|
+| 0 dirty / 0 writes | wall µs/fork | `120.0` (`114.8–123.6`) | `602.2` (`561.6–667.1`) | **`1,162.9`** (`1,015.3–1,223.8`) | `353.2` (`337.9–373.8`) | `1,548.9` (`1,452.9–1,585.9`) |
+| 0 dirty / 0 writes | cpu µs/fork | `133.3` (`133.3–166.7`) | `700.0` (`600.0–1,133.3`) | **`2,166.7`** (`1,866.7–2,233.3`) | `233.3` (`200.0–233.3`) | `1,666.7` (`1,600.0–1,766.7`) |
+| 64 dirty / 4 writes | wall µs/fork | `149.5` (`147.3–152.6`) | `800.3` (`766.6–815.5`) | **`1,293.8`** (`1,147.3–1,312.2`) | `425.0` (`398.4–432.3`) | `3,053.8` (`2,693.7–3,081.2`) |
+| 64 dirty / 4 writes | cpu µs/fork | `200.0` (`200.0–200.0`) | `1,100.0` (`1,033.3–1,166.7`) | **`2,500.0`** (`2,166.7–2,500.0`) | `233.3` (`200.0–233.3`) | `3,133.3` (`2,833.3–3,166.7`) |
+| 1024 dirty / 16 writes | wall µs/fork | `253.5` (`225.9–255.8`) | `2,078.4` (`1,909.4–2,166.7`) | **`1,315.3`** (`1,227.2–1,436.2`) | `570.1` (`528.3–623.5`) | `6,708.7` (`6,128.5–6,806.2`) |
+| 1024 dirty / 16 writes | cpu µs/fork | `266.7` (`233.3–300.0`) | `4,733.3` (`3,933.3–4,833.3`) | **`2,500.0`** (`2,300.0–2,733.3`) | `266.7` (`233.3–300.0`) | `6,466.7` (`5,966.7–6,500.0`) |
+
+## Interleaved Before/After (`origin/main` `681a1881` vs `platform-x86-fork-cost` `549ec8d6`, 3 pairs × 3 rounds, `rvisor-warden systrap`)
+
+| Workload | Pair 1 (before → after) | Pair 2 (before → after) | Pair 3 (before → after, load spike in after) |
+|---|---:|---:|---:|
+| 0 dirty wall µs/fork | `1,430.5 → 1,359.9` (min `1,352 → 1,007`) | `1,529.4 → 988.2` (min `1,362 → 970`) | `1,295.0 → 2,472.0` (min `1,264 → 1,212`; native `112 → 252`) |
+| 64 dirty wall µs/fork | `1,337.2 → 1,058.3` (cpu `2,400 → 1,967`) | `2,892.1 → 1,095.0` (cpu `3,467 → 2,067`) | `1,541.6 → 1,563.9` (min `1,399 → 1,364`) |
+| 1024 dirty wall µs/fork | `1,525.6 → 1,367.6` (cpu `2,833 → 2,600`) | `1,674.7 → 1,330.6` (cpu `3,133 → 2,500`) | `1,982.6 → 1,419.6` (cpu `3,633 → 2,633`) |
+
+## Decision
+
+1. **Keep the `/proc`-free slot-0 spawn and non-blocking `DyingStubs` reap sweep; do not ship a background keeper thread or pre-created spare stub.** Zero extra idle stub processes per sandbox (PSS unchanged), and `rvisor-warden systrap` reaches `1.81×–1.93×` of `runsc --platform=systrap` at 0 dirty pages (`1,015–1,224 µs` vs `562–667 µs`), `1.50×–1.64×` at 64 dirty pages (`1,147–1,312 µs` vs `767–816 µs`), and `1.51×–1.58×` **faster** than `runsc` at 1024 dirty pages (`1,227–1,436 µs` vs `1,909–2,167 µs`, with `~44%` less CPU).
+2. **Where the remaining 0-dirty gap vs `runsc` (`~1,163` vs `~602 µs`) sits:** `~405 µs` is `StubProcess::spawn` (forking a fresh stub process + seccomp filter setup + Thread 1 creation), `~210 µs` is `map x32` + `unmap x32` RPCs, and `~400 µs` is warden/kernel fork+exit overhead above Part 1 (`rvisor-warden kvm` has `0.2 µs` `new_address_space` and reaches `353 µs/fork` end to end). Further platform cuts below `~1 ms` on systrap would require stub-process reuse/pooling (which reopens memory/isolation trade-offs); no further complexity is warranted now.
+3. **Caveat on the interleaved A/B pairs:** Pair 3 AFTER saw a host load spike (`native Linux` jumped from `111.9` to `251.9 µs`), so 0-dirty and 64-dirty wall medians overlap across the 3 pairs; 1024-dirty improved in all 3 pairs (wall and CPU), and every minimum improved in all 3 pairs across all 3 workloads.
+
+<details><summary>Raw output (3 full runs at 549ec8d6 + 3 interleaved A/B pairs 681a1881 vs 549ec8d6)</summary>
+
+```text
+=== FULL RUN 1 (549ec8d6, load 12.33 -> 10.80) ===
+Part 1 SeccompTrap (spin_ns=50us): new_space=405.3 map32=122.0 new_vcpu=0.3 first_run=41.6 second_run=2.2 unmap32=87.9 destroy_vcpu=0.2 destroy_space=69.4 whole=738.5 us
+Part 1 SeccompTrap (spin_ns=0):    new_space=664.2 map32=2213.0 new_vcpu=0.6 first_run=128.3 second_run=60.2 unmap32=2125.7 destroy_vcpu=0.6 destroy_space=146.0 whole=5334.6 us
+Part 1 Ptrace:                     new_space=241.9 map32=2290.0 new_vcpu=2.6 first_run=219.3 second_run=42.4 unmap32=2131.4 destroy_vcpu=66.8 destroy_space=81.8 whole=5133.8 us
+Part 1 Kvm:                        new_space=0.2 map32=3.3 new_vcpu=48.7 first_run=58.6 second_run=9.7 unmap32=4.6 destroy_vcpu=12.2 destroy_space=2.0 whole=149.0 us
+Part 2 (0/0)    wall: native=120.0 runsc=602.2 systrap=1162.9 kvm=353.2 ptrace=1548.9 | cpu: native=133.3 runsc=600.0 systrap=2166.7 kvm=200.0 ptrace=1666.7
+Part 2 (64/4)   wall: native=152.6 runsc=815.5 systrap=1293.8 kvm=432.3 ptrace=3053.8 | cpu: native=200.0 runsc=1166.7 systrap=2500.0 kvm=233.3 ptrace=3133.3
+Part 2 (1024/16) wall: native=255.8 runsc=2078.4 systrap=1315.3 kvm=570.1 ptrace=6806.2 | cpu: native=266.7 runsc=4733.3 systrap=2500.0 kvm=266.7 ptrace=6466.7
+
+=== FULL RUN 2 (549ec8d6, load 10.80 -> 12.30) ===
+Part 1 SeccompTrap (spin_ns=50us): new_space=558.4 map32=208.0 new_vcpu=0.5 first_run=53.3 second_run=2.9 unmap32=141.0 destroy_vcpu=0.5 destroy_space=91.1 whole=1057.8 us
+Part 1 SeccompTrap (spin_ns=0):    new_space=999.4 map32=2742.7 new_vcpu=1.2 first_run=167.7 second_run=74.1 unmap32=2595.6 destroy_vcpu=1.3 destroy_space=200.4 whole=6883.9 us
+Part 1 Ptrace:                     new_space=353.8 map32=2351.6 new_vcpu=3.7 first_run=262.4 second_run=38.3 unmap32=2164.4 destroy_vcpu=70.0 destroy_space=94.5 whole=5380.6 us
+Part 1 Kvm:                        new_space=0.3 map32=4.3 new_vcpu=60.3 first_run=140.9 second_run=14.1 unmap32=6.1 destroy_vcpu=16.7 destroy_space=3.4 whole=268.2 us
+Part 2 (0/0)    wall: native=123.6 runsc=667.1 systrap=1223.8 kvm=373.8 ptrace=1585.9 | cpu: native=166.7 runsc=1133.3 systrap=2233.3 kvm=233.3 ptrace=1766.7
+Part 2 (64/4)   wall: native=149.5 runsc=800.3 systrap=1312.2 kvm=425.0 ptrace=3081.2 | cpu: native=200.0 runsc=1100.0 systrap=2500.0 kvm=233.3 ptrace=3166.7
+Part 2 (1024/16) wall: native=253.5 runsc=2166.7 systrap=1436.2 kvm=623.5 ptrace=6708.7 | cpu: native=300.0 runsc=4833.3 systrap=2733.3 kvm=300.0 ptrace=6500.0
+
+=== FULL RUN 3 (549ec8d6, load 12.30 -> 11.37) ===
+Part 1 SeccompTrap (spin_ns=50us): new_space=382.1 map32=116.2 new_vcpu=0.3 first_run=36.7 second_run=2.1 unmap32=82.7 destroy_vcpu=0.2 destroy_space=66.9 whole=683.9 us
+Part 1 SeccompTrap (spin_ns=0):    new_space=573.0 map32=1926.2 new_vcpu=0.4 first_run=113.0 second_run=53.2 unmap32=1873.0 destroy_vcpu=0.5 destroy_space=130.5 whole=4692.8 us
+Part 1 Ptrace:                     new_space=213.8 map32=2107.4 new_vcpu=2.4 first_run=194.5 second_run=36.8 unmap32=1979.4 destroy_vcpu=62.3 destroy_space=76.2 whole=4700.3 us
+Part 1 Kvm:                        new_space=0.2 map32=3.2 new_vcpu=44.5 first_run=58.7 second_run=9.2 unmap32=4.4 destroy_vcpu=9.4 destroy_space=1.9 whole=131.8 us
+Part 2 (0/0)    wall: native=114.8 runsc=561.6 systrap=1015.3 kvm=337.9 ptrace=1452.9 | cpu: native=133.3 runsc=700.0 systrap=1866.7 kvm=233.3 ptrace=1600.0
+Part 2 (64/4)   wall: native=147.3 runsc=766.6 systrap=1147.3 kvm=398.4 ptrace=2693.7 | cpu: native=200.0 runsc=1033.3 systrap=2166.7 kvm=200.0 ptrace=2833.3
+Part 2 (1024/16) wall: native=225.9 runsc=1909.4 systrap=1227.2 kvm=528.3 ptrace=6128.5 | cpu: native=233.3 runsc=3933.3 systrap=2300.0 kvm=233.3 ptrace=5966.7
+
+=== INTERLEAVED A/B (origin/main 681a1881 vs branch 549ec8d6, FORK_COST_ROUNDS=3) ===
+Pair 1 BEFORE (load 9.38->8.34):  0/0 wall=1430.5 (1352.2-1712.9) cpu=2433.3 | 64/4 wall=1337.2 (1333.1-3645.1) cpu=2400.0 | 1024/16 wall=1525.6 (1506.7-1570.2) cpu=2833.3
+Pair 1 AFTER  (load 8.34->7.65):  0/0 wall=1359.9 (1007.4-1919.4) cpu=2433.3 | 64/4 wall=1058.3 (1056.0-1141.5) cpu=1966.7 | 1024/16 wall=1367.6 (1268.5-1406.9) cpu=2600.0
+Pair 2 BEFORE (load 7.65->12.70): 0/0 wall=1529.4 (1362.4-4551.1) cpu=2500.0 | 64/4 wall=2892.1 (1677.9-3088.4) cpu=3466.7 | 1024/16 wall=1674.7 (1505.1-2022.8) cpu=3133.3
+Pair 2 AFTER  (load 12.70->10.77):0/0 wall=988.2  (969.7-1008.5)  cpu=1800.0 | 64/4 wall=1095.0 (1089.7-1130.2) cpu=2066.7 | 1024/16 wall=1330.6 (1267.4-2129.8) cpu=2500.0
+Pair 3 BEFORE (load 10.77->13.94):0/0 wall=1295.0 (1263.6-1465.4) cpu=2100.0 | 64/4 wall=1541.6 (1399.0-1553.0) cpu=2700.0 | 1024/16 wall=1982.6 (1656.2-3486.2) cpu=3633.3
+Pair 3 AFTER  (load 13.94->16.44):0/0 wall=2472.0 (1212.1-4829.0) cpu=3100.0 | 64/4 wall=1563.9 (1364.3-4714.1) cpu=2900.0 | 1024/16 wall=1419.6 (1228.8-1571.4) cpu=2633.3
+```
+
+</details>
