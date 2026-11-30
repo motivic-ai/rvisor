@@ -213,9 +213,9 @@ fn every_uuid_bearing_uvm_ioctl_of_every_version_has_its_uuids_checked() {
                 matches!(r, Err(PassthroughError::DeviceNotAssigned(_)))
                     || matches!(&r, Err(PassthroughError::ValidationFailed(m)) if m.contains("GPUs >")),
                 "{v} {}: {r:?}",
-                spec.name
+                spec.name()
             );
-            assert_eq!(rig.dispatched(), before, "{v} {}", spec.name);
+            assert_eq!(rig.dispatched(), before, "{v} {}", spec.name());
         }
     }
     assert!(seen >= 6 * 12, "{seen}");

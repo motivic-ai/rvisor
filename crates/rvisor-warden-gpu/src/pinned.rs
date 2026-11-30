@@ -466,6 +466,81 @@ impl PinnedExtentTracker {
     pub fn iter(&self) -> impl Iterator<Item = &PinnedExtent> {
         self.pins.values()
     }
+
+    /// Capture a plain-data snapshot of all tracked pinned extents for
+    /// blue-green warden handover.
+    pub fn snapshot_state(&self) -> PinnedExtentSnapshot {
+        PinnedExtentSnapshot {
+            next_pin_id: self.next_pin_id.max(1),
+            pins: self.pins.values().copied().collect(),
+        }
+    }
+
+    /// Reconstruct a [`PinnedExtentTracker`] from a captured snapshot,
+    /// validating alignment, uniqueness, monotonicity, and non-overlap.
+    pub fn from_snapshot(snap: &PinnedExtentSnapshot) -> Result<Self, PinnedError> {
+        if snap.next_pin_id == 0 {
+            return Err(PinnedError::BackingError(
+                "pinned snapshot next_pin_id must be non-zero".into(),
+            ));
+        }
+        let mut tracker = Self {
+            next_pin_id: snap.next_pin_id,
+            pins: BTreeMap::new(),
+        };
+        for &entry in &snap.pins {
+            if entry.id.0 == 0 || entry.id.0 >= snap.next_pin_id {
+                return Err(PinnedError::BackingError(format!(
+                    "pinned snapshot pin id {} out of range [1, {})",
+                    entry.id.0, snap.next_pin_id
+                )));
+            }
+            if entry.guest_range.len == 0
+                || entry.guest_range.end().is_none()
+                || !entry.guest_range.is_page_aligned(PINNED_PAGE_SIZE)
+                || entry.extent.len != entry.guest_range.len
+                || entry.extent.offset.checked_add(entry.extent.len).is_none()
+            {
+                return Err(PinnedError::InvalidRange {
+                    guest_range: entry.guest_range,
+                    extent_len: entry.extent.len,
+                });
+            }
+            if tracker.pins.contains_key(&entry.id) {
+                return Err(PinnedError::BackingError(format!(
+                    "duplicate pin id {} in pinned snapshot",
+                    entry.id.0
+                )));
+            }
+            if let Some(existing) = tracker
+                .pins_overlapping(entry.address_space, entry.guest_range)
+                .first()
+            {
+                return Err(PinnedError::OverlappingPin {
+                    guest_range: entry.guest_range,
+                    existing_pin: existing.id,
+                });
+            }
+            tracker.pins.insert(entry.id, entry);
+        }
+        Ok(tracker)
+    }
+}
+
+/// Plain-data snapshot of [`PinnedExtentTracker`] for blue-green warden handover.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinnedExtentSnapshot {
+    pub next_pin_id: u64,
+    pub pins: Vec<PinnedExtent>,
+}
+
+impl Default for PinnedExtentSnapshot {
+    fn default() -> Self {
+        Self {
+            next_pin_id: 1,
+            pins: Vec::new(),
+        }
+    }
 }
 
 /// Deterministic in-memory implementation of [`ExtentMemoryOps`] for tests and simulations.

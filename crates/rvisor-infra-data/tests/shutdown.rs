@@ -747,6 +747,10 @@ struct Cluster {
 
 impl Cluster {
     fn start(label: &str) -> Self {
+        Self::start_with_args(label, &[])
+    }
+
+    fn start_with_args(label: &str, extra: &[&str]) -> Self {
         let dir = TempDir::new(label);
         let file = |id: u64, kind: &str| dir.0.join(format!("node-{id}.{kind}"));
         let ids = [1u64, 2, 3];
@@ -754,7 +758,8 @@ impl Cluster {
             .iter()
             .map(|&id| {
                 let mut cmd = Self::base_cmd(&dir, id);
-                cmd.arg("--addr-file")
+                cmd.args(extra)
+                    .arg("--addr-file")
                     .arg(file(id, "addr"))
                     .arg("--raft-addr-file")
                     .arg(file(id, "raft"));
@@ -1103,6 +1108,152 @@ fn raft_leader_stop_is_not_held_by_a_client_that_does_not_read() {
         return;
     }
     panic!("no conclusive trial: {inconclusive:?}");
+}
+
+/// Planned SIGTERM on the leader transfers leadership via `TimeoutNow` before stopping Raft,
+/// exits 0 cleanly, loses or duplicates zero writes, and hands leadership to a follower quickly.
+#[test]
+fn raft_planned_sigterm_transfers_leadership_without_election_timeout() {
+    let mut cluster =
+        Cluster::start_with_args("planned-transfer", &["--shutdown-timeout-ms", "2000"]);
+    let addrs = cluster.addrs();
+    let mut admin = Client::new(&addrs, 0);
+    let ctr = admin
+        .read("counter", |c| {
+            c.create_or_open(&named(ObjectKind::Counter, "hits"))
+        })
+        .object_id;
+    let ring = admin
+        .read("ring", |c| {
+            c.create_or_open(&named(ObjectKind::Ring, "events"))
+        })
+        .object_id;
+
+    let load = Load::start(&addrs, admin.target, ctr, ring);
+    load.wait_acked(50, "load before SIGTERM");
+    let leader = find_leader(&mut admin, ctr);
+    let old_leader_id = cluster.members[leader].id;
+
+    let sent = Instant::now();
+    cluster.members[leader].proc.signal("-TERM");
+    let status = cluster.members[leader]
+        .proc
+        .wait_exit(Duration::from_secs(10))
+        .unwrap_or_else(|| {
+            panic!(
+                "leader node-{old_leader_id} did not exit after SIGTERM: {}",
+                cluster.members[leader].proc.stderr()
+            )
+        });
+    let exit = sent.elapsed();
+    let leader_stderr = cluster.members[leader].proc.stderr();
+    assert_eq!(status.code(), Some(0), "leader stderr: {leader_stderr}");
+
+    load.wait_acked(load.acked() + WRITERS as u64, "writes after SIGTERM");
+    let tallies = load.finish();
+    let v = audit(&mut admin, ctr, ring, &tallies);
+
+    let mut acks: Vec<&Ack> = tallies.iter().flat_map(|t| &t.acks).collect();
+    acks.sort_by_key(|a| a.at);
+    let led = acks.iter().rfind(|a| a.at < sent).map(|a| a.node) == Some(leader);
+    let failover = acks
+        .iter()
+        .find(|a| a.at >= sent && a.node != leader)
+        .map(|a| a.at - sent)
+        .expect("a write acknowledged by a follower after SIGTERM");
+    let unknown_on_leader: Vec<&String> = tallies
+        .iter()
+        .flat_map(|t| &t.unknown)
+        .filter(|u| u.node == leader && u.at >= sent)
+        .map(|u| &u.err)
+        .collect();
+    let new_leader = find_leader(&mut admin, ctr);
+    let new_leader_id = cluster.members[new_leader].id;
+
+    eprintln!(
+        "planned-transfer: old_leader=node-{old_leader_id} new_leader=node-{new_leader_id} \
+         led={led} exit_ms={:.1} failover_ms={:.1} unknown_on_leader={} lost={} duplicated={}",
+        ms(exit),
+        ms(failover),
+        unknown_on_leader.len(),
+        v.lost,
+        v.duplicated,
+    );
+
+    assert_ne!(
+        new_leader_id, old_leader_id,
+        "leadership must move to a follower"
+    );
+    assert_eq!((v.lost, v.duplicated), (0, 0), "{}", cluster.stderr());
+    assert!(
+        unknown_on_leader.is_empty(),
+        "unknown outcomes on stopped leader: {unknown_on_leader:?}\n{leader_stderr}"
+    );
+    if led {
+        assert!(
+            leader_stderr.contains("transferred Raft leadership to node "),
+            "expected planned leadership transfer log in leader stderr:\n{leader_stderr}"
+        );
+    }
+    assert!(
+        failover < Duration::from_secs(2),
+        "failover took too long: {failover:?}\n{}",
+        cluster.stderr()
+    );
+}
+
+/// If all followers are already dead when the leader receives SIGTERM, leadership transfer must
+/// abort cleanly within the bounded shutdown budget and the leader must exit 0 without hanging.
+#[test]
+fn raft_sigterm_transfer_with_unreachable_peers_stays_bounded() {
+    let mut cluster =
+        Cluster::start_with_args("unreachable-peers", &["--shutdown-timeout-ms", "600"]);
+    let addrs = cluster.addrs();
+    let mut admin = Client::new(&addrs, 0);
+    let ctr = admin
+        .read("counter", |c| {
+            c.create_or_open(&named(ObjectKind::Counter, "hits"))
+        })
+        .object_id;
+    admin.must("initial write", |c| c.counter_add(ctr, 1, true));
+    let leader = find_leader(&mut admin, ctr);
+    // Drop our client connection so no client holds the drain open.
+    drop(admin);
+
+    for (idx, m) in cluster.members.iter_mut().enumerate() {
+        if idx != leader {
+            m.proc.kill();
+        }
+    }
+
+    let sent = Instant::now();
+    cluster.members[leader].proc.signal("-TERM");
+    let status = cluster.members[leader]
+        .proc
+        .wait_exit(Duration::from_secs(5))
+        .unwrap_or_else(|| {
+            panic!(
+                "leader hung on SIGTERM with unreachable peers: {}",
+                cluster.members[leader].proc.stderr()
+            )
+        });
+    let exit = sent.elapsed();
+    let stderr = cluster.members[leader].proc.stderr();
+    eprintln!(
+        "unreachable-peers: leader=node-{} exit_ms={:.1} code={:?}",
+        cluster.members[leader].id,
+        ms(exit),
+        status.code()
+    );
+    assert_eq!(status.code(), Some(0), "leader stderr: {stderr}");
+    assert!(
+        exit < Duration::from_millis(2_500),
+        "leader exit was not bounded ({exit:?}): {stderr}"
+    );
+    assert!(
+        stderr.contains("Raft node stopped"),
+        "expected Raft shutdown log in stderr: {stderr}"
+    );
 }
 
 // --- benchmark: leader SIGTERM against leader SIGKILL ---
