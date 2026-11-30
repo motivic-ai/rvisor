@@ -46,7 +46,7 @@ Every number is in a `BENCHMARKS.md` beside the code that produced it, with the 
 - [`crates/rvisor-kernel-platform/BENCHMARKS.md`](../../crates/rvisor-kernel-platform/BENCHMARKS.md): trap cost, page faults, MM operations, dirty-page scanning, multi-vCPU systrap, syscall-site patching, device mappings, `fork_cost`, vDSO `clock_gettime`, the K2 ring-0 prototypes, and the warden scoreboard (native | `runsc` | rvisor) recorded after each platform change.
 - [`crates/rvisor-bench/BENCHMARKS.md`](../../crates/rvisor-bench/BENCHMARKS.md) (devex): the end-to-end runtime scoreboard, `cargo xtask bench runtime --warden-bin target/release/rvisor-warden --rvisor-platforms systrap,kvm,ptrace`.
 
-One command per benchmark: `cargo bench -p rvisor-kernel-platform --bench <trap_cost|runsc_scoreboard|systrap_mt|fork_cost|device_map|dirty_pages|k2_ring0|k3_patch_and_k4>`.
+One command per benchmark: `cargo bench -p rvisor-kernel-platform --bench <trap_cost|trap_split|runsc_scoreboard|systrap_mt|systrap_smp|fork_cost|device_map|dirty_pages|cpu_features|k2_ring0|k3_patch_and_k4>`.
 
 ## Design notes
 
