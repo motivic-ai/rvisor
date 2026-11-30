@@ -1,0 +1,829 @@
+//! Multi-endpoint `RVDT` v1 upstream relay (`SocketDataUpstreamRelay`) with Raft leader failover,
+//! SSRF-guarded `NotLeader` redirects, strict non-idempotent write safety, and optional X.509-SVID
+//! mTLS 1.3 transport.
+//!
+//! Wire format follows `crates/rvisor-infra-data/WIRE_PROTOCOL.md` directly (zero runtime
+//! dependency on `rvisor-infra-data`):
+//! - 24-byte little-endian header:
+//!   - `[0..4]`   magic `*b"RVDT"`
+//!   - `[4..6]`   version `u16` (`1`)
+//!   - `[6..8]`   flags `u16` (`FLAG_RESPONSE = 0x0001`)
+//!   - `[8..10]`  opcode `u16`
+//!   - `[10..12]` status `u16` (`0 = Ok`, `18 = NotLeader`, `20 = Draining`)
+//!   - `[12..20]` stream_id `u64`
+//!   - `[20..24]` payload_len `u32` (`<= 16 MiB`)
+
+use std::collections::HashSet;
+use std::fmt;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls_pki_types::ServerName;
+
+use crate::daemon::UpstreamDataRelay;
+use crate::error::WorkerDataError;
+
+/// `RVDT` v1 wire magic bytes.
+pub const RVDT_MAGIC: [u8; 4] = *b"RVDT";
+
+/// `RVDT` v1 wire protocol version.
+pub const RVDT_VERSION: u16 = 1;
+
+/// Fixed `RVDT` v1 frame header size in bytes.
+pub const RVDT_HEADER_LEN: usize = 24;
+
+/// Maximum permitted `RVDT` v1 frame payload length (16 MiB), checked before allocation.
+pub const MAX_RVDT_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// `RVDT` header flag indicating a response frame (`0` = request, `1` = response).
+pub const RVDT_FLAG_RESPONSE: u16 = 0x0001;
+
+/// `RVDT` status code `NotLeader` (payload: `leader_addr: str, msg: str`; request not applied).
+pub const RVDT_STATUS_NOT_LEADER: u16 = 18;
+
+/// `RVDT` status code `Draining` (payload: `msg: str`; request not applied).
+pub const RVDT_STATUS_DRAINING: u16 = 20;
+
+/// Default per-request socket read/write timeout.
+pub const DEFAULT_UPSTREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default TCP connect + TLS 1.3 handshake timeout.
+pub const DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default overall time budget for Raft leader election / redirect failover.
+pub const DEFAULT_UPSTREAM_FAILOVER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Default maximum redirect / failover hops per request.
+pub const DEFAULT_MAX_REDIRECT_HOPS: usize = 12;
+
+/// Maximum idle connections retained in the upstream pool.
+const MAX_POOLED_CONNECTIONS: usize = 16;
+
+/// How long to avoid following `NotLeader` hints back to a node that just refused connect or
+/// answered `Draining` (gives the remaining Raft members time to finish electing a successor).
+const ENDPOINT_AVOID_DURATION: Duration = Duration::from_secs(1);
+
+const ALERT_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Returns `true` ONLY for strictly read-only / idempotent `RVDT` v1 opcodes that are safe to
+/// retry on another endpoint if a connection fails AFTER request bytes were written.
+///
+/// Fail-safe default: every opcode not in this explicit allowlist (all mutating operations and any
+/// unknown/future opcodes) returns `false`.
+pub const fn is_idempotent_read_opcode(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        0x0001 // Hello
+            | 0x0002 // Ping
+            | 0x0008 // ListObjects
+            | 0x000A // BlobRoots
+            | 0x0102 // RingFetch
+            | 0x0104 // RingStats
+            | 0x0205 // QueueStats
+            | 0x0206 // QueueStatsV2
+            | 0x0301 // DictGet
+            | 0x0305 // DictKeys
+            | 0x0307 // DictLen
+            | 0x0402 // CounterGet
+            | 0x0504 // LockCheck
+            | 0x0602 // FutureAwait
+    )
+}
+
+/// Configured upstream `rvisor-infra-data` endpoint.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum UpstreamEndpoint {
+    /// TCP `host:port` endpoint (plaintext or mTLS 1.3).
+    Tcp(String),
+    /// Local Unix domain socket endpoint (plaintext only).
+    Unix(PathBuf),
+}
+
+impl UpstreamEndpoint {
+    /// Parses a single endpoint specification (`host:port`, `tcp://host:port`, or `unix:///path`).
+    pub fn parse(spec: &str) -> Result<Self, WorkerDataError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "upstream data endpoint must not be empty".into(),
+            ));
+        }
+        if let Some(rest) = trimmed.strip_prefix("unix://") {
+            if rest.is_empty() {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "invalid upstream endpoint {spec:?}: unix:// path must not be empty"
+                )));
+            }
+            return Ok(Self::Unix(PathBuf::from(rest)));
+        }
+        let tcp_addr = if let Some(rest) = trimmed.strip_prefix("tcp://") {
+            rest
+        } else if trimmed.contains("://") {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "unsupported upstream endpoint scheme in {spec:?}: expected host:port, tcp://host:port, or unix:///path"
+            )));
+        } else {
+            trimmed
+        };
+        validate_tcp_host_port(tcp_addr, spec)?;
+        Ok(Self::Tcp(tcp_addr.to_owned()))
+    }
+}
+
+impl fmt::Display for UpstreamEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(addr) => write!(f, "tcp://{addr}"),
+            Self::Unix(path) => write!(f, "unix://{}", path.display()),
+        }
+    }
+}
+
+fn validate_tcp_host_port(addr: &str, raw: &str) -> Result<(), WorkerDataError> {
+    if addr.is_empty() || addr.chars().any(char::is_whitespace) {
+        return Err(WorkerDataError::InvalidConfig(format!(
+            "invalid TCP upstream endpoint {raw:?}"
+        )));
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return Err(WorkerDataError::InvalidConfig(format!(
+            "invalid TCP upstream endpoint {raw:?}: expected <host>:<port>"
+        )));
+    };
+    if host.is_empty() {
+        return Err(WorkerDataError::InvalidConfig(format!(
+            "invalid TCP upstream endpoint {raw:?}: host must not be empty"
+        )));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        WorkerDataError::InvalidConfig(format!(
+            "invalid TCP upstream endpoint {raw:?}: invalid port {port_str:?}"
+        ))
+    })?;
+    if port == 0 {
+        return Err(WorkerDataError::InvalidConfig(format!(
+            "invalid TCP upstream endpoint {raw:?}: port must be non-zero"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses one or more `--data-addr` values (each optionally comma-separated), trimming whitespace,
+/// rejecting empty entries or unsupported schemes, and deduplicating while preserving order.
+pub fn parse_endpoint_list(specs: &[String]) -> Result<Vec<UpstreamEndpoint>, WorkerDataError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for spec in specs {
+        for part in spec.split(',') {
+            let ep = UpstreamEndpoint::parse(part)?;
+            if seen.insert(ep.clone()) {
+                out.push(ep);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(WorkerDataError::InvalidConfig(
+            "at least one upstream --data-addr endpoint is required".into(),
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct TlsClientParams {
+    config: Arc<ClientConfig>,
+    server_name: ServerName<'static>,
+}
+
+enum UpstreamConn {
+    PlainTcp(TcpStream),
+    TlsTcp(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Unix(UnixStream),
+}
+
+impl UpstreamConn {
+    fn set_io_timeout(&self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::PlainTcp(s) => {
+                s.set_read_timeout(Some(timeout))?;
+                s.set_write_timeout(Some(timeout))
+            }
+            Self::TlsTcp(s) => {
+                s.sock.set_read_timeout(Some(timeout))?;
+                s.sock.set_write_timeout(Some(timeout))
+            }
+            Self::Unix(s) => {
+                s.set_read_timeout(Some(timeout))?;
+                s.set_write_timeout(Some(timeout))
+            }
+        }
+    }
+
+    fn write_all_and_flush(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::PlainTcp(s) => {
+                s.write_all(data)?;
+                s.flush()
+            }
+            Self::TlsTcp(s) => {
+                s.write_all(data)?;
+                s.flush()
+            }
+            Self::Unix(s) => {
+                s.write_all(data)?;
+                s.flush()
+            }
+        }
+    }
+
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::PlainTcp(s) => s.read_exact(buf),
+            Self::TlsTcp(s) => s.read_exact(buf),
+            Self::Unix(s) => s.read_exact(buf),
+        }
+    }
+}
+
+struct PooledConn {
+    endpoint_idx: usize,
+    conn: UpstreamConn,
+}
+
+/// Multi-endpoint `RVDT` v1 upstream relay implementing [`UpstreamDataRelay`].
+///
+/// Features:
+/// - Pooled TCP / Unix / mTLS 1.3 connections across a Raft cluster endpoint list.
+/// - Automatic Raft leader discovery and failover on `NotLeader` (`status == 18`), `Draining`
+///   (`status == 20`), and pre-write connect/handshake failures.
+/// - SSRF guard: `NotLeader` `leader_addr` hints are followed ONLY when they match a pre-configured
+///   endpoint in `endpoints`.
+/// - Strict non-idempotent write safety: if an I/O error occurs AFTER request bytes were written to
+///   the socket, only opcodes in [`is_idempotent_read_opcode`] are retried; all mutating and unknown
+///   opcodes fail closed immediately so a write can never be duplicated across a leader crash.
+pub struct SocketDataUpstreamRelay {
+    endpoints: Vec<UpstreamEndpoint>,
+    preferred_idx: AtomicUsize,
+    tls: Option<TlsClientParams>,
+    io_timeout: Duration,
+    handshake_timeout: Duration,
+    failover_timeout: Duration,
+    max_redirect_hops: usize,
+    pool: Mutex<Vec<PooledConn>>,
+    avoid_until: Mutex<Vec<Option<Instant>>>,
+}
+
+impl fmt::Debug for SocketDataUpstreamRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SocketDataUpstreamRelay")
+            .field("endpoints", &self.endpoints)
+            .field("preferred_idx", &self.preferred_leader_index())
+            .field("is_tls", &self.is_tls())
+            .field("io_timeout", &self.io_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("failover_timeout", &self.failover_timeout)
+            .field("max_redirect_hops", &self.max_redirect_hops)
+            .finish()
+    }
+}
+
+impl SocketDataUpstreamRelay {
+    /// Creates a new upstream relay configured with one or more `rvisor-infra-data` endpoints.
+    pub fn new_cluster(endpoints: Vec<UpstreamEndpoint>) -> Result<Self, WorkerDataError> {
+        if endpoints.is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "SocketDataUpstreamRelay requires at least one upstream endpoint".into(),
+            ));
+        }
+        let avoid_len = endpoints.len();
+        Ok(Self {
+            endpoints,
+            preferred_idx: AtomicUsize::new(0),
+            tls: None,
+            io_timeout: DEFAULT_UPSTREAM_IO_TIMEOUT,
+            handshake_timeout: DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT,
+            failover_timeout: DEFAULT_UPSTREAM_FAILOVER_TIMEOUT,
+            max_redirect_hops: DEFAULT_MAX_REDIRECT_HOPS,
+            pool: Mutex::new(Vec::new()),
+            avoid_until: Mutex::new(vec![None; avoid_len]),
+        })
+    }
+
+    /// Sets the per-request socket read/write I/O timeout.
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    /// Sets the TCP connect and TLS 1.3 handshake timeout.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Sets the overall time budget for Raft leader failover / election retries.
+    pub fn with_failover_timeout(mut self, timeout: Duration) -> Self {
+        self.failover_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum number of redirect / failover hops per forwarded request.
+    pub fn with_max_redirect_hops(mut self, hops: usize) -> Self {
+        self.max_redirect_hops = hops;
+        self
+    }
+
+    /// Enables X.509-SVID mTLS 1.3 on all upstream connections.
+    ///
+    /// **Fail-closed:** returns [`WorkerDataError::InvalidConfig`] if any configured endpoint is
+    /// `UpstreamEndpoint::Unix(_)` (mTLS 1.3 is TCP-only).
+    pub fn with_tls_config(
+        mut self,
+        tls_config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+    ) -> Result<Self, WorkerDataError> {
+        if self
+            .endpoints
+            .iter()
+            .any(|ep| matches!(ep, UpstreamEndpoint::Unix(_)))
+        {
+            return Err(WorkerDataError::InvalidConfig(
+                "mTLS 1.3 is only supported for TCP upstream endpoints; unix:// endpoints cannot use TLS"
+                    .into(),
+            ));
+        }
+        self.tls = Some(TlsClientParams {
+            config: tls_config,
+            server_name,
+        });
+        Ok(self)
+    }
+
+    /// Returns the configured upstream endpoints in order.
+    pub fn endpoints(&self) -> &[UpstreamEndpoint] {
+        &self.endpoints
+    }
+
+    /// Returns `true` if mTLS 1.3 is enabled on this relay.
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Returns the index into [`Self::endpoints`] of the last known leader endpoint.
+    pub fn preferred_leader_index(&self) -> usize {
+        self.preferred_idx.load(Ordering::Relaxed) % self.endpoints.len()
+    }
+
+    fn take_pooled_conn(&self, endpoint_idx: usize) -> Option<UpstreamConn> {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .position(|p| p.endpoint_idx == endpoint_idx)
+            .map(|pos| pool.swap_remove(pos).conn)
+    }
+
+    fn return_pooled_conn(&self, endpoint_idx: usize, conn: UpstreamConn) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_POOLED_CONNECTIONS {
+            pool.push(PooledConn { endpoint_idx, conn });
+        }
+    }
+
+    fn mark_avoid(&self, endpoint_idx: usize) {
+        let mut avoid = self.avoid_until.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = avoid.get_mut(endpoint_idx) {
+            *slot = Some(Instant::now() + ENDPOINT_AVOID_DURATION);
+        }
+    }
+
+    fn is_avoided(&self, endpoint_idx: usize, now: Instant) -> bool {
+        let avoid = self.avoid_until.lock().unwrap_or_else(|e| e.into_inner());
+        avoid
+            .get(endpoint_idx)
+            .and_then(|t| *t)
+            .is_some_and(|until| now < until)
+    }
+
+    /// SSRF guard: returns the index in `self.endpoints` matching `leader_hint`, or `None` if
+    /// `leader_hint` is empty or does not match any pre-configured endpoint.
+    fn match_configured_endpoint(&self, leader_hint: &str) -> Option<usize> {
+        let trimmed = leader_hint.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let normalized = trimmed.strip_prefix("tcp://").unwrap_or(trimmed);
+        let hint_sock: Option<SocketAddr> = normalized.parse().ok();
+
+        for (idx, ep) in self.endpoints.iter().enumerate() {
+            if let UpstreamEndpoint::Tcp(configured) = ep {
+                if configured == normalized {
+                    return Some(idx);
+                }
+                if let Some(target_sa) = hint_sock
+                    && let Ok(cfg_sa) = configured.parse::<SocketAddr>()
+                    && cfg_sa == target_sa
+                {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    fn next_round_robin_idx(&self, current: usize, now: Instant) -> usize {
+        let n = self.endpoints.len();
+        if n <= 1 {
+            return 0;
+        }
+        for offset in 1..n {
+            let cand = (current + offset) % n;
+            if !self.is_avoided(cand, now) {
+                return cand;
+            }
+        }
+        (current + 1) % n
+    }
+
+    fn connect_endpoint(&self, endpoint_idx: usize) -> Result<UpstreamConn, WorkerDataError> {
+        match &self.endpoints[endpoint_idx] {
+            UpstreamEndpoint::Unix(path) => {
+                if self.tls.is_some() {
+                    return Err(WorkerDataError::InvalidConfig(
+                        "mTLS 1.3 cannot be used with unix:// upstream endpoints".into(),
+                    ));
+                }
+                let stream = UnixStream::connect(path).map_err(|e| {
+                    WorkerDataError::UpstreamUnavailable(format!(
+                        "connect unix://{} failed: {e}",
+                        path.display()
+                    ))
+                })?;
+                let conn = UpstreamConn::Unix(stream);
+                conn.set_io_timeout(self.io_timeout)?;
+                Ok(conn)
+            }
+            UpstreamEndpoint::Tcp(addr) => {
+                let tcp = connect_tcp_with_timeout(addr, self.handshake_timeout)?;
+                let _ = tcp.set_nodelay(true);
+                let conn = if let Some(ref tls) = self.tls {
+                    let tls_stream = complete_client_handshake(
+                        Arc::clone(&tls.config),
+                        tls.server_name.clone(),
+                        tcp,
+                        self.handshake_timeout,
+                    )?;
+                    UpstreamConn::TlsTcp(Box::new(tls_stream))
+                } else {
+                    UpstreamConn::PlainTcp(tcp)
+                };
+                conn.set_io_timeout(self.io_timeout)?;
+                Ok(conn)
+            }
+        }
+    }
+}
+
+impl UpstreamDataRelay for SocketDataUpstreamRelay {
+    fn forward(
+        &self,
+        _sandbox_id: u64,
+        _object_id: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, WorkerDataError> {
+        let opcode = validate_rvdt_request_frame(payload)?;
+        let is_idempotent = is_idempotent_read_opcode(opcode);
+
+        let n = self.endpoints.len();
+        let deadline = Instant::now() + self.failover_timeout;
+        let mut current_idx = self.preferred_leader_index();
+        let mut hops = 0usize;
+        let mut backoff = Duration::from_millis(25);
+        let mut visited_in_round = 0usize;
+        let last_err: WorkerDataError;
+
+        loop {
+            // Borrow a pooled connection or establish a fresh one.
+            let mut conn = match self.take_pooled_conn(current_idx) {
+                Some(c) => c,
+                None => match self.connect_endpoint(current_idx) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        // Case A: connect / TLS handshake failed BEFORE writing any request bytes.
+                        // Safe to advance to another configured endpoint even for non-idempotent opcodes.
+                        self.mark_avoid(current_idx);
+                        visited_in_round += 1;
+                        if hops >= self.max_redirect_hops || n == 1 || Instant::now() >= deadline {
+                            last_err = err;
+                            break;
+                        }
+                        hops += 1;
+                        current_idx = self.next_round_robin_idx(current_idx, Instant::now());
+                        if visited_in_round >= n {
+                            visited_in_round = 0;
+                            sleep_bounded(backoff, deadline);
+                            backoff = (backoff * 2).min(Duration::from_millis(150));
+                        }
+                        continue;
+                    }
+                },
+            };
+
+            // Write the request frame and read the response frame.
+            let io_res = (|| -> Result<Vec<u8>, FrameExchangeError> {
+                conn.write_all_and_flush(payload)
+                    .map_err(FrameExchangeError::Io)?;
+                read_rvdt_response_frame(&mut conn)
+            })();
+
+            match io_res {
+                Ok(reply) => {
+                    let status = u16::from_le_bytes([reply[10], reply[11]]);
+                    if status == RVDT_STATUS_NOT_LEADER {
+                        // Case B1: clean NotLeader rejection (request guaranteed NOT applied).
+                        self.return_pooled_conn(current_idx, conn);
+                        let hint = decode_not_leader_hint(&reply[RVDT_HEADER_LEN..]);
+                        if hops >= self.max_redirect_hops || Instant::now() >= deadline {
+                            // Exhausted redirect budget: return the NotLeader reply frame directly.
+                            return Ok(reply);
+                        }
+                        hops += 1;
+                        visited_in_round += 1;
+
+                        let now = Instant::now();
+                        let next_idx = if let Some(hint_str) = hint
+                            && let Some(target_idx) = self.match_configured_endpoint(hint_str)
+                            && target_idx != current_idx
+                            && !self.is_avoided(target_idx, now)
+                        {
+                            visited_in_round = 0;
+                            target_idx
+                        } else {
+                            let rr = self.next_round_robin_idx(current_idx, now);
+                            if visited_in_round >= n || hint.is_none_or(str::is_empty) {
+                                if visited_in_round >= n {
+                                    visited_in_round = 0;
+                                }
+                                sleep_bounded(backoff, deadline);
+                                backoff = (backoff * 2).min(Duration::from_millis(150));
+                            }
+                            rr
+                        };
+                        current_idx = next_idx;
+                        continue;
+                    }
+
+                    if status == RVDT_STATUS_DRAINING {
+                        // Case B2: clean Draining rejection (request guaranteed NOT applied).
+                        // Drop this connection because the server is shutting down.
+                        drop(conn);
+                        self.mark_avoid(current_idx);
+                        if hops >= self.max_redirect_hops || n == 1 || Instant::now() >= deadline {
+                            return Ok(reply);
+                        }
+                        hops += 1;
+                        visited_in_round += 1;
+                        current_idx = self.next_round_robin_idx(current_idx, Instant::now());
+                        if visited_in_round >= n {
+                            visited_in_round = 0;
+                            sleep_bounded(backoff, deadline);
+                            backoff = (backoff * 2).min(Duration::from_millis(150));
+                        }
+                        continue;
+                    }
+
+                    // Normal reply (Ok or application-level status): keep connection pooled and
+                    // remember this endpoint as the preferred leader.
+                    self.return_pooled_conn(current_idx, conn);
+                    self.preferred_idx.store(current_idx, Ordering::Relaxed);
+                    return Ok(reply);
+                }
+                Err(FrameExchangeError::Protocol(msg)) => {
+                    drop(conn);
+                    return Err(WorkerDataError::Protocol(msg));
+                }
+                Err(FrameExchangeError::Io(io_err)) => {
+                    // Case C: I/O error AFTER write_all was attempted. Drop the broken connection.
+                    drop(conn);
+                    if !is_idempotent {
+                        // STRICT NON-IDEMPOTENT SAFETY: never retry a mutating or unknown opcode
+                        // after request bytes were written to the socket!
+                        return Err(WorkerDataError::UpstreamUnavailable(format!(
+                            "upstream {} failed after sending non-idempotent opcode 0x{opcode:04x}: {io_err}",
+                            self.endpoints[current_idx]
+                        )));
+                    }
+
+                    self.mark_avoid(current_idx);
+                    visited_in_round += 1;
+                    if hops >= self.max_redirect_hops || n == 1 || Instant::now() >= deadline {
+                        last_err = WorkerDataError::UpstreamUnavailable(format!(
+                            "upstream {} I/O error on idempotent opcode 0x{opcode:04x}: {io_err}",
+                            self.endpoints[current_idx]
+                        ));
+                        break;
+                    }
+                    hops += 1;
+                    current_idx = self.next_round_robin_idx(current_idx, Instant::now());
+                    if visited_in_round >= n {
+                        visited_in_round = 0;
+                        sleep_bounded(backoff, deadline);
+                        backoff = (backoff * 2).min(Duration::from_millis(150));
+                    }
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+}
+
+enum FrameExchangeError {
+    Io(io::Error),
+    Protocol(String),
+}
+
+fn validate_rvdt_request_frame(payload: &[u8]) -> Result<u16, WorkerDataError> {
+    if payload.len() < RVDT_HEADER_LEN {
+        return Err(WorkerDataError::Protocol(format!(
+            "RVDT request frame too short: {} bytes (minimum {RVDT_HEADER_LEN})",
+            payload.len()
+        )));
+    }
+    if payload[0..4] != RVDT_MAGIC {
+        return Err(WorkerDataError::Protocol(format!(
+            "invalid RVDT request magic: {:?}",
+            &payload[0..4]
+        )));
+    }
+    let version = u16::from_le_bytes([payload[4], payload[5]]);
+    if version != RVDT_VERSION {
+        return Err(WorkerDataError::Protocol(format!(
+            "unsupported RVDT request version {version} (expected {RVDT_VERSION})"
+        )));
+    }
+    let flags = u16::from_le_bytes([payload[6], payload[7]]);
+    if (flags & RVDT_FLAG_RESPONSE) != 0 {
+        return Err(WorkerDataError::Protocol(
+            "RVDT request frame must not set FLAG_RESPONSE".into(),
+        ));
+    }
+    let opcode = u16::from_le_bytes([payload[8], payload[9]]);
+    let payload_len =
+        u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize;
+    if payload_len > MAX_RVDT_FRAME_LEN {
+        return Err(WorkerDataError::MessageTooLarge {
+            len: payload_len,
+            max: MAX_RVDT_FRAME_LEN,
+        });
+    }
+    if RVDT_HEADER_LEN + payload_len != payload.len() {
+        return Err(WorkerDataError::Protocol(format!(
+            "RVDT request frame length mismatch: header declares {} payload bytes, frame has {} total bytes",
+            payload_len,
+            payload.len()
+        )));
+    }
+    Ok(opcode)
+}
+
+fn read_rvdt_response_frame(conn: &mut UpstreamConn) -> Result<Vec<u8>, FrameExchangeError> {
+    let mut header = [0u8; RVDT_HEADER_LEN];
+    conn.read_exact_bytes(&mut header)
+        .map_err(FrameExchangeError::Io)?;
+
+    if header[0..4] != RVDT_MAGIC {
+        return Err(FrameExchangeError::Protocol(format!(
+            "invalid RVDT response magic: {:?}",
+            &header[0..4]
+        )));
+    }
+    let version = u16::from_le_bytes([header[4], header[5]]);
+    if version != RVDT_VERSION {
+        return Err(FrameExchangeError::Protocol(format!(
+            "unsupported RVDT response version {version} (expected {RVDT_VERSION})"
+        )));
+    }
+    let payload_len = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
+    if payload_len > MAX_RVDT_FRAME_LEN {
+        return Err(FrameExchangeError::Protocol(format!(
+            "RVDT response payload_len {payload_len} exceeds maximum {MAX_RVDT_FRAME_LEN}"
+        )));
+    }
+
+    let mut frame = vec![0u8; RVDT_HEADER_LEN + payload_len];
+    frame[..RVDT_HEADER_LEN].copy_from_slice(&header);
+    if payload_len > 0 {
+        conn.read_exact_bytes(&mut frame[RVDT_HEADER_LEN..])
+            .map_err(FrameExchangeError::Io)?;
+    }
+    Ok(frame)
+}
+
+/// Decodes `leader_addr: str` (`len: u32` LE + UTF-8 bytes) from a `NotLeader` response payload.
+fn decode_not_leader_hint(payload: &[u8]) -> Option<&str> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let end = 4usize.checked_add(len)?;
+    if end > payload.len() {
+        return None;
+    }
+    std::str::from_utf8(&payload[4..end]).ok()
+}
+
+fn sleep_bounded(dur: Duration, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let to_sleep = dur.min(remaining);
+    if !to_sleep.is_zero() {
+        thread::sleep(to_sleep);
+    }
+}
+
+fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, WorkerDataError> {
+    let addrs: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| {
+            WorkerDataError::UpstreamUnavailable(format!("resolve upstream {addr:?} failed: {e}"))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(WorkerDataError::UpstreamUnavailable(format!(
+            "resolve upstream {addr:?} returned no addresses"
+        )));
+    }
+    let mut last_err = None;
+    for sa in addrs {
+        match TcpStream::connect_timeout(&sa, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(WorkerDataError::UpstreamUnavailable(format!(
+        "connect tcp://{addr} failed: {}",
+        last_err.expect("at least one resolved address")
+    )))
+}
+
+fn flush_client_alerts(conn: &mut ClientConnection, stream: &mut TcpStream) {
+    let _ = stream.set_write_timeout(Some(ALERT_FLUSH_TIMEOUT));
+    while conn.wants_write() {
+        match conn.write_tls(stream) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.flush();
+}
+
+fn complete_client_handshake(
+    tls_config: Arc<ClientConfig>,
+    server_name: ServerName<'static>,
+    mut stream: TcpStream,
+    timeout: Duration,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, WorkerDataError> {
+    let mut conn = ClientConnection::new(tls_config, server_name).map_err(|e| {
+        WorkerDataError::UpstreamUnavailable(format!("TLS client connection init failed: {e}"))
+    })?;
+    let deadline = Instant::now() + timeout;
+
+    while conn.is_handshaking() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            flush_client_alerts(&mut conn, &mut stream);
+            return Err(WorkerDataError::UpstreamUnavailable(
+                "TLS 1.3 client handshake timed out".into(),
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_write_timeout(Some(remaining));
+        match conn.complete_io(&mut stream) {
+            Ok((0, 0)) if conn.is_handshaking() => {
+                return Err(WorkerDataError::UpstreamUnavailable(
+                    "TLS 1.3 client handshake EOF".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(e) => {
+                flush_client_alerts(&mut conn, &mut stream);
+                return Err(WorkerDataError::UpstreamUnavailable(format!(
+                    "TLS 1.3 client handshake failed: {e}"
+                )));
+            }
+        }
+    }
+
+    Ok(StreamOwned::new(conn, stream))
+}

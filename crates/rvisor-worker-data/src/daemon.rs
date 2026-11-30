@@ -24,6 +24,10 @@ use rvisor_ring::{
 };
 
 use crate::error::{StatusCode, WorkerDataError};
+use crate::mtls::{
+    DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, build_data_upstream_client_tls,
+    load_svid_from_pem_files, parse_server_name,
+};
 use crate::proto::{
     DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS, RVDR_HEADER_LEN,
     RequestView, WORKER_DATA_PROTO_VERSION, decode_request_view, default_data_ring_pair_config,
@@ -37,6 +41,8 @@ use crate::shm_queue::{
     LocalMultiReaderQueue, LocalQueueSnapshot, MAX_VISIBILITY_TIMEOUT, MAX_VISIBILITY_TIMEOUT_MS,
 };
 use crate::shm_ring::{LocalRing, LocalRingSnapshot};
+use crate::upstream::{SocketDataUpstreamRelay, UpstreamEndpoint, parse_endpoint_list};
+use rvisor_infra_svid::{RotatingSvidStore, TrustBundleStore};
 
 /// Socket timeout applied only during the initial Unix-socket `RingPair` `SCM_RIGHTS` handshake.
 const HANDSHAKE_SOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1599,9 +1605,45 @@ fn decode_u64_slice_into(raw: &[u8], count: usize, out: &mut Vec<u64>) {
     }
 }
 
-/// CLI / worker-personality entry point (`rvisor-worker --personality data` and standalone
-/// `rvisor-worker-data`), matching `rvisor_worker_pager::run_pager_main`.
-pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
+/// Validated mTLS 1.3 CLI configuration for upstream `rvisor-infra-data` connections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataRelayTlsCliConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    pub trust_bundle_path: PathBuf,
+    pub trust_domain: String,
+    pub region: String,
+    pub shard: String,
+    pub server_name: String,
+}
+
+/// Validated CLI arguments for [`run_data_relay_main`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataRelayCliArgs {
+    pub listen_path: PathBuf,
+    pub ring_capacity: u32,
+    pub max_msg_len: u32,
+    pub spin_iters: u32,
+    pub default_ring_capacity: u32,
+    pub default_queue_capacity: u32,
+    pub visibility_timeout_ms: u64,
+    pub exit_after_ms: Option<u64>,
+    pub data_endpoints: Vec<UpstreamEndpoint>,
+    pub tls: Option<DataRelayTlsCliConfig>,
+}
+
+/// Result of parsing `rvisor-worker-data` CLI arguments via [`parse_cli_args`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CliParseOutcome {
+    Help,
+    Version,
+    Run(Box<DataRelayCliArgs>),
+}
+
+/// Parses and fail-closed validates CLI arguments for `rvisor-worker-data`.
+///
+/// Supports both `--flag value` and `--flag=value` forms.
+pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataError> {
     let mut listen_path: Option<PathBuf> = None;
     let mut ring_capacity: u32 = DEFAULT_DATA_RING_CAPACITY;
     let mut max_msg_len: u32 = DEFAULT_DATA_MAX_MSG_LEN;
@@ -1610,54 +1652,65 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
     let mut default_queue_capacity: u32 = 65_536;
     let mut visibility_timeout_ms: u64 = 30_000;
     let mut exit_after_ms: Option<u64> = None;
+    let mut data_addr_specs: Vec<String> = Vec::new();
+
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
+    let mut tls_trust_bundle: Option<String> = None;
+    let mut tls_trust_domain: Option<String> = None;
+    let mut tls_region: Option<String> = None;
+    let mut tls_shard: Option<String> = None;
+    let mut tls_server_name: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "rvisor-worker-data (v{})\n\n\
-                     USAGE:\n  \
-                     rvisor-worker-data --listen unix://<PATH> [--ring-capacity <BYTES>]\n                     \
-                     [--max-msg-len <BYTES>] [--spin-iters <N>]\n                     \
-                     [--default-ring-entries <N>] [--default-queue-entries <N>]\n                     \
-                     [--visibility-timeout-ms <MS>] [--exit-after-ms <MS>]",
-                    env!("CARGO_PKG_VERSION")
-                );
-                return Ok(());
-            }
-            "-V" | "--version" => {
-                println!("rvisor-worker-data {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            return Ok(CliParseOutcome::Help);
+        }
+        if matches!(arg, "-V" | "--version") {
+            return Ok(CliParseOutcome::Version);
+        }
+
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg, None),
+        };
+
+        match flag {
             "--listen" => {
-                let raw = next_arg(args, &mut i, "--listen")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
                 listen_path = Some(parse_unix_listen_addr(&raw)?);
             }
             "--socket" => {
-                let raw = next_arg(args, &mut i, "--socket")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
+                if raw.is_empty() {
+                    return Err(WorkerDataError::InvalidConfig(
+                        "--socket path must not be empty".into(),
+                    ));
+                }
                 listen_path = Some(PathBuf::from(raw));
             }
             "--ring-capacity" => {
-                let raw = next_arg(args, &mut i, "--ring-capacity")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
                 ring_capacity = raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!("invalid --ring-capacity {raw:?}: {e}"))
                 })?;
             }
             "--max-msg-len" => {
-                let raw = next_arg(args, &mut i, "--max-msg-len")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
                 max_msg_len = raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!("invalid --max-msg-len {raw:?}: {e}"))
                 })?;
             }
             "--spin-iters" => {
-                let raw = next_arg(args, &mut i, "--spin-iters")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
                 spin_iters = raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!("invalid --spin-iters {raw:?}: {e}"))
                 })?;
             }
             "--default-ring-entries" => {
-                let raw = next_arg(args, &mut i, "--default-ring-entries")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
                 default_ring_capacity = raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!(
                         "invalid --default-ring-entries {raw:?}: {e}"
@@ -1665,7 +1718,7 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
                 })?;
             }
             "--default-queue-entries" => {
-                let raw = next_arg(args, &mut i, "--default-queue-entries")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
                 default_queue_capacity = raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!(
                         "invalid --default-queue-entries {raw:?}: {e}"
@@ -1673,7 +1726,7 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
                 })?;
             }
             "--visibility-timeout-ms" => {
-                let raw = next_arg(args, &mut i, "--visibility-timeout-ms")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
                 visibility_timeout_ms = raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!(
                         "invalid --visibility-timeout-ms {raw:?}: {e}"
@@ -1681,10 +1734,35 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
                 })?;
             }
             "--exit-after-ms" => {
-                let raw = next_arg(args, &mut i, "--exit-after-ms")?;
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
                 exit_after_ms = Some(raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!("invalid --exit-after-ms {raw:?}: {e}"))
                 })?);
+            }
+            "--data-addr" => {
+                let raw = take_flag_value(args, &mut i, flag, inline_val)?;
+                data_addr_specs.push(raw);
+            }
+            "--tls-cert" => {
+                tls_cert = Some(take_flag_value(args, &mut i, flag, inline_val)?);
+            }
+            "--tls-key" => {
+                tls_key = Some(take_flag_value(args, &mut i, flag, inline_val)?);
+            }
+            "--tls-trust-bundle" => {
+                tls_trust_bundle = Some(take_flag_value(args, &mut i, flag, inline_val)?);
+            }
+            "--tls-trust-domain" => {
+                tls_trust_domain = Some(take_flag_value(args, &mut i, flag, inline_val)?);
+            }
+            "--tls-region" => {
+                tls_region = Some(take_flag_value(args, &mut i, flag, inline_val)?);
+            }
+            "--tls-shard" => {
+                tls_shard = Some(take_flag_value(args, &mut i, flag, inline_val)?);
+            }
+            "--tls-server-name" => {
+                tls_server_name = Some(take_flag_value(args, &mut i, flag, inline_val)?);
             }
             other => {
                 return Err(WorkerDataError::InvalidConfig(format!(
@@ -1699,22 +1777,195 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
         WorkerDataError::InvalidConfig("missing required --listen unix://<PATH> argument".into())
     })?;
 
-    let ring_cfg = RingConfig::new(ring_capacity, max_msg_len)?.with_spin_iters(spin_iters);
+    let data_endpoints = if data_addr_specs.is_empty() {
+        Vec::new()
+    } else {
+        parse_endpoint_list(&data_addr_specs)?
+    };
+
+    let any_tls_flag = tls_cert.is_some()
+        || tls_key.is_some()
+        || tls_trust_bundle.is_some()
+        || tls_trust_domain.is_some()
+        || tls_region.is_some()
+        || tls_shard.is_some()
+        || tls_server_name.is_some();
+
+    let tls = if any_tls_flag {
+        if data_endpoints.is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "--tls-* flags require at least one --data-addr TCP endpoint".into(),
+            ));
+        }
+        if data_endpoints
+            .iter()
+            .any(|ep| matches!(ep, UpstreamEndpoint::Unix(_)))
+        {
+            return Err(WorkerDataError::InvalidConfig(
+                "--tls-* flags cannot be used with unix:// --data-addr endpoints".into(),
+            ));
+        }
+
+        let cert = tls_cert.ok_or_else(|| {
+            WorkerDataError::InvalidConfig(
+                "incomplete mTLS configuration: missing --tls-cert (requires --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region)".into(),
+            )
+        })?;
+        let key = tls_key.ok_or_else(|| {
+            WorkerDataError::InvalidConfig(
+                "incomplete mTLS configuration: missing --tls-key (requires --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region)".into(),
+            )
+        })?;
+        let trust_bundle = tls_trust_bundle.ok_or_else(|| {
+            WorkerDataError::InvalidConfig(
+                "incomplete mTLS configuration: missing --tls-trust-bundle (requires --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region)".into(),
+            )
+        })?;
+        let trust_domain = tls_trust_domain.ok_or_else(|| {
+            WorkerDataError::InvalidConfig(
+                "incomplete mTLS configuration: missing --tls-trust-domain (requires --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region)".into(),
+            )
+        })?;
+        let region = tls_region.ok_or_else(|| {
+            WorkerDataError::InvalidConfig(
+                "incomplete mTLS configuration: missing --tls-region (requires --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region)".into(),
+            )
+        })?;
+
+        if cert.trim().is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "--tls-cert path must not be empty".into(),
+            ));
+        }
+        if key.trim().is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "--tls-key path must not be empty".into(),
+            ));
+        }
+        if trust_bundle.trim().is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "--tls-trust-bundle path must not be empty".into(),
+            ));
+        }
+        if trust_domain.trim().is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "--tls-trust-domain must not be empty".into(),
+            ));
+        }
+        if region.trim().is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "--tls-region must not be empty".into(),
+            ));
+        }
+
+        let shard = tls_shard.unwrap_or_else(|| DEFAULT_DATA_SVID_SHARD.to_owned());
+        if shard.trim().is_empty() {
+            return Err(WorkerDataError::InvalidConfig(
+                "--tls-shard must not be empty".into(),
+            ));
+        }
+
+        let server_name =
+            tls_server_name.unwrap_or_else(|| DEFAULT_DATA_TLS_SERVER_NAME.to_owned());
+        let _ = parse_server_name(&server_name)?;
+
+        Some(DataRelayTlsCliConfig {
+            cert_path: PathBuf::from(cert),
+            key_path: PathBuf::from(key),
+            trust_bundle_path: PathBuf::from(trust_bundle),
+            trust_domain,
+            region,
+            shard,
+            server_name,
+        })
+    } else {
+        None
+    };
+
+    Ok(CliParseOutcome::Run(Box::new(DataRelayCliArgs {
+        listen_path,
+        ring_capacity,
+        max_msg_len,
+        spin_iters,
+        default_ring_capacity,
+        default_queue_capacity,
+        visibility_timeout_ms,
+        exit_after_ms,
+        data_endpoints,
+        tls,
+    })))
+}
+
+/// CLI / worker-personality entry point (`rvisor-worker --personality data` and standalone
+/// `rvisor-worker-data`), matching `rvisor_worker_pager::run_pager_main`.
+pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
+    let cli = match parse_cli_args(args)? {
+        CliParseOutcome::Help => {
+            println!(
+                "rvisor-worker-data (v{})\n\n\
+                 USAGE:\n  \
+                 rvisor-worker-data --listen unix://<PATH> [--ring-capacity <BYTES>]\n                     \
+                 [--max-msg-len <BYTES>] [--spin-iters <N>]\n                     \
+                 [--default-ring-entries <N>] [--default-queue-entries <N>]\n                     \
+                 [--visibility-timeout-ms <MS>] [--exit-after-ms <MS>]\n                     \
+                 [--data-addr <HOST:PORT[,...]|unix:///PATH>]...\n                     \
+                 [--tls-cert <PEM> --tls-key <PEM> --tls-trust-bundle <PEM>\n                      \
+                  --tls-trust-domain <DOMAIN> --tls-region <REGION>\n                      \
+                  [--tls-shard <SHARD>] [--tls-server-name <SNI>]]",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        CliParseOutcome::Version => {
+            println!("rvisor-worker-data {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliParseOutcome::Run(cli) => cli,
+    };
+
+    let ring_cfg =
+        RingConfig::new(cli.ring_capacity, cli.max_msg_len)?.with_spin_iters(cli.spin_iters);
     let defaults = WorkerDataConfig::default();
     let cfg = WorkerDataConfig {
         ring_config: RingPairConfig::symmetric(ring_cfg),
-        default_ring_capacity,
-        max_ring_capacity: defaults.max_ring_capacity.max(default_ring_capacity),
-        default_queue_capacity,
-        max_queue_capacity: defaults.max_queue_capacity.max(default_queue_capacity),
-        default_visibility_timeout: Duration::from_millis(visibility_timeout_ms),
+        default_ring_capacity: cli.default_ring_capacity,
+        max_ring_capacity: defaults.max_ring_capacity.max(cli.default_ring_capacity),
+        default_queue_capacity: cli.default_queue_capacity,
+        max_queue_capacity: defaults.max_queue_capacity.max(cli.default_queue_capacity),
+        default_visibility_timeout: Duration::from_millis(cli.visibility_timeout_ms),
         ..defaults
     };
 
-    let daemon = WorkerDataDaemon::new(cfg)?;
-    let handle = daemon.start_unix(&listen_path)?;
+    let mut daemon = WorkerDataDaemon::new(cfg)?;
+    if !cli.data_endpoints.is_empty() {
+        let mut relay = SocketDataUpstreamRelay::new_cluster(cli.data_endpoints)?;
+        if let Some(tls) = cli.tls {
+            let (leaf, bundle) = load_svid_from_pem_files(
+                &tls.cert_path,
+                &tls.key_path,
+                &tls.trust_bundle_path,
+                &tls.trust_domain,
+            )?;
+            let resolver = Arc::new(RotatingSvidStore::new(&leaf).map_err(|e| {
+                WorkerDataError::InvalidConfig(format!("failed to initialize SVID store: {e}"))
+            })?);
+            let trust_store = TrustBundleStore::new(bundle);
+            let client_cfg = build_data_upstream_client_tls(
+                resolver,
+                trust_store,
+                &tls.trust_domain,
+                &tls.region,
+                Some(&tls.shard),
+            )?;
+            let server_name = parse_server_name(&tls.server_name)?;
+            relay = relay.with_tls_config(client_cfg, server_name)?;
+        }
+        daemon = daemon.with_upstream_relay(Arc::new(relay));
+    }
 
-    if let Some(ms) = exit_after_ms {
+    let handle = daemon.start_unix(&cli.listen_path)?;
+
+    if let Some(ms) = cli.exit_after_ms {
         let deadline = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1754,7 +2005,15 @@ fn parse_unix_listen_addr(raw: &str) -> Result<PathBuf, WorkerDataError> {
     Ok(PathBuf::from(path_str))
 }
 
-fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, WorkerDataError> {
+fn take_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<String, WorkerDataError> {
+    if let Some(v) = inline_val {
+        return Ok(v.to_owned());
+    }
     *idx += 1;
     args.get(*idx)
         .cloned()
