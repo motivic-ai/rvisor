@@ -1478,6 +1478,85 @@ fn procfs_system_files_cpuinfo_meminfo_uptime_version_stat_loadavg_mounts_filesy
 }
 
 #[test]
+fn procfs_arm64_cpuinfo_features_match_guest_view_and_omit_hidden_bits() {
+    use rvisor_kernel_arch::arm64::{CpuFeatures, hwcap, hwcap2};
+
+    fn arm64_features_line(hwcap_bits: u64, hwcap2_bits: u64) -> String {
+        let env = TestEnv::new();
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o555)
+            .unwrap();
+        let _proc = env
+            .vfs
+            .mount_procfs(
+                &env.thread,
+                env.fs_ctx,
+                b"/proc",
+                ProcFsConfig {
+                    num_cpus: 1,
+                    arch: ProcArch::Aarch64,
+                    arm64_hwcap: hwcap_bits,
+                    arm64_hwcap2: hwcap2_bits,
+                    ..ProcFsConfig::default()
+                },
+            )
+            .unwrap();
+        let cpuinfo = env.read_to_string(b"/proc/cpuinfo").unwrap();
+        let line = cpuinfo
+            .lines()
+            .find(|l| l.starts_with("Features\t:"))
+            .expect("missing Features line in /proc/cpuinfo");
+        line.strip_prefix("Features\t:").unwrap().trim().to_string()
+    }
+
+    // 1. Default / zero bits -> empty Features list.
+    assert_eq!(arm64_features_line(0, 0), "");
+
+    // 2. All bits set via `CpuFeatures::guest_view()` -> exact allowlisted names in bit order.
+    let all_guest = CpuFeatures {
+        hwcap: u64::MAX,
+        hwcap2: u64::MAX,
+        ..CpuFeatures::default()
+    }
+    .guest_view();
+    let all_features = arm64_features_line(all_guest.hwcap, all_guest.hwcap2);
+    assert_eq!(
+        all_features,
+        "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp \
+         asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 asimdfhm \
+         dit uscat ilrcpc flagm dcpodp flagm2 frint i8mm bf16 dgh"
+    );
+    let tokens: Vec<&str> = all_features.split_whitespace().collect();
+    for forbidden in [
+        "sve", "sve2", "paca", "pacg", "bti", "mte", "cpuid", "ssbs", "sb", "sme", "rng", "mops",
+    ] {
+        assert!(
+            !tokens.contains(&forbidden),
+            "forbidden feature {forbidden:?} leaked into /proc/cpuinfo: {all_features}"
+        );
+    }
+
+    // 3. Even if unmasked hidden bits are passed directly to `ProcFsConfig`, none are emitted.
+    let hidden_hwcap =
+        hwcap::CPUID | hwcap::SVE | hwcap::SSBS | hwcap::SB | hwcap::PACA | hwcap::PACG;
+    let hidden_hwcap2 =
+        hwcap2::SVE2 | hwcap2::RNG | hwcap2::BTI | hwcap2::MTE | hwcap2::SME | hwcap2::MOPS;
+    assert_eq!(arm64_features_line(hidden_hwcap, hidden_hwcap2), "");
+
+    // 4. Mixed allowed + hidden bits -> only allowed bits appear, in Linux bit order.
+    let mixed = CpuFeatures {
+        hwcap: hwcap::FP | hwcap::ASIMD | hwcap::CRC32 | hwcap::ATOMICS | hidden_hwcap,
+        hwcap2: hwcap2::FRINT | hwcap2::BF16 | hidden_hwcap2,
+        ..CpuFeatures::default()
+    }
+    .guest_view();
+    assert_eq!(
+        arm64_features_line(mixed.hwcap, mixed.hwcap2),
+        "fp asimd crc32 atomics frint bf16"
+    );
+}
+
+#[test]
 fn procfs_dynamic_per_pid_self_stat_52_fields_fd_maps_stale_enoent_and_bounded_reclaim() {
     let mut env = TestEnv::new();
     env.vfs

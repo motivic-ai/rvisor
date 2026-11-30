@@ -696,6 +696,12 @@ pub struct ProcFsConfig {
     pub num_cpus: u32,
     /// Guest architecture reported in `/proc/cpuinfo`.
     pub arch: ProcArch,
+    /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo` `Features:`.
+    /// Only bits in [`rvisor_kernel_arch::arm64::hwcap::GUEST`] are ever emitted.
+    pub arm64_hwcap: u64,
+    /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo` `Features:`.
+    /// Only bits in [`rvisor_kernel_arch::arm64::hwcap2::GUEST`] are ever emitted.
+    pub arm64_hwcap2: u64,
     /// Total guest memory bytes (used when `system_stats` is `None`).
     pub total_memory_bytes: u64,
     /// Kernel banner reported by `/proc/version`.
@@ -728,6 +734,8 @@ impl Default for ProcFsConfig {
         Self {
             num_cpus: 1,
             arch: ProcArch::default(),
+            arm64_hwcap: 0,
+            arm64_hwcap2: 0,
             total_memory_bytes: 512 * 1024 * 1024,
             kernel_version: DEFAULT_PROC_VERSION.to_string(),
             boot_monotonic_ns: None,
@@ -748,9 +756,72 @@ impl Default for ProcFsConfig {
 // Internal shared `ProcContext` & formatting helpers
 // ---------------------------------------------------------------------------
 
+/// Linux `arch/arm64/kernel/cpuinfo.c` `hwcap_str` names for the guest-visible
+/// `AT_HWCAP` allowlist (`rvisor_kernel_arch::arm64::hwcap::GUEST`), in bit order.
+const ARM64_HWCAP_FEATURES: &[(u64, &str)] = &[
+    (rvisor_kernel_arch::arm64::hwcap::FP, "fp"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMD, "asimd"),
+    (rvisor_kernel_arch::arm64::hwcap::EVTSTRM, "evtstrm"),
+    (rvisor_kernel_arch::arm64::hwcap::AES, "aes"),
+    (rvisor_kernel_arch::arm64::hwcap::PMULL, "pmull"),
+    (rvisor_kernel_arch::arm64::hwcap::SHA1, "sha1"),
+    (rvisor_kernel_arch::arm64::hwcap::SHA2, "sha2"),
+    (rvisor_kernel_arch::arm64::hwcap::CRC32, "crc32"),
+    (rvisor_kernel_arch::arm64::hwcap::ATOMICS, "atomics"),
+    (rvisor_kernel_arch::arm64::hwcap::FPHP, "fphp"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMDHP, "asimdhp"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMDRDM, "asimdrdm"),
+    (rvisor_kernel_arch::arm64::hwcap::JSCVT, "jscvt"),
+    (rvisor_kernel_arch::arm64::hwcap::FCMA, "fcma"),
+    (rvisor_kernel_arch::arm64::hwcap::LRCPC, "lrcpc"),
+    (rvisor_kernel_arch::arm64::hwcap::DCPOP, "dcpop"),
+    (rvisor_kernel_arch::arm64::hwcap::SHA3, "sha3"),
+    (rvisor_kernel_arch::arm64::hwcap::SM3, "sm3"),
+    (rvisor_kernel_arch::arm64::hwcap::SM4, "sm4"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMDDP, "asimddp"),
+    (rvisor_kernel_arch::arm64::hwcap::SHA512, "sha512"),
+    (rvisor_kernel_arch::arm64::hwcap::ASIMDFHM, "asimdfhm"),
+    (rvisor_kernel_arch::arm64::hwcap::DIT, "dit"),
+    (rvisor_kernel_arch::arm64::hwcap::USCAT, "uscat"),
+    (rvisor_kernel_arch::arm64::hwcap::ILRCPC, "ilrcpc"),
+    (rvisor_kernel_arch::arm64::hwcap::FLAGM, "flagm"),
+];
+
+/// Linux `arch/arm64/kernel/cpuinfo.c` `hwcap_str` names for the guest-visible
+/// `AT_HWCAP2` allowlist (`rvisor_kernel_arch::arm64::hwcap2::GUEST`), in bit order.
+const ARM64_HWCAP2_FEATURES: &[(u64, &str)] = &[
+    (rvisor_kernel_arch::arm64::hwcap2::DCPODP, "dcpodp"),
+    (rvisor_kernel_arch::arm64::hwcap2::FLAGM2, "flagm2"),
+    (rvisor_kernel_arch::arm64::hwcap2::FRINT, "frint"),
+    (rvisor_kernel_arch::arm64::hwcap2::I8MM, "i8mm"),
+    (rvisor_kernel_arch::arm64::hwcap2::BF16, "bf16"),
+    (rvisor_kernel_arch::arm64::hwcap2::DGH, "dgh"),
+];
+
+const _: () = {
+    const fn table_mask(table: &[(u64, &str)]) -> u64 {
+        let mut mask = 0u64;
+        let mut prev = 0u64;
+        let mut i = 0;
+        while i < table.len() {
+            let bit = table[i].0;
+            assert!(bit.is_power_of_two());
+            assert!(bit > prev);
+            mask |= bit;
+            prev = bit;
+            i += 1;
+        }
+        mask
+    }
+    assert!(table_mask(ARM64_HWCAP_FEATURES) == rvisor_kernel_arch::arm64::hwcap::GUEST);
+    assert!(table_mask(ARM64_HWCAP2_FEATURES) == rvisor_kernel_arch::arm64::hwcap2::GUEST);
+};
+
 struct ProcContext {
     num_cpus: u32,
     arch: ProcArch,
+    arm64_hwcap: u64,
+    arm64_hwcap2: u64,
     kernel_version: String,
     boot_monotonic_ns: u64,
     boot_realtime_secs: u64,
@@ -1007,16 +1078,30 @@ impl ProcContext {
         }
     }
 
+    fn write_arm64_features(&self, out: &mut Vec<u8>) {
+        let hwcap = self.arm64_hwcap & rvisor_kernel_arch::arm64::hwcap::GUEST;
+        let hwcap2 = self.arm64_hwcap2 & rvisor_kernel_arch::arm64::hwcap2::GUEST;
+        let _ = write!(out, "Features\t:");
+        for &(bit, name) in ARM64_HWCAP_FEATURES {
+            if hwcap & bit != 0 {
+                let _ = write!(out, " {name}");
+            }
+        }
+        for &(bit, name) in ARM64_HWCAP2_FEATURES {
+            if hwcap2 & bit != 0 {
+                let _ = write!(out, " {name}");
+            }
+        }
+        let _ = writeln!(out);
+    }
+
     fn format_cpuinfo(&self, out: &mut Vec<u8>) {
         match self.arch {
             ProcArch::Aarch64 => {
                 for cpu in 0..self.num_cpus {
                     let _ = writeln!(out, "processor\t: {cpu}");
                     let _ = writeln!(out, "BogoMIPS\t: 100.00");
-                    let _ = writeln!(
-                        out,
-                        "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics"
-                    );
+                    self.write_arm64_features(out);
                     let _ = writeln!(out, "CPU implementer\t: 0x41");
                     let _ = writeln!(out, "CPU architecture: 8");
                     let _ = writeln!(out, "CPU variant\t: 0x0");
@@ -2043,6 +2128,8 @@ impl ProcFs {
         let ctx = Arc::new(ProcContext {
             num_cpus,
             arch: config.arch,
+            arm64_hwcap: config.arm64_hwcap & rvisor_kernel_arch::arm64::hwcap::GUEST,
+            arm64_hwcap2: config.arm64_hwcap2 & rvisor_kernel_arch::arm64::hwcap2::GUEST,
             kernel_version,
             boot_monotonic_ns,
             boot_realtime_secs,

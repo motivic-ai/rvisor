@@ -172,6 +172,22 @@ pub struct KernelConfig {
     pub vfs: Option<Arc<Vfs>>,
     pub net: Option<Arc<NetSubsystem>>,
     pub spawner: Arc<dyn TaskSpawner>,
+    /// Guest-visible CPU feature descriptor for this sandbox, propagated into
+    /// `AT_HWCAP` / `AT_HWCAP2` on every `execve`.
+    pub guest_cpu: rvisor_kernel_arch::CpuFeatures,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+const fn guest_hwcap_pair(cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    let view = cpu.guest_view();
+    (view.hwcap, view.hwcap2)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn guest_hwcap_pair(_cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    (0, 0)
 }
 
 /// Sandbox-wide process state shared by every task of one sandbox.
@@ -182,6 +198,7 @@ pub struct Kernel {
     vfs: Option<Arc<Vfs>>,
     net: Option<Arc<NetSubsystem>>,
     spawner: Arc<dyn TaskSpawner>,
+    guest_cpu: rvisor_kernel_arch::CpuFeatures,
     vcpus: Arc<VcpuRegistry>,
     itimers: Arc<ItimerTicker>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
@@ -222,6 +239,7 @@ impl Kernel {
             vfs: cfg.vfs,
             net: cfg.net,
             spawner: cfg.spawner,
+            guest_cpu: cfg.guest_cpu,
             vcpus,
             itimers,
             vforks: Mutex::new(HashMap::new()),
@@ -257,6 +275,16 @@ impl Kernel {
         if self.tasks.itimer_check_at(tg).is_some() {
             self.itimers.watch(tg);
         }
+    }
+
+    /// Sandbox-wide guest-visible CPU feature descriptor.
+    pub fn guest_cpu(&self) -> rvisor_kernel_arch::CpuFeatures {
+        self.guest_cpu
+    }
+
+    /// Guest-visible `(AT_HWCAP, AT_HWCAP2)` words derived from [`Self::guest_cpu`].
+    pub fn guest_hwcap(&self) -> (u64, u64) {
+        guest_hwcap_pair(&self.guest_cpu)
     }
 
     /// Exit of the init process's last thread, once it has exited.
@@ -1372,6 +1400,7 @@ fn execve_inner(
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
     spec.execfn = Some(&path);
+    (spec.hwcap, spec.hwcap2) = kernel.guest_hwcap();
     if let Some(h) = rvisor_kernel_core::try_host() {
         let _ = h.fill_random(&mut spec.random);
     }

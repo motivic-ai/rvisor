@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
 use rvisor_kernel_abi::time::Timespec;
-use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
+use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, FpStateLayout};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, ProcMemory, Vfs};
@@ -37,6 +37,14 @@ pub trait GuestMm: Send + Sync {
 
     /// Fixed Rule H2 guest address-space layout.
     fn layout(&self) -> AddressSpaceLayout;
+
+    /// Layout of the FP state the platform carries (`PlatformCaps::fp_state`).
+    fn fp_layout(&self) -> FpStateLayout {
+        match self.arch() {
+            ArchKind::Arm64 => rvisor_kernel_arch::arm64::DEFAULT_FP_LAYOUT,
+            ArchKind::X86_64 => rvisor_kernel_arch::x86_64::FXSAVE_FP_LAYOUT,
+        }
+    }
 
     /// Linux `brk(2)` with Linux failure semantics (returns unchanged break on failure).
     fn brk(
@@ -251,6 +259,11 @@ impl<P: Platform> GuestMm for MmManager<P> {
     #[inline]
     fn layout(&self) -> AddressSpaceLayout {
         MmManager::layout(self)
+    }
+
+    #[inline]
+    fn fp_layout(&self) -> FpStateLayout {
+        MmManager::platform(self).caps().fp_state
     }
 
     #[inline]
@@ -485,6 +498,9 @@ pub struct SyscallCtx<'a> {
     pub orig_arg0: u64,
     /// Set by `handle_rt_sigreturn` only when FP/SIMD state was actually restored into `TaskFpState`.
     pub fp_restored: bool,
+    /// x86-64 with an XSAVE platform layout: the image `rt_sigreturn` restored, whose
+    /// extended components `TaskFpState` cannot hold. `None` means they are initialised.
+    pub fp_xstate: Option<Vec<u8>>,
     /// Optional Virtual Filesystem (`rvisor-kernel-fs`) attached to this sandbox.
     pub vfs: Option<&'a Vfs>,
     /// Optional per-process file descriptor table (`rvisor-kernel-fs`).
