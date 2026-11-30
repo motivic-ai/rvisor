@@ -221,6 +221,22 @@ pub enum MembershipMessage {
         regions: Vec<RegionStatusRecord>,
         error: Option<RpcErrorInfo>,
     },
+    MarkCordoned {
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    },
+    MarkCordonedReply {
+        record: Option<WorkerRecord>,
+        error: Option<RpcErrorInfo>,
+    },
+    UncordonWorker {
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    },
+    UncordonWorkerReply {
+        record: Option<WorkerRecord>,
+        error: Option<RpcErrorInfo>,
+    },
 }
 
 impl MembershipMessage {
@@ -249,6 +265,10 @@ impl MembershipMessage {
     const MSG_UPDATE_REGION_STATUS_REPLY: u16 = 23;
     const MSG_LIST_REGION_STATUSES: u16 = 24;
     const MSG_LIST_REGION_STATUSES_REPLY: u16 = 25;
+    const MSG_MARK_CORDONED: u16 = 26;
+    const MSG_MARK_CORDONED_REPLY: u16 = 27;
+    const MSG_UNCORDON_WORKER: u16 = 28;
+    const MSG_UNCORDON_WORKER_REPLY: u16 = 29;
 
     /// Encode this message with a versioned [`MembershipFrameHeader`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -454,6 +474,32 @@ impl MembershipMessage {
                 put_opt_error(&mut payload, error.as_ref())?;
                 Self::MSG_LIST_REGION_STATUSES_REPLY
             }
+            Self::MarkCordoned {
+                worker_id,
+                lease_term,
+            } => {
+                put_u64(&mut payload, *worker_id);
+                put_u64(&mut payload, lease_term.0);
+                Self::MSG_MARK_CORDONED
+            }
+            Self::MarkCordonedReply { record, error } => {
+                put_opt_worker_record(&mut payload, record.as_ref())?;
+                put_opt_error(&mut payload, error.as_ref())?;
+                Self::MSG_MARK_CORDONED_REPLY
+            }
+            Self::UncordonWorker {
+                worker_id,
+                lease_term,
+            } => {
+                put_u64(&mut payload, *worker_id);
+                put_u64(&mut payload, lease_term.0);
+                Self::MSG_UNCORDON_WORKER
+            }
+            Self::UncordonWorkerReply { record, error } => {
+                put_opt_worker_record(&mut payload, record.as_ref())?;
+                put_opt_error(&mut payload, error.as_ref())?;
+                Self::MSG_UNCORDON_WORKER_REPLY
+            }
         };
 
         let payload_len =
@@ -648,6 +694,22 @@ impl MembershipMessage {
                 let error = get_opt_error(&mut cur)?;
                 Self::ListRegionStatusesReply { regions, error }
             }
+            Self::MSG_MARK_CORDONED => Self::MarkCordoned {
+                worker_id: cur.get_u64()?,
+                lease_term: LeaseTerm(cur.get_u64()?),
+            },
+            Self::MSG_MARK_CORDONED_REPLY => Self::MarkCordonedReply {
+                record: get_opt_worker_record(&mut cur)?,
+                error: get_opt_error(&mut cur)?,
+            },
+            Self::MSG_UNCORDON_WORKER => Self::UncordonWorker {
+                worker_id: cur.get_u64()?,
+                lease_term: LeaseTerm(cur.get_u64()?),
+            },
+            Self::MSG_UNCORDON_WORKER_REPLY => Self::UncordonWorkerReply {
+                record: get_opt_worker_record(&mut cur)?,
+                error: get_opt_error(&mut cur)?,
+            },
             other => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "membership.msg_type",
