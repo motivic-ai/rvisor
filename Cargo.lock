@@ -1058,6 +1058,7 @@ dependencies = [
 name = "rvisor-infra-ami"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "sha2 0.11.2",
 ]
 
@@ -1066,8 +1067,10 @@ name = "rvisor-infra-api"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-membership",
+ "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-rpc",
  "socket2",
@@ -1138,6 +1141,7 @@ dependencies = [
  "rvisor-ring",
  "rvisor-worker-switch",
  "socket2",
+ "tappers",
  "tokio",
  "tokio-rustls",
 ]
@@ -1146,6 +1150,7 @@ dependencies = [
 name = "rvisor-infra-log"
 version = "0.1.0"
 dependencies = [
+ "rvisor-infra-svid",
  "rvisor-protocol",
 ]
 
@@ -1154,6 +1159,7 @@ name = "rvisor-infra-membership"
 version = "0.1.0"
 dependencies = [
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-protocol",
 ]
 
@@ -1161,9 +1167,12 @@ dependencies = [
 name = "rvisor-infra-registry"
 version = "0.1.0"
 dependencies = [
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-infra-data",
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-infra-volume",
  "rvisor-protocol",
 ]
@@ -1285,6 +1294,7 @@ dependencies = [
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
+ "rvisor-kernel-frames",
  "rvisor-kernel-platform",
 ]
 
@@ -1503,14 +1513,17 @@ dependencies = [
  "rustix",
  "rvisor-blob",
  "rvisor-image",
+ "rvisor-infra-ami",
  "rvisor-infra-api",
  "rvisor-infra-log",
  "rvisor-infra-registry",
+ "rvisor-infra-svid",
  "rvisor-kernel-arch",
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-control",
+ "rvisor-warden-gpu",
  "rvisor-warden-gpuio",
  "rvisor-worker-data",
  "rvisor-worker-pager",
@@ -1699,6 +1712,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tappers"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5666e78a429302faab85e8cbfe6f72a2c72a5ded0c2e15454fabd5c1ba846bda"
+dependencies = [
+ "libc",
+ "once_cell",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2086,6 +2110,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]

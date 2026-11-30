@@ -13,11 +13,14 @@
 
 pub mod admission_policy;
 pub mod batch;
+pub mod blackout;
 pub mod bursting;
+pub mod constraint_hooks;
 pub mod filter;
 pub mod hook_chain;
 mod log_handle;
 pub mod membership_bridge;
+pub mod mtls;
 pub mod plugin;
 pub mod reservations;
 mod scheduler;
@@ -38,12 +41,21 @@ pub use batch::{
     MAX_BATCH_DEFER_MS, batch_promote_at, discover_membership_shard_count,
     effective_batch_room_shards,
 };
+pub use blackout::{
+    BlackoutAction, BlackoutConfigError, BlackoutHoldReason, BlackoutJobSpec, BlackoutPlan,
+    BlackoutStats, RegionBlackoutCoordinator, RegionPeerConfig, ReplicationGroup,
+};
 pub use bursting::{
     BPS_SCALE, ConstraintError, DEFAULT_DISK_MIB, DEFAULT_MAX_OBSERVATIONS, EqPeakHoldEstimator,
     FeasibilityReject, JobPlacementConstraints, MIN_RAM_MIB, MIN_VCPUS_MILLIS, ObservationRing,
     OomCandidate, OomContext, OomEvictionDecision, OomPolicyConfig, TrackedJobUsage, UsageEstimate,
     UsageEstimator, UsageObservation, WorkerCapacityLedger, WorkerHardwareProfile,
     WorkerLedgerSnapshot, WorkerOomCore, is_oom_eviction_allowed,
+};
+pub use constraint_hooks::{
+    AmiRolloutVersionHook, GpuAffinityScarcityHook, MachinePerfTierHook, ProductionPlacementConfig,
+    RegionLocalityHook, SensitiveNumaPoolHook, WorkerHardwareIndex, WorkerPlacementMeta,
+    build_production_placement_chain, perf_score_to_milli,
 };
 pub use filter::{
     AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,
@@ -62,6 +74,10 @@ pub use membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipSource,
     MembershipWorkerBridge, MembershipWorkerSink, SnapshotReconcileSummary,
     membership_locality_to_worker_locality,
+};
+pub use mtls::{
+    DEFAULT_SCHEDULER_MTLS_TIMEOUT, SchedulerMtlsConfig, SchedulerMtlsError, SchedulerMtlsListener,
+    VerifiedSchedulerPeer, VerifiedWorkerPeer, WorkerMtlsConnector,
 };
 pub use plugin::{
     BatchDecisionTrace, BatchMemoryLayout, BatchPlacementRequest, BatchPlacementResult,

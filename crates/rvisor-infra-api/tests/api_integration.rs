@@ -292,7 +292,10 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     );
     assert_eq!(h_json.status, 200);
     assert_eq!(h_json.header("content-type"), Some("application/json"));
-    assert_eq!(h_json.body.trim(), r#"{"status":"ok"}"#);
+    assert_eq!(
+        h_json.body.trim(),
+        r#"{"binary_version":1,"binary_version_tag":"v1","status":"ok"}"#
+    );
 
     // 2. JSON create with ?wait=false, explicit request_id & Idempotency-Key, spot/stop
     let req_id = "0102030405060708090a0b0c0d0e0f10";
@@ -315,7 +318,9 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     assert_eq!(r1.header("content-type"), Some("application/json"));
     assert_eq!(
         r1.body.trim(),
-        r#"{"job_id":"0:1","preemption_outcome":"stop","runtime":"rvisor","state":"pending","tier":"spot"}"#
+        format!(
+            r#"{{"job_id":"0:1","preemption_outcome":"stop","runtime":"rvisor","spec_digest":"{spec}","state":"pending","tier":"spot"}}"#
+        )
     );
 
     // Idempotent retry returns 200 with exact same JSON body
@@ -975,7 +980,10 @@ fn http_keep_alive_pipelining_chunked_limits_and_clean_shutdown() {
 
         let p1 = read_one_http_response(&mut reader);
         assert_eq!(p1.status, 200);
-        assert_eq!(p1.body.trim(), r#"{"status":"ok"}"#);
+        assert_eq!(
+            p1.body.trim(),
+            r#"{"binary_version":1,"binary_version_tag":"v1","status":"ok"}"#
+        );
 
         let p2 = read_one_http_response(&mut reader);
         assert_eq!(p2.status, 200);
@@ -1424,7 +1432,10 @@ fn auth_www_authenticate_header_multiplicity_and_empty_cli_api_key_fallback() {
         multi_accept.header("content-type"),
         Some("application/json")
     );
-    assert_eq!(multi_accept.body.trim(), r#"{"status":"ok"}"#);
+    assert_eq!(
+        multi_accept.body.trim(),
+        r#"{"binary_version":1,"binary_version_tag":"v1","status":"ok"}"#
+    );
 
     // 5. CLI `--api-key ""` falls back to `RVISOR_API_KEY` env var
     let tmp = TempDir::new("rvisor-api-empty-key-fallback");

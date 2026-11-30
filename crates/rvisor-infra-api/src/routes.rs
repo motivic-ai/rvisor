@@ -16,11 +16,13 @@ use rvisor_infra_log::{
     ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS,
     MIN_BATCH_WITHIN_MS, SHARD_SM_VERSION_V2, stage_trace,
 };
+use rvisor_infra_svid::{AttachTicketClaims, AttachTicketIssuer, AttachTicketKind};
 use rvisor_protocol::{
-    AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
-    ExitRecord, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
-    PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, SnapshotMode,
-    SnapshotParts, SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
+    AffinityHint, Attempt, BINARY_VERSION, BINARY_VERSION_TAG, BlobClass, BlobId, BlobTag,
+    CreateFlags, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm, HostArch,
+    JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PROTOCOL_VERSION, PlacementEpoch,
+    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
 };
 
 use crate::backend::{BackendError, LogBackend};
@@ -35,8 +37,9 @@ use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, Membersh
 use crate::router_tokens::{RouterTokenStore, router_scope_forbidden};
 use crate::routes_m5;
 use crate::service_auth::{self, ServiceTokenStore};
+use crate::spec::{ComposeError, InlineSpec, SpecStore, parse_argv, parse_env};
 use crate::tenancy::{
-    AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, fill_random_bytes,
+    AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, encode_hex, fill_random_bytes,
     salted_key_hash, scope_request_id_for_tenant,
 };
 use crate::worker_rpc::{send_snapshot_request, send_terminate_request};
@@ -93,6 +96,7 @@ pub(crate) struct ApiState {
     pub(crate) ingress_sign_limiter: SignRateLimiter,
     pub(crate) cron_triggers: CronTriggerStore,
     pub(crate) membership: Option<MembershipApiBridge>,
+    pub(crate) spec_store: Option<SpecStore>,
     pub(crate) worker_rpc_timeout: Duration,
     pub(crate) terminate_wait_timeout: Duration,
     pub(crate) default_wait_timeout_ms: u64,
@@ -101,6 +105,12 @@ pub(crate) struct ApiState {
     pub(crate) attaches: console::AttachSlots,
     /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
     pub(crate) peer_key: Option<ring::hmac::Key>,
+    /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
+    pub(crate) attach_ticket_issuer: Option<std::sync::Arc<AttachTicketIssuer>>,
+    /// TTL (in ms) for issued attach tickets.
+    pub(crate) attach_ticket_ttl_ms: u64,
+    /// Optional edge address advertised in issued attach tickets.
+    pub(crate) attach_ticket_edge_addr: Option<String>,
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.
@@ -122,9 +132,45 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return if wants_json {
             let mut obj = JsonObject::new();
             obj.insert("status".into(), JsonValue::from("ok"));
+            obj.insert("binary_version".into(), JsonValue::from(BINARY_VERSION));
+            obj.insert(
+                "binary_version_tag".into(),
+                JsonValue::from(BINARY_VERSION_TAG),
+            );
             HttpResponse::json(200, "OK", &JsonValue::Object(obj))
         } else {
             HttpResponse::text(200, "OK", "ok\n".to_owned())
+        };
+    }
+
+    if req.path == "/v1/version" {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET /v1/version",
+            );
+        }
+        return if wants_json {
+            let mut obj = JsonObject::new();
+            obj.insert("binary_version".into(), JsonValue::from(BINARY_VERSION));
+            obj.insert(
+                "binary_version_tag".into(),
+                JsonValue::from(BINARY_VERSION_TAG),
+            );
+            obj.insert(
+                "protocol_version".into(),
+                JsonValue::from(u64::from(PROTOCOL_VERSION)),
+            );
+            obj.insert(
+                "record_version".into(),
+                JsonValue::from(u64::from(RECORD_VERSION)),
+            );
+            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+        } else {
+            HttpResponse::text(200, "OK", format!("{BINARY_VERSION_TAG}\n"))
         };
     }
 
@@ -224,6 +270,22 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         };
     }
 
+    if let Some(rest) = req.path.strip_prefix("/v1/snapshots/") {
+        if rest.is_empty() || rest.contains('/') {
+            return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+        }
+        if req.method != "DELETE" {
+            return HttpResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use DELETE",
+            );
+        }
+        return handle_delete_snapshot(rest, req, auth, state, wants_json);
+    }
+
     if let Some(rest) = req.path.strip_prefix("/v1/sandboxes/") {
         if rest.is_empty() {
             return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
@@ -266,6 +328,18 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                     } else {
                         console::handle_output(id_str, req, auth, state, wants_json)
                     }
+                }
+                "attach-ticket" => {
+                    if req.method != "POST" {
+                        return HttpResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_attach_ticket(id_str, req, auth, state, wants_json)
                 }
                 "snapshot" => {
                     if req.method != "POST" {
@@ -442,6 +516,10 @@ struct ParsedCreate {
     job_id: Option<JobId>,
     spec_digest: Digest,
     manifest_digest: Digest,
+    /// `image` is always kept; it names what to run only when `inline_given`.
+    inline: InlineSpec,
+    /// `argv`, `env` or `tty` was present.
+    inline_given: bool,
     tier: JobTier,
     within_ms: Option<Result<u64, String>>,
     preemption_outcome: PreemptionOutcome,
@@ -468,6 +546,8 @@ impl Default for ParsedCreate {
             job_id: None,
             spec_digest: [0u8; 32],
             manifest_digest: [0u8; 32],
+            inline: InlineSpec::default(),
+            inline_given: false,
             tier: JobTier::OnDemand,
             within_ms: None,
             preemption_outcome: PreemptionOutcome::Move,
@@ -540,6 +620,18 @@ fn parse_create_request(req: &HttpRequest) -> Result<ParsedCreate, CreateParseEr
         out.wait_timeout_ms = Some(timeout_q.trim().parse::<u64>().map_err(|_| {
             CreateParseError::InvalidRequest(format!("invalid wait_timeout_ms `{timeout_q}`"))
         })?);
+    }
+
+    if out.inline_given
+        && (out.spec_digest != [0u8; 32]
+            || out.manifest_digest != [0u8; 32]
+            || out.mode == CreateMode::Resume
+            || out.clone)
+    {
+        return Err(CreateParseError::InvalidRequest(
+            "`argv`, `env` and `tty` cannot be combined with `spec_digest`, `manifest_digest` or `mode=resume`"
+                .to_owned(),
+        ));
     }
 
     if out.clone && out.manifest_digest == [0u8; 32] {
@@ -716,11 +808,26 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .ok_or_else(|| "`manifest_digest` must be a 64-char hex string".to_owned())?;
         out.manifest_digest = parse_digest(s, "manifest_digest")?;
     }
-    // `image_digest` and `image` are accepted gracefully without error.
-    if let Some(v) = get_non_null(obj, "image")
-        && v.as_str().is_none()
-    {
-        return Err("`image` must be a string".to_owned().into());
+    // `image_digest` is accepted and ignored; so is `image` without `argv`, `env` or `tty`.
+    if let Some(v) = get_non_null(obj, "image") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "`image` must be a string".to_owned())?;
+        out.inline.image = Some(s.to_owned());
+    }
+    if let Some(v) = get_non_null(obj, "argv") {
+        out.inline.argv = parse_argv(v)?;
+        out.inline_given = true;
+    }
+    if let Some(v) = get_non_null(obj, "env") {
+        out.inline.env = parse_env(v)?;
+        out.inline_given = true;
+    }
+    if let Some(v) = get_non_null(obj, "tty") {
+        out.inline.tty = v
+            .as_bool()
+            .ok_or_else(|| "`tty` must be a boolean".to_owned())?;
+        out.inline_given = true;
     }
     if let Some(v) = get_non_null(obj, "image_digest")
         && v.as_str().is_none()
@@ -823,7 +930,23 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     {
         out.manifest_digest = parse_digest(s, "manifest_digest")?;
     }
-    // `image_digest` and `image` are accepted gracefully without error.
+    // `image_digest` is accepted and ignored; so is `image` without `argv`, `env` or `tty`.
+    // `argv` and `env` take the JSON forms: `argv=["/bin/sh","-c","true"]`, `env={"K":"V"}`.
+    out.inline.image = kv.get("image").cloned();
+    if let Some(s) = kv.get("argv") {
+        let v = parse_json(s).map_err(|e| format!("invalid `argv`: {e}"))?;
+        out.inline.argv = parse_argv(&v)?;
+        out.inline_given = true;
+    }
+    if let Some(s) = kv.get("env") {
+        let v = parse_json(s).map_err(|e| format!("invalid `env`: {e}"))?;
+        out.inline.env = parse_env(&v)?;
+        out.inline_given = true;
+    }
+    if let Some(s) = kv.get("tty") {
+        out.inline.tty = parse_bool_str(s, "tty")?;
+        out.inline_given = true;
+    }
     if let Some(s) = kv.get("tier") {
         out.tier = parse_job_tier(s)?;
     }
@@ -1025,6 +1148,20 @@ fn handle_create_sandbox(
         _ => None,
     };
 
+    let specs = match (parsed.inline_given, &state.spec_store) {
+        (false, _) => None,
+        (true, Some(specs)) => Some(specs),
+        (true, None) => {
+            return HttpResponse::error(
+                wants_json,
+                501,
+                "Not Implemented",
+                "inline_spec_unavailable",
+                "this API has no blob store (`--blob-dir`): create with `spec_digest`",
+            );
+        }
+    };
+
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
 
     let mut job_req = JobCreateRequest {
@@ -1050,14 +1187,18 @@ fn handle_create_sandbox(
         if let Err(msg) = t.resumable() {
             return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
         }
-        if t.stopped && parsed.manifest_digest == [0u8; 32] {
-            return HttpResponse::error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_request",
-                "manifest_digest is required to resume a stopped sandbox",
-            );
+        if t.stopped && job_req.manifest_digest == [0u8; 32] {
+            if let Some(last_snap) = t.last_snapshot {
+                job_req.manifest_digest = last_snap;
+            } else {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "manifest_digest is required to resume a stopped sandbox",
+                );
+            }
         }
         job_req = t.apply(job_req);
     }
@@ -1127,6 +1268,44 @@ fn handle_create_sandbox(
         Err(denial) => return quota_denial_response(&denial, wants_json),
     };
 
+    if let Some(specs) = specs {
+        let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
+        let spec = match specs.compose(std::mem::take(&mut parsed.inline), raw_id_allowed) {
+            Ok(spec) => spec,
+            Err(err) => return compose_error_response(err, wants_json),
+        };
+        parsed.spec_digest = spec.id.digest;
+        job_req.spec_digest = spec.id.digest;
+        match state.tenants.known_request_job(
+            target_shard,
+            effective_tenant_id,
+            log_request_id,
+            now_ms,
+        ) {
+            Some(job) => {
+                let recorded = match state.backend.query_job(job) {
+                    Ok(st) => st.create_request.map(|r| r.spec_digest),
+                    Err(err) => return backend_unavailable_response(&err, wants_json),
+                };
+                if recorded.is_some_and(|d| names_other_spec(d, parsed.spec_digest)) {
+                    return request_id_conflict(wants_json);
+                }
+            }
+            None => {
+                if !reservation.is_charged()
+                    && let Err(denial) = state
+                        .tenants
+                        .charge_create_rate(effective_tenant_id, parsed.tier)
+                {
+                    return quota_denial_response(&denial, wants_json);
+                }
+                if let Err(err) = specs.put(&spec) {
+                    return spec_store_unavailable(&err, wants_json);
+                }
+            }
+        }
+    }
+
     let (outcome, verified_dedup_status) =
         match state
             .backend
@@ -1141,25 +1320,20 @@ fn handle_create_sandbox(
                 // Defense-in-depth (B5): on any deduplicated create for a Tenant principal,
                 // verify fail-closed that the existing job actually belongs to `auth_tid`
                 // BEFORE committing known_requests or returning any sandbox view.
-                let dedup_status = if out.deduplicated
-                    && let AuthIdentity::Tenant(auth_tid) = auth
-                {
+                let dedup_status = if out.deduplicated {
                     let queried = match state.backend.query_job(out.job_id) {
                         Ok(st) => st,
                         Err(err) => return backend_unavailable_response(&err, wants_json),
                     };
-                    if !queried.found
-                        || queried
-                            .create_request
-                            .is_none_or(|r| r.tenant_id != auth_tid)
-                    {
-                        return HttpResponse::error(
-                            wants_json,
-                            409,
-                            "Conflict",
-                            "request_id_conflict",
-                            "request_id conflicts with an existing sandbox",
-                        );
+                    let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
+                        if !queried.found
+                            || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
+                    let other_spec = queried.create_request.is_some_and(|r| {
+                        r.request_id == log_request_id
+                            && names_other_spec(r.spec_digest, parsed.spec_digest)
+                    });
+                    if other_tenant || other_spec {
+                        return request_id_conflict(wants_json);
                     }
                     Some(queried)
                 } else {
@@ -1177,6 +1351,11 @@ fn handle_create_sandbox(
     } else {
         (201, "Created")
     };
+
+    let spec_digest = verified_dedup_status
+        .as_ref()
+        .and_then(|q| q.create_request)
+        .map_or(parsed.spec_digest, |r| r.spec_digest);
 
     let wait_ready = parsed.wait_ready.unwrap_or(false);
     let wait_timeout_ms = parsed
@@ -1237,6 +1416,7 @@ fn handle_create_sandbox(
             Some(tier),
             Some(preemption),
         )
+        .with_spec_digest(spec_digest)
         .with_batch_start_deadline(batch_deadline);
         return format_sandbox_response(&view, status_code, reason, wants_json, false);
     }
@@ -1247,16 +1427,350 @@ fn handle_create_sandbox(
         } else {
             match state.backend.query_job(outcome.job_id) {
                 Ok(q) if q.found => SandboxView::from_query_status(&q),
-                Ok(_) => SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption),
+                Ok(_) => SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption)
+                    .with_spec_digest(spec_digest),
                 Err(err) => return backend_unavailable_response(&err, wants_json),
             }
         }
     } else {
         SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption)
+            .with_spec_digest(spec_digest)
             .with_batch_start_deadline(job_req.batch_start_deadline_unix_ms)
     };
 
     format_sandbox_response(&view, status_code, reason, wants_json, false)
+}
+
+/// Both a recorded create and its retry name a spec, and not the same one.
+fn names_other_spec(recorded: Digest, requested: Digest) -> bool {
+    recorded != [0u8; 32] && requested != [0u8; 32] && recorded != requested
+}
+
+fn request_id_conflict(wants_json: bool) -> HttpResponse {
+    HttpResponse::error(
+        wants_json,
+        409,
+        "Conflict",
+        "request_id_conflict",
+        "request_id conflicts with an existing sandbox",
+    )
+}
+
+fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
+    match err {
+        ComposeError::Invalid(msg) => {
+            HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg)
+        }
+        ComposeError::UnknownImage => HttpResponse::error(
+            wants_json,
+            400,
+            "Bad Request",
+            "unknown_image",
+            "`image` is not an image alias or the 66-hex id of a stored blob",
+        ),
+        ComposeError::Store(err) => spec_store_unavailable(&err, wants_json),
+    }
+}
+
+fn spec_store_unavailable(err: &rvisor_blob::BlobError, wants_json: bool) -> HttpResponse {
+    HttpResponse::error(
+        wants_json,
+        503,
+        "Service Unavailable",
+        "spec_store_unavailable",
+        &err.to_string(),
+    )
+}
+
+fn handle_attach_ticket(
+    id_str: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    let job_id = match parse_job_id(id_str) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+        }
+    };
+    let Some(ref issuer) = state.attach_ticket_issuer else {
+        return HttpResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "attach_tickets_disabled",
+            "direct attach ticket issuance is not configured on this API server",
+        );
+    };
+
+    let body = match std::str::from_utf8(&req.body) {
+        Ok(s) => s.trim(),
+        Err(_) => {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "request body must be valid UTF-8",
+            );
+        }
+    };
+    let mut kind = AttachTicketKind::Pty;
+    if !body.is_empty() {
+        let val = match parse_json(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &format!("invalid JSON: {e}"),
+                );
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "attach-ticket body must be a JSON object",
+            );
+        };
+        if let Some(v) = get_non_null(obj, "kind") {
+            let Some(k) = v.as_str() else {
+                return HttpResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`kind` must be a string (`pty` or `exec`)",
+                );
+            };
+            kind = match k {
+                "pty" => AttachTicketKind::Pty,
+                "exec" => AttachTicketKind::Exec,
+                other => {
+                    return HttpResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &format!("invalid attach ticket kind `{other}`: expected `pty` or `exec`"),
+                    );
+                }
+            };
+        }
+        if let Some(v) = get_non_null(obj, "offset")
+            && v.as_u64().is_none()
+        {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "`offset` must be a non-negative integer",
+            );
+        }
+        if let Some(v) = get_non_null(obj, "kill_on_close")
+            && v.as_bool().is_none()
+        {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "`kill_on_close` must be a boolean",
+            );
+        }
+    }
+
+    let status = match state.backend.query_job(job_id) {
+        Ok(st) => st,
+        Err(err) => return backend_unavailable_response(&err, wants_json),
+    };
+    let owned = status.create_request.is_some_and(|r| match auth {
+        AuthIdentity::Tenant(tid) => r.tenant_id == tid,
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => true,
+    });
+    if !status.found || !owned {
+        return HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("sandbox {} not found", format_job_id(job_id)),
+        );
+    }
+
+    let Some(placement) = (status.state == JobState::Placed)
+        .then_some(status.placement)
+        .flatten()
+    else {
+        return HttpResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "not_running",
+            &format!(
+                "sandbox {} is {}",
+                format_job_id(job_id),
+                sandbox_state_str(status.state, status.exit.map(|e| e.reason))
+            ),
+        );
+    };
+
+    let (target_addr, target_kind) = if let Some(ref edge_addr) = state.attach_ticket_edge_addr {
+        (edge_addr.clone(), "edge")
+    } else {
+        let worker = match resolve_worker(job_id, &placement, state) {
+            Ok(w) => w,
+            Err(WorkerLookupError::Backend(err)) => {
+                return backend_unavailable_response(&err, wants_json);
+            }
+            Err(WorkerLookupError::NotFound(msg)) => {
+                return HttpResponse::error(
+                    wants_json,
+                    503,
+                    "Service Unavailable",
+                    "worker_not_found",
+                    &msg,
+                );
+            }
+        };
+        (worker.listen_addr, "worker")
+    };
+
+    let mut session_bytes = [0u8; 16];
+    if let Err(msg) = fill_random_bytes(&mut session_bytes) {
+        return HttpResponse::error(
+            wants_json,
+            500,
+            "Internal Server Error",
+            "internal_error",
+            &msg,
+        );
+    }
+    let session_id = u128::from_be_bytes(session_bytes);
+    let session_id_hex = format!("{session_id:032x}");
+    let tenant_id = status
+        .create_request
+        .map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+    let now_ms = now_unix_ms();
+    let exp_unix_ms = now_ms.saturating_add(state.attach_ticket_ttl_ms);
+
+    let claims = AttachTicketClaims {
+        job_id,
+        tenant_id,
+        epoch: placement.epoch,
+        kind,
+        session_id,
+        target_addr: target_addr.clone(),
+        issued_at_unix_ms: now_ms,
+        exp_unix_ms,
+    };
+    let ticket = match issuer.issue(&claims) {
+        Ok(t) => t,
+        Err(err) => {
+            return HttpResponse::error(
+                wants_json,
+                500,
+                "Internal Server Error",
+                "ticket_issue_failed",
+                &err.to_string(),
+            );
+        }
+    };
+
+    let fallback_attach_url = format!("/v1/sandboxes/{}/attach", format_job_id(job_id));
+    let mut obj = JsonObject::new();
+    obj.insert("ticket".into(), JsonValue::from(ticket));
+    obj.insert("target_addr".into(), JsonValue::from(target_addr));
+    obj.insert("target_kind".into(), JsonValue::from(target_kind));
+    obj.insert("session_id".into(), JsonValue::from(session_id_hex));
+    obj.insert("expires_at_unix_ms".into(), JsonValue::from(exp_unix_ms));
+    obj.insert(
+        "fallback_attach_url".into(),
+        JsonValue::from(fallback_attach_url),
+    );
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_delete_snapshot(
+    manifest_hex: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> HttpResponse {
+    let digest = match parse_digest(manifest_hex, "manifest_digest") {
+        Ok(d) if d != [0u8; 32] => d,
+        Ok(_) => {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_manifest_digest",
+                "manifest_digest must be non-zero",
+            );
+        }
+        Err(msg) => {
+            return HttpResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_manifest_digest",
+                &msg,
+            );
+        }
+    };
+
+    let tenant_id = match auth {
+        AuthIdentity::Tenant(tid) => tid,
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => match req.query_param("tenant_id") {
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(tid) => tid,
+                Err(_) => {
+                    return HttpResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "query parameter `tenant_id` must be an unsigned integer",
+                    );
+                }
+            },
+            None => DEFAULT_TENANT_ID,
+        },
+    };
+
+    match state.backend.remove_manifest_owner(tenant_id, digest) {
+        Ok(Ok(true)) => {
+            let hex = hex_string(&digest);
+            if wants_json {
+                let mut obj = JsonObject::new();
+                obj.insert("deleted".into(), JsonValue::from(true));
+                obj.insert("manifest_digest".into(), JsonValue::from(hex));
+                HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+            } else {
+                HttpResponse::text(200, "OK", format!("deleted {hex}\n"))
+            }
+        }
+        Ok(Ok(false)) => HttpResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "snapshot_not_found",
+            &manifest_not_found(&digest),
+        ),
+        Ok(Err(msg)) => {
+            HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg)
+        }
+        Err(err) => backend_unavailable_response(&err, wants_json),
+    }
 }
 
 fn handle_snapshot(
@@ -1450,6 +1964,26 @@ pub(crate) fn execute_snapshot(
     if !q.found || !owned {
         return Err(SnapshotOpError::NotFound);
     }
+    if mode == SnapshotMode::Stop
+        && q.state == JobState::Exited
+        && q.exit.is_some_and(|e| e.reason == ExitReason::Moved)
+        && let Some(digest) = q.last_snapshot
+    {
+        let tenant_id = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+        let manifest_ok = state
+            .backend
+            .manifest_owned(tenant_id, digest)
+            .map_err(SnapshotOpError::BackendUnavailable)?;
+        if manifest_ok {
+            return Ok(SnapshotOk {
+                manifest: BlobId::new(
+                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                    digest,
+                ),
+                captured_parts: SnapshotParts::FS_AND_MEMORY,
+            });
+        }
+    }
     let Some(placement) = q.placement else {
         return Err(SnapshotOpError::NotRunning(sandbox_state_str(
             q.state,
@@ -1492,8 +2026,13 @@ pub(crate) fn execute_snapshot(
         mode,
         parts: SnapshotParts::FS_AND_MEMORY,
     };
-    let resp = send_snapshot_request(&worker.listen_addr, req, SNAPSHOT_RPC_TIMEOUT)
-        .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
+    let resp = send_snapshot_request(
+        &worker.listen_addr,
+        req,
+        SNAPSHOT_RPC_TIMEOUT,
+        state.peer_key.as_ref(),
+    )
+    .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
     if resp.status != SnapshotStatus::Committed {
         return Err(SnapshotOpError::Refused(resp.status, resp.message));
     }
@@ -2374,7 +2913,12 @@ fn deliver_terminate_to_worker(
         grace_ms,
     };
 
-    match send_terminate_request(&worker.listen_addr, term_req, rpc_timeout) {
+    match send_terminate_request(
+        &worker.listen_addr,
+        term_req,
+        rpc_timeout,
+        state.peer_key.as_ref(),
+    ) {
         Ok(reply) => match reply.status {
             TerminateStatus::Delivered => TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
                 status: TerminateStatus::Delivered,
@@ -2471,6 +3015,8 @@ pub(crate) struct ResumeTarget {
     remembered_worker: WorkerId,
     /// Its last exit is a stop: only a snapshot manifest brings its state back.
     pub(crate) stopped: bool,
+    /// Most recently recorded snapshot manifest digest for this job, if any.
+    pub(crate) last_snapshot: Option<Digest>,
 }
 
 impl ResumeTarget {
@@ -2532,6 +3078,7 @@ pub(crate) fn resume_target(
             .unwrap_or(0),
         stopped: q.state == JobState::Exited
             && q.exit.is_some_and(|e| e.reason == ExitReason::Moved),
+        last_snapshot: q.last_snapshot,
     }))
 }
 
@@ -2599,12 +3146,20 @@ pub(crate) struct SandboxView {
     control_endpoint: Option<String>,
     tier: Option<JobTier>,
     preemption_outcome: Option<PreemptionOutcome>,
+    /// All zero: the job has no spec.
+    spec_digest: Digest,
+    last_snapshot: Option<Digest>,
     exit: Option<ExitRecord>,
     exit_count: u64,
     batch_start_deadline_unix_ms: u64,
 }
 
 impl SandboxView {
+    fn with_spec_digest(mut self, spec_digest: Digest) -> Self {
+        self.spec_digest = spec_digest;
+        self
+    }
+
     fn with_batch_start_deadline(mut self, batch_start_deadline_unix_ms: u64) -> Self {
         self.batch_start_deadline_unix_ms = batch_start_deadline_unix_ms;
         self
@@ -2626,6 +3181,8 @@ impl SandboxView {
             control_endpoint: None,
             tier: Some(tier),
             preemption_outcome: Some(preemption_outcome),
+            spec_digest: [0u8; 32],
+            last_snapshot: None,
             exit: None,
             exit_count: 0,
             batch_start_deadline_unix_ms: 0,
@@ -2651,6 +3208,8 @@ impl SandboxView {
             control_endpoint,
             tier,
             preemption_outcome,
+            spec_digest: [0u8; 32],
+            last_snapshot: None,
             exit: st.exit,
             exit_count: st.exit_count,
             batch_start_deadline_unix_ms: 0,
@@ -2676,6 +3235,8 @@ impl SandboxView {
             control_endpoint,
             tier,
             preemption_outcome,
+            spec_digest: st.create_request.map_or([0u8; 32], |r| r.spec_digest),
+            last_snapshot: st.last_snapshot,
             exit: st.exit,
             exit_count: st.exit_count,
             batch_start_deadline_unix_ms: st
@@ -2720,6 +3281,15 @@ impl SandboxView {
                 "preemption_outcome".into(),
                 JsonValue::from(preemption_outcome_str(p)),
             );
+        }
+        if self.spec_digest != [0u8; 32] {
+            obj.insert(
+                "spec_digest".into(),
+                JsonValue::from(encode_hex(&self.spec_digest)),
+            );
+        }
+        if let Some(snap) = self.last_snapshot {
+            obj.insert("last_snapshot".into(), JsonValue::from(encode_hex(&snap)));
         }
         if let Some(exit) = self.exit {
             let mut exit_obj = JsonObject::new();
@@ -2773,6 +3343,12 @@ impl SandboxView {
         }
         if let Some(p) = self.preemption_outcome {
             let _ = writeln!(out, "preemption_outcome={}", preemption_outcome_str(p));
+        }
+        if self.spec_digest != [0u8; 32] {
+            let _ = writeln!(out, "spec_digest={}", encode_hex(&self.spec_digest));
+        }
+        if let Some(snap) = self.last_snapshot {
+            let _ = writeln!(out, "last_snapshot={}", encode_hex(&snap));
         }
         if let Some(exit) = self.exit {
             let _ = writeln!(out, "exit_reason={}", exit_reason_str(exit.reason));

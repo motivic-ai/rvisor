@@ -1377,6 +1377,7 @@ mod tests {
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
             cron_triggers: crate::cron::CronTriggerStore::new(),
             membership: None,
+            spec_store: None,
             worker_rpc_timeout: Duration::from_secs(1),
             terminate_wait_timeout: Duration::from_secs(1),
             default_wait_timeout_ms: 1000,
@@ -1384,6 +1385,9 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             attaches: crate::console::AttachSlots::new(1),
             peer_key: None,
+            attach_ticket_issuer: None,
+            attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
+            attach_ticket_edge_addr: None,
         }
     }
 

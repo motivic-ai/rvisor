@@ -30,6 +30,7 @@ mod routes;
 mod routes_m5;
 mod rpc_edge;
 pub mod service_auth;
+pub mod spec;
 pub mod tenancy;
 mod worker_rpc;
 pub mod workflows;
@@ -90,6 +91,10 @@ pub use service_auth::{
     ServiceAuthError, ServiceAuthMode, ServiceAuthSnapshot, ServiceTokenHash, ServiceTokenMetadata,
     ServiceTokenScope, ServiceTokenStore, authorize_service_request, service_auth_snapshot,
     service_token_hash,
+};
+pub use spec::{
+    MAX_IMAGE_ALIAS_LEN, MAX_INLINE_SPEC_BYTES, MAX_INLINE_SPEC_STRINGS, SpecStore,
+    parse_blob_id_hex, parse_image_alias,
 };
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
@@ -165,6 +170,9 @@ pub struct ApiConfig {
     pub ingress_sign_rate_limit: IngressSignRateLimit,
     /// Optional live C0 membership bridge for replicated worker listing and shard discovery.
     pub membership: Option<MembershipApiBridge>,
+    /// Blob store for specs composed from a create's `image`, `argv`, `env` and `tty`, with
+    /// the image aliases. Without it such a create is refused with `501`.
+    pub spec_store: Option<SpecStore>,
     /// Hard cap on concurrently serviced HTTP client connections.
     pub max_connections: usize,
     /// Overall per-request read deadline covering headers + body (prevents slowloris stalls).
@@ -183,6 +191,14 @@ pub struct ApiConfig {
     /// Accept `"tier":"batch"` creates. Off by default (interim rollout gate): turn it on only once
     /// every log replica, scheduler and API front runs a build at or after `c468eec`.
     pub enable_batch_tier: bool,
+    /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
+    /// When `None`, the endpoint returns `501 Not Implemented`.
+    pub attach_ticket_issuer: Option<Arc<rvisor_infra_svid::AttachTicketIssuer>>,
+    /// TTL in milliseconds for issued direct-attach tickets.
+    pub attach_ticket_ttl_ms: u64,
+    /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
+    /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
+    pub attach_ticket_edge_addr: Option<String>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -218,6 +234,10 @@ impl fmt::Debug for ApiConfig {
             )
             .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
             .field("membership", &self.membership)
+            .field(
+                "spec_store",
+                &self.spec_store.as_ref().map(SpecStore::image_alias_count),
+            )
             .field("max_connections", &self.max_connections)
             .field("request_read_timeout", &self.request_read_timeout)
             .field("log_rpc_timeout", &self.log_rpc_timeout)
@@ -226,6 +246,12 @@ impl fmt::Debug for ApiConfig {
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
             .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
             .field("enable_batch_tier", &self.enable_batch_tier)
+            .field(
+                "attach_ticket_issuer",
+                &self.attach_ticket_issuer.as_ref().map(|_| "<configured>"),
+            )
+            .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
+            .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
             .finish()
     }
 }
@@ -252,6 +278,7 @@ impl ApiConfig {
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
             membership: None,
+            spec_store: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
@@ -260,6 +287,9 @@ impl ApiConfig {
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
             peer_key: None,
             enable_batch_tier: false,
+            attach_ticket_issuer: None,
+            attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
+            attach_ticket_edge_addr: None,
         }
     }
 
@@ -361,6 +391,12 @@ impl ApiConfig {
         self
     }
 
+    /// Accept creates that name `image`, `argv`, `env` and `tty`, writing their specs to `specs`.
+    pub fn with_spec_store(mut self, specs: SpecStore) -> Self {
+        self.spec_store = Some(specs);
+        self
+    }
+
     /// Override the maximum concurrent HTTP client connections.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
@@ -401,6 +437,27 @@ impl ApiConfig {
     pub fn with_default_wait_timeout(mut self, timeout: Duration) -> Self {
         self.default_wait_timeout_ms =
             u64::try_from(timeout.as_millis()).unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+        self
+    }
+
+    /// Enable direct-attach ticket issuance with the given [`rvisor_infra_svid::AttachTicketIssuer`].
+    pub fn with_attach_ticket_issuer(
+        mut self,
+        issuer: Arc<rvisor_infra_svid::AttachTicketIssuer>,
+    ) -> Self {
+        self.attach_ticket_issuer = Some(issuer);
+        self
+    }
+
+    /// Override the TTL (in milliseconds) for issued direct-attach tickets.
+    pub fn with_attach_ticket_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.attach_ticket_ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Advertise an edge endpoint address (`target_kind = "edge"`) in issued direct-attach tickets.
+    pub fn with_attach_ticket_edge_addr(mut self, addr: Option<String>) -> Self {
+        self.attach_ticket_edge_addr = addr;
         self
     }
 }
@@ -508,6 +565,7 @@ impl ApiServer {
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
             cron_triggers: config.cron_triggers,
             membership: config.membership,
+            spec_store: config.spec_store,
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
@@ -518,6 +576,9 @@ impl ApiServer {
                 .peer_key
                 .as_deref()
                 .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k)),
+            attach_ticket_issuer: config.attach_ticket_issuer,
+            attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
+            attach_ticket_edge_addr: config.attach_ticket_edge_addr,
         });
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
