@@ -188,6 +188,7 @@ fn join_mock_worker(
             page_size_bytes: 4096,
             user_va_bits: 48,
             warden_build_digest: [0x22; 32],
+            gpu_classes: Vec::new(),
         },
     });
     send_worker_frame(&mut stream, &join_req, 1);
@@ -240,6 +241,7 @@ fn n3_one_round_trip_join_and_worker_table_registration() {
             page_size_bytes: 4096,
             user_va_bits: 48,
             warden_build_digest: [0x22; 32],
+            gpu_classes: Vec::new(),
         },
     });
     stream
