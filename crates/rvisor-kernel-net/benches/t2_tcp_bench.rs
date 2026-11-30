@@ -33,7 +33,7 @@ use std::thread;
 use std::time::Instant;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_net::abi::{AF_INET, DeferredActions, SandboxEpoch};
+use rvisor_kernel_net::abi::{AF_INET, DeferredActions, SOL_SOCKET, SandboxEpoch};
 use rvisor_kernel_net::nat::{EgressPortBlock, NatOutcome, NatTable};
 use rvisor_kernel_net::stack::{NetStack, PathSpec, PeerConnState, TestNet, TwoNodeLink};
 use rvisor_kernel_net::tcp::{
@@ -923,7 +923,17 @@ fn drain(stack: &NetStack, now_us: u64) -> Vec<CapturedFrame> {
 
 /// Bulk `total` bytes from `a` to `b` over a path with `rtt_us` round trip and a 10 Gbps
 /// bottleneck. Returns (goodput in simulated Gbps, largest window `b` advertised in KiB).
-fn bench_bdp_flow(rtt_us: u64, sndbuf: u32, total: usize) -> (f64, u32) {
+const SO_SNDBUF: i32 = 7;
+
+/// `so_sndbuf`: the application sets `SO_SNDBUF` to this (the stack doubles it, as Linux does)
+/// instead of the sender running with `default_sndbuf`. Returns goodput, the largest advertised
+/// window and the sender's `SO_SNDBUF` at the end, both in KiB.
+fn bench_bdp_flow(
+    rtt_us: u64,
+    sndbuf: u32,
+    so_sndbuf: Option<u32>,
+    total: usize,
+) -> (f64, u32, u32) {
     let cfg = TcpConfig {
         checksum: ChecksumMode::Offloaded,
         default_sndbuf: sndbuf,
@@ -939,6 +949,10 @@ fn bench_bdp_flow(rtt_us: u64, sndbuf: u32, total: usize) -> (f64, u32) {
     b.tcp_bind(srv, SocketAddr::v4(0, 0, 0, 0, 7000)).unwrap();
     b.tcp_listen(srv, 8).unwrap();
     let cli = a.tcp_socket(AF_INET).unwrap();
+    if let Some(v) = so_sndbuf {
+        a.tcp_setsockopt(cli, SOL_SOCKET, SO_SNDBUF, &(v as i32).to_ne_bytes(), now)
+            .unwrap();
+    }
     a.tcp_connect(cli, SocketAddr::v4(10, 0, 0, 2, 7000), now)
         .unwrap();
 
@@ -1004,7 +1018,10 @@ fn bench_bdp_flow(rtt_us: u64, sndbuf: u32, total: usize) -> (f64, u32) {
     }
     let elapsed_us = now - start.unwrap();
     let gbps = total as f64 * 8.0 / (elapsed_us as f64 * 1e3);
-    (gbps, max_wnd / 1024)
+    let mut out = [0u8; 4];
+    a.tcp_getsockopt(cli, SOL_SOCKET, SO_SNDBUF, &mut out, now)
+        .unwrap();
+    (gbps, max_wnd / 1024, u32::from_ne_bytes(out) / 1024)
 }
 
 fn run_bdp_section() {
@@ -1012,16 +1029,22 @@ fn run_bdp_section() {
     println!(
         "## 7. One Flow Over an Emulated Path ({BDP_LINK_GBPS} Gbps bottleneck, no loss, 256 MiB, virtual time)"
     );
-    println!("| RTT | BDP | Sender SO_SNDBUF | Goodput (Gbps) | Largest advertised window (KiB) |");
-    println!("|---:|---:|---:|---:|---:|");
+    println!(
+        "| RTT | BDP | Sender send buffer | Goodput (Gbps) | Largest advertised window (KiB) | Sender SO_SNDBUF at end (KiB) |"
+    );
+    println!("|---:|---:|---|---:|---:|---:|");
+    let rows: [(u32, Option<u32>, &str); 3] = [
+        (256 * 1024, None, "256 KiB default"),
+        (256 * 1024, Some(128 * 1024), "SO_SNDBUF 128 KiB (256 KiB)"),
+        (4 << 20, None, "4096 KiB default"),
+    ];
     for rtt_us in [1_000u64, 10_000] {
-        for sndbuf in [256 * 1024u32, 4 << 20] {
-            let (gbps, wnd) = bench_bdp_flow(rtt_us, sndbuf, TOTAL);
+        for (sndbuf, so_sndbuf, label) in rows {
+            let (gbps, wnd, end) = bench_bdp_flow(rtt_us, sndbuf, so_sndbuf, TOTAL);
             println!(
-                "| {} ms | {} KiB | {} KiB | {gbps:.3} | {wnd} |",
+                "| {} ms | {} KiB | {label} | {gbps:.3} | {wnd} | {end} |",
                 rtt_us / 1_000,
                 rtt_us * BDP_LINK_GBPS * 1_000 / 8 / 1024,
-                sndbuf / 1024,
             );
         }
     }
