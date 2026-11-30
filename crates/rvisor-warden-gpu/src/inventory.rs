@@ -37,6 +37,15 @@ pub struct NvidiaCap {
     pub device: DeviceNode,
 }
 
+/// An assignable MIG GPU Instance / Compute Instance slot discovered from capability files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigSlot {
+    pub gi_id: u32,
+    pub ci_id: u32,
+    pub gi_cap: DeviceNode,
+    pub ci_cap: DeviceNode,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NvidiaGpu {
     /// PCI address, `dddd:bb:ss.f`.
@@ -45,11 +54,19 @@ pub struct NvidiaGpu {
     pub uuid: Option<GpuUuid>,
     pub pci_vendor_id: Option<u16>,
     pub pci_device_id: Option<u16>,
+    pub pci_subsystem_vendor_id: Option<u16>,
+    pub pci_subsystem_device_id: Option<u16>,
+    /// Total framebuffer memory in bytes; populated by [`NvidiaHost::populate_driver_details`].
+    pub vram_bytes: Option<u64>,
+    /// NVIDIA RM `gpu_id`; populated by [`NvidiaHost::populate_driver_details`].
+    pub rm_gpu_id: Option<u32>,
     pub excluded: bool,
     /// `/dev/nvidia<minor>`.
     pub device: DeviceNode,
     /// Capabilities under `gpu<minor>/` (MIG GPU and compute instance access nodes).
     pub caps: Vec<NvidiaCap>,
+    /// Assignable MIG slices parsed deterministically from `caps`, sorted by `(gi_id, ci_id)`.
+    pub mig_slots: Vec<MigSlot>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,8 +166,10 @@ fn nvidia_host(root: &Path, majors: &BTreeMap<String, u32>) -> io::Result<Option
     gpus.sort_by_key(|g| g.device.minor);
     for gpu in &mut gpus {
         let prefix = format!("gpu{}/", gpu.device.minor);
-        let (mine, rest) = caps.into_iter().partition(|c| c.name.starts_with(&prefix));
+        let (mine, rest): (Vec<_>, Vec<_>) =
+            caps.into_iter().partition(|c| c.name.starts_with(&prefix));
         gpu.caps = mine;
+        gpu.mig_slots = parse_mig_slots(gpu.device.minor, &gpu.caps);
         caps = rest;
     }
 
@@ -200,6 +219,87 @@ impl NvidiaHost {
         }
         Ok(nodes)
     }
+
+    /// Returns all schedulable GPU or MIG slots on this host in deterministic order.
+    ///
+    /// Excluded GPUs are skipped. For each non-excluded GPU, if MIG slots are present
+    /// (both GI and CI access capabilities exist), one [`GpuSlotKey`] is emitted per
+    /// [`MigSlot`]; otherwise one whole-GPU [`GpuSlotKey`] is emitted.
+    pub fn assignable_slots(&self) -> Vec<GpuSlotKey> {
+        let mut slots = Vec::new();
+        for gpu in &self.gpus {
+            if gpu.excluded {
+                continue;
+            }
+            let uuid = gpu.uuid.unwrap_or_default();
+            if !gpu.mig_slots.is_empty() {
+                for mig in &gpu.mig_slots {
+                    slots.push(GpuSlotKey::mig_slice(
+                        gpu.device.minor,
+                        uuid,
+                        mig.gi_id,
+                        mig.ci_id,
+                    ));
+                }
+            } else {
+                slots.push(GpuSlotKey::whole_gpu(gpu.device.minor, uuid));
+            }
+        }
+        slots
+    }
+
+    /// Enriches discovered GPUs with NVIDIA RM `rm_gpu_id` and `vram_bytes` by querying
+    /// `/dev/nvidiactl` and `/dev/nvidia<minor>` on Linux.
+    ///
+    /// Returns the number of GPUs enriched. If `/dev/nvidiactl` is absent or inaccessible
+    /// (`NotFound` / `PermissionDenied`), or on non-Linux hosts, returns `Ok(0)` cleanly.
+    #[cfg(target_os = "linux")]
+    pub fn populate_driver_details(&mut self) -> io::Result<usize> {
+        let dev_dir = self
+            .control
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/dev"));
+        let queried = match rvisor_warden_gpuio::nv_query::query_nvidia_gpus(dev_dir) {
+            Ok(gpus) => gpus,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let mut enriched = 0usize;
+        for entry in queried {
+            let Some(gpu) = self
+                .gpus
+                .iter_mut()
+                .find(|g| g.device.minor == entry.minor_number)
+            else {
+                continue;
+            };
+            if !gpu.bus_location.is_empty()
+                && !gpu.bus_location.eq_ignore_ascii_case(&entry.bus_location())
+            {
+                continue;
+            }
+            gpu.rm_gpu_id = Some(entry.gpu_id);
+            gpu.vram_bytes = entry.vram_bytes;
+            enriched += 1;
+        }
+        Ok(enriched)
+    }
+
+    /// Non-Linux stub for [`Self::populate_driver_details`]; always returns `Ok(0)`.
+    #[cfg(not(target_os = "linux"))]
+    pub fn populate_driver_details(&mut self) -> io::Result<usize> {
+        Ok(0)
+    }
 }
 
 fn push_unique(nodes: &mut Vec<DeviceNode>, node: &DeviceNode) {
@@ -214,7 +314,59 @@ fn read_gpu(root: &Path, dir: &Path) -> io::Result<NvidiaGpu> {
     let pci = root.join("sys/bus/pci/devices").join(&gpu.bus_location);
     gpu.pci_vendor_id = read_pci_id(&pci.join("vendor"))?;
     gpu.pci_device_id = read_pci_id(&pci.join("device"))?;
+    gpu.pci_subsystem_vendor_id = read_pci_id(&pci.join("subsystem_vendor"))?;
+    gpu.pci_subsystem_device_id = read_pci_id(&pci.join("subsystem_device"))?;
     Ok(gpu)
+}
+
+fn parse_strict_u32(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_mig_slots(minor: u32, caps: &[NvidiaCap]) -> Vec<MigSlot> {
+    let prefix = format!("gpu{minor}/mig/");
+    let mut gi_caps: BTreeMap<u32, DeviceNode> = BTreeMap::new();
+    let mut ci_caps: BTreeMap<(u32, u32), DeviceNode> = BTreeMap::new();
+
+    for cap in caps {
+        let Some(rest) = cap.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let mut parts = rest.split('/');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(gi_seg), Some("access"), None, None) => {
+                if let Some(gi_id) = gi_seg.strip_prefix("gi").and_then(parse_strict_u32) {
+                    gi_caps.insert(gi_id, cap.device.clone());
+                }
+            }
+            (Some(gi_seg), Some(ci_seg), Some("access"), None) => {
+                if let (Some(gi_id), Some(ci_id)) = (
+                    gi_seg.strip_prefix("gi").and_then(parse_strict_u32),
+                    ci_seg.strip_prefix("ci").and_then(parse_strict_u32),
+                ) {
+                    ci_caps.insert((gi_id, ci_id), cap.device.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut slots = Vec::new();
+    for ((gi_id, ci_id), ci_cap) in ci_caps {
+        let Some(gi_cap) = gi_caps.get(&gi_id) else {
+            continue;
+        };
+        slots.push(MigSlot {
+            gi_id,
+            ci_id,
+            gi_cap: gi_cap.clone(),
+            ci_cap,
+        });
+    }
+    slots
 }
 
 fn collect_caps(
@@ -342,8 +494,13 @@ fn parse_gpu_information(root: &Path, text: &str) -> io::Result<NvidiaGpu> {
         uuid: field(text, "GPU UUID").and_then(parse_gpu_uuid),
         pci_vendor_id: None,
         pci_device_id: None,
+        pci_subsystem_vendor_id: None,
+        pci_subsystem_device_id: None,
+        vram_bytes: None,
+        rm_gpu_id: None,
         excluded: field(text, "GPU Excluded") == Some("Yes"),
         device: node(root, &format!("dev/nvidia{minor}"), NVIDIA_MAJOR, minor),
         caps: Vec::new(),
+        mig_slots: Vec::new(),
     })
 }

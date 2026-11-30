@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rvisor_warden_gpu::inventory::{
-    DeviceNode, NVIDIA_MAJOR, host_gpu_inventory, parse_char_majors, parse_driver_version,
+    DeviceNode, MigSlot, NVIDIA_MAJOR, host_gpu_inventory, parse_char_majors, parse_driver_version,
     parse_gpu_uuid, parse_misc_minor,
 };
 use rvisor_warden_gpu::nvidia::GpuUuid;
@@ -92,6 +92,14 @@ fn two_gpu_host() -> Fixture {
         )
         .file("sys/bus/pci/devices/0000:18:00.0/vendor", "0x10de\n")
         .file("sys/bus/pci/devices/0000:18:00.0/device", "0x2330\n")
+        .file(
+            "sys/bus/pci/devices/0000:18:00.0/subsystem_vendor",
+            "0x10de\n",
+        )
+        .file(
+            "sys/bus/pci/devices/0000:18:00.0/subsystem_device",
+            "0x16c1\n",
+        )
         .file(&format!("{nv}/capabilities/mig/config"), &cap(1))
         .file(&format!("{nv}/capabilities/mig/monitor"), &cap(2))
         .file(&format!("{nv}/capabilities/gpu0/mig/gi1/access"), &cap(12))
@@ -140,6 +148,11 @@ fn parses_two_gpu_mig_host() {
         (g0.pci_vendor_id, g0.pci_device_id),
         (Some(0x10de), Some(0x2330))
     );
+    assert_eq!(
+        (g0.pci_subsystem_vendor_id, g0.pci_subsystem_device_id),
+        (Some(0x10de), Some(0x16c1))
+    );
+    assert_eq!((g0.vram_bytes, g0.rm_gpu_id), (None, None));
     assert!(!g0.excluded);
     assert_eq!(g0.device, dev(root, "dev/nvidia0", NVIDIA_MAJOR, 0, true));
     let names: Vec<_> = g0.caps.iter().map(|c| c.name.as_str()).collect();
@@ -148,12 +161,26 @@ fn parses_two_gpu_mig_host() {
         g0.caps[1].device,
         dev(root, "dev/nvidia-caps/nvidia-cap13", 237, 13, true)
     );
+    assert_eq!(
+        g0.mig_slots,
+        vec![MigSlot {
+            gi_id: 1,
+            ci_id: 0,
+            gi_cap: dev(root, "dev/nvidia-caps/nvidia-cap12", 237, 12, true),
+            ci_cap: dev(root, "dev/nvidia-caps/nvidia-cap13", 237, 13, true),
+        }]
+    );
 
     let g1 = &nv.gpus[1];
     assert_eq!(g1.model, "NVIDIA A100 80GB PCIe");
     assert_eq!((g1.pci_vendor_id, g1.pci_device_id), (None, None));
+    assert_eq!(
+        (g1.pci_subsystem_vendor_id, g1.pci_subsystem_device_id),
+        (None, None)
+    );
     assert_eq!(g1.device, dev(root, "dev/nvidia1", NVIDIA_MAJOR, 1, false));
     assert!(g1.caps.is_empty());
+    assert!(g1.mig_slots.is_empty());
 
     let global: Vec<_> = nv
         .caps
@@ -276,4 +303,163 @@ fn live_host_dxg_matches_device_node() {
     let dxg = inv.dxg.expect("/dev/dxg exists but /proc/misc has no dxg");
     assert!(dxg.present);
     assert_eq!((dxg.major, dxg.minor), (major, minor));
+}
+
+#[test]
+fn mig_slots_assignable_slots_and_broker_nodes() {
+    let fx = Fixture::new();
+    let nv = "proc/driver/nvidia";
+    const UUID2: &str = "GPU-deadbeef-0123-4567-89ab-cdef01234567";
+
+    fx.file("proc/devices", PROC_DEVICES)
+        .file(&format!("{nv}/version"), VERSION)
+        // GPU 0: 2 GIs with 2 CIs each + an orphan CI (gi9/ci0 without gi9/access) + unrelated cap
+        .file(
+            &format!("{nv}/gpus/0000:18:00.0/information"),
+            &information("NVIDIA H100 80GB HBM3", UUID0, "0000:18:00.0", 0, "No"),
+        )
+        // GPU 1: whole GPU (no MIG caps)
+        .file(
+            &format!("{nv}/gpus/0000:3b:00.0/information"),
+            &information("NVIDIA A100 80GB PCIe", UUID1, "0000:3b:00.0", 1, "No"),
+        )
+        // GPU 2: excluded GPU (must be skipped by assignable_slots)
+        .file(
+            &format!("{nv}/gpus/0000:5e:00.0/information"),
+            &information("NVIDIA A100 80GB PCIe", UUID2, "0000:5e:00.0", 2, "Yes"),
+        )
+        // Deliberately add gi10 and gi2 to test numeric (not lexicographic) sorting!
+        .file(&format!("{nv}/capabilities/gpu0/mig/gi10/access"), &cap(20))
+        .file(
+            &format!("{nv}/capabilities/gpu0/mig/gi10/ci2/access"),
+            &cap(22),
+        )
+        .file(
+            &format!("{nv}/capabilities/gpu0/mig/gi10/ci0/access"),
+            &cap(21),
+        )
+        .file(&format!("{nv}/capabilities/gpu0/mig/gi2/access"), &cap(10))
+        .file(
+            &format!("{nv}/capabilities/gpu0/mig/gi2/ci1/access"),
+            &cap(12),
+        )
+        .file(
+            &format!("{nv}/capabilities/gpu0/mig/gi2/ci0/access"),
+            &cap(11),
+        )
+        // Orphan CI without GI access cap: must NOT produce a MigSlot.
+        .file(
+            &format!("{nv}/capabilities/gpu0/mig/gi9/ci0/access"),
+            &cap(99),
+        )
+        // Unrelated cap file under gpu0/mig/: must be ignored.
+        .file(&format!("{nv}/capabilities/gpu0/mig/config"), &cap(100))
+        .file("dev/nvidiactl", "")
+        .file("dev/nvidia0", "")
+        .file("dev/nvidia1", "")
+        .file("dev/nvidia-uvm", "");
+
+    let host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    let g0 = &host.gpus[0];
+    let mig_ids: Vec<(u32, u32, u32, u32)> = g0
+        .mig_slots
+        .iter()
+        .map(|s| (s.gi_id, s.ci_id, s.gi_cap.minor, s.ci_cap.minor))
+        .collect();
+    assert_eq!(
+        mig_ids,
+        vec![
+            (2, 0, 10, 11),
+            (2, 1, 10, 12),
+            (10, 0, 20, 21),
+            (10, 2, 20, 22),
+        ]
+    );
+    assert!(host.gpus[1].mig_slots.is_empty());
+
+    let uuid0 = parse_gpu_uuid(UUID0).unwrap();
+    let uuid1 = parse_gpu_uuid(UUID1).unwrap();
+    let slots = host.assignable_slots();
+    assert_eq!(
+        slots,
+        vec![
+            GpuSlotKey::mig_slice(0, uuid0, 2, 0),
+            GpuSlotKey::mig_slice(0, uuid0, 2, 1),
+            GpuSlotKey::mig_slice(0, uuid0, 10, 0),
+            GpuSlotKey::mig_slice(0, uuid0, 10, 2),
+            GpuSlotKey::whole_gpu(1, uuid1),
+        ]
+    );
+
+    // broker_nodes must succeed for every assignable slot (both MIG and whole-GPU).
+    let nodes = host.broker_nodes(&slots).unwrap();
+    let minors: Vec<(u32, u32)> = nodes.into_iter().map(|d| (d.major, d.minor)).collect();
+    assert_eq!(
+        minors,
+        vec![
+            (195, 255), // nvidiactl
+            (234, 0),   // nvidia-uvm
+            (195, 0),   // nvidia0
+            (237, 10),  // gi2
+            (237, 11),  // gi2/ci0
+            (237, 12),  // gi2/ci1
+            (237, 20),  // gi10
+            (237, 21),  // gi10/ci0
+            (237, 22),  // gi10/ci2
+            (195, 1),   // nvidia1
+        ]
+    );
+}
+
+#[test]
+fn populate_driver_details_missing_dev_returns_zero() {
+    let fx = Fixture::new();
+    let nv = "proc/driver/nvidia";
+    fx.file("proc/devices", PROC_DEVICES)
+        .file(&format!("{nv}/version"), VERSION)
+        .file(
+            &format!("{nv}/gpus/0000:18:00.0/information"),
+            &information("NVIDIA H100 80GB HBM3", UUID0, "0000:18:00.0", 0, "No"),
+        );
+
+    let mut host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    assert_eq!(host.populate_driver_details().unwrap(), 0);
+    assert_eq!(host.gpus[0].rm_gpu_id, None);
+    assert_eq!(host.gpus[0].vram_bytes, None);
+}
+
+#[test]
+fn live_nvidia_host_driver_details() {
+    if std::env::var("RVISOR_REQUIRE_NVIDIA").as_deref() != Ok("1") {
+        eprintln!("skipping: RVISOR_REQUIRE_NVIDIA != 1");
+        return;
+    }
+
+    let inv = host_gpu_inventory(Path::new("/")).unwrap();
+    let mut nv = inv
+        .nvidia
+        .expect("RVISOR_REQUIRE_NVIDIA=1 but no NVIDIA host discovered");
+    let enriched = nv.populate_driver_details().unwrap();
+    assert!(
+        !nv.gpus.is_empty(),
+        "RVISOR_REQUIRE_NVIDIA=1 but 0 GPUs discovered"
+    );
+    assert!(
+        enriched >= 1,
+        "expected at least 1 GPU enriched via RM ioctl, got {enriched}"
+    );
+    for gpu in &nv.gpus {
+        assert!(!gpu.model.is_empty(), "GPU model must be non-empty");
+        assert_eq!(gpu.pci_vendor_id, Some(0x10de));
+        assert!(
+            gpu.rm_gpu_id.is_some(),
+            "rm_gpu_id missing for {}",
+            gpu.bus_location
+        );
+        assert!(
+            gpu.vram_bytes.unwrap_or(0) > 0,
+            "vram_bytes must be > 0 for {}",
+            gpu.bus_location
+        );
+    }
 }

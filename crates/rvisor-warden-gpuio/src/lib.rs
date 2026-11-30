@@ -43,6 +43,7 @@ pub mod client;
 #[cfg(target_os = "linux")]
 pub mod devcgroup;
 pub mod error;
+pub mod nv_query;
 #[cfg(target_os = "linux")]
 pub mod poll;
 pub mod protocol;
