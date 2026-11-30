@@ -34,9 +34,9 @@ pub use dockerfile::{
 };
 pub use error::ImageError;
 pub use executor::{
-    BaseImageResolver, DefaultBaseImageResolver, ExecutedStepRecord, ImageBuildExecutor,
-    ImageBuildResult, RejectRunStepRunner, ResolvedBaseImage, RunStepContext, RunStepOutput,
-    StepRunner,
+    AddArchiveBudgets, BaseImageResolver, DefaultBaseImageResolver, ExecutedStepRecord,
+    ImageBuildExecutor, ImageBuildResult, RejectRunStepRunner, ResolvedBaseImage, RunStepContext,
+    RunStepOutput, StepRunner,
 };
 pub use format::{
     DIRENT_RECORD_LEN, EXTENT_RECORD_LEN, IMAGE_HEADER_LEN, IMAGE_MAGIC, IMAGE_VERSION,

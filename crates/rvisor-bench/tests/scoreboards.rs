@@ -52,6 +52,7 @@ fn drain_scoreboard_sim_achieves_zero_unaccounted_and_saves_compares_baseline() 
         jobs: 60,
         notice_window_ms: 30_000,
         grace_ms: 5_000,
+        ..DrainConfig::default()
     };
     let report = run_drain_scoreboard(&cfg).expect("run simulated drain");
     assert!(report.is_complete());
@@ -310,6 +311,7 @@ fn drain_grace_ms_zero_counts_hard_kills_and_rejects_pending_baseline() {
         jobs: 15,
         notice_window_ms: 30_000,
         grace_ms: 0,
+        ..DrainConfig::default()
     };
     let report = run_drain_scoreboard(&cfg).expect("run grace_ms=0 drain");
     assert!(report.is_complete());
@@ -523,4 +525,98 @@ fn runtime_platform_matrix_passes_rvisor_platform_to_each_warden_run() {
         report.rvisor[1].startup_ms,
         MetricCell::Empty { .. }
     ));
+}
+
+#[test]
+fn drain_live_null_worker_completes_with_zero_unaccounted_jobs_and_cordon_refusal() {
+    let tmp = TempDir::new("drain-live-null");
+    let baseline = tmp.path().join("drain-live-null.json");
+    let bin = env!("CARGO_BIN_EXE_rvisor-bench");
+
+    let out = Command::new(bin)
+        .args([
+            "drain",
+            "--live",
+            "--worker",
+            "null",
+            "--jobs",
+            "40",
+            "--save",
+            baseline.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run drain --live --worker null");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("mode: live-null"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("total_jobs          : 40"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("unaccounted_jobs    : 0"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("graceful_terminates : 40"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("completeness        : PASS"),
+        "stdout: {stdout}"
+    );
+    assert!(baseline.is_file());
+
+    let cmp = Command::new(bin)
+        .args([
+            "drain",
+            "--live",
+            "--worker",
+            "null",
+            "--jobs",
+            "40",
+            "--grace-ms",
+            "0",
+            "--json",
+            "--compare",
+            baseline.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run drain --live --worker null --grace-ms 0 --json --compare");
+    assert!(
+        cmp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cmp.stderr)
+    );
+    let json_out = String::from_utf8_lossy(&cmp.stdout);
+    assert!(
+        json_out.contains("\"mode\":\"live-null\""),
+        "json: {json_out}"
+    );
+    assert!(json_out.contains("\"hard_kills\":40"), "json: {json_out}");
+    assert!(
+        json_out.contains("\"unaccounted_jobs\":0"),
+        "json: {json_out}"
+    );
+    let stderr = String::from_utf8_lossy(&cmp.stderr);
+    assert!(stderr.contains("Drain Comparison vs Baseline"));
+}
+
+#[test]
+fn drain_cli_rejects_sim_and_live_together() {
+    let bin = env!("CARGO_BIN_EXE_rvisor-bench");
+    let out = Command::new(bin)
+        .args(["drain", "--sim", "--live"])
+        .output()
+        .expect("run drain --sim --live");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot combine `--sim` and `--live`"),
+        "stderr: {stderr}"
+    );
 }

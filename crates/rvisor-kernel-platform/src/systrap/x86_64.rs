@@ -74,7 +74,10 @@
 //!   memory only drive spinning and wakeups.
 //! - Backing fds are sent to the stub once and kept at warden-chosen fd numbers
 //!   (`CMD_MMAP_INSTALL` / `CMD_MMAP_FD`); the stub always receives `SCM_RIGHTS` on
-//!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer.
+//!   fd 0 and never trusts the fd number in its guest-writable cmsg buffer. A device
+//!   descriptor (`MapSource::Device`) is never cached: it goes with each `CMD_MMAP`,
+//!   which maps fd 0 and closes it, so a stub never holds one after its `map` returns
+//!   (a `recvmsg` that fails or returns 0 kills the stub).
 //! - Asynchronous kicks use `KICK_SIG = 64` (`SIGRTMAX`), strictly above every
 //!   synchronous trap signal (`SIGILL=4 .. SIGSYS=31`), sent with `tgkill` to the
 //!   kicked vCPU's own thread (tid read from `/proc/<pid>/task`, never from shared
@@ -105,15 +108,12 @@
 //!     CoW'd at patch time. Writes the warden makes into the backing in place, not through
 //!     a mapping, are not seen by the copy until the page's mapping changes. Known cases:
 //!     (1) kernel-mm `write_file` (`write(2)`) and `ftruncate`'s end-of-file tail zeroing
-//!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`; (2) a private page
-//!     that is writable and executable in its VMA but mapped `R|X` here because kernel-mm
-//!     write-protected it (fork, or a live snapshot's `write_protect_address_space`) and
-//!     it is unshared again: once a hot site in it is patched, anything kernel-mm
-//!     `copy_out`/`zero_user` writes into that page (syscall out-buffers, signal frames,
-//!     `clear_child_tid`, robust-futex words) goes to the unshared frame in place and does
-//!     not reach the guest. The guest's own writes to such a page fault and drop the
-//!     patch. The platform sees installed protections, not VMA protections. Case (2)'s fix
-//!     belongs in kernel-mm; case (1) needs a `Platform` hook that kernel-mm calls (issue 360).
+//!     into a mapped page-cache frame, and a future `PTRACE_POKETEXT`. These need a
+//!     `Platform` hook that kernel-mm calls (issue 360). Kernel writes through `copy_out`
+//!     and `zero_user` are not affected: before writing an executable page that the
+//!     writing space has installed without write (fork or a live snapshot write-protected
+//!     it), or a `MAP_SHARED` one it has not installed, kernel-mm takes a write fault, and
+//!     its `protect` or writable `map` drops the copy.
 //!   - Identity: 64-bit Linux has no per-thread descriptor (`set_thread_area` is
 //!     compat-only, the LDT is per mm), so a guest `gs_base` of 0 is virtualised as
 //!     "hardware `%gs` = this thread's [`VcpuShm`]". `__rvisor_stub_ut_entry` checks
@@ -180,7 +180,9 @@ use rvisor_kernel_core::{
 
 use super::SeccompTrapConfig;
 use crate::host::{BackingRegistry, OwnedFd, RegionKind};
-use crate::ptrace::{prot_to_linux, resolve_map_source, validate_guest_range};
+use crate::ptrace::{
+    prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range,
+};
 use crate::sys;
 use crate::xsave::HostXsave;
 
@@ -1275,13 +1277,11 @@ global_asm!(
     "syscall",
     "jmp .Lst_mm_done_zero",
 
+    // The msghdr lives on a guest-writable stack: a failed `recvmsg` may leave the fd
+    // queued (the next request would get it) and an empty one may install it on fd 0.
+    // Either way the socket is out of step with the requests, so die.
     ".Lst_mm_mmap_recv_err:",
-    "test rax, rax",
-    "jnz .Lst_mm_mmap_store_err",
-    "mov rax, -5",                                  // -EIO on EOF
-    ".Lst_mm_mmap_store_err:",
-    "add rsp, 128",
-    "jmp .Lst_mm_err",
+    "jmp .Lst_mm_fatal",
 
     ".Lst_mm_mmap_bad_cmsg:",
     "add rsp, 128",
@@ -2789,7 +2789,14 @@ fn stub_code_memfd() -> Result<&'static OwnedFd, PlatformError> {
     })
     .map_err(errno_to_platform_error)?;
 
-    let _ = CODE_FD.set(fd);
+    // Re-open `O_RDONLY | O_CLOEXEC` before caching so `MAP_SHARED | PROT_READ | PROT_EXEC`
+    // in the stub clears `VM_MAYWRITE` without hitting `shmem_mmap`'s `F_SEAL_WRITE` `-EPERM`
+    // check on Linux kernels before 6.12/6.13 (issue #581), while keeping both the seals and
+    // `!VM_MAYWRITE` (`mprotect(..., PROT_WRITE) == EACCES`) intact.
+    let ro_fd = open_readonly_memfd(fd.as_raw_fd())?;
+    drop(fd);
+
+    let _ = CODE_FD.set(ro_fd);
     Ok(CODE_FD.get().expect("stub code memfd initialized"))
 }
 
@@ -5375,7 +5382,7 @@ impl Platform for SeccompTrapPlatform {
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: true,
-            device_mapping: false,
+            device_mapping: true,
             vcpu_thread_movable: true,
             fp_state: host_xsave().layout(),
         }
@@ -5492,10 +5499,16 @@ impl Platform for SeccompTrapPlatform {
         validate_guest_range(&X86_64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
         // Keep `resolved._fd_guard` alive across `sendmsg(SCM_RIGHTS)` and the stub `mmap` RPC!
-        let resolved = resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?;
-        let region = match src {
-            MapSource::Extents(run) => Some(run.region),
-            MapSource::Device(_) => None,
+        // A device descriptor never enters the fd cache: `CMD_MMAP` maps it and closes it.
+        let (resolved, region) = match src {
+            MapSource::Extents(run) => (
+                resolve_map_source(&self.registry, &X86_64_LAYOUT, at, src)?,
+                Some(run.region),
+            ),
+            MapSource::Device(dev) => (
+                resolve_device_range(&self.registry, &X86_64_LAYOUT, at, dev)?,
+                None,
+            ),
         };
         let cache_key = region.zip(resolved._fd_guard.as_ref());
         let mut ut = stub.ut.as_ref().map(lock_ut);
@@ -5521,8 +5534,10 @@ impl Platform for SeccompTrapPlatform {
                     let _ = stub.ut_restore(u, &self.registry, page);
                 }
             }
-            u.remove(at.start, end);
+            // On failure keep the old entries: the old mapping may still be there, and a
+            // stale entry only makes `writable_alias` more conservative.
             if res.is_ok() {
+                u.remove(at.start, end);
                 let src = match src {
                     MapSource::Extents(run) => Some((run.region, run.offset)),
                     MapSource::Device(_) => None,
@@ -6406,5 +6421,61 @@ mod tests {
         for opt in [1u32, 38, 0x5967_7a00] {
             assert_eq!(eval_arg0(157, opt), SECCOMP_RET_TRAP);
         }
+    }
+
+    #[test]
+    fn stub_code_memfd_is_readonly_and_sealed_for_pre_6_13_map_shared() {
+        const F_GETFL: usize = 3;
+        const F_GET_SEALS: usize = 1034;
+        const O_ACCMODE: usize = 3;
+
+        let fd = stub_code_memfd().expect("stub_code_memfd").as_raw_fd();
+        // SAFETY: `fd` is the live cached stub-code memfd.
+        let fl = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GETFL, 0)
+        })
+        .expect("fcntl(F_GETFL)");
+        assert_eq!(
+            fl & O_ACCMODE,
+            sys::O_RDONLY,
+            "stub_code_memfd must be O_RDONLY so MAP_SHARED clears VM_MAYWRITE on Linux < 6.13 (#581)"
+        );
+
+        // SAFETY: `fd` is a sealed memfd.
+        let seals = sys::decode_ret(unsafe {
+            sys::syscall3(sys::SYS_FCNTL, fd as isize as usize, F_GET_SEALS, 0)
+        })
+        .expect("fcntl(F_GET_SEALS)");
+        let want_seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
+        assert_eq!(seals & want_seals, want_seals);
+
+        // SAFETY: `MAP_SHARED | PROT_READ | PROT_EXEC` of the O_RDONLY sealed memfd at an
+        // OS-chosen address; unmapped before returning.
+        let addr = unsafe {
+            sys::mmap(
+                0,
+                STUB_CODE_SIZE as usize,
+                (PROT_READ | PROT_EXEC) as usize,
+                MAP_SHARED as usize,
+                fd,
+                0,
+            )
+        }
+        .expect("MAP_SHARED PROT_READ|PROT_EXEC of O_RDONLY sealed stub_code_memfd");
+        // SAFETY: `addr` is our fresh shared mapping of `STUB_CODE_SIZE`.
+        let prot_res = unsafe {
+            sys::mprotect(
+                addr,
+                STUB_CODE_SIZE as usize,
+                (PROT_READ | PROT_WRITE) as usize,
+            )
+        };
+        // SAFETY: unmap the temporary test mapping.
+        let _ = unsafe { sys::munmap(addr, STUB_CODE_SIZE as usize) };
+        assert_eq!(
+            prot_res,
+            Err(Errno::EACCES.raw()),
+            "mprotect(PROT_WRITE) on stub_code VMA must fail with EACCES (!VM_MAYWRITE)"
+        );
     }
 }

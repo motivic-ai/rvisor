@@ -165,6 +165,13 @@ pub trait ExtentImageSource: Send + Sync + 'static {
         offset: u64,
         dst: &mut [u8],
     ) -> Result<usize, Errno>;
+
+    /// Whether [`Self::read_blob_range`] is cheap enough (a read of a local file) that guest
+    /// `read`s of unmodified base files go straight to it instead of filling the page cache;
+    /// `mmap` still pages in.
+    fn direct_reads(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1397,7 +1404,46 @@ impl ExtentFileHandle {
     }
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        if self.is_base_file && self.image.direct_reads() && !self.is_dirty() {
+            let n = self.read_base(offset, dst)?;
+            if !self.is_dirty() {
+                return Ok(n);
+            }
+        }
         self.content_host.read_file(self.fc, offset, dst)
+    }
+
+    /// [`Self::read_at`] of a file still equal to its base image, straight from the image.
+    fn read_base(&self, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        let size = self.file_size()?;
+        let len =
+            usize::try_from(size.saturating_sub(offset)).map_or(dst.len(), |n| n.min(dst.len()));
+        let (dst, end) = (&mut dst[..len], offset + len as u64);
+        let mut pos = offset;
+        let first = self
+            .units
+            .partition_point(|u| u.file_offset.saturating_add(u.len) <= offset);
+        for u in self.units[first..]
+            .iter()
+            .take_while(|u| u.file_offset < end)
+        {
+            let start = u.file_offset.max(pos);
+            let stop = u.file_offset.saturating_add(u.len).min(end);
+            dst[(pos - offset) as usize..(start - offset) as usize].fill(0);
+            let out = &mut dst[(start - offset) as usize..(stop - offset) as usize];
+            let blob_off = u.blob_offset + (start - u.file_offset);
+            let n = self
+                .image
+                .read_blob_range(u.blob_id, blob_off, out)?
+                .min(out.len());
+            out[n..].fill(0);
+            self.counters
+                .base_bytes_read
+                .fetch_add(n as u64, Ordering::Relaxed);
+            pos = stop;
+        }
+        dst[(pos - offset) as usize..].fill(0);
+        Ok(len)
     }
 
     /// Byte ranges of this file that the overlay holds: copied-up units, pages written through

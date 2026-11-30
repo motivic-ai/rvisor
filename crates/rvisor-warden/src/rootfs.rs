@@ -169,13 +169,14 @@ impl ExtentImageSource for RvimExtentImageSource {
             return Ok(0);
         }
         let id = self.blob_id(blob_id).ok_or(Errno::EIO)?;
-        let bytes = self
-            .store
-            .get_range(&id, offset, dst.len())
+        self.store
+            .get_range_into(&id, offset, dst)
             .map_err(|_| Errno::EIO)?;
-        let n = bytes.len().min(dst.len());
-        dst[..n].copy_from_slice(&bytes[..n]);
-        Ok(n)
+        Ok(dst.len())
+    }
+
+    fn direct_reads(&self) -> bool {
+        self.store.ranges_are_local()
     }
 }
 
