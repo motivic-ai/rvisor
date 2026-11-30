@@ -632,9 +632,13 @@ fn gcp_id_token_attestor_rejections_and_rs256_negative_cases() {
     }
     .to_json();
     let valid_jwt = sign_gcp_jwt_eddsa("gcp-ed1", &valid_payload, &key_pair);
+    // Tamper a non-final base64url char: an Ed25519 64-byte signature encodes to 86
+    // base64url chars with 4 unused trailing bits in the final char, so flipping the
+    // final char can trigger canonical base64url decoding rejection instead of
+    // cryptographic signature rejection.
     let mut tampered = valid_jwt.into_bytes();
-    let last = tampered.len() - 1;
-    tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+    let idx = tampered.len() - 2;
+    tampered[idx] = if tampered[idx] == b'A' { b'B' } else { b'A' };
     assert!(attestor.attest(&tampered).is_err());
 
     // 2. Expired `exp` beyond skew
