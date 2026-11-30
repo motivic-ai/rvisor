@@ -182,7 +182,7 @@ impl SandboxFs {
         let fs_ctx = vfs
             .create_root_fs_context(thread, 0)
             .map_err(fs_err("create root fs context"))?;
-        let processes = ProcProcessRegistry::new();
+        let processes = Arc::clone(vfs.proc_processes());
         let stdin_queue = tasks.wait_table().create_queue(thread)?;
         let fd_table = FdTable::with_default_limit();
         let guestfs = GuestFs::new(

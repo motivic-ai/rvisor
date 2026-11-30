@@ -724,6 +724,7 @@ fn f10_fork_zombie_wait4_reparenting_and_subreaper() {
         WaitChildResult {
             pid: gc_alive.tgid,
             wstatus: wstatus_exited(22),
+            cpu: Default::default(),
         }
     );
 

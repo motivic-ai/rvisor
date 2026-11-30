@@ -4,6 +4,7 @@
 //! cloud drivers (`StaticDriver`, `AwsDriver`), spot reclaim/rebalance/drain orchestration,
 //! spot-aware rollout controller, and service/function replica-pool scaling (`rvisor-infra-autoscaler`).
 
+pub mod bursting;
 pub mod cloud;
 pub mod des;
 pub mod drain;
@@ -12,6 +13,7 @@ pub mod error;
 pub mod fleet_cloud;
 pub mod fleet_core;
 pub mod function_discovery;
+pub mod gcp_spot;
 pub mod host;
 pub mod json;
 pub mod membership_adapter;
@@ -23,6 +25,10 @@ pub mod shadow;
 pub mod signals;
 pub mod state_machine;
 
+pub use bursting::{
+    BurstTierConfig, BurstTierKind, BurstingCloudRouter, BurstingPolicy, BurstingStats,
+    DEFAULT_FAILURE_COOLDOWN_MS, DEFAULT_MAX_COST_MULTIPLIER_BPS, TierStats,
+};
 pub use cloud::{
     AWS_SPOT_DEFAULT_NOTICE_MS, AwsDriver, AwsDriverConfig, AwsTransport, ClockFn, CloudDriver,
     CloudEvent, CloudInstance, CloudInstanceId, HttpAwsTransport, HttpMethod, HttpRequest,
@@ -68,6 +74,15 @@ pub use function_discovery::{
     FUNCTIONS_DISCOVERY_PATH, FunctionDiscoveryClient, FunctionDiscoveryConfig,
     FunctionDiscoveryError, FunctionSyncReport, QueueBinding, function_pool_id,
     parse_functions_snapshot,
+};
+pub use gcp_spot::{
+    DEFAULT_AZURE_PREEMPT_NOTICE_MS, DEFAULT_GCP_ENDPOINT, DEFAULT_GCP_NAME_PATTERN,
+    DEFAULT_GCP_PREEMPT_NOTICE_MS, DEFAULT_GCP_REQUEST_TIMEOUT, GcpCredentials, GcpHttpResponse,
+    GcpHttpTransport, GcpProvisioningModel, GcpSpotConfig, GcpSpotDriver, GcpTerminationAction,
+    StdHttpGcpTransport, build_bulk_insert_body, build_bulk_insert_path,
+    build_delete_instance_path, build_list_instances_path, derive_region_from_zone,
+    parse_azure_scheduled_events, parse_bulk_insert_response, parse_gcp_preempted_metadata,
+    parse_list_instances_response,
 };
 pub use host::{AutoscalerHost, CloudEventOutcome, ReconcileOutcome};
 pub use json::{JsonValue, format_rfc3339_unix_ms, json_quote, parse_json, parse_rfc3339_unix_ms};
