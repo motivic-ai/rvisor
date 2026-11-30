@@ -1,5 +1,6 @@
 //! `ioctl(2)` — handle `FIONREAD`, `FIONBIO`, `SIOCGIF*` interface queries via
-//! `NetSubsystem::socket_ifreq_ioctl`, and fall back to `Vfs::ioctl_with_memory`.
+//! `NetSubsystem::socket_ifreq_ioctl`, terminal ioctls (`_tty`), and fall back to
+//! `Vfs::ioctl_with_memory`.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::O_NONBLOCK;
@@ -16,6 +17,7 @@ use rvisor_kernel_net::sockabi::{
 use rvisor_kernel_table::Handle;
 
 use crate::sys::_sock::{fd_from_arg, require_vfs};
+use crate::sys::_tty::{is_tty_ioctl, tty_ioctl};
 use crate::{GuestMm, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "ioctl";
@@ -95,13 +97,22 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 Ok(p) => p,
                 Err(err) => return err.into(),
             };
-            let kind = {
+            let (kind, flags) = {
                 let pin = ctx.thread.pin();
-                vfs.file_table()
-                    .meta_lockfree(&pin, pinned.handle())
-                    .map(|m| FileKind::from_raw(m.kind))
+                (
+                    vfs.file_table()
+                        .meta_lockfree(&pin, pinned.handle())
+                        .map(|m| FileKind::from_raw(m.kind)),
+                    vfs.file_table().status_flags(&pin, pinned.handle()),
+                )
             };
             vfs.unpin_file(ctx.thread, pinned);
+            let Some(flags) = flags else {
+                return Errno::EBADF.into();
+            };
+            if flags.contains(OpenFlags::PATH) {
+                return Errno::EBADF.into();
+            }
             let is_socket = matches!(
                 kind,
                 Some(FileKind::INET_SOCKET | FileKind::UNIX_SOCKET | FileKind::NETLINK_SOCKET)
@@ -125,6 +136,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 Err(err) => err.into(),
             }
         }
+        c if is_tty_ioctl(c) => tty_ioctl(ctx, vfs, fd_table, fd, cmd, arg),
         _ => {
             let mem = TaskMemory {
                 mm: ctx.mm,

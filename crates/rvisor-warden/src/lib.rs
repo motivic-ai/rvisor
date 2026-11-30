@@ -21,11 +21,19 @@ mod services;
 pub use services::NicSource;
 pub mod snapshot;
 mod tasks;
+pub mod tty;
+mod vdso;
 
 use crate::cli::{WardenCommand, parse_args, usage_text, version_text, wire_version_text};
 
 /// Entry point invoked by `src/main.rs`. Returns the process exit status code.
 pub fn main_entry() -> i32 {
+    let code = run();
+    tty::restore_host_terminal();
+    code
+}
+
+fn run() -> i32 {
     let cmd = match parse_args(std::env::args_os().skip(1)) {
         Ok(cmd) => cmd,
         Err(msg) => {

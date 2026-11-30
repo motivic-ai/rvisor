@@ -170,6 +170,9 @@ pub const fn should_raise_sigpipe(err: Errno, flags: MsgFlags) -> bool {
     err.0 == Errno::EPIPE.0 && !flags.contains(MsgFlags::NOSIGNAL)
 }
 
+/// Bound filesystem pathname entry: `(endpoint_id, optional_vfs_inode)`.
+pub(crate) type PathBinding = (EndpointId, Option<u64>);
+
 /// Per-network-namespace table of Unix domain socket endpoints.
 pub struct UnixTable {
     pub(crate) sandbox_epoch: SandboxEpoch,
@@ -177,7 +180,7 @@ pub struct UnixTable {
     pub(crate) slots: RwLock<Vec<Arc<Mutex<Slot>>>>,
     pub(crate) free_list: Mutex<Vec<u32>>,
     pub(crate) abstract_ns: Mutex<BTreeMap<Vec<u8>, EndpointId>>,
-    pub(crate) path_ns: Mutex<BTreeMap<Vec<u8>, EndpointId>>,
+    pub(crate) path_ns: Mutex<BTreeMap<Vec<u8>, PathBinding>>,
     pub(crate) path_hook: Option<Arc<dyn UnixPathHook>>,
 }
 
@@ -505,7 +508,7 @@ impl UnixTable {
                         hook.unbind_path(&path, item.id);
                     } else {
                         let mut ns = self.path_ns.lock().expect("path_ns poisoned");
-                        if ns.get(&path) == Some(&item.id) {
+                        if ns.get(&path).map(|(id, _)| *id) == Some(item.id) {
                             ns.remove(&path);
                         }
                     }
@@ -642,11 +645,84 @@ impl UnixTable {
                         return Err(Errno::EINVAL);
                     }
                     ep.local_addr = UnixAddr::Pathname(path.clone());
-                    ns.insert(path, id);
+                    ns.insert(path, (id, None));
                     Ok(())
                 }
             }
         }
+    }
+
+    /// Pre-validate a pathname `bind(2)` before creating any VFS `S_IFSOCK` node.
+    ///
+    /// Verifies that `path` is non-empty, `< UNIX_PATH_MAX`, contains no embedded NULs,
+    /// and that `id` is a live, currently unbound endpoint (`EINVAL` otherwise).
+    pub fn validate_pathname_bind(&self, id: EndpointId, path: &[u8]) -> Result<(), Errno> {
+        if path.is_empty() || path.len() >= types::UNIX_PATH_MAX || path.contains(&0) {
+            return Err(Errno::EINVAL);
+        }
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let arc = self.slot_arc(id.index)?;
+        let guard = arc.lock().expect("slot lock poisoned");
+        let ep = guard.live_ref(id)?;
+        if !ep.local_addr.is_unbound() {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
+
+    /// Bind an unbound Unix socket to a filesystem pathname whose VFS socket inode
+    /// was just freshly created via `mknod(S_IFSOCK)`. Replaces any stale `path_ns`
+    /// entry whose previous VFS node was unlinked while its socket remained open.
+    pub fn bind_pathname_vfs(
+        &self,
+        id: EndpointId,
+        path: Vec<u8>,
+        vfs_ino: Option<u64>,
+    ) -> Result<(), Errno> {
+        if path.is_empty() || path.len() >= types::UNIX_PATH_MAX || path.contains(&0) {
+            return Err(Errno::EINVAL);
+        }
+        if self.path_hook.is_some() {
+            return self.bind(id, UnixAddr::Pathname(path));
+        }
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let arc = self.slot_arc(id.index)?;
+        let mut ns = self.path_ns.lock().expect("path_ns poisoned");
+        let mut guard = arc.lock().expect("slot lock poisoned");
+        let ep = guard.live_mut(id)?;
+        if !ep.local_addr.is_unbound() {
+            return Err(Errno::EINVAL);
+        }
+        ep.local_addr = UnixAddr::Pathname(path.clone());
+        ns.insert(path, (id, vfs_ino));
+        Ok(())
+    }
+
+    /// Verify that a VFS-resolved socket inode `vfs_ino` matches the currently bound
+    /// `path_ns` entry for `path`. Returns `Err(ECONNREFUSED)` if no socket is bound
+    /// at `path` or if the bound entry recorded a different VFS inode number.
+    pub fn verify_pathname_vfs_ino(&self, path: &[u8], vfs_ino: u64) -> Result<(), Errno> {
+        if self.path_hook.is_some() {
+            return Ok(());
+        }
+        let ns = self.path_ns.lock().expect("path_ns poisoned");
+        match ns.get(path) {
+            Some(&(_, Some(bound_ino))) if bound_ino != vfs_ino => Err(net_errno::ECONNREFUSED),
+            Some(_) => Ok(()),
+            None => Err(net_errno::ECONNREFUSED),
+        }
+    }
+
+    /// Returns `true` if `id` is a live `SOCK_DGRAM` endpoint.
+    pub fn is_dgram(&self, id: EndpointId) -> bool {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let Ok(arc) = self.slot_arc(id.index) else {
+            return false;
+        };
+        let guard = arc.lock().expect("slot lock poisoned");
+        guard
+            .live_ref(id)
+            .is_ok_and(|ep| ep.sock_type == UnixSockType::Dgram)
     }
 
     /// Put a bound `SOCK_STREAM` or `SOCK_SEQPACKET` socket into listening state.
@@ -704,7 +780,7 @@ impl UnixTable {
                     hook.lookup_path(path)
                 } else {
                     let ns = self.path_ns.lock().expect("path_ns poisoned");
-                    ns.get(path).copied().ok_or(Errno::ENOENT)
+                    ns.get(path).map(|(id, _)| *id).ok_or(Errno::ENOENT)
                 }
             }
         }
@@ -1461,17 +1537,29 @@ impl UnixTable {
                 (ep_slot, Some(peer_slot)) => {
                     let ep = ep_slot.live_mut(id)?;
                     apply_local_shutdown(ep, id, how, deferred);
-                    if how.shuts_write()
-                        && peer_slot.generation == peer_id.generation
+                    let local_both_shut = ep.shut_rd && ep.shut_wr;
+                    if peer_slot.generation == peer_id.generation
                         && let Some(peer_ep) = &mut peer_slot.endpoint
                         && peer_ep.connected_peer() == Some(id)
                     {
-                        peer_ep.peer_shut_wr = true;
-                        let mut wake = Readiness::IN | Readiness::RDHUP;
-                        if peer_ep.shut_wr {
-                            wake |= Readiness::HUP;
+                        let peer_conn = peer_ep.sock_type.is_connection_oriented();
+                        let mut wake = Readiness::EMPTY;
+                        if how.shuts_write() {
+                            peer_ep.peer_shut_wr = true;
+                            wake |= Readiness::IN | Readiness::RDHUP;
+                            if peer_ep.shut_wr || (peer_conn && local_both_shut) {
+                                wake |= Readiness::HUP;
+                            }
                         }
-                        deferred.push_wake(peer_id.wait_token(), wake);
+                        if how.shuts_read() {
+                            wake |= Readiness::OUT;
+                            if peer_conn && local_both_shut {
+                                wake |= Readiness::HUP;
+                            }
+                        }
+                        if !wake.is_empty() {
+                            deferred.push_wake(peer_id.wait_token(), wake);
+                        }
                     }
                 }
             }
@@ -1562,8 +1650,11 @@ impl UnixTable {
                 }
                 UnixConnState::Unconnected => {
                     let mut mask = Readiness::EMPTY;
-                    if !ep.recv_queue.is_empty() || ep.shut_rd {
+                    if !ep.recv_queue.is_empty() {
                         mask |= Readiness::IN;
+                    }
+                    if ep.shut_rd {
+                        mask |= Readiness::IN | Readiness::RDHUP;
                     }
                     if !ep.shut_wr {
                         mask |= Readiness::OUT;
@@ -1621,6 +1712,34 @@ impl UnixTable {
             Ok(ep.recv_queue.front().map_or(0, UnixMessage::unread_len))
         } else {
             Ok(ep.recv_bytes)
+        }
+    }
+
+    /// Return queued unsent bytes for a Unix socket (`TIOCOUTQ`/`SIOCOUTQ`).
+    ///
+    /// For connected sockets whose peer is still live, returns the peer's queued
+    /// receive bytes; otherwise returns `0`. Listening sockets return `EINVAL`.
+    pub fn outq_bytes(&self, id: EndpointId) -> Result<usize, Errno> {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let arc = self.slot_arc(id.index)?;
+        let peer_id = {
+            let guard = arc.lock().expect("slot lock poisoned");
+            let ep = guard.live_ref(id)?;
+            if ep.is_listening() {
+                return Err(Errno::EINVAL);
+            }
+            ep.connected_peer()
+        };
+        let Some(peer_id) = peer_id else {
+            return Ok(0);
+        };
+        let Ok(peer_arc) = self.slot_arc(peer_id.index) else {
+            return Ok(0);
+        };
+        let peer_guard = peer_arc.lock().expect("peer slot lock poisoned");
+        match peer_guard.live_ref(peer_id) {
+            Ok(peer_ep) => Ok(peer_ep.recv_bytes),
+            Err(_) => Ok(0),
         }
     }
 
@@ -1684,25 +1803,36 @@ fn apply_local_shutdown(
 
 fn compute_connected_readiness(ep: &UnixEndpoint, peer: Option<&UnixEndpoint>) -> Readiness {
     let mut mask = Readiness::EMPTY;
-    if !ep.recv_queue.is_empty() || ep.shut_rd {
+    if !ep.recv_queue.is_empty() {
         mask |= Readiness::IN;
     }
-    if ep.peer_shut_wr || ep.peer_closed {
+    if ep.shut_rd || ep.peer_shut_wr || ep.peer_closed {
         mask |= Readiness::IN | Readiness::RDHUP;
     }
     if ep.peer_reset || ep.options.last_error != 0 {
         mask |= Readiness::ERR | Readiness::IN;
     }
+    let peer_both_shut = ep.peer_shut_wr && peer.is_some_and(|p| p.shut_rd);
     if (ep.shut_rd && ep.shut_wr)
-        || (ep.sock_type.is_connection_oriented() && ep.peer_closed)
+        || (ep.sock_type.is_connection_oriented() && (ep.peer_closed || peer_both_shut))
         || (ep.shut_wr && ep.peer_shut_wr)
     {
         mask |= Readiness::HUP;
     }
 
-    if !ep.shut_wr {
+    if !ep.shut_wr || ep.sock_type == UnixSockType::Dgram {
         let writable = match peer {
-            Some(p) => !p.shut_rd && p.has_recv_space(),
+            Some(p) => {
+                if p.shut_rd {
+                    true
+                } else if ep.sock_type == UnixSockType::Stream {
+                    p.has_recv_space()
+                } else {
+                    let limit = p.recv_buf_limit().max(ep.options.sndbuf as usize);
+                    (p.sock_type != UnixSockType::Dgram || p.recv_queue.len() < UNIX_MAX_DGRAM_QLEN)
+                        && p.recv_bytes < limit
+                }
+            }
             None => true, // Peer dead: Linux reports POLLOUT (+ POLLHUP/POLLERR) so write fails with EPIPE.
         };
         if writable {
@@ -1768,11 +1898,13 @@ fn enqueue_into_target(
         Ok(to_write)
     } else {
         // SOCK_DGRAM or SOCK_SEQPACKET: atomic message-boundary delivery.
-        let limit = target.recv_buf_limit();
-        let max_msg = sender_sndbuf.min(limit);
-        if data.len() > max_msg {
+        // Linux checks datagram size against the sender's `SO_SNDBUF` and allows
+        // queueing up to `max(target.rcvbuf, sender.sndbuf)` so increasing `SO_SNDBUF`
+        // on the sender unblocks writes and permits large datagrams.
+        if data.len() > sender_sndbuf {
             return Err(net_errno::EMSGSIZE);
         }
+        let limit = target.recv_buf_limit().max(sender_sndbuf);
         if sock_type == UnixSockType::Dgram && target.recv_queue.len() >= UNIX_MAX_DGRAM_QLEN {
             return Err(Errno::EAGAIN);
         }
