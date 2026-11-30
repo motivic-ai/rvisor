@@ -372,6 +372,36 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
     return results
 
 
+# Monotonic sandbox lifecycle ordering for cross-protocol (HTTP <-> RVRP) consistency checks.
+# RVRP's `edge::SandboxState` collapses `JobState::Pending | JobState::Placed` into `"pending"`
+# (`crates/rvisor-infra-api/src/rpc_edge.rs::to_rpc_state`) and `JobState::Exited` (including
+# `ExitReason::Moved`, which HTTP labels `"stopped"`) into `"exited"`, so those share a rank.
+_SANDBOX_STATE_ORDER: dict[str, int] = {
+    "pending": 0,
+    "placed": 0,
+    "running": 1,
+    "stopping": 2,
+    "exited": 3,
+    "stopped": 3,
+    "failed": 3,
+    "terminated": 3,
+}
+
+
+def _assert_monotonic_state_order(earlier_state: str, later_state: str, label: str) -> None:
+    """Assert both sandbox states are valid and did not regress between two sequential reads."""
+    earlier_key = earlier_state.lower()
+    later_key = later_state.lower()
+    if earlier_key not in _SANDBOX_STATE_ORDER:
+        raise AssertionError(f"{label}: unknown earlier state {earlier_state!r}")
+    if later_key not in _SANDBOX_STATE_ORDER:
+        raise AssertionError(f"{label}: unknown later state {later_state!r}")
+    if _SANDBOX_STATE_ORDER[later_key] < _SANDBOX_STATE_ORDER[earlier_key]:
+        raise AssertionError(
+            f"{label}: state regressed from {earlier_state!r} to {later_state!r}"
+        )
+
+
 def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]:
     rpc_url = os.environ.get("RVISOR_RPC_URL", "").strip()
     if not rpc_url:
@@ -457,11 +487,32 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         b = None
         try:
             b = h.create_sandbox(tier=rvisor.JobTier.ON_DEMAND)
-            ha, rb = h.get_sandbox(a.id), c.get_sandbox(b.id)
-            if (ha.id, ha.tier, ha.state) != (a.id, rvisor.JobTier.SPOT, c.get_sandbox(a.id).state):
+            ha = h.get_sandbox(a.id)
+            ra = c.get_sandbox(a.id)
+            if (ha.id, ha.tier) != (a.id, rvisor.JobTier.SPOT):
                 raise AssertionError(f"HTTP view of RVRP-created {a.id} differs: {ha}")
+            if (ra.id, ra.tier) != (a.id, rvisor.JobTier.SPOT):
+                raise AssertionError(f"RVRP view of RVRP-created {a.id} differs: {ra}")
+            _assert_monotonic_state_order(ha.state, ra.state, f"HTTP->RVRP view of {a.id}")
+
+            rb = c.get_sandbox(b.id)
+            hb = h.get_sandbox(b.id)
             if (rb.id, rb.tier) != (b.id, rvisor.JobTier.ON_DEMAND):
                 raise AssertionError(f"RVRP view of HTTP-created {b.id} differs: {rb}")
+            if (hb.id, hb.tier) != (b.id, rvisor.JobTier.ON_DEMAND):
+                raise AssertionError(f"HTTP view of HTTP-created {b.id} differs: {hb}")
+            _assert_monotonic_state_order(rb.state, hb.state, f"RVRP->HTTP view of {b.id}")
+
+            # Verify exact steady-state equality once `a` reaches terminal `exited`.
+            c.terminate_sandbox(a.id, grace_ms=5000)
+            c.wait_for_exit(a.id, timeout=10.0, poll_interval=0.01)
+            ha_final = h.get_sandbox(a.id)
+            ra_final = c.get_sandbox(a.id)
+            if (ha_final.state, ra_final.state) != ("exited", "exited"):
+                raise AssertionError(
+                    f"steady-state view of terminated {a.id} differs: "
+                    f"HTTP={ha_final.state!r}, RVRP={ra_final.state!r}"
+                )
         finally:
             reap(c, a.id)
             if b is not None:
