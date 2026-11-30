@@ -373,19 +373,68 @@ enum HandshakeReadError {
     Io,
 }
 
+fn read_chunk_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<usize, HandshakeReadError> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(HandshakeReadError::Io);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HandshakeReadError::Io);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let slice = remaining.min(RELAY_POLL_SLICE);
+        if slice.is_zero() {
+            return Err(HandshakeReadError::Io);
+        }
+        let _ = stream.set_read_timeout(Some(slice));
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return Err(HandshakeReadError::Io),
+        }
+    }
+}
+
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<(), HandshakeReadError> {
+    while !buf.is_empty() {
+        let n = read_chunk_with_deadline(stream, buf, deadline, stop)?;
+        if n == 0 {
+            return Err(HandshakeReadError::Io);
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
 fn read_handshake(
     stream: &mut TcpStream,
     max_header_bytes: usize,
+    deadline: Instant,
+    stop: &AtomicBool,
 ) -> Result<ParsedHandshake, HandshakeReadError> {
     let mut prefix = [0u8; 4];
-    stream
-        .read_exact(&mut prefix)
-        .map_err(|_| HandshakeReadError::Io)?;
+    read_exact_with_deadline(stream, &mut prefix, deadline, stop)?;
 
     if prefix == RAW_ATTACH_MAGIC {
-        read_raw_handshake(stream)
+        read_raw_handshake(stream, deadline, stop)
     } else if &prefix == b"GET " || &prefix == b"POST" {
-        read_http_handshake(stream, &prefix, max_header_bytes)
+        read_http_handshake(stream, &prefix, max_header_bytes, deadline, stop)
     } else {
         Err(HandshakeReadError::Malformed(
             AttachHandshakeMode::RawFramed,
@@ -394,11 +443,13 @@ fn read_handshake(
     }
 }
 
-fn read_raw_handshake(stream: &mut TcpStream) -> Result<ParsedHandshake, HandshakeReadError> {
+fn read_raw_handshake(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<ParsedHandshake, HandshakeReadError> {
     let mut fixed = [0u8; 1 + 1 + 8 + 8 + 2];
-    stream
-        .read_exact(&mut fixed)
-        .map_err(|_| HandshakeReadError::Io)?;
+    read_exact_with_deadline(stream, &mut fixed, deadline, stop)?;
     let version = fixed[0];
     if version != RAW_ATTACH_VERSION {
         return Err(HandshakeReadError::Malformed(
@@ -425,9 +476,7 @@ fn read_raw_handshake(stream: &mut TcpStream) -> Result<ParsedHandshake, Handsha
     }
 
     let mut ticket_buf = vec![0u8; ticket_len];
-    stream
-        .read_exact(&mut ticket_buf)
-        .map_err(|_| HandshakeReadError::Io)?;
+    read_exact_with_deadline(stream, &mut ticket_buf, deadline, stop)?;
     let ticket = String::from_utf8(ticket_buf).map_err(|_| {
         HandshakeReadError::Malformed(
             AttachHandshakeMode::RawFramed,
@@ -437,9 +486,7 @@ fn read_raw_handshake(stream: &mut TcpStream) -> Result<ParsedHandshake, Handsha
 
     let expected_job_id = if flags & RAW_FLAG_JOB_ID != 0 {
         let mut jb = [0u8; JobId::WIRE_LEN];
-        stream
-            .read_exact(&mut jb)
-            .map_err(|_| HandshakeReadError::Io)?;
+        read_exact_with_deadline(stream, &mut jb, deadline, stop)?;
         Some(JobId::from_le_bytes(jb))
     } else {
         None
@@ -447,9 +494,7 @@ fn read_raw_handshake(stream: &mut TcpStream) -> Result<ParsedHandshake, Handsha
 
     let expected_session_id = if flags & RAW_FLAG_SESSION_ID != 0 {
         let mut sb = [0u8; 16];
-        stream
-            .read_exact(&mut sb)
-            .map_err(|_| HandshakeReadError::Io)?;
+        read_exact_with_deadline(stream, &mut sb, deadline, stop)?;
         Some(u128::from_le_bytes(sb))
     } else {
         None
@@ -457,9 +502,7 @@ fn read_raw_handshake(stream: &mut TcpStream) -> Result<ParsedHandshake, Handsha
 
     let expected_kind = if flags & RAW_FLAG_KIND != 0 {
         let mut kb = [0u8; 1];
-        stream
-            .read_exact(&mut kb)
-            .map_err(|_| HandshakeReadError::Io)?;
+        read_exact_with_deadline(stream, &mut kb, deadline, stop)?;
         match kb[0] {
             1 => Some(AttachTicketKind::Pty),
             2 => Some(AttachTicketKind::Exec),
@@ -490,6 +533,8 @@ fn read_http_handshake(
     stream: &mut TcpStream,
     prefix: &[u8; 4],
     max_header_bytes: usize,
+    deadline: Instant,
+    stop: &AtomicBool,
 ) -> Result<ParsedHandshake, HandshakeReadError> {
     let limit = max_header_bytes.max(1024);
     let mut buf = Vec::with_capacity(512);
@@ -498,7 +543,7 @@ fn read_http_handshake(
     let mut header_end = None;
     let mut tmp = [0u8; 1024];
     while header_end.is_none() {
-        let n = stream.read(&mut tmp).map_err(|_| HandshakeReadError::Io)?;
+        let n = read_chunk_with_deadline(stream, &mut tmp, deadline, stop)?;
         if n == 0 {
             return Err(HandshakeReadError::Malformed(
                 AttachHandshakeMode::HttpUpgrade,
@@ -534,21 +579,33 @@ fn read_http_handshake(
     })?;
 
     let mut lines = head.split("\r\n");
-    let _req_line = lines.next().ok_or_else(|| {
+    let req_line = lines.next().ok_or_else(|| {
         HandshakeReadError::Malformed(
             AttachHandshakeMode::HttpUpgrade,
             "missing HTTP request line".into(),
         )
     })?;
+    if req_line.contains('\r') || req_line.contains('\n') {
+        return Err(HandshakeReadError::Malformed(
+            AttachHandshakeMode::HttpUpgrade,
+            "bare CR or LF in HTTP request line".into(),
+        ));
+    }
 
     let mut ticket: Option<String> = None;
-    let mut client_ack_offset: u64 = 0;
-    let mut client_send_offset: u64 = 0;
+    let mut client_ack_offset: Option<u64> = None;
+    let mut client_send_offset: Option<u64> = None;
     let mut expected_job_id: Option<JobId> = None;
     let mut expected_session_id: Option<u128> = None;
     let mut expected_kind: Option<AttachTicketKind> = None;
 
     for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err(HandshakeReadError::Malformed(
+                AttachHandshakeMode::HttpUpgrade,
+                "bare CR or LF in HTTP header line".into(),
+            ));
+        }
         if line.is_empty() {
             continue;
         }
@@ -562,6 +619,12 @@ fn read_http_handshake(
         let val = val.trim();
 
         if name.eq_ignore_ascii_case(ATTACH_TICKET_HEADER) {
+            if ticket.is_some() {
+                return Err(HandshakeReadError::Malformed(
+                    AttachHandshakeMode::HttpUpgrade,
+                    format!("duplicate {ATTACH_TICKET_HEADER} header"),
+                ));
+            }
             if val.len() > MAX_ATTACH_TICKET_LEN {
                 return Err(HandshakeReadError::TooLarge(
                     AttachHandshakeMode::HttpUpgrade,
@@ -570,29 +633,59 @@ fn read_http_handshake(
             }
             ticket = Some(val.to_owned());
         } else if name.eq_ignore_ascii_case(RESUME_OFFSET_HEADER) {
-            client_ack_offset = val.parse::<u64>().map_err(|_| {
+            if client_ack_offset.is_some() {
+                return Err(HandshakeReadError::Malformed(
+                    AttachHandshakeMode::HttpUpgrade,
+                    format!("duplicate {RESUME_OFFSET_HEADER} header"),
+                ));
+            }
+            client_ack_offset = Some(val.parse::<u64>().map_err(|_| {
                 HandshakeReadError::Malformed(
                     AttachHandshakeMode::HttpUpgrade,
                     format!("invalid {RESUME_OFFSET_HEADER}"),
                 )
-            })?;
+            })?);
         } else if name.eq_ignore_ascii_case(SEND_OFFSET_HEADER) {
-            client_send_offset = val.parse::<u64>().map_err(|_| {
+            if client_send_offset.is_some() {
+                return Err(HandshakeReadError::Malformed(
+                    AttachHandshakeMode::HttpUpgrade,
+                    format!("duplicate {SEND_OFFSET_HEADER} header"),
+                ));
+            }
+            client_send_offset = Some(val.parse::<u64>().map_err(|_| {
                 HandshakeReadError::Malformed(
                     AttachHandshakeMode::HttpUpgrade,
                     format!("invalid {SEND_OFFSET_HEADER}"),
                 )
-            })?;
+            })?);
         } else if name.eq_ignore_ascii_case(EXPECTED_JOB_ID_HEADER) {
+            if expected_job_id.is_some() {
+                return Err(HandshakeReadError::Malformed(
+                    AttachHandshakeMode::HttpUpgrade,
+                    format!("duplicate {EXPECTED_JOB_ID_HEADER} header"),
+                ));
+            }
             expected_job_id = Some(parse_job_id_str(val).map_err(|msg| {
                 HandshakeReadError::Malformed(AttachHandshakeMode::HttpUpgrade, msg)
             })?);
         } else if name.eq_ignore_ascii_case(EXPECTED_SESSION_ID_HEADER) {
+            if expected_session_id.is_some() {
+                return Err(HandshakeReadError::Malformed(
+                    AttachHandshakeMode::HttpUpgrade,
+                    format!("duplicate {EXPECTED_SESSION_ID_HEADER} header"),
+                ));
+            }
             let sid = parse_u128_str(val).map_err(|msg| {
                 HandshakeReadError::Malformed(AttachHandshakeMode::HttpUpgrade, msg)
             })?;
             expected_session_id = Some(sid);
         } else if name.eq_ignore_ascii_case(EXPECTED_KIND_HEADER) {
+            if expected_kind.is_some() {
+                return Err(HandshakeReadError::Malformed(
+                    AttachHandshakeMode::HttpUpgrade,
+                    format!("duplicate {EXPECTED_KIND_HEADER} header"),
+                ));
+            }
             let kind = match val.to_ascii_lowercase().as_str() {
                 "pty" => AttachTicketKind::Pty,
                 "exec" => AttachTicketKind::Exec,
@@ -617,8 +710,8 @@ fn read_http_handshake(
     Ok(ParsedHandshake {
         mode: AttachHandshakeMode::HttpUpgrade,
         ticket,
-        client_ack_offset,
-        client_send_offset,
+        client_ack_offset: client_ack_offset.unwrap_or(0),
+        client_send_offset: client_send_offset.unwrap_or(0),
         expected_job_id,
         expected_session_id,
         expected_kind,
@@ -725,12 +818,17 @@ fn handle_attach_session(
     tracker: Arc<Mutex<SessionEpochTracker>>,
     stop: Arc<AtomicBool>,
 ) {
+    let handshake_deadline = Instant::now() + config.handshake_timeout;
     let _ = client.set_nodelay(true);
-    let _ = client.set_read_timeout(Some(config.handshake_timeout));
     let _ = client.set_write_timeout(Some(config.handshake_timeout));
 
-    // 1. Parse bounded direct-attach handshake (HTTP Upgrade or Raw RVAT).
-    let hs = match read_handshake(&mut client, config.max_handshake_header_bytes) {
+    // 1. Parse bounded direct-attach handshake (HTTP Upgrade or Raw RVAT) under a single total deadline.
+    let hs = match read_handshake(
+        &mut client,
+        config.max_handshake_header_bytes,
+        handshake_deadline,
+        &stop,
+    ) {
         Ok(hs) => hs,
         Err(HandshakeReadError::TooLarge(mode, msg)) => {
             stats
@@ -748,6 +846,9 @@ fn handle_attach_session(
         }
         Err(HandshakeReadError::Io) => return,
     };
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
 
     // 2. Cryptographically verify the signed AttachTicket fail-closed before any upstream I/O.
     let mut verify_opts = AttachTicketVerifyOptions::at(current_unix_ms());
@@ -977,7 +1078,7 @@ fn handle_attach_session(
         }
         stats
             .bytes_client_to_warden
-            .fetch_add(hs.leftover.len() as u64, Ordering::Relaxed);
+            .fetch_add(hs.leftover.len() as u64, Ordering::Release);
     }
 
     // 7. Bidirectional byte-stream relay with bounded buffers and graceful shutdown checks.
@@ -995,13 +1096,15 @@ fn handle_attach_session(
 
     let stats_c2u = Arc::clone(&stats);
     let stop_c2u = Arc::clone(&stop);
+    let session_stop = Arc::new(AtomicBool::new(false));
+    let session_stop_c2u = Arc::clone(&session_stop);
     let idle_timeout = config.idle_timeout;
 
     let c2u = thread::spawn(move || {
         let mut buf = [0u8; 16_384];
         let mut last_io = Instant::now();
         loop {
-            if stop_c2u.load(Ordering::Acquire) {
+            if stop_c2u.load(Ordering::Acquire) || session_stop_c2u.load(Ordering::Acquire) {
                 let _ = upstream_w.shutdown(Shutdown::Both);
                 break;
             }
@@ -1018,7 +1121,7 @@ fn handle_attach_session(
                     }
                     stats_c2u
                         .bytes_client_to_warden
-                        .fetch_add(n as u64, Ordering::Relaxed);
+                        .fetch_add(n as u64, Ordering::Release);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e)
@@ -1046,24 +1149,28 @@ fn handle_attach_session(
     let mut last_io = Instant::now();
     loop {
         if stop.load(Ordering::Acquire) {
+            session_stop.store(true, Ordering::Release);
             let _ = client.shutdown(Shutdown::Both);
             let _ = upstream.shutdown(Shutdown::Both);
             break;
         }
         match upstream.read(&mut buf) {
             Ok(0) => {
+                let _ = client.flush();
                 let _ = client.shutdown(Shutdown::Write);
+                session_stop.store(true, Ordering::Release);
                 break;
             }
             Ok(n) => {
                 last_io = Instant::now();
                 if client.write_all(&buf[..n]).is_err() {
+                    session_stop.store(true, Ordering::Release);
                     let _ = upstream.shutdown(Shutdown::Both);
                     break;
                 }
                 stats
                     .bytes_warden_to_client
-                    .fetch_add(n as u64, Ordering::Relaxed);
+                    .fetch_add(n as u64, Ordering::Release);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
@@ -1072,6 +1179,7 @@ fn handle_attach_session(
                 if let Some(limit) = idle_timeout
                     && last_io.elapsed() >= limit
                 {
+                    session_stop.store(true, Ordering::Release);
                     let _ = client.shutdown(Shutdown::Both);
                     let _ = upstream.shutdown(Shutdown::Both);
                     break;
@@ -1079,11 +1187,13 @@ fn handle_attach_session(
                 continue;
             }
             Err(_) => {
+                session_stop.store(true, Ordering::Release);
                 let _ = client.shutdown(Shutdown::Both);
                 break;
             }
         }
     }
+    session_stop.store(true, Ordering::Release);
     let _ = c2u.join();
 }
 

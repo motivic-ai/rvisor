@@ -8,16 +8,18 @@
 //! - Temp directories are unique per PID + atomic counter and cleaned up via RAII Drop guard.
 //! - Every spawned subprocess is tracked and terminated/reaped via RAII Drop guard.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_edge::attach_proxy::{
     AttachHandshakeMode, AttachProxy, AttachProxyConfig, DirectAttachClient, DirectAttachError,
+    EXPECTED_JOB_ID_HEADER, EXPECTED_KIND_HEADER, EXPECTED_SESSION_ID_HEADER, RAW_ATTACH_MAGIC,
+    RESUME_OFFSET_HEADER, SEND_OFFSET_HEADER,
 };
 use rvisor_infra_edge::control_stream::{
     DEFAULT_CONTROL_PREFIX_48, DEFAULT_MAX_REPLAY_BYTES, WardenControlEndpoint, derive_control_ipv6,
@@ -765,4 +767,281 @@ fn cli_attach_proxy_subprocess_smoke_test() {
     client.close(0).expect("close");
     client.disconnect();
     // ChildGuard drops here, killing and reaping the subprocess cleanly.
+}
+
+#[test]
+fn rejects_duplicate_rvisor_headers_and_bare_crlf_with_400() {
+    let job_id = JobId::new(8, 5005);
+    let epoch = PlacementEpoch(1);
+
+    let key = AttachTicketKeyPair::generate(1).expect("gen key");
+    let verifier = Arc::new(AttachTicketVerifier::new([key.public_key()]));
+    let issuer = AttachTicketIssuer::new(key);
+
+    // Canary warden listener: MUST receive ZERO connections.
+    let canary_listener = TcpListener::bind("127.0.0.1:0").expect("bind canary");
+    canary_listener.set_nonblocking(true).unwrap();
+    let canary_addr = canary_listener.local_addr().unwrap();
+
+    let dir = Arc::new(InMemoryDirectory::new(64, 64));
+    register_sandbox(&dir, job_id, 1, canary_addr, epoch);
+
+    let proxy = AttachProxy::start(AttachProxyConfig::default(), verifier, dir)
+        .expect("start attach proxy");
+
+    let valid_ticket = issuer
+        .issue(&AttachTicketClaims::with_default_ttl(
+            job_id,
+            1,
+            epoch,
+            AttachTicketKind::Pty,
+            42,
+            proxy.local_addr().to_string(),
+            now_unix_ms(),
+        ))
+        .expect("issue valid ticket");
+
+    let send_raw_http = |raw_req: &str| -> String {
+        let mut sock = TcpStream::connect(proxy.local_addr()).expect("connect");
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sock.write_all(raw_req.as_bytes()).expect("write");
+        let mut status = String::new();
+        BufReader::new(sock)
+            .read_line(&mut status)
+            .expect("read status");
+        status
+    };
+
+    // 1. Duplicate X-Rvisor-Attach-Ticket header -> 400.
+    let dup_ticket = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: x\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\r\n"
+    );
+    let resp = send_raw_http(&dup_ticket);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for duplicate ticket header, got {resp:?}"
+    );
+
+    // 2. Duplicate X-Rvisor-Resume-Offset -> 400.
+    let dup_resume = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: x\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\
+         {RESUME_OFFSET_HEADER}: 0\r\n\
+         {RESUME_OFFSET_HEADER}: 10\r\n\r\n"
+    );
+    let resp = send_raw_http(&dup_resume);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for duplicate resume offset header, got {resp:?}"
+    );
+
+    // 3. Duplicate X-Rvisor-Send-Offset -> 400.
+    let dup_send = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: x\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\
+         {SEND_OFFSET_HEADER}: 0\r\n\
+         {SEND_OFFSET_HEADER}: 5\r\n\r\n"
+    );
+    let resp = send_raw_http(&dup_send);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for duplicate send offset header, got {resp:?}"
+    );
+
+    // 4. Duplicate X-Rvisor-Job-Id -> 400.
+    let dup_job = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: x\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\
+         {EXPECTED_JOB_ID_HEADER}: 8:5005\r\n\
+         {EXPECTED_JOB_ID_HEADER}: 8:5005\r\n\r\n"
+    );
+    let resp = send_raw_http(&dup_job);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for duplicate job_id header, got {resp:?}"
+    );
+
+    // 5. Duplicate X-Rvisor-Session-Id -> 400.
+    let dup_sid = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: x\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\
+         {EXPECTED_SESSION_ID_HEADER}: 42\r\n\
+         {EXPECTED_SESSION_ID_HEADER}: 42\r\n\r\n"
+    );
+    let resp = send_raw_http(&dup_sid);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for duplicate session_id header, got {resp:?}"
+    );
+
+    // 6. Duplicate X-Rvisor-Kind -> 400.
+    let dup_kind = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: x\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\
+         {EXPECTED_KIND_HEADER}: pty\r\n\
+         {EXPECTED_KIND_HEADER}: exec\r\n\r\n"
+    );
+    let resp = send_raw_http(&dup_kind);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for duplicate kind header, got {resp:?}"
+    );
+
+    // 7. Bare LF smuggling inside a header line -> 400.
+    let bare_lf_header = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: x\nX-Smuggled: 1\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\r\n"
+    );
+    let resp = send_raw_http(&bare_lf_header);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for bare LF in header line, got {resp:?}"
+    );
+
+    // 8. Bare CR smuggling inside a header line -> 400.
+    let bare_cr_header = format!(
+        "GET /attach HTTP/1.1\r\n\
+         Host: x\rX-Smuggled: 1\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\r\n"
+    );
+    let resp = send_raw_http(&bare_cr_header);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for bare CR in header line, got {resp:?}"
+    );
+
+    // 9. Bare LF in request line -> 400.
+    let bare_lf_req_line = format!(
+        "GET /attach HTTP/1.1\nHost: x\r\n\
+         {ATTACH_TICKET_HEADER}: {valid_ticket}\r\n\r\n"
+    );
+    let resp = send_raw_http(&bare_lf_req_line);
+    assert!(
+        resp.contains("400"),
+        "expected 400 for bare LF in request line, got {resp:?}"
+    );
+
+    assert!(
+        matches!(
+            canary_listener.accept(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "malformed requests must never reach the warden control endpoint"
+    );
+
+    let stats = proxy.stats();
+    assert_eq!(stats.accepted, 0);
+    assert_eq!(stats.rejected_invalid_ticket, 9);
+}
+
+#[test]
+fn slowloris_trickle_aborted_within_total_handshake_timeout() {
+    let key = AttachTicketKeyPair::generate(1).expect("gen key");
+    let verifier = Arc::new(AttachTicketVerifier::new([key.public_key()]));
+    let dir = Arc::new(InMemoryDirectory::new(64, 64));
+
+    let handshake_timeout = Duration::from_millis(250);
+    let cfg = AttachProxyConfig {
+        handshake_timeout,
+        ..AttachProxyConfig::default()
+    };
+    let proxy = AttachProxy::start(cfg, verifier, dir).expect("start attach proxy");
+
+    let mut sock = TcpStream::connect(proxy.local_addr()).expect("connect");
+    sock.set_nodelay(true).unwrap();
+    sock.set_nonblocking(true).unwrap();
+
+    // Trickle 1 byte every 25ms (well below RELAY_POLL_SLICE = 100ms) so a per-read
+    // timeout would never fire; the single total handshake_timeout must abort us.
+    let payload = b"GET /attach HTTP/1.1\r\nHost: slowloris\r\nX-Pad: ";
+    let started = Instant::now();
+    let mut closed = false;
+    let mut probe = [0u8; 64];
+
+    for i in 0..80 {
+        let byte = if i < payload.len() { payload[i] } else { b'a' };
+        if sock.write_all(&[byte]).is_err() {
+            closed = true;
+            break;
+        }
+        match sock.read(&mut probe) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => {
+                closed = true;
+                break;
+            }
+            Ok(_) => {}
+        }
+        if started.elapsed() > Duration::from_secs(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let elapsed = started.elapsed();
+    assert!(
+        closed,
+        "slowloris trickle should be aborted by total handshake_timeout, elapsed={elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "slowloris trickle was not aborted promptly within total handshake_timeout ({handshake_timeout:?}): elapsed={elapsed:?}"
+    );
+    assert_eq!(proxy.stats().accepted, 0);
+}
+
+#[test]
+fn shutdown_returns_promptly_while_client_mid_handshake() {
+    let key = AttachTicketKeyPair::generate(1).expect("gen key");
+    let verifier = Arc::new(AttachTicketVerifier::new([key.public_key()]));
+    let dir = Arc::new(InMemoryDirectory::new(64, 64));
+
+    // Use a long handshake_timeout (10s) so any bug that blocks on handshake_timeout
+    // during shutdown() will clearly fail the promptness assertion.
+    let cfg = AttachProxyConfig {
+        handshake_timeout: Duration::from_secs(10),
+        ..AttachProxyConfig::default()
+    };
+    let mut proxy = AttachProxy::start(cfg, verifier, dir).expect("start attach proxy");
+
+    // Client 1: stalled mid-HTTP-handshake.
+    let mut http_stalled = TcpStream::connect(proxy.local_addr()).expect("connect http");
+    http_stalled
+        .write_all(b"GET /attach HTTP/1.1\r\nHost: stalled\r\n")
+        .expect("write partial http");
+
+    // Client 2: stalled mid-raw-RVAT-handshake.
+    let mut raw_stalled = TcpStream::connect(proxy.local_addr()).expect("connect raw");
+    let mut partial_raw = Vec::from(RAW_ATTACH_MAGIC);
+    partial_raw.extend_from_slice(&[1, 0]);
+    raw_stalled
+        .write_all(&partial_raw)
+        .expect("write partial raw");
+
+    // Give both session threads a moment to enter read_handshake.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let t0 = Instant::now();
+    proxy.shutdown();
+    let elapsed = t0.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "AttachProxy::shutdown() blocked for {elapsed:?} while clients were mid-handshake (handshake_timeout=10s)"
+    );
+    drop(http_stalled);
+    drop(raw_stalled);
 }
