@@ -223,6 +223,52 @@ Determinism check: PASS (Native == Wasmtime pack & spread bit-for-bit, W=1000, B
 
 ---
 
+# Lease renewal round trip under a create burst (issue #393)
+
+```sh
+cargo bench -p rvisor-infra-scheduler --bench lease_renew
+```
+
+Source: [`benches/lease_renew.rs`](benches/lease_renew.rs). An in-process scheduler with a durable embedded log (`SyncMode::Always`, one fsync per append) and one scripted v2 worker that sends a `LeaseRenewRequest` every 10 ms and measures each round trip to its `LeaseRenewResponse`. Arms: idle for 500 ms; a burst of 500 creates whose spawns the worker admits and readies at once; the same burst with an exit report for every job right after ready. A burst arm ends when every renewal sent during it has been answered. Three trials per invocation.
+
+The two invocations ran back to back, one per commit, since the alternatives cannot share a binary:
+
+- `eee98554`: the scheduler answers renewals on the session's read thread, in order with every other frame (spawn replies, ready events and exit reports each cause a log append on that thread).
+- `0fc01860`: the read thread answers renewals itself and hands every other frame, in order, to one thread per session through a bounded channel.
+
+Toolchain `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile. Machine: x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18, shared with other builds; the one-minute load average was 186 at the start of the first invocation and 122 at the start of the second.
+
+```text
+=== tree at eee98554
+lease_renew: renewal every 10ms, burst 500 creates, 3 trials
+trial 1 idle                             n=49    p50=   134.6 us p99=  3140.2 us max=  3140.2 us window=  500.1 ms
+trial 1 create burst, admit+ready        n=799   p50=   134.1 us p99=220065.8 us max=295496.3 us window= 8492.4 ms
+trial 1 create burst, admit+ready+exit   n=1175  p50=3703762.7 us p99=5832493.1 us max=5955471.3 us window=12219.2 ms
+trial 2 idle                             n=49    p50=   129.7 us p99=  4050.6 us max=  4050.6 us window=  500.2 ms
+trial 2 create burst, admit+ready        n=637   p50=   125.1 us p99=108636.6 us max=169355.4 us window= 6677.3 ms
+thread 'main' (2556284) panicked at crates/rvisor-infra-scheduler/benches/lease_renew.rs:242:13:
+burst did not finish: 233 of 500 spawned, appends took 18.670843092s
+=== tree at 0fc01860
+lease_renew: renewal every 10ms, burst 500 creates, 3 trials
+trial 1 idle                             n=49    p50=   107.6 us p99=  3080.8 us max=  3080.8 us window=  500.1 ms
+trial 1 create burst, admit+ready        n=596   p50=   120.2 us p99=  3380.2 us max= 27216.0 us window= 6147.4 ms
+trial 1 create burst, admit+ready+exit   n=683   p50=   113.8 us p99=   623.4 us max=  4057.0 us window= 7122.8 ms
+trial 2 idle                             n=45    p50=   117.8 us p99=  9870.9 us max=  9870.9 us window=  500.1 ms
+trial 2 create burst, admit+ready        n=548   p50=   119.2 us p99= 29474.2 us max= 80282.3 us window= 5704.5 ms
+trial 2 create burst, admit+ready+exit   n=543   p50=   267.4 us p99= 58032.7 us max= 83992.1 us window= 9523.8 ms
+trial 3 idle                             n=47    p50=   114.3 us p99= 18246.1 us max= 18246.1 us window=  502.4 ms
+trial 3 create burst, admit+ready        n=482   p50=   126.9 us p99= 21936.1 us max= 35638.2 us window= 6951.0 ms
+trial 3 create burst, admit+ready+exit   n=784   p50=   121.1 us p99= 12042.2 us max= 27675.7 us window=10594.8 ms
+```
+
+At `eee98554` the second exit-arm trial stopped: the scripted worker's connection ended after 233 of 500 spawns, and the run did not record why. An earlier back-to-back pair of the same two designs on uncommitted trees, on the same machine at load 70–120, showed the same shape (exit arm p50 0.79–2.18 s and max 1.38–3.42 s inline, against p50 121–150 µs and max 16–84 ms on a session thread).
+
+**Decided:** renewals are answered on the read thread and every other frame goes to a session thread (`0fc01860`). With exits in the burst, a renewal waited a median of 3.7 s behind the exit appends when handled in line, and 114–267 µs with the split; the gap is far wider than the spread. Without exits, the medians are equal (120–134 µs) and the tails overlap (p99 3–220 ms inline, 3–29 ms split), which decides nothing about that arm on its own. The default lease is 30 s with a 5 s margin and the worker renews halfway through its 25 s window, so a renewal several seconds late still fits by default, but not on a short lease or behind a few thousand exits.
+
+**Not measured:** a real worker (this bench scripts one), more than one worker session, a remote log (`--log`), bare-metal Linux, arm64. The bench does not isolate `WorkerOutbound::enqueue_urgent` (the reply goes ahead of queued spawn batches): it is kept because it costs one branch, not because a number showed it.
+
+---
+
 ## Batch backlog: placement throughput with 100,000 waiting `JobTier::Batch` jobs
 
 ```sh
@@ -349,3 +395,132 @@ What it shows:
   - Both arms are far above the no-backlog p50 of 90–215 µs. The common part (100k live jobs, of any tier) is the larger cost.
   - The cause of the batch-specific part was not identified. `perf` does not run on this WSL2 kernel, so there is no profile. Before the 100 ms pause a full window went through the plugin on every pass; that was not measured.
 - **Decided: nothing.** The fill path's per-pass work is now bounded to one window per 100 ms when it places nothing. The remaining cost of an unplaceable backlog is recorded here, open.
+
+---
+
+## Netfilter-style `HookChain` scaling & CAS swap (issue #687 Section 5)
+
+```sh
+cargo bench -p rvisor-infra-scheduler --bench hook_chain
+```
+
+Source: [`benches/hook_chain.rs`](benches/hook_chain.rs). Measures:
+1. Native Rust [`HookChain`] evaluation latency (`ns/op`, p50/p99, batched 2,000 ops/sample) across `N in {0, 1, 2, 4, 8, 16, 32}` hooks (full fallthrough vs early match at index 0) plus marginal cost per hook.
+2. Wasmtime [`WasmHook`] evaluation latency with fuel metering ON (`DEFAULT_WASM_HOOK_FUEL = 100_000`, batched 500 ops/sample) across `N in {0, 1, 2, 4, 8}` hooks.
+3. Declarative whole-chain CAS swap (`HookChainHandle::swap_chain` with 4 hooks + SHA-256 chain digest) and concurrent reader throughput across `{1, 2, 4, 8}` reader threads under live swaps every 2 ms.
+
+- **Commit:** `24533842e942c94048e35e4765a977c1d921a418` (`24533842`, branch `control-scheduler-bursting-hooks-687`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, LLVM `23.1.5`
+- **Build profile:** `bench` (`--release` / optimized)
+- **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads; 768 KiB L1d, 512 KiB L1i, 16 MiB L2, 96 MiB L3), 78 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`, WSL2 VM; 1-minute load average 14.83 at start)
+- **Runs:** 3 back-to-back invocations
+
+### Summary & Spread Across 3 Trials
+
+| Arm | 3-Trial p50 Spread | Marginal / Hook (3-Trial Spread) |
+|---|---:|---:|
+| Native `HookChain` fallthrough (`N=0`) | **16.5–16.8 ns** | — |
+| Native `HookChain` fallthrough (`N=4`) | **20.0–20.3 ns** | **0.88–0.92 ns/hk** |
+| Native `HookChain` fallthrough (`N=32`) | **41.5–42.6 ns** | **0.78–0.80 ns/hk** |
+| Native `HookChain` early match (`N=1..32`) | **18.2–18.8 ns** | O(1) short-circuit |
+| Wasmtime `WasmHook` fallthrough (`N=1`, Fuel ON) | **35.5–36.2 ns** | **18.53–19.51 ns/hk** |
+| Wasmtime `WasmHook` fallthrough (`N=4`, Fuel ON) | **95.1–98.1 ns** | **19.53–20.29 ns/hk** |
+| Wasmtime `WasmHook` fallthrough (`N=8`, Fuel ON) | **207.9–261.2 ns** | **23.90–30.53 ns/hk** |
+| Wasmtime `WasmHook` early match (`N=1..8`, Fuel ON) | **55.4–58.4 ns** | O(1) short-circuit |
+| CAS whole-chain swap (4 hooks + SHA-256 digest) | **319.9–322.9 ns** (**3.10M–3.13M swaps/s**) | — |
+| Concurrent readers (`4` native hooks + live swaps every 2 ms): 1T / 2T / 4T / 8T | **50.74–51.63M** / **19.85–22.97M** / **14.97–20.42M** / **9.18–10.11M evals/s** | — |
+
+### Raw Output (Verbatim)
+
+```text
+--- Trial 1 ---
+=== rvisor-infra-scheduler Netfilter HookChain release benchmark (#687 Sec 5) ===
+
+[1] Native HookChain Evaluation Scaling (ns/op, batched 2000 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     16.8 ns |     22.2 ns |     16.7 ns |     22.1 ns |      0.00 ns/hk
+     1 |     17.9 ns |     22.9 ns |     18.3 ns |     23.8 ns |      1.06 ns/hk
+     2 |     18.7 ns |     23.6 ns |     18.4 ns |     23.6 ns |      0.95 ns/hk
+     4 |     20.3 ns |     34.3 ns |     18.5 ns |     23.1 ns |      0.88 ns/hk
+     8 |     23.3 ns |     32.2 ns |     18.5 ns |     23.9 ns |      0.82 ns/hk
+    16 |     29.6 ns |     45.9 ns |     18.7 ns |     22.0 ns |      0.80 ns/hk
+    32 |     42.6 ns |     63.2 ns |     18.7 ns |     21.9 ns |      0.80 ns/hk
+
+[2] Wasmtime WasmHook Chain Evaluation Scaling (Fuel ON, ns/op, batched 500 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     17.0 ns |     17.0 ns |     16.9 ns |     17.0 ns |      0.00 ns/hk
+     1 |     35.5 ns |     35.6 ns |     55.4 ns |     56.2 ns |     18.53 ns/hk
+     2 |     54.1 ns |     75.7 ns |     56.2 ns |     70.8 ns |     18.57 ns/hk
+     4 |     98.1 ns |    149.6 ns |     56.1 ns |     56.2 ns |     20.29 ns/hk
+     8 |    214.0 ns |    257.8 ns |     58.4 ns |     58.7 ns |     24.63 ns/hk
+
+[3] Declarative Whole-Chain CAS Swap & Concurrent Reader Scaling
+  CAS whole-chain swap (4 hooks + SHA-256 hash): p50=  322.9 ns | p99=  462.2 ns |   3096934 swaps/s
+  Concurrent readers=1 (4 native hooks + live swaps= 96):  51.08 M evals/s (10226432 ops in 200.2 ms)
+  Concurrent readers=2 (4 native hooks + live swaps= 96):  19.85 M evals/s (3975936 ops in 200.3 ms)
+  Concurrent readers=4 (4 native hooks + live swaps= 96):  14.97 M evals/s (3000576 ops in 200.4 ms)
+  Concurrent readers=8 (4 native hooks + live swaps= 94):   9.18 M evals/s (1846016 ops in 201.0 ms)
+--- Trial 2 ---
+=== rvisor-infra-scheduler Netfilter HookChain release benchmark (#687 Sec 5) ===
+
+[1] Native HookChain Evaluation Scaling (ns/op, batched 2000 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     16.5 ns |     36.9 ns |     16.4 ns |     24.8 ns |      0.00 ns/hk
+     1 |     17.7 ns |     26.1 ns |     18.2 ns |     24.2 ns |      1.23 ns/hk
+     2 |     18.5 ns |     29.8 ns |     18.2 ns |     27.1 ns |      1.04 ns/hk
+     4 |     20.0 ns |     26.9 ns |     18.3 ns |     23.5 ns |      0.90 ns/hk
+     8 |     23.2 ns |     60.5 ns |     18.4 ns |     26.7 ns |      0.84 ns/hk
+    16 |     29.1 ns |     48.8 ns |     18.5 ns |     26.9 ns |      0.79 ns/hk
+    32 |     41.5 ns |     58.9 ns |     18.5 ns |     36.4 ns |      0.78 ns/hk
+
+[2] Wasmtime WasmHook Chain Evaluation Scaling (Fuel ON, ns/op, batched 500 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     16.7 ns |     34.6 ns |     16.7 ns |     16.8 ns |      0.00 ns/hk
+     1 |     36.2 ns |     62.7 ns |     55.4 ns |     77.3 ns |     19.51 ns/hk
+     2 |     56.1 ns |     76.6 ns |     56.0 ns |     91.6 ns |     19.72 ns/hk
+     4 |     95.5 ns |    125.6 ns |     56.0 ns |     78.8 ns |     19.71 ns/hk
+     8 |    207.9 ns |    244.3 ns |     56.4 ns |     78.9 ns |     23.90 ns/hk
+
+[3] Declarative Whole-Chain CAS Swap & Concurrent Reader Scaling
+  CAS whole-chain swap (4 hooks + SHA-256 hash): p50=  319.9 ns | p99=  522.6 ns |   3125977 swaps/s
+  Concurrent readers=1 (4 native hooks + live swaps= 96):  51.63 M evals/s (10335488 ops in 200.2 ms)
+  Concurrent readers=2 (4 native hooks + live swaps= 96):  22.97 M evals/s (4600576 ops in 200.3 ms)
+  Concurrent readers=4 (4 native hooks + live swaps= 96):  17.26 M evals/s (3458560 ops in 200.4 ms)
+  Concurrent readers=8 (4 native hooks + live swaps= 94):   9.75 M evals/s (1959424 ops in 201.0 ms)
+--- Trial 3 ---
+=== rvisor-infra-scheduler Netfilter HookChain release benchmark (#687 Sec 5) ===
+
+[1] Native HookChain Evaluation Scaling (ns/op, batched 2000 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     16.5 ns |     25.8 ns |     16.5 ns |     27.4 ns |      0.00 ns/hk
+     1 |     17.8 ns |     27.5 ns |     18.2 ns |     26.8 ns |      1.33 ns/hk
+     2 |     18.7 ns |     25.1 ns |     18.3 ns |     23.3 ns |      1.13 ns/hk
+     4 |     20.1 ns |     30.6 ns |     18.3 ns |     29.5 ns |      0.92 ns/hk
+     8 |     23.2 ns |     38.0 ns |     18.4 ns |     27.0 ns |      0.85 ns/hk
+    16 |     29.3 ns |     57.4 ns |     18.6 ns |     25.5 ns |      0.80 ns/hk
+    32 |     41.7 ns |     56.6 ns |     18.8 ns |     38.0 ns |      0.79 ns/hk
+
+[2] Wasmtime WasmHook Chain Evaluation Scaling (Fuel ON, ns/op, batched 500 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     17.0 ns |     17.0 ns |     16.9 ns |     17.0 ns |      0.00 ns/hk
+     1 |     35.6 ns |     54.8 ns |     55.9 ns |     80.2 ns |     18.63 ns/hk
+     2 |     54.1 ns |     80.7 ns |     56.3 ns |     94.4 ns |     18.55 ns/hk
+     4 |     95.1 ns |    131.6 ns |     56.1 ns |     75.9 ns |     19.53 ns/hk
+     8 |    261.2 ns |    318.2 ns |     56.0 ns |     76.0 ns |     30.53 ns/hk
+
+[3] Declarative Whole-Chain CAS Swap & Concurrent Reader Scaling
+  CAS whole-chain swap (4 hooks + SHA-256 hash): p50=  322.5 ns | p99=  658.8 ns |   3100679 swaps/s
+  Concurrent readers=1 (4 native hooks + live swaps= 96):  50.74 M evals/s (10160640 ops in 200.2 ms)
+  Concurrent readers=2 (4 native hooks + live swaps= 96):  20.35 M evals/s (4075776 ops in 200.3 ms)
+  Concurrent readers=4 (4 native hooks + live swaps= 96):  20.42 M evals/s (4094464 ops in 200.5 ms)
+  Concurrent readers=8 (4 native hooks + live swaps= 95):  10.11 M evals/s (2030592 ops in 200.8 ms)
+```
+
+### Decision
+
+- **Keep `std::sync::RwLock<ActiveChain>` + `Arc<HookChain>` snapshot reads with zero new dependencies and `#![forbid(unsafe_code)]`:**
+  - Single-thread evaluation overhead is **16.5–16.8 ns** at `N=0` and **0.78–0.92 ns/hook** marginal for native hooks (**18.5–20.3 ns/hook** for fuel-metered `WasmHook` up to `N=4`).
+  - Whole-chain declarative CAS swap including SHA-256 chain hashing takes **320–323 ns** (>3.1M swaps/s).
+  - Under 8 concurrent reader threads with live swaps every 2 ms, per-call `snapshot()` still sustains **9.18–10.11M evals/s** (and in batched scheduler passes, a single `snapshot()` is amortized across the entire batch, avoiding the shared `RwLock`/`Arc` cache-line contention measured here). No external lock-free pointer-swap crate (`arc-swap` / epoch reclamation) is warranted unless future per-item multi-core contention on a single `HookChainHandle` exceeds ~10M evals/s.
+- **Not measured on this host:** `arm64` Linux, bare-metal Linux (this host is `x86_64` WSL2), and multi-core scaling with a single `WasmHook` instance under lock contention (each `WasmHook` serializes its `wasmtime::Store` behind a `Mutex`; multi-threaded Wasm hook evaluation would clone/pool per-thread stores if needed).

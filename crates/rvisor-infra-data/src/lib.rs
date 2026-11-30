@@ -11,6 +11,8 @@ pub mod error;
 pub mod future;
 pub mod lock;
 pub mod log;
+#[doc(hidden)]
+pub mod longpoll_probe;
 pub mod proto;
 pub mod queue;
 pub mod raft_log;
@@ -29,17 +31,20 @@ pub use catalog::{BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredV
 pub use client::DataClient;
 pub use dict::PreparedDictTxWrite;
 pub use error::{DataError, StatusCode};
-pub use log::{DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD};
+pub use log::{
+    CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD,
+    WalCommitter,
+};
 pub use proto::{
     BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq,
-    CreateOrOpenResp, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry,
-    DictGetItem, DictKeysResp, DictTxWrite, FLAG_CANCEL, FLAG_DURABLE, FLAG_RESPONSE,
-    FLAG_STALE_OK, FLAG_STREAM_END, FRAME_HEADER_LEN, FrameHeader, FutureAwaitResp,
+    CreateOrOpenResp, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DEFAULT_MAX_BLOB_ROOTS_TOTAL,
+    DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite, FLAG_CANCEL, FLAG_DURABLE,
+    FLAG_RESPONSE, FLAG_STALE_OK, FLAG_STREAM_END, FRAME_HEADER_LEN, FrameHeader, FutureAwaitResp,
     FutureSubscribeResp, HelloResp, KNOWN_FLAGS_MASK, LockAcquireResp, LockCheckResp, LockMode,
-    LockRenewResp, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN, MIN_DATA_PROTO_VERSION,
-    OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectSummary, Opcode, QueueDelivery, QueuePutResp,
-    QueueStatsResp, RawFrameHeader, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp,
-    RingStatsResp, is_supported_data_version, negotiate_data_version,
+    LockRenewResp, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN,
+    MIN_DATA_PROTO_VERSION, OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectSummary, Opcode,
+    QueueDelivery, QueuePutResp, QueueStatsResp, RawFrameHeader, RingAppendResp, RingFetchItem,
+    RingFetchResp, RingSeekResp, RingStatsResp, is_supported_data_version, negotiate_data_version,
 };
 pub use raft_log::{DataRaftStateMachine, RaftDataLog};
 pub use rpc::{DataRpcHandler, DataRpcServer};
@@ -47,5 +52,8 @@ pub use server::{
     BoundAddress, DEFAULT_MAX_CONNECTIONS, DataServer, DataServerHandle, ListenEndpoint,
     write_addr_file,
 };
-pub use service::{DataService, DataServiceConfig};
+pub use service::{
+    DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_RAFT_COMPACT_ENTRIES,
+    DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig,
+};
 pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};

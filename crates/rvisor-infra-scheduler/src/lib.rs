@@ -12,7 +12,9 @@
 //!   `rvisor-infra-log` server over `"RVSC"` while serving workers (`"RVSP"`) on `--listen`.
 
 pub mod batch;
+pub mod bursting;
 pub mod filter;
+pub mod hook_chain;
 mod log_handle;
 pub mod membership_bridge;
 pub mod plugin;
@@ -23,13 +25,30 @@ pub mod table;
 pub mod wire;
 
 pub use batch::{
-    BATCH_FLEET_HEADROOM_PERCENT, BatchBacklog, FleetRoom, MAX_BATCH_DEFER_MS, batch_promote_at,
+    BATCH_FLEET_HEADROOM_PERCENT, BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT,
+    DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL, DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom,
+    MAX_BATCH_DEFER_MS, batch_promote_at, discover_membership_shard_count,
+    effective_batch_room_shards,
+};
+pub use bursting::{
+    BPS_SCALE, ConstraintError, DEFAULT_DISK_MIB, DEFAULT_MAX_OBSERVATIONS, EqPeakHoldEstimator,
+    FeasibilityReject, JobPlacementConstraints, MIN_RAM_MIB, MIN_VCPUS_MILLIS, ObservationRing,
+    OomCandidate, OomContext, OomEvictionDecision, OomPolicyConfig, TrackedJobUsage, UsageEstimate,
+    UsageEstimator, UsageObservation, WorkerCapacityLedger, WorkerHardwareProfile,
+    WorkerLedgerSnapshot, WorkerOomCore, is_oom_eviction_allowed,
 };
 pub use filter::{
     AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,
     MIN_X86_64_USER_VA_BITS, PlacementCandidate, REQUIRED_PAGE_SIZE_BYTES, StageContext, StageSpec,
     check_host_guardrails, classify_affinity, compute_placement_score, deterministic_tie_breaker,
     filter_candidate, resolve_sticky_target, run_builtin_stages, select_worker,
+};
+pub use hook_chain::{
+    BuiltinOomFallback, BuiltinPlacementFallback, BurstPlacementContext, ChainEvalOutcome,
+    ChainSwapError, ChainSwapReceipt, DEFAULT_POKC_K, DEFAULT_WASM_HOOK_FUEL, Guardrail, Hook,
+    HookChain, HookChainHandle, HookVerdict, MAX_WASM_HOOK_MEMORY_BYTES, NoopGuardrail,
+    OomProtectionGuardrail, PlacementHardGuardrail, TerminalFallback, WasmHook, WasmHookError,
+    build_wasm_hook_infinite_loop, build_wasm_hook_never_match, build_wasm_hook_select_constant,
 };
 pub use membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipSource,

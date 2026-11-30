@@ -137,6 +137,9 @@ pub struct SocketOptions {
     pub passcred: bool,
     pub sndbuf: u32,
     pub rcvbuf: u32,
+    /// Set by `SO_SNDBUF` / `SO_RCVBUF` (Linux `SOCK_SNDBUF_LOCK` / `SOCK_RCVBUF_LOCK`).
+    pub sndbuf_locked: bool,
+    pub rcvbuf_locked: bool,
     pub linger: Linger,
     pub rcvtimeo: SocketTimeout,
     pub sndtimeo: SocketTimeout,
@@ -165,6 +168,8 @@ impl Default for SocketOptions {
             passcred: false,
             sndbuf: DEFAULT_SO_BUF,
             rcvbuf: DEFAULT_SO_BUF,
+            sndbuf_locked: false,
+            rcvbuf_locked: false,
             linger: Linger::default(),
             rcvtimeo: SocketTimeout::default(),
             sndtimeo: SocketTimeout::default(),

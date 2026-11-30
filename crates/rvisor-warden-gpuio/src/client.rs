@@ -14,9 +14,9 @@ use crate::arena::{ArenaLease, SharedArena};
 use crate::error::{BrokerError, Result};
 use crate::protocol::{
     AttachRole, BrokerFd, BrokerStateSnapshot, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlResult,
-    MAX_IOCTL_PATCHES, MIN_SUPPORTED_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION,
-    POLL_NOTIFIER_MIN_VERSION, PROTOCOL_VERSION, PollLatchResult, Request, Response,
-    TransientMapInfo, TransientMappingId, WardenRole,
+    MAP_TRANSIENT_SCATTER_MIN_VERSION, MAX_IOCTL_PATCHES, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PATCHES_PROTOCOL_VERSION, POLL_NOTIFIER_MIN_VERSION, PROTOCOL_VERSION, PollLatchResult,
+    Request, Response, TransientMapInfo, TransientMappingId, TransientScatterRun, WardenRole,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
@@ -412,7 +412,37 @@ impl BrokerClient {
         }
     }
 
-    /// Unmaps a transient broker mapping previously created by [`Self::map_transient`].
+    /// Maps multiple broker-held backing runs contiguously into one broker VA span.
+    ///
+    /// Requires a broker that negotiated [`MAP_TRANSIENT_SCATTER_MIN_VERSION`].
+    pub fn map_transient_scatter(
+        &self,
+        runs: &[TransientScatterRun],
+        prot: u32,
+    ) -> Result<TransientMapInfo> {
+        if self.protocol_version < MAP_TRANSIENT_SCATTER_MIN_VERSION {
+            return Err(BrokerError::Protocol(format!(
+                "broker negotiated protocol {}; MapTransientScatter needs {MAP_TRANSIENT_SCATTER_MIN_VERSION}",
+                self.protocol_version
+            )));
+        }
+        let (resp, _) = self.call_uds(
+            &Request::MapTransientScatter {
+                prot,
+                runs: runs.to_vec(),
+            },
+            &[],
+        )?;
+        match resp {
+            Response::TransientMapped(info) => Ok(info),
+            other => Err(BrokerError::Protocol(format!(
+                "unexpected response to MapTransientScatter: {other:?}"
+            ))),
+        }
+    }
+
+    /// Unmaps a transient broker mapping previously created by [`Self::map_transient`]
+    /// or [`Self::map_transient_scatter`].
     pub fn unmap_transient(&self, mapping_id: TransientMappingId) -> Result<()> {
         let (resp, _) = self.call_uds(&Request::UnmapTransient { mapping_id }, &[])?;
         match resp {

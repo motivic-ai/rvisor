@@ -787,7 +787,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
 #[test]
 fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
     let tmp = TempDir::new("rvisor-warden-resolve");
-    let store = LocalDirStore::open(&tmp.0).unwrap();
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
     let elf = build_minimal_arm64_elf(0x40_0100);
 
     // Raw BlobClass::Data spec
@@ -815,7 +815,7 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         user: "0:0".into(),
     };
     let ingested = ingest_single_binary(
-        &store,
+        store.as_ref(),
         "/bin/spinloop",
         &elf,
         cfg,
@@ -829,7 +829,8 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
     };
     let (img_spec_id, _) = store.put_cold_boot_spec(&img_spec).unwrap();
     let resolved_img = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
-    assert_eq!(resolved_img.elf_bytes, elf);
+    assert!(resolved_img.elf_bytes.is_empty());
+    assert!(resolved_img.rootfs.is_some());
     assert_eq!(
         resolved_img.argv,
         vec![b"/bin/spinloop".to_vec(), b"--arg".to_vec()]
@@ -928,7 +929,9 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
+        gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1036,7 +1039,9 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
+        gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1135,7 +1140,9 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1220,7 +1227,9 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1282,7 +1291,9 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             control_socket: sock_path.clone(),
             blob_dir: blob_dir.clone(),
             exit_journal: journal_path.clone(),
+            pager_socket: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1370,7 +1381,9 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
             guest_args: vec![OsString::from("--flag"), OsString::from("val")],
+            net: Default::default(),
         },
         move |boot| {
             assert_eq!(
@@ -1398,7 +1411,9 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
             guest_args: vec![],
+            net: Default::default(),
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_segv), boot),
     )
@@ -1416,7 +1431,9 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            gpus: None,
             guest_args: vec![],
+            net: Default::default(),
         },
         move |boot| RunningSandbox::launch_with_platform(Arc::clone(&plat_panic), boot),
     );
@@ -1464,7 +1481,9 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         control_socket: sock_path.clone(),
         blob_dir: blob_dir.clone(),
         exit_journal: journal_path.clone(),
+        pager_socket: None,
         platform: PlatformBackend::Auto,
+        gpus: None,
     };
     let server_thread = thread::spawn(move || {
         run_control_socket_with_launcher(&args, |_| {

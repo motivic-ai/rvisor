@@ -135,3 +135,123 @@ Prior to freezing workspace dependencies, a standalone comparator run on the sam
 - `arm64` Linux hardware (NEON / SHA2 crypto extensions) and bare-metal NVMe I/O.
 - Real WAN S3 latency/egress (tested locally via latency-injected `MockS3Server`).
 - 64-thread multi-socket NUMA scaling.
+
+---
+
+## Cross-Process Atomic Conditional Delete (`local_dir_lock`, Issue `#484`)
+
+Measures the cost of serializing `LocalDirStore::put` (around `rename`) and `LocalDirStore::delete` (around version check + `unlink`) across processes on one directory. Interleaved in one process on fresh temp directories (3 trials each):
+- `mutex`: previous in-instance stripe `Mutex` baseline (not atomic across instances or processes).
+- `flock-open`: open `<root>/locks/<digest[0]:02x>` per op, `File::lock()` (`flock`), release on drop (0 persistent FDs).
+- `flock-cached`: stripe `Mutex` holding lazily opened lock files (up to 256 persistent FDs per store instance).
+- `store`: shipping `LocalDirStore` (`flock-open` on 256 stripes, `EINTR`-retried).
+
+- **Command:** `cargo bench -p rvisor-blob --bench local_dir_lock`
+- **Commit:** `storage-localdir-atomic-delete` shipping `LocalDirStore` (`flock-open` over `3b2c69f0`, merged with `main` `ce8886c2`)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` (`--release`)
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), 78 GiB RAM, Ubuntu 24.04 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`), shared host (load average 16.09 at start -> 12.30 at end)
+- **Exit status:** `0`
+
+### Raw Output
+
+```text
+load average at start: 16.09 18.78 12.16 3/1006 1958643
+put 4 KiB x20000 1T          mutex         median     52.49 us/put  [48.68 .. 56.94]
+put 4 KiB x20000 1T          flock-open    median     56.64 us/put  [52.10 .. 79.04]
+put 4 KiB x20000 1T          flock-cached  median     54.56 us/put  [48.61 .. 58.59]
+put 4 KiB x20000 1T          store         median     55.38 us/put  [52.87 .. 58.12]
+put 4 KiB x40000 8T          mutex         median     57.51 us/put  [53.55 .. 58.41]
+put 4 KiB x40000 8T          flock-open    median     53.73 us/put  [53.21 .. 55.20]
+put 4 KiB x40000 8T          flock-cached  median     53.74 us/put  [52.49 .. 55.23]
+put 4 KiB x40000 8T          store         median     53.62 us/put  [51.98 .. 55.14]
+put 64 KiB x10000 1T         mutex         median     88.95 us/put  [85.39 .. 99.56]
+put 64 KiB x10000 1T         flock-open    median     96.68 us/put  [60.47 .. 125.46]
+put 64 KiB x10000 1T         flock-cached  median     62.23 us/put  [58.95 .. 93.60]
+put 64 KiB x10000 1T         store         median     90.95 us/put  [60.25 .. 99.26]
+put 64 KiB x20000 8T         mutex         median     54.75 us/put  [54.57 .. 63.43]
+put 64 KiB x20000 8T         flock-open    median     57.41 us/put  [55.99 .. 67.62]
+put 64 KiB x20000 8T         flock-cached  median     53.18 us/put  [53.11 .. 54.08]
+put 64 KiB x20000 8T         store         median     56.07 us/put  [54.45 .. 56.85]
+put 8192 KiB x64 1T          mutex         median   2354.89 us/put  [2353.61 .. 2837.69]
+put 8192 KiB x64 1T          flock-open    median   3016.03 us/put  [2819.77 .. 3221.81]
+put 8192 KiB x64 1T          flock-cached  median   2549.44 us/put  [2140.58 .. 2784.24]
+put 8192 KiB x64 1T          store         median   2404.89 us/put  [2182.29 .. 2674.47]
+sweep delete(Some) x20000    mutex         median     18.24 us/del  [16.01 .. 22.60]
+sweep delete(Some) x20000    flock-open    median     22.56 us/del  [20.74 .. 26.19]
+sweep delete(Some) x20000    flock-cached  median     17.91 us/del  [17.32 .. 21.87]
+sweep delete(Some) x20000    store         median     19.01 us/del  [17.97 .. 19.07]
+load average at end: 12.30 16.37 11.95 35/880 2053698
+```
+
+### Decision
+
+Ship **`flock-open`** on 256 stripe files under `<root>/locks/<00..ff>` (using safe `std::fs::File::lock()` with `EINTR` retry, keeping `#![forbid(unsafe_code)]`):
+- Within ~1–3 us/op of the in-process `mutex` baseline across `put` (1T and 8T, 4 KiB to 8 MiB) and conditional-delete sweeps (`19.01` vs `18.24 us/del`), and inside the spread of `flock-cached` on contended 8T writes (`53.62` vs `53.74 us/put` at 4 KiB).
+- Holds **0 persistent FDs** at rest (avoiding `EMFILE` when `FamilyArenaStore` holds many per-family `LocalDirStore` instances), needs no in-process lock array (each `open` gets a distinct OFD so `flock` serializes intra-process threads as well as cross-instance/cross-process callers), and releases automatically if a holder crashes.
+- Not measured: bare-metal local NVMe or arm64 Linux.
+
+---
+
+## Step 11 — HTTP/1.1 Keep-Alive & TLS Session Reuse (`RustlsHttpTransport`)
+
+Reproducible loopback comparator for `RustlsHttpTransport` HTTP/1.1 keep-alive connection pooling and TLS session resumption (`Resumption::in_memory_sessions(256)`) against `PlainHttpTransport` (`Connection: close`) and `RustlsHttpTransport::with_keep_alive(false)`.
+
+### Command
+
+```sh
+cargo bench -p rvisor-blob --bench http_keepalive
+```
+
+Benchmark source: [`benches/http_keepalive.rs`](benches/http_keepalive.rs).
+
+### Environment
+
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads), 80 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+- **Toolchain & Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` (`--release` optimized)
+- **Commit:** `storage-s3-keepalive` (on top of `origin/main` `681a1881`)
+
+### Raw Output (3 Trials × 500 Requests, 50 Warmup)
+
+```text
+rvisor-blob HTTP/1.1 Keep-Alive & TLS Session Reuse Benchmark (loopback, EC P-256)
+
+=== HEAD (0 B body) (3 trials x 500 reqs, warmup 50) ===
+transport                                        | trial1 us | trial2 us | trial3 us |   min / med / max | conns
+-----------------------------------------------------------------------------------------------------------------
+PlainHttpTransport (http, close)                 |    153.38 |    148.02 |    149.81 | 148.0/149.8/153.4 |  1550
+RustlsHttpTransport (http, keep-alive)           |     91.25 |     85.80 |     84.71 |  84.7/ 85.8/ 91.2 |     1
+RustlsHttpTransport (https, close, full hs)      |    538.96 |    564.90 |    548.75 | 539.0/548.7/564.9 |  1550
+RustlsHttpTransport (https, close, resumed)      |    449.49 |    463.27 |    495.69 | 449.5/463.3/495.7 |  1550
+RustlsHttpTransport (https, keep-alive)          |    106.17 |    109.18 |    109.33 | 106.2/109.2/109.3 |     1
+  delta (https keep-alive vs PlainHttpTransport close): -40.64 us/req
+  delta (https keep-alive vs http keep-alive):          +23.38 us/req
+  delta (https close full vs PlainHttpTransport close): +398.93 us/req
+  delta (https close res. vs PlainHttpTransport close): +313.46 us/req
+  savings (https close full -> https keep-alive):       439.57 us/req (5.03x faster)
+  savings (https close res. -> https keep-alive):       354.10 us/req (4.24x faster)
+
+=== GET 64 KiB (3 trials x 500 reqs, warmup 50) ===
+transport                                        | trial1 us | trial2 us | trial3 us |   min / med / max | conns
+-----------------------------------------------------------------------------------------------------------------
+PlainHttpTransport (http, close)                 |    195.41 |    199.31 |    186.24 | 186.2/195.4/199.3 |  1550
+RustlsHttpTransport (http, keep-alive)           |    109.24 |    104.46 |    104.12 | 104.1/104.5/109.2 |     1
+RustlsHttpTransport (https, close, full hs)      |    556.72 |    552.33 |    585.94 | 552.3/556.7/585.9 |  1550
+RustlsHttpTransport (https, close, resumed)      |    530.43 |    580.35 |    591.51 | 530.4/580.4/591.5 |  1550
+RustlsHttpTransport (https, keep-alive)          |    166.81 |    172.89 |    114.46 | 114.5/166.8/172.9 |     1
+  delta (https keep-alive vs PlainHttpTransport close): -28.60 us/req
+  delta (https keep-alive vs http keep-alive):          +62.35 us/req
+  delta (https close full vs PlainHttpTransport close): +361.31 us/req
+  delta (https close res. vs PlainHttpTransport close): +384.95 us/req
+  savings (https close full -> https keep-alive):       389.90 us/req (3.34x faster)
+  savings (https close res. -> https keep-alive):       413.54 us/req (3.48x faster)
+```
+
+### Decision
+
+- **HTTP/1.1 keep-alive + TLS session resumption enabled by default in `RustlsHttpTransport`:**
+  - `HEAD` reused-connection TLS delta is **`-40.64 us/req`** vs `PlainHttpTransport` (`Connection: close`) and **`+23.38 us/req`** vs plain HTTP keep-alive (saving **`439.57 us/req`**, **5.03× faster** than full-handshake `Connection: close`, reusing 1 TCP/TLS connection across all 1,550 requests).
+  - `GET 64 KiB` reused-connection TLS delta is **`-28.60 us/req`** vs `PlainHttpTransport` (`Connection: close`) and **`+62.35 us/req`** vs plain HTTP keep-alive (saving **`389.90 us/req`**, **3.34× faster** than full-handshake `Connection: close`).
+  - Both workloads meet the Step 11 target (`< 100 us/req` reused-connection delta).
+  - Bounded idle pool (`MAX_IDLE_PER_HOST = 8`, `MAX_IDLE_TOTAL = 32`, `DEFAULT_IDLE_TTL = 30s`) with `Resumption::in_memory_sessions(256)` keeps memory/FD usage bounded while cutting fresh-connection handshake cost by ~85 us/req on `HEAD` after idle eviction.
+- **Not measured on this host:** `arm64` Linux TLS crypto performance and WAN S3 RTT / server-side idle-timeout churn.

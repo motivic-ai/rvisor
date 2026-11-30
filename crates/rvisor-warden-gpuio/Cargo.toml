@@ -12,7 +12,13 @@ libc = { workspace = true }
 rvisor-protocol = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+rvisor-kernel-core = { workspace = true }
 rvisor-warden-gpu = { workspace = true }
+
+[[example]]
+name = "nv_interpose"
+path = "examples/nv_interpose/lib.rs"
+crate-type = ["cdylib"]
 
 [lints]
 workspace = true

@@ -8,6 +8,9 @@
 //!   up to 64 KiB GSO frames).
 //! - Explicit deferred wake events (`DeferredActions`) returned to callers after unlocking.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{DeferredActions, Readiness, SandboxEpoch, SnapshotError, net_errno};
@@ -20,14 +23,15 @@ use crate::tcp::columns::{
     HOT_FLAG_APP_LIMITED, HOT_FLAG_FIN_QUEUED, HOT_FLAG_FIN_SENT, HOT_FLAG_IN_RECOVERY,
     HOT_FLAG_NEED_ACK, HOT_FLAG_SHUT_RD, HOT_FLAG_SHUT_WR, HOT_FLAG_USER_CLOSED, NetSchemaVersion,
     OPT_FLAG_CORK, OPT_FLAG_KEEPALIVE, OPT_FLAG_LINGER_ON, OPT_FLAG_NODELAY, OPT_FLAG_QUICKACK,
-    RttNsV3Row, SackCubicRackRow, StatsRow, TUPLE_FLAG_ACCEPTED, TUPLE_FLAG_DEDICATED_INGRESS,
-    TUPLE_FLAG_ECN_NEGOTIATED, TUPLE_FLAG_LOOPBACK, TUPLE_FLAG_PASSIVE_OPEN, TUPLE_FLAG_SACK_PERM,
-    TUPLE_FLAG_SYN_COOKIE_BORN, TUPLE_FLAG_TS_ENABLED, TUPLE_FLAG_V6ONLY,
-    TUPLE_FLAG_WSCALE_ENABLED, TcpHotRow, TcpOptsRow, TcpState, TimersRow,
-    WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV, WARM_FLAG_PERSIST_ACTIVE,
-    WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le, seq_lt,
+    OPT_FLAG_RCVBUF_LOCK, OPT_FLAG_SNDBUF_LOCK, RttNsV3Row, SackCubicRackRow, StatsRow,
+    TUPLE_FLAG_ACCEPTED, TUPLE_FLAG_DEDICATED_INGRESS, TUPLE_FLAG_ECN_NEGOTIATED,
+    TUPLE_FLAG_LOOPBACK, TUPLE_FLAG_PASSIVE_OPEN, TUPLE_FLAG_SACK_PERM, TUPLE_FLAG_SYN_COOKIE_BORN,
+    TUPLE_FLAG_TS_ENABLED, TUPLE_FLAG_V6ONLY, TUPLE_FLAG_WSCALE_ENABLED, TcpHotRow, TcpOptsRow,
+    TcpState, TimersRow, WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV,
+    WARM_FLAG_PERSIST_ACTIVE, WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le,
+    seq_lt,
 };
-use crate::tcp::congestion::{self, INITIAL_CWND_SEGS, PriorCongestionState};
+use crate::tcp::congestion::{self, INITIAL_CWND_SEGS, PriorCongestionState, Prr};
 use crate::tcp::flow_map::{FlowKey, FlowMap};
 use crate::tcp::rack::{self, PLPMTUD_BASE_MSS_V4, PLPMTUD_BASE_MSS_V6, SentSegTracker};
 use crate::tcp::sack::{OooQueue, SackScoreboard};
@@ -56,6 +60,20 @@ pub const DEFAULT_CORK_TIMEOUT_US: u64 = 200_000; // 200ms
 pub const CHALLENGE_ACK_LIMIT_PER_SEC: u32 = 1000;
 /// 24 days in milliseconds (RFC 7323 PAWS idle exemption threshold).
 const PAWS_IDLE_EXEMPT_US: u64 = 24 * 86_400 * 1_000_000;
+/// Linux `TCP_PAWS_WINDOW`: a TSval this many ticks behind `TS.Recent` still passes PAWS.
+const PAWS_WINDOW: u32 = 1;
+
+/// Compute `TCP_USER_TIMEOUT` abort deadline in microseconds, or `0` if unarmed.
+#[inline]
+fn user_timeout_deadline_us(timers: &TimersRow, opts: &TcpOptsRow) -> u64 {
+    if opts.user_timeout_ms > 0 && timers.user_timeout_start_us > 0 {
+        timers
+            .user_timeout_start_us
+            .saturating_add((opts.user_timeout_ms as u64) * 1_000)
+    } else {
+        0
+    }
+}
 
 /// Per-shard TCP configuration parameters.
 #[derive(Copy, Clone, Debug)]
@@ -115,9 +133,10 @@ impl Default for TcpConfig {
 
 impl TcpConfig {
     /// RFC 7323 receive shift for a SYN, sized (like Linux from `tcp_rmem[2]`) for the largest
-    /// buffer `rcvbuf` can autotune to, since the shift cannot change after the handshake.
-    pub fn rcv_wscale(&self, rcvbuf: u32) -> u8 {
-        if self.enable_rcv_autotuning {
+    /// buffer `rcvbuf` can autotune to, since the shift cannot change after the handshake. A
+    /// buffer the application sized with `SO_RCVBUF` does not autotune.
+    pub fn rcv_wscale(&self, rcvbuf: u32, opt_flags: u16) -> u8 {
+        if self.enable_rcv_autotuning && (opt_flags & OPT_FLAG_RCVBUF_LOCK) == 0 {
             TcpShard::calc_window_scale(rcvbuf.max(self.max_rcvbuf))
         } else {
             TcpShard::calc_window_scale(rcvbuf)
@@ -138,6 +157,49 @@ pub enum SegmentOutcome {
         listener_id: u32,
         child: ConnHandle,
     },
+}
+
+/// Loss-recovery counters of a shard, bumped only where recovery state changes.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecoveryStats {
+    /// Fast recoveries entered (SACK, RACK, three duplicate ACKs).
+    pub fast_recoveries: u64,
+    /// Retransmission timeouts that fired with data outstanding.
+    pub rtos: u64,
+    /// Recoveries undone as spurious (timestamps, D-SACK).
+    pub undos: u64,
+}
+
+impl core::ops::AddAssign for RecoveryStats {
+    fn add_assign(&mut self, o: Self) {
+        self.fast_recoveries += o.fast_recoveries;
+        self.rtos += o.rtos;
+        self.undos += o.undos;
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum LossEventKind {
+    FastRecovery,
+    Rto,
+    Exit,
+    Undo,
+}
+
+/// One recovery transition of a connection, kept while the shard's loss trace is on.
+#[derive(Copy, Clone, Debug)]
+pub struct LossEvent {
+    pub at_us: u64,
+    pub slot: u32,
+    pub kind: LossEventKind,
+    /// After the transition, in bytes.
+    pub cwnd: u32,
+    pub ssthresh: u32,
+    /// `snd_nxt - snd_una` and the SACKed bytes in it.
+    pub flight: u32,
+    pub sacked: u32,
+    /// Retransmissions of the connection so far.
+    pub retransmits: u32,
 }
 
 /// Auxiliary non-columnar per-connection state (queues & trackers; kept empty on idle sockets).
@@ -165,6 +227,13 @@ struct AuxConnState {
     plpmtu_ceiling_mss: u16,
     /// RFC 8985 reorder timer: when the segments RACK is still waiting on are due.
     rack_reo_deadline_us: u64,
+    prr: Prr,
+    /// Retransmissions of this recovery episode not yet shown spurious by a D-SACK.
+    undo_retrans: u32,
+    /// Delivery-rate BDP estimator for send-buffer autotuning: counts bytes ACKed per RTT.
+    bdp_window_start_us: u64,
+    bdp_window_bytes: u32,
+    est_bdp: u32,
 }
 
 /// Snapshot of out-of-order receive segments for a single slot `(seq, payload, has_fin)`.
@@ -251,6 +320,9 @@ pub struct TcpShard {
     /// Tracks slots with any armed timer deadline so `poll_timers` avoids scanning idle sockets!
     timer_active: Vec<u32>,
     timer_tracked: Vec<bool>,
+    /// Lowered to every deadline armed (shared by the engine's shards); see
+    /// [`crate::stack::NetStack::timer_armed`].
+    pub timer_armed: Arc<AtomicU64>,
 
     /// O(1) open-addressing 4-tuple demux map (rebuilt from frozen `tuples` on restore).
     flow_map: FlowMap,
@@ -270,6 +342,8 @@ pub struct TcpShard {
     pub segments_invalid_in: u64,
     pub checksum_errors_in: u64,
     pub packets_processed: u64,
+    pub recovery: RecoveryStats,
+    loss_trace: Option<Vec<LossEvent>>,
 }
 
 impl TcpShard {
@@ -300,6 +374,7 @@ impl TcpShard {
             tx_queued: Vec::with_capacity(c.min(1024)),
             timer_active: Vec::new(),
             timer_tracked: Vec::with_capacity(c.min(1024)),
+            timer_armed: Arc::new(AtomicU64::new(u64::MAX)),
             flow_map: FlowMap::with_capacity(c * 2),
             free_list: Vec::new(),
             next_slot: 0,
@@ -313,6 +388,8 @@ impl TcpShard {
             segments_invalid_in: 0,
             checksum_errors_in: 0,
             packets_processed: 0,
+            recovery: RecoveryStats::default(),
+            loss_trace: None,
         }
     }
 
@@ -478,11 +555,17 @@ impl TcpShard {
         }
     }
 
+    /// Track `idx` for `poll_timers` and lower `timer_armed` to `deadline_us`, the earliest
+    /// deadline the caller armed. Runs under the shard lock: a parked timer thread's wakeup
+    /// protocol relies on that.
     #[inline]
-    fn mark_timer_active(&mut self, idx: usize) {
+    fn arm_timer(&mut self, idx: usize, deadline_us: u64) {
         if !self.timer_tracked[idx] {
             self.timer_tracked[idx] = true;
             self.timer_active.push(idx as u32);
+        }
+        if deadline_us > 0 && deadline_us < self.timer_armed.load(Ordering::SeqCst) {
+            self.timer_armed.fetch_min(deadline_us, Ordering::SeqCst);
         }
     }
 
@@ -588,7 +671,7 @@ impl TcpShard {
         let idx = h.index as usize;
         let local_mss = self.calc_local_mss(local_ip.version, 0);
         let wscale = if self.config.enable_window_scaling {
-            self.config.rcv_wscale(rcv_cap)
+            self.config.rcv_wscale(rcv_cap, 0)
         } else {
             0
         };
@@ -709,7 +792,7 @@ impl TcpShard {
         let rcv_cap = self.rx_bufs[idx].capacity() as u32;
         let local_mss = self.calc_local_mss(local_ip.version, opts.maxseg_override);
         let rcv_wscale = if self.config.enable_window_scaling {
-            self.config.rcv_wscale(rcv_cap)
+            self.config.rcv_wscale(rcv_cap, opts.opt_flags)
         } else {
             0
         };
@@ -780,7 +863,7 @@ impl TcpShard {
             timers.user_timeout_start_us = now_us;
         }
         timers.encode(self.timers.row_bytes_mut(idx));
-        self.mark_timer_active(idx);
+        self.arm_timer(idx, self.slot_deadline_us(idx).unwrap_or(0));
 
         self.flow_map.insert(
             FlowKey::new(&local_ip, local_port, &remote_ip, remote_port),
@@ -822,7 +905,8 @@ impl TcpShard {
             self.config.enable_ecn && (seg.flags & (TCP_ECE | TCP_CWR)) == (TCP_ECE | TCP_CWR);
 
         let rcv_wscale = if wscale_neg {
-            self.config.rcv_wscale(listener_rcvbuf)
+            self.config
+                .rcv_wscale(listener_rcvbuf, listener_opts.opt_flags)
         } else {
             0
         };
@@ -922,7 +1006,7 @@ impl TcpShard {
             ..TimersRow::default()
         };
         timers.encode(self.timers.row_bytes_mut(idx));
-        self.mark_timer_active(idx);
+        self.arm_timer(idx, timers.rto_deadline_us);
 
         self.aux[idx].scoreboard = SackScoreboard::new(eff_mss);
         self.aux[idx].last_ts_update_us = now_us;
@@ -966,7 +1050,8 @@ impl TcpShard {
         let local_mss = self.calc_local_mss(seg.dst_ip.version, listener_opts.maxseg_override);
         let wscale_neg = self.config.enable_window_scaling && snd_wscale.is_some();
         let rcv_wscale = if wscale_neg {
-            self.config.rcv_wscale(listener_rcvbuf)
+            self.config
+                .rcv_wscale(listener_rcvbuf, listener_opts.opt_flags)
         } else {
             0
         };
@@ -1199,7 +1284,8 @@ impl TcpShard {
             && let Some((tsval, _)) = seg.options.timestamp
             && hot.ts_recent != 0
             && ts_recent_fresh
-            && seq_lt(tsval, hot.ts_recent)
+            && seq_lt(tsval.wrapping_add(PAWS_WINDOW), hot.ts_recent)
+            && !Self::paws_disordered_ack(&tuple, &hot, seg, tsval)
         {
             self.paws_drops += 1;
             self.segments_invalid_in += 1;
@@ -1352,6 +1438,7 @@ impl TcpShard {
             }
 
             // Update RFC 6675 sender SACK scoreboard from incoming SACK blocks.
+            let sacked_before = self.aux[idx].scoreboard.sacked_bytes();
             let mut new_sack_info = false;
             if (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0 && seg.options.sack_count > 0 {
                 let start_idx = usize::from(dsack_seen);
@@ -1398,12 +1485,19 @@ impl TcpShard {
                     hot.ca_state = CaState::Open as u8;
                     // The "lost" segments were only late: reordering, as Linux learns it here.
                     warm.warm_flags |= WARM_FLAG_REORDERED;
+                    self.record_loss_event(idx, LossEventKind::Undo, &hot, now_us);
                 }
             }
 
-            // D-SACK spurious recovery undo!
-            if dsack_seen && self.aux[idx].prior_cc.valid {
-                congestion::undo_spurious_loss(&mut hot, &mut warm, &mut self.aux[idx].prior_cc);
+            // D-SACK undo, like Linux once every retransmission of the episode came back as a
+            // duplicate (`undo_retrans`).
+            if dsack_seen && self.aux[idx].prior_cc.valid && self.aux[idx].undo_retrans > 0 {
+                let aux = &mut self.aux[idx];
+                aux.undo_retrans -= 1;
+                if aux.undo_retrans == 0 {
+                    congestion::undo_spurious_loss(&mut hot, &mut warm, &mut aux.prior_cc);
+                    self.record_loss_event(idx, LossEventKind::Undo, &hot, now_us);
+                }
             }
 
             // RFC 8985 RACK update.
@@ -1428,8 +1522,8 @@ impl TcpShard {
                     .sent
                     .rack_detect_loss(&warm, &aux.scoreboard, una, now_us);
                 aux.rack_reo_deadline_us = wait.unwrap_or(0);
-                if wait.is_some() {
-                    self.mark_timer_active(idx);
+                if let Some(w) = wait {
+                    self.arm_timer(idx, w);
                 }
                 lost
             } else {
@@ -1443,10 +1537,12 @@ impl TcpShard {
             // Reset keepalive / user timeout activity.
             timers.last_activity_us = now_us;
             opts.keepalive_probes_sent = 0;
-            if (opts.opt_flags & OPT_FLAG_KEEPALIVE) != 0 {
+            if (opts.opt_flags & OPT_FLAG_KEEPALIVE) != 0
+                && matches!(hot.tcp_state(), TcpState::Established | TcpState::CloseWait)
+            {
                 timers.keepalive_deadline_us =
                     now_us.saturating_add((opts.keepidle_secs as u64) * 1_000_000);
-                self.mark_timer_active(idx);
+                self.arm_timer(idx, timers.keepalive_deadline_us);
             }
 
             // Window update (RFC 9293 §3.10.7.4).
@@ -1534,6 +1630,57 @@ impl TcpShard {
                     (acked_total as usize).min(tx_before)
                 };
                 if data_acked > 0 {
+                    // Track bytes delivered per propagation RTT (`rack_min_rtt_us`) so send-buffer
+                    // autotuning scales with real BDP without a queuing-delay feedback loop and
+                    // without inflating on sub-millisecond local links whose receive window was
+                    // opened by the 10 ms rcv-autotuning floor.
+                    let min_rtt_us = if warm.rack_min_rtt_us > 0 {
+                        u64::from(warm.rack_min_rtt_us)
+                    } else {
+                        u64::from(hot.srtt_us)
+                    };
+                    if min_rtt_us > 0 {
+                        // Average delivery rate over at least 1 ms (or 1 RTT on WAN) so a single
+                        // batched ACK delivery on a sub-millisecond local link cannot spike BDP.
+                        let window_us = min_rtt_us.max(1_000);
+                        let aux = &mut self.aux[idx];
+                        if aux.bdp_window_start_us == 0 {
+                            aux.bdp_window_start_us = now_us;
+                            aux.bdp_window_bytes = data_acked as u32;
+                        } else {
+                            aux.bdp_window_bytes =
+                                aux.bdp_window_bytes.saturating_add(data_acked as u32);
+                            let elapsed = now_us.saturating_sub(aux.bdp_window_start_us);
+                            if elapsed >= window_us {
+                                let bdp = (u128::from(aux.bdp_window_bytes)
+                                    * u128::from(min_rtt_us)
+                                    / u128::from(elapsed))
+                                .min(u128::from(u32::MAX))
+                                    as u32;
+                                aux.est_bdp = aux.est_bdp.max(bdp);
+                                aux.bdp_window_bytes = 0;
+                                aux.bdp_window_start_us = now_us;
+                            }
+                        }
+                    }
+
+                    // Linux tcp_sndbuf_expand: a writer the send buffer held back gets room for
+                    // two effective BDPs (bounded by cwnd, max_snd_wnd, and measured BDP), up
+                    // to `max_sndbuf`, unless it set SO_SNDBUF.
+                    if self.tx_bufs[idx].available() < eff_mss as usize
+                        && (opts.opt_flags & OPT_FLAG_SNDBUF_LOCK) == 0
+                    {
+                        let target = hot
+                            .cwnd
+                            .min(meta.max_snd_wnd)
+                            .min(self.aux[idx].est_bdp)
+                            .saturating_mul(2)
+                            .min(self.config.max_sndbuf);
+                        if target > meta.tx_cap {
+                            meta.tx_cap = target;
+                            self.tx_bufs[idx].set_capacity(target as usize);
+                        }
+                    }
                     self.tx_bufs[idx].consume(data_acked, &mut self.extent_pool);
                     meta.tx_len = self.tx_bufs[idx].len() as u32;
                     wake_mask |= Readiness::OUT;
@@ -1551,7 +1698,7 @@ impl TcpShard {
                             timers.rto_deadline_us = 0;
                             timers.timewait_deadline_us =
                                 now_us.saturating_add(self.config.timewait_us);
-                            self.mark_timer_active(idx);
+                            self.arm_timer(idx, timers.timewait_deadline_us);
                         }
                         TcpState::LastAck => {
                             hot.state = TcpState::Closed as u8;
@@ -1568,8 +1715,12 @@ impl TcpShard {
                         // Full recovery complete!
                         hot.flags &= !HOT_FLAG_IN_RECOVERY;
                         hot.dup_acks = 0;
+                        if hot.ca_state == CaState::Recovery as u8 {
+                            hot.cwnd = hot.ssthresh;
+                        }
                         hot.ca_state = CaState::Open as u8;
                         self.aux[idx].high_rxt = hot.snd_una;
+                        self.record_loss_event(idx, LossEventKind::Exit, &hot, now_us);
                     } else {
                         // Partial ACK during recovery: the next lost hole above HighRxt (RFC 6675
                         // NextSeg rule 1), else what RACK found lost. Then, after an RTO, the next
@@ -1602,7 +1753,7 @@ impl TcpShard {
                 } else {
                     hot.dup_acks = 0;
                     hot.ca_state = CaState::Open as u8;
-                    if data_acked > 0 {
+                    if data_acked > 0 && hot.cwnd < meta.max_snd_wnd {
                         congestion::on_ack(
                             CongestionAlgo::from_u8(tuple.cc_algo),
                             &mut hot,
@@ -1633,7 +1784,8 @@ impl TcpShard {
                             now_us,
                         );
                     }
-                    self.mark_timer_active(idx);
+                    let tlp = Some(timers.tlp_deadline_us).filter(|&d| d > 0);
+                    self.arm_timer(idx, tlp.unwrap_or(u64::MAX).min(timers.rto_deadline_us));
                 }
             } else if seg.ack == hot.snd_una
                 && seq_lt(hot.snd_una, hot.snd_nxt)
@@ -1698,6 +1850,29 @@ impl TcpShard {
                 self.retransmit_range(
                     idx, &tuple, &mut hot, &mut warm, &mut meta, range, eff_mss, now_us, sink,
                 );
+            }
+            if hot.ca_state == CaState::Loss as u8 && acked_new {
+                // RFC 5681 slow start after the RTO, go-back-N as fast as the window opens.
+                let acked = seg.ack.wrapping_sub(prev_una);
+                congestion::on_ack(
+                    CongestionAlgo::from_u8(tuple.cc_algo),
+                    &mut hot,
+                    &mut warm,
+                    acked,
+                    eff_mss,
+                    now_us,
+                );
+                self.retransmit_go_back_n(
+                    idx, &tuple, &mut hot, &mut warm, &mut meta, eff_mss, now_us, sink,
+                );
+            }
+            if hot.ca_state == CaState::Recovery as u8 {
+                let acked = if acked_new {
+                    seg.ack.wrapping_sub(prev_una)
+                } else {
+                    0
+                };
+                self.reduce_cwnd(idx, &mut hot, acked, sacked_before, eff_mss);
             }
             if self.tlp_blocked(idx, &hot) {
                 timers.tlp_deadline_us = 0;
@@ -1814,8 +1989,13 @@ impl TcpShard {
                     fin_delivered = true;
                 }
 
+                // RFC 5681 §4.2: a segment that fills a gap is acknowledged at once.
+                let filled_gap = !self.aux[idx].ooo.is_empty();
+                if filled_gap {
+                    send_immediate_ack = true;
+                }
                 // Drain any newly contiguous out-of-order segments!
-                if !fin_delivered && !self.aux[idx].ooo.is_empty() {
+                if !fin_delivered && filled_gap {
                     let ready = self.aux[idx].ooo.pop_contiguous(hot.rcv_nxt);
                     for ooo_seg in ready {
                         let ooo_end = ooo_seg.seq.wrapping_add(ooo_seg.data.len() as u32);
@@ -1854,7 +2034,25 @@ impl TcpShard {
                     self.recompute_rcv_wnd(idx, &mut hot, &mut meta);
 
                     // Delayed ACK vs immediate ACK logic:
-                    opts.unacked_data_segs = opts.unacked_data_segs.saturating_add(1);
+                    // A GSO/GRO super-packet (or coalesced OOO delivery) carries multiple
+                    // wire segments; count receive-MSS-sized segments so it ACKs immediately
+                    // rather than stalling for the 40ms delayed-ACK timer.
+                    let rcv_mss = {
+                        let base = if tuple.local_mss > 0 {
+                            tuple.local_mss as u32
+                        } else {
+                            self.calc_local_mss(tuple.ip_version, opts.maxseg_override) as u32
+                        };
+                        let opt_overhead: u32 = if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
+                            12
+                        } else {
+                            0
+                        };
+                        base.saturating_sub(opt_overhead).max(64) as usize
+                    };
+                    let segs_delivered =
+                        delivered_bytes.div_ceil(rcv_mss).min(u8::MAX as usize) as u8;
+                    opts.unacked_data_segs = opts.unacked_data_segs.saturating_add(segs_delivered);
                     let quickack = (opts.opt_flags & OPT_FLAG_QUICKACK) != 0;
                     if !self.config.enable_delayed_ack || quickack || opts.unacked_data_segs >= 2 {
                         send_immediate_ack = true;
@@ -1862,7 +2060,7 @@ impl TcpShard {
                         hot.flags |= HOT_FLAG_NEED_ACK;
                         if timers.delack_deadline_us == 0 {
                             timers.delack_deadline_us = now_us.saturating_add(DEFAULT_DELACK_US);
-                            self.mark_timer_active(idx);
+                            self.arm_timer(idx, timers.delack_deadline_us);
                         }
                     }
                 }
@@ -1882,7 +2080,7 @@ impl TcpShard {
                             timers.timewait_deadline_us =
                                 now_us.saturating_add(self.config.timewait_us);
                             timers.rto_deadline_us = 0;
-                            self.mark_timer_active(idx);
+                            self.arm_timer(idx, timers.timewait_deadline_us);
                         }
                         _ => {}
                     }
@@ -2069,7 +2267,7 @@ impl TcpShard {
             if (opts.opt_flags & OPT_FLAG_KEEPALIVE) != 0 {
                 timers.keepalive_deadline_us =
                     now_us.saturating_add((opts.keepidle_secs as u64) * 1_000_000);
-                self.mark_timer_active(idx);
+                self.arm_timer(idx, timers.keepalive_deadline_us);
             }
             self.emit_ack(idx, tuple, hot, &mut meta, &mut timers, now_us, sink);
             actions.push_wake(h.wait_token(), Readiness::OUT);
@@ -2077,7 +2275,7 @@ impl TcpShard {
             // Simultaneous open / self-connect: SYN_SENT + bare SYN -> SYN_RECEIVED!
             hot.state = TcpState::SynReceived as u8;
             timers.rto_deadline_us = now_us.saturating_add(DEFAULT_INITIAL_RTO_US as u64);
-            self.mark_timer_active(idx);
+            self.arm_timer(idx, timers.rto_deadline_us);
             self.emit_syn(idx, tuple, hot, now_us, true, sink);
         }
 
@@ -2129,7 +2327,7 @@ impl TcpShard {
         if (seg.flags & TCP_FIN) != 0 {
             timers.timewait_deadline_us = now_us.saturating_add(self.config.timewait_us);
             timers.encode(self.timers.row_bytes_mut(idx));
-            self.mark_timer_active(idx);
+            self.arm_timer(idx, timers.timewait_deadline_us);
         }
         self.emit_ack(idx, tuple, hot, &mut meta, &mut timers, now_us, sink);
         hot.encode(self.hot.row_bytes_mut(idx));
@@ -2191,7 +2389,9 @@ impl TcpShard {
         let orig_opts = opts;
 
         if (opts.opt_flags & OPT_FLAG_CORK) != 0 && self.aux[idx].cork_since_us == 0 {
-            self.aux[idx].cork_since_us = now_us.max(1);
+            let start = now_us.max(1);
+            self.aux[idx].cork_since_us = start;
+            self.arm_timer(idx, start.saturating_add(DEFAULT_CORK_TIMEOUT_US));
         }
 
         self.emit_pending_for_conn(
@@ -2250,8 +2450,9 @@ impl TcpShard {
                 let prev_wnd = hot.rcv_wnd;
 
                 // Receive buffer auto-tuning (Linux tcp_rcv_space_adjust).
-                if self.config.enable_rcv_autotuning {
-                    let mut opts = TcpOptsRow::decode(self.opts.row_bytes(idx));
+                let mut opts = TcpOptsRow::decode(self.opts.row_bytes(idx));
+                if self.config.enable_rcv_autotuning && (opts.opt_flags & OPT_FLAG_RCVBUF_LOCK) == 0
+                {
                     let rtt = hot.srtt_us.max(10_000);
                     opts.rcv_auto_bytes = opts.rcv_auto_bytes.saturating_add(n as u32);
                     let now32 = now_us as u32;
@@ -2939,6 +3140,9 @@ impl TcpShard {
                         hot.flags |= HOT_FLAG_IN_RECOVERY;
                         warm.recover_seq = hot.snd_nxt;
                         self.aux[idx].recovery_tsval = self.current_tsval(idx, &hot, now_us);
+                        if !self.aux[idx].prior_cc.valid {
+                            self.aux[idx].undo_retrans = 0;
+                        }
 
                         congestion::on_rto(
                             CongestionAlgo::from_u8(tuple.cc_algo),
@@ -2947,6 +3151,7 @@ impl TcpShard {
                             new_eff_mss,
                             &mut self.aux[idx].prior_cc,
                         );
+                        self.record_loss_event(idx, LossEventKind::Rto, &hot, now_us);
 
                         // Retransmit starting from snd_una (data or FIN).
                         let avail_tx = self.tx_bufs[idx].len();
@@ -2972,6 +3177,8 @@ impl TcpShard {
                                 sink,
                             );
                             self.aux[idx].high_rxt = rxt_seq.wrapping_add(len as u32);
+                            self.aux[idx].undo_retrans =
+                                self.aux[idx].undo_retrans.saturating_add(1);
                         } else if (hot.flags & HOT_FLAG_FIN_SENT) != 0
                             && seq_lt(hot.snd_una, hot.snd_nxt)
                         {
@@ -3012,20 +3219,108 @@ impl TcpShard {
                 self.emit_keepalive_probe(idx, &tuple, &hot, now_us, sink);
             }
 
+            // Clear deadlines that `poll_timers` never services in the current state/options so
+            // `next_timer_deadline_us` and `poll_timers` agree and a past deadline can never spin.
+            if state != TcpState::TimeWait {
+                timers.timewait_deadline_us = 0;
+            }
+            if (opts.opt_flags & OPT_FLAG_CORK) == 0 {
+                self.aux[idx].cork_since_us = 0;
+            }
+            if !self.config.enable_tlp
+                || !seq_lt(hot.snd_una, hot.snd_nxt)
+                || !matches!(
+                    state,
+                    TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+                )
+            {
+                timers.tlp_deadline_us = 0;
+            }
+            if (opts.opt_flags & OPT_FLAG_KEEPALIVE) == 0
+                || !matches!(state, TcpState::Established | TcpState::CloseWait)
+            {
+                timers.keepalive_deadline_us = 0;
+            }
+
             hot.encode(self.hot.row_bytes_mut(idx));
             warm.encode(self.sack_cubic_rack.row_bytes_mut(idx));
             meta.encode(self.buf_meta.row_bytes_mut(idx));
             timers.encode(self.timers.row_bytes_mut(idx));
             opts.encode(self.opts.row_bytes_mut(idx));
 
-            if timers.earliest_deadline().is_some()
-                || self.aux[idx].rack_reo_deadline_us > 0
-                || (opts.user_timeout_ms > 0 && timers.user_timeout_start_us > 0)
-            {
-                self.mark_timer_active(idx);
+            if let Some(next_us) = self.slot_deadline_us_parts(state, &hot, &timers, &opts, idx) {
+                self.arm_timer(idx, next_us);
             }
         }
         fired
+    }
+
+    fn slot_deadline_us_parts(
+        &self,
+        state: TcpState,
+        hot: &TcpHotRow,
+        timers: &TimersRow,
+        opts: &TcpOptsRow,
+        idx: usize,
+    ) -> Option<u64> {
+        if state == TcpState::Closed {
+            return None;
+        }
+        let timewait = if state == TcpState::TimeWait {
+            timers.timewait_deadline_us
+        } else {
+            0
+        };
+        let user_timeout = user_timeout_deadline_us(timers, opts);
+        let cork = if (opts.opt_flags & OPT_FLAG_CORK) != 0 && self.aux[idx].cork_since_us > 0 {
+            self.aux[idx]
+                .cork_since_us
+                .saturating_add(DEFAULT_CORK_TIMEOUT_US)
+        } else {
+            0
+        };
+        let tlp = if self.config.enable_tlp
+            && seq_lt(hot.snd_una, hot.snd_nxt)
+            && matches!(
+                state,
+                TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+            ) {
+            timers.tlp_deadline_us
+        } else {
+            0
+        };
+        let keepalive = if (opts.opt_flags & OPT_FLAG_KEEPALIVE) != 0
+            && matches!(state, TcpState::Established | TcpState::CloseWait)
+        {
+            timers.keepalive_deadline_us
+        } else {
+            0
+        };
+        [
+            timewait,
+            user_timeout,
+            timers.delack_deadline_us,
+            cork,
+            self.aux[idx].rack_reo_deadline_us,
+            tlp,
+            timers.persist_deadline_us,
+            timers.rto_deadline_us,
+            keepalive,
+        ]
+        .into_iter()
+        .filter(|&d| d > 0)
+        .min()
+    }
+
+    fn slot_deadline_us(&self, idx: usize) -> Option<u64> {
+        let hot = TcpHotRow::decode(self.hot.row_bytes(idx));
+        let state = hot.tcp_state();
+        if state == TcpState::Closed {
+            return None;
+        }
+        let timers = TimersRow::decode(self.timers.row_bytes(idx));
+        let opts = TcpOptsRow::decode(self.opts.row_bytes(idx));
+        self.slot_deadline_us_parts(state, &hot, &timers, &opts, idx)
     }
 
     /// Return the earliest armed timer deadline in this shard (for event-loop sleep scheduling).
@@ -3036,9 +3331,7 @@ impl TcpShard {
             if (self.read_generation(idx) & 1) == 0 {
                 continue;
             }
-            let timers = TimersRow::decode(self.timers.row_bytes(idx));
-            let reo = Some(self.aux[idx].rack_reo_deadline_us).filter(|&d| d > 0);
-            if let Some(d) = timers.earliest_deadline().into_iter().chain(reo).min() {
+            if let Some(d) = self.slot_deadline_us(idx) {
                 best = Some(match best {
                     Some(prev) => prev.min(d),
                     None => d,
@@ -3207,7 +3500,7 @@ impl TcpShard {
                         self.emit_fin_only(idx, tuple, hot, fin_seq, now_us, sink);
                         if timers.rto_deadline_us == 0 {
                             timers.rto_deadline_us = now_us.saturating_add(hot.rto_us as u64);
-                            self.mark_timer_active(idx);
+                            self.arm_timer(idx, timers.rto_deadline_us);
                         }
                         emitted_any = true;
                     }
@@ -3222,13 +3515,17 @@ impl TcpShard {
                     opts.persist_probes_sent = 0;
                     timers.persist_deadline_us = now_us
                         .saturating_add((hot.rto_us as u64).max(self.config.min_rto_us as u64));
-                    self.mark_timer_active(idx);
+                    self.arm_timer(idx, timers.persist_deadline_us);
                 }
                 break;
             }
 
             let pipe_limit = hot.snd_wnd.min(hot.cwnd) as usize;
-            let avail_wnd = pipe_limit.saturating_sub(in_flight);
+            // RFC 6675 `pipe`: SACKed bytes have left the network.
+            let pipe = in_flight.saturating_sub(self.aux[idx].scoreboard.sacked_bytes() as usize);
+            let avail_wnd = (hot.snd_wnd as usize)
+                .saturating_sub(in_flight)
+                .min((hot.cwnd as usize).saturating_sub(pipe));
             if avail_wnd == 0 {
                 break;
             }
@@ -3339,11 +3636,11 @@ impl TcpShard {
 
             if timers.rto_deadline_us == 0 {
                 timers.rto_deadline_us = now_us.saturating_add(hot.rto_us as u64);
-                self.mark_timer_active(idx);
+                self.arm_timer(idx, timers.rto_deadline_us);
             }
             if opts.user_timeout_ms > 0 && timers.user_timeout_start_us == 0 {
                 timers.user_timeout_start_us = now_us;
-                self.mark_timer_active(idx);
+                self.arm_timer(idx, user_timeout_deadline_us(timers, opts));
             }
             if self.config.enable_tlp && !self.tlp_blocked(idx, hot) {
                 let flight = hot.snd_nxt.wrapping_sub(hot.snd_una);
@@ -3356,7 +3653,7 @@ impl TcpShard {
                     now_us,
                 );
                 if timers.tlp_deadline_us > 0 {
-                    self.mark_timer_active(idx);
+                    self.arm_timer(idx, timers.tlp_deadline_us);
                 }
             }
             emitted_any = true;
@@ -3388,7 +3685,12 @@ impl TcpShard {
         hot.ca_state = CaState::Recovery as u8;
         warm.recover_seq = hot.snd_nxt;
         self.aux[idx].recovery_tsval = self.current_tsval(idx, hot, now_us);
+        self.aux[idx].undo_retrans = 0;
         self.aux[idx].high_rxt = hot.snd_una;
+        self.aux[idx].prr = Prr {
+            recover_fs: hot.snd_nxt.wrapping_sub(hot.snd_una),
+            ..Prr::default()
+        };
         congestion::on_loss(
             CongestionAlgo::from_u8(tuple.cc_algo),
             hot,
@@ -3397,6 +3699,79 @@ impl TcpShard {
             now_us,
             &mut self.aux[idx].prior_cc,
         );
+        self.record_loss_event(idx, LossEventKind::FastRecovery, hot, now_us);
+    }
+
+    /// Linux `tcp_disordered_ack`: a duplicate pure ACK that changes no window and is no older
+    /// than an RTO was only overtaken by a later segment, so PAWS lets it through.
+    #[cold]
+    fn paws_disordered_ack(
+        tuple: &ConnTupleRow,
+        hot: &TcpHotRow,
+        seg: &ParsedTcpSegment<'_>,
+        tsval: u32,
+    ) -> bool {
+        let shift = if (tuple.flags & TUPLE_FLAG_WSCALE_ENABLED) != 0 {
+            tuple.snd_wscale
+        } else {
+            0
+        };
+        let may_update_window = seq_gt(seg.ack, hot.snd_una)
+            || seq_gt(seg.seq, hot.snd_wl1)
+            || (seg.seq == hot.snd_wl1 && (u32::from(seg.window) << shift) > hot.snd_wnd);
+        (seg.flags & TCP_ACK) != 0
+            && seg.seg_len() == 0
+            && seg.seq == hot.rcv_nxt
+            && seg.ack == hot.snd_una
+            && !may_update_window
+            && hot.ts_recent.wrapping_sub(tsval) <= hot.rto_us / 1_000
+    }
+
+    /// RFC 6675 `HighRxt`; a value outside `[snd_una, snd_nxt]` is stale.
+    #[inline]
+    fn high_rxt(&self, idx: usize, hot: &TcpHotRow) -> u32 {
+        let h = self.aux[idx].high_rxt;
+        if seq_gt(h, hot.snd_una) && seq_le(h, hot.snd_nxt) {
+            h
+        } else {
+            hot.snd_una
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_loss_event(&mut self, idx: usize, kind: LossEventKind, hot: &TcpHotRow, now_us: u64) {
+        match kind {
+            LossEventKind::FastRecovery => self.recovery.fast_recoveries += 1,
+            LossEventKind::Rto => self.recovery.rtos += 1,
+            LossEventKind::Undo => self.recovery.undos += 1,
+            LossEventKind::Exit => {}
+        }
+        if let Some(trace) = &mut self.loss_trace {
+            let aux = &self.aux[idx];
+            trace.push(LossEvent {
+                at_us: now_us,
+                slot: idx as u32,
+                kind,
+                cwnd: hot.cwnd,
+                ssthresh: hot.ssthresh,
+                flight: hot.snd_nxt.wrapping_sub(hot.snd_una),
+                sacked: aux.scoreboard.sacked_bytes(),
+                retransmits: aux.retransmits_total,
+            });
+        }
+    }
+
+    /// Starts (or stops and clears) recording every [`LossEvent`] of this shard.
+    pub fn set_loss_trace(&mut self, on: bool) {
+        self.loss_trace = on.then(Vec::new);
+    }
+
+    pub fn take_loss_trace(&mut self) -> Vec<LossEvent> {
+        self.loss_trace
+            .as_mut()
+            .map(core::mem::take)
+            .unwrap_or_default()
     }
 
     #[cold]
@@ -3422,10 +3797,70 @@ impl TcpShard {
         self.emit_data_segment(
             idx, tuple, hot, warm, meta, start, off, len, eff_mss, false, now_us, true, sink,
         );
-        if seq_gt(end, self.aux[idx].high_rxt) {
+        // A RACK loss above unretransmitted holes leaves them to the SACK rules below HighRxt.
+        let high_rxt = self.high_rxt(idx, hot);
+        if seq_gt(end, high_rxt)
+            && self.aux[idx]
+                .scoreboard
+                .first_unsacked(high_rxt, start, 1)
+                .is_none()
+        {
             self.aux[idx].high_rxt = end;
         }
         self.aux[idx].retransmits_total += 1;
+        self.aux[idx].undo_retrans += 1;
+    }
+
+    /// RFC 6937 PRR on an ACK in fast recovery.
+    fn reduce_cwnd(
+        &mut self,
+        idx: usize,
+        hot: &mut TcpHotRow,
+        acked: u32,
+        sacked_before: u32,
+        eff_mss: u32,
+    ) {
+        let sacked = self.aux[idx].scoreboard.sacked_bytes();
+        let delivered = (acked + sacked).saturating_sub(sacked_before);
+        let pipe = hot.snd_nxt.wrapping_sub(hot.snd_una).saturating_sub(sacked);
+        hot.cwnd = self.aux[idx]
+            .prr
+            .cwnd(delivered, pipe, hot.ssthresh, eff_mss);
+    }
+
+    /// After an RTO: the next unSACKed segments above `HighRxt` and below the recovery point,
+    /// while what was retransmitted and is not yet acknowledged fits in `cwnd`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn retransmit_go_back_n(
+        &mut self,
+        idx: usize,
+        tuple: &ConnTupleRow,
+        hot: &mut TcpHotRow,
+        warm: &mut SackCubicRackRow,
+        meta: &mut BufMetaRow,
+        eff_mss: u32,
+        now_us: u64,
+        sink: &mut impl TxFrameSink,
+    ) {
+        for _ in 0..64 {
+            let from = self.high_rxt(idx, hot);
+            if from.wrapping_sub(hot.snd_una) >= hot.cwnd {
+                break;
+            }
+            let Some(range) =
+                self.aux[idx]
+                    .scoreboard
+                    .first_unsacked(from, warm.recover_seq, eff_mss)
+            else {
+                break;
+            };
+            self.retransmit_range(idx, tuple, hot, warm, meta, range, eff_mss, now_us, sink);
+            if !seq_gt(self.high_rxt(idx, hot), from) {
+                break;
+            }
+        }
     }
 
     /// Zero-copy scatter-gather data segment serializer writing directly from `ExtentRingBuf`
@@ -3526,6 +3961,7 @@ impl TcpShard {
         }
 
         hot.last_ack_sent = hot.rcv_nxt;
+        self.aux[idx].prr.out = self.aux[idx].prr.out.wrapping_add(payload_len as u32);
         self.aux[idx].last_data_sent_us = now_us;
         self.aux[idx].last_ack_sent_us = now_us;
         if self.config.enable_rack && payload_len > 0 {
@@ -4065,6 +4501,15 @@ impl TcpShard {
         Some(TcpOptsRow::decode(self.opts.row_bytes(h.index as usize)))
     }
 
+    pub fn buf_meta_row(&self, h: ConnHandle) -> Option<BufMetaRow> {
+        if !self.is_handle_live(h) {
+            return None;
+        }
+        Some(BufMetaRow::decode(
+            self.buf_meta.row_bytes(h.index as usize),
+        ))
+    }
+
     pub fn set_opts_row(
         &mut self,
         h: ConnHandle,
@@ -4088,10 +4533,13 @@ impl TcpShard {
             timers.keepalive_deadline_us =
                 now_us.saturating_add((opts.keepidle_secs as u64).max(1) * 1_000_000);
             timers.encode(self.timers.row_bytes_mut(idx));
-            self.mark_timer_active(idx);
+            self.arm_timer(idx, timers.keepalive_deadline_us);
         } else if (opts.opt_flags & OPT_FLAG_KEEPALIVE) == 0 && timers.keepalive_deadline_us != 0 {
             timers.keepalive_deadline_us = 0;
             timers.encode(self.timers.row_bytes_mut(idx));
+        }
+        if opts.user_timeout_ms != prev.user_timeout_ms {
+            self.arm_timer(idx, user_timeout_deadline_us(&timers, &opts));
         }
 
         // Flush immediately if TCP_CORK was cleared or TCP_NODELAY enabled!
@@ -4617,6 +5065,7 @@ impl TcpShard {
             tx_queued,
             timer_active,
             timer_tracked,
+            timer_armed: Arc::new(AtomicU64::new(u64::MAX)),
             flow_map,
             free_list,
             next_slot: snap.next_slot,
@@ -4630,6 +5079,8 @@ impl TcpShard {
             segments_invalid_in: 0,
             checksum_errors_in: 0,
             packets_processed: 0,
+            recovery: RecoveryStats::default(),
+            loss_trace: None,
         })
     }
 

@@ -491,4 +491,474 @@ ok
 ok
 ```
 
-Decided: opening under the state lock stays. It adds no syscall and nothing measurable to the warm path at this host's resolution. This bench is single-threaded, so it does not show how much longer the lock is held under contention; that has not been measured.
+Decided: opening under the state lock stays. It adds no syscall and nothing measurable to the warm path at this host's resolution. This bench is single-threaded, so it does not show how much longer the lock is held under contention; that has not been measured. (Superseded by the next section.)
+
+---
+
+## Shared-blob `flock` stall fix, and the warm resolve's `open` under contention
+
+Two changes to the warm resolve are measured here:
+
+- **The stall fix.** The resolve only tries the shared `flock` and never waits on it. A descriptor it hands out unlocked is recorded for the job. Both the warm and the cold path still make one `openat` and one `flock` per resolve.
+- **Where the warm path opens the file.** The first shape keeps the `open` and the `flock` under the global state lock, as #416 left them. The second opens outside the lock, then takes the lock again and checks that the cache entry still has the generation it had when it was charged; if the entry changed, the resolve starts over. That costs one more uncontended mutex acquisition and no syscall.
+
+The commits:
+
+- **base:** `27373d97` (`origin/main` at the time of the run)
+- **under the lock:** `25c3c800` (the stall fix and the error-path cleanup, with the open still under the lock; it adds section 5 to the bench)
+- **outside + generation:** `8392046f` (`25c3c800` plus the second shape)
+
+### Command
+
+```sh
+cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1
+```
+
+Each commit's release `bench` binary was built once in the same target directory and copied aside, so all of them ran from the same build. They were then run interleaved from a script, with the order alternating between rounds:
+
+- **Section 1** (`bench_verify_modes_and_cache_hit_latency`, single-threaded warm and cold resolves over a `RingPair`): six rounds of base / under / outside.
+- **Section 5** (`bench_concurrent_warm_resolve`): six rounds of under / outside. It runs 2, 8 or 32 jobs at once, each with its own session, either all on one blob or on one blob each, with four warm 256 KiB units per blob. Every job resolves 4 KiB ranges round-robin, over its `RingPair` session (2 000 resolves per job) or by calling `PagerCache::resolve` directly from its own thread (20 000 per job; this leaves out the ring and isolates the cache). `resolves/s` is the total over all jobs divided by the wall time from the start barrier to the last join.
+
+- **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 on WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. The host was shared and loaded: the 1-minute load average was 37–49 on 32 threads at the start of each run.
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` profile.
+
+### Section 5: warm resolves per second, median of six runs (min–max)
+
+| path | blobs | jobs | under the lock (`25c3c800`) | outside + generation (`8392046f`) |
+|---|---|---:|---:|---:|
+| ring | one | 2 | 24k (16k–40k) | 18k (16k–41k) |
+| ring | one | 8 | 51k (43k–64k) | 64k (55k–79k) |
+| ring | one | 32 | 55k (32k–76k) | 239k (80k–264k) |
+| ring | one each | 2 | 26k (19k–67k) | 18k (18k–47k) |
+| ring | one each | 8 | 58k (34k–72k) | 69k (64k–95k) |
+| ring | one each | 32 | 52k (43k–79k) | 298k (120k–328k) |
+| direct | one | 2 | 191k (77k–211k) | 520k (394k–547k) |
+| direct | one | 8 | 147k (102k–209k) | 512k (467k–605k) |
+| direct | one | 32 | 145k (99k–187k) | 426k (313k–449k) |
+| direct | one each | 2 | 109k (78k–170k) | 485k (359k–539k) |
+| direct | one each | 8 | 103k (89k–210k) | 579k (491k–599k) |
+| direct | one each | 32 | 113k (89k–174k) | 506k (363k–703k) |
+
+- **Under the lock, the cache is serialised.** Direct calls stay at about 100k–210k resolves/s whatever the number of jobs: each resolve holds the state lock across an `openat` and a `flock`.
+- **Outside the lock, direct calls go 2.7–5.6× faster** (by median) at every job count, and the two ranges do not overlap in any row.
+- **Over the ring with 32 sessions**, it is 4–6× faster, and the ranges do not overlap. With 8 sessions it is faster too, but the ranges overlap.
+- **With 2 sessions over the ring**, the ring dominates and the ranges overlap, so nothing is decided there.
+
+A single direct resolve's p50 does rise with 32 threads when the file is opened outside the lock (about 4 µs to 27–29 µs; see the raw output). That is the 32 threads' `openat`s and `flock`s now running at the same time on one dentry and inode. Under the lock they queue instead, which shows up as lower throughput rather than as a higher p50.
+
+### Section 1: single-threaded warm cache-hit p50 (µs)
+
+| run | base | under the lock | outside + generation |
+|---|---:|---:|---:|
+| 1 | 23.45 | 21.09 | 25.66 |
+| 2 | 20.08 | 20.82 | 20.62 |
+| 3 | 25.04 | 21.17 | 20.20 |
+| 4 | 21.23 | 19.78 | 20.18 |
+| 5 | 20.41 | 19.82 | 20.95 |
+| 6 | 23.69 | 21.06 | 22.83 |
+
+- **Medians:** base 22.3 (range 20.1–25.0), under the lock 20.9 (19.8–21.2), outside + generation 20.8 (20.2–25.7). The gaps are at most 1.5 µs, inside the spreads.
+- **The first combined script** (sections 1 and 5 interleaved, six rounds; its raw output is below) measured warm p50 at about 24 µs in round 1 for all three commits, then 94–120 µs in rounds 2–6, again for all three. That is consistent with something else loading the host. Those rounds are not used for the comparison; the six section-1-only rounds above are.
+
+### Syscalls
+
+`strace -f -c` ran on the release binary's section 1 (128 cold and 128 warm resolves per mode): three runs at base, three at outside + generation, and one at under the lock. `flock` (1387), `openat` (2212), `close` (3626), `sendmsg` / `recvmsg` (2768), `pwrite64` (384), `rename` (389), `statx` (781) and `fstat` (43) are identical on every run. Only `futex`, `poll`, `read`, `write`, `mprotect` and `munmap` vary, and they vary as much between runs of the same commit (base `futex` 946 / 839 / 835).
+
+### Decided
+
+- **The warm resolve opens the cache file outside the state lock and re-checks the entry's generation.** Under contention it is several times faster, far outside the spread. Single-threaded, it costs nothing measurable. It adds no syscall, and the code grows by one field and one comparison.
+- **The non-blocking `flock` costs nothing.** The syscalls are the same as before, and single-threaded latency is unchanged within the spread.
+
+### Raw output
+
+The combined script was invoked twice, first for one round and then for five, so its round numbers start again at 1. The test summary lines are as printed.
+
+Section 1, the six section-1-only rounds (`###` lines give the commit, the round, and the 1-minute load average at the start):
+
+```text
+### s1 27373d97 round 1 load 37.20
+  Eager        |     684.40 |     477.66 |    1542.24 |    4397.10 |       0.36
+  WarmCacheHit |      33.45 |      23.45 |      51.81 |      71.98 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.30s
+### s1 25c3c800 round 1 load 37.20
+  Eager        |     632.00 |     401.50 |    2268.35 |    4587.36 |       0.39
+  WarmCacheHit |      23.67 |      21.09 |      37.20 |      50.84 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.27s
+### s1 8392046f round 1 load 37.20
+  Eager        |     412.29 |     318.31 |     715.62 |    2585.72 |       0.59
+  WarmCacheHit |      34.50 |      25.66 |      47.11 |      72.77 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.30s
+### s1 8392046f round 2 load 37.20
+  Eager        |     482.99 |     282.99 |     384.27 |    1574.36 |       0.51
+  WarmCacheHit |      22.86 |      20.62 |      36.58 |      52.81 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.27s
+### s1 25c3c800 round 2 load 37.20
+  Eager        |     522.33 |     339.73 |     730.22 |    1937.08 |       0.47
+  WarmCacheHit |      26.81 |      20.82 |      39.44 |      80.76 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.26s
+### s1 27373d97 round 2 load 37.20
+  Eager        |     300.87 |     269.12 |     396.21 |     897.43 |       0.81
+  WarmCacheHit |      23.58 |      20.08 |      40.21 |      70.32 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.23s
+### s1 27373d97 round 3 load 37.20
+  Eager        |     399.77 |     313.36 |     883.80 |    1548.53 |       0.61
+  WarmCacheHit |      32.75 |      25.04 |      44.24 |     117.47 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.34s
+### s1 25c3c800 round 3 load 37.20
+  Eager        |     465.59 |     340.22 |    1278.39 |    1751.74 |       0.52
+  WarmCacheHit |      24.92 |      21.17 |      40.34 |     114.89 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.68s
+### s1 8392046f round 3 load 41.27
+  Eager        |     625.06 |     323.14 |     617.39 |   16524.53 |       0.39
+  WarmCacheHit |      22.55 |      20.20 |      33.55 |      57.94 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.26s
+### s1 8392046f round 4 load 41.27
+  Eager        |     444.78 |     306.58 |     840.15 |    2907.16 |       0.55
+  WarmCacheHit |      23.92 |      20.18 |      35.79 |      77.99 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.35s
+### s1 25c3c800 round 4 load 41.27
+  Eager        |     568.07 |     372.88 |    1838.20 |    2862.20 |       0.43
+  WarmCacheHit |      23.20 |      19.78 |      34.83 |      70.94 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.31s
+### s1 27373d97 round 4 load 41.27
+  Eager        |     912.31 |     354.48 |    3956.30 |    7222.76 |       0.27
+  WarmCacheHit |      29.31 |      21.23 |      46.81 |     147.68 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.37s
+### s1 27373d97 round 5 load 41.27
+  Eager        |     503.10 |     357.70 |     876.44 |    4462.34 |       0.49
+  WarmCacheHit |      23.47 |      20.41 |      40.64 |      64.63 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.25s
+### s1 25c3c800 round 5 load 41.27
+  Eager        |     296.83 |     256.44 |     435.42 |     736.24 |       0.82
+  WarmCacheHit |      23.16 |      19.82 |      37.55 |      72.40 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.24s
+### s1 8392046f round 5 load 41.27
+  Eager        |     494.72 |     300.10 |     588.17 |    5588.93 |       0.49
+  WarmCacheHit |      27.98 |      20.95 |      44.78 |     138.45 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.28s
+### s1 8392046f round 6 load 41.27
+  Eager        |     514.06 |     323.64 |    1623.55 |    3563.87 |       0.47
+  WarmCacheHit |      26.95 |      22.83 |      52.61 |     100.00 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.35s
+### s1 25c3c800 round 6 load 41.27
+  Eager        |     992.08 |     358.16 |    4011.30 |   16939.29 |       0.25
+  WarmCacheHit |      30.54 |      21.06 |      39.13 |      59.08 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.39s
+### s1 27373d97 round 6 load 41.27
+  Eager        |     599.08 |     424.82 |    1687.93 |    2766.24 |       0.41
+  WarmCacheHit |      44.99 |      23.69 |     132.50 |     160.74 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.33s
+```
+
+Section 5, six rounds from the combined script:
+
+```text
+  path   | blobs    | jobs |   resolves/s |   p50 (us) |   p99 (us)
+### s5 25c3c800 round 1 load 37.77
+  ring   | one      |    2 |        29723 |      58.52 |     172.81
+  ring   | one      |    8 |        52157 |     108.56 |     611.55
+  ring   | one      |   32 |        32322 |     603.26 |    6643.81
+  ring   | one each |    2 |        22816 |      56.79 |     290.63
+  ring   | one each |    8 |        33827 |     175.84 |    1076.19
+  ring   | one each |   32 |        42930 |     549.31 |    5705.53
+  direct | one      |    2 |       187864 |       3.99 |      10.48
+  direct | one      |    8 |       194013 |       4.00 |      28.25
+  direct | one      |   32 |       187391 |       4.06 |      18.86
+  direct | one each |    2 |       170457 |       3.94 |      26.46
+  direct | one each |    8 |       174360 |       4.15 |      14.34
+  direct | one each |   32 |       173596 |       4.17 |      14.19
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 14.70s
+### s5 8392046f round 1 load 49.07
+  ring   | one      |    2 |        40692 |      23.47 |     140.07
+  ring   | one      |    8 |        54551 |      73.68 |     655.41
+  ring   | one      |   32 |        80179 |     195.84 |    3590.55
+  ring   | one each |    2 |        47173 |      24.69 |      89.95
+  ring   | one each |    8 |        68875 |      56.28 |     322.32
+  ring   | one each |   32 |       119879 |     140.96 |    2451.39
+  direct | one      |    2 |       495572 |       3.44 |       9.32
+  direct | one      |    8 |       510689 |       7.86 |     132.35
+  direct | one      |   32 |       448638 |      18.28 |    1074.58
+  direct | one each |    2 |       492680 |       3.52 |       8.75
+  direct | one each |    8 |       597992 |       5.09 |      98.70
+  direct | one each |   32 |       675544 |       5.42 |     687.24
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 6.99s
+### s5 25c3c800 round 1 load 46.78
+  ring   | one      |    2 |        17903 |     107.97 |     174.19
+  ring   | one      |    8 |        43944 |     140.67 |     559.48
+  ring   | one      |   32 |        61213 |     314.23 |    2884.28
+  ring   | one each |    2 |        66031 |      22.79 |     130.53
+  ring   | one each |    8 |        64464 |      88.98 |     479.46
+  ring   | one each |   32 |        79171 |     289.29 |    2265.95
+  direct | one      |    2 |       193436 |       3.93 |      62.98
+  direct | one      |    8 |       170366 |       3.97 |     366.69
+  direct | one      |   32 |        99051 |       6.61 |    2687.64
+  direct | one each |    2 |        77949 |       7.25 |     111.26
+  direct | one each |    8 |        90288 |       9.22 |     560.66
+  direct | one each |   32 |        89347 |       8.22 |    2548.43
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 20.11s
+### s5 8392046f round 1 load 43.83
+  ring   | one      |    2 |        18512 |     105.23 |     156.33
+  ring   | one      |    8 |        64648 |     117.89 |     203.60
+  ring   | one      |   32 |       243798 |      98.26 |     502.09
+  ring   | one each |    2 |        17561 |     110.67 |     163.72
+  ring   | one each |    8 |        63581 |     120.58 |     201.83
+  ring   | one each |   32 |       259596 |      85.82 |     571.63
+  direct | one      |    2 |       522948 |       3.31 |       8.27
+  direct | one      |    8 |       512523 |       7.62 |     119.47
+  direct | one      |   32 |       313307 |      69.37 |     480.83
+  direct | one each |    2 |       535355 |       3.39 |       6.47
+  direct | one each |    8 |       599037 |       4.83 |     110.94
+  direct | one each |   32 |       397534 |      42.88 |     422.25
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 6.77s
+### s5 8392046f round 2 load 43.20
+  ring   | one      |    2 |        19003 |     103.18 |     158.38
+  ring   | one      |    8 |        62876 |     123.28 |     219.74
+  ring   | one      |   32 |       263766 |      96.54 |     398.56
+  ring   | one each |    2 |        18367 |     105.98 |     157.65
+  ring   | one each |    8 |        69603 |     112.66 |     161.04
+  ring   | one each |   32 |       298622 |      83.46 |     367.62
+  direct | one      |    2 |       540057 |       3.35 |       7.35
+  direct | one      |    8 |       604702 |       7.53 |     100.47
+  direct | one      |   32 |       431567 |      22.37 |    1028.10
+  direct | one each |    2 |       359161 |       4.61 |      14.82
+  direct | one each |    8 |       593584 |       5.44 |     124.05
+  direct | one each |   32 |       702758 |       7.46 |     573.36
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 4.75s
+### s5 25c3c800 round 2 load 40.70
+  ring   | one      |    2 |        37515 |      29.72 |     191.45
+  ring   | one      |    8 |        63628 |      87.88 |     541.68
+  ring   | one      |   32 |        62420 |     303.59 |    2979.66
+  ring   | one each |    2 |        29566 |      55.53 |     171.62
+  ring   | one each |    8 |        71648 |      86.64 |     427.35
+  ring   | one each |   32 |        70362 |     315.86 |    2701.12
+  direct | one      |    2 |       193393 |       4.04 |      68.72
+  direct | one      |    8 |       209204 |       4.04 |      10.57
+  direct | one      |   32 |       124347 |       4.09 |    2722.80
+  direct | one each |    2 |        78045 |       7.28 |     126.44
+  direct | one each |    8 |        92625 |       9.83 |     516.91
+  direct | one each |   32 |       126852 |       4.10 |    2803.38
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 16.51s
+### s5 25c3c800 round 3 load 40.00
+  ring   | one      |    2 |        40377 |      25.97 |     187.01
+  ring   | one      |    8 |        50112 |     128.46 |     594.68
+  ring   | one      |   32 |        49710 |     201.33 |    3486.25
+  ring   | one each |    2 |        21247 |     112.85 |     207.98
+  ring   | one each |    8 |        52091 |     121.73 |     599.47
+  ring   | one each |   32 |        49751 |     194.83 |    3461.18
+  direct | one      |    2 |       210880 |       4.18 |      11.57
+  direct | one      |    8 |       101827 |       7.51 |     508.24
+  direct | one      |   32 |       109507 |       4.25 |    2616.94
+  direct | one each |    2 |       126006 |       4.17 |     108.30
+  direct | one each |    8 |       209984 |       3.88 |      20.45
+  direct | one each |   32 |       132125 |       4.02 |    2287.20
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 17.45s
+### s5 8392046f round 3 load 38.35
+  ring   | one      |    2 |        16097 |     123.13 |     186.09
+  ring   | one      |    8 |        79158 |     117.35 |     208.65
+  ring   | one      |   32 |       165123 |     116.49 |    1217.59
+  ring   | one each |    2 |        25726 |      28.20 |     188.96
+  ring   | one each |    8 |        81053 |     109.40 |     224.81
+  ring   | one each |   32 |       328221 |      54.41 |     337.17
+  direct | one      |    2 |       517681 |       3.39 |       6.83
+  direct | one      |    8 |       467485 |       8.06 |     125.06
+  direct | one      |   32 |       420230 |      36.54 |     784.46
+  direct | one each |    2 |       477217 |       3.78 |       9.57
+  direct | one each |    8 |       490551 |       5.23 |     122.11
+  direct | one each |   32 |       376702 |      50.62 |     433.41
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 5.80s
+### s5 8392046f round 4 load 37.95
+  ring   | one      |    2 |        17046 |     115.15 |     176.09
+  ring   | one      |    8 |        61587 |     124.28 |     226.96
+  ring   | one      |   32 |       234858 |      96.39 |     574.88
+  ring   | one each |    2 |        17584 |     110.39 |     171.76
+  ring   | one each |    8 |        64079 |     122.10 |     207.57
+  ring   | one each |   32 |       308245 |      61.79 |     337.26
+  direct | one      |    2 |       394280 |       4.26 |      11.87
+  direct | one      |    8 |       508270 |       7.70 |     133.23
+  direct | one      |   32 |       444565 |      11.76 |    1533.54
+  direct | one each |    2 |       392950 |       4.49 |      10.95
+  direct | one each |    8 |       527216 |       5.43 |     130.67
+  direct | one each |   32 |       615266 |      10.90 |     441.11
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 5.10s
+### s5 25c3c800 round 4 load 42.12
+  ring   | one      |    2 |        16080 |     120.30 |     202.75
+  ring   | one      |    8 |        52325 |     115.18 |     568.52
+  ring   | one      |   32 |        75802 |     324.66 |    2232.66
+  ring   | one each |    2 |        67048 |      23.80 |     106.94
+  ring   | one each |    8 |        69333 |      78.08 |     490.22
+  ring   | one each |   32 |        51772 |     209.64 |    3281.73
+  direct | one      |    2 |       146920 |       4.07 |     116.90
+  direct | one      |    8 |       124010 |       4.12 |     701.65
+  direct | one      |   32 |       165743 |       3.98 |    2213.38
+  direct | one each |    2 |        92682 |       4.22 |     128.00
+  direct | one each |    8 |        89333 |       9.08 |     582.98
+  direct | one each |   32 |        91403 |       8.52 |    2412.44
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 17.98s
+### s5 25c3c800 round 5 load 39.55
+  ring   | one      |    2 |        18622 |     104.75 |     163.15
+  ring   | one      |    8 |        43170 |     144.21 |     588.85
+  ring   | one      |   32 |        48963 |     158.86 |    3366.62
+  ring   | one each |    2 |        19013 |     101.97 |     167.89
+  ring   | one each |    8 |        46504 |     133.41 |     528.70
+  ring   | one each |   32 |        52433 |     154.40 |    3101.88
+  direct | one      |    2 |        77301 |       7.15 |     109.43
+  direct | one      |    8 |       105170 |       4.75 |     579.56
+  direct | one      |   32 |       167392 |       4.10 |    2002.43
+  direct | one each |    2 |       161238 |       4.07 |      98.50
+  direct | one each |    8 |       113886 |       4.09 |     681.28
+  direct | one each |   32 |       100115 |       7.15 |    2698.89
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 17.86s
+### s5 8392046f round 5 load 37.09
+  ring   | one      |    2 |        17659 |     110.23 |     169.53
+  ring   | one      |    8 |        64511 |     119.56 |     202.41
+  ring   | one      |   32 |       247222 |      89.10 |     496.63
+  ring   | one each |    2 |        18116 |     107.76 |     162.78
+  ring   | one each |    8 |        95286 |      38.26 |     219.75
+  ring   | one each |   32 |       296879 |      56.91 |     485.82
+  direct | one      |    2 |       546514 |       3.24 |       8.21
+  direct | one      |    8 |       512994 |       7.83 |     114.50
+  direct | one      |   32 |       365054 |      45.85 |     515.26
+  direct | one each |    2 |       538742 |       3.25 |       6.66
+  direct | one each |    8 |       563857 |       4.84 |     114.23
+  direct | one each |   32 |       363289 |      56.76 |     423.00
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 5.86s
+```
+
+Section 1, from the same combined script (not used for the comparison, see above):
+
+```text
+### s1 27373d97 round 1 load 37.77
+  Eager        |    1109.59 |     610.38 |    4682.13 |    6482.99 |       0.22
+  WarmCacheHit |      33.48 |      24.30 |      56.88 |     179.94 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.39s
+### s1 25c3c800 round 1 load 37.77
+  Eager        |     440.16 |     388.05 |     793.41 |    1072.20 |       0.55
+  WarmCacheHit |      30.37 |      25.37 |      48.00 |     122.81 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.27s
+### s1 8392046f round 1 load 37.77
+  Eager        |    1172.74 |     653.12 |    4235.42 |    8350.79 |       0.21
+  WarmCacheHit |      35.38 |      25.94 |      49.88 |      90.49 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.50s
+### s1 27373d97 round 1 load 46.78
+  Eager        |     741.57 |     530.92 |     917.31 |    1293.45 |       0.33
+  WarmCacheHit |     105.66 |     120.02 |     160.01 |     194.42 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.43s
+### s1 25c3c800 round 1 load 46.78
+  Eager        |     468.31 |     426.89 |     670.66 |     922.04 |       0.52
+  WarmCacheHit |     117.30 |     114.89 |     146.67 |     170.64 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.34s
+### s1 8392046f round 1 load 46.78
+  Eager        |     418.71 |     381.46 |     623.63 |     706.82 |       0.58
+  WarmCacheHit |     103.65 |     102.90 |     128.03 |     153.18 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.32s
+### s1 27373d97 round 2 load 43.20
+  Eager        |     406.36 |     394.34 |     533.52 |     741.04 |       0.60
+  WarmCacheHit |     108.48 |     107.21 |     135.06 |     161.65 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.31s
+### s1 8392046f round 2 load 43.20
+  Eager        |     416.76 |     399.78 |     538.07 |     612.43 |       0.59
+  WarmCacheHit |     106.33 |     105.95 |     131.59 |     155.88 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.31s
+### s1 25c3c800 round 2 load 43.20
+  Eager        |     369.72 |     360.51 |     444.55 |     487.24 |       0.66
+  WarmCacheHit |      98.00 |      94.24 |     126.69 |     158.73 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.29s
+### s1 27373d97 round 3 load 40.00
+  Eager        |     956.52 |     408.50 |     854.90 |   15394.21 |       0.26
+  WarmCacheHit |     105.42 |     103.99 |     130.79 |     168.16 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.38s
+### s1 25c3c800 round 3 load 40.00
+  Eager        |     430.19 |     368.21 |     525.29 |    1020.06 |       0.57
+  WarmCacheHit |     105.35 |     104.47 |     131.01 |     158.78 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.43s
+### s1 8392046f round 3 load 40.00
+  Eager        |     486.59 |     445.98 |     656.46 |    1173.81 |       0.50
+  WarmCacheHit |     118.17 |     117.35 |     148.81 |     188.82 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.62s
+### s1 27373d97 round 4 load 37.95
+  Eager        |     392.53 |     372.93 |     544.61 |     590.86 |       0.62
+  WarmCacheHit |     108.08 |     106.34 |     132.15 |     169.44 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.31s
+### s1 8392046f round 4 load 37.95
+  Eager        |     378.99 |     365.76 |     452.85 |     674.44 |       0.64
+  WarmCacheHit |     110.30 |     108.25 |     133.25 |     176.22 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.30s
+### s1 25c3c800 round 4 load 37.95
+  Eager        |     390.86 |     374.32 |     484.17 |     782.97 |       0.62
+  WarmCacheHit |     112.73 |     111.06 |     140.01 |     163.91 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.32s
+### s1 27373d97 round 5 load 42.12
+  Eager        |     360.02 |     347.84 |     459.22 |     591.15 |       0.68
+  WarmCacheHit |      99.12 |      97.13 |     121.67 |     154.18 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.28s
+### s1 25c3c800 round 5 load 39.55
+  Eager        |     361.11 |     351.03 |     436.48 |     598.79 |       0.68
+  WarmCacheHit |      98.25 |      96.53 |     120.36 |     157.83 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.28s
+### s1 8392046f round 5 load 39.55
+  Eager        |     359.51 |     347.95 |     435.32 |     623.96 |       0.68
+  WarmCacheHit |      99.79 |      96.16 |     125.22 |     165.52 |        n/a
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.28s
+```
+
+---
+
+## Live Ubuntu 24.04 Image Cold Start via Worker Pager (`image_pager_bench`)
+
+End-to-end start-to-exit of a workload reading Ubuntu 24.04's `bash`, loader, `libc.so.6`, `libtinfo.so.6`, `/etc/ld.so.cache`, and listing `/etc` from the pinned Ubuntu 24.04 root (`2,562` files, `171` blobs, `75.5 MiB` in store; `99.1 MiB` whole-image charge at 256 KiB units), comparing:
+- `a-local`: `rvisor-warden --image --blob-dir` (local blob dir, warm host page cache).
+- `b-pager-warm`: `rvisor-warden --image --pager-socket` (warm pager cache, 0 S3 requests).
+- `c-pager-cold` / `c-pager-cold@1024KiB`: fresh empty pager cache over `MockS3Server` with `20 ms` injected per-request latency (256 KiB vs 1 MiB fetch unit).
+- `d-pager-cold+profile` / `d-pager-cold+profile@1024KiB`: same as `c`, with the working set recorded from a prior boot (`24` ranges, `5.42 MiB`) queued via admin `PREFETCH` just before starting the warden.
+- `e-runsc`: `runsc release-20261123.2 --platform=systrap --rootless --network=none do --root <tree>` on the exact same locally present tree.
+
+- **Command:** `cargo test --release -p rvisor-warden --test image_pager_bench -- --ignored --nocapture --test-threads=1` (3 back-to-back runs, each 1 warm-up + 5 interleaved rotated rounds)
+- **Commit:** `storage-image-via-pager` (over `4b79753d` merged with `main` `681a1881`)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), 78 GiB RAM, Ubuntu 24.04 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`), shared host (1-min load average 5.82–13.73)
+- **Exit status:** `0` for all 3 runs
+
+### Raw Output (3 Runs)
+
+```text
+Run 1 (load 6.24-6.69):
+| column | median ms | min-max ms | S3 requests | MiB from S3 | job charge MiB |
+|---|---|---|---|---|---|
+| a-local | 24.8 | 24.3-30.2 | 0,0,0,0,0 | 0.00 | 0.0 |
+| b-pager-warm | 28.5 | 26.4-32.1 | 0,0,0,0,0 | 0.00 | 13.8 |
+| c-pager-cold | 819.8 | 816.3-826.2 | 38,38,38,38,38 | 5.42 | 13.8 |
+| d-pager-cold+profile | 301.8 | 299.5-305.0 | 39,39,39,39,39 | 5.42 | 13.8 |
+| c-pager-cold@1024KiB | 530.5 | 526.0-532.1 | 24,24,24,24,24 | 6.17 | 17.1 |
+| d-pager-cold+profile@1024KiB | 303.2 | 302.2-305.5 | 25,25,25,25,25 | 6.17 | 17.1 |
+| e-runsc | 62.4 | 55.8-66.0 | 0,0,0,0,0 | 0.00 | 0.0 |
+
+Run 2 (load 5.82-11.01, brief host contention spike during rounds 4-5):
+| column | median ms | min-max ms | S3 requests | MiB from S3 | job charge MiB |
+|---|---|---|---|---|---|
+| a-local | 50.6 | 27.6-182.3 | 0,0,0,0,0 | 0.00 | 0.0 |
+| b-pager-warm | 40.6 | 28.7-108.0 | 0,0,0,0,0 | 0.00 | 13.8 |
+| c-pager-cold | 910.3 | 821.6-1024.9 | 38,38,38,38,38 | 5.42 | 13.8 |
+| d-pager-cold+profile | 320.0 | 303.1-328.8 | 39,39,39,39,39 | 5.42 | 13.8 |
+| c-pager-cold@1024KiB | 568.8 | 530.5-680.0 | 24,24,24,24,24 | 6.17 | 17.1 |
+| d-pager-cold+profile@1024KiB | 323.8 | 303.7-410.6 | 25,25,25,25,25 | 6.17 | 17.1 |
+| e-runsc | 101.5 | 69.2-153.6 | 0,0,0,0,0 | 0.00 | 0.0 |
+
+Run 3 (load 12.39-13.73):
+| column | median ms | min-max ms | S3 requests | MiB from S3 | job charge MiB |
+|---|---|---|---|---|---|
+| a-local | 25.4 | 25.3-26.4 | 0,0,0,0,0 | 0.00 | 0.0 |
+| b-pager-warm | 27.5 | 27.4-32.0 | 0,0,0,0,0 | 0.00 | 13.8 |
+| c-pager-cold | 824.9 | 823.8-871.2 | 38,38,38,38,38 | 5.42 | 13.8 |
+| d-pager-cold+profile | 303.0 | 300.9-308.1 | 39,39,39,39,39 | 5.42 | 13.8 |
+| c-pager-cold@1024KiB | 532.7 | 529.0-534.9 | 24,24,24,24,24 | 6.17 | 17.1 |
+| d-pager-cold+profile@1024KiB | 305.0 | 303.7-306.8 | 25,25,25,25,25 | 6.17 | 17.1 |
+| e-runsc | 63.5 | 60.0-68.9 | 0,0,0,0,0 | 0.00 | 0.0 |
+```
+
+### Decision
+
+- **Keep `DEFAULT_FETCH_UNIT = 256 KiB`:** With working-set profile prefetch (`d-pager-cold+profile`), 256 KiB (`301.8–320.0 ms`) and 1 MiB (`303.2–323.8 ms`) finish in the same time, while 256 KiB transfers 12% fewer bytes (`5.42` vs `6.17 MiB`, just 7.2% of the 75.5 MiB Ubuntu root) and charges 19% less job quota (`13.8` vs `17.1 MiB`).
+- **Working-set profile prefetch cuts cold S3 boot by 2.72x–2.84x** (`819.8–910.3 ms` -> `301.8–320.0 ms` at 20 ms RTT) with identical transferred bytes (`5.42 MiB`).
+- **Warm pager boot (`27.5–40.6 ms`) adds ~2–4 ms over local blob dir (`24.8–50.6 ms`)** and stays **2.19x–2.50x faster than `runsc` (`62.4–101.5 ms`)** on the same locally present Ubuntu tree.
+- Not measured: real WAN AWS S3 (see `#533`), `arm64` Linux, or dynamic `/bin/bash` init directly (waits on kernel `#430`).
+

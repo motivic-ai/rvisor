@@ -10,7 +10,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
+use rvisor_image::{ImageConfig, IngestOptions, ingest_rootfs_tar};
 use rvisor_sdk::{
     Client, ClientConfig, CreateSandboxRequest, Digest, ExecRequest, ForkRequest, JobTier,
     JsonObject, JsonValue, PreemptionOutcome, SnapshotMode, SnapshotRequest, TerminateOutcome,
@@ -29,6 +30,9 @@ use rvisor_sdk::{
 use crate::sim::{SimConfig, SimServer};
 
 pub const DEV_DOCKER_IMAGE: &str = "rvisor-dev:arm64";
+
+/// Maximum number of local workers allowed via `--workers <N>`.
+pub const MAX_LOCAL_WORKERS: usize = 16;
 
 /// Requested local stack mode.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -106,6 +110,8 @@ impl EffectiveBackend {
 pub struct LocalUpOptions {
     pub mode: LocalMode,
     pub worker: WorkerKind,
+    /// Number of worker processes to start in real direct mode (default: 1, max: [`MAX_LOCAL_WORKERS`]).
+    pub workers: usize,
     pub bind_host: IpAddr,
     pub port: u16,
     pub state_dir: Option<PathBuf>,
@@ -113,8 +119,18 @@ pub struct LocalUpOptions {
     pub addr_file: Option<PathBuf>,
     pub bin_dir: Option<PathBuf>,
     pub fixtures_dir: Option<PathBuf>,
+    /// Seed the pinned Ubuntu 24.04 root filesystem into the worker blob dir for `rvisor shell`.
+    pub shell: bool,
+    /// Optional explicit path to the Ubuntu rootfs tarball (implies `shell`).
+    pub ubuntu_tarball: Option<PathBuf>,
     pub strict_g1: bool,
     pub api_key: Option<String>,
+    /// Where `api_key` was read from; the env file names it instead of holding the key.
+    pub api_key_file: Option<PathBuf>,
+    /// Serve a non-loopback `bind_host` without a key.
+    pub insecure_no_auth: bool,
+    /// Mode 0600 file with what a client on another machine needs: URL, key, spec digest.
+    pub client_env: Option<PathBuf>,
     pub startup_timeout: Duration,
     pub null_worker_capacity: u32,
     pub exit_on_stdin_eof: bool,
@@ -125,6 +141,7 @@ impl Default for LocalUpOptions {
         Self {
             mode: LocalMode::Auto,
             worker: WorkerKind::Warden,
+            workers: 1,
             bind_host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
             state_dir: None,
@@ -132,8 +149,13 @@ impl Default for LocalUpOptions {
             addr_file: None,
             bin_dir: None,
             fixtures_dir: None,
+            shell: false,
+            ubuntu_tarball: None,
             strict_g1: false,
             api_key: None,
+            api_key_file: None,
+            insecure_no_auth: false,
+            client_env: None,
             startup_timeout: Duration::from_secs(10),
             null_worker_capacity: 64,
             exit_on_stdin_eof: false,
@@ -345,6 +367,8 @@ pub fn build_macos_docker_spec(
         "0.0.0.0".to_owned(),
         "--port".to_owned(),
         actual_port.to_string(),
+        // Published only on the host's loopback (`-p 127.0.0.1:...` above).
+        "--insecure-no-auth".to_owned(),
     ];
 
     Ok(DockerCommandSpec {
@@ -386,6 +410,10 @@ pub struct LocalStack {
     data_addr: Option<SocketAddr>,
     data_url: Option<String>,
     guest: Option<LocalGuest>,
+    shell_guest: Option<LocalShellGuest>,
+    api_key_file: Option<PathBuf>,
+    /// The API's URL when it serves beyond loopback without a key.
+    exposed_without_auth: Option<String>,
     backend: EffectiveBackend,
     strict_g1: bool,
     state_dir: PathBuf,
@@ -410,6 +438,25 @@ impl LocalStack {
     ) -> Result<Self, String> {
         if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
             return Err("interrupted by shutdown signal before startup".to_owned());
+        }
+        if opts.workers == 0 || opts.workers > MAX_LOCAL_WORKERS {
+            return Err(format!(
+                "invalid --workers `{}`: must be between 1 and {MAX_LOCAL_WORKERS}",
+                opts.workers
+            ));
+        }
+        if !opts.bind_host.is_loopback() && opts.api_key.is_none() && !opts.insecure_no_auth {
+            return Err(format!(
+                "refusing to serve the API on {} beyond loopback without a key; pass --api-key-file <path> (or --insecure-no-auth)",
+                opts.bind_host
+            ));
+        }
+        let want_shell = opts.shell || opts.ubuntu_tarball.is_some();
+        if want_shell && opts.mode != LocalMode::Sim && opts.worker == WorkerKind::Null {
+            return Err(
+                "`--shell` requires `--worker real` (or `--mode sim`); the null worker cannot boot Ubuntu"
+                    .to_owned(),
+            );
         }
         let (state_dir, owned_temp_dir) = match &opts.state_dir {
             Some(dir) => {
@@ -437,6 +484,9 @@ impl LocalStack {
                     data_addr: None,
                     data_url: None,
                     guest: real_parts.guest,
+                    shell_guest: real_parts.shell_guest,
+                    api_key_file: None,
+                    exposed_without_auth: None,
                     backend: real_parts.backend,
                     strict_g1: opts.strict_g1,
                     state_dir,
@@ -467,6 +517,13 @@ impl LocalStack {
             stack.children.push(data_child);
         }
 
+        stack.api_key_file = opts
+            .api_key_file
+            .as_deref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        stack.exposed_without_auth = (!opts.bind_host.is_loopback() && opts.api_key.is_none())
+            .then(|| client_api_url(opts.bind_host, stack.api_addr));
+
         // Atomically write requested --addr-file and --env-file.
         if let Some(ref addr_file) = opts.addr_file {
             write_file_atomic(addr_file, &format!("{}\n", stack.api_addr))?;
@@ -476,7 +533,9 @@ impl LocalStack {
             if let Some(ref rpc_url) = stack.rpc_url {
                 content.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
             }
-            if let Some(ref key) = opts.api_key {
+            if let Some(ref path) = stack.api_key_file {
+                content.push_str(&format!("RVISOR_API_KEY_FILE={}\n", path.display()));
+            } else if let Some(ref key) = opts.api_key {
                 content.push_str(&format!("RVISOR_API_KEY={key}\n"));
             }
             if let Some(ref data_url) = stack.data_url {
@@ -485,7 +544,33 @@ impl LocalStack {
             if let Some(ref guest) = stack.guest {
                 content.push_str(&guest.env_lines());
             }
+            if let Some(ref shell) = stack.shell_guest {
+                content.push_str(&shell.env_lines());
+            }
             write_file_atomic(env_file, &content)?;
+        }
+        if let Some(ref client_env) = opts.client_env {
+            let mut content = format!(
+                "RVISOR_API_URL={}\n",
+                client_api_url(opts.bind_host, stack.api_addr)
+            );
+            if let Some(ref key) = opts.api_key {
+                content.push_str(&format!("RVISOR_API_KEY={key}\n"));
+            }
+            if let Some(ref guest) = stack.guest {
+                content.push_str(&format!(
+                    "RVISOR_SPEC_DIGEST={}\n",
+                    hex_encode(&guest.spec_digest)
+                ));
+            }
+            if let Some(ref shell) = stack.shell_guest {
+                content.push_str(&shell.env_lines());
+            }
+            write_file_atomic(client_env, &content)?;
+            eprintln!(
+                "[rvisor local] wrote the client's URL, key and spec digest to {}",
+                client_env.display()
+            );
         }
 
         // Reverse child order so drop terminates worker -> api -> scheduler cleanly.
@@ -523,6 +608,11 @@ impl LocalStack {
         self.guest.as_ref()
     }
 
+    /// Ubuntu interactive shell guest seeded into the worker blob dir (`--shell` with `--worker real`).
+    pub fn shell_guest(&self) -> Option<&LocalShellGuest> {
+        self.shell_guest.as_ref()
+    }
+
     pub fn strict_g1(&self) -> bool {
         self.strict_g1
     }
@@ -558,17 +648,32 @@ impl LocalStack {
         if let Some(ref data_url) = self.data_url {
             eprintln!("[rvisor local] data service (RVDT v1) at {data_url}");
         }
-        println!("RVISOR_API_URL={}", self.api_url);
+        if let Some(ref url) = self.exposed_without_auth {
+            eprintln!(
+                "[rvisor local] WARNING: API at {url} beyond loopback WITHOUT a key (--insecure-no-auth)"
+            );
+        }
+        let mut lines = format!("RVISOR_API_URL={}\n", self.api_url);
         if let Some(ref rpc_url) = self.rpc_url {
-            println!("RVISOR_RPC_URL={rpc_url}");
+            lines.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
+        }
+        if let Some(ref path) = self.api_key_file {
+            lines.push_str(&format!("RVISOR_API_KEY_FILE={}\n", path.display()));
         }
         if let Some(ref data_url) = self.data_url {
-            println!("RVISOR_DATA_URL={data_url}");
+            lines.push_str(&format!("RVISOR_DATA_URL={data_url}\n"));
         }
         if let Some(ref guest) = self.guest {
-            print!("{}", guest.env_lines());
+            lines.push_str(&guest.env_lines());
         }
-        let _ = io::Write::flush(&mut io::stdout());
+        if let Some(ref shell) = self.shell_guest {
+            lines.push_str(&shell.env_lines());
+        }
+        // A reader that stops after the line it wanted must not take the stack down (EPIPE).
+        let mut stdout = io::stdout().lock();
+        let _ = stdout
+            .write_all(lines.as_bytes())
+            .and_then(|()| stdout.flush());
     }
 
     /// Block until a termination signal (`SIGTERM`/`SIGINT`), an unexpected child exit,
@@ -651,6 +756,7 @@ impl LocalStack {
             strict_g1: opts.strict_g1,
             api_key: opts.api_key.clone(),
             state_dir: Some(state_dir.clone()),
+            ..SimConfig::default()
         })
         .map_err(|e| {
             format!(
@@ -668,6 +774,9 @@ impl LocalStack {
             data_addr: None,
             data_url: None,
             guest: None,
+            shell_guest: None,
+            api_key_file: None,
+            exposed_without_auth: None,
             backend: EffectiveBackend::Sim,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -692,6 +801,9 @@ impl LocalStack {
             data_addr: None,
             data_url: None,
             guest: parts.guest,
+            shell_guest: parts.shell_guest,
+            api_key_file: None,
+            exposed_without_auth: None,
             backend: parts.backend,
             strict_g1: opts.strict_g1,
             state_dir,
@@ -723,6 +835,7 @@ struct RealParts {
     children: Vec<ChildGuard>,
     docker_cid: Option<DockerCidGuard>,
     guest: Option<LocalGuest>,
+    shell_guest: Option<LocalShellGuest>,
 }
 
 /// Guest fixture seeded as a cold-boot spec into the local worker's blob dir.
@@ -741,6 +854,73 @@ impl LocalGuest {
             hex_encode(&self.image_digest)
         )
     }
+}
+
+/// Ubuntu root filesystem imported into the local worker's blob dir for `rvisor shell`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalShellGuest {
+    pub spec_digest: Digest,
+    /// Tagged 33-byte (`66`-hex-digit) RVIM image blob id (`rvisor-image` / API `--image-alias`).
+    pub image_id: [u8; 33],
+}
+
+impl LocalShellGuest {
+    fn env_lines(&self) -> String {
+        format!(
+            "RVISOR_SHELL_SPEC_DIGEST={}\nRVISOR_UBUNTU_IMAGE_ID={}\n",
+            hex_encode(&self.spec_digest),
+            hex_encode(&self.image_id)
+        )
+    }
+}
+
+/// The API's URL as a client elsewhere sees it: an unspecified bind stays unspecified, so a
+/// client must name the address it reaches instead of dialing its own loopback.
+fn client_api_url(bind_host: IpAddr, api_addr: SocketAddr) -> String {
+    if bind_host.is_unspecified() {
+        format!("http://{}", SocketAddr::new(bind_host, api_addr.port()))
+    } else {
+        format!("http://{api_addr}")
+    }
+}
+
+/// Write `path` (mode 0600) with a fresh random key unless it already exists.
+pub fn create_api_key_file_if_missing(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if path.exists() {
+        if fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            eprintln!(
+                "[rvisor local] WARNING: API key file {} is readable by other users; `chmod 600` it",
+                path.display()
+            );
+        }
+        return Ok(());
+    }
+    let fail = |e: io::Error| format!("cannot create API key file `{}`: {e}", path.display());
+    let mut raw = [0u8; 24];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .map_err(fail)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "rvk_{}", hex_encode(&raw)))
+        .map_err(fail)?;
+    eprintln!("[rvisor local] wrote a new API key to {}", path.display());
+    Ok(())
+}
+
+/// Generate a fresh 32-byte random peer key (64 hex chars, mode 0600) for API <-> worker
+/// console authentication (`--peer-key-file`).
+fn write_ephemeral_peer_key_file(path: &Path) -> Result<(), String> {
+    let mut raw = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .map_err(|e| format!("failed to generate ephemeral peer key: {e}"))?;
+    write_file_atomic(path, &format!("{}\n", hex_encode(&raw)))
 }
 
 /// Fixture booted by `--worker real` creates (built by `cargo xtask fixtures`).
@@ -832,6 +1012,94 @@ fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalGuest
     })
 }
 
+const UBUNTU_TARBALL_NAME: &str = "ubuntu-base.tar.gz";
+
+#[cfg(target_arch = "aarch64")]
+const UBUNTU_FIXTURE_SUBDIR: &str = "aarch64-linux-gnu";
+#[cfg(not(target_arch = "aarch64"))]
+const UBUNTU_FIXTURE_SUBDIR: &str = "x86_64-linux-gnu";
+
+fn find_ubuntu_tarball(explicit: Option<&Path>, worker_bin: &Path) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "Ubuntu rootfs tarball `{}` does not exist or is not a file",
+            path.display()
+        ));
+    }
+    let candidates = env::var_os("RVISOR_UBUNTU_FIXTURE_DIR")
+        .map(|d| PathBuf::from(d).join(UBUNTU_TARBALL_NAME))
+        .into_iter()
+        .chain(worker_bin.parent().and_then(Path::parent).map(|t| {
+            t.join("fixtures")
+                .join(UBUNTU_FIXTURE_SUBDIR)
+                .join(UBUNTU_TARBALL_NAME)
+        }))
+        .chain(find_workspace_root().map(|r| {
+            r.join("target")
+                .join("fixtures")
+                .join(UBUNTU_FIXTURE_SUBDIR)
+                .join(UBUNTU_TARBALL_NAME)
+        }));
+    let mut tried = Vec::new();
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path);
+        }
+        tried.push(path.display().to_string());
+    }
+    Err(format!(
+        "missing Ubuntu fixture tarball `{UBUNTU_TARBALL_NAME}` (run `cargo xtask fixtures --ubuntu` or pass `--ubuntu-tarball <path>`; tried {})",
+        tried.join(", ")
+    ))
+}
+
+/// Import an Ubuntu rootfs tarball into `blob_dir` via `rvisor-image` and store a `/bin/bash`
+/// `ColdBootSpec` for `rvisor shell`.
+pub fn seed_ubuntu_shell_blob(
+    blob_dir: &Path,
+    tarball_path: &Path,
+) -> Result<LocalShellGuest, String> {
+    let store = LocalDirStore::open(blob_dir)
+        .map_err(|e| format!("failed to open blob dir `{}`: {e}", blob_dir.display()))?;
+    let file = fs::File::open(tarball_path)
+        .map_err(|e| format!("failed to open `{}`: {e}", tarball_path.display()))?;
+    let default_env = vec![
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+        "TERM=xterm-256color".to_owned(),
+        "HOME=/root".to_owned(),
+    ];
+    let config = ImageConfig {
+        entrypoint: Vec::new(),
+        cmd: vec!["/bin/bash".to_owned()],
+        env: default_env.clone(),
+        working_dir: "/root".to_owned(),
+        user: String::new(),
+    };
+    let ingested = ingest_rootfs_tar(&store, file, config, &IngestOptions::default())
+        .map_err(|e| format!("failed to import `{}`: {e}", tarball_path.display()))?;
+    let spec = ColdBootSpec {
+        image: ingested.image_id,
+        argv: vec!["/bin/bash".to_owned()],
+        env: default_env,
+    };
+    let (spec_id, _) = store
+        .put_cold_boot_spec(&spec)
+        .map_err(|e| format!("failed to store ubuntu shell cold-boot spec: {e}"))?;
+    let shell_guest = LocalShellGuest {
+        spec_digest: spec_id.digest,
+        image_id: ingested.image_id.to_bytes(),
+    };
+    eprintln!(
+        "[rvisor local] seeded ubuntu shell spec_digest={} image_id={}",
+        hex_encode(&shell_guest.spec_digest),
+        hex_encode(&shell_guest.image_id)
+    );
+    Ok(shell_guest)
+}
+
 impl RealParts {
     fn rpc_url(&self) -> Option<String> {
         self.rpc_addr.map(|a| format!("rvrp://{a}"))
@@ -845,37 +1113,58 @@ fn start_real_components(
 ) -> Result<RealParts, String> {
     // On macOS (unless an explicit --bin-dir was provided for testing), delegate real mode
     // into the `rvisor-dev:arm64` Linux container.
+    let want_shell = opts.shell || opts.ubuntu_tarball.is_some();
     if cfg!(target_os = "macos") && opts.bin_dir.is_none() {
+        if want_shell {
+            return Err(
+                "`--shell` / `--ubuntu-tarball` is not supported via macOS Docker delegation; run `rvisor local up --shell` on Linux (or `--mode sim`)"
+                    .to_owned(),
+            );
+        }
+        if !opts.bind_host.is_loopback() || opts.api_key.is_some() {
+            return Err(
+                "the macOS Docker stack serves the host's loopback without a key; --listen beyond loopback and API keys need a Linux stack machine"
+                    .to_owned(),
+            );
+        }
         let workspace_root = find_workspace_root().ok_or_else(|| {
             "could not locate rvisor workspace root for macOS Docker delegation".to_owned()
         })?;
         let cid_file = state_dir.join("docker.cid");
-        let spec = build_macos_docker_spec(&workspace_root, opts.port, &cid_file, opts.worker)?;
+        let mut spec = build_macos_docker_spec(&workspace_root, opts.port, &cid_file, opts.worker)?;
+        if opts.workers > 1 {
+            spec.args.push("--workers".to_owned());
+            spec.args.push(opts.workers.to_string());
+        }
         let mut cmd = Command::new(&spec.program);
         cmd.current_dir(&workspace_root).args(&spec.args);
-        let mut child = ChildGuard::spawn(&mut cmd, "docker rvisor-dev:arm64")?;
+        let mut children = vec![ChildGuard::spawn(&mut cmd, "docker rvisor-dev:arm64")?];
         let docker_cid = DockerCidGuard { cid_file };
 
         wait_for_health(
             spec.api_addr,
-            &mut [(&mut child)],
+            &mut children,
             opts.startup_timeout,
             opts.api_key.as_deref(),
             shutdown,
-            false,
+            0,
         )?;
         return Ok(RealParts {
             api_addr: spec.api_addr,
             rpc_addr: None,
             backend: EffectiveBackend::RealMacosDocker,
-            children: vec![child],
+            children,
             docker_cid: Some(docker_cid),
             guest: None,
+            shell_guest: None,
         });
     }
 
-    // 1. Prefer `rvisor-local-stack` binary when present (and using default warden worker).
+    // 1. Prefer `rvisor-local-stack` binary when present (and using a single default warden worker).
     if opts.worker == WorkerKind::Warden
+        && opts.workers == 1
+        && opts.api_key.is_none()
+        && !want_shell
         && let Some(local_stack_bin) = find_binary("rvisor-local-stack", opts.bin_dir.as_deref())
     {
         let internal_addr_file = state_dir.join("local-stack.addr");
@@ -895,21 +1184,23 @@ fn start_real_components(
             shutdown,
         )?;
         let api_addr = client_addr_for_bind(bound_addr);
+        let mut children = vec![child];
         wait_for_health(
             api_addr,
-            &mut [&mut child],
+            &mut children,
             opts.startup_timeout,
             opts.api_key.as_deref(),
             shutdown,
-            false,
+            0,
         )?;
         return Ok(RealParts {
             api_addr,
             rpc_addr: None,
             backend: EffectiveBackend::RealLocalStack,
-            children: vec![child],
+            children,
             docker_cid: None,
             guest: None,
+            shell_guest: None,
         });
     }
 
@@ -944,17 +1235,31 @@ fn start_real_components(
     let sched_state = state_dir.join("sched-state");
     let api_state = state_dir.join("api-state");
     let blob_dir = state_dir.join("blobs");
-    let journal_dir = state_dir.join("worker-journal");
-    for d in [&sched_state, &api_state, &blob_dir, &journal_dir] {
+    for d in [&sched_state, &api_state, &blob_dir] {
         fs::create_dir_all(d).map_err(|e| format!("failed to create `{}`: {e}", d.display()))?;
     }
 
-    let guest = match &worker_bins {
+    let (guest, shell_guest) = match &worker_bins {
         WorkerBins::Warden { worker_bin, .. } => {
             let dir = find_fixtures_dir(opts.fixtures_dir.as_deref(), worker_bin)?;
-            Some(seed_fixture_blobs(&blob_dir, &dir)?)
+            let guest = seed_fixture_blobs(&blob_dir, &dir)?;
+            let shell_guest = if want_shell {
+                let tarball = find_ubuntu_tarball(opts.ubuntu_tarball.as_deref(), worker_bin)?;
+                Some(seed_ubuntu_shell_blob(&blob_dir, &tarball)?)
+            } else {
+                None
+            };
+            (Some(guest), shell_guest)
         }
-        WorkerBins::Null { .. } => None,
+        WorkerBins::Null { .. } => (None, None),
+    };
+
+    let peer_key_file = if matches!(worker_bins, WorkerBins::Warden { .. }) {
+        let path = state_dir.join("peer.key");
+        write_ephemeral_peer_key_file(&path)?;
+        Some(path)
+    } else {
+        None
     };
 
     let sched_addr_file = state_dir.join("sched.addr");
@@ -968,6 +1273,12 @@ fn start_real_components(
         .arg(&sched_state)
         .arg("--addr-file")
         .arg(&sched_addr_file);
+    if opts.worker == WorkerKind::Null {
+        // `rvisor-bench null-worker` does not renew its lease yet; keep a long lease so
+        // null-worker sessions are not fenced after the default 25 s window.
+        // `rvisor-worker` renews leases automatically (#432) and uses the scheduler default.
+        sched_cmd.args(["--lease-duration-ms", "2592000000"]);
+    }
     let mut sched_child = ChildGuard::spawn(&mut sched_cmd, "rvisor-infra-scheduler")?;
     let sched_addr = wait_for_addr_or_stdout(
         &sched_addr_file,
@@ -989,8 +1300,16 @@ fn start_real_components(
         .arg(&api_addr_file)
         .arg("--rpc-listen")
         .arg(SocketAddr::new(opts.bind_host, 0).to_string());
-    if let Some(ref key) = opts.api_key {
-        api_cmd.arg("--api-key").arg(key);
+    api_cmd.env_remove("RVISOR_API_KEY");
+    if let Some(ref peer_key) = peer_key_file {
+        api_cmd.arg("--peer-key-file").arg(peer_key);
+    }
+    if let Some(ref path) = opts.api_key_file {
+        api_cmd
+            .arg("--api-key-file")
+            .arg(fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
+    } else if let Some(ref key) = opts.api_key {
+        api_cmd.env("RVISOR_API_KEY", key);
     } else if !opts.bind_host.is_loopback() {
         api_cmd.arg("--allow-unauthenticated");
     }
@@ -1006,55 +1325,96 @@ fn start_real_components(
     let rpc_addr = wait_for_rpc_listen(&mut api_child, opts.startup_timeout, shutdown)?
         .map(client_addr_for_bind);
 
-    let mut worker_child = match worker_bins {
-        WorkerBins::Warden {
-            worker_bin,
-            warden_bin,
-        } => {
-            let mut cmd = Command::new(&worker_bin);
-            cmd.arg("--control-plane")
-                .arg(sched_addr.to_string())
-                .arg("--listen")
-                .arg("127.0.0.1:0")
-                .arg("--blob-dir")
-                .arg(&blob_dir)
-                .arg("--journal-dir")
-                .arg(&journal_dir)
-                .arg("--warden-bin")
-                .arg(&warden_bin);
-            ChildGuard::spawn(&mut cmd, "rvisor-worker")?
-        }
-        WorkerBins::Null { bench_bin } => {
-            let mut cmd = Command::new(&bench_bin);
-            cmd.arg("null-worker")
-                .arg("--control-plane")
-                .arg(sched_addr.to_string())
-                .arg("--listen")
-                .arg("127.0.0.1:0")
-                .arg("--capacity")
-                .arg(opts.null_worker_capacity.to_string())
-                .arg("--identity")
-                .arg("local-null-worker");
-            ChildGuard::spawn(&mut cmd, "rvisor-bench null-worker")?
-        }
-    };
+    let mut children = Vec::with_capacity(2 + opts.workers);
+    children.push(sched_child);
+    children.push(api_child);
 
+    for idx in 0..opts.workers {
+        let worker_child = match &worker_bins {
+            WorkerBins::Warden {
+                worker_bin,
+                warden_bin,
+            } => {
+                let journal_dir = if opts.workers == 1 {
+                    state_dir.join("worker-journal")
+                } else {
+                    state_dir.join(format!("worker-journal-{idx}"))
+                };
+                fs::create_dir_all(&journal_dir)
+                    .map_err(|e| format!("failed to create `{}`: {e}", journal_dir.display()))?;
+                let mut cmd = Command::new(worker_bin);
+                cmd.arg("--control-plane")
+                    .arg(sched_addr.to_string())
+                    .arg("--listen")
+                    .arg("127.0.0.1:0")
+                    .arg("--blob-dir")
+                    .arg(&blob_dir)
+                    .arg("--journal-dir")
+                    .arg(&journal_dir)
+                    .arg("--warden-bin")
+                    .arg(warden_bin);
+                if opts.workers > 1 {
+                    cmd.arg("--identity").arg(format!("local-worker-{idx}"));
+                }
+                if let Some(ref peer_key) = peer_key_file {
+                    cmd.arg("--peer-key-file").arg(peer_key);
+                }
+                let label = if opts.workers == 1 {
+                    "rvisor-worker".to_owned()
+                } else {
+                    format!("rvisor-worker-{idx}")
+                };
+                ChildGuard::spawn(&mut cmd, label)?
+            }
+            WorkerBins::Null { bench_bin } => {
+                let identity = if opts.workers == 1 {
+                    "local-null-worker".to_owned()
+                } else {
+                    format!("local-null-worker-{idx}")
+                };
+                let label = if opts.workers == 1 {
+                    "rvisor-bench null-worker".to_owned()
+                } else {
+                    format!("rvisor-bench null-worker-{idx}")
+                };
+                let mut cmd = Command::new(bench_bin);
+                cmd.arg("null-worker")
+                    .arg("--control-plane")
+                    .arg(sched_addr.to_string())
+                    .arg("--listen")
+                    .arg("127.0.0.1:0")
+                    .arg("--capacity")
+                    .arg(opts.null_worker_capacity.to_string())
+                    .arg("--identity")
+                    .arg(&identity);
+                ChildGuard::spawn(&mut cmd, label)?
+            }
+        };
+        children.push(worker_child);
+    }
+
+    let min_workers = if guest.is_some() || opts.workers > 1 {
+        opts.workers
+    } else {
+        0
+    };
     wait_for_health(
         api_addr,
-        &mut [&mut sched_child, &mut api_child, &mut worker_child],
+        &mut children,
         opts.startup_timeout,
         opts.api_key.as_deref(),
         shutdown,
-        guest.is_some(),
+        min_workers,
     )?;
 
     Ok(RealParts {
         api_addr,
         rpc_addr,
         backend: EffectiveBackend::RealDirect,
-        children: vec![sched_child, api_child, worker_child],
+        children,
         docker_cid: None,
         guest,
+        shell_guest,
     })
 }
 
@@ -1258,11 +1618,11 @@ pub fn parse_addr_hint(text: &str) -> Option<SocketAddr> {
 
 fn wait_for_health(
     api_addr: SocketAddr,
-    children: &mut [&mut ChildGuard],
+    children: &mut [ChildGuard],
     timeout: Duration,
     api_key: Option<&str>,
     shutdown: Option<&AtomicBool>,
-    need_worker: bool,
+    min_workers: usize,
 ) -> Result<(), String> {
     let mut cfg = ClientConfig::new(format!("http://{api_addr}"))
         .with_connect_timeout(Duration::from_millis(300))
@@ -1294,7 +1654,7 @@ fn wait_for_health(
         }
         if let Ok(health) = client.health()
             && health.is_ok()
-            && (!need_worker || client.list_workers().is_ok_and(|w| !w.is_empty()))
+            && (min_workers == 0 || client.list_workers().is_ok_and(|w| w.len() >= min_workers))
         {
             return Ok(());
         }
@@ -1302,10 +1662,12 @@ fn wait_for_health(
     }
     Err(format!(
         "API at http://{api_addr}/healthz did not become healthy{} within {timeout:?}",
-        if need_worker {
-            " with a joined worker"
+        if min_workers == 0 {
+            String::new()
+        } else if min_workers == 1 {
+            " with a joined worker".to_owned()
         } else {
-            ""
+            format!(" with {min_workers} joined workers")
         }
     ))
 }
@@ -1394,8 +1756,13 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("rvisor");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp_path, content)
-        .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
+    std::os::unix::fs::OpenOptionsExt::mode(
+        fs::OpenOptions::new().write(true).create_new(true),
+        0o600,
+    )
+    .open(&tmp_path)
+    .and_then(|mut f| f.write_all(content.as_bytes()))
+    .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
@@ -1707,6 +2074,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn client_url_keeps_an_unspecified_bind_unspecified() {
+        let bound = SocketAddr::from(([127, 0, 0, 1], 7411));
+        for (host, url) in [
+            ("0.0.0.0", "http://0.0.0.0:7411"),
+            ("::", "http://[::]:7411"),
+            ("127.0.0.1", "http://127.0.0.1:7411"),
+        ] {
+            assert_eq!(client_api_url(host.parse().unwrap(), bound), url);
+        }
+        let specific = SocketAddr::from(([192, 0, 2, 10], 7411));
+        assert_eq!(
+            client_api_url(specific.ip(), specific),
+            "http://192.0.2.10:7411"
+        );
+    }
+
+    #[test]
     fn macos_docker_spec_publishes_loopback_and_binds_container_any_addr() {
         let ws = Path::new("/tmp/fake-ws");
         let cid = Path::new("/tmp/fake-ws/docker.cid");
@@ -1937,5 +2321,39 @@ mod tests {
             client_addr_for_bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8080)),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080)
         );
+    }
+
+    #[test]
+    fn local_stack_rejects_invalid_worker_counts() {
+        for bad in [0, MAX_LOCAL_WORKERS + 1, 99] {
+            let opts = LocalUpOptions {
+                mode: LocalMode::Sim,
+                workers: bad,
+                ..LocalUpOptions::default()
+            };
+            let err = LocalStack::start(&opts)
+                .err()
+                .expect("expected invalid workers error");
+            assert!(err.contains("--workers"), "unexpected error: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_peer_key_file_is_mode_0600_single_token() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::new("rvisor-peer-key-test").expect("temp dir");
+        let path = tmp.path().join("peer.key");
+        write_ephemeral_peer_key_file(&path).expect("write peer key");
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let text = fs::read_to_string(&path).unwrap();
+        let trimmed = text.trim();
+        assert_eq!(trimmed.len(), 64);
+        assert!(trimmed.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!trimmed.contains(char::is_whitespace));
     }
 }

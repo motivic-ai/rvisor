@@ -918,6 +918,7 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
             hash_copy_or_add_inputs(
                 &mut h,
                 false,
+                false,
                 sources,
                 dest,
                 &step.workdir,
@@ -951,6 +952,7 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
             hash_copy_or_add_inputs(
                 &mut h,
                 true,
+                *unpack != Some(false),
                 sources,
                 dest,
                 &step.workdir,
@@ -1054,12 +1056,13 @@ pub(crate) enum ResolvedCopyEntry {
 pub(crate) struct ResolvedCopyPlan {
     pub abs_dest: String,
     pub dest_is_dir: bool,
-    pub entries: BTreeMap<String, ResolvedCopyEntry>,
+    pub entries: Vec<(String, ResolvedCopyEntry)>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_copy_or_add_plan(
     is_add: bool,
+    unpack: bool,
     sources: &[CopySource],
     dest: &str,
     workdir: &str,
@@ -1071,7 +1074,7 @@ pub(crate) fn resolve_copy_or_add_plan(
     let mut dest_is_dir = dest_names_dir(dest) || sources.len() > 1;
     let abs_dest = resolve_workdir(workdir, dest);
 
-    let mut entries: BTreeMap<String, ResolvedCopyEntry> = BTreeMap::new();
+    let mut ordered: Vec<(String, ResolvedCopyEntry)> = Vec::new();
 
     for src in sources {
         match src {
@@ -1081,10 +1084,10 @@ pub(crate) fn resolve_copy_or_add_plan(
                 } else {
                     abs_dest.clone()
                 };
-                entries.insert(
+                ordered.push((
                     target,
                     ResolvedCopyEntry::Heredoc(doc.content.as_bytes().to_vec()),
-                );
+                ));
             }
             CopySource::Path(raw_src) => {
                 if is_add
@@ -1105,13 +1108,13 @@ pub(crate) fn resolve_copy_or_add_plan(
                     } else {
                         abs_dest.clone()
                     };
-                    entries.insert(
+                    ordered.push((
                         target,
                         ResolvedCopyEntry::RemoteUrl {
                             url: raw_src.clone(),
                             checksum: checksum.map(str::to_owned),
                         },
-                    );
+                    ));
                     continue;
                 }
 
@@ -1130,18 +1133,42 @@ pub(crate) fn resolve_copy_or_add_plan(
                     dest_is_dir,
                     parents,
                     excludes,
-                    &mut entries,
+                    &mut ordered,
                 )?;
             }
         }
     }
 
+    // For `COPY` and `ADD --unpack=false`, later sources writing the same destination path
+    // supersede earlier ones, so fold into a sorted `BTreeMap`. For `ADD` with archive unpacking
+    // enabled, preserve source order so a named archive is never silently replaced by a later
+    // source that happens to write a file with the archive's own filename.
+    let mut entries: Vec<(String, ResolvedCopyEntry)> = if unpack {
+        ordered
+    } else {
+        let mut deduped: BTreeMap<String, ResolvedCopyEntry> = BTreeMap::new();
+        for (target, entry) in ordered {
+            deduped.insert(target, entry);
+        }
+        deduped.into_iter().collect()
+    };
+
     let mut first_dest: HashMap<ImageInodeId, &str> = HashMap::new();
     for (dest_path, entry) in &mut entries {
-        let (ResolvedCopyEntry::Source { ino, link_to, .. }, Some(reader)) = (entry, source_reader)
+        let (
+            ResolvedCopyEntry::Source {
+                ino,
+                named,
+                link_to,
+            },
+            Some(reader),
+        ) = (entry, source_reader)
         else {
             continue;
         };
+        if unpack && *named {
+            continue;
+        }
         let inode = reader.getattr(*ino)?;
         if inode.kind.is_regular() && inode.nlink > 1 {
             match first_dest.get(ino) {
@@ -1169,6 +1196,7 @@ pub(crate) fn dest_names_dir(dest: &str) -> bool {
 fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
     h: &mut Sha256,
     is_add: bool,
+    unpack: bool,
     sources: &[CopySource],
     dest: &str,
     workdir: &str,
@@ -1179,6 +1207,7 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
 ) -> Result<(), ImageError> {
     let plan = resolve_copy_or_add_plan(
         is_add,
+        unpack,
         sources,
         dest,
         workdir,
@@ -1288,7 +1317,7 @@ fn collect_matched_inodes(
     dest_is_dir: bool,
     parents: bool,
     excludes: &[String],
-    out: &mut BTreeMap<String, ResolvedCopyEntry>,
+    out: &mut Vec<(String, ResolvedCopyEntry)>,
 ) -> Result<bool, ImageError> {
     let cleaned = normalize_rel_src(raw_src)?;
     let has_glob = cleaned.contains('*') || cleaned.contains('?') || cleaned.contains('[');
@@ -1312,7 +1341,16 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            walk_image_dir(reader, ino, &cleaned, &dest_base, excludes, out)?;
+            let mut dir_entries = BTreeMap::new();
+            walk_image_dir(
+                reader,
+                ino,
+                &cleaned,
+                &dest_base,
+                excludes,
+                &mut dir_entries,
+            )?;
+            out.extend(dir_entries);
             return Ok(true);
         } else {
             if is_excluded(&cleaned, excludes)? {
@@ -1326,7 +1364,7 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            out.insert(target, named_source(ino));
+            out.push((target, named_source(ino)));
         }
         return Ok(false);
     }
@@ -1373,7 +1411,9 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            walk_image_dir(reader, ino, &rel, &dest_base, excludes, out)?;
+            let mut dir_entries = BTreeMap::new();
+            walk_image_dir(reader, ino, &rel, &dest_base, excludes, &mut dir_entries)?;
+            out.extend(dir_entries);
         } else {
             let file_name = rel.rsplit('/').next().unwrap_or(&rel);
             let target = if parents {
@@ -1383,7 +1423,7 @@ fn collect_matched_inodes(
             } else {
                 abs_dest.to_owned()
             };
-            out.insert(target, named_source(ino));
+            out.push((target, named_source(ino)));
         }
     }
 

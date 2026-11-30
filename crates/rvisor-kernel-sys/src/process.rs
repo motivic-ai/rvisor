@@ -8,15 +8,20 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
+use rvisor_kernel_arch::ArchKind;
+use rvisor_kernel_arch::arm64::Regs as Arm64Regs;
+use rvisor_kernel_arch::x86_64::is_guest_user_addr;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
 use rvisor_kernel_fs::abi::{FD_CLOEXEC, is_reg, is_symlink};
-use rvisor_kernel_fs::{FdTable, LookupFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs};
+use rvisor_kernel_fs::{
+    FdTable, LookupFlags, MountFlags, OpenFlags, PathHandle, PinnedFile, PinnedPath, Vfs,
+};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
@@ -24,13 +29,13 @@ use rvisor_kernel_task::{
     TaskTables, ThreadCloneOptions, WaitKind, WaitResult,
 };
 
-use crate::elf::{ElfImage, ElfLoadSpec, InterpResolver, load_elf64};
+use crate::elf::{ElfImage, ElfLoadSpec, ElfMm, InterpResolver, LoadedElf, load_elf64};
 use crate::runloop::{RunLoopServices, sync_fp_from_platform};
 use crate::script::{self, BINPRM_BUF_SIZE, Shebang};
 use crate::sys::_fs::with_at;
 use crate::{
-    GuestMm, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome, TaskExit,
-    run_task_loop_with_services,
+    GuestMm, RunLoopError, RunLoopHooks, RunLoopStats, SyscallArgs, SyscallCtx, SyscallOutcome,
+    TaskExit, run_task_loop_with_services,
 };
 
 pub const CSIGNAL: u64 = 0x0000_00ff;
@@ -160,6 +165,22 @@ pub struct KernelConfig {
     pub vfs: Option<Arc<Vfs>>,
     pub net: Option<Arc<NetSubsystem>>,
     pub spawner: Arc<dyn TaskSpawner>,
+    /// Guest-visible CPU feature descriptor for this sandbox, propagated into
+    /// `AT_HWCAP` / `AT_HWCAP2` on every `execve`.
+    pub guest_cpu: rvisor_kernel_arch::CpuFeatures,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+const fn guest_hwcap_pair(cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    let view = cpu.guest_view();
+    (view.hwcap, view.hwcap2)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn guest_hwcap_pair(_cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
+    (0, 0)
 }
 
 /// Sandbox-wide process state shared by every task of one sandbox.
@@ -170,6 +191,7 @@ pub struct Kernel {
     vfs: Option<Arc<Vfs>>,
     net: Option<Arc<NetSubsystem>>,
     spawner: Arc<dyn TaskSpawner>,
+    guest_cpu: rvisor_kernel_arch::CpuFeatures,
     vcpus: Arc<VcpuRegistry>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
@@ -179,6 +201,30 @@ pub struct Kernel {
     exec_count: AtomicUsize,
     init_exit: Mutex<Option<TaskExit>>,
     stats: Mutex<RunLoopStats>,
+    syscall_trace: OnceLock<SyscallTrace>,
+}
+
+/// Debugging observer of every completed guest syscall: `(tid, nr, args, outcome)`.
+pub type SyscallTrace = Arc<dyn Fn(u32, u64, &SyscallArgs, SyscallOutcome) + Send + Sync>;
+
+struct TraceHooks<'a> {
+    trace: Option<&'a SyscallTrace>,
+    tid: u32,
+    args: SyscallArgs,
+}
+
+impl RunLoopHooks for TraceHooks<'_> {
+    fn on_syscall_enter(&mut self, _nr: u64, args: &SyscallArgs, _regs: &Arm64Regs, _bypass: bool) {
+        if self.trace.is_some() {
+            self.args = *args;
+        }
+    }
+
+    fn on_syscall_exit(&mut self, nr: u64, outcome: SyscallOutcome) {
+        if let Some(trace) = self.trace {
+            trace(self.tid, nr, &self.args, outcome);
+        }
+    }
 }
 
 impl Kernel {
@@ -191,13 +237,20 @@ impl Kernel {
             vfs: cfg.vfs,
             net: cfg.net,
             spawner: cfg.spawner,
+            guest_cpu: cfg.guest_cpu,
             vcpus,
             vforks: Mutex::new(HashMap::new()),
             execing: Mutex::new(HashMap::new()),
             exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
             stats: Mutex::new(RunLoopStats::default()),
+            syscall_trace: OnceLock::new(),
         })
+    }
+
+    /// Install a debugging observer of every completed syscall (first call wins).
+    pub fn set_syscall_trace(&self, trace: SyscallTrace) {
+        let _ = self.syscall_trace.set(trace);
     }
 
     pub fn platform(&self) -> &Arc<dyn Platform> {
@@ -218,6 +271,16 @@ impl Kernel {
 
     pub fn vcpus(&self) -> &Arc<VcpuRegistry> {
         &self.vcpus
+    }
+
+    /// Sandbox-wide guest-visible CPU feature descriptor.
+    pub fn guest_cpu(&self) -> rvisor_kernel_arch::CpuFeatures {
+        self.guest_cpu
+    }
+
+    /// Guest-visible `(AT_HWCAP, AT_HWCAP2)` words derived from [`Self::guest_cpu`].
+    pub fn guest_hwcap(&self) -> (u64, u64) {
+        guest_hwcap_pair(&self.guest_cpu)
     }
 
     /// Exit of the init process's last thread, once it has exited.
@@ -518,6 +581,11 @@ pub fn run_guest_task(
         return Ok(killed);
     }
     kernel.vcpus.insert(handle, vcpu);
+    let tgid = kernel
+        .tasks
+        .thread_group_meta(thread, thread_group)
+        .map_or(0, |m| m.tgid);
+    let _proc_self = rvisor_kernel_fs::enter_proc_tgid(tgid);
 
     let space = match kernel.mm.platform_space(address_space) {
         Ok(s) => s,
@@ -556,7 +624,11 @@ pub fn run_guest_task(
         thread_group,
         address_space,
         thread,
-        &mut NoopHooks,
+        &mut TraceHooks {
+            trace: kernel.syscall_trace.get(),
+            tid: kernel.tasks.task_meta(thread, handle).map_or(0, |m| m.tid),
+            args: SyscallArgs::default(),
+        },
         services,
     );
     kernel.vcpus.remove(handle);
@@ -685,6 +757,11 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
     }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
         return Err(Errno::EINVAL);
+    }
+    // Linux x86-64 `copy_thread` sets the TLS through `ARCH_SET_FS`, which refuses this.
+    if flags & CLONE_SETTLS != 0 && ctx.mm.arch() == ArchKind::X86_64 && !is_guest_user_addr(a.tls)
+    {
+        return Err(Errno::EPERM);
     }
     let tasks = ctx.tasks;
     let thread: &RegisteredThread = ctx.thread;
@@ -933,10 +1010,18 @@ impl ExecFile {
             .ok_or(Errno::ENOENT)
             .and_then(|fs| fs.stat_inode(target.inode))
             .map(|st| st.mode);
+        let noexec = {
+            let pin = thread.pin();
+            vfs.mounts()
+                .meta_lockfree(&pin, target.mount)
+                .is_some_and(|m| MountFlags(m.flags).contains(MountFlags::NOEXEC))
+        };
         let refused = match mode {
             Err(e) => Some(e),
             Ok(m) if is_symlink(m) => Some(Errno::ELOOP),
             Ok(m) if !is_reg(m) || m & 0o111 == 0 => Some(Errno::EACCES),
+            // Linux `path_noexec`.
+            Ok(_) if noexec => Some(Errno::EACCES),
             Ok(_) => None,
         };
         if let Some(e) = refused {
@@ -1102,6 +1187,74 @@ pub struct ExecTarget {
     pub flags: u32,
 }
 
+/// An executable opened through a task's VFS view, ready to load (the warden's
+/// cold boot), `#!` scripts resolved as `execve` resolves them.
+pub struct Executable<'a> {
+    vfs: &'a Vfs,
+    thread: &'a RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    file: Option<ExecFile>,
+}
+
+impl<'a> Executable<'a> {
+    pub fn open(
+        vfs: &'a Vfs,
+        thread: &'a RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        argv: &mut Vec<Vec<u8>>,
+    ) -> Result<Self, Errno> {
+        let image = ExecImage {
+            exe: ExecFile::open(vfs, thread, fs_ctx, path, false)?,
+            filename: path.to_vec(),
+            comm: None,
+            inaccessible: false,
+        };
+        if argv.is_empty() {
+            argv.push(path.to_vec());
+        }
+        Ok(Self {
+            vfs,
+            thread,
+            fs_ctx,
+            file: Some(resolve_scripts(vfs, thread, fs_ctx, image, argv)?),
+        })
+    }
+
+    /// Load it and its `PT_INTERP` into the empty address space `new_as`.
+    pub fn load(
+        self,
+        elf_mm: &dyn ElfMm,
+        new_as: Handle<AddressSpace>,
+        spec: &ElfLoadSpec<'_>,
+    ) -> Result<LoadedElf, Errno> {
+        let mut interp = VfsInterp {
+            vfs: self.vfs,
+            thread: self.thread,
+            fs_ctx: self.fs_ctx,
+            file: None,
+        };
+        let image = self
+            .file
+            .as_ref()
+            .map(ExecFile::image)
+            .ok_or(Errno::ENOEXEC)?;
+        let res = load_elf64(elf_mm, self.thread, new_as, image, &mut interp, spec);
+        if let Some(f) = interp.file.take() {
+            f.close(self.vfs, self.thread);
+        }
+        res.map_err(|e| e.errno())
+    }
+}
+
+impl Drop for Executable<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            f.close(self.vfs, self.thread);
+        }
+    }
+}
+
 /// `execve(path, argv, envp)`.
 pub fn do_execve(
     ctx: &mut SyscallCtx<'_>,
@@ -1138,7 +1291,8 @@ struct ExecImage {
     exe: ExecFile,
     /// `bprm->filename`: `AT_EXECFN`, and what a `#!` interpreter is handed.
     filename: Vec<u8>,
-    comm: Vec<u8>,
+    /// `None`: Linux 6.14+ `comm_from_dentry`, the name of the file finally run.
+    comm: Option<Vec<u8>>,
     /// `filename` names a close-on-exec descriptor, which no interpreter could open.
     inaccessible: bool,
 }
@@ -1178,19 +1332,17 @@ fn open_exec_target(
     if !by_fd {
         return Ok(ExecImage {
             exe,
-            comm: path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec(),
+            comm: Some(path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec()),
             filename: path,
             inaccessible: false,
         });
     }
     let mut filename = format!("/dev/fd/{dirfd}").into_bytes();
-    let comm = if path.is_empty() {
-        exe.name(vfs, thread).unwrap_or_default()
-    } else {
+    let comm = (!path.is_empty()).then(|| {
         filename.push(b'/');
         filename.extend_from_slice(&path);
         path.rsplit(|&b| b == b'/').next().unwrap_or(&path).to_vec()
-    };
+    });
     let cloexec = ctx
         .fd_table
         .and_then(|t| t.get_fd_flags(dirfd as u32).ok())
@@ -1274,6 +1426,9 @@ fn execve_inner(
     }
     let (path, comm) = (image.filename.clone(), image.comm.clone());
     let exe = resolve_scripts(vfs, ctx.thread, fs_ctx, image, &mut argv)?;
+    let comm = comm
+        .or_else(|| exe.name(vfs, ctx.thread))
+        .unwrap_or_default();
     let Some(elf_mm) = ctx.mm.elf_mm() else {
         exe.close(vfs, ctx.thread);
         return Err(Errno::ENOSYS);
@@ -1289,6 +1444,7 @@ fn execve_inner(
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
     spec.execfn = Some(&path);
+    (spec.hwcap, spec.hwcap2) = kernel.guest_hwcap();
     if let Some(h) = rvisor_kernel_core::try_host() {
         let _ = h.fill_random(&mut spec.random);
     }
@@ -1366,10 +1522,6 @@ fn execve_inner(
 // wait4 / waitid
 // ============================================================================
 
-const WNOTHREAD: u32 = 0x2000_0000;
-const WALL: u32 = 0x4000_0000;
-const WCLONE: u32 = 0x8000_0000;
-
 /// Shared blocking child wait for `wait4` and `waitid`.
 ///
 /// `Ok(None)` means `WNOHANG` found no reportable child.
@@ -1379,12 +1531,6 @@ pub(crate) fn wait_child(
     options: u32,
 ) -> Result<Option<rvisor_kernel_task::WaitChildResult>, SyscallOutcome> {
     use rvisor_kernel_task::WaitChildError;
-    // `__WALL` (wait for every child) is what `wait_for_child` does anyway.
-    // `__WCLONE` (only children with a non-`SIGCHLD` exit signal) is not tracked.
-    if options & WCLONE != 0 {
-        return Err(SyscallOutcome::Error(Errno::EINVAL));
-    }
-    let options = options & !(WNOTHREAD | WALL);
     match ctx
         .tasks
         .wait_for_child(ctx.owner, pid, options, ctx.thread, ctx.deferred)

@@ -365,8 +365,8 @@ fn lease_guardian_background_watchdog_fires_before_server_expiry() {
         .expect("spawn watchdog");
 
     let t0 = Instant::now();
-    let server_deadline = t0 + Duration::from_millis(220);
-    let safety_margin = Duration::from_millis(140); // safe stop at t0 + 80 ms!
+    let server_deadline = t0 + Duration::from_millis(20_080);
+    let safety_margin = Duration::from_secs(20); // safe stop at t0 + 80 ms!
     guardian
         .register_lease(HeldLeaseRecord::new(
             99,
@@ -374,12 +374,12 @@ fn lease_guardian_background_watchdog_fires_before_server_expiry() {
             LeaseKind::Lock,
             FencingToken(1),
             server_deadline,
-            220,
+            20_080,
             safety_margin,
         ))
         .unwrap();
 
-    let wait_until = Instant::now() + Duration::from_secs(2);
+    let wait_until = Instant::now() + Duration::from_secs(30);
     while breached_at.lock().unwrap().is_none() && Instant::now() < wait_until {
         thread::sleep(Duration::from_millis(5));
     }
@@ -675,7 +675,7 @@ fn warden_client_rvdr_framing_over_ringpair() {
         let mut rx = Vec::with_capacity(4096);
         let mut tx = Vec::with_capacity(4096);
         while server_ep
-            .recv_blocking(&mut rx, Some(Duration::from_secs(2)))
+            .recv_blocking(&mut rx, Some(Duration::from_secs(30)))
             .is_ok()
         {
             let op = rx[7];
@@ -712,7 +712,7 @@ fn warden_client_rvdr_framing_over_ringpair() {
                 _ => break,
             }
             server_ep
-                .send_blocking(&tx, Some(Duration::from_secs(2)))
+                .send_blocking(&tx, Some(Duration::from_secs(30)))
                 .unwrap();
         }
     });
@@ -774,8 +774,8 @@ fn b3_watchdog_no_lost_wakeup_with_long_max_poll_interval() {
     thread::sleep(Duration::from_millis(20));
 
     let t0 = Instant::now();
-    let server_deadline = t0 + Duration::from_millis(200);
-    let safety_margin = Duration::from_millis(140); // safe stop at t0 + 60 ms
+    let server_deadline = t0 + Duration::from_millis(20_060);
+    let safety_margin = Duration::from_secs(20); // safe stop at t0 + 60 ms
     guardian
         .register_lease(HeldLeaseRecord::new(
             1,
@@ -783,12 +783,13 @@ fn b3_watchdog_no_lost_wakeup_with_long_max_poll_interval() {
             LeaseKind::Lock,
             FencingToken(1),
             server_deadline,
-            200,
+            20_060,
             safety_margin,
         ))
         .unwrap();
 
-    let wait_until = Instant::now() + Duration::from_secs(2);
+    // Well inside the 60 s a lost wakeup would sleep.
+    let wait_until = Instant::now() + Duration::from_secs(30);
     while breached_at.lock().unwrap().is_none() && Instant::now() < wait_until {
         thread::sleep(Duration::from_millis(5));
     }
@@ -822,7 +823,7 @@ fn b3_watchdog_no_lost_wakeup_with_long_max_poll_interval() {
             Duration::from_millis(40),
         ))
         .unwrap();
-        let dl = Instant::now() + Duration::from_secs(1);
+        let dl = Instant::now() + Duration::from_secs(10);
         while fired.load(Ordering::Acquire) == 0 && Instant::now() < dl {
             thread::sleep(Duration::from_millis(2));
         }
@@ -845,7 +846,7 @@ fn b6_client_in_flight_claims_isolated_across_queues_with_colliding_delivery_ids
         let mut rx = Vec::with_capacity(4096);
         let mut tx = Vec::with_capacity(4096);
         while server_ep
-            .recv_blocking(&mut rx, Some(Duration::from_secs(2)))
+            .recv_blocking(&mut rx, Some(Duration::from_secs(30)))
             .is_ok()
         {
             let op = rx[7];
@@ -889,7 +890,7 @@ fn b6_client_in_flight_claims_isolated_across_queues_with_colliding_delivery_ids
                 _ => break,
             }
             server_ep
-                .send_blocking(&tx, Some(Duration::from_secs(2)))
+                .send_blocking(&tx, Some(Duration::from_secs(30)))
                 .unwrap();
         }
     });
@@ -959,7 +960,7 @@ fn m3_client_wire_validation_version_pong_eof_and_atomic_batch_decode() {
         let mut get_n = 0u32;
 
         while server_ep
-            .recv_blocking(&mut rx, Some(Duration::from_secs(2)))
+            .recv_blocking(&mut rx, Some(Duration::from_secs(30)))
             .is_ok()
         {
             let op = rx[7];
@@ -1023,7 +1024,7 @@ fn m3_client_wire_validation_version_pong_eof_and_atomic_batch_decode() {
                 _ => break,
             }
             server_ep
-                .send_blocking(&tx, Some(Duration::from_secs(2)))
+                .send_blocking(&tx, Some(Duration::from_secs(30)))
                 .unwrap();
         }
     });

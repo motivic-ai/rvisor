@@ -21,11 +21,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_core::{ExtentRun, Prot};
+
+use crate::pinned::AddressSpaceId;
 
 /// Hard upper bound on a single ioctl parameter block (1 MiB).
 ///
@@ -73,6 +75,7 @@ impl CapabilityMask {
     pub const GRAPHICS: Self = Self(1 << 2);
     pub const VIDEO: Self = Self(1 << 3);
     pub const MIG: Self = Self(1 << 4);
+    pub const PROFILING: Self = Self(1 << 5);
 
     /// Default capability set enabled for compute GPU sandboxes.
     pub const DEFAULT_COMPUTE: Self = Self(Self::COMPUTE.0 | Self::UTILITY.0);
@@ -264,6 +267,72 @@ pub trait GuestMemory: Send + Sync {
 
     /// Copy `data` into guest virtual memory starting at `addr`.
     fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), PassthroughError>;
+
+    /// Pins the page-aligned guest range `[addr, addr + len)` for a driver that keeps its
+    /// pages for DMA through a broker mapping (`write`: the pin needs write access). Until
+    /// the returned pin is dropped, the range's backing is its one extent, shared with no
+    /// other mapping (copy-on-write broken before returning), and a munmap, fork, move or
+    /// snapshot of the range must neither move nor reuse those pages.
+    fn pin_backing(&self, addr: u64, len: u64, write: bool) -> Result<GuestPin, PassthroughError> {
+        let _ = (addr, len, write);
+        Err(PassthroughError::InvalidArgument(
+            "guest memory has no region backing".into(),
+        ))
+    }
+
+    /// Pins the page-aligned guest range `[addr, addr + len)` as an ordered sequence of
+    /// one or more contiguous backing [`GuestPin`] runs whose lengths sum to `len`.
+    ///
+    /// Implementations that back a guest VMA across multiple regions or non-contiguous
+    /// offsets override this to return each pinned extent run in virtual-address order.
+    /// The default delegates to [`Self::pin_backing`] for single-extent ranges.
+    fn pin_backing_runs(
+        &self,
+        addr: u64,
+        len: u64,
+        write: bool,
+    ) -> Result<Vec<GuestPin>, PassthroughError> {
+        Ok(vec![self.pin_backing(addr, len, write)?])
+    }
+}
+
+/// A pinned guest range ([`GuestMemory::pin_backing`]); dropping it releases the pin.
+pub struct GuestPin {
+    pub extent: ExtentRun,
+    pub space: AddressSpaceId,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl GuestPin {
+    /// `release` runs once, when the pin is dropped.
+    pub fn new(
+        extent: ExtentRun,
+        space: AddressSpaceId,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            extent,
+            space,
+            release: Some(Box::new(release)),
+        }
+    }
+}
+
+impl Drop for GuestPin {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl fmt::Debug for GuestPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestPin")
+            .field("extent", &self.extent)
+            .field("space", &self.space)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Blocking source of broker poll-readiness notifications. It does not borrow the
@@ -376,6 +445,52 @@ impl StagedIoctl {
     }
 }
 
+/// Ioctl parameters staged as one block whose structs point at each other: for each
+/// `(field, target)` in `ptrs`, the 8-byte field at block offset `field` holds the broker
+/// address of block offset `target`, only in what the driver sees.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StagedBlock {
+    pub bytes: Vec<u8>,
+    pub ptrs: Vec<(usize, usize)>,
+}
+
+impl StagedBlock {
+    pub fn new(primary: Vec<u8>) -> Self {
+        Self {
+            bytes: primary,
+            ptrs: Vec::new(),
+        }
+    }
+
+    /// Appends `buf` (64-byte aligned) as the target of the pointer field at `field`
+    /// and returns its block offset.
+    pub fn push(&mut self, field: usize, buf: &[u8]) -> usize {
+        let off = self.bytes.len().next_multiple_of(64);
+        self.bytes.resize(off, 0);
+        self.bytes.extend_from_slice(buf);
+        self.ptrs.push((field, off));
+        off
+    }
+
+    /// Every pointer field must lie inside the block, 8-byte aligned, apart from the others.
+    pub fn check(&self) -> Result<(), PassthroughError> {
+        let len = self.bytes.len();
+        let mut fields: Vec<usize> = self.ptrs.iter().map(|p| p.0).collect();
+        fields.sort_unstable();
+        let apart = fields.windows(2).all(|w| w[0] + 8 <= w[1]);
+        let inside = self
+            .ptrs
+            .iter()
+            .all(|&(f, t)| f % 8 == 0 && f.checked_add(8).is_some_and(|e| e <= len) && t < len);
+        if len == 0 || !apart || !inside {
+            return Err(PassthroughError::InvalidArgument(
+                "staged block pointer field out of place".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Validated byte ranges of a [`StagedIoctl`]'s pointer and descriptor fields.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedRanges {
@@ -419,6 +534,28 @@ pub trait BrokerTransport: Send + Sync {
         extent: ExtentRun,
         prot: Prot,
     ) -> Result<TransientMapping, PassthroughError>;
+
+    /// Mirror an ordered sequence of extents contiguously into a single virtual
+    /// address span inside the broker's address space.
+    ///
+    /// Transports targeting `rvisor-warden-gpuio` v5+ map multi-extent ranges into
+    /// one contiguous broker VA via `MapTransientScatter` while keeping single-extent
+    /// ranges on `MapTransient` for `N - 1` compatibility.
+    fn map_transient_runs(
+        &self,
+        extents: &[ExtentRun],
+        prot: Prot,
+    ) -> Result<TransientMapping, PassthroughError> {
+        match extents {
+            [single] => self.map_transient(*single, prot),
+            [] => Err(PassthroughError::InvalidArgument(
+                "map_transient_runs requires at least one extent".into(),
+            )),
+            _ => Err(PassthroughError::InvalidArgument(
+                "broker transport does not support multi-extent transient mappings".into(),
+            )),
+        }
+    }
 
     /// Tear down a transient extent mirror mapping immediately after pinning completes.
     fn unmap_transient(&self, id: TransientMapId) -> Result<(), PassthroughError>;
@@ -554,6 +691,38 @@ pub trait BrokerTransport: Send + Sync {
                 block[r.clone()].copy_from_slice(&orig[r]);
             }
             staged.read_back(&block);
+        }
+        Ok(ret)
+    }
+
+    /// Issue an ioctl on a [`StagedBlock`]. When `ret >= 0`, `block.bytes` receives the
+    /// driver's output with every pointer field restored to the caller's bytes; otherwise
+    /// it is left as it was.
+    ///
+    /// The default emulates the broker in-process for mocks.
+    fn ioctl_block(
+        &self,
+        fd: BrokerFdId,
+        request: u64,
+        block: &mut StagedBlock,
+    ) -> Result<i32, PassthroughError> {
+        block.check()?;
+        let cap = MAX_IOCTL_PARAM_BYTES.min(self.arena_capacity());
+        let len = block.bytes.len();
+        if len > cap {
+            return Err(PassthroughError::ParamTooLarge { len, max: cap });
+        }
+        let mut staged = block.bytes.clone();
+        for &(field, target) in &block.ptrs {
+            let va = self.arena_base() + target as u64;
+            staged[field..field + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        let ret = self.ioctl(fd, request, 0, &mut staged)?;
+        if ret >= 0 {
+            for &(field, _) in &block.ptrs {
+                staged[field..field + 8].copy_from_slice(&block.bytes[field..field + 8]);
+            }
+            block.bytes = staged;
         }
         Ok(ret)
     }
@@ -747,14 +916,20 @@ impl Drop for ArenaLease<'_> {
     }
 }
 
+/// Bitmask bits for [`InFlightTracker::fence_bits`].
+const LEASE_FENCE_BIT: u8 = 1 << 0;
+const UPGRADE_FENCE_BIT: u8 = 1 << 1;
+
 /// Tracks in-flight host driver ioctls and distinguishes:
 /// - **Quiesced snapshot drain**: waits for in-flight non-restartable ioctls to finish.
 /// - **Urgent lease-deadline fence**: wakes all waiters immediately and refuses new ioctls.
+/// - **Blue-green upgrade quiesce fence**: independently fences new ioctls during warden
+///   handover without ever clearing a concurrent lease-deadline fence.
 #[derive(Debug)]
 pub struct InFlightTracker {
     state: Mutex<InFlightState>,
     cv: Condvar,
-    fenced: AtomicBool,
+    fence_bits: AtomicU8,
 }
 
 #[derive(Debug, Default)]
@@ -773,13 +948,24 @@ impl InFlightTracker {
         Self {
             state: Mutex::new(InFlightState { in_flight: 0 }),
             cv: Condvar::new(),
-            fenced: AtomicBool::new(false),
+            fence_bits: AtomicU8::new(0),
         }
     }
 
-    /// Returns `true` if a lease-deadline fence has fired.
+    /// Returns `true` if either a lease-deadline fence or an upgrade quiesce
+    /// fence is currently active.
     pub fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::Acquire)
+        self.fence_bits.load(Ordering::Acquire) != 0
+    }
+
+    /// Returns `true` if a lease-deadline fence is currently active.
+    pub fn is_lease_fenced(&self) -> bool {
+        (self.fence_bits.load(Ordering::Acquire) & LEASE_FENCE_BIT) != 0
+    }
+
+    /// Returns `true` if an upgrade quiesce fence is currently active.
+    pub fn is_upgrade_fenced(&self) -> bool {
+        (self.fence_bits.load(Ordering::Acquire) & UPGRADE_FENCE_BIT) != 0
     }
 
     /// Number of host ioctls currently in flight inside the broker.
@@ -792,23 +978,33 @@ impl InFlightTracker {
 
     /// Trigger an urgent lease-deadline fence.
     ///
-    /// Never waits for blocked driver ioctls: flips the fence immediately,
-    /// rejects subsequent ioctls, and wakes any thread waiting for drain.
+    /// Never waits for blocked driver ioctls: flips the lease fence bit
+    /// immediately, rejects subsequent ioctls, and wakes any thread waiting
+    /// for drain (including snapshot or upgrade drains).
     pub fn trigger_lease_fence(&self) {
-        self.fenced.store(true, Ordering::Release);
+        self.fence_bits.fetch_or(LEASE_FENCE_BIT, Ordering::Release);
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
 
-    /// Clear a previous fence after the control plane confirms a fresh lease.
+    /// Clear a previous lease-deadline fence after the control plane confirms a
+    /// fresh lease. Does not disturb an active upgrade quiesce fence.
     pub fn clear_fence(&self) {
-        self.fenced.store(false, Ordering::Release);
+        self.fence_bits
+            .fetch_and(!LEASE_FENCE_BIT, Ordering::Release);
+    }
+
+    /// Clear a previous blue-green upgrade quiesce fence (for example after an
+    /// aborted handover). Never clears a concurrent lease-deadline fence.
+    pub fn clear_upgrade_fence(&self) {
+        self.fence_bits
+            .fetch_and(!UPGRADE_FENCE_BIT, Ordering::Release);
     }
 
     /// Enter an in-flight ioctl section; returns an RAII guard that decrements on drop.
     pub fn enter(&self) -> Result<InFlightGuard<'_>, PassthroughError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.fenced.load(Ordering::Acquire) {
+        if self.is_fenced() {
             return Err(PassthroughError::Fenced);
         }
         state.in_flight += 1;
@@ -816,12 +1012,12 @@ impl InFlightTracker {
     }
 
     /// Wait for all in-flight host ioctls to complete (quiesced snapshot freeze),
-    /// aborting immediately if a lease-deadline fence fires or `timeout` elapses.
+    /// aborting immediately if a fence fires or `timeout` elapses.
     pub fn wait_quiesced_drain(&self, timeout: Duration) -> Result<(), PassthroughError> {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.in_flight > 0 {
-            if self.fenced.load(Ordering::Acquire) {
+            if self.is_fenced() {
                 return Err(PassthroughError::Fenced);
             }
             let now = Instant::now();
@@ -835,7 +1031,7 @@ impl InFlightTracker {
                 .wait_timeout(state, deadline - now)
                 .unwrap_or_else(|e| e.into_inner());
             state = new_state;
-            if self.fenced.load(Ordering::Acquire) {
+            if self.is_fenced() {
                 return Err(PassthroughError::Fenced);
             }
             if wait_res.timed_out() && state.in_flight > 0 {
@@ -844,7 +1040,76 @@ impl InFlightTracker {
                 });
             }
         }
-        if self.fenced.load(Ordering::Acquire) {
+        if self.is_fenced() {
+            return Err(PassthroughError::Fenced);
+        }
+        Ok(())
+    }
+
+    /// Atomically arm the upgrade quiesce fence so no new operations may enter,
+    /// then wait up to `timeout` for all already-in-flight operations to drain
+    /// to zero.
+    ///
+    /// Used by blue-green warden handover (`quiesce_and_export_upgrade_state`)
+    /// to establish a race-free quiesced boundary. Unlike
+    /// [`Self::wait_quiesced_drain`] (which aborts when any fence fires during
+    /// snapshot drain), this method sets `UPGRADE_FENCE_BIT` itself and drains
+    /// existing callers behind it while still aborting immediately if a
+    /// concurrent `LEASE_FENCE_BIT` fires.
+    ///
+    /// Returns [`PassthroughError::Fenced`] without clearing any existing
+    /// lease fence if a fence was already armed or if a lease fence fires
+    /// during drain. If draining times out, clears only `UPGRADE_FENCE_BIT`
+    /// (preserving any concurrent lease fence) and returns
+    /// [`PassthroughError::DrainTimedOut`].
+    pub fn fence_and_drain(&self, timeout: Duration) -> Result<(), PassthroughError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_fenced() {
+            return Err(PassthroughError::Fenced);
+        }
+        self.fence_bits
+            .fetch_or(UPGRADE_FENCE_BIT, Ordering::Release);
+        // Wake any concurrent `wait_quiesced_drain` waiter so it sees the fence.
+        self.cv.notify_all();
+        while state.in_flight > 0 {
+            if self.is_lease_fenced() {
+                self.clear_upgrade_fence();
+                return Err(PassthroughError::Fenced);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let lease_fired = self.is_lease_fenced();
+                self.clear_upgrade_fence();
+                if lease_fired {
+                    return Err(PassthroughError::Fenced);
+                }
+                return Err(PassthroughError::DrainTimedOut {
+                    remaining: state.in_flight,
+                });
+            }
+            let (new_state, wait_res) = self
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = new_state;
+            if self.is_lease_fenced() {
+                self.clear_upgrade_fence();
+                return Err(PassthroughError::Fenced);
+            }
+            if wait_res.timed_out() && state.in_flight > 0 {
+                let lease_fired = self.is_lease_fenced();
+                self.clear_upgrade_fence();
+                if lease_fired {
+                    return Err(PassthroughError::Fenced);
+                }
+                return Err(PassthroughError::DrainTimedOut {
+                    remaining: state.in_flight,
+                });
+            }
+        }
+        if self.is_lease_fenced() {
+            self.clear_upgrade_fence();
             return Err(PassthroughError::Fenced);
         }
         Ok(())
@@ -956,6 +1221,7 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         non_savable: bool,
     ) -> Result<PassthroughFd, PassthroughError> {
         self.ensure_active("open_device")?;
+        let _in_flight = self.in_flight.enter()?;
         let broker_fd = self.broker.open_device(host_path, flags)?;
         let guest_fd = GuestFd(self.next_guest_fd.fetch_add(1, Ordering::Relaxed));
         let entry = PassthroughFd {
@@ -1004,6 +1270,52 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         entry
     }
 
+    /// Restore exact guest-to-broker FD side-table entries on a freshly
+    /// constructed device during a blue-green warden handover.
+    ///
+    /// Rejects duplicate `GuestFd`s, duplicate `BrokerFdId`s, non-empty tables,
+    /// or `GuestFd(u32::MAX)` (which cannot advance `next_guest_fd`).
+    pub fn restore_fds(&self, fds: Vec<PassthroughFd>) -> Result<(), PassthroughError> {
+        let mut table = self.fds.write().unwrap_or_else(|e| e.into_inner());
+        if !table.is_empty() {
+            return Err(PassthroughError::InvalidArgument(
+                "cannot restore_fds into a non-empty PassthroughDevice".into(),
+            ));
+        }
+        let mut seen_broker_fds = std::collections::BTreeSet::new();
+        let mut max_guest_fd = 99u32;
+        for entry in &fds {
+            if !seen_broker_fds.insert(entry.broker_fd) {
+                return Err(PassthroughError::InvalidArgument(format!(
+                    "duplicate broker_fd {} in upgrade state",
+                    entry.broker_fd.0
+                )));
+            }
+            if entry.guest_fd.0 == u32::MAX {
+                return Err(PassthroughError::InvalidArgument(
+                    "guest_fd u32::MAX cannot advance allocator".into(),
+                ));
+            }
+            if entry.guest_fd.0 > max_guest_fd {
+                max_guest_fd = entry.guest_fd.0;
+            }
+        }
+        for entry in fds {
+            if table.insert(entry.guest_fd, entry.clone()).is_some() {
+                table.clear();
+                return Err(PassthroughError::InvalidArgument(format!(
+                    "duplicate guest_fd {} in upgrade state",
+                    entry.guest_fd.0
+                )));
+            }
+        }
+        let next = max_guest_fd.checked_add(1).ok_or_else(|| {
+            PassthroughError::InvalidArgument("guest_fd allocator overflow".into())
+        })?;
+        self.next_guest_fd.store(next.max(100), Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Look up a guest FD in the side table.
     pub fn lookup_fd(&self, guest_fd: GuestFd) -> Option<PassthroughFd> {
         self.fds
@@ -1026,6 +1338,7 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
     /// Close a guest FD and its underlying broker FD.
     pub fn close_fd(&self, guest_fd: GuestFd) -> Result<PassthroughFd, PassthroughError> {
         self.ensure_active("close_fd")?;
+        let _in_flight = self.in_flight.enter()?;
         let removed = self
             .fds
             .write()
@@ -1043,8 +1356,18 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         extent: ExtentRun,
         prot: Prot,
     ) -> Result<TransientMirrorGuard<'_, B>, PassthroughError> {
+        self.map_transient_runs_guarded(&[extent], prot)
+    }
+
+    /// Create a contiguous multi-extent transient mirror mapping inside the broker
+    /// wrapped in an RAII guard that guarantees teardown on error or drop.
+    pub fn map_transient_runs_guarded(
+        &self,
+        extents: &[ExtentRun],
+        prot: Prot,
+    ) -> Result<TransientMirrorGuard<'_, B>, PassthroughError> {
         self.ensure_active("map_transient")?;
-        let mapping = self.broker.map_transient(extent, prot)?;
+        let mapping = self.broker.map_transient_runs(extents, prot)?;
         Ok(TransientMirrorGuard {
             broker: &self.broker,
             mapping,
@@ -1163,6 +1486,24 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         let _in_flight_guard = self.in_flight.enter()?;
         self.dispatched_ioctls.fetch_add(1, Ordering::Relaxed);
         self.broker.ioctl_staged(fd.broker_fd, request, staged)
+    }
+
+    /// [`Self::dispatch_staged`] for a [`StagedBlock`].
+    pub fn dispatch_block(
+        &self,
+        fd: &PassthroughFd,
+        request: u64,
+        block: &mut StagedBlock,
+    ) -> Result<i32, PassthroughError> {
+        self.ensure_active("ioctl")?;
+        let cap = self.max_param_bytes.min(self.broker.arena_capacity());
+        let len = block.bytes.len();
+        if len > cap {
+            return Err(PassthroughError::ParamTooLarge { len, max: cap });
+        }
+        let _in_flight_guard = self.in_flight.enter()?;
+        self.dispatched_ioctls.fetch_add(1, Ordering::Relaxed);
+        self.broker.ioctl_block(fd.broker_fd, request, block)
     }
 }
 

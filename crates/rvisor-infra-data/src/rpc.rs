@@ -1,11 +1,13 @@
 //! [`DataService`] behind `rvisor_rpc::RvrpServer` (`RVRP` v2, method `0x1000 | opcode`).
 //! Not served by the binary yet: see `BENCHMARKS.md` (`RVDT` v1 vs `RVRP` v2).
 //!
-//! Hot calls run inline on the connection's event loop. Calls that may block (long-poll,
-//! durable, lock, future, catalog) are parked and run in arrival order on one worker thread
-//! per connection; once anything is queued, later calls queue behind it so a connection still
-//! executes its requests in order. Consecutive durable writes already queued share one
-//! group-commit wait (`DataService::dispatch_durable_burst`).
+//! Hot calls run inline on the connection's event loop. Burst-eligible writes flagged
+//! `FLAG_DURABLE` on the wire are parked on the connection thread and committed together in
+//! `flush_durable_batch` at the end of their read chunk, sharing one group-commit wait
+//! (`DataService::dispatch_durable_burst`); any other call commits them first. Other calls that
+//! may block (long-poll, lock, future, catalog, `durable_default` writes) are parked and run in
+//! arrival order on one worker thread per connection; once anything is queued, later calls
+//! queue behind it so a connection still executes its requests in order.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -25,8 +27,9 @@ use crate::proto::{
     BinWriter, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
     decode_error_payload, encode_error_payload,
 };
+use crate::ring::{AsyncRingWaiter, RingWaiterHandle};
 use crate::server::{BoundAddress, ListenEndpoint, spawn_reaper_thread};
-use crate::service::{BufferedBurstFrame, DataService};
+use crate::service::{BufferedBurstFrame, DataService, TryRingFetch};
 
 const MAX_BURST_FRAMES: usize = 64;
 const MAX_BURST_BYTES: usize = 4 * 1024 * 1024;
@@ -158,10 +161,97 @@ struct WorkerQueue {
     idle: bool,
 }
 
+/// Lightweight ordering gate between direct-parked async `RingFetch` waiters and any
+/// subsequent calls on the same connection that must preserve arrival order.
+struct AsyncGate {
+    pending: AtomicUsize,
+    waiter_present: AtomicBool,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl AsyncGate {
+    fn new() -> Self {
+        Self {
+            pending: AtomicUsize::new(0),
+            waiter_present: AtomicBool::new(false),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn enter(&self) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn leave(&self) {
+        if self.pending.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.waiter_present.load(Ordering::SeqCst)
+        {
+            let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+    }
+
+    #[inline]
+    fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
+    }
+
+    fn wait_empty(&self) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiter_present.store(true, Ordering::SeqCst);
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        self.waiter_present.store(false, Ordering::Release);
+    }
+}
+
+struct RvrpRingWaiter {
+    responder: Option<UnaryResponder>,
+    gate: Arc<AsyncGate>,
+    gate_left: bool,
+}
+
+impl RingWaiterHandle for RvrpRingWaiter {
+    fn is_cancelled(&self) -> bool {
+        self.responder
+            .as_ref()
+            .is_some_and(UnaryResponder::is_cancelled)
+    }
+
+    fn complete(mut self: Box<Self>, res: Result<Vec<u8>, DataError>) {
+        if !self.gate_left {
+            self.gate_left = true;
+            self.gate.leave();
+        }
+        if let Some(responder) = self.responder.take() {
+            finish(responder, res.as_deref().map_err(to_rpc_error));
+            crate::longpoll_probe::mark_reply_dispatched();
+        }
+    }
+}
+
+impl Drop for RvrpRingWaiter {
+    fn drop(&mut self) {
+        if !self.gate_left {
+            self.gate_left = true;
+            self.gate.leave();
+        }
+    }
+}
+
 /// Per-connection FIFO worker for calls that may block.
 struct ConnWorker {
     service: Arc<DataService>,
     conn_id: u64,
+    async_gate: Arc<AsyncGate>,
     queue: Mutex<WorkerQueue>,
     cv: Condvar,
     pending: AtomicUsize,
@@ -172,10 +262,16 @@ struct ConnWorker {
 type WorkerThreads = Arc<Mutex<Vec<JoinHandle<()>>>>;
 
 impl ConnWorker {
-    fn spawn(service: Arc<DataService>, conn_id: u64, threads: &WorkerThreads) -> Arc<Self> {
+    fn spawn(
+        service: Arc<DataService>,
+        conn_id: u64,
+        async_gate: Arc<AsyncGate>,
+        threads: &WorkerThreads,
+    ) -> Arc<Self> {
         let w = Arc::new(Self {
             service,
             conn_id,
+            async_gate,
             queue: Mutex::new(WorkerQueue {
                 calls: VecDeque::new(),
                 closed: false,
@@ -271,6 +367,7 @@ impl ConnWorker {
                 batch.extend(q.calls.drain(..));
             }
             while let Some(call) = batch.pop_front() {
+                self.async_gate.wait_empty();
                 if self.stopping.load(Ordering::SeqCst) {
                     call.responder.finish_err(closed_err());
                     continue;
@@ -292,20 +389,22 @@ impl ConnWorker {
                     let n = frames.len();
                     self.service
                         .dispatch_durable_burst(self.conn_id, &mut frames, &mut results);
+                    self.pending.fetch_sub(n, Ordering::AcqRel);
                     for (responder, (_, res)) in responders.drain(..).zip(results.drain(..)) {
                         finish(responder, res.as_deref().map_err(to_rpc_error));
                     }
-                    self.pending.fetch_sub(n, Ordering::AcqRel);
                     continue;
                 }
                 self.run_one(call, &mut out);
-                self.pending.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
 
+    /// Runs `call` and counts it off `pending` before replying, so a call the peer sends
+    /// after seeing the reply never finds it still queued.
     fn run_one(&self, call: Parked, out: &mut BinWriter) {
         if call.responder.is_cancelled() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
             call.responder
                 .finish_err(RpcError::new(RpcStatus::Cancelled, "cancelled by peer"));
             return;
@@ -313,8 +412,13 @@ impl ConnWorker {
         self.running_stream.store(call.stream_id, Ordering::SeqCst);
         if self.stopping.load(Ordering::SeqCst) {
             self.running_stream.store(0, Ordering::SeqCst);
+            self.pending.fetch_sub(1, Ordering::AcqRel);
             call.responder.finish_err(closed_err());
             return;
+        }
+        let is_fetch = call.opcode == Opcode::RingFetch;
+        if is_fetch {
+            crate::longpoll_probe::mark_fetch_enter();
         }
         let (res, _) = self.service.dispatch_frame_for_conn(
             self.conn_id,
@@ -324,11 +428,18 @@ impl ConnWorker {
             call.payload,
             out,
         );
+        if is_fetch {
+            crate::longpoll_probe::mark_fetch_encoded();
+        }
         self.running_stream.store(0, Ordering::SeqCst);
+        self.pending.fetch_sub(1, Ordering::AcqRel);
         finish(
             call.responder,
             res.map(|()| out.as_slice()).map_err(|e| to_rpc_error(&e)),
         );
+        if is_fetch {
+            crate::longpoll_probe::mark_reply_dispatched();
+        }
         if out.as_slice().len() > MAX_RETAINED_BUF {
             *out = BinWriter::with_capacity(64 * 1024);
         }
@@ -365,13 +476,64 @@ fn finish(responder: UnaryResponder, res: Result<&[u8], RpcError>) {
 
 struct ConnLocal {
     conn_id: u64,
+    service: Arc<DataService>,
     out: BinWriter,
     req: Vec<u8>,
+    async_gate: Arc<AsyncGate>,
     worker: Option<Arc<ConnWorker>>,
+    burst: Vec<Parked>,
+    burst_bytes: usize,
+    frames: Vec<BufferedBurstFrame>,
+    responders: Vec<UnaryResponder>,
+    results: Vec<(FrameHeader, Result<Vec<u8>, DataError>)>,
+}
+
+impl ConnLocal {
+    /// Commit the durable writes parked on this connection thread with one group-commit
+    /// wait and finish their responders, in arrival order.
+    fn commit_burst(&mut self, service: &DataService) {
+        if self.burst.is_empty() {
+            return;
+        }
+        self.burst_bytes = 0;
+        for call in self.burst.drain(..) {
+            if call.responder.is_cancelled() {
+                call.responder
+                    .finish_err(RpcError::new(RpcStatus::Cancelled, "cancelled by peer"));
+            } else {
+                push_burst(call, &mut self.frames, &mut self.responders);
+            }
+        }
+        if self.frames.len() == 1 {
+            let f = self.frames.pop().expect("length checked");
+            let responder = self.responders.pop().expect("one per frame");
+            let (res, _) = service.dispatch_frame_for_conn(
+                self.conn_id,
+                f.hdr.opcode,
+                f.hdr.flags,
+                f.hdr.stream_id,
+                f.payload,
+                &mut self.out,
+            );
+            finish(
+                responder,
+                res.map(|()| self.out.as_slice())
+                    .map_err(|e| to_rpc_error(&e)),
+            );
+            return;
+        }
+        service.dispatch_durable_burst(self.conn_id, &mut self.frames, &mut self.results);
+        for (responder, (_, res)) in self.responders.drain(..).zip(self.results.drain(..)) {
+            finish(responder, res.as_deref().map_err(to_rpc_error));
+        }
+    }
 }
 
 impl Drop for ConnLocal {
     fn drop(&mut self) {
+        if self.async_gate.is_pending() {
+            self.service.cancel_async_waiters_for_conn(self.conn_id);
+        }
         if let Some(w) = self.worker.take() {
             w.close();
         }
@@ -387,7 +549,9 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1 << 32);
 /// [`RpcHandler`] exposing a [`DataService`] over `RVRP` v2.
 pub struct DataRpcHandler {
     service: Arc<DataService>,
-    inline_durable_writes: bool,
+    durable_on_worker: bool,
+    inline_ring_fetch: bool,
+    worker_ring_fetch: bool,
     workers: WorkerThreads,
 }
 
@@ -395,22 +559,50 @@ impl DataRpcHandler {
     pub fn new(service: Arc<DataService>) -> Self {
         Self {
             service,
-            inline_durable_writes: false,
+            durable_on_worker: false,
+            inline_ring_fetch: false,
+            worker_ring_fetch: false,
             workers: Arc::default(),
         }
     }
 
-    /// Run burst-eligible durable writes inline on the event loop (blocking it for the
-    /// group-commit wait, one call at a time) instead of parking them. Measurement knob.
-    pub fn inline_durable_writes(mut self, inline: bool) -> Self {
-        self.inline_durable_writes = inline;
+    // Bench-only knobs for `tests/rvrp_bench.rs`; not for a served handler.
+
+    /// Park wire-durable burst writes on the connection worker, as before the flush hook,
+    /// instead of committing them in `flush_durable_batch`.
+    #[doc(hidden)]
+    pub fn durable_on_worker(mut self, on: bool) -> Self {
+        self.durable_on_worker = on;
+        self
+    }
+
+    /// Run `RingFetch` (including its long-poll wait) inline on the event loop, blocking the
+    /// connection until it returns, instead of parking it. A `CancelStream` on the same
+    /// connection cannot reach a fetch run this way.
+    #[doc(hidden)]
+    pub fn inline_ring_fetch(mut self, on: bool) -> Self {
+        self.inline_ring_fetch = on;
+        self
+    }
+
+    /// Park `RingFetch` on the per-connection `ConnWorker` thread (pre-optimization path)
+    /// instead of registering a direct [`AsyncRingWaiter`] on the [`RingObject`].
+    #[doc(hidden)]
+    pub fn worker_ring_fetch(mut self, on: bool) -> Self {
+        self.worker_ring_fetch = on;
         self
     }
 
     fn parks(&self, opcode: Opcode, flags: u16, body: &[u8]) -> bool {
         self.service.may_block_or_slow_op(opcode, flags, body)
-            && !(self.inline_durable_writes
-                && self.service.is_durable_burst_candidate(opcode, flags, body))
+            && !(self.inline_ring_fetch && opcode == Opcode::RingFetch)
+    }
+
+    fn joins_burst(&self, opcode: Opcode, flags: u16, body: &[u8]) -> bool {
+        !self.durable_on_worker
+            && flags & FLAG_DURABLE != 0
+            && body.len() <= MAX_BURST_BYTES
+            && self.service.is_durable_burst_candidate(opcode, flags, body)
     }
 
     fn call(
@@ -440,18 +632,104 @@ impl DataRpcHandler {
             let mut slot = cell.borrow_mut();
             let conn = slot.get_or_insert_with(|| ConnLocal {
                 conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+                service: Arc::clone(&self.service),
                 out: BinWriter::with_capacity(64 * 1024),
                 req: Vec::with_capacity(64 * 1024),
+                async_gate: Arc::new(AsyncGate::new()),
                 worker: None,
+                burst: Vec::new(),
+                burst_bytes: 0,
+                frames: Vec::new(),
+                responders: Vec::new(),
+                results: Vec::new(),
             });
             let always_inline = matches!(opcode, Opcode::Ping | Opcode::CancelStream);
-            let queued = conn
-                .worker
-                .as_ref()
-                .is_some_and(|w| w.pending.load(Ordering::Acquire) > 0);
+            let queued = conn.async_gate.is_pending()
+                || conn
+                    .worker
+                    .as_ref()
+                    .is_some_and(|w| w.pending.load(Ordering::Acquire) > 0);
+            // Wire-durable writes wait here for `flush_durable_batch`, which `RvrpServer` runs
+            // once their read chunk is parsed; the wire flag is what makes it run.
+            if !always_inline && !queued && self.joins_burst(opcode, flags, body) {
+                if conn.burst.len() == MAX_BURST_FRAMES
+                    || conn.burst_bytes + body.len() > MAX_BURST_BYTES
+                {
+                    conn.commit_burst(&self.service);
+                }
+                let responder = responder.park()?;
+                conn.burst_bytes += body.len();
+                conn.burst.push(Parked {
+                    opcode,
+                    flags,
+                    stream_id,
+                    payload: body.to_vec(),
+                    responder,
+                });
+                return Ok(UnaryAction::Pending);
+            }
+            if !always_inline {
+                conn.commit_burst(&self.service);
+            }
+            // Direct zero-worker RingFetch fast path: returns Ready inline if entries are
+            // already available, or parks an AsyncRingWaiter directly on the RingObject so
+            // RingAppend completes the UnaryResponder without a ConnWorker thread hop.
+            if !always_inline
+                && !queued
+                && opcode == Opcode::RingFetch
+                && !self.inline_ring_fetch
+                && !self.worker_ring_fetch
+            {
+                crate::longpoll_probe::mark_fetch_enter();
+                let conn_id = conn.conn_id;
+                let gate = Arc::clone(&conn.async_gate);
+                match self.service.try_ring_fetch_or_park(
+                    flags,
+                    body,
+                    &mut conn.out,
+                    |reader_id, from_seq, start_seq, item_limit, byte_budget, deadline, spiller| {
+                        let parked_resp = responder.park()?;
+                        gate.enter();
+                        Ok::<AsyncRingWaiter, RpcError>(AsyncRingWaiter {
+                            conn_id,
+                            stream_id,
+                            reader_id,
+                            from_seq,
+                            start_seq,
+                            item_limit,
+                            byte_budget,
+                            deadline,
+                            spiller,
+                            handle: Box::new(RvrpRingWaiter {
+                                responder: Some(parked_resp),
+                                gate,
+                                gate_left: false,
+                            }),
+                        })
+                    },
+                )? {
+                    Ok(TryRingFetch::Ready) => {
+                        crate::longpoll_probe::mark_fetch_encoded();
+                        reply_out.extend_from_slice(conn.out.as_slice());
+                        crate::longpoll_probe::mark_reply_dispatched();
+                        if conn.out.as_slice().len() > MAX_RETAINED_BUF {
+                            conn.out = BinWriter::with_capacity(64 * 1024);
+                        }
+                        return Ok(UnaryAction::Ready);
+                    }
+                    Ok(TryRingFetch::Parked) => return Ok(UnaryAction::Pending),
+                    Ok(TryRingFetch::FallbackToWorker) => {}
+                    Err(e) => return Err(to_rpc_error(&e)),
+                }
+            }
             if !always_inline && (queued || self.parks(opcode, flags, body)) {
                 let worker = conn.worker.get_or_insert_with(|| {
-                    ConnWorker::spawn(Arc::clone(&self.service), conn.conn_id, &self.workers)
+                    ConnWorker::spawn(
+                        Arc::clone(&self.service),
+                        conn.conn_id,
+                        Arc::clone(&conn.async_gate),
+                        &self.workers,
+                    )
                 });
                 let parked = Parked {
                     opcode,
@@ -471,6 +749,10 @@ impl DataRpcHandler {
                     }
                 };
             }
+            let is_fetch = opcode == Opcode::RingFetch;
+            if is_fetch {
+                crate::longpoll_probe::mark_fetch_enter();
+            }
             conn.req.clear();
             conn.req.extend_from_slice(body);
             let req = std::mem::take(&mut conn.req);
@@ -482,6 +764,9 @@ impl DataRpcHandler {
                 req,
                 &mut conn.out,
             );
+            if is_fetch {
+                crate::longpoll_probe::mark_fetch_encoded();
+            }
             conn.req = if recycled.capacity() > MAX_RETAINED_BUF {
                 Vec::with_capacity(64 * 1024)
             } else {
@@ -489,6 +774,9 @@ impl DataRpcHandler {
             };
             res.map_err(|e| to_rpc_error(&e))?;
             reply_out.extend_from_slice(conn.out.as_slice());
+            if is_fetch {
+                crate::longpoll_probe::mark_reply_dispatched();
+            }
             if conn.out.as_slice().len() > MAX_RETAINED_BUF {
                 conn.out = BinWriter::with_capacity(64 * 1024);
             }
@@ -521,6 +809,15 @@ impl RpcHandler for DataRpcHandler {
         responder: &LazyResponder<'_>,
     ) -> Result<UnaryAction, RpcError> {
         self.call(ctx, req_body, reply_out, Some(responder))
+    }
+
+    fn flush_durable_batch(&self) -> Result<(), RpcError> {
+        CONN.with(|cell| {
+            if let Some(conn) = cell.borrow_mut().as_mut() {
+                conn.commit_burst(&self.service);
+            }
+        });
+        Ok(())
     }
 }
 

@@ -18,15 +18,15 @@ pub mod upload;
 pub mod workingset;
 
 pub use cache::{
-    CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore, PagerCache, PlainBlobStore,
-    ResolvedBlobRange, VerifyMode, file_charge,
+    CacheAccountingMode, CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore,
+    PagerCache, PlainBlobStore, ResolvedBlobRange, VerifyMode, file_charge,
 };
 pub use client::{PagerClient, ResolvedRange, default_pager_ring_config};
 pub use daemon::{PagerAdminClient, PagerConfig, PagerDaemon, run_pager_main};
 pub use error::{ErrorCode, PagerError};
 pub use external::{
-    ExternalCache, ExternalFetcher, ExternalRangeStoreFetcher, ResolvedExternalRange,
-    SandboxRegistration, external_object_hash,
+    ExternalCache, ExternalCacheStats, ExternalFetcher, ExternalRangeStoreFetcher,
+    ResolvedExternalRange, SandboxRegistration, external_object_hash,
 };
 pub use peer::PeerRegistry;
 pub use presence::{

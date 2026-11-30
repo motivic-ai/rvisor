@@ -4,6 +4,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
+- **Settled 3-column in-sandbox loopback TCP scoreboard on `main`:** `d1fab880` (`main` with `#265` warden `NetSubsystem`, `#334`, and `#534` idle TCP timer fix; 3 back-to-back runs in §0b-2)
 - **Storage harnesses in one command (`bench storage`):** `e5b8bfb` (`devex-bench-storage`, on `main` `e0866d8` with #436's `Cargo.toml`)
 - **In-sandbox loopback TCP rows:** `2274b13` (`devex-bench-net`, on `main` `d8702f6`)
 - **First x86-64 `rvisor` column, platform matrix (current):** `f5133cf` (`devex-bench-platform-matrix`, PR #251, on `main` `61f006a` with #217 and #236)
@@ -64,7 +65,7 @@ The bench's 1 ms `GET /v1/sandboxes/<job>` polling for `exit_observed` runs insi
 
 - `--platform kvm` for rvisor or runsc: this WSL2 host's `/dev/kvm` is nested, so its timings are not realistic.
 - Concurrent creates, multiple workers or shards (this measures sequential single-create latency), and keep-alive API clients.
-- Clone/restore-based creates (`SpawnSource::Manifest`): not yet wired through the worker.
+- Clone/restore-based creates: measured in the next section.
 - Exec through the warden control endpoint (F9) does not exist yet. "First guest output" is the guest's own console write, observed on the worker's stdout.
 - Interleaved cold/pool columns. Proc-column exit times are polled at 50 us, so do not read the native column below 0.1 ms.
 
@@ -227,6 +228,280 @@ runsc: first output 38.36 .. 49.65 | exit 42.64 .. 55.54
 rvisor --run: first output 3.08 .. 4.16 | exit 4.26 .. 5.93
 rvisor plane cold: create returned 16.66 .. 20.29 | exit 36.20 .. 43.42
 rvisor plane pool=4: create returned 14.75 .. 20.05 | exit 33.39 .. 45.49
+```
+
+## Clone, stop and resume through the control plane, beside `runsc checkpoint` / `restore` (`cargo xtask bench create`, snapshot rows)
+
+> **Not re-measured; nothing below is settled.** These numbers come from `9434442`, before the review fixes to the bench. At that commit the clone and resume rows also accepted a sandbox that came back `exited`, so a restore that failed at once counted as a fast clone, and runsc ran n=20 against rvisor's n=100, so the two p99 columns are not comparable. The bench now requires `running`, requires every terminate in these rows to answer `status=delivered`, and runs the same n on both sides. It was not re-run at the PR's final code commit `37c11db`: every reading of the shared host's 1-minute load average over the hour this was attempted was between 68 and 198, and a 40-minute wait for it to drop below 50 timed out. One attempt at `d928130`, with load average 84 at start and 158 at the end, measured nothing. In trial 1 the clone rows failed on a bench bug (fixed in `3ad7d2a`). In trials 2 and 3 the worker missed its lease under the load and fenced itself. Native first output in that run was 0.21 .. 2.83 ms, against 0.17 .. 0.19 ms below. Re-run `cargo xtask bench create` on a quieter host before quoting any of these numbers.
+
+- **Command:** `cargo xtask bench create` (same defaults as above, plus `--restores 20`). The snapshot rows run inside each of the three trials, after the cold and pooled rows; `--skip-snapshot` leaves them out.
+- **Commit:** `9434442bd6ead6862b7fbb712115a5b2de73cd54` (`control-api-clone`: `main` `d8702f6` + PR #276 `01896fc` + PR #275 `cfd10a4` + this work); `rustc 1.100.0`, `--release`; probe compiled by `gcc 13.3.0`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host: load average 22 at start and 13 at the end of the run (61 s wall for all three trials).
+- **rvisor platform:** `RVISOR_PLATFORM=systrap`. **runsc:** `release-20261123.2`, `--platform=systrap`, `create`/`start`/`checkpoint`/`restore --background=true --detach` inside `unshare -Urm` (the driver storage added for the `runtime` scoreboard, now shared through `runsc_checkpoint_restore_samples`).
+
+Guest, both sides: the freestanding probe in mode `snapshot 1024 1200`: it touches 1024 pages (4 MiB), prints `ready`, then sleeps in 1200 naps of 50 ms. The fourth argument is new; it defaults to 200 as before, and both sides pass 1200 here so the rvisor template outlives a trial.
+
+What the rows measure, all sequential, fresh loopback connection per call, the bench's monotonic clock:
+
+- **clone:** one cold-booted template, one `POST /v1/sandboxes/<id>/snapshot` (`mode=fork`, it keeps running); then 100 `POST /v1/sandboxes` with `mode=clone`, the manifest, `wait_ready=true`, each terminated once ready. A new job id each time; the warden restores into it with `StartFromManifest` (clone).
+- **stop:** `POST /v1/sandboxes/<id>/snapshot` with `mode=stop` on one job. It returns once the worker answered `Committed`, which it does after the sandbox exited, and once the API committed the job's `Moved` exit (the job is then stopped).
+- **resume:** right after each stop, `POST /v1/sandboxes` with `mode=resume`, the same job id and the stop's manifest, `wait_ready=true`. 100 stop+resume cycles of one job, each resume restoring the previous resume's snapshot.
+- **runsc checkpoint / restore:** 20 cycles per trial, each a fresh container: `checkpoint --image-path` (stops the container) and `restore --detach` into a second container, timed around the `runsc` command alone.
+
+Rows are not equal work. `runsc restore` timing covers the `runsc` command only (sentry start plus reading the checkpoint image); the rvisor rows cover the whole control plane (API, log commit, placement, push, warden spawn and restore, readiness commit). The rvisor manifest is in the worker's local blob directory; nothing moves between machines.
+
+### Headline (p50 range across 3 trials; p99 range in brackets)
+
+| | rvisor via control plane | runsc |
+|---|---|---|
+| sandbox from a snapshot, running | clone **10.5 .. 13.7** [14.2 .. 22.6]; resume **11.1 .. 12.0** [13.9 .. 17.4] | `restore --detach` **31.9 .. 36.6** [34.2 .. 82.6] |
+| snapshot and stop | stop snapshot **38.7 .. 39.6** [44.9 .. 49.6] | `checkpoint` **12.0 .. 14.0** [15.2 .. 161.7] |
+| for reference: cold create, same run | 9.7 .. 10.3 [11.1 .. 14.2] | `runsc do` first output 32.1 .. 34.3 |
+
+Decided: a clone or resume through the whole control plane returns a running sandbox in about a third of the time `runsc restore` takes for the same guest on this host; the ranges do not overlap. Not decided: whether clone beats cold boot. Clone p50 (10.5–13.7) overlaps cold create (9.7–10.3) for this 4 MiB guest. Per stage (p50, trials 1..3), a clone spends a little more than a cold create in the two warden stages, `worker_recv -> boot_sent` 3.9–4.2 ms against 3.4–3.6 and `boot_sent -> warden_ready` (restore against boot) 3.0–3.4 ms against 2.7–3.0; the other stages match. This guest boots too fast for a restore to pay off.
+
+Follow-up: an rvisor stop takes about three times as long as `runsc checkpoint` (38.7–39.6 ms against 12.0–14.0). It includes the snapshot, the kill, the worker's exit wait and the exit commit; the bench does not trace its stages yet, so where the time goes is not measured here.
+
+### Not measured here
+
+- Clones placed on a worker other than the one holding the manifest: the manifest is local to its worker until the registry/pager path serves it.
+- Clones from the pre-started warden pool (the snapshot rows run with `--warden-pool-size 0`), concurrent clones, larger guests, `Delta` snapshots.
+- Guest output after a restore: the restored guest is parked, so the rows stop at "ready". Restored sandboxes lose their signal handlers (kernel, issue #257), so the bench terminates them with `grace_ms=0`.
+- `--platform kvm` for either side (nested `/dev/kvm`).
+
+### Verbatim raw output (commit `9434442`, `cargo xtask bench create`)
+
+```text
+=== rvisor end-to-end create scoreboard (M5 demo 2) ===
+host: linux/x86_64 (32 CPUs) | guest: static freestanding probe `hello` (write + exit_group) | creates=100 warmup=5 trials=3 | rvisor RVISOR_PLATFORM=systrap | runsc runsc version release-20261123.2 --platform=systrap | pool_size=4
+
+--- trial 1 (realtime-vs-monotonic drift over trial: +0.1 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.18 / 0.28 | 0.26 / 0.38 (process exit) |
+| runsc | (no create step) | 32.62 / 36.74 | 35.66 / 40.30 (process exit) |
+| rvisor --run | (no create step) | 2.43 / 2.85 | 3.37 / 3.93 (process exit) |
+| rvisor plane cold | 9.99 / 14.18 | 9.58 / 13.86 | 22.29 / 33.49 (exit committed) |
+| rvisor plane pool=4 | 7.86 / 9.28 | 7.45 / 8.80 | 19.84 / 22.67 (exit committed) |
+
+rvisor plane cold: create p99 14.18 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.20 | 0.14 / 0.20 |
+| create_committed | api_accept | 1.48 / 5.45 | 1.60 / 5.58 |
+| sched_seen | create_committed | -0.02 / 0.02 | 1.57 / 5.55 |
+| placed | sched_seen | 1.71 / 2.04 | 3.21 / 7.17 |
+| pushed | placed | 0.03 / 0.06 | 3.23 / 7.20 |
+| worker_recv | pushed | 0.07 / 0.97 | 3.31 / 7.42 |
+| boot_sent | worker_recv | 3.48 / 3.92 | 6.85 / 11.19 |
+| warden_ready | boot_sent | 2.80 / 3.40 | 9.67 / 13.90 |
+| ready_committed | warden_ready | 0.11 / 0.18 | 9.79 / 13.99 |
+| create_returned | ready_committed | 0.18 / 0.35 | 9.99 / 14.18 |
+| first_output | boot_sent | 2.70 / 3.40 | 9.58 / 13.86 |
+| warden_exited | first_output | 2.71 / 3.50 | 12.22 / 16.65 |
+| exit_recorded | warden_exited | 6.53 / 6.59 | 18.76 / 23.17 |
+| exit_sent | exit_recorded | 2.36 / 3.24 | 21.13 / 29.22 |
+| exit_committed | exit_sent | 1.13 / 1.56 | 22.29 / 33.49 |
+| exit_observed | exit_committed | 0.17 / 0.54 | 22.50 / 33.79 |
+
+rvisor plane pool=4: create p99 9.28 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.54 / 2.09 | 1.67 / 2.24 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.65 / 2.22 |
+| placed | sched_seen | 1.64 / 2.05 | 3.25 / 4.16 |
+| pushed | placed | 0.03 / 0.06 | 3.28 / 4.18 |
+| worker_recv | pushed | 0.07 / 0.09 | 3.35 / 4.26 |
+| boot_sent | worker_recv | 2.25 / 2.51 | 5.57 / 6.72 |
+| warden_ready | boot_sent | 2.00 / 2.29 | 7.55 / 8.80 |
+| ready_committed | warden_ready | 0.10 / 0.17 | 7.64 / 8.89 |
+| create_returned | ready_committed | 0.17 / 0.38 | 7.86 / 9.28 |
+| first_output | boot_sent | 1.90 / 2.21 | 7.45 / 8.80 |
+| warden_exited | first_output | 2.57 / 3.63 | 10.05 / 11.94 |
+| exit_recorded | warden_exited | 6.55 / 6.64 | 16.59 / 18.49 |
+| exit_sent | exit_recorded | 2.24 / 3.45 | 18.78 / 21.60 |
+| exit_committed | exit_sent | 1.08 / 1.73 | 19.84 / 22.67 |
+| exit_observed | exit_committed | 0.17 / 0.42 | 20.13 / 22.84 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 10.51 / 14.22 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 38.75 / 44.92 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 11.10 / 13.87 | 100 |
+| runsc checkpoint (container stopped) | 13.51 / 15.20 | 20 |
+| runsc restore --detach (running) | 36.03 / 42.40 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.17 / 0.28 | 0.17 / 0.28 |
+| create_committed | api_accept | 1.22 / 1.72 | 1.39 / 1.90 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.38 / 1.89 |
+| placed | sched_seen | 1.66 / 1.90 | 3.03 / 3.60 |
+| pushed | placed | 0.03 / 0.16 | 3.07 / 3.62 |
+| worker_recv | pushed | 0.07 / 0.13 | 3.16 / 3.69 |
+| boot_sent | worker_recv | 3.91 / 4.89 | 7.07 / 8.17 |
+| warden_ready | boot_sent | 3.01 / 3.72 | 10.11 / 11.53 |
+| ready_committed | warden_ready | 0.11 / 2.50 | 10.30 / 13.89 |
+| create_returned | ready_committed | 0.19 / 1.37 | 10.51 / 14.22 |
+
+--- trial 2 (realtime-vs-monotonic drift over trial: -0.5 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.19 / 0.38 | 0.28 / 0.48 (process exit) |
+| runsc | (no create step) | 34.25 / 39.11 | 37.22 / 42.51 (process exit) |
+| rvisor --run | (no create step) | 2.39 / 2.95 | 3.31 / 3.90 (process exit) |
+| rvisor plane cold | 9.72 / 11.14 | 9.35 / 10.72 | 21.66 / 25.39 (exit committed) |
+| rvisor plane pool=4 | 8.39 / 16.31 | 7.97 / 15.85 | 20.88 / 58.62 (exit committed) |
+
+rvisor plane cold: create p99 11.14 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.52 / 1.99 | 1.69 / 2.13 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.66 / 2.11 |
+| placed | sched_seen | 1.62 / 2.02 | 3.21 / 3.79 |
+| pushed | placed | 0.03 / 0.06 | 3.24 / 3.82 |
+| worker_recv | pushed | 0.07 / 0.12 | 3.32 / 3.88 |
+| boot_sent | worker_recv | 3.37 / 4.17 | 6.71 / 7.57 |
+| warden_ready | boot_sent | 2.74 / 3.31 | 9.42 / 10.84 |
+| ready_committed | warden_ready | 0.11 / 0.19 | 9.54 / 10.96 |
+| create_returned | ready_committed | 0.18 / 0.33 | 9.72 / 11.14 |
+| first_output | boot_sent | 2.63 / 3.19 | 9.35 / 10.72 |
+| warden_exited | first_output | 2.62 / 3.03 | 11.92 / 13.94 |
+| exit_recorded | warden_exited | 6.54 / 6.61 | 18.41 / 20.53 |
+| exit_sent | exit_recorded | 2.21 / 3.59 | 20.63 / 24.21 |
+| exit_committed | exit_sent | 1.07 / 1.54 | 21.66 / 25.39 |
+| exit_observed | exit_committed | 0.18 / 0.52 | 21.90 / 25.53 |
+
+rvisor plane pool=4: create p99 16.31 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.44 / 5.99 | 1.65 / 6.14 |
+| sched_seen | create_committed | -0.02 / 0.03 | 1.63 / 6.09 |
+| placed | sched_seen | 1.65 / 5.33 | 3.36 / 9.43 |
+| pushed | placed | 0.03 / 0.06 | 3.40 / 9.47 |
+| worker_recv | pushed | 0.07 / 0.11 | 3.47 / 9.54 |
+| boot_sent | worker_recv | 2.31 / 6.29 | 5.90 / 13.68 |
+| warden_ready | boot_sent | 2.02 / 2.52 | 8.06 / 15.98 |
+| ready_committed | warden_ready | 0.11 / 0.18 | 8.16 / 16.08 |
+| create_returned | ready_committed | 0.18 / 0.32 | 8.39 / 16.31 |
+| first_output | boot_sent | 1.93 / 2.44 | 7.97 / 15.85 |
+| warden_exited | first_output | 2.68 / 5.99 | 10.84 / 21.03 |
+| exit_recorded | warden_exited | 6.55 / 6.62 | 17.38 / 27.68 |
+| exit_sent | exit_recorded | 2.27 / 7.22 | 19.73 / 51.74 |
+| exit_committed | exit_sent | 1.08 / 4.61 | 20.88 / 58.62 |
+| exit_observed | exit_committed | 0.18 / 0.60 | 21.15 / 58.91 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 13.67 / 22.55 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 39.58 / 49.57 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 11.90 / 15.51 | 100 |
+| runsc checkpoint (container stopped) | 12.03 / 161.65 | 20 |
+| runsc restore --detach (running) | 31.94 / 34.19 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.19 / 0.28 | 0.19 / 0.28 |
+| create_committed | api_accept | 1.34 / 3.16 | 1.53 / 3.41 |
+| sched_seen | create_committed | -0.01 / 0.04 | 1.51 / 3.36 |
+| placed | sched_seen | 1.80 / 5.31 | 3.36 / 7.13 |
+| pushed | placed | 0.04 / 0.14 | 3.39 / 7.17 |
+| worker_recv | pushed | 0.09 / 0.17 | 3.50 / 7.28 |
+| boot_sent | worker_recv | 4.24 / 7.11 | 7.98 / 11.79 |
+| warden_ready | boot_sent | 3.36 / 3.95 | 11.60 / 15.35 |
+| ready_committed | warden_ready | 1.29 / 6.51 | 13.24 / 20.80 |
+| create_returned | ready_committed | 0.22 / 1.84 | 13.67 / 22.55 |
+
+--- trial 3 (realtime-vs-monotonic drift over trial: -0.5 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.17 / 0.35 | 0.26 / 0.38 (process exit) |
+| runsc | (no create step) | 32.14 / 34.40 | 35.05 / 38.10 (process exit) |
+| rvisor --run | (no create step) | 2.39 / 3.10 | 3.34 / 4.05 (process exit) |
+| rvisor plane cold | 10.33 / 12.48 | 9.93 / 12.10 | 22.61 / 29.29 (exit committed) |
+| rvisor plane pool=4 | 8.27 / 9.76 | 7.83 / 9.28 | 20.59 / 22.78 (exit committed) |
+
+rvisor plane cold: create p99 12.48 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.51 / 2.19 | 1.63 / 2.33 |
+| sched_seen | create_committed | -0.02 / 0.05 | 1.61 / 2.34 |
+| placed | sched_seen | 1.74 / 2.42 | 3.37 / 4.45 |
+| pushed | placed | 0.03 / 0.07 | 3.40 / 4.49 |
+| worker_recv | pushed | 0.07 / 0.12 | 3.46 / 4.58 |
+| boot_sent | worker_recv | 3.56 / 4.94 | 7.06 / 9.08 |
+| warden_ready | boot_sent | 2.96 / 3.63 | 10.02 / 12.19 |
+| ready_committed | warden_ready | 0.12 / 0.19 | 10.15 / 12.30 |
+| create_returned | ready_committed | 0.19 / 0.36 | 10.33 / 12.48 |
+| first_output | boot_sent | 2.88 / 3.44 | 9.93 / 12.10 |
+| warden_exited | first_output | 2.76 / 3.52 | 12.68 / 16.16 |
+| exit_recorded | warden_exited | 6.56 / 6.67 | 19.22 / 22.76 |
+| exit_sent | exit_recorded | 2.34 / 3.28 | 21.53 / 28.15 |
+| exit_committed | exit_sent | 1.14 / 1.48 | 22.61 / 29.29 |
+| exit_observed | exit_committed | 0.19 / 0.52 | 22.94 / 29.49 |
+
+rvisor plane pool=4: create p99 9.76 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.20 | 0.14 / 0.20 |
+| create_committed | api_accept | 1.65 / 2.18 | 1.78 / 2.36 |
+| sched_seen | create_committed | -0.02 / 0.03 | 1.77 / 2.38 |
+| placed | sched_seen | 1.72 / 2.07 | 3.46 / 4.22 |
+| pushed | placed | 0.03 / 0.06 | 3.50 / 4.25 |
+| worker_recv | pushed | 0.07 / 0.13 | 3.57 / 4.36 |
+| boot_sent | worker_recv | 2.33 / 2.96 | 5.89 / 6.91 |
+| warden_ready | boot_sent | 2.08 / 2.55 | 7.91 / 9.45 |
+| ready_committed | warden_ready | 0.10 / 0.16 | 8.01 / 9.55 |
+| create_returned | ready_committed | 0.18 / 0.36 | 8.28 / 9.76 |
+| first_output | boot_sent | 2.01 / 2.37 | 7.83 / 9.28 |
+| warden_exited | first_output | 2.69 / 3.15 | 10.58 / 12.27 |
+| exit_recorded | warden_exited | 6.54 / 6.63 | 17.09 / 18.83 |
+| exit_sent | exit_recorded | 2.30 / 2.94 | 19.46 / 21.59 |
+| exit_committed | exit_sent | 1.13 / 1.61 | 20.59 / 22.78 |
+| exit_observed | exit_committed | 0.18 / 0.43 | 20.81 / 23.18 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 10.98 / 14.97 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 38.70 / 45.88 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 12.02 / 17.44 | 100 |
+| runsc checkpoint (container stopped) | 14.02 / 16.27 | 20 |
+| runsc restore --detach (running) | 36.57 / 82.63 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.17 / 0.29 | 0.17 / 0.29 |
+| create_committed | api_accept | 1.33 / 2.81 | 1.51 / 2.97 |
+| sched_seen | create_committed | -0.02 / 0.04 | 1.50 / 2.96 |
+| placed | sched_seen | 1.84 / 2.15 | 3.33 / 4.83 |
+| pushed | placed | 0.03 / 0.07 | 3.37 / 4.87 |
+| worker_recv | pushed | 0.07 / 0.39 | 3.45 / 5.39 |
+| boot_sent | worker_recv | 4.12 / 4.94 | 7.61 / 9.15 |
+| warden_ready | boot_sent | 3.01 / 3.50 | 10.66 / 12.60 |
+| ready_committed | warden_ready | 0.10 / 2.93 | 10.79 / 14.46 |
+| create_returned | ready_committed | 0.18 / 1.42 | 10.98 / 14.97 |
+
+--- spread of p50 across trials (min .. max ms) ---
+native: first output 0.17 .. 0.19 | exit 0.26 .. 0.28
+runsc: first output 32.14 .. 34.25 | exit 35.05 .. 37.22
+rvisor --run: first output 2.39 .. 2.43 | exit 3.31 .. 3.37
+rvisor plane cold: create returned 9.72 .. 10.33 | exit 21.66 .. 22.61
+rvisor plane pool=4: create returned 7.86 .. 8.39 | exit 19.84 .. 20.88
+rvisor plane: clone from manifest (create returned, ready): 10.51 .. 13.67
+rvisor plane: stop snapshot (returned, sandbox exited): 38.70 .. 39.58
+rvisor plane: resume from manifest (create returned, ready): 11.10 .. 12.02
+runsc checkpoint (container stopped): 12.03 .. 14.02
+runsc restore --detach (running): 31.94 .. 36.57
 ```
 
 ## Real-workload rows (`cargo xtask bench workloads`, issue 353)
@@ -501,6 +776,54 @@ Comparison with the network swath's numbers for the same workload. In the same s
 - **Bulk differs, and why is not decided.** This row moves 16 MiB and the network bench moves 4 MiB; `guest_tcp_3col` runs `rvisor` in-process (the guest under a platform backend inside the bench process, not the `rvisor-warden` binary); and native bulk swings 2x between runs in both harnesses. The probe run by hand under `runsc` gave `131`, `132` and `634 Mbps` with 4 MiB and `443`, `454` and `832 Mbps` with 16 MiB. The command of those six runs was not recorded, so they are a claim and not a measurement, and the two sets overlap each other and the 3-run range above (`475–1,843 Mbps`). Read `runsc` bulk as a direction only.
 - Workload 2 (sandbox to sandbox through the switch) and Layers 1–4 need a host-side switch and peer. They stay in `guest_tcp_3col`, which `cargo xtask bench net` now runs in one command.
 
+#### 0b-2. Settled 3-Column Loopback TCP Scoreboard on `main` (`d1fab880`, 3 Back-to-Back Runs, Roadmap Step 17 M6)
+
+Now that PR #265 (warden `NetSubsystem`), PR #334 (`guest_tcp_3col` warden rows), and PR #534 (idle TCP timer fix) are all on `main`, `rvisor-warden` measures `tcp_rtt_us` and `tcp_bulk_mbps` across all three backends (`systrap`, `kvm`, `ptrace`) directly from `main`.
+
+- **Commit:** `d1fab880` (`origin/main`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` profile (`cargo build --release --bin rvisor-warden` and `cargo xtask bench runtime`); freestanding zero-libc static ELF64 probe compiled with `gcc 13.3.0`
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM, Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (shared host; 1-minute load average 12.20, 9.33, 8.53 on 32 threads at the start of runs 1, 2, 3)
+- **gVisor comparator:** `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap` (`--rootless --ignore-cgroups --network=none do -quiet` for startup/syscall/fault/memory/TCP; `unshare -Urm` OCI for snapshot/restore)
+- **Command:**
+
+```bash
+cargo build --release --bin rvisor-warden
+for i in 1 2 3; do
+  echo "### run $i loadavg: $(cat /proc/loadavg)"
+  cargo xtask bench runtime \
+    --rvisor-platforms systrap,kvm,ptrace \
+    --warden-bin target/release/rvisor-warden
+  echo "exit=$?"
+done
+```
+
+3-run min–max spread across all 5 columns (all 3 runs exited `0`, every TCP cell measured):
+
+| Metric | `native` | `runsc` `release-20261123.2` systrap | `rvisor` systrap | `rvisor` kvm (nested) | `rvisor` ptrace |
+|---|---|---|---|---|---|
+| **Loopback TCP 64 B RTT p50** | `10.32–10.51 us` (p99 `22.63–24.67 us`) | `51.91–87.25 us` (p99 `278.50–722.63 us`) | `13.98–25.27 us` (p99 `26.97–846.01 us`) | `50.63–72.68 us` (p99 `80.47–133.77 us`) | `161.37–179.56 us` (p99 `249.63–337.43 us`) |
+| **Loopback TCP bulk, 16 MiB one way** | `27,334–34,813 Mbps` (`3.86–4.91 ms`) | `515–1,990 Mbps` (`67.46–260.50 ms`) | `3,244–9,003 Mbps` (`14.91–41.37 ms`) | `3,017–4,911 Mbps` (`27.33–44.49 ms`) | `1,929–2,096 Mbps` (`64.03–69.59 ms`) |
+| Start-up (p50) | `0.21–0.22 ms` | `38.63–51.57 ms` | `5.19–9.36 ms` | `43.58–73.95 ms` | `5.29–7.29 ms` |
+| Syscall (`getpid`) | `80.31–81.58 ns` | `2,183–3,799 ns` | `1,710–2,336 ns` | `6,678–8,035 ns` | `14,924–18,333 ns` |
+| Syscall (`getpid`, libc-shaped site) | `80.92–82.95 ns` | `408–1,070 ns` | `282–1,378 ns` | `6,667–8,788 ns` | `17,892–18,691 ns` |
+| Page fault (4 KiB anon) | `1.15–1.56 us` | `2.21–2.95 us` | `2.42–3.96 us` | `8.45–13.72 us` | `2.87–3.54 us` |
+| Memory per sandbox (host PSS) | `24–28 KiB` | `51,582–52,238 KiB` | `8,703–8,823 KiB` | `8,507–8,731 KiB` | `8,562–8,790 KiB` |
+| Snapshot (1,024 pages) | (no meaning) | `12.33–18.13 ms` | `9.20–16.79 ms` | `11.07–15.27 ms` | `11.44–12.93 ms` |
+| Restore (1,024 pages) | (no meaning) | `32.20–52.70 ms` | `3.88–6.45 ms` | `3.40–6.05 ms` | `4.05–4.99 ms` |
+
+Settled by the three runs (no overlap between ranges):
+
+- **`rvisor` systrap vs `runsc` systrap (loopback TCP RTT):** `rvisor` systrap p50 RTT (`13.98–25.27 us`) is strictly lower than `runsc` systrap (`51.91–87.25 us`) in all 3 runs (~2–6x lower, and `1.3–2.4x` native `10.32–10.51 us`).
+- **`rvisor` systrap vs `runsc` systrap (loopback TCP bulk):** `rvisor` systrap (`3,244–9,003 Mbps`) is strictly faster than `runsc` systrap (`515–1,990 Mbps`) in all 3 runs (~2–17x higher, with no overlap).
+- **`rvisor` systrap vs `rvisor` ptrace:** `rvisor` systrap beats `rvisor` ptrace on both RTT (`13.98–25.27 us` vs `161.37–179.56 us`) and bulk (`3,244–9,003 Mbps` vs `1,929–2,096 Mbps`).
+- **CI regression guard:** the fast `main`-push scoreboard step in `.github/workflows/ci.yml` (`--startup-iters 3 --syscall-iters 2000 --pagefault-pages 64`) completed in `2.05 s` locally and now asserts `tcp_rtt_us` and `tcp_bulk_mbps` are `"measured"` alongside the 6 core metrics.
+
+Not settled:
+
+- **Bare-metal KVM:** `/dev/kvm` on this WSL2 host is nested, so `rvisor` kvm RTT (`50.63–72.68 us`, overlapping `runsc` systrap) and bulk (`3,017–4,911 Mbps`) are not representative of bare-metal KVM.
+- **Exact bulk ratio under shared-host contention:** run 3 saw transient host contention (raising `rvisor` systrap p99 RTT to `846 us` and lowering bulk from `9,000 Mbps` to `3,244 Mbps`, while `runsc` bulk swung `515–1,990 Mbps`), so the ordering is settled but exact ratios require a quiet dedicated host.
+- **`rvisor` ptrace vs `runsc` systrap bulk:** their ranges (`1,929–2,096 Mbps` vs `515–1,990 Mbps`) touch/overlap.
+
 ### 0c. Storage Swath's 3-Column Harnesses, One Command (`e5b8bfb`, 3 Back-to-Back Runs, Roadmap Step 6, Issue 140)
 
 `cargo xtask bench storage` runs the storage swath's two harnesses unchanged, each with the release command its crate's `BENCHMARKS.md` documents, after a `--no-run` build, under `timeout 1800`:
@@ -728,6 +1051,39 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 | `drain_p50_ms` / `p95` / `p99` / `max` | `0.000` / `0.001` / `0.002` / `0.004 ms` | Identical across all 3 runs |
 | `total_drain_ms` | `0.036–0.037 ms` | In-memory protocol state machine only — **not** live warden snapshot/migration |
 
+### 4. Remote Client to a Local Stack (`e2e/run_e2e.py --tier remote`, Issue 356): Same Host Only
+
+The stack and the client ran on **one machine**: the client reached the API through the machine's own non-loopback address, so this measures the stack and the HTTP path, not a network. Nothing is decided from it; it is the reference the two-machine row will be read against.
+
+- **Commit:** `fdb4c66` (PR 380's branch), two clean clones of it: one for the stack, one for the client (Python only, nothing built).
+- **Toolchain and profile:** `rustc 1.100.0`, release (`cargo xtask local-stack --release`).
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores, 32 threads), 78 GiB RAM, Ubuntu 24.04.3 under WSL2 (kernel 6.18), Python 3.12.3; warden platform systrap (the default). Shared with other builds: load average 109-110 (1-minute) during all three runs.
+- **Stack** (from its clone; 3 min 47 s from the command to the client file on this host, with the toolchain installed and the crate download cache warm):
+  `cargo xtask local-stack --release --worker real --listen <non-loopback address of the host>:<free port> --api-key-file <path> --client-env <path>`
+- **Client** (from the other clone, three runs back to back, `RVISOR_*` unset):
+  `PYTHONDONTWRITEBYTECODE=1 timeout 600 python3 e2e/run_e2e.py --client-env <path> --tier remote --remote-iters 10`
+- **What each column is:** `create_to_ready` is `POST /v1/sandboxes` with the server-side ready wait until the response says `running`; `terminate_to_exit` starts at the terminate call, after a 250 ms settle (issue 338), and ends when `GET /v1/sandboxes/<id>` shows an exit record: the SIGTERM, the guest's exit, the warden's teardown and the exit report through worker, scheduler and API; `get_rtt` is one `GET /v1/sandboxes/<id>` of a running sandbox. 10 sandboxes per run, 10 GETs each.
+
+| Metric (ms) | run 1 p50 (min-max) | run 2 p50 (min-max) | run 3 p50 (min-max) | p50 spread across runs |
+|---|---|---|---|---|
+| `create_to_ready` | `65.70` (`54.69`-`962.88`) | `63.94` (`45.22`-`86.13`) | `91.08` (`66.07`-`128.42`) | `63.94`-`91.08` |
+| `terminate_to_exit` | `57.15` (`49.94`-`410.58`) | `56.15` (`48.38`-`126.92`) | `74.23` (`50.65`-`268.39`) | `56.15`-`74.23` |
+| `get_rtt` (n=100) | `0.334` (`0.156`-`8.818`) | `0.320` (`0.162`-`6.948`) | `0.347` (`0.195`-`4.802`) | `0.320`-`0.347` |
+| exit codes | 10 × `0` | 10 × `0` | 10 × `0` | `sigterm_retries` 0 in every run |
+
+**Two machines (x86-64 Linux stack, arm64 client):** *empty.* This host is behind WSL2's NAT, so no second machine can reach it, and no agent has a second machine. The row is asked of the orchestrator with the same two commands from a clean checkout of `main`.
+
+Raw `remote_summary` lines (the `api_url` field shows the host's address; elided here):
+
+```text
+run 1 loadavg: 109.97 88.15 72.49
+remote_summary={"api_url": "<elided>", "create_to_ready_ms": {"max": 962.879, "min": 54.687, "n": 10, "p50": 65.702}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 8.818, "min": 0.156, "n": 100, "p50": 0.334}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 10, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 410.58, "min": 49.941, "n": 10, "p50": 57.145}}
+run 2 loadavg: 109.17 88.35 72.64
+remote_summary={"api_url": "<elided>", "create_to_ready_ms": {"max": 86.126, "min": 45.224, "n": 10, "p50": 63.939}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 6.948, "min": 0.162, "n": 100, "p50": 0.32}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 10, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 126.915, "min": 48.382, "n": 10, "p50": 56.15}}
+run 3 loadavg: 109.16 88.69 72.83
+remote_summary={"api_url": "<elided>", "create_to_ready_ms": {"max": 128.415, "min": 66.073, "n": 10, "p50": 91.084}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 4.802, "min": 0.195, "n": 100, "p50": 0.347}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 10, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 268.385, "min": 50.654, "n": 10, "p50": 74.233}}
+```
+
 ## Measurement & Design Decisions Settled
 
 1. **Host-side process-tree PSS vs guest-only `/proc/self/status` `VmRSS`:** Measuring guest-only `VmRSS` reported `904–2,848 KiB` for `runsc` while hiding ~49–50 MiB of host sentry/gofer/systrap memory, whereas summing raw `VmRSS` across `runsc`'s 8 processes double-counted ~18.6 MiB of shared executable pages (`68,328–69,808 KiB`). Reading `/proc/<pid>/smaps_rollup` `Pss:` strictly for our spawned process tree reports the true proportional single-sandbox host footprint (`48.5–49.9 MiB` for `runsc` vs `724–728 KiB` native), while also reporting `RssAnon` (`~13.0–13.1 MiB` for `runsc` vs `56–60 KiB` native) to show marginal per-sandbox private RAM at density.
@@ -743,8 +1099,62 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 - **Bare-metal KVM:** the `rvisor` kvm column in §0 is nested KVM under WSL2; the quiet rented VM in §0a has no `/dev/kvm`; bare metal is not available (issue 229).
 - **KVM platform (`runsc --platform=kvm`):** This WSL2 host exposes `/dev/kvm` only via nested virtualisation, which yields unrealistic KVM exit timings.
 - **Live control-plane join (`membership_commit`, `scheduler_push`) and live M5 spot drain:** Measured here against an in-process mock / `NullWorkerState`; live N1+N2+N3+N4 join and M5 C6 drain will be recorded once those daemons are wired end-to-end.
-- **`rvisor` loopback TCP on `main`:** the warden on `main` has no `NetSubsystem` (`socket` returns `ENOSYS`) until PR #265; the only `rvisor` TCP numbers here are the one interim run in §0b. The TCP rows are not in the CI scoreboard check yet.
 - **Native arm64 timings on this host:** This machine is x86-64; native arm64 runtime + live `rvisor-warden` numbers run directly on GitHub Actions `ubuntu-24.04-arm` CI (§1b), in a Docker VM on an Apple M3 Pro (§1b-2) and on a rented native arm64 VM with `runsc` (§1b-3).
+
+## Verbatim Raw Output — Settled In-Sandbox Loopback TCP Scoreboard on `main` (Commit `d1fab880`)
+
+Three back-to-back runs on `main` (`d1fab880`) with `cargo xtask bench runtime --rvisor-platforms systrap,kvm,ptrace --warden-bin target/release/rvisor-warden`. Cargo build/running lines on stderr are omitted.
+
+```text
+### run 1 loadavg: 12.20 5.21 3.67 2/1175 2988233
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.21 ms (min=0.20, max=0.25) | 38.63 ms (min=35.29, max=43.09) | 5.19 ms (min=4.91, max=5.87) | 43.58 ms (min=32.81, max=52.39) | 5.55 ms (min=5.15, max=5.89) |
+| Syscall (`getpid`) | 81.28 ns/call | 2183.40 ns/call | 1710.20 ns/call | 6677.69 ns/call | 18217.22 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 80.92 ns/call | 412.29 ns/call | 293.42 ns/call | 6701.67 ns/call | 18690.77 ns/call |
+| Page fault (4 KiB anon) | 1.15 us/4KiB (mmap+fault=1.15 us/4KiB) | 2.21 us/4KiB (mmap+fault=2.35 us/4KiB) | 2.42 us/4KiB (mmap+fault=2.42 us/4KiB) | 8.45 us/4KiB (mmap+fault=8.47 us/4KiB) | 3.54 us/4KiB (mmap+fault=3.61 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 51582.00 KiB (procs=8, anon=15536 KiB, rss=69784 KiB, guest_rss=1132 KiB) | 8703.00 KiB (procs=2, anon=3284 KiB, rss=10472 KiB, guest_rss=0 KiB) | 8507.00 KiB (procs=1, anon=3304 KiB, rss=10272 KiB, guest_rss=0 KiB) | 8562.00 KiB (procs=2, anon=3304 KiB, rss=10332 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 13.10 ms (min=12.33, max=16.31, pages=1024, ckpt=4158 KiB, unshare -Urm) | 10.29 ms (min=10.19, max=10.52, pages=1024, stw=0.20 ms, data=4120 KiB) | 11.46 ms (min=11.05, max=11.52, pages=1024, stw=0.07 ms, data=4120 KiB) | 11.81 ms (min=10.77, max=12.03, pages=1024, stw=0.74 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 33.06 ms (min=31.45, max=34.50, background=true, unshare -Urm) | 3.88 ms (min=3.71, max=4.09, lazy) | 3.40 ms (min=3.22, max=3.83, lazy) | 4.17 ms (min=4.07, max=4.22, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.38 us (p99=24.56 us, n=1000) | 77.92 us (p99=278.50 us, n=1000) | 14.07 us (p99=30.36 us, n=1000) | 51.39 us (p99=80.47 us, n=1000) | 164.37 us (p99=274.96 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 27333.86 Mbps (4.91 ms) | 1989.50 Mbps (67.46 ms) | 8996.23 Mbps (14.92 ms) | 4911.08 Mbps (27.33 ms) | 2058.32 Mbps (65.21 ms) |
+exit=0
+### run 2 loadavg: 9.33 5.00 3.64 4/1096 2990300
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.22 ms (min=0.20, max=0.25) | 38.70 ms (min=37.51, max=39.96) | 5.78 ms (min=5.31, max=6.47) | 52.23 ms (min=32.77, max=59.78) | 5.29 ms (min=4.77, max=5.71) |
+| Syscall (`getpid`) | 80.31 ns/call | 2212.67 ns/call | 1756.30 ns/call | 6706.52 ns/call | 18332.87 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 82.95 ns/call | 408.09 ns/call | 281.86 ns/call | 6666.57 ns/call | 18293.96 ns/call |
+| Page fault (4 KiB anon) | 1.56 us/4KiB (mmap+fault=1.56 us/4KiB) | 2.47 us/4KiB (mmap+fault=2.61 us/4KiB) | 3.31 us/4KiB (mmap+fault=3.32 us/4KiB) | 8.59 us/4KiB (mmap+fault=8.61 us/4KiB) | 2.87 us/4KiB (mmap+fault=2.93 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 52238.00 KiB (procs=8, anon=15688 KiB, rss=70544 KiB, guest_rss=156 KiB) | 8759.00 KiB (procs=2, anon=3280 KiB, rss=10528 KiB, guest_rss=0 KiB) | 8731.00 KiB (procs=1, anon=3308 KiB, rss=10496 KiB, guest_rss=0 KiB) | 8790.00 KiB (procs=2, anon=3308 KiB, rss=10568 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 12.33 ms (min=11.95, max=14.35, pages=1024, ckpt=4158 KiB, unshare -Urm) | 9.20 ms (min=8.81, max=10.39, pages=1024, stw=0.18 ms, data=4120 KiB) | 11.07 ms (min=10.82, max=11.16, pages=1024, stw=0.07 ms, data=4120 KiB) | 11.44 ms (min=11.15, max=11.99, pages=1024, stw=0.65 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 32.20 ms (min=31.98, max=46.68, background=true, unshare -Urm) | 4.34 ms (min=3.71, max=4.92, lazy) | 3.59 ms (min=3.56, max=3.66, lazy) | 4.05 ms (min=3.72, max=4.57, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.51 us (p99=22.63 us, n=1000) | 87.25 us (p99=339.59 us, n=1000) | 13.98 us (p99=26.97 us, n=1000) | 50.63 us (p99=83.00 us, n=1000) | 161.37 us (p99=249.63 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 34812.96 Mbps (3.86 ms) | 515.24 Mbps (260.50 ms) | 9003.29 Mbps (14.91 ms) | 4235.45 Mbps (31.69 ms) | 2096.16 Mbps (64.03 ms) |
+exit=0
+### run 3 loadavg: 8.53 4.97 3.64 2/1105 2992159
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) | rvisor (RVISOR_PLATFORM=kvm) | rvisor (RVISOR_PLATFORM=ptrace) |
+|---|---|---|---|---|---|
+| Start-up (p50) | 0.21 ms (min=0.20, max=0.24) | 51.57 ms (min=38.68, max=101.31) | 9.36 ms (min=7.67, max=16.19) | 73.95 ms (min=59.59, max=94.80) | 7.29 ms (min=6.38, max=8.22) |
+| Syscall (`getpid`) | 81.58 ns/call | 3798.70 ns/call | 2335.87 ns/call | 8035.04 ns/call | 14924.37 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 81.58 ns/call | 1070.00 ns/call | 1377.65 ns/call | 8787.95 ns/call | 17892.30 ns/call |
+| Page fault (4 KiB anon) | 1.21 us/4KiB (mmap+fault=1.21 us/4KiB) | 2.95 us/4KiB (mmap+fault=2.99 us/4KiB) | 3.96 us/4KiB (mmap+fault=4.01 us/4KiB) | 13.72 us/4KiB (mmap+fault=13.77 us/4KiB) | 3.14 us/4KiB (mmap+fault=3.20 us/4KiB) |
+| Memory per sandbox (host PSS) | 28.00 KiB (procs=1, anon=16 KiB, rss=28 KiB, guest_rss=24 KiB) | 51827.00 KiB (procs=8, anon=15844 KiB, rss=70036 KiB, guest_rss=1352 KiB) | 8823.00 KiB (procs=2, anon=3280 KiB, rss=10628 KiB, guest_rss=0 KiB) | 8658.00 KiB (procs=1, anon=3308 KiB, rss=10460 KiB, guest_rss=0 KiB) | 8753.00 KiB (procs=2, anon=3304 KiB, rss=10540 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 18.13 ms (min=16.78, max=25.30, pages=1024, ckpt=4158 KiB, unshare -Urm) | 16.79 ms (min=15.34, max=18.98, pages=1024, stw=1.07 ms, data=4120 KiB) | 15.27 ms (min=14.18, max=16.94, pages=1024, stw=0.13 ms, data=4120 KiB) | 12.93 ms (min=11.71, max=13.15, pages=1024, stw=0.83 ms, data=4120 KiB) |
+| Restore | (no meaning for native host process) | 52.70 ms (min=50.48, max=74.10, background=true, unshare -Urm) | 6.45 ms (min=5.77, max=6.98, lazy) | 6.05 ms (min=4.40, max=9.16, lazy) | 4.99 ms (min=4.66, max=5.26, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.32 us (p99=24.67 us, n=1000) | 51.91 us (p99=722.63 us, n=1000) | 25.27 us (p99=846.01 us, n=1000) | 72.68 us (p99=133.77 us, n=1000) | 179.56 us (p99=337.43 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 31484.80 Mbps (4.26 ms) | 1588.46 Mbps (84.50 ms) | 3244.03 Mbps (41.37 ms) | 3016.51 Mbps (44.49 ms) | 1928.72 Mbps (69.59 ms) |
+exit=0
+```
 
 ## Verbatim Raw Output — In-Sandbox Loopback TCP Rows (Commit `2274b13`)
 
@@ -1884,6 +2294,270 @@ ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 24.11s
 exit=0
  15:51:52 up 17:37,  1 user,  load average: 85.15, 97.50, 108.63
+```
+
+</details>
+
+## Live Spot Worker Drain Scoreboard (`--live --worker null|real`) — 2026-11-29
+
+- **Commands (3 back-to-back `--release` runs each):**
+  - `cargo xtask bench drain --live --worker null --jobs 100`
+  - `cargo xtask bench drain --live --worker real --jobs 8`
+- **Commit / branch:** `devex-bench-drain-live` (parent `9726fcb3`)
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`)
+- **Machine:** Linux `6.18.58.1-microsoft-standard-WSL2` `x86_64`, AMD Ryzen 9 9950X3D 16-Core Processor (32 logical CPUs), 78 GiB RAM, shared host load average `24.39, 15.39, 18.49`
+- **Protocol / guest setup:**
+  - `live-null`: live loopback `rvisor-bench null-worker` process (`--reclaimable --reclaim-notice-ms 30000`), 100 active jobs, `DrainRequest` cordon + post-cordon `SpawnBatch` verified refused with `RefusalReason::Draining`, `TerminateRequest(grace_ms=5000)` + `ExitReport`/`ExitAck` for every job.
+  - `live-real`: live loopback `rvisor-worker` + `rvisor-warden` (`RVISOR_PLATFORM=systrap`), 8 concurrent parked freestanding static `probe sleep` sandboxes, `DrainRequest` cordon + post-cordon `SpawnBatch` verified refused with `RefusalReason::Draining`, `TerminateRequest(grace_ms=5000)` + `ExitReport`/`ExitAck` for every sandbox.
+
+### Summary (3 trials: median `[min .. max]`)
+
+| Mode | Jobs | Unaccounted | Completeness | `drain_p50_ms` | `drain_p99_ms` | `total_drain_ms` | Within 30 s notice |
+|---|---:|---:|---|---:|---:|---:|---|
+| `live-null` (`null-worker`) | 100 | 0 | PASS (3/3) | 2.513 ms `[2.280 .. 2.883]` | 14.765 ms `[11.479 .. 15.804]` | 14.785 ms `[11.506 .. 15.811]` | true (3/3) |
+| `live-real` (`rvisor-worker` + `rvisor-warden`, `systrap`) | 8 | 0 | PASS (3/3) | 33.496 ms `[33.038 .. 40.881]` | 33.529 ms `[33.053 .. 40.897]` | 33.529 ms `[33.053 .. 40.897]` | true (3/3) |
+
+### Decision
+
+- Both `live-null` (100 active jobs) and `live-real` (8 live `rvisor-warden` sandboxes) achieve 100% drain completeness (`unaccounted_jobs = 0`), enforce live cordon refusal (`RefusalReason::Draining`), and finish in ~15 ms (`live-null`) and ~34 ms (`live-real`) — ~880x under the 30,000 ms spot reclaim notice budget.
+- Default `--jobs` is kept at `100` for `--sim` / `--live --worker null` and `8` for `--live --worker real` so real-warden drain finishes comfortably in seconds.
+
+<details>
+<summary>Raw output (3 back-to-back trials each)</summary>
+
+```text
+--- live-null trial 1 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.883 ms
+  drain_p95_ms        : 11.307 ms
+  drain_p99_ms        : 11.479 ms
+  drain_max_ms        : 11.505 ms
+  total_drain_ms      : 11.506 ms  (within 30000 ms notice: true)
+
+--- live-null trial 2 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.280 ms
+  drain_p95_ms        : 14.585 ms
+  drain_p99_ms        : 14.765 ms
+  drain_max_ms        : 14.784 ms
+  total_drain_ms      : 14.785 ms  (within 30000 ms notice: true)
+
+--- live-null trial 3 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.513 ms
+  drain_p95_ms        : 15.641 ms
+  drain_p99_ms        : 15.804 ms
+  drain_max_ms        : 15.810 ms
+  total_drain_ms      : 15.811 ms  (within 30000 ms notice: true)
+
+--- live-real trial 1 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 40.881 ms
+  drain_p95_ms        : 40.897 ms
+  drain_p99_ms        : 40.897 ms
+  drain_max_ms        : 40.897 ms
+  total_drain_ms      : 40.897 ms  (within 30000 ms notice: true)
+
+--- live-real trial 2 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 33.496 ms
+  drain_p95_ms        : 33.529 ms
+  drain_p99_ms        : 33.529 ms
+  drain_max_ms        : 33.529 ms
+  total_drain_ms      : 33.529 ms  (within 30000 ms notice: true)
+
+--- live-real trial 3 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 33.038 ms
+  drain_p95_ms        : 33.053 ms
+  drain_p99_ms        : 33.053 ms
+  drain_max_ms        : 33.053 ms
+  total_drain_ms      : 33.053 ms  (within 30000 ms notice: true)
+```
+
+</details>
+
+---
+
+## S7 Snapshot Size-Scaling & Multi-Clone PSS Density Scoreboard (`cargo xtask bench snapshot`)
+
+- **Base commit:** `a212495c` + S7 `snapshot` scoreboard implementation (this PR)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
+- **Machine:** Linux x86_64 (kernel `6.18.58.1-microsoft-standard-WSL2`, AMD Ryzen 9 9950X3D 16-Core / 32 threads, 78 GiB RAM, shared machine; pre-run loadavg `9.72 14.48 10.64`, post-run loadavg `8.61 14.08 10.55`)
+- **Comparator:** `runsc version release-20261123.2`, `--platform=systrap` (rootless OCI under `unshare -Urm`; empirically verified that `runsc restore --background=true --detach` shares a single read-only `--image-path` checkpoint directory across concurrent restores using distinct container IDs and bundle dirs)
+- **rvisor platform:** `RVISOR_PLATFORM=systrap`
+- **Exact commands:**
+  ```sh
+  cargo build --release --bin rvisor-warden --bin rvisor-worker --bin rvisor-infra-api --bin rvisor-infra-scheduler --bin rvisor-bench
+  for trial in 1 2 3; do
+    cargo xtask bench snapshot --sizes 4m,64m,256m --clones 1,4,8 --density-size 16m --bin-dir target/release
+  done
+  ```
+
+### 3-Trial Summary (min .. max across 3 back-to-back runs)
+
+#### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | `runsc` (`release-20261123.2`, `systrap`) | `rvisor` (`RVISOR_PLATFORM=systrap`) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | n/a | ckpt `12.61 .. 14.02 ms`, restore `32.40 .. 35.16 ms`, img `4158 KiB` | snap `9.98 .. 11.20 ms` (stw `0.19 .. 0.27 ms`), lazy restore `3.15 .. 3.41 ms`, data `4120 KiB` |
+| 64 MiB (16384 pages) | n/a | ckpt `35.40 .. 61.80 ms`, restore `35.00 .. 38.46 ms`, img `65598 KiB` | snap `106.87 .. 113.21 ms` (stw `1.91 .. 2.34 ms`), lazy restore `4.80 .. 6.01 ms`, data `65560 KiB` |
+| 256 MiB (65536 pages) | n/a | ckpt `153.14 .. 193.14 ms`, restore `35.60 .. 42.14 ms`, img `262206 KiB` | snap `403.32 .. 475.94 ms` (stw `9.35 .. 14.77 ms`), lazy restore `11.71 .. 13.82 ms`, data `262168 KiB` |
+
+#### Part B: Multi-Clone Density (16 MiB dirty per clone, live concurrent host PSS)
+
+| Clones (N) | native (host) | `runsc` (`release-20261123.2`, `systrap`, shared ro `--image-path`) | `rvisor` (`RVISOR_PLATFORM=systrap`, clone wardens + separate `worker_pss`) |
+|---|---|---|---|
+| 1 | `16404 .. 16408 KiB` (`16404.0 .. 16408.0 KiB/clone`), priv_dirty `16404 .. 16408 KiB`, lat p50 `5.05 .. 5.66 ms`, 1 proc | `42454 .. 44158 KiB` (`42454.0 .. 44158.0 KiB/clone`), priv_dirty `25896 .. 26284 KiB`, lat p50 `34.06 .. 38.02 ms`, 5 procs | `7296 .. 7410 KiB` (`7296.0 .. 7410.0 KiB/clone`), priv_dirty `2092 .. 2096 KiB`, lat p50 `10.44 .. 13.21 ms`, 2 procs; `worker_pss 1692 .. 1722 KiB` |
+| 4 | `65580 .. 65584 KiB` (`16395.0 .. 16396.0 KiB/clone`), priv_dirty `65568 .. 65572 KiB`, lat p50 `5.54 .. 6.18 ms`, 4 procs | `138040 .. 138781 KiB` (`34510.0 .. 34695.2 KiB/clone`), priv_dirty `103816 .. 104488 KiB`, lat p50 `39.94 .. 46.76 ms`, 20 procs | `13918 .. 13995 KiB` (`3479.5 .. 3498.8 KiB/clone`), priv_dirty `8368 .. 8376 KiB`, lat p50 `20.83 .. 22.65 ms`, 8 procs; `worker_pss 1728 .. 1804 KiB` |
+| 8 | `131152 .. 131156 KiB` (`16394.0 .. 16394.5 KiB/clone`), priv_dirty `131144 .. 131148 KiB`, lat p50 `5.88 .. 6.14 ms`, 8 procs | `244580 .. 247810 KiB` (`30572.5 .. 30976.2 KiB/clone`), priv_dirty `208628 .. 210004 KiB`, lat p50 `46.39 .. 59.86 ms`, 40 procs | `22518 .. 22582 KiB` (`2814.8 .. 2822.8 KiB/clone`), priv_dirty `16748 .. 16752 KiB`, lat p50 `33.71 .. 34.19 ms`, 16 procs; `worker_pss 1868 .. 1919 KiB` |
+
+### What Is Decided vs Open
+
+- **Decided:**
+  - `runsc restore --background=true --detach` supports sharing one read-only `--image-path` directory across `N` concurrent restores with distinct container IDs and bundle dirs (no per-clone checkpoint copy needed).
+  - Across 4–256 MiB dirty working sets, `rvisor` lazy restore is **3x–10x faster** than `runsc` restore (`3.15–13.82 ms` vs `32.40–42.14 ms`) and holds the parent stopped for only `0.19–14.77 ms` (`stw_ms`) vs `runsc`'s full checkpoint pause (`12.61–193.14 ms`).
+  - Under 8 concurrent clones of a 16 MiB dirty snapshot, `rvisor` uses **`2.75 MiB/clone`** (`22.0 MiB` total clone wardens + `1.9 MiB` shared `rvisor-worker`) vs **`30.0 MiB/clone`** (`239–242 MiB` total) for `runsc` (~10.9x lower host PSS/clone) and **`16.0 MiB/clone`** for native eager-dirty processes (~5.8x lower), because demand-paged clones do not fault untouched snapshot pages and share warden text/RO mappings.
+- **Not yet decided / follow-up:**
+  - Total durable snapshot wall time at 64–256 MiB is ~2.5x–2.8x slower on `rvisor` (`107–113 ms` at 64 MiB, `403–476 ms` at 256 MiB) than `runsc` (`35–62 ms` at 64 MiB, `153–193 ms` at 256 MiB); worth profiling chunk hashing/fsync in `LocalDirStore` in a separate storage/kernel pass.
+  - At `N=4` (Trial 2) and `N=8` (all 3 trials), one or more `runsc` helper processes could not open `/proc/<pid>/smaps_rollup` and fell back to `VmRSS` (`[VmRSS fallback]`); `private_dirty` and `total_pss` for `rvisor` and `native` used `smaps_rollup` on 100% of processes.
+  - Not measured on arm64 Linux, bare-metal Linux, or `>256 MiB` dirty sizes (e.g., `1g`/`4g`) in this run.
+
+<details>
+<summary>Raw 3-trial output (click to expand)</summary>
+
+```text
+================ TRIAL 1 / 3 ================
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapshot <pages> <naps>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 14.02 ms, restore 32.64 ms, img 4158 KiB | snap 10.99 ms (stw 0.19 ms), lazy restore 3.41 ms, data 4120 KiB |
+| 64 MiB (16384 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 61.80 ms, restore 35.00 ms, img 65598 KiB | snap 111.41 ms (stw 2.05 ms), lazy restore 4.97 ms, data 65560 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 192.79 ms, restore 35.60 ms, img 262206 KiB | snap 475.94 ms (stw 9.89 ms), lazy restore 13.82 ms, data 262168 KiB |
+
+### Part B: Multi-Clone Density (16 MiB dirty per clone, live concurrent host PSS)
+
+| Clones (N) | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 1 | total 16404 KiB (16404.0 KiB/clone), priv_dirty 16404 KiB, lat p50/max 5.66/5.66 ms, procs=1 | total 42454 KiB (42454.0 KiB/clone), priv_dirty 25976 KiB, lat p50/max 38.02/38.02 ms, procs=5; shared ro image-path | total 7344 KiB (7344.0 KiB/clone), priv_dirty 2092 KiB, lat p50/max 11.12/11.12 ms, procs=2; worker_pss=1692 KiB |
+| 4 | total 65584 KiB (16396.0 KiB/clone), priv_dirty 65572 KiB, lat p50/max 6.18/6.33 ms, procs=4 | total 138591 KiB (34647.8 KiB/clone), priv_dirty 104236 KiB, lat p50/max 43.97/44.55 ms, procs=20; shared ro image-path | total 13960 KiB (3490.0 KiB/clone), priv_dirty 8376 KiB, lat p50/max 22.65/24.75 ms, procs=8; worker_pss=1728 KiB |
+| 8 | total 131156 KiB (16394.5 KiB/clone), priv_dirty 131148 KiB, lat p50/max 6.05/6.93 ms, procs=8 | total 247040 KiB (30880.0 KiB/clone), priv_dirty 209212 KiB, lat p50/max 59.86/61.47 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22570 KiB (2821.2 KiB/clone), priv_dirty 16748 KiB, lat p50/max 34.07/38.99 ms, procs=16; worker_pss=1919 KiB |
+
+================ TRIAL 2 / 3 ================
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapshot <pages> <naps>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 13.66 ms, restore 35.16 ms, img 4158 KiB | snap 11.20 ms (stw 0.27 ms), lazy restore 3.27 ms, data 4120 KiB |
+| 64 MiB (16384 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 38.67 ms, restore 38.46 ms, img 65598 KiB | snap 113.21 ms (stw 2.34 ms), lazy restore 6.01 ms, data 65560 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 193.14 ms, restore 42.14 ms, img 262206 KiB | snap 451.82 ms (stw 14.77 ms), lazy restore 13.07 ms, data 262168 KiB |
+
+### Part B: Multi-Clone Density (16 MiB dirty per clone, live concurrent host PSS)
+
+| Clones (N) | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 1 | total 16408 KiB (16408.0 KiB/clone), priv_dirty 16408 KiB, lat p50/max 5.52/5.52 ms, procs=1 | total 43561 KiB (43561.0 KiB/clone), priv_dirty 25896 KiB, lat p50/max 35.14/35.14 ms, procs=5; shared ro image-path | total 7296 KiB (7296.0 KiB/clone), priv_dirty 2092 KiB, lat p50/max 13.21/13.21 ms, procs=2; worker_pss=1717 KiB |
+| 4 | total 65580 KiB (16395.0 KiB/clone), priv_dirty 65568 KiB, lat p50/max 5.54/5.78 ms, procs=4 | total 138040 KiB (34510.0 KiB/clone), priv_dirty 103816 KiB, lat p50/max 46.76/47.14 ms, procs=20 [VmRSS fallback]; shared ro image-path | total 13918 KiB (3479.5 KiB/clone), priv_dirty 8368 KiB, lat p50/max 20.89/23.15 ms, procs=8; worker_pss=1804 KiB |
+| 8 | total 131152 KiB (16394.0 KiB/clone), priv_dirty 131144 KiB, lat p50/max 6.14/7.18 ms, procs=8 | total 247810 KiB (30976.2 KiB/clone), priv_dirty 210004 KiB, lat p50/max 46.39/54.65 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22518 KiB (2814.8 KiB/clone), priv_dirty 16752 KiB, lat p50/max 34.19/39.36 ms, procs=16; worker_pss=1868 KiB |
+
+================ TRIAL 3 / 3 ================
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapshot <pages> <naps>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 12.61 ms, restore 32.40 ms, img 4158 KiB | snap 9.98 ms (stw 0.19 ms), lazy restore 3.15 ms, data 4120 KiB |
+| 64 MiB (16384 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 35.40 ms, restore 38.01 ms, img 65598 KiB | snap 106.87 ms (stw 1.91 ms), lazy restore 4.80 ms, data 65560 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 153.14 ms, restore 39.16 ms, img 262206 KiB | snap 403.32 ms (stw 9.35 ms), lazy restore 11.71 ms, data 262168 KiB |
+
+### Part B: Multi-Clone Density (16 MiB dirty per clone, live concurrent host PSS)
+
+| Clones (N) | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 1 | total 16404 KiB (16404.0 KiB/clone), priv_dirty 16404 KiB, lat p50/max 5.05/5.05 ms, procs=1 | total 44158 KiB (44158.0 KiB/clone), priv_dirty 26284 KiB, lat p50/max 34.06/34.06 ms, procs=5; shared ro image-path | total 7410 KiB (7410.0 KiB/clone), priv_dirty 2096 KiB, lat p50/max 10.44/10.44 ms, procs=2; worker_pss=1722 KiB |
+| 4 | total 65584 KiB (16396.0 KiB/clone), priv_dirty 65572 KiB, lat p50/max 5.58/5.91 ms, procs=4 | total 138781 KiB (34695.2 KiB/clone), priv_dirty 104488 KiB, lat p50/max 39.94/43.76 ms, procs=20; shared ro image-path | total 13995 KiB (3498.8 KiB/clone), priv_dirty 8376 KiB, lat p50/max 20.83/23.12 ms, procs=8; worker_pss=1774 KiB |
+| 8 | total 131156 KiB (16394.5 KiB/clone), priv_dirty 131148 KiB, lat p50/max 5.88/6.14 ms, procs=8 | total 244580 KiB (30572.5 KiB/clone), priv_dirty 208628 KiB, lat p50/max 52.08/56.66 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22582 KiB (2822.8 KiB/clone), priv_dirty 16752 KiB, lat p50/max 33.71/42.25 ms, procs=16; worker_pss=1903 KiB |
 ```
 
 </details>

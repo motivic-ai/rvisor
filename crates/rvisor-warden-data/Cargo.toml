@@ -1,6 +1,6 @@
 [package]
 name = "rvisor-warden-data"
-description = "Warden client side of data primitives: shared-memory ring transport and lease deadline enforcement"
+description = "Warden client side of data primitives: shared-memory ring transport, lease deadline enforcement, and the guest data file"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,25 @@ readme.workspace = true
 [dependencies]
 rvisor-ring = { workspace = true }
 rvisor-lease = { workspace = true }
+rvisor-kernel-abi = { workspace = true }
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-table = { workspace = true }
+rvisor-kernel-task = { workspace = true }
+rvisor-kernel-fs = { workspace = true }
+mio = { workspace = true }
+
+[dev-dependencies]
+rvisor-infra-data = { workspace = true }
+rvisor-worker-data = { workspace = true }
+rvisor-kernel-arch = { workspace = true }
+rvisor-kernel-frames = { workspace = true }
+rvisor-kernel-mm = { workspace = true }
+rvisor-kernel-sys = { workspace = true }
+rvisor-kernel-platform = { workspace = true }
+
+[[bench]]
+name = "guest_data_3col"
+harness = false
 
 [lints]
 workspace = true

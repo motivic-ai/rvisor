@@ -125,11 +125,18 @@ fn create_record_fixed_192_bytes_and_flags() {
         );
     }
 
-    // A bare job starts from a spec blob only: it round-trips as a create without a manifest,
-    // and is refused on both encode and decode as a resume or with a manifest.
+    // A bare job starts from a spec blob only and cannot be checkpointed: it round-trips as a
+    // create without a manifest and with `PreemptionOutcome::Terminate`, and is refused on both
+    // encode and decode as a resume, with a manifest, or with `Move`/`Stop` preemption outcomes.
     let mut bare = req;
     bare.runtime = JobRuntime::Bare;
     bare.manifest_digest = [0u8; 32];
+    bare.flags = CreateFlags::new(
+        CreateMode::Create,
+        JobTier::Spot,
+        PreemptionOutcome::Terminate,
+        true,
+    );
     let bare_bytes = bare.encode().unwrap();
     assert_eq!(bare_bytes[146], JobRuntime::Bare as u8);
     assert_eq!(JobCreateRequest::decode(&bare_bytes).unwrap(), bare);
@@ -172,6 +179,86 @@ fn create_record_fixed_192_bytes_and_flags() {
         JobCreateRequest::decode(&dirty),
         Err(WireError::NonZeroReserved("create_record.reserved"))
     );
+}
+
+#[test]
+fn bare_runtime_requires_terminate_preemption_outcome() {
+    let base = JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
+        runtime: JobRuntime::Bare,
+        shape_class: 1,
+        tenant_id: 0,
+        request_id: [0x5A; 16],
+        manifest_digest: [0u8; 32],
+        spec_digest: [0x22; 32],
+        cpu_millis: 500,
+        memory_mib: 256,
+        deadline_unix_ms: 1_800_000_000_000,
+        flags: CreateFlags::new(
+            CreateMode::Create,
+            JobTier::OnDemand,
+            PreemptionOutcome::Terminate,
+            false,
+        ),
+        policy_id: 1,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
+    };
+
+    // Bare + Terminate round-trips cleanly across tiers.
+    for (tier, batch_deadline) in [
+        (JobTier::OnDemand, 0),
+        (JobTier::Spot, 0),
+        (JobTier::Batch, 1_800_000_060_000),
+    ] {
+        let mut req = base;
+        req.flags = CreateFlags::new(
+            CreateMode::Create,
+            tier,
+            PreemptionOutcome::Terminate,
+            false,
+        );
+        req.batch_start_deadline_unix_ms = batch_deadline;
+        let bytes = req.encode().unwrap();
+        assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
+    }
+
+    // Bare + Move or Stop fails both encode() and decode() with InvalidField.
+    let expected_err = WireError::InvalidField(
+        "a bare job cannot be checkpointed; preemption_outcome must be terminate",
+    );
+    for outcome in [PreemptionOutcome::Move, PreemptionOutcome::Stop] {
+        for tier in [JobTier::OnDemand, JobTier::Spot] {
+            let mut req = base;
+            req.flags = CreateFlags::new(CreateMode::Create, tier, outcome, false);
+            assert_eq!(req.encode(), Err(expected_err.clone()));
+
+            // Hand-crafted wire bytes: encode a valid Rvisor record with the same flags and
+            // patch byte 146 (runtime) to Bare.
+            let mut rvisor_req = req;
+            rvisor_req.runtime = JobRuntime::Rvisor;
+            let mut wire = rvisor_req.encode().unwrap();
+            assert_eq!(JobCreateRequest::decode(&wire).unwrap(), rvisor_req);
+            wire[146] = JobRuntime::Bare as u8;
+            assert_eq!(JobCreateRequest::decode(&wire), Err(expected_err.clone()));
+        }
+    }
+
+    // Rvisor continues to accept all PreemptionOutcome variants.
+    for outcome in [
+        PreemptionOutcome::Move,
+        PreemptionOutcome::Stop,
+        PreemptionOutcome::Terminate,
+    ] {
+        let mut req = base;
+        req.runtime = JobRuntime::Rvisor;
+        req.flags = CreateFlags::new(CreateMode::Create, JobTier::Spot, outcome, false);
+        let bytes = req.encode().unwrap();
+        assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
+    }
 }
 
 fn compute_request(
@@ -549,6 +636,7 @@ fn worker_and_warden_messages_roundtrip() {
                 page_size_bytes: 4096,
                 user_va_bits: 48,
                 warden_build_digest: [0x44; 32],
+                gpu_classes: Vec::new(),
             },
         }),
         WorkerMessage::JoinResponse(JoinResponse {
@@ -810,7 +898,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(
-        WorkerMessage::decode_payload(PROTOCOL_VERSION + 1, 1, &[]),
+        WorkerMessage::decode_payload(PROTOCOL_VERSION + 1, 2, &[]),
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(

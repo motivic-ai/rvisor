@@ -46,6 +46,7 @@ pub mod fd_table;
 pub mod file;
 pub mod fs;
 pub mod fs_context;
+pub mod lock;
 pub mod memfs;
 pub mod mount;
 pub mod name;
@@ -53,6 +54,7 @@ pub mod ops;
 pub mod pipe;
 pub mod procfs;
 pub mod pty;
+pub mod snapshot;
 pub mod sysfs;
 pub mod tmpfs;
 pub mod vfs;
@@ -91,9 +93,10 @@ pub use eventfd::{
     EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EVENTFD_MAX_COUNTER, EventFd, EventFdStore,
 };
 pub use extentfs::{
-    DEFAULT_MAX_COPYUP_EXTENT_SIZE, DEFAULT_READAHEAD_PAGES, EXTENT_ROOT_INO, ExtentFileStore,
-    ExtentFs, ExtentFsConfig, ExtentFsStats, ExtentImageSource, FileContentHost, ImageBlobId,
-    ImageDirEntry, ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder, MemoryImageSource,
+    DEFAULT_MAX_COPYUP_EXTENT_SIZE, DEFAULT_READAHEAD_PAGES, EXTENT_ROOT_INO, ExtentDataChange,
+    ExtentDirChange, ExtentFileStore, ExtentFs, ExtentFsConfig, ExtentFsStats, ExtentImageSource,
+    ExtentInodeChange, ExtentOverlayChanges, FileContentHost, ImageBlobId, ImageDirEntry,
+    ImageExtentDesc, ImageInodeInfo, MemoryImageBuilder, MemoryImageSource,
     StandaloneFileContentHost,
 };
 pub use fd_table::{AtomicFdSlot, DEFAULT_NOFILE_LIMIT, FdTable, MAX_FD_LIMIT};
@@ -105,16 +108,22 @@ pub use fs::{
     BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_CACHED, DENTRY_FLAG_DEAD,
     DENTRY_FLAG_EVICTABLE, DENTRY_FLAG_LRU_REF, DENTRY_FLAG_MOUNTPOINT, DENTRY_FLAG_PINNED_ROOT,
     DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK, DentryCold, DentryDirState, EvictionReport, Filesystem,
-    FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats, InodeMeta, LockfreeChildLookup,
-    TableMemoryTracker,
+    FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats, FsUsage, InodeMeta,
+    LockfreeChildLookup, TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
+pub use lock::{
+    EDEADLK, ENOLCK, EOVERFLOW, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SETLK,
+    F_SETLKW, F_UNLCK, F_WRLCK, FLOCK_LEN, FileLocks, Flock, LOCK_EOF, LOCK_EX, LOCK_MAND, LOCK_NB,
+    LOCK_SH, LOCK_UN, LockKey, LockOwner, LockRange, MAX_LOCK_RECORDS, RangeLock, RangeLocks,
+    RangeRequest,
+};
 pub use memfs::{DirectoryFileOps, MemFileStore, MemFs, SymlinkFileOps, dir_cookie};
 pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
-    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, MAX_FILE_KINDS,
-    ReadinessListener,
+    CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
+    MAX_FILE_KINDS, ReadinessListener,
 };
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
@@ -136,6 +145,12 @@ pub use pty::{
     TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ, TOSTOP, Termios, UNIX98_PTY_SLAVE_MAJOR,
     VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART,
     VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
+};
+pub use snapshot::{
+    DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
+    FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,
+    OpenFileSnapshot, OpenFileTarget, PipeSnapshot, RestoredVfsState, VFS_SNAPSHOT_MAGIC,
+    VFS_SNAPSHOT_VERSION, VfsSnapshot, VfsSnapshotError,
 };
 pub use sysfs::{SysFs, SysFsConfig, format_cpu_list};
 pub use tmpfs::{

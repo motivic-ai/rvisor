@@ -1,0 +1,17 @@
+[package]
+name = "rvisor-infra-svid"
+description = "Per-connection mTLS 1.3 X.509-SVID issuance, node attestation, and zero-downtime key rotation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+rvisor-protocol = { workspace = true }
+
+[lints]
+workspace = true

@@ -21,7 +21,7 @@ use rvisor_warden_gpuio::{
 
 use crate::passthrough::{
     BrokerFdId, BrokerTransport, MAX_IOCTL_PARAM_BYTES, PassthroughError, PollNotifier,
-    StagedIoctl, TransientMapId, TransientMapping, staged_nested_offset,
+    StagedBlock, StagedIoctl, TransientMapId, TransientMapping, staged_nested_offset,
 };
 
 /// Read end of the broker's `PollNotifier` pipe: a byte per latch, EOF when the connection ends.
@@ -522,24 +522,7 @@ impl BrokerTransport for GpuioBrokerTransport {
         extent: ExtentRun,
         prot: Prot,
     ) -> Result<TransientMapping, PassthroughError> {
-        if prot.exec() {
-            return Err(PassthroughError::InvalidArgument(
-                "map_transient forbids PROT_EXEC".into(),
-            ));
-        }
-        let mut linux_prot = 0u32;
-        if prot.read() {
-            linux_prot |= LINUX_PROT_READ;
-        }
-        if prot.write() {
-            linux_prot |= LINUX_PROT_WRITE;
-        }
-        if linux_prot == 0 {
-            return Err(PassthroughError::InvalidArgument(
-                "map_transient requires PROT_READ and/or PROT_WRITE".into(),
-            ));
-        }
-
+        let linux_prot = validate_transient_prot(prot)?;
         let bfd = self.resolve_region_fd(extent.region)?;
         let info = self
             .client
@@ -550,6 +533,42 @@ impl BrokerTransport for GpuioBrokerTransport {
             broker_va: info.broker_va,
             len: info.len,
         })
+    }
+
+    fn map_transient_runs(
+        &self,
+        extents: &[ExtentRun],
+        prot: Prot,
+    ) -> Result<TransientMapping, PassthroughError> {
+        match extents {
+            [] => Err(PassthroughError::InvalidArgument(
+                "map_transient_runs requires at least one extent".into(),
+            )),
+            [single] => self.map_transient(*single, prot),
+            runs => {
+                let linux_prot = validate_transient_prot(prot)?;
+                let mut scatter = Vec::with_capacity(runs.len());
+                for run in runs {
+                    let bfd = self.resolve_region_fd(run.region)?;
+                    scatter.push(rvisor_warden_gpuio::TransientScatterRun {
+                        fd: BrokerFd(bfd.0),
+                        offset: run.offset,
+                        len: run.len,
+                    });
+                }
+                let info = self
+                    .client
+                    .map_transient_scatter(&scatter, linux_prot)
+                    .map_err(|e| {
+                        map_broker_error("map_transient_scatter", e, self.arena_capacity())
+                    })?;
+                Ok(TransientMapping {
+                    id: TransientMapId(info.mapping_id.0),
+                    broker_va: info.broker_va,
+                    len: info.len,
+                })
+            }
+        }
     }
 
     fn unmap_transient(&self, id: TransientMapId) -> Result<(), PassthroughError> {
@@ -656,6 +675,70 @@ impl BrokerTransport for GpuioBrokerTransport {
         }
         Ok(res.ret)
     }
+
+    /// Stages the block in one lease with each pointer field holding the broker address
+    /// of its target inside that lease.
+    fn ioctl_block(
+        &self,
+        fd: BrokerFdId,
+        request: u64,
+        block: &mut StagedBlock,
+    ) -> Result<i32, PassthroughError> {
+        block.check()?;
+        let len = block.bytes.len();
+        let cap = self.effective_ioctl_cap();
+        let len_u32 = u32::try_from(len)
+            .ok()
+            .filter(|_| len <= cap)
+            .ok_or(PassthroughError::ParamTooLarge { len, max: cap })?;
+        let err = |op, e| map_broker_error(op, e, self.arena_capacity());
+        let mut staged = block.bytes.clone();
+        let mut lease = self.alloc_arena_lease(len)?;
+        for &(field, target) in &block.ptrs {
+            let va = lease
+                .broker_va_at(target)
+                .map_err(|e| err("ioctl_block_va", e))?;
+            staged[field..field + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        lease
+            .write(0, &staged)
+            .map_err(|e| err("ioctl_block_write", e))?;
+        let res = self
+            .client
+            .ioctl(BrokerFd(fd.0), request, lease.offset() as u64, len_u32)
+            .map_err(|e| err("ioctl", e))?;
+        if res.ret >= 0 {
+            lease
+                .read(0, &mut staged)
+                .map_err(|e| err("ioctl_block_read", e))?;
+            for &(field, _) in &block.ptrs {
+                staged[field..field + 8].copy_from_slice(&block.bytes[field..field + 8]);
+            }
+            block.bytes = staged;
+        }
+        Ok(res.ret)
+    }
+}
+
+fn validate_transient_prot(prot: Prot) -> Result<u32, PassthroughError> {
+    if prot.exec() {
+        return Err(PassthroughError::InvalidArgument(
+            "map_transient forbids PROT_EXEC".into(),
+        ));
+    }
+    let mut linux_prot = 0u32;
+    if prot.read() {
+        linux_prot |= LINUX_PROT_READ;
+    }
+    if prot.write() {
+        linux_prot |= LINUX_PROT_WRITE;
+    }
+    if linux_prot == 0 {
+        return Err(PassthroughError::InvalidArgument(
+            "map_transient requires PROT_READ and/or PROT_WRITE".into(),
+        ));
+    }
+    Ok(linux_prot)
 }
 
 fn map_alloc_error(

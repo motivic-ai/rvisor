@@ -618,12 +618,12 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                         error: Some(err_msg),
                     }
                 }
-                Err(RaftError::Timeout | RaftError::NodeStopped) => {
-                    ControlMessage::AppendCreateReply {
-                        outcome: None,
-                        error: Some("NotLeader: leader unavailable".into()),
-                    }
-                }
+                Err(
+                    RaftError::Timeout | RaftError::NodeStopped | RaftError::OutcomeUnknown { .. },
+                ) => ControlMessage::AppendCreateReply {
+                    outcome: None,
+                    error: Some("NotLeader: leader unavailable".into()),
+                },
                 Err(other) => ControlMessage::AppendCreateReply {
                     outcome: None,
                     error: Some(other.to_string()),
@@ -678,6 +678,7 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                         out.push(JobSummary {
                             job_id: entry.job_id,
                             tenant_id: entry.create_request.tenant_id,
+                            runtime: entry.create_request.runtime,
                             state: entry.state,
                             worker_id,
                             attempt,
@@ -728,6 +729,13 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
         ControlMessage::LiveJobRoots => {
             let roots = log.live_job_roots().ok()?;
             Some(ControlMessage::LiveJobRootsReply { roots })
+        }
+        ControlMessage::GetShardCapabilities => {
+            let caps = log.capabilities();
+            Some(ControlMessage::ShardCapabilitiesReply {
+                supported_version: caps.supported_version,
+                effective_version: caps.effective_version,
+            })
         }
         ControlMessage::RegisterWorker { .. }
         | ControlMessage::UnregisterWorker { .. }
@@ -946,6 +954,7 @@ fn make_probe(reclaimable: bool, cpu_millis: u32, mem_mib: u32, build_byte: u8) 
         page_size_bytes: 4096,
         user_va_bits: 47,
         warden_build_digest: [build_byte; 32],
+        gpu_classes: Vec::new(),
     }
 }
 
@@ -1691,6 +1700,7 @@ fn e2e_spot_reclaim_c5_drain_c0_cordon_c3_blocks_and_fast_termination() {
             tenant_id: 10,
             shape_class: DEFAULT_JOIN_SHAPE_CLASS,
             hardware: None,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             tier: JobTier::Spot,
             preemption_outcome: PreemptionOutcome::Move,
             epoch: PlacementEpoch(1),

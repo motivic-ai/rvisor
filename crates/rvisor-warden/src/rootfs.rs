@@ -1,0 +1,412 @@
+//! `RVIM` images as a sandbox root: [`RvimExtentImageSource`] adapts
+//! `rvisor_image::ImageReader` plus any `BlobStore` (`LocalDirStore`,
+//! `PagerClientBlobStore`, ...) to `rvisor_kernel_fs::ExtentImageSource`, which
+//! `crate::fs_mount::RootSource::Image` mounts as `/` through `ExtentFs`;
+//! [`export_image_root`] turns what the guest wrote there back into an image.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use rvisor_blob::{BlobId, BlobStore};
+use rvisor_image::{
+    DeltaContent, DeltaInode, DeltaNode, ImageDelta, ImageError, ImageInodeId, ImageReader,
+    IngestOptions, InodeKind, OverlayCommitResult, OverlayExtentPatch, OverlayNodeMeta,
+    commit_image_delta,
+};
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_fs::abi::{
+    S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, major, minor, mode_to_dtype,
+};
+use rvisor_kernel_fs::{
+    EXTENT_ROOT_INO, ExtentDataChange, ExtentDirChange, ExtentFs, ExtentImageSource,
+    ExtentInodeChange, ImageBlobId, ImageDirEntry, ImageExtentDesc, ImageInodeInfo,
+};
+use rvisor_kernel_table::RegisteredThread;
+
+use crate::error::WardenError;
+use crate::fs_mount::MOUNTPOINTS;
+
+/// `ExtentImageSource` over a verified `RVIM` image index and the store holding its data blobs.
+///
+/// `ImageBlobId` carries the extent's index into the image's `refs` (little-endian `u64`), so
+/// resolving it to the 33-byte `BlobId` is one bounds-checked array load.
+pub struct RvimExtentImageSource {
+    reader: ImageReader,
+    store: Arc<dyn BlobStore>,
+}
+
+impl RvimExtentImageSource {
+    /// Load and verify image index `image_id` from `store`.
+    pub fn load(store: Arc<dyn BlobStore>, image_id: &BlobId) -> Result<Self, ImageError> {
+        let reader = ImageReader::load(store.as_ref(), image_id)?;
+        Ok(Self::new(reader, store))
+    }
+
+    /// Wrap an already loaded `reader` whose data blobs live in `store`.
+    pub fn new(reader: ImageReader, store: Arc<dyn BlobStore>) -> Self {
+        Self { reader, store }
+    }
+
+    pub fn reader(&self) -> &ImageReader {
+        &self.reader
+    }
+
+    /// Resolve an `ImageBlobId` handed out by [`ExtentImageSource::file_extents`].
+    pub fn blob_id(&self, id: ImageBlobId) -> Option<BlobId> {
+        let b = id.as_bytes();
+        if b[8..].iter().any(|&x| x != 0) {
+            return None;
+        }
+        let idx = u64::from_le_bytes(b[..8].try_into().ok()?);
+        self.reader.refs().get(usize::try_from(idx).ok()?).copied()
+    }
+}
+
+impl fmt::Debug for RvimExtentImageSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RvimExtentImageSource")
+            .field("image_id", &self.reader.image_id())
+            .finish_non_exhaustive()
+    }
+}
+
+fn image_errno(err: ImageError) -> Errno {
+    match err {
+        ImageError::InodeNotFound(_) => Errno::ENOENT,
+        ImageError::NotADirectory(_) => Errno::ENOTDIR,
+        ImageError::NotASymlink(_) | ImageError::NotARegularFile(_) => Errno::EINVAL,
+        _ => Errno::EIO,
+    }
+}
+
+fn ino(id: u64) -> Result<ImageInodeId, Errno> {
+    u32::try_from(id)
+        .map(ImageInodeId)
+        .map_err(|_| Errno::ENOENT)
+}
+
+impl ExtentImageSource for RvimExtentImageSource {
+    fn lookup_child(&self, parent_id: u64, name: &[u8]) -> Result<Option<u64>, Errno> {
+        self.reader
+            .lookup(ino(parent_id)?, name)
+            .map(|c| c.map(|c| u64::from(c.0)))
+            .map_err(image_errno)
+    }
+
+    fn readdir(&self, dir_id: u64) -> Result<Vec<ImageDirEntry>, Errno> {
+        let entries = self.reader.readdir(ino(dir_id)?).map_err(image_errno)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| ImageDirEntry {
+                name: e.name.to_vec(),
+                inode_id: u64::from(e.inode.0),
+                d_type: mode_to_dtype(e.kind.mode_type_bits()),
+            })
+            .collect())
+    }
+
+    fn inode_info(&self, id: u64) -> Result<Option<ImageInodeInfo>, Errno> {
+        let Ok(i) = ino(id) else { return Ok(None) };
+        let inode = match self.reader.getattr(i) {
+            Ok(inode) => inode,
+            Err(ImageError::InodeNotFound(_)) => return Ok(None),
+            Err(err) => return Err(image_errno(err)),
+        };
+        let mtime_ns = u64::try_from(inode.mtime_sec)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::from(inode.mtime_nsec));
+        Ok(Some(ImageInodeInfo {
+            id,
+            mode: inode.full_mode(),
+            uid: inode.uid,
+            gid: inode.gid,
+            size: inode.size,
+            mtime_ns,
+            nlink: inode.nlink,
+            rdev: inode.linux_rdev(),
+        }))
+    }
+
+    fn read_symlink(&self, id: u64) -> Result<Vec<u8>, Errno> {
+        self.reader
+            .readlink(ino(id)?)
+            .map(<[u8]>::to_vec)
+            .map_err(image_errno)
+    }
+
+    fn file_extents(&self, id: u64) -> Result<Vec<ImageExtentDesc>, Errno> {
+        let inode = self.reader.getattr(ino(id)?).map_err(image_errno)?;
+        if inode.kind != InodeKind::Regular {
+            return Err(Errno::EINVAL);
+        }
+        let (start, count) = inode.extent_range().ok_or(Errno::EINVAL)?;
+        let extents = self
+            .reader
+            .index()
+            .extents
+            .get(start as usize..(start as usize + count as usize))
+            .ok_or(Errno::EIO)?;
+        Ok(extents
+            .iter()
+            .map(|e| ImageExtentDesc {
+                file_offset: e.file_offset,
+                len: u64::from(e.len),
+                blob_id: ImageBlobId::from_u64(u64::from(e.ref_index)),
+                blob_offset: u64::from(e.blob_offset),
+            })
+            .collect())
+    }
+
+    fn read_blob_range(
+        &self,
+        blob_id: ImageBlobId,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let id = self.blob_id(blob_id).ok_or(Errno::EIO)?;
+        self.store
+            .get_range_into(&id, offset, dst)
+            .map_err(|_| Errno::EIO)?;
+        Ok(dst.len())
+    }
+
+    fn direct_reads(&self) -> bool {
+        self.store.ranges_are_local()
+    }
+}
+
+/// Store what the guest sees under `/` of `efs` (mounted over `base`) as a new `RVIM` image in
+/// `store` (which must hold `base`'s data blobs): every extent the guest did not change keeps
+/// `base`'s data blob, and an untouched root exports `base` itself.
+///
+/// Call with the guest stopped. Left out: the directories the warden made for its mounts
+/// ([`MOUNTPOINTS`]) while they hold nothing, whatever is mounted over the root, files that are
+/// open but no longer linked, and sockets (`RVIM` has no socket inode).
+pub fn export_image_root(
+    efs: &ExtentFs,
+    thread: &RegisteredThread,
+    base: &ImageReader,
+    store: &dyn BlobStore,
+) -> Result<OverlayCommitResult, WardenError> {
+    let delta = image_delta(efs, thread, base, &MOUNTPOINTS)?;
+    Ok(commit_image_delta(
+        store,
+        base,
+        &delta,
+        &IngestOptions::default(),
+    )?)
+}
+
+/// The [`ImageDelta`] from `base` to what `efs` shows, leaving out directories at `scaffold`
+/// paths that the overlay created and that hold nothing.
+pub fn image_delta(
+    efs: &ExtentFs,
+    thread: &RegisteredThread,
+    base: &ImageReader,
+    scaffold: &[&[u8]],
+) -> Result<ImageDelta, WardenError> {
+    let changes = efs.overlay_changes(thread).map_err(export_err)?;
+    let inodes: BTreeMap<u64, ExtentInodeChange> =
+        changes.inodes.into_iter().map(|i| (i.ino, i)).collect();
+    let mut dirs: BTreeMap<u64, ExtentDirChange> =
+        changes.dirs.into_iter().map(|d| (d.ino, d)).collect();
+    let kind = |ino: u64| inodes.get(&ino).map(|i| i.mode & S_IFMT);
+    for d in dirs.values_mut() {
+        let mut skipped = Vec::new();
+        d.entries.retain(|(name, c)| {
+            let keep = kind(*c).is_none_or(|k| {
+                matches!(k, S_IFREG | S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO)
+            });
+            if !keep {
+                skipped.push(name.clone());
+            }
+            keep
+        });
+        d.removed.extend(skipped);
+    }
+
+    let mut paths = scaffold.to_vec();
+    paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    for path in paths {
+        let comps: Vec<&[u8]> = path
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty())
+            .collect();
+        let Some((name, parents)) = comps.split_last() else {
+            continue;
+        };
+        let Some(parent) = parents
+            .iter()
+            .try_fold(EXTENT_ROOT_INO, |dir, c| child_of(&dirs, base, dir, c))
+        else {
+            continue;
+        };
+        let Some(child) = dirs
+            .get(&parent)
+            .and_then(|d| d.entries.iter().find(|(n, _)| n == name))
+            .map(|e| e.1)
+        else {
+            continue;
+        };
+        let empty = dirs.get(&child).is_none_or(|d| d.entries.is_empty());
+        if ExtentFs::is_base_ino(child) || kind(child) != Some(S_IFDIR) || !empty {
+            continue;
+        }
+        if let Some(d) = dirs.get_mut(&parent) {
+            d.entries.retain(|(n, _)| n != name);
+        }
+        dirs.remove(&child);
+    }
+
+    let mut new_ids: BTreeMap<u64, u32> = BTreeMap::new();
+    for &(_, c) in dirs.values().flat_map(|d| &d.entries) {
+        if !ExtentFs::is_base_ino(c) {
+            new_ids.insert(c, 0);
+        }
+    }
+    for (k, v) in new_ids.values_mut().enumerate() {
+        *v = k as u32;
+    }
+    let node = |ino: u64| -> Option<DeltaNode> {
+        if ExtentFs::is_base_ino(ino) {
+            u32::try_from(ino)
+                .ok()
+                .map(|i| DeltaNode::Base(ImageInodeId(i)))
+        } else {
+            new_ids.get(&ino).map(|&k| DeltaNode::New(k))
+        }
+    };
+
+    let mut delta = ImageDelta::new();
+    for d in dirs.values() {
+        let Some(dir) = node(d.ino) else { continue };
+        let base_child = |name: &[u8]| match dir {
+            DeltaNode::Base(id) => base.lookup(id, name).ok().flatten(),
+            DeltaNode::New(_) => None,
+        };
+        for name in &d.removed {
+            if base_child(name).is_some() && !d.entries.iter().any(|(n, _)| n == name) {
+                delta.unlink(dir, name);
+            }
+        }
+        for (name, c) in &d.entries {
+            let Some(child) = node(*c) else { continue };
+            if base_child(name).map(DeltaNode::Base) != Some(child) {
+                delta.link(dir, name, child);
+            }
+        }
+    }
+
+    for (&ino, i) in &inodes {
+        let Some(n) = node(ino) else { continue };
+        let is_base = matches!(n, DeltaNode::Base(_));
+        let content = match (i.mode & S_IFMT, &i.data) {
+            (S_IFREG, Some(data)) => DeltaContent::File {
+                size: i.size,
+                patches: overlay_patches(efs, ino, i.size, data, is_base)?,
+            },
+            _ if is_base => DeltaContent::Unchanged,
+            (S_IFDIR, _) => DeltaContent::Directory,
+            (S_IFREG, None) => DeltaContent::File {
+                size: 0,
+                patches: Vec::new(),
+            },
+            (S_IFLNK, _) => match &i.symlink_target {
+                Some(t) => DeltaContent::Symlink(t.clone()),
+                None => return Err(export_err(Errno::EIO)),
+            },
+            (t @ (S_IFCHR | S_IFBLK | S_IFIFO), _) => DeltaContent::Special {
+                kind: match t {
+                    S_IFCHR => InodeKind::CharDevice,
+                    S_IFBLK => InodeKind::BlockDevice,
+                    _ => InodeKind::Fifo,
+                },
+                major: major(i.rdev),
+                minor: minor(i.rdev),
+            },
+            _ => continue,
+        };
+        let meta = OverlayNodeMeta {
+            mode: i.mode & 0o7777,
+            uid: i.uid,
+            gid: i.gid,
+            mtime_sec: (i.mtime_ns / 1_000_000_000) as i64,
+            mtime_nsec: (i.mtime_ns % 1_000_000_000) as u32,
+        };
+        if let DeltaNode::Base(id) = n
+            && content == DeltaContent::Unchanged
+            && OverlayNodeMeta::from_inode(base.getattr(id)?) == meta
+        {
+            continue;
+        }
+        delta.set_inode(n, DeltaInode { meta, content });
+    }
+    Ok(delta)
+}
+
+fn export_err(errno: Errno) -> WardenError {
+    WardenError::Fs {
+        context: "export ExtentFs overlay".into(),
+        errno,
+    }
+}
+
+/// Entry `name` of directory `dir` as the overlay shows it.
+fn child_of(
+    dirs: &BTreeMap<u64, ExtentDirChange>,
+    base: &ImageReader,
+    dir: u64,
+    name: &[u8],
+) -> Option<u64> {
+    if let Some(d) = dirs.get(&dir) {
+        if let Some(&(_, c)) = d.entries.iter().find(|(n, _)| n == name) {
+            return Some(c);
+        }
+        if d.removed.iter().any(|n| n == name) {
+            return None;
+        }
+    }
+    let id = ImageInodeId(u32::try_from(dir).ok()?);
+    ExtentFs::is_base_ino(dir)
+        .then(|| base.lookup(id, name).ok().flatten())
+        .flatten()
+        .map(|c| u64::from(c.0))
+}
+
+/// Patches that turn the base file (or nothing, for a new file) into `ino`'s overlay data.
+fn overlay_patches(
+    efs: &ExtentFs,
+    ino: u64,
+    size: u64,
+    data: &ExtentDataChange,
+    is_base: bool,
+) -> Result<Vec<OverlayExtentPatch>, WardenError> {
+    let mut patches = Vec::with_capacity(data.runs.len() + 1);
+    if is_base && size > data.base_valid_bytes {
+        patches.push(OverlayExtentPatch::zero(
+            data.base_valid_bytes,
+            size - data.base_valid_bytes,
+        ));
+    }
+    for &(start, end) in &data.runs {
+        let len = usize::try_from(end - start).map_err(|_| export_err(Errno::EFBIG))?;
+        let mut buf = vec![0u8; len];
+        let mut done = 0;
+        while done < len {
+            let n = efs
+                .read_overlay_file(ino, start + done as u64, &mut buf[done..])
+                .map_err(export_err)?;
+            if n == 0 {
+                return Err(export_err(Errno::EIO));
+            }
+            done += n;
+        }
+        patches.push(OverlayExtentPatch::bytes(start, buf));
+    }
+    Ok(patches)
+}

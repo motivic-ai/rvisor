@@ -17,8 +17,9 @@ use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{
     Attempt, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse,
-    ConsoleStatus, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm, PlacementEpoch,
-    PlacementRecord, TerminateResponse, TerminateStatus, WorkerMessage,
+    ConsoleStatus, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm,
+    PlacementEpoch, PlacementRecord, RECORD_VERSION, TerminateResponse, TerminateStatus,
+    WorkerMessage,
 };
 
 const LEADER: LeaderTerm = LeaderTerm(5);
@@ -601,6 +602,46 @@ fn kill_on_close_terminates_when_the_client_goes_away() {
 }
 
 #[test]
+fn kill_on_close_does_not_terminate_a_job_that_moved() {
+    let stack = Stack::start(Mode::Echo, None);
+    let moved_worker = MockWorker::start(Mode::Echo);
+    stack.log.register_worker(WorkerSummary {
+        worker_id: 43,
+        identity: "worker-43".into(),
+        listen_addr: moved_worker.addr.to_string(),
+        arch: HostArch::X86_64,
+        lease_term: LEASE,
+        total_cpu_millis: 8000,
+        free_cpu_millis: 8000,
+        total_memory_mib: 8192,
+        free_memory_mib: 8192,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 0,
+    });
+    let job_id = stack.create_placed(None);
+
+    // Attach against the initial placement (worker 42, EPOCH).
+    let (s, status, _) = attach(stack.addr(), "?kill_on_close=1", None, b"");
+    assert_eq!(status, 101);
+
+    // Move the job to worker 43 at epoch + 1 before the attach stream closes.
+    stack
+        .log
+        .append_placement(
+            LEADER,
+            PlacementRecord::assigned(job_id, 43, Attempt(1), PlacementEpoch(EPOCH.0 + 1), 0, 0),
+        )
+        .unwrap();
+
+    // Closing the old attach stream must not terminate the moved job at either worker.
+    drop(s);
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(stack.worker.terminates(), 0);
+    assert_eq!(moved_worker.terminates(), 0);
+}
+
+#[test]
 fn attaches_are_capped_below_the_connection_limit() {
     let stack = Stack::start_with(Mode::Echo, |c| c.with_max_connections(4));
     stack.create_placed(None);
@@ -645,4 +686,141 @@ fn shutdown_with_an_idle_attach_is_prompt() {
     let mut rest = Vec::new();
     let _ = s.read_to_end(&mut rest);
     assert!(rest.is_empty());
+}
+
+#[test]
+fn output_and_attach_work_after_job_exits() {
+    let stack = Stack::start(Mode::SendThenEnd, None);
+    let job_id = stack.create_placed(None);
+    assert_eq!(job_id, JobId::new(0, 1));
+
+    stack
+        .log
+        .append_exit(
+            LEADER,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 42,
+                epoch: EPOCH,
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1,
+            },
+        )
+        .unwrap();
+
+    let status = stack.log.query_job(job_id);
+    assert!(status.placement.is_none());
+    assert!(status.exit.is_some());
+
+    let out = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=10", &[]);
+    assert_eq!(out.status, 200, "{}", out.body_text());
+    assert_eq!(out.header("content-type"), Some("application/octet-stream"));
+    assert_eq!(out.body, b"\x00out\xff");
+    assert_eq!(out.header("x-rvisor-output-offset"), Some("13"));
+    assert_eq!(out.header("x-rvisor-output-next"), Some("18"));
+    let read = stack.worker.seen.lock().unwrap().reads[0];
+    assert_eq!(
+        (read.leader_term, read.lease_term, read.epoch, read.offset),
+        (LEADER, LEASE, EPOCH, 10)
+    );
+
+    let (mut s, status, _) = attach(stack.addr(), "?kill_on_close=1", None, b"");
+    assert_eq!(status, 101);
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"tail-bytes");
+    drop(s);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(stack.worker.terminates(), 0);
+}
+
+#[test]
+fn output_returns_retained_bytes_when_job_exits_during_placement_wait() {
+    let stack = Stack::start(Mode::Echo, None);
+    let created = http(stack.addr(), "POST", "/v1/sandboxes", &[]);
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let job_id = JobId::new(0, 1);
+
+    let log = stack.log.clone();
+    let placer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        log.append_placement(
+            LEADER,
+            PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0),
+        )
+        .unwrap();
+        log.append_exit(
+            LEADER,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 42,
+                epoch: EPOCH,
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1,
+            },
+        )
+        .unwrap();
+    });
+
+    let out = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=4", &[]);
+    placer.join().unwrap();
+    assert_eq!(out.status, 200, "{}", out.body_text());
+    assert_eq!(out.body, b"\x00out\xff");
+    assert_eq!(out.header("x-rvisor-output-offset"), Some("7"));
+    assert_eq!(out.header("x-rvisor-output-next"), Some("12"));
+}
+
+#[test]
+fn pre_placement_exit_returns_job_not_placed() {
+    let stack = Stack::start(Mode::Echo, None);
+    let created = http(stack.addr(), "POST", "/v1/sandboxes", &[]);
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let job_id = JobId::new(0, 1);
+
+    stack
+        .log
+        .append_placement(
+            LEADER,
+            PlacementRecord::assigned(job_id, 0, Attempt(1), EPOCH, 0, 0),
+        )
+        .unwrap();
+    stack
+        .log
+        .append_exit(
+            LEADER,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Killed,
+                worker_id: 0,
+                epoch: EPOCH,
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1,
+            },
+        )
+        .unwrap();
+
+    let out = get(stack.addr(), "/v1/sandboxes/0:1/output", &[]);
+    assert_eq!(out.status, 409, "{}", out.body_text());
+    assert!(
+        out.body_text().contains("job_not_placed"),
+        "{}",
+        out.body_text()
+    );
+
+    let (mut s, status, headers) = attach(stack.addr(), "", None, b"");
+    assert_eq!(status, 409);
+    let body = read_body(&mut s, &headers);
+    assert!(body.contains("job_not_placed"), "{body}");
+
+    let seen = stack.worker.seen.lock().unwrap();
+    assert!(seen.reads.is_empty());
+    assert!(seen.attaches.is_empty());
 }

@@ -174,6 +174,10 @@ struct SimNode {
     disk: SimDisk,
     core_cfg: RaftCoreConfig,
     initial_config: ClusterConfig,
+    /// This node's clock rate in parts per thousand of simulated real time, and the
+    /// `(real, local)` instant it last changed at.
+    clock_permille: u64,
+    clock_base: (u64, u64),
 }
 
 struct InFlightRpc {
@@ -235,6 +239,13 @@ struct Simulator {
     pending_read_min_index: HashMap<u64, u64>,
     completed_reads: u64,
     committed_normal_count: u64,
+    leadership_lost: Vec<NodeId>,
+    disk_stall_until: HashMap<NodeId, u64>,
+    disk_stall_pct: u64,
+    /// Hold the next `AppendEntriesResp` from `.0` to `.1` in the network `.2` ms longer.
+    hold_reply: Option<(NodeId, NodeId, u64)>,
+    held_replies: u64,
+    durable_checked: u64,
 }
 
 impl Simulator {
@@ -254,6 +265,7 @@ impl Simulator {
             core_cfg.election_timeout_min_ms = 80;
             core_cfg.election_timeout_max_ms = 160;
             core_cfg.check_quorum_timeout_ms = 200;
+            core_cfg.lease_reads = true;
             core_cfg.rng_seed = rng.next_u64() | 1;
 
             let core = RaftCore::new(
@@ -271,6 +283,8 @@ impl Simulator {
                     disk: SimDisk::default(),
                     core_cfg,
                     initial_config: initial_config.clone(),
+                    clock_permille: 1000,
+                    clock_base: (0, 0),
                 },
             );
         }
@@ -304,7 +318,106 @@ impl Simulator {
             pending_read_min_index: HashMap::new(),
             completed_reads: 0,
             committed_normal_count: 0,
+            leadership_lost: Vec::new(),
+            disk_stall_until: HashMap::new(),
+            disk_stall_pct: 0,
+            hold_reply: None,
+            held_replies: 0,
+            durable_checked: 0,
         }
+    }
+
+    fn step(&mut self) {
+        self.step_ms(20);
+    }
+
+    fn step_ms(&mut self, ms: u64) {
+        self.now_ms += ms;
+        self.deliver_ready_wal();
+        self.deliver_ready_net();
+        self.tick_all();
+        self.assert_invariants();
+    }
+
+    fn core(&self, id: NodeId) -> &RaftCore {
+        self.nodes[&id].core.as_ref().expect("node is up")
+    }
+
+    fn run_until_leader(&mut self) -> NodeId {
+        for _ in 0..100 {
+            self.step();
+            if let Some(&lid) = self.current_leaders().first()
+                && self.core(lid).commit_index() >= self.core(lid).last_log_index()
+            {
+                return lid;
+            }
+        }
+        panic!("seed {}: no leader elected", self.seed);
+    }
+
+    fn propose_on(&mut self, id: NodeId, payload: &[u8]) -> u64 {
+        let mut effects = Vec::new();
+        let now = self.local_ms(id);
+        let assigned = self
+            .nodes
+            .get_mut(&id)
+            .and_then(|n| n.core.as_mut())
+            .expect("node is up")
+            .propose_batch(vec![payload.to_vec()], None, now, &mut effects)
+            .expect("propose on leader");
+        self.process_effects(id, effects);
+        assigned[0].0
+    }
+
+    fn block_both(&mut self, a: NodeId, b: NodeId) {
+        self.blocked.insert((a, b), true);
+        self.blocked.insert((b, a), true);
+    }
+
+    /// `id`'s own clock: every `RaftCore` call on a node uses it, so the margin meets drift.
+    fn local_ms(&self, id: NodeId) -> u64 {
+        self.nodes.get(&id).map_or(self.now_ms, |n| {
+            n.clock_base.1 + (self.now_ms - n.clock_base.0) * n.clock_permille / 1000
+        })
+    }
+
+    fn set_clock_rate(&mut self, id: NodeId, permille: u64) {
+        let local = self.local_ms(id);
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.clock_base = (self.now_ms, local);
+        node.clock_permille = permille;
+    }
+
+    /// Give every node a clock rate within ±`max_off_permille` of real time.
+    fn skew_clocks(&mut self, max_off_permille: u64) {
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in ids {
+            let rate = 1000 - max_off_permille + self.rng.range(2 * max_off_permille + 1);
+            self.set_clock_rate(id, rate);
+        }
+    }
+
+    fn stall_disk(&mut self, id: NodeId, for_ms: u64) {
+        self.disk_stall_until.insert(id, self.now_ms + for_ms);
+    }
+
+    fn disk_stalled(&self, id: NodeId) -> bool {
+        self.disk_stall_until
+            .get(&id)
+            .is_some_and(|&until| self.now_ms < until)
+    }
+
+    fn on_disk(&self, id: NodeId, index: u64, term: LeaderTerm) -> bool {
+        let disk = &self.nodes[&id].disk;
+        let first = disk.entries.first().map_or(u64::MAX, |e| e.index);
+        disk.snapshot
+            .as_ref()
+            .is_some_and(|s| s.last_included_index >= index)
+            || (index >= first
+                && disk
+                    .entries
+                    .get((index - first) as usize)
+                    .is_some_and(|e| e.term == term))
     }
 
     fn is_blocked(&self, from: NodeId, to: NodeId) -> bool {
@@ -333,15 +446,16 @@ impl Simulator {
                         .nodes
                         .get(&from)
                         .is_none_or(|n| n.disk.pending_wal.is_empty());
-                    if delay == 0 && queue_empty {
+                    if delay == 0 && queue_empty && !self.disk_stalled(from) {
                         let pid = req.persist_id;
+                        let now = self.local_ms(from);
                         let mut next_eff = Vec::new();
                         if let Some(node) = self.nodes.get_mut(&from) {
                             node.disk.apply_persist(&req);
                             if let Some(core) = node.core.as_mut() {
                                 core.on_persisted(
                                     PersistAck { persist_id: pid },
-                                    self.now_ms,
+                                    now,
                                     &mut next_eff,
                                 );
                             }
@@ -418,7 +532,8 @@ impl Simulator {
                         self.completed_reads += 1;
                     }
                 }
-                RaftEffect::ConfigChanged(_) | RaftEffect::LeadershipLost { .. } => {}
+                RaftEffect::ConfigChanged(_) => {}
+                RaftEffect::LeadershipLost { .. } => self.leadership_lost.push(from),
             }
         }
     }
@@ -463,7 +578,15 @@ impl Simulator {
         if self.rng.chance_pct(self.scenario.drop_pct) {
             return;
         }
-        let delay = 1 + self.rng.range(self.scenario.max_net_delay_ms.max(1));
+        let mut delay = 1 + self.rng.range(self.scenario.max_net_delay_ms.max(1));
+        if let Some((hf, ht, extra)) = self.hold_reply
+            && (hf, ht) == (from, to)
+            && matches!(rpc, RaftRpc::AppendEntriesResp { .. })
+        {
+            delay += extra;
+            self.hold_reply = None;
+            self.held_replies += 1;
+        }
         self.net.push(InFlightRpc {
             deliver_at_ms: self.now_ms + delay,
             from,
@@ -484,8 +607,12 @@ impl Simulator {
     fn deliver_ready_wal(&mut self) {
         let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in node_ids {
+            if self.disk_stalled(id) {
+                continue;
+            }
             let mut last_pid: Option<u64> = None;
             let mut effects = Vec::new();
+            let now = self.local_ms(id);
             if let Some(node) = self.nodes.get_mut(&id) {
                 if node.core.is_none() {
                     continue;
@@ -501,7 +628,7 @@ impl Simulator {
                 if let Some(pid) = last_pid
                     && let Some(core) = node.core.as_mut()
                 {
-                    core.on_persisted(PersistAck { persist_id: pid }, self.now_ms, &mut effects);
+                    core.on_persisted(PersistAck { persist_id: pid }, now, &mut effects);
                 }
             }
             if !effects.is_empty() {
@@ -536,10 +663,11 @@ impl Simulator {
                 continue;
             }
             let mut effects = Vec::new();
+            let now = self.local_ms(msg.to);
             if let Some(node) = self.nodes.get_mut(&msg.to)
                 && let Some(core) = node.core.as_mut()
             {
-                core.handle_rpc(msg.rpc, self.now_ms, &mut effects);
+                core.handle_rpc(msg.rpc, now, &mut effects);
             }
             if !effects.is_empty() {
                 self.process_effects(msg.to, effects);
@@ -551,10 +679,11 @@ impl Simulator {
         let node_ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in node_ids {
             let mut effects = Vec::new();
+            let now = self.local_ms(id);
             if let Some(node) = self.nodes.get_mut(&id)
                 && let Some(core) = node.core.as_mut()
             {
-                core.tick(self.now_ms, &mut effects);
+                core.tick(now, &mut effects);
             }
             if !effects.is_empty() {
                 self.process_effects(id, effects);
@@ -579,10 +708,11 @@ impl Simulator {
         self.next_proposal_seq += 1;
         let payload = seq.to_le_bytes().to_vec();
         let mut effects = Vec::new();
+        let now = self.local_ms(target);
         let assigned = if let Some(node) = self.nodes.get_mut(&target)
             && let Some(core) = node.core.as_mut()
         {
-            core.propose_batch(vec![payload], None, self.now_ms, &mut effects)
+            core.propose_batch(vec![payload], None, now, &mut effects)
                 .ok()
                 .and_then(|v| v.first().map(|&(idx, _)| idx))
         } else {
@@ -601,10 +731,11 @@ impl Simulator {
         self.pending_read_min_index
             .insert(req_id, self.max_committed_index);
         let mut effects = Vec::new();
+        let now = self.local_ms(target);
         if let Some(node) = self.nodes.get_mut(&target)
             && let Some(core) = node.core.as_mut()
         {
-            core.read_index(req_id, self.now_ms, &mut effects);
+            core.read_index(req_id, now, &mut effects);
         }
         if !effects.is_empty() {
             self.process_effects(target, effects);
@@ -621,6 +752,7 @@ impl Simulator {
     }
 
     fn restart_node(&mut self, id: NodeId) {
+        let now = self.local_ms(id);
         if let Some(node) = self.nodes.get_mut(&id) {
             if node.core.is_some() {
                 return;
@@ -636,7 +768,7 @@ impl Simulator {
                 cfg,
                 node.initial_config.clone(),
                 recovered,
-                self.now_ms,
+                now,
             ));
         }
     }
@@ -676,6 +808,7 @@ impl Simulator {
             return;
         }
         let leader_id = leaders[0];
+        let leader_now = self.local_ms(leader_id);
         let mut effects = Vec::new();
         match self.reconfig_stage {
             0 => {
@@ -707,7 +840,7 @@ impl Simulator {
                                 node_id: new_id,
                                 addr: node_addr(new_id),
                             },
-                            self.now_ms,
+                            leader_now,
                             &mut effects,
                         )
                         .is_ok()
@@ -723,6 +856,7 @@ impl Simulator {
                     core_cfg.election_timeout_min_ms = 80;
                     core_cfg.election_timeout_max_ms = 160;
                     core_cfg.check_quorum_timeout_ms = 200;
+                    core_cfg.lease_reads = true;
                     core_cfg.rng_seed = self.rng.next_u64() | 1;
                     let new_core = RaftCore::new(
                         core_cfg.clone(),
@@ -739,6 +873,8 @@ impl Simulator {
                             disk: SimDisk::default(),
                             core_cfg,
                             initial_config: learner_init,
+                            clock_permille: 1000,
+                            clock_base: (self.now_ms, self.now_ms),
                         },
                     );
                     self.reconfig_new_node = Some(new_id);
@@ -754,7 +890,7 @@ impl Simulator {
                     && core
                         .propose_conf_change(
                             ConfChange::PromoteLearner { node_id: new_id },
-                            self.now_ms,
+                            leader_now,
                             &mut effects,
                         )
                         .is_ok()
@@ -784,7 +920,7 @@ impl Simulator {
                     && core
                         .propose_conf_change(
                             ConfChange::RemoveVoter { node_id: victim },
-                            self.now_ms,
+                            leader_now,
                             &mut effects,
                         )
                         .is_ok()
@@ -864,6 +1000,12 @@ impl Simulator {
             } else {
                 self.restart_node(target);
             }
+        }
+
+        if self.rng.chance_pct(self.disk_stall_pct) {
+            let target = all_ids[self.rng.range(all_ids.len() as u64) as usize];
+            let for_ms = 100 + self.rng.range(700);
+            self.stall_disk(target, for_ms);
         }
 
         // Periodic snapshots.
@@ -1036,6 +1178,67 @@ impl Simulator {
                 }
             }
         }
+
+        // 6. Durable Commit: whatever a leader counts as committed is on the disk of a quorum
+        // of its voters, so no crash of a minority can lose it.
+        if !self.scenario.enable_reconfig {
+            for &id in &live_ids {
+                let core = self.nodes[&id].core.as_ref().unwrap();
+                if core.role() != Role::Leader {
+                    continue;
+                }
+                let start = (self.durable_checked + 1).max(core.snapshot_index() + 1);
+                for idx in start..=core.commit_index() {
+                    let term = core.term_at(idx).unwrap();
+                    let durable = core
+                        .config()
+                        .voters
+                        .iter()
+                        .filter(|&&v| self.on_disk(v, idx, term))
+                        .count();
+                    assert!(
+                        durable >= core.config().quorum_size(),
+                        "seed {}: Durable Commit violation: leader {id} committed idx {idx} durable on only {durable} voters",
+                        self.seed
+                    );
+                }
+                self.durable_checked = self.durable_checked.max(core.commit_index());
+            }
+        }
+
+        // 7. Lease Safety: while a leader holds its lease, no node leads a later term and no
+        // entry of a later term is committed.
+        let newest_committed_term = self.committed_truth.values().next_back().map(|e| e.0);
+        for &id in &live_ids {
+            if !self.holds_lease(id) {
+                continue;
+            }
+            let term = self.core(id).current_term();
+            for &other in &live_ids {
+                let c = self.core(other);
+                assert!(
+                    !(c.is_leader() && c.current_term() > term),
+                    "seed {}: Lease Safety violation: node {other} leads term {} while node {id} holds a term {} lease",
+                    self.seed,
+                    c.current_term().0,
+                    term.0
+                );
+            }
+            assert!(
+                newest_committed_term.is_none_or(|t| t <= term),
+                "seed {}: Lease Safety violation: a later term committed while node {id} holds a term {} lease",
+                self.seed,
+                term.0
+            );
+        }
+    }
+
+    fn holds_lease(&self, id: NodeId) -> bool {
+        self.nodes[&id]
+            .core
+            .as_ref()
+            .and_then(RaftCore::lease_until_ms)
+            .is_some_and(|until| self.local_ms(id) < until)
     }
 
     fn run(mut self) {
@@ -1051,6 +1254,7 @@ impl Simulator {
 
         // Phase 2: Heal everything and verify Liveness + Convergence!
         self.blocked.clear();
+        self.disk_stall_until.clear();
         self.scenario.drop_pct = 0;
         self.scenario.dup_pct = 0;
         self.scenario.max_net_delay_ms = 4;
@@ -1092,13 +1296,14 @@ impl Simulator {
                     let seq = self.next_proposal_seq;
                     self.next_proposal_seq += 1;
                     let mut effects = Vec::new();
+                    let best_now = self.local_ms(best_lid);
                     let assigned = self.nodes.get_mut(&best_lid).and_then(|n| {
                         n.core
                             .as_mut()?
                             .propose_batch(
                                 vec![seq.to_le_bytes().to_vec()],
                                 None,
-                                self.now_ms,
+                                best_now,
                                 &mut effects,
                             )
                             .ok()
@@ -1633,7 +1838,8 @@ fn dst_blocker1_conf_change_rejected_before_current_term_noop_commit() {
 }
 
 /// Blocker #2 regression: Election Safety on duplicate `RequestVote` before `voted_for`
-/// (or a higher term for a denied vote) is persisted to WAL.
+/// (or a higher term for a denied vote) is persisted to WAL. Votes arrive after the
+/// start-up window in which a fresh core refuses them.
 #[test]
 fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote() {
     let cfg = ClusterConfig::voters_only((1..=3u64).map(|id| (id, node_addr(id))).collect());
@@ -1663,9 +1869,10 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
         candidate_id: 1,
         last_log_index: 0,
         last_log_term: LeaderTerm(0),
+        force: false,
     };
     let mut eff1 = Vec::new();
-    node2.handle_rpc(rv1.clone(), 10, &mut eff1);
+    node2.handle_rpc(rv1.clone(), 200, &mut eff1);
     assert!(
         !eff1.iter().any(|e| matches!(e, RaftEffect::SendRpc { .. })),
         "first RequestVote must defer response until voted_for is durable"
@@ -1681,7 +1888,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
     // 2. Duplicate RequestVote from candidate 1 arrives BEFORE `on_persisted`!
     //    MUST NOT send `RequestVoteResp { vote_granted: true }` early!
     let mut eff_dup = Vec::new();
-    node2.handle_rpc(rv1, 12, &mut eff_dup);
+    node2.handle_rpc(rv1, 202, &mut eff_dup);
     assert!(
         !eff_dup
             .iter()
@@ -1699,8 +1906,9 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
             candidate_id: 3,
             last_log_index: 0,
             last_log_term: LeaderTerm(0),
+            force: false,
         },
-        20,
+        220,
         &mut eff_other,
     );
     assert!(
@@ -1717,7 +1925,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
         PersistAck {
             persist_id: persist_id_1,
         },
-        15,
+        205,
         &mut eff_ack,
     );
     let granted_count = eff_ack
@@ -1762,9 +1970,10 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
         candidate_id: 3,
         last_log_index: 0,
         last_log_term: LeaderTerm(0),
+        force: false,
     };
     let mut eff_deny1 = Vec::new();
-    node2_log.handle_rpc(stale_rv.clone(), 10, &mut eff_deny1);
+    node2_log.handle_rpc(stale_rv.clone(), 210, &mut eff_deny1);
     assert!(
         !eff_deny1
             .iter()
@@ -1772,7 +1981,7 @@ fn dst_blocker2_duplicate_request_vote_before_hard_state_durable_no_split_vote()
         "denied RequestVote bumping term 1->2 must wait for WAL persist"
     );
     let mut eff_deny2 = Vec::new();
-    node2_log.handle_rpc(stale_rv, 11, &mut eff_deny2);
+    node2_log.handle_rpc(stale_rv, 211, &mut eff_deny2);
     assert!(
         !eff_deny2
             .iter()
@@ -1903,4 +2112,675 @@ fn dst_blocker4_crash_between_snap_rename_and_wal_rotate_recovers_cleanly() {
     assert_eq!(recovered2.entries[0].index, 4);
     assert_eq!(recovered2.entries[0].term, LeaderTerm(4));
     assert_eq!(recovered2.entries[0].payload, b"fresh-entry-4");
+}
+
+// --- Issue 301: outcome-unknown proposals, replies off the sync path ---
+
+fn quiet_scenario() -> Scenario {
+    Scenario {
+        node_count: 3,
+        pre_vote: true,
+        check_quorum: true,
+        drop_pct: 0,
+        dup_pct: 0,
+        max_net_delay_ms: 4,
+        max_wal_delay_ms: 2,
+        enable_partitions: false,
+        enable_crashes: false,
+        enable_snapshots: false,
+        enable_reconfig: false,
+        enable_read_index: false,
+        chaos_steps: 0,
+    }
+}
+
+/// Why a proposal that was appended before its leader was deposed cannot be answered with a
+/// clean rejection: the entry reached one follower, the leader lost leadership without ever
+/// seeing an acknowledgement, and the entry then committed under the next leader.
+#[test]
+fn dst_entry_of_deposed_leader_commits_under_next_leader() {
+    let mut sim = Simulator::new(301_001, quiet_scenario());
+    let leader = sim.run_until_leader();
+    let term = sim.core(leader).current_term();
+    let others: Vec<NodeId> = (1..=3).filter(|&id| id != leader).collect();
+    let (reached, cut_off) = (others[0], others[1]);
+
+    sim.block_both(leader, cut_off);
+    sim.blocked.insert((reached, leader), true);
+    let payload = b"in-doubt".to_vec();
+    let idx = sim.propose_on(leader, &payload);
+
+    for _ in 0..200 {
+        sim.step();
+        if sim.committed_truth.contains_key(&idx) {
+            break;
+        }
+    }
+    assert!(
+        sim.leadership_lost.contains(&leader),
+        "the leader must report LeadershipLost for its pending proposal"
+    );
+    assert_ne!(sim.core(leader).role(), Role::Leader);
+    assert!(sim.core(leader).commit_index() < idx);
+    assert_eq!(
+        sim.committed_truth.get(&idx),
+        Some(&(term, EntryKind::Normal, payload)),
+        "the deposed leader's entry committed under the next leader"
+    );
+}
+
+fn others(leader: NodeId) -> Vec<NodeId> {
+    (1..=3).filter(|&id| id != leader).collect()
+}
+
+fn settle(sim: &mut Simulator, leader: NodeId) {
+    for _ in 0..50 {
+        sim.step();
+        if sim.core(leader).commit_index() >= sim.core(leader).last_log_index() {
+            return;
+        }
+    }
+    panic!("seed {}: leader {leader} did not catch up", sim.seed);
+}
+
+/// A follower whose disk stalls for five check-quorum windows still answers heartbeats at
+/// once, so neither one stalled follower nor a stalled majority deposes a healthy leader;
+/// with a majority stalled nothing commits until a follower's sync lands.
+#[test]
+fn dst_stalled_follower_disks_do_not_depose_leader() {
+    let mut sim = Simulator::new(301_002, quiet_scenario());
+    let leader = sim.run_until_leader();
+    let term = sim.core(leader).current_term();
+    let followers = others(leader);
+    let stall_ms = 1_000;
+
+    sim.stall_disk(followers[0], stall_ms);
+    let before = sim.core(leader).commit_index();
+    for _ in 0..stall_ms / 20 {
+        sim.propose_on(leader, b"one-stalled");
+        sim.step();
+    }
+    assert_eq!(sim.current_leaders(), vec![leader]);
+    assert_eq!(sim.core(leader).current_term(), term);
+    assert!(sim.core(leader).commit_index() > before);
+    settle(&mut sim, leader);
+
+    let frozen = sim.core(leader).commit_index();
+    sim.stall_disk(followers[0], stall_ms);
+    sim.stall_disk(followers[1], stall_ms);
+    let mut last = 0;
+    for _ in 0..stall_ms / 20 - 1 {
+        last = sim.propose_on(leader, b"majority-stalled");
+        sim.step();
+        assert_eq!(
+            sim.core(leader).commit_index(),
+            frozen,
+            "committed an entry no follower has synced"
+        );
+    }
+    assert_eq!(sim.current_leaders(), vec![leader]);
+    assert_eq!(sim.core(leader).current_term(), term);
+    assert!(sim.leadership_lost.is_empty());
+
+    settle(&mut sim, leader);
+    assert!(sim.core(leader).commit_index() >= last);
+    assert_eq!(sim.core(leader).current_term(), term);
+}
+
+/// Every node crashes while both followers' disks are stalled and heartbeats are being
+/// answered: no entry the leader committed before the crash is lost after restart.
+#[test]
+fn dst_crash_with_stalled_follower_disks_loses_no_committed_entry() {
+    let mut sim = Simulator::new(301_003, quiet_scenario());
+    let leader = sim.run_until_leader();
+    let followers = others(leader);
+    for _ in 0..5 {
+        sim.propose_on(leader, b"durable");
+        sim.step();
+    }
+    settle(&mut sim, leader);
+    let committed = sim.committed_truth.clone();
+    let commit_before = sim.core(leader).commit_index();
+    assert!(committed.len() as u64 >= commit_before);
+
+    sim.stall_disk(followers[0], 10_000);
+    sim.stall_disk(followers[1], 10_000);
+    for _ in 0..20 {
+        sim.propose_on(leader, b"in-doubt");
+        sim.step();
+    }
+    assert_eq!(sim.current_leaders(), vec![leader]);
+    assert_eq!(sim.core(leader).commit_index(), commit_before);
+
+    for id in 1..=3 {
+        sim.crash_node(id);
+    }
+    sim.disk_stall_until.clear();
+    for id in 1..=3 {
+        sim.restart_node(id);
+    }
+    let new_leader = sim.run_until_leader();
+    assert!(sim.core(new_leader).commit_index() >= commit_before);
+    for (&idx, (term, kind, payload)) in &committed {
+        let e = sim
+            .core(new_leader)
+            .entry_at(idx)
+            .expect("committed entry kept");
+        assert_eq!((&e.term, &e.kind, &e.payload), (term, kind, payload));
+    }
+}
+
+/// Random disk stalls on top of crashes, partitions, snapshots and reads, with the Durable
+/// Commit invariant checked on every step.
+#[test]
+fn dst_disk_stalls_with_crashes_1000_seeds() {
+    for seed in 20_000..21_000 {
+        let mut sim = Simulator::new(
+            seed,
+            Scenario {
+                node_count: if seed % 2 == 0 { 3 } else { 5 },
+                pre_vote: true,
+                check_quorum: true,
+                drop_pct: 5,
+                dup_pct: 5,
+                max_net_delay_ms: 20,
+                max_wal_delay_ms: 20,
+                enable_partitions: seed % 2 == 0,
+                enable_crashes: true,
+                enable_snapshots: seed % 3 == 0,
+                enable_reconfig: false,
+                enable_read_index: true,
+                chaos_steps: 80,
+            },
+        );
+        sim.disk_stall_pct = 10;
+        sim.run();
+    }
+}
+
+/// Issue 301, leader lease: a leader cut off from both followers stops claiming its lease
+/// while it still believes it leads, and before the other two can elect a leader and commit.
+#[test]
+fn dst_partitioned_leader_lease_ends_before_a_new_leader_commits() {
+    let mut sim = Simulator::new(301_004, quiet_scenario());
+    let old = sim.run_until_leader();
+    let term = sim.core(old).current_term();
+    sim.propose_on(old, b"before");
+    settle(&mut sim, old);
+    assert!(sim.holds_lease(old), "a settled leader holds its lease");
+
+    for f in others(old) {
+        sim.block_both(old, f);
+    }
+    let mut lease_end = None;
+    let mut proposed = false;
+    for _ in 0..2_000 {
+        sim.step_ms(1);
+        if lease_end.is_none() && !sim.holds_lease(old) {
+            assert_eq!(
+                sim.core(old).role(),
+                Role::Leader,
+                "lease ends before step-down"
+            );
+            lease_end = Some(sim.now_ms);
+        }
+        if let Some(&new) = sim
+            .current_leaders()
+            .iter()
+            .find(|&&id| sim.core(id).current_term() > term)
+        {
+            if !proposed {
+                sim.propose_on(new, b"after");
+                proposed = true;
+            }
+            if sim
+                .committed_truth
+                .values()
+                .any(|(_, _, p)| p.as_slice() == b"after")
+            {
+                let lease_end = lease_end.expect("lease ended");
+                assert!(lease_end < sim.now_ms);
+                return;
+            }
+        }
+    }
+    panic!("no new leader committed a write");
+}
+
+/// A follower that answered the lease heartbeat and restarts at once must not hand its vote
+/// to another candidate inside the lease: it refuses votes for one election timeout.
+#[test]
+fn dst_restarted_follower_does_not_break_the_lease() {
+    for seed in 0..300 {
+        let mut sim = Simulator::new(301_100 + seed, quiet_scenario());
+        let leader = sim.run_until_leader();
+        let term = sim.core(leader).current_term();
+        settle(&mut sim, leader);
+        let followers = others(leader);
+        let (anchor, other) = (followers[0], followers[1]);
+
+        sim.block_both(leader, other);
+        for _ in 0..8 + seed % 8 {
+            sim.step();
+        }
+        assert!(sim.holds_lease(leader), "lease held through the anchor");
+
+        sim.crash_node(anchor);
+        sim.restart_node(anchor);
+        sim.block_both(leader, anchor);
+        let elected = (0..2_000).any(|_| {
+            sim.step_ms(1);
+            sim.current_leaders()
+                .iter()
+                .any(|&id| sim.core(id).current_term() > term)
+        });
+        assert!(elected, "seed {seed}: no new leader was elected");
+    }
+}
+
+/// Lease Safety over the partition and crash seed mix, with ReadIndex, disk stalls and
+/// clocks within ±10% of real time (the 30 ms margin of 80 ms covers that).
+#[test]
+fn dst_lease_safety_partitions_and_crashes_1000_seeds() {
+    for seed in 21_000..22_000 {
+        let mut sim = Simulator::new(
+            seed,
+            Scenario {
+                node_count: if seed % 2 == 0 { 3 } else { 5 },
+                pre_vote: seed % 3 != 0,
+                check_quorum: true,
+                drop_pct: 8,
+                dup_pct: 5,
+                max_net_delay_ms: 30,
+                max_wal_delay_ms: 20,
+                enable_partitions: true,
+                enable_crashes: seed % 2 == 1,
+                enable_snapshots: seed % 4 == 0,
+                enable_reconfig: seed % 5 == 0,
+                enable_read_index: true,
+                chaos_steps: 80,
+            },
+        );
+        sim.disk_stall_pct = 5;
+        sim.skew_clocks(100);
+        sim.run();
+    }
+}
+
+/// The lease is not dated from the arrival of any reply: an acknowledgement held back by a
+/// slow disk (echoing a context the leader already had) arrives after the follower's
+/// vote-refusal window has run out. A held reply with a new context is in
+/// `dst_lease_ends_before_the_earliest_possible_election`.
+#[test]
+fn dst_lease_is_dated_from_the_send_not_the_reply() {
+    for seed in 0..300 {
+        let mut sim = Simulator::new(301_400 + seed, quiet_scenario());
+        let leader = sim.run_until_leader();
+        let term = sim.core(leader).current_term();
+        settle(&mut sim, leader);
+        let followers = others(leader);
+        let (anchor, other) = (followers[0], followers[1]);
+
+        sim.block_both(leader, other);
+        for _ in 0..seed % 8 {
+            sim.step();
+        }
+        sim.stall_disk(anchor, 150);
+        sim.propose_on(leader, b"held-back");
+        for _ in 0..5 {
+            sim.step_ms(1);
+        }
+        sim.blocked.insert((leader, anchor), true);
+        let elected = (0..2_000).any(|_| {
+            sim.step_ms(1);
+            sim.current_leaders()
+                .iter()
+                .any(|&id| sim.core(id).current_term() > term)
+        });
+        assert!(elected, "seed {seed}: no new leader was elected");
+    }
+}
+
+/// The adversary for the lease: 1 ms network and steps, synchronous disks, clocks within
+/// ±10% of real time, and a candidate that retries every few ms. The old leader is cut off
+/// from the anchor follower right after the anchor's last acknowledgement, which in odd seeds
+/// is held in the network for longer than the margin. Half the seeds put the leader's clock
+/// at -10% and the anchor's at +10%. A new leader is then elected as soon as the anchor's
+/// refusal window allows. The 14 ms margin is about the least ±10% needs over 80 ms, so the
+/// closest seed has a few ms of slack: a lease 5 ms longer, or one dated from when a reply
+/// arrived, fails here.
+#[test]
+fn dst_lease_ends_before_the_earliest_possible_election() {
+    const LEASE_MARGIN_MS: u64 = 14;
+    let mut min_slack = i64::MAX;
+    for seed in 0..400u64 {
+        let mut sim = Simulator::new(
+            301_800 + seed,
+            Scenario {
+                max_net_delay_ms: 1,
+                max_wal_delay_ms: 0,
+                ..quiet_scenario()
+            },
+        );
+        sim.skew_clocks(100);
+        for id in 1..=3 {
+            sim.nodes.get_mut(&id).unwrap().core_cfg.lease_margin_ms = LEASE_MARGIN_MS;
+            sim.crash_node(id);
+            sim.restart_node(id);
+        }
+        let leader = sim.run_until_leader();
+        let term = sim.core(leader).current_term();
+        settle(&mut sim, leader);
+        let followers = others(leader);
+        let (anchor, eager) = (followers[0], followers[1]);
+        if seed % 4 < 2 {
+            sim.set_clock_rate(leader, 900);
+            sim.set_clock_rate(anchor, 1100);
+        }
+
+        sim.block_both(leader, eager);
+        let node = sim.nodes.get_mut(&eager).unwrap();
+        node.core_cfg.election_timeout_min_ms = 2;
+        node.core_cfg.election_timeout_max_ms = 4;
+        sim.crash_node(eager);
+        sim.restart_node(eager);
+        for _ in 0..seed % 40 {
+            sim.step_ms(1);
+        }
+
+        sim.hold_reply = Some((anchor, leader, if seed % 2 == 1 { 60 } else { 0 }));
+        while sim.held_replies == 0 {
+            sim.step_ms(1);
+        }
+        sim.blocked.insert((leader, anchor), true);
+
+        let mut lease_end = None;
+        let elected_at = (0..3_000).find_map(|_| {
+            sim.step_ms(1);
+            if lease_end.is_none() && !sim.holds_lease(leader) {
+                lease_end = Some(sim.now_ms);
+            }
+            sim.current_leaders()
+                .iter()
+                .any(|&id| sim.core(id).current_term() > term)
+                .then_some(sim.now_ms)
+        });
+        let elected_at = elected_at.unwrap_or_else(|| panic!("seed {seed}: no new leader"));
+        let lease_end = lease_end.unwrap_or_else(|| panic!("seed {seed}: lease never ended"));
+        let slack = elected_at as i64 - lease_end as i64;
+        assert!(
+            slack >= 0,
+            "seed {seed}: lease outlived the election by {}",
+            -slack
+        );
+        min_slack = min_slack.min(slack);
+    }
+    eprintln!("minimum slack between lease end and the next leader: {min_slack} ms");
+    assert!(
+        min_slack <= 5,
+        "the adversary no longer elects close to the lease end"
+    );
+}
+
+/// Raft §3.10 leadership transfer (issue #426):
+/// - Revokes the old leader's lease immediately BEFORE `TimeoutNow` leaves the node so
+///   Lease Safety holds even with `lease_reads = true` and ±10% clock skew.
+/// - Rejects new proposals while transferring; resumes them if aborted after timeout.
+/// - Catches up a lagging target before sending `TimeoutNow`, and completes well below an
+///   election timeout even while voters hold an active leader lease.
+#[test]
+fn dst_leadership_transfer_catches_up_preserves_lease_safety_and_aborts_cleanly() {
+    for seed in 0u64..40 {
+        let mut sim = Simulator::new(50_000 + seed, quiet_scenario());
+        for id in 1..=3 {
+            let node = sim.nodes.get_mut(&id).unwrap();
+            node.core_cfg.pre_vote = true;
+            node.core_cfg.check_quorum = true;
+            node.core_cfg.lease_reads = true;
+            node.core_cfg.election_timeout_min_ms = 400;
+            node.core_cfg.election_timeout_max_ms = 600;
+            node.core_cfg.heartbeat_interval_ms = 20;
+            node.core_cfg.lease_margin_ms = 50;
+            sim.crash_node(id);
+            sim.restart_node(id);
+        }
+        let leader = sim.run_until_leader();
+        let followers: Vec<NodeId> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
+        let (target, other) = (followers[0], followers[1]);
+        if seed % 2 == 1 {
+            sim.set_clock_rate(leader, 900);
+            sim.set_clock_rate(target, 1100);
+        }
+
+        // Settle leader lease on the initial leader.
+        let settle_idx = sim.propose_on(leader, b"settle");
+        for _ in 0..400 {
+            sim.step_ms(1);
+            if sim.core(leader).applied_index() >= settle_idx && sim.holds_lease(leader) {
+                break;
+            }
+        }
+        assert!(
+            sim.holds_lease(leader),
+            "seed {seed}: leader should hold lease"
+        );
+
+        // Partition target briefly and propose so target lags behind the leader's log.
+        sim.block_both(leader, target);
+        let lag_idx = sim.propose_on(leader, b"catchup-me");
+        for _ in 0..100 {
+            sim.step_ms(1);
+            if sim.core(leader).commit_index() >= lag_idx {
+                break;
+            }
+        }
+        assert!(sim.core(target).last_log_index() < lag_idx);
+
+        // Unblock target and start transfer while voters still have a fresh leader lease.
+        sim.blocked.remove(&(leader, target));
+        sim.blocked.remove(&(target, leader));
+        let start_now = sim.now_ms;
+        let old_term = sim.core(leader).current_term();
+        let mut effects = Vec::new();
+        let local_now = sim.local_ms(leader);
+        let chosen = sim
+            .nodes
+            .get_mut(&leader)
+            .and_then(|n| n.core.as_mut())
+            .unwrap()
+            .start_transfer_leadership(Some(target), local_now, &mut effects)
+            .expect("start transfer");
+        assert_eq!(chosen, target);
+        // Lease MUST end immediately, before TimeoutNow or AppendEntries are even sent.
+        assert!(
+            !sim.holds_lease(leader),
+            "seed {seed}: old leader must drop its lease immediately on transfer start"
+        );
+        // Proposals MUST be refused while transferring.
+        let mut dummy = Vec::new();
+        let paused = sim
+            .nodes
+            .get_mut(&leader)
+            .and_then(|n| n.core.as_mut())
+            .unwrap()
+            .propose_batch(vec![b"blocked".to_vec()], None, local_now, &mut dummy);
+        assert!(matches!(paused, Err(RaftError::NotLeader { .. })));
+
+        sim.process_effects(leader, effects);
+
+        // Target must catch up and become leader well below the 400 ms election timeout.
+        let mut elected = false;
+        for _ in 0..200 {
+            sim.step_ms(1);
+            // Lease safety: old leader never holds a lease once transfer starts.
+            assert!(!sim.holds_lease(leader));
+            if sim.core(target).is_leader() && sim.core(target).current_term() > old_term {
+                elected = true;
+                break;
+            }
+        }
+        assert!(
+            elected,
+            "seed {seed}: target {target} did not take over within 200 ms (elapsed {} ms)",
+            sim.now_ms - start_now
+        );
+
+        // New leader commits cleanly, then test timeout + abort against a partitioned node.
+        let post_idx = sim.propose_on(target, b"after-transfer");
+        for _ in 0..200 {
+            sim.step_ms(1);
+            if sim.core(target).commit_index() >= post_idx {
+                break;
+            }
+        }
+        assert!(sim.core(target).commit_index() >= post_idx);
+
+        sim.block_both(target, other);
+        let mut eff2 = Vec::new();
+        let t_now = sim.local_ms(target);
+        sim.nodes
+            .get_mut(&target)
+            .and_then(|n| n.core.as_mut())
+            .unwrap()
+            .start_transfer_leadership(Some(other), t_now, &mut eff2)
+            .expect("start partitioned transfer");
+        sim.process_effects(target, eff2);
+        for _ in 0..50 {
+            sim.step_ms(1);
+        }
+        // Abort transfer -> target resumes accepting proposals.
+        sim.nodes
+            .get_mut(&target)
+            .and_then(|n| n.core.as_mut())
+            .unwrap()
+            .abort_transfer_leadership();
+        let resumed_idx = sim.propose_on(target, b"after-abort");
+        for _ in 0..200 {
+            sim.step_ms(1);
+            if sim.core(target).commit_index() >= resumed_idx {
+                break;
+            }
+        }
+        assert!(sim.core(target).commit_index() >= resumed_idx);
+    }
+}
+
+/// Regression test for Lease Safety across an aborted leadership transfer when a previously
+/// emitted `TimeoutNow` is delayed in the network and delivered after `abort_transfer_leadership()`.
+#[test]
+fn dst_delayed_timeout_now_after_abort_preserves_lease_safety() {
+    let mut sim = Simulator::new(50_999, quiet_scenario());
+    for id in 1..=3 {
+        let node = sim.nodes.get_mut(&id).unwrap();
+        node.core_cfg.pre_vote = true;
+        node.core_cfg.check_quorum = true;
+        node.core_cfg.lease_reads = true;
+        node.core_cfg.election_timeout_min_ms = 400;
+        node.core_cfg.election_timeout_max_ms = 600;
+        node.core_cfg.heartbeat_interval_ms = 20;
+        node.core_cfg.lease_margin_ms = 50;
+        sim.crash_node(id);
+        sim.restart_node(id);
+    }
+    let leader = sim.run_until_leader();
+    let followers: Vec<NodeId> = [1, 2, 3].into_iter().filter(|&id| id != leader).collect();
+    let target = followers[0];
+
+    // Establish leader lease and ensure target is caught up.
+    let settle_idx = sim.propose_on(leader, b"settle");
+    for _ in 0..400 {
+        sim.step_ms(1);
+        if sim.core(leader).applied_index() >= settle_idx
+            && sim.core(target).last_log_index() >= settle_idx
+            && sim.holds_lease(leader)
+        {
+            break;
+        }
+    }
+    assert!(sim.holds_lease(leader), "leader should hold initial lease");
+
+    // Start transfer so leader emits TimeoutNow, but intercept and hold the TimeoutNow RPC
+    // to simulate an arbitrary network delay until AFTER abort_transfer_leadership().
+    let old_term = sim.core(leader).current_term();
+    let mut effects = Vec::new();
+    let local_now = sim.local_ms(leader);
+    sim.nodes
+        .get_mut(&leader)
+        .and_then(|n| n.core.as_mut())
+        .unwrap()
+        .start_transfer_leadership(Some(target), local_now, &mut effects)
+        .expect("start transfer");
+
+    let mut held_timeout_now = None;
+    let mut rest = Vec::new();
+    for eff in effects {
+        match eff {
+            RaftEffect::SendRpc {
+                to,
+                rpc: rpc @ RaftRpc::TimeoutNow { .. },
+            } if to == target => {
+                held_timeout_now = Some(rpc);
+            }
+            other => rest.push(other),
+        }
+    }
+    let delayed_rpc = held_timeout_now.expect("caught-up target should receive TimeoutNow");
+    sim.process_effects(leader, rest);
+
+    // Abort transfer before the delayed TimeoutNow arrives, then let heartbeats flow so the
+    // leader would otherwise re-establish a term-T lease.
+    sim.nodes
+        .get_mut(&leader)
+        .and_then(|n| n.core.as_mut())
+        .unwrap()
+        .abort_transfer_leadership();
+    for _ in 0..80 {
+        sim.step_ms(1);
+        assert!(
+            !sim.holds_lease(leader),
+            "leader must not regain a term-T lease after TimeoutNow was emitted"
+        );
+    }
+
+    // Leader can still accept proposals and serve ReadIndex after abort.
+    let post_abort = sim.propose_on(leader, b"still-writable");
+    for _ in 0..100 {
+        sim.step_ms(1);
+        assert!(!sim.holds_lease(leader));
+        if sim.core(leader).commit_index() >= post_abort {
+            break;
+        }
+    }
+    assert!(sim.core(leader).commit_index() >= post_abort);
+
+    // Now deliver the delayed TimeoutNow to `target` while blocking leader <-> target so
+    // `target` can win term T+1 via the third node before the old leader hears about term T+1.
+    sim.block_both(leader, target);
+    let mut target_effects = Vec::new();
+    let target_now = sim.local_ms(target);
+    sim.nodes
+        .get_mut(&target)
+        .and_then(|n| n.core.as_mut())
+        .unwrap()
+        .handle_rpc(delayed_rpc, target_now, &mut target_effects);
+    sim.process_effects(target, target_effects);
+
+    let mut target_elected = false;
+    for _ in 0..200 {
+        sim.step_ms(1);
+        if sim.core(target).is_leader() && sim.core(target).current_term() > old_term {
+            // Lease Safety invariant: at the moment target leads term T+1, the old leader
+            // (still in term T, partitioned from target) MUST NOT hold a lease.
+            assert!(
+                !sim.holds_lease(leader),
+                "Lease Safety violated: old leader held term-T lease while target led term T+1"
+            );
+            target_elected = true;
+            break;
+        }
+    }
+    assert!(
+        target_elected,
+        "delayed TimeoutNow should still allow target to elect in term T+1"
+    );
 }

@@ -16,10 +16,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
-    JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
-    WardenControlMessage, WorkerMessage,
+    AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
+    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem,
+    SpawnMode, SpawnSource, TerminateRequest, WardenControlMessage, WorkerMessage,
 };
 use rvisor_worker::{
     CgroupPolicy, CgroupV2Hook, DEFAULT_IMDS_POLL_INTERVAL_MS, JobLifecycleHook, JobSpawnContext,
@@ -292,7 +292,12 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
         job_id,
         attempt: Attempt(1),
         epoch: PlacementEpoch(epoch),
-        source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
+        source: SpawnSource::ColdBoot {
+            spec: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xAA; 32],
+            ),
+        },
         mode: SpawnMode::Clone,
         limits: JobLimits {
             cpu_millis: 1500,
