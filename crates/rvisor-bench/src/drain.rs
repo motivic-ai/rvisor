@@ -708,6 +708,7 @@ fn run_live_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
                 image,
                 argv: vec!["probe".into(), "sleep".into(), sleep_ms.to_string()],
                 env: Vec::new(),
+                tty: false,
             };
             let (spec_blob, _) = store
                 .put_cold_boot_spec(&spec)

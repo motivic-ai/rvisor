@@ -807,6 +807,11 @@ impl EdgeRouter {
         self.config.tunnel_rx_batch.max(1)
     }
 
+    /// Return the configured intra-region RVTN v2 HMAC key, if any.
+    pub(crate) fn intra_region_key(&self) -> Option<[u8; 32]> {
+        self.config.intra_region_key
+    }
+
     /// Return the number of currently held packets waiting for cold lookups.
     pub fn held_packet_count(&self) -> usize {
         self.total_held
@@ -1501,7 +1506,7 @@ impl EdgeRouter {
     }
 
     /// [`Self::handle_worker_frame`] after [`verify_worker_frame`] has accepted the frame.
-    fn handle_verified_worker_frame(
+    pub(crate) fn handle_verified_worker_frame(
         &mut self,
         hdr: TunnelHeader,
         payload: &[u8],
@@ -1870,7 +1875,7 @@ impl EdgeUdpNode {
         let tunnel_threads = router.config.tunnel_rx_threads.max(1);
         let tunnel_gro = router.config.tunnel_rx_gro;
         let internet_gso = router.config.internet_tx_gso;
-        let tunnel_key = router.config.intra_region_key;
+        let tunnel_key = router.intra_region_key();
 
         let internet_sock = UdpSocket::bind(internet_bind)?;
         let tunnel_sock = UdpSocket::bind(tunnel_bind)?;
@@ -2339,7 +2344,7 @@ impl Drop for EdgeUdpNode {
 }
 
 /// Decode a frame from a worker switch and check its intra-region MAC (no router state).
-fn verify_worker_frame<'a>(
+pub(crate) fn verify_worker_frame<'a>(
     frame: &'a [u8],
     intra_region_key: Option<&[u8; 32]>,
 ) -> Result<(TunnelHeader, &'a [u8]), DropReason> {

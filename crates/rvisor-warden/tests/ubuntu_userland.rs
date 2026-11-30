@@ -363,6 +363,7 @@ fn ubuntu_image_root_boots_dynamic_bash() {
             image,
             argv: bash_argv(),
             env: vec![PATH.to_owned()],
+            tty: false,
         })
         .unwrap();
     let sock = tmp.0.join("w.sock");

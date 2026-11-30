@@ -1234,6 +1234,7 @@ fn measure_rvisor_density(
             naps.to_string(),
         ],
         env: Vec::new(),
+        tty: false,
     };
     let (spec_blob, _) = store.put_cold_boot_spec(&spec).map_err(|e| e.to_string())?;
     let cold_body = format!(

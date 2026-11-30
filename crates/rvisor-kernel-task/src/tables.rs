@@ -25,8 +25,11 @@ use rvisor_kernel_table::{
     TableConfig, TableSet, define_atomic_row, define_plain,
 };
 
+use crate::caps::{CapSets, TaskCaps};
 use crate::clock::{ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks};
+use crate::cputime::{GroupCpuTime, TaskCpuTime};
 use crate::futex::FutexTable;
+use crate::itimer::GroupItimers;
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, ProcessLifecycleState};
 use crate::regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 use crate::resources::{GroupResources, TaskIdentity};
@@ -268,6 +271,8 @@ pub struct TaskTables {
     pub(crate) task_tg_links: ContainerGuardedColumn<ThreadGroup, Task, ListLinks<Task>>,
     pub(crate) task_pending: ContainerGuardedColumn<ThreadGroup, Task, PendingSignalQueue>,
     pub(crate) task_identity: AtomicColumn<Task, TaskIdentity>,
+    pub(crate) task_caps: AtomicColumn<Task, TaskCaps>,
+    pub(crate) task_cpu: AtomicColumn<Task, TaskCpuTime>,
 
     // ThreadGroup table and columns
     pub(crate) thread_groups: Table<ThreadGroup>,
@@ -279,6 +284,8 @@ pub struct TaskTables {
     pub(crate) tg_sig_state: GuardedColumn<ThreadGroup, GroupSignalState>,
     pub(crate) tg_atomics: AtomicColumn<ThreadGroup, CachePadded<ThreadGroupAtomics>>,
     pub(crate) tg_resources: GuardedColumn<ThreadGroup, GroupResources>,
+    pub(crate) tg_cpu: AtomicColumn<ThreadGroup, GroupCpuTime>,
+    pub(crate) tg_itimers: AtomicColumn<ThreadGroup, GroupItimers>,
 
     // Shareable SignalHandlers table (`CLONE_SIGHAND`, counted)
     pub(crate) signal_handlers: Table<SignalHandlers>,
@@ -305,6 +312,8 @@ pub struct TaskTables {
     pub(crate) init_tg: AtomicHandle<ThreadGroup>,
     pub(crate) pid_index: RwLock<PidIndex>,
     stw_active_fast: AtomicBool,
+    /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
+    pub(crate) coarse_clock: AtomicU64,
     stw_progress_seq_fast: AtomicU64,
     pub(crate) exiting_in_flight: AtomicUsize,
     stw_gate: Mutex<StwGateState>,
@@ -343,6 +352,8 @@ impl TaskTables {
         let tg_atomics = thread_groups.add_atomic_column::<CachePadded<ThreadGroupAtomics>>()?;
         let tg_resources =
             thread_groups.add_guarded_column::<GroupResources>(tg_signal_lock.domain())?;
+        let tg_cpu = thread_groups.add_atomic_column::<GroupCpuTime>()?;
+        let tg_itimers = thread_groups.add_atomic_column::<GroupItimers>()?;
 
         // Task table
         let tasks = table_set.create_table::<Task>(config);
@@ -360,6 +371,8 @@ impl TaskTables {
         let task_pending = tasks
             .add_container_guarded_column::<ThreadGroup, PendingSignalQueue>(&tg_signal_lock)?;
         let task_identity = tasks.add_atomic_column::<TaskIdentity>()?;
+        let task_caps = tasks.add_atomic_column::<TaskCaps>()?;
+        let task_cpu = tasks.add_atomic_column::<TaskCpuTime>()?;
 
         // Shareable SignalHandlers table (`LockLevel::SignalHandlers` nested inside `ThreadGroupSignal`)
         let signal_handlers = table_set.create_table::<SignalHandlers>(config);
@@ -404,6 +417,8 @@ impl TaskTables {
             task_tg_links,
             task_pending,
             task_identity,
+            task_caps,
+            task_cpu,
             thread_groups,
             tg_signal_lock,
             tg_meta,
@@ -413,6 +428,8 @@ impl TaskTables {
             tg_sig_state,
             tg_atomics,
             tg_resources,
+            tg_cpu,
+            tg_itimers,
             signal_handlers,
             sh_lock,
             sh_refcount,
@@ -430,6 +447,7 @@ impl TaskTables {
             init_tg: AtomicHandle::invalid(),
             pid_index: RwLock::new(PidIndex::default()),
             stw_active_fast: AtomicBool::new(false),
+            coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
             exiting_in_flight: AtomicUsize::new(0),
             stw_gate: Mutex::new(StwGateState::default()),
@@ -973,6 +991,24 @@ impl TaskTables {
             a.live_tasks.store(1, Ordering::Relaxed);
         });
         self.tg_resources.init(&mut tg_draft, resources);
+        self.tg_cpu.init(&tg_draft, |c| {
+            c.dead_total.store(0, Ordering::Relaxed);
+            c.dead_user.store(0, Ordering::Relaxed);
+            c.children_total.store(0, Ordering::Relaxed);
+            c.children_user.store(0, Ordering::Relaxed);
+        });
+        self.tg_itimers.init(&tg_draft, |t| {
+            for w in [
+                &t.real_expiry,
+                &t.real_interval,
+                &t.virt_expiry,
+                &t.virt_interval,
+                &t.prof_expiry,
+                &t.prof_interval,
+            ] {
+                w.store(0, Ordering::Relaxed);
+            }
+        });
 
         self.init_task_draft(&mut task_draft, tg_preview, tid, tgid, handles, eff_blocked);
 
@@ -1105,6 +1141,20 @@ impl TaskTables {
             id.comm_hi.store(0, Ordering::Relaxed);
             id.pdeathsig.store(0, Ordering::Relaxed);
             id._pad.store(0, Ordering::Relaxed);
+        });
+        self.task_caps.init(draft, |c| {
+            c.effective
+                .store(CapSets::ROOT.effective, Ordering::Relaxed);
+            c.permitted
+                .store(CapSets::ROOT.permitted, Ordering::Relaxed);
+            c.inheritable
+                .store(CapSets::ROOT.inheritable, Ordering::Relaxed);
+            c.bounding.store(CapSets::ROOT.bounding, Ordering::Relaxed);
+            c.ambient.store(CapSets::ROOT.ambient, Ordering::Relaxed);
+        });
+        self.task_cpu.init(draft, |c| {
+            c.total.store(0, Ordering::Relaxed);
+            c.user.store(0, Ordering::Relaxed);
         });
     }
 
@@ -1380,6 +1430,7 @@ impl TaskTables {
         {
             return (owner, false);
         }
+        self.cpu_clock_stop(task);
         let parked = self.park_owner(owner);
         loop {
             self.waiters.set_parked_for_stop(task, true);
@@ -1411,6 +1462,7 @@ impl TaskTables {
                 self.waiters.set_parked_for_stop(task, false);
             }
             let owner = self.resume_owner(parked);
+            self.cpu_clock_start(task);
             return (owner, true);
         }
     }
@@ -1709,20 +1761,22 @@ impl TaskTables {
         let blocked = self.task_private.get(owner).blocked_sigset();
         let domain = Arc::clone(thread.domain());
 
-        self.waiters.block_wait(
-            owner,
-            thread,
-            Some(ticket),
-            kind,
-            deadline,
-            &self.clock_rebase,
-            || {
-                domain.is_park_requested()
-                    || self.is_stw_active()
-                    || self.is_task_stop_requested(task)
-            },
-            || self.has_deliverable_signal_fast(task, tg, blocked) || self.is_group_exiting(tg),
-        )
+        self.off_cpu(task, || {
+            self.waiters.block_wait(
+                owner,
+                thread,
+                Some(ticket),
+                kind,
+                deadline,
+                &self.clock_rebase,
+                || {
+                    domain.is_park_requested()
+                        || self.is_stw_active()
+                        || self.is_task_stop_requested(task)
+                },
+                || self.has_deliverable_signal_fast(task, tg, blocked) || self.is_group_exiting(tg),
+            )
+        })
     }
 
     /// Convenience helper: attach a `WakeKind::Task` entry to `queue`, wait
@@ -1837,20 +1891,22 @@ impl TaskTables {
         let blocked = self.task_private.get(owner).blocked_sigset();
         let domain = Arc::clone(thread.domain());
 
-        let outcome = self.waiters.block_wait(
-            owner,
-            thread,
-            None,
-            WaitKind::Interruptible,
-            Some(deadline),
-            &self.clock_rebase,
-            || {
-                domain.is_park_requested()
-                    || self.is_stw_active()
-                    || self.is_task_stop_requested(task)
-            },
-            || self.has_deliverable_signal_fast(task, tg, blocked) || self.is_group_exiting(tg),
-        );
+        let outcome = self.off_cpu(task, || {
+            self.waiters.block_wait(
+                owner,
+                thread,
+                None,
+                WaitKind::Interruptible,
+                Some(deadline),
+                &self.clock_rebase,
+                || {
+                    domain.is_park_requested()
+                        || self.is_stw_active()
+                        || self.is_task_stop_requested(task)
+                },
+                || self.has_deliverable_signal_fast(task, tg, blocked) || self.is_group_exiting(tg),
+            )
+        });
 
         match outcome {
             WaitResult::TimedOut | WaitResult::Woken => {
