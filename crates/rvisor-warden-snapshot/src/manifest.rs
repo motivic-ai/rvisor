@@ -23,6 +23,7 @@ use rvisor_kernel_task::{
 };
 use rvisor_protocol::{HostArch, JobId};
 
+use crate::cpu_compat::GuestCpuFeatures;
 use crate::error::SnapshotError;
 
 /// Binary magic header for a [`SnapshotManifest`] payload (`"RVSM"`).
@@ -45,7 +46,11 @@ const MANIFEST_FLAG_INLINE_PARENT: u16 = 1 << 0;
 /// Manifest header flag: payload ends with captured [`CapturedTaskState`] records for live
 /// multi-arch (`arm64` / `x86_64`) task execution restore.
 const MANIFEST_FLAG_HAS_LIVE_TASKS: u16 = 1 << 1;
-const MANIFEST_KNOWN_FLAGS: u16 = MANIFEST_FLAG_INLINE_PARENT | MANIFEST_FLAG_HAS_LIVE_TASKS;
+/// Manifest header flag: payload carries a recorded [`GuestCpuFeatures`] descriptor for
+/// restore-time host CPU compatibility validation (Issue #457).
+const MANIFEST_FLAG_HAS_GUEST_CPU: u16 = 1 << 2;
+const MANIFEST_KNOWN_FLAGS: u16 =
+    MANIFEST_FLAG_INLINE_PARENT | MANIFEST_FLAG_HAS_LIVE_TASKS | MANIFEST_FLAG_HAS_GUEST_CPU;
 
 /// Binary magic header for a [`TableImageIndex`] payload (`"RVTI"`).
 pub const TABLE_IMAGE_INDEX_MAGIC: [u8; 4] = *b"RVTI";
@@ -333,6 +338,10 @@ pub struct SnapshotManifest {
     /// Captured live task execution contexts (registers, FP/FXSAVE, restart record,
     /// private state) for direct live-guest restore into `run_task_loop`.
     pub live_tasks: Vec<CapturedTaskState>,
+    /// Guest-observable CPU feature descriptor captured at boot and validated on restore
+    /// (`host_cpu_features().is_superset_of(&recorded)`, Issue #457). `None` for legacy
+    /// manifests or captures taken without CPU feature metadata.
+    pub guest_cpu: Option<GuestCpuFeatures>,
 }
 
 impl SnapshotManifest {
@@ -378,6 +387,16 @@ impl SnapshotManifest {
             ));
         }
 
+        if let Some(ref guest_cpu) = self.guest_cpu
+            && guest_cpu.arch() != self.arch
+        {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "manifest arch {:?} does not match guest_cpu arch {:?}",
+                self.arch,
+                guest_cpu.arch()
+            )));
+        }
+
         Ok(())
     }
 
@@ -392,6 +411,9 @@ impl SnapshotManifest {
         let mut flags = MANIFEST_FLAG_INLINE_PARENT;
         if !self.live_tasks.is_empty() {
             flags |= MANIFEST_FLAG_HAS_LIVE_TASKS;
+        }
+        if self.guest_cpu.is_some() {
+            flags |= MANIFEST_FLAG_HAS_GUEST_CPU;
         }
         p.extend_from_slice(&SNAPSHOT_MANIFEST_MAGIC);
         p.extend_from_slice(&self.format_version.to_le_bytes());
@@ -515,6 +537,13 @@ impl SnapshotManifest {
             for task in &self.live_tasks {
                 encode_captured_task_state(&mut p, task);
             }
+        }
+
+        // Recorded guest CPU features (present when MANIFEST_FLAG_HAS_GUEST_CPU is set)
+        if let Some(ref guest_cpu) = self.guest_cpu {
+            let encoded = guest_cpu.encode_bytes();
+            write_len_u32(&mut p, encoded.len(), "guest_cpu")?;
+            p.extend_from_slice(&encoded);
         }
 
         Ok(IndexEnvelope::new(IndexKind::Manifest, refs.into_vec(), p))
@@ -725,6 +754,14 @@ impl SnapshotManifest {
             Vec::new()
         };
 
+        let guest_cpu = if (flags & MANIFEST_FLAG_HAS_GUEST_CPU) != 0 {
+            let len = r.read_u32()? as usize;
+            let bytes = r.read_bytes(len)?;
+            Some(GuestCpuFeatures::decode_bytes(bytes)?)
+        } else {
+            None
+        };
+
         if r.remaining() != 0 {
             return Err(SnapshotError::InvalidManifest(format!(
                 "SnapshotManifest has {} trailing bytes",
@@ -753,6 +790,7 @@ impl SnapshotManifest {
             gpu_meta,
             transient_secrets,
             live_tasks,
+            guest_cpu,
         };
         manifest.validate()?;
         Ok(manifest)

@@ -958,6 +958,105 @@ fn cow_break_on_prot_none_installed_shared_page_unmaps_stale_backing() {
     assert_eq!(pool.live_frames(), 0);
 }
 
+/// The kernel never writes in place into an executable page the platform still maps
+/// without write: after a fork write-protects such a page and the sharing ends,
+/// `copy_out` and `zero_user` upgrade the mapping first. A platform may show the guest
+/// its own copy of an executable page it maps without write (x86-64 syscall-site
+/// patching). Non-executable pages are still written in place.
+#[test]
+fn copy_out_upgrades_unshared_write_protected_pages_before_writing_in_place() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let parent = mm.create_address_space(&thread).unwrap();
+    let pspace = mm.platform_space(parent).unwrap();
+    let rwx = Prot::READ.union(Prot::WRITE).union(Prot::EXEC);
+    let rx = Prot::READ.union(Prot::EXEC);
+    let rw = Prot::READ.union(Prot::WRITE);
+    let base = 0x0000_0000_3000_0000u64;
+    let page = |i: u64| base + i * PAGE_U64;
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+    mm.mmap_anonymous(&thread, parent, base, 3 * PAGE_U64, rwx, flags)
+        .unwrap();
+    let data = page(3);
+    mm.mmap_anonymous(&thread, parent, data, PAGE_U64, rw, flags)
+        .unwrap();
+    mm.write_guest_u64(parent, data, 0x11).unwrap();
+    mm.write_guest_u64(parent, page(0) + 16, 0x4444).unwrap();
+    for i in 0..3 {
+        mm.write_guest_u64(parent, page(i), 0x11).unwrap();
+        assert_eq!(mm.installed_prot(parent, page(i)).unwrap(), Some(rwx));
+    }
+
+    let child = mm.fork_cow(&thread, parent).unwrap();
+    // The child breaks the sharing of page 2 only; then it goes away.
+    mm.write_guest_u64(child, page(2), 0x22).unwrap();
+    for i in 0..3 {
+        assert_eq!(mm.installed_prot(parent, page(i)).unwrap(), Some(rx));
+    }
+
+    // Page 1 is still shared, page 2 is unshared and write-protected: one write over both.
+    mm.copy_out(parent, page(2) - 4, &[0x42; 8]).unwrap();
+    mm.destroy_address_space(&thread, child).unwrap();
+    assert_eq!(mm.installed_prot(parent, page(0)).unwrap(), Some(rx));
+    let _ = platform.take_events();
+    mm.zero_user(parent, page(0) + 16, 8).unwrap();
+    let events = platform.take_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, PlatformOpKind::Protect);
+    mm.write_guest_u64(parent, page(0) + 8, 0x4343).unwrap();
+
+    for i in 0..3 {
+        assert_eq!(mm.installed_prot(parent, page(i)).unwrap(), Some(rwx));
+        assert_eq!(platform.lookup_page(pspace, page(i)).unwrap().prot, rwx);
+    }
+    assert_eq!(mm.read_guest_u64(parent, page(0)).unwrap(), 0x11);
+    assert_eq!(mm.read_guest_u64(parent, page(0) + 8).unwrap(), 0x4343);
+    assert_eq!(mm.read_guest_u64(parent, page(0) + 16).unwrap(), 0);
+    assert_eq!(
+        mm.read_guest_u64(parent, page(2) - 4).unwrap(),
+        0x4242_4242_4242_4242
+    );
+
+    let _ = platform.take_events();
+    mm.write_guest_u64(parent, data, 0x55).unwrap();
+    assert!(platform.take_events().is_empty());
+    assert_eq!(mm.installed_prot(parent, data).unwrap(), Some(Prot::READ));
+    assert_eq!(mm.read_guest_u64(parent, data).unwrap(), 0x55);
+
+    // A MAP_SHARED executable page another space maps write-protected: a kernel write
+    // from a space that has not installed it maps it writable first.
+    let shared = page(5);
+    mm.mmap_anonymous(
+        &thread,
+        parent,
+        shared,
+        PAGE_U64,
+        rwx,
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.write_guest_u64(parent, shared, 0x66).unwrap();
+    let child = mm.fork_cow(&thread, parent).unwrap();
+    mm.write_protect_address_space(parent).unwrap();
+    assert_eq!(mm.installed_prot(parent, shared).unwrap(), Some(rx));
+    assert_eq!(mm.installed_prot(child, shared).unwrap(), None);
+    mm.write_guest_u64(child, shared, 0x77).unwrap();
+    assert_eq!(mm.installed_prot(child, shared).unwrap(), Some(rwx));
+    let cspace = mm.platform_space(child).unwrap();
+    assert_eq!(platform.lookup_page(cspace, shared).unwrap().prot, rwx);
+    assert_eq!(mm.read_guest_u64(parent, shared).unwrap(), 0x77);
+    mm.destroy_address_space(&thread, child).unwrap();
+
+    mm.destroy_address_space(&thread, parent).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
 #[test]
 fn demand_zero_fault_around_window_growth_bounds_dirty_and_fork_cow() {
     let host = mock_host();

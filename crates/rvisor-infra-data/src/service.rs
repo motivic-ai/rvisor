@@ -2158,7 +2158,8 @@ impl DataService {
         }
         let sync_res = self.log.wait_synced(*max_sync_tok);
         *max_sync_tok = 0;
-        // After a failed sync, runs whose own token was already durable still succeed.
+        // After a failed sync, runs whose own token was already durable still succeed, and
+        // every other run is told the outcome of its own token, not of the newest one.
         let synced_opt = self.log.synced_token();
         let mut failed_slots = Vec::new();
         let mut need_wait = Vec::new();
@@ -2166,9 +2167,14 @@ impl DataService {
             if drain.applied.load(Ordering::Acquire) {
                 continue;
             }
-            let durable = sync_res.is_ok() || synced_opt.is_some_and(|t| t >= drain.sync_tok);
-            let done = if !durable {
-                failed_slots.extend(drain.slots);
+            let own_err = match sync_res {
+                Err(_) if !synced_opt.is_some_and(|t| t >= drain.sync_tok) => {
+                    self.log.wait_synced(drain.sync_tok).err()
+                }
+                _ => None,
+            };
+            let done = if let Some(err) = own_err {
+                failed_slots.extend(drain.slots.into_iter().map(|slot| (slot, err.clone())));
                 drain
                     .entry
                     .pending_applies
@@ -2191,10 +2197,10 @@ impl DataService {
         for (entry, wal_idx) in need_wait {
             entry.pending_applies.wait_drained(wal_idx);
         }
-        if let Err(wal_err) = sync_res {
+        if !failed_slots.is_empty() {
             let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
-            for slot_idx in failed_slots {
-                outs[slot_idx].get_or_insert_with(|| Err(wal_err.clone()));
+            for (slot_idx, err) in failed_slots {
+                outs[slot_idx].get_or_insert(Err(err));
             }
         }
     }
@@ -5426,4 +5432,168 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::LockCheck
             | Opcode::FutureAwait
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::StatusCode;
+    use crate::proto::{FRAME_HEADER_LEN, RawFrameHeader, write_frame};
+    use crate::server::{BoundAddress, DataServer, DataServerHandle, ListenEndpoint};
+    use crate::{DataClient, DurabilityMode};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fresh_dir(tag: &str) -> TempDir {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rvisor-data-svc-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    struct Node {
+        log: Arc<LocalWalDataLog>,
+        srv: DataServerHandle,
+        client: DataClient,
+        counter: u64,
+    }
+
+    fn start(dir: &Path) -> Node {
+        let log =
+            Arc::new(LocalWalDataLog::open(dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+        let svc = DataService::open(
+            DataServiceConfig::default(),
+            Arc::clone(&log) as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap();
+        let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::new(svc))
+            .unwrap()
+            .spawn();
+        let mut client = DataClient::connect(srv.bound_addr()).unwrap();
+        let req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "c");
+        let counter = client.create_or_open(&req).unwrap().object_id;
+        Node {
+            log,
+            srv,
+            client,
+            counter,
+        }
+    }
+
+    impl Node {
+        fn counter(&mut self) -> i64 {
+            self.client.counter_get(self.counter, false).unwrap()
+        }
+
+        fn counter_after_restart(self, dir: &Path) -> i64 {
+            self.srv.shutdown();
+            drop(self.log);
+            let mut node = start(dir);
+            let value = node.counter();
+            node.srv.shutdown();
+            value
+        }
+
+        /// Durable `CounterAdd`s pipelined in one write; returns each reply's status.
+        fn pipelined_adds(&self, deltas: &[i64]) -> Vec<StatusCode> {
+            let BoundAddress::Tcp(addr) = self.srv.bound_addr() else {
+                panic!("tcp listener");
+            };
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut wire = Vec::new();
+            for (stream_id, delta) in (1..).zip(deltas) {
+                let mut w = BinWriter::with_capacity(16);
+                w.write_u64(self.counter);
+                w.write_i64(*delta);
+                let hdr = FrameHeader::request(
+                    Opcode::CounterAdd,
+                    FLAG_DURABLE,
+                    stream_id,
+                    w.len() as u32,
+                );
+                write_frame(&mut wire, &hdr, w.as_slice()).unwrap();
+            }
+            stream.write_all(&wire).unwrap();
+            deltas
+                .iter()
+                .map(|_| {
+                    let mut raw = [0u8; FRAME_HEADER_LEN];
+                    stream.read_exact(&mut raw).unwrap();
+                    let hdr = RawFrameHeader::decode(&raw).validate(true).unwrap();
+                    let mut body = vec![0u8; hdr.payload_len as usize];
+                    stream.read_exact(&mut body).unwrap();
+                    hdr.status
+                })
+                .collect()
+        }
+    }
+
+    /// One failed sync: the batch is cut off the log and reported not applied. Two (the cut
+    /// fails too): reported unknown, and a restart does replay it.
+    #[test]
+    fn failed_durable_write_is_reported_truly_and_never_applied_twice() {
+        for (fails, unknown, after_restart) in [(1, false, 7), (2, true, 47)] {
+            let dir = fresh_dir("single");
+            let mut node = start(&dir.0);
+            assert_eq!(node.client.counter_add(node.counter, 7, true).unwrap(), 7);
+            node.log.fail_next_syncs(fails);
+
+            let failed = node.client.counter_add(node.counter, 40, true).unwrap_err();
+            assert_eq!(failed.outcome_unknown(), unknown, "{failed:?}");
+            let refused = node
+                .client
+                .counter_add(node.counter, 100, true)
+                .unwrap_err();
+            assert_eq!(
+                refused.status_code(),
+                StatusCode::InternalError,
+                "{refused:?}"
+            );
+            assert!(!refused.outcome_unknown());
+            assert_eq!(node.counter(), 7);
+
+            assert_eq!(node.counter_after_restart(&dir.0), after_restart);
+        }
+    }
+
+    #[test]
+    fn failed_pipelined_durable_burst_is_reported_truly_and_never_applied_twice() {
+        for (fails, status, after_restart) in [
+            (1, StatusCode::InternalError, 7),
+            (2, StatusCode::Timeout, 47),
+        ] {
+            let dir = fresh_dir("burst");
+            let mut node = start(&dir.0);
+            let before = node.log.sync_count();
+            assert_eq!(node.pipelined_adds(&[3, 4]), [StatusCode::Ok; 2]);
+            assert_eq!(node.log.sync_count() - before, 1, "one burst, one sync");
+            node.log.fail_next_syncs(fails);
+
+            assert_eq!(node.pipelined_adds(&[10; 4]), [status; 4]);
+            assert_eq!(
+                node.pipelined_adds(&[100; 2]),
+                [StatusCode::InternalError; 2]
+            );
+            assert_eq!(node.counter(), 7);
+
+            assert_eq!(node.counter_after_restart(&dir.0), after_restart);
+        }
+    }
 }

@@ -138,6 +138,14 @@ impl DataError {
             Self::Draining(_) => StatusCode::Draining,
         }
     }
+
+    /// For an error a client got back from a mutating request: `true` when the request may
+    /// still have been applied (`Timeout`, or the connection failed after the request was
+    /// sent), so it must be read back before it is resent. Every other error means not
+    /// applied. `WIRE_PROTOCOL.md` section 3 has the table.
+    pub const fn outcome_unknown(&self) -> bool {
+        matches!(self, Self::Timeout(_) | Self::Io(_))
+    }
 }
 
 impl fmt::Display for DataError {
