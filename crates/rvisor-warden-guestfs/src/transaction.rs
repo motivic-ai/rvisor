@@ -374,7 +374,8 @@ impl TxStateStore {
         snapshot_id: Option<String>,
         manifest_digest: Option<String>,
     ) -> usize {
-        let mut resp = TxResponse::clone_with_job(new_job_id, new_epoch);
+        let mut resp =
+            TxResponse::clone_with_job(new_job_id, new_epoch).with_extra("outcome", "cloned");
         if let Some(id) = snapshot_id {
             resp = resp.with_snapshot_id(id);
         }
@@ -400,6 +401,107 @@ impl TxStateStore {
             self.notifier.notify(PollEvents::IN);
         }
         resolved
+    }
+
+    /// Resolve every pending transaction as a durable-manifest resume (`role parent`,
+    /// `outcome resumed`) carrying `job_id` and optional `snapshot_id` / `manifest_digest`.
+    pub(crate) fn resolve_pending_for_resume(
+        &self,
+        job_id: JobId,
+        snapshot_id: Option<String>,
+        manifest_digest: Option<String>,
+    ) -> usize {
+        let mut resp = TxResponse::parent()
+            .with_job_id(job_id)
+            .with_extra("outcome", "resumed");
+        if let Some(id) = snapshot_id {
+            resp = resp.with_snapshot_id(id);
+        }
+        if let Some(digest) = manifest_digest {
+            resp = resp.with_manifest_digest(digest);
+        }
+        let wire = resp.format_wire();
+
+        let resolved = {
+            let mut guard = self.entries.lock().unwrap();
+            let mut count = 0usize;
+            for entry in guard.values_mut() {
+                if matches!(entry.status, TxStatus::Pending) {
+                    entry.status = TxStatus::Ready(wire.clone());
+                    count += 1;
+                }
+            }
+            count
+        };
+        if resolved > 0 {
+            self.cv.notify_all();
+            self.notifier.notify(PollEvents::IN);
+        }
+        resolved
+    }
+
+    /// Export `next_tx_gen` and all open transaction entries in deterministic `tx_gen` order.
+    pub(crate) fn export_snapshot(&self) -> (u64, Vec<crate::snapshot::SavedTxEntry>) {
+        let guard = self.entries.lock().unwrap();
+        let next_tx_gen = self.next_tx_gen.load(Ordering::Acquire);
+        let mut out: Vec<crate::snapshot::SavedTxEntry> = guard
+            .values()
+            .map(|e| crate::snapshot::SavedTxEntry {
+                open_id: e.open_id,
+                kind: e.kind,
+                tx_gen: e.tx_gen,
+                submitted_epoch: e.submitted_epoch,
+                request: e.request.clone(),
+                status: match &e.status {
+                    TxStatus::Pending => crate::snapshot::SavedTxStatus::Pending,
+                    TxStatus::Ready(bytes) => crate::snapshot::SavedTxStatus::Ready(bytes.clone()),
+                    TxStatus::Failed(errno) => crate::snapshot::SavedTxStatus::Failed(errno.0),
+                },
+            })
+            .collect();
+        out.sort_by_key(|e| (e.tx_gen, e.open_id));
+        (next_tx_gen, out)
+    }
+
+    /// Restore transaction entries mapped to their newly opened `open_id`s.
+    ///
+    /// Returns the list of restored `new_open_id`s so the caller can mark each
+    /// corresponding `AttrFileStore` open entry as already transacted (`EBUSY` on
+    /// subsequent writes).
+    pub(crate) fn restore_entries(
+        &self,
+        next_tx_gen: u64,
+        entries: &[crate::snapshot::SavedTxEntry],
+        open_id_map: &HashMap<u64, u64>,
+    ) -> Vec<u64> {
+        let mut guard = self.entries.lock().unwrap();
+        self.next_tx_gen.fetch_max(next_tx_gen, Ordering::AcqRel);
+        let mut restored_open_ids = Vec::new();
+        for e in entries {
+            let Some(&new_open_id) = open_id_map.get(&e.open_id) else {
+                continue;
+            };
+            let status = match &e.status {
+                crate::snapshot::SavedTxStatus::Pending => TxStatus::Pending,
+                crate::snapshot::SavedTxStatus::Ready(bytes) => TxStatus::Ready(bytes.clone()),
+                crate::snapshot::SavedTxStatus::Failed(raw) => {
+                    TxStatus::Failed(crate::snapshot::errno_from_raw(*raw))
+                }
+            };
+            guard.insert(
+                new_open_id,
+                TxEntry {
+                    open_id: new_open_id,
+                    kind: e.kind,
+                    tx_gen: e.tx_gen,
+                    submitted_epoch: e.submitted_epoch,
+                    request: e.request.clone(),
+                    status,
+                },
+            );
+            restored_open_ids.push(new_open_id);
+        }
+        restored_open_ids
     }
 
     /// Return all currently pending transactions in ascending `tx_gen` order.
