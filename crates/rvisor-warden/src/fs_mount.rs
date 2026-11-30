@@ -105,7 +105,8 @@ const CONSOLE_KIND: FileKind = FileKind::CONSOLE;
 const STDIN: u64 = 0;
 const STDOUT: u64 = 1;
 const STDERR: u64 = 2;
-const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
+/// Directories the warden creates on the root (when missing) for its own mounts.
+pub const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
 
 /// A sandbox's assembled VFS, FD table and root `FsContext`, handed to the run loop
 /// through `KernelConfig.vfs` and the init task's [`Self::init_task_files`].
@@ -802,6 +803,10 @@ impl<P: Platform + 'static> FileContentHost for WeakMmHost<P> {
     fn has_dirty_pages(&self, fc: Handle<FileContent>) -> bool {
         self.mm()
             .is_ok_and(|mm| FileContentHost::has_dirty_pages(&*mm, fc))
+    }
+
+    fn resident_page_runs(&self, fc: Handle<FileContent>) -> Result<Vec<(u64, u64, bool)>, Errno> {
+        FileContentHost::resident_page_runs(&*self.mm()?, fc)
     }
 
     fn destroy_file_content(

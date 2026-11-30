@@ -35,6 +35,7 @@ signal-hook = { workspace = true }
 rvisor-worker = { workspace = true }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
 rustix = { workspace = true }
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

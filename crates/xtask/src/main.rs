@@ -535,6 +535,9 @@ fn cmd_local_stack(root: &Path, args: &[String]) -> Result<(), String> {
         .args(release.then_some("--release"))
         .args(["--", "local", subcmd])
         .args(&forwarded);
+    if let Some(dir) = ubuntu_fixture_dir(root, env::consts::ARCH) {
+        cmd.env("RVISOR_UBUNTU_FIXTURE_DIR", dir);
+    }
     run_checked(&mut cmd, "cargo xtask local-stack")
 }
 
