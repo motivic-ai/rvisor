@@ -48,6 +48,7 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
     let fs = SandboxFsConfig {
         stderr_passthrough: true,
         root,
+        gpus: args.gpus.clone(),
         nic: args.net.nic_socket.clone().map(NicSource::Connect),
         ..args
             .net

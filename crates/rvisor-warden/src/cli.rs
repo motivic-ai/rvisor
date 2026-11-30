@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use rvisor_protocol::{
     BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION,
 };
+use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
 use crate::runtime::PlatformBackend;
 
@@ -35,6 +36,8 @@ pub struct ControlSocketArgs {
     /// `--nic-socket`: Unix socket the warden listens on; the worker connects and sends
     /// the switch's shared-memory NIC (`eth0`) before its start message.
     pub nic_socket: Option<PathBuf>,
+    /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
+    pub gpus: Option<SandboxGpus>,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -49,6 +52,7 @@ pub struct DirectRunArgs {
     /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
     /// original, lazily restores from the snapshot, and prints timing metrics.
     pub snapshot_roundtrip_dir: Option<PathBuf>,
+    pub gpus: Option<SandboxGpus>,
     pub guest_args: Vec<OsString>,
     pub net: DirectNetArgs,
 }
@@ -113,6 +117,7 @@ where
     let mut rootfs: Option<PathBuf> = None;
     let mut platform: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
+    let mut gpu_flags = GpuFlags::default();
     let mut image: Option<PathBuf> = None;
     let mut pager_socket: Option<PathBuf> = None;
     let mut job_id: Option<PathBuf> = None;
@@ -187,6 +192,13 @@ where
                     set_once(&mut nic_socket, "--nic-socket", val)?;
                     continue;
                 }
+                flag if GPU_FLAGS.contains(&flag) => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| format!("`{flag}` requires a value"))?;
+                    gpu_flags.set(flag, utf8(flag, val)?)?;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -213,10 +225,17 @@ where
             set_once(&mut job_id, "--job-id", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--nic-socket=") {
             set_once(&mut nic_socket, "--nic-socket", val)?;
+        } else if let Some((flag, val)) = arg
+            .to_str()
+            .and_then(|s| s.split_once('='))
+            .filter(|(flag, _)| GPU_FLAGS.contains(flag))
+        {
+            gpu_flags.set(flag, val.to_owned())?;
         } else {
             return Err(format!("unexpected argument `{}`", arg.to_string_lossy()));
         }
     }
+    let gpus = gpu_flags.resolve()?;
 
     let has_control_flags =
         control_socket.is_some() || blob_dir.is_some() || exit_journal.is_some();
@@ -237,6 +256,9 @@ where
                 "`--image` cannot be combined with `--run`, `--rootfs`, `--control-socket`, `--exit-journal`, or `--snapshot-roundtrip`"
                     .into(),
             );
+        }
+        if gpus.is_some() {
+            return Err("`--image` cannot be combined with GPU flags yet".into());
         }
         if nic_socket.is_some() {
             return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
@@ -279,6 +301,9 @@ where
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
         }
+        if gpus.is_some() && snapshot_roundtrip_dir.is_some() {
+            return Err("snapshots of sandboxes with GPUs are not supported yet".into());
+        }
         if nic_socket.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--nic-socket` cannot be combined with `--snapshot-roundtrip`".into());
         }
@@ -300,6 +325,7 @@ where
             rootfs,
             platform,
             snapshot_roundtrip_dir,
+            gpus,
             guest_args,
             net: DirectNetArgs { job_id, nic_socket },
         }));
@@ -355,7 +381,14 @@ where
         pager_socket,
         platform,
         nic_socket,
+        gpus,
     }))
+}
+
+fn utf8(flag: &str, value: OsString) -> Result<String, String> {
+    value
+        .into_string()
+        .map_err(|_| format!("`{flag}` value must be UTF-8"))
 }
 
 /// Parse `<shard>:<sequence>` (both base 10) as a [`JobId`].
@@ -425,7 +458,10 @@ pub fn usage_text() -> &'static str {
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
-     with --run the warden connects to it\n"
+     with --run the warden connects to it\n\n\
+     GPUs (either mode): --gpu-broker <socket> with --nvidia-driver <version> and\n  \
+     --nvidia-gpu minor=<n>,id=<gpu id>,uuid=GPU-<uuid>,pci=<addr>[,pci-id=..][,vram=..][,model=..]\n  \
+     (repeatable) [--nvidia-dev-dir <dir>], or --dxg-adapter <high:low> (repeatable)\n"
 }
 
 /// Version banner printed for `--version`.
@@ -463,6 +499,7 @@ mod tests {
                 pager_socket: None,
                 platform: PlatformBackend::Auto,
                 nic_socket: None,
+                gpus: None,
             })
         );
         let WardenCommand::ControlSocket(with_nic) = parse_args([
@@ -487,6 +524,7 @@ mod tests {
                 rootfs: None,
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
+                gpus: None,
                 guest_args: vec![],
                 net: DirectNetArgs::default(),
             })
@@ -508,6 +546,7 @@ mod tests {
                 rootfs: None,
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
+                gpus: None,
                 guest_args: vec![
                     OsString::from("--gtest_filter=Read.*"),
                     OsString::from("--control-socket"),
@@ -532,6 +571,7 @@ mod tests {
                 rootfs: None,
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
+                gpus: None,
                 guest_args: vec![],
                 net: DirectNetArgs {
                     job_id: Some(JobId::new(3, 42)),
@@ -612,6 +652,50 @@ mod tests {
         assert!(parse_args(["--run", "/bin/a", "--platform", "bogus"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--platform"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--platform=ptrace", "--platform=ptrace"]).is_err());
+    }
+
+    #[test]
+    fn parses_gpu_flags_in_both_modes() {
+        let dxg = ["--gpu-broker", "/run/gpuio.sock", "--dxg-adapter=0:2a"];
+        let run = |extra: &[&str]| {
+            let mut args = vec!["--run", "/bin/guest"];
+            args.extend_from_slice(extra);
+            parse_args(args)
+        };
+        let Ok(WardenCommand::DirectRun(direct)) = run(&dxg) else {
+            panic!("expected DirectRun");
+        };
+        let gpus = direct.gpus.expect("GPUs");
+        assert_eq!(gpus.broker, PathBuf::from("/run/gpuio.sock"));
+
+        let mut control = vec![
+            "--control-socket=/a",
+            "--blob-dir=/b",
+            "--exit-journal=/c",
+            "--gpu-broker=/run/gpuio.sock",
+            "--nvidia-driver",
+            "580.196.11",
+            "--nvidia-gpu",
+            "minor=1,id=0x100,uuid=GPU-01020304-0506-0708-090a-0b0c0d0e0f10,pci=0000:01:00.0",
+        ];
+        let Ok(WardenCommand::ControlSocket(args)) = parse_args(control.clone()) else {
+            panic!("expected ControlSocket");
+        };
+        assert!(args.gpus.is_some());
+
+        control.push("--dxg-adapter=0:1");
+        assert!(parse_args(control).is_err());
+        assert!(run(&["--gpu-broker", "/run/gpuio.sock"]).is_err());
+        let no_value = run(&["--dxg-adapter"]).unwrap_err();
+        assert!(
+            no_value.contains("`--dxg-adapter` requires a value"),
+            "{no_value}"
+        );
+        let empty = run(&["--gpu-broker=", "--dxg-adapter=0:1"]).unwrap_err();
+        assert!(empty.contains("`--gpu-broker` needs a value"), "{empty}");
+        let mut roundtrip = dxg.to_vec();
+        roundtrip.extend(["--snapshot-roundtrip", "/tmp/b"]);
+        assert!(run(&roundtrip).is_err());
     }
 
     #[test]
