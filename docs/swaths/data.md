@@ -87,7 +87,7 @@ Local benchmarks below ran in `--release` (`opt-level = 3`) on `rustc 1.100.0 (0
 - **In-memory & buffered WAL (WSL2, `222bcdf`):** multi-connection in-memory `Dict`/`Counter`/`BoundedCounter` run **1.21×–5.70×** Valkey; `Ring` **2.12×–6.47×** NATS JetStream memory.
 
 ### 4. Multi-Host 3-Node Raft vs NATS JetStream R3 on Real AWS NVMe (Issue #710)
-Source: `crates/rvisor-infra-data/BENCHMARKS.md`, "Multi-Host NVMe Run: 3-Node Raft vs NATS JetStream R3 (Issue #710)", commit `b091ee22` (pre-`#613` compaction, pre-`#434`/`#658` sound leader leases), 3× `i4i.large` spot (2 vCPU, 16 GiB, Xeon 8375C, `ext4 noatime` NVMe) + 1× `c7i.xlarge` driver (`us-east-1c`), `nats-server v2.10.7` (`sync_interval=always`), 4 distributed trials × 5 s, `failures=0`:
+Source: `crates/rvisor-infra-data/BENCHMARKS.md`, "Multi-Host NVMe Run: 3-Node Raft vs NATS JetStream R3 (Issue #710)", commit `b091ee22` (includes `#613` default 64 MiB `--raft-compact-bytes` and control `#434`; predates control `#709` and `#658` sound leader leases), 3× `i4i.large` spot (2 vCPU, 16 GiB, Xeon 8375C, `ext4 noatime` NVMe) + 1× `c7i.xlarge` driver (`us-east-1c`), `nats-server v2.10.7` (`sync_interval=always`), 4 distributed trials × 5 s, `failures=0`:
 
 | Workload (`fdatasync` / `sync_interval=always`) | `rvisor-infra-data` (Raft) | NATS JetStream R3 | Reading |
 |---|---:|---:|---|
@@ -98,7 +98,7 @@ Source: `crates/rvisor-infra-data/BENCHMARKS.md`, "Multi-Host NVMe Run: 3-Node R
 | `RingAppend` 1024 B, `B=1`, 1 client | 1,116–1,308 msgs/s | 1,002–1,287 msgs/s | spreads overlap |
 | `RingAppend` 1024 B, `B=1`, 16 clients | 12,637–14,129 msgs/s | 5,236–5,390 msgs/s | **rvisor 2.34–2.70×** |
 | `RingAppend` 1024 B, `B=64`, 1 client | 25,954–31,121 msgs/s | 6,277–6,550 msgs/s | **rvisor 3.96–4.96×** |
-| `RingAppend` 1024 B, `B=64`, 16 clients | 55,198–70,229 msgs/s | 5,731–5,834 msgs/s | **rvisor 9.46–12.25×** (pre-`#613` RSS `2,569 MiB`, `816` redirects; Phase 2 re-run on `main`) |
+| `RingAppend` 1024 B, `B=64`, 16 clients | 55,198–70,229 msgs/s | 5,731–5,834 msgs/s | **rvisor 9.46–12.25×** (`2,569 MiB` peak RSS with `#613` active, `816` redirects pre-`#709`; Phase 2 P2.6(1)) |
 | `DictGetStale` 64 B, 16 clients | 48,847–69,194 ops/s | 31,831–40,808 ops/s | **rvisor 1.20–2.17×** |
 | `DictGetReplica` 64 B, 16 clients | 53,147–57,871 ops/s | 28,761–33,202 ops/s | **rvisor 1.60–2.01×** |
 | **Leader-kill failover** (5 trials, 4 writers) | **131.88–212.57 ms** | — | `max_ack_gap_ms` `131.94–213.20 ms`; **0 losses, 0 duplicates, 0 errors** |
@@ -113,7 +113,7 @@ Source: `crates/rvisor-infra-data/BENCHMARKS.md`, "Multi-Host NVMe Run: 3-Node R
 
 ## Not Verified
 
-- Re-running the 4-VM AWS NVMe `MULTIHOST.md` suite on `main` *after* `--raft-compact-bytes` (`#613`), heartbeat decoupling (`#434`/`#709`), and sound leader leases (`#658`) (tracked in `docs/roadmap/data.md` P2.6(1)).
+- Re-running the 4-VM AWS NVMe `MULTIHOST.md` suite on `main` *after* control `#709` (Raft heartbeat retry starvation fix), `#658` (sound leader leases), and diagnosing the `2,569 MiB` peak RSS on `RingAppend 1024 B B=64 16c` (tracked in `docs/roadmap/data.md` P2.6(1)).
 - Single-NVMe 5-committer WAL comparison (`#558`, Open Decision 1) and quiet-machine `guest_data_3col` (`runsc` + musl), `crc32c` end-to-end (`#492`), and 3-disk `multiraft_bench` (`#644`) runs (P2.6(2)–(3)).
 - Cross-region sync over a real WAN (tested over loopback TCP and Unix sockets).
 - Any `arm64` benchmark (`arm64` unit and integration tests run on the Blacksmith `Linux (arm64)` CI runner).

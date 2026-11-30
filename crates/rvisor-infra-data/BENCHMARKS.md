@@ -772,7 +772,7 @@ sys	12m2.203s
 ## Multi-Host NVMe Run: 3-Node Raft vs NATS JetStream R3 (Issue #710)
 
 - **Command:** `crates/rvisor-infra-data/MULTIHOST.md` harness (`multihost_node` on nodes 1–3, `multihost_driver` on machine 4, followed by `multihost_local` on node 1) in `--release` profile, driven by the orchestrator in issue #710.
-- **Commit:** `b091ee226e2e4abcc4681cb9a6b03507672fca6b` (`main` after PR #367; **before** PR #613 `--raft-compact-bytes`, control PR #434 / #709 heartbeat decoupling, and PR #658 sound leader leases).
+- **Commit:** `b091ee226e2e4abcc4681cb9a6b03507672fca6b` (`main` at PR #367's squash merge; already includes control PR #434 and PR #613 with default 64 MiB `--raft-compact-bytes`, and predates control PR #709 Raft heartbeat retry starvation fix and PR #658 sound leader leases).
 - **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` test profile, `nats-server v2.10.7` (`sync_interval=always`).
 - **Machines & Placement (AWS `us-east-1c`, single VPC private subnet):**
   - **Nodes 1–3:** 3× `i4i.large` spot (2 vCPU, 16 GiB RAM, Intel Xeon Platinum 8375C, 468 GB AWS Nitro NVMe instance store each), formatted `mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 /dev/nvme1n1` and mounted `ext4` with `-o noatime` at `/mnt/nvme`.
@@ -787,7 +787,7 @@ sys	12m2.203s
      - `DictGetStale 64 B 16c`: `48,847–69,194` vs `31,831–40,808 ops/s` (**1.20–2.17×**); `DictGetReplica 64 B 16c`: `53,147–57,871` vs `28,761–33,202 ops/s` (**1.60–2.01×**).
      - At 1 client `B=1` (`64 B` and `1024 B`), rvisor and NATS spreads overlap (`1,032–1,393` vs `943–1,289` and `1,116–1,308` vs `1,002–1,287`), because single-op latency is dominated by the inter-host RTT + NVMe sync floor. At 1 client `B=64`, rvisor leads by **7.1–10.6×** (`64 B`) and **4.0–5.0×** (`1024 B`).
   2. **Leader-kill failover (5 trials, 4 concurrent writers):** `failover_ms = 131.88–212.57 ms` (`max_ack_gap_ms = 131.94–213.20 ms`), **0 losses, 0 duplicates, 0 errors** across all 5 trials (`disrupted=true`).
-  3. **Actionable Phase 2 finding (heavy-write RSS & follower-fsync depositions):** At commit `b091ee22` (prior to PR #613 `--raft-compact-bytes` and prior to control PR #434 / #709 + PR #658), `RingAppend 1024 B B=64 16c` reached **2,569 MiB peak RSS** (uncompacted in-memory Raft log + ring entries) and suffered **816 redirects / 96 unknown / 218–362 ms p99** from election timeouts firing during heavy 64 KiB batch fsync bursts (and `RingAppend 1024 B B=64 1c` saw `15` redirects in trial 4). Re-running `MULTIHOST.md` on `main` (which now includes `--raft-compact-bytes`, heartbeat decoupling, and sound leader leases) is tracked in `docs/roadmap/data.md` Phase 2.
+  3. **Actionable Phase 2 finding (heavy-write RSS & redirects/unknown):** Commit `b091ee22` already ran with default 64 MiB `--raft-compact-bytes` (`#613`) and control `#434`, yet `RingAppend 1024 B B=64 16c` still reached **2,569 MiB peak RSS** and saw **816 redirects / 96 unknown / 218–362 ms p99** (and `RingAppend 1024 B B=64 1c` saw `15` redirects in trial 4). The 2,569 MiB RSS root cause is still unexplained (candidates: in-memory Ring retention/allocation growth or compaction lag under ~70k × 1 KiB/s sustained bursts), and the redirects/unknown predated control `#709` (Raft heartbeat retry starvation fix; hypothesis: heartbeat retry starvation or heavy-batch fsync stalls causing leadership churn, though the raw output does not log election events). Diagnosing/bounding the RSS spike and re-running `MULTIHOST.md` on `main` (which now adds `#709` and `#658` sound leader leases) are tracked in `docs/roadmap/data.md` Phase 2 (P2.6(1)).
 
 ### Raw Output — Distributed 4-VM Driver (`issue #710`, verbatim)
 
@@ -985,7 +985,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; fini
 step=driver exit=0
 ```
 
-### Raw Output — Same-Host NVMe Loopback on Node 1 (`issue #710`, verbatim)
+### Raw Output — Same-Host NVMe Loopback on Node 1 (`issue #710`, environment + `multihost_local` output)
 
 ```text
 rustc 1.100.0 (0ef1bc386 2026-11-09)
@@ -998,6 +998,7 @@ nvme1n1 Amazon EC2 NVMe Instance Storage 435.9G    0
 nvme0n1 Amazon Elastic Block Store          16G    0
 TARGET    SOURCE       FSTYPE OPTIONS
 /mnt/nvme /dev/nvme1n1 ext4   rw,noatime
+[... 32 lines omitted: cargo build warnings and node 1's multihost_node run output ...]
 running 1 test
 === rvisor-infra-data Raft vs NATS JetStream R3, 3 nodes ===
 commit=b091ee226e2e4abcc4681cb9a6b03507672fca6b trials=2 warmup_ms=200 run_ms=5000 failover_trials=5 durability=fdatasync nats-server=v2.10.7 nats_sync_interval=always
