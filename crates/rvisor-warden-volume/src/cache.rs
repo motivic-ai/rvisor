@@ -30,6 +30,14 @@ pub struct CachedCleanExtent {
     pub bytes: Option<Vec<u8>>,
 }
 
+/// Half-open locally dirtied byte interval `[start, end)` inside one 4 KiB [`DirtyPage`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DirtyRange {
+    pub start: u16,
+    pub end: u16,
+    pub write_gen: u64,
+}
+
 /// Single 4 KiB-aligned locally dirtied page awaiting upload and publish.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirtyPage {
@@ -40,11 +48,48 @@ pub struct DirtyPage {
     /// Extent version observed before this page was first dirtied (`0` for a sparse hole / new page).
     pub base_version: ExtentVersion,
     /// When `true`, publishing this page MUST assert `expected_base_versions` on the service
-    /// (always enabled for clone-inherited or post-revocation dirty pages).
+    /// and NEVER silently rebase across stale versions (always enabled for clone-inherited or
+    /// post-revocation dirty pages, `A:F9.4`).
     pub strict_version_check: bool,
     /// Monotonic local write generation, preventing an in-flight publish from discarding
     /// concurrent writes that landed after the publish snapshot was taken.
     pub write_gen: u64,
+    /// Sorted, non-overlapping half-open byte intervals `[start, end)` written locally inside
+    /// this page since its last committed publish. Used by `ExtentConflictPolicy::RebaseSubPage`
+    /// to merge disjoint concurrent writers inside one 4 KiB extent without clobbering.
+    pub dirty_ranges: Vec<DirtyRange>,
+    /// `true` when `dirty_ranges` tracks the exact set of locally modified bytes in this page;
+    /// `false` for pages restored from `RVVS v1` snapshots where exact sub-page ranges were not
+    /// persisted (which fail closed on version conflict instead of overwriting the whole page).
+    pub subpage_ranges_exact: bool,
+    /// Write generation captured by the most recent publish snapshot of this page (`0` before any
+    /// publish snapshot), keeping post-snapshot concurrent local writes separated from ranges
+    /// already included in the in-flight publish.
+    pub last_snapshot_gen: u64,
+}
+
+impl DirtyPage {
+    /// Returns `true` when this page is eligible for sub-page client rebase on a stale extent
+    /// version (`!strict_version_check && subpage_ranges_exact`).
+    pub const fn can_subpage_rebase(&self) -> bool {
+        !self.strict_version_check && self.subpage_ranges_exact
+    }
+
+    /// Returns `true` when `dirty_ranges` contiguously cover the entire 4 KiB page `[0..4096)`,
+    /// meaning a rebase can advance `base_version` without re-reading the server extent bytes.
+    pub fn covers_full_page(&self) -> bool {
+        if !self.subpage_ranges_exact || self.dirty_ranges.is_empty() {
+            return false;
+        }
+        let mut covered_end = 0u16;
+        for r in &self.dirty_ranges {
+            if r.start != covered_end {
+                return false;
+            }
+            covered_end = r.end;
+        }
+        covered_end as usize == PAGE_SIZE
+    }
 }
 
 /// Immutable snapshot of one dirty page prepared for blob upload and publish outside locks.
@@ -54,6 +99,7 @@ pub struct DirtyPageSnapshot {
     pub bytes: Vec<u8>,
     pub base_version: ExtentVersion,
     pub strict_version_check: bool,
+    pub can_subpage_rebase: bool,
     pub write_gen: u64,
 }
 
@@ -310,6 +356,9 @@ impl InodeCacheEntry {
                 base_version,
                 strict_version_check: false,
                 write_gen,
+                dirty_ranges: Vec::with_capacity(1),
+                subpage_ranges_exact: true,
+                last_snapshot_gen: 0,
             }
         });
 
@@ -318,6 +367,15 @@ impl InodeCacheEntry {
             page.valid_len = write_end as u32;
         }
         page.write_gen = write_gen;
+        if page.subpage_ranges_exact {
+            record_dirty_range(
+                &mut page.dirty_ranges,
+                in_page_start as u16,
+                write_end as u16,
+                write_gen,
+                page.last_snapshot_gen,
+            );
+        }
 
         let abs_end = page_offset + write_end as u64;
         if abs_end > self.local_size {
@@ -344,6 +402,37 @@ impl InodeCacheEntry {
                 bytes: page.data[..len].to_vec(),
                 base_version: page.base_version,
                 strict_version_check: page.strict_version_check,
+                can_subpage_rebase: page.can_subpage_rebase(),
+                write_gen: page.write_gen,
+            });
+            acc = acc.saturating_add(len);
+        }
+        out
+    }
+
+    /// Snapshot up to `max_bytes` of dirty pages for an outgoing `Publish` RPC, recording
+    /// `last_snapshot_gen` on each snapshotted page so concurrent post-snapshot local writes
+    /// remain cleanly separated from already-snapshotted dirty ranges.
+    pub fn snapshot_dirty_chunk_for_publish(&mut self, max_bytes: usize) -> Vec<DirtyPageSnapshot> {
+        let mut out = Vec::new();
+        let mut acc = 0usize;
+        let local_size = self.local_size;
+        for (&file_offset, page) in &mut self.dirty_pages {
+            let from_size = local_size.saturating_sub(file_offset).min(EXTENT_ALIGN) as usize;
+            let len = (page.valid_len as usize).min(from_size).min(PAGE_SIZE);
+            if len == 0 {
+                continue;
+            }
+            if !out.is_empty() && acc.saturating_add(len) > max_bytes {
+                break;
+            }
+            page.last_snapshot_gen = page.write_gen;
+            out.push(DirtyPageSnapshot {
+                file_offset,
+                bytes: page.data[..len].to_vec(),
+                base_version: page.base_version,
+                strict_version_check: page.strict_version_check,
+                can_subpage_rebase: page.can_subpage_rebase(),
                 write_gen: page.write_gen,
             });
             acc = acc.saturating_add(len);
@@ -375,8 +464,10 @@ impl InodeCacheEntry {
             let remove_dirty = match self.dirty_pages.get_mut(&file_offset) {
                 Some(dirty) if dirty.write_gen == snap_gen => true,
                 Some(dirty) => {
-                    // Concurrent write landed while publish was in flight; rebase its base version.
-                    dirty.base_version = new_ver;
+                    // Concurrent write landed while publish was in flight; advance base version
+                    // monotonically and retain ONLY dirty ranges written after `snap_gen`.
+                    dirty.base_version = dirty.base_version.max(new_ver);
+                    dirty.dirty_ranges.retain(|r| r.write_gen > snap_gen);
                     false
                 }
                 None => false,
@@ -389,6 +480,66 @@ impl InodeCacheEntry {
         if self.dirty_pages.is_empty() {
             self.dirty_mtime_unix_ms = None;
         }
+    }
+
+    /// Rebase a single dirty page onto fresh server bytes for `new_base_version`, re-applying
+    /// ONLY this client's recorded `dirty_ranges` so disjoint concurrent writers inside the same
+    /// 4 KiB extent never clobber each other.
+    ///
+    /// Returns `true` if the page was rebased, or `false` if it was already published, already
+    /// advanced past `expected_old_base_version`, or ineligible for sub-page rebase.
+    pub fn rebase_dirty_page(
+        &mut self,
+        page_offset: u64,
+        expected_old_base_version: ExtentVersion,
+        server_page_bytes: &[u8],
+        server_page_len: usize,
+        new_base_version: ExtentVersion,
+    ) -> bool {
+        let Some(page) = self.dirty_pages.get_mut(&page_offset) else {
+            return false;
+        };
+        if !page.can_subpage_rebase() || page.base_version != expected_old_base_version {
+            return false;
+        }
+
+        if page.covers_full_page() {
+            page.base_version = new_base_version;
+            page.valid_len = PAGE_SIZE as u32;
+        } else {
+            let mut merged = vec![0u8; PAGE_SIZE];
+            let copy_len = server_page_bytes.len().min(server_page_len).min(PAGE_SIZE);
+            merged[..copy_len].copy_from_slice(&server_page_bytes[..copy_len]);
+            for r in &page.dirty_ranges {
+                let s = (r.start as usize).min(PAGE_SIZE);
+                let e = (r.end as usize).min(PAGE_SIZE);
+                if s < e {
+                    merged[s..e].copy_from_slice(&page.data[s..e]);
+                }
+            }
+            let max_dirty_end = page.dirty_ranges.last().map_or(0usize, |r| r.end as usize);
+            page.data = merged;
+            page.valid_len = copy_len.max(max_dirty_end).min(PAGE_SIZE) as u32;
+            page.base_version = new_base_version;
+        }
+
+        let write_gen = self.next_page_gen;
+        self.next_page_gen = self.next_page_gen.wrapping_add(1);
+        page.write_gen = write_gen;
+
+        self.recompute_local_size_from_dirty();
+        true
+    }
+
+    /// Recompute `local_size` from authoritative `attr.size` and current dirty page extents.
+    pub fn recompute_local_size_from_dirty(&mut self) {
+        let max_dirty_end = self
+            .dirty_pages
+            .iter()
+            .map(|(&off, p)| off.saturating_add(u64::from(p.valid_len)))
+            .max()
+            .unwrap_or(0);
+        self.local_size = self.attr.size.max(max_dirty_end);
     }
 
     /// Insert a committed clean extent, trimming/splitting any older overlapping clean extents.
@@ -497,6 +648,7 @@ impl InodeCacheEntry {
                 page.data[max_len..].fill(0);
                 page.valid_len = max_len as u32;
             }
+            clip_dirty_ranges(&mut page.dirty_ranges, max_len as u16);
             true
         });
 
@@ -601,5 +753,346 @@ fn slice_backing(backing: &ExtentBacking, rel_offset: u64, new_len: u64) -> Opti
                 len: new_len,
             }))
         }
+    }
+}
+
+/// Insert `[start, end)` at `write_gen` into sorted non-overlapping `ranges`, splitting any
+/// overlapping intervals and coalescing adjacent ranges only when both are strictly newer than
+/// `snapshot_barrier_gen` (or carry the exact same `write_gen`), so distinct pre-barrier
+/// snapshot generations can never merge and defeat `retain(|r| r.write_gen > snap_gen)`.
+fn record_dirty_range(
+    ranges: &mut Vec<DirtyRange>,
+    start: u16,
+    end: u16,
+    write_gen: u64,
+    snapshot_barrier_gen: u64,
+) {
+    if start >= end {
+        return;
+    }
+
+    let can_coalesce = |a_gen: u64, b_gen: u64| -> bool {
+        a_gen == b_gen || (a_gen > snapshot_barrier_gen && b_gen > snapshot_barrier_gen)
+    };
+
+    // Fast path 1: empty or pure tail append / coalesce (common sequential write case).
+    if ranges.is_empty() {
+        ranges.push(DirtyRange {
+            start,
+            end,
+            write_gen,
+        });
+        return;
+    }
+    if let Some(last) = ranges.last_mut()
+        && start >= last.end
+    {
+        if start == last.end && can_coalesce(last.write_gen, write_gen) {
+            last.end = end;
+            last.write_gen = last.write_gen.max(write_gen);
+        } else {
+            ranges.push(DirtyRange {
+                start,
+                end,
+                write_gen,
+            });
+        }
+        return;
+    }
+
+    // Fast path 2: full-page overwrite replaces all existing ranges with zero allocation.
+    if start == 0 && end as usize == PAGE_SIZE {
+        ranges.clear();
+        ranges.push(DirtyRange {
+            start,
+            end,
+            write_gen,
+        });
+        return;
+    }
+
+    let mut next = Vec::with_capacity(ranges.len() + 2);
+    let mut inserted = false;
+    for r in ranges.iter().copied() {
+        if r.end <= start {
+            next.push(r);
+        } else if r.start >= end {
+            if !inserted {
+                next.push(DirtyRange {
+                    start,
+                    end,
+                    write_gen,
+                });
+                inserted = true;
+            }
+            next.push(r);
+        } else {
+            if r.start < start {
+                next.push(DirtyRange {
+                    start: r.start,
+                    end: start,
+                    write_gen: r.write_gen,
+                });
+            }
+            if !inserted {
+                next.push(DirtyRange {
+                    start,
+                    end,
+                    write_gen,
+                });
+                inserted = true;
+            }
+            if r.end > end {
+                next.push(DirtyRange {
+                    start: end,
+                    end: r.end,
+                    write_gen: r.write_gen,
+                });
+            }
+        }
+    }
+    if !inserted {
+        next.push(DirtyRange {
+            start,
+            end,
+            write_gen,
+        });
+    }
+
+    ranges.clear();
+    for r in next {
+        if let Some(prev) = ranges.last_mut()
+            && prev.end == r.start
+            && can_coalesce(prev.write_gen, r.write_gen)
+        {
+            prev.end = r.end;
+            prev.write_gen = prev.write_gen.max(r.write_gen);
+        } else {
+            ranges.push(r);
+        }
+    }
+}
+
+/// Drop or clamp any dirty range extending beyond `max_len`.
+fn clip_dirty_ranges(ranges: &mut Vec<DirtyRange>, max_len: u16) {
+    ranges.retain_mut(|r| {
+        if r.start >= max_len {
+            return false;
+        }
+        if r.end > max_len {
+            r.end = max_len;
+        }
+        r.start < r.end
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::FileKind;
+
+    fn test_entry(size: u64) -> InodeCacheEntry {
+        InodeCacheEntry::new(
+            InodeAttr {
+                inode: 42,
+                parent: 1,
+                kind: FileKind::Regular,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                size,
+                mtime_unix_ms: 1,
+                atime_unix_ms: 1,
+                nlink: 1,
+            },
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn dirty_ranges_coalesce_split_and_respect_snapshot_barrier() {
+        let mut ranges = Vec::new();
+        record_dirty_range(&mut ranges, 0, 128, 1, 0);
+        record_dirty_range(&mut ranges, 128, 256, 2, 0);
+        assert_eq!(
+            ranges,
+            vec![DirtyRange {
+                start: 0,
+                end: 256,
+                write_gen: 2,
+            }]
+        );
+
+        // Snapshot taken at gen=2; post-snapshot write at [256..384) stays separate,
+        // and overlapping overwrite [64..192) splits the pre-snapshot range cleanly.
+        record_dirty_range(&mut ranges, 256, 384, 3, 2);
+        record_dirty_range(&mut ranges, 64, 192, 4, 2);
+        assert_eq!(
+            ranges,
+            vec![
+                DirtyRange {
+                    start: 0,
+                    end: 64,
+                    write_gen: 2,
+                },
+                DirtyRange {
+                    start: 64,
+                    end: 192,
+                    write_gen: 4,
+                },
+                DirtyRange {
+                    start: 192,
+                    end: 256,
+                    write_gen: 2,
+                },
+                DirtyRange {
+                    start: 256,
+                    end: 384,
+                    write_gen: 3,
+                },
+            ]
+        );
+
+        // Retaining only post-snapshot ranges (`> 2`) drops pre-snapshot committed bytes.
+        ranges.retain(|r| r.write_gen > 2);
+        assert_eq!(
+            ranges,
+            vec![
+                DirtyRange {
+                    start: 64,
+                    end: 192,
+                    write_gen: 4,
+                },
+                DirtyRange {
+                    start: 256,
+                    end: 384,
+                    write_gen: 3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rebase_dirty_page_preserves_server_bytes_and_local_subpage_ranges() {
+        let mut entry = test_entry(512);
+        let initial = vec![b'0'; 512];
+        entry.write_dirty_page(0, 256, &vec![b'B'; 256], Some((&initial, 512, 1)), 10);
+
+        // Another sandbox updated [0..256) to 'A' and extended [512..768) to 'C' at version 2.
+        let mut server_v2 = vec![b'0'; 768];
+        server_v2[0..256].fill(b'A');
+        server_v2[512..768].fill(b'C');
+        entry.attr.size = 768;
+
+        assert!(entry.rebase_dirty_page(0, 1, &server_v2, server_v2.len(), 2));
+        let page = entry.dirty_pages.get(&0).unwrap();
+        assert_eq!(page.base_version, 2);
+        assert_eq!(page.valid_len, 768);
+        assert_eq!(&page.data[0..256], &vec![b'A'; 256][..]);
+        assert_eq!(&page.data[256..512], &vec![b'B'; 256][..]);
+        assert_eq!(&page.data[512..768], &vec![b'C'; 256][..]);
+        assert_eq!(entry.local_size, 768);
+    }
+
+    #[test]
+    fn rebase_dirty_page_refuses_strict_version_check_pages() {
+        let mut entry = test_entry(512);
+        entry.write_dirty_page(0, 0, b"clone-local", None, 10);
+        entry.dirty_pages.get_mut(&0).unwrap().strict_version_check = true;
+        assert!(!entry.rebase_dirty_page(0, 0, b"server-v2", 9, 2));
+        assert_eq!(entry.dirty_pages.get(&0).unwrap().base_version, 0);
+    }
+
+    #[test]
+    fn pre_barrier_ranges_from_distinct_snapshots_never_coalesce() {
+        let mut entry = test_entry(0);
+
+        // Write 1: [0..128) at gen=1, then snapshot A captures gen=1 (`last_snapshot_gen = 1`).
+        entry.write_dirty_page(0, 0, &[b'1'; 128], None, 10);
+        let snap_a = entry.snapshot_dirty_chunk_for_publish(usize::MAX);
+        assert_eq!(snap_a.len(), 1);
+        assert_eq!(snap_a[0].write_gen, 1);
+
+        // Write 2: [128..256) at gen=2, then snapshot B captures gen=2 (`last_snapshot_gen = 2`).
+        entry.write_dirty_page(0, 128, &[b'2'; 128], None, 11);
+        let snap_b = entry.snapshot_dirty_chunk_for_publish(usize::MAX);
+        assert_eq!(snap_b[0].write_gen, 2);
+
+        // Write 3: [0..64) at gen=3 enters general overlap path with barrier=2.
+        // Adjacent pre-barrier ranges {64..128, gen=1} and {128..256, gen=2} MUST NOT coalesce!
+        entry.write_dirty_page(0, 0, &[b'3'; 64], None, 12);
+        assert_eq!(
+            entry.dirty_pages.get(&0).unwrap().dirty_ranges,
+            vec![
+                DirtyRange {
+                    start: 0,
+                    end: 64,
+                    write_gen: 3,
+                },
+                DirtyRange {
+                    start: 64,
+                    end: 128,
+                    write_gen: 1,
+                },
+                DirtyRange {
+                    start: 128,
+                    end: 256,
+                    write_gen: 2,
+                },
+            ]
+        );
+
+        // Snapshot A (gen=1) commits v1 -> mark_published MUST drop {64..128, gen=1} while keeping
+        // {0..64, gen=3} and {128..256, gen=2}, so a subsequent rebase onto another sandbox's v2
+        // write to [64..128) NEVER clobbers [64..128)!
+        entry.mark_published(
+            vec![(
+                0,
+                snap_a[0].write_gen,
+                Extent {
+                    file_offset: 0,
+                    len: 128,
+                    backing: ExtentBacking::Blob(BlobSlice {
+                        blob_id: rvisor_protocol::BlobId::new(
+                            rvisor_protocol::BlobTag::new(
+                                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                                rvisor_protocol::BlobClass::Data,
+                            ),
+                            [1u8; 32],
+                        ),
+                        offset: 0,
+                        len: 128,
+                    }),
+                    version: 1,
+                },
+                snap_a[0].bytes.clone(),
+            )],
+            128,
+            10,
+        );
+        assert_eq!(
+            entry.dirty_pages.get(&0).unwrap().dirty_ranges,
+            vec![
+                DirtyRange {
+                    start: 0,
+                    end: 64,
+                    write_gen: 3,
+                },
+                DirtyRange {
+                    start: 128,
+                    end: 256,
+                    write_gen: 2,
+                },
+            ]
+        );
+
+        // Remote sandbox updates [64..128) to 'R' at v2; local rebase MUST preserve 'R' in [64..128)!
+        let mut server_v2 = vec![b'1'; 128];
+        server_v2[64..128].fill(b'R');
+        assert!(entry.rebase_dirty_page(0, 1, &server_v2, 128, 2));
+        let page = entry.dirty_pages.get(&0).unwrap();
+        assert_eq!(&page.data[0..64], &vec![b'3'; 64][..]);
+        assert_eq!(&page.data[64..128], &vec![b'R'; 64][..]);
+        assert_eq!(&page.data[128..256], &vec![b'2'; 128][..]);
     }
 }
