@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch};
 
+use crate::api_client::{ApiClientConfig, ServiceAuthFeed, ServiceAuthFeedConfig};
 use crate::packet::build_ipv4_tcp_packet;
 use crate::port_blocks::{
     BenchmarkProfile, Decision7BenchmarkReport, PoolConfig, PoolId, PortBlockAllocator,
@@ -478,17 +479,48 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         backends.push(addr);
     }
 
+    let tenant_id = parse_u64_flag(args, "--tenant-id").unwrap_or(0);
     let tokens: Vec<Vec<u8>> = parse_all_str_flags(args, "--bearer-token")
         .into_iter()
         .map(|t| t.as_bytes().to_vec())
         .collect();
-    let auth = if tokens.is_empty() {
-        ServiceAuthConfig::Public
-    } else {
-        ServiceAuthConfig::BearerTokens(tokens)
+    let public = args.iter().any(|a| a == "--public");
+    let api_addr = parse_str_flag(args, "--api")
+        .map(|raw| {
+            raw.parse::<SocketAddr>()
+                .map_err(|e| format!("invalid --api addr: {e}"))
+        })
+        .transpose()?;
+    if api_addr.is_some() && (public || !tokens.is_empty()) {
+        return Err("--api takes auth from the API: drop --public and --bearer-token".to_owned());
+    }
+    if public && !tokens.is_empty() {
+        return Err("--public and --bearer-token contradict each other: pick one".to_owned());
+    }
+    let auth_feed = match api_addr {
+        Some(addr) => {
+            let mut client = ApiClientConfig::new(addr);
+            if let Some(tok) = parse_str_flag(args, "--api-token") {
+                client = client.with_ingress_signer_token(tok);
+            }
+            let cfg = ServiceAuthFeedConfig::new(client, &service_id, tenant_id);
+            Some(ServiceAuthFeed::start(cfg).map_err(|e| format!("start service-auth feed: {e}"))?)
+        }
+        None => None,
+    };
+    let auth = match &auth_feed {
+        Some(feed) => feed.auth_config(),
+        None if public => ServiceAuthConfig::Public,
+        None => ServiceAuthConfig::default_for_service(tokens),
     };
 
-    let pool = Arc::new(ServicePool::new(service_id.clone(), 0, 0, policy, false));
+    let pool = Arc::new(ServicePool::new(
+        service_id.clone(),
+        tenant_id,
+        0,
+        policy,
+        false,
+    ));
     for (idx, addr) in backends.iter().enumerate() {
         pool.add_replica(JobId::new(1, (idx as u64) + 1), *addr);
     }
@@ -496,7 +528,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let drain_timeout = Duration::from_millis(drain_timeout_ms);
     let cfg = ServiceRouterConfig {
         service_id: service_id.clone(),
-        tenant_id: 0,
+        tenant_id,
         listen_addr,
         worker_threads: worker_threads.max(1),
         tls: None,
@@ -534,7 +566,7 @@ fn print_usage() {
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
-         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> --backend ADDR [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--bearer-token TOK] [--worker-threads N] [--run-ms MS]\n\
+         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> --backend ADDR [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--bearer-token TOK ... | --public | --api ADDR [--api-token TOK]] [--worker-threads N] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\
          \x20 bench-sni [--connections N] [--payload B] Measure SNI TCP proxy overhead\n\
