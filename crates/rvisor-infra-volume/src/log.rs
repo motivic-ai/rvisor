@@ -344,8 +344,17 @@ impl RaftVolumeLog<RaftNode<VolumeRaftStateMachine>> {
             Ok(Some((idx, bytes)))
         });
         let compacted_node = Arc::clone(&node);
-        let compacted_provider: CompactedIndexProvider =
-            Arc::new(move || compacted_node.snapshot_index());
+        let compacted_provider: CompactedIndexProvider = Arc::new(move || {
+            // Fence with the Raft actor loop before reading the `snapshot_index` atomic:
+            // `NodeCmd::ReplayFrom` clamps against `core.snapshot_index()` and replies in Step 4
+            // before `publish_status()` stores the new atomic watermark at the end of the loop
+            // iteration. A subsequent `query_state` runs in the next iteration (strictly after
+            // `publish_status()`). Fail closed (`u64::MAX`) if the actor timed out or stopped.
+            if compacted_node.query_state(|_| ()).is_err() {
+                return u64::MAX;
+            }
+            compacted_node.snapshot_index()
+        });
         Self {
             log: node,
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
