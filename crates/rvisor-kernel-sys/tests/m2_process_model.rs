@@ -43,7 +43,7 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
-    SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables, WNOHANG,
+    FutexKey, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables, WNOHANG,
 };
 
 const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
@@ -389,6 +389,7 @@ impl Env {
             syscall_nr: nr,
             orig_arg0: args[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.vfs),
             fd_table: t.files.as_ref(),
             fs_ctx: t.fs_ctx,
@@ -765,6 +766,10 @@ fn thread_exit_wakes_non_private_futex_wait_on_cleartid() {
             ArchKind::Arm64 => a64::SYS_FUTEX,
             ArchKind::X86_64 => x64::SYS_FUTEX,
         };
+        let key = FutexKey::Private {
+            address_space: init.address_space,
+            uaddr: ctid,
+        };
         std::thread::scope(|s| {
             let env_ref = &env;
             let init_ref = &mut init;
@@ -782,6 +787,7 @@ fn thread_exit_wakes_non_private_futex_wait_on_cleartid() {
                     syscall_nr: futex_nr,
                     orig_arg0: ctid,
                     fp_restored: false,
+                    fp_xstate: None,
                     vfs: None,
                     fd_table: None,
                     fs_ctx: None,
@@ -798,7 +804,9 @@ fn thread_exit_wakes_non_private_futex_wait_on_cleartid() {
                 }
             });
             let deadline = Instant::now() + Duration::from_secs(10);
-            while env_ref.tasks.futex_table().live_waiter_count() == 0 {
+            // Not `live_waiter_count`: it counts the waiter row before the waiter has
+            // checked the word, and an exit in that window is a correct EAGAIN.
+            while env_ref.tasks.futex_table().queued_waiters(key) == 0 {
                 assert!(Instant::now() < deadline, "waiter never queued");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -828,6 +836,14 @@ fn clone_rejects_invalid_flags_and_clone3_sizes() {
                 SyscallOutcome::Error(Errno::EINVAL),
                 "{arch:?} flags {flags:#x}"
             );
+        }
+        if arch == ArchKind::X86_64 {
+            // gVisor `CloneTest.NonCanonicalTLS`: Linux `ARCH_SET_FS` refuses it.
+            assert_eq!(
+                env.clone(&mut init, CLONE_SETTLS | SIGCHLD as u64, 0, 0, 0, 1 << 63),
+                SyscallOutcome::Error(Errno::EPERM)
+            );
+            assert!(env.spawner.spawned.lock().unwrap().is_empty());
         }
         let args_va = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
         assert_eq!(
@@ -939,17 +955,86 @@ fn wait_wnohang_reparents_orphans_to_init_and_waitid_reports_siginfo() {
             env.sys(&mut init, "waitid", [0, 0, page, 0, 0, 0]),
             SyscallOutcome::Error(Errno::EINVAL)
         );
-        const WSTOPPED: u64 = 2;
-        const WCLONE: u64 = 0x8000_0000;
+        env.teardown(init);
+    }
+}
+
+/// gVisor `WaitSpecificChildTest.{CloneNoSIGCHLD,CloneWCLONE,ForkWCLONE,SiblingChildrenWNOTHREAD}`
+/// and `WaitTest.WaitidNoWEXITED`; Linux `eligible_child`, `wait_task_zombie`, `reparent_leader`.
+#[test]
+fn wait_selects_children_by_exit_signal_thread_and_state() {
+    const WEXITED: u64 = 4;
+    const WSTOPPED: u64 = 2;
+    const WNOWAIT: u64 = 0x0100_0000;
+    const WNOTHREAD: u64 = 0x2000_0000;
+    const WALL: u64 = 0x4000_0000;
+    const WCLONE: u64 = 0x8000_0000;
+    let wnohang = u64::from(WNOHANG);
+    let sigchld = SIGCHLD as u64;
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let wait4 = |env: &mut Env, t: &mut NewTask, pid: u64, options: u64| {
+            env.sys(t, "wait4", [pid, 0, options, 0, 0, 0])
+        };
+        let echild = SyscallOutcome::Error(Errno::ECHILD);
+
+        let quiet = ret(env.clone(&mut init, 0, 0, 0, 0, 0));
+        let q = env.take_spawned();
+        let forked = ret(env.clone(&mut init, sigchld, 0, 0, 0, 0));
+        let f = env.take_spawned();
+        env.exit(q, TaskExit::GroupExited(1));
+        env.exit(f, TaskExit::GroupExited(2));
+        assert_eq!(wait4(&mut env, &mut init, quiet, 0), echild, "clone child");
+        assert_eq!(wait4(&mut env, &mut init, forked, wnohang | WCLONE), echild);
         assert_eq!(
-            env.sys(&mut init, "waitid", [0, 0, page, WSTOPPED, 0, 0]),
-            SyscallOutcome::Error(Errno::EINVAL),
-            "WEXITED is required"
+            env.sys(&mut init, "waitid", [0, 0, 0, WSTOPPED, 0, 0]),
+            echild,
+            "zombies only count for WEXITED"
         );
+        assert_eq!(ret(wait4(&mut env, &mut init, quiet, WCLONE)), quiet);
+        assert_eq!(ret(wait4(&mut env, &mut init, u64::MAX, WALL)), forked);
+        assert_eq!(wait4(&mut env, &mut init, u64::MAX, WALL | wnohang), echild);
+
+        let threads = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+        ret(env.clone(&mut init, threads, 0, 0, 0, 0));
+        let mut t = env.take_spawned();
+        let mine = ret(env.clone(&mut t, sigchld, 0, 0, 0, 0));
+        let c = env.take_spawned();
+        env.exit(c, TaskExit::GroupExited(0));
+        assert_eq!(wait4(&mut env, &mut init, mine, WNOTHREAD), echild);
+        assert_eq!(ret(wait4(&mut env, &mut t, mine, WNOTHREAD)), mine);
+        let left = ret(env.clone(&mut t, sigchld, 0, 0, 0, 0));
+        let c = env.take_spawned();
+        env.exit(c, TaskExit::GroupExited(0));
+        env.exit(t, TaskExit::Exited(0));
         assert_eq!(
-            env.sys(&mut init, "wait4", [u64::MAX, 0, WCLONE, 0, 0, 0]),
-            SyscallOutcome::Error(Errno::EINVAL),
-            "__WCLONE is not supported"
+            ret(wait4(&mut env, &mut init, left, WNOTHREAD)),
+            left,
+            "a child of an exited thread is any thread's"
+        );
+
+        let p_pid = ret(env.clone(&mut init, sigchld, 0, 0, 0, 0));
+        let mut p = env.take_spawned();
+        let orphan = ret(env.clone(&mut p, 0, 0, 0, 0, 0));
+        let o = env.take_spawned();
+        env.exit(p, TaskExit::GroupExited(0));
+        assert_eq!(ret(wait4(&mut env, &mut init, p_pid, 0)), p_pid);
+        env.exit(o, TaskExit::GroupExited(0));
+        assert_eq!(
+            ret(wait4(&mut env, &mut init, orphan, 0)),
+            orphan,
+            "a reparented child reports with SIGCHLD"
+        );
+
+        for (options, want) in [(WNOWAIT, Errno::EINVAL), (WEXITED, Errno::EINVAL)] {
+            assert_eq!(
+                wait4(&mut env, &mut init, u64::MAX, options),
+                SyscallOutcome::Error(want)
+            );
+        }
+        assert_eq!(
+            wait4(&mut env, &mut init, i32::MIN as u32 as u64, 0),
+            SyscallOutcome::Error(Errno::ESRCH)
         );
         env.teardown(init);
     }
@@ -1107,6 +1192,23 @@ fn execveat_resolves_dirfd_empty_path_and_nofollow() {
         env.vfs
             .mknod(thread, fs, b"/bin/fifo", 0o1_0755, 0)
             .unwrap();
+        env.vfs.mkdir(thread, fs, b"/noexec", 0o755).unwrap();
+        let noexec = MemFs::new(
+            Arc::clone(&env._quiescence),
+            thread,
+            Arc::clone(env.vfs.mem_store()),
+        )
+        .unwrap();
+        env.vfs
+            .mount_at(
+                thread,
+                fs,
+                b"/noexec",
+                noexec.filesystem(),
+                MountFlags::NOEXEC,
+            )
+            .unwrap();
+        env.put_file(&init, b"/noexec/prog", &elf);
 
         let dir = env.open(&init, b"/bin", OpenFlags::DIRECTORY);
         let file = env.open(&init, b"/bin/prog", OpenFlags::RDONLY);
@@ -1139,6 +1241,7 @@ fn execveat_resolves_dirfd_empty_path_and_nofollow() {
             (dir, b"data", 0, Errno::EACCES),
             (AT_FDCWD, b"/bin", 0, Errno::EACCES),
             (AT_FDCWD, b"/bin/fifo", 0, Errno::EACCES),
+            (AT_FDCWD, b"/noexec/prog", 0, Errno::EACCES),
             (AT_FDCWD, b"/bin/prog/", 0, Errno::ENOTDIR),
         ] {
             assert_eq!(
@@ -1406,7 +1509,7 @@ fn interpreter_scripts_rewrite_argv_like_binfmt_script() {
                 AT_EMPTY_PATH,
                 &[b"a0", b"x"],
                 vec![b"/interp", b"foo bar", &script_fd, b"x"],
-                b"arg",
+                b"prog",
             ),
             (
                 root,
@@ -1433,7 +1536,11 @@ fn interpreter_scripts_rewrite_argv_like_binfmt_script() {
                 want_argv[want_argv.len() - argv.len().max(1)],
                 "AT_EXECFN is the script as it was named to execve"
             );
-            assert_eq!(env.comm(&init), comm, "comm is the script's name");
+            assert_eq!(
+                env.comm(&init),
+                comm,
+                "comm: the script's name, or through its descriptor the final file's (Linux 6.14+)"
+            );
             assert_eq!(
                 env.tasks.general_regs(&init.owner).pc,
                 elf_entry(&elf),

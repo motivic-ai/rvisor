@@ -215,17 +215,22 @@ impl Wire for Rvrp {
 enum Proto {
     Rvdt,
     Rvrp,
-    /// `RVRP` with burst-eligible durable writes run inline on the event loop (no parking,
-    /// no thread hop, no burst coalescing): isolates the cost of the parked path.
-    RvrpInline,
+    /// `RVRP` with wire-durable bursts parked on the connection worker, the shape before
+    /// `flush_durable_batch` ran for parked calls (two thread hops per wave).
+    RvrpWorker,
+    /// `RVRP` with `RingFetch` run inline on the event loop, long-poll wait included.
+    RvrpInlineFetch,
 }
+
+const PROTOS: usize = 4;
 
 impl Proto {
     fn name(self) -> &'static str {
         match self {
             Self::Rvdt => "RVDT",
             Self::Rvrp => "RVRP",
-            Self::RvrpInline => "RVRP-inline",
+            Self::RvrpWorker => "RVRP-worker",
+            Self::RvrpInlineFetch => "RVRP-inl-fetch",
         }
     }
 }
@@ -241,9 +246,10 @@ impl Server {
         let ep = ListenEndpoint::Tcp("127.0.0.1:0".into());
         match proto {
             Proto::Rvdt => Self::Rvdt(DataServer::bind(ep, svc).expect("bind rvdt").spawn()),
-            Proto::Rvrp | Proto::RvrpInline => {
-                let handler =
-                    DataRpcHandler::new(svc).inline_durable_writes(proto == Proto::RvrpInline);
+            Proto::Rvrp | Proto::RvrpWorker | Proto::RvrpInlineFetch => {
+                let handler = DataRpcHandler::new(svc)
+                    .durable_on_worker(proto == Proto::RvrpWorker)
+                    .inline_ring_fetch(proto == Proto::RvrpInlineFetch);
                 Self::Rvrp(DataRpcServer::start(ep, handler, 1024).expect("bind rvrp"))
             }
         }
@@ -541,7 +547,7 @@ fn checkout_commit() -> String {
 
 fn row(label: &str, unit: &str, proto: Proto, r: Res) {
     println!(
-        "  {label:<38} {:<11} {:>12.0} {unit:<7} p50={:>8.1}us p99={:>9.1}us",
+        "  {label:<38} {:<14} {:>12.0} {unit:<7} p50={:>8.1}us p99={:>9.1}us",
         proto.name(),
         r.rate,
         r.p50_us,
@@ -552,34 +558,42 @@ fn row(label: &str, unit: &str, proto: Proto, r: Res) {
 #[test]
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn rvdt_vs_rvrp_same_run() {
-    // (label, unit, workload, also run RVRP-inline)
-    type Case = (&'static str, &'static str, fn(Proto) -> Res, bool);
+    const DURABLE: &[Proto] = &[Proto::Rvdt, Proto::Rvrp, Proto::RvrpWorker];
+    const LONG_POLL: &[Proto] = &[Proto::Rvdt, Proto::Rvrp, Proto::RvrpInlineFetch];
+    const BOTH: &[Proto] = &[Proto::Rvdt, Proto::Rvrp];
+    // (label, unit, workload, variants; RVDT first)
+    type Case = (
+        &'static str,
+        &'static str,
+        fn(Proto) -> Res,
+        &'static [Proto],
+    );
     let cases: &[Case] = &[
-        ("DictGet 64B 16c B=64 mem", "keys/s", dict_get_batch, false),
-        ("DictGet 64B 1c P=1 mem", "ops/s", dict_get_single, false),
+        ("DictGet 64B 16c B=64 mem", "keys/s", dict_get_batch, BOTH),
+        ("DictGet 64B 1c P=1 mem", "ops/s", dict_get_single, BOTH),
         (
             "RingAppend 64B 1c B=1024 pipe=8 mem",
             "msgs/s",
             ring_append_pipe,
-            false,
+            BOTH,
         ),
         (
             "CounterAdd 16c P=16 fdatasync",
             "ops/s",
             |p| counter_add_durable(p, 16, 16, 60),
-            true,
+            DURABLE,
         ),
         (
             "CounterAdd 16c P=1 fdatasync",
             "ops/s",
             |p| counter_add_durable(p, 16, 1, 200),
-            true,
+            DURABLE,
         ),
         (
             "RingFetch long-poll wake 1c",
             "wakes/s",
             ring_fetch_longpoll,
-            false,
+            LONG_POLL,
         ),
     ];
     let only = env::var("RVRP_BENCH_CASE").unwrap_or_default();
@@ -591,19 +605,15 @@ fn rvdt_vs_rvrp_same_run() {
         .iter()
         .filter(|c| c.0.contains(only.as_str()))
         .collect();
-    let mut rates = vec![Vec::<[f64; 3]>::new(); selected.len()];
+    let mut rates = vec![Vec::<[f64; PROTOS]>::new(); selected.len()];
     println!("=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===");
     println!("commit: {}", checkout_commit());
     for trial in 0..trials {
         println!("--- trial {}/{trials} ---", trial + 1);
-        for (i, (label, unit, f, inline)) in selected.iter().enumerate() {
-            let mut order = vec![Proto::Rvdt, Proto::Rvrp];
-            if *inline {
-                order.push(Proto::RvrpInline);
-            }
-            let n = order.len();
-            order.rotate_left(trial % n);
-            let mut rate = [f64::NAN; 3];
+        for (i, (label, unit, f, variants)) in selected.iter().enumerate() {
+            let mut order = variants.to_vec();
+            order.rotate_left(trial % variants.len());
+            let mut rate = [f64::NAN; PROTOS];
             for proto in order {
                 let r = f(proto);
                 row(label, unit, proto, r);
@@ -613,15 +623,11 @@ fn rvdt_vs_rvrp_same_run() {
         }
     }
     println!(
-        "--- summary over {trials} trials: min-max rate; ratio = variant/RVDT within each trial ---"
+        "--- summary over {trials} trials: min-max rate; ratio = variant/RVDT within each trial; \
+         ahead = trials where the variant beat RVDT ---"
     );
-    for ((label, unit, _, inline), trials) in selected.iter().zip(&rates) {
-        let variants: &[Proto] = if *inline {
-            &[Proto::Rvdt, Proto::Rvrp, Proto::RvrpInline]
-        } else {
-            &[Proto::Rvdt, Proto::Rvrp]
-        };
-        for &proto in variants {
+    for ((label, unit, _, variants), trials) in selected.iter().zip(&rates) {
+        for &proto in *variants {
             let k = proto as usize;
             let lo = trials.iter().map(|t| t[k]).fold(f64::MAX, f64::min);
             let hi = trials.iter().map(|t| t[k]).fold(0.0, f64::max);
@@ -631,14 +637,16 @@ fn rvdt_vs_rvrp_same_run() {
                 String::new()
             } else {
                 format!(
-                    "ratio {:.2}-{:.2} (median {:.2})",
+                    "ratio {:.2}-{:.2} (median {:.2}) ahead {}/{}",
                     ratios[0],
                     ratios[ratios.len() - 1],
-                    median(&ratios)
+                    median(&ratios),
+                    ratios.iter().filter(|&&r| r > 1.0).count(),
+                    ratios.len()
                 )
             };
             println!(
-                "  {label:<38} {:<11} {lo:>11.0}-{hi:<11.0} {unit:<7} {ratio}",
+                "  {label:<38} {:<14} {lo:>11.0}-{hi:<11.0} {unit:<7} {ratio}",
                 proto.name()
             );
         }

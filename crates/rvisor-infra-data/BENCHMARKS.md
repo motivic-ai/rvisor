@@ -513,6 +513,262 @@ trial=3 op=CounterGetStale clients=1 ops/s=10176 p50_us=94 p99_us=161 redirects=
 trial=3 op=CounterGetStale clients=16 ops/s=580339 p50_us=17 p99_us=130 redirects=0 errors=0
 ```
 
+## Multi-Host Harness: Loopback Baseline (Raft vs NATS JetStream R3)
+
+The harness for the rented-machine run in [`MULTIHOST.md`](MULTIHOST.md), run here with all three nodes on one host over loopback. It is the WSL2 baseline for that run, not a multi-host number. It decides only that the harness runs end to end on this host with its defaults: every cell ran, no failover trial failed, and the driver and the three agents exited 0. No comparison is decided from it.
+
+- **Commit:** `7a7b14e` (branch `data-raft-multihost`: the third review's harness changes, on a merge of `main` that includes #461). Later commits change only docs, comments, rustfmt (`32f01a9`), or merges of `main`.
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`. `nats-server` v2.10.7 (Ubuntu package `2.10.7-1ubuntu0.3`).
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` lands on a WSL2 VHDX, not real NVMe. The host was shared with other agents' builds and tests: `uptime` gave a 1-minute load average of 41.40 at the start and 38.40 at the end, on 32 threads.
+- **Command** (one invocation, exit 0; wall time 14 min 8 s from `time`, at the end of the raw output):
+  ```sh
+  timeout 2400 cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture multihost_local
+  ```
+- **Settable durations, at their defaults** (none of the variables was set): `RVISOR_BENCH_RUN_MS=5000` (5 s measured per cell, after a 200 ms warm-up), `RVISOR_BENCH_TRIALS=4`, `RVISOR_BENCH_FAILOVER_TRIALS=5`. Failover writers run 1 s before the kill and 1 s after the first write that follows it.
+- **What it measures:**
+  - Three node agents (the test binary re-run as `multihost_node`) each start a fresh `rvisor-infra-data --node-id N --durability fdatasync` per rvisor cell, or a fresh `nats-server` per NATS cell (`sync_interval: always`, clustered, one file stream with `num_replicas: 3`), in an emptied cell directory. The two systems never run at once, and their order alternates per trial.
+  - Every client owns one object (rvisor) or one subject of the one stream (NATS), so each side is a single Raft group. Every client talks to the leader, except in `DictGetReplica`, where client `t` uses member `t mod 3` and must still be on it at the end of the cell.
+  - A call is one durable request: `CounterAdd 1`, a `RingAppend` of `batch` items (NATS: `batch` publishes in flight, then their acks), or a get of one 64 B value. The rvisor rings of a cell share 1 GiB of payload per member (64 MiB each at 16 clients, one item per 256 B); at NVMe rates a high-rate ring cell may evict (each evicting ring logs on stderr and adds 1 to `errors`, which does not fail a cell under the 1% error rule), whereas the NATS ring stream has no limit.
+  - `DictGet` is the linearizable read (one `ReadIndex` round). `DictGetStale` sets `FLAG_STALE_OK` on the leader, against NATS `DIRECT.GET` sent through the stream leader's server. `DictGetReplica` is `FLAG_STALE_OK` on whichever member the client is on, against NATS `DIRECT.GET` with the clients spread over the three servers. NATS has `allow_direct: true`, and a `DIRECT.GET` is answered by one replica from its own store.
+  - `samples` is the number of successful calls in a trial's measured window. p50 and p99 are nearest-rank over them, so below 100 samples p99 is the slowest call. `redirects` counts `NotLeader` replies. `unknown` counts timeouts and dropped connections after a request was sent; those requests may have applied and are never resent.
+  - `peak RSS MiB` is the largest `VmHWM` of a server in the cell, read from `/proc` just before the agent stops it, maximum over the trials.
+  - A cell or failover trial that panics, loses a server, has no successful call, or has errors in more than 1% of its calls is printed as `FAILED` and fails the run at the end; so does a node built from another commit (`RVISOR_BENCH_COMMIT`, unset here and so `unknown` on all four). None did (`failures=0`).
+- **Failover** (run first):
+  - 4 writers alternate a durable `CounterAdd` on one counter with a durable `RingAppend` of a unique payload on one ring. After 1 s a `ReadIndex` read confirms the leader, and that node's agent SIGKILLs its `rvisor-infra-data`.
+  - `failover_ms` runs from the kill being reaped to the first acknowledgement of a write sent after it, so it includes that write's latency. `max_ack_gap_ms` is the longest stretch without any acknowledgement in the trial. A trial fails if no writer saw a redirect or an unknown outcome (`disrupted=false`), which would mean the killed node was not leading.
+  - The audit reads both objects back. **The ring's per-sequence check is the authoritative loss and duplicate check.** Every acknowledged payload must sit at its acknowledged sequence number, and no payload may be stored twice or be one that was never sent. The counter check only bounds the value between `counter_acked` and `counter_acked + counter_failed`. It can hide a lost add behind an outcome-unknown add that did apply.
+
+### Result (min-max over 4 trials)
+
+| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors | peak RSS MiB |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CounterAdd | 8 | 1 | 1 | rvisor | 4 | 545-1834 | 109-367 | 109-367 | 2465-8002 | 7659-35960 | 0 | 0 | 0 | 4 |
+| CounterAdd | 8 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| CounterAdd | 8 | 1 | 16 | rvisor | 4 | 4952-16789 | 988-3355 | 988-3355 | 4683-15435 | 11417-42766 | 0 | 0 | 0 | 10 |
+| CounterAdd | 8 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| RingAppend | 64 | 1 | 1 | rvisor | 4 | 676-1307 | 135-261 | 135-261 | 2553-7227 | 11419-37456 | 129 | 1 | 0 | 5 |
+| RingAppend | 64 | 1 | 1 | nats-js-r3 | 4 | 521-1510 | 104-302 | 104-302 | 2373-5959 | 8300-99734 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 1 | 16 | rvisor | 4 | 6461-16691 | 1289-3337 | 1289-3337 | 4520-11442 | 9789-35741 | 0 | 0 | 0 | 16 |
+| RingAppend | 64 | 1 | 16 | nats-js-r3 | 4 | 810-1699 | 160-339 | 160-339 | 43338-98919 | 91301-212013 | 0 | 0 | 0 | 22 |
+| RingAppend | 64 | 64 | 1 | rvisor | 4 | 809-1734 | 162-341 | 10351-21838 | 2482-5002 | 8407-19201 | 0 | 0 | 0 | 39 |
+| RingAppend | 64 | 64 | 1 | nats-js-r3 | 4 | 11-22 | 2-4 | 141-280 | 194433-356110 | 462515-1697074 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 64 | 16 | rvisor | 4 | 4992-10804 | 997-2160 | 63833-138231 | 6229-10968 | 18321-49311 | 401 | 7 | 0 | 227 |
+| RingAppend | 64 | 64 | 16 | nats-js-r3 | 4 | 16-32 | 2-5 | 129-351 | 2891184-7965280 | 3703436-9195725 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 1 | 1 | rvisor | 4 | 733-1594 | 147-318 | 147-318 | 2351-3933 | 10218-20579 | 154 | 1 | 0 | 9 |
+| RingAppend | 1024 | 1 | 1 | nats-js-r3 | 4 | 376-1841 | 73-368 | 73-368 | 2467-7777 | 5101-159885 | 0 | 0 | 0 | 20 |
+| RingAppend | 1024 | 1 | 16 | rvisor | 4 | 9033-11557 | 1806-2307 | 1806-2307 | 5670-6868 | 14925-44988 | 0 | 0 | 0 | 47 |
+| RingAppend | 1024 | 1 | 16 | nats-js-r3 | 4 | 650-1394 | 128-278 | 128-278 | 51877-118463 | 143836-401075 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 64 | 1 | rvisor | 4 | 507-1073 | 101-215 | 6483-13733 | 3971-8091 | 12052-49088 | 0 | 0 | 0 | 226 |
+| RingAppend | 1024 | 64 | 1 | nats-js-r3 | 4 | 4-27 | 1-5 | 46-342 | 162899-743422 | 435057-3232339 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 64 | 16 | rvisor | 4 | 2910-5146 | 553-1028 | 35378-65789 | 8082-23806 | 69955-150570 | 5211 | 38 | 0 | 1112 |
+| RingAppend | 1024 | 64 | 16 | nats-js-r3 | 4 | 16-32 | 2-6 | 133-359 | 2857009-7868010 | 3267462-9839222 | 0 | 0 | 0 | 31 |
+| DictGet | 64 | 1 | 1 | rvisor | 4 | 10984-13600 | 2197-2720 | 2197-2720 | 312-480 | 644-1130 | 0 | 0 | 0 | 4 |
+| DictGet | 64 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGet | 64 | 1 | 16 | rvisor | 4 | 118706-126711 | 23738-25342 | 23738-25342 | 567-641 | 980-3236 | 0 | 0 | 0 | 9 |
+| DictGet | 64 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGetStale | 64 | 1 | 1 | rvisor | 4 | 117881-159991 | 23576-31998 | 23576-31998 | 20-23 | 142-170 | 0 | 0 | 0 | 4 |
+| DictGetStale | 64 | 1 | 1 | nats-js-r3 | 4 | 25814-44658 | 5163-8928 | 5163-8928 | 65-169 | 517-617 | 0 | 0 | 0 | 21 |
+| DictGetStale | 64 | 1 | 16 | rvisor | 4 | 1036609-2234798 | 207227-446955 | 207227-446955 | 21-25 | 138-888 | 0 | 0 | 0 | 8 |
+| DictGetStale | 64 | 1 | 16 | nats-js-r3 | 4 | 74211-125037 | 14836-25004 | 14836-25004 | 416-500 | 2361-9348 | 0 | 0 | 0 | 24 |
+| DictGetReplica | 64 | 1 | 1 | rvisor | 4 | 16225-159215 | 3245-31843 | 3245-31843 | 21-328 | 140-511 | 0 | 0 | 0 | 4 |
+| DictGetReplica | 64 | 1 | 1 | nats-js-r3 | 4 | 13232-23533 | 2646-4707 | 2646-4707 | 141-412 | 584-1019 | 0 | 0 | 0 | 21 |
+| DictGetReplica | 64 | 1 | 16 | rvisor | 4 | 355089-1126499 | 71012-225296 | 71012-225296 | 21-56 | 804-3631 | 0 | 0 | 0 | 5 |
+| DictGetReplica | 64 | 1 | 16 | nats-js-r3 | 4 | 48413-179099 | 9680-35818 | 9680-35818 | 402-675 | 1478-12396 | 0 | 0 | 0 | 22 |
+- CounterAdd on NATS: no NATS atomic add is driven: on 2.10 a KV counter is a read plus a revision-checked write, retried under contention (stream counters arrived in 2.12 and are not driven here).
+- DictGet on NATS: NATS has no linearizable read: DIRECT.GET is answered by one replica from its own store without a quorum round (DictGetStale asks through the stream leader's server, DictGetReplica through all three).
+- Each range is min-max over a cell's trials; a trial that did not finish is not in it. p50 and p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is the largest. A trial with errors in more than 1% of its calls is in the range and also FAILED. Peak RSS is the largest server's VmHWM over the cell's trials.
+
+| failover trial | killed | new leader | failover ms | max ack gap ms | acked writes | unknown | counter acked / failed / value | ring items | losses | duplicates |
+|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| 1 | 1 | 3 | 89.34 | 2557.41 | 386 | 4 | 192 / 3 / 193 | 195 | 0 | 0 |
+| 2 | 2 | 1 | 290.79 | 295.10 | 564 | 4 | 281 / 3 / 282 | 284 | 0 | 0 |
+| 3 | 1 | 3 | 235.39 | 233.73 | 618 | 4 | 309 / 2 / 310 | 310 | 0 | 0 |
+| 4 | 1 | 3 | 142.70 | 142.86 | 820 | 4 | 409 / 3 / 410 | 412 | 0 | 0 |
+| 5 | 1 | 2 | 167.39 | 166.24 | 884 | 4 | 443 / 1 / 444 | 442 | 0 | 0 |
+
+### Observed, not settled
+
+- **The harness ran end to end:** 112 cells, 5 failover trials, `failures=0`, exit 0. Every failover trial killed the confirmed leader and lost or duplicated nothing; `failover_ms` 89-291. In trial 1 the longest gap between acknowledgements (2557 ms) was not the failover one: `failover_ms` was 89. That trial's line does not show where the gap fell; it was not investigated.
+- **Memory:** the rvisor `RingAppend` 1 KiB x 64 cell at 16 clients peaked at 1112 MiB RSS in one server, writing 35378-65789 msgs/s; no other cell passed 227 MiB, and no NATS server passed 31 MiB. Where the memory went (rings, Raft log, buffers) was not profiled. This is what sized the 16 GiB per node in `MULTIHOST.md`.
+- **Nothing is compared.** The host was shared, several rvisor write cells changed leader during the run (5211 redirects over the four trials of `RingAppend` 1 KiB x 64 at 16 clients), and spreads within one cell reach 10x (`DictGetReplica` at 1 client, rvisor: 3245-31843 calls/s).
+- Earlier runs of this harness on this host (`351d545`, `8edcafa`, `5ca00c1`) are in this file's history at `05d4c73` and `b752a44`.
+
+### Raw output (`7a7b14e`)
+
+```text
+=== rvisor-infra-data Raft vs NATS JetStream R3, 3 nodes ===
+commit=unknown trials=4 warmup_ms=200 run_ms=5000 failover_trials=5 durability=fdatasync nats-server=v2.10.7 nats_sync_interval=always
+[node=1] RTT pings=1000 p50_us=118.8 p99_us=199.6 max_us=632.7
+[node=2] RTT pings=1000 p50_us=117.9 p99_us=183.5 max_us=251.9
+[node=3] RTT pings=1000 p50_us=119.1 p99_us=197.1 max_us=451.8
+--- leader-kill failover, rvisor (5 trials) ---
+[trial=1] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=89.34 max_ack_gap_ms=2557.41 acked=386 unknown=4 redirects=12 errors=0 counter_acked=192 counter_failed=3 counter=193 ring_items=195 losses=0 duplicates=0 disrupted=true
+[trial=2] FAILOVER writers=4 killed=2 new_leader=1 failover_ms=290.79 max_ack_gap_ms=295.10 acked=564 unknown=4 redirects=56 errors=0 counter_acked=281 counter_failed=3 counter=282 ring_items=284 losses=0 duplicates=0 disrupted=true
+[trial=3] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=235.39 max_ack_gap_ms=233.73 acked=618 unknown=4 redirects=44 errors=0 counter_acked=309 counter_failed=2 counter=310 ring_items=310 losses=0 duplicates=0 disrupted=true
+[trial=4] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=142.70 max_ack_gap_ms=142.86 acked=820 unknown=4 redirects=28 errors=0 counter_acked=409 counter_failed=3 counter=410 ring_items=412 losses=0 duplicates=0 disrupted=true
+[trial=5] FAILOVER writers=4 killed=1 new_leader=2 failover_ms=167.39 max_ack_gap_ms=166.24 acked=884 unknown=4 redirects=30 errors=0 counter_acked=443 counter_failed=1 counter=444 ring_items=442 losses=0 duplicates=0 disrupted=true
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=3 samples=1834 calls/s=367 msgs/s=367 p50_us=2465 p99_us=7659 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=16789 calls/s=3355 msgs/s=3355 p50_us=4683 p99_us=11417 redirects=0 unknown=0 errors=0 peak_rss_mib=10
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=861 calls/s=172 msgs/s=172 p50_us=2553 p99_us=11419 redirects=129 unknown=1 errors=0 peak_rss_mib=4
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=1 samples=1118 calls/s=224 msgs/s=224 p50_us=2373 p99_us=14435 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=16691 calls/s=3337 msgs/s=3337 p50_us=4520 p99_us=10662 redirects=0 unknown=0 errors=0 peak_rss_mib=16
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=3 samples=1699 calls/s=339 msgs/s=339 p50_us=43338 p99_us=100556 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=3 samples=1734 calls/s=341 msgs/s=21838 p50_us=2482 p99_us=8407 redirects=0 unknown=0 errors=0 peak_rss_mib=39
+test multihost_local has been running for over 60 seconds
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=3 samples=17 calls/s=3 msgs/s=212 p50_us=215289 p99_us=905176 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=4992 calls/s=997 msgs/s=63833 p50_us=10307 p99_us=49311 redirects=401 unknown=7 errors=0 peak_rss_mib=112
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=1 samples=32 calls/s=5 msgs/s=351 p50_us=2891184 p99_us=3703436 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=1346 calls/s=259 msgs/s=259 p50_us=2532 p99_us=10218 redirects=154 unknown=1 errors=0 peak_rss_mib=9
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=1841 calls/s=368 msgs/s=368 p50_us=2603 p99_us=5101 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=1 samples=11068 calls/s=2211 msgs/s=2211 p50_us=5670 p99_us=23915 redirects=0 unknown=0 errors=0 peak_rss_mib=46
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=650 calls/s=128 msgs/s=128 p50_us=118463 p99_us=401075 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=558 calls/s=112 msgs/s=7141 p50_us=8045 p99_us=28036 redirects=0 unknown=0 errors=0 peak_rss_mib=118
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=14 calls/s=3 msgs/s=169 p50_us=404136 p99_us=542601 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=2998 calls/s=553 msgs/s=35378 p50_us=23806 p99_us=69955 redirects=4101 unknown=16 errors=0 peak_rss_mib=859
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=3 samples=32 calls/s=5 msgs/s=331 p50_us=2857009 p99_us=4787011 redirects=0 unknown=0 errors=0 peak_rss_mib=27
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=1 samples=11334 calls/s=2267 msgs/s=2267 p50_us=480 p99_us=961 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=118706 calls/s=23738 msgs/s=23738 p50_us=616 p99_us=3236 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=159991 calls/s=31998 msgs/s=31998 p50_us=21 p99_us=146 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=44658 calls/s=8928 msgs/s=8928 p50_us=65 p99_us=517 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=2 samples=1036609 calls/s=207227 msgs/s=207227 p50_us=23 p99_us=888 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=104889 calls/s=20973 msgs/s=20973 p50_us=466 p99_us=5356 redirects=0 unknown=0 errors=0 peak_rss_mib=24
+trial=1 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=143740 calls/s=28748 msgs/s=28748 p50_us=21 p99_us=140 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=23533 calls/s=4707 msgs/s=4707 p50_us=141 p99_us=1019 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=355089 calls/s=71012 msgs/s=71012 p50_us=56 p99_us=3631 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=1 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=3 samples=48413 calls/s=9680 msgs/s=9680 p50_us=675 p99_us=12396 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=1 samples=545 calls/s=109 msgs/s=109 p50_us=8002 p99_us=35960 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=4952 calls/s=988 msgs/s=988 p50_us=15435 p99_us=42766 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=1 samples=521 calls/s=104 msgs/s=104 p50_us=5959 p99_us=99734 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=676 calls/s=135 msgs/s=135 p50_us=7227 p99_us=22344 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=3 samples=887 calls/s=177 msgs/s=177 p50_us=84875 p99_us=212013 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=9759 calls/s=1951 msgs/s=1951 p50_us=6749 p99_us=26534 redirects=0 unknown=0 errors=0 peak_rss_mib=13
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=1 samples=11 calls/s=2 msgs/s=141 p50_us=356110 p99_us=1697074 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=2 samples=868 calls/s=174 msgs/s=11110 p50_us=4476 p99_us=12431 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=2 samples=16 calls/s=2 msgs/s=129 p50_us=7965280 p99_us=9195725 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=6306 calls/s=1261 msgs/s=80672 p50_us=10968 p99_us=44115 redirects=0 unknown=0 errors=0 peak_rss_mib=134
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=376 calls/s=73 msgs/s=73 p50_us=7777 p99_us=159885 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=2 samples=733 calls/s=147 msgs/s=147 p50_us=3933 p99_us=20579 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=1035 calls/s=205 msgs/s=205 p50_us=75628 p99_us=157870 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=3 samples=9033 calls/s=1806 msgs/s=1806 p50_us=6868 p99_us=44988 redirects=0 unknown=0 errors=0 peak_rss_mib=39
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=17 calls/s=3 msgs/s=208 p50_us=283413 p99_us=435057 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=507 calls/s=101 msgs/s=6483 p50_us=8091 p99_us=49088 redirects=0 unknown=0 errors=0 peak_rss_mib=108
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=2 samples=16 calls/s=2 msgs/s=133 p50_us=7868010 p99_us=9839222 redirects=0 unknown=0 errors=0 peak_rss_mib=31
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=2910 calls/s=581 msgs/s=37183 p50_us=19166 p99_us=150570 redirects=0 unknown=0 errors=0 peak_rss_mib=610
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=2 samples=12444 calls/s=2489 msgs/s=2489 p50_us=455 p99_us=849 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=126711 calls/s=25342 msgs/s=25342 p50_us=612 p99_us=1039 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=27310 calls/s=5462 msgs/s=5462 p50_us=146 p99_us=593 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=1 samples=117881 calls/s=23576 msgs/s=23576 p50_us=20 p99_us=158 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=3 samples=125037 calls/s=25004 msgs/s=25004 p50_us=500 p99_us=2361 redirects=0 unknown=0 errors=0 peak_rss_mib=23
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=2216051 calls/s=443085 msgs/s=443085 p50_us=21 p99_us=149 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=2 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=15797 calls/s=3159 msgs/s=3159 p50_us=355 p99_us=644 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=159215 calls/s=31843 msgs/s=31843 p50_us=21 p99_us=148 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=117392 calls/s=23450 msgs/s=23450 p50_us=424 p99_us=4901 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=910229 calls/s=182045 msgs/s=182045 p50_us=24 p99_us=960 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=3 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=3 samples=1256 calls/s=250 msgs/s=250 p50_us=3255 p99_us=10257 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=10610 calls/s=2119 msgs/s=2119 p50_us=6792 p99_us=18180 redirects=0 unknown=0 errors=0 peak_rss_mib=10
+trial=3 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=783 calls/s=157 msgs/s=157 p50_us=4372 p99_us=37456 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=2 samples=1510 calls/s=302 msgs/s=302 p50_us=2986 p99_us=8300 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=13901 calls/s=2779 msgs/s=2779 p50_us=5715 p99_us=9789 redirects=0 unknown=0 errors=0 peak_rss_mib=15
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=2 samples=1516 calls/s=302 msgs/s=302 p50_us=51020 p99_us=91301 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=3 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=1 samples=1179 calls/s=236 msgs/s=15081 p50_us=3401 p99_us=11744 redirects=0 unknown=0 errors=0 peak_rss_mib=28
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=2 samples=22 calls/s=4 msgs/s=280 p50_us=194433 p99_us=462515 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=10804 calls/s=2160 msgs/s=138231 p50_us=6229 p99_us=18321 redirects=0 unknown=0 errors=0 peak_rss_mib=227
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=2 samples=24 calls/s=3 msgs/s=187 p50_us=5730568 p99_us=6668182 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=3 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=2 samples=1261 calls/s=252 msgs/s=252 p50_us=2978 p99_us=12071 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=1086 calls/s=217 msgs/s=217 p50_us=3546 p99_us=17934 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=1 samples=11557 calls/s=2307 msgs/s=2307 p50_us=6357 p99_us=14925 redirects=0 unknown=0 errors=0 peak_rss_mib=47
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=788 calls/s=157 msgs/s=157 p50_us=103294 p99_us=192057 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=546 calls/s=105 msgs/s=6747 p50_us=7879 p99_us=27038 redirects=0 unknown=0 errors=0 peak_rss_mib=115
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=4 calls/s=1 msgs/s=46 p50_us=743422 p99_us=3232339 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=3651 calls/s=683 msgs/s=43719 p50_us=17607 p99_us=95406 redirects=74 unknown=2 errors=0 peak_rss_mib=1051
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=32 calls/s=5 msgs/s=318 p50_us=3286920 p99_us=3582089 redirects=0 unknown=0 errors=0 peak_rss_mib=27
+trial=3 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=1 samples=13600 calls/s=2720 msgs/s=2720 p50_us=312 p99_us=1130 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=120098 calls/s=24018 msgs/s=24018 p50_us=567 p99_us=3141 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=3 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=132221 calls/s=26444 msgs/s=26444 p50_us=23 p99_us=170 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=3 samples=27516 calls/s=5503 msgs/s=5503 p50_us=160 p99_us=611 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=1439003 calls/s=287799 msgs/s=287799 p50_us=25 p99_us=342 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=3 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=108844 calls/s=21766 msgs/s=21766 p50_us=467 p99_us=4369 redirects=0 unknown=0 errors=0 peak_rss_mib=23
+trial=3 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=16225 calls/s=3245 msgs/s=3245 p50_us=328 p99_us=511 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=2 samples=15774 calls/s=3155 msgs/s=3155 p50_us=239 p99_us=710 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=1126499 calls/s=225296 msgs/s=225296 p50_us=23 p99_us=804 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=3 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=3 samples=113366 calls/s=22668 msgs/s=22668 p50_us=420 p99_us=5453 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=1 samples=797 calls/s=159 msgs/s=159 p50_us=5792 p99_us=20496 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=8281 calls/s=1655 msgs/s=1655 p50_us=8570 p99_us=25828 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=3 samples=1287 calls/s=252 msgs/s=252 p50_us=2912 p99_us=10101 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=1307 calls/s=261 msgs/s=261 p50_us=2754 p99_us=11977 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=1 samples=810 calls/s=160 msgs/s=160 p50_us=98919 p99_us=162621 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=4 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=6461 calls/s=1289 msgs/s=1289 p50_us=11442 p99_us=35741 redirects=0 unknown=0 errors=0 peak_rss_mib=12
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=2 samples=16 calls/s=3 msgs/s=189 p50_us=320413 p99_us=502917 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=4 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=1 samples=809 calls/s=162 msgs/s=10351 p50_us=5002 p99_us=19201 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=2 samples=32 calls/s=3 msgs/s=208 p50_us=4573179 p99_us=6846824 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=9702 calls/s=1939 msgs/s=124103 p50_us=6277 p99_us=23329 redirects=0 unknown=0 errors=0 peak_rss_mib=201
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=1750 calls/s=350 msgs/s=350 p50_us=2467 p99_us=8497 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=2 samples=1594 calls/s=318 msgs/s=318 p50_us=2351 p99_us=10707 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=1 samples=1394 calls/s=278 msgs/s=278 p50_us=51877 p99_us=143836 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=10426 calls/s=2083 msgs/s=2083 p50_us=5839 p99_us=21820 redirects=0 unknown=0 errors=0 peak_rss_mib=43
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=3 samples=27 calls/s=5 msgs/s=342 p50_us=162899 p99_us=613538 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=1073 calls/s=215 msgs/s=13733 p50_us=3971 p99_us=12052 redirects=0 unknown=0 errors=0 peak_rss_mib=226
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=32 calls/s=6 msgs/s=359 p50_us=2876706 p99_us=3267462 redirects=0 unknown=0 errors=0 peak_rss_mib=27
+trial=4 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=3 samples=5146 calls/s=1028 msgs/s=65789 p50_us=8082 p99_us=121759 redirects=1036 unknown=20 errors=0 peak_rss_mib=1112
+trial=4 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=1 samples=10984 calls/s=2197 msgs/s=2197 p50_us=454 p99_us=644 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=123883 calls/s=24775 msgs/s=24775 p50_us=641 p99_us=980 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=4 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=25814 calls/s=5163 msgs/s=5163 p50_us=169 p99_us=617 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=4 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=1 samples=154595 calls/s=30919 msgs/s=30919 p50_us=20 p99_us=142 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=3 samples=74211 calls/s=14836 msgs/s=14836 p50_us=416 p99_us=9348 redirects=0 unknown=0 errors=0 peak_rss_mib=24
+trial=4 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=2234798 calls/s=446955 msgs/s=446955 p50_us=21 p99_us=138 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=4 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=13232 calls/s=2646 msgs/s=2646 p50_us=412 p99_us=584 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=2 samples=21656 calls/s=4331 msgs/s=4331 p50_us=219 p99_us=349 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=179099 calls/s=35818 msgs/s=35818 p50_us=402 p99_us=1478 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=1056927 calls/s=211384 msgs/s=211384 p50_us=21 p99_us=984 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+
+| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors | peak RSS MiB |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CounterAdd | 8 | 1 | 1 | rvisor | 4 | 545-1834 | 109-367 | 109-367 | 2465-8002 | 7659-35960 | 0 | 0 | 0 | 4 |
+| CounterAdd | 8 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| CounterAdd | 8 | 1 | 16 | rvisor | 4 | 4952-16789 | 988-3355 | 988-3355 | 4683-15435 | 11417-42766 | 0 | 0 | 0 | 10 |
+| CounterAdd | 8 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| RingAppend | 64 | 1 | 1 | rvisor | 4 | 676-1307 | 135-261 | 135-261 | 2553-7227 | 11419-37456 | 129 | 1 | 0 | 5 |
+| RingAppend | 64 | 1 | 1 | nats-js-r3 | 4 | 521-1510 | 104-302 | 104-302 | 2373-5959 | 8300-99734 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 1 | 16 | rvisor | 4 | 6461-16691 | 1289-3337 | 1289-3337 | 4520-11442 | 9789-35741 | 0 | 0 | 0 | 16 |
+| RingAppend | 64 | 1 | 16 | nats-js-r3 | 4 | 810-1699 | 160-339 | 160-339 | 43338-98919 | 91301-212013 | 0 | 0 | 0 | 22 |
+| RingAppend | 64 | 64 | 1 | rvisor | 4 | 809-1734 | 162-341 | 10351-21838 | 2482-5002 | 8407-19201 | 0 | 0 | 0 | 39 |
+| RingAppend | 64 | 64 | 1 | nats-js-r3 | 4 | 11-22 | 2-4 | 141-280 | 194433-356110 | 462515-1697074 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 64 | 16 | rvisor | 4 | 4992-10804 | 997-2160 | 63833-138231 | 6229-10968 | 18321-49311 | 401 | 7 | 0 | 227 |
+| RingAppend | 64 | 64 | 16 | nats-js-r3 | 4 | 16-32 | 2-5 | 129-351 | 2891184-7965280 | 3703436-9195725 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 1 | 1 | rvisor | 4 | 733-1594 | 147-318 | 147-318 | 2351-3933 | 10218-20579 | 154 | 1 | 0 | 9 |
+| RingAppend | 1024 | 1 | 1 | nats-js-r3 | 4 | 376-1841 | 73-368 | 73-368 | 2467-7777 | 5101-159885 | 0 | 0 | 0 | 20 |
+| RingAppend | 1024 | 1 | 16 | rvisor | 4 | 9033-11557 | 1806-2307 | 1806-2307 | 5670-6868 | 14925-44988 | 0 | 0 | 0 | 47 |
+| RingAppend | 1024 | 1 | 16 | nats-js-r3 | 4 | 650-1394 | 128-278 | 128-278 | 51877-118463 | 143836-401075 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 64 | 1 | rvisor | 4 | 507-1073 | 101-215 | 6483-13733 | 3971-8091 | 12052-49088 | 0 | 0 | 0 | 226 |
+| RingAppend | 1024 | 64 | 1 | nats-js-r3 | 4 | 4-27 | 1-5 | 46-342 | 162899-743422 | 435057-3232339 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 64 | 16 | rvisor | 4 | 2910-5146 | 553-1028 | 35378-65789 | 8082-23806 | 69955-150570 | 5211 | 38 | 0 | 1112 |
+| RingAppend | 1024 | 64 | 16 | nats-js-r3 | 4 | 16-32 | 2-6 | 133-359 | 2857009-7868010 | 3267462-9839222 | 0 | 0 | 0 | 31 |
+| DictGet | 64 | 1 | 1 | rvisor | 4 | 10984-13600 | 2197-2720 | 2197-2720 | 312-480 | 644-1130 | 0 | 0 | 0 | 4 |
+| DictGet | 64 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGet | 64 | 1 | 16 | rvisor | 4 | 118706-126711 | 23738-25342 | 23738-25342 | 567-641 | 980-3236 | 0 | 0 | 0 | 9 |
+| DictGet | 64 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGetStale | 64 | 1 | 1 | rvisor | 4 | 117881-159991 | 23576-31998 | 23576-31998 | 20-23 | 142-170 | 0 | 0 | 0 | 4 |
+| DictGetStale | 64 | 1 | 1 | nats-js-r3 | 4 | 25814-44658 | 5163-8928 | 5163-8928 | 65-169 | 517-617 | 0 | 0 | 0 | 21 |
+| DictGetStale | 64 | 1 | 16 | rvisor | 4 | 1036609-2234798 | 207227-446955 | 207227-446955 | 21-25 | 138-888 | 0 | 0 | 0 | 8 |
+| DictGetStale | 64 | 1 | 16 | nats-js-r3 | 4 | 74211-125037 | 14836-25004 | 14836-25004 | 416-500 | 2361-9348 | 0 | 0 | 0 | 24 |
+| DictGetReplica | 64 | 1 | 1 | rvisor | 4 | 16225-159215 | 3245-31843 | 3245-31843 | 21-328 | 140-511 | 0 | 0 | 0 | 4 |
+| DictGetReplica | 64 | 1 | 1 | nats-js-r3 | 4 | 13232-23533 | 2646-4707 | 2646-4707 | 141-412 | 584-1019 | 0 | 0 | 0 | 21 |
+| DictGetReplica | 64 | 1 | 16 | rvisor | 4 | 355089-1126499 | 71012-225296 | 71012-225296 | 21-56 | 804-3631 | 0 | 0 | 0 | 5 |
+| DictGetReplica | 64 | 1 | 16 | nats-js-r3 | 4 | 48413-179099 | 9680-35818 | 9680-35818 | 402-675 | 1478-12396 | 0 | 0 | 0 | 22 |
+- CounterAdd on NATS: no NATS atomic add is driven: on 2.10 a KV counter is a read plus a revision-checked write, retried under contention (stream counters arrived in 2.12 and are not driven here).
+- DictGet on NATS: NATS has no linearizable read: DIRECT.GET is answered by one replica from its own store without a quorum round (DictGetStale asks through the stream leader's server, DictGetReplica through all three).
+- Each range is min-max over a cell's trials; a trial that did not finish is not in it. p50 and p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is the largest. A trial with errors in more than 1% of its calls is in the range and also FAILED. Peak RSS is the largest server's VmHWM over the cell's trials.
+failures=0
+test multihost_local ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 848.42s
+
+
+real	14m8.524s
+user	3m2.848s
+sys	12m2.203s
+```
+
 ## Raw Output
 
 ```text
@@ -1072,4 +1328,419 @@ exit 0
 Queue put+get single-reader (64B, batch=256):    1221923 msgs/s
 Queue put+get+ack multi-reader (64B, batch=256):     769702 msgs/s (single-reader speedup: 1.59x)
 exit 0
+```
+
+## `RVDT` v1 vs `RVRP` v2 after the parked-durable flush hook (PR #425) — roadmap decision 4, re-measured
+
+**Outcome: stay on `RVDT` v1.** No row was shown level. The long-poll wake leans behind in 28 of 36
+same-trial pairs (11 of 12 in the two full runs), and every other row is undecided: balanced or
+lopsided pair counts with spreads wider than any gap. The gate is "level on every row", so the decision
+follows directly. The readings use the vocabulary of the section above: "loss" for 12 of 12 behind,
+"probable small loss" for 11 of 12, "undecided" where the pairs show no direction against the spread.
+
+- **Command:**
+  ```sh
+  cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1
+  ```
+  run twice back to back (runs A and B, 6 trials each). Runs C and D repeat the long-poll row alone,
+  12 trials each: `RVRP_BENCH_CASE=RingFetch RVRP_BENCH_TRIALS=12` with the same command.
+- **Commit:** `6164b6547575c88b4c21474c07e03c1a7491a568` (branch `data-rvrp-hook`, clean tree; each log prints it).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` goes to the WSL2 VHDX, not real NVMe. Shared host: 1-minute load average 42–58 during the four runs (32 logical CPUs), so absolute rates swing by 2–3× between trials and only same-trial pairs are read.
+- **What runs:** as in the section above (same clients, same workloads, variant order rotated per trial), with these variants:
+  - `RVDT`: the current `DataServer`.
+  - `RVRP`: `RvrpServer` + `DataRpcHandler`. Burst-eligible writes flagged `FLAG_DURABLE` on the wire park on the connection thread and are committed together in `flush_durable_batch` at the end of their read chunk (one `dispatch_durable_burst`, one `fdatasync` at best; the 64-write and 4 MiB caps, chunk cuts and one-by-one fallback writes add more), finished there with no thread hop. Any other call on the connection commits them first. Long-poll and other blocking calls still park on the per-connection worker.
+  - `RVRP-worker` (durable rows): wire-durable writes park on the worker, the shape the earlier section measured (two hops per wave). It runs in the same trials, so it is the only before/after comparison in this record.
+  - `RVRP-inl-fetch` (long-poll row): `RingFetch` runs inline on the connection's event loop, its wait included, so the connection thread wakes from the ring's condition variable itself, as an `RVDT` connection thread does.
+  - `RVRP-inline` is dropped: with the hook, a burst no longer needs the event loop blocked per call.
+- One change to the parked path besides the hook: the worker now counts a call off its queue before finishing the responder, not after. Before, a client could see the reply, send its next call, and find the finished call still counted as queued, which sent that call to the worker too. `RVRP-worker` carries this change, so it is not byte-for-byte the code of the earlier section.
+
+### Summary (ratio = variant / `RVDT` in the same trial; median = mean of the middle two of 6; "behind" counts pairs in runs A and B)
+
+| Workload | other day: `RVRP` / `RVDT`, `794bc90` | `RVRP-worker` / `RVDT`, A ; B | `RVRP` / `RVDT`, run A | `RVRP` / `RVDT`, run B | `RVRP` behind | Reading |
+|---|---|---|---|---|---:|---|
+| `DictGet` 64 B, 16c, B=64, mem | med 0.91 / 0.93, behind 9/12 | | 0.60–1.16 (med 0.91) | 0.50–1.12 (med 0.79) | 10/12 | undecided, leaning behind (spread 0.50–1.16; path not touched by this change) |
+| `DictGet` 64 B, 1c, P=1, mem | med 0.92 / 0.96, behind 11/12 | | 0.69–1.08 (med 0.98) | 0.72–2.49 (med 0.99) | 6/12 | undecided (spread 0.69–2.49) |
+| `RingAppend` 64 B, 1c, B=1024, pipe=8, mem | med 0.94 / 0.99, behind 11/12 | | 0.55–1.09 (med 0.99) | 0.91–1.12 (med 0.96) | 7/12 | undecided (spread 0.55–1.12) |
+| `CounterAdd` 16c, P=16, WAL `fdatasync` | med 0.83 / 0.85, behind 11/12 | med 0.74 ; 0.96, behind 10/12 | 0.41–1.25 (med 0.98) | 0.67–1.23 (med 0.82) | 7/12 | undecided (spread 0.41–1.25) |
+| `CounterAdd` 16c, P=1, WAL `fdatasync` | med 0.89 / 1.04, behind 9/12 | med 0.89 ; 0.84, behind 8/12 | 0.45–1.91 (med 0.98) | 0.57–1.34 (med 1.00) | 5/12 | undecided (spread 0.45–1.91) |
+| `RingFetch` long-poll wake, 1c | med 0.86 / 0.84, behind 12/12 | | 0.42–0.85 (med 0.63) | 0.46–1.14 (med 0.77) | **11/12** (28/36 over A–D) | **probable small loss** |
+| `RingFetch` long-poll wake, `RVRP-inl-fetch` | | | 0.68–1.19 (med 0.95) | 0.59–1.79 (med 0.87) | 8/12 (24/36 over A–D) | undecided, leaning behind |
+
+`CounterAdd P=1` run B prints `ahead 4/6`: one trial's two rates are equal at the printed precision and `RVRP` is ahead unrounded.
+
+The "other day" column is the record above, taken at load average 15–25 against 42–58 here. `DictGet 1c P=1` and `RingAppend` moved from 11/12 behind to 6–7/12 with their code path unchanged, so cross-day noise is as large as anything this change could have moved, and that column does not read as before/after. The `RVRP-worker` column, from the same trials, does.
+
+Same-trial pairs between the `RVRP` variants (from the per-trial rates in the raw output):
+
+| Pair | run A | run B | run C | run D |
+|---|---|---|---|---|
+| `CounterAdd P=16`: `RVRP` (hook) / `RVRP-worker` | ahead 6/6, med 1.20 (1.10–1.33) | ahead 3/6, med 1.06 (0.69–1.30) | | |
+| `CounterAdd P=1`: `RVRP` (hook) / `RVRP-worker` | ahead 3/6, med 1.05 (0.79–1.46) | ahead 5/6, med 1.12 (0.69–1.41) | | |
+| long-poll: `RVRP-inl-fetch` / `RVRP` | ahead 6/6, med 1.58 (1.02–1.95) | ahead 6/6, med 1.23 (1.00–1.57) | ahead 7/12, med 1.21 (0.66–1.83) | ahead 7/12, med 1.32 (0.56–2.22) |
+| long-poll: `RVRP` / `RVDT` | ahead 0/6 | ahead 1/6 | ahead 3/12, med 0.82 (0.51–1.39) | ahead 4/12, med 0.70 (0.38–1.79) |
+| long-poll: `RVRP-inl-fetch` / `RVDT` | ahead 3/6 | ahead 1/6 | ahead 4/12, med 0.93 (0.55–1.46) | ahead 4/12, med 0.88 (0.33–2.35) |
+
+Reading it:
+
+- **Hook against the worker shape, same trials:** the hook path was ahead in 9 of 12 `P=16` pairs (0.69–1.33) and 8 of 12 `P=1` pairs (0.69–1.46). Undecided, leaning ahead. Against `RVDT` both durable rows are undecided (behind 7/12 and 5/12, spreads 0.41–1.25 and 0.45–1.91).
+- **Long-poll wake, probable small loss:** `RVRP` is behind `RVDT` in 11 of 12 pairs in runs A and B and 28 of 36 over all four runs; p50 wake 75.0–241.8 µs against `RVDT` 54.4–188.1 µs (runs A and B). The path: the parked `RingFetch` waits on the per-connection worker thread; the appender's connection thread notifies the ring; the worker wakes (hop 1), finishes the responder, which queues the reply and wakes the event loop through its `mio` waker (hop 2); the event loop writes the socket. When the append lands before the fetch has reached the worker, the event-loop-to-worker handoff (hop 0) is on the measured path too. `RVDT` pays one wake: its connection thread waits on the ring itself and writes its own reply.
+- **Inline fetch:** `RVRP-inl-fetch` (no worker, the event loop waits) was ahead of parked `RVRP` in 26 of 36 pairs (12 of 12 in runs A and B), and behind `RVDT` in 24 of 36 (medians 0.87–0.95; p50 58.8–197.7 µs): undecided against `RVDT`, leaning behind. Where the rest of the gap goes was not located; nothing here separates the event loop's own per-wake cost from noise at this load.
+- **Not explained:** why `DictGet 16c B=64` leans behind (10/12); this change does not touch the inline hot path except for one empty-vector check per call.
+- **Not verified here:** bare-metal NVMe `fdatasync`, an idle host, arm64, TLS, Unix sockets (TCP loopback only), more than 16 connections, and `rvisor-rpc`'s unshipped direct-socket-write experiment (issue #321, ask 2) on this row.
+
+### Raw output, run A (`6164b65`, first)
+
+```text
+=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===
+commit: 6164b6547575c88b4c21474c07e03c1a7491a568
+--- trial 1/6 ---
+  DictGet 64B 16c B=64 mem               RVDT               14960691 keys/s  p50=    26.8us p99=    169.9us
+  DictGet 64B 16c B=64 mem               RVRP               11707735 keys/s  p50=    55.3us p99=    264.2us
+  DictGet 64B 1c P=1 mem                 RVDT                  37320 ops/s   p50=    19.8us p99=    138.1us
+  DictGet 64B 1c P=1 mem                 RVRP                  34572 ops/s   p50=    22.1us p99=    142.3us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               13132052 msgs/s  p50=   606.2us p99=    949.4us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               13510220 msgs/s  p50=   560.0us p99=   1112.2us
+  CounterAdd 16c P=16 fdatasync          RVDT                  65403 ops/s   p50=  2794.9us p99=  10362.7us
+  CounterAdd 16c P=16 fdatasync          RVRP                  70773 ops/s   p50=  2820.6us p99=   8559.5us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           55534 ops/s   p50=  3498.4us p99=  12262.2us
+  CounterAdd 16c P=1 fdatasync           RVDT                   4463 ops/s   p50=  2859.1us p99=  10297.9us
+  CounterAdd 16c P=1 fdatasync           RVRP                   5383 ops/s   p50=  2318.4us p99=   7040.9us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            4581 ops/s   p50=  2471.4us p99=   9998.6us
+  RingFetch long-poll wake 1c            RVDT                   8943 wakes/s p50=    84.8us p99=    286.0us
+  RingFetch long-poll wake 1c            RVRP                   4721 wakes/s p50=   193.5us p99=    740.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9226 wakes/s p50=    78.4us p99=    412.5us
+--- trial 2/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                7981812 keys/s  p50=    57.1us p99=    362.2us
+  DictGet 64B 16c B=64 mem               RVDT                8767270 keys/s  p50=    48.6us p99=    339.7us
+  DictGet 64B 1c P=1 mem                 RVRP                  41860 ops/s   p50=    21.1us p99=     63.6us
+  DictGet 64B 1c P=1 mem                 RVDT                  38861 ops/s   p50=    20.8us p99=     61.9us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP                6932413 msgs/s  p50=   586.4us p99=  11573.1us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               12684241 msgs/s  p50=   578.7us p99=   1190.7us
+  CounterAdd 16c P=16 fdatasync          RVRP                  32988 ops/s   p50=  6403.8us p99=  20247.1us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           29789 ops/s   p50=  7934.3us p99=  18665.7us
+  CounterAdd 16c P=16 fdatasync          RVDT                  26394 ops/s   p50=  7728.5us p99=  24036.2us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2189 ops/s   p50=  5785.3us p99=  21129.3us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            2354 ops/s   p50=  5761.8us p99=  20740.8us
+  CounterAdd 16c P=1 fdatasync           RVDT                   4236 ops/s   p50=  2851.1us p99=  11103.9us
+  RingFetch long-poll wake 1c            RVRP                   5841 wakes/s p50=   115.6us p99=    964.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        10893 wakes/s p50=    69.5us p99=    462.5us
+  RingFetch long-poll wake 1c            RVDT                  13973 wakes/s p50=    61.5us p99=    161.5us
+--- trial 3/6 ---
+  DictGet 64B 16c B=64 mem               RVDT                6017939 keys/s  p50=    82.6us p99=    511.7us
+  DictGet 64B 16c B=64 mem               RVRP                6972570 keys/s  p50=    60.8us p99=    513.4us
+  DictGet 64B 1c P=1 mem                 RVDT                  36050 ops/s   p50=    19.6us p99=    108.0us
+  DictGet 64B 1c P=1 mem                 RVRP                  38498 ops/s   p50=    21.4us p99=     92.4us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               14802520 msgs/s  p50=   530.5us p99=    861.5us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               12148737 msgs/s  p50=   642.1us p99=   1289.4us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           62379 ops/s   p50=  2778.8us p99=  11378.7us
+  CounterAdd 16c P=16 fdatasync          RVDT                  80838 ops/s   p50=  2315.0us p99=   7453.0us
+  CounterAdd 16c P=16 fdatasync          RVRP                  82569 ops/s   p50=  2429.7us p99=   7669.7us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            1703 ops/s   p50=  3822.1us p99=  14624.9us
+  CounterAdd 16c P=1 fdatasync           RVDT                   2235 ops/s   p50=  5384.5us p99=  26413.3us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2483 ops/s   p50=  4406.7us p99=  17329.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9825 wakes/s p50=    72.3us p99=    319.7us
+  RingFetch long-poll wake 1c            RVDT                  14478 wakes/s p50=    61.7us p99=    182.2us
+  RingFetch long-poll wake 1c            RVRP                   7035 wakes/s p50=   118.9us p99=    335.6us
+--- trial 4/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                8594521 keys/s  p50=    51.9us p99=    320.3us
+  DictGet 64B 16c B=64 mem               RVDT               14427634 keys/s  p50=    28.2us p99=    162.7us
+  DictGet 64B 1c P=1 mem                 RVRP                  36137 ops/s   p50=    22.1us p99=    143.8us
+  DictGet 64B 1c P=1 mem                 RVDT                  40697 ops/s   p50=    19.4us p99=     62.8us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               13834713 msgs/s  p50=   537.7us p99=   1167.0us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               13604862 msgs/s  p50=   563.4us p99=   1065.7us
+  CounterAdd 16c P=16 fdatasync          RVDT                  50759 ops/s   p50=  3879.6us p99=  14454.9us
+  CounterAdd 16c P=16 fdatasync          RVRP                  20866 ops/s   p50=  8191.7us p99=  98227.2us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           18568 ops/s   p50=  8188.7us p99= 168266.4us
+  CounterAdd 16c P=1 fdatasync           RVDT                   2470 ops/s   p50=  4629.3us p99=  30300.8us
+  CounterAdd 16c P=1 fdatasync           RVRP                   4710 ops/s   p50=  2623.3us p99=  10018.7us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            4026 ops/s   p50=  2934.0us p99=  10246.5us
+  RingFetch long-poll wake 1c            RVDT                  10839 wakes/s p50=    65.3us p99=    310.0us
+  RingFetch long-poll wake 1c            RVRP                   8018 wakes/s p50=    85.9us p99=    597.9us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12903 wakes/s p50=    69.0us p99=    151.0us
+--- trial 5/6 ---
+  DictGet 64B 16c B=64 mem               RVDT                9793838 keys/s  p50=    51.7us p99=    265.4us
+  DictGet 64B 16c B=64 mem               RVRP                8943537 keys/s  p50=    40.3us p99=    269.5us
+  DictGet 64B 1c P=1 mem                 RVDT                  36015 ops/s   p50=    20.1us p99=    142.8us
+  DictGet 64B 1c P=1 mem                 RVRP                  37438 ops/s   p50=    21.6us p99=    114.0us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               12665808 msgs/s  p50=   528.5us p99=   3315.5us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               12257301 msgs/s  p50=   523.8us p99=   4083.6us
+  CounterAdd 16c P=16 fdatasync          RVRP                  28248 ops/s   p50=  6539.8us p99=  40824.3us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           25629 ops/s   p50=  6889.2us p99=  70984.5us
+  CounterAdd 16c P=16 fdatasync          RVDT                  39723 ops/s   p50=  5579.3us p99=  15015.7us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2863 ops/s   p50=  4173.9us p99=  17375.1us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3626 ops/s   p50=  3810.8us p99=  12286.7us
+  CounterAdd 16c P=1 fdatasync           RVDT                   6354 ops/s   p50=  2209.5us p99=   4951.9us
+  RingFetch long-poll wake 1c            RVRP                   5015 wakes/s p50=   175.5us p99=    622.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7729 wakes/s p50=    92.9us p99=    413.3us
+  RingFetch long-poll wake 1c            RVDT                   6692 wakes/s p50=   126.8us p99=    370.0us
+--- trial 6/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                7938450 keys/s  p50=    71.5us p99=    358.8us
+  DictGet 64B 16c B=64 mem               RVDT                8344160 keys/s  p50=    36.1us p99=    283.1us
+  DictGet 64B 1c P=1 mem                 RVRP                  15553 ops/s   p50=    24.4us p99=    188.4us
+  DictGet 64B 1c P=1 mem                 RVDT                  22646 ops/s   p50=    19.6us p99=    166.2us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               18477591 msgs/s  p50=   429.7us p99=    682.1us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               16937987 msgs/s  p50=   453.0us p99=   1055.9us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           41893 ops/s   p50=  5182.7us p99=  12129.4us
+  CounterAdd 16c P=16 fdatasync          RVDT                  59533 ops/s   p50=  3920.2us p99=   8906.2us
+  CounterAdd 16c P=16 fdatasync          RVRP                  55611 ops/s   p50=  3794.2us p99=  11506.1us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3216 ops/s   p50=  4109.0us p99=  13734.2us
+  CounterAdd 16c P=1 fdatasync           RVDT                   2954 ops/s   p50=  4126.0us p99=  16843.4us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2535 ops/s   p50=  4244.6us p99=  27883.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11678 wakes/s p50=    58.8us p99=    260.8us
+  RingFetch long-poll wake 1c            RVDT                  13447 wakes/s p50=    54.4us p99=    252.7us
+  RingFetch long-poll wake 1c            RVRP                  11442 wakes/s p50=    75.0us p99=    218.6us
+--- summary over 6 trials: min-max rate; ratio = variant/RVDT within each trial; ahead = trials where the variant beat RVDT ---
+  DictGet 64B 16c B=64 mem               RVDT               6017939-14960691    keys/s  
+  DictGet 64B 16c B=64 mem               RVRP               6972570-11707735    keys/s  ratio 0.60-1.16 (median 0.91) ahead 1/6
+  DictGet 64B 1c P=1 mem                 RVDT                 22646-40697       ops/s   
+  DictGet 64B 1c P=1 mem                 RVRP                 15553-41860       ops/s   ratio 0.69-1.08 (median 0.98) ahead 3/6
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT              12665808-16937987    msgs/s  
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               6932413-18477591    msgs/s  ratio 0.55-1.09 (median 0.99) ahead 3/6
+  CounterAdd 16c P=16 fdatasync          RVDT                 26394-80838       ops/s   
+  CounterAdd 16c P=16 fdatasync          RVRP                 20866-82569       ops/s   ratio 0.41-1.25 (median 0.98) ahead 3/6
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          18568-62379       ops/s   ratio 0.37-1.13 (median 0.74) ahead 1/6
+  CounterAdd 16c P=1 fdatasync           RVDT                  2235-6354        ops/s   
+  CounterAdd 16c P=1 fdatasync           RVRP                  2189-5383        ops/s   ratio 0.45-1.91 (median 0.98) ahead 3/6
+  CounterAdd 16c P=1 fdatasync           RVRP-worker           1703-4581        ops/s   ratio 0.56-1.63 (median 0.89) ahead 3/6
+  RingFetch long-poll wake 1c            RVDT                  6692-14478       wakes/s 
+  RingFetch long-poll wake 1c            RVRP                  4721-11442       wakes/s ratio 0.42-0.85 (median 0.63) ahead 0/6
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        7729-12903       wakes/s ratio 0.68-1.19 (median 0.95) ahead 3/6
+```
+
+### Raw output, run B (`6164b65`, back to back)
+
+```text
+=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===
+commit: 6164b6547575c88b4c21474c07e03c1a7491a568
+--- trial 1/6 ---
+  DictGet 64B 16c B=64 mem               RVDT               13873098 keys/s  p50=    24.3us p99=    134.5us
+  DictGet 64B 16c B=64 mem               RVRP               12471208 keys/s  p50=    43.2us p99=    162.8us
+  DictGet 64B 1c P=1 mem                 RVDT                  52751 ops/s   p50=    16.9us p99=     49.4us
+  DictGet 64B 1c P=1 mem                 RVRP                  37876 ops/s   p50=    21.2us p99=    138.2us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               12908486 msgs/s  p50=   520.2us p99=   3472.0us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               14405217 msgs/s  p50=   524.5us p99=    987.3us
+  CounterAdd 16c P=16 fdatasync          RVDT                  50604 ops/s   p50=  4020.5us p99=  31663.2us
+  CounterAdd 16c P=16 fdatasync          RVRP                  43930 ops/s   p50=  4760.2us p99=  16569.4us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           52013 ops/s   p50=  3598.2us p99=  10972.7us
+  CounterAdd 16c P=1 fdatasync           RVDT                   3133 ops/s   p50=  4090.1us p99=  15950.3us
+  CounterAdd 16c P=1 fdatasync           RVRP                   4213 ops/s   p50=  2485.9us p99=  12517.6us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            4122 ops/s   p50=  3343.8us p99=  10035.0us
+  RingFetch long-poll wake 1c            RVDT                  14994 wakes/s p50=    60.7us p99=    143.2us
+  RingFetch long-poll wake 1c            RVRP                   6913 wakes/s p50=    96.3us p99=    528.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         8914 wakes/s p50=    83.8us p99=    391.1us
+--- trial 2/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                9488894 keys/s  p50=    51.3us p99=    292.3us
+  DictGet 64B 16c B=64 mem               RVDT               14086557 keys/s  p50=    36.4us p99=    163.0us
+  DictGet 64B 1c P=1 mem                 RVRP                  43331 ops/s   p50=    20.4us p99=     63.3us
+  DictGet 64B 1c P=1 mem                 RVDT                  47667 ops/s   p50=    19.3us p99=     55.2us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               15171095 msgs/s  p50=   495.4us p99=    896.6us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               15485466 msgs/s  p50=   506.9us p99=    883.0us
+  CounterAdd 16c P=16 fdatasync          RVRP                  67017 ops/s   p50=  2879.3us p99=  13018.3us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           51689 ops/s   p50=  4314.4us p99=  10529.7us
+  CounterAdd 16c P=16 fdatasync          RVDT                  54556 ops/s   p50=  3224.2us p99=  11850.2us
+  CounterAdd 16c P=1 fdatasync           RVRP                   4181 ops/s   p50=  2809.6us p99=  12760.4us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3101 ops/s   p50=  4374.7us p99=  14400.4us
+  CounterAdd 16c P=1 fdatasync           RVDT                   4152 ops/s   p50=  2753.3us p99=  11086.3us
+  RingFetch long-poll wake 1c            RVRP                   9724 wakes/s p50=    78.7us p99=    209.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        10868 wakes/s p50=    66.7us p99=    260.4us
+  RingFetch long-poll wake 1c            RVDT                  14101 wakes/s p50=    61.1us p99=    146.7us
+--- trial 3/6 ---
+  DictGet 64B 16c B=64 mem               RVDT                7646294 keys/s  p50=    50.7us p99=    332.6us
+  DictGet 64B 16c B=64 mem               RVRP                8566512 keys/s  p50=    54.4us p99=    235.3us
+  DictGet 64B 1c P=1 mem                 RVDT                  42881 ops/s   p50=    19.8us p99=     63.1us
+  DictGet 64B 1c P=1 mem                 RVRP                  39354 ops/s   p50=    21.4us p99=     65.4us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               13765369 msgs/s  p50=   556.4us p99=   1527.2us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               12911189 msgs/s  p50=   603.4us p99=    960.4us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           43003 ops/s   p50=  4832.0us p99=  15747.5us
+  CounterAdd 16c P=16 fdatasync          RVDT                  68295 ops/s   p50=  2463.9us p99=  11376.9us
+  CounterAdd 16c P=16 fdatasync          RVRP                  52172 ops/s   p50=  2235.7us p99=  88908.9us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3014 ops/s   p50=  3704.8us p99=  15636.5us
+  CounterAdd 16c P=1 fdatasync           RVDT                   4720 ops/s   p50=  2338.8us p99=   7916.9us
+  CounterAdd 16c P=1 fdatasync           RVRP                   3375 ops/s   p50=  4095.6us p99=  12097.9us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9185 wakes/s p50=    76.4us p99=    266.1us
+  RingFetch long-poll wake 1c            RVDT                  11562 wakes/s p50=    65.6us p99=    276.9us
+  RingFetch long-poll wake 1c            RVRP                   9149 wakes/s p50=    85.6us p99=    305.5us
+--- trial 4/6 ---
+  DictGet 64B 16c B=64 mem               RVRP                8314656 keys/s  p50=    55.3us p99=    301.4us
+  DictGet 64B 16c B=64 mem               RVDT               14382225 keys/s  p50=    26.8us p99=    138.4us
+  DictGet 64B 1c P=1 mem                 RVRP                  34578 ops/s   p50=    22.0us p99=    153.9us
+  DictGet 64B 1c P=1 mem                 RVDT                  13897 ops/s   p50=    24.6us p99=    183.6us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               12216610 msgs/s  p50=   652.9us p99=    903.9us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               13440997 msgs/s  p50=   584.5us p99=    952.6us
+  CounterAdd 16c P=16 fdatasync          RVDT                  34621 ops/s   p50=  5503.1us p99=  21817.0us
+  CounterAdd 16c P=16 fdatasync          RVRP                  23320 ops/s   p50=  9430.9us p99=  27521.4us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           33708 ops/s   p50=  6903.7us p99=  17109.5us
+  CounterAdd 16c P=1 fdatasync           RVDT                   3808 ops/s   p50=  3507.7us p99=  12227.0us
+  CounterAdd 16c P=1 fdatasync           RVRP                   2182 ops/s   p50=  5492.7us p99=  26775.8us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3145 ops/s   p50=  4232.5us p99=  16306.6us
+  RingFetch long-poll wake 1c            RVDT                   6355 wakes/s p50=   158.8us p99=    408.3us
+  RingFetch long-poll wake 1c            RVRP                   7248 wakes/s p50=   105.1us p99=    419.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11404 wakes/s p50=    70.5us p99=    258.6us
+--- trial 5/6 ---
+  DictGet 64B 16c B=64 mem               RVDT               13348988 keys/s  p50=    29.5us p99=    188.4us
+  DictGet 64B 16c B=64 mem               RVRP                6656314 keys/s  p50=    66.7us p99=    425.9us
+  DictGet 64B 1c P=1 mem                 RVDT                  39039 ops/s   p50=    19.7us p99=    138.6us
+  DictGet 64B 1c P=1 mem                 RVRP                  41203 ops/s   p50=    20.7us p99=     67.4us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               14440802 msgs/s  p50=   533.8us p99=    873.7us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               14986714 msgs/s  p50=   530.0us p99=   1064.3us
+  CounterAdd 16c P=16 fdatasync          RVRP                  59906 ops/s   p50=  3635.1us p99=  10284.2us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           66345 ops/s   p50=  2815.7us p99=   9127.8us
+  CounterAdd 16c P=16 fdatasync          RVDT                  81276 ops/s   p50=  2469.0us p99=   6642.2us
+  CounterAdd 16c P=1 fdatasync           RVRP                   4785 ops/s   p50=  2595.5us p99=   8592.5us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            3396 ops/s   p50=  3995.3us p99=  13098.0us
+  CounterAdd 16c P=1 fdatasync           RVDT                   3976 ops/s   p50=  3134.3us p99=  11995.2us
+  RingFetch long-poll wake 1c            RVRP                   3913 wakes/s p50=   241.8us p99=    488.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         4985 wakes/s p50=   197.7us p99=    305.6us
+  RingFetch long-poll wake 1c            RVDT                   5269 wakes/s p50=   188.1us p99=    277.7us
+--- trial 6/6 ---
+  DictGet 64B 16c B=64 mem               RVRP               17942298 keys/s  p50=    26.1us p99=    117.9us
+  DictGet 64B 16c B=64 mem               RVDT               18799674 keys/s  p50=    21.2us p99=    188.0us
+  DictGet 64B 1c P=1 mem                 RVRP                  16198 ops/s   p50=    22.7us p99=    180.2us
+  DictGet 64B 1c P=1 mem                 RVDT                   9316 ops/s   p50=   106.5us p99=    161.3us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP               15321267 msgs/s  p50=   511.3us p99=    902.8us
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT               16155381 msgs/s  p50=   496.0us p99=    837.6us
+  CounterAdd 16c P=16 fdatasync          RVRP-worker           96968 ops/s   p50=  2067.6us p99=   7420.8us
+  CounterAdd 16c P=16 fdatasync          RVDT                  99977 ops/s   p50=  1934.1us p99=   9657.6us
+  CounterAdd 16c P=16 fdatasync          RVRP                 119873 ops/s   p50=  1878.5us p99=   5600.6us
+  CounterAdd 16c P=1 fdatasync           RVRP-worker            6814 ops/s   p50=  2065.5us p99=   5370.3us
+  CounterAdd 16c P=1 fdatasync           RVDT                   7599 ops/s   p50=  1900.7us p99=   4311.8us
+  CounterAdd 16c P=1 fdatasync           RVRP                   7599 ops/s   p50=  1925.3us p99=   4483.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5228 wakes/s p50=   191.4us p99=    269.5us
+  RingFetch long-poll wake 1c            RVDT                   5370 wakes/s p50=   186.0us p99=    252.0us
+  RingFetch long-poll wake 1c            RVRP                   4384 wakes/s p50=   222.9us p99=    316.9us
+--- summary over 6 trials: min-max rate; ratio = variant/RVDT within each trial; ahead = trials where the variant beat RVDT ---
+  DictGet 64B 16c B=64 mem               RVDT               7646294-18799674    keys/s  
+  DictGet 64B 16c B=64 mem               RVRP               6656314-17942298    keys/s  ratio 0.50-1.12 (median 0.79) ahead 1/6
+  DictGet 64B 1c P=1 mem                 RVDT                  9316-52751       ops/s   
+  DictGet 64B 1c P=1 mem                 RVRP                 16198-43331       ops/s   ratio 0.72-2.49 (median 0.99) ahead 3/6
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVDT              12908486-16155381    msgs/s  
+  RingAppend 64B 1c B=1024 pipe=8 mem    RVRP              12216610-15321267    msgs/s  ratio 0.91-1.12 (median 0.96) ahead 2/6
+  CounterAdd 16c P=16 fdatasync          RVDT                 34621-99977       ops/s   
+  CounterAdd 16c P=16 fdatasync          RVRP                 23320-119873      ops/s   ratio 0.67-1.23 (median 0.82) ahead 2/6
+  CounterAdd 16c P=16 fdatasync          RVRP-worker          33708-96968       ops/s   ratio 0.63-1.03 (median 0.96) ahead 1/6
+  CounterAdd 16c P=1 fdatasync           RVDT                  3133-7599        ops/s   
+  CounterAdd 16c P=1 fdatasync           RVRP                  2182-7599        ops/s   ratio 0.57-1.34 (median 1.00) ahead 4/6
+  CounterAdd 16c P=1 fdatasync           RVRP-worker           3014-6814        ops/s   ratio 0.64-1.32 (median 0.84) ahead 1/6
+  RingFetch long-poll wake 1c            RVDT                  5269-14994       wakes/s 
+  RingFetch long-poll wake 1c            RVRP                  3913-9724        wakes/s ratio 0.46-1.14 (median 0.77) ahead 1/6
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        4985-11404       wakes/s ratio 0.59-1.79 (median 0.87) ahead 1/6
+```
+
+### Raw output, run C (`6164b65`, `RVRP_BENCH_CASE=RingFetch RVRP_BENCH_TRIALS=12`)
+
+```text
+=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===
+commit: 6164b6547575c88b4c21474c07e03c1a7491a568
+--- trial 1/12 ---
+  RingFetch long-poll wake 1c            RVDT                   9197 wakes/s p50=    64.7us p99=    408.0us
+  RingFetch long-poll wake 1c            RVRP                  10700 wakes/s p50=    73.5us p99=    352.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9660 wakes/s p50=    57.6us p99=    565.9us
+--- trial 2/12 ---
+  RingFetch long-poll wake 1c            RVRP                   7482 wakes/s p50=    82.0us p99=    698.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11296 wakes/s p50=    64.4us p99=    409.9us
+  RingFetch long-poll wake 1c            RVDT                   7741 wakes/s p50=    64.7us p99=    487.6us
+--- trial 3/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7024 wakes/s p50=    75.9us p99=    616.4us
+  RingFetch long-poll wake 1c            RVDT                   7535 wakes/s p50=   103.7us p99=    353.5us
+  RingFetch long-poll wake 1c            RVRP                   5924 wakes/s p50=    83.6us p99=   1111.0us
+--- trial 4/12 ---
+  RingFetch long-poll wake 1c            RVDT                  10622 wakes/s p50=    59.0us p99=    484.3us
+  RingFetch long-poll wake 1c            RVRP                   5898 wakes/s p50=   120.1us p99=    475.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9557 wakes/s p50=    70.5us p99=    306.0us
+--- trial 5/12 ---
+  RingFetch long-poll wake 1c            RVRP                   6979 wakes/s p50=    80.6us p99=   1560.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12780 wakes/s p50=    65.2us p99=    255.8us
+  RingFetch long-poll wake 1c            RVDT                  13754 wakes/s p50=    56.5us p99=    236.3us
+--- trial 6/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5168 wakes/s p50=   194.1us p99=    380.4us
+  RingFetch long-poll wake 1c            RVDT                   5513 wakes/s p50=   186.8us p99=    314.9us
+  RingFetch long-poll wake 1c            RVRP                   6546 wakes/s p50=   121.3us p99=    403.1us
+--- trial 7/12 ---
+  RingFetch long-poll wake 1c            RVDT                  10333 wakes/s p50=    55.9us p99=    763.4us
+  RingFetch long-poll wake 1c            RVRP                   8822 wakes/s p50=    74.9us p99=    596.5us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7422 wakes/s p50=    93.8us p99=    462.4us
+--- trial 8/12 ---
+  RingFetch long-poll wake 1c            RVRP                   5151 wakes/s p50=   195.6us p99=    583.7us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         8402 wakes/s p50=    76.2us p99=    296.7us
+  RingFetch long-poll wake 1c            RVDT                   6563 wakes/s p50=   176.9us p99=    313.4us
+--- trial 9/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7277 wakes/s p50=   134.1us p99=    396.7us
+  RingFetch long-poll wake 1c            RVDT                  13174 wakes/s p50=    56.0us p99=    300.1us
+  RingFetch long-poll wake 1c            RVRP                  10060 wakes/s p50=    74.8us p99=    271.6us
+--- trial 10/12 ---
+  RingFetch long-poll wake 1c            RVDT                  14180 wakes/s p50=    57.2us p99=    277.5us
+  RingFetch long-poll wake 1c            RVRP                  10856 wakes/s p50=    76.2us p99=    303.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        13931 wakes/s p50=    63.5us p99=    160.3us
+--- trial 11/12 ---
+  RingFetch long-poll wake 1c            RVRP                   9623 wakes/s p50=    77.6us p99=    422.3us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11806 wakes/s p50=    61.7us p99=    329.6us
+  RingFetch long-poll wake 1c            RVDT                  10395 wakes/s p50=    57.0us p99=    577.8us
+--- trial 12/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7042 wakes/s p50=    63.4us p99=   2555.8us
+  RingFetch long-poll wake 1c            RVDT                   7698 wakes/s p50=    59.0us p99=   2135.2us
+  RingFetch long-poll wake 1c            RVRP                  10715 wakes/s p50=    74.7us p99=    270.3us
+--- summary over 12 trials: min-max rate; ratio = variant/RVDT within each trial; ahead = trials where the variant beat RVDT ---
+  RingFetch long-poll wake 1c            RVDT                  5513-14180       wakes/s 
+  RingFetch long-poll wake 1c            RVRP                  5151-10856       wakes/s ratio 0.51-1.39 (median 0.82) ahead 3/12
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        5168-13931       wakes/s ratio 0.55-1.46 (median 0.93) ahead 4/12
+```
+
+### Raw output, run D (`6164b65`, `RVRP_BENCH_CASE=RingFetch RVRP_BENCH_TRIALS=12`, back to back)
+
+```text
+=== rvisor-infra-data: RVDT v1 DataServer vs RVRP v2 RvrpServer (same run) ===
+commit: 6164b6547575c88b4c21474c07e03c1a7491a568
+--- trial 1/12 ---
+  RingFetch long-poll wake 1c            RVDT                   5106 wakes/s p50=    58.9us p99=   4684.7us
+  RingFetch long-poll wake 1c            RVRP                   6723 wakes/s p50=    97.2us p99=    894.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12022 wakes/s p50=    67.2us p99=    233.7us
+--- trial 2/12 ---
+  RingFetch long-poll wake 1c            RVRP                   8923 wakes/s p50=    82.1us p99=    437.0us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         7829 wakes/s p50=    86.5us p99=    407.4us
+  RingFetch long-poll wake 1c            RVDT                   4980 wakes/s p50=   199.4us p99=    325.5us
+--- trial 3/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5026 wakes/s p50=   208.5us p99=    349.5us
+  RingFetch long-poll wake 1c            RVDT                  15415 wakes/s p50=    57.1us p99=    205.4us
+  RingFetch long-poll wake 1c            RVRP                   9047 wakes/s p50=    77.1us p99=    483.2us
+--- trial 4/12 ---
+  RingFetch long-poll wake 1c            RVDT                  15002 wakes/s p50=    56.4us p99=    168.0us
+  RingFetch long-poll wake 1c            RVRP                  11440 wakes/s p50=    76.2us p99=    240.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         9122 wakes/s p50=    64.0us p99=   1057.8us
+--- trial 5/12 ---
+  RingFetch long-poll wake 1c            RVRP                   8344 wakes/s p50=    80.4us p99=    481.6us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12612 wakes/s p50=    64.2us p99=    180.1us
+  RingFetch long-poll wake 1c            RVDT                  14731 wakes/s p50=    57.6us p99=    225.5us
+--- trial 6/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        11441 wakes/s p50=    64.1us p99=    402.5us
+  RingFetch long-poll wake 1c            RVDT                  14220 wakes/s p50=    55.6us p99=    240.2us
+  RingFetch long-poll wake 1c            RVRP                   7217 wakes/s p50=    81.4us p99=    429.9us
+--- trial 7/12 ---
+  RingFetch long-poll wake 1c            RVDT                   5916 wakes/s p50=   183.5us p99=    380.9us
+  RingFetch long-poll wake 1c            RVRP                   7088 wakes/s p50=    77.8us p99=   2512.2us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         6722 wakes/s p50=   158.3us p99=    342.1us
+--- trial 8/12 ---
+  RingFetch long-poll wake 1c            RVRP                   5935 wakes/s p50=   171.1us p99=    440.0us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        13194 wakes/s p50=    64.6us p99=    229.8us
+  RingFetch long-poll wake 1c            RVDT                  15491 wakes/s p50=    56.4us p99=    194.4us
+--- trial 9/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        12340 wakes/s p50=    64.2us p99=    303.3us
+  RingFetch long-poll wake 1c            RVDT                  12922 wakes/s p50=    57.1us p99=    382.3us
+  RingFetch long-poll wake 1c            RVRP                   9565 wakes/s p50=    76.8us p99=    514.5us
+--- trial 10/12 ---
+  RingFetch long-poll wake 1c            RVDT                  14443 wakes/s p50=    57.7us p99=    248.3us
+  RingFetch long-poll wake 1c            RVRP                   7861 wakes/s p50=    82.9us p99=    376.7us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5414 wakes/s p50=   195.3us p99=    402.4us
+--- trial 11/12 ---
+  RingFetch long-poll wake 1c            RVRP                   4320 wakes/s p50=   223.5us p99=    351.8us
+  RingFetch long-poll wake 1c            RVRP-inl-fetch         5905 wakes/s p50=   181.4us p99=    338.1us
+  RingFetch long-poll wake 1c            RVDT                   6561 wakes/s p50=   161.8us p99=    308.8us
+--- trial 12/12 ---
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        14047 wakes/s p50=    57.9us p99=    184.8us
+  RingFetch long-poll wake 1c            RVDT                   9004 wakes/s p50=    63.8us p99=    301.7us
+  RingFetch long-poll wake 1c            RVRP                  10423 wakes/s p50=    75.8us p99=    263.9us
+--- summary over 12 trials: min-max rate; ratio = variant/RVDT within each trial; ahead = trials where the variant beat RVDT ---
+  RingFetch long-poll wake 1c            RVDT                  4980-15491       wakes/s 
+  RingFetch long-poll wake 1c            RVRP                  4320-11440       wakes/s ratio 0.38-1.79 (median 0.70) ahead 4/12
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        5026-14047       wakes/s ratio 0.33-2.35 (median 0.88) ahead 4/12
 ```
