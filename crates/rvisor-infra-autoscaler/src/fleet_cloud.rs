@@ -829,12 +829,20 @@ impl fmt::Debug for BareMetalReservationDriver {
 
 impl BareMetalReservationDriver {
     /// Construct a [`BareMetalReservationDriver`] with a fixed inventory of reserved hosts.
+    ///
+    /// Duplicate `host_id`s are deduplicated in deterministic first-seen order so `total_slots()`
+    /// and `quotas()` accurately reflect the unique host inventory.
     pub fn new(
         region: impl Into<String>,
         catalog: Vec<MachineCatalogEntry>,
         inventory: Vec<BareMetalHostSlot>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let mut seen_host_ids: BTreeSet<String> = BTreeSet::new();
+        let inventory: Vec<BareMetalHostSlot> = inventory
+            .into_iter()
+            .filter(|slot| seen_host_ids.insert(slot.host_id.clone()))
+            .collect();
         Self {
             region: region.into(),
             catalog,
@@ -1017,11 +1025,18 @@ impl CloudDriver for BareMetalReservationDriver {
                 claimed_for_type = claimed_for_type.saturating_add(1);
                 remaining = remaining.saturating_sub(1);
             }
-            if remaining > 0 && claimed_for_type == 0 {
+            if remaining > 0 {
+                let reason = if claimed_for_type == 0 {
+                    "no free bare-metal reservation slots for machine type".to_owned()
+                } else {
+                    format!(
+                        "partial bare-metal capacity: only {claimed_for_type} free slots available"
+                    )
+                };
                 insufficient_capacity.push(InsufficientCapacityError {
                     machine_type: mt.clone(),
                     capacity_type: CapacityType::ReservedBareMetal,
-                    reason: "no free bare-metal reservation slots for machine type".to_owned(),
+                    reason,
                 });
             }
         }

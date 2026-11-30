@@ -147,10 +147,16 @@ impl WorkerLifecycleState {
     /// [`WorkerLifecycleState::Cordoned`] and [`WorkerLifecycleState::Upgrading`] are protected
     /// from automatic autoscaler termination; terminal states cannot be terminated again.
     pub const fn allows_autoscaler_termination(&self) -> bool {
-        !matches!(
-            self,
-            Self::Cordoned | Self::Upgrading { .. } | Self::Terminated | Self::Lost
-        )
+        match self {
+            Self::Provisioning
+            | Self::Attesting
+            | Self::Joining
+            | Self::Active
+            | Self::Draining { .. }
+            | Self::Drained
+            | Self::Terminating => true,
+            Self::Upgrading { .. } | Self::Cordoned | Self::Terminated | Self::Lost => false,
+        }
     }
 
     /// Returns `true` if this state is terminal (`Terminated` or `Lost`).

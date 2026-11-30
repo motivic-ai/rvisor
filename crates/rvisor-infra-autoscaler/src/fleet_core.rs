@@ -142,10 +142,24 @@ impl fmt::Display for AutoscalerFleetError {
             Self::LeaseFenced {
                 token,
                 highest_observed,
-            } => write!(
-                f,
-                "singleton autoscaler lease fenced: token {token} < highest observed {highest_observed}"
-            ),
+            } => {
+                if token < highest_observed {
+                    write!(
+                        f,
+                        "singleton autoscaler lease fenced: stale token {token} < highest observed {highest_observed}"
+                    )
+                } else if *token == 0 {
+                    write!(
+                        f,
+                        "singleton autoscaler lease fenced: invalid zero token (highest observed {highest_observed})"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "singleton autoscaler lease fenced: conflicting owner for token {token} (highest observed {highest_observed})"
+                    )
+                }
+            }
             Self::LeaseRegionMismatch { expected, actual } => {
                 write!(
                     f,
@@ -603,7 +617,6 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
     }
 
     /// Update live workload telemetry for a tracked worker and maintain its idle timer.
-    #[allow(clippy::too_many_arguments)]
     pub fn update_worker_load(
         &mut self,
         instance_id: &str,
@@ -612,8 +625,8 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
         used_ram_mib: u64,
         used_disk_mib: u64,
         used_gpus: u32,
-        now_unix_ms: u64,
     ) -> Result<(), AutoscalerFleetError> {
+        let now_unix_ms = self.clock.now_unix_ms();
         let worker = self
             .workers
             .get_mut(instance_id)
@@ -637,7 +650,6 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
         &mut self,
         instance_id: &str,
         deadline_unix_ms: u64,
-        _now_unix_ms: u64,
     ) -> Result<WorkerLifecycleState, AutoscalerFleetError> {
         self.transition_worker(
             instance_id,
@@ -711,9 +723,18 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
             }
         }
 
-        // 2. Adopt unknown live cloud instances so we never double-launch on restart.
+        // 2. Adopt unknown live cloud instances (and re-adopt reused/re-claimed instances
+        //    whose previous local record reached a terminal state) so we never double-launch.
         for (id, cloud_inst) in cloud_by_id {
-            if self.workers.contains_key(&id) {
+            let should_adopt = match self.workers.get(&id) {
+                None => true,
+                Some(worker) => {
+                    worker.lifecycle.is_terminal()
+                        && (cloud_inst.capacity_type == CapacityType::ReservedBareMetal
+                            || cloud_inst.launched_at_unix_ms > worker.launched_at_unix_ms)
+                }
+            };
+            if !should_adopt {
                 continue;
             }
             let adopted_state = match cloud_inst.provider_state {
@@ -941,11 +962,18 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
                 &catalog_by_type,
                 &mut report,
             )?;
-            for entry in launched_entries {
-                cap_non_reclaimable
-                    .entry(key.clone())
-                    .or_default()
-                    .add_catalog_entry(&entry);
+            for (cap_type, entry) in launched_entries {
+                if cap_type.is_reclaimable() {
+                    cap_reclaimable
+                        .entry(key.clone())
+                        .or_default()
+                        .add_catalog_entry(&entry);
+                } else {
+                    cap_non_reclaimable
+                        .entry(key.clone())
+                        .or_default()
+                        .add_catalog_entry(&entry);
+                }
             }
         }
 
@@ -996,11 +1024,18 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
                 &catalog_by_type,
                 &mut report,
             )?;
-            for entry in launched_entries {
-                cap_reclaimable
-                    .entry(key.clone())
-                    .or_default()
-                    .add_catalog_entry(&entry);
+            for (cap_type, entry) in launched_entries {
+                if cap_type.is_reclaimable() {
+                    cap_reclaimable
+                        .entry(key.clone())
+                        .or_default()
+                        .add_catalog_entry(&entry);
+                } else {
+                    cap_non_reclaimable
+                        .entry(key.clone())
+                        .or_default()
+                        .add_catalog_entry(&entry);
+                }
             }
         }
 
@@ -1032,12 +1067,19 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
         remaining_quota: &mut crate::fleet_cloud::CloudQuota,
         catalog_by_type: &BTreeMap<String, MachineCatalogEntry>,
         report: &mut AutoscalerTickReport,
-    ) -> Result<Vec<MachineCatalogEntry>, AutoscalerFleetError> {
+    ) -> Result<Vec<(CapacityType, MachineCatalogEntry)>, AutoscalerFleetError> {
         let mut matching: Vec<&MachineCatalogEntry> = self
             .driver
             .catalog()
             .iter()
-            .filter(|e| e.arch == key.arch && e.gpu_kind == key.gpu_kind)
+            .filter(|e| {
+                e.arch == key.arch
+                    && e.gpu_kind == key.gpu_kind
+                    && (shortfall.cpu_millis == 0 || e.cpu_millis > 0)
+                    && (shortfall.ram_mib == 0 || e.ram_mib > 0)
+                    && (shortfall.disk_mib == 0 || e.disk_mib > 0)
+                    && (shortfall.gpus == 0 || e.gpu_count > 0)
+            })
             .collect();
 
         // Deterministic candidate ranking: lowest hourly cost, then highest CPU perf, then name.
@@ -1130,7 +1172,7 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
                         gpus: u64::from(entry.gpu_count),
                     };
                     remaining_shortfall = remaining_shortfall.saturating_sub(added);
-                    launched_entries.push(entry.clone());
+                    launched_entries.push((inst.capacity_type, entry.clone()));
                 }
                 let tracked =
                     TrackedWorker::from_cloud_instance(&inst, WorkerLifecycleState::Provisioning);
@@ -1193,7 +1235,7 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
                     && w.lifecycle.allows_autoscaler_termination()
                     && w.active_jobs == 0
                     && w.idle_since_unix_ms.is_some_and(|since| {
-                        now_ms.saturating_sub(since) >= self.config.idle_scale_down_cooldown_ms
+                        now_ms >= since.saturating_add(self.config.idle_scale_down_cooldown_ms)
                     })
             })
             .map(|w| {
