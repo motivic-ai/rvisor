@@ -9,6 +9,7 @@ pub mod client;
 pub mod daemon;
 pub mod error;
 pub mod external;
+pub mod mtls;
 pub mod peer;
 pub mod presence;
 pub mod profile;
@@ -32,6 +33,10 @@ pub use error::{ErrorCode, PagerError};
 pub use external::{
     ExternalCache, ExternalCacheStats, ExternalFetcher, ExternalRangeStoreFetcher,
     ResolvedExternalRange, SandboxRegistration, external_object_hash,
+};
+pub use mtls::{
+    DEFAULT_VOLUME_TLS_SERVER_NAME, PagerSvidPemMaterial, build_peer_stream_mtls_configs,
+    build_volume_relay_client_tls, load_svid_from_pem_files, parse_server_name,
 };
 pub use peer::PeerRegistry;
 pub use presence::{

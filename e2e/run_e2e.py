@@ -1293,11 +1293,15 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError(
                     f"expected state='stopped' after stop snapshot, got {status.state!r}"
                 )
-            resumed = rvisor.Sandbox.resume(sb.id, manifest_digest=snap.manifest_digest)
+            if status.last_snapshot != snap.manifest_digest:
+                raise AssertionError(
+                    f"expected last_snapshot={snap.manifest_digest!r}, got {status.last_snapshot!r}"
+                )
+            resumed = rvisor.Sandbox.resume(sb.id)
             if resumed.id != sb.id:
                 raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
             return (
-                f"stopped={sb.id} (digest={snap.manifest_digest[:12]}...) "
+                f"stopped={sb.id} (last_snapshot={snap.manifest_digest[:12]}...) "
                 f"-> resumed={resumed.id} (state={resumed.state})"
             )
         finally:
@@ -1309,10 +1313,29 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 except Exception:
                     pass
 
+    def case_delete_snapshot_lifecycle() -> str:
+        with rvisor.Sandbox() as sb:
+            snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
+            with rvisor.Client.from_env() as client:
+                deleted = client.delete_snapshot(snap.manifest_digest)
+                if not deleted.deleted or deleted.manifest_digest != snap.manifest_digest:
+                    raise AssertionError(f"unexpected delete_snapshot response: {deleted}")
+                try:
+                    client.delete_snapshot(snap.manifest_digest)
+                except rvisor.NotFoundError as exc:
+                    if exc.status != 404 or exc.code != "snapshot_not_found":
+                        raise AssertionError(
+                            f"repeat delete_snapshot expected 404/snapshot_not_found, got {exc.status}/{exc.code}"
+                        ) from exc
+                else:
+                    raise AssertionError("repeat delete_snapshot unexpectedly succeeded")
+            return f"deleted={snap.manifest_digest[:12]}..., repeat=404(snapshot_not_found)"
+
     for name, fn in [
         ("snapshot_and_create_from_snapshot", case_snapshot_and_create_from_snapshot),
         ("fork_sandbox", case_fork_sandbox),
         ("stop_snapshot_and_resume", case_stop_snapshot_and_resume),
+        ("delete_snapshot_lifecycle", case_delete_snapshot_lifecycle),
     ]:
         results.append(_run_case("m3", name, fn, strict=strict))
     return results
@@ -2409,11 +2432,38 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError(f"expected error='forbidden_runtime', got {data!r}")
             return f"tenant_id={tenant.tenant_id}, non_admin_bare=403(forbidden_runtime)"
 
+        def case_snapshot_delete_endpoint_not_found_and_validation() -> str:
+            missing_digest = "fe" * 32
+            with rvisor.Client.from_env() as client:
+                try:
+                    client.delete_snapshot("not-a-digest")
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("invalid digest should fail client-side validation")
+
+                try:
+                    client.delete_snapshot(missing_digest)
+                except rvisor.NotFoundError as exc:
+                    if exc.status == 404 and exc.code == "not_found":
+                        raise rvisor.UnsupportedOperationError(
+                            501,
+                            f"control plane does not implement DELETE /v1/snapshots/<hex64>: {exc}",
+                        ) from exc
+                    if exc.status != 404 or exc.code != "snapshot_not_found":
+                        raise AssertionError(
+                            f"DELETE /v1/snapshots/<missing> expected 404/snapshot_not_found, got {exc.status}/{exc.code}"
+                        ) from exc
+                else:
+                    raise AssertionError("DELETE /v1/snapshots/<missing> unexpectedly succeeded")
+            return f"missing={missing_digest[:12]}... -> 404(snapshot_not_found), bad_digest=ValueError"
+
         for name, fn in [
             ("version_endpoint_and_binary_version_header", case_version_endpoint_and_binary_version_header),
             ("sandbox_constraints_and_attach_ticket", case_sandbox_constraints_and_attach_ticket),
             ("workflows_control_plane_crud_and_run", case_workflows_control_plane_crud_and_run),
             ("bare_runtime_admin_only_enforcement", case_bare_runtime_admin_only_enforcement),
+            ("snapshot_delete_endpoint_not_found_and_validation", case_snapshot_delete_endpoint_not_found_and_validation),
             ("functions_control_plane_crud", case_functions_control_plane_crud),
             ("cron_triggers_control_plane_crud", case_cron_triggers_control_plane_crud),
         ]:

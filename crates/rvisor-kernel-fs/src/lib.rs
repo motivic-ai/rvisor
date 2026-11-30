@@ -51,6 +51,7 @@ pub mod memfs;
 pub mod mount;
 pub mod name;
 pub mod ops;
+pub mod perm;
 pub mod pipe;
 pub mod procfs;
 pub mod pty;
@@ -108,9 +109,9 @@ pub use file::{
 pub use fs::{
     BackingEntry, BackingMetaExtra, BackingSetattr, CreateInodeSpec, DENTRY_FLAG_CACHED,
     DENTRY_FLAG_DEAD, DENTRY_FLAG_EVICTABLE, DENTRY_FLAG_LRU_REF, DENTRY_FLAG_MOUNTPOINT,
-    DENTRY_FLAG_PINNED_ROOT, DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK, DentryCold, DentryDirState,
-    EvictionReport, Filesystem, FilesystemConfig, FsBacking, FsBudget, FsId, FsMemoryStats,
-    FsUsage, InodeMeta, LockfreeChildLookup, MagicLink, TableMemoryTracker,
+    DENTRY_FLAG_PARENT_PINNED, DENTRY_FLAG_PINNED_ROOT, DENTRY_FLAG_UNLINKED, DENTRY_PIN_MASK,
+    DentryCold, DentryDirState, EvictionReport, Filesystem, FilesystemConfig, FsBacking, FsBudget,
+    FsId, FsMemoryStats, FsUsage, InodeMeta, LockfreeChildLookup, MagicLink, TableMemoryTracker,
 };
 pub use fs_context::{FsContextState, FsContextTable};
 pub use lock::{
@@ -126,6 +127,7 @@ pub use ops::{
     CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
     MAX_FILE_KINDS, MmapRequest, PinnedBacking, ReadinessListener,
 };
+pub use perm::{DacCred, MAY_EXEC, MAY_READ, MAY_WRITE, clear_suid_sgid_bits};
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
     PIPE_BUF, PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, Pipe, PipeStore,
@@ -166,4 +168,6 @@ pub use tmpfs::{
     DEFAULT_TMPFS_MAX_BYTES, DEFAULT_TMPFS_MAX_INODES, TmpFs, TmpFsConfig, TmpFsStats,
 };
 pub use vfs::Vfs;
-pub use walk::{LookupFlags, ResolvedParent, WalkStats, lookup_parent, lookup_path};
+pub use walk::{
+    LookupFlags, ResolvedParent, WalkStats, lookup_parent, lookup_parent_with_flags, lookup_path,
+};

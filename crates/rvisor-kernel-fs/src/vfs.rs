@@ -43,6 +43,7 @@ use crate::ops::{
     CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
     MmapRequest, ReadinessListener,
 };
+use crate::perm::{DacCred, MAY_EXEC, MAY_READ, MAY_WRITE, clear_suid_sgid_bits};
 use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, ProcMemory, ProcProcessRegistry, VfsMountsProvider};
 use crate::pty::{
@@ -51,7 +52,7 @@ use crate::pty::{
 use crate::signalfd::{SFD_CLOEXEC, SFD_NONBLOCK, SignalFdStore};
 use crate::sysfs::{SysFs, SysFsConfig};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
-use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
+use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_parent_with_flags, lookup_path};
 use rvisor_kernel_mm::DeviceMapping;
 
 /// Core sandbox Virtual Filesystem coordinator.
@@ -77,6 +78,7 @@ pub struct Vfs {
     proc_memory: RwLock<Option<Arc<dyn ProcMemory>>>,
     proc_processes: Arc<ProcProcessRegistry>,
     proc_files: RwLock<HashMap<u32, Weak<FdTable>>>,
+    nr_open: Arc<AtomicU64>,
 }
 
 /// What [`Vfs::open_target`] prepared: a path to open (with the description to allocate,
@@ -183,7 +185,14 @@ impl Vfs {
             proc_memory: RwLock::new(None),
             proc_processes: ProcProcessRegistry::new(),
             proc_files: RwLock::new(HashMap::new()),
+            nr_open: Arc::new(AtomicU64::new(rvisor_kernel_task::NR_OPEN_MAX)),
         }))
+    }
+
+    /// Current `fs.nr_open` sysctl value (`/proc/sys/fs/nr_open`).
+    #[inline]
+    pub fn nr_open(&self) -> u64 {
+        self.nr_open.load(Ordering::Relaxed)
     }
 
     // -----------------------------------------------------------------------
@@ -422,12 +431,35 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         path: &[u8],
     ) -> Result<(), Errno> {
+        self.chdir_with_cred(thread, fs_ctx, path, DacCred::ROOT)
+    }
+
+    /// Change working directory (`chdir`) enforcing DAC search permissions for `cred`.
+    pub fn chdir_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        cred: DacCred,
+    ) -> Result<(), Errno> {
         let target = self.lookup_path(
             thread,
             fs_ctx,
             path,
-            LookupFlags::FOLLOW_LAST_SYMLINK | LookupFlags::MUST_BE_DIR,
+            LookupFlags::FOLLOW_LAST_SYMLINK | LookupFlags::MUST_BE_DIR | cred.lookup_flags(),
         )?;
+        if cred.needs_search_check() {
+            let ok = self
+                .mounts
+                .get_fs_for_thread(thread, target.mount)
+                .ok_or(Errno::ENOENT)
+                .and_then(|fs| fs.read_inode_meta(target.inode))
+                .and_then(|m| cred.check_inode(m.mode, m.uid, m.gid, MAY_EXEC));
+            if let Err(e) = ok {
+                self.unpin_path(thread, target);
+                return Err(e);
+            }
+        }
         self.fs_contexts
             .set_cwd(thread, &self.mounts, fs_ctx, target)
     }
@@ -627,6 +659,9 @@ impl Vfs {
         if config.process_registry.is_none() {
             config.process_registry = Some(Arc::clone(&self.proc_processes));
         }
+        if config.nr_open.is_none() {
+            config.nr_open = Some(Arc::clone(&self.nr_open));
+        }
         let procfs = ProcFs::new(
             Arc::clone(&self.quiescence),
             thread,
@@ -763,16 +798,28 @@ impl Vfs {
         path: &[u8],
         mode_perms: u32,
     ) -> Result<(), Errno> {
+        self.mkdir_with_cred(thread, fs_ctx, path, mode_perms, DacCred::ROOT)
+    }
+
+    pub fn mkdir_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        mode_perms: u32,
+        cred: DacCred,
+    ) -> Result<(), Errno> {
         let umask = self.fs_contexts.umask(fs_ctx)?;
         let (root, cwd) = self
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
-        let rp = lookup_parent(
+        let rp = lookup_parent_with_flags(
             &self.mounts,
             thread,
             root.as_handle(),
             cwd.as_handle(),
             path,
+            cred.lookup_flags(),
             Some(&self.walk_stats),
         );
         self.mounts.unpin_path(thread, root);
@@ -785,6 +832,14 @@ impl Vfs {
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
             self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
+            // Linux `do_mkdirat`: check EEXIST (after parent MAY_EXEC) before parent MAY_WRITE.
+            if !cred.cap_dac_override {
+                if child_mode(thread, &fs, rp.parent.dentry, &rp.name).is_ok() {
+                    return Err(Errno::EEXIST);
+                }
+                let pmeta = fs.read_inode_meta(rp.parent.inode)?;
+                cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
+            }
             let spec = CreateInodeSpec::directory(mode_perms & !umask);
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
@@ -799,15 +854,26 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         path: &[u8],
     ) -> Result<(), Errno> {
+        self.rmdir_with_cred(thread, fs_ctx, path, DacCred::ROOT)
+    }
+
+    pub fn rmdir_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        cred: DacCred,
+    ) -> Result<(), Errno> {
         let (root, cwd) = self
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
-        let rp = lookup_parent(
+        let rp = lookup_parent_with_flags(
             &self.mounts,
             thread,
             root.as_handle(),
             cwd.as_handle(),
             path,
+            cred.lookup_flags(),
             Some(&self.walk_stats),
         );
         self.mounts.unpin_path(thread, root);
@@ -820,6 +886,10 @@ impl Vfs {
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
             self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
+            if !cred.cap_dac_override {
+                let pmeta = fs.read_inode_meta(rp.parent.inode)?;
+                cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
+            }
             fs.rmdir(thread, rp.parent.dentry, &rp.name)
         })();
         self.unpin_path(thread, rp.parent);
@@ -832,15 +902,26 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         path: &[u8],
     ) -> Result<(), Errno> {
+        self.unlink_with_cred(thread, fs_ctx, path, DacCred::ROOT)
+    }
+
+    pub fn unlink_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        cred: DacCred,
+    ) -> Result<(), Errno> {
         let (root, cwd) = self
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
-        let rp = lookup_parent(
+        let rp = lookup_parent_with_flags(
             &self.mounts,
             thread,
             root.as_handle(),
             cwd.as_handle(),
             path,
+            cred.lookup_flags(),
             Some(&self.walk_stats),
         );
         self.mounts.unpin_path(thread, root);
@@ -868,6 +949,10 @@ impl Vfs {
                 });
             }
             self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
+            if !cred.cap_dac_override {
+                let pmeta = fs.read_inode_meta(rp.parent.inode)?;
+                cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
+            }
             fs.unlink(thread, rp.parent.dentry, &rp.name)
         })();
         self.unpin_path(thread, rp.parent);
@@ -1132,24 +1217,51 @@ impl Vfs {
         newpath: &[u8],
         flags: u32,
     ) -> Result<(), Errno> {
+        self.rename_at_with_cred(
+            thread,
+            fs_ctx,
+            old_dir,
+            oldpath,
+            new_dir,
+            newpath,
+            flags,
+            DacCred::ROOT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_at_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        old_dir: Option<PathHandle>,
+        oldpath: &[u8],
+        new_dir: Option<PathHandle>,
+        newpath: &[u8],
+        flags: u32,
+        cred: DacCred,
+    ) -> Result<(), Errno> {
         let (root, cwd) = self
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
-        let old_rp = lookup_parent(
+        let extra = cred.lookup_flags();
+        let old_rp = lookup_parent_with_flags(
             &self.mounts,
             thread,
             root.as_handle(),
             old_dir.unwrap_or(cwd.as_handle()),
             oldpath,
+            extra,
             Some(&self.walk_stats),
         );
         let new_rp = match &old_rp {
-            Ok(_) => lookup_parent(
+            Ok(_) => lookup_parent_with_flags(
                 &self.mounts,
                 thread,
                 root.as_handle(),
                 new_dir.unwrap_or(cwd.as_handle()),
                 newpath,
+                extra,
                 Some(&self.walk_stats),
             ),
             Err(e) => Err(*e),
@@ -1167,6 +1279,19 @@ impl Vfs {
         };
 
         let res = (|| {
+            // Linux `do_renameat2`: `.` and `..` final components fail before mount
+            // writability / `EXDEV` checks (`EEXIST` for `newpath` with `RENAME_NOREPLACE`,
+            // `EBUSY` otherwise).
+            if old_rp.name == b"." || old_rp.name == b".." {
+                return Err(Errno::EBUSY);
+            }
+            if new_rp.name == b"." || new_rp.name == b".." {
+                return Err(if flags & crate::abi::RENAME_NOREPLACE != 0 {
+                    Errno::EEXIST
+                } else {
+                    Errno::EBUSY
+                });
+            }
             if old_rp.parent.mount != new_rp.parent.mount {
                 return Err(Errno::EXDEV);
             }
@@ -1174,6 +1299,36 @@ impl Vfs {
                 .mounts
                 .get_fs_for_thread(thread, old_rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
+            if !cred.cap_dac_override {
+                let old_meta = fs.read_inode_meta(old_rp.parent.inode)?;
+                cred.check_inode(
+                    old_meta.mode,
+                    old_meta.uid,
+                    old_meta.gid,
+                    MAY_WRITE | MAY_EXEC,
+                )?;
+                if new_rp.parent.inode != old_rp.parent.inode {
+                    let new_meta = fs.read_inode_meta(new_rp.parent.inode)?;
+                    cred.check_inode(
+                        new_meta.mode,
+                        new_meta.uid,
+                        new_meta.gid,
+                        MAY_WRITE | MAY_EXEC,
+                    )?;
+                }
+            }
+            // Same-dentry no-op rename succeeds before read-only / non-mutable FS checks
+            // (matches Linux `/sys` where `rename(p, p)` returns 0).
+            if flags == 0
+                && old_rp.parent.dentry == new_rp.parent.dentry
+                && old_rp.name == new_rp.name
+            {
+                let mode = child_mode(thread, &fs, old_rp.parent.dentry, &old_rp.name)?;
+                if (old_rp.trailing_slash || new_rp.trailing_slash) && !is_dir(mode) {
+                    return Err(Errno::ENOTDIR);
+                }
+                return Ok(());
+            }
             self.check_namespace_mutable(thread, old_rp.parent.mount, &fs)?;
             fs.rename_with_slash(
                 thread,
@@ -1234,11 +1389,23 @@ impl Vfs {
         path: &[u8],
         follow: bool,
     ) -> Result<(Stat, Option<(u64, bool)>), Errno> {
+        self.stat_with_mount_cred(thread, fs_ctx, path, follow, DacCred::ROOT)
+    }
+
+    /// `stat` plus `statx` mount attributes enforcing DAC directory search for `cred`.
+    pub fn stat_with_mount_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        follow: bool,
+        cred: DacCred,
+    ) -> Result<(Stat, Option<(u64, bool)>), Errno> {
         let flags = if follow {
             LookupFlags::FOLLOW_LAST_SYMLINK
         } else {
             LookupFlags::EMPTY
-        };
+        } | cred.lookup_flags();
         let pinned = self.lookup_path(thread, fs_ctx, path, flags)?;
         let res = self
             .mounts
@@ -1357,8 +1524,33 @@ impl Vfs {
         flags: OpenFlags,
         mode_perms: u32,
     ) -> Result<u32, Errno> {
+        self.open_waiting_with_cred(
+            thread,
+            owner,
+            fs_ctx,
+            fd_table,
+            path,
+            flags,
+            mode_perms,
+            DacCred::ROOT,
+        )
+    }
+
+    /// `open(2)` for a task enforcing DAC permissions for `cred`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_waiting_with_cred(
+        &self,
+        thread: &mut RegisteredThread,
+        owner: &PrivateOwner<Task>,
+        fs_ctx: Handle<FsContext>,
+        fd_table: &FdTable,
+        path: &[u8],
+        flags: OpenFlags,
+        mode_perms: u32,
+        cred: DacCred,
+    ) -> Result<u32, Errno> {
         let (target, spec, ino, fifo_wait) =
-            match self.open_target(thread, fs_ctx, path, flags, mode_perms)? {
+            match self.open_target(thread, fs_ctx, path, flags, mode_perms, cred)? {
                 OpenTarget::Path(target, spec, ino, fifo_wait) => (target, spec, ino, fifo_wait),
                 OpenTarget::Reopened(file) => {
                     return self.install_opened(thread, fd_table, file, flags);
@@ -1402,7 +1594,7 @@ impl Vfs {
         flags: OpenFlags,
         mode_perms: u32,
     ) -> Result<PinnedFile, Errno> {
-        match self.open_target(thread, fs_ctx, path, flags, mode_perms)? {
+        match self.open_target(thread, fs_ctx, path, flags, mode_perms, DacCred::ROOT)? {
             OpenTarget::Path(target, spec, ino, _) => self.alloc_opened(thread, target, spec, ino),
             OpenTarget::Reopened(file) => Ok(file),
         }
@@ -1417,18 +1609,21 @@ impl Vfs {
         path: &[u8],
         flags: OpenFlags,
         mode_perms: u32,
+        cred: DacCred,
     ) -> Result<OpenTarget, Errno> {
         let nofollow = flags.contains(OpenFlags::NOFOLLOW);
         let follow_flags = if nofollow {
             LookupFlags::EMPTY
         } else {
             LookupFlags::FOLLOW_LAST_SYMLINK
-        };
+        } | cred.lookup_flags();
 
+        let mut newly_created = false;
         let target = if flags.contains(OpenFlags::CREAT) && !flags.contains(OpenFlags::PATH) {
             let excl = flags.contains(OpenFlags::EXCL);
             if excl {
-                self.create_for_open(thread, fs_ctx, path, mode_perms, true, nofollow)?
+                newly_created = true;
+                self.create_for_open(thread, fs_ctx, path, mode_perms, true, nofollow, cred)?
             } else {
                 const MAX_CREAT_RETRIES: usize = 64;
                 let mut resolved = None;
@@ -1439,10 +1634,11 @@ impl Vfs {
                             break;
                         }
                         Err(Errno::ENOENT) => {
-                            match self
-                                .create_for_open(thread, fs_ctx, path, mode_perms, false, nofollow)
-                            {
+                            match self.create_for_open(
+                                thread, fs_ctx, path, mode_perms, false, nofollow, cred,
+                            ) {
                                 Ok(created) => {
+                                    newly_created = true;
                                     resolved = Some(created);
                                     break;
                                 }
@@ -1465,7 +1661,7 @@ impl Vfs {
         } else {
             self.lookup_path(thread, fs_ctx, path, follow_flags)?
         };
-        self.open_target_pinned(thread, fs_ctx, target, flags)
+        self.open_target_pinned(thread, fs_ctx, target, flags, cred, newly_created)
     }
 
     /// Open the file at an already resolved `target`, whose pins move into the new
@@ -1478,7 +1674,7 @@ impl Vfs {
         target: PinnedPath,
         flags: OpenFlags,
     ) -> Result<PinnedFile, Errno> {
-        match self.open_target_pinned(thread, fs_ctx, target, flags)? {
+        match self.open_target_pinned(thread, fs_ctx, target, flags, DacCred::ROOT, false)? {
             OpenTarget::Path(target, spec, ino, _) => self.alloc_opened(thread, target, spec, ino),
             OpenTarget::Reopened(file) => Ok(file),
         }
@@ -1490,6 +1686,8 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         target: PinnedPath,
         flags: OpenFlags,
+        cred: DacCred,
+        newly_created: bool,
     ) -> Result<OpenTarget, Errno> {
         let fs = match self.mounts.get_fs_for_thread(thread, target.mount) {
             Some(f) => f,
@@ -1528,6 +1726,21 @@ impl Vfs {
         if let Err(e) = check {
             self.unpin_path(thread, target);
             return Err(e);
+        }
+        if !is_path && !newly_created {
+            let mut perm_mask = match flags.bits() & O_ACCMODE {
+                O_RDONLY => MAY_READ,
+                O_WRONLY => MAY_WRITE,
+                2 => MAY_READ | MAY_WRITE, // O_RDWR
+                _ => 0,                    // O_WRONLY | O_RDWR: neither read nor write
+            };
+            if truncates {
+                perm_mask |= MAY_WRITE;
+            }
+            if let Err(e) = cred.check_inode(meta.mode, meta.uid, meta.gid, perm_mask) {
+                self.unpin_path(thread, target);
+                return Err(e);
+            }
         }
         if is_symlink(meta.mode)
             && !is_path
@@ -1754,6 +1967,7 @@ impl Vfs {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_for_open(
         &self,
         thread: &RegisteredThread,
@@ -1762,6 +1976,7 @@ impl Vfs {
         mode_perms: u32,
         excl: bool,
         nofollow: bool,
+        cred: DacCred,
     ) -> Result<PinnedPath, Errno> {
         let umask = self.fs_contexts.umask(fs_ctx)?;
         let (root, mut cur_start) =
@@ -1771,12 +1986,13 @@ impl Vfs {
         let mut symlink_depth = 0usize;
 
         let res = loop {
-            let rp = match lookup_parent(
+            let rp = match lookup_parent_with_flags(
                 &self.mounts,
                 thread,
                 root.as_handle(),
                 cur_start.as_handle(),
                 &cur_path,
+                cred.lookup_flags(),
                 Some(&self.walk_stats),
             ) {
                 Ok(r) => r,
@@ -1853,6 +2069,13 @@ impl Vfs {
 
             let create_res = (|| {
                 self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
+                if !cred.cap_dac_override {
+                    if excl && child_mode(thread, &fs, rp.parent.dentry, &rp.name).is_ok() {
+                        return Err(Errno::EEXIST);
+                    }
+                    let pmeta = fs.read_inode_meta(rp.parent.inode)?;
+                    cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
+                }
                 let (child_dentry, child_inode) = if let Some((spec, fc)) =
                     fs.prepare_regular_file(thread, mode_perms & !umask)?
                 {
@@ -1968,7 +2191,24 @@ impl Vfs {
         path: &[u8],
         new_len: u64,
     ) -> Result<(), Errno> {
-        let target = self.lookup_path(thread, fs_ctx, path, LookupFlags::FOLLOW_LAST_SYMLINK)?;
+        self.truncate_with_cred(thread, fs_ctx, path, new_len, DacCred::ROOT)
+    }
+
+    /// Truncate or extend `path` enforcing DAC permissions and `CAP_FSETID` setuid clearing.
+    pub fn truncate_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        new_len: u64,
+        cred: DacCred,
+    ) -> Result<(), Errno> {
+        let target = self.lookup_path(
+            thread,
+            fs_ctx,
+            path,
+            LookupFlags::FOLLOW_LAST_SYMLINK | cred.lookup_flags(),
+        )?;
         let res = (|| {
             let fs = self
                 .mounts
@@ -1982,6 +2222,8 @@ impl Vfs {
                 return Err(Errno::EINVAL);
             }
             self.check_mount_writable(thread, target.mount)?;
+            cred.check_inode(meta.mode, meta.uid, meta.gid, MAY_WRITE)?;
+            let kill_suid = !cred.cap_fsetid;
             let kind = FileKind::from_raw(meta.file_kind);
             if fs.has_backing_mutations() {
                 let truncatable_kind = kind == FileKind::REGULAR
@@ -2000,6 +2242,11 @@ impl Vfs {
                 )?;
             }
             if fs.truncate_inode(thread, target.inode, new_len)? {
+                if kill_suid {
+                    let _ = fs.update_inode_meta(target.inode, |m| {
+                        m.mode = clear_suid_sgid_bits(m.mode);
+                    });
+                }
                 fs.set_dentry_evictable(thread, target.dentry, false);
                 return Ok(());
             }
@@ -2009,6 +2256,9 @@ impl Vfs {
                 let now = host().realtime_nanos();
                 return fs.update_inode_meta(target.inode, |m| {
                     m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
+                    if kill_suid {
+                        m.mode = clear_suid_sgid_bits(m.mode);
+                    }
                     m.mtime_ns = now;
                     m.ctime_ns = now;
                 });
@@ -2017,6 +2267,9 @@ impl Vfs {
                 let now = host().realtime_nanos();
                 return fs.update_inode_meta(target.inode, |m| {
                     m.size = new_len;
+                    if kill_suid {
+                        m.mode = clear_suid_sgid_bits(m.mode);
+                    }
                     m.mtime_ns = now;
                     m.ctime_ns = now;
                 });
@@ -2035,6 +2288,19 @@ impl Vfs {
         fd: u32,
         new_len: u64,
     ) -> Result<(), Errno> {
+        self.ftruncate_with_cred(thread, fd_table, fd, new_len, DacCred::ROOT)
+    }
+
+    /// Truncate or extend open regular file `fd`, clearing setuid/setgid unless `CAP_FSETID`.
+    pub fn ftruncate_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        new_len: u64,
+        cred: DacCred,
+    ) -> Result<(), Errno> {
+        let kill_suid = !cred.cap_fsetid;
         self.with_pinned_fd_meta(thread, fd_table, fd, |_handle, meta, flags, _off, fs| {
             if !flags.is_writable() {
                 return Err(Errno::EINVAL);
@@ -2064,6 +2330,11 @@ impl Vfs {
                 )?;
             }
             if fs.truncate_inode(thread, meta.inode, new_len)? {
+                if kill_suid {
+                    let _ = fs.update_inode_meta(meta.inode, |m| {
+                        m.mode = clear_suid_sgid_bits(m.mode);
+                    });
+                }
                 if meta.dentry.is_valid() {
                     fs.set_dentry_evictable(thread, meta.dentry, false);
                 }
@@ -2075,6 +2346,9 @@ impl Vfs {
                 let now = host().realtime_nanos();
                 return fs.update_inode_meta(meta.inode, |m| {
                     m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
+                    if kill_suid {
+                        m.mode = clear_suid_sgid_bits(m.mode);
+                    }
                     m.mtime_ns = now;
                     m.ctime_ns = now;
                 });
@@ -2083,6 +2357,9 @@ impl Vfs {
                 let now = host().realtime_nanos();
                 return fs.update_inode_meta(meta.inode, |m| {
                     m.size = new_len;
+                    if kill_suid {
+                        m.mode = clear_suid_sgid_bits(m.mode);
+                    }
                     m.mtime_ns = now;
                     m.ctime_ns = now;
                 });
@@ -2214,6 +2491,7 @@ impl Vfs {
                     m.gid = g;
                 }
                 if uid.is_some() || gid.is_some() {
+                    m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
             })?;
@@ -2261,6 +2539,7 @@ impl Vfs {
                     m.gid = g;
                 }
                 if uid.is_some() || gid.is_some() {
+                    m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
             })?;
