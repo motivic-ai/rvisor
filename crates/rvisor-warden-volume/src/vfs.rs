@@ -277,11 +277,11 @@ trait VolumeMountOps: Send + Sync {
         data: &[u8],
     ) -> Result<(usize, u64), VolumeClientError>;
     fn close(&self, handle: OpenHandle) -> Result<(), VolumeClientError>;
-    fn fsync(&self, handle: OpenHandle) -> Result<(), VolumeClientError>;
     fn fsync_file(&self, inode: InodeId) -> Result<(), VolumeClientError>;
     fn fsync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError>;
     fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError>;
     fn dirty_bytes(&self, inode: InodeId) -> u64;
+    fn is_unpublished_dir_file(&self, inode: InodeId) -> bool;
     fn effective_attr(&self, attr: InodeAttr) -> InodeAttr;
     fn truncate(&self, inode: InodeId, new_size: u64) -> Result<InodeAttr, VolumeClientError>;
     fn poll_and_handle_recalls(
@@ -402,10 +402,6 @@ where
         SharedVolumeMount::close(self, handle)
     }
 
-    fn fsync(&self, handle: OpenHandle) -> Result<(), VolumeClientError> {
-        SharedVolumeMount::fsync(self, handle)
-    }
-
     fn fsync_file(&self, inode: InodeId) -> Result<(), VolumeClientError> {
         SharedVolumeMount::fsync_file(self, inode)
     }
@@ -420,6 +416,10 @@ where
 
     fn dirty_bytes(&self, inode: InodeId) -> u64 {
         SharedVolumeMount::dirty_bytes(self, inode)
+    }
+
+    fn is_unpublished_dir_file(&self, inode: InodeId) -> bool {
+        SharedVolumeMount::is_unpublished_dir_file(self, inode)
     }
 
     fn effective_attr(&self, attr: InodeAttr) -> InodeAttr {
@@ -994,18 +994,22 @@ impl FileOps for VolumeFsRegistry {
         let Ok(open) = self.get_open(ctx.backend_id) else {
             return Ok(());
         };
-        // Close-to-open publish on `close(2)` outside `table` and `SharedVolumeMount::cache`
-        // locks so publish errors propagate directly to the guest `close(2)` return value,
-        // serialized per `vol_ino` so concurrent `close(2)` / `O_APPEND` on the same file
-        // cannot race two `Publish` RPCs with stale extent base versions.
+        // Match `SharedVolumeMount::close` V3 semantics on plain `close(2)`:
+        // - Unpublished files created under an active directory lease stay batched inside
+        //   the directory lease (zero per-file RPCs) until batch cap/age, explicit
+        //   `sync_file`/`sync_dir`/`sync_mount`, or dir-lease recall.
+        // - Published files publish any dirty extents for close-to-open visibility across
+        //   sandboxes and dup'd FDs WITHOUT forcing `uploader.sync_durable()` (which
+        //   belongs to explicit `fsync`/`sync_file`, not plain `close(2)`).
+        // Serialized per `vol_ino` outside `table` and `SharedVolumeMount::cache` locks so
+        // concurrent `close(2)` / `O_APPEND` on the same file cannot race two `Publish` RPCs
+        // with stale extent base versions, and publish errors propagate to `close(2)`.
         {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
             let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            open.state
-                .mount
-                .fsync(open.handle)
-                .map_err(volume_err_to_errno)?;
-            if open.state.mount.dirty_bytes(open.vol_ino) > 0 {
+            if !open.state.mount.is_unpublished_dir_file(open.vol_ino)
+                && open.state.mount.dirty_bytes(open.vol_ino) > 0
+            {
                 open.state
                     .mount
                     .publish_dirty(open.vol_ino)
@@ -1686,6 +1690,11 @@ impl VolumeFsHandle {
         self.volume_fs.sync_file(inode)
     }
 
+    /// Resolve a guest VFS inode number (`Stat::ino`) to its backing volume [`InodeId`].
+    pub fn resolve_vol_ino(&self, vfs_ino: u64) -> Option<InodeId> {
+        self.volume_fs.resolve_vol_ino(vfs_ino)
+    }
+
     /// Flush any pending directory batch under `dir_inode` (defaulting to `ROOT_INODE` if
     /// called via [`Self::sync_root`]).
     pub fn sync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError> {
@@ -1891,6 +1900,11 @@ impl VolumeFs {
     /// Synchronize a specific volume inode (`fsync_file`).
     pub fn sync_file(&self, inode: InodeId) -> Result<(), VolumeClientError> {
         self.state.mount.fsync_file(inode)
+    }
+
+    /// Resolve a guest VFS inode number (`Stat::ino`) to its backing volume [`InodeId`].
+    pub fn resolve_vol_ino(&self, vfs_ino: u64) -> Option<InodeId> {
+        self.state.resolve_vol_ino(vfs_ino)
     }
 
     /// Flush any pending directory-lease batch on `dir_inode` (`fsync_dir`).

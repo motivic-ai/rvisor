@@ -214,6 +214,12 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         self.dir_leases.pending_op_count(dir_inode)
     }
 
+    /// Returns `true` if `inode` was created locally under an active directory lease and
+    /// has not yet been published to the volume service.
+    pub fn is_unpublished_dir_file(&self, inode: InodeId) -> bool {
+        self.dir_leases.unpublished_file_root(inode).is_some()
+    }
+
     /// Returns `true` if `inode`'s lease was marked revoked (e.g. after a `StaleLeaseEpoch`).
     pub fn is_lease_revoked(&self, inode: InodeId) -> bool {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
