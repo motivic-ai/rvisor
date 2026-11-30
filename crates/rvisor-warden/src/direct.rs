@@ -324,6 +324,7 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
             data_socket: args.data_socket.clone(),
             data_worker_socket: args.data_worker_socket.clone(),
             data_namespace: args.data_namespace.clone(),
+            gpus: args.gpus.clone(),
             ..SandboxFsConfig::default()
         };
         RunningSandbox::launch_with_fs(args.platform, boot, fs)
