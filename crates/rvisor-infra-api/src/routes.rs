@@ -30,6 +30,7 @@ use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
+use crate::router_tokens::{RouterTokenStore, router_scope_forbidden};
 use crate::routes_m5;
 use crate::service_auth::{self, ServiceTokenStore};
 use crate::tenancy::{
@@ -82,6 +83,7 @@ pub(crate) struct ApiState {
     pub(crate) ingress: IngressDirectory,
     pub(crate) certs: CertificateKeySource,
     pub(crate) service_tokens: ServiceTokenStore,
+    pub(crate) router_tokens: RouterTokenStore,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
@@ -121,6 +123,13 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if internal_ingress::is_internal_signer_path(&req.path) {
         return internal_ingress::dispatch_internal_signer(req, state);
+    }
+
+    if req.path == "/v1/ingress/lookup"
+        && let Some(token) = extract_bearer_token(req)
+        && let Some(scope) = state.router_tokens.authenticate(token)
+    {
+        return routes_m5::dispatch_scoped_ingress_lookup(req, &scope, state);
     }
 
     let auth = match authenticate_request(req, state, wants_json) {
@@ -303,17 +312,21 @@ fn authenticate_request(
     let has_admin = state.admin_key.is_some();
     let has_tenants = state.tenants.has_tenants();
     if !has_admin && !has_tenants {
-        if let Some(ref signer_key) = state.ingress_signer_key
-            && let Some(token) = extract_bearer_token(req)
-            && signer_key.verify(token)
-        {
-            return Err(HttpResponse::error(
-                wants_json,
-                403,
-                "Forbidden",
-                "forbidden",
-                "ingress signer token is restricted to internal cert fetch and signing endpoints",
-            ));
+        if let Some(token) = extract_bearer_token(req) {
+            if let Some(ref signer_key) = state.ingress_signer_key
+                && signer_key.verify(token)
+            {
+                return Err(HttpResponse::error(
+                    wants_json,
+                    403,
+                    "Forbidden",
+                    "forbidden",
+                    "ingress signer token is restricted to internal cert fetch and signing endpoints",
+                ));
+            }
+            if state.router_tokens.authenticate(token).is_some() {
+                return Err(router_scope_forbidden(None));
+            }
         }
         return Ok(AuthIdentity::Unauthenticated);
     }
@@ -364,6 +377,10 @@ fn authenticate_request(
             "forbidden",
             "ingress signer token is restricted to internal cert fetch and signing endpoints",
         ));
+    }
+
+    if state.router_tokens.authenticate(token).is_some() {
+        return Err(router_scope_forbidden(None));
     }
 
     Err(unauthorized())
