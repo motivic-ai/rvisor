@@ -28,7 +28,9 @@ use crate::tcp::columns::{
     SackCubicRackRow, TcpHotRow, TcpOptsRow, TcpState,
 };
 use crate::tcp::flow_map::CacheAligned;
-use crate::tcp::shard::{SegmentOutcome, ShardSnapshot, TcpConfig, TcpProcEntry, TcpShard};
+use crate::tcp::shard::{
+    LossEvent, RecoveryStats, SegmentOutcome, ShardSnapshot, TcpConfig, TcpProcEntry, TcpShard,
+};
 use crate::tcp::syn_cookie::SynCookieSecret;
 use crate::wire::ip::{IpAddrBytes, flow_hash_from_tuple};
 use crate::wire::nic::{
@@ -1934,6 +1936,31 @@ impl TcpEngine {
         (0..self.shards.len())
             .map(|i| self.lock_shard(i).paws_drops)
             .sum()
+    }
+
+    /// Loss-recovery counters of every connection since this engine was created.
+    pub fn recovery_stats(&self) -> RecoveryStats {
+        let mut total = RecoveryStats::default();
+        for i in 0..self.shards.len() {
+            total += self.lock_shard(i).recovery;
+        }
+        total
+    }
+
+    /// Starts (or stops and clears) the per-connection [`LossEvent`] trace. Off by default.
+    pub fn set_loss_trace(&self, on: bool) {
+        for i in 0..self.shards.len() {
+            self.lock_shard(i).set_loss_trace(on);
+        }
+    }
+
+    /// Takes the trace recorded so far, in time order.
+    pub fn take_loss_trace(&self) -> Vec<LossEvent> {
+        let mut all: Vec<LossEvent> = (0..self.shards.len())
+            .flat_map(|i| self.lock_shard(i).take_loss_trace())
+            .collect();
+        all.sort_by_key(|e| e.at_us);
+        all
     }
 }
 
