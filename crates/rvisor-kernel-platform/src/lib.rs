@@ -1,7 +1,10 @@
 //! Platform backends (`ptrace`, `seccomp-trap`, `kvm`) and Linux/portable
 //! [`rvisor_kernel_core::Host`] implementations.
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub mod cpu;
 pub mod host;
 pub mod kvm;
@@ -11,6 +14,8 @@ pub mod vdso;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod sys;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod xsave;
 
 pub use host::{BackingEntry, BackingRegistry, ConsoleSink, PortableHost, RegionKind};
 pub use systrap::SeccompTrapConfig;
@@ -18,6 +23,8 @@ pub use systrap::SeccompTrapConfig;
 #[cfg(target_os = "linux")]
 pub use host::LinuxHost;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use cpu::host_cpu_features;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use cpu::{guest_pac_keys_disabled, host_cpu_features};
 

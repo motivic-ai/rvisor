@@ -64,6 +64,12 @@ pub enum SnapshotError {
     InvalidArgument(String),
     /// A task carries state the manifest cannot describe; nothing was captured.
     UnsupportedTaskState(&'static str),
+    /// The restoring host CPU lacks features or cache geometry required by the
+    /// manifest's recorded `guest_cpu` descriptor (Issue #457).
+    IncompatibleGuestCpu(String),
+    /// Refused arm64 snapshot capture because host pointer-authentication (PAC)
+    /// address keys are not disabled for guest stubs (`guest_pac_keys_disabled() == false`).
+    PacKeysNotDisabled,
 }
 
 impl From<BlobError> for SnapshotError {
@@ -153,6 +159,13 @@ impl fmt::Display for SnapshotError {
             Self::UnsupportedTaskState(what) => {
                 write!(f, "snapshot refused, task state is not carried yet: {what}")
             }
+            Self::IncompatibleGuestCpu(reason) => {
+                write!(f, "incompatible host CPU for snapshot restore: {reason}")
+            }
+            Self::PacKeysNotDisabled => write!(
+                f,
+                "arm64 snapshot refused: host pointer-authentication (PAC) address keys are not disabled for guest stubs"
+            ),
         }
     }
 }

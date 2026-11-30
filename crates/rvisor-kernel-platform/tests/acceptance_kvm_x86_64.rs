@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::signal::{BUS_ADRALN, SI_KERNEL, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
 use rvisor_kernel_arch::x86_64::{
-    FXSAVE_FP_LAYOUT, FpState, PAGE_SIZE, SIGRETURN_TRAMPOLINE, X86_64, X86_64_LAYOUT,
-    XFEATURE_MASK_FPSSE, XSTATE_HEADER_SIZE, eflags, syscall,
+    FpState, PAGE_SIZE, SIGRETURN_TRAMPOLINE, X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE,
+    XFEATURE_MASK_HI16_ZMM, XFEATURE_MASK_OPMASK, XFEATURE_MASK_YMM, XFEATURE_MASK_ZMM_HI256,
+    XSAVE_XSTATE_BV_OFFSET, XSTATE_HEADER_SIZE, XSTATE_MIN_SIZE, eflags, syscall,
 };
 use rvisor_kernel_arch::{Arch, ArchKind};
 use rvisor_kernel_core::{
@@ -31,6 +32,23 @@ use rvisor_kernel_platform::{
 const PAGE: usize = PAGE_SIZE as usize;
 const HUGE_2M: usize = 2 * 1024 * 1024;
 const HUGE_2M_U64: u64 = HUGE_2M as u64;
+
+/// Encode a baseline `FpState` into a `kvm.caps().fp_state.size`-byte XSAVE/FXSAVE buffer.
+fn fp_state_to_image(kvm: &KvmPlatform, fp: &FpState) -> Vec<u8> {
+    let size = kvm.caps().fp_state.size as usize;
+    let mut buf = vec![0u8; size];
+    buf[..FpState::FXSAVE_SIZE].copy_from_slice(&fp.to_le_bytes());
+    if size >= XSTATE_MIN_SIZE {
+        buf[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+            .copy_from_slice(&XFEATURE_MASK_FPSSE.to_le_bytes());
+    }
+    buf
+}
+
+fn fp_state_from_image(buf: &[u8]) -> FpState {
+    let fixed: &[u8; FpState::FXSAVE_SIZE] = buf[..FpState::FXSAVE_SIZE].try_into().unwrap();
+    FpState::from_le_bytes(fixed)
+}
 
 /// Construct a `KvmPlatform`, returning `None` (clean skip) only when `/dev/kvm`
 /// is unavailable on the host (`PlatformError::Unsupported`).
@@ -128,7 +146,19 @@ fn kvm_x86_64_syscall_trap_fs_base_tls_and_thread_movability() {
     assert!(caps.precise_fault_access);
     assert!(!caps.device_mapping);
     assert!(caps.vcpu_thread_movable);
-    assert_eq!(caps.fp_state, FXSAVE_FP_LAYOUT);
+    assert!(caps.fp_state.size as usize >= FpState::FXSAVE_SIZE);
+    assert_eq!(
+        caps.fp_state.align,
+        if caps.fp_state.size as usize > FpState::FXSAVE_SIZE {
+            64
+        } else {
+            16
+        }
+    );
+    assert_eq!(
+        caps.fp_state.feature_mask & XFEATURE_MASK_FPSSE,
+        XFEATURE_MASK_FPSSE
+    );
     assert_eq!(dyn_platform.layout(), X86_64_LAYOUT);
 
     let host = LinuxHost::new();
@@ -433,7 +463,7 @@ fn kvm_x86_64_fp_state_round_trip_xmm_paddq() {
     fp_in.xmm_space[0] = [0x0000_0010_0000_0100, 0x0000_0020_0000_0200];
     fp_in.xmm_space[1] = [0x0000_0003_0000_0023, 0x0000_0004_0000_0045];
     fp_in.xmm_space[7] = [0xcafe_babe_1234_5678, 0x9abc_def0_fedc_ba98];
-    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+    kvm.set_fp_state(vcpu, &fp_state_to_image(&kvm, &fp_in))
         .expect("set_fp_state");
 
     let mut regs = X86_64::init_user_regs(code_va, data_va);
@@ -443,10 +473,10 @@ fn kvm_x86_64_fp_state_round_trip_xmm_paddq() {
     let exit = kvm.run(vcpu, space, &mut regs).expect("run");
     assert_eq!(exit, Exit::Syscall);
 
-    let mut out_bytes = [0u8; FpState::FXSAVE_SIZE];
+    let mut out_bytes = vec![0u8; kvm.caps().fp_state.size as usize];
     kvm.get_fp_state(vcpu, &mut out_bytes)
         .expect("get_fp_state");
-    let fp_out = FpState::from_le_bytes(&out_bytes);
+    let fp_out = fp_state_from_image(&out_bytes);
 
     let expect_lo = fp_in.xmm_space[0][0]
         .wrapping_add(fp_in.xmm_space[1][0])
@@ -1659,16 +1689,23 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
     const BIT_F16C: u32 = 1 << 29;
     const BIT_FSGSBASE: u32 = 1 << 0;
     const BIT_AVX2: u32 = 1 << 5;
+    const BIT_MPX: u32 = 1 << 14;
     const BIT_AVX512F: u32 = 1 << 16;
+    const BIT_PKU: u32 = 1 << 3;
+    const BIT_OSPKE: u32 = 1 << 4;
+    const BIT_AMX_TILE: u32 = 1 << 24;
+    const XFEATURE_MASK_AVX512: u64 =
+        XFEATURE_MASK_OPMASK | XFEATURE_MASK_ZMM_HI256 | XFEATURE_MASK_HI16_ZMM;
 
-    // `host_cpu_features()` must already reflect the FXSAVE (`XFEATURE_MASK_FPSSE`) cap.
+    // `host_cpu_features()` must strip FSGSBASE/MPX/PKU/AMX and align `xcr0` with `caps().fp_state`.
+    let fp_layout = kvm.caps().fp_state;
     let host_features = kvm.host_cpu_features();
-    assert_eq!(host_features.leaf1_ecx & (BIT_AVX | BIT_FMA | BIT_F16C), 0);
-    assert_eq!(
-        host_features.leaf7_ebx & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
-        0
-    );
-    assert_eq!(host_features.xcr0 & !XFEATURE_MASK_FPSSE, 0);
+    assert_eq!(host_features.leaf7_ebx & (BIT_FSGSBASE | BIT_MPX), 0);
+    assert_eq!(host_features.leaf7_ecx & (BIT_PKU | BIT_OSPKE), 0);
+    assert_eq!(host_features.leaf7_edx & BIT_AMX_TILE, 0);
+    if (host_features.leaf1_ecx & BIT_XSAVE) != 0 {
+        assert_eq!(host_features.xcr0, fp_layout.feature_mask);
+    }
     assert_ne!(
         host_features.leaf1_ecx & BIT_SSE4_2,
         0,
@@ -1676,7 +1713,8 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         host_features.leaf1_ecx
     );
 
-    // vCPU 0: default (unmasked) CPUID — must still enforce FXSAVE/XCR0 cap.
+    // vCPU 0: default (unmasked) CPUID — passes through host+KVM vector features while
+    // keeping FSGSBASE/MPX/PKU/AMX stripped and leaf 0xD coherent with `caps().fp_state`.
     let vcpu_full = kvm
         .new_vcpu(&VcpuConfig {
             id: VcpuId(0),
@@ -1692,9 +1730,9 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
     let full_ecx = regs_full.r12 as u32;
     assert_ne!(full_ecx & BIT_SSE4_2, 0, "unmasked guest should see SSE4.2");
     assert_eq!(
-        full_ecx & (BIT_AVX | BIT_FMA | BIT_F16C),
-        0,
-        "AVX/FMA/F16C must be stripped to match FXSAVE_FP_LAYOUT"
+        (full_ecx & BIT_AVX) != 0,
+        (fp_layout.feature_mask & XFEATURE_MASK_YMM) != 0,
+        "AVX CPUID bit must match YMM bit in fp_state.feature_mask"
     );
 
     regs_full.rip = code_va + 0x20;
@@ -1704,10 +1742,27 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         Exit::Syscall
     );
     let full_leaf7_ebx = regs_full.r12 as u32;
+    let full_leaf7_ecx = regs_full.r13 as u32;
+    let full_leaf7_edx = regs_full.r14 as u32;
     assert_eq!(
-        full_leaf7_ebx & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
+        full_leaf7_ebx & (BIT_FSGSBASE | BIT_MPX),
         0,
-        "FSGSBASE/AVX2/AVX512F must be stripped"
+        "FSGSBASE and MPX must always be stripped"
+    );
+    assert_eq!(
+        full_leaf7_ecx & (BIT_PKU | BIT_OSPKE),
+        0,
+        "PKU and OSPKE must always be stripped"
+    );
+    assert_eq!(
+        full_leaf7_edx & BIT_AMX_TILE,
+        0,
+        "AMX_TILE must always be stripped"
+    );
+    assert_eq!(
+        (full_leaf7_ebx & BIT_AVX512F) != 0,
+        (fp_layout.feature_mask & XFEATURE_MASK_AVX512) == XFEATURE_MASK_AVX512,
+        "AVX512F CPUID bit must match AVX-512 bits in fp_state.feature_mask"
     );
 
     if (full_ecx & BIT_XSAVE) != 0 {
@@ -1721,18 +1776,19 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         let xsave_cur_sz = regs_full.r13 as u32;
         let xsave_max_sz = regs_full.r14 as u32;
         let xcr0_hi = regs_full.r15 as u32;
-        let expected_sz = (FpState::FXSAVE_SIZE + XSTATE_HEADER_SIZE) as u32;
-        assert_eq!(xcr0_lo, XFEATURE_MASK_FPSSE as u32);
-        assert_eq!(xcr0_hi, 0);
-        assert_eq!(xsave_cur_sz, expected_sz);
-        assert_eq!(xsave_max_sz, expected_sz);
+        assert_eq!(xcr0_lo, fp_layout.feature_mask as u32);
+        assert_eq!(xcr0_hi, (fp_layout.feature_mask >> 32) as u32);
+        assert_eq!(xsave_cur_sz, fp_layout.size);
+        assert_eq!(xsave_max_sz, fp_layout.size);
     }
 
-    // vCPU 1: caller mask clearing SSE4.2 (and attempting to request AVX/AVX2/xcr0=0x7).
+    // vCPU 1: caller mask clearing SSE4.2 and AVX (while attempting to request FSGSBASE/PKU/AMX).
+    // Dependent sweep must clear FMA/F16C/AVX2/AVX512F and cap leaf 0xD back to FPSSE (576B).
     let mut reduced = host_features;
-    reduced.leaf1_ecx = (reduced.leaf1_ecx & !BIT_SSE4_2) | BIT_AVX | BIT_FMA | BIT_F16C;
-    reduced.leaf7_ebx |= BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F;
-    reduced.xcr0 = 0x7;
+    reduced.leaf1_ecx &= !(BIT_SSE4_2 | BIT_AVX);
+    reduced.leaf7_ebx |= BIT_FSGSBASE | BIT_MPX;
+    reduced.leaf7_ecx |= BIT_PKU | BIT_OSPKE;
+    reduced.leaf7_edx |= BIT_AMX_TILE;
 
     let vcpu_masked = kvm
         .new_vcpu(&VcpuConfig {
@@ -1763,10 +1819,105 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         Exit::Syscall
     );
     assert_eq!(
-        (regs_masked.r12 as u32) & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
+        (regs_masked.r12 as u32) & (BIT_FSGSBASE | BIT_MPX | BIT_AVX2 | BIT_AVX512F),
         0,
-        "caller mask must not re-enable FSGSBASE/AVX2/AVX512F"
+        "caller mask clearing AVX must sweep AVX2/AVX512F and never re-enable FSGSBASE/MPX"
     );
+    assert_eq!(
+        (regs_masked.r13 as u32) & (BIT_PKU | BIT_OSPKE),
+        0,
+        "caller mask must not re-enable PKU/OSPKE"
+    );
+    assert_eq!(
+        (regs_masked.r14 as u32) & BIT_AMX_TILE,
+        0,
+        "caller mask must not re-enable AMX_TILE"
+    );
+
+    if (masked_ecx & BIT_XSAVE) != 0 {
+        regs_masked.rip = code_va + 0x40;
+        assert_eq!(
+            kvm.run(vcpu_masked, space, &mut regs_masked)
+                .expect("run leaf0d masked"),
+            Exit::Syscall
+        );
+        let expected_fpsse_sz = (FpState::FXSAVE_SIZE + XSTATE_HEADER_SIZE) as u32;
+        assert_eq!(regs_masked.r12 as u32, XFEATURE_MASK_FPSSE as u32);
+        assert_eq!(regs_masked.r15 as u32, 0);
+        assert_eq!(regs_masked.r13 as u32, expected_fpsse_sz);
+        assert_eq!(regs_masked.r14 as u32, expected_fpsse_sz);
+
+        // Passing a full-platform-mask XSAVE image to a narrowed-XCR0 vCPU must
+        // filter to that vCPU's `xcr0` (`FPSSE`) and zero higher components.
+        let mut wide_img = fp_state_to_image(&kvm, &FpState::default_user());
+        if wide_img.len() > XSTATE_MIN_SIZE {
+            wide_img[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+                .copy_from_slice(&fp_layout.feature_mask.to_le_bytes());
+            wide_img[XSTATE_MIN_SIZE..].fill(0xaa);
+        }
+        kvm.set_fp_state(vcpu_masked, &wide_img)
+            .expect("set_fp_state on narrowed-XCR0 vCPU must filter cleanly");
+        let mut narrow_out = vec![0u8; fp_layout.size as usize];
+        kvm.get_fp_state(vcpu_masked, &mut narrow_out)
+            .expect("get_fp_state on narrowed-XCR0 vCPU");
+        let narrow_bv = u64::from_le_bytes(
+            narrow_out[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(narrow_bv, XFEATURE_MASK_FPSSE);
+        assert!(
+            narrow_out[XSTATE_MIN_SIZE..].iter().all(|&b| b == 0),
+            "extended components above narrowed vCPU xcr0 must read back zero"
+        );
+    }
+
+    // vCPU 2 (when host+KVM expose AVX-512): caller mask clearing AVX512F while keeping AVX/AVX2.
+    if (fp_layout.feature_mask & XFEATURE_MASK_AVX512) == XFEATURE_MASK_AVX512 {
+        let mut avx2_only = host_features;
+        avx2_only.leaf7_ebx &= !BIT_AVX512F;
+        let vcpu_avx2 = kvm
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(2),
+                cpu_features: avx2_only,
+            })
+            .expect("new_vcpu avx2_only");
+        let mut regs_avx2 = X86_64::init_user_regs(code_va, code_va);
+        assert_eq!(
+            kvm.run(vcpu_avx2, space, &mut regs_avx2)
+                .expect("run leaf1 avx2"),
+            Exit::Syscall
+        );
+        assert_ne!(
+            (regs_avx2.r12 as u32) & BIT_AVX,
+            0,
+            "AVX must stay enabled when only AVX512F is masked off"
+        );
+        regs_avx2.rip = code_va + 0x20;
+        assert_eq!(
+            kvm.run(vcpu_avx2, space, &mut regs_avx2)
+                .expect("run leaf7 avx2"),
+            Exit::Syscall
+        );
+        assert_eq!(
+            (regs_avx2.r12 as u32) & BIT_AVX512F,
+            0,
+            "AVX512F must be cleared"
+        );
+        regs_avx2.rip = code_va + 0x40;
+        assert_eq!(
+            kvm.run(vcpu_avx2, space, &mut regs_avx2)
+                .expect("run leaf0d avx2"),
+            Exit::Syscall
+        );
+        assert_eq!(
+            regs_avx2.r12 as u32,
+            (XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM) as u32
+        );
+        assert_eq!(regs_avx2.r13 as u32, 832);
+        assert_eq!(regs_avx2.r14 as u32, 832);
+        kvm.destroy_vcpu(vcpu_avx2).expect("destroy avx2_only");
+    }
 
     kvm.destroy_vcpu(vcpu_masked).expect("destroy masked");
     kvm.destroy_vcpu(vcpu_full).expect("destroy full");
@@ -2241,19 +2392,22 @@ fn kvm_x86_64_set_fp_state_sanitizes_invalid_upper_mxcsr_bits() {
     fp_in.xmm_space[1] = [0x0000_0010_0000_0020, 0x0000_0030_0000_0040];
 
     // Must sanitize upper reserved MXCSR bits instead of failing or #GP'ing in XRSTOR.
-    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+    kvm.set_fp_state(vcpu, &fp_state_to_image(&kvm, &fp_in))
         .expect("set_fp_state with invalid upper MXCSR bits must sanitize");
 
-    let mut out_before = [0u8; FpState::FXSAVE_SIZE];
+    let mut out_before = vec![0u8; kvm.caps().fp_state.size as usize];
     kvm.get_fp_state(vcpu, &mut out_before)
         .expect("get_fp_state before run");
-    let fp_before = FpState::from_le_bytes(&out_before);
+    let fp_before = fp_state_from_image(&out_before);
+    assert_ne!(fp_before.mxcsr_mask, 0);
     assert_eq!(
-        fp_before.mxcsr & !FpState::DEFAULT_MXCSR_MASK,
+        fp_before.mxcsr & !fp_before.mxcsr_mask,
         0,
-        "upper reserved MXCSR bits must be stripped (got 0x{:08x})",
+        "reserved MXCSR bits outside hardware mxcsr_mask ({:#010x}) must be stripped (got {:#010x})",
+        fp_before.mxcsr_mask,
         fp_before.mxcsr
     );
+    assert_ne!(fp_before.mxcsr, 0xffff_ffff);
     assert_eq!(fp_before.xmm_space[0], fp_in.xmm_space[0]);
 
     let mut regs = X86_64::init_user_regs(code_va, code_va);
@@ -2263,15 +2417,15 @@ fn kvm_x86_64_set_fp_state_sanitizes_invalid_upper_mxcsr_bits() {
         Exit::Syscall
     );
 
-    let mut out_after = [0u8; FpState::FXSAVE_SIZE];
+    let mut out_after = vec![0u8; kvm.caps().fp_state.size as usize];
     kvm.get_fp_state(vcpu, &mut out_after)
         .expect("get_fp_state after run");
-    let fp_after = FpState::from_le_bytes(&out_after);
+    let fp_after = fp_state_from_image(&out_after);
     assert_eq!(
         fp_after.xmm_space[0],
         [0x0000_0011_0000_0022, 0x0000_0033_0000_0044]
     );
-    assert_eq!(fp_after.mxcsr & !FpState::DEFAULT_MXCSR_MASK, 0);
+    assert_eq!(fp_after.mxcsr & !fp_after.mxcsr_mask, 0);
 
     kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
     kvm.destroy_address_space(space)
@@ -3912,12 +4066,12 @@ fn kvm_x86_64_no_sync_regs_ioctl_fallback_full_lifecycle() {
     let mut fp_in = FpState::default_user();
     fp_in.xmm_space[0] = [0x1357_9bdf_0123_4567, 0x89ab_cdef_fedc_ba98];
     fp_in.xmm_space[15] = [0x2468_ace0_1111_2222, 0x3333_4444_5555_6666];
-    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+    kvm.set_fp_state(vcpu, &fp_state_to_image(&kvm, &fp_in))
         .expect("set_fp_state");
-    let mut fp_out_bytes = [0u8; FpState::FXSAVE_SIZE];
+    let mut fp_out_bytes = vec![0u8; kvm.caps().fp_state.size as usize];
     kvm.get_fp_state(vcpu, &mut fp_out_bytes)
         .expect("get_fp_state");
-    let fp_out = FpState::from_le_bytes(&fp_out_bytes);
+    let fp_out = fp_state_from_image(&fp_out_bytes);
     assert_eq!(
         fp_out.xmm_space[0],
         [0x1357_9bdf_0123_4567, 0x89ab_cdef_fedc_ba98]
@@ -4420,6 +4574,541 @@ fn kvm_x86_64_dirty_tracking_multi_vcpu_and_destroy_vcpu_preserves_dirty_pages()
     host.release_region(code_reg.id).expect("release code");
 }
 
+#[test]
+fn kvm_x86_64_protect_and_unmap_skip_unnecessary_tlb_shootdowns() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    let kvm = Arc::new(kvm);
+    let host = LinuxHost::new();
+
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    let page_reg = host.alloc_backing(PAGE).expect("alloc 4k page");
+    let huge_reg = host.alloc_backing(HUGE_2M).expect("alloc 2m page");
+    let progress_reg = host.alloc_backing(PAGE).expect("alloc progress");
+
+    // +0x00: touch `[rdi]` (read + write) to set hardware PTE A/D bits, then `syscall`
+    //   mov rax, qword ptr [rdi]   ; 48 8b 07
+    //   inc rax                    ; 48 ff c0
+    //   mov qword ptr [rdi], rax   ; 48 89 07
+    //   syscall                    ; 0f 05
+    write_bytes(
+        code_reg.base,
+        0x00,
+        &[
+            0x48, 0x8b, 0x07, 0x48, 0xff, 0xc0, 0x48, 0x89, 0x07, 0x0f, 0x05,
+        ],
+    );
+    // +0x20: read `[rdi]` into `r12`, then `syscall`
+    //   mov r12, qword ptr [rdi]   ; 4c 8b 27
+    //   syscall                    ; 0f 05
+    write_bytes(code_reg.base, 0x20, &[0x4c, 0x8b, 0x27, 0x0f, 0x05]);
+    // +0x40: tight write loop on `[rdi]` with host-visible progress at `[rsi]`
+    //   inc r12                    ; 49 ff c4
+    //   mov qword ptr [rdi], r12   ; 4c 89 27
+    //   mov qword ptr [rsi], r12   ; 4c 89 26
+    //   jmp -11                    ; eb f5
+    write_bytes(
+        code_reg.base,
+        0x40,
+        &[
+            0x49, 0xff, 0xc4, 0x4c, 0x89, 0x27, 0x4c, 0x89, 0x26, 0xeb, 0xf5,
+        ],
+    );
+    // +0x60: tight read loop on `[rdi]` with host-visible progress at `[rsi]`
+    //   mov rax, qword ptr [rdi]   ; 48 8b 07
+    //   inc r12                    ; 49 ff c4
+    //   mov qword ptr [rsi], r12   ; 4c 89 26
+    //   jmp -11                    ; eb f5
+    write_bytes(
+        code_reg.base,
+        0x60,
+        &[
+            0x48, 0x8b, 0x07, 0x49, 0xff, 0xc4, 0x4c, 0x89, 0x26, 0xeb, 0xf5,
+        ],
+    );
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_va = 0x0040_0000u64;
+    let progress_va = 0x0050_0000u64;
+    let page4k_va = 0x0060_0000u64;
+    let huge_va = 0x0080_0000u64;
+    let hole_va = 0x0100_0000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(progress_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: progress_reg.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map progress");
+
+    // 1. Unmapped holes: `unmap` and `protect` must NOT bump `tlb_gen`.
+    let gen0 = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    kvm.unmap(space, GuestRange::new(hole_va, PAGE_SIZE))
+        .expect("unmap 4k hole");
+    kvm.unmap(space, GuestRange::new(hole_va, HUGE_2M_U64))
+        .expect("unmap 2m hole");
+    kvm.protect(space, GuestRange::new(hole_va, PAGE_SIZE), Prot::READ)
+        .expect("protect 4k hole");
+    kvm.protect(space, GuestRange::new(hole_va, HUGE_2M_U64), Prot::NONE)
+        .expect("protect 2m hole");
+    assert_eq!(
+        kvm.debug_space_tlb_gen(space).expect("tlb_gen"),
+        gen0,
+        "unmap/protect on unmapped holes must not bump tlb_gen"
+    );
+
+    // 2. 4 KiB page: idempotent protect (even after hardware A/D bits are set),
+    //    `Prot::NONE -> Prot::READ` upgrade, and `unmap(Prot::NONE)` must NOT bump `tlb_gen`.
+    let page4k_src = MapSource::Extents(ExtentRun {
+        region: page_reg.id,
+        offset: 0,
+        len: PAGE_SIZE,
+    });
+    write_u64(page_reg.base, 0, 0x41);
+    kvm.map(
+        space,
+        GuestRange::new(page4k_va, PAGE_SIZE),
+        page4k_src,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map 4k RW");
+
+    let mut regs = X86_64::init_user_regs(code_va, code_va);
+    regs.rdi = page4k_va;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("touch 4k page"),
+        Exit::Syscall
+    );
+    assert_eq!(read_u64(page_reg.base, 0), 0x42);
+
+    let gen_after_touch = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    kvm.protect(
+        space,
+        GuestRange::new(page4k_va, PAGE_SIZE),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("idempotent 4k RW protect");
+    assert_eq!(
+        kvm.debug_space_tlb_gen(space).expect("tlb_gen"),
+        gen_after_touch,
+        "idempotent 4 KiB protect must not bump tlb_gen even after A/D bits are set"
+    );
+
+    // Restricting RW -> RO MUST bump `tlb_gen`.
+    kvm.protect(space, GuestRange::new(page4k_va, PAGE_SIZE), Prot::READ)
+        .expect("4k RW -> RO");
+    let gen_ro = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    assert_eq!(gen_ro, gen_after_touch + 1);
+
+    // Idempotent RO -> RO must NOT bump `tlb_gen`.
+    kvm.protect(space, GuestRange::new(page4k_va, PAGE_SIZE), Prot::READ)
+        .expect("idempotent 4k RO");
+    assert_eq!(kvm.debug_space_tlb_gen(space).expect("tlb_gen"), gen_ro);
+
+    // Restricting RO -> NONE MUST bump `tlb_gen`.
+    kvm.protect(space, GuestRange::new(page4k_va, PAGE_SIZE), Prot::NONE)
+        .expect("4k RO -> NONE");
+    let gen_none = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    assert_eq!(gen_none, gen_ro + 1);
+
+    // Upgrading NONE -> READ must NOT bump `tlb_gen` (no positive TLB entry can exist for P=0).
+    kvm.protect(space, GuestRange::new(page4k_va, PAGE_SIZE), Prot::READ)
+        .expect("4k NONE -> READ");
+    assert_eq!(
+        kvm.debug_space_tlb_gen(space).expect("tlb_gen"),
+        gen_none,
+        "4 KiB Prot::NONE -> Prot::READ upgrade must not bump tlb_gen"
+    );
+    regs = X86_64::init_user_regs(code_va + 0x20, code_va);
+    regs.rdi = page4k_va;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs)
+            .expect("read after NONE->READ"),
+        Exit::Syscall
+    );
+    assert_eq!(regs.r12, 0x42);
+
+    // Transition back to NONE (bumps), then unmap the Prot::NONE 4 KiB PTE (must NOT bump).
+    kvm.protect(space, GuestRange::new(page4k_va, PAGE_SIZE), Prot::NONE)
+        .expect("4k READ -> NONE");
+    let gen_none2 = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    assert_eq!(gen_none2, gen_none + 1);
+
+    kvm.unmap(space, GuestRange::new(page4k_va, PAGE_SIZE))
+        .expect("unmap 4k NONE");
+    assert_eq!(
+        kvm.debug_space_tlb_gen(space).expect("tlb_gen"),
+        gen_none2,
+        "unmap of Prot::NONE 4 KiB page must not bump tlb_gen"
+    );
+
+    // Full 2 MiB unmap of a 4 KiB PT page retires the PT page -> MUST bump `tlb_gen`
+    // (paging-structure-cache safety invariant before freeing retired PT pages).
+    kvm.unmap(space, GuestRange::new(page4k_va, HUGE_2M_U64))
+        .expect("unmap full 2M retiring empty PT page");
+    let gen_retired = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    assert_eq!(
+        gen_retired,
+        gen_none2 + 1,
+        "retiring a 4 KiB PT page must bump tlb_gen before freeing it"
+    );
+
+    // 3. 2 MiB huge PDE: idempotent full & sub-2 MiB protect (without splitting!),
+    //    `Prot::NONE -> Prot::READ`, and `unmap(Prot::NONE)` must NOT bump `tlb_gen`.
+    let huge_src = MapSource::Extents(ExtentRun {
+        region: huge_reg.id,
+        offset: 0,
+        len: HUGE_2M_U64,
+    });
+    write_u64(huge_reg.base, 0, 0x100);
+    kvm.map(
+        space,
+        GuestRange::new(huge_va, HUGE_2M_U64),
+        huge_src,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map 2M huge RW");
+    assert_eq!(kvm.page_table_stats(space).expect("stats").huge_pdes, 1);
+
+    regs = X86_64::init_user_regs(code_va, code_va);
+    regs.rdi = huge_va;
+    assert_eq!(
+        kvm.run(vcpu, space, &mut regs).expect("touch 2M huge page"),
+        Exit::Syscall
+    );
+    assert_eq!(read_u64(huge_reg.base, 0), 0x101);
+
+    let gen_huge = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    kvm.protect(
+        space,
+        GuestRange::new(huge_va, HUGE_2M_U64),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("idempotent full 2M RW");
+    assert_eq!(
+        kvm.debug_space_tlb_gen(space).expect("tlb_gen"),
+        gen_huge,
+        "idempotent full 2 MiB protect must not bump tlb_gen"
+    );
+    assert_eq!(kvm.page_table_stats(space).expect("stats").huge_pdes, 1);
+
+    kvm.protect(
+        space,
+        GuestRange::new(huge_va + PAGE_SIZE, PAGE_SIZE),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("idempotent sub-2M RW");
+    assert_eq!(
+        kvm.debug_space_tlb_gen(space).expect("tlb_gen"),
+        gen_huge,
+        "idempotent sub-2 MiB protect must not bump tlb_gen"
+    );
+    assert_eq!(
+        kvm.page_table_stats(space).expect("stats").huge_pdes,
+        1,
+        "idempotent sub-2 MiB protect must NOT split the 2 MiB huge PDE"
+    );
+
+    // Full 2 MiB RW -> NONE (bumps), NONE -> READ (no bump), READ -> NONE (bumps),
+    // unmap NONE 2 MiB (no bump).
+    kvm.protect(space, GuestRange::new(huge_va, HUGE_2M_U64), Prot::NONE)
+        .expect("2M RW -> NONE");
+    let gen_huge_none = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    assert_eq!(gen_huge_none, gen_huge + 1);
+
+    kvm.protect(space, GuestRange::new(huge_va, HUGE_2M_U64), Prot::READ)
+        .expect("2M NONE -> READ");
+    assert_eq!(
+        kvm.debug_space_tlb_gen(space).expect("tlb_gen"),
+        gen_huge_none,
+        "2 MiB Prot::NONE -> Prot::READ upgrade must not bump tlb_gen"
+    );
+    assert_eq!(kvm.page_table_stats(space).expect("stats").huge_pdes, 1);
+
+    kvm.protect(space, GuestRange::new(huge_va, HUGE_2M_U64), Prot::NONE)
+        .expect("2M READ -> NONE");
+    let gen_huge_none2 = kvm.debug_space_tlb_gen(space).expect("tlb_gen");
+    assert_eq!(gen_huge_none2, gen_huge_none + 1);
+
+    kvm.unmap(space, GuestRange::new(huge_va, HUGE_2M_U64))
+        .expect("unmap 2M NONE");
+    assert_eq!(
+        kvm.debug_space_tlb_gen(space).expect("tlb_gen"),
+        gen_huge_none2,
+        "unmap of Prot::NONE 2 MiB huge PDE must not bump tlb_gen"
+    );
+    assert_eq!(kvm.page_table_stats(space).expect("stats").huge_pdes, 0);
+
+    // 4. Live concurrent vCPU revocation: RW -> RO, RO -> NONE, unmap 4 KiB, unmap 2 MiB
+    //    must all bump `tlb_gen` and immediately fault the spinning vCPU.
+    let progress_ptr = progress_reg.base as *const AtomicU64;
+    let run_until_revoked =
+        |rip: u64, target_va: u64, expected_access: Access, revoke: &dyn Fn(&KvmPlatform)| {
+            write_u64(progress_reg.base, 0, 0);
+            let kvm_t = Arc::clone(&kvm);
+            let handle = std::thread::spawn(move || {
+                let mut r = X86_64::init_user_regs(rip, code_va);
+                r.rdi = target_va;
+                r.rsi = progress_va;
+                r.r12 = 0;
+                kvm_t.run(vcpu, space, &mut r).expect("run spinning vcpu")
+            });
+            let start = Instant::now();
+            loop {
+                // SAFETY: `progress_ptr` points to 8-byte aligned host memory in `progress_reg`.
+                if unsafe { (*progress_ptr).load(Ordering::Acquire) } > 0 {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "spinning vCPU failed to make progress"
+                );
+                std::thread::yield_now();
+            }
+            let gen_before = kvm.debug_space_tlb_gen(space).expect("tlb_gen before");
+            revoke(&kvm);
+            let gen_after = kvm.debug_space_tlb_gen(space).expect("tlb_gen after");
+            assert!(
+                gen_after > gen_before,
+                "revoking mapped access must bump tlb_gen ({gen_before} -> {gen_after})"
+            );
+            let exit = handle.join().expect("join spinning vcpu");
+            assert_eq!(
+                exit,
+                Exit::Fault {
+                    addr: target_va,
+                    access: expected_access,
+                }
+            );
+        };
+
+    // 4a. 4 KiB RW -> RO revokes write.
+    kvm.map(
+        space,
+        GuestRange::new(page4k_va, PAGE_SIZE),
+        page4k_src,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map 4k RW for live revoke");
+    run_until_revoked(code_va + 0x40, page4k_va, Access::WRITE, &|k| {
+        k.protect(space, GuestRange::new(page4k_va, PAGE_SIZE), Prot::READ)
+            .expect("live 4k RW -> RO");
+    });
+
+    // 4b. 4 KiB RO -> NONE revokes read.
+    run_until_revoked(code_va + 0x60, page4k_va, Access::READ, &|k| {
+        k.protect(space, GuestRange::new(page4k_va, PAGE_SIZE), Prot::NONE)
+            .expect("live 4k RO -> NONE");
+    });
+
+    // 4c. 4 KiB unmap revokes write.
+    kvm.protect(
+        space,
+        GuestRange::new(page4k_va, PAGE_SIZE),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("4k NONE -> RW");
+    run_until_revoked(code_va + 0x40, page4k_va, Access::WRITE, &|k| {
+        k.unmap(space, GuestRange::new(page4k_va, PAGE_SIZE))
+            .expect("live 4k unmap");
+    });
+
+    // 4d. 2 MiB huge unmap revokes write.
+    kvm.map(
+        space,
+        GuestRange::new(huge_va, HUGE_2M_U64),
+        huge_src,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map 2M RW for live unmap");
+    assert_eq!(kvm.page_table_stats(space).expect("stats").huge_pdes, 1);
+    run_until_revoked(code_va + 0x40, huge_va, Access::WRITE, &|k| {
+        k.unmap(space, GuestRange::new(huge_va, HUGE_2M_U64))
+            .expect("live 2M unmap");
+    });
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(progress_reg.id)
+        .expect("release progress");
+    host.release_region(huge_reg.id).expect("release huge");
+    host.release_region(page_reg.id).expect("release page");
+    host.release_region(code_reg.id).expect("release code");
+}
+
+fn run_repeated_ring3_kicks_case(kvm: Arc<KvmPlatform>) {
+    let host = LinuxHost::with_registry(Arc::clone(kvm.registry()));
+    let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+    let data_reg = host.alloc_backing(2 * PAGE).expect("alloc data");
+
+    // Tight Ring-3 loop loading `fs:[0]` into `rax`, `gs:[0]` into `rdx`, incrementing `r12`,
+    // and publishing `r12` to `[rdi]`:
+    //   mov rax, qword ptr fs:[0]   ; 64 48 8b 04 25 00 00 00 00 (9 bytes)
+    //   mov rdx, qword ptr gs:[0]   ; 65 48 8b 14 25 00 00 00 00 (9 bytes)
+    //   inc r12                     ; 49 ff c4                   (3 bytes)
+    //   mov qword ptr [rdi], r12    ; 4c 89 27                   (3 bytes)
+    //   jmp -26                     ; eb e6                      (2 bytes)
+    write_bytes(
+        code_reg.base,
+        0x00,
+        &[
+            0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x65, 0x48, 0x8b, 0x14, 0x25,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0xff, 0xc4, 0x4c, 0x89, 0x27, 0xeb, 0xe6,
+        ],
+    );
+
+    const FS_VAL_A: u64 = 0x1111_2222_3333_4444;
+    const GS_VAL_A: u64 = 0x5555_6666_7777_8888;
+    const FS_VAL_B: u64 = 0xaaaa_bbbb_cccc_dddd;
+    const GS_VAL_B: u64 = 0xeeee_ffff_0000_1111;
+    write_u64(data_reg.base, 0x00, FS_VAL_A);
+    write_u64(data_reg.base, 0x10, GS_VAL_A);
+    write_u64(data_reg.base, 0x20, FS_VAL_B);
+    write_u64(data_reg.base, 0x30, GS_VAL_B);
+    write_u64(data_reg.base, PAGE, 0);
+
+    let space = kvm.new_address_space().expect("new_address_space");
+    let vcpu = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+    let code_va = 0x0040_0000u64;
+    let tls_va = 0x0050_0000u64;
+    let progress_va = 0x0050_1000u64;
+
+    kvm.map(
+        space,
+        GuestRange::new(code_va, PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: code_reg.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    kvm.map(
+        space,
+        GuestRange::new(tls_va, 2 * PAGE_SIZE),
+        MapSource::Extents(ExtentRun {
+            region: data_reg.id,
+            offset: 0,
+            len: 2 * PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map tls+progress");
+
+    let mut regs = X86_64::init_user_regs(code_va, code_va);
+    regs.rdi = progress_va;
+    regs.rsi = 0x1020_3040_5060_7080;
+    regs.rbx = 0x0123_4567_89ab_cdef;
+    regs.rbp = 0xfedc_ba98_7654_3210;
+    regs.r8 = 0x8888_0000_0000_0008;
+    regs.r9 = 0x9999_0000_0000_0009;
+    regs.r12 = 0;
+    regs.r13 = 0xdead_beef_1313_1313;
+    regs.r14 = 0xcafe_babe_1414_1414;
+    regs.r15 = 0xfeed_face_1515_1515;
+    regs.fs_base = tls_va;
+    regs.gs_base = tls_va + 0x10;
+
+    let progress_ptr = (data_reg.base + PAGE) as *const AtomicU64;
+    let mut prev_r12 = 0u64;
+    let mut expected_fs = FS_VAL_A;
+    let mut expected_gs = GS_VAL_A;
+
+    for round in 0..12u32 {
+        if round == 6 {
+            regs.fs_base = tls_va + 0x20;
+            regs.gs_base = tls_va + 0x30;
+            expected_fs = FS_VAL_B;
+            expected_gs = GS_VAL_B;
+            // Require at least 2 loop iterations after switching bases so both
+            // `fs:[0]` and `gs:[0]` are guaranteed reloaded even if interrupted
+            // mid-iteration on the previous kick.
+        }
+        let target_progress = prev_r12 + 2;
+        let expected_fs_base = regs.fs_base;
+        let expected_gs_base = regs.gs_base;
+
+        let kvm_t = Arc::clone(&kvm);
+        let handle = std::thread::spawn(move || {
+            let mut r = regs;
+            let exit = kvm_t.run(vcpu, space, &mut r).expect("run ring3 kick loop");
+            (exit, r)
+        });
+
+        let start = Instant::now();
+        loop {
+            // SAFETY: `progress_ptr` points to 8-byte aligned host memory in `data_reg`.
+            if unsafe { (*progress_ptr).load(Ordering::Acquire) } >= target_progress {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "guest loop stalled on kick round {round} (has_sync_regs={})",
+                kvm.has_sync_regs()
+            );
+            std::thread::yield_now();
+        }
+
+        kvm.kick(vcpu).expect("kick vcpu");
+        let (exit, next_regs) = handle.join().expect("join vcpu");
+        assert_eq!(exit, Exit::Kicked, "round {round}");
+        assert!(
+            next_regs.r12 >= target_progress,
+            "round {round}: r12 did not advance ({} < {target_progress})",
+            next_regs.r12
+        );
+        assert_eq!(next_regs.rax, expected_fs, "round {round}: fs:[0] mismatch");
+        assert_eq!(next_regs.rdx, expected_gs, "round {round}: gs:[0] mismatch");
+        assert_eq!(
+            next_regs.fs_base, expected_fs_base,
+            "round {round}: fs_base"
+        );
+        assert_eq!(
+            next_regs.gs_base, expected_gs_base,
+            "round {round}: gs_base"
+        );
+        assert_eq!(next_regs.rdi, progress_va);
+        assert_eq!(next_regs.rsi, 0x1020_3040_5060_7080);
+        assert_eq!(next_regs.rbx, 0x0123_4567_89ab_cdef);
+        assert_eq!(next_regs.rbp, 0xfedc_ba98_7654_3210);
+        assert_eq!(next_regs.r8, 0x8888_0000_0000_0008);
+        assert_eq!(next_regs.r9, 0x9999_0000_0000_0009);
+        assert_eq!(next_regs.r13, 0xdead_beef_1313_1313);
+        assert_eq!(next_regs.r14, 0xcafe_babe_1414_1414);
+        assert_eq!(next_regs.r15, 0xfeed_face_1515_1515);
+
+        prev_r12 = next_regs.r12;
+        regs = next_regs;
+    }
+
+    kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    kvm.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(data_reg.id).expect("release data");
+    host.release_region(code_reg.id).expect("release code");
+}
+
 /// 4. `set_dirty_tracking(true)` -> dirty -> `set_dirty_tracking(false)` ->
 ///    `set_dirty_tracking(true)` -> clean `take_dirty()` returns empty (no leaked
 ///    stale dirty entries from rings or pending buffer).
@@ -4713,4 +5402,18 @@ fn kvm_x86_64_dirty_tracking_continuous_slot_recycling() {
     kvm.destroy_address_space(space).expect("destroy space");
     host.release_region(final_reg.id).expect("release final");
     host.release_region(code_reg.id).expect("release code");
+}
+
+#[test]
+fn kvm_x86_64_repeated_ring3_kicks_preserve_state_and_advance() {
+    let Some(kvm_sync) = try_kvm() else {
+        return;
+    };
+    run_repeated_ring3_kicks_case(Arc::new(kvm_sync));
+
+    let kvm_no_sync =
+        KvmPlatform::with_registry_without_sync_regs(Arc::new(BackingRegistry::new()))
+            .expect("KvmPlatform::with_registry_without_sync_regs");
+    assert!(!kvm_no_sync.has_sync_regs());
+    run_repeated_ring3_kicks_case(Arc::new(kvm_no_sync));
 }

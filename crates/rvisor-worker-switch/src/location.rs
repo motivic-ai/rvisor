@@ -73,7 +73,7 @@ impl LocationLookup for InMemoryLocationDirectory {
 #[derive(Copy, Clone, Debug)]
 struct CachedLocation {
     entry: LocationEntry,
-    cached_at_ms: u64,
+    expires_at_ms: u64,
 }
 
 /// Per-switch location cache with monotonic `PlacementEpoch` enforcement,
@@ -96,7 +96,7 @@ impl LocationCache {
     /// Look up a fresh (non-expired) cached location entry.
     pub fn get(&self, job_id: JobId, now_ms: u64) -> Option<LocationEntry> {
         let cached = self.entries.get(&job_id)?;
-        if now_ms.saturating_sub(cached.cached_at_ms) >= self.ttl_ms {
+        if now_ms >= cached.expires_at_ms {
             return None;
         }
         Some(cached.entry)
@@ -106,19 +106,49 @@ impl LocationCache {
     ///
     /// Returns `true` if the cache was updated, or `false` if dropped as stale.
     pub fn upsert(&mut self, entry: LocationEntry, now_ms: u64) -> bool {
+        self.upsert_with_remaining_ttl(entry, self.ttl_ms, now_ms)
+    }
+
+    /// Insert or update an entry with an explicit remaining TTL in milliseconds (clamped to
+    /// `self.ttl_ms`), preserving monotonic `PlacementEpoch` ordering.
+    pub fn upsert_with_remaining_ttl(
+        &mut self,
+        entry: LocationEntry,
+        remaining_ttl_ms: u64,
+        now_ms: u64,
+    ) -> bool {
+        if remaining_ttl_ms == 0 {
+            return false;
+        }
         if let Some(existing) = self.entries.get(&entry.job_id)
             && entry.epoch < existing.entry.epoch
         {
             return false;
         }
+        let ttl = remaining_ttl_ms.min(self.ttl_ms);
         self.entries.insert(
             entry.job_id,
             CachedLocation {
                 entry,
-                cached_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(ttl),
             },
         );
         true
+    }
+
+    /// Export all non-expired entries together with their remaining TTL in milliseconds
+    /// relative to `now_ms`.
+    pub fn export_fresh(&self, now_ms: u64) -> Vec<(LocationEntry, u64)> {
+        let mut out: Vec<(LocationEntry, u64)> = self
+            .entries
+            .values()
+            .filter_map(|c| {
+                let rem = c.expires_at_ms.saturating_sub(now_ms);
+                (rem > 0).then_some((c.entry, rem))
+            })
+            .collect();
+        out.sort_by_key(|(e, _)| (e.job_id.shard, e.job_id.sequence));
+        out
     }
 
     /// Apply a `Moved` control update from a peer switch or edge.
@@ -146,7 +176,7 @@ impl LocationCache {
         existing.entry.worker_addr = new_worker_addr;
         existing.entry.region_id = new_region_id;
         existing.entry.epoch = new_epoch;
-        existing.cached_at_ms = now_ms;
+        existing.expires_at_ms = now_ms.saturating_add(self.ttl_ms);
         true
     }
 

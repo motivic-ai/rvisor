@@ -14,6 +14,7 @@ use rvisor_protocol::TenantId;
 use crate::directory::IngressDirectory;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
+use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::routes::{ApiState, get_non_null, now_unix_ms};
 use crate::routes_m5::{parse_json_body_object, require_authenticated};
 use crate::tenancy::{AuthIdentity, constant_time_eq, encode_hex, fill_random_bytes};
@@ -654,6 +655,7 @@ pub(crate) const SERVICE_AUTH_VERIFY_PATH: &str = "/v1/internal/ingress/service-
 pub(crate) fn handle_internal_service_auth_snapshot(
     req: &HttpRequest,
     state: &ApiState,
+    scope: Option<&RouterTokenScope>,
 ) -> HttpResponse {
     let Some(service_id) = req
         .query_param("service_id")
@@ -661,10 +663,23 @@ pub(crate) fn handle_internal_service_auth_snapshot(
     else {
         return bad_request("missing `service_id` query parameter");
     };
+    if let Some(scope) = scope
+        && service_id != scope.service_id
+    {
+        return router_scope_forbidden(Some(state.ingress.directory_version()));
+    }
     let Some(snap) = service_auth_snapshot(&state.ingress, &state.service_tokens, service_id)
     else {
+        if scope.is_some() {
+            return router_scope_forbidden(Some(state.ingress.directory_version()));
+        }
         return service_not_found(state);
     };
+    if let Some(scope) = scope
+        && snap.tenant_id != scope.tenant_id
+    {
+        return router_scope_forbidden(Some(snap.directory_version));
+    }
     let tokens: Vec<JsonValue> = snap
         .tokens
         .iter()
