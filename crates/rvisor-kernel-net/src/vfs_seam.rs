@@ -1041,6 +1041,17 @@ impl NetSubsystem {
         n
     }
 
+    /// Move queued outbound external NIC TX frames into `out` without copying payloads (`O(1)`
+    /// swap when `out` is empty), delivering any deferred wakes.
+    pub fn drain_nic_tx_frames(
+        &self,
+        out: &mut std::collections::VecDeque<crate::wire::nic::CapturedFrame>,
+    ) -> usize {
+        let (n, actions) = self.stack.drain_tx_frames(out, self.now_us());
+        self.execute_deferred(actions, None, None);
+        n
+    }
+
     /// Advance network stack timers (TCP RTO/delack/keepalive/TIME_WAIT and IPv4 reassembly).
     pub fn poll_timers(&self) {
         let actions = self.stack.poll_timers(self.now_us());
@@ -1433,11 +1444,18 @@ impl NetSubsystem {
                 }
                 InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
                 InetSocketKey::Udp { id, domain } => {
-                    let sa = if domain == AF_INET as u8 && matches!(addr, LinuxSockAddr::Unspec) {
-                        SocketAddr::new(IpAddrBytes::UNSPEC_V4, 0)
-                    } else {
-                        linux_to_inet_addr(domain, addr)?
-                    };
+                    // Linux allows `bind(AF_UNSPEC)` on an unbound `AF_INET` socket
+                    // with `0.0.0.0:0` as a compatibility quirk without locking the
+                    // local address/port (so a subsequent `connect` + `AF_UNSPEC`
+                    // disconnect resets `getsockname` back to `0.0.0.0:0`).
+                    if domain == AF_INET as u8 && matches!(addr, LinuxSockAddr::Unspec) {
+                        let local = self.stack.udp_getsockname(id)?;
+                        if local.port != 0 {
+                            return Err(Errno::EINVAL);
+                        }
+                        return Ok(());
+                    }
+                    let sa = linux_to_inet_addr(domain, addr)?;
                     let _ = self.stack.udp_bind(id, sa)?;
                     Ok(())
                 }
