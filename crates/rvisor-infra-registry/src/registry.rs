@@ -512,6 +512,13 @@ impl ManifestRegistry {
 
         self.mutate_and_persist(|state| {
             if enforce_signed_policy {
+                let candidate_ver = parse_build_version(&entry.build_version).ok_or_else(|| {
+                    RegistryError::BuildVerificationFailed(format!(
+                        "signed build_version '{}' is not a valid canonical version (expected v<major>[.<minor>[.<patch>]])",
+                        entry.build_version
+                    ))
+                })?;
+
                 if let Some(existing) = state.builds.get(&entry.build_version) {
                     if existing.build_index != entry.build_index {
                         return Err(RegistryError::BuildVerificationFailed(format!(
@@ -519,23 +526,17 @@ impl ManifestRegistry {
                             entry.build_version
                         )));
                     }
-                } else if entry.active
-                    && let Some(new_ver) = parse_build_version(&entry.build_version)
-                    && let Some((highest_ver, highest_name)) = state
-                        .builds
-                        .values()
-                        .filter(|b| b.active)
-                        .filter_map(|b| {
-                            parse_build_version(&b.build_version)
-                                .map(|parsed| (parsed, b.build_version.as_str()))
-                        })
-                        .max_by_key(|(parsed, _)| *parsed)
-                    && new_ver < highest_ver
-                {
+                } else if let Some(conflict) = state.builds.values().find(|other| {
+                    parse_build_version(&other.build_version) == Some(candidate_ver)
+                }) {
                     return Err(RegistryError::BuildVerificationFailed(format!(
-                        "build version '{}' regresses below active build '{highest_name}'",
-                        entry.build_version
+                        "signed build '{}' conflicts with already-registered version alias '{}'",
+                        entry.build_version, conflict.build_version
                     )));
+                }
+
+                if entry.active {
+                    check_monotonic_activation(state, &entry.build_version, candidate_ver)?;
                 }
             }
             state.builds.insert(entry.build_version.clone(), entry);
@@ -551,8 +552,24 @@ impl ManifestRegistry {
     }
 
     /// Mark a registered warden build as active or inactive (inactive builds drop out of GC roots).
+    ///
+    /// When a [`WardenBuildTrustStore`] is configured, activating a build (`active == true`)
+    /// enforces canonical version parsing and monotonic anti-downgrade ordering against all
+    /// currently active builds.
     pub fn set_build_active(&self, build_version: &str, active: bool) -> Result<(), RegistryError> {
+        let enforce_signed_policy = self.has_build_trust_store();
         self.mutate_and_persist(|state| {
+            if !state.builds.contains_key(build_version) {
+                return Err(RegistryError::NotFound(format!("build '{build_version}'")));
+            }
+            if active && enforce_signed_policy {
+                let candidate_ver = parse_build_version(build_version).ok_or_else(|| {
+                    RegistryError::BuildVerificationFailed(format!(
+                        "signed build_version '{build_version}' is not a valid canonical version (expected v<major>[.<minor>[.<patch>]])"
+                    ))
+                })?;
+                check_monotonic_activation(state, build_version, candidate_ver)?;
+            }
             let build = state
                 .builds
                 .get_mut(build_version)
@@ -977,11 +994,30 @@ fn is_blob_protected_locked(
             .is_some_and(|&rel_epoch| rel_epoch >= mark_epoch)
 }
 
+fn check_monotonic_activation(
+    state: &RegistryState,
+    build_version: &str,
+    candidate_ver: (u64, u64, u64),
+) -> Result<(), RegistryError> {
+    if let Some((highest_ver, highest_name)) = state
+        .builds
+        .values()
+        .filter(|b| b.active)
+        .filter_map(|b| {
+            parse_build_version(&b.build_version).map(|parsed| (parsed, b.build_version.as_str()))
+        })
+        .max_by_key(|(parsed, _)| *parsed)
+        && candidate_ver < highest_ver
+    {
+        return Err(RegistryError::BuildVerificationFailed(format!(
+            "build version '{build_version}' regresses below active build '{highest_name}'"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_build_version(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw
-        .strip_prefix('v')
-        .or_else(|| raw.strip_prefix('V'))
-        .unwrap_or(raw);
+    let trimmed = raw.strip_prefix('v')?;
     let mut parts = trimmed.split('.');
     let major = parse_u64_digits(parts.next()?)?;
     let minor = match parts.next() {
@@ -1000,6 +1036,9 @@ fn parse_build_version(raw: &str) -> Option<(u64, u64, u64)> {
 
 fn parse_u64_digits(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
         return None;
     }
     s.parse().ok()

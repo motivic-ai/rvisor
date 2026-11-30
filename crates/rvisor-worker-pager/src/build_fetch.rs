@@ -30,7 +30,7 @@ pub const DEFAULT_MAX_WARDEN_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 /// Verification and anti-downgrade policy applied by [`WardenBuildFetcher`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BuildFetchPolicy<'a> {
-    /// Currently installed warden build version (e.g. `"v1"` or `"1.2.0"`).
+    /// Currently installed warden build version (e.g. `"v1"` or `"v1.2.0"`).
     ///
     /// When set and `allow_rollback` is `false`, any candidate manifest whose parsed version is
     /// strictly lower than `current_version` is rejected before fetching chunks.
@@ -248,12 +248,13 @@ impl<B: BlobStore> WardenBuildFetcher<B> {
     }
 }
 
-/// Parse a `vN` or semver (`[v]MAJOR[.MINOR[.PATCH]]`) build version into a comparable tuple.
+/// Parse a strict canonical `v<major>[.<minor>[.<patch>]]` build version into a comparable tuple.
+///
+/// Requires a lowercase `'v'` prefix and rejects leading zeros on multi-digit numeric components
+/// (e.g. `"v0"`, `"v1"`, `"v10"`, `"v1.2.3"`, `"v2.0.0"` are accepted; `"v02"`, `"V2"`, `"2"`,
+/// `"v1.02"`, `"v2.00"`, and `"v1-rc1"` are rejected).
 pub fn parse_build_version(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw
-        .strip_prefix('v')
-        .or_else(|| raw.strip_prefix('V'))
-        .unwrap_or(raw);
+    let trimmed = raw.strip_prefix('v')?;
     let mut parts = trimmed.split('.');
     let major = parse_u64_digits(parts.next()?)?;
     let minor = match parts.next() {
@@ -272,6 +273,9 @@ pub fn parse_build_version(raw: &str) -> Option<(u64, u64, u64)> {
 
 fn parse_u64_digits(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
         return None;
     }
     s.parse().ok()
@@ -339,4 +343,46 @@ fn write_atomic_executable(dest_path: &Path, bytes: &[u8]) -> Result<(), PagerEr
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_build_version;
+
+    #[test]
+    fn parse_build_version_enforces_strict_canonical_format() {
+        assert_eq!(parse_build_version("v0"), Some((0, 0, 0)));
+        assert_eq!(parse_build_version("v1"), Some((1, 0, 0)));
+        assert_eq!(parse_build_version("v2"), Some((2, 0, 0)));
+        assert_eq!(parse_build_version("v10"), Some((10, 0, 0)));
+        assert_eq!(parse_build_version("v1.0"), Some((1, 0, 0)));
+        assert_eq!(parse_build_version("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_build_version("v2.0.0"), Some((2, 0, 0)));
+
+        for invalid in [
+            "",
+            "v",
+            "2",
+            "1.2.3",
+            "V2",
+            "V1.2.3",
+            "v02",
+            "v00",
+            "v1.02",
+            "v2.00",
+            "v1.2.03",
+            "v1-rc1",
+            "v1.0.0-alpha",
+            "custom",
+            "v1.",
+            "v1..2",
+            "v1.2.3.4",
+        ] {
+            assert_eq!(
+                parse_build_version(invalid),
+                None,
+                "expected '{invalid}' to be rejected"
+            );
+        }
+    }
 }

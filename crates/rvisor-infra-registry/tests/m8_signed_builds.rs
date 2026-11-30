@@ -14,7 +14,7 @@ use rvisor_blob::split::{
 use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, LocalDirStore, format_key, hash_index};
 use rvisor_infra_registry::{
     GarbageCollector, GcConfig, HttpRequest, InMemoryLiveRootSource, InMemoryVolumeRootSource,
-    ManifestRegistry, ManualClock, RegistryHttpHandler,
+    ManifestRegistry, ManualClock, RegistryError, RegistryHttpHandler,
 };
 
 struct TempDir(PathBuf);
@@ -579,4 +579,210 @@ fn without_trust_store_preserves_backward_compatibility() {
     ));
     assert_eq!(r.status, 200);
     assert_eq!(registry.get_build("v1").unwrap().build_index, unuploaded_id);
+}
+
+#[test]
+fn anti_downgrade_enforced_across_inactive_staging_and_activation_paths() {
+    let tmp = TempDir::new("anti-downgrade-bypass");
+    let signer = WardenBuildSigner::generate("trusted-key").unwrap();
+    let mut trust = WardenBuildTrustStore::new();
+    trust.add_key(signer.key_id(), signer.public_key()).unwrap();
+
+    let (registry, blob_store, handler) = make_test_handler(&tmp, Some(Arc::new(trust)));
+
+    let (v2_id, _) = package_signed_warden_build(
+        blob_store.as_ref(),
+        b"warden-bin-v2",
+        WardenBuildMetadata {
+            build_version: "v2".into(),
+            target_arch: "x86_64".into(),
+            min_schema_epoch: 1,
+            max_schema_epoch: 2,
+        },
+        4096,
+        &signer,
+    )
+    .unwrap();
+    let r_v2 = handler.handle(&req(
+        "POST",
+        "/v1/builds/v2",
+        None,
+        &format!(
+            "{{\"build_index\":\"{}\",\"min_schema_epoch\":1,\"max_schema_epoch\":2,\"active\":true}}",
+            format_key(&v2_id).unwrap()
+        ),
+    ));
+    assert_eq!(r_v2.status, 200);
+
+    // Stage signed v1 with active: false while v2 is active.
+    let (v1_id, _) = package_signed_warden_build(
+        blob_store.as_ref(),
+        b"warden-bin-v1",
+        WardenBuildMetadata {
+            build_version: "v1".into(),
+            target_arch: "x86_64".into(),
+            min_schema_epoch: 1,
+            max_schema_epoch: 1,
+        },
+        4096,
+        &signer,
+    )
+    .unwrap();
+    let v1_key = format_key(&v1_id).unwrap();
+    let r_v1_inactive = handler.handle(&req(
+        "POST",
+        "/v1/builds/v1",
+        None,
+        &format!(
+            "{{\"build_index\":\"{v1_key}\",\"min_schema_epoch\":1,\"max_schema_epoch\":1,\"active\":false}}"
+        ),
+    ));
+    assert_eq!(r_v1_inactive.status, 200);
+    assert!(!registry.get_build("v1").unwrap().active);
+
+    // Bypass attempt 1: POST /v1/builds/v1/active with {"active":true} -> 400 Bad Request.
+    let r_activate = handler.handle(&req(
+        "POST",
+        "/v1/builds/v1/active",
+        None,
+        "{\"active\":true}",
+    ));
+    assert_eq!(
+        r_activate.status,
+        400,
+        "set_build_active(v1, true) must be rejected: {}",
+        String::from_utf8_lossy(&r_activate.body)
+    );
+    assert!(matches!(
+        registry.set_build_active("v1", true),
+        Err(RegistryError::BuildVerificationFailed(_))
+    ));
+    assert!(!registry.get_build("v1").unwrap().active);
+
+    // Bypass attempt 2: re-POST /v1/builds/v1 with active: true -> 400 Bad Request.
+    let r_reregister = handler.handle(&req(
+        "POST",
+        "/v1/builds/v1",
+        None,
+        &format!(
+            "{{\"build_index\":\"{v1_key}\",\"min_schema_epoch\":1,\"max_schema_epoch\":1,\"active\":true}}"
+        ),
+    ));
+    assert_eq!(
+        r_reregister.status,
+        400,
+        "re-registering v1 with active:true must be rejected: {}",
+        String::from_utf8_lossy(&r_reregister.body)
+    );
+    assert!(!registry.get_build("v1").unwrap().active);
+    assert!(registry.get_build("v2").unwrap().active);
+}
+
+#[test]
+fn unparseable_and_non_canonical_signed_build_versions_rejected_fail_closed() {
+    let tmp = TempDir::new("canonical-versions");
+    let signer = WardenBuildSigner::generate("trusted-key").unwrap();
+    let mut trust = WardenBuildTrustStore::new();
+    trust.add_key(signer.key_id(), signer.public_key()).unwrap();
+
+    let (registry, blob_store, handler) = make_test_handler(&tmp, Some(Arc::new(trust)));
+
+    // Register canonical signed v2 first.
+    let (v2_id, _) = package_signed_warden_build(
+        blob_store.as_ref(),
+        b"warden-bin-v2",
+        WardenBuildMetadata {
+            build_version: "v2".into(),
+            target_arch: "x86_64".into(),
+            min_schema_epoch: 1,
+            max_schema_epoch: 2,
+        },
+        4096,
+        &signer,
+    )
+    .unwrap();
+    let r_v2 = handler.handle(&req(
+        "POST",
+        "/v1/builds/v2",
+        None,
+        &format!(
+            "{{\"build_index\":\"{}\",\"min_schema_epoch\":1,\"max_schema_epoch\":2,\"active\":true}}",
+            format_key(&v2_id).unwrap()
+        ),
+    ));
+    assert_eq!(r_v2.status, 200);
+
+    // Unparseable signed versions must fail closed (HTTP 400), whether active or inactive.
+    for (bad_ver, active) in [
+        ("v1-rc1", true),
+        ("v1-rc1", false),
+        ("custom", true),
+        ("v1.0.0-alpha", true),
+    ] {
+        let (bad_id, _) = package_signed_warden_build(
+            blob_store.as_ref(),
+            format!("bin-{bad_ver}-{active}").as_bytes(),
+            WardenBuildMetadata {
+                build_version: bad_ver.into(),
+                target_arch: "x86_64".into(),
+                min_schema_epoch: 1,
+                max_schema_epoch: 2,
+            },
+            4096,
+            &signer,
+        )
+        .unwrap();
+        let resp = handler.handle(&req(
+            "POST",
+            &format!("/v1/builds/{bad_ver}"),
+            None,
+            &format!(
+                "{{\"build_index\":\"{}\",\"min_schema_epoch\":1,\"max_schema_epoch\":2,\"active\":{active}}}",
+                format_key(&bad_id).unwrap()
+            ),
+        ));
+        assert_eq!(
+            resp.status,
+            400,
+            "unparseable version '{bad_ver}' (active={active}) must fail closed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert!(registry.get_build(bad_ver).is_none());
+    }
+
+    // Non-canonical spellings and numeric aliases of already-registered "v2" must ALL be rejected.
+    for alias in ["v02", "V2", "2", "v2.00", "v2.0", "v2.0.0"] {
+        let (alias_id, _) = package_signed_warden_build(
+            blob_store.as_ref(),
+            format!("bin-alias-{alias}").as_bytes(),
+            WardenBuildMetadata {
+                build_version: alias.into(),
+                target_arch: "x86_64".into(),
+                min_schema_epoch: 1,
+                max_schema_epoch: 2,
+            },
+            4096,
+            &signer,
+        )
+        .unwrap();
+        let resp = handler.handle(&req(
+            "POST",
+            &format!("/v1/builds/{alias}"),
+            None,
+            &format!(
+                "{{\"build_index\":\"{}\",\"min_schema_epoch\":1,\"max_schema_epoch\":2,\"active\":true}}",
+                format_key(&alias_id).unwrap()
+            ),
+        ));
+        assert_eq!(
+            resp.status,
+            400,
+            "non-canonical/alias version '{alias}' must be rejected: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert!(registry.get_build(alias).is_none());
+    }
+
+    assert_eq!(registry.list_builds().len(), 1);
+    assert_eq!(registry.get_build("v2").unwrap().build_index, v2_id);
 }
