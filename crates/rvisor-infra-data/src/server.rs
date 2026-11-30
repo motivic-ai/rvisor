@@ -13,11 +13,14 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering}
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rvisor_infra_log::raft::{RaftNode, StateMachine};
+
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
     RawFrameHeader, read_raw_frame, write_frame, write_raw_error_frame,
 };
+use crate::raft_log::RaftDataLog;
 use crate::service::{BufferedBurstFrame, DataService};
 
 /// Default upper bound on concurrent accepted client connections.
@@ -151,7 +154,27 @@ impl Listener {
     }
 }
 
-type ShutdownHook = Box<dyn FnOnce() + Send>;
+type ShutdownHook = Box<dyn FnOnce(Option<Duration>) + Send>;
+
+/// Cap the Raft leadership-transfer timeout so planned transfer has plenty of time for several
+/// RTTs while leaving slack for `raft_log.shutdown()` before the process's `--shutdown-timeout-ms`
+/// deadline even if all followers are dead or partitioned.
+fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
+    const MAX_TRANSFER_BUDGET: Duration = Duration::from_millis(500);
+    const SHUTDOWN_SLACK: Duration = Duration::from_millis(100);
+    match remaining {
+        None => MAX_TRANSFER_BUDGET,
+        Some(rem) if rem.is_zero() => Duration::ZERO,
+        Some(rem) => {
+            let safe = rem.saturating_sub(SHUTDOWN_SLACK);
+            if safe.is_zero() {
+                rem / 2
+            } else {
+                safe.min(MAX_TRANSFER_BUDGET)
+            }
+        }
+    }
+}
 
 /// Pipelined binary `RVDT` v1 server exposing a [`DataService`] over TCP or Unix domain sockets.
 ///
@@ -232,7 +255,43 @@ impl DataServer {
     /// cutting off a proposal. A connection blocked writing to a client that does not read, or
     /// idle in a read, does not hold it.
     pub fn on_writes_stopped(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
-        self.on_writes_stopped = Some(Box::new(hook));
+        self.on_writes_stopped = Some(Box::new(move |_| hook()));
+        self
+    }
+
+    /// Attach a [`RaftDataLog`] to be gracefully stopped during server shutdown once all
+    /// in-flight requests and the reaper have stopped.
+    ///
+    /// If this replica is currently the Raft leader and shutdown budget remains, it attempts a
+    /// bounded Raft §3.10 planned leadership transfer (`transfer_leadership(None, budget)`) so
+    /// the group hands off leadership in ~1 RTT without waiting for an election timeout, then
+    /// unconditionally calls `raft_log.shutdown()`.
+    pub fn with_raft_shutdown<S: StateMachine + 'static>(
+        mut self,
+        raft_log: Arc<RaftDataLog<RaftNode<S>>>,
+    ) -> Self {
+        self.on_writes_stopped = Some(Box::new(move |remaining| {
+            let budget = leadership_transfer_budget(remaining);
+            if !budget.is_zero() && raft_log.is_leader() {
+                let started = Instant::now();
+                match raft_log.transfer_leadership(None, budget) {
+                    Ok(new_leader) => {
+                        eprintln!(
+                            "rvisor-infra-data: transferred Raft leadership to node {} in {} ms",
+                            new_leader,
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "rvisor-infra-data: Raft leadership transfer did not complete after {} ms: {err}",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                }
+            }
+            raft_log.shutdown();
+        }));
         self
     }
 
@@ -496,12 +555,21 @@ fn run_accept_loop(
                 close_listener(l);
             }
             if let Some(hook) = on_writes_stopped.take() {
-                wait_for_dispatches(&workers, reaper, until);
-                hook();
+                let dispatch_until = match (until, shutdown_timeout) {
+                    (Some(d), Some(t)) if t >= Duration::from_millis(200) => {
+                        let reserve = (t / 4).min(Duration::from_millis(250));
+                        d.checked_sub(reserve).or(Some(began))
+                    }
+                    (u, _) => u,
+                };
+                wait_for_dispatches(&workers, reaper, dispatch_until);
+                let remaining = until.map(|d| d.saturating_duration_since(Instant::now()));
+                hook(remaining);
                 eprintln!(
                     "rvisor-infra-data: Raft node stopped {} ms into the drain",
                     began.elapsed().as_millis()
                 );
+                workers.retain(|(h, _)| !h.is_finished());
             }
             deadline = Some(until);
         }
