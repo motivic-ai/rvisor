@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use rvisor_guest::json::JsonValue;
 use rvisor_guest::{
-    ForkRequest, GuestError, GuestInterface, HoldRequest, MaintenanceEvent, SignalEvent,
-    SnapshotRequest, TransactionResult, validate_signal_spec,
+    BINARY_VERSION, BINARY_VERSION_TAG, ForkRequest, GuestError, GuestInterface, HoldRequest,
+    MaintenanceEvent, SignalEvent, SnapshotRequest, TransactionResult, validate_signal_spec,
 };
 
+const BINARY_NAME: &str = "rvisor-guest";
 const DEFAULT_WATCH_INTERVAL_MS: u64 = 50;
 
+#[derive(Debug)]
 enum CliError {
     Usage(String),
     Guest(GuestError),
@@ -33,6 +35,7 @@ struct GlobalOpts {
     cgroup_root: Option<PathBuf>,
     json: bool,
     help: bool,
+    version: bool,
 }
 
 fn main() {
@@ -59,6 +62,11 @@ fn run(args: &[String]) -> Result<(), CliError> {
         return Ok(());
     }
 
+    if global.version {
+        println!("{}", format_version_text());
+        return Ok(());
+    }
+
     let Some(cmd) = subcommand else {
         print_usage_to_stderr();
         process::exit(2);
@@ -67,6 +75,10 @@ fn run(args: &[String]) -> Result<(), CliError> {
     if cmd == "help" {
         print_usage();
         return Ok(());
+    }
+
+    if cmd == "version" {
+        return cmd_version(&sub_args, global.json);
     }
 
     let defaults = GuestInterface::from_env();
@@ -102,6 +114,7 @@ fn parse_global_args(
         cgroup_root: None,
         json: false,
         help: false,
+        version: false,
     };
     let mut subcommand: Option<String> = None;
     let mut sub_args: Vec<String> = Vec::new();
@@ -129,6 +142,9 @@ fn parse_global_args(
             }
             "-h" | "--help" => {
                 global.help = true;
+            }
+            "-V" | "--version" => {
+                global.version = true;
             }
             "--json" => {
                 global.json = true;
@@ -197,6 +213,31 @@ fn reject_extra_args(cmd: &str, args: &[String]) -> Result<(), CliError> {
         )));
     }
     Ok(())
+}
+
+fn cmd_version(args: &[String], json: bool) -> Result<(), CliError> {
+    reject_extra_args("version", args)?;
+    if json {
+        println!("{}", version_json().to_pretty_string());
+    } else {
+        println!("{}", format_version_text());
+    }
+    Ok(())
+}
+
+fn format_version_text() -> String {
+    format!("{BINARY_NAME} {BINARY_VERSION_TAG}")
+}
+
+fn version_json() -> JsonValue {
+    JsonValue::Object(vec![
+        ("binary".into(), JsonValue::str(BINARY_NAME)),
+        ("binary_version".into(), JsonValue::Number(BINARY_VERSION)),
+        (
+            "binary_version_tag".into(),
+            JsonValue::str(BINARY_VERSION_TAG),
+        ),
+    ])
 }
 
 fn cmd_info(guest: &GuestInterface, args: &[String], json: bool) -> Result<(), CliError> {
@@ -855,6 +896,7 @@ Global options:
   --root <dir>           Guest interface root (default: $RVISOR_GUEST_DIR or /run/rvisor)
   --cgroup-root <dir>    Cgroup v2 root (default: $RVISOR_CGROUP_DIR or /sys/fs/cgroup)
   --json                 Format output as JSON
+  -V, --version          Show binary version
   -h, --help             Show this help message
 
 Subcommands:
@@ -871,7 +913,8 @@ Subcommands:
   fork [--option k=v]                     Trigger a fork transaction
   lifetime [value]                        Read or update the sandbox lifetime attribute
   load [get | [set] <score>]              Read or report the replica numeric load score (/run/rvisor/load)
-  limits                                  Read cgroup v2 resource limits and usage";
+  limits                                  Read cgroup v2 resource limits and usage
+  version                                 Print binary version (supports --json)";
 
 fn print_usage() {
     println!("{USAGE_TEXT}");
@@ -879,4 +922,52 @@ fn print_usage() {
 
 fn print_usage_to_stderr() {
     eprintln!("{USAGE_TEXT}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_version_flags_and_subcommand() {
+        let (opts, sub, args) = parse_global_args(&s(&["-V"])).unwrap();
+        assert!(opts.version);
+        assert!(sub.is_none());
+        assert!(args.is_empty());
+
+        let (opts, sub, args) = parse_global_args(&s(&["--version"])).unwrap();
+        assert!(opts.version);
+        assert!(sub.is_none());
+        assert!(args.is_empty());
+
+        let (opts, sub, args) = parse_global_args(&s(&["version", "--json"])).unwrap();
+        assert!(!opts.version);
+        assert!(opts.json);
+        assert_eq!(sub.as_deref(), Some("version"));
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn version_text_and_json_match_protocol_constants() {
+        assert_eq!(
+            format_version_text(),
+            format!("rvisor-guest {BINARY_VERSION_TAG}")
+        );
+        assert_eq!(
+            version_json().to_compact_string(),
+            format!(
+                r#"{{"binary":"rvisor-guest","binary_version":{BINARY_VERSION},"binary_version_tag":"{BINARY_VERSION_TAG}"}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn cmd_version_rejects_extra_args() {
+        let err = cmd_version(&s(&["extra"]), false).unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)));
+    }
 }
