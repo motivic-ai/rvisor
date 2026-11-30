@@ -3961,3 +3961,137 @@ ceiling saving at the platform layer, spin (F1 - P1)          724.9
 2. **The filters and the FP state are not where the time goes:** the vCPU-shaped filter costs about 14 ns on a native `svc` and a second one about 2 ns, both inside the spread; the frame carries one 528-byte `fpsimd` record whether or not the guest has just written `v0`-`v31` (no SVE here, so no `sve` record), and writing them changes the trap by 10 ns, inside the spread. The stub handler's own register copying is about 22 ns, also inside the spread.
 3. **The ceiling:** a patched site that keeps the same hand-off measures 282 ns (P1) against 950 ns for the whole trap (F1), 3.4× less and 668 ns saved per syscall at the platform layer. That is the loose bound: P1 has no `Platform::run` bookkeeping, which stays with patching, so by this section's own accounting the ceiling is 950 / (282 + 120) ≈ 2.4×. P1 is indistinguishable from the bare hand-off (H1), so the trampoline's register save, `x8` check and trylock cost nothing measurable here. P1 also leaves out the per-thread lookup that multi-threaded guests need (design note section 2); with one extra filtered `svc` for it (`gettid`, about K2 = 159 ns) a real patched site would be about 560 ns, 41 % under F1. These are ceilings on a Docker VM, not a prediction of the warden's number.
 4. **Open:** all of it on native hardware (the rented Neoverse-V1 machine of the section "Native arm64 Linux" above measured `trap_cost` at 2.36 µs p50 there, with a 0.23 µs native `svc`, so the split may differ a lot); whether an SVE CPU puts an `sve` record with register payload in the `SIGSYS` frame when the guest has just used SVE (K0s / K3s, SVE hosts only); and the futex rows (22 to 36 µs, wake-up latency of a busy VM; the spread swallows every difference between them, so nothing is decided by them).
+
+
+---
+
+# arm64 `SeccompTrapPlatform` Fork & Address-Space Lifecycle (`fork_cost`)
+
+Profiling `SeccompTrapPlatform` on arm64 (`fork_cost`, commit `7dd207b5`) showed that 85% of a fork-and-exit address-space lifecycle (873 µs in a single-run profile) sat in three places: `new_address_space` (~407 µs), spawning slot 0 lazily inside `first run` (~157 µs), and synchronous `wait4` inside `destroy_address_space` (~181 µs).
+
+`bb672646` (from `4eff70b6`) makes three changes in `src/systrap/arm64.rs`:
+1. **Eager slot 0 in `StubProcess::spawn`:** pre-spawns vCPU slot 0 before any guest code has ever run (using `pidfd_open` + `STATE_STUB_READY` without `/proc/<tid>/status`; slots spawned after guest code may have run keep full `/proc` verification).
+2. **Synchronous guest-memory revocation + deferred reap:** `destroy_address_space` unmaps `[0, stub_base)` on Thread 0 (flushing TLBs across all CPUs), sends `SIGKILL` to every vCPU process and the stub, and hands `wait4` reaping to a background keeper thread (falling back to synchronous `terminate_and_reap` whenever `Arc::strong_count > 1` or revocation/kill fails). `Drop for SeccompTrapPlatform` drains the keeper synchronously.
+3. **Single-thread `StubKeeper` with one pristine spare stub:** activates only on the second `new_address_space()` (zero overhead for single-space sandboxes), keeps at most one never-used spare stub (with slot 0 parked), waits if a spare is already in flight instead of double-spawning, and reaps an idle spare after 2 s.
+
+An alternative two-thread design (splitting `wait4` reaping onto a separate reaper thread) was also measured and discarded: it was slower in the same VM (Part 1 whole lifecycle 621.6 vs 570.8 µs; Part 2 `fork_guest` 731.7/758.6/799.4 vs 705.3/745.6/774.8 µs) due to kernel lock contention across concurrent `clone` and `wait4`, while adding a second thread.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM). No `runsc` installed (column skipped).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden`) and `bench` profile (`fork_cost`).
+- **Commits:** baseline `7dd207b5` vs `bb672646` (identical outside `src/systrap/arm64.rs`), built into separate binaries and run interleaved over 3 rounds in one container.
+
+## Reproducible Command
+
+```sh
+cargo build --release -p rvisor-warden && FORK_COST_ITERS=100 FORK_COST_ROUNDS=3 FORK_COST_FORKS=200 cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+## Interleaved 3-round A/B summary (`7dd207b5` vs `bb672646`, median (min–max) in µs)
+
+| Row | baseline (`7dd207b5`) | eager slot 0 + `StubKeeper` (`bb672646`) | Delta (medians) |
+|---|---:|---:|---:|
+| Part 1: `new_address_space` p50 | 335.5 (334.8–347.0) | 413.7 (390.8–417.9) | +23% (now includes eager slot 0 when tight loop outruns 1 spare; 0.2–0.3 µs on spare hit) |
+| Part 1: `first run (to trap)` p50 | 149.2 (149.1–152.0) | 22.4 (19.2–22.8) | **6.7x faster** |
+| Part 1: `destroy_address_space` p50 | 158.7 (157.7–162.5) | 11.0 (11.0–11.1) | **14.4x faster** |
+| Part 1: `whole life cycle` p50 | 747.2 (742.2–757.8) | 578.1 (550.0–581.8) | **-22.6%** |
+| Part 2: `rvisor-warden systrap` (0 dirty) | 895.4 (895.2–914.1) | 700.4 (694.9–703.0) | **-21.8%** |
+| Part 2: `rvisor-warden systrap` (64 dirty) | 931.1 (929.7–939.2) | 728.8 (724.0–737.4) | **-21.7%** |
+| Part 2: `rvisor-warden systrap` (1024 dirty) | 998.1 (997.1–1012.4) | 768.5 (763.8–776.9) | **-23.0%** |
+| Part 2: native Linux (0 / 64 / 1024 dirty) | 61.5 / 70.9 / 85.4 | 62.1 / 70.3 / 85.3 | — |
+
+## Decision
+
+Keep the single-thread `StubKeeper` + eager slot 0 (`bb672646`): every end-to-end `rvisor-warden systrap` fork row improves by 22–23% with non-overlapping spreads across all 3 interleaved rounds, and workloads with >= 500 µs between forks hit the warm spare in ~0.3 µs. Open: measure with `runsc` on a native arm64 VM once merged.
+
+<details><summary>Raw interleaved A/B summary lines, 3 rounds (<code>7dd207b5</code> vs <code>bb672646</code>)</summary>
+
+```text
+=== ROUND 1 base ===
+new_address_space        | p50=    347.0 us | p10=    323.0 | p90=    376.8 | min=    286.0 | max=    415.4
+first run (to trap)      | p50=    149.1 us | p10=    136.5 | p90=    169.2 | min=    104.7 | max=    194.1
+destroy_address_space    | p50=    157.7 us | p10=     78.2 | p90=    200.0 | min=     63.9 | max=    263.1
+whole life cycle         | p50=    757.8 us | p10=    672.2 | p90=    816.5 | min=    575.9 | max=    942.9
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.5 | min=     55.6 | max=     62.4 | n=3
+rvisor-warden systrap      | median=    895.4 | min=    886.1 | max=    897.4 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.9 | min=     70.8 | max=     71.6 | n=3
+rvisor-warden systrap      | median=    931.1 | min=    930.1 | max=    932.2 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.4 | min=     85.4 | max=     86.4 | n=3
+rvisor-warden systrap      | median=   1012.4 | min=    995.4 | max=   1017.6 | n=3
+=== ROUND 1 keeper ===
+new_address_space        | p50=    390.8 us | p10=    324.4 | p90=    477.2 | min=    271.2 | max=    548.2
+first run (to trap)      | p50=     19.2 us | p10=     15.1 | p90=     26.0 | min=     13.2 | max=    113.9
+destroy_address_space    | p50=     11.0 us | p10=      9.6 | p90=     23.8 | min=      6.8 | max=     72.2
+whole life cycle         | p50=    550.0 us | p10=    462.8 | p90=    638.6 | min=    410.1 | max=    699.1
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.7 | min=     57.4 | max=     62.5 | n=3
+rvisor-warden systrap      | median=    694.9 | min=    694.8 | max=    695.8 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     69.7 | min=     69.5 | max=     70.6 | n=3
+rvisor-warden systrap      | median=    724.0 | min=    723.6 | max=    741.1 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.3 | min=     85.1 | max=     85.3 | n=3
+rvisor-warden systrap      | median=    768.5 | min=    765.9 | max=    793.7 | n=3
+=== ROUND 2 base ===
+new_address_space        | p50=    334.8 us | p10=    318.4 | p90=    371.3 | min=    304.5 | max=    402.5
+first run (to trap)      | p50=    149.2 us | p10=    135.5 | p90=    164.8 | min=    123.5 | max=    192.9
+destroy_address_space    | p50=    162.5 us | p10=     89.5 | p90=    194.4 | min=     62.5 | max=    214.9
+whole life cycle         | p50=    742.2 us | p10=    677.4 | p90=    790.5 | min=    637.0 | max=    844.4
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.8 | min=     62.1 | max=     63.1 | n=3
+rvisor-warden systrap      | median=    895.2 | min=    894.4 | max=    896.1 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.1 | min=     69.9 | max=     70.6 | n=3
+rvisor-warden systrap      | median=    929.7 | min=    925.6 | max=    930.3 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.0 | min=     81.2 | max=     85.5 | n=3
+rvisor-warden systrap      | median=    998.1 | min=    988.0 | max=   1067.7 | n=3
+=== ROUND 2 keeper ===
+new_address_space        | p50=    417.9 us | p10=    374.0 | p90=    496.8 | min=    308.2 | max=    600.5
+first run (to trap)      | p50=     22.4 us | p10=     19.3 | p90=     27.1 | min=     15.9 | max=    129.0
+destroy_address_space    | p50=     11.0 us | p10=      9.7 | p90=     24.0 | min=      7.8 | max=    106.5
+whole life cycle         | p50=    581.8 us | p10=    530.5 | p90=    659.0 | min=    454.7 | max=    783.2
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.3 | min=     58.7 | max=     62.4 | n=3
+rvisor-warden systrap      | median=    703.0 | min=    691.6 | max=    703.3 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.3 | min=     70.2 | max=     70.5 | n=3
+rvisor-warden systrap      | median=    737.4 | min=    733.6 | max=    741.7 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.8 | min=     85.1 | max=     86.0 | n=3
+rvisor-warden systrap      | median=    776.9 | min=    767.1 | max=    777.4 | n=3
+=== ROUND 3 base ===
+new_address_space        | p50=    335.5 us | p10=    322.2 | p90=    365.0 | min=    308.9 | max=    401.2
+first run (to trap)      | p50=    152.0 us | p10=    133.5 | p90=    172.1 | min=    128.5 | max=    203.7
+destroy_address_space    | p50=    158.7 us | p10=     71.1 | p90=    193.4 | min=     62.2 | max=    231.9
+whole life cycle         | p50=    747.2 us | p10=    668.9 | p90=    795.7 | min=    633.3 | max=    844.1
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     61.4 | min=     56.8 | max=     61.7 | n=3
+rvisor-warden systrap      | median=    914.1 | min=    897.3 | max=    920.6 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     71.0 | min=     70.5 | max=     71.8 | n=3
+rvisor-warden systrap      | median=    939.2 | min=    932.4 | max=    943.0 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     85.7 | min=     85.2 | max=     87.2 | n=3
+rvisor-warden systrap      | median=    997.1 | min=    993.8 | max=    998.6 | n=3
+=== ROUND 3 keeper ===
+new_address_space        | p50=    413.7 us | p10=    360.9 | p90=    497.6 | min=    329.4 | max=    610.5
+first run (to trap)      | p50=     22.8 us | p10=     18.3 | p90=     28.8 | min=     15.6 | max=     55.4
+destroy_address_space    | p50=     11.1 us | p10=      9.6 | p90=     23.8 | min=      7.5 | max=     86.1
+whole life cycle         | p50=    578.1 us | p10=    517.7 | p90=    661.5 | min=    487.8 | max=    782.5
+--- fork_guest: parent has 0 dirty private pages, child writes 0 ---
+native Linux               | median=     62.1 | min=     42.0 | max=     64.2 | n=3
+rvisor-warden systrap      | median=    700.4 | min=    700.1 | max=    704.8 | n=3
+--- fork_guest: parent has 64 dirty private pages, child writes 4 ---
+native Linux               | median=     70.5 | min=     65.0 | max=     70.8 | n=3
+rvisor-warden systrap      | median=    728.8 | min=    726.6 | max=    740.6 | n=3
+--- fork_guest: parent has 1024 dirty private pages, child writes 16 ---
+native Linux               | median=     84.7 | min=     84.7 | max=     85.6 | n=3
+rvisor-warden systrap      | median=    763.8 | min=    762.1 | max=    767.9 | n=3
+```
+
+</details>
