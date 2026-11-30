@@ -57,6 +57,12 @@ pub struct PagerConfig {
     /// Most bytes of cache files one job may be handed over its life (default `None`:
     /// `max_cache_bytes`); see [`CacheConfig::max_job_bytes`].
     pub max_job_bytes: Option<u64>,
+    /// Optional global byte budget for the external bucket cache (`<cache_dir>/ext/`; default
+    /// `None` = unlimited).
+    pub max_ext_cache_bytes: Option<u64>,
+    /// Optional per-tenant byte budget for the external bucket cache
+    /// (`<cache_dir>/ext/<tenant>/`; default `None` = unlimited).
+    pub max_ext_tenant_bytes: Option<u64>,
     /// Runtime fetch unit in bytes (default [`DEFAULT_FETCH_UNIT`] = 256 KiB).
     pub fetch_unit_bytes: usize,
     /// Cryptographic leaf verification mode (default [`VerifyMode::Eager`]).
@@ -85,6 +91,8 @@ impl fmt::Debug for PagerConfig {
             .field("cache_dir", &self.cache_dir)
             .field("max_cache_bytes", &self.max_cache_bytes)
             .field("max_job_bytes", &self.max_job_bytes)
+            .field("max_ext_cache_bytes", &self.max_ext_cache_bytes)
+            .field("max_ext_tenant_bytes", &self.max_ext_tenant_bytes)
             .field("fetch_unit_bytes", &self.fetch_unit_bytes)
             .field("verify_mode", &self.verify_mode)
             .field("freshness_window_f_ms", &self.freshness_window_f_ms)
@@ -109,6 +117,8 @@ impl PagerConfig {
             cache_dir: cache_dir.into(),
             max_cache_bytes: 256 * 1024 * 1024,
             max_job_bytes: None,
+            max_ext_cache_bytes: None,
+            max_ext_tenant_bytes: None,
             fetch_unit_bytes: DEFAULT_FETCH_UNIT,
             verify_mode: VerifyMode::Eager,
             freshness_window_f_ms: DEFAULT_FRESHNESS_WINDOW_F_MS,
@@ -251,8 +261,13 @@ impl PagerDaemon {
             ..UploadConfig::default()
         };
         let uploader = PagerUploader::new(upload_cfg, Arc::clone(&store));
-        let external =
-            ExternalCache::new(&config.cache_dir, config.fetch_unit_bytes, external_fetcher)?;
+        let external = ExternalCache::with_budgets(
+            &config.cache_dir,
+            config.fetch_unit_bytes,
+            config.max_ext_cache_bytes,
+            config.max_ext_tenant_bytes,
+            external_fetcher,
+        )?;
         let prefetch_pool = PrefetchPool::spawn(Arc::clone(&cache), config.prefetch_workers)?;
 
         let shared = Arc::new(DaemonShared {
@@ -1004,6 +1019,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut s3_secret_key: String = String::new();
     let mut max_cache_bytes: u64 = 256 * 1024 * 1024;
     let mut max_job_bytes: Option<u64> = None;
+    let mut max_ext_cache_bytes: Option<u64> = None;
+    let mut max_ext_tenant_bytes: Option<u64> = None;
     let mut fetch_unit_bytes: usize = DEFAULT_FETCH_UNIT;
     let mut verify_mode = VerifyMode::Eager;
     let mut freshness_window_f_ms: u64 = DEFAULT_FRESHNESS_WINDOW_F_MS;
@@ -1020,7 +1037,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      rvisor-worker-pager --cache-dir <PATH> [--socket <PATH>] [--admin-socket <PATH>] [--addr-file <PATH>]\n                      \
                      [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT|unix:///PATH>]\n                      \
                      [--s3-endpoint <URL> --s3-bucket <NAME> --s3-region <REG> --s3-access-key <ID> --s3-secret-key <KEY>]\n                      \
-                     [--max-cache-bytes <N>] [--max-job-bytes <N>] [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
+                     [--max-cache-bytes <N>] [--max-job-bytes <N>] [--max-ext-cache-bytes <N>] [--max-ext-tenant-bytes <N>]\n                      \
+                     [--fetch-unit-bytes <N>] [--verify-mode <eager|lazy|skip-trusted>]\n                      \
                      [--freshness-window-ms <N>] [--exit-after-ms <N>] [--exit-on-stdin-eof]\n\n\
                      --max-job-bytes <N>  bytes of cache files one job may be handed over its whole life\n\
                      (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
@@ -1078,6 +1096,20 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                 let raw = next_arg(args, &mut i, "--max-job-bytes")?;
                 max_job_bytes = Some(raw.parse().map_err(|e| {
                     PagerError::InvalidConfig(format!("invalid --max-job-bytes {raw:?}: {e}"))
+                })?);
+            }
+            "--max-ext-cache-bytes" => {
+                let raw = next_arg(args, &mut i, "--max-ext-cache-bytes")?;
+                max_ext_cache_bytes = Some(raw.parse().map_err(|e| {
+                    PagerError::InvalidConfig(format!("invalid --max-ext-cache-bytes {raw:?}: {e}"))
+                })?);
+            }
+            "--max-ext-tenant-bytes" => {
+                let raw = next_arg(args, &mut i, "--max-ext-tenant-bytes")?;
+                max_ext_tenant_bytes = Some(raw.parse().map_err(|e| {
+                    PagerError::InvalidConfig(format!(
+                        "invalid --max-ext-tenant-bytes {raw:?}: {e}"
+                    ))
                 })?);
             }
             "--fetch-unit-bytes" => {
@@ -1166,6 +1198,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut cfg = PagerConfig::new(cache_dir);
     cfg.max_cache_bytes = max_cache_bytes;
     cfg.max_job_bytes = max_job_bytes;
+    cfg.max_ext_cache_bytes = max_ext_cache_bytes;
+    cfg.max_ext_tenant_bytes = max_ext_tenant_bytes;
     cfg.fetch_unit_bytes = fetch_unit_bytes;
     cfg.verify_mode = verify_mode;
     cfg.freshness_window_f_ms = freshness_window_f_ms;
