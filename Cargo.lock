@@ -1281,6 +1281,7 @@ dependencies = [
  "rvisor-warden-snapshot",
  "rvisor-worker",
  "rvisor-worker-pager",
+ "sha2 0.11.2",
  "signal-hook",
 ]
 
