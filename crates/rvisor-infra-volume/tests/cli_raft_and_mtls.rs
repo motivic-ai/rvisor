@@ -1,0 +1,1225 @@
+#![forbid(unsafe_code)]
+
+//! End-to-end integration and black-box CLI tests for `rvisor-infra-volume` multi-node Raft
+//! (`VolumeRaftStateMachine` + `RVVR` snapshots) and `rvisor-infra-svid` mTLS 1.3 transport.
+
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustls_pki_types::ServerName;
+use rvisor_blob::{BlobSlice, BlobStore, LocalDirStore};
+use rvisor_infra_log::raft::{
+    BoundRaftNode, ClusterConfig, DEFAULT_RAFT_TLS_SERVER_NAME, NodeId, RaftConfig, RaftNode,
+    ReplicatedLog, WalDurability,
+};
+use rvisor_infra_svid::{
+    DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, LeafSvid,
+    PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TrustBundleStore,
+    TwoLoopAuthority, build_mtls_client_config, now_unix_secs,
+};
+use rvisor_infra_volume::{
+    ExtentBacking, ExtentDelta, InodeId, LeaseMode, ROOT_INODE, RaftVolumeLog, SystemClock,
+    VolumeClient, VolumeConfig, VolumeError, VolumeId, VolumeLog, VolumeRaftMtlsConfig,
+    VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeService,
+    VolumeServiceConfig, load_svid_from_pem_files,
+};
+use rvisor_protocol::{JobId, PlacementEpoch};
+
+const TRUST_DOMAIN: &str = "rvisor.internal";
+const REGION: &str = "us-west-2";
+const ELECTION_TIMEOUT: Duration = Duration::from_secs(12);
+const CATCHUP_TIMEOUT: Duration = Duration::from_secs(12);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-vol-cli-raft-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    let b64 = encode_base64(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).expect("ascii base64"));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+fn write_leaf_pem_files(
+    dir: &Path,
+    prefix: &str,
+    leaf: &LeafSvid,
+    authority: &TwoLoopAuthority,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let cert_path = dir.join(format!("{prefix}.cert.pem"));
+    let key_path = dir.join(format!("{prefix}.key.pem"));
+    let bundle_path = dir.join(format!("{prefix}.trust.pem"));
+
+    let mut cert_pem = String::new();
+    for cert in &leaf.cert_chain_der {
+        cert_pem.push_str(&encode_pem("CERTIFICATE", cert.as_ref()));
+    }
+    fs::write(&cert_path, cert_pem).expect("write cert pem");
+    fs::write(
+        &key_path,
+        encode_pem("PRIVATE KEY", &leaf.private_key_pkcs8_der),
+    )
+    .expect("write key pem");
+
+    let mut bundle_pem = String::new();
+    let bundle = authority.trust_bundle_store().current();
+    for anchor in bundle.anchors() {
+        bundle_pem.push_str(&encode_pem("CERTIFICATE", &anchor.raw_der));
+    }
+    fs::write(&bundle_path, bundle_pem).expect("write trust bundle pem");
+    (cert_path, key_path, bundle_path)
+}
+
+fn wait_addr_file(path: &Path, timeout: Duration) -> SocketAddr {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(s) = fs::read_to_string(path) {
+            let trimmed = s.trim();
+            if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+                return addr;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for addr file {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn job(n: u64) -> JobId {
+    JobId::new(0, n)
+}
+
+fn new_authority(now: i64) -> TwoLoopAuthority {
+    TwoLoopAuthority::new(
+        TRUST_DOMAIN,
+        now,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("bootstrap TwoLoopAuthority")
+}
+
+fn call_any_leader(
+    addrs: &[SocketAddr],
+    tls: Option<(&ServerName<'static>, &Arc<rustls::ClientConfig>)>,
+    env: VolumeRequestEnvelope,
+    timeout: Duration,
+) -> (SocketAddr, VolumeResponse) {
+    let deadline = Instant::now() + timeout;
+    let mut hint: Option<SocketAddr> = None;
+    loop {
+        let mut candidates: Vec<SocketAddr> = Vec::with_capacity(addrs.len() + 1);
+        if let Some(h) = hint.take() {
+            candidates.push(h);
+        }
+        for &a in addrs {
+            if !candidates.contains(&a) {
+                candidates.push(a);
+            }
+        }
+        for addr in candidates {
+            let client_res = match tls {
+                Some((sni, cfg)) => VolumeClient::connect_tcp_tls_timeout(
+                    addr,
+                    IO_TIMEOUT,
+                    sni.clone(),
+                    Arc::clone(cfg),
+                ),
+                None => VolumeClient::connect_tcp_timeout(addr, IO_TIMEOUT),
+            };
+            let Ok(mut client) = client_res else {
+                continue;
+            };
+            match client.call(env.session_id, env.seq, env.request.clone()) {
+                Ok(resp) => return (addr, resp),
+                Err(VolumeError::NotLeader { leader_hint, .. }) => {
+                    if let Some(h_str) = leader_hint
+                        && let Ok(parsed) = h_str.parse::<SocketAddr>()
+                    {
+                        hint = Some(parsed);
+                    }
+                }
+                Err(VolumeError::Io(_)) => continue,
+                Err(other) => panic!("unexpected volume RPC error from {addr}: {other:?}"),
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a leader among {addrs:?}"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: PEM loader validation (valid load + fail-closed error paths)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn svid_pem_loader_validates_chain_key_and_trust_domain() {
+    let dir = TempDir::new("pem-loader");
+    let now = now_unix_secs();
+    let authority = new_authority(now);
+    let other_authority = new_authority(now);
+
+    let id1 = SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-0", "node-1")).unwrap();
+    let id2 = SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-0", "node-2")).unwrap();
+    let leaf1 = authority
+        .issue_leaf(&id1, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let leaf2 = authority
+        .issue_leaf(&id2, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+
+    let (cert1, key1, bundle1) = write_leaf_pem_files(dir.path(), "n1", &leaf1, &authority);
+    let (_cert2, key2, _bundle2) = write_leaf_pem_files(dir.path(), "n2", &leaf2, &authority);
+    let (_cert_other, _key_other, wrong_bundle) =
+        write_leaf_pem_files(dir.path(), "other", &leaf1, &other_authority);
+
+    // Valid PEM triple loads cleanly and preserves SPIFFE identity.
+    let mat = load_svid_from_pem_files(&cert1, &key1, &bundle1, TRUST_DOMAIN).unwrap();
+    assert_eq!(mat.svid_id, id1);
+    assert_eq!(mat.resolver.current_svid_id(), id1);
+
+    // Mismatched private key fails closed.
+    let err = load_svid_from_pem_files(&cert1, &key2, &bundle1, TRUST_DOMAIN).unwrap_err();
+    assert!(
+        err.to_string().contains("does not match leaf certificate"),
+        "expected key mismatch error, got: {err}"
+    );
+
+    // Wrong trust domain fails closed.
+    let err = load_svid_from_pem_files(&cert1, &key1, &bundle1, "other.internal").unwrap_err();
+    assert!(
+        err.to_string().contains("trust domain"),
+        "expected trust domain mismatch, got: {err}"
+    );
+
+    // Untrusted root anchor fails closed.
+    let err = load_svid_from_pem_files(&cert1, &key1, &wrong_bundle, TRUST_DOMAIN).unwrap_err();
+    assert!(
+        err.to_string().contains("trust-bundle verification"),
+        "expected trust bundle failure, got: {err}"
+    );
+
+    // Empty expected_cluster fails closed in VolumeRaftMtlsConfig validation.
+    let empty_cluster_cfg = VolumeRaftMtlsConfig::new(
+        mat.resolver.clone(),
+        mat.trust_bundle.clone(),
+        TRUST_DOMAIN,
+        REGION,
+    )
+    .with_cluster("");
+    assert!(empty_cluster_cfg.build_raft_peer_mtls().is_err());
+    assert!(
+        empty_cluster_cfg
+            .build_rvvm_server_tls([SvidRoleKind::Worker])
+            .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: 3-node Raft peer mTLS 1.3 + RVVR InstallSnapshot + failover + rogue rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejection() {
+    let dir = TempDir::new("raft-peer-mtls");
+    let now = now_unix_secs();
+    let authority = new_authority(now);
+    let trust_bundle: TrustBundleStore = authority.trust_bundle_store();
+    let blob_store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).unwrap());
+
+    let make_peer_mtls = |cluster: &str, node_name: &str| {
+        let svid =
+            SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, cluster, node_name)).unwrap();
+        let leaf = authority
+            .issue_leaf(&svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let resolver = Arc::new(RotatingSvidStore::new(&leaf).unwrap());
+        VolumeRaftMtlsConfig::new(resolver, trust_bundle.clone(), TRUST_DOMAIN, REGION)
+            .with_cluster(cluster)
+            .build_raft_peer_mtls()
+            .unwrap()
+    };
+
+    let mut peer_mtls_cfgs = Vec::new();
+    let mut bound_nodes = Vec::new();
+    let mut members = Vec::new();
+    for id in 1..=3u64 {
+        let mtls = make_peer_mtls("vol-mtls", &format!("node-{id}"));
+        let bound = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral_with_mtls(mtls.clone())
+            .expect("bind mTLS raft node");
+        assert!(bound.is_mtls());
+        members.push((id, bound.addr));
+        peer_mtls_cfgs.push((id, mtls));
+        bound_nodes.push((id, bound));
+    }
+    let cluster_cfg = ClusterConfig::try_voters_only(members.clone()).unwrap();
+
+    let mut nodes: HashMap<NodeId, Arc<RaftNode<VolumeRaftStateMachine>>> = HashMap::new();
+    let mut peer_hints: HashMap<NodeId, String> = HashMap::new();
+    for ((id, bound), (_, mtls)) in bound_nodes.into_iter().zip(peer_mtls_cfgs.iter()) {
+        let state_dir = dir.path().join(format!("node-{id}"));
+        fs::create_dir_all(&state_dir).unwrap();
+        let mut cfg = RaftConfig::new(
+            id,
+            cluster_cfg.clone(),
+            WalDurability::WriteOnly,
+            Some(state_dir),
+        )
+        .with_peer_mtls(mtls.clone());
+        cfg.lease_reads = true;
+        let node =
+            Arc::new(RaftNode::spawn(cfg, VolumeRaftStateMachine::new(), Some(bound)).unwrap());
+        peer_hints.insert(id, format!("vol-node-{id}.internal:9000"));
+        nodes.insert(id, node);
+    }
+
+    // Wait for initial leader over mTLS 1.3.
+    let deadline = Instant::now() + ELECTION_TIMEOUT;
+    let leader1_id = loop {
+        if let Some((&id, node)) = nodes.iter().find(|(_, n)| n.is_leader())
+            && node.read_index().is_ok()
+        {
+            break id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mTLS Raft cluster did not elect a leader"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let follower_ids: Vec<NodeId> = (1..=3).filter(|&id| id != leader1_id).collect();
+    let follower_a_id = follower_ids[0];
+    let follower_b_id = follower_ids[1];
+
+    // Build VolumeService on every node with peer_addrs hints.
+    let mut logs: HashMap<NodeId, Arc<RaftVolumeLog<RaftNode<VolumeRaftStateMachine>>>> =
+        HashMap::new();
+    let mut svcs: HashMap<NodeId, Arc<VolumeService>> = HashMap::new();
+    for (&id, node) in &nodes {
+        let rl = Arc::new(
+            RaftVolumeLog::from_node(Arc::clone(node)).with_peer_addrs(peer_hints.clone()),
+        );
+        let svc = Arc::new(
+            VolumeService::open(
+                Arc::clone(&blob_store),
+                Arc::clone(&rl) as Arc<dyn VolumeLog>,
+                Arc::new(SystemClock),
+                None,
+                VolumeServiceConfig::default(),
+            )
+            .unwrap(),
+        );
+        logs.insert(id, rl);
+        svcs.insert(id, svc);
+    }
+
+    // Follower must reject BOTH read-only GetVolumeInfo AND mutating CreateVolume with NotLeader + hint.
+    let want_hint = peer_hints[&leader1_id].clone();
+    for req in [
+        VolumeRequest::GetVolumeInfo { volume_id: 1 },
+        VolumeRequest::CreateVolume {
+            volume_id: 1,
+            config: VolumeConfig::default(),
+        },
+    ] {
+        let err = svcs[&follower_a_id]
+            .execute(VolumeRequestEnvelope {
+                session_id: 0,
+                seq: 1,
+                request: req,
+            })
+            .unwrap_err();
+        match err {
+            VolumeError::NotLeader { leader_hint, .. } => {
+                assert_eq!(leader_hint.as_deref(), Some(want_hint.as_str()));
+            }
+            other => panic!("expected NotLeader with hint {want_hint}, got {other:?}"),
+        }
+    }
+
+    assert!(matches!(
+        svcs[&follower_a_id].on_leader_change(),
+        Err(VolumeError::NotLeader { .. })
+    ));
+    assert!(matches!(
+        svcs[&follower_a_id].tick_timeouts(),
+        Err(VolumeError::NotLeader { .. })
+    ));
+
+    // Write initial volume + file on Leader 1.
+    let vol_id: VolumeId = 77;
+    svcs[&leader1_id]
+        .create_volume(vol_id, VolumeConfig::default())
+        .unwrap();
+    let (sess, _, _) = svcs[&leader1_id]
+        .open_session(vol_id, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // Stop Follower B, write 6 files, and compact the Raft log on Leader 1 so Follower B
+    // MUST catch up via InstallSnapshot over mTLS 1.3 upon restart.
+    nodes.remove(&follower_b_id).unwrap().kill();
+    logs.remove(&follower_b_id);
+    svcs.remove(&follower_b_id);
+
+    let mut seq = 0u64;
+    let mut last_ino: InodeId = ROOT_INODE;
+    for i in 0..6u8 {
+        seq += 1;
+        let attr = match svcs[&leader1_id]
+            .execute(VolumeRequestEnvelope {
+                session_id: sess,
+                seq,
+                request: VolumeRequest::Create {
+                    parent: ROOT_INODE,
+                    name: format!("mtls_{i}.bin"),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    exclusive: true,
+                },
+            })
+            .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr,
+            other => panic!("unexpected create resp: {other:?}"),
+        };
+        last_ino = attr.inode;
+        seq += 1;
+        let epoch = match svcs[&leader1_id]
+            .execute(VolumeRequestEnvelope {
+                session_id: sess,
+                seq,
+                request: VolumeRequest::AcquireLease {
+                    inode: last_ino,
+                    mode: LeaseMode::Exclusive,
+                },
+            })
+            .unwrap()
+        {
+            VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+            other => panic!("unexpected lease resp: {other:?}"),
+        };
+        let payload = vec![0xB0 + i; 4096];
+        let (blob_id, _) = blob_store.put_data(&payload).unwrap();
+        seq += 1;
+        svcs[&leader1_id]
+            .execute(VolumeRequestEnvelope {
+                session_id: sess,
+                seq,
+                request: VolumeRequest::Publish {
+                    inode: last_ino,
+                    lease_epoch: epoch,
+                    deltas: vec![ExtentDelta {
+                        file_offset: 0,
+                        len: 4096,
+                        backing: ExtentBacking::Blob(BlobSlice {
+                            blob_id,
+                            offset: 0,
+                            len: 4096,
+                        }),
+                    }],
+                    mtime_unix_ms: 1_000 + u64::from(i),
+                    expected_base_versions: None,
+                },
+            })
+            .unwrap();
+        seq += 1;
+        svcs[&leader1_id]
+            .execute(VolumeRequestEnvelope {
+                session_id: sess,
+                seq,
+                request: VolumeRequest::ReleaseLease {
+                    inode: last_ino,
+                    epoch,
+                },
+            })
+            .unwrap();
+    }
+
+    let compact_idx = logs[&leader1_id].applied_index();
+    logs[&leader1_id].compact_up_to(compact_idx).unwrap();
+    assert!(logs[&leader1_id].snapshot_index() >= compact_idx);
+
+    // Restart Follower B with its mTLS identity at its original Raft address -> must catch up
+    // via InstallSnapshot over mTLS 1.3!
+    let follower_b_addr = members
+        .iter()
+        .find(|&&(id, _)| id == follower_b_id)
+        .unwrap()
+        .1;
+    let follower_b_mtls = peer_mtls_cfgs
+        .iter()
+        .find(|(id, _)| *id == follower_b_id)
+        .unwrap()
+        .1
+        .clone();
+    let bound_b = BoundRaftNode::<VolumeRaftStateMachine>::bind_with_mtls(
+        follower_b_addr,
+        follower_b_mtls.clone(),
+    )
+    .expect("rebind follower B mTLS");
+    let mut cfg_b = RaftConfig::new(
+        follower_b_id,
+        cluster_cfg.clone(),
+        WalDurability::WriteOnly,
+        Some(dir.path().join(format!("node-{follower_b_id}"))),
+    )
+    .with_peer_mtls(follower_b_mtls);
+    cfg_b.lease_reads = true;
+    let node_b =
+        Arc::new(RaftNode::spawn(cfg_b, VolumeRaftStateMachine::new(), Some(bound_b)).unwrap());
+    let catchup_deadline = Instant::now() + CATCHUP_TIMEOUT;
+    while node_b.applied_index() < compact_idx {
+        assert!(
+            Instant::now() < catchup_deadline,
+            "follower B did not catch up via mTLS InstallSnapshot (applied={}, want={compact_idx})",
+            node_b.applied_index()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        node_b.snapshot_index() >= compact_idx,
+        "expected Follower B to receive RVVR snapshot over mTLS"
+    );
+
+    // Rogue node carrying a wrong-cluster SVID ("vol-other") must NOT be able to replicate or
+    // receive entries from the mTLS cluster.
+    let rogue_mtls = make_peer_mtls("vol-other", "rogue-1");
+    let rogue_bound =
+        BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral_with_mtls(rogue_mtls.clone())
+            .unwrap();
+    let mut rogue_members = members.clone();
+    rogue_members.push((99, rogue_bound.addr));
+    let rogue_cluster = ClusterConfig::try_voters_only(rogue_members).unwrap();
+    let rogue_cfg = RaftConfig::new(99, rogue_cluster, WalDurability::InMemory, None)
+        .with_peer_mtls(rogue_mtls);
+    let rogue_node =
+        RaftNode::spawn(rogue_cfg, VolumeRaftStateMachine::new(), Some(rogue_bound)).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        rogue_node.applied_index(),
+        0,
+        "rogue wrong-cluster node must never receive Raft state over mTLS"
+    );
+    assert!(!rogue_node.is_leader());
+    rogue_node.kill();
+
+    // Transfer leadership to Follower B and verify pre-opened VolumeService catches up
+    // automatically on the very first execute() call!
+    let log_b =
+        Arc::new(RaftVolumeLog::from_node(Arc::clone(&node_b)).with_peer_addrs(peer_hints.clone()));
+    let svc_b = Arc::new(
+        VolumeService::open(
+            Arc::clone(&blob_store),
+            Arc::clone(&log_b) as Arc<dyn VolumeLog>,
+            Arc::new(SystemClock),
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap(),
+    );
+    logs[&leader1_id]
+        .transfer_leadership(Some(follower_b_id), ELECTION_TIMEOUT)
+        .unwrap();
+    let deadline = Instant::now() + ELECTION_TIMEOUT;
+    while !node_b.is_leader() || node_b.read_index().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "follower B did not become leader"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let info = svc_b
+        .execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::GetVolumeInfo { volume_id: vol_id },
+        })
+        .unwrap();
+    assert!(matches!(info, VolumeResponse::VolumeInfo { volume_id, .. } if volume_id == vol_id));
+    assert_eq!(
+        svc_b.read_file_bytes(vol_id, last_ino).unwrap(),
+        vec![0xB5; 4096]
+    );
+
+    // Regression test: transfer leadership to pre-opened Follower A (still sitting at
+    // last_applied_index == 0) and call on_leader_change() + tick_timeouts() BEFORE any
+    // execute(). Both must sync prior-term state first rather than jumping last_applied_index
+    // past unapplied entries.
+    assert_eq!(svcs[&follower_a_id].last_applied_index(), 0);
+    log_b
+        .transfer_leadership(Some(follower_a_id), ELECTION_TIMEOUT)
+        .unwrap();
+    let deadline_a = Instant::now() + ELECTION_TIMEOUT;
+    while !nodes[&follower_a_id].is_leader() || nodes[&follower_a_id].read_index().is_err() {
+        assert!(
+            Instant::now() < deadline_a,
+            "follower A did not become leader"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    svcs[&follower_a_id]
+        .on_leader_change()
+        .expect("on_leader_change must sync and succeed on new leader");
+    svcs[&follower_a_id]
+        .tick_timeouts()
+        .expect("tick_timeouts must succeed on new leader");
+    let info_a = svcs[&follower_a_id]
+        .execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::GetVolumeInfo { volume_id: vol_id },
+        })
+        .expect("prior-term volume must survive on_leader_change before first execute");
+    assert!(matches!(info_a, VolumeResponse::VolumeInfo { volume_id, .. } if volume_id == vol_id));
+    assert_eq!(
+        svcs[&follower_a_id]
+            .read_file_bytes(vol_id, last_ino)
+            .unwrap(),
+        vec![0xB5; 4096]
+    );
+
+    node_b.kill();
+    for (_, n) in nodes {
+        n.kill();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Black-box 3-process `rvisor-infra-volume` CLI Raft cluster + auto compaction + failover
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_three_node_raft_cluster_compaction_leader_failover_and_restart() {
+    let dir = TempDir::new("cli-3node-raft");
+    let blob_dir = dir.path().join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+
+    let raft_files: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("raft-{i}.addr")))
+        .collect();
+    let client_files: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("client-{i}.addr")))
+        .collect();
+    let state_dirs: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("state-{i}")))
+        .collect();
+
+    let spawn_node = |idx: usize, keep_raft_addr: Option<SocketAddr>| -> ChildGuard {
+        let id = (idx + 1) as u64;
+        let mut cmd = Command::new(bin);
+        cmd.arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--state-dir")
+            .arg(&state_dirs[idx])
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--addr-file")
+            .arg(&client_files[idx])
+            .arg("--node-id")
+            .arg(id.to_string())
+            .arg("--raft-listen")
+            .arg(
+                keep_raft_addr
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "127.0.0.1:0".into()),
+            )
+            .arg("--raft-addr-file")
+            .arg(&raft_files[idx])
+            .arg("--durability")
+            .arg("buffered")
+            .arg("--raft-compact-every")
+            .arg("4")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for other in 0..3 {
+            if other == idx {
+                continue;
+            }
+            cmd.arg("--raft-peer").arg(format!(
+                "{}=@{}=@{}",
+                other + 1,
+                raft_files[other].display(),
+                client_files[other].display()
+            ));
+        }
+        ChildGuard::new(cmd.spawn().expect("spawn rvisor-infra-volume"))
+    };
+
+    let mut procs: Vec<Option<ChildGuard>> = (0..3).map(|i| Some(spawn_node(i, None))).collect();
+    let raft_addrs: Vec<SocketAddr> = raft_files
+        .iter()
+        .map(|p| wait_addr_file(p, ELECTION_TIMEOUT))
+        .collect();
+    let client_addrs: Vec<SocketAddr> = client_files
+        .iter()
+        .map(|p| wait_addr_file(p, ELECTION_TIMEOUT))
+        .collect();
+
+    // Give background peer client-addr resolver threads a brief moment to populate peer hints.
+    let vol_id: VolumeId = 501;
+    let (leader1_addr, resp) = call_any_leader(
+        &client_addrs,
+        None,
+        VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::CreateVolume {
+                volume_id: vol_id,
+                config: VolumeConfig::default(),
+            },
+        },
+        ELECTION_TIMEOUT,
+    );
+    assert!(matches!(resp, VolumeResponse::VolumeCreated { volume_id, .. } if volume_id == vol_id));
+    let leader1_idx = client_addrs
+        .iter()
+        .position(|&a| a == leader1_addr)
+        .expect("leader1 in client_addrs");
+
+    // Verify a follower rejects read-only GetVolumeInfo with NotLeader carrying leader1_addr!
+    let follower_idx = (leader1_idx + 1) % 3;
+    let hint_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut fc = VolumeClient::connect_tcp_timeout(client_addrs[follower_idx], IO_TIMEOUT)
+            .expect("connect follower");
+        match fc.call(0, 1, VolumeRequest::GetVolumeInfo { volume_id: vol_id }) {
+            Err(VolumeError::NotLeader {
+                leader_hint: Some(hint),
+                ..
+            }) if hint == leader1_addr.to_string() => break,
+            Err(VolumeError::NotLeader { .. }) if Instant::now() < hint_deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            other => {
+                panic!("expected NotLeader with hint {leader1_addr} from follower, got: {other:?}")
+            }
+        }
+    }
+
+    // Open session and create + publish 5 files so `--raft-compact-every 4` triggers RVVR
+    // snapshot compaction on disk.
+    let (_, sess_resp) = call_any_leader(
+        &client_addrs,
+        None,
+        VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 2,
+            request: VolumeRequest::OpenSession {
+                volume_id: vol_id,
+                job_id: job(10),
+                placement_epoch: PlacementEpoch(1),
+                held_leases: vec![],
+            },
+        },
+        ELECTION_TIMEOUT,
+    );
+    let session_id = match sess_resp {
+        VolumeResponse::SessionOpened { session_id, .. } => session_id,
+        other => panic!("expected SessionOpened, got {other:?}"),
+    };
+
+    let store = LocalDirStore::open(&blob_dir).unwrap();
+    let mut seq = 0u64;
+    let mut last_ino = ROOT_INODE;
+    for i in 0..5u8 {
+        seq += 1;
+        let (_, r) = call_any_leader(
+            &client_addrs,
+            None,
+            VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request: VolumeRequest::Create {
+                    parent: ROOT_INODE,
+                    name: format!("cli_{i}.dat"),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    exclusive: true,
+                },
+            },
+            ELECTION_TIMEOUT,
+        );
+        last_ino = match r {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+        seq += 1;
+        let (_, r) = call_any_leader(
+            &client_addrs,
+            None,
+            VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request: VolumeRequest::AcquireLease {
+                    inode: last_ino,
+                    mode: LeaseMode::Exclusive,
+                },
+            },
+            ELECTION_TIMEOUT,
+        );
+        let epoch = match r {
+            VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+            other => panic!("expected LeaseGranted, got {other:?}"),
+        };
+        let (blob_id, _) = store.put_data(&vec![0xC0 + i; 4096]).unwrap();
+        seq += 1;
+        let _ = call_any_leader(
+            &client_addrs,
+            None,
+            VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request: VolumeRequest::Publish {
+                    inode: last_ino,
+                    lease_epoch: epoch,
+                    deltas: vec![ExtentDelta {
+                        file_offset: 0,
+                        len: 4096,
+                        backing: ExtentBacking::Blob(BlobSlice {
+                            blob_id,
+                            offset: 0,
+                            len: 4096,
+                        }),
+                    }],
+                    mtime_unix_ms: 2_000 + u64::from(i),
+                    expected_base_versions: None,
+                },
+            },
+            ELECTION_TIMEOUT,
+        );
+        seq += 1;
+        let _ = call_any_leader(
+            &client_addrs,
+            None,
+            VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request: VolumeRequest::ReleaseLease {
+                    inode: last_ino,
+                    epoch,
+                },
+            },
+            ELECTION_TIMEOUT,
+        );
+    }
+
+    // Confirm background `--raft-compact-every 4` wrote an RVVR snapshot file on disk.
+    let snap_path = state_dirs[leader1_idx].join("raft").join("raft.snap");
+    let snap_deadline = Instant::now() + CATCHUP_TIMEOUT;
+    while !snap_path.exists() {
+        assert!(
+            Instant::now() < snap_deadline,
+            "expected automatic RVVR raft.snap compaction at {}",
+            snap_path.display()
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    // Kill Leader 1 and confirm one of the 2 surviving processes takes over leadership,
+    // automatically catches up its long-running VolumeService, and serves both reads and writes!
+    procs[leader1_idx].take().unwrap().kill_and_wait();
+    let survivors: Vec<SocketAddr> = client_addrs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != leader1_idx)
+        .map(|(_, &a)| a)
+        .collect();
+
+    let (leader2_addr, info_resp) = call_any_leader(
+        &survivors,
+        None,
+        VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 100,
+            request: VolumeRequest::GetVolumeInfo { volume_id: vol_id },
+        },
+        ELECTION_TIMEOUT,
+    );
+    assert!(survivors.contains(&leader2_addr));
+    assert!(matches!(
+        info_resp,
+        VolumeResponse::VolumeInfo { volume_id, used_inodes, .. }
+            if volume_id == vol_id && used_inodes >= 6
+    ));
+
+    // Verify we can read the last file's attribute AND create a post-failover file on Leader 2.
+    let (_, attr_resp) = call_any_leader(
+        &survivors,
+        None,
+        VolumeRequestEnvelope {
+            session_id,
+            seq: 101,
+            request: VolumeRequest::Getattr { inode: last_ino },
+        },
+        ELECTION_TIMEOUT,
+    );
+    assert!(matches!(attr_resp, VolumeResponse::Getattr { attr, .. } if attr.size == 4096));
+
+    seq += 1;
+    let (_, post_create) = call_any_leader(
+        &survivors,
+        None,
+        VolumeRequestEnvelope {
+            session_id,
+            seq,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "post_failover.dat".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        },
+        ELECTION_TIMEOUT,
+    );
+    assert!(matches!(post_create, VolumeResponse::Attr { .. }));
+
+    // Restart the killed node from its on-disk state_dir at its original Raft address and confirm
+    // it publishes a fresh client addr file and runs cleanly alongside the cluster.
+    let _ = fs::remove_file(&client_files[leader1_idx]);
+    procs[leader1_idx] = Some(spawn_node(leader1_idx, Some(raft_addrs[leader1_idx])));
+    let rejoined_client = wait_addr_file(&client_files[leader1_idx], ELECTION_TIMEOUT);
+    let mut rc = VolumeClient::connect_tcp_timeout(rejoined_client, IO_TIMEOUT)
+        .expect("connect rejoined node");
+    let rejoined_res = rc.call(0, 1, VolumeRequest::GetVolumeInfo { volume_id: vol_id });
+    assert!(
+        matches!(
+            rejoined_res,
+            Ok(VolumeResponse::VolumeInfo { volume_id, .. }) if volume_id == vol_id
+        ) || matches!(rejoined_res, Err(VolumeError::NotLeader { .. })),
+        "unexpected response from rejoined node: {rejoined_res:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Black-box 3-process `rvisor-infra-volume` CLI Raft + end-to-end SVID mTLS 1.3
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_three_node_raft_cluster_with_end_to_end_svid_mtls() {
+    let dir = TempDir::new("cli-3node-mtls");
+    let blob_dir = dir.path().join("blobs");
+    let pki_dir = dir.path().join("pki");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&pki_dir).unwrap();
+
+    let now = now_unix_secs();
+    let authority = new_authority(now);
+    let trust_bundle = authority.trust_bundle_store();
+
+    // Issue SVID PEMs for 3 volume cluster nodes.
+    let mut node_pems = Vec::new();
+    for id in 1..=3u64 {
+        let svid = SvidId::from_role(
+            TRUST_DOMAIN,
+            &SvidRole::log(REGION, "vol-mtls", format!("node-{id}")),
+        )
+        .unwrap();
+        let leaf = authority
+            .issue_leaf(&svid, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        node_pems.push(write_leaf_pem_files(
+            &pki_dir,
+            &format!("node-{id}"),
+            &leaf,
+            &authority,
+        ));
+    }
+
+    // Issue authorized worker client SVID and unauthorized edge client SVID.
+    let worker_svid =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-1")).unwrap();
+    let worker_leaf = authority
+        .issue_leaf(&worker_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf).unwrap()),
+        trust_bundle.clone(),
+        PeerPolicy::roles_in_region(TRUST_DOMAIN, REGION, [SvidRoleKind::Log]),
+    )
+    .unwrap();
+
+    let edge_svid = SvidId::from_role(TRUST_DOMAIN, &SvidRole::edge(REGION, "edge-1")).unwrap();
+    let edge_leaf = authority
+        .issue_leaf(&edge_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let edge_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&edge_leaf).unwrap()),
+        trust_bundle,
+        PeerPolicy::roles_in_region(TRUST_DOMAIN, REGION, [SvidRoleKind::Log]),
+    )
+    .unwrap();
+
+    let sni = ServerName::try_from(DEFAULT_RAFT_TLS_SERVER_NAME).unwrap();
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let raft_files: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("raft-{i}.addr")))
+        .collect();
+    let client_files: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("client-{i}.addr")))
+        .collect();
+    let state_dirs: Vec<PathBuf> = (1..=3)
+        .map(|i| dir.path().join(format!("state-{i}")))
+        .collect();
+
+    let mut procs: Vec<Option<ChildGuard>> = (0..3)
+        .map(|idx| {
+            let (ref cert, ref key, ref bundle) = node_pems[idx];
+            let mut cmd = Command::new(bin);
+            cmd.arg("--blob-dir")
+                .arg(&blob_dir)
+                .arg("--state-dir")
+                .arg(&state_dirs[idx])
+                .arg("--listen")
+                .arg("127.0.0.1:0")
+                .arg("--addr-file")
+                .arg(&client_files[idx])
+                .arg("--node-id")
+                .arg((idx + 1).to_string())
+                .arg("--raft-listen")
+                .arg("127.0.0.1:0")
+                .arg("--raft-addr-file")
+                .arg(&raft_files[idx])
+                .arg("--durability")
+                .arg("buffered")
+                .arg("--raft-compact-every")
+                .arg("4")
+                .arg("--tls-cert")
+                .arg(cert)
+                .arg("--tls-key")
+                .arg(key)
+                .arg("--tls-trust-bundle")
+                .arg(bundle)
+                .arg("--tls-trust-domain")
+                .arg(TRUST_DOMAIN)
+                .arg("--tls-region")
+                .arg(REGION)
+                .arg("--tls-cluster")
+                .arg("vol-mtls")
+                .arg("--tls-client-roles")
+                .arg("worker")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for other in 0..3 {
+                if other == idx {
+                    continue;
+                }
+                cmd.arg("--raft-peer").arg(format!(
+                    "{}=@{}=@{}",
+                    other + 1,
+                    raft_files[other].display(),
+                    client_files[other].display()
+                ));
+            }
+            Some(ChildGuard::new(
+                cmd.spawn().expect("spawn mTLS rvisor-infra-volume"),
+            ))
+        })
+        .collect();
+
+    let client_addrs: Vec<SocketAddr> = client_files
+        .iter()
+        .map(|p| wait_addr_file(p, ELECTION_TIMEOUT))
+        .collect();
+
+    // 1. Plaintext client MUST be rejected by mTLS RVVM listener.
+    let mut plain_client =
+        VolumeClient::connect_tcp_timeout(client_addrs[0], IO_TIMEOUT).expect("raw tcp connect");
+    assert!(
+        plain_client
+            .call(0, 1, VolumeRequest::GetVolumeInfo { volume_id: 1 })
+            .is_err(),
+        "plaintext RVVM client must fail against mTLS server"
+    );
+
+    // 2. Wrong-role (`Edge`) mTLS client MUST be rejected (only `worker` allowed).
+    let edge_res = VolumeClient::connect_tcp_tls_timeout(
+        client_addrs[0],
+        IO_TIMEOUT,
+        sni.clone(),
+        Arc::clone(&edge_tls),
+    )
+    .and_then(|mut c| c.call(0, 1, VolumeRequest::GetVolumeInfo { volume_id: 1 }));
+    assert!(
+        edge_res.is_err(),
+        "unauthorized Edge SVID must be rejected by --tls-client-roles worker"
+    );
+
+    // 3. Authorized `Worker` mTLS client creates a volume, writes data, kills the leader, and
+    // verifies failover over end-to-end mTLS 1.3 (both RVVM and Raft peer links!).
+    let vol_id: VolumeId = 808;
+    let (leader1_addr, resp) = call_any_leader(
+        &client_addrs,
+        Some((&sni, &worker_tls)),
+        VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: VolumeRequest::CreateVolume {
+                volume_id: vol_id,
+                config: VolumeConfig::default(),
+            },
+        },
+        ELECTION_TIMEOUT,
+    );
+    assert!(matches!(resp, VolumeResponse::VolumeCreated { volume_id, .. } if volume_id == vol_id));
+    let leader1_idx = client_addrs
+        .iter()
+        .position(|&a| a == leader1_addr)
+        .unwrap();
+
+    let (_, sess_resp) = call_any_leader(
+        &client_addrs,
+        Some((&sni, &worker_tls)),
+        VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 2,
+            request: VolumeRequest::OpenSession {
+                volume_id: vol_id,
+                job_id: job(88),
+                placement_epoch: PlacementEpoch(1),
+                held_leases: vec![],
+            },
+        },
+        ELECTION_TIMEOUT,
+    );
+    let session_id = match sess_resp {
+        VolumeResponse::SessionOpened { session_id, .. } => session_id,
+        other => panic!("expected SessionOpened, got {other:?}"),
+    };
+
+    let (_, created) = call_any_leader(
+        &client_addrs,
+        Some((&sni, &worker_tls)),
+        VolumeRequestEnvelope {
+            session_id,
+            seq: 1,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "secret.bin".into(),
+                mode: 0o600,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        },
+        ELECTION_TIMEOUT,
+    );
+    let ino = match created {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+
+    // Kill leader 1 and read back `secret.bin` from surviving mTLS leader!
+    procs[leader1_idx].take().unwrap().kill_and_wait();
+    let survivors: Vec<SocketAddr> = client_addrs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != leader1_idx)
+        .map(|(_, &a)| a)
+        .collect();
+
+    let (_, attr_after_failover) = call_any_leader(
+        &survivors,
+        Some((&sni, &worker_tls)),
+        VolumeRequestEnvelope {
+            session_id,
+            seq: 2,
+            request: VolumeRequest::Getattr { inode: ino },
+        },
+        ELECTION_TIMEOUT,
+    );
+    assert!(matches!(
+        attr_after_failover,
+        VolumeResponse::Getattr { attr, .. } if attr.inode == ino && (attr.mode & 0o777) == 0o600
+    ));
+}

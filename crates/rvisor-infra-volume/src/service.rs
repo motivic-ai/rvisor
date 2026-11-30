@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1198,6 +1199,8 @@ pub struct VolumeService {
     config: VolumeServiceConfig,
     state: Mutex<ServiceState>,
     condvar: Condvar,
+    last_synced_log_index: AtomicU64,
+    last_synced_term: AtomicU64,
 }
 
 impl VolumeService {
@@ -1210,6 +1213,7 @@ impl VolumeService {
         config: VolumeServiceConfig,
     ) -> Result<Self, VolumeError> {
         let state = load_service_state_from_log(&*store, &*log, &config)?;
+        let initial_applied = state.last_applied_index;
         Ok(Self {
             store,
             log,
@@ -1218,6 +1222,8 @@ impl VolumeService {
             config,
             state: Mutex::new(state),
             condvar: Condvar::new(),
+            last_synced_log_index: AtomicU64::new(initial_applied),
+            last_synced_term: AtomicU64::new(0),
         })
     }
 
@@ -1273,6 +1279,8 @@ impl VolumeService {
                     *guard = restored;
                     self.condvar.notify_all();
                 }
+                self.last_synced_log_index
+                    .fetch_max(guard.last_applied_index, Ordering::Release);
                 return Ok(guard.last_applied_index);
             }
 
@@ -1307,6 +1315,8 @@ impl VolumeService {
             if advanced {
                 self.condvar.notify_all();
             }
+            self.last_synced_log_index
+                .fetch_max(guard.last_applied_index, Ordering::Release);
             return Ok(guard.last_applied_index);
         }
 
@@ -1406,6 +1416,7 @@ impl VolumeService {
     /// Process expired file/directory lease recalls at `clock.now_unix_ms()`, revoking any silent
     /// or pause-overrunning holders via replicated log commands.
     pub fn tick_timeouts(&self) -> Result<usize, VolumeError> {
+        self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let revoked = self.tick_timeouts_locked(&mut guard)?;
         if revoked > 0 {
@@ -1560,6 +1571,7 @@ impl VolumeService {
     /// Notify the state machine of a consensus leader change, extending all active lease and
     /// recall timers by `config.leader_grace_ms` (`B:F14.5`).
     pub fn on_leader_change(&self) -> Result<LeaderTerm, VolumeError> {
+        self.ensure_leader_synced()?;
         let term = self.log.leader_term();
         let grace_until_ms = self
             .clock
@@ -1628,9 +1640,43 @@ impl VolumeService {
         }
     }
 
+    /// Confirm leadership (when backed by a replicated [`VolumeLog`]) and ensure this service's
+    /// in-memory state has caught up to all committed entries from previous terms/leaders.
+    ///
+    /// Always checks [`VolumeLog::ensure_leader_committed_index`] (lock-free leader lease
+    /// fast-path when `lease_reads` is enabled, else linearizable quorum `ReadIndex`) so neither
+    /// read-only RPCs nor non-appending mutating paths (idempotency cache hits, pre-flight
+    /// validation errors, pending recalls) can serve stale responses from a partitioned leader.
+    fn ensure_leader_synced(&self) -> Result<(), VolumeError> {
+        if self.log.leader_status_hint().is_none() {
+            return Ok(());
+        }
+        let term_before = self.log.leader_term().0;
+        let required_idx = self.log.ensure_leader_committed_index()?;
+        let term_after = self.log.leader_term().0;
+        if required_idx > self.last_synced_log_index.load(Ordering::Acquire)
+            || term_after != self.last_synced_term.load(Ordering::Acquire)
+        {
+            let synced = self.sync_from_log()?;
+            self.last_synced_log_index
+                .fetch_max(synced.max(required_idx), Ordering::Release);
+            if term_before == term_after
+                && term_after != 0
+                && self
+                    .log
+                    .leader_status_hint()
+                    .is_some_and(|(l, t, _)| l && t.0 == term_after)
+            {
+                self.last_synced_term.store(term_after, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
     /// Explicitly flush all dirty CoW shards for `volume_id` to `BlobStore`, updating
     /// `committed_root` and clearing `unflushed_tail_blobs`.
     pub fn flush_volume(&self, volume_id: VolumeId) -> Result<BlobId, VolumeError> {
+        self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let log_index = guard.last_applied_index;
         let root_blob = {
@@ -1675,6 +1721,9 @@ impl VolumeService {
 
     /// Return the current monotonic `root_set_epoch` (starting at 1) bumped whenever any
     /// volume's committed tree root, snapshot root, or unflushed tail blob set changes.
+    ///
+    /// Reads local in-memory state without Raft read fencing (call [`Self::sync_from_log`] first
+    /// on replicated nodes if linearizability is required).
     pub fn root_set_epoch(&self) -> u64 {
         self.state
             .lock()
@@ -1707,7 +1756,9 @@ impl VolumeService {
         }
     }
 
-    /// Drain pending [`RecallNotice`] events queued for `(volume_id, job_id)`.
+    /// Drain pending [`RecallNotice`] events queued for `(volume_id, job_id)` from local in-memory
+    /// state (no Raft read fencing; use [`Self::execute`] with [`VolumeRequest::PollRecalls`] for
+    /// linearizable replicated reads).
     pub fn poll_recalls(&self, volume_id: VolumeId, job_id: JobId) -> Vec<RecallNotice> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -1716,7 +1767,9 @@ impl VolumeService {
             .unwrap_or_default()
     }
 
-    /// Return the current committed root [`BlobId`] for retained snapshot `snapshot_id`.
+    /// Return the current committed root [`BlobId`] for retained snapshot `snapshot_id` from local
+    /// in-memory state (no Raft read fencing; call [`Self::sync_from_log`] first on replicated
+    /// nodes if linearizability is required).
     pub fn snapshot_root(
         &self,
         volume_id: VolumeId,
@@ -1734,7 +1787,9 @@ impl VolumeService {
             .ok_or_else(|| VolumeError::NotFound(format!("snapshot {snapshot_id}")))
     }
 
-    /// Read full logical bytes of regular file `inode` from `volume_id`.
+    /// Read full logical bytes of regular file `inode` from `volume_id` using local in-memory
+    /// state (no Raft read fencing; call [`Self::sync_from_log`] first on replicated nodes if
+    /// linearizability is required).
     pub fn read_file_bytes(
         &self,
         volume_id: VolumeId,
@@ -1768,7 +1823,9 @@ impl VolumeService {
         read_inode_bytes(&*self.store, self.external_store.as_deref(), node)
     }
 
-    /// Inspect all advisory byte-range locks currently held on `(volume_id, inode)`.
+    /// Inspect all advisory byte-range locks currently held on `(volume_id, inode)` from local
+    /// in-memory state (no Raft read fencing; call [`Self::sync_from_log`] first on replicated
+    /// nodes if linearizability is required).
     pub fn list_locks(
         &self,
         volume_id: VolumeId,
@@ -1805,6 +1862,7 @@ impl VolumeService {
 
     /// Execute a single wire-protocol [`VolumeRequestEnvelope`] against the replicated state machine.
     pub fn execute(&self, env: VolumeRequestEnvelope) -> Result<VolumeResponse, VolumeError> {
+        self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.tick_timeouts_locked(&mut guard)?;
 
@@ -1956,6 +2014,7 @@ impl VolumeService {
         let idx = self.log.append(&encoded)?;
         let resp = apply_log_command(state, &*self.store, &self.config, idx, cmd, false)?;
         state.last_applied_index = idx;
+        self.last_synced_log_index.fetch_max(idx, Ordering::Release);
         Ok((idx, resp))
     }
 
@@ -5557,6 +5616,19 @@ pub(crate) struct FrozenVolumeSnapshot {
 impl FrozenVolumeSnapshot {
     pub(crate) fn applied_index(&self) -> u64 {
         self.applied_index
+    }
+
+    /// Advance the recorded Raft log index up to a published `RaftNode::applied_index()` watermark
+    /// known to have already been processed by the actor loop prior to snapshot capture (covering
+    /// trailing `EntryKind::Noop` / `EntryKind::ConfigChange` entries that do not invoke
+    /// `StateMachine::apply`).
+    pub(crate) fn advance_applied_index(&mut self, index: u64) {
+        if index > self.applied_index {
+            self.applied_index = index;
+        }
+        if index > self.state.last_applied_index {
+            self.state.last_applied_index = index;
+        }
     }
 
     /// Pre-validate every collection length and string cap checked by [`encode_service_snapshot`]
