@@ -4,6 +4,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
+- **Settled 3-column real-workload rows on `main` (post-#430 Ubuntu userland & #515 adaptive spin):** `9e836b29` (`main` with `#430` dynamic ELF / Ubuntu 24.04 userland and `#515` x86-64 systrap adaptive spin; 3 back-to-back runs in `## Real-workload rows`)
 - **Settled 3-column in-sandbox loopback TCP scoreboard on `main`:** `d1fab880` (`main` with `#265` warden `NetSubsystem`, `#334`, and `#534` idle TCP timer fix; 3 back-to-back runs in §0b-2)
 - **Storage harnesses in one command (`bench storage`):** `e5b8bfb` (`devex-bench-storage`, on `main` `e0866d8` with #436's `Cargo.toml`)
 - **In-sandbox loopback TCP rows:** `2274b13` (`devex-bench-net`, on `main` `d8702f6`)
@@ -569,7 +570,104 @@ the prompt and echo round trips, on the same fixture. The two benches differ in 
 The rows here exist so the busybox, churn and file rows and the bash rows run in one command; for
 bash start-up numbers, cite theirs.
 
-### Measurement
+### Measurement on main (post-#430 Ubuntu userland & #515 adaptive spin)
+
+- Commit `9e836b29` (`origin/main`, including `#430` stock Ubuntu 24.04 dynamic ELF userland under `rvisor-warden` and `#515` x86-64 systrap adaptive spin by default), `rustc 1.100.0 (0ef1bc386 2026-11-09)`.
+  `--release` profile for `rvisor-bench` and `rvisor-warden`, both built from that checkout.
+  `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap`.
+- Machine: x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, Ubuntu 24.04 under WSL2, ext4. Shared host: the 1-minute load average was 6.45–10.10 during these runs (start and end of each run below).
+- Command, three times back to back (the `==` and `exit` lines in the raw output are this loop's):
+
+```sh
+cargo xtask fixtures --ubuntu
+cargo build --release -p rvisor-bench -p rvisor-warden
+for r in 1 2 3; do
+  echo "== run $r $(date -u +%H:%M:%SZ) loadavg $(cut -d' ' -f1-3 /proc/loadavg)"
+  timeout 600 target/release/rvisor-bench workloads --iters 10 --warden-bin target/release/rvisor-warden
+  echo "exit $?"
+done
+```
+
+p50 per run, in ms (run 1 / run 2 / run 3):
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| `bash -lc true` (Ubuntu root) | 2.94 / 2.47 / 2.48 | 73.93 / 69.04 / 72.40 | 146.15 / 147.81 / 143.82 |
+| `busybox sh -c true` (busybox root) | 0.88 / 0.85 / 0.93 | 35.79 / 36.93 / 34.01 | 8.49 / 7.84 / 7.73 |
+| `busybox sh -c true` (Ubuntu root) | 0.88 / 0.84 / 0.81 | 36.67 / 38.57 / 35.31 | 122.54 / 121.89 / 119.83 |
+| process churn, 200 x `/bin/true` | 53.43 / 54.20 / 55.40 | 678.06 / 679.98 / 749.15 | 575.34 / 609.01 / 889.90 |
+| file tree, 3000 files: create, `tar`, `rm` | 141.68 / 179.66 / 254.48 | 349.92 / 349.97 / 488.23 | 149.91 / 156.56 / 169.48 |
+| glibc `/usr/bin/true` (Ubuntu root) | 0.94 / 1.01 / 1.03 | 35.20 / 37.68 / 41.96 | 116.13 / 120.13 / 141.59 |
+| `bash` to first prompt (pty) | 4.26 / 7.94 / 4.55 | 65.85 / 107.41 / 79.83 | empty: `rvisor-warden: unexpected argument --tty` (exit 2) |
+
+What changed and what the spreads allow (on this shared WSL2 host):
+
+- **Dynamic ELF / Ubuntu userland rows now pass on `main`:** `bash -lc true` (Ubuntu root) and `glibc /usr/bin/true` (dynamic) both succeed in the `rvisor` column (previously empty with `ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader` before `#430`).
+- **Ubuntu root start-up rows (settled direction, dominated by `--rootfs` copy):** across all three runs, `rvisor` is slower than `runsc` on `busybox sh -c true` (Ubuntu root: 119.83–122.54 ms vs 35.31–38.57 ms), `glibc /usr/bin/true` (116.13–141.59 ms vs 35.20–41.96 ms), and `bash -lc true` (143.82–147.81 ms vs 69.04–73.93 ms). The gap between `busybox sh -c true` on the busybox root (7.73–8.49 ms) and the Ubuntu root (119.83–122.54 ms) is ~112–114 ms, reflecting the per-start host-directory copy of `--rootfs` into memory; above that copy cost, `bash -lc true` adds ~24–26 ms over `busybox sh -c true` on the same Ubuntu root.
+- **Busybox start-up on the busybox root (settled):** `rvisor` 7.73–8.49 ms vs `runsc` 34.01–36.93 ms (~4.3–4.6x faster across all three runs).
+- **File tree, 3000 files (settled vs `runsc`):** `rvisor` 149.91–169.48 ms vs `runsc` 349.92–488.23 ms (~2.1–2.9x faster across all three runs). `rvisor` writes to memory here, so this is not a like-for-like comparison with native's disk-backed copy.
+- **Process churn, 200 x `/bin/true` (overlapping, undecided):** `rvisor` (575.34–889.90 ms) was faster than `runsc` (678.06–749.15 ms) in runs 1 and 2 (575.34 vs 678.06 ms, 609.01 vs 679.98 ms) but spiked to 889.90 ms in run 3 as host 1-minute load rose from 6.45 to 10.10. Because the 3-run ranges overlap, nothing is decided.
+- **`bash` to first prompt (pty):** still empty in `rvisor`; `rvisor-warden` exits with status 2 (`unexpected argument --tty`) until `--tty` lands (kernel PR `#422`).
+- **Native** is a reference; its spread reflects host load.
+
+Not run here:
+
+- arm64: the rows are not in CI.
+- `--platform kvm`: `/dev/kvm` on this WSL2 host is nested virtualisation.
+- `bash` to first prompt (pty) under `rvisor`: blocked on `--tty` (kernel PR `#422`).
+- A quiet, dedicated bare-metal host (load average 6.45–10.10 on this shared WSL2 host).
+
+Raw output, all three runs (each exit 0):
+
+```text
+== run 1 11:11:53Z loadavg 9.68 7.12 6.51
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 9.68 7.12 6.51 end 7.30 6.81 6.43 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.94 ms (2.58-4.09) | 73.93 ms (68.09-83.59) | 146.15 ms (139.27-151.90) |
+| busybox sh -c true | 0.88 ms (0.80-0.96) | 35.79 ms (35.55-36.88) | 8.49 ms (7.65-9.34) |
+| busybox sh -c true (Ubuntu root) | 0.88 ms (0.84-1.08) | 36.67 ms (34.76-37.78) | 122.54 ms (116.97-127.88) |
+| process churn (200 x /bin/true) | 53.43 ms (52.09-56.49) | 678.06 ms (647.40-724.85) | 575.34 ms (566.66-599.25) |
+| file tree (3000 files: create, tar, rm) | 141.68 ms (138.06-171.11) | 349.92 ms (327.57-404.10) | 149.91 ms (144.55-154.94) |
+| glibc /usr/bin/true (dynamic) | 0.94 ms (0.92-1.02) | 35.20 ms (34.26-37.52) | 116.13 ms (113.06-117.32) |
+| bash to first prompt (pty) | 4.26 ms (3.90-5.86) | 65.85 ms (62.61-73.04) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+== run 2 11:12:24Z loadavg 7.30 6.81 6.43
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 7.30 6.81 6.43 end 6.45 6.67 6.40 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.47 ms (2.34-2.76) | 69.04 ms (67.06-80.93) | 147.81 ms (139.27-156.11) |
+| busybox sh -c true | 0.85 ms (0.81-0.89) | 36.93 ms (32.23-40.38) | 7.84 ms (7.44-8.02) |
+| busybox sh -c true (Ubuntu root) | 0.84 ms (0.79-0.86) | 38.57 ms (34.37-41.52) | 121.89 ms (116.44-131.01) |
+| process churn (200 x /bin/true) | 54.20 ms (52.94-58.66) | 679.98 ms (651.51-730.00) | 609.01 ms (590.32-647.57) |
+| file tree (3000 files: create, tar, rm) | 179.66 ms (163.12-211.85) | 349.97 ms (343.46-366.48) | 156.56 ms (152.12-167.51) |
+| glibc /usr/bin/true (dynamic) | 1.01 ms (0.94-1.07) | 37.68 ms (35.64-37.97) | 120.13 ms (116.01-217.32) |
+| bash to first prompt (pty) | 7.94 ms (5.15-13.31) | 107.41 ms (87.77-117.01) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+== run 3 11:12:56Z loadavg 6.45 6.67 6.40
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 6.45 6.67 6.40 end 10.10 7.46 6.67 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.48 ms (2.33-2.54) | 72.40 ms (66.93-79.77) | 143.82 ms (137.23-147.02) |
+| busybox sh -c true | 0.93 ms (0.80-0.95) | 34.01 ms (31.22-327.57) | 7.73 ms (7.38-8.17) |
+| busybox sh -c true (Ubuntu root) | 0.81 ms (0.79-0.95) | 35.31 ms (33.06-38.25) | 119.83 ms (113.11-130.61) |
+| process churn (200 x /bin/true) | 55.40 ms (53.28-56.90) | 749.15 ms (714.90-809.00) | 889.90 ms (834.38-2173.48) |
+| file tree (3000 files: create, tar, rm) | 254.48 ms (196.25-296.31) | 488.23 ms (419.75-505.06) | 169.48 ms (160.02-177.89) |
+| glibc /usr/bin/true (dynamic) | 1.03 ms (0.96-1.18) | 41.96 ms (39.06-43.88) | 141.59 ms (121.16-195.11) |
+| bash to first prompt (pty) | 4.55 ms (4.00-7.04) | 79.83 ms (75.40-81.75) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+```
+
+### Historical baseline (pre-#430, commit `f87932b`)
 
 - Commit `f87932b` (branch `devex-workload-rows`, with `main` `1b8be57` merged), `rustc 1.100.0`.
   Release profile for `rvisor-bench` and `rvisor-warden`, both built from that checkout.
@@ -2558,6 +2656,115 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapsho
 | 1 | total 16404 KiB (16404.0 KiB/clone), priv_dirty 16404 KiB, lat p50/max 5.05/5.05 ms, procs=1 | total 44158 KiB (44158.0 KiB/clone), priv_dirty 26284 KiB, lat p50/max 34.06/34.06 ms, procs=5; shared ro image-path | total 7410 KiB (7410.0 KiB/clone), priv_dirty 2096 KiB, lat p50/max 10.44/10.44 ms, procs=2; worker_pss=1722 KiB |
 | 4 | total 65584 KiB (16396.0 KiB/clone), priv_dirty 65572 KiB, lat p50/max 5.58/5.91 ms, procs=4 | total 138781 KiB (34695.2 KiB/clone), priv_dirty 104488 KiB, lat p50/max 39.94/43.76 ms, procs=20; shared ro image-path | total 13995 KiB (3498.8 KiB/clone), priv_dirty 8376 KiB, lat p50/max 20.83/23.12 ms, procs=8; worker_pss=1774 KiB |
 | 8 | total 131156 KiB (16394.5 KiB/clone), priv_dirty 131148 KiB, lat p50/max 5.88/6.14 ms, procs=8 | total 244580 KiB (30572.5 KiB/clone), priv_dirty 208628 KiB, lat p50/max 52.08/56.66 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22582 KiB (2822.8 KiB/clone), priv_dirty 16752 KiB, lat p50/max 33.71/42.25 ms, procs=16; worker_pss=1903 KiB |
+```
+
+</details>
+
+
+## Live-worker upgrade cutover benchmark (`cargo xtask bench cutover`, Phase 2 Step 15)
+
+Hermetic, single-binary comparison of two live-worker binary-cutover mechanisms in 100% safe Rust (`#![forbid(unsafe_code)]`, zero external binaries):
+
+1. **Side-by-side spawn + `AF_UNIX` `SCM_RIGHTS` handover:** Blue spawns a fresh Green child (`_cutover-scm-green`), waits for Green `READY` while Blue remains live, then freezes writes on `N` active sandbox control sockets, transfers all `N` FDs in safe `SCM_RIGHTS` batches (`rvisor_ring::send_all_fds`, chunked at `MAX_FDS_PER_MSG=128` safely below Linux `SCM_MAX_FD=253`) together with the serialized worker state envelope (`26 + 64*N` bytes, FNV-1a checksummed), verifies Green immediately exchanges a live ping-pong byte on all `N` sockets, and waits for Green's `ACK`. Blue stays alive until `ACK`, enabling instant lossless rollback if Green fails before `ACK`.
+2. **In-place `execve` + inherited FDs + `memfd` state envelope:** A Blue worker helper (`_cutover-exec-blue`) holding `N` live sandbox control sockets freezes writes, writes the identical serialized state envelope into a `memfd` (`rvisor_ring::MemfdRegion`), clears `FD_CLOEXEC` on the `memfd`, sync socket, and all `N` control sockets (`rustix::io::fcntl_setfd`), and replaces itself in-place via `std::os::unix::process::CommandExt::exec` into `_cutover-exec-green`. Green safely adopts inherited FDs on Linux via `pidfd_open(self) + pidfd_getfd`, reads and verifies the state envelope via `MemfdRegion::read_at_private`, and immediately exchanges a live ping-pong byte on all `N` sockets. Because Blue is replaced before Green starts, the entire `execve` + ELF load + state parse + FD adoption window is part of `quiesce_pause_us`, and no rollback is available if Green fails after `execve`.
+
+- **Command (3 back-to-back runs):** `cargo xtask bench cutover --fds 1,16,64,256 --iters 10` (default `--warmup 1`; interleaved per-iteration `SCM_RIGHTS` and `execve + memfd` measurements on the same monotonic clock)
+- **Commit:** `ec8e617de6642eca8c3b7197f404449ff901cf89` (branch `devex-bench-worker-cutover`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo xtask bench` (`--release` profile)
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`; shared host 1-minute load average `2.06 .. 2.26` across the 3 trials.
+
+### Spread across 3 back-to-back trials (p50 `min .. max` across trials; `n=10` measured iters per trial after 1 warm-up)
+
+| FDs | SCM batches | State | Mechanism | `total_cutover_ms` p50 spread | `quiesce_pause_us` p50 spread | Quiesce ratio (`execve / SCM`) | Rollback |
+|---:|---:|---:|---|---:|---:|---:|---|
+| 1 | 1 | 90 B | `SCM_RIGHTS` (side-by-side) | `0.70 .. 0.73 ms` | **`70.4 .. 77.0 us`** | `8.09x .. 8.73x` | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | `execve + memfd` (in-place) | `0.64 .. 0.67 ms` | `594.2 .. 622.9 us` | — | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | `SCM_RIGHTS` (side-by-side) | `0.77 .. 0.79 ms` | **`88.1 .. 109.3 us`** | `5.74x .. 6.95x` | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | `execve + memfd` (in-place) | `0.67 .. 0.71 ms` | `600.6 .. 627.1 us` | — | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | `SCM_RIGHTS` (side-by-side) | `0.91 .. 0.95 ms` | **`197.6 .. 205.0 us`** | `3.47x .. 3.67x` | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | `execve + memfd` (in-place) | `0.81 .. 0.82 ms` | `712.4 .. 729.2 us` | — | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | `SCM_RIGHTS` (side-by-side) | `1.35 .. 1.42 ms` | **`473.4 .. 483.2 us`** | `2.14x .. 2.24x` | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | `execve + memfd` (in-place) | `1.27 .. 1.30 ms` | `1034.2 .. 1078.7 us` | — | none (Blue replaced before Green starts) |
+
+### What Was Decided
+
+- **Decided: use side-by-side spawn + `AF_UNIX` `SCM_RIGHTS` handover (chunked via `rvisor-ring`) for live `rvisor-worker` upgrades.**
+  - Across all 4 FD counts (`1, 16, 64, 256`), `SCM_RIGHTS` delivers a **2.1x–8.7x shorter quiesce blackout pause** than in-place `execve + memfd` with zero range overlap across 3 trials (`70.4–483.2 us` vs `594.2–1078.7 us`). Moving process spawn + ELF load + runtime initialization ahead of the freeze keeps the blackout window below **0.5 ms** even at 256 active sandboxes.
+  - Although `execve + memfd` saves `0.06–0.12 ms` in total cutover wall time (`0.64–1.30 ms` vs `0.70–1.42 ms`) by avoiding `fork` + Unix socket accept/handshake, it forces the entire `execve` + ELF load into the blackout window and destroys Blue before Green starts, eliminating instant rollback on Green startup failure.
+  - Note on safe FD adoption: to preserve `#![forbid(unsafe_code)]`, `_cutover-exec-green` adopts inherited FDs via Linux `pidfd_open(self) + pidfd_getfd`. An `unsafe` worker calling `OwnedFd::from_raw_fd` directly would avoid those `N` syscalls (~0.3–1 us/FD), but the fixed ~550–600 us kernel `execve` + ELF load blackout floor (visible at `N=1`: `594.2–622.9 us`) still dominates and still provides no rollback.
+
+### Not Measured Here
+
+- **`systemd FDSTORE` (`NOTIFY_SOCKET` / `SD_LISTEN_FDS`):** requires systemd PID 1 and `NOTIFY_SOCKET`, which is absent in this WSL2 container environment.
+- **`arm64` Linux and bare-metal Linux:** measured on x86-64 under WSL2 only.
+- **Real `rvisor-worker` control-plane / journal reconnect and `N > 256` sandboxes:** this benchmark is hermetic and isolates the OS cutover transport (FD transfer + state envelope + socket liveness); scaling beyond ~480 FDs on hosts with default `ulimit -n 1024` requires raising `RLIMIT_NOFILE`.
+
+<details>
+<summary>Verbatim raw output from 3 back-to-back trials (commit ec8e617d, click to expand)</summary>
+
+```text
+================ TRIAL 1 / 3 (loadavg 2.26 1.65 3.05) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.69 / 0.71 / 0.78 / 0.78 | 65.8 / 72.8 / 81.7 / 81.7 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.62 / 0.64 / 0.73 / 0.73 | 579.5 / 594.2 / 690.1 / 690.1 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.73 / 0.77 / 0.83 / 0.83 | 82.0 / 96.3 / 111.3 / 111.3 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.65 / 0.67 / 0.76 / 0.76 | 586.5 / 600.6 / 660.9 / 660.9 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.85 / 0.95 / 1.42 / 1.42 | 182.2 / 205.0 / 271.6 / 271.6 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.76 / 0.81 / 0.83 / 0.83 | 668.2 / 712.4 / 730.3 / 730.3 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.28 / 1.37 / 2.03 / 2.03 | 463.7 / 473.4 / 520.0 / 520.0 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.22 / 1.27 / 1.47 / 1.47 | 1015.0 / 1054.7 / 1246.5 / 1246.5 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   72.8 us | execve_quiesce_p50=  594.2 us | ratio=8.16x
+  fds=16   scm_quiesce_p50=   96.3 us | execve_quiesce_p50=  600.6 us | ratio=6.24x
+  fds=64   scm_quiesce_p50=  205.0 us | execve_quiesce_p50=  712.4 us | ratio=3.47x
+  fds=256  scm_quiesce_p50=  473.4 us | execve_quiesce_p50= 1054.7 us | ratio=2.23x
+
+================ TRIAL 2 / 3 (loadavg 2.06 1.63 3.02) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.71 / 0.73 / 0.89 / 0.89 | 62.0 / 77.0 / 112.0 / 112.0 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.63 / 0.67 / 0.76 / 0.76 | 594.3 / 622.9 / 718.8 / 718.8 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.74 / 0.79 / 1.35 / 1.35 | 84.1 / 109.3 / 162.2 / 162.2 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.66 / 0.71 / 0.77 / 0.77 | 598.4 / 627.1 / 699.3 / 699.3 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.88 / 0.91 / 0.98 / 0.98 | 190.4 / 199.0 / 243.6 / 243.6 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.77 / 0.82 / 0.91 / 0.91 | 680.3 / 729.2 / 816.8 / 816.8 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.28 / 1.35 / 1.84 / 1.84 | 464.4 / 483.2 / 699.3 / 699.3 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.22 / 1.27 / 1.48 / 1.48 | 1014.0 / 1034.2 / 1158.4 / 1158.4 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   77.0 us | execve_quiesce_p50=  622.9 us | ratio=8.09x
+  fds=16   scm_quiesce_p50=  109.3 us | execve_quiesce_p50=  627.1 us | ratio=5.74x
+  fds=64   scm_quiesce_p50=  199.0 us | execve_quiesce_p50=  729.2 us | ratio=3.67x
+  fds=256  scm_quiesce_p50=  483.2 us | execve_quiesce_p50= 1034.2 us | ratio=2.14x
+
+================ TRIAL 3 / 3 (loadavg 2.06 1.63 3.02) ================
+=== rvisor live-worker upgrade cutover benchmark (SCM_RIGHTS vs execve+memfd) ===
+host: linux/x86_64 (32 CPUs) | iters=10 warmup=1 | SCM_RIGHTS batch_limit=128 (Linux SCM_MAX_FD=253)
+
+| FDs | SCM batches | State | Mechanism | total_cutover_ms (min / p50 / p95 / max) | quiesce_pause_us (min / p50 / p95 / max) | Rollback |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 1 | 90 B | SCM_RIGHTS (side-by-side) | 0.66 / 0.70 / 0.76 / 0.76 | 60.3 / 70.4 / 96.7 / 96.7 | instant (Blue alive until ACK) |
+| 1 | n/a | 90 B | execve + memfd (in-place) | 0.61 / 0.66 / 0.69 / 0.69 | 575.5 / 614.7 / 630.0 / 630.0 | none (Blue replaced before Green starts) |
+| 16 | 1 | 1050 B | SCM_RIGHTS (side-by-side) | 0.72 / 0.77 / 0.95 / 0.95 | 72.7 / 88.1 / 167.0 / 167.0 | instant (Blue alive until ACK) |
+| 16 | n/a | 1050 B | execve + memfd (in-place) | 0.65 / 0.69 / 0.81 / 0.81 | 581.4 / 612.3 / 743.4 / 743.4 | none (Blue replaced before Green starts) |
+| 64 | 1 | 4122 B | SCM_RIGHTS (side-by-side) | 0.87 / 0.93 / 1.29 / 1.29 | 190.8 / 197.6 / 210.2 / 210.2 | instant (Blue alive until ACK) |
+| 64 | n/a | 4122 B | execve + memfd (in-place) | 0.76 / 0.82 / 0.93 / 0.93 | 671.6 / 723.0 / 827.6 / 827.6 | none (Blue replaced before Green starts) |
+| 256 | 2 | 16410 B | SCM_RIGHTS (side-by-side) | 1.32 / 1.42 / 2.30 / 2.30 | 473.8 / 480.9 / 1474.3 / 1474.3 | instant (Blue alive until ACK) |
+| 256 | n/a | 16410 B | execve + memfd (in-place) | 1.24 / 1.30 / 1.60 / 1.60 | 1030.7 / 1078.7 / 1382.5 / 1382.5 | none (Blue replaced before Green starts) |
+
+Quiesce blackout ratio (execve p50 / SCM_RIGHTS p50):
+  fds=1    scm_quiesce_p50=   70.4 us | execve_quiesce_p50=  614.7 us | ratio=8.73x
+  fds=16   scm_quiesce_p50=   88.1 us | execve_quiesce_p50=  612.3 us | ratio=6.95x
+  fds=64   scm_quiesce_p50=  197.6 us | execve_quiesce_p50=  723.0 us | ratio=3.66x
+  fds=256  scm_quiesce_p50=  480.9 us | execve_quiesce_p50= 1078.7 us | ratio=2.24x
 ```
 
 </details>

@@ -1091,6 +1091,31 @@ impl PortBlockAllocator {
         total
     }
 
+    /// Return all registered `(PoolId, Ipv4Addr)` pairs belonging to `region_id` in canonical order.
+    pub fn addresses_in_region(&self, region_id: u16) -> Vec<(PoolId, Ipv4Addr)> {
+        let mut out: Vec<(PoolId, Ipv4Addr)> = self
+            .addresses
+            .iter()
+            .filter(|a| a.region_id == region_id)
+            .map(|a| (a.pool, a.ip))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Mark every registered IPv4 address belonging to `region_id` as draining so future
+    /// allocations never select addresses from that region (e.g. on `RegionState::Blackout`).
+    pub fn drain_region_addresses(&mut self, region_id: u16) -> Vec<IpDrainStatus> {
+        let targets = self.addresses_in_region(region_id);
+        let mut statuses = Vec::with_capacity(targets.len());
+        for (pool, ip) in targets {
+            if let Ok(status) = self.begin_ip_drain(pool, ip) {
+                statuses.push(status);
+            }
+        }
+        statuses
+    }
+
     /// Begin draining `public_ip` in `pool`.
     ///
     /// Idempotent: marks `public_ip` as draining so future block/chunk allocations skip it while
@@ -3175,6 +3200,14 @@ impl ReplicatedPortBlockGroup {
                 "unexpected event for RetireDrainedIp: {other:?}"
             ))),
         }
+    }
+
+    /// Return all registered `(PoolId, Ipv4Addr)` pairs belonging to `region_id` on local applied state.
+    pub fn addresses_in_region(&self, region_id: u16) -> Vec<(PoolId, Ipv4Addr)> {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .addresses_in_region(region_id)
     }
 
     /// Read-only query of live drain status for `public_ip` in `pool` on local applied state.
