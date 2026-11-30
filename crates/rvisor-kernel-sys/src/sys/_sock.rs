@@ -17,7 +17,7 @@ use rvisor_kernel_fs::{
     EpollEvent, EpollWaitOutcome, FdTable, FileKind, OpenFlags, PATH_MAX, PathHandle, PinnedFile,
     PollEvents, PollFd, PollOutcome, S_ALLPERMS, SelectReady, Vfs,
 };
-use rvisor_kernel_net::abi::PeerCredentials;
+use rvisor_kernel_net::abi::{PeerCredentials, SOL_SOCKET};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, RegisteredThread};
 use rvisor_kernel_task::{ClockId, Deadline, TaskTables, WaitKind, WaitResult, WakeKind};
@@ -43,8 +43,17 @@ pub(crate) const ARM64_SYS_SENDMSG: usize = 211;
 pub(crate) const ARM64_SYS_RECVMSG: usize = 212;
 pub(crate) const ARM64_SYS_ACCEPT4: usize = 242;
 
+/// Linux `SOL_SOCKET` option number for `SO_TYPE`.
+pub(crate) const SO_TYPE: i32 = 3;
 /// Linux `SOL_SOCKET` option number for `SO_ERROR`.
 pub(crate) const SO_ERROR: i32 = 4;
+/// Linux `SOL_SOCKET` option number for `SO_RCVTIMEO`.
+pub(crate) const SO_RCVTIMEO: i32 = 20;
+/// Linux `SOL_SOCKET` option number for `SO_SNDTIMEO`.
+pub(crate) const SO_SNDTIMEO: i32 = 21;
+/// Linux `MSG_ERRQUEUE` (`0x2000`) flag for `recvmsg(2)` / `recvfrom(2)`.
+/// Always non-blocking on Linux even when `MSG_DONTWAIT` is not set.
+pub(crate) const MSG_ERRQUEUE: u32 = 0x2000;
 
 /// Linux `UIO_MAXIOV` (`1024`).
 pub(crate) const UIO_MAXIOV: usize = 1024;
@@ -372,17 +381,67 @@ pub(crate) fn wait_for_fd_readiness(
     wait_outcome
 }
 
+/// Query `SO_RCVTIMEO` (for `PollEvents::IN`) or `SO_SNDTIMEO` (for `PollEvents::OUT`)
+/// on socket `fd` and convert a non-zero `timeval` into a monotonic [`Deadline`].
+///
+/// Returns `None` if `fd` is not a socket, `ctx.net` is absent, or the configured
+/// timeout is zero (`tv_sec == 0 && tv_usec == 0`, meaning infinite wait).
+fn socket_timeout_deadline(
+    ctx: &SyscallCtx<'_>,
+    vfs: &Vfs,
+    fd_table: &FdTable,
+    fd: u32,
+    wanted_events: PollEvents,
+) -> Option<Deadline> {
+    let net = ctx.net?;
+    let optname = if wanted_events.contains(PollEvents::IN) {
+        SO_RCVTIMEO
+    } else if wanted_events.contains(PollEvents::OUT) {
+        SO_SNDTIMEO
+    } else {
+        return None;
+    };
+    let mut tv_buf = [0u8; 16];
+    let n = net
+        .getsockopt(
+            vfs,
+            ctx.thread,
+            fd_table,
+            fd,
+            SOL_SOCKET,
+            optname,
+            &mut tv_buf,
+        )
+        .ok()?;
+    if n < 16 {
+        return None;
+    }
+    let tv_sec = i64::from_ne_bytes(tv_buf[0..8].try_into().unwrap());
+    let tv_usec = i64::from_ne_bytes(tv_buf[8..16].try_into().unwrap());
+    if tv_sec < 0 || tv_usec < 0 || (tv_sec == 0 && tv_usec == 0) {
+        return None;
+    }
+    let ns = (tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((tv_usec as u64).saturating_mul(1_000));
+    Some(
+        ctx.tasks
+            .clock_rebase()
+            .deadline_after(ClockId::Monotonic, ns),
+    )
+}
+
 /// Unified blocking-I/O retry loop (mirroring `rvisor-kernel-fs/src/pipe.rs`).
 ///
 /// 1. Fast path: runs `op(ctx)` once BEFORE pinning or attaching to wait queues.
 ///    Returns immediately on `Ok`, non-`EAGAIN` error, or `EAGAIN` with `dontwait`/`O_NONBLOCK`.
-/// 2. Blocking path: pins `fd`, attaches to `FileOps::wait_queues` using
-///    `readiness_wake_mask(wanted_events)` (`RDHUP` included ONLY for `PollEvents::IN`),
-///    and loops:
+/// 2. Blocking path: pins `fd`, queries any non-zero `SO_RCVTIMEO`/`SO_SNDTIMEO` deadline,
+///    attaches to `FileOps::wait_queues` using `readiness_wake_mask(wanted_events)` (`RDHUP`
+///    included ONLY for `PollEvents::IN`), and loops:
 ///    - `ticket = prepare_wait(task)`
 ///    - retry `op(ctx)` directly (never skipping `wait_with_ticket` based on noisy `poll_readiness`!)
-///    - on `EAGAIN`, block in `wait_with_ticket(WaitKind::Interruptible, None)` so signals
-///      and transparent STW are always observed immediately with zero busy-spin livelock.
+///    - on `EAGAIN`, block in `wait_with_ticket(WaitKind::Interruptible, deadline)` so signals,
+///      timeouts, and transparent STW are always observed immediately with zero busy-spin livelock.
 pub(crate) fn retry_fd_blocking<'a, T>(
     ctx: &mut SyscallCtx<'a>,
     fd: u32,
@@ -437,6 +496,8 @@ pub(crate) fn retry_fd_blocking<'a, T>(
         return Err(SyscallOutcome::Error(Errno::EAGAIN));
     }
 
+    let deadline = socket_timeout_deadline(ctx, vfs, fd_table, fd, wanted_events);
+
     let ready_mask = readiness_wake_mask(wanted_events);
     let task = ctx.owner.handle();
     let mut entries_guard = WaitEntriesGuard::new(tasks);
@@ -476,10 +537,26 @@ pub(crate) fn retry_fd_blocking<'a, T>(
             break Err(SyscallOutcome::Error(Errno::EAGAIN));
         }
 
-        match tasks.wait_with_ticket(ctx.owner, ctx.thread, ticket, WaitKind::Interruptible, None) {
-            WaitResult::Woken | WaitResult::TimedOut => continue,
+        match tasks.wait_with_ticket(
+            ctx.owner,
+            ctx.thread,
+            ticket,
+            WaitKind::Interruptible,
+            deadline,
+        ) {
+            WaitResult::Woken => continue,
+            WaitResult::TimedOut if deadline.is_some() => match op(ctx) {
+                Ok(val) => break Ok(val),
+                Err(err) => break Err(SyscallOutcome::Error(err)),
+            },
+            WaitResult::TimedOut => continue,
             WaitResult::InterruptedBySignal => {
-                break Err(SyscallOutcome::Restart(RestartKind::Sys));
+                let kind = if deadline.is_some() {
+                    RestartKind::NoHand
+                } else {
+                    RestartKind::Sys
+                };
+                break Err(SyscallOutcome::Restart(kind));
             }
             WaitResult::InterruptedByStop => {
                 break Err(SyscallOutcome::Restart(RestartKind::StopTheWorld));

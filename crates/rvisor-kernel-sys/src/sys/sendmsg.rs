@@ -4,13 +4,13 @@
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::x86_64::syscall::SYS_SENDMSG as SYS_SENDMSG_X86_64;
 use rvisor_kernel_fs::PollEvents;
-use rvisor_kernel_net::abi::{MsgFlags, net_errno};
+use rvisor_kernel_net::abi::{MsgFlags, SOCK_STREAM, SOL_SOCKET, net_errno};
 use rvisor_kernel_net::sockabi::{LinuxIovec, LinuxMsgHdr, decode_cmsgs};
 use rvisor_kernel_net::vfs_seam::SendMsgControl;
 
 use crate::sys::_sock::{
-    ARM64_SYS_SENDMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, caller_creds,
-    fd_from_arg, queue_sigpipe, require_net, retry_fd_blocking,
+    ARM64_SYS_SENDMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, SO_TYPE, UIO_MAXIOV, caller_creds,
+    fd_from_arg, is_fd_nonblock, queue_sigpipe, require_net, retry_fd_blocking,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -129,7 +129,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let creds = caller_creds(ctx);
     let dontwait = flags.contains(MsgFlags::DONTWAIT);
 
-    match retry_fd_blocking(ctx, fd, PollEvents::OUT, dontwait, |ctx| {
+    let mut sent = match retry_fd_blocking(ctx, fd, PollEvents::OUT, dontwait, |ctx| {
         net.sendmsg(
             vfs,
             ctx.thread,
@@ -142,13 +142,65 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             creds,
         )
     }) {
-        Ok(n) => SyscallOutcome::Return(n as u64),
+        Ok(n) => n,
         Err(SyscallOutcome::Error(Errno::EPIPE)) => {
             if !flags.contains(MsgFlags::NOSIGNAL) {
                 queue_sigpipe(ctx);
             }
-            Errno::EPIPE.into()
+            return Errno::EPIPE.into();
         }
-        Err(outcome) => outcome,
+        Err(outcome) => return outcome,
+    };
+
+    // On a blocking `SOCK_STREAM` socket (without `MSG_DONTWAIT` or `O_NONBLOCK`),
+    // loop until all payload bytes are transmitted, clearing any already-delivered
+    // `SCM_RIGHTS` / control data after the first chunk so rights are passed only once.
+    // `SOCK_DGRAM` and `SOCK_SEQPACKET` remain atomic single-message sends.
+    if sent > 0 && sent < payload.len() && !dontwait {
+        let nonblock = is_fd_nonblock(vfs, ctx.thread, fd_table, fd).unwrap_or(true);
+        let is_stream = if !nonblock {
+            let mut ty_buf = [0u8; 4];
+            net.getsockopt(
+                vfs,
+                ctx.thread,
+                fd_table,
+                fd,
+                SOL_SOCKET,
+                SO_TYPE,
+                &mut ty_buf,
+            )
+            .ok()
+            .filter(|&n| n >= 4)
+            .is_some_and(|_| i32::from_ne_bytes(ty_buf) == SOCK_STREAM)
+        } else {
+            false
+        };
+        if is_stream {
+            let empty_control = SendMsgControl::default();
+            while sent < payload.len() {
+                match retry_fd_blocking(ctx, fd, PollEvents::OUT, false, |ctx| {
+                    net.sendmsg(
+                        vfs,
+                        ctx.thread,
+                        fd_table,
+                        fd,
+                        &payload[sent..],
+                        dest.as_ref(),
+                        &empty_control,
+                        flags,
+                        creds,
+                    )
+                }) {
+                    Ok(0) => break,
+                    Ok(n) => sent += n,
+                    // Once `sent > 0` bytes have been transmitted, return the partial
+                    // byte count on subsequent `EAGAIN` (timeout), `EINTR` (signal),
+                    // `EPIPE`, STW, or other error per Linux `SOCK_STREAM` semantics.
+                    Err(_) => break,
+                }
+            }
+        }
     }
+
+    SyscallOutcome::Return(sent as u64)
 }

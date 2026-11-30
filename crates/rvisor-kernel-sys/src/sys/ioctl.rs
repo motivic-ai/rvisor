@@ -1,4 +1,4 @@
-//! `ioctl(2)` — handle `FIONREAD`, `FIONBIO`, `SIOCGIF*` interface queries via
+//! `ioctl(2)` — handle `FIONREAD`, `TIOCOUTQ`, `FIONBIO`, `SIOCGIF*` interface queries via
 //! `NetSubsystem::socket_ifreq_ioctl`, and fall back to `Vfs::ioctl_with_memory`.
 
 use rvisor_kernel_abi::errno::Errno;
@@ -10,7 +10,7 @@ use rvisor_kernel_fs::{FileKind, GuestMemoryIo, OpenFlags};
 use rvisor_kernel_mm::MmError;
 use rvisor_kernel_net::sockabi::{
     FIONBIO, FIONREAD, IFREQ_LEN, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
-    SIOCGIFMTU, SIOCGIFNETMASK,
+    SIOCGIFMTU, SIOCGIFNETMASK, TIOCOUTQ,
 };
 
 use rvisor_kernel_table::Handle;
@@ -35,8 +35,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let arg = args.args[2];
 
     match cmd {
-        FIONREAD => {
-            let n = match vfs.ioctl(ctx.thread, fd_table, fd, FIONREAD, 0) {
+        FIONREAD | TIOCOUTQ => {
+            let n = match vfs.ioctl(ctx.thread, fd_table, fd, cmd, 0) {
                 Ok(n) => n,
                 Err(err) => return err.into(),
             };

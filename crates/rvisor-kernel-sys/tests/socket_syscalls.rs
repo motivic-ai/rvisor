@@ -51,7 +51,7 @@ use rvisor_kernel_net::iface::{ETH0_IFINDEX, IFF_UP, LO_IFINDEX};
 use rvisor_kernel_net::sockabi::{
     FIONBIO, FIONREAD, IFREQ_LEN, LinuxCmsg, LinuxIovec, LinuxMsgHdr, LinuxSockAddr, SIOCGIFADDR,
     SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNETMASK, SOCK_CLOEXEC,
-    SOCK_NONBLOCK, decode_cmsgs, decode_sockaddr, encode_cmsgs, encode_sockaddr,
+    SOCK_NONBLOCK, TIOCOUTQ, decode_cmsgs, decode_sockaddr, encode_cmsgs, encode_sockaddr,
 };
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr, TcpConfig, TcpSocketId};
@@ -87,6 +87,9 @@ const ARM64_ACCEPT4: usize = 242;
 const SO_REUSEADDR: i32 = 2;
 const SO_PASSCRED: i32 = 16;
 const SO_PEERCRED: i32 = 17;
+const SO_RCVTIMEO: i32 = 20;
+const SO_SNDTIMEO: i32 = 21;
+const MSG_ERRQUEUE: u32 = 0x2000;
 const TCP_NODELAY: i32 = 1;
 
 // ============================================================================
@@ -3057,6 +3060,502 @@ fn low_edge_cases_sendto_addrlen0_writev_zero_fionbio_generic_and_fcntl_opath() 
         ),
         SyscallOutcome::Error(Errno::EBADF),
         "fcntl(F_SETFL) on O_PATH must return EBADF"
+    );
+
+    env.teardown();
+}
+
+// ============================================================================
+// Issue #980 items 2–5: SO_RCVTIMEO/SO_SNDTIMEO, MSG_ERRQUEUE, blocking
+// SOCK_STREAM sendmsg loop, and ioctl(TIOCOUTQ)
+// ============================================================================
+
+#[test]
+fn socket_so_rcvtimeo_and_so_sndtimeo_return_eagain_promptly() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 247);
+
+    let pair_va = GUEST_MEM_BASE + 0x100;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+        ),
+        "socketpair",
+    );
+    let fd_a = u64::from(env.mm.read_u32(pair_va));
+    let fd_b = u64::from(env.mm.read_u32(pair_va + 4));
+
+    // Encode a 50 ms Linux `struct timeval` (`tv_sec: i64, tv_usec: i64`).
+    let tv_va = GUEST_MEM_BASE + 0x140;
+    let mut tv = [0u8; 16];
+    tv[0..8].copy_from_slice(&0i64.to_ne_bytes());
+    tv[8..16].copy_from_slice(&50_000i64.to_ne_bytes());
+    env.mm.write_bytes(tv_va, &tv);
+
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SETSOCKOPT as usize,
+            [fd_b, SOL_SOCKET as u64, SO_RCVTIMEO as u64, tv_va, 16, 0],
+        ),
+        "setsockopt SO_RCVTIMEO",
+    );
+
+    // 1. Blocking `recvfrom` on empty socket times out with `EAGAIN`.
+    let rx_va = GUEST_MEM_BASE + 0x200;
+    let t0 = Instant::now();
+    assert_eq!(
+        env.syscall(x86_sys::SYS_RECVFROM as usize, [fd_b, rx_va, 32, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EAGAIN),
+        "blocking recvfrom with SO_RCVTIMEO must return EAGAIN on timeout"
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(2),
+        "SO_RCVTIMEO recvfrom elapsed out of bounds: {elapsed:?}"
+    );
+
+    // 2. Blocking `read` on socket with `SO_RCVTIMEO` also times out with `EAGAIN`.
+    let t0 = Instant::now();
+    assert_eq!(
+        env.syscall(x86_sys::SYS_READ as usize, [fd_b, rx_va, 32, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EAGAIN),
+        "blocking read on socket with SO_RCVTIMEO must return EAGAIN on timeout"
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(2),
+        "SO_RCVTIMEO read elapsed out of bounds: {elapsed:?}"
+    );
+
+    // 3. Blocking `accept` on listening socket with `SO_RCVTIMEO` times out with `EAGAIN`.
+    let srv = expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKET as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, 0, 0, 0],
+        ),
+        "socket AF_UNIX listener",
+    );
+    let bind_va = GUEST_MEM_BASE + 0x280;
+    let bind_addr = LinuxSockAddr::Unix(rvisor_kernel_net::unix::types::UnixAddr::Abstract(
+        b"rcvtimeo-accept".to_vec(),
+    ));
+    let (bind_bytes, bind_len) = encode_sockaddr(&bind_addr, 110);
+    env.mm.write_bytes(bind_va, &bind_bytes);
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_BIND as usize,
+            [srv, bind_va, u64::from(bind_len), 0, 0, 0],
+        ),
+        "bind listener",
+    );
+    expect_ok(
+        env.syscall(x86_sys::SYS_LISTEN as usize, [srv, 4, 0, 0, 0, 0]),
+        "listen",
+    );
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SETSOCKOPT as usize,
+            [srv, SOL_SOCKET as u64, SO_RCVTIMEO as u64, tv_va, 16, 0],
+        ),
+        "setsockopt SO_RCVTIMEO on listener",
+    );
+    let t0 = Instant::now();
+    assert_eq!(
+        env.syscall(x86_sys::SYS_ACCEPT as usize, [srv, 0, 0, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EAGAIN),
+        "blocking accept with SO_RCVTIMEO must return EAGAIN on timeout"
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(2),
+        "SO_RCVTIMEO accept elapsed out of bounds: {elapsed:?}"
+    );
+
+    // 4. Fill `fd_a`'s send buffer, then set `SO_SNDTIMEO = 50ms` and verify blocking
+    //    `sendto` and `write` both time out with `EAGAIN`.
+    let tx_va = GUEST_MEM_BASE + 0x1000;
+    env.mm.write_bytes(tx_va, &vec![0xABu8; 4096]);
+    loop {
+        match env.syscall(
+            x86_sys::SYS_SENDTO as usize,
+            [
+                fd_a,
+                tx_va,
+                4096,
+                u64::from(MsgFlags::DONTWAIT.bits()),
+                0,
+                0,
+            ],
+        ) {
+            SyscallOutcome::Return(_) => continue,
+            SyscallOutcome::Error(Errno::EAGAIN) => break,
+            other => panic!("unexpected sendto while filling buffer: {other:?}"),
+        }
+    }
+
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SETSOCKOPT as usize,
+            [fd_a, SOL_SOCKET as u64, SO_SNDTIMEO as u64, tv_va, 16, 0],
+        ),
+        "setsockopt SO_SNDTIMEO",
+    );
+    let t0 = Instant::now();
+    assert_eq!(
+        env.syscall(x86_sys::SYS_SENDTO as usize, [fd_a, tx_va, 64, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EAGAIN),
+        "blocking sendto with SO_SNDTIMEO must return EAGAIN on timeout"
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(2),
+        "SO_SNDTIMEO sendto elapsed out of bounds: {elapsed:?}"
+    );
+
+    let t0 = Instant::now();
+    assert_eq!(
+        env.syscall(x86_sys::SYS_WRITE as usize, [fd_a, tx_va, 64, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EAGAIN),
+        "blocking write on socket with SO_SNDTIMEO must return EAGAIN on timeout"
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(2),
+        "SO_SNDTIMEO write elapsed out of bounds: {elapsed:?}"
+    );
+
+    // 5. Signal interruption with a non-zero `SO_RCVTIMEO` returns `RestartKind::NoHand`
+    //    (Linux `signal(7)`: timed socket ops are never restarted even with `SA_RESTART`).
+    let mut long_tv = [0u8; 16];
+    long_tv[0..8].copy_from_slice(&5i64.to_ne_bytes());
+    env.mm.write_bytes(tv_va, &long_tv);
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SETSOCKOPT as usize,
+            [fd_b, SOL_SOCKET as u64, SO_RCVTIMEO as u64, tv_va, 16, 0],
+        ),
+        "setsockopt SO_RCVTIMEO 5s",
+    );
+    // Drain `fd_b` so it is empty again before blocking.
+    loop {
+        match env.syscall(
+            x86_sys::SYS_RECVFROM as usize,
+            [
+                fd_b,
+                tx_va,
+                4096,
+                u64::from(MsgFlags::DONTWAIT.bits()),
+                0,
+                0,
+            ],
+        ) {
+            SyscallOutcome::Return(_) => continue,
+            SyscallOutcome::Error(Errno::EAGAIN) => break,
+            other => panic!("unexpected recvfrom while draining: {other:?}"),
+        }
+    }
+    let task_h = env.owner.as_ref().unwrap().handle();
+    let tasks_bg = Arc::clone(&env.tasks);
+    let sig_thread = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !tasks_bg.waiters().is_in_interruptible_wait(task_h) {
+            assert!(Instant::now() < deadline, "timed out waiting for recvfrom");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let reg = tasks_bg.quiescence().register();
+        let _ = tasks_bg.queue_task_signal(task_h, SIGTERM, SigInfo::default(), &reg);
+    });
+    let sig_out = env.syscall(x86_sys::SYS_RECVFROM as usize, [fd_b, rx_va, 32, 0, 0, 0]);
+    sig_thread.join().expect("join sig_thread");
+    assert_eq!(
+        sig_out,
+        SyscallOutcome::Restart(RestartKind::NoHand),
+        "signal during timed socket recvfrom must return RestartKind::NoHand"
+    );
+
+    env.teardown();
+}
+
+#[test]
+fn recvmsg_and_recvfrom_msg_errqueue_are_implicitly_nonblocking() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 248);
+
+    // Blocking UDP socket (no O_NONBLOCK, no SO_RCVTIMEO).
+    let udp_fd = expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKET as usize,
+            [AF_INET as u64, SOCK_DGRAM as u64, 0, 0, 0, 0],
+        ),
+        "socket AF_INET SOCK_DGRAM",
+    );
+
+    let buf_va = GUEST_MEM_BASE + 0x200;
+    let iov_va = GUEST_MEM_BASE + 0x300;
+    let mh_va = GUEST_MEM_BASE + 0x340;
+
+    env.mm.write_bytes(
+        iov_va,
+        &LinuxIovec {
+            iov_base: buf_va,
+            iov_len: 64,
+        }
+        .encode(),
+    );
+    let mh = LinuxMsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        msg_iov: iov_va,
+        msg_iovlen: 1,
+        msg_control: 0,
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    env.mm.write_bytes(mh_va, &mh.encode());
+
+    // `recvmsg(..., MSG_ERRQUEUE)` without `MSG_DONTWAIT` must return `EAGAIN` immediately.
+    let t0 = Instant::now();
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_RECVMSG as usize,
+            [udp_fd, mh_va, u64::from(MSG_ERRQUEUE), 0, 0, 0],
+        ),
+        SyscallOutcome::Error(Errno::EAGAIN),
+        "recvmsg(MSG_ERRQUEUE) on blocking UDP socket must return EAGAIN immediately"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "recvmsg(MSG_ERRQUEUE) must not block"
+    );
+
+    // `recvfrom(..., MSG_ERRQUEUE)` without `MSG_DONTWAIT` must also return `EAGAIN` immediately.
+    let t0 = Instant::now();
+    assert_eq!(
+        env.syscall(
+            x86_sys::SYS_RECVFROM as usize,
+            [udp_fd, buf_va, 64, u64::from(MSG_ERRQUEUE), 0, 0],
+        ),
+        SyscallOutcome::Error(Errno::EAGAIN),
+        "recvfrom(MSG_ERRQUEUE) on blocking UDP socket must return EAGAIN immediately"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "recvfrom(MSG_ERRQUEUE) must not block"
+    );
+
+    env.teardown();
+}
+
+#[test]
+fn blocking_sendmsg_stream_loops_all_bytes_and_passes_scm_rights_once() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 249);
+
+    let pair_va = GUEST_MEM_BASE + 0x100;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+        ),
+        "socketpair AF_UNIX SOCK_STREAM",
+    );
+    let fd_a = u64::from(env.mm.read_u32(pair_va));
+    let fd_b = u64::from(env.mm.read_u32(pair_va + 4));
+
+    // Create a pipe whose read end will be passed via `SCM_RIGHTS`.
+    let (pr, pw) = env
+        .vfs
+        .create_pipe(&env.thread, &env.fds, 0)
+        .expect("create_pipe");
+    env.vfs
+        .write(&env.thread, &env.fds, pw, b"rights-once")
+        .expect("write pipe");
+
+    // Prepare 16 iovecs of 32 KiB each (= 512 KiB total, well above the ~208 KiB
+    // default Unix stream socket buffer) all referencing a 32 KiB pattern buffer
+    // in guest memory so we exercise multi-chunk blocking `sendmsg`.
+    const CHUNK_LEN: usize = 32 * 1024;
+    const NUM_CHUNKS: usize = 16;
+    const TOTAL_LEN: usize = CHUNK_LEN * NUM_CHUNKS;
+
+    let pattern_va = GUEST_MEM_BASE + 0x4000; // 32 KiB at offset 16 KiB..48 KiB
+    let pattern: Vec<u8> = (0..CHUNK_LEN)
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
+    env.mm.write_bytes(pattern_va, &pattern);
+
+    let iov_va = GUEST_MEM_BASE + 0x1000;
+    for i in 0..NUM_CHUNKS {
+        let iov = LinuxIovec {
+            iov_base: pattern_va,
+            iov_len: CHUNK_LEN as u64,
+        };
+        env.mm
+            .write_bytes(iov_va + (i * LinuxIovec::WIRE_LEN) as u64, &iov.encode());
+    }
+
+    let cmsg_va = GUEST_MEM_BASE + 0x2000;
+    let (cmsg_bytes, truncated) = encode_cmsgs(&[LinuxCmsg::Rights(vec![pr as i32])], 256);
+    assert!(!truncated);
+    env.mm.write_bytes(cmsg_va, &cmsg_bytes);
+
+    let mh_va = GUEST_MEM_BASE + 0x2400;
+    let mh = LinuxMsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        msg_iov: iov_va,
+        msg_iovlen: NUM_CHUNKS as u64,
+        msg_control: cmsg_va,
+        msg_controllen: cmsg_bytes.len() as u64,
+        msg_flags: 0,
+    };
+    env.mm.write_bytes(mh_va, &mh.encode());
+
+    // Spawn a background reader that drains `fd_b` via `NetSubsystem::recvmsg`
+    // while `sendmsg` blocks on the full buffer across multiple chunks.
+    let tasks_bg = Arc::clone(&env.tasks);
+    let vfs_bg = Arc::clone(&env.vfs);
+    let fds_bg = Arc::clone(&env.fds);
+    let net_bg = Arc::clone(&env.net);
+    let reader = thread::spawn(move || {
+        let reg = tasks_bg.quiescence().register();
+        let mut received = Vec::with_capacity(TOTAL_LEN);
+        let mut rights_fds: Vec<i32> = Vec::new();
+        let mut chunk_buf = vec![0u8; 16 * 1024];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.len() < TOTAL_LEN {
+            assert!(
+                Instant::now() < deadline,
+                "timed out draining stream (got {}/{TOTAL_LEN} bytes)",
+                received.len()
+            );
+            match net_bg.recvmsg(
+                &vfs_bg,
+                &reg,
+                &fds_bg,
+                fd_b as u32,
+                &mut chunk_buf,
+                MsgFlags::DONTWAIT,
+                4,
+            ) {
+                Ok(out) => {
+                    assert!(out.bytes > 0, "unexpected EOF before full payload");
+                    received.extend_from_slice(&chunk_buf[..out.bytes]);
+                    rights_fds.extend_from_slice(&out.rights_fds);
+                }
+                Err(Errno::EAGAIN) => thread::sleep(Duration::from_millis(1)),
+                Err(err) => panic!("unexpected recvmsg error: {err:?}"),
+            }
+        }
+        (received, rights_fds)
+    });
+
+    let sent = expect_ok(
+        env.syscall(x86_sys::SYS_SENDMSG as usize, [fd_a, mh_va, 0, 0, 0, 0]),
+        "blocking SOCK_STREAM sendmsg must transmit full 512 KiB payload",
+    );
+    assert_eq!(sent as usize, TOTAL_LEN);
+
+    let (received, rights_fds) = reader.join().expect("join reader");
+    assert_eq!(received.len(), TOTAL_LEN);
+    for (idx, chunk) in received.as_chunks::<CHUNK_LEN>().0.iter().enumerate() {
+        assert_eq!(
+            chunk.as_slice(),
+            pattern.as_slice(),
+            "payload mismatch in chunk {idx}"
+        );
+    }
+    assert_eq!(
+        rights_fds.len(),
+        1,
+        "SCM_RIGHTS FD must be delivered exactly once across multi-chunk sendmsg"
+    );
+
+    // Verify the received FD points to the original pipe.
+    let mut pipe_buf = [0u8; 32];
+    let pn = env
+        .vfs
+        .read(&env.thread, &env.fds, rights_fds[0] as u32, &mut pipe_buf)
+        .expect("read received SCM_RIGHTS pipe fd");
+    assert_eq!(&pipe_buf[..pn], b"rights-once");
+
+    env.teardown();
+}
+
+#[test]
+fn ioctl_tiocoutq_writes_queued_bytes_to_guest_memory() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 250);
+
+    let pair_va = GUEST_MEM_BASE + 0x100;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+        ),
+        "socketpair",
+    );
+    let fd_a = u64::from(env.mm.read_u32(pair_va));
+    let fd_b = u64::from(env.mm.read_u32(pair_va + 4));
+
+    let outq_va = GUEST_MEM_BASE + 0x140;
+    let tx_va = GUEST_MEM_BASE + 0x200;
+    let rx_va = GUEST_MEM_BASE + 0x240;
+
+    // Initially 0 bytes queued.
+    env.mm.write_i32(outq_va, -1);
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_IOCTL as usize,
+            [fd_a, TIOCOUTQ, outq_va, 0, 0, 0],
+        ),
+        "ioctl(TIOCOUTQ) initially",
+    );
+    assert_eq!(env.mm.read_i32(outq_va), 0);
+
+    // Send 14 bytes on `fd_a` -> `TIOCOUTQ` reports 14.
+    let msg = b"hello-tiocoutq";
+    env.mm.write_bytes(tx_va, msg);
+    assert_eq!(
+        expect_ok(
+            env.syscall(
+                x86_sys::SYS_SENDTO as usize,
+                [fd_a, tx_va, msg.len() as u64, 0, 0, 0],
+            ),
+            "sendto"
+        ),
+        msg.len() as u64
+    );
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_IOCTL as usize,
+            [fd_a, TIOCOUTQ, outq_va, 0, 0, 0],
+        ),
+        "ioctl(TIOCOUTQ) after send",
+    );
+    assert_eq!(env.mm.read_i32(outq_va), msg.len() as i32);
+
+    // Drain on `fd_b` -> `TIOCOUTQ` returns to 0.
+    assert_eq!(
+        expect_ok(
+            env.syscall(
+                x86_sys::SYS_RECVFROM as usize,
+                [fd_b, rx_va, msg.len() as u64, 0, 0, 0],
+            ),
+            "recvfrom"
+        ),
+        msg.len() as u64
+    );
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_IOCTL as usize,
+            [fd_a, TIOCOUTQ, outq_va, 0, 0, 0],
+        ),
+        "ioctl(TIOCOUTQ) after drain",
+    );
+    assert_eq!(env.mm.read_i32(outq_va), 0);
+
+    // Null guest pointer returns `EFAULT`.
+    assert_eq!(
+        env.syscall(x86_sys::SYS_IOCTL as usize, [fd_a, TIOCOUTQ, 0, 0, 0, 0]),
+        SyscallOutcome::Error(Errno::EFAULT)
     );
 
     env.teardown();
