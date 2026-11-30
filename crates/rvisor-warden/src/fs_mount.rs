@@ -27,7 +27,7 @@ use rvisor_kernel_fs::{
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
 #[cfg(target_os = "linux")]
-use rvisor_kernel_platform::{BackingRegistry, RegionKind};
+use rvisor_kernel_platform::BackingRegistry;
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
@@ -1043,31 +1043,13 @@ impl DeviceRegistry for BackingDeviceRegistry {
 /// byte offset for `GpuioBrokerTransport::set_region_resolver` (`pin_backing` /
 /// `MapTransient`). Private anonymous regions fail closed (`None`).
 ///
-/// Safety / lifetime invariant: the caller (`NvidiaProxy` OS-descriptor allocation)
-/// holds a `GuestPin` from `pin_backing` on the guest range backed by `region`
-/// throughout this lookup, preventing concurrent release of `region`'s underlying
-/// host fd while `/proc/self/fd/<fd>` is opened (`rvisor-warden` forbids `unsafe`,
-/// so raw-fd `dup` via `BorrowedFd` is unavailable here; a lock-held
-/// `BackingRegistry::dup_backing_fd` helper in `rvisor-kernel-platform` will replace
-/// the `/proc/self/fd` bridge in a follow-up).
+/// Delegates to [`BackingRegistry::dup_backing_fd`], which holds the registry
+/// read lock across `fcntl(F_DUPFD_CLOEXEC)` so any underlying `OwnedFd` guard
+/// remains alive during duplication with no `/proc/self/fd` reopen or TOCTOU
+/// window.
 #[cfg(target_os = "linux")]
 fn resolve_backing_region(registry: &BackingRegistry, region: RegionId) -> Option<(OwnedFd, u64)> {
-    let entry = registry.get(region)?;
-    if entry.fd < 0 {
-        return None;
-    }
-    let open_rw = match entry.kind {
-        RegionKind::SharedMemfd => true,
-        RegionKind::PrivateFile => false,
-        RegionKind::PrivateAnon => return None,
-    };
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    if open_rw {
-        opts.write(true);
-    }
-    let file = opts.open(format!("/proc/self/fd/{}", entry.fd)).ok()?;
-    Some((OwnedFd::from(file), entry.fd_offset))
+    registry.dup_backing_fd(region)
 }
 
 /// Snapshots capture memory and registers, not the VFS, and a restore boots an
@@ -1732,7 +1714,7 @@ mod tests {
         use std::os::fd::AsRawFd;
 
         use rvisor_kernel_core::Host;
-        use rvisor_kernel_platform::{BackingEntry, LinuxHost};
+        use rvisor_kernel_platform::{BackingEntry, LinuxHost, RegionKind};
 
         let registry = Arc::new(BackingRegistry::new());
         let host = LinuxHost::with_registry(Arc::clone(&registry));
