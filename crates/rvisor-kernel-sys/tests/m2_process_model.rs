@@ -282,7 +282,11 @@ struct Env {
 
 impl Env {
     fn new(arch: ArchKind) -> (Self, NewTask) {
-        Self::with_config(arch, MmConfig::default(), rvisor_kernel_arch::CpuFeatures::default())
+        Self::with_config(
+            arch,
+            MmConfig::default(),
+            rvisor_kernel_arch::CpuFeatures::default(),
+        )
     }
 
     fn with_mm_config(arch: ArchKind, mm_config: MmConfig) -> (Self, NewTask) {

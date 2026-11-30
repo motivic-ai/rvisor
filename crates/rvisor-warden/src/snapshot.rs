@@ -15,8 +15,8 @@ use rvisor_kernel_abi::signal::{SIGKILL, SigInfo};
 use rvisor_kernel_core::Platform;
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_sys::VcpuRegistry;
-use rvisor_kernel_table::{Handle, QuiescenceDomain};
-use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables};
+use rvisor_kernel_table::QuiescenceDomain;
+use rvisor_kernel_task::{ClockOffsets, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
@@ -559,7 +559,7 @@ mod tests {
                 teardown_gate: Arc::new(RwLock::new(true)),
                 commit_gate: Arc::new(RwLock::new(())),
                 lineage: Mutex::new(SnapshotLineage::new()),
-                clock_rebase: ClockRebase::new(),
+                vdso: None,
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
