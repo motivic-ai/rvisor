@@ -10,9 +10,10 @@ use rvisor_kernel_net::vfs_seam::SendMsgControl;
 
 use crate::sys::_sock::{
     ARM64_SYS_SENDMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, SO_TYPE, UIO_MAXIOV, caller_creds,
-    fd_from_arg, is_fd_nonblock, queue_sigpipe, require_net, retry_fd_blocking,
+    clear_matching_restart_record, fd_from_arg, is_fd_nonblock, queue_sigpipe, require_net,
+    retry_fd_blocking,
 };
-use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
+use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "sendmsg";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_SENDMSG);
@@ -196,6 +197,13 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                     // Once `sent > 0` bytes have been transmitted, return the partial
                     // byte count on subsequent `EAGAIN` (timeout), `EINTR` (signal),
                     // `EPIPE`, STW, or other error per Linux `SOCK_STREAM` semantics.
+                    // Clear any STW `RestartRecord` armed by `retry_fd_blocking` so it
+                    // does not leak past this syscall's return.
+                    Err(SyscallOutcome::Restart(RestartKind::StopTheWorld)) => {
+                        let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
+                        clear_matching_restart_record(ctx, current_pc);
+                        break;
+                    }
                     Err(_) => break,
                 }
             }

@@ -3560,3 +3560,151 @@ fn ioctl_tiocoutq_writes_queued_bytes_to_guest_memory() {
 
     env.teardown();
 }
+
+#[test]
+fn stw_preserves_socket_so_rcvtimeo_and_clears_restart_on_partial_sendmsg() {
+    let mut env = SocketTestEnv::new(ArchKind::X86_64, 251);
+
+    let pair_va = GUEST_MEM_BASE + 0x100;
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SOCKETPAIR as usize,
+            [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+        ),
+        "socketpair",
+    );
+    let fd_a = u64::from(env.mm.read_u32(pair_va));
+    let fd_b = u64::from(env.mm.read_u32(pair_va + 4));
+    let task_h = env.task_handle;
+
+    // 1. `retry_fd_blocking` persists `SO_RCVTIMEO` deadline across STW and clears on exit.
+    let tv_va = GUEST_MEM_BASE + 0x140;
+    let mut tv = [0u8; 16];
+    tv[0..8].copy_from_slice(&0i64.to_ne_bytes());
+    tv[8..16].copy_from_slice(&80_000i64.to_ne_bytes()); // 80 ms
+    env.mm.write_bytes(tv_va, &tv);
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SETSOCKOPT as usize,
+            [fd_b, SOL_SOCKET as u64, SO_RCVTIMEO as u64, tv_va, 16, 0],
+        ),
+        "setsockopt SO_RCVTIMEO 80ms",
+    );
+
+    let rx_va = GUEST_MEM_BASE + 0x200;
+    let recv_pc = 0x0051_1004u64;
+    env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = recv_pc;
+    let tasks_stw = Arc::clone(&env.tasks);
+    let stw = thread::spawn(move || {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+            assert!(Instant::now() < dl);
+            thread::sleep(Duration::from_millis(1));
+        }
+        tasks_stw.request_stop_all();
+    });
+    let r1 = env.syscall(x86_sys::SYS_RECVFROM as usize, [fd_b, rx_va, 32, 0, 0, 0]);
+    stw.join().expect("join stw");
+    assert_eq!(r1, SyscallOutcome::Restart(RestartKind::StopTheWorld));
+    let rec = *env.tasks.restart_record(env.owner.as_ref().unwrap());
+    assert!(rec.is_active(), "retry_fd_blocking must arm RestartRecord");
+    assert!(
+        rec.bypass_seccomp(),
+        "STW RestartRecord must bypass seccomp"
+    );
+    assert!(
+        rec.deadline().is_some(),
+        "retry_fd_blocking must persist SO_RCVTIMEO deadline"
+    );
+
+    // Raise `SO_RCVTIMEO` to 5 s (at a different PC so we don't touch the armed record)
+    // and sleep past the original 80 ms deadline. Resuming `recvfrom` at `recv_pc` MUST
+    // reuse the persisted expired deadline and return `EAGAIN` promptly without resetting it.
+    env.tasks.unpark_all();
+    env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = 0x0051_1008;
+    tv[0..8].copy_from_slice(&5i64.to_ne_bytes());
+    tv[8..16].copy_from_slice(&0i64.to_ne_bytes());
+    env.mm.write_bytes(tv_va, &tv);
+    expect_ok(
+        env.syscall(
+            x86_sys::SYS_SETSOCKOPT as usize,
+            [fd_b, SOL_SOCKET as u64, SO_RCVTIMEO as u64, tv_va, 16, 0],
+        ),
+        "setsockopt SO_RCVTIMEO 5s",
+    );
+    thread::sleep(Duration::from_millis(95));
+    env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = recv_pc;
+    let t0 = Instant::now();
+    let r2 = env.syscall(x86_sys::SYS_RECVFROM as usize, [fd_b, rx_va, 32, 0, 0, 0]);
+    let elapsed = t0.elapsed();
+    assert_eq!(r2, SyscallOutcome::Error(Errno::EAGAIN));
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "resumed recvfrom reset SO_RCVTIMEO instead of reusing persisted deadline: {elapsed:?}"
+    );
+    assert!(
+        !env.tasks
+            .restart_record(env.owner.as_ref().unwrap())
+            .is_active(),
+        "RestartRecord must be cleared when recvfrom times out"
+    );
+
+    // 2. Blocking `SOCK_STREAM` `sendmsg` interrupted by STW on a secondary chunk
+    //    returns the partial byte count AND clears the armed `RestartRecord`.
+    const CHUNK_LEN: usize = 32 * 1024;
+    const NUM_CHUNKS: usize = 16; // 512 KiB > default Unix stream buffer
+    let pattern_va = GUEST_MEM_BASE + 0x4000;
+    env.mm.write_bytes(pattern_va, &vec![0x5au8; CHUNK_LEN]);
+    let iov_va = GUEST_MEM_BASE + 0x1000;
+    for i in 0..NUM_CHUNKS {
+        let iov = LinuxIovec {
+            iov_base: pattern_va,
+            iov_len: CHUNK_LEN as u64,
+        };
+        env.mm
+            .write_bytes(iov_va + (i * LinuxIovec::WIRE_LEN) as u64, &iov.encode());
+    }
+    let mh_va = GUEST_MEM_BASE + 0x2400;
+    let mh = LinuxMsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        msg_iov: iov_va,
+        msg_iovlen: NUM_CHUNKS as u64,
+        msg_control: 0,
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    env.mm.write_bytes(mh_va, &mh.encode());
+
+    let send_pc = 0x0051_2004u64;
+    env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = send_pc;
+    let tasks_stw2 = Arc::clone(&env.tasks);
+    let stw2 = thread::spawn(move || {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !tasks_stw2.waiters().is_in_interruptible_wait(task_h) {
+            assert!(Instant::now() < dl);
+            thread::sleep(Duration::from_millis(1));
+        }
+        tasks_stw2.request_stop_all();
+    });
+    let r3 = env.syscall(x86_sys::SYS_SENDMSG as usize, [fd_a, mh_va, 0, 0, 0, 0]);
+    stw2.join().expect("join stw2");
+    env.tasks.unpark_all();
+    match r3 {
+        SyscallOutcome::Return(n) => {
+            assert!(
+                n > 0 && (n as usize) < CHUNK_LEN * NUM_CHUNKS,
+                "expected partial sendmsg byte count on STW, got {n}"
+            );
+        }
+        other => panic!("expected partial Return on secondary-chunk STW, got {other:?}"),
+    }
+    assert!(
+        !env.tasks
+            .restart_record(env.owner.as_ref().unwrap())
+            .is_active(),
+        "sendmsg partial return must clear STW RestartRecord"
+    );
+
+    env.teardown();
+}

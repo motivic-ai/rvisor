@@ -449,21 +449,40 @@ pub(crate) fn retry_fd_blocking<'a, T>(
     dontwait: bool,
     mut op: impl FnMut(&mut SyscallCtx<'a>) -> Result<T, Errno>,
 ) -> Result<T, SyscallOutcome> {
+    let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
+
     match op(ctx) {
-        Ok(val) => return Ok(val),
+        Ok(val) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return Ok(val);
+        }
         Err(Errno::EAGAIN) => {}
-        Err(err) => return Err(SyscallOutcome::Error(err)),
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return Err(SyscallOutcome::Error(err));
+        }
     }
 
     if dontwait {
+        clear_matching_restart_record(ctx, current_pc);
         return Err(SyscallOutcome::Error(Errno::EAGAIN));
     }
 
-    let (vfs, fd_table) = require_vfs(ctx).map_err(SyscallOutcome::Error)?;
+    let (vfs, fd_table) = match require_vfs(ctx) {
+        Ok(v) => v,
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return Err(SyscallOutcome::Error(err));
+        }
+    };
     let tasks = ctx.tasks;
-    let pinned = fd_table
-        .get_and_pin(ctx.thread, vfs.file_table(), fd)
-        .map_err(SyscallOutcome::Error)?;
+    let pinned = match fd_table.get_and_pin(ctx.thread, vfs.file_table(), fd) {
+        Ok(p) => p,
+        Err(err) => {
+            clear_matching_restart_record(ctx, current_pc);
+            return Err(SyscallOutcome::Error(err));
+        }
+    };
     let pinned_guard = PinnedFileGuard::new(vfs, pinned);
     let file_h = pinned_guard.handle();
 
@@ -475,10 +494,12 @@ pub(crate) fn retry_fd_blocking<'a, T>(
     };
     let Some(nonblock) = nonblock else {
         pinned_guard.unpin(ctx.thread);
+        clear_matching_restart_record(ctx, current_pc);
         return Err(SyscallOutcome::Error(Errno::EBADF));
     };
     if nonblock {
         pinned_guard.unpin(ctx.thread);
+        clear_matching_restart_record(ctx, current_pc);
         return Err(SyscallOutcome::Error(Errno::EAGAIN));
     }
 
@@ -487,16 +508,19 @@ pub(crate) fn retry_fd_blocking<'a, T>(
             Ok(q) => q,
             Err(err) => {
                 pinned_guard.unpin(ctx.thread);
+                clear_matching_restart_record(ctx, current_pc);
                 return Err(SyscallOutcome::Error(err));
             }
         };
 
     if queues.is_empty() {
         pinned_guard.unpin(ctx.thread);
+        clear_matching_restart_record(ctx, current_pc);
         return Err(SyscallOutcome::Error(Errno::EAGAIN));
     }
 
-    let deadline = socket_timeout_deadline(ctx, vfs, fd_table, fd, wanted_events);
+    let deadline = resumed_restart_deadline(ctx, current_pc)
+        .or_else(|| socket_timeout_deadline(ctx, vfs, fd_table, fd, wanted_events));
 
     let ready_mask = readiness_wake_mask(wanted_events);
     let task = ctx.owner.handle();
@@ -513,6 +537,7 @@ pub(crate) fn retry_fd_blocking<'a, T>(
             Err(err) => {
                 entries_guard.detach_all(ctx.thread);
                 pinned_guard.unpin(ctx.thread);
+                clear_matching_restart_record(ctx, current_pc);
                 return Err(SyscallOutcome::Error(host_err_to_errno(err)));
             }
         }
@@ -559,6 +584,7 @@ pub(crate) fn retry_fd_blocking<'a, T>(
                 break Err(SyscallOutcome::Restart(kind));
             }
             WaitResult::InterruptedByStop => {
+                arm_stw_deadline_restart(ctx, current_pc, deadline);
                 break Err(SyscallOutcome::Restart(RestartKind::StopTheWorld));
             }
         }
@@ -566,6 +592,12 @@ pub(crate) fn retry_fd_blocking<'a, T>(
 
     entries_guard.detach_all(ctx.thread);
     pinned_guard.unpin(ctx.thread);
+    if !matches!(
+        result,
+        Err(SyscallOutcome::Restart(RestartKind::StopTheWorld))
+    ) {
+        clear_matching_restart_record(ctx, current_pc);
+    }
     result
 }
 
