@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use rvisor_blob::{BlobStore, FamilyArenaStore, LocalDirStore};
 use rvisor_infra_registry::{
-    FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, InMemoryLiveRootSource,
-    InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource, ManifestRegistry,
-    RegistryHttpServer, SystemClock,
+    CompositeLiveRootSource, DataServiceLiveRootSource, FamilyCollector, FamilyRegistry,
+    GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource,
+    LogClientLiveRootSource, ManifestRegistry, RegistryHttpServer, SystemClock,
 };
 
 struct CliArgs {
@@ -21,6 +21,8 @@ struct CliArgs {
     state_dir: PathBuf,
     addr_file: Option<PathBuf>,
     log_addrs: Vec<String>,
+    data_addrs: Vec<String>,
+    max_data_roots: usize,
     gc_config: GcConfig,
 }
 
@@ -61,13 +63,24 @@ fn run(args: CliArgs) -> Result<(), String> {
             .map_err(|e| e.to_string())?
             .with_root_stores(Arc::clone(&store) as Arc<dyn BlobStore>, Arc::clone(&arena)),
     );
-    let live_roots: Arc<dyn LiveRootSource> = if args.log_addrs.is_empty() {
-        Arc::new(InMemoryLiveRootSource::new())
-    } else {
-        Arc::new(LogClientLiveRootSource::new(
+    let mut sources: Vec<Arc<dyn LiveRootSource>> = Vec::new();
+    if !args.log_addrs.is_empty() {
+        sources.push(Arc::new(LogClientLiveRootSource::new(
             args.log_addrs,
             LogClientLiveRootSource::DEFAULT_TIMEOUT,
-        ))
+        )));
+    }
+    if !args.data_addrs.is_empty() {
+        sources.push(Arc::new(DataServiceLiveRootSource::with_max_total(
+            args.data_addrs,
+            DataServiceLiveRootSource::DEFAULT_TIMEOUT,
+            args.max_data_roots,
+        )));
+    }
+    let live_roots: Arc<dyn LiveRootSource> = match sources.len() {
+        0 => Arc::new(InMemoryLiveRootSource::new()),
+        1 => sources.pop().expect("len == 1"),
+        _ => Arc::new(CompositeLiveRootSource::new(sources)),
     };
     let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
 
@@ -121,6 +134,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut state_dir: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
     let mut log_addrs: Vec<String> = Vec::new();
+    let mut data_addrs: Vec<String> = Vec::new();
+    let mut max_data_roots: usize = DataServiceLiveRootSource::DEFAULT_MAX_TOTAL;
     let mut gc_config = GcConfig::default();
 
     while let Some(arg) = iter.next() {
@@ -133,6 +148,16 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
             "--state-dir" => state_dir = Some(PathBuf::from(next_value(&mut iter, "--state-dir")?)),
             "--addr-file" => addr_file = Some(PathBuf::from(next_value(&mut iter, "--addr-file")?)),
             "--log-addr" => log_addrs.push(next_value(&mut iter, "--log-addr")?),
+            "--data-addr" => data_addrs.push(next_value(&mut iter, "--data-addr")?),
+            "--max-data-roots" => {
+                let raw = next_value(&mut iter, "--max-data-roots")?;
+                max_data_roots = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid usize for --max-data-roots: {raw}"))?;
+                if max_data_roots == 0 {
+                    return Err("--max-data-roots must be >= 1".to_owned());
+                }
+            }
             "--freshness-ms" => {
                 gc_config.freshness_window_f_ms = parse_u64(&mut iter, "--freshness-ms")?;
             }
@@ -170,6 +195,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         state_dir,
         addr_file,
         log_addrs,
+        data_addrs,
+        max_data_roots,
         gc_config,
     })
 }
@@ -195,10 +222,13 @@ fn print_usage() {
          \x20 --state-dir <dir>                Durable registry state directory\n\
          \x20 --addr-file <path>               Atomically write bound host:port after bind\n\
          \x20 --log-addr <host:port>           Query live job roots from rvisor-infra-log (repeatable)\n\
+         \x20 --data-addr <host:port>          Query spilled blob roots from rvisor-infra-data (repeatable)\n\
+         \x20 --max-data-roots <usize>         Per-member spilled root cap (default: {})\n\
          \x20 --freshness-ms <u64>             GC freshness window F in ms (default: 900000)\n\
          \x20 --max-commit-ms <u64>            GC max commit time in ms (default: 300000)\n\
          \x20 --clock-slack-ms <u64>           GC clock slack in ms (default: 60000)\n\
          \x20 --grace-ms <u64>                 GC grace period G in ms (default: 1800000)\n\
-         \x20 --abort-on-missing-index <bool>  Abort sweep on missing index blob (default: true)"
+         \x20 --abort-on-missing-index <bool>  Abort sweep on missing index blob (default: true)",
+        DataServiceLiveRootSource::DEFAULT_MAX_TOTAL
     );
 }

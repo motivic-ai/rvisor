@@ -101,7 +101,13 @@ pub use signal::{
     SignalQueueItem, default_signal_action, is_disposition_ignored, is_rt_signal, is_std_signal,
     is_uncatchable, is_valid_signal,
 };
-pub use snapshot::ProcessSnapshotState;
+pub use snapshot::{
+    MAX_SNAPSHOT_ACTIONS_PER_TABLE, MAX_SNAPSHOT_CHILDREN_PER_GROUP,
+    MAX_SNAPSHOT_MEMBERS_PER_GROUP, MAX_SNAPSHOT_PENDING_PER_QUEUE, MAX_SNAPSHOT_SIGNAL_HANDLERS,
+    MAX_SNAPSHOT_TASKS, MAX_SNAPSHOT_THREAD_GROUPS, ProcessSnapshotState, RestoredTaskTree,
+    SignalHandlersSnapshot, TASK_TREE_SNAPSHOT_MAGIC, TaskResourceIds, TaskSnapshot,
+    TaskTreeSnapshot, TaskTreeSnapshotError, ThreadGroupLifecycleSnapshot, ThreadGroupSnapshot,
+};
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{
     GroupSignalState, ProcessTreeLinks, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING,

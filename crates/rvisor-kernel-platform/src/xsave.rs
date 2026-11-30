@@ -26,9 +26,15 @@ use std::sync::OnceLock;
 use rvisor_kernel_arch::FpStateLayout;
 use rvisor_kernel_arch::x86_64::{
     FXSAVE_FP_LAYOUT, FXSAVE_REGS_SIZE, FpState, XFEATURE_MASK_FP, XFEATURE_MASK_FPSSE,
-    XFEATURE_MASK_SSE, XFEATURE_MASK_VECTOR, XSAVE_XSTATE_BV_OFFSET, XSTATE_MIN_SIZE,
+    XFEATURE_MASK_HI16_ZMM, XFEATURE_MASK_OPMASK, XFEATURE_MASK_SSE, XFEATURE_MASK_VECTOR,
+    XFEATURE_MASK_YMM, XFEATURE_MASK_ZMM_HI256, XSAVE_XSTATE_BV_OFFSET, XSTATE_MIN_SIZE,
     xsave_fp_layout,
 };
+
+/// Architectural AVX-512 XCR0 component triplet (all three must be set or clear together,
+/// and require `XFEATURE_MASK_YMM`).
+const XFEATURE_MASK_AVX512: u64 =
+    XFEATURE_MASK_OPMASK | XFEATURE_MASK_ZMM_HI256 | XFEATURE_MASK_HI16_ZMM;
 
 /// AMX tile data: enabled in `XCR0` by Linux but absent from signal frames and task state
 /// until a process asks for it (`ARCH_REQ_XCOMP_PERM`), which a guest cannot do natively.
@@ -100,6 +106,58 @@ impl HostXsave {
             mxcsr_mask,
             components,
         }
+    }
+
+    /// Legacy 512-byte FXSAVE-only layout (no XSAVE header or extended components).
+    pub fn fxsave_only() -> Self {
+        Self {
+            size: FpState::FXSAVE_SIZE,
+            user_mask: XFEATURE_MASK_FPSSE,
+            guest_mask: XFEATURE_MASK_FPSSE,
+            mxcsr_mask: host_mxcsr_mask(),
+            components: Vec::new(),
+        }
+    }
+
+    /// Host XSAVE layout constrained to `allowed_mask` and fitting within `cap` bytes.
+    ///
+    /// Enforces architectural XCR0 dependencies (`FPSSE` always enabled when XSAVE is
+    /// active; AVX-512 bits `5|6|7` require all three bits and `YMM`). Returns
+    /// [`Self::fxsave_only`] when the host lacks `OSXSAVE`.
+    pub fn with_mask(allowed_mask: u64, cap: usize) -> Self {
+        let host = Self::detect(cap);
+        if !host.has_header() {
+            return Self::fxsave_only();
+        }
+        let mut mask = (host.user_mask & allowed_mask) | XFEATURE_MASK_FPSSE;
+        if (mask & XFEATURE_MASK_YMM) == 0 || (mask & XFEATURE_MASK_AVX512) != XFEATURE_MASK_AVX512
+        {
+            mask &= !XFEATURE_MASK_AVX512;
+        }
+        let mut size = XSTATE_MIN_SIZE;
+        let mut components = Vec::new();
+        for c in host.components {
+            if mask & c.bit != 0 {
+                size = size.max(c.offset + c.len);
+                components.push(c);
+            }
+        }
+        let guest_mask = mask & XFEATURE_MASK_VECTOR;
+        Self {
+            size,
+            user_mask: mask,
+            guest_mask,
+            mxcsr_mask: host.mxcsr_mask,
+            components,
+        }
+    }
+
+    /// Return the `(offset, len)` of XSAVE component `bit` (if present in this layout).
+    pub fn component_range(&self, bit: u64) -> Option<(usize, usize)> {
+        self.components
+            .iter()
+            .find(|c| c.bit == bit)
+            .map(|c| (c.offset, c.len))
     }
 
     pub fn layout(&self) -> FpStateLayout {
@@ -365,5 +423,27 @@ mod tests {
             };
             assert!(image[c.offset..c.offset + c.len].iter().all(|&b| b == want));
         }
+    }
+
+    #[test]
+    fn with_mask_enforces_xcr0_dependencies_and_fxsave_only() {
+        let fx = HostXsave::fxsave_only();
+        assert!(!fx.has_header());
+        assert_eq!(fx.size, FpState::FXSAVE_SIZE);
+        assert_eq!(fx.layout(), FXSAVE_FP_LAYOUT);
+
+        let h = HostXsave::get();
+        if !h.has_header() {
+            return;
+        }
+        // Partial AVX-512 bits (opmask only) or AVX-512 without YMM must strip all of 0xe0.
+        let partial = HostXsave::with_mask(
+            XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM | XFEATURE_MASK_OPMASK,
+            4096,
+        );
+        assert_eq!(partial.user_mask & XFEATURE_MASK_AVX512, 0);
+        let no_ymm = HostXsave::with_mask(XFEATURE_MASK_FPSSE | XFEATURE_MASK_AVX512, 4096);
+        assert_eq!(no_ymm.user_mask, XFEATURE_MASK_FPSSE);
+        assert_eq!(no_ymm.size, XSTATE_MIN_SIZE);
     }
 }

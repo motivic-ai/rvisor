@@ -1993,6 +1993,19 @@ fn check_itimers<P: Platform + 'static>(make: impl Fn() -> Arc<P>) {
     }
 }
 
+/// A hot libc-shaped site in a private page (patched by x86-64 systrap) must not hide
+/// kernel writes into that page after `fork` write-protected it, nor break `execve`.
+#[cfg(target_arch = "x86_64")]
+fn check_hot_site_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>) {
+    for (mode, want_exit, want_out) in [
+        ("rwx-fork", TaskExit::GroupExited(0), "rwx-fork ok\n"),
+        ("exec-hot", TaskExit::GroupExited(42), "target hello K=V\n"),
+    ] {
+        let (exit, out) = run_mode(make(), mode);
+        assert_eq!((exit, out.as_str()), (want_exit, want_out), "mode {mode}");
+    }
+}
+
 /// Stop-the-world sees and parks every task of a multi-thread, multi-process guest.
 fn check_stw_parks_every_task<P: Platform + 'static>(platform: Arc<P>) {
     let console = Console::capture();
@@ -2071,6 +2084,16 @@ mod live_x86_64 {
             || Arc::new(KvmPlatform::with_registry(reg()).unwrap()),
             true,
         );
+    }
+
+    #[test]
+    fn live_systrap_hot_site_after_fork_and_exec() {
+        check_hot_site_modes(|| Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()));
+    }
+
+    #[test]
+    fn live_ptrace_hot_site_after_fork_and_exec() {
+        check_hot_site_modes(|| Arc::new(PtracePlatform::with_registry(reg()).unwrap()));
     }
 
     #[test]
