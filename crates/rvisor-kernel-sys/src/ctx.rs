@@ -28,6 +28,9 @@ use crate::process::Kernel;
 /// Non-faulting `u32` reader handed out by [`GuestMm::with_resident_u32_reader`].
 pub type GuestU32Reader<'a> = dyn Fn(u64) -> Option<u32> + 'a;
 
+/// Non-faulting `u32` compare-exchange callback handed out by [`GuestMm::with_writable_u32_word`].
+pub type GuestU32Cas<'a> = dyn Fn(u64, u32, u32) -> Option<Result<u32, u32>> + 'a;
+
 /// Object-safe interface to guest virtual memory management (`rvisor-kernel-mm`).
 ///
 /// Implemented automatically for [`MmManager<P>`] for every [`Platform`].
@@ -244,6 +247,20 @@ pub trait GuestMm: Send + Sync {
         _as_handle: Handle<AddressSpace>,
         _f: &mut dyn FnMut(&GuestU32Reader<'_>),
     ) -> Result<(), MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Resolve a resident, readable+writable guest `u32` word at `uaddr` and run `f`
+    /// with non-faulting `(load, cas)` callbacks safe under `LockLevel::FutexBucket`
+    /// (for `FUTEX_WAKE_OP`). Returns `Ok(false)` if the page is not currently
+    /// resident with read+write protection (caller faults in via `handle_fault(Write)`
+    /// outside all locks and retries).
+    fn with_writable_u32_word(
+        &self,
+        _as_handle: Handle<AddressSpace>,
+        _uaddr: u64,
+        _f: &mut dyn FnMut(&GuestU32Reader<'_>, &GuestU32Cas<'_>),
+    ) -> Result<bool, MmError> {
         Err(MmError::Unsupported)
     }
 
@@ -535,6 +552,54 @@ impl<P: Platform> GuestMm for MmManager<P> {
         f: &mut dyn FnMut(&GuestU32Reader<'_>),
     ) -> Result<(), MmError> {
         MmManager::with_resident_u32_reader(self, as_handle, |load| f(load))
+    }
+
+    fn with_writable_u32_word(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        uaddr: u64,
+        f: &mut dyn FnMut(&GuestU32Reader<'_>, &GuestU32Cas<'_>),
+    ) -> Result<bool, MmError> {
+        if !uaddr.is_multiple_of(4) {
+            return Err(MmError::InvalidArgument);
+        }
+        let Some(prot) = MmManager::installed_prot(self, as_handle, uaddr)? else {
+            return Ok(false);
+        };
+        if !prot.read() || !prot.write() {
+            return Ok(false);
+        }
+        let page_size = self.layout().page_size;
+        let page_va = uaddr & !(page_size - 1);
+        let Some(slice) = MmManager::backing_slice_for_page(self, as_handle, page_va)? else {
+            return Ok(false);
+        };
+        let extent = slice.extent;
+        let offset = slice.byte_offset() + (uaddr - page_va);
+        let pool = MmManager::pool(self);
+        let load = |addr: u64| -> Option<u32> {
+            if addr != uaddr {
+                return None;
+            }
+            pool.load_u32(extent, offset, core::sync::atomic::Ordering::SeqCst)
+                .ok()
+        };
+        let cas = |addr: u64, expected: u32, desired: u32| -> Option<Result<u32, u32>> {
+            if addr != uaddr {
+                return None;
+            }
+            pool.cas_u32(
+                extent,
+                offset,
+                expected,
+                desired,
+                core::sync::atomic::Ordering::SeqCst,
+                core::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+        };
+        f(&load, &cas);
+        Ok(true)
     }
 
     #[inline]
