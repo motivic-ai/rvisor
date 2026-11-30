@@ -215,6 +215,10 @@ struct AuxConnState {
     prr: Prr,
     /// Retransmissions of this recovery episode not yet shown spurious by a D-SACK.
     undo_retrans: u32,
+    /// Delivery-rate BDP estimator for send-buffer autotuning: counts bytes ACKed per RTT.
+    bdp_window_start_us: u64,
+    bdp_window_bytes: u32,
+    est_bdp: u32,
 }
 
 /// Snapshot of out-of-order receive segments for a single slot `(seq, payload, has_fin)`.
@@ -1599,12 +1603,49 @@ impl TcpShard {
                     (acked_total as usize).min(tx_before)
                 };
                 if data_acked > 0 {
+                    // Track bytes delivered per propagation RTT (`rack_min_rtt_us`) so send-buffer
+                    // autotuning scales with real BDP without a queuing-delay feedback loop and
+                    // without inflating on sub-millisecond local links whose receive window was
+                    // opened by the 10 ms rcv-autotuning floor.
+                    let min_rtt_us = if warm.rack_min_rtt_us > 0 {
+                        u64::from(warm.rack_min_rtt_us)
+                    } else {
+                        u64::from(hot.srtt_us)
+                    };
+                    if min_rtt_us > 0 {
+                        // Average delivery rate over at least 1 ms (or 1 RTT on WAN) so a single
+                        // batched ACK delivery on a sub-millisecond local link cannot spike BDP.
+                        let window_us = min_rtt_us.max(1_000);
+                        let aux = &mut self.aux[idx];
+                        if aux.bdp_window_start_us == 0 {
+                            aux.bdp_window_start_us = now_us;
+                            aux.bdp_window_bytes = data_acked as u32;
+                        } else {
+                            aux.bdp_window_bytes =
+                                aux.bdp_window_bytes.saturating_add(data_acked as u32);
+                            let elapsed = now_us.saturating_sub(aux.bdp_window_start_us);
+                            if elapsed >= window_us {
+                                let bdp = ((u64::from(aux.bdp_window_bytes) * min_rtt_us) / elapsed)
+                                    as u32;
+                                aux.est_bdp = aux.est_bdp.max(bdp);
+                                aux.bdp_window_bytes = 0;
+                                aux.bdp_window_start_us = now_us;
+                            }
+                        }
+                    }
+
                     // Linux tcp_sndbuf_expand: a writer the send buffer held back gets room for
-                    // two congestion windows, up to `max_sndbuf`, unless it set SO_SNDBUF.
+                    // two effective BDPs (bounded by cwnd, max_snd_wnd, and measured BDP), up
+                    // to `max_sndbuf`, unless it set SO_SNDBUF.
                     if self.tx_bufs[idx].available() < eff_mss as usize
                         && (opts.opt_flags & OPT_FLAG_SNDBUF_LOCK) == 0
                     {
-                        let target = hot.cwnd.saturating_mul(2).min(self.config.max_sndbuf);
+                        let target = hot
+                            .cwnd
+                            .min(meta.max_snd_wnd)
+                            .min(self.aux[idx].est_bdp)
+                            .saturating_mul(2)
+                            .min(self.config.max_sndbuf);
                         if target > meta.tx_cap {
                             meta.tx_cap = target;
                             self.tx_bufs[idx].set_capacity(target as usize);
@@ -1682,7 +1723,7 @@ impl TcpShard {
                 } else {
                     hot.dup_acks = 0;
                     hot.ca_state = CaState::Open as u8;
-                    if data_acked > 0 {
+                    if data_acked > 0 && hot.cwnd < meta.max_snd_wnd {
                         congestion::on_ack(
                             CongestionAlgo::from_u8(tuple.cc_algo),
                             &mut hot,
