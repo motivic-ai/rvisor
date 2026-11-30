@@ -4459,7 +4459,7 @@ cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform 
 
 ## Decision
 
-**Adopt Variant D (`c006650c`):** strictly non-overlapping wins over #669 on Part 1 `new_address_space` (`513.7 → 360.0 µs`, beating B in 3/3 rounds by `17.9–27.6 µs`) and `whole life cycle` (`676.9 → 503.4 µs`), plus consistent Part 2 wall-time improvements (`0/0` median `701.9 µs/fork`, `64/4` `-10.1%` at identical CPU), while deleting `CMD_FD_INSTALL` (`+31` net lines in `src/systrap/arm64.rs`). Variant C (`munmap`-before-`clone` + `ppoll` before `wait_for_mm_ack(0)`) was measured and discarded. Open: measure on a native arm64 VM once #578 and #669 merge.
+**Adopt Variant D (`c006650c`):** strictly non-overlapping wins over #669 on Part 1 `new_address_space` (`513.7 → 360.0 µs`, beating B in 3/3 rounds by `6.9–27.6 µs`) and `whole life cycle` (`676.9 → 503.4 µs`), plus consistent Part 2 wall-time improvements (`0/0` median `701.9 µs/fork`, `64/4` `-10.1%` at identical CPU), while deleting `CMD_FD_INSTALL` (`+31` net lines in `src/systrap/arm64.rs`). Variant C (`munmap`-before-`clone` + `ppoll` before `wait_for_mm_ack(0)`) was measured and discarded. Open: measure on a native arm64 VM once #578 and #669 merge.
 
 <details><summary>Raw 3-round interleaved A / B / D lines (and discarded A / B / C run)</summary>
 

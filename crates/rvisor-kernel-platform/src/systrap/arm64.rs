@@ -3194,7 +3194,7 @@ fn fallback_max_close_fd() -> u32 {
     };
     if rc == 0 {
         rl.rlim_cur
-            .clamp((STUB_SOCK_FD + 1) as u64, FALLBACK_MAX_FD_CAP) as u32
+            .clamp((STUB_REPLY_FD + 3) as u64, FALLBACK_MAX_FD_CAP) as u32
     } else {
         FALLBACK_MAX_FD_CAP as u32
     }
