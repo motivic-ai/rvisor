@@ -390,7 +390,7 @@ fn r3_ptrace_preserves_fp_state_across_guest_run() {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn r3_ptrace_surfaces_fault_address_and_signal_info() {
-    use rvisor_kernel_abi::signal::{SIGILL, SIGTRAP};
+    use rvisor_kernel_abi::signal::{BUS_ADRALN, SIGBUS, SIGILL, SIGTRAP};
     use rvisor_kernel_arch::Regs;
     use rvisor_kernel_core::{Access, Exit, Host, Platform, VcpuConfig, VcpuId};
     use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
@@ -467,6 +467,20 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
             assert_eq!(info.addr, code_addr + 8);
         }
         other => panic!("expected Exit::Signal(SIGILL), got {other:?}"),
+    }
+
+    // 4. Unaligned instruction fetch (PC alignment fault) -> Exit::Signal(SIGBUS, BUS_ADRALN).
+    regs.pt.pc = code_addr + 2;
+    let exit = platform
+        .run(vcpu, space, &mut regs)
+        .expect("unaligned pc run");
+    match exit {
+        Exit::Signal(info) => {
+            assert_eq!(info.signo, SIGBUS);
+            assert_eq!(info.code, BUS_ADRALN);
+            assert_eq!(info.addr, code_addr + 2);
+        }
+        other => panic!("expected Exit::Signal(SIGBUS), got {other:?}"),
     }
 
     platform.destroy_vcpu(vcpu).expect("destroy_vcpu");

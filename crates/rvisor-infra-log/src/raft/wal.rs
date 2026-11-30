@@ -21,8 +21,10 @@ use rvisor_protocol::LeaderTerm;
 use crate::raft::core::{
     HardState, PersistAck, PersistRequest, RaftError, RecoveredState, Snapshot,
 };
-use crate::raft::wire::{ClusterConfig, EntryKind, LogEntry, MAX_RAFT_FRAME_PAYLOAD};
-use crate::util::crc32_ieee;
+use crate::raft::wire::{
+    ClusterConfig, EntryKind, LogEntry, MAX_RAFT_FRAME_PAYLOAD, MAX_TOTAL_SNAPSHOT_BYTES,
+};
+use crate::util::{crc32_ieee, crc32_update};
 
 const WAL_FILE_NAME: &str = "raft.wal";
 const WAL_TMP_NAME: &str = "raft.wal.tmp";
@@ -107,8 +109,7 @@ impl RaftWal {
 
         let snap_path = dir.join(SNAP_FILE_NAME);
         let snap_with_hs = if snap_path.is_file() {
-            let raw = fs::read(&snap_path).map_err(io_err)?;
-            Some(decode_snapshot_file(&raw)?)
+            Some(read_snapshot_file(&snap_path)?)
         } else {
             None
         };
@@ -252,7 +253,8 @@ impl RaftWal {
         } else {
             hs
         };
-        let snap_bytes = encode_snapshot_file(snap, effective_hs)?;
+        let (snap_header, meta_prefix, total_snap_bytes) =
+            prepare_snapshot_file_headers(snap, effective_hs)?;
         let snap_tmp = self.dir.join(SNAP_TMP_NAME);
         let snap_path = self.dir.join(SNAP_FILE_NAME);
         {
@@ -262,7 +264,11 @@ impl RaftWal {
                 .truncate(true)
                 .open(&snap_tmp)
                 .map_err(io_err)?;
-            f.write_all(&snap_bytes).map_err(io_err)?;
+            // Stream header, metadata prefix, and `&snap.data` directly without allocating
+            // a second full copy of the snapshot payload.
+            f.write_all(&snap_header).map_err(io_err)?;
+            f.write_all(&meta_prefix).map_err(io_err)?;
+            f.write_all(&snap.data).map_err(io_err)?;
             if self.durability == WalDurability::Fdatasync {
                 f.sync_all().map_err(io_err)?;
                 self.sync_count.fetch_add(1, Ordering::Relaxed);
@@ -273,7 +279,7 @@ impl RaftWal {
             sync_dir(&self.dir)?;
         }
         self.bytes_written
-            .fetch_add(snap_bytes.len() as u64, Ordering::Relaxed);
+            .fetch_add(total_snap_bytes, Ordering::Relaxed);
 
         let (new_file, new_len) =
             rotate_wal_file(&self.dir, self.durability, snap, effective_hs, suffix)?;
@@ -831,91 +837,109 @@ fn recover_existing_wal(
     Ok((file, valid_len, hard_state, entries, needs_rotation))
 }
 
-fn encode_snapshot_file(snap: &Snapshot, hs: HardState) -> Result<Vec<u8>, RaftError> {
+/// Build the 24-byte `RVLS` v2 header and small metadata prefix (`40 + cfg_len` bytes)
+/// while computing the IEEE CRC-32 incrementally over `meta_prefix || snap.data` with
+/// zero copy of `snap.data`.
+fn prepare_snapshot_file_headers(
+    snap: &Snapshot,
+    hs: HardState,
+) -> Result<([u8; SNAP_HEADER_LEN], Vec<u8>, u64), RaftError> {
     let cfg_bytes = snap.config.encode();
     let cfg_len = u32::try_from(cfg_bytes.len())
         .map_err(|_| RaftError::Snapshot("snapshot config too large".into()))?;
     let data_len = u32::try_from(snap.data.len())
         .map_err(|_| RaftError::Snapshot("snapshot data too large".into()))?;
-    let payload_len = 40usize + cfg_bytes.len() + snap.data.len();
+    let payload_len = 40u64
+        .checked_add(cfg_bytes.len() as u64)
+        .and_then(|v| v.checked_add(snap.data.len() as u64))
+        .ok_or_else(|| RaftError::Snapshot("snapshot payload_len overflow".into()))?;
 
-    let mut out = Vec::with_capacity(SNAP_HEADER_LEN + payload_len);
-    out.resize(SNAP_HEADER_LEN, 0);
-    out.extend_from_slice(&snap.last_included_index.to_le_bytes());
-    out.extend_from_slice(&snap.last_included_term.0.to_le_bytes());
-    out.extend_from_slice(&hs.term.0.to_le_bytes());
-    out.extend_from_slice(&hs.voted_for.unwrap_or(0).to_le_bytes());
-    out.extend_from_slice(&cfg_len.to_le_bytes());
-    out.extend_from_slice(&cfg_bytes);
-    out.extend_from_slice(&data_len.to_le_bytes());
+    let mut meta_prefix = Vec::with_capacity(40 + cfg_bytes.len());
+    meta_prefix.extend_from_slice(&snap.last_included_index.to_le_bytes());
+    meta_prefix.extend_from_slice(&snap.last_included_term.0.to_le_bytes());
+    meta_prefix.extend_from_slice(&hs.term.0.to_le_bytes());
+    meta_prefix.extend_from_slice(&hs.voted_for.unwrap_or(0).to_le_bytes());
+    meta_prefix.extend_from_slice(&cfg_len.to_le_bytes());
+    meta_prefix.extend_from_slice(&cfg_bytes);
+    meta_prefix.extend_from_slice(&data_len.to_le_bytes());
+
+    let crc = crc32_update(crc32_update(0, &meta_prefix), &snap.data);
+
+    let mut hdr = [0u8; SNAP_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&SNAP_MAGIC);
+    hdr[4..6].copy_from_slice(&SNAP_VERSION.to_le_bytes());
+    // hdr[6..8] reserved zero
+    hdr[8..16].copy_from_slice(&payload_len.to_le_bytes());
+    hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+    // hdr[20..24] reserved zero
+
+    let total_len = (SNAP_HEADER_LEN as u64)
+        .checked_add(payload_len)
+        .ok_or_else(|| RaftError::Snapshot("snapshot total length overflow".into()))?;
+    Ok((hdr, meta_prefix, total_len))
+}
+
+#[cfg(test)]
+fn encode_snapshot_file(snap: &Snapshot, hs: HardState) -> Result<Vec<u8>, RaftError> {
+    let (hdr, meta_prefix, total_len) = prepare_snapshot_file_headers(snap, hs)?;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&meta_prefix);
     out.extend_from_slice(&snap.data);
-
-    let crc = crc32_ieee(&out[SNAP_HEADER_LEN..]);
-    out[0..4].copy_from_slice(&SNAP_MAGIC);
-    out[4..6].copy_from_slice(&SNAP_VERSION.to_le_bytes());
-    // out[6..8] reserved zero
-    out[8..16].copy_from_slice(&(payload_len as u64).to_le_bytes());
-    out[16..20].copy_from_slice(&crc.to_le_bytes());
-    // out[20..24] reserved zero
     Ok(out)
 }
 
-fn decode_snapshot_file(raw: &[u8]) -> Result<(Snapshot, HardState), RaftError> {
-    if raw.len() < SNAP_HEADER_LEN {
+/// Stream-read and verify `raft.snap` directly from disk without allocating a duplicate
+/// full-file buffer alongside the returned `Snapshot::data`.
+fn read_snapshot_file(path: &Path) -> Result<(Snapshot, HardState), RaftError> {
+    let mut f = File::open(path).map_err(io_err)?;
+    let file_len = f.metadata().map_err(io_err)?.len();
+    if file_len < SNAP_HEADER_LEN as u64 {
         return Err(RaftError::Corruption(format!(
-            "raft snapshot header truncated: {} bytes",
-            raw.len()
+            "raft snapshot header truncated: {file_len} bytes"
         )));
     }
-    if raw[0..4] != SNAP_MAGIC {
+    let mut hdr = [0u8; SNAP_HEADER_LEN];
+    f.read_exact(&mut hdr).map_err(io_err)?;
+    if hdr[0..4] != SNAP_MAGIC {
         return Err(RaftError::Corruption(format!(
             "invalid raft snapshot magic: {:?}",
-            &raw[0..4]
+            &hdr[0..4]
         )));
     }
-    let version = u16::from_le_bytes(raw[4..6].try_into().unwrap());
+    let version = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
     if version != SNAP_VERSION {
         return Err(RaftError::Corruption(format!(
             "unsupported raft snapshot version: {version}"
         )));
     }
-    if raw[6..8] != [0, 0] || raw[20..24] != [0, 0, 0, 0] {
+    if hdr[6..8] != [0, 0] || hdr[20..24] != [0, 0, 0, 0] {
         return Err(RaftError::Corruption(
             "non-zero reserved bytes in raft snapshot header".into(),
         ));
     }
-    let payload_len_u64 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-    let payload_len = usize::try_from(payload_len_u64)
-        .map_err(|_| RaftError::Corruption("raft snapshot payload_len overflow".into()))?;
-    let expected_crc = u32::from_le_bytes(raw[16..20].try_into().unwrap());
-
-    let expected_total = SNAP_HEADER_LEN
+    let payload_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let expected_crc = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    let expected_total = (SNAP_HEADER_LEN as u64)
         .checked_add(payload_len)
         .ok_or_else(|| RaftError::Corruption("raft snapshot total length overflow".into()))?;
-    if raw.len() != expected_total {
+    if file_len != expected_total {
         return Err(RaftError::Corruption(format!(
-            "raft snapshot length mismatch: expected {expected_total}, got {}",
-            raw.len()
+            "raft snapshot length mismatch: expected {expected_total}, got {file_len}"
         )));
     }
-
-    let payload = &raw[SNAP_HEADER_LEN..];
-    let actual_crc = crc32_ieee(payload);
-    if actual_crc != expected_crc {
-        return Err(RaftError::Corruption(format!(
-            "raft snapshot CRC mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
-        )));
-    }
-
-    if payload.len() < 40 {
+    if payload_len < 40 {
         return Err(RaftError::Corruption(
             "raft snapshot payload too short".into(),
         ));
     }
-    let last_included_index = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-    let last_included_term = LeaderTerm(u64::from_le_bytes(payload[8..16].try_into().unwrap()));
-    let hs_term = LeaderTerm(u64::from_le_bytes(payload[16..24].try_into().unwrap()));
-    let hs_voted_raw = u64::from_le_bytes(payload[24..32].try_into().unwrap());
+
+    let mut fixed = [0u8; 36];
+    f.read_exact(&mut fixed).map_err(io_err)?;
+    let last_included_index = u64::from_le_bytes(fixed[0..8].try_into().unwrap());
+    let last_included_term = LeaderTerm(u64::from_le_bytes(fixed[8..16].try_into().unwrap()));
+    let hs_term = LeaderTerm(u64::from_le_bytes(fixed[16..24].try_into().unwrap()));
+    let hs_voted_raw = u64::from_le_bytes(fixed[24..32].try_into().unwrap());
     let hard_state = HardState {
         term: hs_term,
         voted_for: if hs_voted_raw == 0 {
@@ -924,26 +948,48 @@ fn decode_snapshot_file(raw: &[u8]) -> Result<(Snapshot, HardState), RaftError> 
             Some(hs_voted_raw)
         },
     };
-    let cfg_len = u32::from_le_bytes(payload[32..36].try_into().unwrap()) as usize;
-    let cfg_end = 36usize
-        .checked_add(cfg_len)
+    let cfg_len = u32::from_le_bytes(fixed[32..36].try_into().unwrap()) as usize;
+    let cfg_end = 36u64
+        .checked_add(cfg_len as u64)
         .ok_or_else(|| RaftError::Corruption("snapshot cfg_len overflow".into()))?;
-    if cfg_end + 4 > payload.len() {
+    if cfg_end.saturating_add(4) > payload_len {
         return Err(RaftError::Corruption(
             "raft snapshot config truncated".into(),
         ));
     }
-    let config = ClusterConfig::decode(&payload[36..cfg_end])
-        .map_err(|e| RaftError::Corruption(e.to_string()))?;
-    let data_len = u32::from_le_bytes(payload[cfg_end..cfg_end + 4].try_into().unwrap()) as usize;
-    let data_start = cfg_end + 4;
-    let data_end = data_start
-        .checked_add(data_len)
-        .ok_or_else(|| RaftError::Corruption("snapshot data_len overflow".into()))?;
-    if data_end != payload.len() {
+    let mut cfg_bytes = vec![0u8; cfg_len];
+    f.read_exact(&mut cfg_bytes).map_err(io_err)?;
+    let config =
+        ClusterConfig::decode(&cfg_bytes).map_err(|e| RaftError::Corruption(e.to_string()))?;
+
+    let mut data_len_buf = [0u8; 4];
+    f.read_exact(&mut data_len_buf).map_err(io_err)?;
+    let data_len = u32::from_le_bytes(data_len_buf) as usize;
+    if data_len > MAX_TOTAL_SNAPSHOT_BYTES {
         return Err(RaftError::Corruption(format!(
-            "raft snapshot data length mismatch: expected {data_end}, got {}",
-            payload.len()
+            "raft snapshot data_len {data_len} exceeds MAX_TOTAL_SNAPSHOT_BYTES"
+        )));
+    }
+    let data_end = cfg_end
+        .checked_add(4)
+        .and_then(|v| v.checked_add(data_len as u64))
+        .ok_or_else(|| RaftError::Corruption("snapshot data_len overflow".into()))?;
+    if data_end != payload_len {
+        return Err(RaftError::Corruption(format!(
+            "raft snapshot data length mismatch: expected {data_end}, got {payload_len}"
+        )));
+    }
+
+    let mut data = vec![0u8; data_len];
+    f.read_exact(&mut data).map_err(io_err)?;
+
+    let mut crc = crc32_update(0, &fixed);
+    crc = crc32_update(crc, &cfg_bytes);
+    crc = crc32_update(crc, &data_len_buf);
+    crc = crc32_update(crc, &data);
+    if crc != expected_crc {
+        return Err(RaftError::Corruption(format!(
+            "raft snapshot CRC mismatch: expected {expected_crc:#010x}, got {crc:#010x}"
         )));
     }
 
@@ -952,7 +998,7 @@ fn decode_snapshot_file(raw: &[u8]) -> Result<(Snapshot, HardState), RaftError> 
             last_included_index,
             last_included_term,
             config,
-            data: payload[data_start..data_end].to_vec(),
+            data: data.into(),
         },
         hard_state,
     ))
@@ -1119,7 +1165,7 @@ mod tests {
             last_included_index: 2,
             last_included_term: LeaderTerm(4),
             config: cfg,
-            data: b"snap-state-at-2".to_vec(),
+            data: b"snap-state-at-2".to_vec().into(),
         };
         {
             let (mut wal, _) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
@@ -1173,7 +1219,7 @@ mod tests {
             last_included_index: 3,
             last_included_term: LeaderTerm(2),
             config: cfg,
-            data: b"new-leader-snap".to_vec(),
+            data: b"new-leader-snap".to_vec().into(),
         };
         let snap_hs = HardState {
             term: LeaderTerm(5),
@@ -1242,7 +1288,7 @@ mod tests {
             last_included_index: 3,
             last_included_term: LeaderTerm(2),
             config: cfg,
-            data: b"compact-at-3".to_vec(),
+            data: b"compact-at-3".to_vec().into(),
         };
         let snap_hs = HardState {
             term: LeaderTerm(2),
@@ -1301,7 +1347,7 @@ mod tests {
             last_included_index: 1,
             last_included_term: LeaderTerm(1),
             config: cfg,
-            data: vec![1, 2, 3],
+            data: vec![1, 2, 3].into(),
         };
         writer
             .enqueue(PersistRequest {
@@ -1356,5 +1402,45 @@ mod tests {
         let (_, rec) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
         assert!(rec.entries.is_empty());
         assert_eq!(rec.hard_state, HardState::default());
+    }
+
+    #[test]
+    fn wal_streaming_snapshot_write_matches_v2_binary_format() {
+        let dir = TempDir::new("stream-snap-v2");
+        let cfg = ClusterConfig::voters_only(vec![(1, "127.0.0.1:9001".parse().unwrap())]);
+        let payload: Vec<u8> = (0..262_144).map(|i| (i % 251) as u8).collect();
+        let snap = Snapshot {
+            last_included_index: 42,
+            last_included_term: LeaderTerm(7),
+            config: cfg,
+            data: payload.into(),
+        };
+        let hs = HardState {
+            term: LeaderTerm(7),
+            voted_for: Some(1),
+        };
+        {
+            let (mut wal, _) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+            wal.apply_persist_group(&[PersistRequest {
+                persist_id: 1,
+                hard_state: Some(hs),
+                truncate_after: None,
+                entries: Vec::new(),
+                snapshot: Some(snap.clone()),
+                snapshot_suffix: Vec::new(),
+            }])
+            .unwrap();
+        }
+
+        let on_disk = fs::read(dir.0.join(SNAP_FILE_NAME)).unwrap();
+        let expected = encode_snapshot_file(&snap, hs).unwrap();
+        assert_eq!(
+            on_disk, expected,
+            "streaming write_snapshot_and_rotate must be byte-for-byte identical to RVLS v2 format"
+        );
+
+        let (_, rec) = RaftWal::open_and_recover(&dir.0, WalDurability::Fdatasync).unwrap();
+        assert_eq!(rec.snapshot, Some(snap));
+        assert_eq!(rec.hard_state, hs);
     }
 }

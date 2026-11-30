@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::hooks::{SnapshotCommittedHook, SpecValidatorHook};
+use crate::net::NetConfig;
 
 /// Execution personalities bundled inside the single static `rvisor-worker` binary.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -89,6 +90,9 @@ impl Personality {
                    --pass-interval-ms <ms>       Optional background pass snapshot interval (0 = disabled)\n\
                    --inherit-warden-stdout       Forward guest console output to the worker's stdout\n\
                    --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
+                   --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
+                   --net-tenant <u64>            Tenant of every sandbox on this worker (interim, default: 0)\n\
+                   --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
                    -h, --help                    Print this help message and exit\n"
             }
             Self::Pager => {
@@ -170,6 +174,8 @@ pub struct WorkerConfig {
     /// (`rvisor_protocol::peer_auth`). Without one, console requests are served to loopback
     /// peers only.
     pub peer_key_file: Option<PathBuf>,
+    /// `--net`: sandboxes get an `eth0` on the worker's switch.
+    pub net: Option<NetConfig>,
     /// Optional admission-time spec validator invoked before reserving capacity
     /// or spawning a warden. When `None`, `worker::run` installs a read-only
     /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
@@ -203,6 +209,7 @@ impl fmt::Debug for WorkerConfig {
             .field("pass_interval_ms", &self.pass_interval_ms)
             .field("inherit_warden_stdout", &self.inherit_warden_stdout)
             .field("peer_key_file", &self.peer_key_file)
+            .field("net", &self.net)
             .field(
                 "spec_validator",
                 &self.spec_validator.as_ref().map(|_| CustomHookDebug),
@@ -240,6 +247,7 @@ impl PartialEq for WorkerConfig {
             && self.pass_interval_ms == other.pass_interval_ms
             && self.inherit_warden_stdout == other.inherit_warden_stdout
             && self.peer_key_file == other.peer_key_file
+            && self.net == other.net
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
                 &self.snapshot_committed_hook,
@@ -378,6 +386,8 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut pass_interval_ms: u64 = 0;
     let mut inherit_warden_stdout = false;
     let mut peer_key_file: Option<PathBuf> = None;
+    let mut net = false;
+    let mut net_config = NetConfig::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -415,6 +425,28 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                     return Err("--inherit-warden-stdout does not take a value".into());
                 }
                 inherit_warden_stdout = true;
+            }
+            "--net" => {
+                if inline_val.is_some() {
+                    return Err("--net does not take a value".into());
+                }
+                net = true;
+            }
+            "--net-tenant" => {
+                let raw = next_val("--net-tenant")?;
+                net_config.tenant_id = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --net-tenant value `{raw}`: {e}"))?;
+            }
+            "--net-egress-block" => {
+                let raw = next_val("--net-egress-block")?;
+                net_config
+                    .egress_blocks
+                    .push(parse_egress_block(&raw).ok_or_else(|| {
+                        format!(
+                            "invalid --net-egress-block value `{raw}` (want <ipv4>:<port>:<count>)"
+                        )
+                    })?);
             }
             "--reclaim-notice-ms" => {
                 let raw = next_val("--reclaim-notice-ms")?;
@@ -493,6 +525,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let blob_dir = blob_dir.ok_or_else(|| "missing required option --blob-dir <dir>".to_owned())?;
     let journal_dir =
         journal_dir.ok_or_else(|| "missing required option --journal-dir <dir>".to_owned())?;
+    if !net && net_config != NetConfig::default() {
+        return Err("--net-tenant and --net-egress-block need --net".into());
+    }
 
     Ok(WorkerConfig {
         control_plane,
@@ -515,9 +550,20 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         pass_interval_ms,
         inherit_warden_stdout,
         peer_key_file,
+        net: net.then_some(net_config),
         spec_validator: None,
         snapshot_committed_hook: None,
     })
+}
+
+fn parse_egress_block(raw: &str) -> Option<(std::net::Ipv4Addr, u16, u16)> {
+    let mut parts = raw.split(':');
+    let block = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    (parts.next().is_none() && block.2 > 0).then_some(block)
 }
 
 /// Process entrypoint invoked by `src/main.rs`. Returns the exit status code.
@@ -690,10 +736,57 @@ mod tests {
                 pass_interval_ms: 0,
                 inherit_warden_stdout: false,
                 peer_key_file: None,
+                net: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
             })
         );
+    }
+
+    #[test]
+    fn parse_worker_net_flags() {
+        let base = [
+            "--control-plane=127.0.0.1:7000",
+            "--listen=127.0.0.1:0",
+            "--blob-dir=/tmp/b",
+            "--journal-dir=/tmp/j",
+        ];
+        let parse = |extra: &[&str]| {
+            parse_args("rvisor-worker", base.iter().chain(extra)).map(|a| match a {
+                CliAction::RunWorker(cfg) => cfg.net,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(parse(&[]), Ok(None));
+        assert_eq!(parse(&["--net"]), Ok(Some(NetConfig::default())));
+        assert_eq!(
+            parse(&[
+                "--net",
+                "--net-tenant=7",
+                "--net-egress-block=203.0.113.7:1024:64",
+                "--net-egress-block",
+                "203.0.113.7:1088:64",
+            ]),
+            Ok(Some(NetConfig {
+                tenant_id: 7,
+                egress_blocks: vec![
+                    ("203.0.113.7".parse().unwrap(), 1024, 64),
+                    ("203.0.113.7".parse().unwrap(), 1088, 64),
+                ],
+            }))
+        );
+        assert!(parse(&["--net-tenant=7"]).is_err());
+        for bad in [
+            "203.0.113.7:1024",
+            "203.0.113.7:1024:0",
+            "x:1:1",
+            "1.2.3.4:1:1:1",
+        ] {
+            assert!(
+                parse(&["--net", "--net-egress-block", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -753,6 +846,7 @@ mod tests {
                 pass_interval_ms: 10_000,
                 inherit_warden_stdout: false,
                 peer_key_file: None,
+                net: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
             })
