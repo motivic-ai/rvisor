@@ -801,3 +801,78 @@ fn ingest_gpu_userspace_layer_rejects_invalid_inputs_and_budget_overflow() {
         ));
     }
 }
+
+/// 7. `ingest_gpu_userspace_layer_from_dir` enforces `max_layer_entries` across all entry kinds
+///    (directories, regular files, and symlinks) during the host walk.
+#[test]
+fn ingest_gpu_userspace_layer_from_dir_enforces_max_layer_entries_on_files_and_symlinks() {
+    let tmp = TempDir::new("gpu-layer-entry-cap");
+    let store = LocalDirStore::open(tmp.path.join("blobs")).expect("open store");
+    let stage = tmp.path.join("stage");
+    fs::create_dir_all(&stage).unwrap();
+
+    // Create 3 regular files + 1 symlink directly in the staged root (0 subdirectories).
+    fs::write(stage.join("a.so"), b"a").unwrap();
+    fs::write(stage.join("b.so"), b"b").unwrap();
+    fs::write(stage.join("c.so"), b"c").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("a.so", stage.join("d.so")).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(stage.join("d.so"), b"d").unwrap();
+    }
+
+    // Cap of 3 entries must reject the 4-entry directory during the host walk.
+    let tight_cfg = GpuUserspaceLayerConfig::new("550.54.14")
+        .with_ingest_options(IngestOptions::default().with_max_layer_entries(3));
+    let err = ingest_gpu_userspace_layer_from_dir(&store, &stage, &tight_cfg).unwrap_err();
+    assert!(
+        matches!(err, ImageError::InvalidArchive(_)),
+        "expected InvalidArchive when max_layer_entries exceeded, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("staged gpu layer directory"),
+        "entry limit should trip during host walk, got: {err}"
+    );
+
+    // Cap of 4 entries succeeds for the 4 entries.
+    let ok_cfg = GpuUserspaceLayerConfig::new("550.54.14")
+        .with_ingest_options(IngestOptions::default().with_max_layer_entries(4));
+    ingest_gpu_userspace_layer_from_dir(&store, &stage, &ok_cfg)
+        .expect("4 entries within max_layer_entries=4 should succeed");
+}
+
+/// 8. `ingest_gpu_userspace_layer_from_dir` rejects non-UTF-8 filenames instead of mangling them.
+#[cfg(unix)]
+#[test]
+fn ingest_gpu_userspace_layer_from_dir_rejects_non_utf8_filenames() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new("gpu-layer-non-utf8");
+    let store = LocalDirStore::open(tmp.path.join("blobs")).expect("open store");
+    let cfg = GpuUserspaceLayerConfig::new("550.54.14");
+
+    // Non-UTF-8 regular file name.
+    let stage_file = tmp.path.join("stage-file");
+    fs::create_dir_all(&stage_file).unwrap();
+    let bad_name = OsStr::from_bytes(b"libcuda-\xff\xfe.so");
+    fs::write(stage_file.join(bad_name), b"bytes").unwrap();
+    let err = ingest_gpu_userspace_layer_from_dir(&store, &stage_file, &cfg).unwrap_err();
+    assert!(
+        matches!(err, ImageError::InvalidPath(_)),
+        "expected InvalidPath for non-UTF-8 filename, got {err:?}"
+    );
+
+    // Non-UTF-8 directory name.
+    let stage_dir = tmp.path.join("stage-dir");
+    fs::create_dir_all(stage_dir.join(OsStr::from_bytes(b"dir-\x80"))).unwrap();
+    let err = ingest_gpu_userspace_layer_from_dir(&store, &stage_dir, &cfg).unwrap_err();
+    assert!(
+        matches!(err, ImageError::InvalidPath(_)),
+        "expected InvalidPath for non-UTF-8 directory name, got {err:?}"
+    );
+}

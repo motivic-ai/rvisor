@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, HashMap};
 use rvisor_blob::{BlobId, BlobStore, ExtentPacker};
 
 use crate::error::ImageError;
-use crate::format::{ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, InodeKind};
+use crate::format::{
+    ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId, ImageXattr, InodeKind,
+    XATTR_SECURITY_CAPABILITY,
+};
 use crate::ingest::{IngestOptions, StoreRef};
 use crate::overlay::{
     OverlayCommitResult, OverlayExtentPatch, OverlayNodeMeta, OverlayPatchData, PendingSliceSource,
@@ -542,17 +545,24 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
         }
         for (&old_id, attrs) in &index.xattrs {
             let old_idx = old_id.0 as usize - 1;
-            if old_idx < reached.len() && reached[old_idx] && !attrs.is_empty() {
-                let new_id = inode_remap[old_idx];
-                debug_assert!(new_id != 0, "xattr references unreachable inode");
-                xattrs.insert(ImageInodeId(new_id), attrs.clone());
+            if old_idx < n_base && reached[old_idx] && !attrs.is_empty() {
+                let carried = carry_base_xattrs(&index.inodes[old_idx], defs[old_idx], attrs);
+                if !carried.is_empty() {
+                    let new_id = inode_remap[old_idx];
+                    debug_assert!(new_id != 0, "xattr references unreachable inode");
+                    xattrs.insert(ImageInodeId(new_id), carried);
+                }
             }
         }
         inodes = compacted;
     } else {
         for (&old_id, attrs) in &index.xattrs {
-            if !attrs.is_empty() {
-                xattrs.insert(old_id, attrs.clone());
+            let old_idx = old_id.0 as usize - 1;
+            if old_idx < n_base && !attrs.is_empty() {
+                let carried = carry_base_xattrs(&index.inodes[old_idx], defs[old_idx], attrs);
+                if !carried.is_empty() {
+                    xattrs.insert(old_id, carried);
+                }
             }
         }
     }
@@ -575,6 +585,30 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
         data_bytes_written: written.values().sum(),
         reused_base_extents,
     })
+}
+
+/// Carry forward a surviving base inode's xattrs, stripping `security.capability` when the delta
+/// modified the file's contents or changed its ownership (`uid` / `gid`), matching Linux
+/// `file_remove_privs` / `security_inode_need_killpriv` semantics.
+fn carry_base_xattrs(
+    base_inode: &ImageInode,
+    def: Option<&DeltaInode>,
+    attrs: &[ImageXattr],
+) -> Vec<ImageXattr> {
+    let strip_caps = def.is_some_and(|d| {
+        matches!(d.content, DeltaContent::File { .. })
+            || d.meta.uid != base_inode.uid
+            || d.meta.gid != base_inode.gid
+    });
+    if strip_caps {
+        attrs
+            .iter()
+            .filter(|x| x.name.as_slice() != XATTR_SECURITY_CAPABILITY)
+            .cloned()
+            .collect()
+    } else {
+        attrs.to_vec()
+    }
 }
 
 fn push_bytes(pool: &mut Vec<u8>, b: &[u8]) -> Result<(u32, u32), ImageError> {
@@ -1146,5 +1180,267 @@ mod tests {
         expected[1024..2048].fill(0);
         expected[2048..3072].fill(b'Z');
         assert_eq!(data, expected);
+    }
+
+    /// Build a base image with xattrs on `/a` (inode 2: cap + user.tag), `/b` (inode 3: cap only),
+    /// and `/dir/c` (inode 5: cap + user.tag).
+    fn base_image_with_xattrs(store: &MemoryStore) -> (ImageReader, Vec<u8>) {
+        let (base, ..) = base_image(store);
+        let cap = vec![0x01, 0x00, 0x00, 0x02, 0x00, 0x20, 0x00, 0x00];
+        let mut index = base.index().clone();
+        index.xattrs.insert(
+            ImageInodeId(2),
+            vec![
+                ImageXattr::new(XATTR_SECURITY_CAPABILITY, cap.clone()),
+                ImageXattr::new(b"user.tag", b"alpha"),
+            ],
+        );
+        index.xattrs.insert(
+            ImageInodeId(3),
+            vec![ImageXattr::new(XATTR_SECURITY_CAPABILITY, cap.clone())],
+        );
+        index.xattrs.insert(
+            ImageInodeId(5),
+            vec![
+                ImageXattr::new(XATTR_SECURITY_CAPABILITY, cap.clone()),
+                ImageXattr::new(b"user.tag", b"charlie"),
+            ],
+        );
+        let (id, _) = store.put_index(&index.to_envelope().unwrap()).unwrap();
+        let reader = ImageReader::load(store, &id).unwrap();
+        (reader, cap)
+    }
+
+    #[test]
+    fn xattrs_preserved_on_untouched_and_mtime_only_files_fast_and_compacted() {
+        let store = MemoryStore::new();
+        let (base, cap) = base_image_with_xattrs(&store);
+
+        // 1. Fast path (no unlinks): add a new file `/d` and touch only mtime on `/a`.
+        let mut fast_delta = ImageDelta::new();
+        let mut touched_meta = meta(0o644);
+        touched_meta.mtime_sec = 1_700_000_000;
+        fast_delta
+            .set_inode(
+                DeltaNode::Base(ImageInodeId(2)),
+                DeltaInode {
+                    meta: touched_meta,
+                    content: DeltaContent::Unchanged,
+                },
+            )
+            .set_inode(
+                DeltaNode::New(0),
+                DeltaInode {
+                    meta: meta(0o644),
+                    content: DeltaContent::File {
+                        size: 2,
+                        patches: vec![OverlayExtentPatch::bytes(0, b"hi".to_vec())],
+                    },
+                },
+            )
+            .link(DeltaNode::Base(ROOT_INODE_ID), b"d", DeltaNode::New(0));
+
+        let fast =
+            commit_image_delta(&store, &base, &fast_delta, &IngestOptions::default()).unwrap();
+        let a_ino = fast.reader.resolve_path("/a").unwrap().unwrap();
+        let b_ino = fast.reader.resolve_path("/b").unwrap().unwrap();
+        let c_ino = fast.reader.resolve_path("/dir/c").unwrap().unwrap();
+        assert_eq!(a_ino, ImageInodeId(2));
+        assert_eq!(c_ino, ImageInodeId(5));
+        assert_eq!(
+            fast.reader
+                .get_xattr(a_ino, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            Some(cap.as_slice())
+        );
+        assert_eq!(
+            fast.reader.get_xattr(a_ino, b"user.tag").unwrap(),
+            Some(b"alpha".as_slice())
+        );
+        assert_eq!(
+            fast.reader
+                .get_xattr(b_ino, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            Some(cap.as_slice())
+        );
+        assert_eq!(
+            fast.reader
+                .get_xattr(c_ino, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            Some(cap.as_slice())
+        );
+        assert_eq!(
+            fast.reader.get_xattr(c_ino, b"user.tag").unwrap(),
+            Some(b"charlie".as_slice())
+        );
+
+        // 2. Compaction path: unlink `/b` (inode 3), forcing `/dir/c` (was inode 5) to remap to 4.
+        let mut compact_delta = ImageDelta::new();
+        compact_delta.unlink(DeltaNode::Base(ROOT_INODE_ID), b"b");
+        let compact =
+            commit_image_delta(&store, &base, &compact_delta, &IngestOptions::default()).unwrap();
+        assert_eq!(compact.reader.resolve_path("/b").unwrap(), None);
+        let c_remapped = compact.reader.resolve_path("/dir/c").unwrap().unwrap();
+        assert_ne!(
+            c_remapped,
+            ImageInodeId(5),
+            "compaction must remap /dir/c inode ID"
+        );
+        assert_eq!(
+            compact
+                .reader
+                .get_xattr(c_remapped, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            Some(cap.as_slice())
+        );
+        assert_eq!(
+            compact.reader.get_xattr(c_remapped, b"user.tag").unwrap(),
+            Some(b"charlie".as_slice())
+        );
+        let a_compact = compact.reader.resolve_path("/a").unwrap().unwrap();
+        assert_eq!(
+            compact
+                .reader
+                .get_xattr(a_compact, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            Some(cap.as_slice())
+        );
+        assert_eq!(
+            compact.reader.get_xattr(a_compact, b"user.tag").unwrap(),
+            Some(b"alpha".as_slice())
+        );
+        // Only `/a` and `/dir/c` have xattrs; unlinked `/b`'s xattrs were dropped.
+        assert_eq!(compact.reader.index().xattrs.len(), 2);
+    }
+
+    #[test]
+    fn xattrs_strip_security_capability_on_file_write_or_chown_and_keep_user_xattrs() {
+        let store = MemoryStore::new();
+        let (base, _cap) = base_image_with_xattrs(&store);
+
+        // Fast path:
+        // - `/a` (inode 2): content modified via DeltaContent::File -> cap stripped, user.tag kept.
+        // - `/b` (inode 3): uid changed -> cap stripped, map entry omitted (was only xattr).
+        // - `/dir/c` (inode 5): gid changed -> cap stripped, user.tag kept.
+        let mut uid_meta = meta(0o644);
+        uid_meta.uid = 1000;
+        let mut gid_meta = meta(0o644);
+        gid_meta.gid = 1000;
+
+        let mut delta = ImageDelta::new();
+        delta
+            .set_inode(
+                DeltaNode::Base(ImageInodeId(2)),
+                DeltaInode {
+                    meta: meta(0o644),
+                    content: DeltaContent::File {
+                        size: 4,
+                        patches: vec![OverlayExtentPatch::bytes(0, b"pwn!".to_vec())],
+                    },
+                },
+            )
+            .set_inode(
+                DeltaNode::Base(ImageInodeId(3)),
+                DeltaInode {
+                    meta: uid_meta,
+                    content: DeltaContent::Unchanged,
+                },
+            )
+            .set_inode(
+                DeltaNode::Base(ImageInodeId(5)),
+                DeltaInode {
+                    meta: gid_meta,
+                    content: DeltaContent::Unchanged,
+                },
+            );
+
+        let res = commit_image_delta(&store, &base, &delta, &IngestOptions::default()).unwrap();
+        assert_eq!(
+            res.reader
+                .get_xattr(ImageInodeId(2), XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            res.reader.get_xattr(ImageInodeId(2), b"user.tag").unwrap(),
+            Some(b"alpha".as_slice())
+        );
+        assert!(res.reader.xattrs(ImageInodeId(3)).unwrap().is_empty());
+        assert!(!res.reader.index().xattrs.contains_key(&ImageInodeId(3)));
+        assert_eq!(
+            res.reader
+                .get_xattr(ImageInodeId(5), XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            res.reader.get_xattr(ImageInodeId(5), b"user.tag").unwrap(),
+            Some(b"charlie".as_slice())
+        );
+
+        // Compaction path with the same modifications + unlinking `/fifo` (inode 6) and `/b` (inode 3):
+        let mut compact_delta = ImageDelta::new();
+        compact_delta
+            .unlink(DeltaNode::Base(ROOT_INODE_ID), b"b")
+            .set_inode(
+                DeltaNode::Base(ImageInodeId(2)),
+                DeltaInode {
+                    meta: meta(0o644),
+                    content: DeltaContent::File {
+                        size: 0,
+                        patches: Vec::new(),
+                    },
+                },
+            )
+            .set_inode(
+                DeltaNode::Base(ImageInodeId(5)),
+                DeltaInode {
+                    meta: uid_meta,
+                    content: DeltaContent::Unchanged,
+                },
+            );
+        let compact =
+            commit_image_delta(&store, &base, &compact_delta, &IngestOptions::default()).unwrap();
+        let a_ino = compact.reader.resolve_path("/a").unwrap().unwrap();
+        let c_ino = compact.reader.resolve_path("/dir/c").unwrap().unwrap();
+        assert_eq!(
+            compact
+                .reader
+                .get_xattr(a_ino, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            compact.reader.get_xattr(a_ino, b"user.tag").unwrap(),
+            Some(b"alpha".as_slice())
+        );
+        assert_eq!(
+            compact
+                .reader
+                .get_xattr(c_ino, XATTR_SECURITY_CAPABILITY)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            compact.reader.get_xattr(c_ino, b"user.tag").unwrap(),
+            Some(b"charlie".as_slice())
+        );
+        assert_eq!(compact.reader.index().xattrs.len(), 2);
+    }
+
+    #[test]
+    fn xattrs_dropped_when_all_xattr_files_unlinked() {
+        let store = MemoryStore::new();
+        let (base, ..) = base_image_with_xattrs(&store);
+
+        let mut delta = ImageDelta::new();
+        delta
+            .unlink(DeltaNode::Base(ROOT_INODE_ID), b"a")
+            .unlink(DeltaNode::Base(ROOT_INODE_ID), b"b")
+            .unlink(DeltaNode::Base(ImageInodeId(4)), b"c");
+
+        let res = commit_image_delta(&store, &base, &delta, &IngestOptions::default()).unwrap();
+        assert!(res.reader.index().xattrs.is_empty());
+        assert!(!res.reader.index().has_xattrs());
     }
 }

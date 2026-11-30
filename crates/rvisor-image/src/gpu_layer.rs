@@ -471,6 +471,17 @@ pub fn ingest_gpu_userspace_layer_from_dir<S: BlobStore + ?Sized>(
         // Push directories in reverse so LIFO stack visits in deterministic sorted order.
         let mut child_dirs = Vec::new();
         for (name_bytes, child_path) in dir_entries {
+            count_entry(
+                &mut walk_count,
+                cfg.ingest_options.max_layer_entries,
+                "staged gpu layer directory",
+            )?;
+            if std::str::from_utf8(&name_bytes).is_err() {
+                return Err(ImageError::InvalidPath(format!(
+                    "staged gpu layer entry {:?} is not valid UTF-8",
+                    child_path.display()
+                )));
+            }
             let mut child_components = rel_components.clone();
             child_components.push(name_bytes);
             check_image_path(child_components.iter().map(Vec::as_slice))?;
@@ -478,14 +489,9 @@ pub fn ingest_gpu_userspace_layer_from_dir<S: BlobStore + ?Sized>(
             let meta = fs::symlink_metadata(&child_path)?;
             let ft = meta.file_type();
             if ft.is_dir() {
-                count_entry(
-                    &mut walk_count,
-                    cfg.ingest_options.max_layer_entries,
-                    "staged gpu layer directory",
-                )?;
                 child_dirs.push((child_path, child_components));
             } else if ft.is_file() {
-                let guest_path = format_guest_path(&child_components);
+                let guest_path = format_guest_path_utf8(&child_components)?;
                 let mode = normalized_host_file_mode(&meta);
                 entries.push(GpuLayerEntry::file_path(guest_path, child_path, mode));
             } else if ft.is_symlink() {
@@ -494,7 +500,7 @@ pub fn ingest_gpu_userspace_layer_from_dir<S: BlobStore + ?Sized>(
                     .split_last()
                     .expect("child_components is non-empty");
                 validate_symlink_target_confined(parents, &target)?;
-                let guest_path = format_guest_path(&child_components);
+                let guest_path = format_guest_path_utf8(&child_components)?;
                 entries.push(GpuLayerEntry::symlink(guest_path, target));
             } else {
                 return Err(ImageError::InvalidArchive(format!(
@@ -653,6 +659,21 @@ fn format_guest_path(components: &[Vec<u8>]) -> String {
         out.push_str(&String::from_utf8_lossy(c));
     }
     out
+}
+
+fn format_guest_path_utf8(components: &[Vec<u8>]) -> Result<String, ImageError> {
+    let mut out = String::new();
+    for c in components {
+        let seg = std::str::from_utf8(c).map_err(|_| {
+            ImageError::InvalidPath(format!(
+                "staged gpu layer path component {:?} is not valid UTF-8",
+                String::from_utf8_lossy(c)
+            ))
+        })?;
+        out.push('/');
+        out.push_str(seg);
+    }
+    Ok(out)
 }
 
 #[cfg(unix)]
