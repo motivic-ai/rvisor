@@ -114,6 +114,11 @@ const STDERR: u64 = 2;
 /// Directories the warden creates on the root (when missing) for its own mounts.
 pub const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
 
+/// Contents written to `/etc/resolv.conf` when a sandbox attaches a switch NIC
+/// (`--nic-socket`). Points guest resolvers at `rvisor-worker-switch`'s DNS
+/// proxy (`100.64.0.53` IPv4 / `fd00:7276:2::53` IPv6).
+pub const DEFAULT_NIC_RESOLV_CONF: &[u8] = b"nameserver 100.64.0.53\nnameserver fd00:7276:2::53\n";
+
 /// A sandbox's assembled VFS, FD table and root `FsContext`, handed to the run loop
 /// through `KernelConfig.vfs` and the init task's [`Self::init_task_files`].
 pub struct SandboxFs {
@@ -210,6 +215,9 @@ impl SandboxFs {
             config.arm64_hwcap,
             config.arm64_hwcap2,
         )?;
+        if config.nic.is_some() {
+            sandbox.install_resolv_conf(thread)?;
+        }
         sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)
@@ -300,6 +308,23 @@ impl SandboxFs {
             )
             .map_err(fs_err("mount /run/rvisor"))?;
         self.tmpfs.extend([Arc::new(shm), Arc::new(tmp)]);
+        Ok(())
+    }
+
+    fn install_resolv_conf(&self, thread: &RegisteredThread) -> Result<(), WardenError> {
+        match self.vfs.mkdir(thread, self.fs_ctx, b"/etc", 0o755) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(errno) => return Err(fs_error("mkdir /etc".to_owned(), errno)),
+        }
+        // Unlink any pre-existing regular file or symlink (e.g. a stock Ubuntu
+        // dangling symlink to `/run/systemd/resolve/stub-resolv.conf`) so we
+        // replace `/etc/resolv.conf` instead of following a symlink target.
+        match self.vfs.unlink(thread, self.fs_ctx, b"/etc/resolv.conf") {
+            Ok(()) | Err(Errno::ENOENT) => {}
+            Err(errno) => return Err(fs_error("unlink /etc/resolv.conf".to_owned(), errno)),
+        }
+        self.write_file(thread, b"/etc/resolv.conf", 0o644, DEFAULT_NIC_RESOLV_CONF)
+            .map_err(fs_err("write /etc/resolv.conf"))?;
         Ok(())
     }
 
