@@ -4,7 +4,7 @@
 //! 1. `rvisor -V` / `rvisor --version` (`rvisor v1`, zero network).
 //! 2. `rvisor version [--json]` (`GET /v1/version`).
 //! 3. `rvisor sandbox create` with `#794` scheduling constraint flags (wire JSON + client-side validation).
-//! 4. `rvisor sandbox attach-ticket <ID> [--ttl-secs N] [--json]` (`POST /v1/sandboxes/<id>/attach-ticket`).
+//! 4. `rvisor sandbox attach-ticket <ID> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]` (`POST /v1/sandboxes/<id>/attach-ticket`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -446,8 +446,6 @@ fn cli_sandbox_attach_ticket_json_and_human() {
             "--offset",
             "128",
             "--kill-on-close",
-            "--ttl-secs",
-            "30",
             "--json",
         ])
         .output()

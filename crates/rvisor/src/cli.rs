@@ -1066,8 +1066,9 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         kill_on_close: true,
         heartbeat_timeout,
     };
-    if direct_ticket {
-        negotiate_direct_ticket(&client, info.job_id, &options)?;
+    if direct_ticket && let Err(err) = negotiate_direct_ticket(&client, info.job_id, &options) {
+        ephemeral.terminate();
+        return Err(err);
     }
     shell::interact(
         &client,
@@ -1157,13 +1158,6 @@ fn parse_attach_ticket_args(
                 offset = parse_u64(&raw, "--offset")?;
             }
             "--kill-on-close" => kill_on_close = true,
-            "--ttl-secs" => {
-                let raw = next_value(args, &mut i, "--ttl-secs")?;
-                let ttl = parse_u64(&raw, "--ttl-secs")?;
-                if ttl == 0 {
-                    return Err(CliExit::usage("`--ttl-secs` must be >= 1"));
-                }
-            }
             arg if !arg.starts_with('-') && id_arg.is_none() => {
                 id_arg = Some(arg.to_owned());
             }
@@ -1242,7 +1236,7 @@ fn cmd_attach_ticket(global: &mut GlobalOpts, args: &[String]) -> Result<i32, Cl
     let client = global.build_client()?;
     let resp = client
         .issue_attach_ticket(id, &req)
-        .map_err(CliExit::from_console)?;
+        .map_err(CliExit::from_sdk)?;
     if global.json {
         println!("{}", format_attach_ticket_json(id, &resp).to_json_string());
     } else {
@@ -5133,7 +5127,7 @@ fn print_subcommand_help(cmd: &str) {
              In raw mode `~.` at the start of a line detaches (exit 255) and `~~` sends one `~`."
         ),
         "attach-ticket" => println!(
-            "Usage: rvisor sandbox attach-ticket <shard:sequence> [--kind pty|exec] [--offset N] [--kill-on-close] [--ttl-secs N] [--json]\n\n\
+            "Usage: rvisor sandbox attach-ticket <shard:sequence> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]\n\n\
              Mints a short-lived direct interactive attach ticket (POST /v1/sandboxes/<id>/attach-ticket).\n\
              Prints target_addr, target_kind, session_id, expires_at_unix_ms, fallback_attach_url, and ticket."
         ),
@@ -5691,8 +5685,6 @@ mod tests {
                 "--offset",
                 "128",
                 "--kill-on-close",
-                "--ttl-secs",
-                "30",
                 "--json",
             ]),
         )
@@ -5708,8 +5700,7 @@ mod tests {
             &[][..],
             &["not-a-job-id"][..],
             &["0:1", "--kind", "bogus"][..],
-            &["0:1", "--ttl-secs", "0"][..],
-            &["0:1", "--ttl-secs", "abc"][..],
+            &["0:1", "--ttl-secs", "30"][..],
             &["0:1", "extra"][..],
         ] {
             let mut g = GlobalOpts::default();
