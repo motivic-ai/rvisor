@@ -45,8 +45,7 @@ use rvisor_kernel_abi::signal::{
     SIGTRAP, SIGUSR1, SigInfo,
 };
 use rvisor_kernel_arch::x86_64::{
-    CANONICAL_USER_MAX, FXSAVE_FP_LAYOUT, FpState, PAGE_SIZE, USER_CS, USER_DS, UserRegs,
-    X86_64_LAYOUT, eflags, regset,
+    CANONICAL_USER_MAX, PAGE_SIZE, USER_CS, USER_DS, UserRegs, X86_64_LAYOUT, eflags, regset,
 };
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{
@@ -56,6 +55,7 @@ use rvisor_kernel_core::{
 
 use crate::host::BackingRegistry;
 use crate::sys;
+use crate::xsave::HostXsave;
 
 use super::{prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range};
 
@@ -159,7 +159,8 @@ const OP_MPROTECT: u64 = 2;
 const OP_MUNMAP: u64 = 3;
 const OP_SPAWN_VCPU: u64 = 4;
 
-const FP_STATE_SIZE: usize = FXSAVE_FP_LAYOUT.size as usize;
+/// `NT_X86_XSTATE`: the whole standard-format XSAVE area.
+const NT_X86_XSTATE: usize = 0x202;
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -227,7 +228,6 @@ const _: () = {
     assert!(offset_of!(CmsgFd, fd) == 16);
     assert!(core::mem::size_of::<UserRegs>() == UserRegs::SIZE);
     assert!(core::mem::size_of::<SigInfo>() == SigInfo::SIZE);
-    assert!(FP_STATE_SIZE == FpState::FXSAVE_SIZE);
 };
 
 // Position-independent x86-64 stub machine code copied into a single RX page
@@ -1844,8 +1844,9 @@ struct AttachedThread {
 
 struct VcpuInner {
     attached: Option<AttachedThread>,
-    /// Cached FXSAVE state used before first attach or across address-space switches.
-    cached_fp: [u8; FP_STATE_SIZE],
+    /// Cached FP image (`HostXsave::size` bytes) used before first attach or across
+    /// address-space switches.
+    cached_fp: Vec<u8>,
     /// True if `cached_fp` must be loaded into the stub thread before the next run.
     fp_pending_load: bool,
 }
@@ -1874,43 +1875,69 @@ fn ptrace_setregs(tid: i32, regs: &UserRegs) -> Result<(), PlatformError> {
         .map_err(errno_to_platform_error)
 }
 
-fn ptrace_getfpregs(tid: i32, out: &mut [u8; FP_STATE_SIZE]) -> Result<(), PlatformError> {
-    let mut iov = IoVec {
-        iov_base: out.as_mut_ptr().cast::<c_void>(),
-        iov_len: FP_STATE_SIZE,
-    };
-    // SAFETY: `out` is a valid writable `[u8; FP_STATE_SIZE]` buffer matching `NT_PRFPREG`.
-    unsafe {
-        ptrace_raw(
-            PTRACE_GETREGSET,
-            tid,
-            regset::NT_PRFPREG,
-            core::ptr::from_mut(&mut iov) as usize,
-        )
-    }
-    .map_err(errno_to_platform_error)?;
-    if iov.iov_len != FP_STATE_SIZE {
+/// `PTRACE_GETREGSET` / `PTRACE_SETREGSET` of the thread's FP regset over all of `buf`:
+/// `NT_X86_XSTATE`, or `NT_PRFPREG` on a host without `XSAVE`.
+fn ptrace_fp_regset(request: usize, tid: i32, buf: &mut [u8]) -> Result<(), PlatformError> {
+    if fp_regset_io(request, tid, buf)? != buf.len() {
         return Err(PlatformError::Backend(EIO));
     }
     Ok(())
 }
 
-fn ptrace_setfpregs(tid: i32, data: &[u8; FP_STATE_SIZE]) -> Result<(), PlatformError> {
-    let mut iov = IoVec {
-        iov_base: data.as_ptr() as *mut c_void,
-        iov_len: FP_STATE_SIZE,
+/// `PTRACE_GETREGSET` / `PTRACE_SETREGSET` over `buf`; the length the kernel used.
+fn fp_regset_io(request: usize, tid: i32, buf: &mut [u8]) -> Result<usize, PlatformError> {
+    let nt = if HostXsave::get().has_header() {
+        NT_X86_XSTATE
+    } else {
+        regset::NT_PRFPREG
     };
-    // SAFETY: `data` is a valid readable `[u8; FP_STATE_SIZE]` buffer matching `NT_PRFPREG`.
-    unsafe {
-        ptrace_raw(
-            PTRACE_SETREGSET,
-            tid,
-            regset::NT_PRFPREG,
-            core::ptr::from_mut(&mut iov) as usize,
-        )
+    let mut iov = IoVec {
+        iov_base: buf.as_mut_ptr().cast::<c_void>(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: `iov` describes `buf`, valid for reads and writes of `buf.len()` bytes.
+    unsafe { ptrace_raw(request, tid, nt, core::ptr::from_mut(&mut iov) as usize) }
+        .map_err(errno_to_platform_error)?;
+    Ok(iov.iov_len)
+}
+
+/// The FP regset's size. `PTRACE_SETREGSET` of `NT_X86_XSTATE` wants exactly the kernel's
+/// `fpu_user_cfg.max_size`, which the first `PTRACE_GETREGSET` into a large buffer reports.
+fn fp_regset_len(h: &HostXsave, tid: i32) -> Result<usize, PlatformError> {
+    static LEN: OnceLock<usize> = OnceLock::new();
+    if !h.has_header() {
+        return Ok(h.size);
     }
-    .map(|_| ())
-    .map_err(errno_to_platform_error)
+    if let Some(&len) = LEN.get() {
+        return Ok(len);
+    }
+    let len = fp_regset_io(PTRACE_GETREGSET, tid, &mut vec![0u8; 64 * 1024])?;
+    if len < h.size {
+        return Err(PlatformError::Backend(EIO));
+    }
+    Ok(*LEN.get_or_init(|| len))
+}
+
+/// Read the thread's FP state into `out[..size]` as a `crate::xsave` image.
+fn ptrace_get_fp(tid: i32, out: &mut [u8]) -> Result<(), PlatformError> {
+    let h = HostXsave::get();
+    let mut raw = vec![0u8; fp_regset_len(h, tid)?];
+    ptrace_fp_regset(PTRACE_GETREGSET, tid, &mut raw)?;
+    h.filter(&raw, h.user_mask, out);
+    Ok(())
+}
+
+/// Load `image` into the thread. Components a guest may not load keep the thread's values.
+fn ptrace_set_fp(tid: i32, image: &[u8]) -> Result<(), PlatformError> {
+    let h = HostXsave::get();
+    let mut raw = vec![0u8; fp_regset_len(h, tid)?];
+    h.filter(image, h.guest_mask, &mut raw);
+    if h.user_mask != h.guest_mask {
+        let mut host = vec![0u8; raw.len()];
+        ptrace_fp_regset(PTRACE_GETREGSET, tid, &mut host)?;
+        h.keep_host_components(&host, &mut raw);
+    }
+    ptrace_fp_regset(PTRACE_SETREGSET, tid, &mut raw)
 }
 
 fn ptrace_getsiginfo(tid: i32) -> Result<SigInfo, PlatformError> {
@@ -2103,7 +2130,7 @@ impl PtracePlatform {
                 // Preserve live FP state when migrating an existing vCPU across spaces.
                 if old.space.alive.load(Ordering::Acquire)
                     && !inner.fp_pending_load
-                    && ptrace_getfpregs(old.tid, &mut inner.cached_fp).is_ok()
+                    && ptrace_get_fp(old.tid, &mut inner.cached_fp).is_ok()
                 {
                     inner.fp_pending_load = true;
                 }
@@ -2118,7 +2145,7 @@ impl PtracePlatform {
                 tid: new_tid,
                 pinned_cpu: u32::MAX,
             });
-            // Always load cached/default FXSAVE state once into a freshly spawned stub thread.
+            // Always load the cached/default image once into a freshly spawned stub thread.
             inner.fp_pending_load = true;
         }
 
@@ -2128,7 +2155,7 @@ impl PtracePlatform {
             .ok_or(PlatformError::InvalidArgument)?;
 
         if inner.fp_pending_load {
-            ptrace_setfpregs(attached.tid, &inner.cached_fp)?;
+            ptrace_set_fp(attached.tid, &inner.cached_fp)?;
             inner.fp_pending_load = false;
         }
 
@@ -2165,7 +2192,7 @@ impl Platform for PtracePlatform {
             precise_fault_access: false,
             device_mapping: true,
             vcpu_thread_movable: false,
-            fp_state: FXSAVE_FP_LAYOUT,
+            fp_state: HostXsave::get().layout(),
         }
     }
 
@@ -2213,7 +2240,7 @@ impl Platform for PtracePlatform {
             kick: Arc::new(KickState::new()),
             inner: Mutex::new(VcpuInner {
                 attached: None,
-                cached_fp: FpState::default_user().to_le_bytes(),
+                cached_fp: HostXsave::get().init_image(),
                 fp_pending_load: true,
             }),
         });
@@ -2489,7 +2516,8 @@ impl Platform for PtracePlatform {
     }
 
     fn get_fp_state(&self, vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
-        if out.len() < FP_STATE_SIZE {
+        let size = HostXsave::get().size;
+        if out.len() < size {
             return Err(PlatformError::InvalidArgument);
         }
         let v = self.lookup_vcpu(vcpu)?;
@@ -2501,22 +2529,20 @@ impl Platform for PtracePlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let out_arr: &mut [u8; FP_STATE_SIZE] = (&mut out[..FP_STATE_SIZE])
-            .try_into()
-            .map_err(|_| PlatformError::InvalidArgument)?;
         if let Some(ref attached) = inner.attached
             && attached.space.alive.load(Ordering::Acquire)
             && !inner.fp_pending_load
         {
-            ptrace_getfpregs(attached.tid, out_arr)?;
+            ptrace_get_fp(attached.tid, out)?;
         } else {
-            out_arr.copy_from_slice(&inner.cached_fp);
+            out[..size].copy_from_slice(&inner.cached_fp);
         }
         Ok(())
     }
 
     fn set_fp_state(&self, vcpu: VcpuId, data: &[u8]) -> Result<(), PlatformError> {
-        if data.len() < FP_STATE_SIZE {
+        let h = HostXsave::get();
+        if data.len() < h.size {
             return Err(PlatformError::InvalidArgument);
         }
         let v = self.lookup_vcpu(vcpu)?;
@@ -2528,12 +2554,12 @@ impl Platform for PtracePlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        inner.cached_fp.copy_from_slice(&data[..FP_STATE_SIZE]);
+        h.filter(data, h.guest_mask, &mut inner.cached_fp);
         inner.fp_pending_load = true;
         if let Some(ref attached) = inner.attached
             && attached.space.alive.load(Ordering::Acquire)
         {
-            ptrace_setfpregs(attached.tid, &inner.cached_fp)?;
+            ptrace_set_fp(attached.tid, &inner.cached_fp)?;
             inner.fp_pending_load = false;
         }
         Ok(())

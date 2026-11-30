@@ -146,14 +146,6 @@ fn cmd_check(root: &Path) -> Result<(), String> {
         "cargo fmt",
     )?;
 
-    println!("==> Checking workspace targets (cargo check --workspace --all-targets)");
-    run_checked(
-        Command::new("cargo")
-            .current_dir(root)
-            .args(["check", "--workspace", "--all-targets"]),
-        "cargo check",
-    )?;
-
     println!("==> Running clippy (cargo clippy --workspace --all-targets -- -D warnings)");
     run_checked(
         Command::new("cargo").current_dir(root).args([
