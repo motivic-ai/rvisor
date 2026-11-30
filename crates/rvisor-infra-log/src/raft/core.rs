@@ -22,6 +22,11 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30;
 pub const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 120;
 /// Default maximum election timeout in milliseconds.
 pub const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 240;
+/// Default part of `election_timeout_min_ms` the leader lease leaves for clock drift and
+/// millisecond rounding.
+pub const DEFAULT_LEASE_MARGIN_MS: u64 = 30;
+/// Millisecond rounding on the leader's send time and on a voter's receive time.
+pub const MIN_LEASE_MARGIN_MS: u64 = 2;
 /// Maximum pipelined `AppendEntries` RPCs in flight per peer in Replicate mode.
 const MAX_INFLIGHT_RPCS: usize = 32;
 /// Maximum entries sent per `AppendEntries` during Probe mode.
@@ -39,8 +44,17 @@ pub enum Role {
 }
 
 /// Errors surfaced by `RaftCore`, `RaftNode`, and `ReplicatedLog`.
+///
+/// For a proposal or membership change, the variant says whether a resend can apply it twice:
+///
+/// - Will never commit, safe to resend: `NotLeader`, `StaleLeaderTerm`, `ConfChangeInProgress`,
+///   `InvalidConfig`, `NodeStopped`, and `Wire` (payload too large).
+/// - Appended, fate unknown: `OutcomeUnknown` and `Timeout`. The entry may still commit, under
+///   this leader or the next. Resend only what the state machine deduplicates; otherwise read
+///   the outcome back first.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RaftError {
+    /// The proposal is not in the log and never will be.
     NotLeader {
         leader_hint: Option<NodeId>,
         current_term: LeaderTerm,
@@ -49,9 +63,17 @@ pub enum RaftError {
         expected: LeaderTerm,
         actual: LeaderTerm,
     },
+    /// The proposal was appended to this node's log, then the node lost leadership or stopped
+    /// before learning whether it committed. It may still commit under the next leader.
+    OutcomeUnknown {
+        leader_hint: Option<NodeId>,
+        current_term: LeaderTerm,
+    },
     ConfChangeInProgress,
     InvalidConfig(String),
+    /// The node was already stopped; nothing was appended.
     NodeStopped,
+    /// The caller stopped waiting; the proposal may have been appended and may still commit.
     Timeout,
     Corruption(String),
     Snapshot(String),
@@ -75,6 +97,14 @@ impl fmt::Display for RaftError {
                 f,
                 "stale leader term: expected={}, actual={}",
                 expected.0, actual.0
+            ),
+            Self::OutcomeUnknown {
+                leader_hint,
+                current_term,
+            } => write!(
+                f,
+                "proposal outcome unknown: appended, then leadership was lost (term={}, hint={leader_hint:?})",
+                current_term.0
             ),
             Self::ConfChangeInProgress => {
                 write!(
@@ -183,6 +213,13 @@ pub struct RaftCoreConfig {
     pub check_quorum: bool,
     /// Quorum liveness window in milliseconds before CheckQuorum steps the leader down.
     pub check_quorum_timeout_ms: u64,
+    /// Serve leader leases ([`RaftCore::lease_until_ms`]). Off by default: turn it on only once
+    /// every voter runs a build with the start-up vote refusal and the same
+    /// `election_timeout_min_ms` and `lease_margin_ms`.
+    pub lease_reads: bool,
+    /// The leader lease lasts `election_timeout_min_ms - lease_margin_ms` from the send time of
+    /// the latest heartbeat a quorum answered; values below [`MIN_LEASE_MARGIN_MS`] count as it.
+    pub lease_margin_ms: u64,
     /// Deterministic PRNG seed for election timeout jitter.
     pub rng_seed: u64,
 }
@@ -198,6 +235,8 @@ impl RaftCoreConfig {
             pre_vote: true,
             check_quorum: true,
             check_quorum_timeout_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS * 2,
+            lease_reads: false,
+            lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
             rng_seed: if seed == 0 { 1 } else { seed },
         }
     }
@@ -221,6 +260,8 @@ struct PeerProgress {
     last_send_ms: u64,
     last_ack_ms: u64,
     acked_read_ctx: u64,
+    /// Send time of the newest `read_ctx` this peer answered in the current term.
+    lease_ack_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +328,8 @@ pub struct RaftCore {
     peers: HashMap<NodeId, PeerProgress>,
     leader_noop_index: u64,
     read_ctx_seq: u64,
+    /// `(read_ctx, first send time)` for the contexts recent enough to extend the lease.
+    read_ctx_sent: VecDeque<(u64, u64)>,
     pending_reads: VecDeque<PendingRead>,
 }
 
@@ -353,13 +396,16 @@ impl RaftCore {
             last_config_index: snapshot_index,
             votes_granted: HashSet::new(),
             election_deadline_ms: now_ms,
-            last_leader_heard_ms: None,
+            // A restarted voter may have answered a lease heartbeat just before it went down,
+            // so it refuses votes for one election timeout as if it had just heard a leader.
+            last_leader_heard_ms: Some(now_ms),
             last_heartbeat_sent_ms: now_ms,
             leader_elected_ms: now_ms,
             rng_state: seed,
             peers: HashMap::new(),
             leader_noop_index: 0,
             read_ctx_seq: 0,
+            read_ctx_sent: VecDeque::new(),
             pending_reads: VecDeque::new(),
         };
         core.rebuild_effective_config();
@@ -503,6 +549,64 @@ impl RaftCore {
             }
         }
         out
+    }
+
+    /// Local reads on this leader are linearizable while `now_ms < lease_until_ms()`.
+    ///
+    /// Why it is safe: a voter that handles an `AppendEntries` refuses `PreVote` and (with
+    /// CheckQuorum) `RequestVote` for `election_timeout_min_ms` after it, and a freshly
+    /// started voter does the same, so nobody can win an election within that time of the
+    /// send of any heartbeat a quorum answered. The lease is dated from the send time of the
+    /// newest heartbeat a quorum answered, and lasts the election timeout minus
+    /// `lease_margin_ms`, so it ends before another leader can exist. This leader counts
+    /// itself because it can only vote after stepping down, which ends its lease.
+    ///
+    /// Requirements, none of which the code can check:
+    /// - `lease_reads` is on only once every voter runs a build with the start-up refusal
+    ///   (not during a rolling upgrade or rollback across it), with the same
+    ///   `election_timeout_min_ms` and `lease_margin_ms`;
+    /// - the margin covers [`MIN_LEASE_MARGIN_MS`] of rounding plus the clock-rate difference
+    ///   between any two voters over one election timeout (the simulation tests ±10% rates);
+    /// - the leader's monotonic clock keeps running in real time: no lease reads on a host
+    ///   that can suspend, or a VM that can be paused or live-migrated, since
+    ///   `CLOCK_MONOTONIC` stops there and the lease would outlive real time.
+    ///
+    /// Also requires CheckQuorum and the leader's no-op applied, so the local state holds
+    /// every entry committed before this term.
+    pub fn lease_until_ms(&self) -> Option<u64> {
+        if !self.cfg.lease_reads
+            || self.role != Role::Leader
+            || !self.cfg.check_quorum
+            || self.applied_index < self.leader_noop_index
+        {
+            return None;
+        }
+        let lease = self
+            .cfg
+            .election_timeout_min_ms
+            .saturating_sub(self.cfg.lease_margin_ms.max(MIN_LEASE_MARGIN_MS))
+            .min(self.cfg.check_quorum_timeout_ms);
+        if lease == 0 {
+            return None;
+        }
+        let mut acks: Vec<u64> = self
+            .config
+            .voters
+            .iter()
+            .filter_map(|&v| {
+                if v == self.cfg.id {
+                    Some(u64::MAX)
+                } else {
+                    self.peers.get(&v).and_then(|p| p.lease_ack_ms)
+                }
+            })
+            .collect();
+        let quorum = self.config.quorum_size();
+        if quorum == 0 || acks.len() < quorum {
+            return None;
+        }
+        acks.sort_unstable_by(|a, b| b.cmp(a));
+        Some(acks[quorum - 1].saturating_add(lease))
     }
 
     /// Next timer deadline in `now_ms` units so event loops can sleep accurately.
@@ -699,8 +803,7 @@ impl RaftCore {
         }
 
         let read_idx = self.commit_index.max(self.leader_noop_index);
-        self.read_ctx_seq += 1;
-        let ctx = self.read_ctx_seq;
+        let ctx = self.next_read_ctx(now_ms);
 
         let single_voter = self.config.is_voter(self.cfg.id) && self.config.quorum_size() == 1;
         self.pending_reads.push_back(PendingRead {
@@ -1307,18 +1410,21 @@ impl RaftCore {
         }
 
         let ack_match = last_new_index.min(self.last_log_index());
+        let need_new_persist =
+            hard_state_changed || truncate_after.is_some() || !appended_entries.is_empty();
         let resp = RaftRpc::AppendEntriesResp {
             term: self.current_term,
             from: self.cfg.id,
             success: true,
-            match_index: ack_match,
+            match_index: if need_new_persist {
+                ack_match
+            } else {
+                ack_match.min(self.persisted_index)
+            },
             conflict_term: LeaderTerm(0),
             conflict_index: 0,
             read_ctx,
         };
-
-        let need_new_persist =
-            hard_state_changed || truncate_after.is_some() || !appended_entries.is_empty();
 
         // Emit Persist / AppendEntriesResp BEFORE ApplyCommitted so the follower's
         // WAL writer thread and leader quorum RTT overlap with follower state-machine apply.
@@ -1339,11 +1445,11 @@ impl RaftCore {
                 vec![(cur_term, leader_id, resp)],
                 effects,
             );
-        } else if ack_match > self.persisted_index || !self.is_hard_state_durable() {
-            // Entries or HardState are already queued to WAL; wait for that persist before ACKing!
+        } else if !self.is_hard_state_durable() {
             self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
         } else {
-            // Everything <= ack_match is already durable (e.g. heartbeat / ReadIndex).
+            // Heartbeat, ReadIndex probe or resend: answer now, claiming only what is durable.
+            // The append that wrote any newer entries acknowledges them once they are synced.
             effects.push(RaftEffect::SendRpc {
                 to: leader_id,
                 rpc: resp,
@@ -1390,12 +1496,20 @@ impl RaftCore {
         let last_log_idx = self.last_log_index();
         let mut need_resend = false;
         let mut read_ctx_advanced = false;
+        let ctx_sent_ms = self
+            .read_ctx_sent
+            .binary_search_by_key(&read_ctx, |&(ctx, _)| ctx)
+            .ok()
+            .map(|i| self.read_ctx_sent[i].1);
 
         if let Some(p) = self.peers.get_mut(&from) {
             p.last_ack_ms = now_ms;
             if read_ctx > p.acked_read_ctx {
                 p.acked_read_ctx = read_ctx;
                 read_ctx_advanced = true;
+                if ctx_sent_ms.is_some() {
+                    p.lease_ack_ms = ctx_sent_ms;
+                }
             }
             p.inflight_rpcs = p.inflight_rpcs.saturating_sub(1);
 
@@ -1708,6 +1822,7 @@ impl RaftCore {
         self.leader_elected_ms = now_ms;
         self.last_heartbeat_sent_ms = now_ms;
         self.read_ctx_seq = 0;
+        self.read_ctx_sent.clear();
         self.pending_reads.clear();
 
         let next_idx = self.last_log_index() + 1;
@@ -1724,6 +1839,7 @@ impl RaftCore {
                     last_send_ms: now_ms,
                     last_ack_ms: now_ms,
                     acked_read_ctx: 0,
+                    lease_ack_ms: None,
                 },
             );
         }
@@ -1739,6 +1855,7 @@ impl RaftCore {
         self.leader_noop_index = noop_index;
         self.log.push_back(noop.clone());
 
+        self.next_read_ctx(now_ms);
         self.broadcast_new_entries(noop_index, now_ms, effects);
 
         self.enqueue_persist(
@@ -1917,7 +2034,22 @@ impl RaftCore {
         }
     }
 
+    fn next_read_ctx(&mut self, now_ms: u64) -> u64 {
+        self.read_ctx_seq += 1;
+        let horizon = now_ms.saturating_sub(self.cfg.election_timeout_min_ms);
+        while self
+            .read_ctx_sent
+            .front()
+            .is_some_and(|&(_, t)| t < horizon)
+        {
+            self.read_ctx_sent.pop_front();
+        }
+        self.read_ctx_sent.push_back((self.read_ctx_seq, now_ms));
+        self.read_ctx_seq
+    }
+
     fn send_heartbeats_or_retries(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
+        self.next_read_ctx(now_ms);
         let mut peer_ids: Vec<NodeId> = self.peers.keys().copied().collect();
         peer_ids.sort_unstable();
         let pipeline_rewind_ms = self
@@ -2195,6 +2327,7 @@ impl RaftCore {
                     last_send_ms: now_ms.saturating_sub(self.cfg.heartbeat_interval_ms),
                     last_ack_ms: now_ms,
                     acked_read_ctx: 0,
+                    lease_ack_ms: None,
                 });
             }
             let active: HashSet<NodeId> = cfg.all_peers(self.cfg.id).into_iter().collect();

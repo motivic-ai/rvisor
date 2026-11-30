@@ -28,8 +28,13 @@ struct Stack {
 
 impl Stack {
     fn start() -> Self {
+        Self::with_heartbeat(SimConfig::default().console_heartbeat)
+    }
+
+    fn with_heartbeat(console_heartbeat: Duration) -> Self {
         let sim = SimServer::start(SimConfig {
             api_key: Some(API_KEY.to_owned()),
+            console_heartbeat,
             ..SimConfig::default()
         })
         .expect("start sim");
@@ -45,7 +50,8 @@ impl Stack {
             .args(args)
             .env("RVISOR_API_URL", self.sim.api_url())
             .env("RVISOR_API_KEY", API_KEY)
-            .env("RVISOR_SPEC_DIGEST", SPEC);
+            .env("RVISOR_SPEC_DIGEST", SPEC)
+            .env_remove("RVISOR_SHELL_SPEC_DIGEST");
         command
     }
 
@@ -175,7 +181,7 @@ fn a_dropped_connection_restores_the_terminal_and_terminates_the_sandbox() {
     let (mut child, screen, at) = shell_on_pty(&stack, &pty);
 
     pty.send(b"drop\r");
-    assert_eq!(child.wait().code(), Some(1));
+    assert_eq!(child.wait().code(), Some(255));
     screen.wait_for(at, b"console stream ended without an exit frame");
     assert_restored(&pty, &before);
     stack.assert_nothing_left(true);
@@ -367,4 +373,176 @@ fn attach_with_kill_on_close_ends_the_sandbox_when_the_client_dies() {
     }
     assert_eq!(stack.sim.kill_on_close_kills(), 1);
     assert_eq!(stack.sim.terminate_requests(), 0);
+}
+
+#[test]
+fn a_server_silent_after_heartbeats_is_given_up_on_and_the_sandbox_terminated() {
+    let stack = Stack::with_heartbeat(Duration::from_millis(50));
+    let mut pty = Pty::open(24, 80);
+    let before = pty.termios();
+    let screen = pty.screen();
+    let mut child = pty.spawn(&mut stack.rvisor(&["shell", "--heartbeat-timeout", "0.5"]));
+    let at = screen.wait_for(0, b"[resize 24x80]\r\n");
+    // Quiet for a few heartbeat periods: heartbeats keep it alive.
+    thread::sleep(Duration::from_millis(800));
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "gave up on a live server"
+    );
+
+    pty.send(b"silence\r");
+    let started = Instant::now();
+    assert_eq!(child.wait().code(), Some(255));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    screen.wait_for(at, b"the connection is dead");
+    assert_restored(&pty, &before);
+    stack.assert_nothing_left(true);
+}
+
+#[test]
+fn a_server_that_sends_no_heartbeats_is_not_given_up_on_while_quiet() {
+    let stack = Stack::with_heartbeat(Duration::ZERO);
+    let mut pty = Pty::open(24, 80);
+    let screen = pty.screen();
+    let mut child = pty.spawn(&mut stack.rvisor(&["shell", "--heartbeat-timeout", "0.2"]));
+    let at = screen.wait_for(0, b"[resize 24x80]\r\n");
+    thread::sleep(Duration::from_millis(1000));
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "gave up on a quiet server"
+    );
+    pty.send(b"exit 4\r");
+    assert_eq!(child.wait().code(), Some(4));
+    screen.wait_for(at, b"exit 4\r\n");
+    stack.assert_nothing_left(false);
+}
+
+#[test]
+fn tilde_dot_at_the_start_of_a_line_leaves_and_tilde_tilde_sends_a_tilde() {
+    let stack = Stack::start();
+    let mut pty = Pty::open(24, 80);
+    let before = pty.termios();
+    let (mut child, screen, at) = shell_on_pty(&stack, &pty);
+    let at = screen.wait_for(at, b"[resize 24x80]\r\n");
+
+    pty.send(b"~~x\r");
+    let at = screen.wait_for(at, b"~x\r\nsim: ~x: command not found\r\n");
+    pty.send(b"echo a~.b\r");
+    let at = screen.wait_for(at, b"a~.b\r\nsim$ ");
+    pty.send(b"~.");
+    assert_eq!(child.wait().code(), Some(255));
+    screen.wait_for(at, b"closed (~.)");
+    assert_restored(&pty, &before);
+    stack.assert_nothing_left(true);
+}
+
+#[test]
+fn tilde_dot_detaches_an_attach_and_leaves_the_sandbox_running() {
+    let stack = Stack::start();
+    let id = rvisor_sdk::format_job_id(create(&stack, true));
+    let mut pty = Pty::open(24, 80);
+    let before = pty.termios();
+    let screen = pty.screen();
+    let mut child = pty.spawn(&mut stack.rvisor(&["attach", &id]));
+    screen.wait_for(0, b"sim$ ");
+    pty.send(b"\r~.");
+    assert_eq!(child.wait().code(), Some(255));
+    assert_restored(&pty, &before);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        stack.only_sandbox().exit.is_none(),
+        "detaching ended the sandbox"
+    );
+    assert_eq!(stack.sim.terminate_requests(), 0);
+}
+
+#[test]
+fn refused_console_requests_are_retried_or_explained() {
+    let stack = Stack::start();
+    let id = rvisor_sdk::format_job_id(create(&stack, true));
+
+    stack.sim.refuse_console(2, 503, "worker_unavailable");
+    let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");
+    assert_eq!(status, Some(0), "a busy worker twice is retried: {stderr}");
+
+    stack.sim.refuse_console(100, 503, "worker_unavailable");
+    let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("busy or restarting"), "{stderr}");
+
+    // Only `worker_unavailable` is the worker being busy or restarting.
+    stack.sim.refuse_console(1, 503, "too_many_attaches");
+    let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");
+    assert_eq!(status, Some(1), "another 503 is not retried: {stderr}");
+    assert!(!stderr.contains("busy or restarting"), "{stderr}");
+
+    stack.sim.refuse_console(1, 501, "not_implemented");
+    let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
+    assert_eq!(status, Some(4));
+    assert!(stderr.contains("predates the console"), "{stderr}");
+
+    stack.sim.refuse_console(1, 409, "worker_job_not_found");
+    let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("--peer-key-file"), "{stderr}");
+
+    let (status, _, stderr) =
+        run_piped(&stack, &["attach", &id, "--heartbeat-timeout", "1e20"], b"");
+    assert_eq!(status, Some(2), "{stderr}");
+
+    // And `rvisor shell`, right after its create.
+    let stack = Stack::start();
+    stack.sim.refuse_console(3, 503, "worker_unavailable");
+    let (status, stdout, stderr) = run_piped(&stack, &["shell"], b"exit 6\n");
+    assert_eq!(status, Some(6), "{stderr}");
+    assert!(stdout.ends_with(b"exit 6\r\n"));
+}
+
+#[test]
+fn shell_falls_back_to_the_stacks_shell_spec() {
+    let stack = Stack::start();
+    let mut command = stack.rvisor(&["shell"]);
+    command
+        .env_remove("RVISOR_SPEC_DIGEST")
+        .env("RVISOR_SHELL_SPEC_DIGEST", SPEC);
+    let mut child = Proc(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(child.wait().code(), Some(0));
+    assert_eq!(stack.client.list_sandboxes().unwrap().len(), 1);
+}
+
+#[test]
+fn a_signal_during_the_attach_retries_ends_them_and_the_sandbox() {
+    let stack = Stack::start();
+    stack.sim.refuse_console(1000, 503, "worker_unavailable");
+    let mut child = Proc(
+        stack
+            .rvisor(&["shell"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + pty::WAIT;
+    while stack.client.list_sandboxes().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no sandbox was created");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(200));
+    child.signal(Signal::INT);
+    let started = Instant::now();
+    assert_eq!(child.wait().code(), Some(130));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    stack.assert_nothing_left(true);
 }

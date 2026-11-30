@@ -6,7 +6,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
 #[cfg(not(unix))]
@@ -23,7 +23,7 @@ use crate::frame::{FRAMED_MAGIC, decode_framed_header};
 use crate::hash::{LeafManifest, hash_blob_with_leaf_size, hash_data, hash_index};
 use crate::key::{format_key, hex_decode_32, hex_encode};
 
-const LOCK_STRIPES: usize = 64;
+const LOCK_DIR: &str = "locks";
 const OPEN_FILES_CAP: usize = 128;
 
 /// Metadata reported for a stored blob.
@@ -267,13 +267,14 @@ impl Drop for TempFileGuard {
 ///
 /// Writes go to unique `.tmp-<pid>-<seq>` files in the same subdirectory and are committed
 /// via atomic `rename(2)` so concurrent readers never observe truncated blobs. Per-stripe
-/// locks serialize conditional deletes against rewrites of the same [`BlobId`].
+/// advisory file locks under `<root>/locks/<00..ff>` (256 stripes, keyed by `id.digest[0]`)
+/// serialize conditional deletes against rewrites of the same [`BlobId`] across threads,
+/// store instances, and processes with zero persistent lock file descriptors.
 /// Range reads keep up to `OPEN_FILES_CAP` blob files open (blobs are immutable once
 /// renamed in); `put` and `delete` through this store drop the cached file, while a file
 /// removed behind the store's back stays readable through it until evicted.
 pub struct LocalDirStore {
     root: PathBuf,
-    locks: Box<[Mutex<()>; LOCK_STRIPES]>,
     open_files: RwLock<HashMap<BlobId, Arc<(File, u64)>>>,
     /// Bumped under `open_files.write()` after every `put`/`delete` so a concurrent
     /// `range_file` miss that opened an older inode never inserts a stale entry.
@@ -289,16 +290,15 @@ impl fmt::Debug for LocalDirStore {
 }
 
 impl LocalDirStore {
-    /// Open (or initialize) a local directory blob store at `root`, creating `<root>/d` and
-    /// `<root>/i`.
+    /// Open (or initialize) a local directory blob store at `root`, creating `<root>/d`,
+    /// `<root>/i`, and `<root>/locks`.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, BlobError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join(BlobClass::Data.key_prefix()))?;
         fs::create_dir_all(root.join(BlobClass::Index.key_prefix()))?;
-        let locks = Box::new(std::array::from_fn(|_| Mutex::new(())));
+        fs::create_dir_all(root.join(LOCK_DIR))?;
         Ok(Self {
             root,
-            locks,
             open_files: RwLock::default(),
             open_files_gen: AtomicU64::new(0),
         })
@@ -328,7 +328,8 @@ impl LocalDirStore {
         fs::create_dir_all(&lm_dir)?;
         let final_path = self.leaf_manifest_path(id)?;
         let encoded = manifest.encode();
-        let _ = write_atomic(&lm_dir, &final_path, &encoded, None)?;
+        let lock_path = self.stripe_lock_path(id);
+        let _ = write_atomic(&lm_dir, &final_path, &encoded, Some(&lock_path))?;
         Ok(())
     }
 
@@ -413,9 +414,29 @@ impl LocalDirStore {
         files.remove(id);
     }
 
-    fn stripe_lock(&self, id: &BlobId) -> &Mutex<()> {
-        let idx = (id.digest[0] as usize) & (LOCK_STRIPES - 1);
-        &self.locks[idx]
+    fn stripe_lock_path(&self, id: &BlobId) -> PathBuf {
+        self.root
+            .join(LOCK_DIR)
+            .join(format!("{:02x}", id.digest[0]))
+    }
+
+    fn lock_stripe(&self, id: &BlobId) -> Result<File, BlobError> {
+        acquire_stripe_lock(&self.stripe_lock_path(id))
+    }
+}
+
+fn acquire_stripe_lock(path: &Path) -> Result<File, BlobError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(file),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(BlobError::Io(err)),
+        }
     }
 }
 
@@ -425,8 +446,8 @@ impl BlobStore for LocalDirStore {
         let parent = final_path
             .parent()
             .expect("blob_path always includes class subdirectory");
-        let lock = self.stripe_lock(id);
-        let meta = write_atomic(parent, &final_path, data, Some(lock));
+        let lock_path = self.stripe_lock_path(id);
+        let meta = write_atomic(parent, &final_path, data, Some(&lock_path));
         self.forget_open_file(id);
         meta
     }
@@ -485,10 +506,7 @@ impl BlobStore for LocalDirStore {
     fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
         let final_path = self.blob_path(id)?;
         let lm_path = self.leaf_manifest_path(id)?;
-        let _guard = self
-            .stripe_lock(id)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_stripe(id)?;
 
         if let Some(expected) = expected_version {
             let meta = match fs::metadata(&final_path) {
@@ -504,6 +522,8 @@ impl BlobStore for LocalDirStore {
                 });
             }
         }
+        #[cfg(test)]
+        tests::after_version_check();
 
         match fs::remove_file(&final_path) {
             Ok(()) => {
@@ -566,7 +586,7 @@ fn write_atomic(
     dir: &Path,
     final_path: &Path,
     data: &[u8],
-    rename_lock: Option<&Mutex<()>>,
+    rename_lock_path: Option<&Path>,
 ) -> Result<BlobMeta, BlobError> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
@@ -593,7 +613,7 @@ fn write_atomic(
     let meta = metadata_to_blob_meta(&file.metadata()?)?;
     drop(file);
 
-    let _lock_guard = rename_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    let _lock_guard = rename_lock_path.map(acquire_stripe_lock).transpose()?;
     fs::rename(&tmp_path, final_path)?;
     guard.disarm();
     Ok(meta)
@@ -634,5 +654,83 @@ fn map_not_found(err: io::Error, id: BlobId) -> BlobError {
         BlobError::NotFound(id)
     } else {
         BlobError::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::{Mutex, mpsc};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use super::*;
+
+    thread_local! {
+        static AFTER_VERSION_CHECK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_version_check() {
+        if let Some(hook) = AFTER_VERSION_CHECK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rvisor-blob-store-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn conditional_delete_is_atomic_against_put_from_another_instance() {
+        let dir = TempDir::new("cond-delete");
+        let collector = LocalDirStore::open(&dir.0).unwrap();
+        let writer = Arc::new(LocalDirStore::open(&dir.0).unwrap());
+        let data: &'static [u8] = b"re-put after the sweep judged the old copy dead";
+        let id = hash_data(data);
+        let judged = collector.put(&id, data).unwrap().version_id.unwrap();
+
+        let put_slot: Arc<Mutex<Option<JoinHandle<BlobMeta>>>> = Arc::default();
+        let slot = Arc::clone(&put_slot);
+        AFTER_VERSION_CHECK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let (done_tx, done_rx) = mpsc::channel();
+                let handle = thread::spawn(move || {
+                    let meta = writer.put(&id, data).unwrap();
+                    let _ = done_tx.send(());
+                    meta
+                });
+                // On a store whose delete is atomic the put waits for the delete; give a
+                // non-atomic one time to land its rename in the window.
+                let _ = done_rx.recv_timeout(Duration::from_millis(300));
+                *slot.lock().unwrap() = Some(handle);
+            }));
+        });
+
+        assert!(collector.delete(&id, Some(&judged)).unwrap());
+        let put_meta = put_slot.lock().unwrap().take().unwrap().join().unwrap();
+        let present = collector.head(&id).unwrap();
+        assert_eq!(
+            present.and_then(|m| m.version_id),
+            put_meta.version_id,
+            "a put that returned OK was deleted by a delete conditioned on the older copy"
+        );
+        assert_eq!(collector.get(&id).unwrap(), data);
     }
 }
