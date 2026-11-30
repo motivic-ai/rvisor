@@ -1255,12 +1255,16 @@ fn cross_process_blue_exit_survives_and_lifeline_kills_orphan() {
         )
         .expect("Green platform");
 
-        // Empty `slots`, `spawn_seq == 0`, and digest mismatch must all be rejected cleanly.
+        // Empty `slots`, `spawn_seq == 0`, and digest mismatch must all be rejected cleanly
+        // even when 6 valid descriptors are supplied (so the M5 checks, not `fds.len() != 6`, run).
+        let dup_six = |src: &[OwnedFd]| -> Vec<OwnedFd> {
+            src.iter().map(|fd| dup_cloexec(fd.as_raw_fd())).collect()
+        };
         let mut bad_empty_slots = export.clone();
         bad_empty_slots.slots.clear();
         assert_eq!(
             plat_green
-                .import_space_live(&bad_empty_slots, Vec::new())
+                .import_space_live(&bad_empty_slots, dup_six(&export_fds))
                 .err(),
             Some(PlatformError::InvalidArgument)
         );
@@ -1268,7 +1272,7 @@ fn cross_process_blue_exit_survives_and_lifeline_kills_orphan() {
         bad_spawn_seq.spawn_seq = 0;
         assert_eq!(
             plat_green
-                .import_space_live(&bad_spawn_seq, Vec::new())
+                .import_space_live(&bad_spawn_seq, dup_six(&export_fds))
                 .err(),
             Some(PlatformError::InvalidArgument)
         );
@@ -1287,9 +1291,11 @@ fn cross_process_blue_exit_survives_and_lifeline_kills_orphan() {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tmp_dir = ScopedTempDir(std::env::temp_dir().join(format!(
-            "rvisor-handover-import-checks-{}",
-            std::process::id()
+            "rvisor-handover-import-checks-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         )));
         fs::create_dir_all(&tmp_dir.0).expect("create temp dir");
         let reg_path = tmp_dir.0.join("rw.bin");

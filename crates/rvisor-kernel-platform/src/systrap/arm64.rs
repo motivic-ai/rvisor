@@ -4236,6 +4236,7 @@ const HANDOVER_FENCED: u8 = 2;
 const HANDOVER_ABORTING: u8 = 3;
 const HANDOVER_COMMITTED: u8 = 4;
 const HANDOVER_STAGED: u8 = 5;
+const HANDOVER_DESTROYING: u8 = 6;
 
 /// Lock order:
 /// `vcpu.binding` -> `stub.mm_lock` -> `stub.slots`, and
@@ -6521,12 +6522,18 @@ impl SeccompTrapPlatform {
 
     /// Export a live address space from Blue for Blue -> Green warden handover.
     ///
-    /// Fences the space (`map`/`protect`/`unmap`/`run`/`bind_slot` return `EBUSY`),
+    /// Fences the space (`map`/`protect`/`unmap`/`run`/`bind_slot`/`get_fp_state`/
+    /// `destroy_address_space` and cross-space FP pulls from this space return `EBUSY`),
     /// unregisters `notif_fd` from Blue's `NotifWatcher`, adopts any pending slot 0,
     /// evicts the stub backing-fd cache via `CMD_CLOSE`, verifies every live slot is
     /// parked with even `run_gen`, and duplicates the 6 stub descriptors (`pidfd`,
     /// `parent_sock`, `ro_fd`, `shm_fd`, `reply_fd`, `notif_fd`) while keeping Blue's
     /// originals alive so [`Self::abort_space_handoff`] can roll back cleanly.
+    ///
+    /// If export fails after `notif_fd` has been unregistered and rollback fails to
+    /// re-register `notif_fd`, the space stays fenced (`EBUSY`) so Blue cannot resume
+    /// with broken `USER_NOTIF`; the caller should retry [`Self::abort_space_handoff`]
+    /// (not [`Self::commit_space_handoff`]).
     pub fn export_space_live(
         &self,
         space: SpaceId,
@@ -6542,7 +6549,9 @@ impl SeccompTrapPlatform {
             Ordering::Acquire,
         ) {
             return Err(match cur {
-                HANDOVER_COMMITTED | HANDOVER_STAGED => PlatformError::InvalidArgument,
+                HANDOVER_COMMITTED | HANDOVER_STAGED | HANDOVER_DESTROYING => {
+                    PlatformError::InvalidArgument
+                }
                 _ => PlatformError::Backend(Errno::EBUSY.raw()),
             });
         }
@@ -6704,41 +6713,40 @@ impl SeccompTrapPlatform {
             return Err(PlatformError::InvalidArgument);
         }
         let removed = self.spaces.remove(space, space.0 as usize);
-        if let Some(removed_stub) = removed {
-            // Clear any vCPU bindings/live-FP pointers referring to `space`.
-            let bound: Vec<VcpuId> = removed_stub
-                .slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .by_vcpu
-                .keys()
-                .copied()
-                .collect();
-            for vcpu in bound {
-                let Ok(state) = self.get_vcpu(vcpu) else {
-                    continue;
-                };
-                {
-                    let mut vi = state
-                        .inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if vi.live.is_some_and(|(s, _)| s == space) {
-                        vi.live = None;
-                        state.live_space.store(0, Ordering::Release);
-                    }
-                }
-                let mut binding = state
-                    .binding
+        // Always clear any vCPU bindings/live-FP pointers referring to `space`, even if
+        // a concurrent `destroy_address_space` removed the map entry after `HANDOVER_COMMITTED`.
+        let bound: Vec<VcpuId> = stub
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_vcpu
+            .keys()
+            .copied()
+            .collect();
+        for vcpu in bound {
+            let Ok(state) = self.get_vcpu(vcpu) else {
+                continue;
+            };
+            {
+                let mut vi = state
+                    .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                binding.spaces.retain(|&s| s != space);
-                if binding.last.as_ref().is_some_and(|(s, _)| *s == space) {
-                    binding.last = None;
+                if vi.live.is_some_and(|(s, _)| s == space) {
+                    vi.live = None;
+                    state.live_space.store(0, Ordering::Release);
                 }
             }
-            drop(removed_stub);
+            let mut binding = state
+                .binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            binding.spaces.retain(|&s| s != space);
+            if binding.last.as_ref().is_some_and(|(s, _)| *s == space) {
+                binding.last = None;
+            }
         }
+        drop(removed);
         Ok(())
     }
 
@@ -7054,8 +7062,11 @@ impl SeccompTrapPlatform {
         }
 
         // Apply Green's spin/lifeline settings to stub-RO `MmReqPage`.
-        // Order the two volatile stores with a Release fence so the pair is never
-        // transiently observed as `(0, 0)` by the stub's MM thread.
+        // Order the two volatile stores with a Release fence so the non-zero field lands first.
+        // Because `OFF_MM_LIFELINE_TS` (0x48) is 8-byte rather than 16-byte aligned, the stub's
+        // `ldp` is not single-copy atomic across both words; the `CMD_MPROTECT(0, 0, 0)` liveness
+        // RPC issued right below immediately wakes the MM thread so its next sleep always reads
+        // the settled pair.
         let req = stub.mm_req();
         let (life_sec, life_nsec) = ns_to_timespec(stub.lifeline_ns);
         // SAFETY: Green is now the sole writer of `MmReqPage` after `Commit`.
@@ -7152,30 +7163,27 @@ impl Platform for SeccompTrapPlatform {
     fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
         {
             let stub = self.get_space(space)?;
-            match stub.handover_state.load(Ordering::Acquire) {
-                HANDOVER_EXPORTING | HANDOVER_FENCED | HANDOVER_ABORTING => {
-                    return Err(PlatformError::Backend(Errno::EBUSY.raw()));
-                }
-                HANDOVER_COMMITTED | HANDOVER_STAGED => {
-                    let _ = self.spaces.remove(space, space.0 as usize);
-                    return Ok(());
-                }
-                _ => {}
+            if let Err(cur) = stub.handover_state.compare_exchange(
+                HANDOVER_IDLE,
+                HANDOVER_DESTROYING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                return match cur {
+                    HANDOVER_EXPORTING | HANDOVER_FENCED | HANDOVER_ABORTING => {
+                        Err(PlatformError::Backend(Errno::EBUSY.raw()))
+                    }
+                    HANDOVER_COMMITTED | HANDOVER_STAGED => {
+                        let _ = self.spaces.remove(space, space.0 as usize);
+                        Ok(())
+                    }
+                    _ => Err(PlatformError::InvalidArgument),
+                };
             }
         }
         let Some(stub) = self.spaces.remove(space, space.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
         };
-        match stub.handover_state.load(Ordering::Acquire) {
-            HANDOVER_EXPORTING | HANDOVER_FENCED | HANDOVER_ABORTING => {
-                self.spaces.insert(space, space.0 as usize, stub);
-                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
-            }
-            HANDOVER_COMMITTED | HANDOVER_STAGED => {
-                return Ok(());
-            }
-            _ => {}
-        }
 
         // Pull every vCPU's live FP state out of this stub's signal frames before killing.
         // Skip once the stub is dead/reaped; otherwise `rpc_get_fp_locked` enforces
