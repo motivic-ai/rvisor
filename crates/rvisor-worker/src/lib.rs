@@ -23,6 +23,7 @@ pub mod family_hook;
 pub mod hooks;
 pub mod imds;
 pub mod journal;
+pub mod live_upgrade;
 pub mod peer_auth;
 pub mod pool;
 pub mod probe;
@@ -51,6 +52,14 @@ pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
     ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
 };
+pub use live_upgrade::{
+    HANDOVER_ACK_MAGIC, HANDOVER_ENVELOPE_MAGIC, HANDOVER_FORMAT_VERSION, HandoverAck,
+    HandoverEnvelope, HandoverJobRecord, JobRunLayout, MAX_FDS_PER_BATCH, MAX_HANDOVER_FDS,
+    MAX_HANDOVER_JOBS, UpgradeError, WardenBinaryResolver, WorkerUpgradeCoordinator,
+    WorkerUpgradeState, format_job_dir_name, parse_job_dir_name, scan_job_run_dirs,
+};
+#[cfg(unix)]
+pub use live_upgrade::{recv_handover, send_handover, send_handover_ack};
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
 pub use telemetry::{
