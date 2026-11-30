@@ -1,8 +1,8 @@
 //! What a guest `fork` costs the platform, and what it costs end to end.
 //!
 //! Part 1, platform level, for `SeccompTrapPlatform` (default spin and `spin_ns = 0`),
-//! `PtracePlatform` and `KvmPlatform` in one run: the life cycle of an address space as a fork + exit uses it, each phase
-//! timed on its own:
+//! `PtracePlatform` and (x86-64) `KvmPlatform` in one run: the life cycle of an address space
+//! as a fork + exit uses it, each phase timed on its own:
 //!   create (`new_address_space`) -> map 32 ranges of 4 shared backings -> `new_vcpu` ->
 //!   first `run` (to a `getpid` trap) -> second `run` -> unmap the 32 ranges (as
 //!   `rvisor-kernel-mm` does before destroying a space) -> `destroy_vcpu` ->
@@ -23,17 +23,26 @@
 //! `RVISOR_WARDEN` (default: `rvisor-warden` in the bench's own profile directory),
 //! `RUNSC` (default: `runsc` on `PATH`), `FORK_COST_SHELL`.
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() {
-    eprintln!("fork_cost benchmark requires Linux x86_64");
+    eprintln!("fork_cost benchmark requires Linux x86_64 or aarch64");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() {
     bench::run();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod bench {
     use std::io::Read;
     use std::path::{Path, PathBuf};
@@ -42,12 +51,17 @@ mod bench {
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_arch::Arch;
-    use rvisor_kernel_arch::x86_64::X86_64;
+    #[cfg(target_arch = "aarch64")]
+    use rvisor_kernel_arch::arm64::Arm64 as GuestArch;
+    #[cfg(target_arch = "x86_64")]
+    use rvisor_kernel_arch::x86_64::X86_64 as GuestArch;
     use rvisor_kernel_core::{
         Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, VcpuConfig,
     };
+    #[cfg(target_arch = "x86_64")]
+    use rvisor_kernel_platform::KvmPlatform;
     use rvisor_kernel_platform::{
-        KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
+        LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
     };
 
     const PAGE: u64 = 4096;
@@ -59,7 +73,17 @@ mod bench {
     const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(120);
 
     /// `.l: mov eax, 39; syscall; jmp .l`
-    const GETPID_LOOP: [u8; 9] = [0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xf7];
+    #[cfg(target_arch = "x86_64")]
+    const GETPID_LOOP: &[u8] = &[0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xeb, 0xf7];
+    /// `.l: mov x8, #172; svc #0; b .l`
+    #[cfg(target_arch = "aarch64")]
+    const GETPID_LOOP: &[u8] = &[
+        0x88, 0x15, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0xfe, 0xff, 0xff, 0x17,
+    ];
+    #[cfg(target_arch = "x86_64")]
+    const WARDEN_BACKENDS: &[&str] = &["systrap", "kvm", "ptrace"];
+    #[cfg(target_arch = "aarch64")]
+    const WARDEN_BACKENDS: &[&str] = &["systrap", "ptrace"];
 
     const PHASES: [&str; 8] = [
         "new_address_space",
@@ -154,10 +178,10 @@ mod bench {
             t[2] = Instant::now();
             let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
             t[3] = Instant::now();
-            let mut regs = X86_64::init_user_regs(CODE_VA, STACK_TOP);
+            let mut regs = GuestArch::init_user_regs(CODE_VA, STACK_TOP);
             assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
             t[4] = Instant::now();
-            regs.rax = 1;
+            GuestArch::set_syscall_ret(&mut regs, 1);
             assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
             t[5] = Instant::now();
             for r in &ranges {
@@ -229,6 +253,7 @@ mod bench {
         let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
         bench_platform("PtracePlatform", &ptrace, &ids, iters);
         drop(ptrace);
+        #[cfg(target_arch = "x86_64")]
         match KvmPlatform::new() {
             Ok(kvm) => bench_platform("KvmPlatform", &kvm, &ids, iters),
             Err(e) => println!("--- KvmPlatform --- skipped ({e:?})"),
@@ -390,7 +415,7 @@ mod bench {
             });
         }
         if let Some(warden) = warden {
-            for backend in ["systrap", "kvm", "ptrace"] {
+            for &backend in WARDEN_BACKENDS {
                 let warden = warden.to_owned();
                 cols.push(Column {
                     label: format!("rvisor-warden {backend}"),
@@ -480,7 +505,7 @@ mod bench {
             .sum()
     }
 
-    /// Linux `USER_HZ` (`sysconf(_SC_CLK_TCK)`), 100 on x86-64.
+    /// Linux `USER_HZ` (`sysconf(_SC_CLK_TCK)`), 100 on x86-64 and arm64.
     const TICK_US: f64 = 10_000.0;
 
     fn end_to_end() {
