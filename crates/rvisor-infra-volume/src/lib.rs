@@ -13,6 +13,7 @@ pub mod clock;
 pub mod compactor;
 pub mod error;
 pub mod log;
+pub mod mtls;
 pub mod proto;
 pub mod raft_sm;
 pub mod server;
@@ -27,6 +28,10 @@ pub use compactor::{
 };
 pub use error::{QuotaKind, VolumeError};
 pub use log::{LocalWalVolumeLog, LogEntry, RaftVolumeLog, VolumeLog, WAL_MAGIC, WAL_VERSION};
+pub use mtls::{
+    DEFAULT_VOLUME_MTLS_HANDSHAKE_TIMEOUT, VolumeRaftMtlsConfig, VolumeSvidPemMaterial,
+    load_svid_from_pem_files,
+};
 pub use proto::{
     ByteRangeLock, CompactSwap, DEFAULT_MAX_VOLUME_GC_ROOTS, DirBatchOp, DirEntry, DirLeaseEpoch,
     EXTENT_ALIGN, Extent, ExtentBacking, ExtentDelta, ExtentVersion, ExternalExtentRef,

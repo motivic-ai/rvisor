@@ -521,8 +521,27 @@ impl From<&VolumeError> for WireVolumeError {
     }
 }
 
+fn parse_not_leader_message(message: &str) -> (LeaderTerm, Option<String>) {
+    let term = message
+        .split_once("at term ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(LeaderTerm)
+        .unwrap_or(LeaderTerm(0));
+    let leader_hint = message
+        .split_once("(leader hint: ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .filter(|hint| !hint.is_empty())
+        .map(str::to_owned);
+    (term, leader_hint)
+}
+
 impl From<WireVolumeError> for VolumeError {
     fn from(err: WireVolumeError) -> Self {
+        if err.code == 27 {
+            let (term, leader_hint) = parse_not_leader_message(&err.message);
+            return Self::NotLeader { leader_hint, term };
+        }
         Self::Remote {
             code: err.code,
             message: err.message,
@@ -2878,5 +2897,36 @@ mod tests {
             assert_eq!(hdr.correlation_id, i as u64 + 10);
             assert_eq!(&decoded, msg);
         }
+    }
+
+    #[test]
+    fn wire_not_leader_error_roundtrip() {
+        let with_hint = VolumeError::NotLeader {
+            leader_hint: Some("127.0.0.1:7101".into()),
+            term: LeaderTerm(42),
+        };
+        let wire = WireVolumeError::from(&with_hint);
+        assert_eq!(wire.code, 27);
+        assert!(matches!(
+            VolumeError::from(wire),
+            VolumeError::NotLeader {
+                leader_hint: Some(ref hint),
+                term: LeaderTerm(42),
+            } if hint == "127.0.0.1:7101"
+        ));
+
+        let without_hint = VolumeError::NotLeader {
+            leader_hint: None,
+            term: LeaderTerm(9),
+        };
+        let wire = WireVolumeError::from(&without_hint);
+        assert_eq!(wire.code, 27);
+        assert!(matches!(
+            VolumeError::from(wire),
+            VolumeError::NotLeader {
+                leader_hint: None,
+                term: LeaderTerm(9),
+            }
+        ));
     }
 }

@@ -99,6 +99,27 @@ pub trait VolumeLog: Send + Sync {
     fn compacted_up_to(&self) -> u64 {
         0
     }
+
+    /// Confirm this node is currently the authoritative leader and return the minimum committed
+    /// log index that must be reflected in [`crate::VolumeService`] state before serving a
+    /// request.
+    ///
+    /// Single-node logs use the default (`Ok(0)`). Replicated [`RaftVolumeLog`] instances check
+    /// the leader lease fast-path (`has_lease`) or run a linearizable Raft `read_index()`,
+    /// rejecting followers immediately with [`VolumeError::NotLeader`].
+    fn ensure_leader_committed_index(&self) -> Result<u64, VolumeError> {
+        Ok(0)
+    }
+
+    /// Lock-free leadership/progress hint `(is_leader, leader_term, last_index)` for replicated
+    /// logs, or `None` for single-node logs.
+    ///
+    /// Allows [`crate::VolumeService`] to avoid an extra `ReadIndex` network round-trip on
+    /// steady-state leader mutations while still catching leadership changes and lag before
+    /// touching in-memory state.
+    fn leader_status_hint(&self) -> Option<(bool, LeaderTerm, u64)> {
+        None
+    }
 }
 
 /// Consensus-backed [`VolumeLog`] adapter bridging any [`rvisor_infra_log::raft::ReplicatedLog`]
@@ -285,6 +306,16 @@ fn map_raft_error(err: RaftError) -> VolumeError {
 }
 
 impl<S: StateMachine> RaftVolumeLog<RaftNode<S>> {
+    /// Return the underlying `RaftNode`'s latest published applied index.
+    pub fn applied_index(&self) -> u64 {
+        self.log.applied_index()
+    }
+
+    /// Return the underlying `RaftNode`'s latest published snapshot index.
+    pub fn snapshot_index(&self) -> u64 {
+        self.log.snapshot_index()
+    }
+
     /// Perform a Raft §3.10 planned leadership transfer to `target` (or the most caught-up voter
     /// when `None`), bounded by `timeout`.
     pub fn transfer_leadership(
@@ -321,21 +352,38 @@ impl RaftVolumeLog<RaftNode<VolumeRaftStateMachine>> {
     pub fn from_node(node: Arc<RaftNode<VolumeRaftStateMachine>>) -> Self {
         let snap_node = Arc::clone(&node);
         let provider: SnapshotProvider = Arc::new(move || {
+            let map_query_err = |e: RaftError| match e {
+                RaftError::Timeout => {
+                    VolumeError::Io(io::Error::new(ErrorKind::TimedOut, e.to_string()))
+                }
+                RaftError::Corruption(msg) => VolumeError::CorruptLog(msg),
+                other => VolumeError::Io(io::Error::other(other.to_string())),
+            };
+            // Fence with the Raft actor loop so `publish_status()` has flushed the latest
+            // `applied_index` (including trailing `Noop` / `ConfigChange` entries that do not
+            // invoke `StateMachine::apply`) before we read `published_applied`. Because
+            // `published_applied` is loaded *before* the capture `query_state` runs on the
+            // single-threaded actor, `sm` is guaranteed to have already applied every normal
+            // entry `<= published_applied`, so advancing the snapshot watermark to
+            // `sm.last_applied_index().max(published_applied)` can never skip a normal entry while
+            // ensuring the snapshot always covers `RaftNode::snapshot_index()` even when
+            // compaction landed on a leader no-op or membership change index.
+            snap_node.query_state(|_| ()).map_err(map_query_err)?;
+            let published_applied = snap_node.applied_index();
+            let published_snapshot = snap_node.snapshot_index();
             let frozen = snap_node
-                .query_state(|sm| {
-                    if sm.last_applied_index() == 0 {
+                .query_state(move |sm| {
+                    let sm_idx = sm.last_applied_index();
+                    if sm_idx == 0 && published_snapshot == 0 {
                         None
                     } else {
-                        Some(sm.capture_frozen_snapshot())
+                        let effective = sm_idx.max(published_applied);
+                        let mut frozen = sm.capture_frozen_snapshot();
+                        frozen.advance_applied_index(effective);
+                        Some(frozen)
                     }
                 })
-                .map_err(|e| match e {
-                    RaftError::Timeout => {
-                        VolumeError::Io(io::Error::new(ErrorKind::TimedOut, e.to_string()))
-                    }
-                    RaftError::Corruption(msg) => VolumeError::CorruptLog(msg),
-                    other => VolumeError::Io(io::Error::other(other.to_string())),
-                })?;
+                .map_err(map_query_err)?;
             let Some(frozen) = frozen else {
                 return Ok(None);
             };
@@ -411,6 +459,21 @@ impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
 
     fn compacted_up_to(&self) -> u64 {
         self.compacted_provider.as_ref().map_or(0, |f| f())
+    }
+
+    fn ensure_leader_committed_index(&self) -> Result<u64, VolumeError> {
+        if self.log.has_lease() {
+            return Ok(self.log.last_index());
+        }
+        self.log.read_index().map_err(|e| self.map_raft_error(e))
+    }
+
+    fn leader_status_hint(&self) -> Option<(bool, LeaderTerm, u64)> {
+        Some((
+            self.log.is_leader(),
+            self.log.leader_term(),
+            self.log.last_index(),
+        ))
     }
 }
 
