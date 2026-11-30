@@ -223,6 +223,11 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         self.log.is_leader()
     }
 
+    /// `true` while this leader holds a valid sound leader lease for linearizable local reads.
+    pub fn has_lease(&self) -> bool {
+        self.log.has_lease()
+    }
+
     pub fn leader_id(&self) -> Option<NodeId> {
         self.log.leader_id()
     }
@@ -288,13 +293,19 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
         }
     }
 
-    /// Once a proposal is handed to Raft it may commit whatever error comes back, so only
-    /// rejections of the request itself stay definite; everything else is an ambiguous `Timeout`.
-    fn map_propose_error(&self, err: RaftError) -> DataError {
+    /// Map a `RaftNode::propose` / `propose_batch` error to [`DataError`].
+    ///
+    /// Clean pre-append rejections (`NotLeader`, `StaleLeaderTerm`, `InvalidConfig`,
+    /// `ConfChangeInProgress`) are guaranteed not to be in the Raft log and delegate to
+    /// [`Self::map_raft_error`] (so followers redirect clients with [`DataError::NotLeader`]).
+    /// `OutcomeUnknown`, `Timeout`, `NodeStopped`, `Io`, and any other uncertain error stay an
+    /// ambiguous [`DataError::Timeout`] so callers never falsely assume a write did not commit.
+    pub(crate) fn map_propose_error(&self, err: RaftError) -> DataError {
         match err {
-            RaftError::InvalidConfig(_) | RaftError::ConfChangeInProgress => {
-                self.map_raft_error(err)
-            }
+            RaftError::NotLeader { .. }
+            | RaftError::StaleLeaderTerm { .. }
+            | RaftError::InvalidConfig(_)
+            | RaftError::ConfChangeInProgress => self.map_raft_error(err),
             other => DataError::Timeout(format!("proposal outcome unknown: {other}")),
         }
     }
@@ -444,6 +455,9 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     }
 
     fn linearize_barrier(&self) -> Result<u64, DataError> {
+        if self.log.has_lease() {
+            return Ok(self.log.last_index());
+        }
         self.read_index()
     }
 
@@ -520,6 +534,51 @@ mod tests {
         assert!(matches!(
             log.map_raft_error(RaftError::Corruption("crc".into())),
             DataError::InternalError(_)
+        ));
+
+        // Clean pre-append proposal rejections preserve their definite error class.
+        assert!(matches!(
+            log.map_propose_error(RaftError::NotLeader {
+                leader_hint: Some(2),
+                current_term: LeaderTerm(3),
+            }),
+            DataError::NotLeader { ref leader_addr, .. } if leader_addr == "127.0.0.1:41002"
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::StaleLeaderTerm {
+                expected: LeaderTerm(1),
+                actual: LeaderTerm(5),
+            }),
+            DataError::NotLeader { .. }
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::InvalidConfig("bad".into())),
+            DataError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::ConfChangeInProgress),
+            DataError::InternalError(_)
+        ));
+
+        // Post-append or uncertain proposal errors must stay ambiguous Timeouts.
+        assert!(matches!(
+            log.map_propose_error(RaftError::OutcomeUnknown {
+                leader_hint: Some(2),
+                current_term: LeaderTerm(4),
+            }),
+            DataError::Timeout(_)
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::Timeout),
+            DataError::Timeout(_)
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::NodeStopped),
+            DataError::Timeout(_)
+        ));
+        assert!(matches!(
+            log.map_propose_error(RaftError::Io("disk".into())),
+            DataError::Timeout(_)
         ));
 
         node.shutdown();
