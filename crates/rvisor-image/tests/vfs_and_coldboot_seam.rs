@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{BlobClass, BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_image::{
-    ImageConfig, ImageIndex, ImageInode, ImageInodeId, ImageReader, IngestOptions, InodeKind,
-    ROOT_INODE_ID, ingest_single_binary,
+    ImageConfig, ImageDirent, ImageIndex, ImageInode, ImageInodeId, ImageReader, IngestOptions,
+    InodeKind, ROOT_INODE_ID, ingest_single_binary,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{PagerClient, PagerConfig, PagerDaemon, SandboxRegistration};
@@ -222,13 +222,18 @@ fn linux_rdev_encoding_matches_glibc_makedev() {
                 rdev_major: 0,
                 rdev_minor: 0,
                 data_start: 0,
-                data_len: 0,
+                data_len: 1,
             },
             dev_null,
         ],
-        dirents: vec![],
+        dirents: vec![ImageDirent {
+            name_offset: 0,
+            name_len: 4,
+            child: ImageInodeId(2),
+            kind: InodeKind::CharDevice,
+        }],
         extents: vec![],
-        string_pool: vec![],
+        string_pool: b"null".to_vec(),
     };
     idx.validate().unwrap();
 }

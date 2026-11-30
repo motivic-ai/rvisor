@@ -43,6 +43,7 @@ RUNS = {
     "rvisor-infra-api": {"rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-infra-autoscaler": {"rvisor-infra-api"},
     "rvisor-infra-edge": {"rvisor-infra-api"},
+    "rvisor-infra-scheduler": {"rvisor-warden", "rvisor-worker"},
     "rvisor-sdk": {"rvisor-infra-api"},
     "rvisor-worker-data": {"rvisor-warden-data"},
 }

@@ -740,6 +740,53 @@ fn inbound_terminate_cannot_raise_the_leader_term_or_probe_the_lease_term() {
     stack.spawn_ready(&mut conn, stack.item(12), LEASE_TERM + 1);
 }
 
+/// The API's direct `SnapshotRequest` reaches a worker from this host through `--listen`: the
+/// worker looks the job up (a bare job is refused as having no snapshot), a wrong lease term
+/// reads like an unknown job, and the request's leader term is not kept.
+#[test]
+fn inbound_loopback_snapshot_is_looked_up_and_cannot_raise_the_leader_term() {
+    const LEASE_TERM: u64 = 3;
+
+    let mut stack = Stack::new("rvisor-bare-inbound-snap");
+    stack.start_worker();
+    let mut conn = stack.join(LEASE_TERM, 30_000, 5_000);
+    let addr = stack.listen_addr();
+    let item = stack.item(14);
+    let pid = stack.spawn_ready(&mut conn, item, LEASE_TERM);
+
+    let snapshot = |job_id, lease_term| {
+        let mut peer = TcpStream::connect(addr).expect("connect to worker --listen");
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = WorkerMessage::SnapshotRequest(SnapshotRequest {
+            leader_term: LeaderTerm(u64::MAX),
+            lease_term: LeaseTerm(lease_term),
+            job_id,
+            epoch: item.epoch,
+            mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        });
+        peer.write_all(&req.encode_frame(52).unwrap()).unwrap();
+        match read_frame(&mut peer).expect("reply to an inbound SnapshotRequest") {
+            (_, WorkerMessage::SnapshotResponse(resp)) => (resp.status, resp.message),
+            (_, other) => panic!("expected SnapshotResponse, got {other:?}"),
+        }
+    };
+    let (status, message) = snapshot(item.job_id, LEASE_TERM);
+    assert_eq!(status, SnapshotStatus::Failed, "{message}");
+    assert!(message.contains("bare"), "{message}");
+    let unknown = snapshot(stack.item(15).job_id, LEASE_TERM);
+    assert_eq!(unknown.0, SnapshotStatus::NotFound);
+    assert_eq!(snapshot(item.job_id, LEASE_TERM - 1), unknown);
+    assert!(alive(pid));
+
+    // The control plane, still at leader term 1, is not stale.
+    terminate(&mut conn, &item, LEASE_TERM);
+    let rec = expect_exit(&mut conn);
+    assert_eq!(rec.job_id, item.job_id);
+    ack(&mut conn, &rec);
+    stack.wait_supervisor_gone(&item);
+}
+
 /// A spec the supervisor cannot start is reported as a failed start with its reason, and
 /// leaves no process, socket or job directory behind.
 #[test]
