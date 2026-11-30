@@ -523,6 +523,7 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
 
     // 7. Compact unreachable inodes so ImageIndex::validate()'s reachability invariant holds.
     // Fast path: when every inode is reachable (no unlinks), base inode IDs stay untouched.
+    let mut xattrs = BTreeMap::new();
     if reached.iter().any(|&r| !r) {
         let mut inode_remap = vec![0u32; total];
         let mut compacted: Vec<ImageInode> = Vec::with_capacity(total);
@@ -539,7 +540,21 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
             debug_assert!(new_id != 0, "dirent references unreachable inode");
             d.child = ImageInodeId(new_id);
         }
+        for (&old_id, attrs) in &index.xattrs {
+            let old_idx = old_id.0 as usize - 1;
+            if old_idx < reached.len() && reached[old_idx] && !attrs.is_empty() {
+                let new_id = inode_remap[old_idx];
+                debug_assert!(new_id != 0, "xattr references unreachable inode");
+                xattrs.insert(ImageInodeId(new_id), attrs.clone());
+            }
+        }
         inodes = compacted;
+    } else {
+        for (&old_id, attrs) in &index.xattrs {
+            if !attrs.is_empty() {
+                xattrs.insert(old_id, attrs.clone());
+            }
+        }
     }
 
     let index = ImageIndex {
@@ -549,6 +564,7 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
         dirents,
         extents,
         string_pool,
+        xattrs,
     };
     let (image_id, _) = store.put_index(&index.to_envelope()?)?;
     let reader = ImageReader::from_index(image_id, index)?;
@@ -706,6 +722,7 @@ mod tests {
             dirents,
             extents,
             string_pool: pool,
+            xattrs: BTreeMap::new(),
         };
         let (id, _) = store.put_index(&index.to_envelope().unwrap()).unwrap();
         let reader = ImageReader::load(store, &id).unwrap();
