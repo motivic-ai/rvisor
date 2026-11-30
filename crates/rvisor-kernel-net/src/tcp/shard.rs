@@ -31,7 +31,7 @@ use crate::tcp::columns::{
     WARM_FLAG_PERSIST_ACTIVE, WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le,
     seq_lt,
 };
-use crate::tcp::congestion::{self, INITIAL_CWND_SEGS, PriorCongestionState, Prr};
+use crate::tcp::congestion::{self, HyStartState, INITIAL_CWND_SEGS, PriorCongestionState, Prr};
 use crate::tcp::flow_map::{FlowKey, FlowMap};
 use crate::tcp::rack::{self, PLPMTUD_BASE_MSS_V4, PLPMTUD_BASE_MSS_V6, SentSegTracker};
 use crate::tcp::sack::{OooQueue, SackScoreboard};
@@ -100,6 +100,9 @@ pub struct TcpConfig {
     pub max_rto_us: u32,
     pub timewait_reuse: bool,
     pub ignore_rst_in_timewait: bool,
+    /// Minimum RTT-increase threshold (microseconds) for RFC 9406 HyStart++.
+    /// `0` disables HyStart++ (classic RFC 5681 slow start).
+    pub hystart_min_rtt_thresh_us: u32,
 }
 
 impl Default for TcpConfig {
@@ -127,6 +130,7 @@ impl Default for TcpConfig {
             max_rto_us: DEFAULT_MAX_RTO_US,
             timewait_reuse: true,
             ignore_rst_in_timewait: true,
+            hystart_min_rtt_thresh_us: 0,
         }
     }
 }
@@ -234,6 +238,8 @@ struct AuxConnState {
     bdp_window_start_us: u64,
     bdp_window_bytes: u32,
     est_bdp: u32,
+    /// RFC 9406 HyStart++ state (allocated only while in slow start when enabled).
+    hystart: Option<Box<HyStartState>>,
 }
 
 /// Snapshot of out-of-order receive segments for a single slot `(seq, payload, has_fin)`.
@@ -1579,6 +1585,7 @@ impl TcpShard {
                     ecn_row.encode(v2.row_bytes_mut(idx));
                 }
                 if (hot.flags & HOT_FLAG_IN_RECOVERY) == 0 {
+                    self.aux[idx].hystart = None;
                     congestion::on_loss(
                         CongestionAlgo::from_u8(tuple.cc_algo),
                         &mut hot,
@@ -1754,6 +1761,25 @@ impl TcpShard {
                     hot.dup_acks = 0;
                     hot.ca_state = CaState::Open as u8;
                     if data_acked > 0 && hot.cwnd < meta.max_snd_wnd {
+                        let mut in_css = false;
+                        if self.config.hystart_min_rtt_thresh_us > 0 && hot.cwnd < hot.ssthresh {
+                            let hs = self.aux[idx]
+                                .hystart
+                                .get_or_insert_with(|| Box::new(HyStartState::default()));
+                            let probe_rtt = hs.sample_probe_rtt(hot.snd_una, now_us);
+                            let hystart_rtt = rack_rtt.or(probe_rtt);
+                            hs.on_ack_rtt(
+                                &mut hot,
+                                hystart_rtt,
+                                self.config.hystart_min_rtt_thresh_us,
+                            );
+                            in_css = hs.in_css;
+                            if hot.cwnd >= hot.ssthresh {
+                                self.aux[idx].hystart = None;
+                            }
+                        } else if self.aux[idx].hystart.is_some() {
+                            self.aux[idx].hystart = None;
+                        }
                         congestion::on_ack(
                             CongestionAlgo::from_u8(tuple.cc_algo),
                             &mut hot,
@@ -1761,6 +1787,7 @@ impl TcpShard {
                             data_acked as u32,
                             eff_mss,
                             now_us,
+                            in_css,
                         );
                     }
                 }
@@ -1861,6 +1888,7 @@ impl TcpShard {
                     acked,
                     eff_mss,
                     now_us,
+                    false,
                 );
                 self.retransmit_go_back_n(
                     idx, &tuple, &mut hot, &mut warm, &mut meta, eff_mss, now_us, sink,
@@ -3144,6 +3172,7 @@ impl TcpShard {
                             self.aux[idx].undo_retrans = 0;
                         }
 
+                        self.aux[idx].hystart = None;
                         congestion::on_rto(
                             CongestionAlgo::from_u8(tuple.cc_algo),
                             &mut hot,
@@ -3691,6 +3720,7 @@ impl TcpShard {
             recover_fs: hot.snd_nxt.wrapping_sub(hot.snd_una),
             ..Prr::default()
         };
+        self.aux[idx].hystart = None;
         congestion::on_loss(
             CongestionAlgo::from_u8(tuple.cc_algo),
             hot,
@@ -3971,6 +4001,17 @@ impl TcpShard {
                 now_us,
                 is_retransmit,
             );
+        }
+        if self.config.hystart_min_rtt_thresh_us > 0
+            && !is_retransmit
+            && payload_len > 0
+            && hot.cwnd < hot.ssthresh
+            && (hot.flags & HOT_FLAG_IN_RECOVERY) == 0
+        {
+            let hs = self.aux[idx]
+                .hystart
+                .get_or_insert_with(|| Box::new(HyStartState::default()));
+            hs.record_send(seq.wrapping_add(payload_len as u32), hot.cwnd, now_us);
         }
 
         let mut stats = StatsRow::decode(self.stats.row_bytes(idx));
@@ -4425,6 +4466,7 @@ impl TcpShard {
         self.aux[idx].ooo.clear();
         self.aux[idx].scoreboard.reset();
         self.aux[idx].sent.clear();
+        self.aux[idx].hystart = None;
         self.remove_from_flow_map(tuple, h);
         hot.encode(self.hot.row_bytes_mut(idx));
         meta.encode(self.buf_meta.row_bytes_mut(idx));
