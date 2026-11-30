@@ -708,3 +708,93 @@ fn handles_204_101_and_te_plus_cl_non_reuse() {
     let err101 = client.get_sandbox(JobId::new(0, 101)).unwrap_err();
     assert_eq!(err101.status_code(), Some(101));
 }
+
+#[test]
+fn batch_tier_within_ms_serialization_validation_and_deadline_parsing() {
+    use rvisor_sdk::SandboxInfo;
+
+    // Non-batch tiers with `within_ms` are rejected client-side before any HTTP call.
+    let dummy = Client::connect("http://127.0.0.1:1").unwrap();
+    for tier in [JobTier::OnDemand, JobTier::Spot] {
+        let req = CreateSandboxRequest::new()
+            .with_tier(tier)
+            .with_within_ms(60_000);
+        assert!(
+            matches!(dummy.create_sandbox(&req), Err(Error::InvalidInput(_))),
+            "expected InvalidInput for tier {tier:?} with within_ms"
+        );
+    }
+
+    let deadline = 1_700_000_060_000u64;
+    let server = MockServer::start(
+        true,
+        Arc::new(
+            move |req, idx| match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/sandboxes") if idx == 0 => {
+                    let body = format!(
+                        r#"{{"job_id":"0:1","state":"pending","tier":"batch","batch_start_deadline_unix_ms":{deadline},"preemption_outcome":"move"}}"#
+                    );
+                    format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+                }
+                ("POST", "/v1/sandboxes") => {
+                    let body = format!(
+                        "job_id=0:2\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
+                    );
+                    format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+                }
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            },
+        ),
+    );
+
+    let client = Client::connect(server.url()).unwrap();
+    let batch_req = CreateSandboxRequest::new()
+        .with_tier(JobTier::Batch)
+        .with_within_ms(60_000);
+
+    // JSON response parsing + roundtrip serialization.
+    let created = client.create_sandbox(&batch_req).unwrap();
+    assert_eq!(created.job_id, JobId::new(0, 1));
+    assert_eq!(created.tier, Some(JobTier::Batch));
+    assert_eq!(created.batch_start_deadline_unix_ms, Some(deadline));
+
+    let roundtrip_json = SandboxInfo::from_json_value(&created.to_json_value()).unwrap();
+    assert_eq!(roundtrip_json, created);
+    assert!(
+        created
+            .to_json_value()
+            .to_json_string()
+            .contains(&format!(r#""batch_start_deadline_unix_ms":{deadline}"#))
+    );
+
+    // Plain-text KV response parsing + roundtrip serialization.
+    let created_kv = client.create_sandbox(&batch_req).unwrap();
+    assert_eq!(created_kv.job_id, JobId::new(0, 2));
+    assert_eq!(created_kv.tier, Some(JobTier::Batch));
+    assert_eq!(created_kv.batch_start_deadline_unix_ms, Some(deadline));
+    let kv_text = created_kv.to_kv_text();
+    assert!(kv_text.contains(&format!("batch_start_deadline_unix_ms={deadline}")));
+    assert_eq!(SandboxInfo::from_kv_text(&kv_text).unwrap(), created_kv);
+
+    // Verify wire request body carried `"tier":"batch"` and `"within_ms":60000`.
+    let captured = server.captured_requests();
+    assert_eq!(captured.len(), 2);
+    let parsed = parse_json(&captured[0].body).unwrap();
+    assert_eq!(
+        parsed.get("tier").and_then(JsonValue::as_str),
+        Some("batch")
+    );
+    assert_eq!(
+        parsed.get("within_ms").and_then(JsonValue::as_u64),
+        Some(60_000)
+    );
+}

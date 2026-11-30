@@ -1311,6 +1311,7 @@ fn handle_create_sandbox(
                 epoch: Some(PlacementEpoch(1)),
                 control_endpoint: Some(format!("sim://worker-1/{}:{}", id.shard, id.sequence)),
                 tier: Some(fields.tier),
+                batch_start_deadline_unix_ms: None,
                 preemption_outcome: Some(fields.preemption_outcome),
                 image: fields.image,
                 exit: None,
@@ -2133,6 +2134,7 @@ fn handle_fork(
             new_id.shard, new_id.sequence
         )),
         tier: Some(tier),
+        batch_start_deadline_unix_ms: None,
         preemption_outcome: Some(outcome),
         image: src_image,
         exit: None,
