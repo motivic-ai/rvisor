@@ -452,7 +452,16 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
                             };
                             ranges.push((s, e, repl));
                         }
-                        (*size, splice_extents(&base_exts, *size, &ranges))
+                        let spliced = if ranges.windows(2).all(|w| w[0].1 <= w[1].0) {
+                            splice_extents(&base_exts, *size, &ranges)
+                        } else {
+                            let mut cur = base_exts;
+                            for r in ranges {
+                                cur = splice_extents(&cur, *size, &[r]);
+                            }
+                            cur
+                        };
+                        (*size, spliced)
                     }
                     _ => (index.inodes[i].size, base_exts),
                 };
@@ -510,6 +519,27 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
     }
     for e in &mut extents {
         e.ref_index = remap[e.ref_index as usize];
+    }
+
+    // 7. Compact unreachable inodes so ImageIndex::validate()'s reachability invariant holds.
+    // Fast path: when every inode is reachable (no unlinks), base inode IDs stay untouched.
+    if reached.iter().any(|&r| !r) {
+        let mut inode_remap = vec![0u32; total];
+        let mut compacted: Vec<ImageInode> = Vec::with_capacity(total);
+        for (old_idx, mut row) in inodes.into_iter().enumerate() {
+            if reached[old_idx] {
+                let new_id = (compacted.len() + 1) as u32;
+                inode_remap[old_idx] = new_id;
+                row.id = ImageInodeId(new_id);
+                compacted.push(row);
+            }
+        }
+        for d in &mut dirents {
+            let new_id = inode_remap[d.child.0 as usize - 1];
+            debug_assert!(new_id != 0, "dirent references unreachable inode");
+            d.child = ImageInodeId(new_id);
+        }
+        inodes = compacted;
     }
 
     let index = ImageIndex {
@@ -968,12 +998,12 @@ mod tests {
 
         let env = store.get_index(&res.image_id).unwrap();
         assert_eq!(env.refs, refs);
+        let a_id = res.reader.lookup(ROOT_INODE_ID, b"a").unwrap().unwrap();
+        let dir_id = res.reader.lookup(ROOT_INODE_ID, b"dir").unwrap().unwrap();
+        let c_id = res.reader.lookup(dir_id, b"c").unwrap().unwrap();
+        assert_eq!(res.reader.read_file(&store, a_id).unwrap(), b"hello");
         assert_eq!(
-            res.reader.read_file(&store, ImageInodeId(2)).unwrap(),
-            b"hello"
-        );
-        assert_eq!(
-            res.reader.read_file(&store, ImageInodeId(5)).unwrap(),
+            res.reader.read_file(&store, c_id).unwrap(),
             vec![b'C'; 4096]
         );
     }
