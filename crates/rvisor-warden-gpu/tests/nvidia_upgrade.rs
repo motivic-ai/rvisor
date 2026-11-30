@@ -855,7 +855,7 @@ mod linux_broker {
         NvIoctlCardInfo, NvIoctlNvos02ParametersWithFd, Nvos00Parameters, Nvos02Parameters,
         Nvos54Parameters, Nvos64Parameters, UvmInitializeParams, UvmRegisterGpuParams,
     };
-    use rvisor_warden_gpu::abi::{NvHandle, NvP64, NvUuid};
+    use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion, NvHandle, NvP64, NvUuid};
     use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
     use rvisor_warden_gpu::inventory::host_gpu_inventory;
     use rvisor_warden_gpu::nvidia::{
@@ -1106,14 +1106,18 @@ mod linux_broker {
             guest_pci: None,
         };
 
-        let proxy_a = NvidiaProxy::with_driver_version_str(
-            t_a,
-            vec![host_cfg],
-            CapabilityMask::DEFAULT_COMPUTE,
-            &nv.driver_version,
-            true,
-        )
-        .unwrap();
+        let host_ver = DriverVersion::parse(&nv.driver_version).unwrap();
+        let abi = DriverAbi::for_version(host_ver, true).unwrap_or_else(|_| {
+            let newest = DriverAbi::version_nodes()
+                .iter()
+                .map(|n| n.version)
+                .filter(|n| n.major == host_ver.major)
+                .max()
+                .expect("matching major-branch ABI profile");
+            DriverAbi::for_version(newest, true).unwrap()
+        });
+        let proxy_a =
+            NvidiaProxy::with_driver_abi(t_a, vec![host_cfg], CapabilityMask::DEFAULT_COMPUTE, abi);
 
         let mem = FileBackedPinMem {
             inner: AtomicGuestMemory::new(MEM_BASE, MEM_LEN),
