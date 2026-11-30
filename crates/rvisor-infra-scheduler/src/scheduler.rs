@@ -536,8 +536,8 @@ enum ExclusionKind {
     /// Permanent spec refusal (`InvalidSpec`); never cleared by capacity telemetry and never
     /// expires. Terminal once every live worker has refused with `InvalidSpec`.
     InvalidSpec,
-    /// Other transient refusal (`Draining`, `StaleLeaseTerm`, `StaleLeaderTerm`, `Tombstoned`,
-    /// or cancel/expiry); expires after exponential backoff `expires_at`.
+    /// Other transient refusal (`Draining`, `StaleLeaseTerm`, `StaleLeaderTerm`,
+    /// or `UnsupportedBuild`); expires after exponential backoff `expires_at`.
     Transient,
 }
 
@@ -3616,7 +3616,8 @@ fn handle_spawn_admit_reply(
                 job.excluded_workers.clear();
             }
             // No worker will start it: every live worker has refused its spec (a worker also
-            // says `InvalidSpec` for a local read error), or the request has expired.
+            // says `InvalidSpec` for a local read error), or the worker tombstoned the placement
+            // (expired request, cancelled, or terminated before spawn arrived — issue #522).
             AdmitDecision::Refused(reason)
                 if (reason == RefusalReason::InvalidSpec
                     && others.iter().all(|w| {
@@ -3624,8 +3625,7 @@ fn handle_spawn_admit_reply(
                             .get(w)
                             .is_some_and(|e| e.kind == ExclusionKind::InvalidSpec)
                     }))
-                    || (reason == RefusalReason::Tombstoned
-                        && job.request.deadline_unix_ms <= unix_ms()) =>
+                    || reason == RefusalReason::Tombstoned =>
             {
                 if !job.exiting
                     && let Some(a) = job
@@ -3633,7 +3633,14 @@ fn handle_spawn_admit_reply(
                         .as_ref()
                         .filter(|a| !a.admitted && !a.ready)
                 {
-                    let rec = placement_exit(reply.job_id, a, ExitReason::Failed);
+                    let exit_reason = if reason == RefusalReason::Tombstoned
+                        && job.request.deadline_unix_ms > unix_ms()
+                    {
+                        ExitReason::Killed
+                    } else {
+                        ExitReason::Failed
+                    };
+                    let rec = placement_exit(reply.job_id, a, exit_reason);
                     job.exiting = true;
                     refused_for_good = Some((rec, reason));
                 }
