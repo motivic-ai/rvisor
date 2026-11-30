@@ -30,13 +30,15 @@ pub const fn host_limit_to_cgroup_limit(limit: HostCgroupLimit) -> CgroupLimit {
 }
 
 /// Convert a host cgroup v2 `cpu.max` pair into a guest `cgroupfs` [`CgroupCpuMax`].
+///
+/// Returns `None` if the host value is invalid (`period_us == 0` or `quota_us == Value(0)`).
 #[inline]
-pub fn host_cpu_max_to_cgroup_cpu_max(cpu_max: HostCpuMax) -> CgroupCpuMax {
+pub fn host_cpu_max_to_cgroup_cpu_max(cpu_max: HostCpuMax) -> Option<CgroupCpuMax> {
     CgroupCpuMax::new(
         host_limit_to_cgroup_limit(cpu_max.quota_us),
         cpu_max.period_us,
     )
-    .unwrap_or_default()
+    .ok()
 }
 
 /// Convert one host PSI window (`some` or `full`) into a guest `cgroupfs` [`MemoryPressureLine`].
@@ -80,7 +82,7 @@ pub fn cgroup_config_from_host_snapshot(
         memory_current: snapshot.memory_current.unwrap_or(0),
         cpu_max: snapshot
             .cpu_max
-            .map(host_cpu_max_to_cgroup_cpu_max)
+            .and_then(host_cpu_max_to_cgroup_cpu_max)
             .unwrap_or_default(),
         pids_max: snapshot
             .pids_max
@@ -102,10 +104,24 @@ pub fn cgroup_config_from_host_snapshot(
 /// Caller MUST hold zero kernel locks.
 ///
 /// Returns the number of `memory.events` counter kinds that advanced.
-pub fn sync_host_snapshot_into_controller(
+fn advance_event_high_water(
+    prev_events: &mut HostMemoryEvents,
+    events: HostMemoryEvents,
+) -> HostMemoryEvents {
+    let delta = events.saturating_sub(*prev_events);
+    prev_events.low = prev_events.low.max(events.low);
+    prev_events.high = prev_events.high.max(events.high);
+    prev_events.max = prev_events.max.max(events.max);
+    prev_events.oom = prev_events.oom.max(events.oom);
+    prev_events.oom_kill = prev_events.oom_kill.max(events.oom_kill);
+    prev_events.oom_group_kill = prev_events.oom_group_kill.max(events.oom_group_kill);
+    delta
+}
+
+fn apply_snapshot_and_event_delta(
     controller: &CgroupController,
     snapshot: &HostCgroupSnapshot,
-    prev_events: &mut HostMemoryEvents,
+    event_delta: Option<HostMemoryEvents>,
 ) -> usize {
     if let Some(limit) = snapshot.memory_max {
         controller.set_memory_max(host_limit_to_cgroup_limit(limit));
@@ -113,8 +129,8 @@ pub fn sync_host_snapshot_into_controller(
     if let Some(current) = snapshot.memory_current {
         controller.set_memory_current(current);
     }
-    if let Some(cpu_max) = snapshot.cpu_max {
-        let _ = controller.set_cpu_max(host_cpu_max_to_cgroup_cpu_max(cpu_max));
+    if let Some(cpu_max) = snapshot.cpu_max.and_then(host_cpu_max_to_cgroup_cpu_max) {
+        let _ = controller.set_cpu_max(cpu_max);
     }
     if let Some(pids_max) = snapshot.pids_max {
         controller.set_pids_max(host_limit_to_cgroup_limit(pids_max));
@@ -124,15 +140,7 @@ pub fn sync_host_snapshot_into_controller(
     }
 
     let mut updated_kinds = 0usize;
-    if let Some(events) = snapshot.memory_events {
-        let delta = events.saturating_sub(*prev_events);
-        prev_events.low = prev_events.low.max(events.low);
-        prev_events.high = prev_events.high.max(events.high);
-        prev_events.max = prev_events.max.max(events.max);
-        prev_events.oom = prev_events.oom.max(events.oom);
-        prev_events.oom_kill = prev_events.oom_kill.max(events.oom_kill);
-        prev_events.oom_group_kill = prev_events.oom_group_kill.max(events.oom_group_kill);
-
+    if let Some(delta) = event_delta {
         for (kind, count) in [
             (MemoryEventKind::Low, delta.low),
             (MemoryEventKind::High, delta.high),
@@ -148,6 +156,17 @@ pub fn sync_host_snapshot_into_controller(
     }
 
     updated_kinds
+}
+
+pub fn sync_host_snapshot_into_controller(
+    controller: &CgroupController,
+    snapshot: &HostCgroupSnapshot,
+    prev_events: &mut HostMemoryEvents,
+) -> usize {
+    let event_delta = snapshot
+        .memory_events
+        .map(|events| advance_event_high_water(prev_events, events));
+    apply_snapshot_and_event_delta(controller, snapshot, event_delta)
 }
 
 /// Live host-to-guest cgroup v2 bridge for one sandbox.
@@ -205,11 +224,14 @@ impl HostCgroupBridge {
     /// Caller MUST hold zero kernel locks.
     pub fn refresh(&self) -> Result<HostCgroupSnapshot, CgroupError> {
         let snapshot = HostCgroupSnapshot::read_from(&self.guest_cgroup_dir)?;
-        let mut prev_events = self
-            .last_events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sync_host_snapshot_into_controller(&self.controller, &snapshot, &mut prev_events);
+        let event_delta = snapshot.memory_events.map(|events| {
+            let mut prev_events = self
+                .last_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            advance_event_high_water(&mut prev_events, events)
+        });
+        apply_snapshot_and_event_delta(&self.controller, &snapshot, event_delta);
         Ok(snapshot)
     }
 
@@ -481,5 +503,51 @@ mod tests {
             HostCgroupBridge::discover_guest_dir_from(None, &proc_cgroup, &cgroup_mount),
             None
         );
+    }
+
+    #[test]
+    fn invalid_host_cpu_max_preserves_existing_finite_limit_and_deltas_saturate() {
+        let valid = CgroupCpuMax::new(CgroupLimit::Value(50_000), 100_000).unwrap();
+        let controller = CgroupController::new(CgroupConfig {
+            cpu_max: valid,
+            ..CgroupConfig::default()
+        });
+        let mut prev = HostMemoryEvents::default();
+
+        for bad in [
+            HostCpuMax {
+                quota_us: HostCgroupLimit::Value(0),
+                period_us: 100_000,
+            },
+            HostCpuMax {
+                quota_us: HostCgroupLimit::Value(50_000),
+                period_us: 0,
+            },
+        ] {
+            assert_eq!(host_cpu_max_to_cgroup_cpu_max(bad), None);
+            let snap = HostCgroupSnapshot {
+                cpu_max: Some(bad),
+                ..HostCgroupSnapshot::default()
+            };
+            sync_host_snapshot_into_controller(&controller, &snap, &mut prev);
+            assert_eq!(
+                controller.cpu_max(),
+                valid,
+                "invalid HostCpuMax must not overwrite valid finite limit"
+            );
+        }
+
+        // Saturating `record_memory_event_delta` never wraps around u64::MAX.
+        assert!(
+            controller
+                .record_memory_event_delta(MemoryEventKind::Max, u64::MAX - 5)
+                .is_some()
+        );
+        assert!(
+            controller
+                .record_memory_event_delta(MemoryEventKind::Max, 100)
+                .is_some()
+        );
+        assert_eq!(controller.memory_events().max, u64::MAX);
     }
 }

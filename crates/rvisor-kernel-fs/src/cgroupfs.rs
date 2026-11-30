@@ -543,7 +543,11 @@ impl CgroupController {
         if delta == 0 {
             return None;
         }
-        self.counter_for(kind).fetch_add(delta, Ordering::AcqRel);
+        let _ = self
+            .counter_for(kind)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(delta))
+            });
         Some(
             self.memory_events_notifier
                 .notify(PollEvents::IN | PollEvents::PRI),
