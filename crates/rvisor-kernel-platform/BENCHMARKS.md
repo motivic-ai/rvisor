@@ -6688,3 +6688,86 @@ vcpus=8 separate_spaces: A=[3216, 3175, 2991] | B=[2655, 2905, 2693]
 ```
 
 </details>
+
+---
+
+# arm64 `SeccompTrapPlatform` Pipelined Slot-0 Spawn (`fork_cost`)
+
+Sub-phase profiling of `StubProcess::spawn` on arm64 (527.2 µs p50 in `rvisor-dev:arm64`) showed that three serialized `seccomp(SECCOMP_SET_MODE_FILTER)` calls took 43% of spawn time (`77.7 µs` Thread 1 `vcpu_bpf`, `76.9 µs` Thread 0 `mm_bpf`, `73.5 µs` slot 0 `noclone_fprog`), and eager slot-0 spawn (`148.5 µs`) sat serially behind `wait_for_mm_ack(0)` (`88.0 µs`) and `post_boot_install` (`8.9 µs`).
+
+`350527f6` (pipelined slot-0 spawn, `+59` net lines in `src/systrap/arm64.rs` against `main`: 109 insertions, 50 deletions) makes three minimal changes:
+1. **Bootstrap altstack `mprotect`:** child bootstrap marks slot 0's usable altstack `PROT_RW` (failing closed on error), eliminating the slot-0 `rpc_mprotect_locked` MM RPC.
+2. **Pipelined kick on `STATE_STUB_READY`:** `StubProcess::spawn` kicks slot 0 (`spawn_seq = 1`, `slot0_pending = true`) immediately upon Thread 1's `STATE_STUB_READY` — before `wait_for_mm_ack(0)`, `recv_fd(notif_fd)`, `CMD_FD_INSTALL`, and `notif_watcher.register` — and returns without waiting for slot 0. Because slot 0 is cloned with `CLONE_FILES`, Thread 0's `close(notif_fd)` closes `notif_fd` in the shared fd table before `wait_for_mm_ack(0)` completes.
+3. **Lazy adoption on first `bind_slot`:** the first `run()` adopts the pending slot 0 under `mm_lock` (`guest_may_have_run = false`, since no guest code has ever run). If the space is destroyed or the platform is dropped before any `run()`, `kill(stub_pid, SIGKILL)` kills the stub and slot 0 dies via `PR_SET_PDEATHSIG(SIGKILL)` or its immediate `getppid() != stub_pid` check.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM; loadavg `4.26 / 4.00` during Part 1). No `runsc` installed (column skipped).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden`) and `bench` profile (`fork_cost`), built in an isolated `CARGO_TARGET_DIR` inside one container invocation.
+- **Commits:** A = `DyingStubs` (`b7998c0a`) vs B = `DyingStubs + Pipelined Slot 0` (`350527f6`, identical except `src/systrap/arm64.rs`), strictly interleaved (`A1, B1, A2, B2, A3, B3`).
+- **Not measured here:** bare-metal arm64 Linux (Neoverse-V1), `runsc` comparator, x86-64.
+
+## Reproducible Command
+
+```sh
+cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+## Interleaved 3-round A/B summary (`b7998c0a` vs `350527f6`, median (min–max))
+
+### Part 1: `SeccompTrapPlatform` (`spin_ns = 50 µs`, `n = 200`, `warmup = 10`, p50 µs)
+
+| Phase | `DyingStubs` (`b7998c0a`) | + Pipelined Slot 0 (`350527f6`) | Delta (medians) |
+|---|---:|---:|---:|
+| `new_address_space` | 539.0 (528.4–585.8) | **416.3** (400.7–417.5) | **-122.7 µs (-22.8%)** |
+| `map x32` | 70.3 (69.9–72.5) | **53.9** (53.8–55.0) | **-16.4 µs (-23.3%)** |
+| `new_vcpu` | 0.2 (0.2–0.2) | 0.2 (0.2–0.2) | 0.0 µs |
+| `first run (to trap)` | 20.8 (20.6–20.8) | **8.4** (7.9–11.1) | **-12.4 µs (-59.6%)** |
+| `second run` | 1.0 (1.0–1.0) | 1.0 (1.0–1.0) | 0.0 µs |
+| `unmap x32` | 32.5 (31.8–33.8) | 32.6 (32.2–32.9) | +0.1 µs |
+| `destroy_vcpu` | 0.2 (0.1–0.2) | 0.2 (0.2–0.2) | 0.0 µs |
+| `destroy_address_space` | 23.7 (22.1–25.8) | 24.4 (23.0–24.9) | +0.7 µs |
+| **`whole life cycle`** | **693.0** (679.1–749.8) | **548.2** (532.1–551.3) | **-144.8 µs (-20.9%)** |
+
+### Part 2: `rvisor-warden --platform=systrap` `fork_guest` (300 forks/run; wall & `wait4` `rusage` CPU minus 0-fork baseline, µs/fork)
+
+| Case & Metric | `DyingStubs` (`b7998c0a`) | + Pipelined Slot 0 (`350527f6`) | Delta (medians) |
+|---|---:|---:|---:|
+| `0 / 0` wall | 892.5 (890.5–902.0) | **758.2** (732.3–783.0) | **-134.3 µs (-15.0%)** |
+| `0 / 0` CPU | 1367.6 (1366.6–1384.9) | **1253.7** (1213.7–1279.8) | **-114.0 µs (-8.3%)** |
+| `64 / 4` wall | 942.9 (942.3–949.2) | **791.9** (789.3–814.7) | **-151.0 µs (-16.0%)** |
+| `64 / 4` CPU | 1468.2 (1466.6–1472.4) | **1333.1** (1316.4–1360.8) | **-135.1 µs (-9.2%)** |
+| `1024 / 16` wall | 1014.3 (1004.9–1070.6) | **866.3** (862.4–903.6) | **-148.0 µs (-14.6%)** |
+| `1024 / 16` CPU | 1607.1 (1595.9–1682.0) | **1474.7** (1469.0–1525.6) | **-132.5 µs (-8.2%)** |
+
+## Decision
+
+**Adopt pipelined slot-0 spawn:** strictly non-overlapping wins on every wall-time and CPU-time metric across all 3 interleaved rounds (`-20.9%` Part 1 lifecycle, `-14.6%` to `-16.0%` end-to-end `fork_guest` wall time, `-8.2%` to `-9.2%` CPU time), with `+59` net lines in `src/systrap/arm64.rs` and zero new threads. Open: measure alongside `runsc` on a native arm64 VM once merged.
+
+<details><summary>Raw 3-round interleaved A/B lines: <code>b7998c0a</code> vs <code>350527f6</code></summary>
+
+```text
+Part 1 (SeccompTrapPlatform, spin_ns=50us, n=200, warmup=10, p50 us, R1 / R2 / R3):
+  new_address_space:     A 585.8 / 539.0 / 528.4 | B 416.3 / 417.5 / 400.7
+  map x32:               A  72.5 /  69.9 /  70.3 | B  53.9 /  55.0 /  53.8
+  first run (to trap):   A  20.8 /  20.6 /  20.8 | B  11.1 /   7.9 /   8.4
+  unmap x32:             A  33.8 /  32.5 /  31.8 | B  32.9 /  32.6 /  32.2
+  destroy_address_space: A  25.8 /  23.7 /  22.1 | B  24.4 /  24.9 /  23.0
+  whole life cycle:      A 749.8 / 693.0 / 679.1 | B 551.3 / 548.2 / 532.1
+
+Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run; wall us/fork | cpu us/fork):
+  dirty=0, touch=0:
+    R1: A  890.5 | 1367.6 (cpu0=5.7ms, cpuN=416.0ms [u=262.7, s=153.3]) -- B 758.2 | 1253.7 (cpu0=4.6ms, cpuN=380.7ms [u=239.0, s=141.7])
+    R2: A  892.5 | 1366.6 (cpu0=3.4ms, cpuN=413.4ms [u=276.2, s=137.2]) -- B 783.0 | 1279.8 (cpu0=3.9ms, cpuN=387.9ms [u=240.3, s=147.6])
+    R3: A  902.0 | 1384.9 (cpu0=3.3ms, cpuN=418.7ms [u=259.3, s=159.4]) -- B 732.3 | 1213.7 (cpu0=3.9ms, cpuN=368.0ms [u=228.2, s=139.9])
+  dirty=64, touch=4:
+    R1: A  942.9 | 1468.2 (cpu0=3.5ms, cpuN=444.0ms [u=288.9, s=155.1]) -- B 789.3 | 1316.4 (cpu0=3.6ms, cpuN=398.5ms [u=264.2, s=134.3])
+    R2: A  949.2 | 1472.4 (cpu0=3.5ms, cpuN=445.2ms [u=287.4, s=157.9]) -- B 814.7 | 1360.8 (cpu0=3.4ms, cpuN=411.6ms [u=245.1, s=166.5])
+    R3: A  942.3 | 1466.6 (cpu0=3.8ms, cpuN=443.8ms [u=275.8, s=168.1]) -- B 791.9 | 1333.1 (cpu0=3.2ms, cpuN=403.2ms [u=248.8, s=154.4])
+  dirty=1024, touch=16:
+    R1: A 1014.3 | 1607.1 (cpu0=4.5ms, cpuN=486.6ms [u=320.8, s=165.8]) -- B 862.4 | 1469.0 (cpu0=4.1ms, cpuN=444.8ms [u=281.0, s=163.8])
+    R2: A 1004.9 | 1595.9 (cpu0=4.5ms, cpuN=483.3ms [u=325.3, s=158.0]) -- B 866.3 | 1474.7 (cpu0=4.0ms, cpuN=446.4ms [u=293.6, s=152.8])
+    R3: A 1070.6 | 1682.0 (cpu0=4.5ms, cpuN=509.1ms [u=304.9, s=204.2]) -- B 903.6 | 1525.6 (cpu0=4.6ms, cpuN=462.3ms [u=291.8, s=170.5])
+```
+
+</details>
