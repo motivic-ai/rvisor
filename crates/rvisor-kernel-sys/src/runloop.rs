@@ -449,6 +449,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     // fault retries once and succeeds, while a genuine permission fault
     // immediately faults again at the same `(pc, page_va)` and delivers `SIGSEGV`.
     let mut imprecise_accerr_retry: Option<(u64, u64)> = None;
+    let mut unshared_fd_table: Option<Arc<FdTable>> = None;
 
     // Bind `/proc/self` to this task's TGID for the lifetime of its run loop.
     let _proc_tgid_guard = tasks
@@ -580,6 +581,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             &mut stats,
                             signo,
                             services.kernel,
+                            false,
                         )?;
                         owner = returned_owner;
                         if let Some(exit) = maybe_exit {
@@ -684,7 +686,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                 );
 
                 let nr_usize = usize::try_from(nr).unwrap_or(usize::MAX);
-                let (outcome, fp_restored, fp_xstate) = {
+                let (outcome, fp_restored, fp_xstate, did_exec) = {
                     let mut ctx = SyscallCtx {
                         mm,
                         tasks,
@@ -698,7 +700,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         fp_restored: false,
                         fp_xstate: None,
                         vfs: services.vfs,
-                        fd_table: services.fd_table,
+                        fd_table: unshared_fd_table.as_ref().or(services.fd_table),
                         fs_ctx: services.fs_ctx,
                         net: services.net,
                         kernel: services.kernel,
@@ -707,14 +709,20 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         ArchKind::Arm64 => dispatch_syscall_arm64(nr_usize, &mut ctx, &args),
                         ArchKind::X86_64 => dispatch_syscall_x86_64(nr_usize, &mut ctx, &args),
                     };
-                    if ctx.address_space != address_space {
+                    let did_exec = ctx.address_space != address_space;
+                    if did_exec {
                         address_space = ctx.address_space;
                         if let Ok(s) = mm.platform_space(address_space) {
                             space = s;
                         }
                     }
-                    (outcome, ctx.fp_restored, ctx.fp_xstate)
+                    (outcome, ctx.fp_restored, ctx.fp_xstate, did_exec)
                 };
+                if did_exec {
+                    unshared_fd_table = services
+                        .kernel
+                        .and_then(|k| k.get_unshared_files(owner.handle()));
+                }
 
                 hooks.on_syscall_exit(nr, outcome);
 
@@ -751,6 +759,30 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                                 &owner,
                                 fp_xstate.as_deref(),
                             )?;
+                        }
+                        if did_exec
+                            && let Some(stop_sig) = tasks.ptrace_prepare_exec_stop(thread_group)
+                        {
+                            let (returned_owner, maybe_exit) = wait_while_stopped(
+                                platform,
+                                vcpu,
+                                tasks,
+                                owner,
+                                thread_group,
+                                thread,
+                                &mut stats,
+                                stop_sig,
+                                services.kernel,
+                                true,
+                            )?;
+                            owner = returned_owner;
+                            if let Some(exit) = maybe_exit {
+                                drain_task_deferred_with_hooks(
+                                    tasks, &mut owner, thread, hooks, &mut stats,
+                                );
+                                thread.quiesce();
+                                return Ok(RunLoopOutcome { exit, owner, stats });
+                            }
                         }
                     }
                     SyscallOutcome::ExitTask(code) => {
@@ -850,6 +882,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                                     &mut stats,
                                     signo,
                                     services.kernel,
+                                    false,
                                 )?;
                                 owner = returned_owner;
                                 if let Some(exit) = maybe_exit {
@@ -1208,15 +1241,17 @@ fn wait_while_stopped(
     stats: &mut RunLoopStats,
     signo: i32,
     kernel: Option<&Arc<Kernel>>,
+    is_ptrace: bool,
 ) -> Result<(PrivateOwner<Task>, Option<TaskExit>), PlatformError> {
-    if signo != SIGSTOP
+    if !is_ptrace
+        && signo != SIGSTOP
         && tasks
             .thread_group_pgid_sid(thread_group)
             .is_some_and(|(pgid, _)| tasks.is_orphaned_process_group(pgid))
     {
         return Ok((owner, None));
     }
-    match tasks.enter_group_stop(thread_group, signo, true, thread) {
+    match tasks.enter_group_stop(thread_group, signo, !is_ptrace, thread) {
         GroupStop::Cancelled => return Ok((owner, None)),
         GroupStop::Joined => {}
         GroupStop::Started => {
