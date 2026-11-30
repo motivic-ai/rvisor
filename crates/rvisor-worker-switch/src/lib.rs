@@ -41,8 +41,9 @@ pub use dns::{
     DNS_TYPE_HTTPS, DNS_TYPE_OPT, DNS_TYPE_SVCB, DnsError, DnsMessage, DnsProxy, DnsProxyOutcome,
     DnsQuestion, DnsRecord, EDNS0_UDP_PAYLOAD_SIZE, InMemoryAliasDirectory, MockUpstreamResolver,
     RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, SVC_PARAM_KEY_ECH,
-    TcpDnsTable, UdpUpstreamResolver, UpstreamResolver, build_dns_query, build_svcb_rdata,
-    build_udp_dns_reply, encode_dns_name, strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
+    SystemUpstreamResolver, TcpDnsTable, UdpUpstreamResolver, UpstreamResolver, build_dns_query,
+    build_svcb_rdata, build_udp_dns_reply, encode_dns_name, parse_resolv_conf,
+    strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
 };
 pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,

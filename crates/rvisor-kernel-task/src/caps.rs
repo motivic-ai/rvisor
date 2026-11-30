@@ -21,6 +21,7 @@ pub const CAP_DAC_READ_SEARCH: u32 = 2;
 pub const CAP_FSETID: u32 = 4;
 pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_SYS_NICE: u32 = 23;
 
 define_atomic_row! {
     /// Cross-task readable capability sets of one task (40 bytes).

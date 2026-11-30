@@ -863,6 +863,11 @@ class Sandbox:
     def exit(self) -> SandboxExit | None:
         return self._info.exit
 
+    @property
+    def last_snapshot(self) -> str | None:
+        """Latest stop-snapshot 64-hex manifest digest recorded for this sandbox, if any."""
+        return self._info.last_snapshot
+
     def status(self) -> SandboxInfo:
         """Refresh and return the latest `SandboxInfo` from the server."""
         self._info = self._client.get_sandbox(self._info.job_id)

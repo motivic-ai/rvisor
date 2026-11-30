@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
@@ -262,6 +262,19 @@ struct StwGateState {
     progress_seq: u64,
 }
 
+/// Callback invoked strictly outside `LockLevel::ThreadGroupSignal` whenever a
+/// signal is queued to a task or thread group, allowing `signalfd` instances in
+/// `rvisor-kernel-fs` to wake `read`/`poll`/`epoll` waiters.
+pub trait SignalFdNotifier: Send + Sync {
+    fn on_signal_queued(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Option<Handle<Task>>,
+        signo: i32,
+        thread: &RegisteredThread,
+    );
+}
+
 /// Complete columnar task, thread-group, signal, wait-table, and futex subsystem.
 pub struct TaskTables {
     table_set: TableSet,
@@ -318,9 +331,10 @@ pub struct TaskTables {
     deferred_pool: Arc<DeferredPool<DeferredItem>>,
     clock_rebase: ClockRebase,
 
-    // Sandbox init (`pid 1`) handle, runtime PID/TID index, and STW coordination gate
+    // Sandbox init (`pid 1`) handle, runtime PID/TID index, ptrace table, and STW coordination gate
     pub(crate) init_tg: AtomicHandle<ThreadGroup>,
     pub(crate) pid_index: RwLock<PidIndex>,
+    pub(crate) ptrace: RwLock<HashMap<Handle<ThreadGroup>, crate::process::PtraceState>>,
     stw_active_fast: AtomicBool,
     /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
     pub(crate) coarse_clock: AtomicU64,
@@ -331,6 +345,7 @@ pub struct TaskTables {
 
     pub(crate) next_tid: AtomicU32,
     max_rt_pending: AtomicU32,
+    signalfd_notifier: RwLock<Option<Weak<dyn SignalFdNotifier>>>,
 }
 
 impl TaskTables {
@@ -456,6 +471,7 @@ impl TaskTables {
             clock_rebase: ClockRebase::new(),
             init_tg: AtomicHandle::invalid(),
             pid_index: RwLock::new(PidIndex::default()),
+            ptrace: RwLock::new(HashMap::new()),
             stw_active_fast: AtomicBool::new(false),
             coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
@@ -464,6 +480,7 @@ impl TaskTables {
             stw_cv: Condvar::new(),
             next_tid: AtomicU32::new(1),
             max_rt_pending: AtomicU32::new(DEFAULT_MAX_RT_PENDING),
+            signalfd_notifier: RwLock::new(None),
         })
     }
 
@@ -781,6 +798,7 @@ impl TaskTables {
         self.clone_process_with_exit_signal(
             parent_tg,
             share_sighand,
+            false,
             SIGCHLD,
             inherited_blocked,
             thread,
@@ -788,10 +806,12 @@ impl TaskTables {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn clone_process_with_exit_signal(
         &self,
         parent_tg: Handle<ThreadGroup>,
         share_sighand: bool,
+        clear_sighand: bool,
         exit_signal: i32,
         inherited_blocked: SigSet,
         thread: &RegisteredThread,
@@ -812,9 +832,12 @@ impl TaskTables {
                     .sh_lock
                     .read(&self.signal_handlers, parent_sh)
                     .ok_or(HostError::NotFound)?;
-                let copied = *sh_guard.read(&self.sh_actions);
+                let mut copied = *sh_guard.read(&self.sh_actions);
                 drop(sh_guard);
                 drop(tg_guard);
+                if clear_sighand {
+                    copied = copied.reset_for_execve();
+                }
                 self.alloc_signal_handlers(copied, thread)?
             }
         };
@@ -922,12 +945,13 @@ impl TaskTables {
         let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let tgid = tid;
         let eff_blocked = inherited_blocked.without_uncatchable();
-        let resources = if parent_tg.is_valid() {
+        let mut resources = if parent_tg.is_valid() {
             self.group_resources(parent_tg)
         } else {
             None
         }
         .unwrap_or_else(GroupResources::linux_default);
+        resources.flags &= !crate::resources::GROUP_FLAG_DID_EXEC;
 
         let mut tg_draft = match self.thread_groups.alloc_draft(thread) {
             Ok(d) => d,
@@ -1150,7 +1174,7 @@ impl TaskTables {
             id.comm_lo.store(0, Ordering::Relaxed);
             id.comm_hi.store(0, Ordering::Relaxed);
             id.pdeathsig.store(0, Ordering::Relaxed);
-            id._pad.store(0, Ordering::Relaxed);
+            id.flags.store(0, Ordering::Relaxed);
         });
         self.task_caps.init(draft, |c| {
             c.effective
@@ -2419,6 +2443,9 @@ impl TaskTables {
             let _ = self.waiters.wake_signal(task);
         }
 
+        drop(tg_guard);
+        self.notify_signalfd(tg, Some(task), signo, thread);
+
         Ok(true)
     }
 
@@ -2587,6 +2614,9 @@ impl TaskTables {
         if !wake_all && !woke_sleeping && fallback_target.is_valid() {
             let _ = self.waiters.wake_signal(fallback_target);
         }
+
+        drop(tg_guard);
+        self.notify_signalfd(tg, None, signo, thread);
 
         Ok(true)
     }
@@ -2778,6 +2808,48 @@ impl TaskTables {
         ((task_pend | tg_pend) & !eff_blocked) != 0
     }
 
+    /// Install the `signalfd` wake notifier (wired once by `rvisor-kernel-fs::Vfs`).
+    pub fn set_signalfd_notifier(&self, notifier: Weak<dyn SignalFdNotifier>) {
+        *self.signalfd_notifier.write().unwrap() = Some(notifier);
+    }
+
+    #[inline]
+    fn notify_signalfd(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Option<Handle<Task>>,
+        signo: i32,
+        thread: &RegisteredThread,
+    ) {
+        let notifier = self
+            .signalfd_notifier
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(n) = notifier {
+            n.on_signal_queued(tg, task, signo, thread);
+        }
+    }
+
+    /// Lock-free union of all pending signals for `(task, tg)` (used by `signalfd` `poll_readiness`).
+    #[inline]
+    pub fn pending_signals_for_handles(
+        &self,
+        task: Handle<Task>,
+        tg: Handle<ThreadGroup>,
+    ) -> SigSet {
+        let task_pend = self
+            .task_atomics
+            .get_guarded(&self.tasks, task)
+            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
+        let tg_pend = self
+            .tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
+        SigSet(task_pend | tg_pend)
+    }
+
     /// Read the union of all pending (including currently blocked) signals for
     /// `task` (`rt_sigpending(2)`).
     pub fn pending_signals(&self, owner: &PrivateOwner<Task>, thread: &RegisteredThread) -> SigSet {
@@ -2785,15 +2857,7 @@ impl TaskTables {
         let Some(meta) = self.task_meta(thread, task) else {
             return SigSet::EMPTY;
         };
-        let task_pend = self
-            .task_atomics
-            .get_guarded(&self.tasks, task)
-            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
-        let tg_pend = self
-            .tg_atomics
-            .get_guarded(&self.thread_groups, meta.thread_group)
-            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
-        SigSet(task_pend | tg_pend)
+        self.pending_signals_for_handles(task, meta.thread_group)
     }
 
     /// Dequeue the next unblocked deliverable signal for `owner`, resolving its

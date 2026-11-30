@@ -55,6 +55,7 @@ pub mod perm;
 pub mod pipe;
 pub mod procfs;
 pub mod pty;
+pub mod signalfd;
 pub mod snapshot;
 pub mod sysfs;
 pub mod tmpfs;
@@ -152,6 +153,10 @@ pub use pty::{
     Winsize,
 };
 pub use rvisor_kernel_mm::{DeviceIo, DeviceMapping};
+pub use signalfd::{
+    SFD_CLOEXEC, SFD_NONBLOCK, SIGNALFD_SIGINFO_SIZE, SignalFd, SignalFdStore,
+    encode_signalfd_siginfo,
+};
 pub use snapshot::{
     DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
     FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,

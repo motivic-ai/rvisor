@@ -21,15 +21,18 @@ use std::fmt;
 
 use rvisor_blob::{BlobError, BlobId, BlobStore, IndexEnvelope, IndexKind};
 use rvisor_kernel_core::{ExtentRun, RegionId};
-use rvisor_warden_gpu::nvidia::{GpuUuid, NvidiaProxy};
+use rvisor_warden_gpu::nvidia::{AssignedGpu, GpuUuid, NvidiaProxy};
 use rvisor_warden_gpu::passthrough::BrokerTransport;
 use rvisor_warden_gpu::pinned::{ExtentMemoryOps, PinnedExtentTracker};
+use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxDevices, SandboxGpus};
 use rvisor_warden_gpu::snapshot::{
-    CheckpointStorageMode, CudaCheckpointDriver, CudaDriverError, CustomStorageSink, GpuExtentRef,
-    GpuSnapshotImage, GpuSnapshotOrchestrator, RestoreReport, SandboxProcessControl,
-    SnapshotError as GpuSnapshotError,
+    CheckpointStorageMode, CudaCheckpointDriver, CudaDriverError, CustomStorageSink,
+    DeviceRemapping, GpuExtentRef, GpuSnapshotImage, GpuSnapshotOrchestrator, RestoreReport,
+    SandboxProcessControl, SnapshotError as GpuSnapshotError,
 };
 use rvisor_warden_snapshot::{GpuSnapshotMeta, SnapshotError, SnapshotManifest, SnapshotParts};
+
+use crate::error::WardenError;
 
 // ---------------------------------------------------------------------------
 // Canonical GpuSnapshotMeta::config_flags layout
@@ -796,6 +799,151 @@ pub fn restore_gpu_from_manifest<'s, B: BrokerTransport>(
     )?;
 
     Ok((image, report))
+}
+
+// ---------------------------------------------------------------------------
+// Control-Socket Policy & Live Driver Probe Helpers (Step 13)
+// ---------------------------------------------------------------------------
+
+/// Validate a control-socket live snapshot request against GPU attachment and
+/// pre-lock checkpointability invariants.
+///
+/// Enforces:
+/// 1. Non-GPU sandboxes refuse `SnapshotParts::GPU`.
+/// 2. GPU sandboxes require `SnapshotParts::GPU`.
+/// 3. `SnapshotParts::GPU` requires `SnapshotParts::MEMORY`.
+/// 4. GPU sandboxes check `InstalledSandboxGpus::is_checkpointable()` BEFORE any
+///    lock or thread spawn and refuse non-checkpointable state (MIG, UVM,
+///    graphics/video, DXG, etc.) with `"NotCheckpointable: ..."`.
+pub fn validate_control_snapshot_request(
+    has_gpus: bool,
+    installed_gpus: Option<&InstalledSandboxGpus>,
+    parts: rvisor_protocol::SnapshotParts,
+) -> Result<(), String> {
+    let wants_gpu = parts.contains(rvisor_protocol::SnapshotParts::GPU);
+    let wants_mem = parts.contains(rvisor_protocol::SnapshotParts::MEMORY);
+    if !has_gpus && wants_gpu {
+        return Err("GPU snapshot requested on a sandbox without GPUs".into());
+    }
+    if has_gpus && !wants_gpu {
+        return Err("snapshots of sandboxes with GPUs require SnapshotParts::GPU".into());
+    }
+    if wants_gpu && !wants_mem {
+        return Err("GPU snapshot requires SnapshotParts::MEMORY".into());
+    }
+    if has_gpus {
+        let Some(gpus) = installed_gpus else {
+            return Err("GPU sandbox state is no longer live (torn down)".into());
+        };
+        if let Err(reason) = gpus.is_checkpointable() {
+            return Err(format!("NotCheckpointable: {reason}"));
+        }
+    }
+    Ok(())
+}
+
+/// Probe whether a live CUDA checkpoint/restore driver is usable on this host
+/// and return the fail-closed diagnostic message when unavailable.
+///
+/// Never panics and never fabricates a checkpoint or restore.
+pub fn probe_live_gpu_checkpoint_driver_unavailable(operation: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        match rvisor_warden_gpu::cuda_checkpoint::LibcudaCheckpointDriver::open() {
+            Ok(_driver) => format!(
+                "live GPU {operation} driver unavailable on this host: warden-side CUDA process {operation} orchestration is not yet wired"
+            ),
+            Err(err) => format!("live GPU {operation} driver unavailable on this host: {err}"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "live GPU {operation} driver unavailable on this host: CUDA checkpoint/restore requires Linux"
+        )
+    }
+}
+
+/// Validate GPU manifest pairing, anti-tamper metadata/extent-tree integrity,
+/// and target hardware/driver compatibility for `StartFromManifest`.
+///
+/// - Returns `Ok(None)` for a non-GPU sandbox restoring a non-GPU manifest.
+/// - Fails closed with [`WardenError::Gpu`] on any GPU/non-GPU mismatch, missing
+///   `SnapshotParts::MEMORY`/`GPU`, tampered `GpuSnapshotMeta` or `"RVGE"` extent
+///   tree, DXG target, or hardware/PCI/driver/count mismatch.
+/// - Returns `Ok(Some(image))` when a GPU manifest is valid and compatible with
+///   `target_gpus`.
+pub fn validate_gpu_manifest_for_restore(
+    manifest: &SnapshotManifest,
+    target_gpus: Option<&SandboxGpus>,
+    store: &dyn BlobStore,
+) -> Result<Option<GpuSnapshotImage>, WardenError> {
+    let manifest_has_gpu =
+        manifest.gpu_meta.is_some() || manifest.parts.contains(SnapshotParts::GPU);
+    match (target_gpus, manifest.gpu_meta.as_ref()) {
+        (None, None) if !manifest_has_gpu => Ok(None),
+        (None, _) => Err(WardenError::Gpu(
+            "manifest contains GPU snapshot metadata but warden has no GPUs configured".into(),
+        )),
+        (Some(_), None) => Err(WardenError::Gpu(
+            "manifest has no GPU snapshot metadata for a GPU sandbox".into(),
+        )),
+        (Some(gpus), Some(meta)) => {
+            if !manifest.parts.contains(SnapshotParts::GPU) {
+                return Err(WardenError::Gpu(
+                    "GPU manifest sets gpu_meta without SnapshotParts::GPU".into(),
+                ));
+            }
+            if !manifest.parts.contains(SnapshotParts::MEMORY) {
+                return Err(WardenError::Gpu(
+                    "GPU manifest sets SnapshotParts::GPU without SnapshotParts::MEMORY".into(),
+                ));
+            }
+            let image = unpack_gpu_snapshot_meta(meta, store)
+                .map_err(|err| WardenError::Gpu(err.to_string()))?;
+            let target_assigned = match &gpus.devices {
+                SandboxDevices::Nvidia {
+                    driver,
+                    gpus: configs,
+                    ..
+                } => configs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, cfg)| AssignedGpu {
+                        virtual_index: idx as u32,
+                        virtual_gpu_id: 0x10000 + idx as u32,
+                        host_minor: cfg.host_minor,
+                        host_gpu_id: cfg.host_gpu_id,
+                        pci_domain: cfg.pci_domain,
+                        pci_bus: cfg.pci_bus,
+                        pci_slot: cfg.pci_slot,
+                        pci_function: cfg.pci_function,
+                        pci_vendor_id: cfg.pci_vendor_id,
+                        pci_device_id: cfg.pci_device_id,
+                        model_name: cfg.model_name.clone(),
+                        driver_version: if cfg.driver_version.is_empty() {
+                            driver.clone()
+                        } else {
+                            cfg.driver_version.clone()
+                        },
+                        host_uuid: cfg.uuid,
+                        total_vram_bytes: cfg.total_vram_bytes,
+                        mig_slice: cfg.mig_slice.clone(),
+                        guest_uuid: cfg.guest_uuid.unwrap_or(cfg.uuid),
+                        guest_pci: cfg.guest_pci,
+                    })
+                    .collect::<Vec<_>>(),
+                SandboxDevices::Dxg { .. } => {
+                    return Err(WardenError::Gpu(
+                        "WSL2 /dev/dxg sandboxes do not support GPU snapshot restore".into(),
+                    ));
+                }
+            };
+            DeviceRemapping::compute(&image.hardware, &target_assigned)
+                .map_err(|err| WardenError::Gpu(err.to_string()))?;
+            Ok(Some(image))
+        }
+    }
 }
 
 #[cfg(test)]

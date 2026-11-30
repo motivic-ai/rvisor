@@ -954,13 +954,13 @@ impl Pty {
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
         if inner.ldisc.master_readable_bytes() > 0 {
-            ev |= PollEvents::IN;
+            ev |= PollEvents::IN | PollEvents::RDNORM;
         }
         let slave_hup = inner.slave_ever_opened && inner.slave_open_count == 0;
         if slave_hup {
             ev |= PollEvents::HUP;
         } else if inner.ldisc.total_input_bytes() < PTY_BUF_CAPACITY {
-            ev |= PollEvents::OUT;
+            ev |= PollEvents::OUT | PollEvents::WRNORM;
         }
         ev
     }
@@ -970,12 +970,12 @@ impl Pty {
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
         if inner.ldisc.slave_has_readable_data() {
-            ev |= PollEvents::IN;
+            ev |= PollEvents::IN | PollEvents::RDNORM;
         }
         if !inner.master_open || inner.hung_up {
             ev |= PollEvents::HUP;
         } else if inner.ldisc.master_readable_bytes() + 2 <= PTY_BUF_CAPACITY {
-            ev |= PollEvents::OUT;
+            ev |= PollEvents::OUT | PollEvents::WRNORM;
         }
         ev
     }
@@ -996,7 +996,7 @@ impl Pty {
             if matches!(r, Ok(n) if n > 0) && inner.master_open {
                 let _ = tasks.wait_table().notify(
                     self.slave_wq,
-                    PollEvents::OUT.bits(),
+                    PollEvents::OUT.with_norm_aliases().bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1031,7 +1031,7 @@ impl Pty {
             if echo {
                 let _ = tasks.wait_table().notify(
                     self.master_wq,
-                    PollEvents::IN.bits(),
+                    PollEvents::IN.with_norm_aliases().bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1039,7 +1039,7 @@ impl Pty {
             if slave_in && inner.ldisc.slave_should_wake_readers() {
                 let _ = tasks.wait_table().notify(
                     self.slave_wq,
-                    PollEvents::IN.bits(),
+                    PollEvents::IN.with_norm_aliases().bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1079,7 +1079,7 @@ impl Pty {
             if matches!(r, Ok(n) if n > 0) {
                 let _ = tasks.wait_table().notify(
                     self.master_wq,
-                    PollEvents::OUT.bits(),
+                    PollEvents::OUT.with_norm_aliases().bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1116,7 +1116,7 @@ impl Pty {
                 if consumed > 0 {
                     let _ = tasks.wait_table().notify(
                         self.master_wq,
-                        PollEvents::IN.bits(),
+                        PollEvents::IN.with_norm_aliases().bits(),
                         thread,
                         &mut deferred,
                     );
@@ -1360,7 +1360,9 @@ impl PtyRegistry {
             let session = std::mem::take(&mut inner.session);
             let _ = self.tasks.wait_table().notify(
                 pty.slave_wq,
-                (PollEvents::HUP | PollEvents::IN | PollEvents::ERR).bits(),
+                (PollEvents::HUP | PollEvents::IN | PollEvents::ERR)
+                    .with_norm_aliases()
+                    .bits(),
                 thread,
                 &mut deferred,
             );
@@ -1443,7 +1445,9 @@ impl PtyRegistry {
             if last {
                 let _ = self.tasks.wait_table().notify(
                     pty.master_wq,
-                    (PollEvents::HUP | PollEvents::IN).bits(),
+                    (PollEvents::HUP | PollEvents::IN)
+                        .with_norm_aliases()
+                        .bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1508,7 +1512,7 @@ impl PtyRegistry {
                     if inner.ldisc.slave_should_wake_readers() {
                         let _ = self.tasks.wait_table().notify(
                             pty.slave_wq,
-                            PollEvents::IN.bits(),
+                            PollEvents::IN.with_norm_aliases().bits(),
                             thread,
                             &mut deferred,
                         );
@@ -1574,7 +1578,7 @@ impl PtyRegistry {
                     if queue != 0 {
                         let _ = self.tasks.wait_table().notify(
                             pty.slave_wq,
-                            PollEvents::OUT.bits(),
+                            PollEvents::OUT.with_norm_aliases().bits(),
                             thread,
                             &mut deferred,
                         );
@@ -1695,7 +1699,9 @@ impl PtyRegistry {
             let _ = inner.ldisc.set_fg_pgrp(0);
             let _ = self.tasks.wait_table().notify(
                 pty.slave_wq,
-                (PollEvents::HUP | PollEvents::IN | PollEvents::ERR).bits(),
+                (PollEvents::HUP | PollEvents::IN | PollEvents::ERR)
+                    .with_norm_aliases()
+                    .bits(),
                 thread,
                 &mut deferred,
             );

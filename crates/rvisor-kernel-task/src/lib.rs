@@ -62,7 +62,7 @@ pub mod wait_queue;
 
 pub use caps::{
     CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FSETID, CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN,
-    CapSets, TaskCaps,
+    CAP_SYS_NICE, CapSets, TaskCaps,
 };
 pub use clock::{
     ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, VvarClockSource,
@@ -83,11 +83,14 @@ pub use itimer::{GroupItimers, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, ItimerV
 pub use process::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ExitStatus, ExitTaskResult,
     ForkOptions, GroupStop, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE,
-    ProcessLifecycleState, ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WALL,
-    WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSKIP_EXITED, WSTATUS_CONTINUED,
-    WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult, make_sigchld_info, wcoredump,
-    wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped, wstatus_exited,
-    wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
+    PTRACE_EVENT_EXEC, PTRACE_O_EXITKILL, PTRACE_O_MASK, PTRACE_O_SUSPEND_SECCOMP,
+    PTRACE_O_TRACECLONE, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEEXIT, PTRACE_O_TRACEFORK,
+    PTRACE_O_TRACESECCOMP, PTRACE_O_TRACESYSGOOD, PTRACE_O_TRACEVFORK, PTRACE_O_TRACEVFORKDONE,
+    ProcessLifecycleState, PtraceState, ThreadCloneOptions, WAIT_EVENT_CONTINUED,
+    WAIT_EVENT_STOPPED, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WNOWAIT,
+    WSKIP_EXITED, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult,
+    make_sigchld_info, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped,
+    wstatus_exited, wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
 };
 pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 pub use resources::{
@@ -117,9 +120,9 @@ pub use snapshot::{
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{
     GROUP_STOP_COUNT_SHIFT, GROUP_STOP_DEQUEUED, GROUP_STOPPED, GroupSignalState, ProcessTreeLinks,
-    SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING, TASK_FLAG_STOP_REQUESTED, TaskAtomics,
-    TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState, TaskTables, ThreadGroupAtomics,
-    ThreadGroupMeta,
+    SignalFdNotifier, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING, TASK_FLAG_STOP_REQUESTED,
+    TaskAtomics, TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState, TaskTables,
+    ThreadGroupAtomics, ThreadGroupMeta,
 };
 pub use wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
 pub use wait_queue::{

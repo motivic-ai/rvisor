@@ -37,6 +37,9 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         if !is_child {
             return Errno::ESRCH.into();
         }
+        if ctx.tasks.did_exec(tg) {
+            return Errno::EACCES.into();
+        }
     }
     let Some(tgid) = ctx.tasks.thread_group_meta(ctx.thread, tg).map(|m| m.tgid) else {
         return Errno::ESRCH.into();

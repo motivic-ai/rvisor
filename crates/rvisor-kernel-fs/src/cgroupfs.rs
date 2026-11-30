@@ -534,6 +534,26 @@ impl CgroupController {
             .notify(PollEvents::IN | PollEvents::PRI)
     }
 
+    /// Increment `memory.events` counter `kind` by `delta` and, when `delta > 0`,
+    /// synchronously fire a single `POLLPRI`/`EPOLLPRI` notification via
+    /// [`AttrNotifier::notify`] (caller MUST hold zero kernel locks).
+    ///
+    /// Returns `Some(sequence)` when `delta > 0`, or `None` when `delta == 0`.
+    pub fn record_memory_event_delta(&self, kind: MemoryEventKind, delta: u64) -> Option<u64> {
+        if delta == 0 {
+            return None;
+        }
+        let _ = self
+            .counter_for(kind)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(delta))
+            });
+        Some(
+            self.memory_events_notifier
+                .notify(PollEvents::IN | PollEvents::PRI),
+        )
+    }
+
     /// Lock-safe variant of [`Self::record_memory_event`] for callers holding kernel locks:
     /// bumps the counter and returns `(sequence, DeferredAttrNotify)` to dispatch after
     /// dropping all kernel locks.

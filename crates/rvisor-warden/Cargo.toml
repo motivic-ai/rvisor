@@ -42,8 +42,12 @@ rvisor-kernel-arch = { workspace = true }
 rvisor-worker = { workspace = true }
 rvisor-worker-data = { workspace = true }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
+flate2 = { workspace = true }
 rustix = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 sha2 = { workspace = true }
+tar = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rvisor-warden-gpuio = { workspace = true }

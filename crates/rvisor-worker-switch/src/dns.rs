@@ -155,12 +155,106 @@ impl UpstreamResolver for UdpUpstreamResolver {
             .map_err(|e| DnsError::UpstreamFailure(format!("timeout failed: {e}")))?;
         sock.send_to(query_wire, self.upstream)
             .map_err(|e| DnsError::UpstreamFailure(format!("send failed: {e}")))?;
+        let deadline = std::time::Instant::now() + self.timeout;
+        let expected_txid = (query_wire.len() >= 2).then(|| [query_wire[0], query_wire[1]]);
         let mut buf = vec![0u8; 4096];
-        let (n, _) = sock
-            .recv_from(&mut buf)
-            .map_err(|e| DnsError::UpstreamFailure(format!("recv failed: {e}")))?;
-        buf.truncate(n);
-        Ok(buf)
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(DnsError::UpstreamFailure(
+                    "recv timed out waiting for matching DNS reply".into(),
+                ));
+            }
+            sock.set_read_timeout(Some(remaining))
+                .map_err(|e| DnsError::UpstreamFailure(format!("timeout failed: {e}")))?;
+            let (n, peer) = sock
+                .recv_from(&mut buf)
+                .map_err(|e| DnsError::UpstreamFailure(format!("recv failed: {e}")))?;
+            if peer != self.upstream {
+                continue;
+            }
+            if let Some(txid) = expected_txid
+                && (n < 2 || buf[..2] != txid)
+            {
+                continue;
+            }
+            buf.truncate(n);
+            return Ok(buf);
+        }
+    }
+}
+
+/// Parse `nameserver` entries from a `/etc/resolv.conf`-formatted string into
+/// UDP port 53 [`SocketAddr`]s, preserving order and deduplicating entries.
+/// Unscoped IPv6 link-local addresses (`fe80::/10`) are skipped because
+/// `SocketAddr` cannot carry an interface scope ID via `IpAddr::parse`.
+pub fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(addr_str) = parts.next() else {
+            continue;
+        };
+        let ip_str = addr_str.split('%').next().unwrap_or(addr_str);
+        if let Ok(ip) = ip_str.parse::<IpAddr>() {
+            if matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+                continue;
+            }
+            let sock = SocketAddr::new(ip, 53);
+            if !out.contains(&sock) {
+                out.push(sock);
+            }
+        }
+    }
+    out
+}
+
+/// Upstream DNS resolver that forwards wire queries to the host's configured
+/// `/etc/resolv.conf` nameservers in order over UDP/53.
+pub struct SystemUpstreamResolver {
+    upstreams: Vec<SocketAddr>,
+    timeout: Duration,
+}
+
+impl SystemUpstreamResolver {
+    pub fn new(upstreams: Vec<SocketAddr>, timeout: Duration) -> Self {
+        Self { upstreams, timeout }
+    }
+
+    /// Read `/etc/resolv.conf` and build a resolver targeting its `nameserver` entries.
+    pub fn from_resolv_conf(timeout: Duration) -> std::io::Result<Self> {
+        let contents = std::fs::read_to_string("/etc/resolv.conf")?;
+        let upstreams = parse_resolv_conf(&contents);
+        if upstreams.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no nameserver entries in /etc/resolv.conf",
+            ));
+        }
+        Ok(Self { upstreams, timeout })
+    }
+
+    pub fn upstreams(&self) -> &[SocketAddr] {
+        &self.upstreams
+    }
+}
+
+impl UpstreamResolver for SystemUpstreamResolver {
+    fn resolve(&self, query_wire: &[u8], qname: &str, qtype: u16) -> Result<Vec<u8>, DnsError> {
+        let mut last_err = None;
+        for &ns in &self.upstreams {
+            match UdpUpstreamResolver::new(ns, self.timeout).resolve(query_wire, qname, qtype) {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            DnsError::UpstreamFailure("no upstream DNS nameservers configured".into())
+        }))
     }
 }
 
@@ -1200,5 +1294,72 @@ mod tests {
                 .iter()
                 .all(|&sz| sz == EDNS0_UDP_PAYLOAD_SIZE)
         );
+    }
+
+    #[test]
+    fn parse_resolv_conf_extracts_unique_nameservers() {
+        let sample = "\
+# comment
+search example.internal
+nameserver 1.1.1.1
+nameserver 8.8.8.8 # inline comment
+nameserver 1.1.1.1 ; duplicate
+nameserver 2606:4700:4700::1111
+nameserver fe80::1%eth0
+nameserver not-an-ip
+options timeout:2 attempts:2
+";
+        let addrs = parse_resolv_conf(sample);
+        assert_eq!(
+            addrs,
+            vec![
+                "1.1.1.1:53".parse::<SocketAddr>().unwrap(),
+                "8.8.8.8:53".parse::<SocketAddr>().unwrap(),
+                "[2606:4700:4700::1111]:53".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_upstream_resolver_forwards_over_udp_with_fallback() {
+        // Bind a silent UDP socket (simulates dead primary) and a responding UDP socket.
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+
+        let live = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, peer) = live.recv_from(&mut buf).unwrap();
+            let req = DnsMessage::parse(&buf[..n]).unwrap();
+            let q = req.questions[0].clone();
+            let resp = DnsMessage {
+                id: req.id,
+                flags: 0x8180 | RCODE_NOERROR,
+                questions: vec![q.clone()],
+                answers: vec![DnsRecord {
+                    name: q.name,
+                    rtype: DNS_TYPE_A,
+                    rclass: DNS_CLASS_IN,
+                    ttl: 60,
+                    rdata: Ipv4Addr::new(93, 184, 216, 34).octets().to_vec(),
+                }],
+                authorities: Vec::new(),
+                additional: Vec::new(),
+            };
+            live.send_to(&resp.encode(), peer).unwrap();
+        });
+
+        let resolver =
+            SystemUpstreamResolver::new(vec![dead_addr, live_addr], Duration::from_millis(150));
+        let query = build_dns_query(42, "example.com", DNS_TYPE_A);
+        let raw = resolver.resolve(&query, "example.com", DNS_TYPE_A).unwrap();
+        let parsed = DnsMessage::parse(&raw).unwrap();
+        assert_eq!(parsed.id, 42);
+        assert_eq!(parsed.rcode(), RCODE_NOERROR);
+        assert_eq!(parsed.answers.len(), 1);
+        assert_eq!(parsed.answers[0].rdata, [93, 184, 216, 34]);
+        responder.join().unwrap();
+        drop(dead);
     }
 }

@@ -26,7 +26,7 @@ pub use rvisor_kernel_abi::epoll::{
 };
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::LockLevel;
-use rvisor_kernel_core::kind::{FileDescription, Task, WaitEntry, WaitQueue};
+use rvisor_kernel_core::kind::{FileDescription, Task, ThreadGroup, WaitEntry, WaitQueue};
 use rvisor_kernel_table::{
     DeferredList, GlobalLock, Handle, PrivateOwner, RegisteredThread, held_lock_count,
 };
@@ -241,6 +241,9 @@ pub fn poll_fds(
 ) -> Result<PollOutcome, Errno> {
     let tasks = vfs.tasks();
     let task = owner.handle();
+    let caller = tasks
+        .task_meta(thread, task)
+        .map(|m| (task, m.thread_group));
 
     // Pin all valid FDs and map each `PollFd` slot to its pinned file handle (if valid).
     let mut guard = PollWaitGuard::new(vfs);
@@ -260,7 +263,9 @@ pub fn poll_fds(
                 let fh = pf.handle();
                 guard.pinned_files.push(pf);
                 slot_files.push(Some(fh));
-                let raw = vfs.epoll_registry().poll_file_readiness(vfs, thread, fh, 0);
+                let raw = vfs
+                    .epoll_registry()
+                    .poll_file_readiness(vfs, thread, fh, 0, caller);
                 let rev = (raw.bits() as u16) & (entry.events | always_mask);
                 entry.revents = rev;
                 if rev != 0 {
@@ -341,7 +346,9 @@ pub fn poll_fds(
                 continue;
             }
             if let Some(fh) = *fh_opt {
-                let raw = vfs.epoll_registry().poll_file_readiness(vfs, thread, fh, 0);
+                let raw = vfs
+                    .epoll_registry()
+                    .poll_file_readiness(vfs, thread, fh, 0, caller);
                 let rev = (raw.bits() as u16) & (entry.events | always_mask);
                 entry.revents = rev;
                 if rev != 0 {
@@ -364,7 +371,9 @@ pub fn poll_fds(
                 for (entry, fh_opt) in entries.iter_mut().zip(slot_files.iter()) {
                     entry.revents = 0;
                     if let Some(fh) = *fh_opt {
-                        let raw = vfs.epoll_registry().poll_file_readiness(vfs, thread, fh, 0);
+                        let raw = vfs
+                            .epoll_registry()
+                            .poll_file_readiness(vfs, thread, fh, 0, caller);
                         let rev = (raw.bits() as u16) & (entry.events | always_mask);
                         entry.revents = rev;
                         if rev != 0 {
@@ -821,6 +830,7 @@ impl EpollRegistry {
         if item.disabled {
             return;
         }
+        let events = events.with_norm_aliases();
         let mask = item.events | EPOLLERR | EPOLLHUP;
         if events.bits() != 0 && (events.bits() & mask) == 0 {
             return;
@@ -830,26 +840,34 @@ impl EpollRegistry {
             item.in_ready = true;
             inner.ready_queue.push_back(key);
         }
-        let _ = self
-            .tasks
-            .wait_table()
-            .notify(ep.wq, PollEvents::IN.bits(), thread, next_deferred);
+        let _ = self.tasks.wait_table().notify(
+            ep.wq,
+            (PollEvents::IN | PollEvents::RDNORM).bits(),
+            thread,
+            next_deferred,
+        );
     }
 
-    /// Poll a pinned `FileDescription` safely outside `EpollReady`, handling nested
-    /// epoll instances accurately up to [`MAX_EPOLL_NESTING_DEPTH`].
-    pub(crate) fn poll_file_readiness(
+    /// Poll a pinned `FileDescription` safely outside `EpollReady`, returning the
+    /// backend's raw [`FileOps::poll_readiness`] mask without synthesizing `RDNORM`/`WRNORM`
+    /// aliases (used by `Vfs::poll_readiness`).
+    pub(crate) fn poll_file_readiness_raw(
         &self,
         vfs: &Vfs,
         thread: &RegisteredThread,
         file: Handle<FileDescription>,
         depth: usize,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
     ) -> PollEvents {
         let mut child_epoll_id = None;
         let mut basic_mask = PollEvents::EMPTY;
         let ok = vfs.with_pinned_file_ops(thread, file, |ops, ctx| {
             if let Some(ep_id) = ops.epoll_instance_id(ctx) {
                 child_epoll_id = Some(ep_id);
+            } else if ctx.kind == FileKind::SIGNALFD {
+                basic_mask = vfs
+                    .signalfd_store()
+                    .poll_readiness_for(ctx.backend_id, caller);
             } else {
                 basic_mask = ops.poll_readiness(ctx);
             }
@@ -864,7 +882,23 @@ impl EpollRegistry {
         if depth > MAX_EPOLL_NESTING_DEPTH {
             return PollEvents::EMPTY;
         }
-        self.poll_nested_epoll_readiness(vfs, thread, ep_id, depth)
+        self.poll_nested_epoll_readiness(vfs, thread, ep_id, depth, caller)
+    }
+
+    /// Poll a pinned `FileDescription` safely outside `EpollReady`, handling nested
+    /// epoll instances accurately up to [`MAX_EPOLL_NESTING_DEPTH`] and normalizing
+    /// `POLLIN -> POLLRDNORM` / `POLLOUT -> POLLWRNORM` at `poll`/`select`/`epoll`
+    /// delivery boundaries.
+    pub(crate) fn poll_file_readiness(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        file: Handle<FileDescription>,
+        depth: usize,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
+    ) -> PollEvents {
+        self.poll_file_readiness_raw(vfs, thread, file, depth, caller)
+            .with_norm_aliases()
     }
 
     fn poll_nested_epoll_readiness(
@@ -873,6 +907,7 @@ impl EpollRegistry {
         thread: &RegisteredThread,
         ep_id: u64,
         depth: usize,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
     ) -> PollEvents {
         let Some(ep) = self.get(ep_id) else {
             return PollEvents::NVAL;
@@ -880,7 +915,7 @@ impl EpollRegistry {
         // Check clone rescan on nested epoll too!
         let cur_epoch = self.tasks.wait_table().sandbox_epoch();
         if ep.last_sandbox_epoch.load(Ordering::Acquire) != cur_epoch {
-            self.rescan_all_interests(vfs, &ep, cur_epoch, thread, depth + 1);
+            self.rescan_all_interests(vfs, &ep, cur_epoch, thread, depth + 1, caller);
         }
 
         // Snapshot candidate ready entries under `EpollReady (130)` then drop lock!
@@ -915,10 +950,10 @@ impl EpollRegistry {
                 stale_keys.push((key, snapped_gen));
                 continue;
             }
-            let rev = self.poll_file_readiness(vfs, thread, fh, depth + 1);
+            let rev = self.poll_file_readiness(vfs, thread, fh, depth + 1, caller);
             vfs.unpin_file(thread, PinnedFile(fh));
             if (rev.bits() & (mask | EPOLLERR | EPOLLHUP)) != 0 {
-                return PollEvents::IN;
+                return PollEvents::IN | PollEvents::RDNORM;
             }
             stale_keys.push((key, snapped_gen));
         }
@@ -958,6 +993,23 @@ impl EpollRegistry {
         fd: u32,
         event: Option<EpollEvent>,
     ) -> Result<(), Errno> {
+        self.epoll_ctl_with_caller(vfs, thread, fd_table, epfd, op, fd, event, None)
+    }
+
+    /// Perform an `epoll_ctl(epfd, op, fd, event)` operation with an optional calling
+    /// `(task, thread_group)` context for task-relative descriptors (`signalfd`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn epoll_ctl_with_caller(
+        self: &Arc<Self>,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        epfd: u32,
+        op: i32,
+        fd: u32,
+        event: Option<EpollEvent>,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
+    ) -> Result<(), Errno> {
         let ep_pinned = fd_table.get_and_pin(thread, vfs.file_table(), epfd)?;
         let res = (|| {
             let ep_id = {
@@ -993,11 +1045,11 @@ impl EpollRegistry {
                 match op {
                     EPOLL_CTL_ADD => {
                         let ev = event.ok_or(Errno::EINVAL)?;
-                        self.ctl_add(vfs, thread, &ep, fd, target_file, target_ep_id, ev)
+                        self.ctl_add(vfs, thread, &ep, fd, target_file, target_ep_id, ev, caller)
                     }
                     EPOLL_CTL_MOD => {
                         let ev = event.ok_or(Errno::EINVAL)?;
-                        self.ctl_mod(vfs, thread, &ep, fd, target_file, ev)
+                        self.ctl_mod(vfs, thread, &ep, fd, target_file, ev, caller)
                     }
                     EPOLL_CTL_DEL => self.ctl_del(thread, &ep, fd, target_file),
                     _ => Err(Errno::EINVAL),
@@ -1020,6 +1072,7 @@ impl EpollRegistry {
         target_file: Handle<FileDescription>,
         target_epoll_id: Option<u64>,
         ev: EpollEvent,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
     ) -> Result<(), Errno> {
         // 1. Validate cycle / nesting depth BEFORE mutating epoll state.
         if let Some(child_ep) = target_epoll_id {
@@ -1131,7 +1184,7 @@ impl EpollRegistry {
         }
 
         // 4. Check initial readiness strictly OUTSIDE `EpollReady (130)`!
-        let initial = self.poll_file_readiness(vfs, thread, target_file, 0);
+        let initial = self.poll_file_readiness(vfs, thread, target_file, 0, caller);
 
         // 5. Commit attachments and initial readiness under `EpollReady (130)`.
         let mut deferred = DeferredList::new();
@@ -1153,7 +1206,7 @@ impl EpollRegistry {
                     }
                     let _ = self.tasks.wait_table().notify(
                         ep.wq,
-                        PollEvents::IN.bits(),
+                        (PollEvents::IN | PollEvents::RDNORM).bits(),
                         thread,
                         &mut deferred,
                     );
@@ -1204,6 +1257,7 @@ impl EpollRegistry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ctl_mod(
         &self,
         vfs: &Vfs,
@@ -1212,6 +1266,7 @@ impl EpollRegistry {
         fd: u32,
         target_file: Handle<FileDescription>,
         ev: EpollEvent,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
     ) -> Result<(), Errno> {
         let key = {
             let _guard = ep.lock.write();
@@ -1228,7 +1283,7 @@ impl EpollRegistry {
         };
 
         // Re-check readiness OUTSIDE `EpollReady (130)`.
-        let cur = self.poll_file_readiness(vfs, thread, target_file, 0);
+        let cur = self.poll_file_readiness(vfs, thread, target_file, 0, caller);
 
         let mut deferred = DeferredList::new();
         {
@@ -1244,7 +1299,7 @@ impl EpollRegistry {
                     }
                     let _ = self.tasks.wait_table().notify(
                         ep.wq,
-                        PollEvents::IN.bits(),
+                        (PollEvents::IN | PollEvents::RDNORM).bits(),
                         thread,
                         &mut deferred,
                     );
@@ -1345,6 +1400,10 @@ impl EpollRegistry {
         thread: &mut RegisteredThread,
     ) -> Result<EpollWaitOutcome, Errno> {
         let task = owner.handle();
+        let caller = self
+            .tasks
+            .task_meta(thread, task)
+            .map(|m| (task, m.thread_group));
         let mut attached_guard: Option<TaskWaitGuard<'_>> = None;
         let mut timed_out = false;
 
@@ -1352,11 +1411,11 @@ impl EpollRegistry {
             // Step A: M3 clone `sandbox_epoch` rescan (Hazard A:F9.3).
             let cur_epoch = self.tasks.wait_table().sandbox_epoch();
             if ep.last_sandbox_epoch.load(Ordering::Acquire) != cur_epoch {
-                self.rescan_all_interests(vfs, ep, cur_epoch, thread, 0);
+                self.rescan_all_interests(vfs, ep, cur_epoch, thread, 0, caller);
             }
 
             // Step B: Drain ready candidates under `EpollReady (130)`, poll OUTSIDE locks, commit!
-            let (delivered, more_ready) = self.harvest_ready_events(vfs, ep, out, thread);
+            let (delivered, more_ready) = self.harvest_ready_events(vfs, ep, out, thread, caller);
             if delivered > 0 {
                 break EpollWaitOutcome::Ready(delivered);
             }
@@ -1420,6 +1479,7 @@ impl EpollRegistry {
         observed_epoch: u64,
         thread: &RegisteredThread,
         depth: usize,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
     ) {
         let items: Vec<(u64, Handle<FileDescription>, u32)> = {
             let _guard = ep.lock.read();
@@ -1446,7 +1506,7 @@ impl EpollRegistry {
             if !pinned {
                 continue;
             }
-            let rev = self.poll_file_readiness(vfs, thread, fh, depth);
+            let rev = self.poll_file_readiness(vfs, thread, fh, depth, caller);
             vfs.unpin_file(thread, PinnedFile(fh));
             if (rev.bits() & (events | EPOLLERR | EPOLLHUP)) != 0 {
                 ready_keys.push(key);
@@ -1476,6 +1536,7 @@ impl EpollRegistry {
         ep: &Arc<EpollInstance>,
         out: &mut [EpollEvent],
         thread: &RegisteredThread,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
     ) -> (usize, bool) {
         // Phase 1 (under `EpollReady = 130`): pop a batch of candidate keys. Never more than
         // `out` holds: polling can consume readiness (NVIDIA dataless events), and Linux's
@@ -1514,7 +1575,7 @@ impl EpollRegistry {
                 polled.push((key, snapped_gen, None));
                 continue;
             }
-            let rev = self.poll_file_readiness(vfs, thread, fh, 0);
+            let rev = self.poll_file_readiness(vfs, thread, fh, 0, caller);
             vfs.unpin_file(thread, PinnedFile(fh));
             polled.push((key, snapped_gen, Some(rev)));
         }
@@ -1589,7 +1650,7 @@ impl EpollRegistry {
             if has_more && (delivered > 0 || requeued_any) {
                 let _ = self.tasks.wait_table().notify(
                     ep.wq,
-                    PollEvents::IN.bits(),
+                    (PollEvents::IN | PollEvents::RDNORM).bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1700,12 +1761,12 @@ impl FileOps for EpollRegistry {
             .iter()
             .any(|k| inner.by_key.get(k).is_some_and(|it| !it.disabled));
         if has_enabled_ready {
-            return PollEvents::IN;
+            return PollEvents::IN | PollEvents::RDNORM;
         }
         if ep.last_sandbox_epoch.load(Ordering::Acquire) != cur_epoch
             && inner.by_key.values().any(|it| !it.disabled)
         {
-            return PollEvents::IN;
+            return PollEvents::IN | PollEvents::RDNORM;
         }
         PollEvents::EMPTY
     }
@@ -1802,7 +1863,7 @@ impl EpollRegistry {
         if !supports {
             return Err(Errno::EPERM);
         }
-        self.ctl_add(vfs, thread, &ep, fd, target_file, target_ep_id, ev)?;
+        self.ctl_add(vfs, thread, &ep, fd, target_file, target_ep_id, ev, None)?;
         if disabled {
             let _guard = ep.lock.write();
             let mut inner = ep.inner.lock().unwrap();

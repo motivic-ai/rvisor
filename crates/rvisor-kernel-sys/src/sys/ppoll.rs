@@ -43,5 +43,5 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         }
     };
 
-    poll_impl(ctx, fds_ptr, nfds, deadline, sigmask_ptr, sigsetsize)
+    poll_impl(ctx, fds_ptr, nfds, tmo_p, deadline, sigmask_ptr, sigsetsize)
 }
