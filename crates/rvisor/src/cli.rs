@@ -248,7 +248,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "attach" => cmd_attach(&mut global, rest),
         "attach-ticket" => cmd_attach_ticket(&mut global, rest),
         "output" => cmd_output(&mut global, rest),
-        "snapshot" => cmd_snapshot(&mut global, rest),
+        "snapshot" | "snapshots" => cmd_snapshot(&mut global, rest),
         "clone" => cmd_clone(&mut global, rest),
         "resume" => cmd_resume(&mut global, rest),
         "fork" => cmd_fork(&mut global, rest),
@@ -1381,6 +1381,9 @@ fn cmd_exec(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
 }
 
 fn cmd_snapshot(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    if matches!(args.first().map(String::as_str), Some("delete" | "rm")) {
+        return cmd_snapshot_delete(global, &args[1..]);
+    }
     let mut id_arg: Option<String> = None;
     let mut mode = SnapshotMode::Stop;
     let mut i = 0;
@@ -1431,6 +1434,69 @@ fn cmd_snapshot(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
         if let Some(parts) = resp.captured_parts {
             println!("captured_parts: {parts}");
         }
+    }
+    Ok(EXIT_OK)
+}
+
+fn parse_snapshot_delete_args(
+    global: &mut GlobalOpts,
+    args: &[String],
+) -> Result<Option<(String, Option<u64>)>, CliExit> {
+    let mut digest_arg: Option<String> = None;
+    let mut tenant_id: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("snapshot-delete");
+                return Ok(None);
+            }
+            "--tenant-id" => {
+                let raw = next_value(args, &mut i, "--tenant-id")?;
+                tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
+            }
+            arg if !arg.starts_with('-') && digest_arg.is_none() => {
+                digest_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `snapshot delete`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let digest_raw = digest_arg.ok_or_else(|| {
+        CliExit::usage("usage: rvisor snapshot delete <64-HEX> [--tenant-id N] [--json]")
+    })?;
+    let digest_bytes = parse_digest(&digest_raw).map_err(CliExit::from_sdk)?;
+    let mut digest_hex = String::with_capacity(64);
+    for b in digest_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(digest_hex, "{b:02x}");
+    }
+    Ok(Some((digest_hex, tenant_id)))
+}
+
+fn cmd_snapshot_delete(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some((digest_hex, tenant_id)) = parse_snapshot_delete_args(global, args)? else {
+        return Ok(EXIT_OK);
+    };
+    let client = global.build_client()?;
+    let resp = match tenant_id {
+        Some(tid) => client.delete_snapshot_for_tenant(&digest_hex, tid),
+        None => client.delete_snapshot(&digest_hex),
+    }
+    .map_err(CliExit::from_sdk)?;
+    if global.json {
+        println!("{}", resp.to_json_value().to_json_string());
+    } else {
+        println!("deleted: {}", resp.deleted);
+        println!("manifest_digest: {}", resp.manifest_digest);
     }
     Ok(EXIT_OK)
 }
@@ -4930,6 +4996,9 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     if let Some(ref region) = info.region {
         println!("region: {region}");
     }
+    if let Some(ref snap) = info.last_snapshot {
+        println!("last_snapshot: {snap}");
+    }
     if let Some(ref exit) = info.exit {
         println!(
             "exit: reason={} exit_code={} exit_count={} exited_at_unix_ms={}",
@@ -5016,7 +5085,7 @@ fn print_root_help() {
          \x20 attach <ID>                  Attach this terminal to a running sandbox's console\n\
          \x20 attach-ticket <ID>           Mint a direct interactive attach ticket (POST /v1/sandboxes/<id>/attach-ticket)\n\
          \x20 output <ID>                  Print what a sandbox has written (GET /v1/sandboxes/<id>/output)\n\
-         \x20 snapshot <ID>                Snapshot a sandbox (fork|stop)\n\
+         \x20 snapshot <ID> | delete <DIG> Snapshot a sandbox (stop|fork|template|pass) or delete a snapshot manifest\n\
          \x20 clone                        Clone a new sandbox from a snapshot manifest digest\n\
          \x20 resume <ID>                  Resume a stopped sandbox keeping its job ID\n\
          \x20 fork <ID>                    Fork a sandbox (M3+)\n\
@@ -5137,8 +5206,15 @@ fn print_subcommand_help(cmd: &str) {
              while it runs and after it has exited. With --json the bytes are shown as UTF-8,\n\
              invalid sequences replaced; `offset` and `next` count the original bytes."
         ),
-        "snapshot" => println!(
-            "Usage: rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass] [--json]"
+        "snapshot" | "snapshots" => println!(
+            "Usage:\n\
+             \x20 rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass] [--json]\n\
+             \x20 rvisor snapshot delete <64-HEX> [--tenant-id N] [--json]"
+        ),
+        "snapshot-delete" => println!(
+            "Usage: rvisor snapshot delete <64-HEX> [--tenant-id N] [--json]\n\n\
+             Deletes a snapshot manifest via DELETE /v1/snapshots/<manifest_hex64>.\n\
+             Pass --tenant-id N when deleting on behalf of a specific tenant with an admin key."
         ),
         "clone" => println!(
             "Usage: rvisor clone --manifest-digest <64-HEX> [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--cpu-millis N] [--memory-mib N] [--name NAME] [--wait-ready|--no-wait] [--json]"
@@ -5742,5 +5818,48 @@ mod tests {
         assert!(human.contains("target_addr: 127.0.0.1:7443"));
         assert!(human.contains("fallback_attach_url: /v1/sandboxes/0:42/attach"));
         assert!(human.contains("ticket: tok-abc123"));
+    }
+
+    #[test]
+    fn snapshot_delete_parse_and_validate() {
+        let upper = "AA".repeat(32);
+        let lower = "aa".repeat(32);
+        let mut global = GlobalOpts::default();
+
+        let parsed = parse_snapshot_delete_args(&mut global, &s(&[upper.as_str()]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed, (lower.clone(), None));
+        assert!(!global.json);
+
+        let parsed2 = parse_snapshot_delete_args(
+            &mut global,
+            &s(&[lower.as_str(), "--tenant-id", "42", "--json"]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed2, (lower.clone(), Some(42)));
+        assert!(global.json);
+
+        let mut help_global = GlobalOpts::default();
+        assert!(
+            parse_snapshot_delete_args(&mut help_global, &s(&["--help"]))
+                .unwrap()
+                .is_none()
+        );
+
+        for bad in [
+            &[][..],
+            &["not-a-digest"][..],
+            &["aa"][..],
+            &[lower.as_str(), "--tenant-id", "abc"][..],
+            &[lower.as_str(), "extra"][..],
+            &[lower.as_str(), "--unknown"][..],
+        ] {
+            let mut g = GlobalOpts::default();
+            let err = parse_snapshot_delete_args(&mut g, &s(bad))
+                .expect_err(&format!("expected usage error for {bad:?}"));
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
     }
 }
