@@ -9,6 +9,7 @@
 //!   (natively on Linux; inside the arm64 Linux dev container on macOS)
 //! - `conform [args...]`: runs the conformance harness (`rvisor-conformance`, release build)
 //! - `bench <name> [args...]`: runs benchmarks and scoreboards (`rvisor-bench`, release build);
+//!   `bench hooks [args...]` runs `cargo bench -p rvisor-infra-scheduler --bench hook_chain`;
 //!   `bench net` runs `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`;
 //!   `bench storage [suite...]` runs the storage swath's `storage_runsc_bench` (rootfs/volume),
 //!   `snapshot_runsc_bench` (snapshot), and `v7_workload_bench` (shared-volume V7) harnesses
@@ -115,6 +116,7 @@ fn print_usage() {
          \x20                                        Run <crate>'s tests on Linux (native or arm64 dev container)\n\
          \x20 conform [args...]                      Run conformance suite in release mode (rvisor-conformance)\n\
          \x20 bench <name> [args...]                 Run benchmark or scoreboard in release mode (e.g. `bench join`)\n\
+         \x20 bench hooks [args...]                  Run the scheduler hook chain scaling bench (`hook_chain`)\n\
          \x20 bench net [args...]                    Run the network swath's guest TCP bench (`guest_tcp_3col`)\n\
          \x20 bench storage [suite...]               Run the storage swath's benches (rootfs/volume, snapshot, shared-volume V7)\n\
          \x20 local-stack [up|smoke] [--no-build] [--release] [args...]\n\
@@ -331,6 +333,46 @@ fn cmd_conform(root: &Path, args: &[String]) -> Result<(), String> {
     run_checked(&mut cmd, "cargo xtask conform (--release)")
 }
 
+fn build_bench_cargo_args(args: &[String]) -> Vec<String> {
+    let mut cargo_args: Vec<String> = match args.first().map(String::as_str) {
+        Some("net") => vec![
+            "bench".to_owned(),
+            "-p".to_owned(),
+            "rvisor-infra-edge".to_owned(),
+            "--bench".to_owned(),
+            "guest_tcp_3col".to_owned(),
+        ],
+        Some("hooks") => vec![
+            "bench".to_owned(),
+            "-p".to_owned(),
+            "rvisor-infra-scheduler".to_owned(),
+            "--bench".to_owned(),
+            "hook_chain".to_owned(),
+        ],
+        _ => {
+            let mut out = vec![
+                "run".to_owned(),
+                "--release".to_owned(),
+                "-p".to_owned(),
+                "rvisor-bench".to_owned(),
+                "--".to_owned(),
+            ];
+            out.extend(args.iter().cloned());
+            return out;
+        }
+    };
+    let trailing = if args.get(1).map(String::as_str) == Some("--") {
+        &args[2..]
+    } else {
+        &args[1..]
+    };
+    if !trailing.is_empty() {
+        cargo_args.push("--".to_owned());
+        cargo_args.extend(trailing.iter().cloned());
+    }
+    cargo_args
+}
+
 fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("usage: cargo xtask bench <name> [args...] (try `cargo xtask bench list` or `cargo xtask bench join`)".into());
@@ -378,23 +420,9 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
         ]);
         run_checked(&mut build, "build drain-bench binaries (--release)")?;
     }
+    let cargo_args = build_bench_cargo_args(args);
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root);
-    if args[0] == "net" {
-        cmd.args([
-            "bench",
-            "-p",
-            "rvisor-infra-edge",
-            "--bench",
-            "guest_tcp_3col",
-        ]);
-        if args.len() > 1 {
-            cmd.arg("--").args(&args[1..]);
-        }
-    } else {
-        cmd.args(["run", "--release", "-p", "rvisor-bench", "--"])
-            .args(args);
-    }
+    cmd.current_dir(root).args(&cargo_args);
     run_checked(&mut cmd, "cargo xtask bench (--release)")
 }
 
@@ -832,6 +860,7 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/vdso_clock.rs", "vdso-clock"),
         ("fixtures/proc_model.rs", "proc-model"),
     ];
 
@@ -899,6 +928,7 @@ fn build_x86_64_fixtures_with_targets(
             "fixtures/spinloop_raw_sigaction.rs",
             "spinloop-raw-sigaction",
         ),
+        ("fixtures/vdso_clock.rs", "vdso-clock"),
         ("fixtures/proc_model.rs", "proc-model"),
     ];
 
@@ -2494,5 +2524,95 @@ mod tests {
                 "expected error to list `{name}`, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn build_bench_cargo_args_routes_hooks_net_and_rvisor_bench() {
+        let build = |args: &[&str]| {
+            build_bench_cargo_args(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+        };
+
+        assert_eq!(
+            build(&["hooks"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-scheduler",
+                "--bench",
+                "hook_chain",
+            ]
+        );
+        assert_eq!(
+            build(&["hooks", "--nocapture", "--exact"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-scheduler",
+                "--bench",
+                "hook_chain",
+                "--",
+                "--nocapture",
+                "--exact",
+            ]
+        );
+        assert_eq!(
+            build(&["hooks", "--", "--nocapture"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-scheduler",
+                "--bench",
+                "hook_chain",
+                "--",
+                "--nocapture",
+            ]
+        );
+        assert_eq!(
+            build(&["hooks", "--"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-scheduler",
+                "--bench",
+                "hook_chain",
+            ]
+        );
+
+        assert_eq!(
+            build(&["net"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-edge",
+                "--bench",
+                "guest_tcp_3col",
+            ]
+        );
+        assert_eq!(
+            build(&["net", "--iters", "5"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-edge",
+                "--bench",
+                "guest_tcp_3col",
+                "--",
+                "--iters",
+                "5",
+            ]
+        );
+
+        assert_eq!(
+            build(&["join", "--live"]),
+            vec![
+                "run",
+                "--release",
+                "-p",
+                "rvisor-bench",
+                "--",
+                "join",
+                "--live"
+            ]
+        );
     }
 }

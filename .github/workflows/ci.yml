@@ -122,12 +122,27 @@ jobs:
       - name: Run default workspace tests (main stays green)
         if: steps.plan.outputs.tests != 'none'
         timeout-minutes: 20
+        env:
+          # Cap concurrent rustc/ld jobs at 2 on 4-vCPU runners so even cold-cache
+          # or Cargo.lock rebuilds cannot OOM the VM during parallel linking (#1023);
+          # cargo-nextest still executes tests across all 4 vCPUs.
+          CARGO_BUILD_JOBS: "2"
+          TEST_FILTER: ${{ steps.plan.outputs.test_filter }}
         run: |
           set -euo pipefail
           df -h /
-          extra=()
+          free -h
+          filter="$TEST_FILTER"
           if [ "${{ steps.plan.outputs.stack }}" != "false" ] || [ "${{ steps.plan.outputs.warden }}" != "false" ]; then
-            extra=(-E 'not binary(real_worker_lease)')
+            if [ -n "$filter" ]; then
+              filter="($filter) & not binary(real_worker_lease)"
+            else
+              filter='not binary(real_worker_lease)'
+            fi
+          fi
+          extra=()
+          if [ -n "$filter" ]; then
+            extra=(-E "$filter")
           fi
           cargo nextest run --no-tests=pass --status-level fail --final-status-level slow ${{ steps.plan.outputs.tests }} "${extra[@]}"
 
@@ -171,6 +186,7 @@ jobs:
           timeout 120 target/debug/rvisor local smoke --mode real --worker real --bin-dir target/debug
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-scheduler --test real_worker_lease -- --nocapture
+          RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-api --test create_inline_spec_real_worker -- --nocapture
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-data --test bare_supervised_raft -- --nocapture
           PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
 

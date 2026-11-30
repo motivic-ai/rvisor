@@ -60,7 +60,10 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             Ok(ns) => ns,
             Err(err) => return err.into(),
         };
-        let deadline = ClockId::Monotonic.deadline_after(duration_nanos);
+        let deadline = ctx
+            .tasks
+            .clock_rebase()
+            .deadline_after(ClockId::Monotonic, duration_nanos);
 
         // Store decoded arguments, post-`svc` PC, and armed deadline in
         // `RestartRecord` before blocking so any subsequent restart at this PC

@@ -10517,3 +10517,177 @@ step=node1_bg exit=137
 ```
 
 </details>
+
+---
+
+## 17. Two-Host Native arm64 `multihost_tunnel` (`UDP_SEGMENT`/`UDP_GRO` + `Switch::run`, Issue `#969`)
+
+- **Date:** 2026-11-30
+- **Issue:** `#969` (Phase 2 Step 3 under `#229`)
+- **Commit:** `37be950fd55cf98810831fa7669e74081932d4ad` (`origin/main`)
+- **Toolchain & Build Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (`release` optimised)
+- **Machine:** Two `c7g.xlarge` On-Demand AWS EC2 instances (4 vCPU AWS Graviton3 `Neoverse-V1` `aarch64`, 8 GiB RAM, ENA MTU `9001`, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws aarch64`) in the same AZ/subnet (`us-east-1c`), `net.core.rmem_max=4194304`, `net.core.wmem_max=4194304`, inter-VM ICMP ping RTT `0.239 / 0.466 / 1.295 ms` (min / avg / max, 0% loss).
+- **Commands (back-to-back cells, 3 trials per cell):**
+  - Build once on both hosts: `cargo bench -p rvisor-infra-edge --bench multihost_tunnel --no-run`
+  - **Cell A (baseline, no GSO/GRO, `spin`):** `RVISOR_NET_TUNNEL_GSO=0 RVISOR_EDGE_TUNNEL_RX_GRO=0 RVISOR_EDGE_INTERNET_TX_GSO=0 cargo bench -p rvisor-infra-edge --bench multihost_tunnel`
+  - **Cell B (default `UDP_SEGMENT` + `UDP_GRO`, `spin`):** `cargo bench -p rvisor-infra-edge --bench multihost_tunnel`
+  - **Cell C (production `Switch::run` + default GSO/GRO):** `RVISOR_NET_SWITCH_LOOP=run cargo bench -p rvisor-infra-edge --bench multihost_tunnel`
+
+### Summary (3-Trial Median [Min–Max], 2× `c7g.xlarge` Graviton3 `Neoverse-V1`)
+
+| Cell | Config | Tunnel 64 B RTT p50 (p99) | Native UDP 64 B RTT p50 | Tunnel Bulk Goodput (Loss) | Switch / Edge CPU (s/GB) |
+|---|---|---:|---:|---:|---:|
+| **A** | Baseline (`gso=0`, `gro=0`, `egso=0`, `spin`) | `155.52 [155.42–155.85] us` (`167.14 us`) | `97.42 us` | `1.48 [1.13–1.59] Gbit/s` (`47.99%`) | `3.02 / 5.28` |
+| **B** | Default (`UDP_SEGMENT` + `UDP_GRO`, `spin`) | `117.73 [116.25–118.33] us` (`129.05 us`) | `98.17 us` | `3.50 [3.12–4.17] Gbit/s` (`17.64%`) | `1.97 / 2.28` |
+| **C** | Production `Switch::run` + default GSO/GRO | `124.33 [123.38–124.53] us` (`133.61 us`) | `136.62 us` | `3.28 [3.13–3.29] Gbit/s` (`21.80%`) | `1.91 / 2.44` |
+
+*(Native bulk baseline across all 3 cells: UDP `4.84 Gbit/s`, TCP `4.97 Gbit/s`.)*
+
+### What Was Decided
+
+- **Confirms Decision 11 (`UDP_SEGMENT` + `UDP_GRO` on by default) on native arm64 Graviton3:** enabling GSO/GRO increases 2-host RVTN v2 tunnel bulk goodput by **2.36×** (`1.48 -> 3.50 Gbit/s`, peaking at `4.17 Gbit/s`), cuts edge reactor CPU by **2.32×** (`5.28 -> 2.28 s/GB`), and drops 64 B tunnel RTT p50 from `155.52 us` to **`117.73 us`** (`+19.56 us` over native UDP `98.17 us`).
+- **Confirms Decision 9 (`Switch::run` event loop on by default) on native arm64:** production `Switch::run` delivers **`124.33 us` p50 RTT** and **`3.28 Gbit/s`** at `1.91 s/GB` switch CPU — nearly matching the spin loop without burning idle CPU.
+- **Clarifies Open Decision 1 on arm64:** a single Graviton3 edge reactor thread (`tunnel_rx_threads=1`) reaches `100%` of 1 vCPU at `3.5–4.2 Gbit/s` (`2.28 s/GB`, causing `17.64%` UDP rcvbuf drops on unpaced bulk traffic, vs `0.00%` on `m7i.xlarge` at `1.72 s/GB` in §14). Multi-reactor (`SO_REUSEPORT`) or AES-128-GCM (`RVTN` v3) remains the path for 10–25 Gbit/s arm64 hosts.
+
+### Raw Output (Verbatim from Issue `#969`, cargo build log and hostnames omitted)
+
+<details>
+<summary>Host 2 (edge) output across Cells A, B, C at <code>37be950fd55cf98810831fa7669e74081932d4ad</code></summary>
+
+```text
+role: edge
+commit: 37be950fd55cf98810831fa7669e74081932d4ad
+Linux 7.0.0-1018-aws aarch64 GNU/Linux
+Ubuntu 24.04.5 LTS
+Architecture:                            aarch64
+CPU(s):                                  4
+Model name:                              Neoverse-V1
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           1           7
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+=== inter-VM ping RTT ===
+5 packets transmitted, 5 received, 0% packet loss, time 4087ms
+rtt min/avg/max/mdev = 0.239/0.466/1.295/0.414 ms
+=== CELL A (edge, baseline no GSO/GRO) ===
+edge tunnel_rx_batch=32 tunnel_rx_threads=1 tunnel_rx_gro=0 internet_tx_gso=0; switch tunnel_tx_gso=0 loop=spin
+kernel: switch UDP_SEGMENT available, edge UDP_GRO not requested
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 97.42 [97.07-97.66] us  p99 105.88 [105.51-105.93] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 155.52 [155.42-155.85] us  p99 167.14 [165.73-167.94] us
+  rtt 64 B  native TCP             p50 118.42 [98.28-118.54] us  p99 127.12 [106.09-128.35] us
+  bulk switch->edge  native UDP             goodput 4.84 [4.81-4.84] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 1.48 [1.13-1.59] Gbit/s
+  bulk switch->edge  native TCP             goodput 4.97 [4.97-4.97] Gbit/s
+  bulk switch->edge  tunnel loss % 47.99 [42.28-59.05]
+  cpu tunnel bulk switch thread s/GB sent             3.02 [2.90-3.02]
+  cpu tunnel bulk edge tunnel reactors s/GB received  5.28 [4.95-7.03]
+step=edge-cell-a exit=0
+=== CELL B (edge, default GSO/GRO + spin loop) ===
+edge tunnel_rx_batch=32 tunnel_rx_threads=1 tunnel_rx_gro=1 internet_tx_gso=1; switch tunnel_tx_gso=1 loop=spin
+kernel: switch UDP_SEGMENT available, edge UDP_GRO on
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 98.17 [97.91-98.23] us  p99 105.27 [105.19-105.55] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 117.73 [116.25-118.33] us  p99 129.05 [127.14-129.19] us
+  rtt 64 B  native TCP             p50 118.12 [99.23-136.71] us  p99 126.43 [107.71-147.13] us
+  bulk switch->edge  native UDP             goodput 4.84 [4.84-4.84] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 3.50 [3.12-4.17] Gbit/s
+  bulk switch->edge  native TCP             goodput 4.97 [4.97-4.97] Gbit/s
+  bulk switch->edge  tunnel loss % 17.64 [1.91-25.78]
+  cpu tunnel bulk switch thread s/GB sent             1.97 [1.97-1.99]
+  cpu tunnel bulk edge tunnel reactors s/GB received  2.28 [1.93-2.57]
+step=edge-cell-b exit=0
+=== CELL C (edge, production Switch::run + default GSO/GRO) ===
+edge tunnel_rx_batch=32 tunnel_rx_threads=1 tunnel_rx_gro=1 internet_tx_gso=1; switch tunnel_tx_gso=1 loop=run
+kernel: switch UDP_SEGMENT available, edge UDP_GRO on
+=== summary over 3 trials: median [min-max] ===
+  rtt 64 B  native UDP             p50 136.62 [136.59-136.95] us  p99 144.67 [144.06-145.98] us
+  rtt 64 B  tunnel (RVTN v2 HMAC)  p50 124.33 [123.38-124.53] us  p99 133.61 [133.38-133.72] us
+  rtt 64 B  native TCP             p50 98.20 [98.15-138.08] us  p99 113.78 [105.11-146.10] us
+  bulk switch->edge  native UDP             goodput 4.84 [4.83-4.84] Gbit/s
+  bulk switch->edge  tunnel (RVTN v2 HMAC)  goodput 3.28 [3.13-3.29] Gbit/s
+  bulk switch->edge  native TCP             goodput 4.97 [4.97-4.97] Gbit/s
+  bulk switch->edge  tunnel loss % 21.80 [21.22-25.19]
+  cpu tunnel bulk switch thread s/GB sent             1.91 [1.90-1.91]
+  cpu tunnel bulk edge tunnel reactors s/GB received  2.44 [2.42-2.55]
+step=edge-cell-c exit=0
+```
+
+</details>
+
+---
+
+## 18. Two-Host Real-NIC `service_router_bench` Remote TLS 1.3 Signer (Issue `#970`)
+
+- **Date:** 2026-11-30
+- **Issue:** `#970` (Phase 2 Step 3 under `#229`; settles Open Decision 4)
+- **Commit:** `37be950fd55cf98810831fa7669e74081932d4ad` (`origin/main`)
+- **Toolchain & Build Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (`release` optimised)
+- **Machine:** Two `c7i.xlarge` On-Demand AWS EC2 instances (4 vCPU Intel Xeon Platinum 8488C, 8 GiB RAM, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws x86_64`) in the same AZ/subnet (`us-east-1c`), inter-VM ICMP ping RTT `0.302 / 0.644 / 1.621 ms` (min / avg / max, 0% loss).
+- **Commands (3 back-to-back trials, 400 TLS 1.3 + H2 connections/trial, concurrency 16, 1 router thread, 40 hosts):**
+  - Host 1: `rvisor-infra-api --listen 0.0.0.0:18080 --state-dir "$STATE_DIR" --api-key bench-admin-token --ingress-signer-token bench-remote-signer-token --apps-domain bench.rvisor.internal` (provisioned with an ECDSA P-256 CA + wildcard cert `cert_id=1` and 40 tenants/routes).
+  - Host 2: `RVISOR_BENCH_MODE=remote-signer RVISOR_BENCH_API_ADDR=<API_IP>:18080 RVISOR_BENCH_API_TOKEN=bench-remote-signer-token RVISOR_BENCH_CERT_PEM=... RVISOR_BENCH_CA_CERT_PEM=... cargo bench -p rvisor-infra-edge --bench service_router_bench`
+
+### Summary (3-Trial Median [Min–Max], 2× `c7i.xlarge` Real NIC)
+
+| Mode | New TLS 1.3 + H2 CPS | Handshake + 1-req p50 | Handshake + 1-req p95 | Handshake + 1-req p99 | Signer Errors |
+|---|---:|---:|---:|---:|---:|
+| `ServiceRouter` (local key) | `4,353.2 [4,149.7–4,492.4] conns/s` | `3.54 [3.48–3.68] ms` | `4.46 [4.24–5.59] ms` | `4.91 [4.83–11.85] ms` | N/A |
+| `ServiceRouter` (`RemoteSigner`, `workers=4`) | `3,545.7 [3,511.2–3,547.5] conns/s` | `4.44 [4.34–4.51] ms` | `5.73 [5.70–5.99] ms` | `7.18 [7.15–7.56] ms` | `0` |
+| `ServiceRouter` (`RemoteSigner`, `workers=16`) | `3,451.5 [3,440.1–3,588.6] conns/s` | `4.51 [4.37–4.59] ms` | `6.15 [5.64–6.93] ms` | `7.79 [7.31–7.81] ms` | `0` |
+
+### What Was Decided (Settles Open Decision 4)
+
+- **Keep TLS private keys off edge nodes via `TlsKeySource::RemoteSigner` (`AsyncRemoteSignerPool`, default `workers=4` per router thread):** over a real `0.30 ms` inter-VM hop, remote ECDSA P-256 signing adds only **`+0.90 ms` p50** (`3.54 -> 4.44 ms`) and **`+2.27 ms` p99** (`4.91 -> 7.18 ms`) while sustaining **`3,545.7 conns/s`** per single router thread (**81.5%** of local-key CPS) with **`0` signer errors** across all `1,200` handshakes (`404` signer calls/trial including 4 warmup). `workers=4` already saturates the single-thread router (no benefit from `workers=16`).
+
+### Raw Output (Verbatim from Issue `#970`, cargo build log and hostnames omitted)
+
+<details>
+<summary>Host 2 (bench) output at <code>37be950fd55cf98810831fa7669e74081932d4ad</code></summary>
+
+```text
+role: bench
+commit: 37be950fd55cf98810831fa7669e74081932d4ad
+Linux 7.0.0-1018-aws x86_64 GNU/Linux
+Ubuntu 24.04.5 LTS
+Architecture:                            x86_64
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           1           6
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+=== inter-VM ping RTT ===
+5 packets transmitted, 5 received, 0% packet loss, time 4054ms
+rtt min/avg/max/mdev = 0.302/0.644/1.621/0.506 ms
+=== WAIT for Host 1 API provisioning ===
+step=wait-api exit=0 (fetched 2 certs from remote API)
+=== RUN service_router_bench (remote-signer over real NIC) ===
+# ServiceRouter Remote TLS 1.3 Signer Benchmark (3 Back-to-Back Trials)
+mode=external-peer api_addr=<API_IP>:18080 hosts=40 tenant_id=0 cert_id=1 router_threads=1 client_concurrency=16 conns_per_trial=400 signer_workers=[4, 16]
+
+=== TRIAL 1/3 ===
+  local_key:                  cps=4149.7 p50=3.48ms p95=5.59ms p99=11.85ms ok=400/400 client_errs=0
+  remote_signer(workers= 4):  cps=3547.5 p50=4.34ms p95=5.99ms p99=7.56ms ok=400/400 client_errs=0 signer_ok=404 signer_errs=0
+  remote_signer(workers=16):  cps=3451.5 p50=4.51ms p95=6.93ms p99=7.81ms ok=400/400 client_errs=0 signer_ok=404 signer_errs=0
+
+=== TRIAL 2/3 ===
+  local_key:                  cps=4492.4 p50=3.54ms p95=4.24ms p99=4.83ms ok=400/400 client_errs=0
+  remote_signer(workers= 4):  cps=3511.2 p50=4.51ms p95=5.73ms p99=7.15ms ok=400/400 client_errs=0 signer_ok=404 signer_errs=0
+  remote_signer(workers=16):  cps=3440.1 p50=4.59ms p95=6.15ms p99=7.31ms ok=400/400 client_errs=0 signer_ok=404 signer_errs=0
+
+=== TRIAL 3/3 ===
+  local_key:                  cps=4353.2 p50=3.68ms p95=4.46ms p99=4.91ms ok=400/400 client_errs=0
+  remote_signer(workers= 4):  cps=3545.7 p50=4.44ms p95=5.70ms p99=7.18ms ok=400/400 client_errs=0 signer_ok=404 signer_errs=0
+  remote_signer(workers=16):  cps=3588.6 p50=4.37ms p95=5.64ms p99=7.79ms ok=400/400 client_errs=0 signer_ok=404 signer_errs=0
+
+## 3-Trial Summary (Median [Min–Max], external-peer)
+| Mode | New TLS 1.3+H2 CPS | Handshake+1-req p50 | Handshake+1-req p95 | Handshake+1-req p99 | Signer Errors |
+|---|---:|---:|---:|---:|---:|
+| ServiceRouter (local key) | 4353.2 [4149.7–4492.4] conns/s | 3.54 [3.48–3.68] ms | 4.46 [4.24–5.59] ms | 4.91 [4.83–11.85] ms | N/A |
+| ServiceRouter (RemoteSigner, workers=4) | 3545.7 [3511.2–3547.5] conns/s | 4.44 [4.34–4.51] ms | 5.73 [5.70–5.99] ms | 7.18 [7.15–7.56] ms | 0 |
+| ServiceRouter (RemoteSigner, workers=16) | 3451.5 [3440.1–3588.6] conns/s | 4.51 [4.37–4.59] ms | 6.15 [5.64–6.93] ms | 7.79 [7.31–7.81] ms | 0 |
+step=remote-signer-bench exit=0
+```
+
+</details>

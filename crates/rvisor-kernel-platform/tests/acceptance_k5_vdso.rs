@@ -20,8 +20,8 @@ use rvisor_kernel_platform::vdso::arm64::{
     SYM_CLOCK_GETTIME, SYM_GETTIMEOFDAY, SYM_RT_SIGRETURN, build_arm64_vdso_image,
 };
 use rvisor_kernel_platform::vdso::{
-    VDSO_PAGE_SIZE, VvarData, VvarError, VvarPage, VvarUpdater, compute_mult_shift, elf_sysv_hash,
-    lookup_vdso_soname, lookup_vdso_symbol, ticks_to_nanos, ticks_to_nanos_ceil,
+    PooledVvar, VDSO_PAGE_SIZE, VvarData, VvarError, VvarPage, VvarUpdater, compute_mult_shift,
+    elf_sysv_hash, lookup_vdso_soname, lookup_vdso_symbol, ticks_to_nanos, ticks_to_nanos_ceil,
     vdso_page_for_layout, vvar_page_for_layout,
 };
 
@@ -440,6 +440,262 @@ fn k5_vvar_monotonic_clamping_never_steps_backward() {
         .expect("calibrate after from_existing_raw");
     assert!(after_reattach.mono_base_ns >= after_ntp.monotonic_at(c0 + 202));
     assert_eq!(after_reattach.clone_generation, 1);
+}
+
+#[test]
+fn k5_vvar_tracking_follows_off_nominal_clock_without_drift_or_backward_steps() {
+    let nominal = 24_000_000u64;
+    let c0 = 5_000_000u64;
+    let m0 = 7_000_000_000u64;
+    for ppm in [-200i64, -3, 0, 3, 200] {
+        let host_at = |c: u64, jitter: u64| -> u64 {
+            let ticks = u128::from(c - c0);
+            let ns = ticks * 1_000_000_000 * (1_000_000 + ppm) as u128
+                / (u128::from(nominal) * 1_000_000);
+            (u128::from(m0) + ns) as u64 + jitter
+        };
+        let page = VvarPage::new();
+        // SAFETY: `page` stays alive and exclusively written by `updater`.
+        let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+        let mut prev = updater
+            .recalibrate_tracking(host_at(c0, 40), 0, c0, nominal, || c0, |_| {})
+            .expect("first");
+        // One hour of 1 s recalibrations with 0..80 ns sampling jitter, publishing up to
+        // 2 ms of counter after the sample (a preempted warden thread).
+        for step in 1..=3600u64 {
+            let c = c0 + step * nominal;
+            let published = c + (step * 104_729) % 48_000;
+            let next = updater
+                .recalibrate_tracking(
+                    host_at(c, (step * 7919) % 81),
+                    0,
+                    c,
+                    nominal,
+                    || published,
+                    |_| {},
+                )
+                .expect("recalibrate");
+            assert_eq!(next.cntvct_base, published);
+            // Readers that finished on the old line sampled at most `published`.
+            assert!(
+                next.monotonic_at(published) >= prev.monotonic_at(published),
+                "ppm={ppm} step={step}: backward step"
+            );
+            prev = next;
+        }
+        let c_end = c0 + 3601 * nominal;
+        let lead = i128::from(prev.monotonic_at(c_end)) - i128::from(host_at(c_end, 40));
+        assert!(
+            lead.abs() < 20_000,
+            "ppm={ppm}: vDSO drifted {lead} ns from the tracked clock after 1 h"
+        );
+    }
+}
+
+#[test]
+fn k5_vvar_tracking_gives_back_a_lead_and_adopts_a_far_off_rate_smoothly() {
+    // The nominal frequency is an estimate 2000 ppm low (beyond `TRACKING_MAX_PPM`), so
+    // the first interval runs the guest fast and builds a ~2 ms lead. Tracking must adopt
+    // the measured rate, slew the lead away, and never step monotonic or realtime back.
+    let true_hz = 2_500_000_000u64;
+    let nominal = true_hz - true_hz / 500;
+    let (c0, m0, wall) = (1u64 << 40, 9_000_000_000u64, 1_700_000_000_000_000_000u64);
+    let host_at = |c: u64| m0 + (u128::from(c - c0) * 1_000_000_000 / u128::from(true_hz)) as u64;
+    let page = VvarPage::new();
+    // SAFETY: `page` stays alive and exclusively written by `updater`.
+    let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+    let mut prev = updater
+        .recalibrate_tracking(m0, wall, c0, nominal, || c0, |_| {})
+        .expect("first");
+    let mut leads = Vec::new();
+    for step in 1..=60u64 {
+        let c = c0 + step * true_hz;
+        let published = c + 20_000;
+        let next = updater
+            .recalibrate_tracking(
+                host_at(c),
+                wall + host_at(c) - m0,
+                c,
+                nominal,
+                || published,
+                |_| {},
+            )
+            .expect("recalibrate");
+        assert!(
+            next.monotonic_at(published) >= prev.monotonic_at(published),
+            "step {step}: monotonic stepped back"
+        );
+        assert!(
+            next.realtime_at(published) >= prev.realtime_at(published),
+            "step {step}: realtime stepped back"
+        );
+        leads.push(i128::from(next.monotonic_at(published)) - i128::from(host_at(published)));
+        prev = next;
+    }
+    assert!(
+        leads[0] > 1_000_000,
+        "expected a first-interval lead: {leads:?}"
+    );
+    let last = *leads.last().unwrap();
+    assert!(last.abs() < 20_000, "lead not given back: {leads:?}");
+    let real_lead = i128::from(prev.realtime_at(c0 + 61 * true_hz))
+        - i128::from(wall + host_at(c0 + 61 * true_hz) - m0);
+    assert!(real_lead.abs() < 20_000, "realtime lead {real_lead} ns");
+}
+
+#[test]
+fn k5_vvar_tracking_falls_back_when_the_counter_rate_is_far_from_nominal() {
+    let nominal = 24_000_000u64;
+    let true_hz = nominal + nominal * 3 / 100;
+    let page = VvarPage::new();
+    // SAFETY: `page` stays alive and exclusively written by `updater`.
+    let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+    updater
+        .recalibrate_tracking(1_000_000_000, 0, 100, nominal, || 100, |_| {})
+        .expect("first");
+    let c = 100 + 2 * true_hz;
+    assert_eq!(
+        updater.recalibrate_tracking(3_000_000_000, 0, c, nominal, || c, |_| {}),
+        Err(VvarError::InvalidFrequency)
+    );
+    assert!(
+        !page.snapshot().is_calibrated(),
+        "page must trap after a 3% rate error"
+    );
+}
+
+#[test]
+fn k5_vvar_tracking_fallback_switch_never_steps_monotonic_back() {
+    // The counter runs 3% faster than nominal, so the first second's line ends ~30 ms
+    // ahead of the tracked clock. When the rate check trips, the syscall clock the guest
+    // falls back to must already be at or past the last fast-path reading.
+    let nominal = 24_000_000u64;
+    let true_hz = nominal + nominal * 3 / 100;
+    let (c0, m0) = (100u64, 1_000_000_000u64);
+    let host_at = |c: u64| m0 + (u128::from(c - c0) * 1_000_000_000 / u128::from(true_hz)) as u64;
+    let page = VvarPage::new();
+    // SAFETY: `page` stays alive and exclusively written by `updater`.
+    let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+    let fast = updater
+        .recalibrate_tracking(m0, 0, c0, nominal, || c0, |_| {})
+        .expect("first");
+    let c = c0 + true_hz;
+    // The switch is published 100 us of counter after the sample; a reader can have
+    // finished on the old line at any counter value up to then.
+    let published = c + true_hz / 10_000;
+    let last_fast_read = fast.monotonic_at(published);
+    assert!(last_fast_read > host_at(published) + 25_000_000);
+
+    // The caller's part: its syscall clock is the tracked clock plus an offset.
+    let syscall_offset = std::cell::Cell::new(0u64);
+    let raise = |floor: u64| syscall_offset.set(floor.saturating_sub(host_at(published)));
+    assert_eq!(
+        updater.recalibrate_tracking(host_at(c), 0, c, nominal, || published, raise),
+        Err(VvarError::InvalidFrequency)
+    );
+    assert!(!page.snapshot().is_calibrated());
+    let first_syscall_read = host_at(published) + syscall_offset.get();
+    assert!(
+        first_syscall_read >= last_fast_read,
+        "CLOCK_MONOTONIC stepped back {} ns across the fallback switch",
+        last_fast_read - first_syscall_read
+    );
+    assert_eq!(updater.mono_clamp_ns(), first_syscall_read);
+
+    // Still tripped a second later: nothing more to raise.
+    let c2 = c + true_hz;
+    assert_eq!(
+        updater.recalibrate_tracking(host_at(c2), 0, c2, nominal, || c2, |_| panic!("raised")),
+        Err(VvarError::InvalidFrequency)
+    );
+}
+
+#[test]
+fn k5_vvar_leaving_fallback_never_starts_behind_the_syscall_clock() {
+    // The counter runs 0.9% slower than nominal (inside the tolerance), so nominal
+    // under-estimates the time between the clock sample and the publish. Guests in
+    // fallback read the syscall clock itself up to the publish, so the new line must
+    // start at or above it, with a 2 ms and with no sample-to-publish delay.
+    let nominal = 2_500_000_000u64;
+    let true_hz = nominal - nominal * 9 / 1000;
+    let (c0, m0) = (1u64 << 40, 5_000_000_000u64);
+    let offset = std::cell::Cell::new(0u64);
+    let syscall_at = |c: u64| {
+        let ns = (u128::from(c - c0) * 1_000_000_000).div_ceil(u128::from(true_hz));
+        m0 + ns as u64 + offset.get()
+    };
+    let page = VvarPage::new();
+    // SAFETY: `page` stays alive and exclusively written by `updater`.
+    let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+    for (step, delay) in [(0u64, 5_000_000u64), (1, 0), (2, 5_000_000)] {
+        let c = c0 + step * (true_hz / 4);
+        let published = c + delay;
+        let line = updater
+            .recalibrate_tracking(syscall_at(c), 0, c, nominal, || published, |_| {})
+            .expect("calibrate");
+        assert!(
+            line.monotonic_at(published) >= syscall_at(published),
+            "step {step}: line starts {} ns behind the syscall clock",
+            syscall_at(published) - line.monotonic_at(published)
+        );
+        // Back to fallback 10 ms later, as a snapshot freeze does.
+        let later = published + true_hz / 100;
+        updater.fall_back_with(
+            || later,
+            |floor| offset.set(offset.get() + floor.saturating_sub(syscall_at(later))),
+        );
+        assert!(syscall_at(later) >= line.monotonic_at(later), "step {step}");
+    }
+}
+
+#[test]
+fn k5_vvar_seeded_seqlock_never_matches_a_page_that_started_at_zero() {
+    let start = |seed: Option<u32>| {
+        let page = VvarPage::new();
+        // SAFETY: `page` stays alive and exclusively written by `updater`.
+        let mut updater = unsafe { VvarUpdater::from_raw(page.as_mut_ptr()) }.expect("updater");
+        if let Some(seed) = seed {
+            updater.seed_seq(seed);
+        }
+        updater.set_clone_generation(1);
+        updater
+            .calibrate(5_000, 6_000, 100, 24_000_000)
+            .expect("calibrate")
+            .seq
+    };
+    // Every unseeded page is at the same sequence number once it is calibrated.
+    assert_eq!(start(None), 4);
+    assert_eq!(start(Some(0x8000_0007)), 0x8000_000a);
+}
+
+#[test]
+fn k5_pooled_vvar_writes_into_its_extent_and_keeps_it_resident() {
+    // Any working host will do if another test in this binary installed one first.
+    let _ = rvisor_kernel_core::init_host(Box::leak(Box::new(
+        rvisor_kernel_platform::PortableHost::new(),
+    )));
+    let pool = Arc::new(rvisor_kernel_frames::ExtentPool::new());
+
+    let two = pool.alloc_extent(2).expect("two pages");
+    assert!(PooledVvar::new(Arc::clone(&pool), two).is_err());
+    pool.release_range(two).expect("release");
+
+    let slice = pool.alloc_extent(1).expect("vvar page");
+    let mut vvar = PooledVvar::new(Arc::clone(&pool), slice).expect("pooled vvar");
+    assert_eq!(pool.page_refcount(slice.extent, 0), 2);
+    let data = vvar
+        .updater_mut()
+        .calibrate(5_000, 6_000, 100, 24_000_000)
+        .expect("calibrate");
+    assert_eq!(pool.read_u32(slice.extent, 0x20).unwrap(), data.mult);
+    assert_eq!(pool.read_u64(slice.extent, 0x10).unwrap(), 5_000);
+
+    // The updater's own reference keeps the page alive after its allocator lets go.
+    pool.release_range(slice).expect("release");
+    vvar.updater_mut().set_clone_generation(7);
+    assert_eq!(pool.read_u64(slice.extent, 0x30).unwrap(), 7);
+    drop(vvar);
+    assert_eq!(pool.live_frames(), 0);
 }
 
 #[test]
