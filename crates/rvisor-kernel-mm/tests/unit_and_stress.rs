@@ -1359,6 +1359,51 @@ fn prot_write_only_readable_anonymous_cow_and_mprotect() {
         0xDEAD_BEEF_0000_0042
     );
 
+    // 4. PROT_WRITE|PROT_EXEC (`-wx`) on a shared CoW page: after fork_cow, installed_prot
+    // drops to Prot::EXEC (`--x`); an Access::EXEC stays shared, while an Access::READ must
+    // break CoW and upgrade to PROT_WRITE|PROT_EXEC instead of faulting with SIGSEGV.
+    let wx = Prot::WRITE.union(Prot::EXEC);
+    let va3 = mm
+        .mmap_anonymous(
+            &thread,
+            parent,
+            0,
+            PAGE_U64,
+            wx,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    mm.write_guest_u64(parent, va3, 0x1357_2468_ABCD_EF01)
+        .unwrap();
+    let child3 = mm.fork_cow(&thread, parent).unwrap();
+    assert_eq!(mm.installed_prot(parent, va3).unwrap(), Some(Prot::EXEC));
+    assert_eq!(
+        mm.handle_fault(parent, va3, Access::EXEC).unwrap(),
+        FaultResolution::AlreadyMapped {
+            page_va: va3,
+            installed_prot: Prot::EXEC,
+        }
+    );
+    assert_eq!(
+        mm.handle_fault(parent, va3, Access::READ).unwrap(),
+        FaultResolution::CowBroken {
+            page_va: va3,
+            installed_prot: wx,
+        }
+    );
+    assert_eq!(
+        mm.handle_fault(child3, va3, Access::READ).unwrap(),
+        FaultResolution::Mapped {
+            page_va: va3,
+            installed_prot: wx,
+        }
+    );
+    assert_eq!(
+        mm.read_guest_u64(child3, va3).unwrap(),
+        0x1357_2468_ABCD_EF01
+    );
+
+    mm.destroy_address_space(&thread, child3).unwrap();
     mm.destroy_address_space(&thread, child2).unwrap();
     mm.destroy_address_space(&thread, child).unwrap();
     mm.destroy_address_space(&thread, parent).unwrap();

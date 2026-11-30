@@ -25,7 +25,7 @@ use crate::file_content::{
 };
 use crate::space::{
     MAX_COW_BATCH_PAGES, MmManager, PAGE_SIZE_U64, SpaceSlot, ZERO_PAGE, prot_allows_read,
-    prot_satisfies_access,
+    prot_satisfies_access, ro_prot_needs_write,
 };
 use crate::types::{FileContentMeta, MappingFlags, align_down, prot_from_abi};
 use crate::vma::{VmaEntry, validate_and_align_len, validate_user_range};
@@ -1598,7 +1598,7 @@ impl<P: Platform> MmManager<P> {
                 if vma.flags.is_private()
                     && !has_valid_backing
                     && vma.prot.write()
-                    && (access == Access::WRITE || ro_prot == Prot::NONE)
+                    && (access == Access::WRITE || ro_prot_needs_write(ro_prot, access))
                 {
                     let new_slice = self.pool.alloc_extent(1)?;
                     let extent_run = match self.pool.extent_run(new_slice) {
@@ -1686,9 +1686,12 @@ impl<P: Platform> MmManager<P> {
                             && !cur_prot.write()
                             && (access == Access::WRITE
                                 || access.is_imprecise()
-                                || ro_prot == Prot::NONE)
+                                || ro_prot_needs_write(ro_prot, access))
                     }
-                    _ => vma.prot.write() && (access == Access::WRITE || ro_prot == Prot::NONE),
+                    _ => {
+                        vma.prot.write()
+                            && (access == Access::WRITE || ro_prot_needs_write(ro_prot, access))
+                    }
                 };
 
                 if wants_write {
@@ -1863,9 +1866,12 @@ impl<P: Platform> MmManager<P> {
                         && !cur_prot.write()
                         && (access == Access::WRITE
                             || access.is_imprecise()
-                            || ro_prot == Prot::NONE)
+                            || ro_prot_needs_write(ro_prot, access))
                 }
-                _ => vma.prot.write() && (access == Access::WRITE || ro_prot == Prot::NONE),
+                _ => {
+                    vma.prot.write()
+                        && (access == Access::WRITE || ro_prot_needs_write(ro_prot, access))
+                }
             };
 
             if wants_write && cow_on_write {
@@ -2112,7 +2118,7 @@ impl<P: Platform> MmManager<P> {
                 let shared = self.pool.is_shared(page_slice);
                 if shared && vma.prot.write() {
                     let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
-                    if access == Access::WRITE || ro_prot == Prot::NONE {
+                    if access == Access::WRITE || ro_prot_needs_write(ro_prot, access) {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
                         if let Err(e) = self.platform.map_extent(
                             slot.platform_space,
@@ -2192,7 +2198,9 @@ impl<P: Platform> MmManager<P> {
                 let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
                 let wants_write = vma.prot.write()
                     && !cur_prot.write()
-                    && (access == Access::WRITE || access.is_imprecise() || ro_prot == Prot::NONE);
+                    && (access == Access::WRITE
+                        || access.is_imprecise()
+                        || ro_prot_needs_write(ro_prot, access));
                 if wants_write {
                     if self.pool.is_shared(page_slice) {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;

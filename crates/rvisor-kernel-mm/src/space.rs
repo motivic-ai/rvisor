@@ -2596,8 +2596,8 @@ impl<P: Platform> MmManager<P> {
                     vma.flags.is_private() && self.is_slice_externally_shared(&slot, page_slice);
                 if shared_private && vma.prot.write() {
                     let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
-                    // Break CoW immediately if explicit WRITE fault or write-only VMA.
-                    if access == Access::WRITE || ro_prot == Prot::NONE {
+                    // Break CoW immediately if explicit WRITE fault or `ro_prot` cannot satisfy `access`.
+                    if access == Access::WRITE || ro_prot_needs_write(ro_prot, access) {
                         let (new_slice, new_run) = self.alloc_cow_copy(page_slice)?;
                         if let Err(e) = self.platform.map_extent(
                             slot.platform_space,
@@ -2679,7 +2679,9 @@ impl<P: Platform> MmManager<P> {
                 let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
                 let wants_write = vma.prot.write()
                     && !cur_prot.write()
-                    && (access == Access::WRITE || access.is_imprecise() || ro_prot == Prot::NONE);
+                    && (access == Access::WRITE
+                        || access.is_imprecise()
+                        || ro_prot_needs_write(ro_prot, access));
 
                 if wants_write {
                     // Infer (or confirm) write fault!
@@ -4574,6 +4576,15 @@ fn stale_exec_view(run: &ActiveRun) -> bool {
 #[inline]
 pub(crate) const fn prot_allows_read(prot: Prot) -> bool {
     prot.read() || prot.write()
+}
+
+/// Whether stripping `Prot::WRITE` (`ro_prot`) cannot satisfy `access` — true
+/// when the VMA is pure `PROT_WRITE` (`ro_prot == Prot::NONE`) or when a read
+/// faults on `PROT_WRITE | PROT_EXEC` (`-wx`, where `ro_prot == Prot::EXEC`
+/// does not permit `Access::READ`).
+#[inline]
+pub(crate) const fn ro_prot_needs_write(ro_prot: Prot, access: Access) -> bool {
+    ro_prot.0 == Prot::NONE.0 || (access.0 == Access::READ.0 && !ro_prot.read())
 }
 
 #[inline]
