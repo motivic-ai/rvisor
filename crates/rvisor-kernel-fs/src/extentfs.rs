@@ -547,6 +547,10 @@ pub trait FileContentHost: Send + Sync + 'static {
     /// so modified base files are never evicted and discarded after `munmap`.
     fn has_dirty_pages(&self, fc: Handle<FileContent>) -> bool;
 
+    /// Resident page runs of `fc` as `(first_page, page_count, writable)` in ascending order;
+    /// a writable run is `fc`'s own copy, shared with neither the backing nor a snapshot.
+    fn resident_page_runs(&self, fc: Handle<FileContent>) -> Result<Vec<(u64, u64, bool)>, Errno>;
+
     fn destroy_file_content(
         &self,
         thread: &RegisteredThread,
@@ -647,6 +651,16 @@ impl<P: Platform + 'static> FileContentHost for MmManager<P> {
 
     fn has_dirty_pages(&self, fc: Handle<FileContent>) -> bool {
         self.file_content_is_dirty(fc)
+    }
+
+    fn resident_page_runs(&self, fc: Handle<FileContent>) -> Result<Vec<(u64, u64, bool)>, Errno> {
+        let runs = self
+            .file_content_resident_extents(fc)
+            .map_err(mm_err_to_errno)?;
+        Ok(runs
+            .into_iter()
+            .map(|(page, slice, cow)| (page, u64::from(slice.page_count), !cow))
+            .collect())
     }
 
     fn destroy_file_content(
@@ -1028,6 +1042,19 @@ impl FileContentHost for StandaloneFileContentHost {
         slot.dirty.load(Ordering::Acquire)
     }
 
+    fn resident_page_runs(&self, fc: Handle<FileContent>) -> Result<Vec<(u64, u64, bool)>, Errno> {
+        let slot = self.get_slot(fc)?;
+        let st = slot.state.read().unwrap();
+        let mut runs: Vec<(u64, u64, bool)> = Vec::new();
+        for (&page, &(_, cow)) in &st.pages {
+            match runs.last_mut() {
+                Some((start, n, w)) if *start + *n == page && *w == !cow => *n += 1,
+                _ => runs.push((page, 1, !cow)),
+            }
+        }
+        Ok(runs)
+    }
+
     fn destroy_file_content(
         &self,
         _thread: &RegisteredThread,
@@ -1091,6 +1118,52 @@ pub struct ExtentFsStats {
     pub base_bytes_read: u64,
     /// Total whiteout entries created when unlinking/renaming base image entries.
     pub whiteouts_created: u64,
+}
+
+/// What [`ExtentFs::overlay_changes`] reports: every directory and inode the overlay changed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExtentOverlayChanges {
+    pub dirs: Vec<ExtentDirChange>,
+    pub inodes: Vec<ExtentInodeChange>,
+}
+
+/// A directory whose entries differ from the base image. Its entries are the base image's,
+/// less `removed`, with `entries` added (replacing a base entry of the same name).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExtentDirChange {
+    pub ino: u64,
+    /// Base entry names hidden by a whiteout, sorted.
+    pub removed: Vec<Vec<u8>>,
+    /// Entries held by the overlay (created, linked or renamed here) as `(name, child ino)`, sorted.
+    pub entries: Vec<(Vec<u8>, u64)>,
+}
+
+/// An inode the overlay created, or a base inode whose metadata or data it changed, with the
+/// attributes the guest sees now.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtentInodeChange {
+    pub ino: u64,
+    /// Full mode including `S_IFMT`.
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub mtime_ns: u64,
+    pub rdev: u64,
+    /// Target of a symlink the overlay created.
+    pub symlink_target: Option<Vec<u8>>,
+    /// Regular-file data held by the overlay; `None` leaves the base data as it is.
+    pub data: Option<ExtentDataChange>,
+}
+
+/// The data of a regular file in the overlay: bytes in `runs` come from
+/// [`ExtentFs::read_overlay_file`]; the rest reads as the base file below `base_valid_bytes`
+/// and as zeros above it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExtentDataChange {
+    pub base_valid_bytes: u64,
+    /// Sorted, disjoint `[start, end)` byte ranges within the file size.
+    pub runs: Vec<(u64, u64)>,
 }
 
 struct ExtentFsCounters {
@@ -1287,6 +1360,22 @@ impl FileBacking for ExtentFileBacking {
 struct ExtentFileWriteState {
     copied_up_units: BTreeSet<u64>,
     base_valid_bytes: u64,
+    /// Page runs below `base_valid_bytes` seen writable by [`ExtentFileHandle::changed_data`],
+    /// kept so a later write-protect (snapshot capture) does not hide them.
+    seen_writable: Vec<(u64, u64)>,
+}
+
+fn merge_runs(mut runs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    runs.retain(|&(a, b)| a < b);
+    runs.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    for (a, b) in runs {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
 }
 
 struct ExtentFileHandle {
@@ -1309,6 +1398,53 @@ impl ExtentFileHandle {
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
         self.content_host.read_file(self.fc, offset, dst)
+    }
+
+    /// Byte ranges of this file that the overlay holds: copied-up units, pages written through
+    /// a mapping, and everything resident past the base data.
+    fn changed_data(&self) -> Result<ExtentDataChange, Errno> {
+        let mut st = self.write_state.lock().unwrap();
+        let size = self.content_host.file_size(self.fc)?;
+        let resident = self.content_host.resident_page_runs(self.fc)?;
+        let base_valid = if self.is_base_file {
+            st.base_valid_bytes.min(size)
+        } else {
+            0
+        };
+        let valid_pages = base_valid.div_ceil(PAGE_SIZE_U64);
+        let mut seen = core::mem::take(&mut st.seen_writable);
+        seen.extend(
+            resident
+                .iter()
+                .filter(|r| r.2)
+                .map(|&(p, n, _)| (p, (p + n).min(valid_pages))),
+        );
+        st.seen_writable = merge_runs(seen);
+
+        let mut ranges: Vec<(u64, u64)> = st
+            .seen_writable
+            .iter()
+            .map(|&(a, b)| (a * PAGE_SIZE_U64, (b * PAGE_SIZE_U64).min(base_valid)))
+            .collect();
+        ranges.extend(st.copied_up_units.iter().map(|&u| {
+            let unit = self.units[u as usize];
+            let end = unit.file_offset.saturating_add(unit.len);
+            (unit.file_offset, end.min(base_valid))
+        }));
+        let tail_page = base_valid / PAGE_SIZE_U64;
+        ranges.extend(
+            resident
+                .iter()
+                .filter(|r| r.0 + r.1 > tail_page)
+                .map(|&(p, n, _)| (p.max(tail_page) * PAGE_SIZE_U64, (p + n) * PAGE_SIZE_U64)),
+        );
+        for r in &mut ranges {
+            r.1 = r.1.min(size);
+        }
+        Ok(ExtentDataChange {
+            base_valid_bytes: base_valid,
+            runs: merge_runs(ranges),
+        })
     }
 
     fn file_size(&self) -> Result<u64, Errno> {
@@ -1666,6 +1802,9 @@ struct LiveFileEntry {
 struct OverlayState {
     /// Whiteouts per directory `dir_ino`: child names hidden from the base image.
     whiteouts: HashMap<u64, HashSet<Vec<u8>>>,
+    /// Entries the overlay holds per directory `dir_ino` (created, linked or renamed there):
+    /// `name -> (child ino, child inode)`, for [`ExtentFs::overlay_changes`].
+    entries: HashMap<u64, HashMap<Vec<u8>, (u64, Handle<Inode>)>>,
     /// Known base `(dir_ino, name)` entries discovered outside kernel locks so
     /// `on_entry_removed` / `on_entry_renamed` can check base presence with zero I/O.
     known_base_entries: HashSet<(u64, Vec<u8>)>,
@@ -1684,6 +1823,17 @@ struct OverlayState {
     /// because an active `mmap` still held a reverse-map reference; retried on subsequent
     /// teardowns and `ExtentFs::unmount`.
     orphaned_fcs: Vec<Handle<FileContent>>,
+}
+
+impl OverlayState {
+    fn take_entry(&mut self, dir_ino: u64, name: &[u8]) -> Option<(u64, Handle<Inode>)> {
+        let names = self.entries.get_mut(&dir_ino)?;
+        let entry = names.remove(name);
+        if names.is_empty() {
+            self.entries.remove(&dir_ino);
+        }
+        entry
+    }
 }
 
 struct ExtentFsBacking {
@@ -1776,6 +1926,7 @@ impl ExtentFsBacking {
             dirty: AtomicBool::new(false),
             write_state: Mutex::new(ExtentFileWriteState {
                 copied_up_units: BTreeSet::new(),
+                seen_writable: Vec::new(),
                 base_valid_bytes: base_size,
             }),
         });
@@ -1899,6 +2050,7 @@ impl ExtentFsBacking {
             }
             ov.base_inode_handles.clear();
             ov.overlay_meta.clear();
+            ov.entries.clear();
             let live: Vec<LiveFileEntry> = ov.live_files.drain().map(|(_, v)| v).collect();
             let orphans = core::mem::take(&mut ov.orphaned_fcs);
             (live, orphans)
@@ -2173,6 +2325,7 @@ impl FsBacking for ExtentFsBacking {
             dirty: AtomicBool::new(true),
             write_state: Mutex::new(ExtentFileWriteState {
                 copied_up_units: BTreeSet::new(),
+                seen_writable: Vec::new(),
                 base_valid_bytes: 0,
             }),
         });
@@ -2275,6 +2428,10 @@ impl FsBacking for ExtentFsBacking {
                 ov.whiteouts.remove(&parent_ino);
             }
         }
+        ov.entries
+            .entry(parent_ino)
+            .or_default()
+            .insert(name.to_vec(), (child_ino, child_inode));
         if !Self::is_base_ino(child_ino)
             && let Some(entry) = ov.live_files.get_mut(&child_ino)
         {
@@ -2283,10 +2440,11 @@ impl FsBacking for ExtentFsBacking {
     }
 
     fn on_entry_removed(&self, parent_ino: u64, name: &[u8], _child_ino: u64, _is_dir: bool) {
+        let mut ov = self.overlay.lock().unwrap();
+        ov.take_entry(parent_ino, name);
         if !Self::is_base_ino(parent_ino) {
             return;
         }
-        let mut ov = self.overlay.lock().unwrap();
         if ov.known_base_entries.contains(&(parent_ino, name.to_vec())) {
             let inserted = ov
                 .whiteouts
@@ -2307,11 +2465,20 @@ impl FsBacking for ExtentFsBacking {
         old_name: &[u8],
         new_parent_ino: u64,
         new_name: &[u8],
-        _moved_ino: u64,
+        moved_ino: u64,
         _replaced_ino: Option<u64>,
         _is_dir: bool,
     ) {
         let mut ov = self.overlay.lock().unwrap();
+        let moved = ov
+            .take_entry(old_parent_ino, old_name)
+            .map(|(_, h)| h)
+            .or_else(|| ov.base_inode_handles.get(&moved_ino).copied())
+            .unwrap_or(Handle::INVALID);
+        ov.entries
+            .entry(new_parent_ino)
+            .or_default()
+            .insert(new_name.to_vec(), (moved_ino, moved));
         // Record whiteout at source if `(old_parent_ino, old_name)` belongs to the base image.
         if Self::is_base_ino(old_parent_ino)
             && ov
@@ -2589,6 +2756,142 @@ impl ExtentFs {
     /// Returns `true` if `(parent_ino, name)` currently has a whiteout installed in the overlay.
     pub fn has_whiteout(&self, parent_ino: u64, name: &[u8]) -> bool {
         self.backing.is_whiteout(parent_ino, name)
+    }
+
+    /// `true` for an inode id of the base image, `false` for one the overlay created.
+    pub const fn is_base_ino(ino: u64) -> bool {
+        ino < OVERLAY_INO_BASE
+    }
+
+    /// Every directory and inode the overlay changed (read-only, apart from remembering which
+    /// pages were seen written through a mapping). Call with the guest stopped: nothing may
+    /// change this file system meanwhile. Only overlay state is visited, never the base image's
+    /// untouched inodes, so the cost follows the size of the change.
+    pub fn overlay_changes(
+        &self,
+        thread: &RegisteredThread,
+    ) -> Result<ExtentOverlayChanges, Errno> {
+        type Candidate = (
+            u64,
+            Handle<Inode>,
+            Option<Arc<ExtentFileHandle>>,
+            Option<OverlayInodeMeta>,
+        );
+        let mut dirs: BTreeMap<u64, ExtentDirChange> = BTreeMap::new();
+        let candidates: Vec<Candidate> = {
+            let ov = self.backing.overlay.lock().unwrap();
+            let mut handles: BTreeMap<u64, Handle<Inode>> = BTreeMap::new();
+            for (&ino, names) in &ov.whiteouts {
+                let d = dirs.entry(ino).or_insert_with(|| ExtentDirChange {
+                    ino,
+                    ..ExtentDirChange::default()
+                });
+                d.removed = names.iter().cloned().collect();
+                d.removed.sort_unstable();
+            }
+            for (&ino, names) in &ov.entries {
+                let d = dirs.entry(ino).or_insert_with(|| ExtentDirChange {
+                    ino,
+                    ..ExtentDirChange::default()
+                });
+                d.entries = names.iter().map(|(n, &(c, _))| (n.clone(), c)).collect();
+                d.entries.sort_unstable();
+                for &(child, h) in names.values() {
+                    if !Self::is_base_ino(child) {
+                        handles.insert(child, h);
+                    }
+                }
+            }
+            for &ino in ov.overlay_meta.keys() {
+                handles.entry(ino).or_insert(Handle::INVALID);
+            }
+            for (&ino, e) in &ov.live_files {
+                if e.fh.is_dirty() {
+                    handles.entry(ino).or_insert(Handle::INVALID);
+                }
+            }
+            handles
+                .into_iter()
+                .map(|(ino, h)| {
+                    let live = ov.live_files.get(&ino);
+                    let h = [
+                        Some(h),
+                        ov.base_inode_handles.get(&ino).copied(),
+                        live.and_then(|e| e.active_inode),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find(|h| h.is_valid())
+                    .unwrap_or(Handle::INVALID);
+                    let fh = live.map(|e| Arc::clone(&e.fh));
+                    (ino, h, fh, ov.overlay_meta.get(&ino).copied())
+                })
+                .collect()
+        };
+
+        let mut inodes = Vec::with_capacity(candidates.len());
+        for (ino, h, fh, om) in candidates {
+            let live = h
+                .is_valid()
+                .then(|| self.fs.read_inode_meta(h).ok())
+                .flatten()
+                .filter(|m| m.ino == ino);
+            let base = if Self::is_base_ino(ino) {
+                self.backing.image.inode_info(ino)?
+            } else {
+                None
+            };
+            let (mode, uid, gid, mut size, mtime_ns, rdev) = match (live, om, base) {
+                (Some(m), _, _) => (m.mode, m.uid, m.gid, m.size, m.mtime_ns, m.rdev),
+                (None, Some(om), b) => {
+                    let rdev = b.map_or(0, |b| b.rdev);
+                    (om.mode, om.uid, om.gid, om.size, om.mtime_ns, rdev)
+                }
+                (None, None, Some(b)) => (b.mode, b.uid, b.gid, b.size, b.mtime_ns, b.rdev),
+                (None, None, None) => continue,
+            };
+            let symlink_target = if !Self::is_base_ino(ino) && is_symlink(mode) && h.is_valid() {
+                Some(self.fs.readlink_inode(thread, h)?)
+            } else {
+                None
+            };
+            let data = match fh {
+                Some(fh) if is_reg(mode) && fh.is_dirty() => {
+                    size = fh.file_size()?;
+                    Some(fh.changed_data()?)
+                }
+                _ => None,
+            };
+            inodes.push(ExtentInodeChange {
+                ino,
+                mode,
+                uid,
+                gid,
+                size,
+                mtime_ns,
+                rdev,
+                symlink_target,
+                data,
+            });
+        }
+        Ok(ExtentOverlayChanges {
+            dirs: dirs.into_values().collect(),
+            inodes,
+        })
+    }
+
+    /// Read regular file `ino`'s current bytes (overlay and base alike) at `offset`.
+    pub fn read_overlay_file(&self, ino: u64, offset: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+        let fh = self
+            .backing
+            .overlay
+            .lock()
+            .unwrap()
+            .live_files
+            .get(&ino)
+            .map(|e| Arc::clone(&e.fh))
+            .ok_or(Errno::ENOENT)?;
+        fh.read_at(offset, dst)
     }
 
     /// Return the `Handle<FileContent>` currently attached to image/overlay inode `ino`, if any.

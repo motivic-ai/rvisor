@@ -4534,6 +4534,12 @@ fn audit_residual_cold_lookup_vs_unlink_rename_no_resurrection_or_leak() {
         fn has_dirty_pages(&self, fc: Handle<FileContent>) -> bool {
             self.inner.has_dirty_pages(fc)
         }
+        fn resident_page_runs(
+            &self,
+            fc: Handle<FileContent>,
+        ) -> Result<Vec<(u64, u64, bool)>, Errno> {
+            self.inner.resident_page_runs(fc)
+        }
         fn destroy_file_content(
             &self,
             thread: &RegisteredThread,
