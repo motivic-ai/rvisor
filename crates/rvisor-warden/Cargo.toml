@@ -45,3 +45,7 @@ harness = false
 [[bench]]
 name = "signal_cost"
 harness = false
+
+[[bench]]
+name = "warden_spawn_vs_pool"
+harness = false
