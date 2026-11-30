@@ -239,6 +239,59 @@ impl MembershipClient {
         }
     }
 
+    /// Ops-cordon a worker (`Active -> Cordoned`): stops new placements without
+    /// evacuating running jobs or triggering host termination.
+    pub fn mark_cordoned(
+        &mut self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    ) -> Result<WorkerRecord, MembershipError> {
+        match self.call(&MembershipMessage::MarkCordoned {
+            worker_id,
+            lease_term,
+        })? {
+            MembershipMessage::MarkCordonedReply {
+                record: Some(rec),
+                error: None,
+            } => Ok(rec),
+            MembershipMessage::MarkCordonedReply {
+                error: Some(err), ..
+            } => Err(err.into_error()),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to MarkCordoned: {other:?}"
+                )))
+            }
+        }
+    }
+
+    /// Uncordon an ops-cordoned worker (`Cordoned -> Active`) without rejoining.
+    pub fn uncordon_worker(
+        &mut self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    ) -> Result<WorkerRecord, MembershipError> {
+        match self.call(&MembershipMessage::UncordonWorker {
+            worker_id,
+            lease_term,
+        })? {
+            MembershipMessage::UncordonWorkerReply {
+                record: Some(rec),
+                error: None,
+            } => Ok(rec),
+            MembershipMessage::UncordonWorkerReply {
+                error: Some(err), ..
+            } => Err(err.into_error()),
+            other => {
+                self.poison();
+                Err(MembershipError::InvalidRequest(format!(
+                    "unexpected reply to UncordonWorker: {other:?}"
+                )))
+            }
+        }
+    }
+
     /// Fast-path cloud-confirmed termination bypassing monotonic lease expiration.
     pub fn mark_cloud_terminated(
         &mut self,

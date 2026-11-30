@@ -975,6 +975,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         stage_trace::emit("nic_attach", spec.item.job_id);
         if let Err(msg) = net.attach(
             spec.item.job_id,
+            shared.pushed_tenant(&spec.item),
             spec.item.epoch,
             lease,
             &nic_socket,

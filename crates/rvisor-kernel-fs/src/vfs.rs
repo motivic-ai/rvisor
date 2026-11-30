@@ -2831,6 +2831,14 @@ impl Vfs {
             fn copy_out(&self, addr: u64, src: &[u8]) -> Result<(), Errno> {
                 self.mem.copy_out(addr, src)
             }
+            fn pin_backing(
+                &self,
+                addr: u64,
+                len: u64,
+                write: bool,
+            ) -> Result<crate::ops::PinnedBacking, Errno> {
+                self.mem.pin_backing(addr, len, write)
+            }
             fn pin_fd(&self, fd: u32) -> Result<CallerFile, Errno> {
                 let thread = self
                     .thread

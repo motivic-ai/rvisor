@@ -7,10 +7,13 @@
 //! registers its [`FileOps`] implementation into [`FileOpsRegistry`] indexed by
 //! [`FileKind`].
 
+use core::any::Any;
+use core::fmt;
 use core::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::ExtentRun;
 use rvisor_kernel_core::kind::{Dentry, FileDescription, Inode, Mount, WaitQueue};
 use rvisor_kernel_mm::DeviceMapping;
 use rvisor_kernel_table::{Handle, RegisteredThread};
@@ -143,6 +146,12 @@ pub trait GuestMemoryIo: Send + Sync {
         Err(Errno::EBADF)
     }
 
+    /// Materialize and pin `[addr, addr + len)` as a single contiguous backing extent so
+    /// a device/broker can map it transiently without guest `fork` or CoW relocating it.
+    fn pin_backing(&self, _addr: u64, _len: u64, _write: bool) -> Result<PinnedBacking, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
     /// Run `f` while the calling thread is marked offline for quiescence
     /// (asserting `held_lock_count() == 0`), so a long host device round trip
     /// does not stall stop-the-world or epoch reclamation.
@@ -152,6 +161,24 @@ pub trait GuestMemoryIo: Send + Sync {
     /// thread.
     fn run_offline(&self, f: &mut dyn FnMut()) {
         f();
+    }
+}
+
+/// A pinned, contiguous guest backing extent returned by [`GuestMemoryIo::pin_backing`].
+///
+/// Dropping `hold` releases the pin and its backing-extent reference with zero MM locks held.
+pub struct PinnedBacking {
+    pub extent: ExtentRun,
+    pub space_id: u64,
+    pub hold: Box<dyn Any + Send + Sync>,
+}
+
+impl fmt::Debug for PinnedBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedBacking")
+            .field("extent", &self.extent)
+            .field("space_id", &self.space_id)
+            .finish_non_exhaustive()
     }
 }
 
