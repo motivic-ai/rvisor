@@ -23,6 +23,7 @@ pub mod internal_ingress;
 mod json;
 pub mod membership_bridge;
 pub mod router;
+pub mod router_tokens;
 mod routes;
 mod routes_m5;
 mod rpc_edge;
@@ -69,6 +70,11 @@ pub use router::{
     BatchMetrics, DEFAULT_BATCH_WINDOW, DEFAULT_LEADER_RETRY_BACKOFF, DEFAULT_MAX_BATCH_SIZE,
     DEFAULT_MAX_LEADER_RETRIES, MultiShardBackend, MultiShardConfig, ShardEndpoint,
     TenantQuotaMode, home_shard, route_create, route_request, route_resume,
+};
+pub use router_tokens::{
+    IssuedRouterToken, MAX_ROUTER_TOKEN_LABEL_LEN, MAX_ROUTER_TOKENS_PER_SERVICE,
+    MAX_ROUTER_TOKENS_TOTAL, ROUTER_TOKEN_HASH_DOMAIN, RouterTokenError, RouterTokenMetadata,
+    RouterTokenScope, RouterTokenStore, router_token_hash,
 };
 pub use service_auth::{
     DEFAULT_SERVICE_AUTH_REQUIRED, IssuedServiceToken, MAX_SERVICE_TOKENS_PER_TENANT,
@@ -128,6 +134,8 @@ pub struct ApiConfig {
     pub certs: CertificateKeySource,
     /// Revocable bearer tokens for authenticated services (issue #210).
     pub service_tokens: ServiceTokenStore,
+    /// Revocable router credentials scoped to one `(tenant_id, service_id)` (issue #433).
+    pub router_tokens: RouterTokenStore,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -173,6 +181,7 @@ impl fmt::Debug for ApiConfig {
             .field("ingress", &self.ingress)
             .field("certs", &self.certs)
             .field("service_tokens", &self.service_tokens)
+            .field("router_tokens", &self.router_tokens)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -209,6 +218,7 @@ impl ApiConfig {
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
             service_tokens: ServiceTokenStore::new(),
+            router_tokens: RouterTokenStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -276,6 +286,12 @@ impl ApiConfig {
     /// Supply a pre-populated [`ServiceTokenStore`].
     pub fn with_service_tokens(mut self, tokens: ServiceTokenStore) -> Self {
         self.service_tokens = tokens;
+        self
+    }
+
+    /// Supply a pre-populated [`RouterTokenStore`] for scoped service router credentials.
+    pub fn with_router_tokens(mut self, tokens: RouterTokenStore) -> Self {
+        self.router_tokens = tokens;
         self
     }
 
@@ -442,6 +458,7 @@ impl ApiServer {
             ingress: config.ingress,
             certs: config.certs,
             service_tokens: config.service_tokens,
+            router_tokens: config.router_tokens,
             functions: Arc::new(FunctionPoolStore::default()),
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             ingress_remote_signer: config.ingress_remote_signer,
@@ -602,6 +619,11 @@ impl ApiServer {
     /// Access the server's live [`ServiceTokenStore`].
     pub fn service_tokens(&self) -> &ServiceTokenStore {
         &self.state.service_tokens
+    }
+
+    /// Access the server's live [`RouterTokenStore`].
+    pub fn router_tokens(&self) -> &RouterTokenStore {
+        &self.state.router_tokens
     }
 
     /// Access the server's live [`FunctionPoolStore`].

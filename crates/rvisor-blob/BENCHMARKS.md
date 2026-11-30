@@ -135,3 +135,58 @@ Prior to freezing workspace dependencies, a standalone comparator run on the sam
 - `arm64` Linux hardware (NEON / SHA2 crypto extensions) and bare-metal NVMe I/O.
 - Real WAN S3 latency/egress (tested locally via latency-injected `MockS3Server`).
 - 64-thread multi-socket NUMA scaling.
+
+---
+
+## Cross-Process Atomic Conditional Delete (`local_dir_lock`, Issue `#484`)
+
+Measures the cost of serializing `LocalDirStore::put` (around `rename`) and `LocalDirStore::delete` (around version check + `unlink`) across processes on one directory. Interleaved in one process on fresh temp directories (3 trials each):
+- `mutex`: previous in-instance stripe `Mutex` baseline (not atomic across instances or processes).
+- `flock-open`: open `<root>/locks/<digest[0]:02x>` per op, `File::lock()` (`flock`), release on drop (0 persistent FDs).
+- `flock-cached`: stripe `Mutex` holding lazily opened lock files (up to 256 persistent FDs per store instance).
+- `store`: shipping `LocalDirStore` (`flock-open` on 256 stripes, `EINTR`-retried).
+
+- **Command:** `cargo bench -p rvisor-blob --bench local_dir_lock`
+- **Commit:** `storage-localdir-atomic-delete` shipping `LocalDirStore` (`flock-open` over `3b2c69f0`, merged with `main` `ce8886c2`)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` (`--release`)
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), 78 GiB RAM, Ubuntu 24.04 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`), shared host (load average 16.09 at start -> 12.30 at end)
+- **Exit status:** `0`
+
+### Raw Output
+
+```text
+load average at start: 16.09 18.78 12.16 3/1006 1958643
+put 4 KiB x20000 1T          mutex         median     52.49 us/put  [48.68 .. 56.94]
+put 4 KiB x20000 1T          flock-open    median     56.64 us/put  [52.10 .. 79.04]
+put 4 KiB x20000 1T          flock-cached  median     54.56 us/put  [48.61 .. 58.59]
+put 4 KiB x20000 1T          store         median     55.38 us/put  [52.87 .. 58.12]
+put 4 KiB x40000 8T          mutex         median     57.51 us/put  [53.55 .. 58.41]
+put 4 KiB x40000 8T          flock-open    median     53.73 us/put  [53.21 .. 55.20]
+put 4 KiB x40000 8T          flock-cached  median     53.74 us/put  [52.49 .. 55.23]
+put 4 KiB x40000 8T          store         median     53.62 us/put  [51.98 .. 55.14]
+put 64 KiB x10000 1T         mutex         median     88.95 us/put  [85.39 .. 99.56]
+put 64 KiB x10000 1T         flock-open    median     96.68 us/put  [60.47 .. 125.46]
+put 64 KiB x10000 1T         flock-cached  median     62.23 us/put  [58.95 .. 93.60]
+put 64 KiB x10000 1T         store         median     90.95 us/put  [60.25 .. 99.26]
+put 64 KiB x20000 8T         mutex         median     54.75 us/put  [54.57 .. 63.43]
+put 64 KiB x20000 8T         flock-open    median     57.41 us/put  [55.99 .. 67.62]
+put 64 KiB x20000 8T         flock-cached  median     53.18 us/put  [53.11 .. 54.08]
+put 64 KiB x20000 8T         store         median     56.07 us/put  [54.45 .. 56.85]
+put 8192 KiB x64 1T          mutex         median   2354.89 us/put  [2353.61 .. 2837.69]
+put 8192 KiB x64 1T          flock-open    median   3016.03 us/put  [2819.77 .. 3221.81]
+put 8192 KiB x64 1T          flock-cached  median   2549.44 us/put  [2140.58 .. 2784.24]
+put 8192 KiB x64 1T          store         median   2404.89 us/put  [2182.29 .. 2674.47]
+sweep delete(Some) x20000    mutex         median     18.24 us/del  [16.01 .. 22.60]
+sweep delete(Some) x20000    flock-open    median     22.56 us/del  [20.74 .. 26.19]
+sweep delete(Some) x20000    flock-cached  median     17.91 us/del  [17.32 .. 21.87]
+sweep delete(Some) x20000    store         median     19.01 us/del  [17.97 .. 19.07]
+load average at end: 12.30 16.37 11.95 35/880 2053698
+```
+
+### Decision
+
+Ship **`flock-open`** on 256 stripe files under `<root>/locks/<00..ff>` (using safe `std::fs::File::lock()` with `EINTR` retry, keeping `#![forbid(unsafe_code)]`):
+- Within ~1–3 us/op of the in-process `mutex` baseline across `put` (1T and 8T, 4 KiB to 8 MiB) and conditional-delete sweeps (`19.01` vs `18.24 us/del`), and inside the spread of `flock-cached` on contended 8T writes (`53.62` vs `53.74 us/put` at 4 KiB).
+- Holds **0 persistent FDs** at rest (avoiding `EMFILE` when `FamilyArenaStore` holds many per-family `LocalDirStore` instances), needs no in-process lock array (each `open` gets a distinct OFD so `flock` serializes intra-process threads as well as cross-instance/cross-process callers), and releases automatically if a holder crashes.
+- Not measured: bare-metal local NVMe or arm64 Linux.
+

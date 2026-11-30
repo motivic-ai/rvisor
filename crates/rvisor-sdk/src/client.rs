@@ -531,7 +531,7 @@ impl Client {
             u8::from(options.kill_on_close)
         );
         match self.http()?.upgrade(&path, CONSOLE_PROTOCOL)? {
-            Ok(reader) => ConsoleSession::new(reader),
+            Ok(reader) => ConsoleSession::new(reader, options.heartbeat_timeout),
             Err(resp) => {
                 ensure_success(&path, &resp, &[])?;
                 Err(Error::Protocol(format!(
@@ -932,14 +932,15 @@ impl Client {
     }
 }
 
-/// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, or deadline;
-/// requests using those stay on HTTP.
+/// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, deadline, or
+/// batch `within_ms`; requests using those stay on HTTP.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     matches!(req.mode, CreateMode::Create)
         && req.job_id.is_none()
         && req.manifest_digest.is_none()
         && req.shape_class.is_none()
         && req.deadline_unix_ms.is_none()
+        && req.within_ms.is_none()
 }
 
 fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {
