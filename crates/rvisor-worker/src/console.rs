@@ -15,7 +15,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,8 @@ use rvisor_protocol::console::{
     CONSOLE_START, CONSOLE_STDIN, CONSOLE_STDIN_EOF, console_exit_payload, console_frame_header,
     parse_console_frame_header, put_console_frame,
 };
+
+use crate::supervisor::SandboxControl;
 
 /// Output kept per job; older bytes are dropped.
 pub const RING_BYTES: usize = 1 << 20;
@@ -61,6 +63,7 @@ struct ConsoleInner {
     exit: Option<(ExitReason, i32)>,
     sessions: usize,
     winsize: Option<(u16, u16)>,
+    control: Option<Weak<SandboxControl>>,
 }
 
 /// One job's output ring and exit, shared by the console thread and request handlers.
@@ -94,10 +97,19 @@ impl Console {
         self.lock().ring.len()
     }
 
-    /// Last window size a client sent. Nothing consumes it yet: the supervisor will
-    /// forward it to the warden once `WardenControlMessage::ConsoleResize` exists.
+    /// Last valid non-zero window size a client sent.
     pub fn winsize(&self) -> Option<(u16, u16)> {
         self.lock().winsize
+    }
+
+    /// Wire the job's warden control handle so incoming `Resize` frames are forwarded
+    /// to the warden without blocking the console event loop.
+    pub fn attach_control(&self, control: &Arc<SandboxControl>) {
+        let mut inner = self.lock();
+        inner.control = Some(Arc::downgrade(control));
+        if let Some((rows, cols)) = inner.winsize {
+            control.notify_console_resize(rows, cols);
+        }
     }
 
     fn push(&self, bytes: &[u8]) {
@@ -887,7 +899,17 @@ fn apply_frames(session: &mut Session, chan: &mut Chan) -> bool {
             CONSOLE_RESIZE if len == 4 => {
                 let rows = u16::from_le_bytes([payload[0], payload[1]]);
                 let cols = u16::from_le_bytes([payload[2], payload[3]]);
-                chan.console.lock().winsize = Some((rows, cols));
+                if rows > 0 && cols > 0 {
+                    let _control = {
+                        let mut inner = chan.console.lock();
+                        inner.winsize = Some((rows, cols));
+                        let control = inner.control.as_ref().and_then(Weak::upgrade);
+                        if let Some(ref control) = control {
+                            control.notify_console_resize(rows, cols);
+                        }
+                        control
+                    };
+                }
             }
             _ => {}
         }
