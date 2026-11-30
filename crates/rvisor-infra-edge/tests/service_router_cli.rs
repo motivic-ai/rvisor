@@ -113,6 +113,19 @@ fn cli_router_refuses_contradictory_auth_flags() {
         vec!["--bearer-token", "x", "--public"],
         vec!["--api", api.as_str(), "--public"],
         vec!["--api", api.as_str(), "--bearer-token", "x"],
+        vec!["--api-host-check"],
+        vec!["--scale-from-zero"],
+        vec!["--tls-remote-signer"],
+        vec!["--api", api.as_str(), "--tls-remote-signer"],
+        vec!["--tls-cert", "demo.apps.rvisor.local=1:/nonexistent.pem"],
+        vec![
+            "--api",
+            api.as_str(),
+            "--router-token",
+            "rvrt_a.b",
+            "--api-token",
+            "signer-tok",
+        ],
     ] {
         let mut args = base_args(dead_backend());
         args.extend(extra.iter().map(|s| s.to_string()));

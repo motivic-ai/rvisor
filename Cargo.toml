@@ -45,6 +45,7 @@ rvisor-worker-data = { path = "crates/rvisor-worker-data" }
 
 # Infra tier
 rvisor-infra-log = { path = "crates/rvisor-infra-log" }
+rvisor-infra-api = { path = "crates/rvisor-infra-api" }
 rvisor-infra-membership = { path = "crates/rvisor-infra-membership" }
 rvisor-infra-scheduler = { path = "crates/rvisor-infra-scheduler" }
 rvisor-infra-data = { path = "crates/rvisor-infra-data" }
@@ -82,6 +83,10 @@ socket2 = "0.6"
 # `process` module. Devex swath: safe termios for `rvisor shell` raw mode and window size, its
 # `termios` module, and pseudo-terminals for the CLI's pty tests, its `pty` module.)
 rustix = { version = "1.1", default-features = false, features = ["std", "net", "process", "termios", "pty"] }
+# External dependencies (network swath: safe UDP_SEGMENT / UDP_GRO socket options and their control
+# messages for the RVTN tunnel sockets, which rustix and socket2 do not expose; pulls in libc,
+# bitflags, cfg-if, memoffset and the cfg_aliases build script, 0 proc-macros)
+nix = { version = "0.32", default-features = false, features = ["socket", "uio", "net"] }
 
 # External dependencies (network swath: production L7 ServiceRouter HTTP/1.1+HTTP/2+TLS 1.3; 0 proc-macros, no CMake)
 bytes = "1"
@@ -102,3 +107,6 @@ rustls-pki-types = { version = "1", features = ["std"] }
 
 # External dependencies (control swath: M5 C4 WebAssembly scheduler plugin host, pruned Cranelift JIT)
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+# External dependencies (data swath: CRC32C through the CPU's instructions (SSE4.2 `crc32`, arm64 `crc32c`) behind a safe API with run-time detection, contains `unsafe`; optional in rvisor-infra-data behind the off-by-default `crc-bench` feature; build script generates tables and pulls in rustc_version + semver at build time only, 0 proc-macros)
+crc32c = "0.6"

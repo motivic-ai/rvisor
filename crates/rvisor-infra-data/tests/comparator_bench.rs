@@ -2912,6 +2912,27 @@ fn bench_4_ring_and_queue_vs_nats() {
     }
 }
 
+/// Server order for row/trial `k`: rotate by `k % n`, reversing direction on alternate blocks of
+/// `n`. Any `n` consecutive `k` put each server first once; for `n = 3`, 6 consecutive `k` run all
+/// 6 orders, so each server also directly precedes each other one equally often.
+fn nth_order(n: usize, k: usize) -> Vec<usize> {
+    let step = if (k / n).is_multiple_of(2) { 1 } else { n - 1 };
+    (0..n).map(|i| (k + step * i) % n).collect()
+}
+
+#[test]
+fn bench_order_balances_first_place_over_3_trials_and_every_order_over_6() {
+    for start in 0..12 {
+        let mut firsts: Vec<usize> = (start..start + 3).map(|k| nth_order(3, k)[0]).collect();
+        firsts.sort_unstable();
+        assert_eq!(firsts, [0, 1, 2], "trials {start}..{}", start + 3);
+        let mut orders: Vec<Vec<usize>> = (start..start + 6).map(|k| nth_order(3, k)).collect();
+        orders.sort();
+        orders.dedup();
+        assert_eq!(orders.len(), 6, "trials {start}..{}", start + 6);
+    }
+}
+
 // ============================================================================
 // Benchmark 5: durable write rows only, rvisor WAL against Valkey appendfsync=always
 // ============================================================================
@@ -2952,9 +2973,26 @@ fn bench_5_durable_writes() {
         })
         .collect();
     let vk_label = "valkey appendfsync=always";
+    let trial: usize = env::var("RVISOR_BENCH_TRIAL")
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as usize)
+        });
+    let servers = rvisor.len() + 1;
+    let mut rows_run = trial;
+    let mut order = || {
+        rows_run += 1;
+        nth_order(servers, rows_run - 1)
+    };
 
     println!(
         "\n=== [5] Durable writes: rvisor WAL buffered and fdatasync vs Valkey appendfsync=always ==="
+    );
+    println!(
+        "(row r runs the (RVISOR_BENCH_TRIAL + r)-th server order; RVISOR_BENCH_TRIAL={trial})"
     );
     for conns in [1usize, 16] {
         let (p1, p16, batches, cycles) = if conns == 1 {
@@ -2963,107 +3001,132 @@ fn bench_5_durable_writes() {
             (600, 150, 200, 150)
         };
         println!("\n--- [5] {conns} client(s) ---");
-        for ((label, srv), &(cnt, _)) in rvisor.iter().zip(&ids) {
-            let r = bench_rvisor_counter(srv.addr(), cnt, conns, 1, true, p1, p1 / 10);
-            print_kv_row(
-                &format!("CounterAdd {conns}c P=1   {label}"),
-                "ops/s",
-                r,
-                "op",
-            );
+        for i in order() {
+            if let Some(((label, srv), &(cnt, _))) = rvisor.get(i).zip(ids.get(i)) {
+                let r = bench_rvisor_counter(srv.addr(), cnt, conns, 1, true, p1, p1 / 10);
+                print_kv_row(
+                    &format!("CounterAdd {conns}c P=1   {label}"),
+                    "ops/s",
+                    r,
+                    "op",
+                );
+            } else {
+                let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 1, p1, p1 / 10);
+                print_kv_row(
+                    &format!("INCRBY     {conns}c P=1   {vk_label}"),
+                    "ops/s",
+                    v,
+                    "op",
+                );
+            }
         }
-        let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 1, p1, p1 / 10);
-        print_kv_row(
-            &format!("INCRBY     {conns}c P=1   {vk_label}"),
-            "ops/s",
-            v,
-            "op",
-        );
 
-        for ((label, srv), &(cnt, _)) in rvisor.iter().zip(&ids) {
-            let r = bench_rvisor_counter(srv.addr(), cnt, conns, 16, true, p16, p16 / 10);
-            print_kv_row(
-                &format!("CounterAdd {conns}c P=16  {label}"),
-                "ops/s",
-                r,
-                "wave",
-            );
+        for i in order() {
+            if let Some(((label, srv), &(cnt, _))) = rvisor.get(i).zip(ids.get(i)) {
+                let r = bench_rvisor_counter(srv.addr(), cnt, conns, 16, true, p16, p16 / 10);
+                print_kv_row(
+                    &format!("CounterAdd {conns}c P=16  {label}"),
+                    "ops/s",
+                    r,
+                    "wave",
+                );
+            } else {
+                let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 16, p16, p16 / 10);
+                print_kv_row(
+                    &format!("INCRBY     {conns}c P=16  {vk_label}"),
+                    "ops/s",
+                    v,
+                    "wave",
+                );
+            }
         }
-        let v = bench_valkey_incrby(vk.addr(), b"c5", conns, 16, p16, p16 / 10);
-        print_kv_row(
-            &format!("INCRBY     {conns}c P=16  {vk_label}"),
-            "ops/s",
-            v,
-            "wave",
-        );
 
-        for ((label, srv), &(_, dict)) in rvisor.iter().zip(&ids) {
-            let r =
-                bench_rvisor_dict_single(srv.addr(), dict, conns, 1, 64, true, false, p1, p1 / 10);
-            print_kv_row(
-                &format!("DictPut    {conns}c P=1   {label}"),
-                "ops/s",
-                r,
-                "op",
-            );
+        for i in order() {
+            if let Some(((label, srv), &(_, dict))) = rvisor.get(i).zip(ids.get(i)) {
+                let r = bench_rvisor_dict_single(
+                    srv.addr(),
+                    dict,
+                    conns,
+                    1,
+                    64,
+                    true,
+                    false,
+                    p1,
+                    p1 / 10,
+                );
+                print_kv_row(
+                    &format!("DictPut    {conns}c P=1   {label}"),
+                    "ops/s",
+                    r,
+                    "op",
+                );
+            } else {
+                let v = bench_valkey_single(vk.addr(), conns, 1, 64, false, p1, p1 / 10);
+                print_kv_row(
+                    &format!("SET        {conns}c P=1   {vk_label}"),
+                    "ops/s",
+                    v,
+                    "op",
+                );
+            }
         }
-        let v = bench_valkey_single(vk.addr(), conns, 1, 64, false, p1, p1 / 10);
-        print_kv_row(
-            &format!("SET        {conns}c P=1   {vk_label}"),
-            "ops/s",
-            v,
-            "op",
-        );
 
-        for ((label, srv), &(_, dict)) in rvisor.iter().zip(&ids) {
-            let r = bench_rvisor_dict_batch(
-                srv.addr(),
-                dict,
-                conns,
-                64,
-                64,
-                true,
-                false,
-                batches,
-                batches / 10,
-            );
-            print_kv_row(
-                &format!("DictPut    {conns}c B=64  {label}"),
-                "keys/s",
-                r,
-                "batch",
-            );
+        for i in order() {
+            if let Some(((label, srv), &(_, dict))) = rvisor.get(i).zip(ids.get(i)) {
+                let r = bench_rvisor_dict_batch(
+                    srv.addr(),
+                    dict,
+                    conns,
+                    64,
+                    64,
+                    true,
+                    false,
+                    batches,
+                    batches / 10,
+                );
+                print_kv_row(
+                    &format!("DictPut    {conns}c B=64  {label}"),
+                    "keys/s",
+                    r,
+                    "batch",
+                );
+            } else {
+                let v =
+                    bench_valkey_mset_mget(vk.addr(), conns, 64, 64, false, batches, batches / 10);
+                print_kv_row(
+                    &format!("MSET       {conns}c B=64  {vk_label}"),
+                    "keys/s",
+                    v,
+                    "batch",
+                );
+            }
         }
-        let v = bench_valkey_mset_mget(vk.addr(), conns, 64, 64, false, batches, batches / 10);
-        print_kv_row(
-            &format!("MSET       {conns}c B=64  {vk_label}"),
-            "keys/s",
-            v,
-            "batch",
-        );
 
-        for (i, (label, srv)) in rvisor.iter().enumerate() {
-            let tag = format!("c5-{i}-{conns}c");
-            let r = bench_rvisor_lock_cycles(srv.addr(), &tag, conns, cycles, cycles / 10);
-            print_kv_row(
-                &format!("Lock       {conns}c       {label}"),
-                "cyc/s",
-                r,
-                "cycle",
-            );
+        for i in order() {
+            if let Some((label, srv)) = rvisor.get(i) {
+                let tag = format!("c5-{i}-{conns}c");
+                let r = bench_rvisor_lock_cycles(srv.addr(), &tag, conns, cycles, cycles / 10);
+                print_kv_row(
+                    &format!("Lock       {conns}c       {label}"),
+                    "cyc/s",
+                    r,
+                    "cycle",
+                );
+            } else {
+                let v = bench_valkey_lock_cycles(
+                    vk.addr(),
+                    &format!("c5-{conns}c"),
+                    conns,
+                    cycles,
+                    cycles / 10,
+                );
+                print_kv_row(
+                    &format!("Lock       {conns}c       {vk_label}"),
+                    "cyc/s",
+                    v,
+                    "cycle",
+                );
+            }
         }
-        let v = bench_valkey_lock_cycles(
-            vk.addr(),
-            &format!("c5-{conns}c"),
-            conns,
-            cycles,
-            cycles / 10,
-        );
-        print_kv_row(
-            &format!("Lock       {conns}c       {vk_label}"),
-            "cyc/s",
-            v,
-            "cycle",
-        );
     }
 }

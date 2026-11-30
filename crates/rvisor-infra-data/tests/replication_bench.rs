@@ -24,7 +24,8 @@ use rvisor_infra_data::{
     DataService, DataServiceConfig, ListenEndpoint, ObjectKind, RaftDataLog, SystemClock,
 };
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
+    BoundRaftNode, ClusterConfig, DEFAULT_LEASE_MARGIN_MS, RaftConfig, RaftNode, ReplicatedLog,
+    WalDurability,
 };
 
 const TRIALS: usize = 3;
@@ -64,6 +65,7 @@ enum Op {
     RingAppend,
     CounterGet,
     CounterGetStale,
+    DictGet,
 }
 
 const OPS: [Op; 4] = [
@@ -100,7 +102,11 @@ fn serve(svc: DataService) -> DataServerHandle {
 }
 
 fn start_raft() -> Group {
-    let dir = TempDirGuard::new("raft");
+    start_raft_with_lease(false)
+}
+
+fn start_raft_with_lease(lease_reads: bool) -> Group {
+    let dir = TempDirGuard::new(if lease_reads { "raft-lease" } else { "raft" });
     let bounds: Vec<BoundRaftNode<DataRaftStateMachine>> = (0..3)
         .map(|_| BoundRaftNode::bind_ephemeral().expect("bind raft"))
         .collect();
@@ -111,12 +117,14 @@ fn start_raft() -> Group {
     let mut addrs = HashMap::new();
     let mut logs = Vec::new();
     for (id, b) in (1..=3u64).zip(bounds) {
-        let cfg = RaftConfig::new(
+        let mut cfg = RaftConfig::new(
             id,
             cluster.clone(),
             WalDurability::Fdatasync,
             Some(dir.path().join(format!("n{id}"))),
         );
+        cfg.lease_reads = lease_reads;
+        cfg.lease_margin_ms = DEFAULT_LEASE_MARGIN_MS;
         let node = Arc::new(
             RaftNode::spawn(cfg, DataRaftStateMachine::new("local", 1), Some(b))
                 .expect("spawn raft"),
@@ -142,10 +150,14 @@ fn start_raft() -> Group {
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader = loop {
-        if let Some(n) = rafts
-            .iter()
-            .find(|n| n.is_leader() && n.read_index().is_ok())
-        {
+        if let Some(n) = rafts.iter().find(|n| {
+            n.is_leader()
+                && if lease_reads {
+                    n.has_lease()
+                } else {
+                    n.read_index().is_ok()
+                }
+        }) {
             break addrs[&n.node_id()].clone();
         }
         assert!(Instant::now() < deadline, "no raft leader");
@@ -225,6 +237,7 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
     let kind = match op {
         Op::CounterAdd | Op::CounterGet | Op::CounterGetStale => ObjectKind::Counter,
         Op::RingAppend => ObjectKind::Ring,
+        Op::DictGet => ObjectKind::Dict,
     };
     let start = Arc::new(Barrier::new(clients + 1));
     let workers: Vec<_> = (0..clients)
@@ -235,6 +248,10 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
                 .call(|c| c.create_or_open(&req))
                 .expect("create object")
                 .object_id;
+            if op == Op::DictGet {
+                w.call(|c| c.dict_put(obj, &[(b"k".as_slice(), PAYLOAD.as_slice())], true))
+                    .expect("seed dict key");
+            }
             let start = Arc::clone(&start);
             thread::spawn(move || {
                 let one = |w: &mut Writer| match op {
@@ -244,6 +261,7 @@ fn run_cell(group: &Group, op: Op, clients: usize) -> Cell {
                         .is_some(),
                     Op::CounterGet => w.call(|c| c.counter_get(obj, false)).is_some(),
                     Op::CounterGetStale => w.call(|c| c.counter_get(obj, true)).is_some(),
+                    Op::DictGet => w.call(|c| c.dict_get(obj, &[b"k"], false)).is_some(),
                 };
                 start.wait();
                 let warm_until = Instant::now() + WARMUP;
@@ -330,6 +348,94 @@ fn bench_3node_raft() {
                 span(&|c| c.p99_us as f64),
                 cells.iter().map(|c| c.errors).sum::<u64>()
             );
+        }
+    }
+}
+
+/// Compare sound leader-lease linearizable reads (`lease_reads: true`) against per-read
+/// `ReadIndex` (`lease_reads: false`) in the same invocation, alternating order across trials.
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn bench_3node_raft_leader_reads_lease_vs_read_index() {
+    const LEASE_TRIALS: usize = 5;
+    const READ_OPS: [Op; 2] = [Op::DictGet, Op::CounterGet];
+
+    let mut results: HashMap<(Op, usize, bool), Vec<Cell>> = HashMap::new();
+    for trial in 1..=LEASE_TRIALS {
+        let modes = if trial % 2 == 1 {
+            [false, true]
+        } else {
+            [true, false]
+        };
+        for op in READ_OPS {
+            for clients in CLIENTS {
+                for lease_reads in modes {
+                    let group = start_raft_with_lease(lease_reads);
+                    let cell = run_cell(&group, op, clients);
+                    let mode = if lease_reads {
+                        "LeaderLease"
+                    } else {
+                        "ReadIndex"
+                    };
+                    println!(
+                        "trial={trial}/{LEASE_TRIALS} op={op:?} clients={clients} mode={mode} ops/s={:.0} p50_us={} p99_us={} redirects={} errors={}",
+                        cell.ops_per_s, cell.p50_us, cell.p99_us, cell.redirects, cell.errors
+                    );
+                    results
+                        .entry((op, clients, lease_reads))
+                        .or_default()
+                        .push(cell);
+                }
+            }
+        }
+    }
+
+    println!(
+        "\n| op | clients | mode | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | speedup vs ReadIndex (min-max, med) | errors |"
+    );
+    println!("|---|---:|---|---:|---:|---:|---:|---:|");
+    for op in READ_OPS {
+        for clients in CLIENTS {
+            let ri_cells = &results[&(op, clients, false)];
+            let ll_cells = &results[&(op, clients, true)];
+            for (lease_reads, cells) in [(false, ri_cells), (true, ll_cells)] {
+                let mode = if lease_reads {
+                    "LeaderLease"
+                } else {
+                    "ReadIndex"
+                };
+                let span = |f: &dyn Fn(&Cell) -> f64| {
+                    let v: Vec<f64> = cells.iter().map(f).collect();
+                    let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+                    let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    format!("{lo:.0}-{hi:.0}")
+                };
+                let speedup = if lease_reads {
+                    let mut ratios: Vec<f64> = ll_cells
+                        .iter()
+                        .zip(ri_cells.iter())
+                        .map(|(l, r)| l.ops_per_s / r.ops_per_s)
+                        .collect();
+                    ratios.sort_by(|a, b| a.total_cmp(b));
+                    let lo = ratios[0];
+                    let hi = ratios[ratios.len() - 1];
+                    let med = if ratios.len() % 2 == 1 {
+                        ratios[ratios.len() / 2]
+                    } else {
+                        0.5 * (ratios[ratios.len() / 2 - 1] + ratios[ratios.len() / 2])
+                    };
+                    format!("{lo:.2}x-{hi:.2}x ({med:.2}x)")
+                } else {
+                    "1.00x".to_string()
+                };
+                println!(
+                    "| {op:?} | {clients} | {mode} | {} | {} | {} | {speedup} | {} |",
+                    span(&|c| c.ops_per_s),
+                    span(&|c| c.p50_us as f64),
+                    span(&|c| c.p99_us as f64),
+                    cells.iter().map(|c| c.errors).sum::<u64>()
+                );
+            }
         }
     }
 }

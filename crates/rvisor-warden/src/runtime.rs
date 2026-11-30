@@ -39,6 +39,7 @@ use crate::guestfs_bridge::{
 };
 use crate::image::ResolvedColdBoot;
 use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
+use crate::services::NetServices;
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
 
@@ -571,6 +572,7 @@ impl RunningSandbox {
         )?);
 
         let setup_thread = quiescence.register();
+        let net_config = (fs_config.guest.job_id, fs_config.nic_socket.clone());
         let fs = SandboxFs::build(
             &setup_thread,
             &tasks,
@@ -668,6 +670,7 @@ impl RunningSandbox {
             None,
             Vec::new(),
             None,
+            net_config,
         )
     }
 
@@ -902,6 +905,7 @@ impl RunningSandbox {
             restored.profile_recorder,
             restored.backings,
             Some(restore_event),
+            (info.effective_job_id, None),
         )?;
 
         Ok((sandbox, info))
@@ -916,7 +920,7 @@ impl RunningSandbox {
         mm: Arc<MmManager<P>>,
         fs: SandboxFs,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
-        setup_thread: RegisteredThread,
+        mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
         thread_group: Handle<ThreadGroup>,
@@ -928,23 +932,32 @@ impl RunningSandbox {
         profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
         restore_event: Option<RestoreGuestfsEvent>,
+        (job_id, nic_socket): (rvisor_protocol::JobId, Option<std::path::PathBuf>),
     ) -> Result<Self, WardenError> {
-        if let Err(err) = mm.platform_space(as_handle) {
-            teardown_task_and_mm(
-                &tasks,
-                mm.as_ref(),
-                Some(owner),
-                0,
-                thread_group,
-                as_handle,
-                &lazy_backing_files,
-                &restored_files,
-                &setup_thread,
-            );
-            fs.teardown(&setup_thread);
-            drop(mm);
-            return Err(WardenError::Mm(err));
-        }
+        let net = match mm
+            .platform_space(as_handle)
+            .map_err(WardenError::Mm)
+            .and_then(|_| {
+                NetServices::attach(&fs, &mut setup_thread, job_id, nic_socket.as_deref())
+            }) {
+            Ok(net) => net,
+            Err(err) => {
+                teardown_task_and_mm(
+                    &tasks,
+                    mm.as_ref(),
+                    Some(owner),
+                    0,
+                    thread_group,
+                    as_handle,
+                    &lazy_backing_files,
+                    &restored_files,
+                    &setup_thread,
+                );
+                fs.teardown(&setup_thread);
+                drop(mm);
+                return Err(err);
+            }
+        };
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
         let fs_guard = fs.snapshot_guard();
@@ -961,7 +974,7 @@ impl RunningSandbox {
             mm: Arc::clone(&mm) as Arc<dyn GuestMm>,
             tasks: Arc::clone(&tasks),
             vfs: Some(Arc::clone(fs.vfs())),
-            net: None,
+            net: Some(Arc::clone(net.net())),
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
             guest_cpu,
         });
@@ -1010,6 +1023,7 @@ impl RunningSandbox {
                 tasks: Arc::clone(&tasks),
                 mm,
                 fs,
+                net,
                 owner,
                 thread_group,
                 as_handle,
@@ -1032,6 +1046,7 @@ impl RunningSandbox {
                         tasks: _,
                         mm,
                         fs,
+                        net,
                         owner,
                         thread_group,
                         as_handle,
@@ -1052,6 +1067,7 @@ impl RunningSandbox {
                         Err(err) => {
                             runner_exited.store(true, Ordering::Release);
                             drop(kernel);
+                            thread.while_offline(|| net.shutdown());
                             teardown_task_and_mm(
                                 &runner_tasks,
                                 mm.as_ref(),
@@ -1099,6 +1115,7 @@ impl RunningSandbox {
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
                     join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
+                    thread.while_offline(|| net.shutdown());
 
                     let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
                     let stats = result.is_ok().then(|| kernel.stats());
@@ -1556,6 +1573,7 @@ struct PreSpawnState<P: Platform + 'static> {
     tasks: Arc<TaskTables>,
     mm: Arc<MmManager<P>>,
     fs: SandboxFs,
+    net: NetServices,
     owner: PrivateOwner<Task>,
     thread_group: Handle<ThreadGroup>,
     as_handle: Handle<AddressSpace>,
@@ -1578,6 +1596,7 @@ impl<P: Platform + 'static> Drop for PreSpawnCleanupGuard<P> {
         if let Some(state) = self.inner.take() {
             drop(state.kernel);
             drop(state.spawner);
+            state.net.shutdown();
             let thread = state.quiescence.register();
             teardown_task_and_mm(
                 &state.tasks,
