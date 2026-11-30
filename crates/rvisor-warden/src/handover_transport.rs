@@ -286,6 +286,10 @@ impl HandoverTransport for UnixSocketHandoverTransport {
             .map_err(|e| HandoverError::Transport(format!("read_exact payload failed: {e}")))?;
         Ok((payload, fds))
     }
+
+    fn close(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 /// Create an anonymous, immediately-unlinked RAM-backed payload file descriptor
@@ -881,5 +885,131 @@ mod tests {
         let updated = read_payload_fd(&fd, "updated", payload.len() + 1).expect("read updated");
         assert_eq!(&updated[..payload.len()], payload);
         assert_eq!(updated[payload.len()], b'!');
+    }
+
+    #[test]
+    fn unix_socket_commit_boundary_crashes_have_zero_orphan_and_zero_split_brain() {
+        struct NoopBlue {
+            handover_id: u64,
+            epoch: u64,
+            thawed: bool,
+            exited: bool,
+        }
+
+        impl BlueHandoverCallbacks<OwnedFd> for NoopBlue {
+            fn prepare(&mut self) -> Result<(HandoverEnvelope, Vec<OwnedFd>), HandoverError> {
+                Ok((
+                    HandoverEnvelope {
+                        metadata: HandoverMetadata {
+                            build_id: 1,
+                            min_compatible_build: 1,
+                            schema_epoch: 1,
+                            job_id: JobId::new(1, 900),
+                            placement_epoch: PlacementEpoch(self.epoch),
+                            handover_id: self.handover_id,
+                        },
+                        tables: Vec::new(),
+                        extents: Vec::new(),
+                        external_fds: Vec::new(),
+                        manifest_id: None,
+                        inline_payload: Vec::new(),
+                        expected_fd_count: 0,
+                    },
+                    Vec::new(),
+                ))
+            }
+
+            fn thaw_on_rollback(&mut self) {
+                self.thawed = true;
+            }
+
+            fn exit_after_commit(&mut self) {
+                self.exited = true;
+            }
+        }
+
+        struct NoopGreen {
+            resumed: bool,
+            aborted: bool,
+        }
+
+        impl GreenHandoverCallbacks<OwnedFd> for NoopGreen {
+            fn load_and_upgrade(
+                &mut self,
+                _envelope: &HandoverEnvelope,
+                _fds: Vec<OwnedFd>,
+            ) -> Result<(), HandoverError> {
+                Ok(())
+            }
+
+            fn resume_guest(&mut self) -> Result<(), HandoverError> {
+                self.resumed = true;
+                Ok(())
+            }
+
+            fn abort_staged(&mut self) {
+                self.aborted = true;
+            }
+        }
+
+        for iter in 0..32u64 {
+            for point in [
+                CrashPoint::GreenAfterReadyBeforeCommit,
+                CrashPoint::GreenAfterCommitBeforeAck,
+                CrashPoint::BlueAfterCommitBeforeExit,
+            ] {
+                let (mut blue_tx, mut green_tx) =
+                    UnixSocketHandoverTransport::pair().expect("pair");
+                let injector = CrashInjector::at(point);
+                let green_inj = injector.clone();
+                let green_handle = std::thread::spawn(move || {
+                    let mut fence = LeaseFence::new(PlacementEpoch(100));
+                    let mut cb = NoopGreen {
+                        resumed: false,
+                        aborted: false,
+                    };
+                    let out = run_green_handover(&mut green_tx, 2, &mut fence, &green_inj, &mut cb);
+                    (out, cb.resumed, cb.aborted)
+                });
+
+                let mut blue_fence = LeaseFence::new(PlacementEpoch(100));
+                let mut blue_cb = NoopBlue {
+                    handover_id: 50_000 + iter * 4 + point as u64,
+                    epoch: 100,
+                    thawed: false,
+                    exited: false,
+                };
+                let blue_out =
+                    run_blue_handover(&mut blue_tx, &mut blue_fence, &injector, &mut blue_cb);
+                let (green_out, green_resumed, _green_aborted) =
+                    green_handle.join().expect("green thread");
+
+                assert!(
+                    blue_out.guest_owned_by_blue ^ green_out.guest_owned_by_green,
+                    "iter={iter} {point:?}: blue_owns={}, green_owns={}",
+                    blue_out.guest_owned_by_blue,
+                    green_out.guest_owned_by_green
+                );
+                if point.is_post_commit() {
+                    assert!(
+                        !blue_out.guest_owned_by_blue
+                            && blue_out.commit_sent
+                            && blue_cb.exited
+                            && !blue_cb.thawed
+                    );
+                    assert!(green_out.guest_owned_by_green && green_out.resumed && green_resumed);
+                } else {
+                    assert!(
+                        blue_out.guest_owned_by_blue
+                            && !blue_out.commit_sent
+                            && blue_cb.thawed
+                            && !blue_cb.exited
+                    );
+                    assert!(
+                        !green_out.guest_owned_by_green && !green_out.resumed && !green_resumed
+                    );
+                }
+            }
+        }
     }
 }
