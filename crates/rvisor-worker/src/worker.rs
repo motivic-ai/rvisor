@@ -44,6 +44,7 @@ use crate::journal::{
     ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, JournalData, JournalStore,
     TombstoneRecord, now_unix_ms,
 };
+use crate::net::WorkerNet;
 use crate::peer_auth::{PeerKey, peer_authorized};
 use crate::pool::{WardenPool, WardenPoolConfig};
 use crate::probe::{ProbeOptions, default_identity, probe_host};
@@ -581,6 +582,7 @@ pub struct WorkerShared {
     negotiated_protocol_version: u16,
     telemetry_interval_ms: u32,
     pool: WardenPool,
+    net: Option<WorkerNet>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
     snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
@@ -635,6 +637,10 @@ impl WorkerShared {
     /// Access the cross-swath TLS signer and GPU cleanup hooks owned by this worker.
     pub fn hooks(&self) -> &WorkerHooks {
         &self.hooks
+    }
+
+    pub(crate) fn net(&self) -> Option<&WorkerNet> {
+        self.net.as_ref()
     }
 
     /// Persist the current state snapshot into `--journal-dir` atomically while
@@ -872,6 +878,7 @@ impl WorkerShared {
         self.finish_console(console.as_ref(), ExitReason::Failed, code);
         let _ = reply_writer.send(&failed_event, correlation_id);
         self.outbox_cv.notify_all();
+        self.detach_net(job_id);
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
             .hooks
@@ -888,6 +895,12 @@ impl WorkerShared {
                 .remove(&(entry.record.request_id, entry.record.attempt));
         }
         state.exposure.unregister_job(job_id);
+    }
+
+    fn detach_net(&self, job_id: JobId) {
+        if let Some(net) = &self.net {
+            net.detach(job_id);
+        }
     }
 
     pub(crate) fn record_sandbox_exit(
@@ -908,6 +921,9 @@ impl WorkerShared {
         };
         self.drain_console(console.as_ref());
         crate::stage_trace::emit("exit_recorded", record.job_id);
+        // Before the exit reaches the outbox, so no exit report precedes the unregistration.
+        self.detach_net(record.job_id);
+        let _ = fs::remove_file(crate::net::nic_socket_path(socket_path));
         let persisted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             control.finalize_exit(&mut record);
@@ -1352,6 +1368,16 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         }
     }
 
+    let net = match &config.net {
+        Some(cfg) => Some(WorkerNet::start(
+            cfg,
+            join_resp.worker_id,
+            config.region_id,
+            join_resp.tunnel_key,
+        )?),
+        None => None,
+    };
+
     // Start the pre-started idle warden pool strictly OFF the join critical path.
     let consoles = if config.inherit_warden_stdout {
         None
@@ -1366,6 +1392,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                 blob_dir: config.blob_dir.clone(),
                 socket_dir: journal.dir().to_path_buf(),
                 inherit_stdout: config.inherit_warden_stdout,
+                nic_socket: net.is_some(),
             },
             consoles.clone(),
         )?
@@ -1407,6 +1434,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         negotiated_protocol_version,
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
         pool,
+        net,
         snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
         snapshot_committed_hook,
@@ -1579,6 +1607,9 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
 }
 
 fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
+    if let Some(net) = &shared.net {
+        net.stop();
+    }
     {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
@@ -2725,6 +2756,12 @@ fn run_warden_renew_loop(shared: Arc<WorkerShared>) {
             }
         };
 
+        if let Some(net) = &shared.net {
+            net.renew(
+                job.deadline
+                    .unwrap_or_else(|| Instant::now() + Duration::from_millis(job.fallback_ms)),
+            );
+        }
         for control in job.controls {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
@@ -3932,6 +3969,7 @@ mod tests {
             negotiated_protocol_version: PROTOCOL_VERSION,
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
+            net: None,
             snapshot_backend: backend,
             spec_validator: None,
             snapshot_committed_hook,
