@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
+use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, WaitQueue};
@@ -25,15 +26,144 @@ use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
-use rvisor_warden_data::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile};
+use rvisor_warden_data::{
+    DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile, DataScope, LeaseGuardian,
+    WorkerRelayDataFile,
+};
 use rvisor_warden_gpu::sandbox::SandboxGpus;
 use rvisor_warden_guestfs::{CustomNodeSpec, GuestFs, GuestFsConfig};
 use rvisor_warden_snapshot::SnapshotError;
 
+use crate::cli::validate_data_namespace;
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
 use crate::services::NicSource;
 use crate::tty::{TtyConsole, TtyHandle, TtySize};
+
+/// Guest-visible `/run/rvisor/data` backend installed on a sandbox.
+#[derive(Clone)]
+pub enum WardenDataFile {
+    /// Direct host Unix-socket forwarding to `rvisor-infra-data` (optionally scoped via `DataScope`).
+    Direct(Arc<DataFile>),
+    /// Same-worker shared-memory relay (`rvisor-ring`) to a local `WorkerDataDaemon`.
+    WorkerRelay(Arc<WorkerRelayDataFile>),
+}
+
+impl fmt::Debug for WardenDataFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct(file) => f
+                .debug_struct("WardenDataFile::Direct")
+                .field("socket", &file.socket_path())
+                .field("open_count", &file.open_count())
+                .finish(),
+            Self::WorkerRelay(file) => f
+                .debug_struct("WardenDataFile::WorkerRelay")
+                .field("relay_socket", &file.relay_socket_path())
+                .field("sandbox_id", &file.sandbox_id())
+                .field("namespace", &file.namespace())
+                .field("open_count", &file.open_count())
+                .finish(),
+        }
+    }
+}
+
+impl WardenDataFile {
+    /// Number of open file descriptions currently holding a live host/worker connection.
+    pub fn open_count(&self) -> usize {
+        match self {
+            Self::Direct(f) => f.open_count(),
+            Self::WorkerRelay(f) => f.open_count(),
+        }
+    }
+
+    /// Number of open file description entries tracked (including detached descriptions).
+    pub fn tracked_fd_count(&self) -> usize {
+        match self {
+            Self::Direct(f) => f.tracked_fd_count(),
+            Self::WorkerRelay(f) => f.tracked_fd_count(),
+        }
+    }
+
+    /// Detach all open `/run/rvisor/data` connections and wipe all scoped object/session grants
+    /// for M3 clone hygiene. Returns the number of live connections detached.
+    pub fn detach_for_clone(&self) -> usize {
+        match self {
+            Self::Direct(f) => f.detach_for_clone(),
+            Self::WorkerRelay(f) => f.detach_for_clone(),
+        }
+    }
+
+    /// Same as [`Self::detach_for_clone`], reusing the caller's [`RegisteredThread`].
+    pub fn detach_for_clone_with_thread(&self, thread: &RegisteredThread) -> usize {
+        match self {
+            Self::Direct(f) => f.detach_for_clone_with_thread(thread),
+            Self::WorkerRelay(f) => f.detach_for_clone_with_thread(thread),
+        }
+    }
+
+    /// Create a fresh [`WardenDataFile`] for a cloned sandbox backed by the same endpoint,
+    /// with zero inherited connections, buffers, session/object grants, or [`LeaseGuardian`].
+    pub fn clone_for_new_sandbox(
+        &self,
+        vfs: &Vfs,
+        new_sandbox_id: u64,
+        new_scope: Option<DataScope>,
+        new_namespace: Option<String>,
+    ) -> io::Result<Self> {
+        match self {
+            Self::Direct(f) => {
+                let scope = new_scope.or_else(|| new_namespace.map(DataScope::new));
+                f.clone_for_new_sandbox(vfs, scope).map(Self::Direct)
+            }
+            Self::WorkerRelay(f) => {
+                let ns = new_namespace.or_else(|| new_scope.map(|s| s.namespace));
+                Ok(Self::WorkerRelay(f.clone_for_new_sandbox(
+                    vfs,
+                    new_sandbox_id,
+                    ns,
+                )))
+            }
+        }
+    }
+
+    /// Borrow the underlying [`DataFile`] if this is [`Self::Direct`].
+    pub fn as_direct(&self) -> Option<&Arc<DataFile>> {
+        match self {
+            Self::Direct(f) => Some(f),
+            Self::WorkerRelay(_) => None,
+        }
+    }
+
+    /// Borrow the underlying [`WorkerRelayDataFile`] if this is [`Self::WorkerRelay`].
+    pub fn as_worker_relay(&self) -> Option<&Arc<WorkerRelayDataFile>> {
+        match self {
+            Self::Direct(_) => None,
+            Self::WorkerRelay(f) => Some(f),
+        }
+    }
+
+    /// Attached [`LeaseGuardian`] (present when [`Self::Direct`] is scoped with a guardian).
+    pub fn guardian(&self) -> Option<&Arc<LeaseGuardian>> {
+        match self {
+            Self::Direct(f) => f.guardian(),
+            Self::WorkerRelay(_) => None,
+        }
+    }
+
+    fn as_file_ops(&self) -> Arc<dyn FileOps> {
+        match self {
+            Self::Direct(f) => Arc::clone(f) as Arc<dyn FileOps>,
+            Self::WorkerRelay(f) => Arc::clone(f) as Arc<dyn FileOps>,
+        }
+    }
+}
+
+/// Derive a deterministic per-sandbox `u64` identifier from a [`JobId`] for `WorkerRelayDataFile`.
+pub fn sandbox_id_from_job(job_id: JobId) -> u64 {
+    let id = (u64::from(job_id.shard) << 48) ^ job_id.sequence;
+    if id == 0 { 1 } else { id }
+}
 
 /// Where a sandbox's `/` comes from.
 #[derive(Clone, Default)]
@@ -81,9 +211,23 @@ pub struct SandboxFsConfig {
     pub arm64_hwcap: u64,
     /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
     pub arm64_hwcap2: u64,
-    /// Optional host Unix socket path for `/run/rvisor/data`. When `None`, `/run/rvisor/data`
-    /// is not created.
+    /// Optional host Unix socket path for `/run/rvisor/data` (`DataFile` -> `rvisor-infra-data`).
+    /// Mutually exclusive with `data_worker_socket`. When both are `None`, `/run/rvisor/data` is
+    /// not created.
     pub data_socket: Option<PathBuf>,
+    /// Optional local `WorkerDataDaemon` Unix handshake socket path for `/run/rvisor/data`
+    /// (`WorkerRelayDataFile` over `rvisor-ring` shared memory). Mutually exclusive with
+    /// `data_socket`.
+    pub data_worker_socket: Option<PathBuf>,
+    /// Optional tenant namespace pinning for `/run/rvisor/data` via `DataScope` (direct) or
+    /// `WorkerRelayDataFile` namespace enforcement.
+    pub data_namespace: Option<String>,
+    /// Optional [`LeaseGuardian`] wired into `DataScope::with_guardian` when `data_socket` and
+    /// `data_namespace` are set, enabling automatic guest lock lease tracking and expiry stop.
+    pub data_lease_guardian: Option<Arc<LeaseGuardian>>,
+    /// Optional safety margin override for `data_lease_guardian` (defaults to
+    /// `rvisor_warden_data::DEFAULT_SAFETY_MARGIN`).
+    pub data_lease_safety_margin: Option<Duration>,
 }
 
 impl Default for SandboxFsConfig {
@@ -98,6 +242,10 @@ impl Default for SandboxFsConfig {
             arm64_hwcap: 0,
             arm64_hwcap2: 0,
             data_socket: None,
+            data_worker_socket: None,
+            data_namespace: None,
+            data_lease_guardian: None,
+            data_lease_safety_margin: None,
         }
     }
 }
@@ -152,7 +300,7 @@ pub struct SandboxFs {
     guestfs: Arc<GuestFs>,
     tty: Option<TtyConsole>,
     guestfs_mount: Handle<Mount>,
-    data_file: Option<Arc<DataFile>>,
+    data_file: Option<WardenDataFile>,
     live: bool,
 }
 
@@ -241,12 +389,57 @@ impl SandboxFs {
         if config.nic.is_some() {
             sandbox.install_resolv_conf(thread)?;
         }
-        if let Some(ref sock) = config.data_socket {
-            let file =
-                DataFile::new(&sandbox.vfs, sock.clone()).map_err(|source| WardenError::Io {
-                    context: "create /run/rvisor/data",
-                    source,
-                })?;
+        if config.data_socket.is_some() && config.data_worker_socket.is_some() {
+            return Err(WardenError::Cli(
+                "`--data-socket` and `--data-worker-socket` are mutually exclusive".into(),
+            ));
+        }
+        let validated_namespace = config
+            .data_namespace
+            .clone()
+            .map(|ns| validate_data_namespace(ns).map_err(WardenError::Cli))
+            .transpose()?;
+        if validated_namespace.is_some()
+            && config.data_socket.is_none()
+            && config.data_worker_socket.is_none()
+        {
+            return Err(WardenError::Cli(
+                "`--data-namespace` requires `--data-socket` or `--data-worker-socket`".into(),
+            ));
+        }
+
+        let data_file = if let Some(ref sock) = config.data_socket {
+            let file = match validated_namespace {
+                Some(ns) => {
+                    let mut scope = DataScope::new(ns);
+                    if let Some(guardian) = config.data_lease_guardian.clone() {
+                        scope = scope.with_guardian(guardian);
+                    }
+                    if let Some(margin) = config.data_lease_safety_margin {
+                        scope = scope.with_guardian_safety_margin(margin);
+                    }
+                    DataFile::new_scoped(&sandbox.vfs, sock.clone(), scope)
+                }
+                None => DataFile::new(&sandbox.vfs, sock.clone()),
+            }
+            .map_err(|source| WardenError::Io {
+                context: "create /run/rvisor/data",
+                source,
+            })?;
+            Some(WardenDataFile::Direct(file))
+        } else if let Some(ref worker_sock) = config.data_worker_socket {
+            let sandbox_id = sandbox_id_from_job(config.guest.job_id);
+            let file = WorkerRelayDataFile::new(
+                &sandbox.vfs,
+                worker_sock.clone(),
+                sandbox_id,
+                validated_namespace,
+            );
+            Some(WardenDataFile::WorkerRelay(file))
+        } else {
+            None
+        };
+        if let Some(data_file) = data_file {
             sandbox
                 .guestfs
                 .add_custom_node(
@@ -258,10 +451,10 @@ impl SandboxFs {
                         rdev: DATA_FILE_RDEV,
                         kind: DATA_FILE_KIND,
                     },
-                    Arc::clone(&file) as Arc<dyn FileOps>,
+                    data_file.as_file_ops(),
                 )
                 .map_err(fs_err("install /run/rvisor/data"))?;
-            sandbox.data_file = Some(file);
+            sandbox.data_file = Some(data_file);
         }
         match config.tty {
             Some(size) => sandbox.tty = Some(TtyConsole::install(&sandbox, thread, size)?),
@@ -646,6 +839,19 @@ impl SandboxFs {
 
     pub fn guestfs(&self) -> &Arc<GuestFs> {
         &self.guestfs
+    }
+
+    /// Guest-visible `/run/rvisor/data` backend, if configured.
+    pub fn data_file(&self) -> Option<&WardenDataFile> {
+        self.data_file.as_ref()
+    }
+
+    /// Detach all open `/run/rvisor/data` host/worker connections and wipe scoped grants for M3
+    /// clone hygiene. Returns the number of live connections detached (`0` if unconfigured).
+    pub fn detach_data_for_clone(&self) -> usize {
+        self.data_file
+            .as_ref()
+            .map_or(0, WardenDataFile::detach_for_clone)
     }
 
     /// Close every guest FD and release the root, the stdin wait queue and any

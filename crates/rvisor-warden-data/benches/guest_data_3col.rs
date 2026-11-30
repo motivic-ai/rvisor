@@ -28,6 +28,10 @@ fn main() {
         bench::serve(&args[2]);
         return;
     }
+    if args.get(1).map(String::as_str) == Some("__worker-data-server") {
+        bench::serve_worker_relay(&args[2]);
+        return;
+    }
     bench::run();
 }
 
@@ -44,14 +48,15 @@ mod bench {
     use rvisor_infra_data::{DataServer, DataService, ListenEndpoint};
     use rvisor_kernel_core::Platform;
     use rvisor_warden_data::DATA_FILE_PATH;
+    use rvisor_worker_data::{WorkerDataConfig, WorkerDataDaemon};
 
     use crate::guest_harness::{
         ChildGuard, TempDir, compile_guest, kvm, ptrace, run_bounded, run_bounded_with, run_rvisor,
-        systrap,
+        run_rvisor_worker_relay, systrap,
     };
 
     /// One trial per column, so every column runs first once per invocation.
-    const TRIALS: usize = 5;
+    const TRIALS: usize = 6;
     const DICT_ITERS: usize = 2000;
     const RING_FRAMES: usize = 2000;
     const RING_BATCH: usize = 64;
@@ -95,9 +100,30 @@ mod bench {
         std::process::exit(0);
     }
 
+    /// Worker-local `WorkerDataDaemon` process entry (`rvisor-ring` shared memory); exits on stdin EOF.
+    pub fn serve_worker_relay(sock: &str) {
+        let daemon =
+            WorkerDataDaemon::new(WorkerDataConfig::default()).expect("create worker data daemon");
+        let handle = daemon
+            .start_unix(PathBuf::from(sock))
+            .expect("start worker data daemon");
+        let mut sink = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut sink);
+        handle.shutdown();
+        std::process::exit(0);
+    }
+
     fn spawn_server(sock: &Path) -> ChildGuard {
+        spawn_helper("__data-server", sock)
+    }
+
+    fn spawn_worker_relay_server(sock: &Path) -> ChildGuard {
+        spawn_helper("__worker-data-server", sock)
+    }
+
+    fn spawn_helper(mode: &str, sock: &Path) -> ChildGuard {
         let child = Command::new(std::env::current_exe().expect("current_exe"))
-            .arg("__data-server")
+            .arg(mode)
             .arg(sock)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -106,8 +132,8 @@ mod bench {
             .expect("spawn data server process");
         let guard = ChildGuard(Some(child));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while UnixStream::connect(sock).is_err() {
-            assert!(Instant::now() < deadline, "data server did not come up");
+        while !sock.exists() || UnixStream::connect(sock).is_err() {
+            assert!(Instant::now() < deadline, "{mode} server did not come up");
             std::thread::sleep(Duration::from_millis(10));
         }
         guard
@@ -154,11 +180,20 @@ mod bench {
     }
 
     fn guest_args(transport: &str, path: &str, tag: &str) -> Vec<String> {
+        guest_args_with_dict(transport, path, tag, DICT_ITERS)
+    }
+
+    fn guest_args_with_dict(
+        transport: &str,
+        path: &str,
+        tag: &str,
+        dict_iters: usize,
+    ) -> Vec<String> {
         [
             transport.to_string(),
             path.to_string(),
             tag.to_string(),
-            DICT_ITERS.to_string(),
+            dict_iters.to_string(),
             RING_FRAMES.to_string(),
             RING_BATCH.to_string(),
             RING_PIPE.to_string(),
@@ -231,6 +266,34 @@ mod bench {
         parse(&run_rvisor(platform, elf, &argv, sock, RUN_TIMEOUT)?)
     }
 
+    fn rvisor_worker_relay_run<P: Platform + 'static>(
+        platform: Result<Arc<P>, String>,
+        elf: &[u8],
+        relay_sock: &Path,
+        sandbox_id: u64,
+        tag: &str,
+    ) -> Result<Sample, String> {
+        let platform = platform?;
+        let mut argv = vec!["/bin/data_guest".to_string()];
+        // WorkerRelayDataFile serves Ring and Queue over rvisor-ring shared memory (Dict is regional-only).
+        argv.extend(guest_args_with_dict(
+            "file",
+            std::str::from_utf8(DATA_FILE_PATH).expect("utf8 path"),
+            tag,
+            0,
+        ));
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        parse(&run_rvisor_worker_relay(
+            platform,
+            elf,
+            &argv,
+            relay_sock,
+            sandbox_id,
+            None,
+            RUN_TIMEOUT,
+        )?)
+    }
+
     pub fn run() {
         let tmp = TempDir::new("rvisor-wdata-3col");
         let guest = compile_guest(&tmp.0).expect("build data guest");
@@ -273,6 +336,7 @@ mod bench {
             "native Linux",
             "runsc --platform=systrap",
             "rvisor SeccompTrap",
+            "rvisor SeccompTrap (WorkerRelay)",
             "rvisor Ptrace",
             "rvisor KVM (nested)",
         ];
@@ -307,24 +371,37 @@ mod bench {
                 let tag = format!("t{trial}-c{i}");
                 let sock = tmp.0.join(format!("{tag}.sock"));
                 let sock_str = sock.to_str().expect("utf8 socket path").to_string();
-                let server = spawn_server(&sock);
-                let res = match i {
-                    0 => run_bounded(
-                        Command::new(&guest).args(guest_args("unix", &sock_str, &tag)),
-                        RUN_TIMEOUT,
-                    )
-                    .and_then(|o| parse(&o)),
-                    1 => match &runsc_version {
-                        Ok(_) => runsc_run(
-                            &tmp.0.join(format!("runsc-{tag}")),
-                            &guest,
-                            guest_args("unix", &sock_str, &tag),
-                        ),
-                        Err(e) => Err(format!("runsc unavailable: {e}")),
-                    },
-                    2 => rvisor_run(systrap(), &elf, &sock, &tag),
-                    3 => rvisor_run(ptrace(), &elf, &sock, &tag),
-                    _ => rvisor_run(kvm(), &elf, &sock, &tag),
+                let (server, res) = if i == 3 {
+                    let srv = spawn_worker_relay_server(&sock);
+                    let r = rvisor_worker_relay_run(
+                        systrap(),
+                        &elf,
+                        &sock,
+                        (trial as u64) * 100 + (i as u64),
+                        &tag,
+                    );
+                    (srv, r)
+                } else {
+                    let srv = spawn_server(&sock);
+                    let r = match i {
+                        0 => run_bounded(
+                            Command::new(&guest).args(guest_args("unix", &sock_str, &tag)),
+                            RUN_TIMEOUT,
+                        )
+                        .and_then(|o| parse(&o)),
+                        1 => match &runsc_version {
+                            Ok(_) => runsc_run(
+                                &tmp.0.join(format!("runsc-{tag}")),
+                                &guest,
+                                guest_args("unix", &sock_str, &tag),
+                            ),
+                            Err(e) => Err(format!("runsc unavailable: {e}")),
+                        },
+                        2 => rvisor_run(systrap(), &elf, &sock, &tag),
+                        4 => rvisor_run(ptrace(), &elf, &sock, &tag),
+                        _ => rvisor_run(kvm(), &elf, &sock, &tag),
+                    };
+                    (srv, r)
                 };
                 drop(server);
                 match res {
