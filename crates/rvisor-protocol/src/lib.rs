@@ -15,9 +15,11 @@ pub mod warden;
 pub mod worker;
 
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm, JobId,
-    LeaderTerm, LeaseTerm, PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId,
-    WorkerId, deterministic_cron_firing_id,
+    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
+    JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, JobId, LeaderTerm,
+    LeaseTerm, MAX_JOB_LOCAL_SHARD, MAX_JOB_REGION_ID, PlacementEpoch, PolicyId, RequestId,
+    ShapeClassId, ShardId, TenantId, WorkerId, deterministic_cron_firing_id, pack_shard_id,
+    shard_local_id, shard_region_id,
 };
 pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
@@ -37,6 +39,25 @@ pub use worker::{
     TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
+
+/// Single source of truth for the monotonic `vN` binary version across workspace binaries
+/// (`rvisor-warden`, `rvisor-worker`, `rvisor-infra-*`, `rvisor` CLI, `rvisor-bench`).
+pub const BINARY_VERSION: u64 = 1;
+
+/// Canonical wire/HTTP tag corresponding to [`BINARY_VERSION`].
+pub const BINARY_VERSION_TAG: &str = "v1";
+
+/// Minimum and default requested/limit vCPU allocation in millicores (`0.125` vCPU).
+pub const MIN_VCPU_MILLIS: u32 = 125;
+
+/// Minimum and default requested/limit RAM allocation in MiB (`256 MiB`).
+pub const MIN_RAM_MIB: u32 = 256;
+
+/// Minimum and default root disk allocation in MiB (`10 GiB`).
+pub const MIN_DISK_MIB: u64 = 10_240;
+
+/// Default TTL in milliseconds for direct-attach tickets (`60 s`).
+pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 
 /// Current wire protocol version.
 ///

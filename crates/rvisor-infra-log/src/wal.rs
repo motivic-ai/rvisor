@@ -37,6 +37,7 @@ const WAL_KIND_PLACEMENT: u8 = 2;
 const WAL_KIND_EXIT: u8 = 3;
 const WAL_KIND_TERM_ADVANCE: u8 = 4;
 const WAL_KIND_MANIFEST_OWNER: u8 = 5;
+const WAL_KIND_REMOVE_MANIFEST_OWNER: u8 = 6;
 
 const WAL_FRAME_PREFIX_LEN: usize = 8; // body_len (u32) + crc32 (u32)
 const WAL_BODY_HEADER_LEN: usize = 12; // log_index (u64) + kind (u8) + reserved ([u8; 3])
@@ -64,7 +65,17 @@ pub(crate) enum WalPayload {
     TermAdvance(LeaderTerm),
     /// Kind 5. An N-1 binary refuses a WAL holding one as corruption: no downgrade after the
     /// first owner record (rollout rule at `ShardCommand::ManifestOwner`).
+    ///
+    /// Legacy records (40 bytes) omit `job_id` and decode with `job_id: None`; new records
+    /// (50 bytes) append `job_id` so WAL replay also restores `JobEntry::last_snapshot`.
     ManifestOwner {
+        tenant_id: TenantId,
+        manifest: Digest,
+        job_id: Option<JobId>,
+    },
+    /// Kind 6. Removes `(tenant_id, manifest)` from `manifest_owners` and clears `last_snapshot`
+    /// on any job of `tenant_id` pointing at `manifest`.
+    RemoveManifestOwner {
         tenant_id: TenantId,
         manifest: Digest,
     },
@@ -467,8 +478,24 @@ fn encode_wal_frame(
         WalPayload::ManifestOwner {
             tenant_id,
             manifest,
+            job_id,
         } => {
             out[body_start + 8] = WAL_KIND_MANIFEST_OWNER;
+            out[payload_start..payload_start + 8].copy_from_slice(&tenant_id.to_le_bytes());
+            out[payload_start + 8..payload_start + 40].copy_from_slice(manifest);
+            if let Some(jid) = job_id {
+                out[payload_start + 40..payload_start + 40 + JobId::WIRE_LEN]
+                    .copy_from_slice(&jid.to_le_bytes());
+                40 + JobId::WIRE_LEN
+            } else {
+                40
+            }
+        }
+        WalPayload::RemoveManifestOwner {
+            tenant_id,
+            manifest,
+        } => {
+            out[body_start + 8] = WAL_KIND_REMOVE_MANIFEST_OWNER;
             out[payload_start..payload_start + 8].copy_from_slice(&tenant_id.to_le_bytes());
             out[payload_start + 8..payload_start + 40].copy_from_slice(manifest);
             40
@@ -545,13 +572,38 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
             WalPayload::TermAdvance(term)
         }
         WAL_KIND_MANIFEST_OWNER => {
-            if payload_bytes.len() != 40 {
+            let tenant_id;
+            let manifest;
+            let job_id = if payload_bytes.len() == 40 {
+                tenant_id = u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap());
+                manifest = payload_bytes[8..40].try_into().unwrap();
+                None
+            } else if payload_bytes.len() == 40 + JobId::WIRE_LEN {
+                tenant_id = u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap());
+                manifest = payload_bytes[8..40].try_into().unwrap();
+                Some(JobId::from_le_bytes(
+                    payload_bytes[40..40 + JobId::WIRE_LEN].try_into().unwrap(),
+                ))
+            } else {
                 return Err(LogError::Corruption(format!(
                     "WAL manifest owner payload length mismatch: got {}",
                     payload_bytes.len()
                 )));
-            }
+            };
             WalPayload::ManifestOwner {
+                tenant_id,
+                manifest,
+                job_id,
+            }
+        }
+        WAL_KIND_REMOVE_MANIFEST_OWNER => {
+            if payload_bytes.len() != 40 {
+                return Err(LogError::Corruption(format!(
+                    "WAL remove manifest owner payload length mismatch: got {}",
+                    payload_bytes.len()
+                )));
+            }
+            WalPayload::RemoveManifestOwner {
                 tenant_id: u64::from_le_bytes(payload_bytes[0..8].try_into().unwrap()),
                 manifest: payload_bytes[8..40].try_into().unwrap(),
             }
@@ -773,5 +825,54 @@ mod tests {
         let (_, _, records, valid_len) = load_existing_wal(&wal_path, 0, LeaderTerm(1)).unwrap();
         assert_eq!(valid_len, fs::metadata(&wal_path).unwrap().len());
         assert_eq!(records, vec![term_record(1, 2), term_record(2, 3)]);
+    }
+
+    #[test]
+    fn wal_decodes_legacy_manifest_owner_and_remove_manifest_owner() {
+        let legacy = WalRecord {
+            log_index: 1,
+            payload: WalPayload::ManifestOwner {
+                tenant_id: 42,
+                manifest: [0xAB; 32],
+                job_id: None,
+            },
+        };
+        let mut frame = [0u8; STACK_FRAME_CAP];
+        let legacy_len = encode_wal_frame(&legacy, &mut frame).unwrap();
+        // 8 prefix + 12 body header + 40 legacy payload = 60 bytes
+        assert_eq!(legacy_len, WAL_FRAME_PREFIX_LEN + WAL_BODY_HEADER_LEN + 40);
+        let decoded_legacy =
+            decode_wal_body(&frame[WAL_FRAME_PREFIX_LEN..legacy_len]).expect("decode legacy");
+        assert_eq!(decoded_legacy, legacy);
+
+        let with_job = WalRecord {
+            log_index: 2,
+            payload: WalPayload::ManifestOwner {
+                tenant_id: 42,
+                manifest: [0xCD; 32],
+                job_id: Some(JobId::new(3, 7)),
+            },
+        };
+        let with_job_len = encode_wal_frame(&with_job, &mut frame).unwrap();
+        assert_eq!(
+            with_job_len,
+            WAL_FRAME_PREFIX_LEN + WAL_BODY_HEADER_LEN + 40 + JobId::WIRE_LEN
+        );
+        let decoded_with_job =
+            decode_wal_body(&frame[WAL_FRAME_PREFIX_LEN..with_job_len]).expect("decode with job");
+        assert_eq!(decoded_with_job, with_job);
+
+        let removed = WalRecord {
+            log_index: 3,
+            payload: WalPayload::RemoveManifestOwner {
+                tenant_id: 42,
+                manifest: [0xCD; 32],
+            },
+        };
+        let rem_len = encode_wal_frame(&removed, &mut frame).unwrap();
+        assert_eq!(rem_len, WAL_FRAME_PREFIX_LEN + WAL_BODY_HEADER_LEN + 40);
+        let decoded_rem =
+            decode_wal_body(&frame[WAL_FRAME_PREFIX_LEN..rem_len]).expect("decode remove");
+        assert_eq!(decoded_rem, removed);
     }
 }
