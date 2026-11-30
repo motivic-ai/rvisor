@@ -17,6 +17,13 @@ rvisor-worker-data = { workspace = true }
 rvisor-warden-gpuio = { workspace = true }
 rvisor-warden-control = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
+mio = { workspace = true, features = ["os-ext"] }
+socket2 = { workspace = true }
+ring = { workspace = true }
+
+[dev-dependencies]
+rvisor-infra-api = { workspace = true }
+rvisor-infra-log = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true }
@@ -30,4 +37,8 @@ workspace = true
 
 [[bench]]
 name = "warden_pool"
+harness = false
+
+[[bench]]
+name = "console"
 harness = false

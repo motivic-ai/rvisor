@@ -2843,6 +2843,9 @@ fn ensure_dir(
     fs_ctx: Handle<FsContext>,
     path: &[u8],
 ) -> Result<(), Errno> {
+    if vfs.stat(thread, fs_ctx, path).is_ok() {
+        return Ok(());
+    }
     match vfs.mkdir(thread, fs_ctx, path, 0o555) {
         Ok(()) | Err(Errno::EEXIST) => Ok(()),
         Err(e) => Err(e),
