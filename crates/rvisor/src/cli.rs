@@ -240,6 +240,8 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "attach" => cmd_attach(&mut global, rest),
         "output" => cmd_output(&mut global, rest),
         "snapshot" => cmd_snapshot(&mut global, rest),
+        "clone" => cmd_clone(&mut global, rest),
+        "resume" => cmd_resume(&mut global, rest),
         "fork" => cmd_fork(&mut global, rest),
         "workers" => cmd_workers(&mut global, rest),
         "frontend" => cmd_frontend(&mut global, rest),
@@ -372,7 +374,10 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
                 let raw = next_value(args, &mut i, "--deadline-unix-ms")?;
                 req.deadline_unix_ms = Some(parse_u64(&raw, "--deadline-unix-ms")?);
             }
-            "--wait" => req.wait_ready = Some(true),
+            "--name" => {
+                req.name = Some(next_value(args, &mut i, "--name")?);
+            }
+            "--wait" | "--wait-ready" => req.wait_ready = Some(true),
             "--no-wait" => req.wait_ready = Some(false),
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
@@ -958,9 +963,152 @@ fn cmd_snapshot(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
     if global.json {
         println!("{}", resp.to_json_value().to_json_string());
     } else {
+        if let Some(job_id) = resp.job_id {
+            println!("job_id: {}", format_job_id(job_id));
+        }
+        if let Some(mode) = resp.mode {
+            println!("mode: {}", mode.as_str());
+        }
         println!("snapshot_id: {}", resp.snapshot_id);
         println!("manifest_digest: {}", resp.manifest_digest);
+        if let Some(parts) = resp.captured_parts {
+            println!("captured_parts: {parts}");
+        }
     }
+    Ok(EXIT_OK)
+}
+
+fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut manifest_digest = None;
+    let mut req = CreateSandboxRequest::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("clone");
+                return Ok(EXIT_OK);
+            }
+            "--manifest-digest" => {
+                let raw = next_value(args, &mut i, "--manifest-digest")?;
+                manifest_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--request-id" => {
+                let raw = next_value(args, &mut i, "--request-id")?;
+                req.request_id = Some(parse_request_id(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--tier" => {
+                let raw = next_value(args, &mut i, "--tier")?;
+                req.tier = parse_job_tier(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--preemption-outcome" => {
+                let raw = next_value(args, &mut i, "--preemption-outcome")?;
+                req.preemption_outcome =
+                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--cpu-millis" => {
+                let raw = next_value(args, &mut i, "--cpu-millis")?;
+                req.cpu_millis = Some(parse_u32(&raw, "--cpu-millis")?);
+            }
+            "--memory-mib" => {
+                let raw = next_value(args, &mut i, "--memory-mib")?;
+                req.memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
+            }
+            "--name" => {
+                req.name = Some(next_value(args, &mut i, "--name")?);
+            }
+            "--wait" | "--wait-ready" => req.wait_ready = Some(true),
+            "--no-wait" => req.wait_ready = Some(false),
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unknown option for `clone`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let digest = manifest_digest.ok_or_else(|| {
+        CliExit::usage("usage: rvisor clone --manifest-digest <64-HEX> [OPTIONS]")
+    })?;
+    req.mode = rvisor_sdk::CreateMode::Clone;
+    req.manifest_digest = Some(digest);
+
+    let client = global.build_client()?;
+    let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
+    print_sandbox(&info, global.json);
+    Ok(EXIT_OK)
+}
+
+fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let mut id_arg: Option<String> = None;
+    let mut req = CreateSandboxRequest::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("resume");
+                return Ok(EXIT_OK);
+            }
+            "--manifest-digest" => {
+                let raw = next_value(args, &mut i, "--manifest-digest")?;
+                req.manifest_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--request-id" => {
+                let raw = next_value(args, &mut i, "--request-id")?;
+                req.request_id = Some(parse_request_id(&raw).map_err(CliExit::from_sdk)?);
+            }
+            "--tier" => {
+                let raw = next_value(args, &mut i, "--tier")?;
+                req.tier = parse_job_tier(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--preemption-outcome" => {
+                let raw = next_value(args, &mut i, "--preemption-outcome")?;
+                req.preemption_outcome =
+                    parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--cpu-millis" => {
+                let raw = next_value(args, &mut i, "--cpu-millis")?;
+                req.cpu_millis = Some(parse_u32(&raw, "--cpu-millis")?);
+            }
+            "--memory-mib" => {
+                let raw = next_value(args, &mut i, "--memory-mib")?;
+                req.memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
+            }
+            "--name" => {
+                req.name = Some(next_value(args, &mut i, "--name")?);
+            }
+            "--wait" | "--wait-ready" => req.wait_ready = Some(true),
+            "--no-wait" => req.wait_ready = Some(false),
+            arg if !arg.starts_with('-') && id_arg.is_none() => {
+                id_arg = Some(arg.to_owned());
+            }
+            _ => {
+                if !try_consume_global(args, &mut i, global)? {
+                    return Err(CliExit::usage(format!(
+                        "unexpected argument for `resume`: `{}`",
+                        args[i]
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let id_str = id_arg.ok_or_else(|| {
+        CliExit::usage(
+            "usage: rvisor resume <shard:sequence> [--manifest-digest <64-HEX>] [OPTIONS]",
+        )
+    })?;
+    let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
+    req.mode = rvisor_sdk::CreateMode::Resume;
+    req.job_id = Some(id);
+
+    let client = global.build_client()?;
+    let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
+    print_sandbox(&info, global.json);
     Ok(EXIT_OK)
 }
 
@@ -987,7 +1135,7 @@ fn cmd_fork(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 req.preemption_outcome =
                     Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
-            "--wait" => req.wait_ready = Some(true),
+            "--wait" | "--wait-ready" => req.wait_ready = Some(true),
             "--no-wait" => req.wait_ready = Some(false),
             arg if !arg.starts_with('-') && id_arg.is_none() => {
                 id_arg = Some(arg.to_owned());
@@ -2810,7 +2958,9 @@ fn print_root_help() {
          \x20 shell                        Start an ephemeral sandbox and attach this terminal to its console\n\
          \x20 attach <ID>                  Attach this terminal to a running sandbox's console\n\
          \x20 output <ID>                  Print what a sandbox has written (GET /v1/sandboxes/<id>/output)\n\
-         \x20 snapshot <ID>                Snapshot a sandbox (M2+)\n\
+         \x20 snapshot <ID>                Snapshot a sandbox (fork|stop)\n\
+         \x20 clone                        Clone a new sandbox from a snapshot manifest digest\n\
+         \x20 resume <ID>                  Resume a stopped sandbox keeping its job ID\n\
          \x20 fork <ID>                    Fork a sandbox (M3+)\n\
          \x20 workers                      List workers (GET /v1/workers)\n\
          \x20 frontend <SUBCMD>            Read-only /v1/frontend/* JSON display views (sandboxes|sandbox|workers|quotas)\n\
@@ -2903,6 +3053,12 @@ fn print_subcommand_help(cmd: &str) {
         ),
         "snapshot" => println!(
             "Usage: rvisor snapshot <shard:sequence> [--mode stop|fork|template|pass] [--json]"
+        ),
+        "clone" => println!(
+            "Usage: rvisor clone --manifest-digest <64-HEX> [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--cpu-millis N] [--memory-mib N] [--name NAME] [--wait-ready|--no-wait] [--json]"
+        ),
+        "resume" => println!(
+            "Usage: rvisor resume <shard:sequence> [--manifest-digest <64-HEX>] [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--cpu-millis N] [--memory-mib N] [--name NAME] [--wait-ready|--no-wait] [--json]"
         ),
         "fork" => println!(
             "Usage: rvisor fork <shard:sequence> [--request-id 32-HEX] [--tier on-demand|spot] [--preemption-outcome move|stop|terminate] [--wait|--no-wait] [--json]"

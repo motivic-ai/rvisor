@@ -138,6 +138,7 @@ impl NetServices {
     /// Stop and join the NIC pump and timer threads. Sockets close with the fds.
     pub(crate) fn shutdown(mut self) {
         self.net.set_tx_waker(None);
+        self.net.set_timer_waker(None);
         self.timers.stop();
         if let Some(mut pump) = self.pump.take() {
             pump.shutdown();
@@ -221,43 +222,72 @@ impl WardenNicDriver for NetNicDriver {
     }
 }
 
-/// Polls `NetSubsystem` timers (RTO, delayed ACK, TIME_WAIT) for `lo` and `eth0`.
+/// Polls `NetSubsystem` timers (RTO, delayed ACK, TIME_WAIT) for `lo` and `eth0` at their
+/// deadlines. With no timer armed it sleeps until a socket operation wakes it, so an idle
+/// sandbox has no network wakeups.
 struct TimerThread {
-    stop: Arc<(Mutex<bool>, Condvar)>,
+    wake: Arc<(Mutex<TimerWake>, Condvar)>,
     handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct TimerWake {
+    stopped: bool,
+    kicked: bool,
 }
 
 impl TimerThread {
     fn spawn(net: Arc<NetSubsystem>) -> Result<Self, WardenError> {
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let bg = Arc::clone(&stop);
+        let wake = Arc::new((Mutex::new(TimerWake::default()), Condvar::new()));
+        let kick = Arc::clone(&wake);
+        net.set_timer_waker(Some(Arc::new(move || {
+            let (lock, cv) = &*kick;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).kicked = true;
+            cv.notify_one();
+        })));
+        let bg = Arc::clone(&wake);
         let handle = thread::Builder::new()
             .name("warden-net-timers".into())
             .spawn(move || {
                 let (lock, cv) = &*bg;
-                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*stopped {
-                    stopped = cv
-                        .wait_timeout(stopped, TIMER_TICK)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                    if !*stopped {
-                        drop(stopped);
-                        net.poll_timers();
-                        stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let now = net.now_us();
+                    let soon = now + TIMER_TICK.as_micros() as u64;
+                    let deadline = match net.next_timer_deadline_us() {
+                        Some(d) if d <= soon => Some(d),
+                        _ => net.park_timers(),
+                    };
+                    let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !w.kicked && !w.stopped {
+                        w = match deadline {
+                            Some(d) => {
+                                let wait = Duration::from_micros(d.saturating_sub(now));
+                                cv.wait_timeout(w, wait)
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0
+                            }
+                            None => cv.wait(w).unwrap_or_else(|e| e.into_inner()),
+                        };
                     }
+                    if w.stopped {
+                        return;
+                    }
+                    w.kicked = false;
+                    drop(w);
+                    net.unpark_timers();
+                    net.poll_timers();
                 }
             })
             .map_err(WardenError::ThreadSpawn)?;
         Ok(Self {
-            stop,
+            wake,
             handle: Some(handle),
         })
     }
 
     fn stop(&mut self) {
-        let (lock, cv) = &*self.stop;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        let (lock, cv) = &*self.wake;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
         cv.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
