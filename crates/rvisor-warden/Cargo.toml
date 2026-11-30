@@ -53,6 +53,10 @@ name = "platform_dispatch"
 harness = false
 
 [[bench]]
+name = "vdso_clock"
+harness = false
+
+[[bench]]
 name = "gpu_startup"
 harness = false
 

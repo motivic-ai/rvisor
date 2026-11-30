@@ -30,6 +30,10 @@ pub enum MappingKind {
     /// no extents, no copy-on-write, no dirty tracking, not inherited by `fork_cow`.
     /// (7 was the removed `FileSnapshot`; kept unused so old manifests never read as this.)
     Device = 8,
+    /// Read-only `vvar` time data page shared by every address space (immutable).
+    Vvar = 9,
+    /// Read+exec vDSO image page named by `AT_SYSINFO_EHDR` (immutable).
+    Vdso = 10,
 }
 
 impl MappingKind {
@@ -43,6 +47,8 @@ impl MappingKind {
             5 => Self::PrivateExtent,
             6 => Self::File,
             8 => Self::Device,
+            9 => Self::Vvar,
+            10 => Self::Vdso,
             _ => Self::Anonymous,
         }
     }
