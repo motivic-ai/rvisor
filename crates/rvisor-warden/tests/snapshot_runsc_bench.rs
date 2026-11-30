@@ -546,6 +546,7 @@ fn boot_from_elf(elf_bytes: Vec<u8>) -> ResolvedColdBoot {
         argv: vec![b"/bench-guest".to_vec()],
         envp: Vec::new(),
         execfn: b"/bench-guest".to_vec(),
+        tty: false,
     }
 }
 
