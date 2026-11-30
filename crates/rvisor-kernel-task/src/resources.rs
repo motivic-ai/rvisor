@@ -214,14 +214,26 @@ impl TaskTables {
     }
 
     /// Set scheduling nice value of `tg`, clamped to Linux's `-20..=19` range.
-    pub fn set_nice(&self, tg: Handle<ThreadGroup>, prio: i32) -> Result<(), Errno> {
-        let clamped = prio.clamp(-20, 19) as i8 as u8;
+    ///
+    /// Lowering the nice value (raising scheduling priority) below the current
+    /// value requires `can_raise` (`CAP_SYS_NICE`); otherwise returns `Errno::EACCES`.
+    pub fn set_nice(
+        &self,
+        tg: Handle<ThreadGroup>,
+        prio: i32,
+        can_raise: bool,
+    ) -> Result<(), Errno> {
+        let clamped_new = prio.clamp(-20, 19);
         let mut guard = self
             .tg_signal_lock
             .write(&self.thread_groups, tg)
             .ok_or(Errno::ESRCH)?;
         let res = guard.write(&self.tg_resources);
-        res.flags = (res.flags & !0xff00) | (u32::from(clamped) << 8);
+        let cur_nice = i32::from(((res.flags >> 8) & 0xff) as u8 as i8);
+        if clamped_new < cur_nice && !can_raise {
+            return Err(Errno::EACCES);
+        }
+        res.flags = (res.flags & !0xff00) | (u32::from(clamped_new as i8 as u8) << 8);
         Ok(())
     }
 

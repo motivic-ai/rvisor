@@ -80,7 +80,10 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             if pid <= 0 {
                 Err(Errno::ESRCH)
             } else {
-                target_thread_group(ctx, pid).map(|target| {
+                target_thread_group(ctx, pid).and_then(|target| {
+                    if ctx.tasks.ptrace_tracer(target) != ctx.thread_group {
+                        return Err(Errno::ESRCH);
+                    }
                     let _ = ctx
                         .tasks
                         .queue_group_signal(target, SIGKILL, SigInfo::default(), ctx.thread);
@@ -88,7 +91,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                         .tasks
                         .ptrace_cont(ctx.thread_group, target, 0, false, ctx.thread);
                     kick_receivers(ctx, KickTarget::Group(target));
-                    0
+                    Ok(0)
                 })
             }
         }

@@ -60,7 +60,7 @@ pub mod tables;
 pub mod wait;
 pub mod wait_queue;
 
-pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN, CapSets, TaskCaps};
+pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN, CAP_SYS_NICE, CapSets, TaskCaps};
 pub use clock::{
     ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, VvarClockSource,
     apply_signed_offset, timespec_to_nanos,

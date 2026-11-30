@@ -633,6 +633,9 @@ impl Kernel {
             if res.orphaned_pgrp_signaled {
                 self.vcpus.kick_all();
             }
+            for tracee_tg in res.exitkill_signaled {
+                self.vcpus.kick_thread_group(tasks, tracee_tg);
+            }
             // A session leader takes its controlling terminal with it.
             if let (Some(vfs), Some(sid)) = (&self.vfs, session)
                 && tgid == Some(sid)
@@ -810,6 +813,9 @@ pub fn run_guest_task(
                 let _ = kernel.mm.put_address_space(thread, as_now);
             }
             if let Some(vfs) = &kernel.vfs {
+                if let Some(table) = kernel.take_unshared_files(handle).and_then(Arc::into_inner) {
+                    vfs.close_all_fds(thread, &table);
+                }
                 if let Some(table) = files.and_then(Arc::into_inner) {
                     vfs.close_all_fds(thread, &table);
                 }

@@ -357,7 +357,7 @@ impl Default for ForkOptions {
 }
 
 /// Summary returned by [`TaskTables::exit_task_with_status`].
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExitTaskResult {
     pub task: Handle<Task>,
     pub thread_group: Handle<ThreadGroup>,
@@ -377,6 +377,9 @@ pub struct ExitTaskResult {
     /// `true` if this exit newly orphaned a process group containing stopped members
     /// and sent `SIGHUP` + `SIGCONT` to it (`kill_orphaned_pgrp`).
     pub orphaned_pgrp_signaled: bool,
+    /// Tracee thread groups queued `SIGKILL` because this exiting tracer had
+    /// `PTRACE_O_EXITKILL` set on them (caller should kick their vCPUs).
+    pub exitkill_signaled: Vec<Handle<ThreadGroup>>,
 }
 
 /// Child status returned by [`TaskTables::wait_for_child`].
@@ -700,6 +703,7 @@ impl TaskTables {
                 was_last_in_group: false,
                 wait_status: status.to_wstatus(),
                 orphaned_pgrp_signaled: false,
+                exitkill_signaled: Vec::new(),
             };
         };
         let tg = meta.thread_group;
@@ -918,14 +922,19 @@ impl TaskTables {
 
                 // POSIX.1-2001 / Linux `do_notify_parent`: if parent ignores `SIGCHLD`
                 // (`SIG_IGN`) or set `SA_NOCLDWAIT` (and child is not traced and uses
-                // `SIGCHLD`), auto-reap immediately without queueing `SIGCHLD` or adding
-                // child CPU time to parent's `RUSAGE_CHILDREN`.
-                let should_auto_reap = parent_tg.is_valid()
-                    && !is_traced
-                    && exit_signal == SIGCHLD
-                    && self
-                        .sigaction(parent_tg, SIGCHLD, None, thread)
-                        .is_ok_and(|act| act.handler == SIG_IGN || (act.flags & SA_NOCLDWAIT) != 0);
+                // `SIGCHLD`), auto-reap immediately without adding child CPU time to
+                // parent's `RUSAGE_CHILDREN`. `SIG_IGN` also suppresses `SIGCHLD`,
+                // whereas `SA_NOCLDWAIT` with a non-`SIG_IGN` handler still delivers
+                // `SIGCHLD`.
+                let parent_sigchld = if parent_tg.is_valid() && !is_traced && exit_signal == SIGCHLD
+                {
+                    self.sigaction(parent_tg, SIGCHLD, None, thread).ok()
+                } else {
+                    None
+                };
+                let sigchld_ignored = parent_sigchld.is_some_and(|act| act.handler == SIG_IGN);
+                let should_auto_reap = parent_sigchld
+                    .is_some_and(|act| act.handler == SIG_IGN || (act.flags & SA_NOCLDWAIT) != 0);
 
                 if should_auto_reap {
                     if let Some(lc_mut) =
@@ -971,7 +980,7 @@ impl TaskTables {
                             &mut dummy_def,
                         );
                     }
-                    if !auto_reaped && exit_signal > 0 {
+                    if (!auto_reaped || !sigchld_ignored) && exit_signal > 0 {
                         let (code, st) =
                             ExitStatus::RawWstatus(final_wstatus).sigchld_code_and_status();
                         let info = make_sigchld_info(exit_signal, tgid, code, st);
@@ -1036,9 +1045,11 @@ impl TaskTables {
             self.kill_orphaned_pgrp(pgid, thread);
         }
         // Handle tracees whose tracer (`tg`) just exited.
+        let mut exitkill_signaled = Vec::new();
         for (tracee_tg, exitkill) in ptrace_exit_tracees {
             if exitkill {
                 let _ = self.queue_group_signal(tracee_tg, SIGKILL, SigInfo::default(), thread);
+                exitkill_signaled.push(tracee_tg);
             }
             self.ptrace_resume_group(tracee_tg);
         }
@@ -1054,6 +1065,7 @@ impl TaskTables {
             was_last_in_group: last_in_group,
             wait_status: final_wstatus,
             orphaned_pgrp_signaled,
+            exitkill_signaled,
         }
     }
 
@@ -2553,13 +2565,12 @@ impl TaskTables {
 
     /// `ptrace(PTRACE_TRACEME)`: mark caller `tg` as traced by its parent.
     pub fn ptrace_traceme(&self, tg: Handle<ThreadGroup>) -> Result<(), Errno> {
-        let parent = {
-            let pt_guard = self.process_tree_lock.read();
-            self.tg_tree
-                .read_with(&pt_guard, &self.thread_groups, tg)
-                .map_or(Handle::INVALID, |l| l.parent)
-        };
-        if !parent.is_valid() {
+        let pt_guard = self.process_tree_lock.read();
+        let parent = self
+            .tg_tree
+            .read_with(&pt_guard, &self.thread_groups, tg)
+            .map_or(Handle::INVALID, |l| l.parent);
+        if !parent.is_valid() || !self.is_alive_locked(&pt_guard, parent) {
             return Err(Errno::EPERM);
         }
         let mut pmap = self.ptrace.write().unwrap();
@@ -2590,15 +2601,9 @@ impl TaskTables {
         }
         {
             let pt_guard = self.process_tree_lock.read();
-            let alive = self
-                .tg_lifecycle
-                .read_with(&pt_guard, &self.thread_groups, target)
-                .is_some_and(|lc| lc.state == PROC_STATE_ALIVE);
-            if !alive {
+            if !self.is_alive_locked(&pt_guard, target) {
                 return Err(Errno::ESRCH);
             }
-        }
-        {
             let mut pmap = self.ptrace.write().unwrap();
             if pmap.contains_key(&target) {
                 return Err(Errno::EPERM);

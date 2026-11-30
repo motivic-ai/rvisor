@@ -1,6 +1,7 @@
 //! `setpriority(2)` — set process/pgrp/user scheduling nice value (`-20..=19`).
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_task::CAP_SYS_NICE;
 
 use crate::sys::_task::target_thread_group;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
@@ -20,9 +21,10 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     if who < 0 {
         return Errno::ESRCH.into();
     }
+    let can_raise = ctx.tasks.caps(ctx.owner.handle()).has_effective(CAP_SYS_NICE);
     let res = match which {
         PRIO_PROCESS => target_thread_group(ctx, who)
-            .and_then(|tg| ctx.tasks.set_nice(tg, prio))
+            .and_then(|tg| ctx.tasks.set_nice(tg, prio, can_raise))
             .map(|()| 0),
         PRIO_PGRP => {
             let pgid = if who == 0 {
@@ -37,16 +39,20 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 .thread_group_pgid_sid(ctx.thread_group)
                 .map_or(0, |(p, _)| p);
             if pgid == my_pgid {
-                ctx.tasks.set_nice(ctx.thread_group, prio).map(|()| 0)
+                ctx.tasks
+                    .set_nice(ctx.thread_group, prio, can_raise)
+                    .map(|()| 0)
             } else if let Some(tg) = ctx.tasks.find_thread_group_by_pid(pgid) {
-                ctx.tasks.set_nice(tg, prio).map(|()| 0)
+                ctx.tasks.set_nice(tg, prio, can_raise).map(|()| 0)
             } else {
                 Err(Errno::ESRCH)
             }
         }
         PRIO_USER => {
             if who == 0 {
-                ctx.tasks.set_nice(ctx.thread_group, prio).map(|()| 0)
+                ctx.tasks
+                    .set_nice(ctx.thread_group, prio, can_raise)
+                    .map(|()| 0)
             } else {
                 Err(Errno::ESRCH)
             }

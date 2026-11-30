@@ -719,9 +719,14 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     (outcome, ctx.fp_restored, ctx.fp_xstate, did_exec)
                 };
                 if did_exec {
-                    unshared_fd_table = services
+                    let next = services
                         .kernel
                         .and_then(|k| k.get_unshared_files(owner.handle()));
+                    let old = core::mem::replace(&mut unshared_fd_table, next);
+                    if let (Some(vfs), Some(table)) = (services.vfs, old.and_then(Arc::into_inner))
+                    {
+                        vfs.close_all_fds(thread, &table);
+                    }
                 }
 
                 hooks.on_syscall_exit(nr, outcome);

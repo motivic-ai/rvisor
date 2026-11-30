@@ -41,7 +41,7 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
-    CAP_FULL_SET, CAP_SYS_ADMIN, CapSets, ExitStatus, ForkOptions, PTRACE_EVENT_EXEC,
+    CAP_FULL_SET, CAP_SYS_ADMIN, CAP_SYS_NICE, CapSets, ExitStatus, ForkOptions, PTRACE_EVENT_EXEC,
     PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, SpawnedTask, TaskHandleSet, TaskTables,
     ThreadCloneOptions, WCLONE, WNOHANG, wifstopped, wstopsig,
 };
@@ -58,6 +58,7 @@ const PRIO_USER: u64 = 2;
 
 const PTRACE_TRACEME: u64 = 0;
 const PTRACE_CONT: u64 = 7;
+const PTRACE_KILL: u64 = 8;
 const PTRACE_ATTACH: u64 = 16;
 const PTRACE_DETACH: u64 = 17;
 const PTRACE_SETOPTIONS: u64 = 0x4200;
@@ -801,9 +802,12 @@ fn dual_arch_ptrace_traceme_wclone_stop_exec_and_exitkill() {
             ),
             SyscallOutcome::Return(0)
         );
-        // When tracer exits, child2 gets SIGKILL queued and is detached.
-        env.tasks
-            .exit_task_with_status(tracer.owner, ExitStatus::Normal(0), &env.thread);
+        // When tracer exits, child2 gets SIGKILL queued, is detached, and is
+        // reported in `exitkill_signaled` so `finish_task` kicks its vCPUs.
+        let exit_res =
+            env.tasks
+                .exit_task_with_status(tracer.owner, ExitStatus::Normal(0), &env.thread);
+        assert_eq!(exit_res.exitkill_signaled, vec![child2.thread_group]);
         assert!(!env.tasks.is_traced(child2.thread_group));
         assert!(
             env.tasks
@@ -814,24 +818,155 @@ fn dual_arch_ptrace_traceme_wclone_stop_exec_and_exitkill() {
 }
 
 #[test]
+fn dual_arch_setpriority_cap_sys_nice_eacces() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+
+        // With CAP_SYS_NICE (default root): lowering nice (raising priority) succeeds.
+        assert_eq!(
+            env.call_init("setpriority", [PRIO_PROCESS, 0, (-5i64) as u64, 0, 0, 0]),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            env.call_init("getpriority", [PRIO_PROCESS, 0, 0, 0, 0, 0]),
+            SyscallOutcome::Return(25)
+        );
+        // Set nice to 5 before dropping CAP_SYS_NICE.
+        assert_eq!(
+            env.call_init("setpriority", [PRIO_PROCESS, 0, 5, 0, 0, 0]),
+            SyscallOutcome::Return(0)
+        );
+
+        // Drop CAP_SYS_NICE from effective caps.
+        let no_sys_nice = CAP_FULL_SET & !(1u64 << CAP_SYS_NICE);
+        env.tasks
+            .set_caps(
+                env.owner.handle(),
+                CapSets {
+                    effective: no_sys_nice,
+                    permitted: no_sys_nice,
+                    inheritable: 0,
+                    bounding: no_sys_nice,
+                    ambient: 0,
+                },
+            )
+            .unwrap();
+
+        // Lowering nice (raising priority) below 5 fails with EACCES across all `which` modes.
+        for which in [PRIO_PROCESS, PRIO_PGRP, PRIO_USER] {
+            assert_eq!(
+                env.call_init("setpriority", [which, 0, 4, 0, 0, 0]),
+                SyscallOutcome::Error(Errno::EACCES),
+                "arch={arch:?} which={which}"
+            );
+            assert_eq!(
+                env.call_init("setpriority", [which, 0, (-1i64) as u64, 0, 0, 0]),
+                SyscallOutcome::Error(Errno::EACCES),
+                "arch={arch:?} which={which}"
+            );
+        }
+        assert_eq!(
+            env.call_init("getpriority", [PRIO_PROCESS, 0, 0, 0, 0, 0]),
+            SyscallOutcome::Return(15)
+        );
+
+        // Raising nice (lowering priority) and keeping the same nice still succeed without CAP_SYS_NICE.
+        assert_eq!(
+            env.call_init("setpriority", [PRIO_PROCESS, 0, 10, 0, 0, 0]),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            env.call_init("setpriority", [PRIO_PROCESS, 0, 10, 0, 0, 0]),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            env.call_init("getpriority", [PRIO_PROCESS, 0, 0, 0, 0, 0]),
+            SyscallOutcome::Return(10)
+        );
+        // Trying to lower back to 9 fails with EACCES.
+        assert_eq!(
+            env.call_init("setpriority", [PRIO_PROCESS, 0, 9, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::EACCES)
+        );
+    }
+}
+
+#[test]
+fn dual_arch_ptrace_kill_requires_tracer_ownership() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+
+        // Untraced target: PTRACE_KILL must fail with ESRCH and NOT queue SIGKILL.
+        let untraced = env.fork_from(&env.owner, ForkOptions::default());
+        let untraced_pid = u64::from(untraced.tid);
+        assert_eq!(
+            env.call_init("ptrace", [PTRACE_KILL, untraced_pid, 0, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::ESRCH)
+        );
+        assert!(
+            !env.tasks
+                .pending_signals(&untraced.owner, &env.thread)
+                .contains(SIGKILL)
+        );
+
+        // Target traced by sibling `tracer`: non-tracer (init) gets ESRCH and does not kill;
+        // actual `tracer` succeeds and queues SIGKILL.
+        let tracee = env.fork_from(&env.owner, ForkOptions::default());
+        let tracee_pid = u64::from(tracee.tid);
+        let mut tracer = env.fork_from(&env.owner, ForkOptions::default());
+        assert_eq!(
+            env.call_as(
+                &mut tracer.owner,
+                tracer.thread_group,
+                "ptrace",
+                [PTRACE_ATTACH, tracee_pid, 0, 0, 0, 0]
+            ),
+            SyscallOutcome::Return(0)
+        );
+        env.tasks
+            .enter_group_stop(tracee.thread_group, SIGSTOP, false, &env.thread);
+
+        assert_eq!(
+            env.call_init("ptrace", [PTRACE_KILL, tracee_pid, 0, 0, 0, 0]),
+            SyscallOutcome::Error(Errno::ESRCH)
+        );
+        assert!(
+            !env.tasks
+                .pending_signals(&tracee.owner, &env.thread)
+                .contains(SIGKILL)
+        );
+
+        assert_eq!(
+            env.call_as(
+                &mut tracer.owner,
+                tracer.thread_group,
+                "ptrace",
+                [PTRACE_KILL, tracee_pid, 0, 0, 0, 0]
+            ),
+            SyscallOutcome::Return(0)
+        );
+        assert!(
+            env.tasks
+                .pending_signals(&tracee.owner, &env.thread)
+                .contains(SIGKILL)
+        );
+    }
+}
+
+#[test]
 fn dual_arch_sigchld_ign_auto_reap_no_rusage_children() {
     for arch in ARCHES {
-        for use_nocldwait in [false, true] {
+        for (handler, flags, expect_sigchld) in [
+            (SIG_IGN, 0, false),
+            (SIG_DFL, SA_NOCLDWAIT, false),
+            (0x40_2000, SA_NOCLDWAIT, true),
+        ] {
             let mut env = Env::new(arch);
-            let act = if use_nocldwait {
-                KernelSigAction {
-                    handler: SIG_DFL,
-                    flags: SA_NOCLDWAIT,
-                    restorer: 0,
-                    mask: SigSet::EMPTY,
-                }
-            } else {
-                KernelSigAction {
-                    handler: SIG_IGN,
-                    flags: 0,
-                    restorer: 0,
-                    mask: SigSet::EMPTY,
-                }
+            let act = KernelSigAction {
+                handler,
+                flags,
+                restorer: 0,
+                mask: SigSet::EMPTY,
             };
             env.tasks
                 .sigaction(env.tg, SIGCHLD, Some(act), &env.thread)
@@ -851,6 +986,14 @@ fn dual_arch_sigchld_ign_auto_reap_no_rusage_children() {
             // Auto-reaped child's CPU time is NOT added to parent's RUSAGE_CHILDREN.
             let after = env.tasks.children_cpu_times(env.tg);
             assert_eq!(after, before);
+            // SA_NOCLDWAIT with a custom handler still delivers SIGCHLD; SIG_IGN does not.
+            assert_eq!(
+                env.tasks
+                    .pending_signals(&env.owner, &env.thread)
+                    .contains(SIGCHLD),
+                expect_sigchld,
+                "arch={arch:?} handler={handler:#x} flags={flags:#x}"
+            );
         }
     }
 }
