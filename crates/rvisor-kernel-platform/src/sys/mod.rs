@@ -344,8 +344,36 @@ pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-/// Read a Linux clock via `clock_gettime(2)`.
+/// Read a Linux clock via the host C library (`clock_gettime(2)`), which uses the
+/// kernel vDSO on Linux arm64 and x86-64 for `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`,
+/// and `CLOCK_REALTIME` without trapping into the kernel.
+///
+/// Falls back to [`clock_gettime_raw`] if the C wrapper returns an error so callers
+/// always receive the exact kernel errno.
+#[inline]
 pub fn clock_gettime(clock_id: i32) -> Result<Timespec, i32> {
+    const _: () = {
+        assert!(core::mem::size_of::<Timespec>() == 16);
+        assert!(core::mem::align_of::<Timespec>() == 8);
+    };
+    unsafe extern "C" {
+        #[link_name = "clock_gettime"]
+        fn libc_clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    let mut ts = Timespec::default();
+    // SAFETY: On 64-bit Linux (glibc and musl), `struct timespec` has the exact same
+    // 16-byte layout (`i64 tv_sec`, `i64 tv_nsec`) as `Timespec`, and `&mut ts` is valid
+    // and properly aligned for writes.
+    if unsafe { libc_clock_gettime(clock_id, &mut ts) } == 0 {
+        Ok(ts)
+    } else {
+        clock_gettime_raw(clock_id)
+    }
+}
+
+/// Read a Linux clock via a raw `SYS_clock_gettime` syscall (bypassing the vDSO).
+#[inline]
+pub fn clock_gettime_raw(clock_id: i32) -> Result<Timespec, i32> {
     let mut ts = Timespec::default();
     // SAFETY: `&mut ts` is a valid, aligned `struct timespec` output buffer.
     decode_ret(unsafe {

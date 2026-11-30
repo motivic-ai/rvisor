@@ -24,6 +24,7 @@ tokio-rustls = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tappers = { workspace = true }
+nix = { workspace = true }
 
 [dev-dependencies]
 http-body-util = { workspace = true }
@@ -70,4 +71,8 @@ harness = false
 
 [[bench]]
 name = "service_auth_bench"
+harness = false
+
+[[bench]]
+name = "port_block_failover"
 harness = false

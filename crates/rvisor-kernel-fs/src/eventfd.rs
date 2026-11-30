@@ -352,6 +352,40 @@ impl EventFdStore {
         };
         self.tasks.wait_table().destroy_queue(efd.wq, thread);
     }
+
+    /// Snapshot `(counter, semaphore)` of a live `eventfd` for VFS snapshotting.
+    pub(crate) fn snapshot_eventfd(&self, id: u64) -> Option<(u64, bool)> {
+        let efd = self.get(id)?;
+        let _guard = efd.lock.read();
+        let inner = efd.inner.lock().unwrap();
+        Some((inner.counter, inner.semaphore))
+    }
+
+    /// Restore an `eventfd` with an exact 64-bit `counter` and `semaphore` mode.
+    pub(crate) fn restore(
+        &self,
+        thread: &RegisteredThread,
+        counter: u64,
+        semaphore: bool,
+    ) -> Result<u64, Errno> {
+        if counter > EVENTFD_MAX_COUNTER {
+            return Err(Errno::EINVAL);
+        }
+        let wq = self
+            .tasks
+            .wait_table()
+            .create_queue(thread)
+            .map_err(host_to_errno)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let efd = Arc::new(EventFd {
+            id,
+            lock: GlobalLock::new(LockLevel::PipeOrSocket),
+            inner: Mutex::new(EventFdInner { counter, semaphore }),
+            wq,
+        });
+        self.items.write().unwrap().insert(id, efd);
+        Ok(id)
+    }
 }
 
 impl FileOps for EventFdStore {
