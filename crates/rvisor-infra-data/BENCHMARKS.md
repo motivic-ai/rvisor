@@ -513,6 +513,262 @@ trial=3 op=CounterGetStale clients=1 ops/s=10176 p50_us=94 p99_us=161 redirects=
 trial=3 op=CounterGetStale clients=16 ops/s=580339 p50_us=17 p99_us=130 redirects=0 errors=0
 ```
 
+## Multi-Host Harness: Loopback Baseline (Raft vs NATS JetStream R3)
+
+The harness for the rented-machine run in [`MULTIHOST.md`](MULTIHOST.md), run here with all three nodes on one host over loopback. It is the WSL2 baseline for that run, not a multi-host number. It decides only that the harness runs end to end on this host with its defaults: every cell ran, no failover trial failed, and the driver and the three agents exited 0. No comparison is decided from it.
+
+- **Commit:** `7a7b14e` (branch `data-raft-multihost`: the third review's harness changes, on a merge of `main` that includes #461). Later commits change only docs, comments, rustfmt (`32f01a9`), or merges of `main`.
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`. `nats-server` v2.10.7 (Ubuntu package `2.10.7-1ubuntu0.3`).
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` lands on a WSL2 VHDX, not real NVMe. The host was shared with other agents' builds and tests: `uptime` gave a 1-minute load average of 41.40 at the start and 38.40 at the end, on 32 threads.
+- **Command** (one invocation, exit 0; wall time 14 min 8 s from `time`, at the end of the raw output):
+  ```sh
+  timeout 2400 cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture multihost_local
+  ```
+- **Settable durations, at their defaults** (none of the variables was set): `RVISOR_BENCH_RUN_MS=5000` (5 s measured per cell, after a 200 ms warm-up), `RVISOR_BENCH_TRIALS=4`, `RVISOR_BENCH_FAILOVER_TRIALS=5`. Failover writers run 1 s before the kill and 1 s after the first write that follows it.
+- **What it measures:**
+  - Three node agents (the test binary re-run as `multihost_node`) each start a fresh `rvisor-infra-data --node-id N --durability fdatasync` per rvisor cell, or a fresh `nats-server` per NATS cell (`sync_interval: always`, clustered, one file stream with `num_replicas: 3`), in an emptied cell directory. The two systems never run at once, and their order alternates per trial.
+  - Every client owns one object (rvisor) or one subject of the one stream (NATS), so each side is a single Raft group. Every client talks to the leader, except in `DictGetReplica`, where client `t` uses member `t mod 3` and must still be on it at the end of the cell.
+  - A call is one durable request: `CounterAdd 1`, a `RingAppend` of `batch` items (NATS: `batch` publishes in flight, then their acks), or a get of one 64 B value. The rvisor rings of a cell share 1 GiB of payload per member (64 MiB each at 16 clients, one item per 256 B); at NVMe rates a high-rate ring cell may evict (each evicting ring logs on stderr and adds 1 to `errors`, which does not fail a cell under the 1% error rule), whereas the NATS ring stream has no limit.
+  - `DictGet` is the linearizable read (one `ReadIndex` round). `DictGetStale` sets `FLAG_STALE_OK` on the leader, against NATS `DIRECT.GET` sent through the stream leader's server. `DictGetReplica` is `FLAG_STALE_OK` on whichever member the client is on, against NATS `DIRECT.GET` with the clients spread over the three servers. NATS has `allow_direct: true`, and a `DIRECT.GET` is answered by one replica from its own store.
+  - `samples` is the number of successful calls in a trial's measured window. p50 and p99 are nearest-rank over them, so below 100 samples p99 is the slowest call. `redirects` counts `NotLeader` replies. `unknown` counts timeouts and dropped connections after a request was sent; those requests may have applied and are never resent.
+  - `peak RSS MiB` is the largest `VmHWM` of a server in the cell, read from `/proc` just before the agent stops it, maximum over the trials.
+  - A cell or failover trial that panics, loses a server, has no successful call, or has errors in more than 1% of its calls is printed as `FAILED` and fails the run at the end; so does a node built from another commit (`RVISOR_BENCH_COMMIT`, unset here and so `unknown` on all four). None did (`failures=0`).
+- **Failover** (run first):
+  - 4 writers alternate a durable `CounterAdd` on one counter with a durable `RingAppend` of a unique payload on one ring. After 1 s a `ReadIndex` read confirms the leader, and that node's agent SIGKILLs its `rvisor-infra-data`.
+  - `failover_ms` runs from the kill being reaped to the first acknowledgement of a write sent after it, so it includes that write's latency. `max_ack_gap_ms` is the longest stretch without any acknowledgement in the trial. A trial fails if no writer saw a redirect or an unknown outcome (`disrupted=false`), which would mean the killed node was not leading.
+  - The audit reads both objects back. **The ring's per-sequence check is the authoritative loss and duplicate check.** Every acknowledged payload must sit at its acknowledged sequence number, and no payload may be stored twice or be one that was never sent. The counter check only bounds the value between `counter_acked` and `counter_acked + counter_failed`. It can hide a lost add behind an outcome-unknown add that did apply.
+
+### Result (min-max over 4 trials)
+
+| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors | peak RSS MiB |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CounterAdd | 8 | 1 | 1 | rvisor | 4 | 545-1834 | 109-367 | 109-367 | 2465-8002 | 7659-35960 | 0 | 0 | 0 | 4 |
+| CounterAdd | 8 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| CounterAdd | 8 | 1 | 16 | rvisor | 4 | 4952-16789 | 988-3355 | 988-3355 | 4683-15435 | 11417-42766 | 0 | 0 | 0 | 10 |
+| CounterAdd | 8 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| RingAppend | 64 | 1 | 1 | rvisor | 4 | 676-1307 | 135-261 | 135-261 | 2553-7227 | 11419-37456 | 129 | 1 | 0 | 5 |
+| RingAppend | 64 | 1 | 1 | nats-js-r3 | 4 | 521-1510 | 104-302 | 104-302 | 2373-5959 | 8300-99734 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 1 | 16 | rvisor | 4 | 6461-16691 | 1289-3337 | 1289-3337 | 4520-11442 | 9789-35741 | 0 | 0 | 0 | 16 |
+| RingAppend | 64 | 1 | 16 | nats-js-r3 | 4 | 810-1699 | 160-339 | 160-339 | 43338-98919 | 91301-212013 | 0 | 0 | 0 | 22 |
+| RingAppend | 64 | 64 | 1 | rvisor | 4 | 809-1734 | 162-341 | 10351-21838 | 2482-5002 | 8407-19201 | 0 | 0 | 0 | 39 |
+| RingAppend | 64 | 64 | 1 | nats-js-r3 | 4 | 11-22 | 2-4 | 141-280 | 194433-356110 | 462515-1697074 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 64 | 16 | rvisor | 4 | 4992-10804 | 997-2160 | 63833-138231 | 6229-10968 | 18321-49311 | 401 | 7 | 0 | 227 |
+| RingAppend | 64 | 64 | 16 | nats-js-r3 | 4 | 16-32 | 2-5 | 129-351 | 2891184-7965280 | 3703436-9195725 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 1 | 1 | rvisor | 4 | 733-1594 | 147-318 | 147-318 | 2351-3933 | 10218-20579 | 154 | 1 | 0 | 9 |
+| RingAppend | 1024 | 1 | 1 | nats-js-r3 | 4 | 376-1841 | 73-368 | 73-368 | 2467-7777 | 5101-159885 | 0 | 0 | 0 | 20 |
+| RingAppend | 1024 | 1 | 16 | rvisor | 4 | 9033-11557 | 1806-2307 | 1806-2307 | 5670-6868 | 14925-44988 | 0 | 0 | 0 | 47 |
+| RingAppend | 1024 | 1 | 16 | nats-js-r3 | 4 | 650-1394 | 128-278 | 128-278 | 51877-118463 | 143836-401075 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 64 | 1 | rvisor | 4 | 507-1073 | 101-215 | 6483-13733 | 3971-8091 | 12052-49088 | 0 | 0 | 0 | 226 |
+| RingAppend | 1024 | 64 | 1 | nats-js-r3 | 4 | 4-27 | 1-5 | 46-342 | 162899-743422 | 435057-3232339 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 64 | 16 | rvisor | 4 | 2910-5146 | 553-1028 | 35378-65789 | 8082-23806 | 69955-150570 | 5211 | 38 | 0 | 1112 |
+| RingAppend | 1024 | 64 | 16 | nats-js-r3 | 4 | 16-32 | 2-6 | 133-359 | 2857009-7868010 | 3267462-9839222 | 0 | 0 | 0 | 31 |
+| DictGet | 64 | 1 | 1 | rvisor | 4 | 10984-13600 | 2197-2720 | 2197-2720 | 312-480 | 644-1130 | 0 | 0 | 0 | 4 |
+| DictGet | 64 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGet | 64 | 1 | 16 | rvisor | 4 | 118706-126711 | 23738-25342 | 23738-25342 | 567-641 | 980-3236 | 0 | 0 | 0 | 9 |
+| DictGet | 64 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGetStale | 64 | 1 | 1 | rvisor | 4 | 117881-159991 | 23576-31998 | 23576-31998 | 20-23 | 142-170 | 0 | 0 | 0 | 4 |
+| DictGetStale | 64 | 1 | 1 | nats-js-r3 | 4 | 25814-44658 | 5163-8928 | 5163-8928 | 65-169 | 517-617 | 0 | 0 | 0 | 21 |
+| DictGetStale | 64 | 1 | 16 | rvisor | 4 | 1036609-2234798 | 207227-446955 | 207227-446955 | 21-25 | 138-888 | 0 | 0 | 0 | 8 |
+| DictGetStale | 64 | 1 | 16 | nats-js-r3 | 4 | 74211-125037 | 14836-25004 | 14836-25004 | 416-500 | 2361-9348 | 0 | 0 | 0 | 24 |
+| DictGetReplica | 64 | 1 | 1 | rvisor | 4 | 16225-159215 | 3245-31843 | 3245-31843 | 21-328 | 140-511 | 0 | 0 | 0 | 4 |
+| DictGetReplica | 64 | 1 | 1 | nats-js-r3 | 4 | 13232-23533 | 2646-4707 | 2646-4707 | 141-412 | 584-1019 | 0 | 0 | 0 | 21 |
+| DictGetReplica | 64 | 1 | 16 | rvisor | 4 | 355089-1126499 | 71012-225296 | 71012-225296 | 21-56 | 804-3631 | 0 | 0 | 0 | 5 |
+| DictGetReplica | 64 | 1 | 16 | nats-js-r3 | 4 | 48413-179099 | 9680-35818 | 9680-35818 | 402-675 | 1478-12396 | 0 | 0 | 0 | 22 |
+- CounterAdd on NATS: no NATS atomic add is driven: on 2.10 a KV counter is a read plus a revision-checked write, retried under contention (stream counters arrived in 2.12 and are not driven here).
+- DictGet on NATS: NATS has no linearizable read: DIRECT.GET is answered by one replica from its own store without a quorum round (DictGetStale asks through the stream leader's server, DictGetReplica through all three).
+- Each range is min-max over a cell's trials; a trial that did not finish is not in it. p50 and p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is the largest. A trial with errors in more than 1% of its calls is in the range and also FAILED. Peak RSS is the largest server's VmHWM over the cell's trials.
+
+| failover trial | killed | new leader | failover ms | max ack gap ms | acked writes | unknown | counter acked / failed / value | ring items | losses | duplicates |
+|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| 1 | 1 | 3 | 89.34 | 2557.41 | 386 | 4 | 192 / 3 / 193 | 195 | 0 | 0 |
+| 2 | 2 | 1 | 290.79 | 295.10 | 564 | 4 | 281 / 3 / 282 | 284 | 0 | 0 |
+| 3 | 1 | 3 | 235.39 | 233.73 | 618 | 4 | 309 / 2 / 310 | 310 | 0 | 0 |
+| 4 | 1 | 3 | 142.70 | 142.86 | 820 | 4 | 409 / 3 / 410 | 412 | 0 | 0 |
+| 5 | 1 | 2 | 167.39 | 166.24 | 884 | 4 | 443 / 1 / 444 | 442 | 0 | 0 |
+
+### Observed, not settled
+
+- **The harness ran end to end:** 112 cells, 5 failover trials, `failures=0`, exit 0. Every failover trial killed the confirmed leader and lost or duplicated nothing; `failover_ms` 89-291. In trial 1 the longest gap between acknowledgements (2557 ms) was not the failover one: `failover_ms` was 89. That trial's line does not show where the gap fell; it was not investigated.
+- **Memory:** the rvisor `RingAppend` 1 KiB x 64 cell at 16 clients peaked at 1112 MiB RSS in one server, writing 35378-65789 msgs/s; no other cell passed 227 MiB, and no NATS server passed 31 MiB. Where the memory went (rings, Raft log, buffers) was not profiled. This is what sized the 16 GiB per node in `MULTIHOST.md`.
+- **Nothing is compared.** The host was shared, several rvisor write cells changed leader during the run (5211 redirects over the four trials of `RingAppend` 1 KiB x 64 at 16 clients), and spreads within one cell reach 10x (`DictGetReplica` at 1 client, rvisor: 3245-31843 calls/s).
+- Earlier runs of this harness on this host (`351d545`, `8edcafa`, `5ca00c1`) are in this file's history at `05d4c73` and `b752a44`.
+
+### Raw output (`7a7b14e`)
+
+```text
+=== rvisor-infra-data Raft vs NATS JetStream R3, 3 nodes ===
+commit=unknown trials=4 warmup_ms=200 run_ms=5000 failover_trials=5 durability=fdatasync nats-server=v2.10.7 nats_sync_interval=always
+[node=1] RTT pings=1000 p50_us=118.8 p99_us=199.6 max_us=632.7
+[node=2] RTT pings=1000 p50_us=117.9 p99_us=183.5 max_us=251.9
+[node=3] RTT pings=1000 p50_us=119.1 p99_us=197.1 max_us=451.8
+--- leader-kill failover, rvisor (5 trials) ---
+[trial=1] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=89.34 max_ack_gap_ms=2557.41 acked=386 unknown=4 redirects=12 errors=0 counter_acked=192 counter_failed=3 counter=193 ring_items=195 losses=0 duplicates=0 disrupted=true
+[trial=2] FAILOVER writers=4 killed=2 new_leader=1 failover_ms=290.79 max_ack_gap_ms=295.10 acked=564 unknown=4 redirects=56 errors=0 counter_acked=281 counter_failed=3 counter=282 ring_items=284 losses=0 duplicates=0 disrupted=true
+[trial=3] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=235.39 max_ack_gap_ms=233.73 acked=618 unknown=4 redirects=44 errors=0 counter_acked=309 counter_failed=2 counter=310 ring_items=310 losses=0 duplicates=0 disrupted=true
+[trial=4] FAILOVER writers=4 killed=1 new_leader=3 failover_ms=142.70 max_ack_gap_ms=142.86 acked=820 unknown=4 redirects=28 errors=0 counter_acked=409 counter_failed=3 counter=410 ring_items=412 losses=0 duplicates=0 disrupted=true
+[trial=5] FAILOVER writers=4 killed=1 new_leader=2 failover_ms=167.39 max_ack_gap_ms=166.24 acked=884 unknown=4 redirects=30 errors=0 counter_acked=443 counter_failed=1 counter=444 ring_items=442 losses=0 duplicates=0 disrupted=true
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=3 samples=1834 calls/s=367 msgs/s=367 p50_us=2465 p99_us=7659 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=16789 calls/s=3355 msgs/s=3355 p50_us=4683 p99_us=11417 redirects=0 unknown=0 errors=0 peak_rss_mib=10
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=861 calls/s=172 msgs/s=172 p50_us=2553 p99_us=11419 redirects=129 unknown=1 errors=0 peak_rss_mib=4
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=1 samples=1118 calls/s=224 msgs/s=224 p50_us=2373 p99_us=14435 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=16691 calls/s=3337 msgs/s=3337 p50_us=4520 p99_us=10662 redirects=0 unknown=0 errors=0 peak_rss_mib=16
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=3 samples=1699 calls/s=339 msgs/s=339 p50_us=43338 p99_us=100556 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=3 samples=1734 calls/s=341 msgs/s=21838 p50_us=2482 p99_us=8407 redirects=0 unknown=0 errors=0 peak_rss_mib=39
+test multihost_local has been running for over 60 seconds
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=3 samples=17 calls/s=3 msgs/s=212 p50_us=215289 p99_us=905176 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=4992 calls/s=997 msgs/s=63833 p50_us=10307 p99_us=49311 redirects=401 unknown=7 errors=0 peak_rss_mib=112
+trial=1 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=1 samples=32 calls/s=5 msgs/s=351 p50_us=2891184 p99_us=3703436 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=1346 calls/s=259 msgs/s=259 p50_us=2532 p99_us=10218 redirects=154 unknown=1 errors=0 peak_rss_mib=9
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=1841 calls/s=368 msgs/s=368 p50_us=2603 p99_us=5101 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=1 samples=11068 calls/s=2211 msgs/s=2211 p50_us=5670 p99_us=23915 redirects=0 unknown=0 errors=0 peak_rss_mib=46
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=650 calls/s=128 msgs/s=128 p50_us=118463 p99_us=401075 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=558 calls/s=112 msgs/s=7141 p50_us=8045 p99_us=28036 redirects=0 unknown=0 errors=0 peak_rss_mib=118
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=14 calls/s=3 msgs/s=169 p50_us=404136 p99_us=542601 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=1 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=2998 calls/s=553 msgs/s=35378 p50_us=23806 p99_us=69955 redirects=4101 unknown=16 errors=0 peak_rss_mib=859
+trial=1 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=3 samples=32 calls/s=5 msgs/s=331 p50_us=2857009 p99_us=4787011 redirects=0 unknown=0 errors=0 peak_rss_mib=27
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=1 samples=11334 calls/s=2267 msgs/s=2267 p50_us=480 p99_us=961 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=118706 calls/s=23738 msgs/s=23738 p50_us=616 p99_us=3236 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=159991 calls/s=31998 msgs/s=31998 p50_us=21 p99_us=146 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=44658 calls/s=8928 msgs/s=8928 p50_us=65 p99_us=517 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=2 samples=1036609 calls/s=207227 msgs/s=207227 p50_us=23 p99_us=888 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=1 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=104889 calls/s=20973 msgs/s=20973 p50_us=466 p99_us=5356 redirects=0 unknown=0 errors=0 peak_rss_mib=24
+trial=1 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=143740 calls/s=28748 msgs/s=28748 p50_us=21 p99_us=140 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=1 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=23533 calls/s=4707 msgs/s=4707 p50_us=141 p99_us=1019 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=1 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=355089 calls/s=71012 msgs/s=71012 p50_us=56 p99_us=3631 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=1 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=3 samples=48413 calls/s=9680 msgs/s=9680 p50_us=675 p99_us=12396 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=1 samples=545 calls/s=109 msgs/s=109 p50_us=8002 p99_us=35960 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=4952 calls/s=988 msgs/s=988 p50_us=15435 p99_us=42766 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=1 samples=521 calls/s=104 msgs/s=104 p50_us=5959 p99_us=99734 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=676 calls/s=135 msgs/s=135 p50_us=7227 p99_us=22344 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=3 samples=887 calls/s=177 msgs/s=177 p50_us=84875 p99_us=212013 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=9759 calls/s=1951 msgs/s=1951 p50_us=6749 p99_us=26534 redirects=0 unknown=0 errors=0 peak_rss_mib=13
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=1 samples=11 calls/s=2 msgs/s=141 p50_us=356110 p99_us=1697074 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=2 samples=868 calls/s=174 msgs/s=11110 p50_us=4476 p99_us=12431 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=2 samples=16 calls/s=2 msgs/s=129 p50_us=7965280 p99_us=9195725 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=6306 calls/s=1261 msgs/s=80672 p50_us=10968 p99_us=44115 redirects=0 unknown=0 errors=0 peak_rss_mib=134
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=1 samples=376 calls/s=73 msgs/s=73 p50_us=7777 p99_us=159885 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=2 samples=733 calls/s=147 msgs/s=147 p50_us=3933 p99_us=20579 redirects=0 unknown=0 errors=0 peak_rss_mib=6
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=1035 calls/s=205 msgs/s=205 p50_us=75628 p99_us=157870 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=3 samples=9033 calls/s=1806 msgs/s=1806 p50_us=6868 p99_us=44988 redirects=0 unknown=0 errors=0 peak_rss_mib=39
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=2 samples=17 calls/s=3 msgs/s=208 p50_us=283413 p99_us=435057 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=507 calls/s=101 msgs/s=6483 p50_us=8091 p99_us=49088 redirects=0 unknown=0 errors=0 peak_rss_mib=108
+trial=2 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=2 samples=16 calls/s=2 msgs/s=133 p50_us=7868010 p99_us=9839222 redirects=0 unknown=0 errors=0 peak_rss_mib=31
+trial=2 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=2910 calls/s=581 msgs/s=37183 p50_us=19166 p99_us=150570 redirects=0 unknown=0 errors=0 peak_rss_mib=610
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=2 samples=12444 calls/s=2489 msgs/s=2489 p50_us=455 p99_us=849 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=126711 calls/s=25342 msgs/s=25342 p50_us=612 p99_us=1039 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=27310 calls/s=5462 msgs/s=5462 p50_us=146 p99_us=593 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=1 samples=117881 calls/s=23576 msgs/s=23576 p50_us=20 p99_us=158 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=3 samples=125037 calls/s=25004 msgs/s=25004 p50_us=500 p99_us=2361 redirects=0 unknown=0 errors=0 peak_rss_mib=23
+trial=2 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=2216051 calls/s=443085 msgs/s=443085 p50_us=21 p99_us=149 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=2 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=15797 calls/s=3159 msgs/s=3159 p50_us=355 p99_us=644 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=2 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=1 samples=159215 calls/s=31843 msgs/s=31843 p50_us=21 p99_us=148 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=2 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=117392 calls/s=23450 msgs/s=23450 p50_us=424 p99_us=4901 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=2 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=910229 calls/s=182045 msgs/s=182045 p50_us=24 p99_us=960 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=3 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=3 samples=1256 calls/s=250 msgs/s=250 p50_us=3255 p99_us=10257 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=10610 calls/s=2119 msgs/s=2119 p50_us=6792 p99_us=18180 redirects=0 unknown=0 errors=0 peak_rss_mib=10
+trial=3 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=783 calls/s=157 msgs/s=157 p50_us=4372 p99_us=37456 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=2 samples=1510 calls/s=302 msgs/s=302 p50_us=2986 p99_us=8300 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=13901 calls/s=2779 msgs/s=2779 p50_us=5715 p99_us=9789 redirects=0 unknown=0 errors=0 peak_rss_mib=15
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=2 samples=1516 calls/s=302 msgs/s=302 p50_us=51020 p99_us=91301 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=3 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=1 samples=1179 calls/s=236 msgs/s=15081 p50_us=3401 p99_us=11744 redirects=0 unknown=0 errors=0 peak_rss_mib=28
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=2 samples=22 calls/s=4 msgs/s=280 p50_us=194433 p99_us=462515 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=10804 calls/s=2160 msgs/s=138231 p50_us=6229 p99_us=18321 redirects=0 unknown=0 errors=0 peak_rss_mib=227
+trial=3 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=2 samples=24 calls/s=3 msgs/s=187 p50_us=5730568 p99_us=6668182 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=3 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=2 samples=1261 calls/s=252 msgs/s=252 p50_us=2978 p99_us=12071 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=1086 calls/s=217 msgs/s=217 p50_us=3546 p99_us=17934 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=1 samples=11557 calls/s=2307 msgs/s=2307 p50_us=6357 p99_us=14925 redirects=0 unknown=0 errors=0 peak_rss_mib=47
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=788 calls/s=157 msgs/s=157 p50_us=103294 p99_us=192057 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=546 calls/s=105 msgs/s=6747 p50_us=7879 p99_us=27038 redirects=0 unknown=0 errors=0 peak_rss_mib=115
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=4 calls/s=1 msgs/s=46 p50_us=743422 p99_us=3232339 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=3 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=3651 calls/s=683 msgs/s=43719 p50_us=17607 p99_us=95406 redirects=74 unknown=2 errors=0 peak_rss_mib=1051
+trial=3 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=32 calls/s=5 msgs/s=318 p50_us=3286920 p99_us=3582089 redirects=0 unknown=0 errors=0 peak_rss_mib=27
+trial=3 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=1 samples=13600 calls/s=2720 msgs/s=2720 p50_us=312 p99_us=1130 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=120098 calls/s=24018 msgs/s=24018 p50_us=567 p99_us=3141 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=3 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=132221 calls/s=26444 msgs/s=26444 p50_us=23 p99_us=170 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=3 samples=27516 calls/s=5503 msgs/s=5503 p50_us=160 p99_us=611 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=1439003 calls/s=287799 msgs/s=287799 p50_us=25 p99_us=342 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=3 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=108844 calls/s=21766 msgs/s=21766 p50_us=467 p99_us=4369 redirects=0 unknown=0 errors=0 peak_rss_mib=23
+trial=3 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=16225 calls/s=3245 msgs/s=3245 p50_us=328 p99_us=511 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=3 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=2 samples=15774 calls/s=3155 msgs/s=3155 p50_us=239 p99_us=710 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=3 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=1126499 calls/s=225296 msgs/s=225296 p50_us=23 p99_us=804 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=3 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=3 samples=113366 calls/s=22668 msgs/s=22668 p50_us=420 p99_us=5453 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=CounterAdd size=8 batch=1 clients=1 leader=1 samples=797 calls/s=159 msgs/s=159 p50_us=5792 p99_us=20496 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=rvisor op=CounterAdd size=8 batch=1 clients=16 leader=1 samples=8281 calls/s=1655 msgs/s=1655 p50_us=8570 p99_us=25828 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=1 leader=3 samples=1287 calls/s=252 msgs/s=252 p50_us=2912 p99_us=10101 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=RingAppend size=64 batch=1 clients=1 leader=1 samples=1307 calls/s=261 msgs/s=261 p50_us=2754 p99_us=11977 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=1 clients=16 leader=1 samples=810 calls/s=160 msgs/s=160 p50_us=98919 p99_us=162621 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=4 system=rvisor op=RingAppend size=64 batch=1 clients=16 leader=1 samples=6461 calls/s=1289 msgs/s=1289 p50_us=11442 p99_us=35741 redirects=0 unknown=0 errors=0 peak_rss_mib=12
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=1 leader=2 samples=16 calls/s=3 msgs/s=189 p50_us=320413 p99_us=502917 redirects=0 unknown=0 errors=0 peak_rss_mib=19
+trial=4 system=rvisor op=RingAppend size=64 batch=64 clients=1 leader=1 samples=809 calls/s=162 msgs/s=10351 p50_us=5002 p99_us=19201 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=nats-js-r3 op=RingAppend size=64 batch=64 clients=16 leader=2 samples=32 calls/s=3 msgs/s=208 p50_us=4573179 p99_us=6846824 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=RingAppend size=64 batch=64 clients=16 leader=1 samples=9702 calls/s=1939 msgs/s=124103 p50_us=6277 p99_us=23329 redirects=0 unknown=0 errors=0 peak_rss_mib=201
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=1 leader=3 samples=1750 calls/s=350 msgs/s=350 p50_us=2467 p99_us=8497 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=RingAppend size=1024 batch=1 clients=1 leader=2 samples=1594 calls/s=318 msgs/s=318 p50_us=2351 p99_us=10707 redirects=0 unknown=0 errors=0 peak_rss_mib=9
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=1 clients=16 leader=1 samples=1394 calls/s=278 msgs/s=278 p50_us=51877 p99_us=143836 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=RingAppend size=1024 batch=1 clients=16 leader=2 samples=10426 calls/s=2083 msgs/s=2083 p50_us=5839 p99_us=21820 redirects=0 unknown=0 errors=0 peak_rss_mib=43
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=1 leader=3 samples=27 calls/s=5 msgs/s=342 p50_us=162899 p99_us=613538 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=RingAppend size=1024 batch=64 clients=1 leader=1 samples=1073 calls/s=215 msgs/s=13733 p50_us=3971 p99_us=12052 redirects=0 unknown=0 errors=0 peak_rss_mib=226
+trial=4 system=nats-js-r3 op=RingAppend size=1024 batch=64 clients=16 leader=1 samples=32 calls/s=6 msgs/s=359 p50_us=2876706 p99_us=3267462 redirects=0 unknown=0 errors=0 peak_rss_mib=27
+trial=4 system=rvisor op=RingAppend size=1024 batch=64 clients=16 leader=3 samples=5146 calls/s=1028 msgs/s=65789 p50_us=8082 p99_us=121759 redirects=1036 unknown=20 errors=0 peak_rss_mib=1112
+trial=4 system=rvisor op=DictGet size=64 batch=1 clients=1 leader=1 samples=10984 calls/s=2197 msgs/s=2197 p50_us=454 p99_us=644 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=rvisor op=DictGet size=64 batch=1 clients=16 leader=1 samples=123883 calls/s=24775 msgs/s=24775 p50_us=641 p99_us=980 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=4 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=1 leader=2 samples=25814 calls/s=5163 msgs/s=5163 p50_us=169 p99_us=617 redirects=0 unknown=0 errors=0 peak_rss_mib=21
+trial=4 system=rvisor op=DictGetStale size=64 batch=1 clients=1 leader=1 samples=154595 calls/s=30919 msgs/s=30919 p50_us=20 p99_us=142 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=nats-js-r3 op=DictGetStale size=64 batch=1 clients=16 leader=3 samples=74211 calls/s=14836 msgs/s=14836 p50_us=416 p99_us=9348 redirects=0 unknown=0 errors=0 peak_rss_mib=24
+trial=4 system=rvisor op=DictGetStale size=64 batch=1 clients=16 leader=1 samples=2234798 calls/s=446955 msgs/s=446955 p50_us=21 p99_us=138 redirects=0 unknown=0 errors=0 peak_rss_mib=8
+trial=4 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=1 leader=3 samples=13232 calls/s=2646 msgs/s=2646 p50_us=412 p99_us=584 redirects=0 unknown=0 errors=0 peak_rss_mib=20
+trial=4 system=rvisor op=DictGetReplica size=64 batch=1 clients=1 leader=2 samples=21656 calls/s=4331 msgs/s=4331 p50_us=219 p99_us=349 redirects=0 unknown=0 errors=0 peak_rss_mib=4
+trial=4 system=nats-js-r3 op=DictGetReplica size=64 batch=1 clients=16 leader=2 samples=179099 calls/s=35818 msgs/s=35818 p50_us=402 p99_us=1478 redirects=0 unknown=0 errors=0 peak_rss_mib=22
+trial=4 system=rvisor op=DictGetReplica size=64 batch=1 clients=16 leader=1 samples=1056927 calls/s=211384 msgs/s=211384 p50_us=21 p99_us=984 redirects=0 unknown=0 errors=0 peak_rss_mib=5
+
+| op | size B | batch | clients | system | trials | samples | calls/s | msgs/s | p50 us | p99 us | redirects | unknown | errors | peak RSS MiB |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CounterAdd | 8 | 1 | 1 | rvisor | 4 | 545-1834 | 109-367 | 109-367 | 2465-8002 | 7659-35960 | 0 | 0 | 0 | 4 |
+| CounterAdd | 8 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| CounterAdd | 8 | 1 | 16 | rvisor | 4 | 4952-16789 | 988-3355 | 988-3355 | 4683-15435 | 11417-42766 | 0 | 0 | 0 | 10 |
+| CounterAdd | 8 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| RingAppend | 64 | 1 | 1 | rvisor | 4 | 676-1307 | 135-261 | 135-261 | 2553-7227 | 11419-37456 | 129 | 1 | 0 | 5 |
+| RingAppend | 64 | 1 | 1 | nats-js-r3 | 4 | 521-1510 | 104-302 | 104-302 | 2373-5959 | 8300-99734 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 1 | 16 | rvisor | 4 | 6461-16691 | 1289-3337 | 1289-3337 | 4520-11442 | 9789-35741 | 0 | 0 | 0 | 16 |
+| RingAppend | 64 | 1 | 16 | nats-js-r3 | 4 | 810-1699 | 160-339 | 160-339 | 43338-98919 | 91301-212013 | 0 | 0 | 0 | 22 |
+| RingAppend | 64 | 64 | 1 | rvisor | 4 | 809-1734 | 162-341 | 10351-21838 | 2482-5002 | 8407-19201 | 0 | 0 | 0 | 39 |
+| RingAppend | 64 | 64 | 1 | nats-js-r3 | 4 | 11-22 | 2-4 | 141-280 | 194433-356110 | 462515-1697074 | 0 | 0 | 0 | 20 |
+| RingAppend | 64 | 64 | 16 | rvisor | 4 | 4992-10804 | 997-2160 | 63833-138231 | 6229-10968 | 18321-49311 | 401 | 7 | 0 | 227 |
+| RingAppend | 64 | 64 | 16 | nats-js-r3 | 4 | 16-32 | 2-5 | 129-351 | 2891184-7965280 | 3703436-9195725 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 1 | 1 | rvisor | 4 | 733-1594 | 147-318 | 147-318 | 2351-3933 | 10218-20579 | 154 | 1 | 0 | 9 |
+| RingAppend | 1024 | 1 | 1 | nats-js-r3 | 4 | 376-1841 | 73-368 | 73-368 | 2467-7777 | 5101-159885 | 0 | 0 | 0 | 20 |
+| RingAppend | 1024 | 1 | 16 | rvisor | 4 | 9033-11557 | 1806-2307 | 1806-2307 | 5670-6868 | 14925-44988 | 0 | 0 | 0 | 47 |
+| RingAppend | 1024 | 1 | 16 | nats-js-r3 | 4 | 650-1394 | 128-278 | 128-278 | 51877-118463 | 143836-401075 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 64 | 1 | rvisor | 4 | 507-1073 | 101-215 | 6483-13733 | 3971-8091 | 12052-49088 | 0 | 0 | 0 | 226 |
+| RingAppend | 1024 | 64 | 1 | nats-js-r3 | 4 | 4-27 | 1-5 | 46-342 | 162899-743422 | 435057-3232339 | 0 | 0 | 0 | 22 |
+| RingAppend | 1024 | 64 | 16 | rvisor | 4 | 2910-5146 | 553-1028 | 35378-65789 | 8082-23806 | 69955-150570 | 5211 | 38 | 0 | 1112 |
+| RingAppend | 1024 | 64 | 16 | nats-js-r3 | 4 | 16-32 | 2-6 | 133-359 | 2857009-7868010 | 3267462-9839222 | 0 | 0 | 0 | 31 |
+| DictGet | 64 | 1 | 1 | rvisor | 4 | 10984-13600 | 2197-2720 | 2197-2720 | 312-480 | 644-1130 | 0 | 0 | 0 | 4 |
+| DictGet | 64 | 1 | 1 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGet | 64 | 1 | 16 | rvisor | 4 | 118706-126711 | 23738-25342 | 23738-25342 | 567-641 | 980-3236 | 0 | 0 | 0 | 9 |
+| DictGet | 64 | 1 | 16 | nats-js-r3 | - | - | - | - | - | - | - | - | - | - |
+| DictGetStale | 64 | 1 | 1 | rvisor | 4 | 117881-159991 | 23576-31998 | 23576-31998 | 20-23 | 142-170 | 0 | 0 | 0 | 4 |
+| DictGetStale | 64 | 1 | 1 | nats-js-r3 | 4 | 25814-44658 | 5163-8928 | 5163-8928 | 65-169 | 517-617 | 0 | 0 | 0 | 21 |
+| DictGetStale | 64 | 1 | 16 | rvisor | 4 | 1036609-2234798 | 207227-446955 | 207227-446955 | 21-25 | 138-888 | 0 | 0 | 0 | 8 |
+| DictGetStale | 64 | 1 | 16 | nats-js-r3 | 4 | 74211-125037 | 14836-25004 | 14836-25004 | 416-500 | 2361-9348 | 0 | 0 | 0 | 24 |
+| DictGetReplica | 64 | 1 | 1 | rvisor | 4 | 16225-159215 | 3245-31843 | 3245-31843 | 21-328 | 140-511 | 0 | 0 | 0 | 4 |
+| DictGetReplica | 64 | 1 | 1 | nats-js-r3 | 4 | 13232-23533 | 2646-4707 | 2646-4707 | 141-412 | 584-1019 | 0 | 0 | 0 | 21 |
+| DictGetReplica | 64 | 1 | 16 | rvisor | 4 | 355089-1126499 | 71012-225296 | 71012-225296 | 21-56 | 804-3631 | 0 | 0 | 0 | 5 |
+| DictGetReplica | 64 | 1 | 16 | nats-js-r3 | 4 | 48413-179099 | 9680-35818 | 9680-35818 | 402-675 | 1478-12396 | 0 | 0 | 0 | 22 |
+- CounterAdd on NATS: no NATS atomic add is driven: on 2.10 a KV counter is a read plus a revision-checked write, retried under contention (stream counters arrived in 2.12 and are not driven here).
+- DictGet on NATS: NATS has no linearizable read: DIRECT.GET is answered by one replica from its own store without a quorum round (DictGetStale asks through the stream leader's server, DictGetReplica through all three).
+- Each range is min-max over a cell's trials; a trial that did not finish is not in it. p50 and p99 are nearest-rank over one trial's successful calls, so below 100 samples p99 is the largest. A trial with errors in more than 1% of its calls is in the range and also FAILED. Peak RSS is the largest server's VmHWM over the cell's trials.
+failures=0
+test multihost_local ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 848.42s
+
+
+real	14m8.524s
+user	3m2.848s
+sys	12m2.203s
+```
+
 ## Raw Output
 
 ```text
