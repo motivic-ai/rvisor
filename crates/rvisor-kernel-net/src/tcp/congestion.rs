@@ -21,6 +21,36 @@ pub struct PriorCongestionState {
     pub cubic_w_last_max: u32,
 }
 
+/// RFC 6937 proportional rate reduction over one fast recovery.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Prr {
+    /// Flight when the recovery began.
+    pub recover_fs: u32,
+    pub delivered: u32,
+    /// Bytes sent (new or retransmitted) since the recovery began.
+    pub out: u32,
+}
+
+impl Prr {
+    /// `cwnd` after an ACK that delivered `delivered` bytes: recovery sends `ssthresh /
+    /// recover_fs` of what has been delivered, and once `pipe` is at or below `ssthresh` no
+    /// more than one segment beyond what this ACK delivered (PRR-SSRB).
+    pub fn cwnd(&mut self, delivered: u32, pipe: u32, ssthresh: u32, mss: u32) -> u32 {
+        self.delivered = self.delivered.saturating_add(delivered);
+        let out = i64::from(self.out);
+        let sndcnt = if pipe > ssthresh {
+            let target = (u64::from(self.delivered) * u64::from(ssthresh))
+                .div_ceil(u64::from(self.recover_fs.max(1)));
+            target as i64 - out
+        } else {
+            let limit =
+                (i64::from(self.delivered) - out).max(i64::from(delivered)) + i64::from(mss);
+            (i64::from(ssthresh) - i64::from(pipe)).min(limit)
+        };
+        pipe.saturating_add(sndcnt.clamp(0, i64::from(u32::MAX)) as u32)
+    }
+}
+
 /// Update congestion window upon receiving new acknowledged bytes (`acked_bytes > 0`).
 #[inline]
 pub fn on_ack(

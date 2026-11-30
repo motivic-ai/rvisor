@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, JobRuntime,
+    Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, JobRuntime,
     LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
@@ -287,6 +287,23 @@ pub enum ControlMessage {
     LiveJobRootsReply {
         roots: Vec<LiveJobRoot>,
     },
+    /// `manifest` is a committed snapshot of `job_id`; the job's tenant owns it.
+    /// An N-1 log server closes the connection on messages 25 to 28, so an API front fails
+    /// closed (503) against it.
+    RecordManifestOwner {
+        job_id: JobId,
+        manifest: Digest,
+    },
+    RecordManifestOwnerReply {
+        error: Option<String>,
+    },
+    ManifestOwned {
+        tenant_id: TenantId,
+        manifest: Digest,
+    },
+    ManifestOwnedReply {
+        owned: bool,
+    },
 }
 
 impl ControlMessage {
@@ -314,6 +331,10 @@ impl ControlMessage {
     const MSG_LIST_WORKERS_REPLY: u16 = 22;
     const MSG_LIVE_JOB_ROOTS: u16 = 23;
     const MSG_LIVE_JOB_ROOTS_REPLY: u16 = 24;
+    const MSG_RECORD_MANIFEST_OWNER: u16 = 25;
+    const MSG_RECORD_MANIFEST_OWNER_REPLY: u16 = 26;
+    const MSG_MANIFEST_OWNED: u16 = 27;
+    const MSG_MANIFEST_OWNED_REPLY: u16 = 28;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -625,6 +646,27 @@ impl ControlMessage {
                     check_frame_cap(&payload)?;
                 }
                 Self::MSG_LIVE_JOB_ROOTS_REPLY
+            }
+            Self::RecordManifestOwner { job_id, manifest } => {
+                payload.extend_from_slice(&job_id.to_le_bytes());
+                payload.extend_from_slice(manifest);
+                Self::MSG_RECORD_MANIFEST_OWNER
+            }
+            Self::RecordManifestOwnerReply { error } => {
+                put_opt_str(&mut payload, error.as_deref())?;
+                Self::MSG_RECORD_MANIFEST_OWNER_REPLY
+            }
+            Self::ManifestOwned {
+                tenant_id,
+                manifest,
+            } => {
+                put_u64(&mut payload, *tenant_id);
+                payload.extend_from_slice(manifest);
+                Self::MSG_MANIFEST_OWNED
+            }
+            Self::ManifestOwnedReply { owned } => {
+                payload.push(u8::from(*owned));
+                Self::MSG_MANIFEST_OWNED_REPLY
             }
         };
 
@@ -1045,6 +1087,23 @@ impl ControlMessage {
                 }
                 Self::LiveJobRootsReply { roots }
             }
+            Self::MSG_RECORD_MANIFEST_OWNER => Self::RecordManifestOwner {
+                job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
+                manifest: cur.get_array::<32>()?,
+            },
+            Self::MSG_RECORD_MANIFEST_OWNER_REPLY => Self::RecordManifestOwnerReply {
+                error: cur.get_opt_str(
+                    "record_manifest_owner_reply.error_present",
+                    "record_manifest_owner_reply.error",
+                )?,
+            },
+            Self::MSG_MANIFEST_OWNED => Self::ManifestOwned {
+                tenant_id: cur.get_u64()?,
+                manifest: cur.get_array::<32>()?,
+            },
+            Self::MSG_MANIFEST_OWNED_REPLY => Self::ManifestOwnedReply {
+                owned: cur.get_bool("manifest_owned_reply.owned")?,
+            },
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "control_frame_header.msg_type",
