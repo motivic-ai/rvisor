@@ -31,7 +31,10 @@ pub use catalog::{BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredV
 pub use client::DataClient;
 pub use dict::PreparedDictTxWrite;
 pub use error::{DataError, StatusCode};
-pub use log::{DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD};
+pub use log::{
+    CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD,
+    WalCommitter,
+};
 pub use proto::{
     BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq,
     CreateOrOpenResp, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DEFAULT_MAX_BLOB_ROOTS_TOTAL,

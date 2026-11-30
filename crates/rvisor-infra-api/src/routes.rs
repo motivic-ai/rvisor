@@ -2020,6 +2020,38 @@ pub(crate) fn execute_terminate(
     state: &ApiState,
     deadline_at: Option<Instant>,
 ) -> Result<TerminateOpSuccess, TerminateOpError> {
+    execute_terminate_inner(job_id, grace_ms, auth, state, deadline_at, None)
+}
+
+/// Like [`execute_terminate`], but skips terminating if the job's current
+/// placement epoch no longer matches `expected_epoch` (e.g., `kill_on_close`
+/// after a job has moved to a newer placement).
+pub(crate) fn execute_terminate_at_epoch(
+    job_id: JobId,
+    grace_ms: u32,
+    auth: AuthIdentity,
+    state: &ApiState,
+    deadline_at: Option<Instant>,
+    expected_epoch: PlacementEpoch,
+) -> Result<TerminateOpSuccess, TerminateOpError> {
+    execute_terminate_inner(
+        job_id,
+        grace_ms,
+        auth,
+        state,
+        deadline_at,
+        Some(expected_epoch),
+    )
+}
+
+fn execute_terminate_inner(
+    job_id: JobId,
+    grace_ms: u32,
+    auth: AuthIdentity,
+    state: &ApiState,
+    deadline_at: Option<Instant>,
+    expected_epoch: Option<PlacementEpoch>,
+) -> Result<TerminateOpSuccess, TerminateOpError> {
     if deadline_at.is_some_and(|d| Instant::now() >= d) {
         return Err(TerminateOpError::DeadlineExceeded);
     }
@@ -2047,6 +2079,7 @@ pub(crate) fn execute_terminate(
         auth,
         state,
         deadline_at,
+        expected_epoch,
     };
     if initial.state == JobState::Exited {
         return call.already_exited(initial.exit);
@@ -2070,6 +2103,13 @@ pub(crate) fn execute_terminate(
             TerminateWait::DeadlineExceeded => return Err(TerminateOpError::DeadlineExceeded),
         }
     };
+
+    if expected_epoch.is_some_and(|expected| placement.epoch != expected) {
+        return Ok(TerminateOpSuccess {
+            status: TerminateStatus::AlreadyExited,
+            exit_code: 0,
+        });
+    }
 
     let outcome = deliver_terminate_to_worker(job_id, placement, grace_ms, state, deadline_at);
     if let TerminateDeliveryOutcome::WorkerNotFound = outcome
@@ -2098,6 +2138,12 @@ pub(crate) fn execute_terminate(
             return call.already_exited(st.exit);
         }
         if let Some(refreshed) = st.placement {
+            if expected_epoch.is_some_and(|expected| refreshed.epoch != expected) {
+                return Ok(TerminateOpSuccess {
+                    status: TerminateStatus::AlreadyExited,
+                    exit_code: 0,
+                });
+            }
             let retried =
                 deliver_terminate_to_worker(job_id, refreshed, grace_ms, state, deadline_at);
             return call.finalize(retried);
@@ -2114,15 +2160,24 @@ struct TerminateCall<'a> {
     auth: AuthIdentity,
     state: &'a ApiState,
     deadline_at: Option<Instant>,
+    expected_epoch: Option<PlacementEpoch>,
 }
 
 impl TerminateCall<'_> {
     /// The job is seen exited: a stop (also one that raced this terminate) is cancelled so it
-    /// cannot be resumed, any other exit is already terminal.
+    /// cannot be resumed, any other exit is already terminal. An epoch-fenced terminate
+    /// (`kill_on_close`) never cancels a `Moved` exit because the placement it was attached to
+    /// has already ended (stopped or in-flight move to a newer epoch).
     fn already_exited(
         self,
         exit: Option<ExitRecord>,
     ) -> Result<TerminateOpSuccess, TerminateOpError> {
+        if self.expected_epoch.is_some() {
+            return Ok(TerminateOpSuccess {
+                status: TerminateStatus::AlreadyExited,
+                exit_code: exit.map_or(0, |e| e.exit_code),
+            });
+        }
         match exit.filter(|e| e.reason == ExitReason::Moved) {
             Some(stop) => cancel_stopped(
                 self.job_id,

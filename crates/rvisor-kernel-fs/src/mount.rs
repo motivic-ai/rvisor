@@ -46,6 +46,10 @@ pub struct PathHandle {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MountInfo {
     pub mount: Handle<Mount>,
+    /// The mount this one is attached under (`INVALID` for the root mount).
+    pub parent: Handle<Mount>,
+    /// `st_dev` of files on this mount.
+    pub dev: u64,
     pub fs_type: &'static str,
     pub mountpoint: String,
     pub flags: MountFlags,
@@ -657,6 +661,8 @@ impl MountTable {
             };
             out.push(MountInfo {
                 mount: h,
+                parent: m.parent_mount,
+                dev: fs.id().raw(),
                 fs_type: fs.fs_type(),
                 mountpoint,
                 flags: MountFlags(m.flags),

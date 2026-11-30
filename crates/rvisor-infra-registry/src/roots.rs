@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rvisor_blob::BlobId;
+use rvisor_blob::{BlobClass, BlobId};
 use rvisor_infra_data::{DEFAULT_MAX_BLOB_ROOTS_TOTAL, DataClient};
 use rvisor_infra_log::{LiveJobRoot, LogClient, SharedShardLog};
+use rvisor_infra_volume::{DEFAULT_MAX_VOLUME_GC_ROOTS, MAX_GC_ROOTS_PAGE, VolumeClient};
 use rvisor_protocol::JobId;
 
 use crate::error::RegistryError;
@@ -520,5 +521,274 @@ impl LiveRootSource for CompositeLiveRootSource {
             }
         }
         Ok(out)
+    }
+}
+
+/// [`VolumeRootSource`] backed by live `rvisor-infra-volume` servers over the paginated
+/// `QueryAllGcRoots` RPC (`B:F13`).
+///
+/// Queries **every** configured server within a single whole-walk deadline (`timeout`), unions
+/// and deduplicates the returned [`BlobId`]s, partitions them by [`BlobClass`] (`Index` ->
+/// `root_index_blobs`, `Data` -> `unflushed_tail_blobs`), and fails closed
+/// ([`RegistryError::RootSource`]) if any server is unreachable, times out, fails protocol
+/// negotiation, mutates its `root_set_epoch` across more than `max_retries` walk attempts,
+/// returns a corrupt [`BlobTag`], or exceeds the aggregate `max_total` root cap across all
+/// configured servers.
+///
+/// # Multi-server consistency invariant
+/// - **Within each volume server**, multi-page walks are atomic with respect to
+///   `root_set_epoch`: every `AllGcRoots` page returns the server's monotonic `root_set_epoch`,
+///   and if it changes mid-walk the client discards torn partial pages and restarts from
+///   `cursor = None` (failing closed after `max_retries`).
+/// - **Across configured servers**, endpoints are queried sequentially within one shared walk
+///   deadline:
+///   - Under **static volume sharding** (each volume owned by a fixed server), each server's
+///     root set is independent and atomic, so sequential walks are safe.
+///   - Under **Raft-replicated volume groups** (where leadership may move among members of the
+///     same group), querying every configured member unions the leader's and followers' root
+///     sets so roots held by a lagging replica survive GC alongside newly committed roots.
+///   - **Cross-shard live migration** between independent volume servers (if ever added) must
+///     retain the source volume's roots for at least `grace_period_g + max_walk_time` after
+///     handing off to the destination server so a sequential multi-server walk cannot miss a
+///     migrated volume.
+#[derive(Clone, Debug)]
+pub struct VolumeServiceRootSource {
+    addrs: Vec<String>,
+    timeout: Duration,
+    max_total: usize,
+    page_limit: u32,
+    max_retries: usize,
+}
+
+impl VolumeServiceRootSource {
+    /// Default whole-walk timeout covering connect, handshake, and all paginated RPCs (30 s).
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Default aggregate GC root cap across all configured volume servers, matching
+    /// `rvisor_infra_volume::DEFAULT_MAX_VOLUME_GC_ROOTS`.
+    pub const DEFAULT_MAX_TOTAL: usize = DEFAULT_MAX_VOLUME_GC_ROOTS;
+
+    /// Create a [`VolumeServiceRootSource`] targeting a single `host:port` or `unix:///path`
+    /// volume server with [`Self::DEFAULT_TIMEOUT`] and [`Self::DEFAULT_MAX_TOTAL`].
+    pub fn single(addr: impl Into<String>) -> Self {
+        Self::new(vec![addr.into()], Self::DEFAULT_TIMEOUT)
+    }
+
+    /// Create a [`VolumeServiceRootSource`] targeting one or more volume servers with
+    /// [`Self::DEFAULT_MAX_TOTAL`].
+    pub fn new(addrs: Vec<String>, timeout: Duration) -> Self {
+        Self::with_max_total(addrs, timeout, Self::DEFAULT_MAX_TOTAL)
+    }
+
+    /// Create a [`VolumeServiceRootSource`] with an explicit aggregate `max_total` root cap
+    /// across all configured volume servers.
+    pub fn with_max_total(addrs: Vec<String>, timeout: Duration, max_total: usize) -> Self {
+        Self {
+            addrs,
+            timeout,
+            max_total,
+            page_limit: MAX_GC_ROOTS_PAGE,
+            max_retries: VolumeClient::DEFAULT_GC_ROOTS_WALK_RETRIES,
+        }
+    }
+
+    /// Override the per-RPC `QueryAllGcRoots` page limit (`1..=MAX_GC_ROOTS_PAGE`).
+    pub fn with_page_limit(mut self, page_limit: u32) -> Self {
+        self.page_limit = page_limit;
+        self
+    }
+
+    /// Override the maximum retry count when a server's `root_set_epoch` changes mid-walk.
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Return the configured volume-service server addresses.
+    pub fn addrs(&self) -> &[String] {
+        &self.addrs
+    }
+
+    /// Return the aggregate GC root cap across all configured volume servers.
+    pub fn max_total(&self) -> usize {
+        self.max_total
+    }
+
+    /// Return the configured per-RPC `QueryAllGcRoots` page limit.
+    pub fn page_limit(&self) -> u32 {
+        self.page_limit
+    }
+
+    /// Return the configured mid-walk `root_set_epoch` retry limit.
+    pub fn max_retries(&self) -> usize {
+        self.max_retries
+    }
+}
+
+impl VolumeRootSource for VolumeServiceRootSource {
+    fn live_volume_roots(&self) -> Result<VolumeRoots, RegistryError> {
+        if self.addrs.is_empty() {
+            return Err(RegistryError::RootSource {
+                source: "volumes",
+                message: "VolumeServiceRootSource configured with zero volume-service addresses"
+                    .into(),
+            });
+        }
+        if self.max_total == 0 {
+            return Err(RegistryError::RootSource {
+                source: "volumes",
+                message: "VolumeServiceRootSource configured with max_total == 0".into(),
+            });
+        }
+        if self.timeout.is_zero() {
+            return Err(RegistryError::RootSource {
+                source: "volumes",
+                message: "VolumeServiceRootSource configured with zero timeout".into(),
+            });
+        }
+        if self.page_limit == 0 || self.page_limit > MAX_GC_ROOTS_PAGE {
+            return Err(RegistryError::RootSource {
+                source: "volumes",
+                message: format!(
+                    "VolumeServiceRootSource page_limit {} out of range 1..={MAX_GC_ROOTS_PAGE}",
+                    self.page_limit
+                ),
+            });
+        }
+
+        let walk_deadline = Instant::now() + self.timeout;
+        let mut all = Vec::new();
+        for addr in &self.addrs {
+            let remaining = walk_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RegistryError::RootSource {
+                    source: "volumes",
+                    message: format!(
+                        "QueryAllGcRoots from volume service {addr}: walk exceeded timeout {:?}",
+                        self.timeout
+                    ),
+                });
+            }
+            let remaining_cap = self.max_total.saturating_sub(all.len());
+            let roots = VolumeClient::connect_str(addr, remaining)
+                .and_then(|mut client| {
+                    let hs_rem = walk_deadline.saturating_duration_since(Instant::now());
+                    if hs_rem.is_zero() {
+                        return Err(rvisor_infra_volume::VolumeError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "QueryAllGcRoots walk exceeded deadline before handshake",
+                        )));
+                    }
+                    client.set_timeouts(Some(hs_rem), Some(hs_rem))?;
+                    client.handshake()?;
+                    client.query_all_gc_roots_paged_with_deadline(
+                        remaining_cap,
+                        self.page_limit,
+                        self.max_retries,
+                        Some(walk_deadline),
+                    )
+                })
+                .map_err(|err| RegistryError::RootSource {
+                    source: "volumes",
+                    message: format!("QueryAllGcRoots from volume service {addr}: {err}"),
+                })?;
+            all.extend(roots);
+        }
+
+        all.sort_unstable();
+        all.dedup();
+
+        let mut root_index_blobs = Vec::new();
+        let mut unflushed_tail_blobs = Vec::new();
+        for id in all {
+            id.tag
+                .algorithm()
+                .map_err(|err| RegistryError::RootSource {
+                    source: "volumes",
+                    message: format!(
+                        "malformed BlobTag 0x{:02x} returned by volume service: {err}",
+                        id.tag.0
+                    ),
+                })?;
+            match id.tag.class() {
+                BlobClass::Index => root_index_blobs.push(id),
+                BlobClass::Data => unflushed_tail_blobs.push(id),
+            }
+        }
+
+        Ok(VolumeRoots {
+            root_index_blobs,
+            unflushed_tail_blobs,
+        })
+    }
+}
+
+/// Combines multiple [`VolumeRootSource`] providers, unioning and deduplicating
+/// `root_index_blobs` and `unflushed_tail_blobs` while failing closed if ANY underlying source
+/// returns an error.
+#[derive(Default)]
+pub struct CompositeVolumeRootSource {
+    sources: Vec<Arc<dyn VolumeRootSource>>,
+}
+
+impl std::fmt::Debug for CompositeVolumeRootSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompositeVolumeRootSource")
+            .field("source_count", &self.sources.len())
+            .finish()
+    }
+}
+
+impl CompositeVolumeRootSource {
+    /// Create a [`CompositeVolumeRootSource`] from an explicit list of providers.
+    pub fn new(sources: Vec<Arc<dyn VolumeRootSource>>) -> Self {
+        Self { sources }
+    }
+
+    /// Append an additional [`VolumeRootSource`] provider (builder pattern).
+    pub fn with_source(mut self, source: Arc<dyn VolumeRootSource>) -> Self {
+        self.sources.push(source);
+        self
+    }
+
+    /// Append an additional [`VolumeRootSource`] provider in place.
+    pub fn push(&mut self, source: Arc<dyn VolumeRootSource>) {
+        self.sources.push(source);
+    }
+
+    /// Return the number of wrapped [`VolumeRootSource`] providers.
+    pub fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// Return `true` if no underlying providers are configured.
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+}
+
+impl VolumeRootSource for CompositeVolumeRootSource {
+    fn live_volume_roots(&self) -> Result<VolumeRoots, RegistryError> {
+        let mut seen_index = HashSet::new();
+        let mut seen_tail = HashSet::new();
+        let mut root_index_blobs = Vec::new();
+        let mut unflushed_tail_blobs = Vec::new();
+        for src in &self.sources {
+            let roots = src.live_volume_roots()?;
+            for id in roots.root_index_blobs {
+                if seen_index.insert(id) {
+                    root_index_blobs.push(id);
+                }
+            }
+            for id in roots.unflushed_tail_blobs {
+                if seen_tail.insert(id) {
+                    unflushed_tail_blobs.push(id);
+                }
+            }
+        }
+        Ok(VolumeRoots {
+            root_index_blobs,
+            unflushed_tail_blobs,
+        })
     }
 }
