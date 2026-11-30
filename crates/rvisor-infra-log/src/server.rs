@@ -429,6 +429,7 @@ impl SharedShardLog {
             summaries.push(JobSummary {
                 job_id: entry.job_id,
                 tenant_id: entry.create_request.tenant_id,
+                runtime: entry.create_request.runtime,
                 state,
                 worker_id,
                 attempt,

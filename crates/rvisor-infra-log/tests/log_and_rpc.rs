@@ -876,6 +876,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 JobSummary {
                     job_id: JobId::new(2, 9),
                     tenant_id: 99,
+                    runtime: rvisor_protocol::JobRuntime::Rvisor,
                     state: JobState::Exited,
                     worker_id: 100,
                     attempt: Attempt(3),
@@ -887,6 +888,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 JobSummary {
                     job_id: JobId::new(2, 10),
                     tenant_id: 100,
+                    runtime: rvisor_protocol::JobRuntime::Bare,
                     state: JobState::Running,
                     worker_id: 101,
                     attempt: Attempt(1),
