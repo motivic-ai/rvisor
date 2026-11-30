@@ -103,7 +103,7 @@ use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -5182,243 +5182,38 @@ impl Drop for StubProcess {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stub keeper: a background thread per platform, started on demand, that takes stub
-// creation and reaping off the path of a guest `fork` and `exit`
-// ---------------------------------------------------------------------------
+/// Destroyed stubs left for a later sweep beyond which `destroy_address_space` reaps itself.
+const MAX_DYING_STUBS: usize = 8;
 
-/// How long the keeper holds an unused spare stub before reaping it and exiting.
-const KEEPER_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
-
+/// Stubs already killed by `destroy_address_space` (guest memory unmapped, `SIGKILL` sent)
+/// and not yet reaped. Swept without blocking on every space creation and destruction.
 #[derive(Default)]
-struct KeeperState {
-    /// Destroyed stubs: guest memory already unmapped and `SIGKILL` sent, not yet reaped.
-    dead: Vec<Arc<StubProcess>>,
-    /// One pristine, never-used stub (already booted with slot 0 parked).
-    spare: Option<Arc<StubProcess>>,
-    /// Whether the keeper should keep a spare stub ready.
-    want_spare: bool,
-    /// A spare is currently being spawned by the keeper thread.
-    filling: bool,
-    running: bool,
-    shutdown: bool,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
+struct DyingStubs(Mutex<Vec<StubProcess>>);
 
-struct StubKeeper {
-    config: SeccompTrapConfig,
-    notif_watcher: Arc<NotifWatcherShared>,
-    state: Mutex<KeeperState>,
-    cv: Condvar,
-}
-
-impl StubKeeper {
-    fn new(config: SeccompTrapConfig, notif_watcher: Arc<NotifWatcherShared>) -> Arc<Self> {
-        Arc::new(Self {
-            config,
-            notif_watcher,
-            state: Mutex::new(KeeperState::default()),
-            cv: Condvar::new(),
-        })
-    }
-
-    /// Start the keeper thread if not already running; returns any previous idle-exited
-    /// handle so the caller can join it after releasing `self.state`.
-    #[must_use]
-    fn ensure_started_locked(
-        self: &Arc<Self>,
-        st: &mut KeeperState,
-    ) -> Option<std::thread::JoinHandle<()>> {
-        if st.running || st.shutdown {
-            return None;
-        }
-        let prev = st.thread.take();
-        st.running = true;
-        let me = Arc::clone(self);
-        match std::thread::Builder::new()
-            .name("rvisor-arm64-keeper".into())
-            .spawn(move || me.run_loop())
-        {
-            Ok(h) => st.thread = Some(h),
-            Err(_) => st.running = false,
-        }
-        prev
-    }
-
-    /// Take the pre-warmed spare stub (waiting if the keeper is already spawning one), and
-    /// schedule a background refill. Returns `None` only if the keeper cannot provide one.
-    fn take_spare(self: &Arc<Self>) -> Option<Arc<StubProcess>> {
-        let (taken, prev) = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.shutdown {
-                return None;
-            }
-            st.want_spare = true;
-            let prev = self.ensure_started_locked(&mut st);
-            while st.spare.is_none() && st.filling && !st.shutdown {
-                st = self
-                    .cv
-                    .wait(st)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            let taken = st.spare.take();
-            self.cv.notify_all();
-            (taken, prev)
-        };
-        if let Some(h) = prev {
-            let _ = h.join();
-        }
-        taken
-    }
-
-    /// Queue a `SIGKILL`ed stub for background `wait4` reaping and drop.
-    fn defer_reap(self: &Arc<Self>, stub: Arc<StubProcess>) {
-        let prev = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.shutdown {
-                drop(st);
-                stub.terminate_and_reap();
-                return;
-            }
-            st.dead.push(stub);
-            let prev = self.ensure_started_locked(&mut st);
-            self.cv.notify_all();
-            prev
-        };
-        if let Some(h) = prev {
-            let _ = h.join();
-        }
-    }
-
-    /// Stop the keeper thread synchronously, killing and reaping any spare and all queued
-    /// dead stubs before returning.
-    fn shutdown_and_join(&self) {
-        let (handle, spare, dead) = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.shutdown = true;
-            st.want_spare = false;
-            let spare = st.spare.take();
-            let dead = std::mem::take(&mut st.dead);
-            let handle = st.thread.take();
-            self.cv.notify_all();
-            (handle, spare, dead)
-        };
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
-        if let Some(s) = spare {
-            s.unregister_notif();
-            s.terminate_and_reap();
-        }
-        for s in dead {
-            s.unregister_notif();
-            s.terminate_and_reap();
-        }
-        // Drain anything spawned while we waited for join.
-        let (spare2, dead2) = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (st.spare.take(), std::mem::take(&mut st.dead))
-        };
-        if let Some(s) = spare2 {
-            s.unregister_notif();
-            s.terminate_and_reap();
-        }
-        for s in dead2 {
-            s.unregister_notif();
-            s.terminate_and_reap();
-        }
-    }
-
-    fn run_loop(&self) {
-        let mut st = self
-            .state
+impl DyingStubs {
+    /// Add `killed` (if any), reap every stub that has exited, and return the ones the
+    /// caller must drop (reaping them) outside the lock: those exited, plus the oldest
+    /// if more than [`MAX_DYING_STUBS`] remain.
+    fn sweep(&self, killed: Option<StubProcess>) -> Vec<StubProcess> {
+        let mut dying = self
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if st.shutdown {
-                st.running = false;
-                self.cv.notify_all();
-                return;
-            }
-            // Spawn the next spare before reaping small batches of dead stubs so a tight
-            // fork loop overlaps spare creation with the child's work instead of waiting
-            // behind `wait4`. Still drain `dead` first once it grows past 4 so zombies
-            // stay strictly bounded.
-            if st.want_spare && st.spare.is_none() && !st.filling && st.dead.len() < 4 {
-                st.filling = true;
-                drop(st);
-                let spawned = StubProcess::spawn(self.config, Arc::clone(&self.notif_watcher));
-                st = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.filling = false;
-                match spawned {
-                    Ok(stub) if !st.shutdown && st.want_spare && st.spare.is_none() => {
-                        st.spare = Some(stub);
-                    }
-                    Ok(stub) => {
-                        drop(st);
-                        stub.unregister_notif();
-                        stub.terminate_and_reap();
-                        drop(stub);
-                        st = self
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                    Err(_) => {
-                        // Do not busy-spin on spawn errors (e.g. RLIMIT_NPROC/NOFILE).
-                        st.want_spare = false;
-                    }
-                }
-                self.cv.notify_all();
-                continue;
-            }
-            if !st.dead.is_empty() {
-                let batch = std::mem::take(&mut st.dead);
-                drop(st);
-                for stub in batch {
-                    stub.terminate_and_reap();
-                    drop(stub);
-                }
-                st = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                continue;
-            }
-
-            let (guard, timeout) = self
-                .cv
-                .wait_timeout(st, KEEPER_IDLE)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st = guard;
-            if timeout.timed_out() && st.dead.is_empty() {
-                let spare = st.spare.take();
-                st.want_spare = false;
-                st.running = false;
-                drop(st);
-                if let Some(stub) = spare {
-                    stub.unregister_notif();
-                    stub.terminate_and_reap();
-                    drop(stub);
-                }
-                return;
-            }
+        dying.extend(killed);
+        let mut done: Vec<StubProcess> = dying.extract_if(.., |s| s.poll_stub_exited()).collect();
+        if dying.len() > MAX_DYING_STUBS {
+            done.push(dying.remove(0));
         }
+        done
+    }
+
+    fn take_all(&self) -> Vec<StubProcess> {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 
@@ -5519,7 +5314,7 @@ pub struct SeccompTrapPlatform {
     registry: Arc<BackingRegistry>,
     config: SeccompTrapConfig,
     notif_watcher: NotifWatcher,
-    keeper: Arc<StubKeeper>,
+    dying: DyingStubs,
     next_space_id: AtomicU64,
     next_vcpu_id: AtomicU32,
     spaces: RwLock<HashMap<SpaceId, Arc<StubProcess>>>,
@@ -5557,13 +5352,12 @@ impl SeccompTrapPlatform {
         let _ = stub_code_memfd()?;
         let _ = global_spawner()?;
         let notif_watcher = NotifWatcher::start()?;
-        let keeper = StubKeeper::new(config, notif_watcher.shared());
 
         Ok(Self {
             registry,
             config,
             notif_watcher,
-            keeper,
+            dying: DyingStubs::default(),
             next_space_id: AtomicU64::new(1),
             next_vcpu_id: AtomicU32::new(1),
             spaces: RwLock::new(HashMap::new()),
@@ -5673,7 +5467,7 @@ impl Drop for SeccompTrapPlatform {
             stub.unregister_notif();
             stub.terminate_and_reap();
         }
-        self.keeper.shutdown_and_join();
+        drop(self.dying.take_all());
         self.notif_watcher.shutdown_and_join();
     }
 }
@@ -5696,16 +5490,9 @@ impl Platform for SeccompTrapPlatform {
     }
 
     fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
-        let id_num = self.next_space_id.fetch_add(1, Ordering::Relaxed);
-        let stub = if id_num > 1 {
-            match self.keeper.take_spare() {
-                Some(spare) => spare,
-                None => StubProcess::spawn(self.config, self.notif_watcher.shared())?,
-            }
-        } else {
-            StubProcess::spawn(self.config, self.notif_watcher.shared())?
-        };
-        let id = SpaceId(id_num);
+        drop(self.dying.sweep(None));
+        let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        let stub = StubProcess::spawn(self.config, self.notif_watcher.shared())?;
         let mut spaces = self
             .spaces
             .write()
@@ -5786,12 +5573,14 @@ impl Platform for SeccompTrapPlatform {
         }
 
         // Fast path: if no concurrent `run()` still holds `stub`, synchronously unmap all
-        // guest memory (flushing TLBs across all CPUs), send `SIGKILL`, and defer `wait4`
-        // reaping to the background keeper. Otherwise fall back to synchronous reap.
-        if Arc::strong_count(&stub) == 1 && stub.revoke_guest_memory_and_kill() {
-            self.keeper.defer_reap(stub);
-        } else {
-            stub.terminate_and_reap();
+        // guest memory (flushing TLBs across all CPUs), send `SIGKILL`, and leave `wait4`
+        // reaping to a later sweep. Otherwise fall back to synchronous reap.
+        match Arc::try_unwrap(stub) {
+            Ok(stub) if stub.revoke_guest_memory_and_kill() => {
+                drop(self.dying.sweep(Some(stub)));
+            }
+            Ok(stub) => drop(stub),
+            Err(stub) => stub.terminate_and_reap(),
         }
         Ok(())
     }

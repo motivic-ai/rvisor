@@ -243,53 +243,80 @@ unsafe extern "C" {
         status: *mut core::ffi::c_int,
         options: core::ffi::c_int,
     ) -> core::ffi::c_int;
+    fn waitid(
+        idtype: core::ffi::c_uint,
+        id: core::ffi::c_uint,
+        infop: *mut [u64; 16],
+        options: core::ffi::c_int,
+    ) -> core::ffi::c_int;
 }
 
-fn assert_pid_fully_reaped(pid: i32) {
-    // Orderly `destroy_address_space` defers `wait4` reaping to the platform's background
-    // keeper after synchronously unmapping guest memory and sending `SIGKILL`; poll briefly
-    // for the keeper to finish reaping, while still failing if a zombie lingers.
+fn is_our_child(pid: i32) -> bool {
+    let our_pid = std::process::id();
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let after_comm = stat.rsplit_once(')')?.1;
+            after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+        })
+        .is_some_and(|ppid| ppid == our_pid)
+}
+
+/// Wait until `pid` is either already reaped (`ECHILD`) or guaranteed reapable by
+/// `wait4(pid, WNOHANG)` without consuming its wait status (`WEXITED | WNOHANG | WNOWAIT`).
+fn assert_pid_reapable_or_gone(pid: i32) {
+    const P_PID: core::ffi::c_uint = 1;
+    const WNOHANG: core::ffi::c_int = 1;
+    const WEXITED: core::ffi::c_int = 4;
+    const WNOWAIT: core::ffi::c_int = 0x0100_0000;
+
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let mut status: core::ffi::c_int = 0;
-        // SAFETY: `waitpid` with `WNOHANG` checks whether `pid` is still an unreaped child.
+        let mut siginfo = [0u64; 16];
+        // SAFETY: `siginfo` is an 8-byte-aligned 128-byte buffer for Linux `siginfo_t`;
+        // `WNOWAIT` peeks without reaping `pid`.
         let rc = unsafe {
-            waitpid(pid, &raw mut status, 1 /* WNOHANG */)
+            waitid(
+                P_PID,
+                pid as core::ffi::c_uint,
+                &raw mut siginfo,
+                WEXITED | WNOHANG | WNOWAIT,
+            )
         };
-        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if rc == -1 && err == Errno::ECHILD.raw() {
-            break;
+        if rc == 0 {
+            let si_signo = (siginfo[0] & 0xffff_ffff) as i32;
+            if si_signo != 0 {
+                return;
+            }
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == Errno::ECHILD.raw() {
+                return;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "stub pid {pid} was not reaped within 2s: waitpid returned {rc}, errno={err}"
+            "stub pid {pid} still not reapable 2s after destroy"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+}
 
-    let our_pid = std::process::id();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let still_child = fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                let after_comm = stat.rsplit_once(')')?.1;
-                let mut fields = after_comm.split_whitespace();
-                let _state = fields.next()?;
-                let ppid: u32 = fields.next()?.parse().ok()?;
-                (ppid == our_pid).then_some(stat)
-            });
-        match still_child {
-            None => break,
-            Some(stat) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "stub pid {pid} is still a child of our process: {stat}"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
+fn assert_pid_fully_reaped(pid: i32) {
+    let mut status: core::ffi::c_int = 0;
+    // SAFETY: `waitpid` with `WNOHANG` checks whether `pid` is still an unreaped child.
+    let rc = unsafe {
+        waitpid(pid, &raw mut status, 1 /* WNOHANG */)
+    };
+    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    assert!(
+        rc == -1 && err == Errno::ECHILD.raw(),
+        "stub pid {pid} was not reaped: waitpid returned {rc}, errno={err}"
+    );
+    assert!(
+        !is_our_child(pid),
+        "stub pid {pid} is still listed as a child of our process"
+    );
 }
 
 #[test]
@@ -2390,17 +2417,19 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
         assert!(std::path::Path::new(&format!("/proc/{pid1}")).exists());
         plat.destroy_vcpu(v1).expect("destroy v1");
         plat.destroy_address_space(s1).expect("destroy s1");
-        assert_pid_fully_reaped(pid1);
+        assert_pid_reapable_or_gone(pid1);
 
         let s2 = plat.new_address_space().expect("s2");
+        assert_pid_fully_reaped(pid1);
         let v2 = plat.new_vcpu(&VcpuConfig::default()).expect("v2");
         let pid2 = plat.stub_pid(s2).expect("pid2");
         plat.destroy_address_space(s2).expect("destroy s2 first");
-        assert_pid_fully_reaped(pid2);
+        assert_pid_reapable_or_gone(pid2);
         plat.destroy_vcpu(v2).expect("destroy v2 second");
 
-        // Drop platform directly with live space -> still reaps synchronously!
+        // Drop platform directly with live space -> sweeps s2 and reaps s3 synchronously!
         let s3 = plat.new_address_space().expect("s3");
+        assert_pid_fully_reaped(pid2);
         let pid3 = plat.stub_pid(s3).expect("pid3");
         drop(plat);
         assert_pid_fully_reaped(pid3);
@@ -2470,8 +2499,6 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
     // 3. 64 rapid space create/run/destroy cycles -> zero zombies, zero leaked fds!
     {
         let host = LinuxHost::new();
-        let plat = SeccompTrapPlatform::new().expect("create plat");
-        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
         let mem = host
             .alloc_backing(2 * PAGE_SIZE as usize)
             .expect("alloc_backing");
@@ -2485,16 +2512,16 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
                 .count()
         };
         let _fds = FD_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
-        // Warm up once and let the background keeper reap it before measuring baseline fds.
-        let warm = plat.new_address_space().expect("warm space");
-        let warm_pid = plat.stub_pid(warm).expect("warm pid");
-        plat.destroy_address_space(warm).expect("destroy warm");
-        assert_pid_fully_reaped(warm_pid);
         let fds_before = count_open_fds();
+
+        let plat = SeccompTrapPlatform::new().expect("create plat");
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+        let mut pids = Vec::with_capacity(64);
 
         for i in 0..64u64 {
             let s = plat.new_address_space().expect("rapid space");
             let pid = plat.stub_pid(s).expect("rapid pid");
+            pids.push(pid);
             map_backing(
                 &plat,
                 s,
@@ -2526,23 +2553,21 @@ fn systrap_arm64_lifecycle_zero_zombies_sigkill_and_64_rapid_cycles() {
             );
 
             plat.destroy_address_space(s).expect("destroy rapid space");
+        }
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        drop(plat);
+
+        for pid in pids {
             assert_pid_fully_reaped(pid);
         }
 
-        // Wait up to 5 s for `NotifWatcher` to drop any final `Arc<OwnedFd>` and for
-        // `StubKeeper`'s 2 s idle timer to reap its spare stub. A real leak never returns.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut fds_after = count_open_fds();
-        while fds_after > fds_before + 4 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-            fds_after = count_open_fds();
-        }
+        let fds_after = count_open_fds();
         assert!(
             fds_after <= fds_before + 4,
             "file descriptor leak across 64 rapid space cycles: before={fds_before}, after={fds_after}"
         );
 
-        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
         host.release_region(mem.id).expect("release mem");
     }
 }
@@ -2648,11 +2673,13 @@ fn systrap_arm64_notif_watcher_fd_reuse_aba_under_concurrent_space_churn() {
         let region_id = mem.id;
         churners.push(std::thread::spawn(move || {
             let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("churn vcpu");
+            let mut pids = Vec::with_capacity(24);
             bar.wait();
 
             for iter in 0..24u64 {
                 let space = plat.new_address_space().expect("churn new_address_space");
                 let pid = plat.stub_pid(space).expect("churn stub_pid");
+                pids.push(pid);
                 map_backing(
                     plat.as_ref(),
                     space,
@@ -2695,20 +2722,25 @@ fn systrap_arm64_notif_watcher_fd_reuse_aba_under_concurrent_space_churn() {
                 }
                 plat.destroy_address_space(space)
                     .expect("churn destroy_address_space");
-                assert_pid_fully_reaped(pid);
             }
 
             plat.destroy_vcpu(vcpu).expect("churn destroy_vcpu");
+            pids
         }));
     }
 
+    let mut churn_pids = Vec::new();
     for h in churners {
-        h.join().expect("churn thread panicked");
+        churn_pids.extend(h.join().expect("churn thread panicked"));
     }
     done.store(true, Ordering::Release);
     for h in workers {
         let completed = h.join().expect("worker thread panicked");
         assert!(completed >= 60);
+    }
+    drop(plat);
+    for pid in churn_pids {
+        assert_pid_fully_reaped(pid);
     }
 
     host.release_region(mem.id).expect("release mem");
@@ -3002,6 +3034,7 @@ fn systrap_arm64_smp_vcpus_in_one_space_run_concurrently_without_kick() {
         plat.destroy_vcpu(vcpu2).expect("destroy vcpu2");
         plat.destroy_address_space(space)
             .expect("destroy_address_space");
+        drop(plat);
         assert_pid_fully_reaped(stub_pid);
         assert_vcpu_process_gone(s0.tid);
         assert_vcpu_process_gone(s1.tid);
@@ -3815,11 +3848,12 @@ fn systrap_arm64_low_nofile_limit_falls_back_to_uncached_map() {
     }
 }
 
-/// Spare stubs from the background keeper are pristine (never reused after guest code
-/// runs), deferred reaping leaves zero zombies, and `Drop` drains both deferred reaps
-/// and any unused spare stub synchronously.
+/// `DyingStubs` sweeps killed stubs without blocking on subsequent space creations and
+/// destructions, keeps unreaped stubs bounded by `MAX_DYING_STUBS` (8) during a rapid
+/// create/destroy storm, never reuses a stub across spaces, and reaps all remaining live
+/// and dying stubs synchronously on `SeccompTrapPlatform::drop` with zero zombies.
 #[test]
-fn systrap_arm64_keeper_never_reuses_used_stub_and_reaps_cleanly_on_drop() {
+fn systrap_arm64_dying_stubs_sweep_bounded_and_reap_cleanly_on_drop() {
     let host = LinuxHost::new();
     let plat = SeccompTrapPlatform::new().expect("platform");
     let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
@@ -3830,63 +3864,65 @@ fn systrap_arm64_keeper_never_reuses_used_stub_and_reaps_cleanly_on_drop() {
     let stack_va = 0x00d1_0000u64;
     write_region_insns(mem.base, 0, &[INSN_MOV_X8_GETPID, INSN_SVC0]);
 
-    let mut seen_pids = Vec::new();
-    for i in 0..5u64 {
-        let s = plat.new_address_space().expect("space");
-        let pid = plat.stub_pid(s).expect("pid");
+    // 1. Fresh stub after a destroyed space's guest ran, swept on the next space creation.
+    let s1 = plat.new_address_space().expect("space 1");
+    let pid1 = plat.stub_pid(s1).expect("pid 1");
+    map_backing(
+        &plat,
+        s1,
+        code_va,
+        mem.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    map_backing(
+        &plat,
+        s1,
+        stack_va,
+        mem.id,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+    let mut r = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    r.pt.x[0] = 42;
+    assert_eq!(plat.run(vcpu, s1, &mut r), Ok(Exit::Syscall));
+    assert_eq!(r.pt.x[0], 42);
+    plat.destroy_address_space(s1).expect("destroy s1");
+    assert_pid_reapable_or_gone(pid1);
+
+    let s2 = plat.new_address_space().expect("space 2");
+    assert_pid_fully_reaped(pid1);
+    let pid2 = plat.stub_pid(s2).expect("pid 2");
+    assert_ne!(pid1, pid2);
+    plat.destroy_address_space(s2).expect("destroy s2");
+    plat.destroy_vcpu(vcpu).expect("destroy vcpu");
+
+    // 2. A 64-space create/destroy storm keeps unreaped stubs bounded by MAX_DYING_STUBS (8),
+    //    allowing at most 9 (the 8 held + the one just killed).
+    let mut pids = vec![pid2];
+    for _ in 0..64 {
+        let s = plat.new_address_space().expect("storm space");
+        pids.push(plat.stub_pid(s).expect("storm pid"));
+        plat.destroy_address_space(s).expect("storm destroy");
+        let unreaped = pids.iter().filter(|&&p| is_our_child(p)).count();
         assert!(
-            !seen_pids.contains(&pid),
-            "stub pid {pid} was reused across spaces: {seen_pids:?}"
+            unreaped <= 9,
+            "{unreaped} destroyed stubs still unreaped (limit MAX_DYING_STUBS=8)"
         );
-        seen_pids.push(pid);
-        map_backing(
-            &plat,
-            s,
-            code_va,
-            mem.id,
-            0,
-            PAGE_SIZE,
-            Prot::READ.union(Prot::EXEC),
-        )
-        .expect("map code");
-        map_backing(
-            &plat,
-            s,
-            stack_va,
-            mem.id,
-            PAGE_SIZE,
-            PAGE_SIZE,
-            Prot::READ.union(Prot::WRITE),
-        )
-        .expect("map stack");
-        let mut r = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
-        r.pt.x[0] = i + 1;
-        assert_eq!(plat.run(vcpu, s, &mut r), Ok(Exit::Syscall));
-        assert_eq!(r.pt.x[0], i + 1);
-        plat.destroy_address_space(s).expect("destroy");
     }
 
-    // Create one more space (which also schedules a spare stub) and drop the platform
-    // immediately without explicitly destroying it; every stub must be reaped synchronously
-    // by `Drop` (immediate WNOHANG check with no polling).
+    // 3. Create one more live space and drop the platform immediately; every dying and live
+    //    stub must be reaped synchronously by `Drop` with zero zombies.
     let live = plat.new_address_space().expect("live space");
-    let live_pid = plat.stub_pid(live).expect("live pid");
-    seen_pids.push(live_pid);
-    // Allow keeper a moment to start/finish spawning a spare before drop.
-    std::thread::sleep(Duration::from_millis(20));
+    pids.push(plat.stub_pid(live).expect("live pid"));
     drop(plat);
 
-    for pid in seen_pids {
-        let mut status: core::ffi::c_int = 0;
-        // SAFETY: `waitpid(pid, WNOHANG)` checks whether `pid` is still an unreaped child.
-        let rc = unsafe {
-            waitpid(pid, &raw mut status, 1 /* WNOHANG */)
-        };
-        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        assert!(
-            rc == -1 && err == Errno::ECHILD.raw(),
-            "stub pid {pid} survived SeccompTrapPlatform::drop: waitpid={rc}, errno={err}"
-        );
+    for pid in pids {
+        assert_pid_fully_reaped(pid);
     }
     host.release_region(mem.id).expect("release mem");
 }
