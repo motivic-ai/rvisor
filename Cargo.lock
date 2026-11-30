@@ -1069,6 +1069,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-membership",
+ "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-rpc",
  "socket2",
