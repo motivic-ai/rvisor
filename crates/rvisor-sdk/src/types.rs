@@ -270,6 +270,7 @@ pub struct CreateSandboxRequest {
     /// Inline-spec guest terminal flag (`true` allocates a guest pty in the warden).
     pub tty: Option<bool>,
     pub tier: JobTier,
+    pub within_ms: Option<u64>,
     pub preemption_outcome: PreemptionOutcome,
     pub cpu_millis: Option<u32>,
     pub memory_mib: Option<u32>,
@@ -357,6 +358,11 @@ impl CreateSandboxRequest {
         self
     }
 
+    pub fn with_within_ms(mut self, within_ms: u64) -> Self {
+        self.within_ms = Some(within_ms);
+        self
+    }
+
     pub fn with_preemption_outcome(mut self, outcome: PreemptionOutcome) -> Self {
         self.preemption_outcome = outcome;
         self
@@ -391,6 +397,11 @@ impl CreateSandboxRequest {
         if matches!(self.mode, CreateMode::Resume) && self.job_id.is_none() {
             return Err(Error::InvalidInput(
                 "job_id is required when mode is `resume`".into(),
+            ));
+        }
+        if self.within_ms.is_some() && self.tier != JobTier::Batch {
+            return Err(Error::InvalidInput(
+                "`within_ms` is only valid when tier is `batch`".into(),
             ));
         }
         let inline = self.argv.is_some() || self.env.is_some() || self.tty.is_some();
@@ -448,6 +459,9 @@ impl CreateSandboxRequest {
             obj.insert("tty".into(), JsonValue::from(tty));
         }
         obj.insert("tier".into(), JsonValue::from(job_tier_str(self.tier)));
+        if let Some(v) = self.within_ms {
+            obj.insert("within_ms".into(), JsonValue::from(v));
+        }
         obj.insert(
             "preemption_outcome".into(),
             JsonValue::from(preemption_outcome_str(self.preemption_outcome)),
@@ -536,6 +550,7 @@ pub struct SandboxInfo {
     pub epoch: Option<PlacementEpoch>,
     pub control_endpoint: Option<String>,
     pub tier: Option<JobTier>,
+    pub batch_start_deadline_unix_ms: Option<u64>,
     pub preemption_outcome: Option<PreemptionOutcome>,
     pub image: Option<String>,
     pub spec_digest: Option<Digest>,
@@ -573,6 +588,9 @@ impl SandboxInfo {
         }
         if let Some(t) = self.tier {
             obj.insert("tier".into(), JsonValue::from(job_tier_str(t)));
+        }
+        if let Some(ms) = self.batch_start_deadline_unix_ms {
+            obj.insert("batch_start_deadline_unix_ms".into(), JsonValue::from(ms));
         }
         if let Some(p) = self.preemption_outcome {
             obj.insert(
@@ -626,6 +644,9 @@ impl SandboxInfo {
             Some(s) => Some(parse_job_tier(s).map_err(|e| Error::Protocol(e.to_string()))?),
             None => None,
         };
+        let batch_start_deadline_unix_ms = obj
+            .get("batch_start_deadline_unix_ms")
+            .and_then(JsonValue::as_u64);
         let preemption_outcome = match obj.get("preemption_outcome").and_then(JsonValue::as_str) {
             Some(s) => {
                 Some(parse_preemption_outcome(s).map_err(|e| Error::Protocol(e.to_string()))?)
@@ -654,6 +675,7 @@ impl SandboxInfo {
             epoch,
             control_endpoint,
             tier,
+            batch_start_deadline_unix_ms,
             preemption_outcome,
             image,
             spec_digest,
@@ -690,6 +712,9 @@ impl SandboxInfo {
             Some(s) => Some(parse_job_tier(s).map_err(|e| Error::Protocol(e.to_string()))?),
             None => None,
         };
+        let batch_start_deadline_unix_ms = map
+            .get("batch_start_deadline_unix_ms")
+            .and_then(|s| s.parse::<u64>().ok());
         let preemption_outcome = match map.get("preemption_outcome") {
             Some(s) => {
                 Some(parse_preemption_outcome(s).map_err(|e| Error::Protocol(e.to_string()))?)
@@ -740,6 +765,7 @@ impl SandboxInfo {
             epoch,
             control_endpoint,
             tier,
+            batch_start_deadline_unix_ms,
             preemption_outcome,
             image,
             spec_digest,
@@ -767,6 +793,9 @@ impl SandboxInfo {
         }
         if let Some(t) = self.tier {
             let _ = writeln!(out, "tier={}", job_tier_str(t));
+        }
+        if let Some(ms) = self.batch_start_deadline_unix_ms {
+            let _ = writeln!(out, "batch_start_deadline_unix_ms={ms}");
         }
         if let Some(p) = self.preemption_outcome {
             let _ = writeln!(out, "preemption_outcome={}", preemption_outcome_str(p));

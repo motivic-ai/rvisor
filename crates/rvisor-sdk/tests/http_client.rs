@@ -71,6 +71,9 @@ impl MockServer {
                         r.lock().unwrap().push(cap.clone());
                         let raw_resp = h(&cap, conn_idx * 1000 + req_idx_on_conn);
                         req_idx_on_conn += 1;
+                        if raw_resp.is_empty() {
+                            break;
+                        }
                         let resp_closes = raw_resp.starts_with(b"HTTP/1.0 ")
                             || raw_resp
                                 .windows(b"Connection: close".len())
@@ -505,6 +508,48 @@ fn recovers_transparently_when_server_closes_idle_keep_alive_socket() {
 }
 
 #[test]
+fn post_is_retried_after_a_reused_socket_drops_only_with_an_idempotency_key() {
+    let execs = Arc::new(AtomicUsize::new(0));
+    let creates = Arc::new(AtomicUsize::new(0));
+    let (seen_execs, seen_creates) = (Arc::clone(&execs), Arc::clone(&creates));
+    let server = MockServer::start(
+        true,
+        Arc::new(move |req, _| {
+            if req.target.ends_with("/exec") {
+                if seen_execs.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return Vec::new();
+                }
+                return http_json("200 OK", r#"{"exit_code":0,"stdout":"","stderr":""}"#, true);
+            }
+            if req.target == "/v1/sandboxes?wait=false" {
+                if seen_creates.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Vec::new();
+                }
+                return http_json("201 Created", r#"{"job_id":"0:1","state":"running"}"#, true);
+            }
+            http_json("200 OK", r#"{"status":"ok"}"#, true)
+        }),
+    );
+
+    let client = Client::connect(server.url()).unwrap();
+    let exec = || client.exec_sandbox(JobId::new(0, 1), &ExecRequest::new(["true"]));
+    assert!(client.health().unwrap().is_ok());
+    assert_eq!(exec().unwrap().exit_code, 0);
+    assert!(exec().unwrap_err().is_transport());
+    assert_eq!(execs.load(Ordering::SeqCst), 2);
+    assert_eq!(server.accepted_connections(), 1);
+
+    assert!(client.health().unwrap().is_ok());
+    let create = CreateSandboxRequest::new().with_wait_ready(false);
+    assert_eq!(
+        client.create_sandbox(&create).unwrap().job_id,
+        JobId::new(0, 1)
+    );
+    assert_eq!(creates.load(Ordering::SeqCst), 2);
+    assert_eq!(server.accepted_connections(), 3);
+}
+
+#[test]
 fn wait_for_exit_times_out_and_malformed_http_is_rejected() {
     let server = MockServer::start(
         true,
@@ -755,4 +800,94 @@ fn inline_spec_create_serializes_image_argv_env_tty_and_parses_spec_digest() {
         .with_spec_digest([0x11; 32])
         .with_tty(true);
     assert!(client.create_sandbox(&bad_both).is_err());
+}
+
+#[test]
+fn batch_tier_within_ms_serialization_validation_and_deadline_parsing() {
+    use rvisor_sdk::SandboxInfo;
+
+    // Non-batch tiers with `within_ms` are rejected client-side before any HTTP call.
+    let dummy = Client::connect("http://127.0.0.1:1").unwrap();
+    for tier in [JobTier::OnDemand, JobTier::Spot] {
+        let req = CreateSandboxRequest::new()
+            .with_tier(tier)
+            .with_within_ms(60_000);
+        assert!(
+            matches!(dummy.create_sandbox(&req), Err(Error::InvalidInput(_))),
+            "expected InvalidInput for tier {tier:?} with within_ms"
+        );
+    }
+
+    let deadline = 1_700_000_060_000u64;
+    let server = MockServer::start(
+        true,
+        Arc::new(
+            move |req, idx| match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/sandboxes") if idx == 0 => {
+                    let body = format!(
+                        r#"{{"job_id":"0:1","state":"pending","tier":"batch","batch_start_deadline_unix_ms":{deadline},"preemption_outcome":"move"}}"#
+                    );
+                    format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+                }
+                ("POST", "/v1/sandboxes") => {
+                    let body = format!(
+                        "job_id=0:2\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
+                    );
+                    format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+                }
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            },
+        ),
+    );
+
+    let client = Client::connect(server.url()).unwrap();
+    let batch_req = CreateSandboxRequest::new()
+        .with_tier(JobTier::Batch)
+        .with_within_ms(60_000);
+
+    // JSON response parsing + roundtrip serialization.
+    let created = client.create_sandbox(&batch_req).unwrap();
+    assert_eq!(created.job_id, JobId::new(0, 1));
+    assert_eq!(created.tier, Some(JobTier::Batch));
+    assert_eq!(created.batch_start_deadline_unix_ms, Some(deadline));
+
+    let roundtrip_json = SandboxInfo::from_json_value(&created.to_json_value()).unwrap();
+    assert_eq!(roundtrip_json, created);
+    assert!(
+        created
+            .to_json_value()
+            .to_json_string()
+            .contains(&format!(r#""batch_start_deadline_unix_ms":{deadline}"#))
+    );
+
+    // Plain-text KV response parsing + roundtrip serialization.
+    let created_kv = client.create_sandbox(&batch_req).unwrap();
+    assert_eq!(created_kv.job_id, JobId::new(0, 2));
+    assert_eq!(created_kv.tier, Some(JobTier::Batch));
+    assert_eq!(created_kv.batch_start_deadline_unix_ms, Some(deadline));
+    let kv_text = created_kv.to_kv_text();
+    assert!(kv_text.contains(&format!("batch_start_deadline_unix_ms={deadline}")));
+    assert_eq!(SandboxInfo::from_kv_text(&kv_text).unwrap(), created_kv);
+
+    // Verify wire request body carried `"tier":"batch"` and `"within_ms":60000`.
+    let captured = server.captured_requests();
+    assert_eq!(captured.len(), 2);
+    let parsed = parse_json(&captured[0].body).unwrap();
+    assert_eq!(
+        parsed.get("tier").and_then(JsonValue::as_str),
+        Some("batch")
+    );
+    assert_eq!(
+        parsed.get("within_ms").and_then(JsonValue::as_u64),
+        Some(60_000)
+    );
 }

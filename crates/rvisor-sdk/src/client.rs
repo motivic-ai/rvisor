@@ -933,13 +933,14 @@ impl Client {
 }
 
 /// `RVRP` `CreateSandbox` carries no resume mode, manifest digest, shape class, deadline,
-/// or inline spec (`argv`/`env`/`tty`); requests using those stay on HTTP.
+/// batch `within_ms`, or inline spec (`argv`/`env`/`tty`); requests using those stay on HTTP.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     matches!(req.mode, CreateMode::Create)
         && req.job_id.is_none()
         && req.manifest_digest.is_none()
         && req.shape_class.is_none()
         && req.deadline_unix_ms.is_none()
+        && req.within_ms.is_none()
         && req.argv.is_none()
         && req.env.is_none()
         && req.tty.is_none()
