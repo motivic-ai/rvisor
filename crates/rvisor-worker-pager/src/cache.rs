@@ -441,9 +441,8 @@ impl CacheState {
     fn allow_slow_resolve(&mut self, job_id: JobId) -> bool {
         let now = Instant::now();
         self.failure_limiters
-            .entry(job_id)
-            .or_insert_with(FailureLimiter::new)
-            .allow(now)
+            .get_mut(&job_id)
+            .is_none_or(|l| l.allow(now))
     }
 
     fn record_failed_resolve(&mut self, job_id: JobId) {
@@ -751,29 +750,24 @@ fn lazy_verify_loop(
 
 /// Drop a blob that failed lazy verification from the cache, returning the jobs pinning it.
 fn quarantine(state: &Mutex<CacheState>, manifests_dir: &Path, blob_id: &BlobId) -> Vec<JobId> {
-    let (jobs, paths) = {
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs: Vec<JobId> = guard
-            .pins
-            .get(blob_id)
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default();
-        let mut paths = Vec::new();
-        if let Some(entry) = guard.entries.remove(blob_id) {
-            guard.accounted_bytes = guard.accounted_bytes.saturating_sub(entry.committed_bytes);
-            guard.file_gone(blob_id);
-            paths.push(entry.path);
-            paths.push(entry.presence_path);
-        }
-        if let Ok(stem) = format_blob_filename(blob_id) {
-            paths.push(manifests_dir.join(format!("{stem}.lm")));
-        }
-        guard.metadata.remove(blob_id);
-        (jobs, paths)
-    };
-    for p in paths {
-        let _ = fs::remove_file(p);
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs: Vec<JobId> = guard
+        .pins
+        .get(blob_id)
+        .map(|set| set.iter().copied().collect())
+        .unwrap_or_default();
+    if let Some(entry) = guard.entries.remove(blob_id) {
+        guard.accounted_bytes = guard.accounted_bytes.saturating_sub(entry.committed_bytes);
+        guard.file_gone(blob_id);
+        // Remove the presence record first, matching `select_evictions_locked`, and unlink under
+        // the state lock so a concurrent resolver cannot open or lose a replacement inode.
+        let _ = fs::remove_file(&entry.presence_path);
+        let _ = fs::remove_file(&entry.path);
     }
+    if let Ok(stem) = format_blob_filename(blob_id) {
+        let _ = fs::remove_file(manifests_dir.join(format!("{stem}.lm")));
+    }
+    guard.metadata.remove(blob_id);
     jobs
 }
 
@@ -1086,29 +1080,20 @@ impl PagerCache {
     }
 
     /// Detach a cached file whose open hit `WouldBlock` (another job holds a file lease on it),
-    /// unlinking the path outside the state lock so existing holders keep their unlinked inode
-    /// while subsequent resolves allocate a fresh file.
+    /// unlinking the path under the state lock (`unlink(2)` never waits for a lease) so existing
+    /// holders keep their unlinked inode while subsequent resolves allocate a fresh file.
     fn detach_leased_file(&self, blob_id: &BlobId, expected_gen: Option<u64>) {
-        let paths = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(gen_id) = expected_gen
-                && guard.entries.get(blob_id).map(|e| e.generation) != Some(gen_id)
-            {
-                return;
-            }
-            if let Some(entry) = guard.entries.remove(blob_id) {
-                guard.accounted_bytes = guard.accounted_bytes.saturating_sub(entry.committed_bytes);
-                guard.file_gone(blob_id);
-                Some((entry.path, entry.presence_path))
-            } else {
-                None
-            }
-        };
-        if let Some((blob_path, presence_path)) = paths {
-            let _ = fs::remove_file(blob_path);
-            let _ = fs::remove_file(presence_path);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.entries.get(blob_id).map(|e| e.generation) != expected_gen {
+            return;
+        }
+        if let Some(entry) = guard.entries.remove(blob_id) {
+            guard.accounted_bytes = guard.accounted_bytes.saturating_sub(entry.committed_bytes);
+            guard.file_gone(blob_id);
+            let _ = fs::remove_file(&entry.presence_path);
+            let _ = fs::remove_file(&entry.path);
         } else if let Ok(blob_path) = self.blob_file_path(blob_id) {
-            let _ = fs::remove_file(blob_path);
+            let _ = fs::remove_file(&blob_path);
         }
     }
 
@@ -1152,10 +1137,16 @@ impl PagerCache {
 
         // Register an active fetch hold (and provisional pin) so eviction cannot touch this blob
         // while we fetch units. Automatically cleaned up on error/panic via RAII guard.
+        // Like the fast path, check `fits` upfront and take the actual charge inside
+        // `open_for_checked` once the final generation is stably opened, so a mid-resolve detach
+        // or quarantine cannot leave `charge.bytes` incremented without `blob_id` in `charge.blobs`.
         let already_pinned = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = pin_for {
-                self.charge_job(&mut guard, job, blob_id, total_len)?;
+                let cost = file_charge(total_len, unit_bytes);
+                if !guard.fits(job, &blob_id, cost, self.config.job_limit()) {
+                    return Err(self.quota_exceeded(&guard, job, cost));
+                }
             }
             let prev_pinned = pin_for
                 .is_some_and(|job| guard.pins.get(&blob_id).is_some_and(|s| s.contains(&job)));
@@ -1177,7 +1168,9 @@ impl PagerCache {
         if total_len == 0 {
             for _attempt in 0..MAX_RESOLVE_RETRIES {
                 self.ensure_empty_blob_entry(&blob_id, &blob_path, &presence_path)?;
-                if let Some(file) = self.open_for_checked(pin_for, blob_id, &blob_path)? {
+                if let Some(file) =
+                    self.open_for_checked(pin_for, blob_id, total_len, &blob_path)?
+                {
                     fetch_hold.commit();
                     return Ok(ResolvedBlobRange {
                         file,
@@ -1232,7 +1225,7 @@ impl PagerCache {
             if !all_present {
                 continue;
             }
-            if let Some(file) = self.open_for_checked(pin_for, blob_id, &blob_path)? {
+            if let Some(file) = self.open_for_checked(pin_for, blob_id, total_len, &blob_path)? {
                 fetch_hold.commit();
                 let (present_offset, present_len) =
                     compute_present_span(unit_range, unit_bytes, total_len);
@@ -1250,14 +1243,15 @@ impl PagerCache {
     }
 
     /// [`open_shared`] for a resolver holding a fetch hold, verifying the entry's generation across
-    /// the open and detaching on `WouldBlock` (write lease). Returns `Ok(None)` when the caller
-    /// should retry on the replacement file.
+    /// the open, charging `pin_for` once the file is stably opened, and detaching on `WouldBlock`
+    /// (write lease). Returns `Ok(None)` when the caller should retry on the replacement file.
     fn open_for_checked(
         &self,
         pin_for: Option<JobId>,
         blob_id: BlobId,
+        total_len: u64,
         path: &Path,
-    ) -> std::io::Result<Option<File>> {
+    ) -> Result<Option<File>, PagerError> {
         let expected_gen = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.entries.get(&blob_id).map(|e| e.generation)
@@ -1278,6 +1272,9 @@ impl PagerCache {
             return Ok(None);
         }
         let (file, locked) = opened?;
+        if let Some(job_id) = pin_for {
+            self.charge_job(&mut guard, job_id, blob_id, total_len)?;
+        }
         if !locked {
             guard.note_unlocked(pin_for, blob_id);
         }
@@ -1685,6 +1682,17 @@ impl PagerCache {
         }
     }
 
+    /// Remove an uncommitted blob file we created if no entry has been recorded for `blob_id` and
+    /// `blob_path` still points to the exact `(dev, ino)` we created.
+    fn remove_orphan_blob_file(&self, blob_id: &BlobId, blob_path: &Path, dev: u64, ino: u64) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.entries.contains_key(blob_id)
+            && fs::metadata(blob_path).is_ok_and(|m| m.dev() == dev && m.ino() == ino)
+        {
+            let _ = fs::remove_file(blob_path);
+        }
+    }
+
     fn ensure_empty_blob_entry(
         &self,
         blob_id: &BlobId,
@@ -1704,21 +1712,26 @@ impl PagerCache {
                 self.detach_leased_file(blob_id, None);
                 continue;
             }
-            let (_, created_new) = opened?;
+            let (file, created_new) = opened?;
+            let created_id = created_new
+                .then(|| file.metadata().ok().map(|m| (m.dev(), m.ino())))
+                .flatten();
             let presence =
                 match PresenceRecord::new(*blob_id, self.config.fetch_unit_bytes as u32, 0) {
                     Ok(p) => p,
                     Err(e) => {
-                        if created_new {
-                            let _ = fs::remove_file(blob_path);
+                        drop(file);
+                        if let Some((dev, ino)) = created_id {
+                            self.remove_orphan_blob_file(blob_id, blob_path, dev, ino);
                         }
                         return Err(e);
                     }
                 };
             if let Err(e) = write_file_atomic(&self.presence_dir, presence_path, &presence.encode())
             {
-                if created_new {
-                    let _ = fs::remove_file(blob_path);
+                drop(file);
+                if let Some((dev, ino)) = created_id {
+                    self.remove_orphan_blob_file(blob_id, blob_path, dev, ino);
                 }
                 return Err(PagerError::Io(e));
             }
@@ -1968,13 +1981,19 @@ impl PagerCache {
                 guard.entries.get(&blob_id).map(|e| e.generation)
             };
             let opened = open_writable_nonblock(blob_path, expected_gen.is_none());
-            if let Err(ref err) = opened
-                && err.kind() == ErrorKind::WouldBlock
-            {
-                self.detach_leased_file(&blob_id, expected_gen);
-                continue;
+            if let Err(ref err) = opened {
+                if err.kind() == ErrorKind::WouldBlock {
+                    self.detach_leased_file(&blob_id, expected_gen);
+                    continue;
+                }
+                if expected_gen.is_some() && err.kind() == ErrorKind::NotFound {
+                    continue;
+                }
             }
             let (file, created_new) = opened?;
+            let created_id = created_new
+                .then(|| file.metadata().ok().map(|m| (m.dev(), m.ino())))
+                .flatten();
             let write_res = (|| -> std::io::Result<(u64, u64, u64)> {
                 let file_meta = file.metadata()?;
                 if file_meta.len() != meta.total_len {
@@ -1988,13 +2007,8 @@ impl PagerCache {
                 Ok(v) => v,
                 Err(err) => {
                     drop(file);
-                    if created_new {
-                        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let still_uncached = !guard.entries.contains_key(&blob_id);
-                        drop(guard);
-                        if still_uncached {
-                            let _ = fs::remove_file(blob_path);
-                        }
+                    if let Some((dev, ino)) = created_id {
+                        self.remove_orphan_blob_file(&blob_id, blob_path, dev, ino);
                     }
                     return Err(PagerError::Io(err));
                 }
@@ -2035,7 +2049,7 @@ impl PagerCache {
                 });
             }
 
-            let (persist_lock, encoded_pres) = {
+            let (persist_lock, committed_gen, delta) = {
                 let entry = guard
                     .entries
                     .get_mut(&blob_id)
@@ -2050,23 +2064,22 @@ impl PagerCache {
                 entry.committed_bytes = new_committed;
                 entry.last_access = tick;
                 let delta = new_committed.saturating_sub(prev_committed);
-                let pl = Arc::clone(&entry.persist_lock);
-                let enc = entry.presence.encode();
-                (pl, (enc, delta))
+                (Arc::clone(&entry.persist_lock), entry.generation, delta)
             };
-            guard.accounted_bytes = guard.accounted_bytes.saturating_add(encoded_pres.1);
+            guard.accounted_bytes = guard.accounted_bytes.saturating_add(delta);
             let evicted = self.select_evictions_locked(&mut guard, false);
-            committed = Some((persist_lock, encoded_pres.0, evicted));
+            committed = Some((persist_lock, committed_gen, evicted));
             break;
         }
-        let Some((persist_lock, encoded_pres, evicted)) = committed else {
+        let Some((persist_lock, committed_gen, evicted)) = committed else {
             return Err(PagerError::Io(std::io::Error::other(
                 "cache file was replaced repeatedly while writing unit",
             )));
         };
 
         // Persist `.pres` atomically under per-blob lock so concurrent units of the same blob
-        // always leave the union of committed bits on disk.
+        // always leave the union of committed bits on disk. Skip if the entry was detached or
+        // quarantined before we could persist, so we never write a stale `.pres` back onto disk.
         {
             let _pl_guard = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             // Re-encode the latest in-memory bitmap snapshot while holding `persist_lock` so an
@@ -2076,10 +2089,12 @@ impl PagerCache {
                 guard
                     .entries
                     .get(&blob_id)
+                    .filter(|e| e.generation == committed_gen)
                     .map(|e| e.presence.encode())
-                    .unwrap_or(encoded_pres)
             };
-            write_file_atomic(&self.presence_dir, presence_path, &latest_bytes)?;
+            if let Some(latest_bytes) = latest_bytes {
+                write_file_atomic(&self.presence_dir, presence_path, &latest_bytes)?;
+            }
         }
 
         drop(evicted);
@@ -2398,10 +2413,13 @@ fn open_readonly_nonblock(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
-/// Open/create `path` read-write without blocking on any file lease (`O_NONBLOCK` on Unix).
-/// Returns `(file, created_new)` where `created_new` is true if this call created the inode.
-fn open_writable_nonblock(path: &Path, prefer_create_new: bool) -> std::io::Result<(File, bool)> {
-    if prefer_create_new {
+/// Open `path` read-write without blocking on any file lease (`O_NONBLOCK` on Unix).
+///
+/// When `create` is true, tries `create_new(true)` first and falls back to `create(true)` so
+/// callers know whether this call created the inode (`created_new`). When `create` is false,
+/// opens an existing file only (returning `NotFound` if it was detached or quarantined).
+fn open_writable_nonblock(path: &Path, create: bool) -> std::io::Result<(File, bool)> {
+    if create {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -2413,7 +2431,7 @@ fn open_writable_nonblock(path: &Path, prefer_create_new: bool) -> std::io::Resu
         }
     }
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
+    opts.read(true).write(true).create(create).truncate(false);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NONBLOCK);
     Ok((opts.open(path)?, false))
@@ -2578,5 +2596,47 @@ mod tests {
         // Replaced every time it is opened, the file is given up on rather than chased for ever.
         quarantine_at(&cache, blob, Step::Opened, usize::MAX);
         assert!(cache.resolve(job, blob, 0, 4096).is_err());
+    }
+
+    #[test]
+    fn detach_leased_file_with_none_does_not_evict_committed_entry() {
+        let dir = TempDir::new("detach-none");
+        let (cache, blob, _) = cache_with_blob(&dir, 1);
+        let job = JobId::new(1, 3);
+        let first = cache.resolve(job, blob, 0, 4096).unwrap();
+        let ino = first.file.metadata().unwrap().ino();
+
+        // A stale caller that observed `expected_gen = None` must not evict or unlink a
+        // newly committed entry.
+        cache.detach_leased_file(&blob, None);
+        assert!(cache.contains_blob(&blob));
+        let path = cache.blob_file_path(&blob).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().ino(), ino);
+        let second = cache.resolve(job, blob, 0, 4096).unwrap();
+        assert_eq!(second.file.metadata().unwrap().ino(), ino);
+    }
+
+    #[test]
+    fn mid_resolve_quarantine_charges_job_once() {
+        let dir = TempDir::new("quarantine-charge");
+        let (cache, blob, _) = cache_with_blob(&dir, 2);
+        let seeder = JobId::new(1, 4);
+        let victim = JobId::new(1, 5);
+        drop(cache.resolve(seeder, blob, 0, 4096).unwrap());
+
+        // Quarantine happens mid-`resolve_slow` after writing unit 1, forcing a retry onto a
+        // fresh inode. Subsequent resolves of the same blob by `victim` must charge once total.
+        quarantine_at(&cache, blob, Step::Written, 1);
+        let first = cache.resolve(victim, blob, UNIT, 4096).unwrap();
+        let second = cache.resolve(victim, blob, 0, 4096).unwrap();
+        assert_eq!(
+            first.file.metadata().unwrap().ino(),
+            second.file.metadata().unwrap().ino()
+        );
+        assert_eq!(
+            cache.job_charged_bytes(victim),
+            file_charge(2 * UNIT, UNIT),
+            "mid-resolve detach/quarantine must not double-charge on subsequent resolves"
+        );
     }
 }

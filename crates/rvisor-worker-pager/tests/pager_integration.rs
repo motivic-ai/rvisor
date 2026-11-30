@@ -1192,7 +1192,10 @@ fn lease_facts_the_pager_relies_on() {
     // lease-break-time), unless it is O_NONBLOCK: that one fails at once.
     let lease = LeaseHolder::take(File::open(&path).unwrap(), "w").unwrap();
     let start = Instant::now();
-    assert_eq!(nonblocking(false).unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(
+        nonblocking(false).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
     assert!(start.elapsed() < Duration::from_secs(1));
     let (tx, rx) = mpsc::channel();
     let p = path.clone();
@@ -1266,8 +1269,11 @@ fn a_job_lease_on_its_descriptor_stalls_no_other_job() {
         .collect();
     let blobs: [BlobId; 3] =
         std::array::from_fn(|i| seed_blob_with_sidecar(store.as_ref(), &data[i]));
-    let daemon =
-        PagerDaemon::new(quota_cfg(&tmp.path().join("cache"), HALF_MIB, 8 << 20), store).unwrap();
+    let daemon = PagerDaemon::new(
+        quota_cfg(&tmp.path().join("cache"), HALF_MIB, 8 << 20),
+        store,
+    )
+    .unwrap();
     let cache = Arc::clone(daemon.cache());
     let (attacker, victim) = (JobId::new(7, 4), JobId::new(7, 5));
     let unit = 256 * 1024;
@@ -1309,6 +1315,15 @@ fn a_job_lease_on_its_descriptor_stalls_no_other_job() {
     let copy = resolved.unwrap().file;
     assert_eq!(read_at_exact(&copy, unit as u64, unit), data[2][unit..]);
     drop(lease);
+
+    // Resolving another unit of the detached replacement file reuses the same inode and charges
+    // the victim once for blobs[2] (never twice).
+    let again = cache.resolve(victim, blobs[2], 0, 4096).unwrap().file;
+    assert_eq!(
+        again.metadata().unwrap().ino(),
+        copy.metadata().unwrap().ino()
+    );
+    assert_eq!(read_at_exact(&again, 0, unit), data[2][..unit]);
 
     // Each of the victim's blobs is charged once, and what it was handed reads as plain files.
     assert_eq!(cache.job_charged_bytes(victim), 3 * cost(HALF_MIB));
@@ -1377,7 +1392,10 @@ impl BlobStore for HugeHeadStore {
     }
 
     fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
-        Ok(self.0.head(id)?.map(|m| BlobMeta { size: u64::MAX, ..m }))
+        Ok(self.0.head(id)?.map(|m| BlobMeta {
+            size: u64::MAX,
+            ..m
+        }))
     }
 
     fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
