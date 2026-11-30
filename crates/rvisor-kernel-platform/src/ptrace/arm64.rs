@@ -16,16 +16,17 @@
 //!   `PTRACE_O_EXITKILL`, serving synchronous `map`/`protect`/`unmap`/`clone`
 //!   and deterministic kill+reap on `Drop`.
 //! - Execution stub threads (`ExecRunner`) are cloned lazily inside `stub_pid`'s
-//!   `mm_struct`, each owned by a dedicated runner OS thread parked on a Linux
-//!   futex (`Mutex` + `Condvar`). On `AddressSpace::drop`, every runner detaches
-//!   its `exec_tid` with `SIGSTOP` and joins before the control thread sends
+//!   `mm_struct`, each owned by a dedicated runner OS thread parked on an atomic
+//!   futex handshake with bounded adaptive spin. On `AddressSpace::drop`, every
+//!   runner flushes any live lazy FPSIMD state back to its `VcpuId`, detaches
+//!   its `exec_tid` with `SIGSTOP`, and joins before the control thread sends
 //!   `SIGKILL` and reaps `stub_pid`, guaranteeing zero zombies and zero hangs.
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -505,19 +506,213 @@ fn get_siginfo(tid: i32) -> Result<SigInfo, PlatformError> {
 }
 
 #[inline]
-fn read_all_regs(tid: i32, regs: &mut Regs, fp: &mut FpState) -> Result<(), PlatformError> {
+fn read_pt_and_tls(tid: i32, regs: &mut Regs) -> Result<(), PlatformError> {
     get_pt_regs(tid, &mut regs.pt)?;
-    get_fp_regs(tid, fp)?;
     regs.tpidr_el0 = get_tls_reg(tid)?;
     Ok(())
 }
 
+/// Linux aarch64 `SYS_sched_setaffinity` (`asm-generic/unistd.h`).
+const SYS_SCHED_SETAFFINITY: usize = 122;
+/// Linux aarch64 `SYS_getcpu` (`asm-generic/unistd.h`).
+const SYS_GETCPU: usize = 168;
+
+/// Default bounded adaptive spin window (50 µs) for `CtrlHandle` and `ExecRunner`
+/// thread hand-offs, matching `SeccompTrapPlatform`'s default spin cap.
+const DEFAULT_HANDOFF_SPIN_NS: u64 = 50_000;
+const SPIN_MAX_LEVEL: u32 = 6;
+const WAIT_BIT: u32 = 1u32 << 31;
+const SEQ_MASK: u32 = !WAIT_BIT;
+
 #[inline]
-fn write_all_regs(tid: i32, regs: &Regs, fp: &FpState) -> Result<(), PlatformError> {
-    set_pt_regs(tid, &regs.pt)?;
-    set_fp_regs(tid, fp)?;
-    set_tls_reg(tid, regs.tpidr_el0)?;
-    Ok(())
+fn current_cpu() -> Option<u32> {
+    let mut cpu: u32 = 0;
+    // SAFETY: `SYS_getcpu(&cpu, NULL, NULL)` writes a `u32` CPU id into `cpu`;
+    // touches zero TLS/libc so it is safe on raw kernel threads (`ctrl_thread_entry`).
+    let ret = unsafe { sys::syscall3(SYS_GETCPU, (&mut cpu as *mut u32) as usize, 0, 0) };
+    sys::decode_ret(ret).ok().map(|_| cpu)
+}
+
+/// Best-effort single-CPU affinity hint for a traced stub thread so tracer and
+/// tracee ping-pong on the same core without cross-CPU wakeup IPIs.
+///
+/// Touches zero TLS/libc so it is safe on raw kernel threads (`ctrl_thread_entry`).
+fn pin_tid_to_cpu(tid: i32, cpu: u32) -> bool {
+    const MAX_CPUS: usize = 1024;
+    let idx = cpu as usize;
+    if idx >= MAX_CPUS {
+        return false;
+    }
+    let mut mask = [0u64; MAX_CPUS / 64];
+    mask[idx / 64] = 1u64 << (idx % 64);
+    // SAFETY: `mask` is a valid 128-byte Linux `cpu_set_t` buffer.
+    let ret = unsafe {
+        sys::syscall3(
+            SYS_SCHED_SETAFFINITY,
+            tid as usize,
+            core::mem::size_of_val(&mask),
+            mask.as_ptr() as usize,
+        )
+    };
+    sys::decode_ret(ret).is_ok()
+}
+
+#[inline]
+fn maybe_coschedule_tracee(tid: i32, pinned_cpu: &mut Option<u32>) {
+    if let Some(cpu) = current_cpu()
+        && *pinned_cpu != Some(cpu)
+        && pin_tid_to_cpu(tid, cpu)
+    {
+        *pinned_cpu = Some(cpu);
+    }
+}
+
+#[inline]
+fn read_cntfrq() -> u64 {
+    let val: u64;
+    // SAFETY: `cntfrq_el0` is readable from EL0 on Linux arm64.
+    unsafe {
+        asm!("mrs {v}, cntfrq_el0", v = out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+#[inline]
+fn read_cntvct() -> u64 {
+    let val: u64;
+    // SAFETY: `cntvct_el0` is readable from EL0 on Linux arm64.
+    unsafe {
+        asm!("mrs {v}, cntvct_el0", v = out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+fn handoff_spin_ticks() -> u64 {
+    static TICKS: OnceLock<u64> = OnceLock::new();
+    *TICKS.get_or_init(|| {
+        let freq = read_cntfrq();
+        if freq == 0 {
+            return 0;
+        }
+        let ticks = ((DEFAULT_HANDOFF_SPIN_NS as u128) * (freq as u128)) / 1_000_000_000u128;
+        u64::try_from(ticks)
+            .unwrap_or(1u64 << 62)
+            .clamp(1, 1u64 << 62)
+    })
+}
+
+#[derive(Default)]
+struct SpinBackoff {
+    skip: AtomicU32,
+    level: AtomicU32,
+}
+
+impl SpinBackoff {
+    #[inline]
+    fn try_spin(&self) -> bool {
+        let skip = self.skip.load(Ordering::Relaxed);
+        if skip == 0 {
+            return true;
+        }
+        self.skip.store(skip - 1, Ordering::Relaxed);
+        false
+    }
+
+    #[inline]
+    fn hit(&self) {
+        if self.level.load(Ordering::Relaxed) != 0 {
+            self.level.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn miss(&self) {
+        let level = (self.level.load(Ordering::Relaxed) + 1).min(SPIN_MAX_LEVEL);
+        self.level.store(level, Ordering::Relaxed);
+        self.skip.store((1 << level) - 1, Ordering::Relaxed);
+    }
+}
+
+/// Thread-local (non-atomic) counterpart to [`SpinBackoff`] for dedicated peer threads
+/// (`ctrl_thread_entry` and `exec_runner_main`).
+#[derive(Default)]
+struct LocalSpinBackoff {
+    skip: u32,
+    level: u32,
+}
+
+impl LocalSpinBackoff {
+    #[inline]
+    fn try_spin(&mut self) -> bool {
+        if self.skip == 0 {
+            return true;
+        }
+        self.skip -= 1;
+        false
+    }
+
+    #[inline]
+    fn hit(&mut self) {
+        self.level = 0;
+    }
+
+    #[inline]
+    fn miss(&mut self) {
+        self.level = (self.level + 1).min(SPIN_MAX_LEVEL);
+        self.skip = (1 << self.level) - 1;
+    }
+}
+
+#[inline]
+fn next_seq(seq: u32) -> u32 {
+    seq.wrapping_add(1) & SEQ_MASK
+}
+
+#[inline]
+fn publish_seq(state: &AtomicU32, next: u32) {
+    debug_assert_eq!(next & WAIT_BIT, 0);
+    let prev = state.swap(next, Ordering::AcqRel);
+    if (prev & WAIT_BIT) != 0 {
+        sys::futex_wake_private(state, 1);
+    }
+}
+
+/// Wait until `(state & SEQ_MASK) == target`, spinning up to `spin_ticks` first.
+///
+/// Returns `true` if `target` was observed without sleeping in `futex_wait_private`.
+/// Touches zero TLS/alloc/libc so it is safe on raw kernel threads (`ctrl_thread_entry`).
+#[inline]
+fn wait_for_seq(state: &AtomicU32, target: u32, spin_ticks: u64) -> bool {
+    if (state.load(Ordering::Acquire) & SEQ_MASK) == target {
+        return true;
+    }
+    if spin_ticks > 0 {
+        let start = read_cntvct();
+        loop {
+            core::hint::spin_loop();
+            if (state.load(Ordering::Acquire) & SEQ_MASK) == target {
+                return true;
+            }
+            if read_cntvct().wrapping_sub(start) >= spin_ticks {
+                break;
+            }
+        }
+    }
+    loop {
+        let cur = state.load(Ordering::Acquire);
+        if (cur & SEQ_MASK) == target {
+            return false;
+        }
+        let marked = cur | WAIT_BIT;
+        if cur != marked
+            && state
+                .compare_exchange(cur, marked, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            continue;
+        }
+        sys::futex_wait_private(state, marked);
+    }
 }
 
 #[inline]
@@ -865,9 +1060,7 @@ const CTRL_STACK_SIZE: usize = 64 * 1024;
 const CTRL_MAP_SIZE: usize = CTRL_GUARD_SIZE + CTRL_STACK_SIZE;
 
 const CTRL_STATE_INIT: u32 = 0;
-const CTRL_STATE_IDLE: u32 = 1;
-const CTRL_STATE_REQ: u32 = 2;
-const CTRL_STATE_RESP: u32 = 3;
+const CTRL_SEQ_READY: u32 = 1;
 
 #[derive(Copy, Clone)]
 enum CtrlCmd {
@@ -901,8 +1094,9 @@ enum CtrlResp {
 struct CtrlShared {
     /// Cleared to `0` and futex-woken by Linux on thread exit (`CLONE_CHILD_CLEARTID`).
     ctid: AtomicU32,
-    /// Protocol state (`CTRL_STATE_*`), synchronized via `Acquire`/`Release` + futex.
+    /// Monotonic 31-bit sequence number + `WAIT_BIT`, synchronized via `AcqRel` + futex.
     state: AtomicU32,
+    spin_ticks: u64,
     stub: StubPage,
     init_res: UnsafeCell<Result<i32, PlatformError>>,
     cmd: UnsafeCell<CtrlCmd>,
@@ -910,7 +1104,7 @@ struct CtrlShared {
 }
 
 // SAFETY: Access to `init_res`, `cmd`, and `resp` is strictly sequenced by
-// `Acquire`/`Release` transitions on `state` and caller-side `call_lock`.
+// `AcqRel` sequence transitions on `state` and caller-side `call_lock`.
 unsafe impl Sync for CtrlShared {}
 
 /// Spawn a raw kernel thread via `SYS_CLONE` on `aarch64` (`CONFIG_CLONE_BACKWARDS`:
@@ -960,8 +1154,9 @@ struct CtrlHandle {
     stub_pid: i32,
     shared: *mut CtrlShared,
     stack_map_base: usize,
-    /// Serializes concurrent callers issuing control commands on the same `AddressSpace`.
-    call_lock: Mutex<()>,
+    /// Serializes concurrent callers issuing control commands and tracks the current odd seq.
+    call_lock: Mutex<u32>,
+    backoff: SpinBackoff,
     shut_down: AtomicBool,
 }
 
@@ -1009,6 +1204,7 @@ impl CtrlHandle {
         let shared_box = Box::new(CtrlShared {
             ctid: AtomicU32::new(1),
             state: AtomicU32::new(CTRL_STATE_INIT),
+            spin_ticks: handoff_spin_ticks(),
             stub,
             init_res: UnsafeCell::new(Err(PlatformError::Backend(Errno::EIO.raw()))),
             cmd: UnsafeCell::new(CtrlCmd::Shutdown),
@@ -1031,8 +1227,14 @@ impl CtrlHandle {
         // the calling thread's original signal mask immediately afterward.
         let all_masked = !0u64;
         let mut old_mask = 0u64;
-        sys::rt_sigprocmask(SIG_SETMASK, Some(&all_masked), Some(&mut old_mask))
-            .map_err(errno_to_platform)?;
+        if let Err(e) = sys::rt_sigprocmask(SIG_SETMASK, Some(&all_masked), Some(&mut old_mask)) {
+            // SAFETY: Control thread was never cloned; safe to reclaim immediately.
+            unsafe {
+                let _ = sys::munmap(stack_map_base, CTRL_MAP_SIZE);
+                drop(Box::from_raw(shared_ptr));
+            }
+            return Err(errno_to_platform(e));
+        }
 
         // SAFETY: `stack_top` is 16-byte aligned top of `CTRL_STACK_SIZE` RW mapping;
         // `shared_ptr` stays valid until `ctid` drops to 0.
@@ -1055,22 +1257,17 @@ impl CtrlHandle {
         // Wait for `ctrl_thread_entry` to complete `start_stub_leader`.
         // SAFETY: `shared_ptr` is live and valid.
         let shared = unsafe { &*shared_ptr };
-        loop {
-            let s = shared.state.load(Ordering::Acquire);
-            if s != CTRL_STATE_INIT {
-                break;
-            }
-            sys::futex_wait_private(&shared.state, CTRL_STATE_INIT);
-        }
+        let _ = wait_for_seq(&shared.state, CTRL_SEQ_READY, 0);
 
-        // SAFETY: `ctrl_thread_entry` wrote `init_res` before Release-storing `CTRL_STATE_IDLE`.
+        // SAFETY: `ctrl_thread_entry` wrote `init_res` before publishing `CTRL_SEQ_READY`.
         let init_res = unsafe { *shared.init_res.get() };
         match init_res {
             Ok(stub_pid) => Ok(Self {
                 stub_pid,
                 shared: shared_ptr,
                 stack_map_base,
-                call_lock: Mutex::new(()),
+                call_lock: Mutex::new(CTRL_SEQ_READY),
+                backoff: SpinBackoff::default(),
                 shut_down: AtomicBool::new(false),
             }),
             Err(err) => {
@@ -1087,25 +1284,32 @@ impl CtrlHandle {
     }
 
     fn call(&self, cmd: CtrlCmd) -> CtrlResp {
-        let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur_seq = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `self.shared` remains live until `shutdown()` (called in `Drop`).
         let shared = unsafe { &*self.shared };
-        // SAFETY: `call_lock` guarantees exclusive caller access while thread is not in `REQ`.
+        let req_seq = next_seq(*cur_seq);
+        let resp_seq = next_seq(req_seq);
+        // SAFETY: `call_lock` guarantees exclusive caller access while peer is idle at `*cur_seq`.
         unsafe { *shared.cmd.get() = cmd };
-        shared.state.store(CTRL_STATE_REQ, Ordering::Release);
-        sys::futex_wake_private(&shared.state, 1);
+        publish_seq(&shared.state, req_seq);
 
-        loop {
-            let s = shared.state.load(Ordering::Acquire);
-            if s == CTRL_STATE_RESP {
-                break;
+        let spin_ticks = if self.backoff.try_spin() {
+            shared.spin_ticks
+        } else {
+            0
+        };
+        let hit = wait_for_seq(&shared.state, resp_seq, spin_ticks);
+        if spin_ticks > 0 {
+            if hit {
+                self.backoff.hit();
+            } else {
+                self.backoff.miss();
             }
-            sys::futex_wait_private(&shared.state, s);
         }
 
-        // SAFETY: Thread wrote `resp` before Release-storing `CTRL_STATE_RESP`.
+        // SAFETY: Thread wrote `resp` before publishing `resp_seq`.
         let resp = unsafe { *shared.resp.get() };
-        shared.state.store(CTRL_STATE_IDLE, Ordering::Release);
+        *cur_seq = resp_seq;
         resp
     }
 
@@ -1156,12 +1360,13 @@ impl CtrlHandle {
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur_seq = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `self.shared` is live until we finish waiting for `ctid == 0`.
         let shared = unsafe { &*self.shared };
+        let req_seq = next_seq(*cur_seq);
         unsafe { *shared.cmd.get() = CtrlCmd::Shutdown };
-        shared.state.store(CTRL_STATE_REQ, Ordering::Release);
-        sys::futex_wake_private(&shared.state, 1);
+        publish_seq(&shared.state, req_seq);
+        *cur_seq = req_seq;
 
         wait_ctrl_thread_exit(shared);
 
@@ -1198,29 +1403,40 @@ extern "C" fn ctrl_thread_entry(shared_ptr: *const CtrlShared) -> ! {
     let (stub_pid, init_regs) = match start_stub_leader(stub) {
         Ok(pair) => {
             unsafe { *shared.init_res.get() = Ok(pair.0) };
-            shared.state.store(CTRL_STATE_IDLE, Ordering::Release);
-            sys::futex_wake_private(&shared.state, 1);
+            publish_seq(&shared.state, CTRL_SEQ_READY);
             pair
         }
         Err(err) => {
             unsafe { *shared.init_res.get() = Err(err) };
-            shared.state.store(CTRL_STATE_IDLE, Ordering::Release);
-            sys::futex_wake_private(&shared.state, 1);
+            publish_seq(&shared.state, CTRL_SEQ_READY);
             raw_thread_exit();
         }
     };
 
+    let mut cur_seq = CTRL_SEQ_READY;
+    let mut peer_backoff = LocalSpinBackoff::default();
+    let mut pinned_cpu: Option<u32> = None;
     loop {
-        loop {
-            let s = shared.state.load(Ordering::Acquire);
-            if s == CTRL_STATE_REQ {
-                break;
+        let req_seq = next_seq(cur_seq);
+        let spin = if peer_backoff.try_spin() {
+            shared.spin_ticks
+        } else {
+            0
+        };
+        let hit = wait_for_seq(&shared.state, req_seq, spin);
+        if spin > 0 {
+            if hit {
+                peer_backoff.hit();
+            } else {
+                peer_backoff.miss();
             }
-            sys::futex_wait_private(&shared.state, s);
         }
 
-        // SAFETY: Caller wrote `cmd` before Release-storing `CTRL_STATE_REQ`.
+        // SAFETY: Caller wrote `cmd` before publishing `req_seq`.
         let cmd = unsafe { *shared.cmd.get() };
+        if !matches!(cmd, CtrlCmd::Shutdown) {
+            maybe_coschedule_tracee(stub_pid, &mut pinned_cpu);
+        }
         let resp = match cmd {
             CtrlCmd::Map {
                 addr,
@@ -1282,10 +1498,11 @@ extern "C" fn ctrl_thread_entry(shared_ptr: *const CtrlShared) -> ! {
             CtrlCmd::Shutdown => break,
         };
 
-        // SAFETY: Caller is waiting for `CTRL_STATE_RESP`.
+        // SAFETY: Caller is waiting for `resp_seq`.
+        let resp_seq = next_seq(req_seq);
         unsafe { *shared.resp.get() = resp };
-        shared.state.store(CTRL_STATE_RESP, Ordering::Release);
-        sys::futex_wake_private(&shared.state, 1);
+        publish_seq(&shared.state, resp_seq);
+        cur_seq = resp_seq;
     }
 
     kill_and_reap_stub(stub_pid);
@@ -1425,12 +1642,15 @@ struct KickInner {
 }
 
 struct VcpuKickState {
+    /// Fast atomic mirror of `inner.pending` so uncontended `run()` skips locking `inner`.
+    pending_fast: AtomicBool,
     inner: Mutex<KickInner>,
 }
 
 impl VcpuKickState {
     fn new() -> Self {
         Self {
+            pending_fast: AtomicBool::new(false),
             inner: Mutex::new(KickInner {
                 pending: false,
                 sent_sig: false,
@@ -1442,6 +1662,7 @@ impl VcpuKickState {
     fn request_kick(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending = true;
+        self.pending_fast.store(true, Ordering::Release);
         if let Some((tgid, tid)) = guard.running
             && !guard.sent_sig
         {
@@ -1453,8 +1674,13 @@ impl VcpuKickState {
         }
     }
 
+    #[inline]
     fn take_pending(&self) -> bool {
+        if !self.pending_fast.load(Ordering::Acquire) {
+            return false;
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.pending_fast.store(false, Ordering::Release);
         core::mem::replace(&mut guard.pending, false)
     }
 }
@@ -1463,7 +1689,10 @@ impl VcpuKickState {
 // Execution runner OS thread (owns one cloned exec_tid in stub_pid)
 // ============================================================================
 
-type InitPair<T> = Arc<(Mutex<Option<Result<T, PlatformError>>>, Condvar)>;
+const RUNNER_STATE_INIT: u32 = 0;
+const RUNNER_SEQ_READY: u32 = 1;
+
+static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Strategy for handling arm64 `PTRACE_SYSEMU` `x7` clobber + `do_signal()` restart quirks.
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -1479,128 +1708,263 @@ enum SyscallWorkaroundMode {
     SkipForBench,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum RunnerPhase {
-    Idle,
-    RunReq,
-    RunDone,
+#[derive(Copy, Clone)]
+enum RunnerCmd {
+    Run {
+        regs: *mut Regs,
+        /// Non-null only when FPSIMD registers must be loaded into `exec_tid` before resuming.
+        fp_to_load: *const FpState,
+        kick: *const VcpuKickState,
+        workaround: SyscallWorkaroundMode,
+    },
+    PullFp {
+        out: *mut FpState,
+    },
     Shutdown,
 }
 
-struct RunnerSlot {
-    phase: RunnerPhase,
-    regs: Regs,
-    fp: FpState,
-    kick: Option<Arc<VcpuKickState>>,
-    workaround: SyscallWorkaroundMode,
-    result: Option<Result<Exit, PlatformError>>,
+enum RunnerResp {
+    Run(Result<Exit, PlatformError>),
+    Unit(Result<(), PlatformError>),
 }
 
-struct RunnerChannel {
-    state: Mutex<RunnerSlot>,
-    cv_req: Condvar,
-    cv_resp: Condvar,
+struct RunnerShared {
+    /// Monotonic 31-bit sequence number + `WAIT_BIT`, synchronized via `AcqRel` + futex.
+    state: AtomicU32,
+    caller_spin_ticks: u64,
+    peer_spin_ticks: u64,
+    init_res: UnsafeCell<Result<(), PlatformError>>,
+    cmd: UnsafeCell<RunnerCmd>,
+    resp: UnsafeCell<RunnerResp>,
+}
+
+// SAFETY: Access to `init_res`, `cmd`, and `resp` is strictly sequenced by
+// `AcqRel` sequence transitions on `state` and caller-side `ExecRunner::call_lock`.
+// Raw pointers inside `RunnerCmd::Run`/`PullFp` remain valid for the duration of
+// the synchronous call until `exec_runner_main` publishes the response sequence.
+unsafe impl Send for RunnerShared {}
+unsafe impl Sync for RunnerShared {}
+
+struct RunnerCallState {
+    seq: u32,
+    /// Which vCPU's live FPSIMD register file currently resides in `exec_tid`.
+    owner: Option<(VcpuId, Weak<PtraceVcpuState>)>,
+    shut_down: bool,
 }
 
 struct ExecRunner {
-    chan: Arc<RunnerChannel>,
-    join: Option<JoinHandle<()>>,
+    id: u64,
+    shared: *mut RunnerShared,
+    /// Serializes all RPCs to `exec_runner_main` and guards `owner`/`shut_down`.
+    ///
+    /// Lock order: `ExecRunner::call_lock` MUST be acquired before `PtraceVcpuState::fp`,
+    /// never nested with another `ExecRunner::call_lock` or `PtraceAddressSpace::idle_runners`.
+    call_lock: Mutex<RunnerCallState>,
+    backoff: SpinBackoff,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+// SAFETY: `ExecRunner` exclusively owns `shared` until `Drop` (which calls `shutdown()`
+// and joins `exec_runner_main` before freeing `shared`). All requests are serialized by
+// `call_lock`.
+unsafe impl Send for ExecRunner {}
+unsafe impl Sync for ExecRunner {}
+
+impl Drop for ExecRunner {
+    fn drop(&mut self) {
+        self.shutdown();
+        // SAFETY: `shutdown()` has joined `exec_runner_main`, so no other thread can access `shared`.
+        unsafe {
+            drop(Box::from_raw(self.shared));
+        }
+    }
 }
 
 impl ExecRunner {
-    fn spawn(stub_tgid: i32, exec_tid: i32) -> Result<Self, PlatformError> {
-        let chan = Arc::new(RunnerChannel {
-            state: Mutex::new(RunnerSlot {
-                phase: RunnerPhase::Idle,
-                regs: Regs::default(),
-                fp: FpState::default(),
-                kick: None,
-                workaround: SyscallWorkaroundMode::UnconditionalClearSyscallno,
-                result: None,
-            }),
-            cv_req: Condvar::new(),
-            cv_resp: Condvar::new(),
+    fn spawn(stub_tgid: i32, exec_tid: i32) -> Result<Arc<Self>, PlatformError> {
+        let shared_box = Box::new(RunnerShared {
+            state: AtomicU32::new(RUNNER_STATE_INIT),
+            caller_spin_ticks: handoff_spin_ticks(),
+            peer_spin_ticks: handoff_spin_ticks(),
+            init_res: UnsafeCell::new(Err(PlatformError::Backend(Errno::EIO.raw()))),
+            cmd: UnsafeCell::new(RunnerCmd::Shutdown),
+            resp: UnsafeCell::new(RunnerResp::Unit(Ok(()))),
         });
-        let init_pair: InitPair<()> = Arc::new((Mutex::new(None), Condvar::new()));
+        let shared_ptr = Box::into_raw(shared_box);
+        let shared_addr = shared_ptr as usize;
 
-        let chan_bg = Arc::clone(&chan);
-        let init_bg = Arc::clone(&init_pair);
-
-        let join = thread::Builder::new()
+        let join = match thread::Builder::new()
             .name("rvisor-ptrace-exec".to_owned())
-            .spawn(move || exec_runner_main(stub_tgid, exec_tid, chan_bg, init_bg))
-            .map_err(|e| PlatformError::Backend(e.raw_os_error().unwrap_or(Errno::ENOMEM.raw())))?;
-
-        let (lock, cv) = &*init_pair;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let init_res = loop {
-            if let Some(res) = guard.take() {
-                break res;
+            .spawn(move || {
+                exec_runner_main(stub_tgid, exec_tid, shared_addr as *const RunnerShared)
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                // SAFETY: Thread was never spawned; safe to reclaim immediately.
+                unsafe {
+                    drop(Box::from_raw(shared_ptr));
+                }
+                return Err(PlatformError::Backend(
+                    e.raw_os_error().unwrap_or(Errno::ENOMEM.raw()),
+                ));
             }
-            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         };
-        drop(guard);
+
+        // SAFETY: `shared_ptr` remains valid until `join` completes.
+        let shared = unsafe { &*shared_ptr };
+        let _ = wait_for_seq(&shared.state, RUNNER_SEQ_READY, 0);
+        // SAFETY: `exec_runner_main` wrote `init_res` before publishing `RUNNER_SEQ_READY`.
+        let init_res = unsafe { *shared.init_res.get() };
 
         match init_res {
-            Ok(()) => Ok(Self {
-                chan,
-                join: Some(join),
-            }),
+            Ok(()) => Ok(Arc::new(Self {
+                id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
+                shared: shared_ptr,
+                call_lock: Mutex::new(RunnerCallState {
+                    seq: RUNNER_SEQ_READY,
+                    owner: None,
+                    shut_down: false,
+                }),
+                backoff: SpinBackoff::default(),
+                join: Mutex::new(Some(join)),
+            })),
             Err(err) => {
                 let _ = join.join();
+                // SAFETY: `exec_runner_main` exited on attach failure and has been joined.
+                unsafe {
+                    drop(Box::from_raw(shared_ptr));
+                }
                 Err(err)
             }
         }
     }
 
-    fn run(
-        &mut self,
-        regs: &mut Regs,
-        fp: &mut FpState,
-        kick: Arc<VcpuKickState>,
-        workaround: SyscallWorkaroundMode,
-    ) -> Result<Exit, PlatformError> {
-        let mut slot = self.chan.state.lock().unwrap_or_else(|e| e.into_inner());
-        slot.regs = *regs;
-        slot.fp = *fp;
-        slot.kick = Some(kick);
-        slot.workaround = workaround;
-        slot.result = None;
-        slot.phase = RunnerPhase::RunReq;
-        self.chan.cv_req.notify_one();
+    #[inline]
+    fn call_locked(&self, call: &mut RunnerCallState, cmd: RunnerCmd) -> RunnerResp {
+        // SAFETY: `self.shared` remains live until `Drop` after `join`.
+        let shared = unsafe { &*self.shared };
+        let req_seq = next_seq(call.seq);
+        let resp_seq = next_seq(req_seq);
+        // SAFETY: `call_lock` guarantees exclusive caller access while peer is idle at `call.seq`.
+        unsafe { *shared.cmd.get() = cmd };
+        publish_seq(&shared.state, req_seq);
 
-        while slot.phase != RunnerPhase::RunDone {
-            slot = self
-                .chan
-                .cv_resp
-                .wait(slot)
-                .unwrap_or_else(|e| e.into_inner());
+        let spin_ticks = if self.backoff.try_spin() {
+            shared.caller_spin_ticks
+        } else {
+            0
+        };
+        let hit = wait_for_seq(&shared.state, resp_seq, spin_ticks);
+        if spin_ticks > 0 {
+            if hit {
+                self.backoff.hit();
+            } else {
+                self.backoff.miss();
+            }
         }
-        *regs = slot.regs;
-        *fp = slot.fp;
-        let res = slot.result.take().expect("runner result present");
-        slot.phase = RunnerPhase::Idle;
-        res
+
+        // SAFETY: `exec_runner_main` wrote `resp` before publishing `resp_seq`.
+        let resp = unsafe { core::ptr::replace(shared.resp.get(), RunnerResp::Unit(Ok(()))) };
+        call.seq = resp_seq;
+        resp
     }
 
-    fn shutdown(mut self) {
-        if let Some(handle) = self.join.take() {
-            {
-                let mut slot = self.chan.state.lock().unwrap_or_else(|e| e.into_inner());
-                slot.phase = RunnerPhase::Shutdown;
-                self.chan.cv_req.notify_one();
+    #[inline]
+    fn send_run_locked(
+        &self,
+        call: &mut RunnerCallState,
+        regs: &mut Regs,
+        fp_to_load: Option<&FpState>,
+        kick: &VcpuKickState,
+        workaround: SyscallWorkaroundMode,
+    ) -> Result<Exit, PlatformError> {
+        let cmd = RunnerCmd::Run {
+            regs: regs as *mut Regs,
+            fp_to_load: fp_to_load.map_or(core::ptr::null(), |fp| fp as *const FpState),
+            kick: kick as *const VcpuKickState,
+            workaround,
+        };
+        match self.call_locked(call, cmd) {
+            RunnerResp::Run(res) => res,
+            RunnerResp::Unit(_) => unreachable!(),
+        }
+    }
+
+    fn send_pull_fp_locked(&self, call: &mut RunnerCallState) -> Result<FpState, PlatformError> {
+        let mut out = FpState::default();
+        let cmd = RunnerCmd::PullFp {
+            out: &mut out as *mut FpState,
+        };
+        match self.call_locked(call, cmd) {
+            RunnerResp::Unit(res) => res.map(|()| out),
+            RunnerResp::Run(_) => unreachable!(),
+        }
+    }
+
+    /// Flush live FPSIMD state from this runner back into `target_state` if this runner
+    /// currently owns `target_vcpu` and has not shut down.
+    fn evict_if_owner(&self, target_vcpu: VcpuId, target_state: &PtraceVcpuState) {
+        let mut call = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if call.shut_down {
+            return;
+        }
+        if !call
+            .owner
+            .as_ref()
+            .is_some_and(|(id, _)| *id == target_vcpu)
+        {
+            return;
+        }
+        if let Ok(pulled) = self.send_pull_fp_locked(&mut call) {
+            let mut fp = target_state.fp.lock().unwrap_or_else(|e| e.into_inner());
+            if !fp.dirty && fp.live_runner_matches(self.id) {
+                fp.cached = pulled;
+                fp.live_runner = None;
             }
+        }
+        call.owner = None;
+    }
+
+    fn shutdown(&self) {
+        {
+            let mut call = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if call.shut_down {
+                drop(call);
+                if let Some(handle) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = handle.join();
+                }
+                return;
+            }
+            // Save any live vCPU FPSIMD state before detaching and tearing down `exec_tid`
+            // so `get_fp_state` or moving that vCPU to another space stays exact after
+            // `destroy_address_space`.
+            if let Some((_, weak_state)) = call.owner.take()
+                && let Some(state) = weak_state.upgrade()
+                && let Ok(pulled) = self.send_pull_fp_locked(&mut call)
+            {
+                let mut fp = state.fp.lock().unwrap_or_else(|e| e.into_inner());
+                if !fp.dirty && fp.live_runner_matches(self.id) {
+                    fp.cached = pulled;
+                    fp.live_runner = None;
+                }
+            }
+            call.shut_down = true;
+            // SAFETY: `self.shared` remains live until `handle.join()` finishes below.
+            let shared = unsafe { &*self.shared };
+            let req_seq = next_seq(call.seq);
+            unsafe { *shared.cmd.get() = RunnerCmd::Shutdown };
+            publish_seq(&shared.state, req_seq);
+            call.seq = req_seq;
+        }
+        if let Some(handle) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
     }
 }
 
-fn exec_runner_main(
-    stub_tgid: i32,
-    exec_tid: i32,
-    chan: Arc<RunnerChannel>,
-    init_pair: InitPair<()>,
-) {
+fn exec_runner_main(stub_tgid: i32, exec_tid: i32, shared_ptr: *const RunnerShared) {
+    // SAFETY: `shared_ptr` stays live until this thread exits and is joined.
+    let shared = unsafe { &*shared_ptr };
     let attach_res = (|| -> Result<(), PlatformError> {
         // SAFETY: `exec_tid` is a stopped thread inside `stub_tgid` detached with `SIGSTOP`.
         unsafe { sys::ptrace(sys::PTRACE_ATTACH, exec_tid, 0, 0) }.map_err(errno_to_platform)?;
@@ -1623,53 +1987,87 @@ fn exec_runner_main(
         Ok(())
     })();
 
-    {
-        let (lock, cv) = &*init_pair;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(attach_res);
-        cv.notify_one();
-    }
+    // SAFETY: Caller is blocked in `spawn` waiting for `RUNNER_SEQ_READY`.
+    unsafe { *shared.init_res.get() = attach_res };
+    publish_seq(&shared.state, RUNNER_SEQ_READY);
     if attach_res.is_err() {
         return;
     }
 
+    let mut cur_seq = RUNNER_SEQ_READY;
+    let mut cached_tpidr_el0: Option<u64> = None;
+    let mut pinned_cpu: Option<u32> = None;
+    let mut peer_backoff = LocalSpinBackoff::default();
+
     loop {
-        let (mut regs, mut fp, kick, workaround) = {
-            let mut slot = chan.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                match slot.phase {
-                    RunnerPhase::RunReq => {
-                        let regs = slot.regs;
-                        let fp = slot.fp;
-                        let kick = slot.kick.take().expect("kick state present");
-                        let mode = slot.workaround;
-                        break (regs, fp, kick, mode);
-                    }
-                    RunnerPhase::Shutdown => {
-                        drop(slot);
-                        // Detach cleanly with `SIGSTOP` so no non-leader tracee blocks
-                        // `stub_pid` reaping when `CtrlHandle::shutdown` sends `SIGKILL`.
-                        if unsafe { sys::ptrace(sys::PTRACE_DETACH, exec_tid, 0, SIGSTOP as usize) }
-                            .is_err()
-                        {
-                            let _ = sys::wait4(exec_tid, sys::__WALL | sys::WNOHANG);
-                        }
-                        return;
-                    }
-                    RunnerPhase::Idle | RunnerPhase::RunDone => {
-                        slot = chan.cv_req.wait(slot).unwrap_or_else(|e| e.into_inner());
-                    }
+        let req_seq = next_seq(cur_seq);
+        let spin = if peer_backoff.try_spin() {
+            shared.peer_spin_ticks
+        } else {
+            0
+        };
+        let hit = wait_for_seq(&shared.state, req_seq, spin);
+        if spin > 0 {
+            if hit {
+                peer_backoff.hit();
+            } else {
+                peer_backoff.miss();
+            }
+        }
+
+        // SAFETY: Caller wrote `cmd` before publishing `req_seq` and remains blocked
+        // until we publish `resp_seq` (or exits on `Shutdown`).
+        let cmd = unsafe { *shared.cmd.get() };
+        let resp = match cmd {
+            RunnerCmd::Run {
+                regs,
+                fp_to_load,
+                kick,
+                workaround,
+            } => {
+                maybe_coschedule_tracee(exec_tid, &mut pinned_cpu);
+                // SAFETY: Caller holds `&mut Regs`, optional `&FpState`, and `&VcpuKickState`
+                // alive across this synchronous call.
+                let regs_ref = unsafe { &mut *regs };
+                let fp_opt = if fp_to_load.is_null() {
+                    None
+                } else {
+                    Some(unsafe { &*fp_to_load })
+                };
+                let kick_ref = unsafe { &*kick };
+                let res = run_guest_once(
+                    stub_tgid,
+                    exec_tid,
+                    regs_ref,
+                    fp_opt,
+                    &mut cached_tpidr_el0,
+                    kick_ref,
+                    workaround,
+                );
+                RunnerResp::Run(res)
+            }
+            RunnerCmd::PullFp { out } => {
+                // SAFETY: Caller holds `&mut FpState` alive across this synchronous call.
+                let out_ref = unsafe { &mut *out };
+                RunnerResp::Unit(get_fp_regs(exec_tid, out_ref))
+            }
+            RunnerCmd::Shutdown => {
+                // Detach cleanly with `SIGSTOP` so no non-leader tracee blocks
+                // `stub_pid` reaping when `CtrlHandle::shutdown` sends `SIGKILL`.
+                if unsafe { sys::ptrace(sys::PTRACE_DETACH, exec_tid, 0, SIGSTOP as usize) }
+                    .is_err()
+                {
+                    let _ = sys::wait4(exec_tid, sys::__WALL | sys::WNOHANG);
                 }
+                return;
             }
         };
 
-        let res = run_guest_once(stub_tgid, exec_tid, &mut regs, &mut fp, &kick, workaround);
-
-        let mut slot = chan.state.lock().unwrap_or_else(|e| e.into_inner());
-        slot.regs = regs;
-        slot.fp = fp;
-        slot.result = Some(res);
-        slot.phase = RunnerPhase::RunDone;
-        chan.cv_resp.notify_one();
+        let resp_seq = next_seq(req_seq);
+        // SAFETY: Caller is waiting for `resp_seq`.
+        unsafe { *shared.resp.get() = resp };
+        publish_seq(&shared.state, resp_seq);
+        cur_seq = resp_seq;
     }
 }
 
@@ -1699,12 +2097,30 @@ fn run_guest_once(
     stub_tgid: i32,
     exec_tid: i32,
     regs: &mut Regs,
-    fp: &mut FpState,
+    fp_to_load: Option<&FpState>,
+    cached_tpidr_el0: &mut Option<u64>,
     kick: &VcpuKickState,
     workaround: SyscallWorkaroundMode,
 ) -> Result<Exit, PlatformError> {
-    // Load guest general, FP/SIMD, and TLS registers before arming kick delivery.
-    write_all_regs(exec_tid, regs, fp)?;
+    // Load guest general registers, optional FP/SIMD state (on vCPU switch or after
+    // `set_fp_state`), and `tpidr_el0` (only when changed from the tracee's last value).
+    if let Err(e) = set_pt_regs(exec_tid, &regs.pt) {
+        *cached_tpidr_el0 = None;
+        return Err(e);
+    }
+    if let Some(fp) = fp_to_load
+        && let Err(e) = set_fp_regs(exec_tid, fp)
+    {
+        *cached_tpidr_el0 = None;
+        return Err(e);
+    }
+    if *cached_tpidr_el0 != Some(regs.tpidr_el0) {
+        if let Err(e) = set_tls_reg(exec_tid, regs.tpidr_el0) {
+            *cached_tpidr_el0 = None;
+            return Err(e);
+        }
+        *cached_tpidr_el0 = Some(regs.tpidr_el0);
+    }
 
     // Arm kick tracking atomically. If a kick arrived before we enter
     // `PTRACE_SYSEMU`, consume it immediately without executing guest code.
@@ -1712,6 +2128,7 @@ fn run_guest_once(
         let mut guard = kick.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.pending {
             guard.pending = false;
+            kick.pending_fast.store(false, Ordering::Release);
             return Ok(Exit::Kicked);
         }
         guard.running = Some((stub_tgid, exec_tid));
@@ -1724,6 +2141,7 @@ fn run_guest_once(
             let mut guard = kick.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.running = None;
             guard.sent_sig = false;
+            *cached_tpidr_el0 = None;
             return Err(errno_to_platform(e));
         }
 
@@ -1733,6 +2151,7 @@ fn run_guest_once(
                 let mut guard = kick.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.running = None;
                 guard.sent_sig = false;
+                *cached_tpidr_el0 = None;
                 return Err(errno_to_platform(e));
             }
         };
@@ -1741,6 +2160,7 @@ fn run_guest_once(
             let mut guard = kick.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.running = None;
             guard.sent_sig = false;
+            *cached_tpidr_el0 = None;
             return Err(PlatformError::Backend(Errno::ESRCH.raw()));
         }
 
@@ -1756,6 +2176,7 @@ fn run_guest_once(
                 guard.running = None;
                 guard.sent_sig = false;
                 guard.pending = false;
+                kick.pending_fast.store(false, Ordering::Release);
                 break (sig, true, false);
             }
             // Stray `SIGCHLD` not sent by `kick()`; ignore and keep running.
@@ -1769,13 +2190,17 @@ fn run_guest_once(
     };
 
     if kicked_by_sig {
-        read_all_regs(exec_tid, regs, fp)?;
+        if let Err(e) = read_pt_and_tls(exec_tid, regs) {
+            *cached_tpidr_el0 = None;
+            return Err(e);
+        }
+        *cached_tpidr_el0 = Some(regs.tpidr_el0);
         return Ok(Exit::Kicked);
     }
 
     if stop_sig == (SIGTRAP | SYSCALL_STOP_BIT) {
-        match workaround {
-            SyscallWorkaroundMode::UnconditionalClearSyscallno => {
+        let read_res = match workaround {
+            SyscallWorkaroundMode::UnconditionalClearSyscallno => (|| {
                 // Clear `pt_regs->syscallno = -1` (`NO_SYSCALL`) BEFORE triggering
                 // the `x7` signal-delivery-stop so Linux `do_signal()` never falsely
                 // rewinds `pc` (even for `w8 < -1`) and never clobbers `x8 = 128`
@@ -1789,9 +2214,9 @@ fn run_guest_once(
                     SIG_X7_WORKAROUND
                 };
                 drain_pending_signal(exec_tid, expected_sig)?;
-                read_all_regs(exec_tid, regs, fp)?;
-            }
-            SyscallWorkaroundMode::ConditionalClearSyscallno => {
+                read_pt_and_tls(exec_tid, regs)
+            })(),
+            SyscallWorkaroundMode::ConditionalClearSyscallno => (|| {
                 // Benchmark comparison variant: inspect `x0`/`x8` at the syscall stop
                 // and only clear `NT_ARM_SYSTEM_CALL = -1` when `do_signal()` would
                 // trigger restart handling (`w8 != -1 && is_restart_errno(x0)`).
@@ -1808,25 +2233,42 @@ fn run_guest_once(
                     SIG_X7_WORKAROUND
                 };
                 drain_pending_signal(exec_tid, expected_sig)?;
-                read_all_regs(exec_tid, regs, fp)?;
-            }
-            SyscallWorkaroundMode::SkipForBench => {
-                read_all_regs(exec_tid, regs, fp)?;
+                read_pt_and_tls(exec_tid, regs)
+            })(),
+            SyscallWorkaroundMode::SkipForBench => (|| {
+                read_pt_and_tls(exec_tid, regs)?;
                 if extra_kick_pending {
                     drain_pending_signal(exec_tid, SIG_KICK)?;
                 }
-            }
+                Ok(())
+            })(),
+        };
+        if let Err(e) = read_res {
+            *cached_tpidr_el0 = None;
+            return Err(e);
         }
+        *cached_tpidr_el0 = Some(regs.tpidr_el0);
         regs.save_orig_x0();
         return Ok(Exit::Syscall);
     }
 
     // Synchronous fault or trap: read `siginfo_t` and registers BEFORE draining
     // any concurrent `SIG_KICK` so `siginfo` is not overwritten.
-    let siginfo = get_siginfo(exec_tid)?;
-    read_all_regs(exec_tid, regs, fp)?;
-    if extra_kick_pending {
-        drain_pending_signal(exec_tid, SIG_KICK)?;
+    let siginfo = match get_siginfo(exec_tid) {
+        Ok(si) => si,
+        Err(e) => {
+            *cached_tpidr_el0 = None;
+            return Err(e);
+        }
+    };
+    if let Err(e) = read_pt_and_tls(exec_tid, regs) {
+        *cached_tpidr_el0 = None;
+        return Err(e);
+    }
+    *cached_tpidr_el0 = Some(regs.tpidr_el0);
+    if extra_kick_pending && let Err(e) = drain_pending_signal(exec_tid, SIG_KICK) {
+        *cached_tpidr_el0 = None;
+        return Err(e);
     }
 
     Ok(classify_stop_signal(stop_sig, &siginfo))
@@ -1856,9 +2298,38 @@ fn classify_stop_signal(stop_sig: i32, siginfo: &SigInfo) -> Exit {
 // Public Platform types
 // ============================================================================
 
+struct VcpuFpState {
+    cached: FpState,
+    /// True when `cached` is newer than any `ExecRunner`'s tracee registers (initial or `set_fp_state`).
+    dirty: bool,
+    /// Runner whose `exec_tid` currently holds this vCPU's live FPSIMD register file.
+    live_runner: Option<Weak<ExecRunner>>,
+}
+
+impl VcpuFpState {
+    #[inline]
+    fn live_runner_matches(&self, runner_id: u64) -> bool {
+        self.live_runner
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|r| r.id == runner_id)
+    }
+}
+
 struct PtraceVcpuState {
     kick: Arc<VcpuKickState>,
-    fp: Mutex<FpState>,
+    /// Fast atomic mirror of `fp.lock().dirty` so steady-state `run()` avoids locking `fp`.
+    fp_dirty: AtomicBool,
+    /// Last `ExecRunner::id` this vCPU ran on, used as a checkout hint to avoid FP ping-pong.
+    preferred_runner: AtomicU64,
+    fp: Mutex<VcpuFpState>,
+}
+
+fn clear_live_runner(vcpu_state: &PtraceVcpuState, runner_id: u64) {
+    let mut fp = vcpu_state.fp.lock().unwrap_or_else(|e| e.into_inner());
+    if !fp.dirty && fp.live_runner_matches(runner_id) {
+        fp.live_runner = None;
+    }
 }
 
 /// Arm64 Linux `ptrace` [`Platform`] backend.
@@ -1971,30 +2442,118 @@ impl PtracePlatform {
         if vcpu_state.kick.take_pending() {
             return Ok(Exit::Kicked);
         }
-        let mut fp = *vcpu_state.fp.lock().unwrap_or_else(|e| e.into_inner());
-        let mut checkout = space_arc.checkout_runner()?;
-        let res =
-            checkout
-                .runner_mut()
-                .run(regs, &mut fp, Arc::clone(&vcpu_state.kick), workaround);
-        if res.is_ok() {
-            *vcpu_state.fp.lock().unwrap_or_else(|e| e.into_inner()) = fp;
+        let preferred = vcpu_state.preferred_runner.load(Ordering::Relaxed);
+        let checkout = space_arc.checkout_runner(preferred)?;
+        let runner = checkout.runner();
+
+        let mut call = runner.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Fast path: same vCPU back on the same runner with no intervening `set_fp_state`.
+        // Skips `vcpu.fp` locking and both `PTRACE_{GET,SET}REGSET(NT_PRFPREG)` syscalls.
+        if !call.shut_down
+            && call.owner.as_ref().is_some_and(|(id, _)| *id == vcpu)
+            && !vcpu_state.fp_dirty.load(Ordering::Acquire)
+        {
+            let res = runner.send_run_locked(&mut call, regs, None, &vcpu_state.kick, workaround);
+            if res.is_err() {
+                call.owner = None;
+                clear_live_runner(&vcpu_state, runner.id);
+            }
+            return res;
         }
-        res
+
+        // Slow path: first run, `set_fp_state`, runner switch, or vCPU eviction.
+        loop {
+            if call.shut_down {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+            if let Some((other_id, other_weak)) = call.owner.as_ref()
+                && *other_id != vcpu
+            {
+                let other_weak = Weak::clone(other_weak);
+                if let Some(other_state) = other_weak.upgrade()
+                    && let Ok(pulled) = runner.send_pull_fp_locked(&mut call)
+                {
+                    let mut fp = other_state.fp.lock().unwrap_or_else(|e| e.into_inner());
+                    if !fp.dirty && fp.live_runner_matches(runner.id) {
+                        fp.cached = pulled;
+                        fp.live_runner = None;
+                    }
+                }
+                call.owner = None;
+            }
+            if call.owner.is_none() {
+                let prev_runner = {
+                    let fp = vcpu_state.fp.lock().unwrap_or_else(|e| e.into_inner());
+                    if fp.dirty {
+                        None
+                    } else {
+                        fp.live_runner.as_ref().and_then(Weak::upgrade)
+                    }
+                };
+                if let Some(prev) = prev_runner
+                    && prev.id != runner.id
+                {
+                    // Drop `runner.call_lock` before locking `prev.call_lock` (and drop `prev`
+                    // before re-locking `runner.call_lock` in case `prev` is the last `Arc`
+                    // and invokes `ExecRunner::drop` -> `shutdown`) to keep lock order acyclic.
+                    drop(call);
+                    prev.evict_if_owner(vcpu, &vcpu_state);
+                    drop(prev);
+                    call = runner.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+            }
+
+            let fp_to_load = {
+                let mut fp = vcpu_state.fp.lock().unwrap_or_else(|e| e.into_inner());
+                let cached = fp.cached;
+                fp.dirty = false;
+                vcpu_state.fp_dirty.store(false, Ordering::Release);
+                fp.live_runner = Some(Arc::downgrade(runner));
+                vcpu_state
+                    .preferred_runner
+                    .store(runner.id, Ordering::Relaxed);
+                cached
+            };
+            call.owner = Some((vcpu, Arc::downgrade(&vcpu_state)));
+            let res = runner.send_run_locked(
+                &mut call,
+                regs,
+                Some(&fp_to_load),
+                &vcpu_state.kick,
+                workaround,
+            );
+            if res.is_err() {
+                call.owner = None;
+                clear_live_runner(&vcpu_state, runner.id);
+            }
+            return res;
+        }
     }
 }
 
 /// Guest address space backed by a dedicated Linux stub process (`mm_struct`).
 struct PtraceAddressSpace {
     ctrl: CtrlHandle,
-    idle_runners: Mutex<Vec<ExecRunner>>,
+    idle_runners: Mutex<Vec<Arc<ExecRunner>>>,
 }
 
 impl PtraceAddressSpace {
-    fn checkout_runner(&self) -> Result<RunnerCheckout<'_>, PlatformError> {
+    fn checkout_runner(&self, preferred_id: u64) -> Result<RunnerCheckout<'_>, PlatformError> {
         let existing = {
             let mut guard = self.idle_runners.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pop()
+            if preferred_id != 0 {
+                if guard.last().is_some_and(|r| r.id == preferred_id) {
+                    guard.pop()
+                } else if let Some(idx) = guard.iter().position(|r| r.id == preferred_id) {
+                    Some(guard.swap_remove(idx))
+                } else {
+                    guard.pop()
+                }
+            } else {
+                guard.pop()
+            }
         };
         let runner = match existing {
             Some(r) => r,
@@ -2025,13 +2584,13 @@ impl Drop for PtraceAddressSpace {
 
 struct RunnerCheckout<'a> {
     space: &'a PtraceAddressSpace,
-    runner: Option<ExecRunner>,
+    runner: Option<Arc<ExecRunner>>,
 }
 
 impl RunnerCheckout<'_> {
-    fn runner_mut(&mut self) -> &mut ExecRunner {
+    fn runner(&self) -> &Arc<ExecRunner> {
         self.runner
-            .as_mut()
+            .as_ref()
             .expect("runner present while checked out")
     }
 }
@@ -2101,7 +2660,13 @@ impl Platform for PtracePlatform {
             cfg.id,
             Arc::new(PtraceVcpuState {
                 kick: Arc::new(VcpuKickState::new()),
-                fp: Mutex::new(FpState::default()),
+                fp_dirty: AtomicBool::new(true),
+                preferred_runner: AtomicU64::new(0),
+                fp: Mutex::new(VcpuFpState {
+                    cached: FpState::default(),
+                    dirty: true,
+                    live_runner: None,
+                }),
             }),
         );
         Ok(cfg.id)
@@ -2166,8 +2731,23 @@ impl Platform for PtracePlatform {
             return Err(PlatformError::InvalidArgument);
         }
         let state = self.get_vcpu(vcpu)?;
-        let fp = *state.fp.lock().unwrap_or_else(|e| e.into_inner());
-        out[..FpState::SIZE].copy_from_slice(&fp.to_le_bytes());
+        let live = {
+            let fp = state.fp.lock().unwrap_or_else(|e| e.into_inner());
+            if fp.dirty {
+                out[..FpState::SIZE].copy_from_slice(&fp.cached.to_le_bytes());
+                return Ok(());
+            }
+            match fp.live_runner.as_ref().and_then(Weak::upgrade) {
+                Some(r) => r,
+                None => {
+                    out[..FpState::SIZE].copy_from_slice(&fp.cached.to_le_bytes());
+                    return Ok(());
+                }
+            }
+        };
+        live.evict_if_owner(vcpu, &state);
+        let fp = state.fp.lock().unwrap_or_else(|e| e.into_inner());
+        out[..FpState::SIZE].copy_from_slice(&fp.cached.to_le_bytes());
         Ok(())
     }
 
@@ -2180,7 +2760,11 @@ impl Platform for PtracePlatform {
             .try_into()
             .map_err(|_| PlatformError::InvalidArgument)?;
         let fp = FpState::from_le_bytes(bytes);
-        *state.fp.lock().unwrap_or_else(|e| e.into_inner()) = fp;
+        let mut guard = state.fp.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cached = fp;
+        guard.dirty = true;
+        guard.live_runner = None;
+        state.fp_dirty.store(true, Ordering::Release);
         Ok(())
     }
 
