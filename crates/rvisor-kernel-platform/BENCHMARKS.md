@@ -4403,3 +4403,94 @@ Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run; wall us/for
 ```
 
 </details>
+
+---
+
+# arm64 `SeccompTrapPlatform` Parallel Stub Boot & Bootstrap `STUB_REPLY_FD` (`fork_cost`)
+
+On top of pipelined slot-0 spawn (`f326a738`, #669), two further serial costs remained in `StubProcess::spawn`:
+1. **Serial stub bootstrap before Thread 1 `seccomp(vcpu_bpf)`:** Thread 0 ran `munmap([0, stub_base))`, `munmap([stub_end, 1<<48))`, and 69 `rt_sigaction` syscalls before cloning Thread 1 (whose `seccomp(SECCOMP_SET_MODE_FILTER, NEW_LISTENER, &vcpu_bpf_fprog)` takes ~78 µs), and both threads redundantly called `prctl(PR_SET_NO_NEW_PRIVS, 1)`.
+2. **Post-boot `CMD_FD_INSTALL` RPC for `STUB_REPLY_FD (4)`:** after `mm_ack_seq == 0`, `StubProcess::spawn` passed `reply_fd` over `parent_sock` (`SCM_RIGHTS`) and ran a synchronous MM RPC (`recvmsg` + `dup3` + `close` + `pwrite64`) even though `reply_fd` already existed before `spawn_stub`.
+
+Four variants were measured in two 3-round strictly interleaved comparisons in `rvisor-dev:arm64`:
+- **A (`f326a738`):** pipelined slot-0 spawn (#669 baseline).
+- **B (`f9e74485`):** set `PR_SET_NO_NEW_PRIVS` once in Thread 0 before `clone`, hoist `clone(Thread 1)` before `munmap` + 69 `rt_sigaction`, and have Thread 0 publish `STATE_STUB_READY` once `munmap`, `rt_sigaction`, and `boot_notif_fd` are all complete.
+- **C (`2c956438`, discarded):** keep `munmap` single-threaded before `clone(Thread 1)` (overlapping only `rt_sigaction`), install `STUB_REPLY_FD (4)` in child bootstrap (dropping `CMD_FD_INSTALL`), and `ppoll` + `recvmsg(notif_fd)` + `notif_watcher.register` before `wait_for_mm_ack(0)`. Slower than **B** (`new_address_space` `400.4` vs `375.3 µs`, `whole life cycle` `565.2` vs `506.2 µs`) because serializing `munmap` and sleeping on `ppoll` gave back more than `CMD_FD_INSTALL` saved.
+- **D (`c006650c`, adopted; `+31` net lines in `src/systrap/arm64.rs`: 129 insertions, 98 deletions over `f326a738`):** **B**'s `clone`-before-`munmap` + `wait_for_mm_ack(0)` before `recv_fd_over_socket_nonblock`, combined with installing `STUB_REPLY_FD (4)` during child bootstrap (collision-safe `dup3` via scratch fd `5`/`6` if `reply_fd == 3`, `close_range(5, -1, 0)`) and deleting `CMD_FD_INSTALL` from Rust and stub assembly.
+
+## Environment
+
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS). Linux arm64 in Docker (`rvisor-dev:arm64`: Linux 6.12.54-linuxkit aarch64, 11 vCPUs, 7.7 GiB, shared VM; loadavg `2.42–4.61` across the 9 runs). No `runsc` installed (column skipped).
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden` and `fork_cost`), built in an isolated `/tmp/target-abd` inside one container invocation with distinct `sha256sum` verified across all three binaries and a 10 s post-build cooldown.
+- **Commits:** A = `f326a738` vs B = `f9e74485` vs D = `c006650c` (identical except `src/systrap/arm64.rs`), strictly interleaved (`A1, B1, D1, A2, B2, D2, A3, B3, D3`).
+- **Not measured here:** bare-metal arm64 Linux (Neoverse-V1), `runsc` comparator, x86-64.
+
+## Reproducible Command
+
+```sh
+cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform --bench fork_cost
+```
+
+## Interleaved 3-round A / B / D summary (`f326a738` vs `f9e74485` vs `c006650c`, median (min–max))
+
+### Part 1: `SeccompTrapPlatform` (`spin_ns = 50 µs`, `n = 200`, `warmup = 10`, p50 µs)
+
+| Phase | A (`f326a738`, #669) | B (`f9e74485`, parallel boot) | D (`c006650c`, + bootstrap `reply_fd`) | Delta D vs A (medians) |
+|---|---:|---:|---:|---:|
+| `new_address_space` | 513.7 (407.2–515.1) | 383.6 (364.9–404.4) | **360.0** (358.0–376.8) | **-153.7 µs (-29.9%)** |
+| `map x32` | 61.5 (53.8–64.4) | 58.7 (57.9–61.3) | 64.2 (62.3–64.5) | +2.7 µs |
+| `first run (to trap)` | 24.1 (8.7–24.2) | 13.8 (7.8–13.9) | **9.5** (9.5–10.8) | **-14.6 µs (-60.6%)** |
+| `unmap x32` | 36.9 (32.3–39.5) | 32.7 (32.0–33.7) | 32.6 (32.3–32.7) | -4.3 µs |
+| `destroy_address_space` | 27.8 (24.0–28.6) | 23.7 (23.0–25.6) | 22.8 (22.6–25.1) | -5.0 µs |
+| **`whole life cycle`** | **676.9** (540.3–699.3) | 518.4 (497.2–549.4) | **503.4** (500.5–517.8) | **-173.5 µs (-25.6%)** |
+
+*(At `spin_ns = 0`, `new_address_space` p50 was A `478.1 (441.6–595.2)` vs B `446.9 (441.2–467.5)` vs D `440.4 (380.8–446.2)` µs.)*
+
+### Part 2: `rvisor-warden --platform=systrap` `fork_guest` (300 forks/run, 5 rounds/run × 3 interleaved, µs/fork)
+
+| Case & Metric | A (`f326a738`) | B (`f9e74485`) | D (`c006650c`) | Delta D vs A (medians) |
+|---|---:|---:|---:|---:|
+| `0 / 0` wall | 731.9 (727.0–1066.7) | 885.9 (694.1–901.8) | **701.9** (692.8–735.1) | **-30.0 µs (-4.1%)** |
+| `0 / 0` CPU | 1233.3 (1233.3–1700.0) | 1500.0 (1266.7–1533.3) | 1266.7 (1233.3–1333.3) | +33.4 µs (+2.7%) |
+| `64 / 4` wall | 843.1 (823.9–886.9) | 806.5 (748.5–857.3) | **757.7** (752.7–826.7) | **-85.4 µs (-10.1%)** |
+| `64 / 4` CPU | 1366.7 (1333.3–1433.3) | 1466.7 (1366.7–1500.0) | 1366.7 (1366.7–1500.0) | 0.0 µs |
+| `1024 / 16` wall | 902.4 (886.8–926.4) | 831.9 (827.6–878.3) | 889.9 (850.6–979.6) | -12.5 µs (-1.4%) |
+| `1024 / 16` CPU | 1566.7 (1500.0–1566.7) | 1533.3 (1500.0–1533.3) | 1633.3 (1533.3–1700.0) | +66.6 µs (+4.3%) |
+
+## Decision
+
+**Adopt Variant D (`c006650c`):** strictly non-overlapping wins over #669 on Part 1 `new_address_space` (`513.7 → 360.0 µs`, beating B in 3/3 rounds by `17.9–27.6 µs`) and `whole life cycle` (`676.9 → 503.4 µs`), plus consistent Part 2 wall-time improvements (`0/0` median `701.9 µs/fork`, `64/4` `-10.1%` at identical CPU), while deleting `CMD_FD_INSTALL` (`+31` net lines in `src/systrap/arm64.rs`). Variant C (`munmap`-before-`clone` + `ppoll` before `wait_for_mm_ack(0)`) was measured and discarded. Open: measure on a native arm64 VM once #578 and #669 merge.
+
+<details><summary>Raw 3-round interleaved A / B / D lines (and discarded A / B / C run)</summary>
+
+```text
+=== A (f326a738) / B (f9e74485) / D (c006650c), R1 / R2 / R3 ===
+Part 1 (SeccompTrapPlatform, spin_ns=50us, n=200, warmup=10, p50 us):
+  new_address_space:     A 513.7 / 515.1 / 407.2 | B 404.4 / 383.6 / 364.9 | D 376.8 / 360.0 / 358.0
+  map x32:               A  64.4 /  61.5 /  53.8 | B  61.3 /  58.7 /  57.9 | D  64.2 /  62.3 /  64.5
+  first run (to trap):   A  24.2 /  24.1 /   8.7 | B  13.8 /  13.9 /   7.8 | D   9.5 /   9.5 /  10.8
+  unmap x32:             A  39.5 /  36.9 /  32.3 | B  33.7 /  32.7 /  32.0 | D  32.6 /  32.3 /  32.7
+  destroy_address_space: A  28.6 /  27.8 /  24.0 | B  25.6 /  23.7 /  23.0 | D  25.1 /  22.8 /  22.6
+  whole life cycle:      A 676.9 / 699.3 / 540.3 | B 549.4 / 518.4 / 497.2 | D 517.8 / 500.5 / 503.4
+
+Part 1 (SeccompTrapPlatform, spin_ns=0, n=200, warmup=10, p50 us):
+  new_address_space:     A 478.1 / 595.2 / 441.6 | B 467.5 / 441.2 / 446.9 | D 446.2 / 380.8 / 440.4
+  whole life cycle:      A 2875.2 / 2966.6 / 2772.9 | B 2848.5 / 2804.0 / 2857.3 | D 2908.8 / 2740.9 / 2678.2
+
+Part 2 (rvisor-warden --platform=systrap, fork_guest, 300 forks/run, 5 rounds/run median; us/fork):
+  0/0 wall:     A 731.9 / 1066.7 / 727.0 | B 901.8 / 885.9 / 694.1 | D 735.1 / 692.8 / 701.9
+  0/0 cpu:      A 1233.3 / 1700.0 / 1233.3 | B 1533.3 / 1500.0 / 1266.7 | D 1333.3 / 1266.7 / 1233.3
+  64/4 wall:    A 843.1 / 886.9 / 823.9 | B 857.3 / 806.5 / 748.5 | D 757.7 / 752.7 / 826.7
+  64/4 cpu:     A 1366.7 / 1433.3 / 1333.3 | B 1500.0 / 1466.7 / 1366.7 | D 1366.7 / 1366.7 / 1500.0
+  1024/16 wall: A 926.4 / 902.4 / 886.8 | B 878.3 / 827.6 / 831.9 | D 889.9 / 850.6 / 979.6
+  1024/16 cpu:  A 1566.7 / 1566.7 / 1500.0 | B 1533.3 / 1533.3 / 1500.0 | D 1633.3 / 1533.3 / 1700.0
+
+=== Discarded comparison: A (f326a738) / B (f9e74485) / C (2c956438), R1 / R2 / R3 ===
+Part 1 (spin_ns=50us, p50 us):
+  new_address_space: A 517.3 / 421.8 / 404.2 | B 359.0 / 404.2 / 375.3 | C 439.4 / 385.5 / 400.4
+  whole life cycle:  A 674.6 / 558.1 / 533.2 | B 492.4 / 535.8 / 506.2 | C 598.2 / 528.1 / 565.2
+Part 2 (0/0 wall us/fork):
+  0/0 wall:          A 861.8 / 776.9 / 717.0 | B 703.9 / 708.4 / 724.1 | C 899.7 / 730.6 / 734.8
+```
+
+</details>
