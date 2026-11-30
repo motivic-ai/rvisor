@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::signal::{BUS_ADRALN, SI_KERNEL, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
 use rvisor_kernel_arch::x86_64::{
-    FXSAVE_FP_LAYOUT, FpState, PAGE_SIZE, SIGRETURN_TRAMPOLINE, X86_64, X86_64_LAYOUT,
-    XFEATURE_MASK_FPSSE, XSTATE_HEADER_SIZE, eflags, syscall,
+    FpState, PAGE_SIZE, SIGRETURN_TRAMPOLINE, X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE,
+    XFEATURE_MASK_HI16_ZMM, XFEATURE_MASK_OPMASK, XFEATURE_MASK_YMM, XFEATURE_MASK_ZMM_HI256,
+    XSAVE_XSTATE_BV_OFFSET, XSTATE_HEADER_SIZE, XSTATE_MIN_SIZE, eflags, syscall,
 };
 use rvisor_kernel_arch::{Arch, ArchKind};
 use rvisor_kernel_core::{
@@ -29,6 +30,23 @@ use rvisor_kernel_platform::{BackingRegistry, KvmPageTableStats, KvmPlatform, Li
 const PAGE: usize = PAGE_SIZE as usize;
 const HUGE_2M: usize = 2 * 1024 * 1024;
 const HUGE_2M_U64: u64 = HUGE_2M as u64;
+
+/// Encode a baseline `FpState` into a `kvm.caps().fp_state.size`-byte XSAVE/FXSAVE buffer.
+fn fp_state_to_image(kvm: &KvmPlatform, fp: &FpState) -> Vec<u8> {
+    let size = kvm.caps().fp_state.size as usize;
+    let mut buf = vec![0u8; size];
+    buf[..FpState::FXSAVE_SIZE].copy_from_slice(&fp.to_le_bytes());
+    if size >= XSTATE_MIN_SIZE {
+        buf[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+            .copy_from_slice(&XFEATURE_MASK_FPSSE.to_le_bytes());
+    }
+    buf
+}
+
+fn fp_state_from_image(buf: &[u8]) -> FpState {
+    let fixed: &[u8; FpState::FXSAVE_SIZE] = buf[..FpState::FXSAVE_SIZE].try_into().unwrap();
+    FpState::from_le_bytes(fixed)
+}
 
 /// Construct a `KvmPlatform`, returning `None` (clean skip) only when `/dev/kvm`
 /// is unavailable on the host (`PlatformError::Unsupported`).
@@ -126,7 +144,19 @@ fn kvm_x86_64_syscall_trap_fs_base_tls_and_thread_movability() {
     assert!(caps.precise_fault_access);
     assert!(!caps.device_mapping);
     assert!(caps.vcpu_thread_movable);
-    assert_eq!(caps.fp_state, FXSAVE_FP_LAYOUT);
+    assert!(caps.fp_state.size as usize >= FpState::FXSAVE_SIZE);
+    assert_eq!(
+        caps.fp_state.align,
+        if caps.fp_state.size as usize > FpState::FXSAVE_SIZE {
+            64
+        } else {
+            16
+        }
+    );
+    assert_eq!(
+        caps.fp_state.feature_mask & XFEATURE_MASK_FPSSE,
+        XFEATURE_MASK_FPSSE
+    );
     assert_eq!(dyn_platform.layout(), X86_64_LAYOUT);
 
     let host = LinuxHost::new();
@@ -431,7 +461,7 @@ fn kvm_x86_64_fp_state_round_trip_xmm_paddq() {
     fp_in.xmm_space[0] = [0x0000_0010_0000_0100, 0x0000_0020_0000_0200];
     fp_in.xmm_space[1] = [0x0000_0003_0000_0023, 0x0000_0004_0000_0045];
     fp_in.xmm_space[7] = [0xcafe_babe_1234_5678, 0x9abc_def0_fedc_ba98];
-    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+    kvm.set_fp_state(vcpu, &fp_state_to_image(&kvm, &fp_in))
         .expect("set_fp_state");
 
     let mut regs = X86_64::init_user_regs(code_va, data_va);
@@ -441,10 +471,10 @@ fn kvm_x86_64_fp_state_round_trip_xmm_paddq() {
     let exit = kvm.run(vcpu, space, &mut regs).expect("run");
     assert_eq!(exit, Exit::Syscall);
 
-    let mut out_bytes = [0u8; FpState::FXSAVE_SIZE];
+    let mut out_bytes = vec![0u8; kvm.caps().fp_state.size as usize];
     kvm.get_fp_state(vcpu, &mut out_bytes)
         .expect("get_fp_state");
-    let fp_out = FpState::from_le_bytes(&out_bytes);
+    let fp_out = fp_state_from_image(&out_bytes);
 
     let expect_lo = fp_in.xmm_space[0][0]
         .wrapping_add(fp_in.xmm_space[1][0])
@@ -1657,16 +1687,23 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
     const BIT_F16C: u32 = 1 << 29;
     const BIT_FSGSBASE: u32 = 1 << 0;
     const BIT_AVX2: u32 = 1 << 5;
+    const BIT_MPX: u32 = 1 << 14;
     const BIT_AVX512F: u32 = 1 << 16;
+    const BIT_PKU: u32 = 1 << 3;
+    const BIT_OSPKE: u32 = 1 << 4;
+    const BIT_AMX_TILE: u32 = 1 << 24;
+    const XFEATURE_MASK_AVX512: u64 =
+        XFEATURE_MASK_OPMASK | XFEATURE_MASK_ZMM_HI256 | XFEATURE_MASK_HI16_ZMM;
 
-    // `host_cpu_features()` must already reflect the FXSAVE (`XFEATURE_MASK_FPSSE`) cap.
+    // `host_cpu_features()` must strip FSGSBASE/MPX/PKU/AMX and align `xcr0` with `caps().fp_state`.
+    let fp_layout = kvm.caps().fp_state;
     let host_features = kvm.host_cpu_features();
-    assert_eq!(host_features.leaf1_ecx & (BIT_AVX | BIT_FMA | BIT_F16C), 0);
-    assert_eq!(
-        host_features.leaf7_ebx & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
-        0
-    );
-    assert_eq!(host_features.xcr0 & !XFEATURE_MASK_FPSSE, 0);
+    assert_eq!(host_features.leaf7_ebx & (BIT_FSGSBASE | BIT_MPX), 0);
+    assert_eq!(host_features.leaf7_ecx & (BIT_PKU | BIT_OSPKE), 0);
+    assert_eq!(host_features.leaf7_edx & BIT_AMX_TILE, 0);
+    if (host_features.leaf1_ecx & BIT_XSAVE) != 0 {
+        assert_eq!(host_features.xcr0, fp_layout.feature_mask);
+    }
     assert_ne!(
         host_features.leaf1_ecx & BIT_SSE4_2,
         0,
@@ -1674,7 +1711,8 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         host_features.leaf1_ecx
     );
 
-    // vCPU 0: default (unmasked) CPUID — must still enforce FXSAVE/XCR0 cap.
+    // vCPU 0: default (unmasked) CPUID — passes through host+KVM vector features while
+    // keeping FSGSBASE/MPX/PKU/AMX stripped and leaf 0xD coherent with `caps().fp_state`.
     let vcpu_full = kvm
         .new_vcpu(&VcpuConfig {
             id: VcpuId(0),
@@ -1690,9 +1728,9 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
     let full_ecx = regs_full.r12 as u32;
     assert_ne!(full_ecx & BIT_SSE4_2, 0, "unmasked guest should see SSE4.2");
     assert_eq!(
-        full_ecx & (BIT_AVX | BIT_FMA | BIT_F16C),
-        0,
-        "AVX/FMA/F16C must be stripped to match FXSAVE_FP_LAYOUT"
+        (full_ecx & BIT_AVX) != 0,
+        (fp_layout.feature_mask & XFEATURE_MASK_YMM) != 0,
+        "AVX CPUID bit must match YMM bit in fp_state.feature_mask"
     );
 
     regs_full.rip = code_va + 0x20;
@@ -1702,10 +1740,27 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         Exit::Syscall
     );
     let full_leaf7_ebx = regs_full.r12 as u32;
+    let full_leaf7_ecx = regs_full.r13 as u32;
+    let full_leaf7_edx = regs_full.r14 as u32;
     assert_eq!(
-        full_leaf7_ebx & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
+        full_leaf7_ebx & (BIT_FSGSBASE | BIT_MPX),
         0,
-        "FSGSBASE/AVX2/AVX512F must be stripped"
+        "FSGSBASE and MPX must always be stripped"
+    );
+    assert_eq!(
+        full_leaf7_ecx & (BIT_PKU | BIT_OSPKE),
+        0,
+        "PKU and OSPKE must always be stripped"
+    );
+    assert_eq!(
+        full_leaf7_edx & BIT_AMX_TILE,
+        0,
+        "AMX_TILE must always be stripped"
+    );
+    assert_eq!(
+        (full_leaf7_ebx & BIT_AVX512F) != 0,
+        (fp_layout.feature_mask & XFEATURE_MASK_AVX512) == XFEATURE_MASK_AVX512,
+        "AVX512F CPUID bit must match AVX-512 bits in fp_state.feature_mask"
     );
 
     if (full_ecx & BIT_XSAVE) != 0 {
@@ -1719,18 +1774,19 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         let xsave_cur_sz = regs_full.r13 as u32;
         let xsave_max_sz = regs_full.r14 as u32;
         let xcr0_hi = regs_full.r15 as u32;
-        let expected_sz = (FpState::FXSAVE_SIZE + XSTATE_HEADER_SIZE) as u32;
-        assert_eq!(xcr0_lo, XFEATURE_MASK_FPSSE as u32);
-        assert_eq!(xcr0_hi, 0);
-        assert_eq!(xsave_cur_sz, expected_sz);
-        assert_eq!(xsave_max_sz, expected_sz);
+        assert_eq!(xcr0_lo, fp_layout.feature_mask as u32);
+        assert_eq!(xcr0_hi, (fp_layout.feature_mask >> 32) as u32);
+        assert_eq!(xsave_cur_sz, fp_layout.size);
+        assert_eq!(xsave_max_sz, fp_layout.size);
     }
 
-    // vCPU 1: caller mask clearing SSE4.2 (and attempting to request AVX/AVX2/xcr0=0x7).
+    // vCPU 1: caller mask clearing SSE4.2 and AVX (while attempting to request FSGSBASE/PKU/AMX).
+    // Dependent sweep must clear FMA/F16C/AVX2/AVX512F and cap leaf 0xD back to FPSSE (576B).
     let mut reduced = host_features;
-    reduced.leaf1_ecx = (reduced.leaf1_ecx & !BIT_SSE4_2) | BIT_AVX | BIT_FMA | BIT_F16C;
-    reduced.leaf7_ebx |= BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F;
-    reduced.xcr0 = 0x7;
+    reduced.leaf1_ecx &= !(BIT_SSE4_2 | BIT_AVX);
+    reduced.leaf7_ebx |= BIT_FSGSBASE | BIT_MPX;
+    reduced.leaf7_ecx |= BIT_PKU | BIT_OSPKE;
+    reduced.leaf7_edx |= BIT_AMX_TILE;
 
     let vcpu_masked = kvm
         .new_vcpu(&VcpuConfig {
@@ -1761,10 +1817,81 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         Exit::Syscall
     );
     assert_eq!(
-        (regs_masked.r12 as u32) & (BIT_FSGSBASE | BIT_AVX2 | BIT_AVX512F),
+        (regs_masked.r12 as u32) & (BIT_FSGSBASE | BIT_MPX | BIT_AVX2 | BIT_AVX512F),
         0,
-        "caller mask must not re-enable FSGSBASE/AVX2/AVX512F"
+        "caller mask clearing AVX must sweep AVX2/AVX512F and never re-enable FSGSBASE/MPX"
     );
+    assert_eq!(
+        (regs_masked.r13 as u32) & (BIT_PKU | BIT_OSPKE),
+        0,
+        "caller mask must not re-enable PKU/OSPKE"
+    );
+    assert_eq!(
+        (regs_masked.r14 as u32) & BIT_AMX_TILE,
+        0,
+        "caller mask must not re-enable AMX_TILE"
+    );
+
+    if (masked_ecx & BIT_XSAVE) != 0 {
+        regs_masked.rip = code_va + 0x40;
+        assert_eq!(
+            kvm.run(vcpu_masked, space, &mut regs_masked)
+                .expect("run leaf0d masked"),
+            Exit::Syscall
+        );
+        let expected_fpsse_sz = (FpState::FXSAVE_SIZE + XSTATE_HEADER_SIZE) as u32;
+        assert_eq!(regs_masked.r12 as u32, XFEATURE_MASK_FPSSE as u32);
+        assert_eq!(regs_masked.r15 as u32, 0);
+        assert_eq!(regs_masked.r13 as u32, expected_fpsse_sz);
+        assert_eq!(regs_masked.r14 as u32, expected_fpsse_sz);
+    }
+
+    // vCPU 2 (when host+KVM expose AVX-512): caller mask clearing AVX512F while keeping AVX/AVX2.
+    if (fp_layout.feature_mask & XFEATURE_MASK_AVX512) == XFEATURE_MASK_AVX512 {
+        let mut avx2_only = host_features;
+        avx2_only.leaf7_ebx &= !BIT_AVX512F;
+        let vcpu_avx2 = kvm
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(2),
+                cpu_features: avx2_only,
+            })
+            .expect("new_vcpu avx2_only");
+        let mut regs_avx2 = X86_64::init_user_regs(code_va, code_va);
+        assert_eq!(
+            kvm.run(vcpu_avx2, space, &mut regs_avx2)
+                .expect("run leaf1 avx2"),
+            Exit::Syscall
+        );
+        assert_ne!(
+            (regs_avx2.r12 as u32) & BIT_AVX,
+            0,
+            "AVX must stay enabled when only AVX512F is masked off"
+        );
+        regs_avx2.rip = code_va + 0x20;
+        assert_eq!(
+            kvm.run(vcpu_avx2, space, &mut regs_avx2)
+                .expect("run leaf7 avx2"),
+            Exit::Syscall
+        );
+        assert_eq!(
+            (regs_avx2.r12 as u32) & BIT_AVX512F,
+            0,
+            "AVX512F must be cleared"
+        );
+        regs_avx2.rip = code_va + 0x40;
+        assert_eq!(
+            kvm.run(vcpu_avx2, space, &mut regs_avx2)
+                .expect("run leaf0d avx2"),
+            Exit::Syscall
+        );
+        assert_eq!(
+            regs_avx2.r12 as u32,
+            (XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM) as u32
+        );
+        assert_eq!(regs_avx2.r13 as u32, 832);
+        assert_eq!(regs_avx2.r14 as u32, 832);
+        kvm.destroy_vcpu(vcpu_avx2).expect("destroy avx2_only");
+    }
 
     kvm.destroy_vcpu(vcpu_masked).expect("destroy masked");
     kvm.destroy_vcpu(vcpu_full).expect("destroy full");
@@ -2239,19 +2366,22 @@ fn kvm_x86_64_set_fp_state_sanitizes_invalid_upper_mxcsr_bits() {
     fp_in.xmm_space[1] = [0x0000_0010_0000_0020, 0x0000_0030_0000_0040];
 
     // Must sanitize upper reserved MXCSR bits instead of failing or #GP'ing in XRSTOR.
-    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+    kvm.set_fp_state(vcpu, &fp_state_to_image(&kvm, &fp_in))
         .expect("set_fp_state with invalid upper MXCSR bits must sanitize");
 
-    let mut out_before = [0u8; FpState::FXSAVE_SIZE];
+    let mut out_before = vec![0u8; kvm.caps().fp_state.size as usize];
     kvm.get_fp_state(vcpu, &mut out_before)
         .expect("get_fp_state before run");
-    let fp_before = FpState::from_le_bytes(&out_before);
+    let fp_before = fp_state_from_image(&out_before);
+    assert_ne!(fp_before.mxcsr_mask, 0);
     assert_eq!(
-        fp_before.mxcsr & !FpState::DEFAULT_MXCSR_MASK,
+        fp_before.mxcsr & !fp_before.mxcsr_mask,
         0,
-        "upper reserved MXCSR bits must be stripped (got 0x{:08x})",
+        "reserved MXCSR bits outside hardware mxcsr_mask ({:#010x}) must be stripped (got {:#010x})",
+        fp_before.mxcsr_mask,
         fp_before.mxcsr
     );
+    assert_ne!(fp_before.mxcsr, 0xffff_ffff);
     assert_eq!(fp_before.xmm_space[0], fp_in.xmm_space[0]);
 
     let mut regs = X86_64::init_user_regs(code_va, code_va);
@@ -2261,15 +2391,15 @@ fn kvm_x86_64_set_fp_state_sanitizes_invalid_upper_mxcsr_bits() {
         Exit::Syscall
     );
 
-    let mut out_after = [0u8; FpState::FXSAVE_SIZE];
+    let mut out_after = vec![0u8; kvm.caps().fp_state.size as usize];
     kvm.get_fp_state(vcpu, &mut out_after)
         .expect("get_fp_state after run");
-    let fp_after = FpState::from_le_bytes(&out_after);
+    let fp_after = fp_state_from_image(&out_after);
     assert_eq!(
         fp_after.xmm_space[0],
         [0x0000_0011_0000_0022, 0x0000_0033_0000_0044]
     );
-    assert_eq!(fp_after.mxcsr & !FpState::DEFAULT_MXCSR_MASK, 0);
+    assert_eq!(fp_after.mxcsr & !fp_after.mxcsr_mask, 0);
 
     kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
     kvm.destroy_address_space(space)
@@ -3910,12 +4040,12 @@ fn kvm_x86_64_no_sync_regs_ioctl_fallback_full_lifecycle() {
     let mut fp_in = FpState::default_user();
     fp_in.xmm_space[0] = [0x1357_9bdf_0123_4567, 0x89ab_cdef_fedc_ba98];
     fp_in.xmm_space[15] = [0x2468_ace0_1111_2222, 0x3333_4444_5555_6666];
-    kvm.set_fp_state(vcpu, &fp_in.to_le_bytes())
+    kvm.set_fp_state(vcpu, &fp_state_to_image(&kvm, &fp_in))
         .expect("set_fp_state");
-    let mut fp_out_bytes = [0u8; FpState::FXSAVE_SIZE];
+    let mut fp_out_bytes = vec![0u8; kvm.caps().fp_state.size as usize];
     kvm.get_fp_state(vcpu, &mut fp_out_bytes)
         .expect("get_fp_state");
-    let fp_out = FpState::from_le_bytes(&fp_out_bytes);
+    let fp_out = fp_state_from_image(&fp_out_bytes);
     assert_eq!(
         fp_out.xmm_space[0],
         [0x1357_9bdf_0123_4567, 0x89ab_cdef_fedc_ba98]
