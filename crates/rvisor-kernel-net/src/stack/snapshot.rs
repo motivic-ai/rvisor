@@ -8,6 +8,7 @@ use crate::nat::{DomainPolicy, NatTableSnapshot};
 use crate::procfs::SysctlConfig;
 use crate::tcp::{NetSchemaVersion, TcpEngineSnapshot};
 use crate::udp::UdpTableSnapshot;
+use crate::wire::nic::CapturedFrame;
 
 /// Snapshot capture mode distinguishing transient live-move / warden-upgrade handovers
 /// from durable snapshots written to object storage.
@@ -32,6 +33,9 @@ pub struct NetStackSnapshot {
     pub sandbox_epoch: SandboxEpoch,
     /// Exact batch-boundary virtual NIC RX consumer index (zero double-delivery on resume/upgrade).
     pub rx_consumer_idx: u64,
+    /// Monotonic clock value in microseconds on the source host when this snapshot was captured
+    /// (`None` for legacy snapshots that did not record a clock base).
+    pub clock_base_us: Option<u64>,
     pub iface: InterfaceTableSnapshot,
     pub nat: NatTableSnapshot,
     pub guardrail_policy: DomainPolicy,
@@ -39,6 +43,8 @@ pub struct NetStackSnapshot {
     pub tcp: TcpEngineSnapshot,
     pub udp: UdpTableSnapshot,
     pub icmp: IcmpTableSnapshot,
+    /// Queued, not-yet-drained loopback frames at snapshot time (empty for legacy snapshots).
+    pub lo_queue: Vec<CapturedFrame>,
 }
 
 impl NetStackSnapshot {

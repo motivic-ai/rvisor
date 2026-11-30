@@ -1011,15 +1011,236 @@ fn an_expired_lease_resets_the_sandboxs_host_connections() {
         .switch
         .update_lease_deadline(sandbox.job_id, 0)
         .unwrap();
-    // The next frame towards the fenced sandbox tells the uplink it is gone.
-    conn.write_all(b"anyone there?").unwrap();
-    wait_until("the uplink to drop the fenced sandbox", || {
-        world.stats().tcp_open == 0
-    });
-    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Even with zero further bytes from the external peer, the idle host flow is promptly reset.
+    conn.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
     let mut buf = [0u8; 1];
     let err = conn.read(&mut buf).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+    wait_until("the uplink to drop the fenced sandbox", || {
+        world.stats().tcp_open == 0
+    });
+}
+
+#[test]
+fn idle_host_flow_resets_promptly_on_natural_lease_expiry_without_peer_bytes() {
+    let clock_start = Instant::now();
+    let world = loopback_world();
+    let sandbox = world.sandbox(allow_dialled());
+    let (listener, port) = host_listener();
+    let udp_host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_port = udp_host.local_addr().unwrap().port();
+
+    let _sock = sandbox.connect(dialled(port));
+    let mut conn = accept(&listener);
+    let udp = sandbox.udp_socket();
+    sandbox.udp_send(udp, b"hi", dialled(udp_port));
+    wait_until("both TCP and UDP flows open", || {
+        let s = world.stats();
+        s.tcp_open == 1 && s.udp_open == 1
+    });
+
+    // Install a future lease deadline ~80ms ahead; the external peer sends zero further bytes.
+    let deadline_ms = clock_start.elapsed().as_millis() as u64 + 80;
+    world
+        .switch
+        .update_lease_deadline(sandbox.job_id, deadline_ms)
+        .unwrap();
+
+    let started = Instant::now();
+    conn.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut buf = [0u8; 1];
+    let err = conn.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "idle flow reset took {:?}",
+        started.elapsed()
+    );
+    wait_until("the uplink to drop both TCP and UDP flows", || {
+        let s = world.stats();
+        s.tcp_open == 0 && s.udp_open == 0
+    });
+}
+
+#[test]
+fn seven_saturated_tenants_cannot_starve_an_eighth_newcomer() {
+    const MAX: usize = 64;
+    let world = World::new(
+        HostUplinkConfig {
+            max_flows: MAX,
+            max_flows_per_sandbox: MAX,
+            max_flows_per_tenant: MAX,
+            ..redirect_to_loopback()
+        },
+        Arc::new(MockUpstreamResolver::new()),
+    );
+    let (listener, port) = host_listener();
+    let mut tenants = Vec::new();
+    let mut held = Vec::new();
+    for tenant_id in 1..=7u64 {
+        let sb = world.sandbox_of(allow_dialled(), 64, tenant_id);
+        while let Ok(sock) = sb.try_connect(dialled(port)) {
+            held.push(sock);
+        }
+        tenants.push(sb);
+    }
+    assert!(
+        held.len() < MAX,
+        "7 cooperating tenants saturated all {MAX} flows ({})",
+        held.len()
+    );
+    // An 8th newcomer tenant must still be able to open a flow from the final 1/8 reserve.
+    let newcomer = world.sandbox_of(allow_dialled(), 64, 8);
+    let sock = newcomer
+        .try_connect(dialled(port))
+        .expect("8th newcomer tenant should not be starved");
+    newcomer.close(sock);
+    drop(listener);
+}
+
+#[test]
+fn stopping_the_uplink_flips_running_and_switch_counts_down_drops() {
+    let world = loopback_world();
+    let sandbox = world.sandbox(allow_dialled());
+    let (listener, port) = host_listener();
+
+    assert!(world.stats().running);
+    assert!(world.uplink.is_running());
+
+    // Normal traffic succeeds while running.
+    let sock = sandbox.connect(dialled(port));
+    let _conn = accept(&listener);
+    sandbox.close(sock);
+    wait_until("initial uplink frames counted", || {
+        world.switch.stats().egress_uplink_frames > 0
+    });
+    assert_eq!(world.switch.stats().egress_uplink_down_drops, 0);
+
+    // Stopping the uplink transitions `running` from true -> false.
+    world.uplink.stop();
+    assert!(!world.stats().running);
+    assert!(!world.uplink.is_running());
+
+    let frames_before = world.switch.stats().egress_uplink_frames;
+    let udp = sandbox.udp_socket();
+    sandbox.udp_send(udp, b"while-down", dialled(port));
+    wait_until("switch drops egress frames while uplink is down", || {
+        world.switch.stats().egress_uplink_down_drops > 0
+    });
+    assert_eq!(
+        world.switch.stats().egress_uplink_frames,
+        frames_before,
+        "frames sent while uplink is down must not be counted as forwarded"
+    );
+}
+
+#[test]
+fn denied_or_over_quota_udp_at_cap_never_evicts_existing_socket() {
+    // Part A: denied destination at per-sandbox UDP cap must not evict an existing valid socket.
+    let world = World::new(
+        HostUplinkConfig {
+            max_udp_per_sandbox: 2,
+            ..redirect_to_loopback()
+        },
+        Arc::new(MockUpstreamResolver::new()),
+    );
+    // Switch policy allows both DIALLED and 10.9.9.9, but the uplink refuses 10.9.9.9.
+    let sandbox = world.sandbox(EgressPolicy::allow_cidrs([
+        IpCidr::v4(DIALLED, 32),
+        IpCidr::v4(Ipv4Addr::new(10, 9, 9, 9), 32),
+    ]));
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(WAIT)).unwrap();
+    let port = host.local_addr().unwrap().port();
+
+    let s1 = sandbox.udp_socket();
+    let s2 = sandbox.udp_socket();
+    let mut buf = [0u8; 64];
+    sandbox.udp_send(s1, b"one", dialled(port));
+    let (n, from1) = host.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"one");
+    sandbox.udp_send(s2, b"two", dialled(port));
+    let (n, from2) = host.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"two");
+    assert_eq!((world.stats().udp_open, world.stats().udp_evicted), (2, 0));
+
+    // Third source port sends to a destination refused by uplink admission.
+    let s3 = sandbox.udp_socket();
+    sandbox.udp_send(s3, b"denied", SocketAddr::v4(10, 9, 9, 9, 9999));
+    wait_until("denied destination counted", || {
+        world.stats().refused_destination == 1
+    });
+    assert_eq!(
+        world.stats().udp_evicted,
+        0,
+        "denied UDP packet must not evict an existing socket"
+    );
+    assert_eq!(world.stats().udp_open, 2);
+
+    // Both existing sockets still receive replies.
+    host.send_to(b"reply1", from1).unwrap();
+    host.send_to(b"reply2", from2).unwrap();
+    assert_eq!(sandbox.udp_recv(s1).0, b"reply1");
+    assert_eq!(sandbox.udp_recv(s2).0, b"reply2");
+
+    // Part B: over-quota UDP packet at per-sandbox UDP cap must not evict an existing socket.
+    let world_cap = World::new(
+        HostUplinkConfig {
+            max_flows: 8,
+            max_flows_per_sandbox: 8,
+            max_flows_per_tenant: 8,
+            max_udp_per_sandbox: 2,
+            ..redirect_to_loopback()
+        },
+        Arc::new(MockUpstreamResolver::new()),
+    );
+    let (listener, tcp_port) = host_listener();
+    let host2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host2.set_read_timeout(Some(WAIT)).unwrap();
+    let udp_port2 = host2.local_addr().unwrap().port();
+
+    // Tenant 1 opens 2 UDP sockets + 2 TCP sockets (= 4 flows = max_flows / 2).
+    let t1 = world_cap.sandbox_of(allow_dialled(), 64, 1);
+    let u1 = t1.udp_socket();
+    let u2 = t1.udp_socket();
+    t1.udp_send(u1, b"a", dialled(udp_port2));
+    let (_, u1_from) = host2.recv_from(&mut buf).unwrap();
+    t1.udp_send(u2, b"b", dialled(udp_port2));
+    let (_, u2_from) = host2.recv_from(&mut buf).unwrap();
+    let _c1 = t1.connect(dialled(tcp_port));
+    let _c2 = t1.connect(dialled(tcp_port));
+
+    // Tenant 2 and Tenant 3 fill to 7 flows (past 3/4 = 6 and 7/8 = 7); Tenant 1 holds 4 flows
+    // so even after hypothetically evicting 1 UDP socket (total 6 >= 6, tenant 3 >= share 1),
+    // admission must refuse without evicting.
+    let t2 = world_cap.sandbox_of(allow_dialled(), 64, 2);
+    let mut t2_conns = Vec::new();
+    while let Ok(c) = t2.try_connect(dialled(tcp_port)) {
+        t2_conns.push(c);
+    }
+    let t3 = world_cap.sandbox_of(allow_dialled(), 64, 3);
+    let _t3_conn = t3.connect(dialled(tcp_port));
+    assert!(world_cap.stats().tcp_open + world_cap.stats().udp_open >= 7);
+
+    let refused_before = world_cap.stats().refused_capacity;
+    let u3 = t1.udp_socket();
+    t1.udp_send(u3, b"over-quota", dialled(udp_port2));
+    wait_until("over-quota UDP refused", || {
+        world_cap.stats().refused_capacity > refused_before
+    });
+    assert_eq!(
+        world_cap.stats().udp_evicted,
+        0,
+        "over-quota UDP packet must not evict an existing socket"
+    );
+    // Both existing UDP sockets of tenant 1 remain intact.
+    host2.send_to(b"still-a", u1_from).unwrap();
+    host2.send_to(b"still-b", u2_from).unwrap();
+    assert_eq!(t1.udp_recv(u1).0, b"still-a");
+    assert_eq!(t1.udp_recv(u2).0, b"still-b");
+    drop(listener);
 }
 
 #[test]

@@ -353,6 +353,7 @@ fn placement(worker_id: u64, attempt: u32, epoch: u64) -> SandboxInfo {
     SandboxInfo {
         job_id: JobId::ZERO,
         state: String::new(),
+        runtime: None,
         worker_id: placed.then_some(worker_id),
         attempt: placed.then_some(Attempt(attempt)),
         epoch: placed.then_some(PlacementEpoch(epoch)),
