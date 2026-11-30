@@ -804,12 +804,33 @@ fn tty_teardown_does_not_wait_for_a_stalled_stdout() {
         Stdio::from(stdin_r),
         Stdio::from(writer),
     );
+    // Wait until the host pipe fills and blocks the warden's stdout writer.
+    // Checking a fixed byte threshold (like 60 KiB) is racy because Linux's
+    // 16-slot pipe buffer does not split <=PIPE_BUF (4 KiB) writes across
+    // slots, so 16 ~3.1 KiB writes fill all 16 slots at ~50 KiB (and
+    // pipe-user-pages-soft can shrink new pipes to 4 KiB). Waiting for
+    // FIONREAD to reach >= 4 KiB and stop growing for 300 ms proves the pipe
+    // is genuinely full regardless of chunking or pipe capacity.
     let deadline = Instant::now() + WAIT;
-    while rustix::io::ioctl_fionread(&reader).unwrap() < 60_000 {
-        assert!(Instant::now() < deadline, "stdout never filled");
+    let mut last_n = 0u64;
+    let mut flat_since: Option<Instant> = None;
+    loop {
+        let n = rustix::io::ioctl_fionread(&reader).unwrap();
+        if n >= 4096 && n == last_n {
+            if flat_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(300)) {
+                break;
+            }
+        } else {
+            last_n = n;
+            flat_since = (n >= 4096).then(Instant::now);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stdout never filled (fionread={n}, stderr={})",
+            warden.stderr_text()
+        );
         thread::sleep(Duration::from_millis(20));
     }
-    thread::sleep(Duration::from_millis(300));
     for _ in 0..2 {
         kill_process(warden.pid(), Signal::TERM).unwrap();
         thread::sleep(Duration::from_millis(200));
