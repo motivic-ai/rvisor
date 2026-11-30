@@ -18,6 +18,7 @@ use rvisor_kernel_sys::VcpuRegistry;
 use rvisor_kernel_table::QuiescenceDomain;
 use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
+use rvisor_warden_data::{DataSessionSnapshot, LeaseGuardian, RestoredDataSession};
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
     CommittedSnapshot, PreloadReport, SnapshotEngine, SnapshotError, SnapshotExtentBacking,
@@ -26,7 +27,37 @@ use rvisor_warden_snapshot::{
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
 use crate::error::WardenError;
-use crate::fs_mount::FsSnapshotGuard;
+use crate::fs_mount::{FsSnapshotGuard, WardenDataFile};
+
+/// Outcome of applying M3 clone hygiene to a sandbox's `/run/rvisor/data` state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataCloneHygieneOutcome {
+    /// Number of live parent `/run/rvisor/data` connections detached (`0` if none open).
+    pub detached_parent_connections: usize,
+    /// Clone-restored data session (`RestoreMode::Clone`, zero leases, zero in-flight queue
+    /// claims, read-only Ring cursors preserved).
+    pub restored_session: RestoredDataSession,
+}
+
+/// Apply M3 clone-restore hygiene to `/run/rvisor/data`:
+/// 1. Detaches every open parent `/run/rvisor/data` connection and wipes scoped object/session
+///    grants so the sibling clone can never inherit parent sockets or sessions.
+/// 2. Restores `snapshot` with [`DataSessionSnapshot::restore_clone`], stripping 100% of held
+///    leases from `clone_guardian` and 100% of in-flight queue claims while preserving read-only
+///    Ring reader cursor positions.
+pub fn restore_data_session_for_clone(
+    parent_data: Option<&WardenDataFile>,
+    snapshot: &DataSessionSnapshot,
+    new_sandbox_id: u64,
+    clone_guardian: &LeaseGuardian,
+) -> DataCloneHygieneOutcome {
+    let detached_parent_connections = parent_data.map_or(0, WardenDataFile::detach_for_clone);
+    let restored_session = snapshot.restore_clone(new_sandbox_id, clone_guardian);
+    DataCloneHygieneOutcome {
+        detached_parent_connections,
+        restored_session,
+    }
+}
 
 /// Connect to a host `PagerDaemon` over its Unix socket (`rvisor-ring` shared-memory
 /// IPC) and wrap the session as a thread-safe [`PagerClientBlobStore`] usable directly

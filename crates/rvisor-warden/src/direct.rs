@@ -50,6 +50,8 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
         gpus: args.gpus.clone(),
         nic_socket: args.net.nic_socket.clone(),
         data_socket: args.data_socket.clone(),
+        data_worker_socket: args.data_worker_socket.clone(),
+        data_namespace: args.data_namespace.clone(),
         ..args
             .net
             .job_id
@@ -305,6 +307,8 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
     run_boot_with_launcher(boot, |boot| {
         let fs = SandboxFsConfig {
             data_socket: args.data_socket.clone(),
+            data_worker_socket: args.data_worker_socket.clone(),
+            data_namespace: args.data_namespace.clone(),
             ..SandboxFsConfig::default()
         };
         RunningSandbox::launch_with_fs(args.platform, boot, fs)

@@ -34,8 +34,8 @@ use crate::error::{WardenError, warden_error_codes};
 use crate::fs_mount::SandboxFsConfig;
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
-    LiveSnapshotter, PlatformBackend, RunningSandbox, SandboxCompletion, ensure_host_initialized,
-    monotonic_nanos, now_unix_ms,
+    LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
+    now_unix_ms,
 };
 use crate::snapshot::connect_pager_blob_store;
 
@@ -180,12 +180,7 @@ where
                         "restore and clone of sandboxes with GPUs are not supported yet".into(),
                     ))
                 } else {
-                    start_sandbox_from_manifest(
-                        args.platform,
-                        &args.blob_dir,
-                        &req,
-                        server.lease_fence(),
-                    )
+                    start_sandbox_from_manifest(args, &req, server.lease_fence())
                 };
                 match start {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
@@ -454,8 +449,7 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
 }
 
 fn start_sandbox_from_manifest(
-    platform: PlatformBackend,
-    blob_dir: &Path,
+    args: &ControlSocketArgs,
     req: &WardenStartFromManifest,
     fence: Option<LeaseFence>,
 ) -> Result<RunningSandbox, WardenError> {
@@ -464,7 +458,7 @@ fn start_sandbox_from_manifest(
             "lease fence expired before restore".into(),
         ));
     }
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
     let invalid = |msg: &str| WardenError::Snapshot(SnapshotError::InvalidManifest(msg.into()));
     let options = match req.mode {
@@ -477,8 +471,19 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
-    let (sandbox, _info) =
-        RunningSandbox::restore_on_backend(platform, &store, &req.manifest, options)?;
+    let fs = SandboxFsConfig {
+        data_socket: args.data_socket.clone(),
+        data_worker_socket: args.data_worker_socket.clone(),
+        data_namespace: args.data_namespace.clone(),
+        ..SandboxFsConfig::default()
+    };
+    let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
+        args.platform,
+        &store,
+        &req.manifest,
+        options,
+        fs,
+    )?;
     Ok(sandbox)
 }
 
@@ -497,6 +502,8 @@ where
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
     let fs = SandboxFsConfig {
         data_socket: args.data_socket.clone(),
+        data_worker_socket: args.data_worker_socket.clone(),
+        data_namespace: args.data_namespace.clone(),
         ..SandboxFsConfig::for_job(req.job_id)
     };
     launcher(boot, fs)

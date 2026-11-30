@@ -798,6 +798,22 @@ impl WorkerRelayDataFile {
         detached
     }
 
+    /// Create a fresh [`WorkerRelayDataFile`] for a cloned sandbox backed by the same local
+    /// `WorkerDataDaemon` socket path, with zero inherited shared-memory sessions, buffers, or
+    /// object grants.
+    ///
+    /// If `new_namespace` is `Some(ns)`, pins the clone to `ns`; if `None`, preserves the
+    /// parent's namespace pinning (if any).
+    pub fn clone_for_new_sandbox(
+        &self,
+        vfs: &Vfs,
+        new_sandbox_id: u64,
+        new_namespace: Option<String>,
+    ) -> Arc<Self> {
+        let namespace = new_namespace.or_else(|| self.shared.namespace.clone());
+        Self::new(vfs, self.relay_sock.clone(), new_sandbox_id, namespace)
+    }
+
     fn conn(&self, ctx: &FileOpContext<'_>) -> Result<Arc<RelayConn>, Errno> {
         self.shared.conn(ctx.backend_aux).ok_or(Errno::EBADF)
     }
