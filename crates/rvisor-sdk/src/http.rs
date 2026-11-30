@@ -329,11 +329,24 @@ impl HttpTransport {
             let _ = write!(buf, "Authorization: Bearer {key}\r\n");
         }
         let mut has_content_type = false;
+        let mut has_binary_version = false;
         for &(k, v) in extra_headers {
             if k.eq_ignore_ascii_case("content-type") {
                 has_content_type = true;
+            } else if k
+                .eq_ignore_ascii_case(rvisor_protocol::constraints::X_RVISOR_BINARY_VERSION_HEADER)
+            {
+                has_binary_version = true;
             }
             let _ = write!(buf, "{k}: {v}\r\n");
+        }
+        if !has_binary_version {
+            let _ = write!(
+                buf,
+                "{}: {}\r\n",
+                rvisor_protocol::constraints::X_RVISOR_BINARY_VERSION_HEADER,
+                rvisor_protocol::BINARY_VERSION_TAG
+            );
         }
         if !body_bytes.is_empty() && !has_content_type {
             buf.extend_from_slice(b"Content-Type: application/json\r\n");
