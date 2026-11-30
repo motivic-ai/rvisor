@@ -1057,6 +1057,7 @@ name = "rvisor-infra-api"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-protocol",
