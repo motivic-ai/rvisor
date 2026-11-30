@@ -175,8 +175,9 @@ impl WardenDataConfig {
     /// Validate and construct a [`WardenDataConfig`] from worker CLI/config options.
     ///
     /// Fails closed if both `data_socket` and `data_worker_socket` are set, if a configured
-    /// socket path is empty, or if `namespace_prefix` is invalid. Returns `Ok(None)` when
-    /// neither socket is configured.
+    /// socket path is empty, if `namespace_prefix` is set without a data socket, or if
+    /// `namespace_prefix` is invalid. Returns `Ok(None)` when neither socket nor prefix is
+    /// configured.
     pub fn from_options(
         data_socket: Option<PathBuf>,
         data_worker_socket: Option<PathBuf>,
@@ -209,7 +210,14 @@ impl WardenDataConfig {
                         .unwrap_or_else(|| DEFAULT_DATA_NAMESPACE_PREFIX.to_owned()),
                 }))
             }
-            (None, None) => Ok(None),
+            (None, None) => {
+                if namespace_prefix.is_some() {
+                    return Err("`--data-namespace-prefix` requires `--data-socket` or \
+                         `--data-worker-socket`"
+                        .into());
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -2088,6 +2096,18 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         }
     }
 
+    if data_config.is_some() && negotiated_protocol_version < SPAWN_TENANT_PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "rvisor-worker: data service isolation requires wire protocol >= \
+                 {SPAWN_TENANT_PROTOCOL_VERSION} for per-job tenant_id \
+                 (scheduler negotiated v{negotiated_protocol_version}); refusing to start \
+                 to prevent cross-tenant --data-namespace collapse"
+            ),
+        ));
+    }
+
     if config.net.is_some() && negotiated_protocol_version < SPAWN_TENANT_PROTOCOL_VERSION {
         eprintln!(
             "rvisor-worker: protocol {negotiated_protocol_version} names no tenant per job; \
@@ -2105,12 +2125,15 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     };
 
     // Start the pre-started idle warden pool strictly OFF the join critical path.
+    // Disabled when `data_config.is_some()` because per-tenant `--data-namespace`
+    // is bound at warden process spawn and cannot be assigned to a pre-started pool
+    // warden.
     let consoles = if config.inherit_warden_stdout {
         None
     } else {
         Some(ConsoleHub::start()?)
     };
-    let pool = if config.warden_pool_size > 0 && !initially_expired {
+    let pool = if config.warden_pool_size > 0 && !initially_expired && data_config.is_none() {
         WardenPool::start_with_consoles(
             WardenPoolConfig {
                 target_size: config.warden_pool_size,

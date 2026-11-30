@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
     HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    TenantId, WorkerMessage,
+    PlacementEpoch, RECORD_VERSION, ReadyOutcome, SPAWN_TENANT_PROTOCOL_VERSION, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, TenantId, WorkerMessage,
 };
 use rvisor_warden_control::WardenControlMessage;
 use rvisor_worker::wire::{
@@ -149,6 +149,10 @@ fn recv_worker_msg(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
 }
 
 fn accept_and_join(listener: &TcpListener) -> TcpStream {
+    accept_and_join_with_version(listener, PROTOCOL_VERSION)
+}
+
+fn accept_and_join_with_version(listener: &TcpListener, negotiated_version: u16) -> TcpStream {
     listener.set_nonblocking(true).expect("set_nonblocking");
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut stream = loop {
@@ -180,10 +184,16 @@ fn accept_and_join(listener: &TcpListener) -> TcpStream {
         lease_duration_ms: 60_000,
         fence_margin_ms: 5_000,
         telemetry_interval_ms: 60_000,
-        negotiated_protocol_version: PROTOCOL_VERSION,
+        negotiated_protocol_version: negotiated_version,
         tunnel_key: [0u8; 32],
     });
-    send_worker_msg(&mut stream, &join_resp, hdr.correlation_id);
+    write_worker_frame_with_version(
+        &mut stream,
+        negotiated_version,
+        &join_resp,
+        hdr.correlation_id,
+    )
+    .expect("write join response");
     stream
 }
 
@@ -382,6 +392,14 @@ fn warden_data_args_round_trips_and_validates() {
     assert!(warden_data_args(Some(Path::new("")), None, None, 1).is_err());
     assert!(warden_data_args(None, Some(Path::new("")), None, 1).is_err());
 
+    // Namespace prefix without either socket rejected (matches CLI parser).
+    let orphan_prefix_err = warden_data_args(None, None, Some("orphan"), 1)
+        .expect_err("prefix without socket must error");
+    assert!(
+        orphan_prefix_err.contains("--data-namespace-prefix"),
+        "{orphan_prefix_err}"
+    );
+
     // WardenDataConfig::from_options produces exact endpoint variant.
     let cfg = WardenDataConfig::from_options(
         None,
@@ -440,6 +458,56 @@ fn worker_run_fails_closed_on_mutually_exclusive_or_invalid_data_config() {
     cfg.data_socket = Some(PathBuf::new());
     let err = rvisor_worker::worker::run(cfg).expect_err("empty socket path must fail closed");
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // 4. Namespace prefix set programmatically without either socket.
+    let mut cfg = make_base_worker_config(
+        cp_addr,
+        dir.path().join("blobs4"),
+        dir.path().join("journal4"),
+        None,
+        0,
+    );
+    cfg.data_namespace_prefix = Some("orphan".into());
+    let err =
+        rvisor_worker::worker::run(cfg).expect_err("prefix without data socket must fail closed");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("--data-namespace-prefix"), "{err}");
+}
+
+#[test]
+fn worker_run_fails_closed_when_scheduler_negotiates_pre_tenant_protocol() {
+    let dir = TempDir::new("data1180-pre-tenant-proto");
+    let blob_dir = dir.path().join("blobs");
+    let journal_dir = dir.path().join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let args_log = dir.path().join("warden-args.log");
+    let warden_script = write_fake_warden_script(dir.path(), &args_log);
+    let data_worker_sock = dir.path().join("worker-data.sock");
+
+    let cp_listener = TcpListener::bind("127.0.0.1:0").expect("bind control plane");
+    let cp_addr = cp_listener.local_addr().unwrap();
+
+    let mut cfg = make_base_worker_config(cp_addr, blob_dir, journal_dir, Some(warden_script), 1);
+    cfg.data_worker_socket = Some(data_worker_sock);
+
+    let worker_handle = thread::spawn(move || rvisor_worker::worker::run(cfg));
+    let _cp = accept_and_join_with_version(&cp_listener, SPAWN_TENANT_PROTOCOL_VERSION - 1);
+
+    let err = worker_handle
+        .join()
+        .expect("worker thread")
+        .expect_err("data-configured worker must refuse protocol < SPAWN_TENANT_PROTOCOL_VERSION");
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(
+        err.to_string().contains("--data-namespace"),
+        "expected error mentioning --data-namespace, got: {err}"
+    );
+    assert!(
+        !args_log.exists(),
+        "no warden or idle pool process may be spawned when protocol negotiation fails closed"
+    );
 }
 
 #[test]
@@ -536,6 +604,11 @@ fn worker_data_worker_socket_bypasses_pool_and_isolates_tenants() {
 
     let log = fs::read_to_string(&args_log).expect("read warden args log");
     let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "idle warden pool must not pre-spawn wardens when data service is configured; log:\n{log}"
+    );
     let expected_sock_flag = format!("--data-worker-socket {}", data_worker_sock.display());
 
     let tenant_101_lines: Vec<&&str> = lines
@@ -626,6 +699,11 @@ fn worker_data_socket_bypasses_pool_with_custom_prefix_and_isolates_tenants() {
 
     let log = fs::read_to_string(&args_log).expect("read warden args log");
     let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "idle warden pool must not pre-spawn wardens when data service is configured; log:\n{log}"
+    );
     let expected_sock_flag = format!("--data-socket {}", data_sock.display());
 
     let tenant_101_lines: Vec<&&str> = lines
