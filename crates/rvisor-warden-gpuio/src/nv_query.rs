@@ -38,8 +38,11 @@ pub const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
 
 /// RM control command: query framebuffer info v2 (`NV2080_CTRL_CMD_FB_GET_INFO_V2`).
 pub const NV2080_CTRL_CMD_FB_GET_INFO_V2: u32 = 0x2080_1303;
-/// FB info index for total framebuffer RAM size in KiB (`NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE`).
-pub const NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE: u32 = 0x0000_0000;
+/// FB info index for usable framebuffer RAM size in KiB (`NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE`,
+/// from `NVIDIA/open-gpu-kernel-modules` `ctrl2080fb.h`; matches `nvidia-smi` total memory).
+pub const NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE: u32 = 0x0000_0007;
+/// FB info index for total framebuffer RAM size in KiB (`NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE`).
+pub const NV2080_CTRL_FB_INFO_INDEX_TOTAL_RAM_SIZE: u32 = 0x0000_0008;
 
 /// Wire size of `NVOS00_PARAMETERS` (`NV_ESC_RM_FREE`).
 pub const NVOS00_SIZE: usize = 16;
@@ -273,7 +276,7 @@ pub fn encode_fb_get_info_v2_ram_size_req(dst: &mut [u8]) {
     dst.fill(0);
     // fb_info_list_size = 1
     write_u32_le(dst, 0, 1);
-    // fb_info_list[0].index = NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE (0)
+    // fb_info_list[0].index = NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE (0x07)
     write_u32_le(dst, 4, NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE);
 }
 
@@ -612,7 +615,7 @@ mod tests {
         );
 
         // Mismatched index returns None.
-        write_u32_le(&mut buf, 4, 7);
+        write_u32_le(&mut buf, 4, 99);
         assert_eq!(decode_fb_get_info_v2_ram_size_bytes(&buf), None);
 
         // Short buffer returns None.
