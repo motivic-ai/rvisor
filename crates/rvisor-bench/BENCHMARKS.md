@@ -1002,6 +1002,39 @@ Drives `NullWorkerState` directly in-process across 100 spot jobs (34 `Move`, 33
 | `drain_p50_ms` / `p95` / `p99` / `max` | `0.000` / `0.001` / `0.002` / `0.004 ms` | Identical across all 3 runs |
 | `total_drain_ms` | `0.036–0.037 ms` | In-memory protocol state machine only — **not** live warden snapshot/migration |
 
+### 4. Remote Client to a Local Stack (`e2e/run_e2e.py --tier remote`, Issue 356): Same Host Only
+
+The stack and the client ran on **one machine**: the client reached the API through the machine's own non-loopback address, so this measures the stack and the HTTP path, not a network. Nothing is decided from it; it is the reference the two-machine row will be read against.
+
+- **Commit:** `fdb4c66` (PR 380's branch), two clean clones of it: one for the stack, one for the client (Python only, nothing built).
+- **Toolchain and profile:** `rustc 1.100.0`, release (`cargo xtask local-stack --release`).
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores, 32 threads), 78 GiB RAM, Ubuntu 24.04.3 under WSL2 (kernel 6.18), Python 3.12.3; warden platform systrap (the default). Shared with other builds: load average 109-110 (1-minute) during all three runs.
+- **Stack** (from its clone; 3 min 47 s from the command to the client file on this host, with the toolchain installed and the crate download cache warm):
+  `cargo xtask local-stack --release --worker real --listen <non-loopback address of the host>:<free port> --api-key-file <path> --client-env <path>`
+- **Client** (from the other clone, three runs back to back, `RVISOR_*` unset):
+  `PYTHONDONTWRITEBYTECODE=1 timeout 600 python3 e2e/run_e2e.py --client-env <path> --tier remote --remote-iters 10`
+- **What each column is:** `create_to_ready` is `POST /v1/sandboxes` with the server-side ready wait until the response says `running`; `terminate_to_exit` starts at the terminate call, after a 250 ms settle (issue 338), and ends when `GET /v1/sandboxes/<id>` shows an exit record: the SIGTERM, the guest's exit, the warden's teardown and the exit report through worker, scheduler and API; `get_rtt` is one `GET /v1/sandboxes/<id>` of a running sandbox. 10 sandboxes per run, 10 GETs each.
+
+| Metric (ms) | run 1 p50 (min-max) | run 2 p50 (min-max) | run 3 p50 (min-max) | p50 spread across runs |
+|---|---|---|---|---|
+| `create_to_ready` | `65.70` (`54.69`-`962.88`) | `63.94` (`45.22`-`86.13`) | `91.08` (`66.07`-`128.42`) | `63.94`-`91.08` |
+| `terminate_to_exit` | `57.15` (`49.94`-`410.58`) | `56.15` (`48.38`-`126.92`) | `74.23` (`50.65`-`268.39`) | `56.15`-`74.23` |
+| `get_rtt` (n=100) | `0.334` (`0.156`-`8.818`) | `0.320` (`0.162`-`6.948`) | `0.347` (`0.195`-`4.802`) | `0.320`-`0.347` |
+| exit codes | 10 × `0` | 10 × `0` | 10 × `0` | `sigterm_retries` 0 in every run |
+
+**Two machines (x86-64 Linux stack, arm64 client):** *empty.* This host is behind WSL2's NAT, so no second machine can reach it, and no agent has a second machine. The row is asked of the orchestrator with the same two commands from a clean checkout of `main`.
+
+Raw `remote_summary` lines (the `api_url` field shows the host's address; elided here):
+
+```text
+run 1 loadavg: 109.97 88.15 72.49
+remote_summary={"api_url": "<elided>", "create_to_ready_ms": {"max": 962.879, "min": 54.687, "n": 10, "p50": 65.702}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 8.818, "min": 0.156, "n": 100, "p50": 0.334}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 10, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 410.58, "min": 49.941, "n": 10, "p50": 57.145}}
+run 2 loadavg: 109.17 88.35 72.64
+remote_summary={"api_url": "<elided>", "create_to_ready_ms": {"max": 86.126, "min": 45.224, "n": 10, "p50": 63.939}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 6.948, "min": 0.162, "n": 100, "p50": 0.32}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 10, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 126.915, "min": 48.382, "n": 10, "p50": 56.15}}
+run 3 loadavg: 109.16 88.69 72.83
+remote_summary={"api_url": "<elided>", "create_to_ready_ms": {"max": 128.415, "min": 66.073, "n": 10, "p50": 91.084}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 4.802, "min": 0.195, "n": 100, "p50": 0.347}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 10, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 268.385, "min": 50.654, "n": 10, "p50": 74.233}}
+```
+
 ## Measurement & Design Decisions Settled
 
 1. **Host-side process-tree PSS vs guest-only `/proc/self/status` `VmRSS`:** Measuring guest-only `VmRSS` reported `904–2,848 KiB` for `runsc` while hiding ~49–50 MiB of host sentry/gofer/systrap memory, whereas summing raw `VmRSS` across `runsc`'s 8 processes double-counted ~18.6 MiB of shared executable pages (`68,328–69,808 KiB`). Reading `/proc/<pid>/smaps_rollup` `Pss:` strictly for our spawned process tree reports the true proportional single-sandbox host footprint (`48.5–49.9 MiB` for `runsc` vs `724–728 KiB` native), while also reporting `RssAnon` (`~13.0–13.1 MiB` for `runsc` vs `56–60 KiB` native) to show marginal per-sandbox private RAM at density.
@@ -2158,6 +2191,157 @@ ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 24.11s
 exit=0
  15:51:52 up 17:37,  1 user,  load average: 85.15, 97.50, 108.63
+```
+
+</details>
+
+## Live Spot Worker Drain Scoreboard (`--live --worker null|real`) — 2026-11-29
+
+- **Commands (3 back-to-back `--release` runs each):**
+  - `cargo xtask bench drain --live --worker null --jobs 100`
+  - `cargo xtask bench drain --live --worker real --jobs 8`
+- **Commit / branch:** `devex-bench-drain-live` (parent `9726fcb3`)
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`)
+- **Machine:** Linux `6.18.58.1-microsoft-standard-WSL2` `x86_64`, AMD Ryzen 9 9950X3D 16-Core Processor (32 logical CPUs), 78 GiB RAM, shared host load average `24.39, 15.39, 18.49`
+- **Protocol / guest setup:**
+  - `live-null`: live loopback `rvisor-bench null-worker` process (`--reclaimable --reclaim-notice-ms 30000`), 100 active jobs, `DrainRequest` cordon + post-cordon `SpawnBatch` verified refused with `RefusalReason::Draining`, `TerminateRequest(grace_ms=5000)` + `ExitReport`/`ExitAck` for every job.
+  - `live-real`: live loopback `rvisor-worker` + `rvisor-warden` (`RVISOR_PLATFORM=systrap`), 8 concurrent parked freestanding static `probe sleep` sandboxes, `DrainRequest` cordon + post-cordon `SpawnBatch` verified refused with `RefusalReason::Draining`, `TerminateRequest(grace_ms=5000)` + `ExitReport`/`ExitAck` for every sandbox.
+
+### Summary (3 trials: median `[min .. max]`)
+
+| Mode | Jobs | Unaccounted | Completeness | `drain_p50_ms` | `drain_p99_ms` | `total_drain_ms` | Within 30 s notice |
+|---|---:|---:|---|---:|---:|---:|---|
+| `live-null` (`null-worker`) | 100 | 0 | PASS (3/3) | 2.513 ms `[2.280 .. 2.883]` | 14.765 ms `[11.479 .. 15.804]` | 14.785 ms `[11.506 .. 15.811]` | true (3/3) |
+| `live-real` (`rvisor-worker` + `rvisor-warden`, `systrap`) | 8 | 0 | PASS (3/3) | 33.496 ms `[33.038 .. 40.881]` | 33.529 ms `[33.053 .. 40.897]` | 33.529 ms `[33.053 .. 40.897]` | true (3/3) |
+
+### Decision
+
+- Both `live-null` (100 active jobs) and `live-real` (8 live `rvisor-warden` sandboxes) achieve 100% drain completeness (`unaccounted_jobs = 0`), enforce live cordon refusal (`RefusalReason::Draining`), and finish in ~15 ms (`live-null`) and ~34 ms (`live-real`) — ~880x under the 30,000 ms spot reclaim notice budget.
+- Default `--jobs` is kept at `100` for `--sim` / `--live --worker null` and `8` for `--live --worker real` so real-warden drain finishes comfortably in seconds.
+
+<details>
+<summary>Raw output (3 back-to-back trials each)</summary>
+
+```text
+--- live-null trial 1 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.883 ms
+  drain_p95_ms        : 11.307 ms
+  drain_p99_ms        : 11.479 ms
+  drain_max_ms        : 11.505 ms
+  total_drain_ms      : 11.506 ms  (within 30000 ms notice: true)
+
+--- live-null trial 2 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.280 ms
+  drain_p95_ms        : 14.585 ms
+  drain_p99_ms        : 14.765 ms
+  drain_max_ms        : 14.784 ms
+  total_drain_ms      : 14.785 ms  (within 30000 ms notice: true)
+
+--- live-null trial 3 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.513 ms
+  drain_p95_ms        : 15.641 ms
+  drain_p99_ms        : 15.804 ms
+  drain_max_ms        : 15.810 ms
+  total_drain_ms      : 15.811 ms  (within 30000 ms notice: true)
+
+--- live-real trial 1 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 40.881 ms
+  drain_p95_ms        : 40.897 ms
+  drain_p99_ms        : 40.897 ms
+  drain_max_ms        : 40.897 ms
+  total_drain_ms      : 40.897 ms  (within 30000 ms notice: true)
+
+--- live-real trial 2 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 33.496 ms
+  drain_p95_ms        : 33.529 ms
+  drain_p99_ms        : 33.529 ms
+  drain_max_ms        : 33.529 ms
+  total_drain_ms      : 33.529 ms  (within 30000 ms notice: true)
+
+--- live-real trial 3 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 33.038 ms
+  drain_p95_ms        : 33.053 ms
+  drain_p99_ms        : 33.053 ms
+  drain_max_ms        : 33.053 ms
+  total_drain_ms      : 33.053 ms  (within 30000 ms notice: true)
 ```
 
 </details>

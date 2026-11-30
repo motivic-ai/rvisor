@@ -2936,5 +2936,378 @@ class TestDataClientDraining(unittest.TestCase):
             srv.close()
 
 
+class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
+    """Issues #616 (QueueStatsV2 oldest_queued_age_ms) and #618 (file:// chardev transport)."""
+
+    def test_opt_u64_codec_and_queue_stats_v2_empty_nonempty_and_invalid_wire(self) -> None:
+        # Wire-codec round-trip for opt_u64.
+        for val in (None, 0, 42, (1 << 64) - 1):
+            w = BufWriter()
+            w.write_opt_u64(val)
+            raw = w.to_bytes()
+            self.assertEqual(len(raw), 1 if val is None else 9)
+            r = BufReader(raw)
+            self.assertEqual(r.read_opt_u64(), val)
+            r.ensure_eof()
+
+        # Invalid opt_u64 tag and truncated payload raise TransportError.
+        for bad_raw in (b"\x02", b"\xff", b"\x01\x00\x00\x00"):
+            with self.assertRaises(rvisor.TransportError):
+                BufReader(bad_raw).read_opt_u64()
+
+        # Live round-trip against _MockRvdtServer covering empty, non-empty, in-flight, and nack.
+        srv = _MockRvdtServer()
+        try:
+            with DataClient(url=srv.url) as dc:
+                q = rvisor.Queue("stats-v2-q", data_client=dc)
+                st_empty = q.stats()
+                self.assertEqual((st_empty.queued, st_empty.in_flight), (0, 0))
+                self.assertIsNone(st_empty.oldest_queued_age_ms)
+                self.assertEqual(dc.queue_stats_v2(q.object_id), st_empty)
+
+                q.put("item-1")
+                st_one = q.stats()
+                self.assertEqual((st_one.queued, st_one.in_flight), (1, 0))
+                self.assertIsNotNone(st_one.oldest_queued_age_ms)
+                assert st_one.oldest_queued_age_ms is not None
+                self.assertGreaterEqual(st_one.oldest_queued_age_ms, 0)
+
+                time.sleep(0.025)
+                st_aged = dc.queue_stats_v2(q.object_id)
+                self.assertIsNotNone(st_aged.oldest_queued_age_ms)
+                assert st_aged.oldest_queued_age_ms is not None
+                self.assertGreaterEqual(st_aged.oldest_queued_age_ms, 15)
+
+                msg = q.get()
+                self.assertIsNotNone(msg)
+                assert msg is not None
+                st_inflight = q.stats()
+                self.assertEqual((st_inflight.queued, st_inflight.in_flight), (0, 1))
+                self.assertIsNone(st_inflight.oldest_queued_age_ms)
+
+                q.nack(msg)
+                st_nacked = q.stats()
+                self.assertEqual((st_nacked.queued, st_nacked.in_flight), (1, 0))
+                self.assertIsNotNone(st_nacked.oldest_queued_age_ms)
+                assert st_nacked.oldest_queued_age_ms is not None
+                self.assertGreaterEqual(st_nacked.oldest_queued_age_ms, 15)
+        finally:
+            srv.close()
+
+        # Corrupt QueueStatsV2 wire payloads (invalid tag / trailing bytes) raise TransportError.
+        for bad_tail in (b"\x02", b"\x00\xff"):
+            def handler(conn: socket.socket, _idx: int, tail: bytes = bad_tail) -> None:
+                _, op, sid, _ = _recv_rvdt_frame(conn)
+                conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+                _, op2, sid2, _ = _recv_rvdt_frame(conn)
+                self.assertEqual(op2, int(Opcode.QUEUE_STATS_V2))
+                w = BufWriter()
+                for _ in range(5):
+                    w.write_u64(0)
+                w.write_u8(0)
+                conn.sendall(
+                    _pack_rvdt_frame(op2, int(StatusCode.OK), sid2, w.to_bytes() + tail)
+                )
+
+            raw_srv = _RawRvdtScriptServer(handler)
+            try:
+                with DataClient(url=raw_srv.url) as dc:
+                    with self.assertRaises(rvisor.TransportError):
+                        dc.queue_stats_v2(1)
+            finally:
+                raw_srv.close()
+
+    def test_file_url_parsing_validation_and_chardev_auto_detect(self) -> None:
+        import stat
+        from unittest import mock
+        import rvisor.data_client as data_client_mod
+        from rvisor.data_client import _parse_data_endpoint
+
+        ep1 = _parse_data_endpoint("file:///run/rvisor/data")
+        self.assertEqual(ep1.kind, "file")
+        self.assertEqual(ep1.file_path, "/run/rvisor/data")
+        self.assertEqual(ep1.canonical, "file:///run/rvisor/data")
+
+        ep2 = _parse_data_endpoint("file://localhost/run/rvisor/data")
+        self.assertEqual(ep2.kind, "file")
+        self.assertEqual(ep2.file_path, "/run/rvisor/data")
+        self.assertEqual(ep2.canonical, "file:///run/rvisor/data")
+
+        for bad in (
+            "file://",
+            "file:///",
+            "file://localhost",
+            "file://localhost/",
+            "file://remotehost/run/rvisor/data",
+            "file://user@localhost/run/rvisor/data",
+            "file:///run/rvisor/data?q=1",
+            "file:///run/rvisor/data#frag",
+        ):
+            with self.assertRaises(rvisor.ConfigurationError, msg=f"bad={bad!r}"):
+                _parse_data_endpoint(bad)
+
+        # Auto-detection when RVISOR_DATA_URL is unset and /run/rvisor/data is a chardev.
+        chr_stat = os.stat_result((stat.S_IFCHR | 0o660, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        reg_stat = os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        dir_stat = os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 2, 0, 0, 0, 0, 0, 0))
+
+        with mock.patch.object(data_client_mod.os, "stat", return_value=chr_stat):
+            self.assertEqual(resolve_data_url(None, {}), "file:///run/rvisor/data")
+            # Explicit URL and RVISOR_DATA_URL still take precedence.
+            self.assertEqual(
+                resolve_data_url(None, {"RVISOR_DATA_URL": "127.0.0.1:9000"}),
+                "127.0.0.1:9000",
+            )
+            self.assertEqual(
+                resolve_data_url("unix:///tmp/custom.sock", {}),
+                "unix:///tmp/custom.sock",
+            )
+
+        for non_chr_stat in (reg_stat, dir_stat):
+            with mock.patch.object(data_client_mod.os, "stat", return_value=non_chr_stat):
+                with self.assertRaises(rvisor.ConfigurationError):
+                    resolve_data_url(None, {})
+
+        with mock.patch.object(data_client_mod.os, "stat", side_effect=FileNotFoundError):
+            with self.assertRaises(rvisor.ConfigurationError):
+                resolve_data_url(None, {})
+
+    def test_fd_transport_timeout_eof_double_close_and_no_socket_only_methods(self) -> None:
+        from rvisor.data_client import _FdTransport
+
+        s_client, s_peer = socket.socketpair()
+        try:
+            fd = os.dup(s_client.fileno())
+            os.set_blocking(fd, False)
+            t = _FdTransport(fd, timeout=0.05)
+
+            # Must not expose socket-only methods that fail on character devices.
+            self.assertFalse(hasattr(t, "connect"))
+            self.assertFalse(hasattr(t, "setsockopt"))
+            self.assertFalse(hasattr(t, "shutdown"))
+
+            # Timeout when peer has not written anything.
+            with self.assertRaises((TimeoutError, socket.timeout)):
+                t.recv(16)
+
+            # Round-trip sendall + recv_into.
+            t.sendall(b"hello-chardev")
+            self.assertEqual(s_peer.recv(32), b"hello-chardev")
+
+            s_peer.sendall(b"reply-bytes")
+            buf = bytearray(11)
+            n = t.recv_into(buf, 11)
+            self.assertEqual(n, 11)
+            self.assertEqual(bytes(buf), b"reply-bytes")
+
+            # Peer close -> EOF returns b"".
+            s_peer.close()
+            self.assertEqual(t.recv(16), b"")
+
+            # Double-close is a safe no-op and never closes a reused fd.
+            t.close()
+            self.assertEqual(t.fileno(), -1)
+            t.close()
+        finally:
+            s_client.close()
+            try:
+                s_peer.close()
+            except OSError:
+                pass
+
+    def test_file_transport_rvdt_roundtrip_draining_and_async_future_await(self) -> None:
+        import asyncio
+        from unittest import mock
+        import rvisor.data_client as data_client_mod
+        from rvisor.data_client import _FdTransport, _parse_data_endpoint, async_future_await
+
+        srv = _MockRvdtServer()
+        peer_threads: list[threading.Thread] = []
+
+        def fake_open_file(path: str, *, timeout: float | None = None) -> _FdTransport:
+            self.assertEqual(path, "/run/rvisor/data")
+            s_client, s_server = socket.socketpair()
+            fd = os.dup(s_client.fileno())
+            s_client.close()
+            os.set_blocking(fd, False)
+            th = threading.Thread(target=srv._serve_conn, args=(s_server,), daemon=True)
+            peer_threads.append(th)
+            th.start()
+            return _FdTransport(fd, timeout=timeout)
+
+        try:
+            with mock.patch.object(data_client_mod, "_open_file_transport", side_effect=fake_open_file):
+                with DataClient(url="file:///run/rvisor/data") as dc:
+                    self.assertEqual(dc.url, "file:///run/rvisor/data")
+                    self.assertEqual(dc.ping(77).nonce, 77)
+
+                    d = rvisor.Dict("chardev-dict", data_client=dc)
+                    d["k"] = {"v": 123}
+                    self.assertEqual(d["k"], {"v": 123})
+
+                    q = rvisor.Queue("chardev-queue", data_client=dc)
+                    q.put("job-1")
+                    st = q.stats()
+                    self.assertEqual(st.queued, 1)
+                    self.assertIsNotNone(st.oldest_queued_age_ms)
+                    msg = q.get()
+                    self.assertIsNotNone(msg)
+                    assert msg is not None
+                    self.assertEqual(msg.value, "job-1")
+                    msg.ack()
+
+                    # Async FutureAwait over file:// using _AsyncFdStream (zero threads).
+                    desc = dc.create_or_open_object(ObjectKind.FUTURE, name="chardev-fut")
+
+                    def resolve_later() -> None:
+                        time.sleep(0.03)
+                        dc.future_resolve(desc.object_id, desc.write_token, b"async-ok")
+
+                    t_res = threading.Thread(target=resolve_later, daemon=True)
+                    t_res.start()
+                    ep = _parse_data_endpoint("file:///run/rvisor/data")
+                    res = asyncio.run(
+                        async_future_await(ep, desc.object_id, desc.read_token, timeout=5.0)
+                    )
+                    t_res.join(timeout=2.0)
+                    self.assertTrue(res.resolved)
+                    self.assertFalse(res.is_error)
+                    self.assertEqual(res.payload, b"async-ok")
+        finally:
+            srv.close()
+            for th in peer_threads:
+                th.join(timeout=2.0)
+
+        # Idle-pool stream-0 Draining notice works identically on _FdTransport.
+        pushed = threading.Event()
+        drain_threads: list[threading.Thread] = []
+
+        def drain_peer(conn: socket.socket) -> None:
+            try:
+                _, op, sid, _ = _recv_rvdt_frame(conn)
+                conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
+                _, op2, sid2, p2 = _recv_rvdt_frame(conn)
+                nonce = BufReader(p2).read_u64()
+                w = BufWriter()
+                w.write_u64(nonce)
+                w.write_u64(999)
+                conn.sendall(_pack_rvdt_frame(op2, int(StatusCode.OK), sid2, w.to_bytes()))
+                conn.sendall(
+                    _pack_rvdt_frame(
+                        int(Opcode.PING),
+                        int(StatusCode.DRAINING),
+                        0,
+                        _error_str_payload("chardev draining"),
+                    )
+                )
+                pushed.set()
+                try:
+                    conn.settimeout(0.5)
+                    conn.recv(1)
+                except OSError:
+                    pass
+            finally:
+                conn.close()
+
+        def fake_open_drain(path: str, *, timeout: float | None = None) -> _FdTransport:
+            s_client, s_server = socket.socketpair()
+            fd = os.dup(s_client.fileno())
+            s_client.close()
+            os.set_blocking(fd, False)
+            th = threading.Thread(target=drain_peer, args=(s_server,), daemon=True)
+            drain_threads.append(th)
+            th.start()
+            return _FdTransport(fd, timeout=timeout)
+
+        try:
+            with mock.patch.object(data_client_mod, "_open_file_transport", side_effect=fake_open_drain):
+                with DataClient(url="file:///run/rvisor/data") as dc:
+                    self.assertEqual(dc.ping(5).nonce, 5)
+                    self.assertTrue(pushed.wait(timeout=2.0))
+                    import select
+
+                    sock = dc._pool[0].sock
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        rlist, _, _ = select.select([sock], [], [], 0.01)
+                        if rlist:
+                            break
+                    with self.assertRaises(rvisor.DrainingError) as ctx:
+                        dc.ping(6)
+                    self.assertIn("chardev draining", ctx.exception.message)
+                    self.assertEqual(len(dc._pool), 0)
+        finally:
+            for th in drain_threads:
+                th.join(timeout=2.0)
+
+    def test_file_transport_real_pty_character_device_os_open(self) -> None:
+        import tty
+        from unittest import mock
+        import rvisor.data_client as data_client_mod
+
+        master_fd, slave_fd = os.openpty()
+        slave_path = os.ttyname(slave_fd)
+        stop = threading.Event()
+
+        def pty_server() -> None:
+            def read_exact_fd(fd: int, n: int) -> bytes:
+                out = bytearray()
+                while len(out) < n and not stop.is_set():
+                    chunk = os.read(fd, n - len(out))
+                    if not chunk:
+                        raise EOFError("pty eof")
+                    out.extend(chunk)
+                return bytes(out)
+
+            try:
+                while not stop.is_set():
+                    hdr = read_exact_fd(master_fd, HEADER_SIZE)
+                    _, _, _, op, _, sid, plen = HEADER_STRUCT.unpack(hdr)
+                    body = read_exact_fd(master_fd, plen) if plen else b""
+                    if op == int(Opcode.HELLO):
+                        os.write(
+                            master_fd,
+                            _pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()),
+                        )
+                    elif op == int(Opcode.PING):
+                        nonce = BufReader(body).read_u64()
+                        w = BufWriter()
+                        w.write_u64(nonce)
+                        w.write_u64(424242)
+                        os.write(
+                            master_fd,
+                            _pack_rvdt_frame(op, int(StatusCode.OK), sid, w.to_bytes()),
+                        )
+                        return
+            except OSError:
+                pass
+
+        th = threading.Thread(target=pty_server, daemon=True)
+        try:
+            tty.setraw(slave_fd)
+            tty.setraw(master_fd)
+            th.start()
+
+            # Real os.stat sees S_ISCHR on the PTY slave path!
+            with mock.patch.object(data_client_mod, "DEFAULT_DATA_DEVICE_PATH", slave_path):
+                resolved = resolve_data_url(None, {})
+                self.assertEqual(resolved, f"file://{slave_path}")
+                with DataClient(url=resolved) as dc:
+                    pong = dc.ping(2026)
+                    self.assertEqual(pong.nonce, 2026)
+                    self.assertEqual(pong.server_time_ms, 424242)
+        finally:
+            stop.set()
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            th.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
-    CreateBenchConfig, DrainConfig, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier,
-    NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig, parse_byte_size,
+    CreateBenchConfig, DrainConfig, DrainWorkerKind, JoinReport, JoinTarget, LoadgenConfig,
+    LoadgenTier, NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig, parse_byte_size,
     run_create_scoreboard, run_drain_scoreboard, run_loadgen, run_null_worker,
     run_runtime_scoreboard, run_snapshot_scoreboard,
 };
@@ -19,7 +19,7 @@ fn print_usage() {
          Subcommands:\n\
          \x20 list                      List available benchmarks and scoreboards\n\
          \x20 join [options]            Run the worker join scoreboard (--live, --ssh, --json, --save, --compare)\n\
-         \x20 drain [options]           Run the spot worker drain scoreboard (--sim, --jobs, --notice-ms, --json, --save, --compare)\n\
+         \x20 drain [options]           Run the spot worker drain scoreboard (--sim, --live, --worker, --jobs, --notice-ms, --json, --save, --compare)\n\
          \x20 runtime [options]         Run the 3-column runtime scoreboard (native | runsc | rvisor)\n\
          \x20 workloads [options]       Run real-workload rows (busybox, glibc, bash prompt) in the same 3 columns\n\
          \x20 create [options]          Run the end-to-end create scoreboard through the control plane\n\
@@ -47,9 +47,13 @@ fn print_drain_usage() {
         "Usage: rvisor-bench drain [options]\n\n\
          Options:\n\
          \x20 --sim                     Run local NullWorkerState protocol drain simulation\n\
-         \x20 --jobs <n>                Active jobs in --sim mode (default: 100)\n\
+         \x20 --live                    Measure live loopback worker drain over rvisor-protocol\n\
+         \x20 --worker <null|real>      Worker kind for --live (default: null)\n\
+         \x20 --jobs <n>                Active jobs (default: 100 for --sim/null, 8 for --live --worker real)\n\
          \x20 --notice-ms <ms>          Spot reclaim notice window in ms (default: 30000)\n\
          \x20 --grace-ms <ms>           Terminate grace window in ms (default: 5000)\n\
+         \x20 --bin-dir <dir>           Directory with rvisor-worker and rvisor-warden (default: own dir)\n\
+         \x20 --platform <name>         RVISOR_PLATFORM for --worker real (default: systrap on x86-64, ptrace on arm64)\n\
          \x20 --json                    Emit compact JSON report\n\
          \x20 --save <path>             Save JSON report to path\n\
          \x20 --compare <path>          Compare against saved JSON baseline"
@@ -271,6 +275,8 @@ fn cmd_join(args: &[String]) {
 
 fn cmd_drain(args: &[String]) {
     let mut cfg = DrainConfig::default();
+    let mut jobs_explicit = false;
+    let mut worker_explicit = false;
     let mut json = false;
     let mut save: Option<PathBuf> = None;
     let mut compare: Option<PathBuf> = None;
@@ -282,13 +288,31 @@ fn cmd_drain(args: &[String]) {
                 return;
             }
             "--sim" => cfg.sim = true,
-            "--jobs" => cfg.jobs = parse_usize(next_arg(args, &mut i, "--jobs"), "--jobs"),
+            "--live" => cfg.live = true,
+            "--worker" => {
+                let raw = next_arg(args, &mut i, "--worker");
+                cfg.worker = DrainWorkerKind::parse(raw).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    process::exit(2);
+                });
+                worker_explicit = true;
+            }
+            "--jobs" => {
+                cfg.jobs = parse_usize(next_arg(args, &mut i, "--jobs"), "--jobs");
+                jobs_explicit = true;
+            }
             "--notice-ms" => {
                 cfg.notice_window_ms =
                     parse_u64(next_arg(args, &mut i, "--notice-ms"), "--notice-ms");
             }
             "--grace-ms" => {
                 cfg.grace_ms = parse_u32(next_arg(args, &mut i, "--grace-ms"), "--grace-ms");
+            }
+            "--bin-dir" => {
+                cfg.bin_dir = Some(PathBuf::from(next_arg(args, &mut i, "--bin-dir")));
+            }
+            "--platform" => {
+                cfg.platform = next_arg(args, &mut i, "--platform").to_owned();
             }
             "--json" => json = true,
             "--save" => save = Some(PathBuf::from(next_arg(args, &mut i, "--save"))),
@@ -300,6 +324,14 @@ fn cmd_drain(args: &[String]) {
             }
         }
         i += 1;
+    }
+
+    if cfg.sim && worker_explicit {
+        eprintln!("error: cannot combine `--sim` with `--worker`");
+        process::exit(2);
+    }
+    if cfg.live && cfg.worker == DrainWorkerKind::Real && !jobs_explicit {
+        cfg.jobs = rvisor_bench::drain::DEFAULT_LIVE_REAL_JOBS;
     }
 
     let report = match run_drain_scoreboard(&cfg) {
