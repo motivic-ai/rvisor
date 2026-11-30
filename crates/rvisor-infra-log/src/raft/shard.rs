@@ -11,15 +11,20 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rvisor_protocol::{
-    Attempt, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
+    Attempt, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
     PlacementKind, PlacementRecord, RECORD_VERSION, ShardId, TenantId, WorkerId,
 };
 
 use crate::error::LogError;
-use crate::log::{CompactionStats, ExitOutcome, JobEntry, LiveJobRoot, PlacementOutcome, ShardLog};
+use crate::log::{
+    CURRENT_SHARD_SM_VERSION, CompactionStats, ExitOutcome, JobEntry, LiveJobRoot,
+    PlacementOutcome, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2, ShardCapabilities, ShardLog,
+    ShardStateMachineVersion,
+};
 use crate::raft::core::RaftError;
 use crate::raft::node::{BoundRaftNode, RaftConfig, RaftNode, ReplicatedLog, StateMachine};
 use crate::raft::wire::NodeId;
@@ -37,6 +42,7 @@ const CMD_MOVE_COMMIT: u8 = 5;
 const CMD_MOVE_ABORT: u8 = 6;
 const CMD_COMPACT: u8 = 7;
 const CMD_MANIFEST_OWNER: u8 = 8;
+const CMD_SET_SM_VERSION: u8 = 9;
 
 const REPLY_OK: u8 = 0;
 const REPLY_ERR: u8 = 1;
@@ -84,11 +90,12 @@ pub enum ShardCommand {
     /// Deterministically prune expired `RequestId` dedup entries at `now_unix_ms`.
     Compact { now_unix_ms: u64 },
     /// `manifest` is a committed snapshot of `job_id`; the job's tenant owns it.
-    /// Rollout rule: every replica of a group runs a build that knows this tag before any API
-    /// front serves snapshots. An N-1 replica refuses the tag and applies nothing, so it
-    /// diverges (it denies restores the others allow); no downgrade once one is committed.
-    /// Issue #401 tracks enforcing this with a shard capability.
+    /// Gated on [`SHARD_SM_VERSION_V2`]: leaders refuse to propose this command until every
+    /// current voter supports v2 and [`Self::SetStateMachineVersion`] has activated v2.
     ManifestOwner { job_id: JobId, manifest: Digest },
+    /// Deterministically advance the replicated shard state-machine version across all replicas
+    /// at a single Raft log index once every current voter supports `version`.
+    SetStateMachineVersion { version: ShardStateMachineVersion },
 }
 
 impl ShardCommand {
@@ -213,6 +220,12 @@ impl ShardCommand {
                 out.extend_from_slice(manifest);
                 Ok(out)
             }
+            Self::SetStateMachineVersion { version } => {
+                let mut out = Vec::with_capacity(3);
+                out.push(CMD_SET_SM_VERSION);
+                out.extend_from_slice(&version.to_le_bytes());
+                Ok(out)
+            }
         }
     }
 }
@@ -239,14 +252,28 @@ pub struct CreateBatchOutcome {
 /// Raft [`StateMachine`] wrapping N1's in-memory [`ShardLog`].
 pub struct ShardStateMachine {
     log: ShardLog,
+    supported_version: ShardStateMachineVersion,
     control_ports: HashMap<u64, u16, FastBuildHasher>,
     last_applied_raft_index: u64,
 }
 
 impl ShardStateMachine {
     pub fn new(shard_id: ShardId) -> Self {
+        Self::with_versions(shard_id, CURRENT_SHARD_SM_VERSION, CURRENT_SHARD_SM_VERSION)
+    }
+
+    /// Construct a [`ShardStateMachine`] with an explicit binary `supported_version` and
+    /// initial `effective_version` (clamped to `[SHARD_SM_VERSION_V1, supported_version]`).
+    pub fn with_versions(
+        shard_id: ShardId,
+        supported_version: ShardStateMachineVersion,
+        initial_effective_version: ShardStateMachineVersion,
+    ) -> Self {
+        let supported = supported_version.clamp(SHARD_SM_VERSION_V1, CURRENT_SHARD_SM_VERSION);
+        let effective = initial_effective_version.clamp(SHARD_SM_VERSION_V1, supported);
         Self {
-            log: ShardLog::in_memory(shard_id, LeaderTerm(0)),
+            log: ShardLog::in_memory_with_version(shard_id, LeaderTerm(0), effective),
+            supported_version: supported,
             control_ports: HashMap::with_hasher(FastBuildHasher::new()),
             last_applied_raft_index: 0,
         }
@@ -254,6 +281,14 @@ impl ShardStateMachine {
 
     pub fn shard_log(&self) -> &ShardLog {
         &self.log
+    }
+
+    pub fn state_machine_version(&self) -> ShardStateMachineVersion {
+        self.log.state_machine_version()
+    }
+
+    pub fn supported_version(&self) -> ShardStateMachineVersion {
+        self.supported_version
     }
 
     pub fn control_port(&self, job_id: JobId) -> Option<u16> {
@@ -291,7 +326,20 @@ impl StateMachine for ShardStateMachine {
             CMD_MOVE_COMMIT => self.apply_move_commit(active_term, &payload[1..]),
             CMD_MOVE_ABORT => self.apply_move_abort(active_term, &payload[1..]),
             CMD_COMPACT => self.apply_compact(&payload[1..]),
-            CMD_MANIFEST_OWNER => self.apply_manifest_owner(active_term, &payload[1..]),
+            CMD_MANIFEST_OWNER => {
+                if self.supported_version < SHARD_SM_VERSION_V2 {
+                    encode_err_reply(&format!("unknown shard command tag: {tag}"))
+                } else {
+                    self.apply_manifest_owner(active_term, &payload[1..])
+                }
+            }
+            CMD_SET_SM_VERSION => {
+                if self.supported_version < SHARD_SM_VERSION_V2 {
+                    encode_err_reply(&format!("unknown shard command tag: {tag}"))
+                } else {
+                    self.apply_set_sm_version(&payload[1..])
+                }
+            }
             other => encode_err_reply(&format!("unknown shard command tag: {other}")),
         }
     }
@@ -332,7 +380,12 @@ impl StateMachine for ShardStateMachine {
         let crc = crc32_ieee(&out[SHARD_SM_SNAP_HEADER_LEN..]);
         out[0..4].copy_from_slice(&SHARD_SM_SNAP_MAGIC);
         out[4..6].copy_from_slice(&SHARD_SM_SNAP_VERSION.to_le_bytes());
-        // out[6..8] reserved zero
+        // Preserve [0, 0] in out[6..8] at SM v1 so pre-#401 v1 followers can still install
+        // snapshots from a v2 leader in a mixed-version group. Once SM >= v2 is activated
+        // (all voters are v2), persist the active state-machine version in out[6..8].
+        if self.log.state_machine_version() >= SHARD_SM_VERSION_V2 {
+            out[6..8].copy_from_slice(&self.log.state_machine_version().to_le_bytes());
+        }
         out[8..12].copy_from_slice(&crc.to_le_bytes());
         // out[12..16] reserved zero
         Ok(out)
@@ -357,7 +410,17 @@ impl StateMachine for ShardStateMachine {
                 "unsupported shard state machine snapshot version: {version}"
             ));
         }
-        if bytes[6..8] != [0, 0] || bytes[12..16] != [0, 0, 0, 0] {
+        let snap_sm_version = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+        let restored_sm_version = if snap_sm_version == 0 {
+            self.log.state_machine_version()
+        } else if (SHARD_SM_VERSION_V1..=self.supported_version).contains(&snap_sm_version) {
+            snap_sm_version
+        } else {
+            return Err(format!(
+                "unsupported shard state machine version in snapshot: {snap_sm_version}"
+            ));
+        };
+        if bytes[12..16] != [0, 0, 0, 0] {
             return Err("non-zero reserved bytes in shard state machine snapshot header".into());
         }
         let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -377,7 +440,9 @@ impl StateMachine for ShardStateMachine {
             return Err("shard state machine snapshot log payload truncated".into());
         }
 
-        let restored = ShardLog::from_snapshot(&payload[4..log_end]).map_err(|e| e.to_string())?;
+        let mut restored =
+            ShardLog::from_snapshot(&payload[4..log_end]).map_err(|e| e.to_string())?;
+        restored.set_state_machine_version(restored_sm_version);
         if restored.shard_id() != self.log.shard_id() {
             return Err(format!(
                 "shard snapshot shard_id mismatch: expected {}, got {}",
@@ -553,6 +618,23 @@ impl ShardStateMachine {
         }
     }
 
+    fn apply_set_sm_version(&mut self, body: &[u8]) -> Vec<u8> {
+        if body.len() != 2 {
+            return encode_err_reply("invalid set_sm_version command length");
+        }
+        let version = u16::from_le_bytes(body[0..2].try_into().unwrap());
+        if version < SHARD_SM_VERSION_V1 || version > self.supported_version {
+            return encode_err_reply(&format!(
+                "unsupported shard state machine version: {version} (supported: 1..={})",
+                self.supported_version
+            ));
+        }
+        if version > self.log.state_machine_version() {
+            self.log.set_state_machine_version(version);
+        }
+        vec![REPLY_OK]
+    }
+
     fn apply_move_begin(&mut self, active_term: LeaderTerm, body: &[u8]) -> Vec<u8> {
         if body.len() != 38 {
             return encode_err_reply("invalid move_begin command length");
@@ -681,6 +763,8 @@ impl ShardStateMachine {
 /// before deciding it failed.
 pub struct ReplicatedShardLog {
     shard_id: ShardId,
+    supported_version: ShardStateMachineVersion,
+    voter_versions: Mutex<HashMap<NodeId, ShardStateMachineVersion>>,
     node: RaftNode<ShardStateMachine>,
 }
 
@@ -690,15 +774,128 @@ impl ReplicatedShardLog {
         BoundRaftNode::bind_ephemeral()
     }
 
-    /// Spawn a replicated shard replica for `shard_id`.
+    /// Spawn a replicated shard replica for `shard_id` advertising [`CURRENT_SHARD_SM_VERSION`].
     pub fn spawn(
         shard_id: ShardId,
         config: RaftConfig,
         bound: Option<BoundRaftNode<ShardStateMachine>>,
     ) -> Result<Self, RaftError> {
-        let sm = ShardStateMachine::new(shard_id);
+        Self::spawn_with_version(shard_id, config, bound, CURRENT_SHARD_SM_VERSION)
+    }
+
+    /// Spawn a replicated shard replica with an explicit binary `supported_version`.
+    ///
+    /// Multi-voter groups start their state machine at [`SHARD_SM_VERSION_V1`] (fail-closed)
+    /// until all current voters report `>= SHARD_SM_VERSION_V2` and
+    /// [`ShardCommand::SetStateMachineVersion`] commits. Single-voter shards start directly at
+    /// `supported_version`.
+    pub fn spawn_with_version(
+        shard_id: ShardId,
+        config: RaftConfig,
+        bound: Option<BoundRaftNode<ShardStateMachine>>,
+        supported_version: ShardStateMachineVersion,
+    ) -> Result<Self, RaftError> {
+        let supported = supported_version.clamp(SHARD_SM_VERSION_V1, CURRENT_SHARD_SM_VERSION);
+        let initial_sm_version = if config.initial_config.voters.len() <= 1 {
+            supported
+        } else {
+            SHARD_SM_VERSION_V1
+        };
+        let self_id = config.node_id;
+        let sm = ShardStateMachine::with_versions(shard_id, supported, initial_sm_version);
         let node = RaftNode::spawn(config, sm, bound)?;
-        Ok(Self { shard_id, node })
+        let mut voter_versions = HashMap::new();
+        voter_versions.insert(self_id, supported);
+        Ok(Self {
+            shard_id,
+            supported_version: supported,
+            voter_versions: Mutex::new(voter_versions),
+            node,
+        })
+    }
+
+    /// Highest state-machine version supported by this replica's binary.
+    pub fn supported_version(&self) -> ShardStateMachineVersion {
+        self.supported_version
+    }
+
+    /// Record the reported state-machine version for voter `node_id`.
+    pub fn report_voter_version(&self, node_id: NodeId, version: ShardStateMachineVersion) {
+        let clamped = version.clamp(SHARD_SM_VERSION_V1, CURRENT_SHARD_SM_VERSION);
+        self.voter_versions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(node_id, clamped);
+    }
+
+    /// Probe voter `node_id`'s `"RVSC"` RPC endpoint for its [`ShardCapabilities`] and record its
+    /// reported `supported_version`. Unreachable or N-1 peers fail closed to
+    /// [`SHARD_SM_VERSION_V1`].
+    pub fn probe_voter_capabilities(
+        &self,
+        node_id: NodeId,
+        rpc_addr: SocketAddr,
+        timeout: Duration,
+    ) -> ShardCapabilities {
+        let caps = crate::server::probe_shard_capabilities(rpc_addr, timeout);
+        self.report_voter_version(node_id, caps.supported_version);
+        caps
+    }
+
+    /// Compute the shard's effective state-machine version as `min` over all current voters
+    /// (with any unknown voter defaulting to [`SHARD_SM_VERSION_V1`], fail-closed).
+    pub fn effective_version(&self) -> ShardStateMachineVersion {
+        let Ok(membership) = self.node.membership() else {
+            return SHARD_SM_VERSION_V1;
+        };
+        if membership.voters.is_empty() {
+            return self.supported_version;
+        }
+        let versions = self
+            .voter_versions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        membership
+            .voters
+            .iter()
+            .map(|voter_id| {
+                versions
+                    .get(voter_id)
+                    .copied()
+                    .unwrap_or(SHARD_SM_VERSION_V1)
+            })
+            .min()
+            .unwrap_or(SHARD_SM_VERSION_V1)
+            .min(self.supported_version)
+    }
+
+    /// Return this replica's supported and effective state-machine capabilities.
+    pub fn capabilities(&self) -> ShardCapabilities {
+        ShardCapabilities {
+            supported_version: self.supported_version,
+            effective_version: self.effective_version(),
+        }
+    }
+
+    /// Return the state-machine version currently applied on this replica's [`ShardStateMachine`].
+    pub fn applied_state_machine_version(&self) -> Result<ShardStateMachineVersion, RaftError> {
+        self.node.query_state(|sm| sm.state_machine_version())
+    }
+
+    /// If `effective_version()` is higher than this replica's applied state-machine version,
+    /// replicate [`ShardCommand::SetStateMachineVersion`] so every replica transitions
+    /// deterministically at the same Raft log index.
+    pub fn ensure_effective_version_activated(
+        &self,
+    ) -> Result<ShardStateMachineVersion, RaftError> {
+        let eff = self.effective_version();
+        let applied = self.applied_state_machine_version()?;
+        if eff > applied {
+            let payload = ShardCommand::SetStateMachineVersion { version: eff }.encode()?;
+            let receipt = self.node.propose(payload)?;
+            check_ok_reply(&receipt.response)?;
+        }
+        Ok(eff)
     }
 
     pub fn shard_id(&self) -> ShardId {
@@ -788,14 +985,44 @@ impl ReplicatedShardLog {
     }
 
     /// Replicate and apply an [`ExitRecord`].
+    ///
+    /// When `effective_version() < SHARD_SM_VERSION_V2`, an [`ExitReason::Moved`] exit is
+    /// validated via a linearizable read and returns [`ExitOutcome::NonTerminalMoved`] (or
+    /// `Deduplicated` / validation error) without proposing to Raft, matching v1 replicas
+    /// bit-for-bit and preventing mixed-version divergence.
     pub fn append_exit(&self, record: ExitRecord) -> Result<ExitOutcome, RaftError> {
+        if record.reason == ExitReason::Moved {
+            if self.effective_version() < SHARD_SM_VERSION_V2 {
+                return self
+                    .node
+                    .linearizable_query(move |sm| {
+                        sm.shard_log().validate_non_terminal_moved_exit(record)
+                    })?
+                    .map_err(|e| RaftError::StateMachine(e.to_string()));
+            }
+            self.ensure_effective_version_activated()?;
+        }
         let payload = ShardCommand::Exit(record).encode()?;
         let receipt = self.node.propose(payload)?;
         decode_exit_reply(&receipt.response)
     }
 
     /// Replicate that `manifest` is a snapshot of `job_id`, owned by the job's tenant.
+    ///
+    /// Refused before proposing to Raft whenever `effective_version() < SHARD_SM_VERSION_V2`.
     pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), RaftError> {
+        let eff = self.effective_version();
+        if eff < SHARD_SM_VERSION_V2 {
+            return Err(RaftError::StateMachine(
+                LogError::UnsupportedCapability {
+                    feature: "record_manifest_owner",
+                    required: SHARD_SM_VERSION_V2,
+                    effective: eff,
+                }
+                .to_string(),
+            ));
+        }
+        self.ensure_effective_version_activated()?;
         let payload = ShardCommand::ManifestOwner { job_id, manifest }.encode()?;
         let receipt = self.node.propose(payload)?;
         check_ok_reply(&receipt.response).map(|_| ())
@@ -1324,5 +1551,92 @@ mod tests {
             .unwrap();
         assert!(follower.shard_log().manifest_owned(1, &[0xA1; 32]));
         assert!(!follower.shard_log().manifest_owned(2, &[0xA1; 32]));
+    }
+
+    #[test]
+    fn shard_sm_version_gating_and_snapshot_header_compatibility() {
+        // Start a v2-capable SM at effective version V1 (mixed-version cluster state).
+        let mut sm = ShardStateMachine::with_versions(7, SHARD_SM_VERSION_V2, SHARD_SM_VERSION_V1);
+        assert_eq!(sm.state_machine_version(), SHARD_SM_VERSION_V1);
+
+        let create = ShardCommand::CreateBatch {
+            now_unix_ms: 1000,
+            requests: vec![make_req(7, 1)],
+        }
+        .encode()
+        .unwrap();
+        sm.apply(1, LeaderTerm(1), &create);
+        let job = JobId::new(7, 1);
+        let place = ShardCommand::Placement(PlacementRecord::assigned(
+            job,
+            10,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            2,
+        ))
+        .encode()
+        .unwrap();
+        decode_placement_reply(&sm.apply(2, LeaderTerm(1), &place)).unwrap();
+
+        // At V1, ManifestOwner is refused during apply as well, and ExitReason::Moved without
+        // move intent returns NonTerminalMoved.
+        let owner_cmd = ShardCommand::ManifestOwner {
+            job_id: job,
+            manifest: [0xE1; 32],
+        }
+        .encode()
+        .unwrap();
+        assert!(check_ok_reply(&sm.apply(3, LeaderTerm(1), &owner_cmd)).is_err());
+        assert!(!sm.shard_log().manifest_owned(1, &[0xE1; 32]));
+
+        let moved_rec = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: job,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Moved,
+            exited_at_unix_ms: 2000,
+        };
+        let moved_cmd = ShardCommand::Exit(moved_rec).encode().unwrap();
+        assert_eq!(
+            decode_exit_reply(&sm.apply(4, LeaderTerm(1), &moved_cmd)).unwrap(),
+            ExitOutcome::NonTerminalMoved { record: moved_rec }
+        );
+
+        // Snapshot at V1 keeps header bytes[6..8] == [0, 0] so v1 followers can install it.
+        let snap_v1 = sm.encode_snapshot().unwrap();
+        assert_eq!(&snap_v1[6..8], &[0, 0]);
+        let mut v1_follower =
+            ShardStateMachine::with_versions(7, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V1);
+        v1_follower.restore_snapshot(&snap_v1).unwrap();
+        assert_eq!(v1_follower.state_machine_version(), SHARD_SM_VERSION_V1);
+
+        // Activate V2 deterministically via SetStateMachineVersion.
+        let set_v2 = ShardCommand::SetStateMachineVersion {
+            version: SHARD_SM_VERSION_V2,
+        }
+        .encode()
+        .unwrap();
+        check_ok_reply(&sm.apply(5, LeaderTerm(1), &set_v2)).unwrap();
+        assert_eq!(sm.state_machine_version(), SHARD_SM_VERSION_V2);
+
+        // Now ManifestOwner and stop exit succeed, and snapshot preserves V2.
+        check_ok_reply(&sm.apply(6, LeaderTerm(1), &owner_cmd)).unwrap();
+        assert!(sm.shard_log().manifest_owned(1, &[0xE1; 32]));
+        assert!(matches!(
+            decode_exit_reply(&sm.apply(7, LeaderTerm(1), &moved_cmd)).unwrap(),
+            ExitOutcome::Recorded { .. }
+        ));
+
+        let snap_v2 = sm.encode_snapshot().unwrap();
+        assert_eq!(&snap_v2[6..8], &SHARD_SM_VERSION_V2.to_le_bytes());
+        let mut restarted =
+            ShardStateMachine::with_versions(7, SHARD_SM_VERSION_V2, SHARD_SM_VERSION_V1);
+        restarted.restore_snapshot(&snap_v2).unwrap();
+        assert_eq!(restarted.state_machine_version(), SHARD_SM_VERSION_V2);
+        assert!(restarted.shard_log().manifest_owned(1, &[0xE1; 32]));
     }
 }
