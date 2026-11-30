@@ -1063,8 +1063,10 @@ fn vdso_pages_map_into_every_address_space_and_fork_and_release_cleanly() {
     let _guard = host.shared_guard();
 
     let layout = rvisor_kernel_arch::arm64::ARM64_LAYOUT;
-    let vvar_va = layout.sigreturn_trampoline_page + 2 * PAGE_U64;
-    let vdso_va = layout.sigreturn_trampoline_page + 3 * PAGE_U64;
+    let guard_va = layout.vdso_guard_page().expect("vdso guard page");
+    let vvar_va = layout.vvar_page().expect("vvar page");
+    let vdso_va = layout.vdso_page().expect("vdso page");
+    let reserved_tail_va = layout.sigreturn_trampoline_page + 4 * PAGE_U64;
     let image = vec![0x7F, b'E', b'L', b'F', 2, 1, 1];
     let pool = Arc::new(ExtentPool::new());
     let platform = MockPlatform::new_arm64_ptrace(host);
@@ -1085,13 +1087,24 @@ fn vdso_pages_map_into_every_address_space_and_fork_and_release_cleanly() {
         )
     };
 
-    // Rejected placements: on the trampoline, in user memory, or both pages equal.
+    // Rejected placements: guard page, trampoline, unmapped reserved tail (Page 4+),
+    // user_mappable, swapped slots, or both pages equal.
     for (a, b) in [
+        (guard_va, vdso_va),
+        (vvar_va, guard_va),
         (layout.sigreturn_trampoline_page, vdso_va),
+        (vvar_va, layout.sigreturn_trampoline_page),
+        (reserved_tail_va, vdso_va),
+        (vvar_va, reserved_tail_va),
         (0x0040_0000, vdso_va),
+        (vvar_va, 0x0040_0000),
+        (vdso_va, vvar_va),
         (vdso_va, vdso_va),
     ] {
-        assert!(matches!(new_mm(config(a, b)), Err(MmError::InvalidLayout)));
+        assert!(
+            matches!(new_mm(config(a, b)), Err(MmError::InvalidLayout)),
+            "expected InvalidLayout for vvar={a:#x}, vdso={b:#x}"
+        );
     }
     assert_eq!(pool.live_frames(), 0);
 

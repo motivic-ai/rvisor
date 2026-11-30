@@ -992,6 +992,7 @@ dependencies = [
  "rustix",
  "rvisor-blob",
  "rvisor-image",
+ "rvisor-infra-ami",
  "rvisor-protocol",
  "rvisor-sdk",
  "signal-hook",
@@ -1417,6 +1418,7 @@ dependencies = [
 name = "rvisor-warden-control"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-kernel-core",
  "rvisor-protocol",
 ]

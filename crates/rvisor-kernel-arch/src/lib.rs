@@ -20,7 +20,10 @@ pub mod layout;
 pub mod stack;
 pub mod x86_64;
 
-pub use layout::{AddressRange, AddressSpaceLayout};
+pub use layout::{
+    AddressRange, AddressSpaceLayout, VDSO_CODE_PAGE_OFFSET, VDSO_GUARD_PAGE_OFFSET,
+    VDSO_VVAR_PAGE_OFFSET,
+};
 
 /// Supported target guest architectures.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]

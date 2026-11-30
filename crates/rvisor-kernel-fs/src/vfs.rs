@@ -452,6 +452,24 @@ impl Vfs {
         self.fs_contexts.controlling_tty(fs_ctx)
     }
 
+    /// Clear the controlling terminal on every live [`FsContext`] belonging to
+    /// session `sid` (Linux `session_clear_tty`). When `pty_id` is `Some(id)`,
+    /// only contexts currently attached to `id` are cleared.
+    pub fn session_clear_tty(&self, sid: u32, pty_id: Option<u64>, thread: &RegisteredThread) {
+        if sid == 0 {
+            return;
+        }
+        for fc in self.tasks.session_fs_contexts(sid, thread) {
+            let matches = match pty_id {
+                Some(id) => self.fs_contexts.controlling_tty(fc).ok().flatten() == Some(id),
+                None => true,
+            };
+            if matches {
+                let _ = self.fs_contexts.set_controlling_tty(fc, None);
+            }
+        }
+    }
+
     /// Mount a standard `/dev` (`devfs`) at `dev_path` (mounted read-only for directory
     /// mutations while character devices remain openable `O_RDWR`) AND mount a dynamic
     /// `devpts` at `<dev_path>/pts` wired into [`Self::pty_registry`].
@@ -2597,6 +2615,50 @@ impl Vfs {
             FileKind::PTY_SLAVE => Ok((ctx.backend_id, false)),
             _ => Err(Errno::ENOTTY),
         })
+    }
+
+    /// `TIOCGPTPEER`: open the slave end of the PTY master `master_fd` directly
+    /// without traversing `/dev/pts/<n>`, installing a new descriptor in `fd_table`
+    /// with `flags` (`O_RDWR`/`O_RDONLY`/`O_WRONLY`, `O_NONBLOCK`, `O_CLOEXEC`).
+    ///
+    /// Returns `(new_fd, pty_id)`.
+    pub fn open_pty_peer(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        master_fd: u32,
+        flags: OpenFlags,
+    ) -> Result<(u32, u64), Errno> {
+        let (pty_id, is_master) = self.pty_of_fd(thread, fd_table, master_fd)?;
+        if !is_master {
+            return Err(Errno::ENOTTY);
+        }
+        let pty_idx = self.ptys.open_slave(pty_id, false)?;
+        let cloexec = flags.contains(OpenFlags::CLOEXEC);
+        let status_flags = OpenFlags::from_bits(flags.status_bits() & !OpenFlags::PATH.bits());
+        let spec = FileDescSpec {
+            kind: FileKind::PTY_SLAVE,
+            flags: status_flags,
+            mount: Handle::INVALID,
+            dentry: Handle::INVALID,
+            inode: Handle::INVALID,
+            backend_id: pty_id,
+            backend_aux: pty_idx as u64,
+        };
+        let file_h = match self.files.alloc(thread, spec) {
+            Ok(h) => h,
+            Err(e) => {
+                self.ptys.release_slave(pty_id, thread);
+                return Err(e);
+            }
+        };
+        match fd_table.alloc_fd_from(0, file_h, cloexec) {
+            Ok(new_fd) => Ok((new_fd, pty_id)),
+            Err(e) => {
+                self.unpin_file(thread, PinnedFile(file_h));
+                Err(e)
+            }
+        }
     }
 
     /// Task-aware blocking read across all file kinds (blocks in `WaitKind::Interruptible`

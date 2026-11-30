@@ -112,12 +112,21 @@ pub(crate) struct KernelPage {
     kind: MappingKind,
 }
 
-fn validate_kernel_page(layout: &AddressSpaceLayout, va: u64) -> Result<(), MmError> {
+fn validate_kernel_page(
+    layout: &AddressSpaceLayout,
+    va: u64,
+    expected: Option<u64>,
+) -> Result<(), MmError> {
     let ps = layout.page_size;
-    if !va.is_multiple_of(ps)
+    let Some(slot) = expected else {
+        return Err(MmError::InvalidLayout);
+    };
+    if va != slot
+        || !va.is_multiple_of(ps)
         || !layout.vdso_reserved.contains_range(va, ps)
         || layout.is_user_mappable(va, ps)
         || va == layout.sigreturn_trampoline_page
+        || layout.vdso_guard_page() == Some(va)
     {
         return Err(MmError::InvalidLayout);
     }
@@ -129,8 +138,8 @@ fn alloc_vdso_pages(
     layout: &AddressSpaceLayout,
     cfg: &VdsoConfig,
 ) -> Result<Vec<KernelPage>, MmError> {
-    validate_kernel_page(layout, cfg.vvar_va)?;
-    validate_kernel_page(layout, cfg.vdso_va)?;
+    validate_kernel_page(layout, cfg.vvar_va, layout.vvar_page())?;
+    validate_kernel_page(layout, cfg.vdso_va, layout.vdso_page())?;
     if cfg.vvar_va == cfg.vdso_va || cfg.image.is_empty() || cfg.image.len() > PAGE_SIZE {
         return Err(MmError::InvalidLayout);
     }

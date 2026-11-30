@@ -536,6 +536,7 @@ impl Kernel {
                 vfs.close_all_fds(thread, &table);
             }
             if let Some(fc) = fs_ctx {
+                let _ = tasks.swap_fs_context(task, Handle::INVALID);
                 vfs.unpin_fs_context(thread, fc);
             }
         }
@@ -571,12 +572,16 @@ impl Kernel {
             if parent.is_valid() {
                 self.vcpus.kick_thread_group(tasks, parent);
             }
+            if res.orphaned_pgrp_signaled {
+                self.vcpus.kick_all();
+            }
             // A session leader takes its controlling terminal with it.
             if let (Some(vfs), Some(sid)) = (&self.vfs, session)
                 && tgid == Some(sid)
                 && let Some(pty) = vfs.pty_registry().session_tty(sid)
             {
                 vfs.pty_registry().disassociate(pty, true, thread);
+                vfs.session_clear_tty(sid, Some(pty), thread);
             }
             if is_init {
                 *self.init_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
@@ -664,6 +669,9 @@ pub fn run_guest_task(
         return Ok(killed);
     }
     kernel.vcpus.insert(handle, vcpu);
+    if let Some(fc) = fs_ctx {
+        let _ = kernel.tasks.swap_fs_context(handle, fc);
+    }
     if let (Some(vfs), Some(ft)) = (&kernel.vfs, &files)
         && let Some(meta) = kernel.tasks.task_meta(thread, handle)
         && meta.tid == meta.tgid
@@ -748,6 +756,7 @@ pub fn run_guest_task(
                     vfs.close_all_fds(thread, &table);
                 }
                 if let Some(fc) = fs_ctx {
+                    let _ = kernel.tasks.swap_fs_context(handle, Handle::INVALID);
                     vfs.unpin_fs_context(thread, fc);
                 }
             }
@@ -909,6 +918,7 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
 
     let mut handles = tasks.task_handles(thread, parent_task).unwrap_or_default();
     handles.address_space = child_as;
+    handles.fs_context = fs_ctx.unwrap_or(Handle::INVALID);
     let ctid = if flags & (CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID) != 0 {
         a.child_tid
     } else {
