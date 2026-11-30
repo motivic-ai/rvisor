@@ -183,10 +183,15 @@ impl VolumeServer {
         Ok(())
     }
 
+    /// Run the accept loop on the current thread until `stop` becomes `true`, then join active
+    /// connection handler threads before returning.
+    pub fn serve_until(self, stop: Arc<AtomicBool>) -> Result<(), VolumeError> {
+        run_accept_loop(self.listener, self.service, self.tls_config, stop)
+    }
+
     /// Run the accept loop on the current thread until the stop flag (never set here) triggers.
     pub fn serve_forever(self) -> Result<(), VolumeError> {
-        let stop = Arc::new(AtomicBool::new(false));
-        run_accept_loop(self.listener, self.service, self.tls_config, stop)
+        self.serve_until(Arc::new(AtomicBool::new(false)))
     }
 
     /// Spawn the accept loop on a background thread and return a drop-stopping handle.
