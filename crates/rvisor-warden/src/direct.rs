@@ -23,6 +23,7 @@ use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_direct_elf, resolve_image_boot, resolve_rootfs_elf};
 use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
+use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 
 const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(20);
@@ -48,7 +49,7 @@ pub fn run_direct(args: &DirectRunArgs) -> Result<i32, WardenError> {
         stderr_passthrough: true,
         root,
         gpus: args.gpus.clone(),
-        nic_socket: args.net.nic_socket.clone(),
+        nic: args.net.nic_socket.clone().map(NicSource::Connect),
         data_socket: args.data_socket.clone(),
         ..args
             .net

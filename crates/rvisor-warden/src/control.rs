@@ -37,6 +37,7 @@ use crate::runtime::{
     LiveSnapshotter, PlatformBackend, RunningSandbox, SandboxCompletion, ensure_host_initialized,
     monotonic_nanos, now_unix_ms,
 };
+use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
@@ -144,6 +145,13 @@ pub fn run_control_socket_with_fs_launcher<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
+    // Bound before the control socket, so a worker that reached the control socket can
+    // already connect here to hand over the NIC.
+    let nic = args
+        .nic_socket
+        .as_deref()
+        .map(NicSource::listen)
+        .transpose()?;
     // Rule: Bind the listening Unix control socket BEFORE booting any guest.
     // The warden NEVER connects out; the worker connects to it.
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
@@ -166,7 +174,7 @@ where
         match server.recv_command_timeout(MAX_MONITOR_SLICE) {
             Ok(None) => continue,
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
-                match start_sandbox_from_blob_dir(args, &req, &mut launcher) {
+                match start_sandbox_from_blob_dir(args, &req, &nic, &mut launcher) {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
                     Err(err) => {
                         eprintln!("rvisor-warden: cold boot failed: {err}");
@@ -184,6 +192,7 @@ where
                         args.platform,
                         &args.blob_dir,
                         &req,
+                        &nic,
                         server.lease_fence(),
                     )
                 };
@@ -457,6 +466,7 @@ fn start_sandbox_from_manifest(
     platform: PlatformBackend,
     blob_dir: &Path,
     req: &WardenStartFromManifest,
+    nic: &Option<NicSource>,
     fence: Option<LeaseFence>,
 ) -> Result<RunningSandbox, WardenError> {
     if fence.is_some_and(|f| f.is_expired()) {
@@ -477,14 +487,20 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
-    let (sandbox, _info) =
-        RunningSandbox::restore_on_backend(platform, &store, &req.manifest, options)?;
+    let (sandbox, _info) = RunningSandbox::restore_on_backend_with_nic(
+        platform,
+        &store,
+        &req.manifest,
+        options,
+        nic.clone(),
+    )?;
     Ok(sandbox)
 }
 
 fn start_sandbox_from_blob_dir<F>(
     args: &ControlSocketArgs,
     req: &WardenStartColdBoot,
+    nic: &Option<NicSource>,
     launcher: &mut F,
 ) -> Result<RunningSandbox, WardenError>
 where
@@ -496,6 +512,7 @@ where
     };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
     let fs = SandboxFsConfig {
+        nic: nic.clone(),
         data_socket: args.data_socket.clone(),
         ..SandboxFsConfig::for_job(req.job_id)
     };
@@ -548,6 +565,10 @@ fn on_running_command(
             client_id,
             correlation_id,
         } => snapshots.start(request, client_id, correlation_id),
+        ControlCommand::ConsoleResize { rows, cols } => {
+            // Forward to `RunningSandbox::resize_tty` once kernel #422 lands (#391).
+            let _ = (rows, cols);
+        }
         _ => {}
     }
 }

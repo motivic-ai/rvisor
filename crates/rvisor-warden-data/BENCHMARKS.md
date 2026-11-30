@@ -521,3 +521,61 @@ trial 5 order: native Linux -> rvisor KVM (nested) -> rvisor SeccompTrap -> runs
 | guest clock_gettime (ns)   | 19.000 [19.000-20.000] | 8176.000 [4945.000-59569.000] | 59410.000 [4652.000-93714.000] | 29703.000 [16090.000-36483.000] | 15358.000 [14295.000-17564.000] |
 host load average at end: 51.66 63.17 52.34 39/1253 466511
 ```
+
+
+## Same-worker `/run/rvisor/data` fast path: `WorkerRelayDataFile` (`RingPair` shm) vs `DataFile` (Unix socket -> `rvisor-infra-data`)
+
+### What it measures
+
+Compares two `/run/rvisor/data` `FileOps` implementations driven through the exact same `Vfs::write` / `Vfs::read` path with identical `RVDT` v1 binary wire frames in a single `--release` invocation (`--test-threads=1`, 3 back-to-back trials alternating order per trial):
+
+- **`WorkerRelayDataFile` (`RingPair` shm):** `/run/rvisor/data` decodes `RVDT` v1 frames and executes same-worker `Ping`, `Ring`, and `Queue` RPCs directly over `WardenDataClient` (`rvisor_ring::RingPair` shared memory) -> `WorkerDataDaemon` with zero TCP/network hops and zero mio wake-thread hops.
+- **`DataFile` (Unix socket -> `rvisor-infra-data`):** `/run/rvisor/data` forwards raw `RVDT` v1 bytes over a non-blocking host Unix socket to an in-memory `rvisor-infra-data` `DataServer` (`DataService::in_memory()`).
+
+Workloads (every reply status and payload count verified):
+
+- `Ping 1c`: 200 warm-up + 2000 sequential `Ping` RPCs (p50, p99, mean µs).
+- `RingAppend+Fetch 64B B=64`: 10 warm-up + 500 rounds of `RingAppend` (64 × 64 B) followed by `RingFetch` (64 items).
+- `RingAppend+Fetch 64B B=256`: 10 warm-up + 250 rounds of `RingAppend` (256 × 64 B) followed by `RingFetch` (256 items).
+- `QueuePut+Get+Ack 64B B=64`: 10 warm-up + 400 rounds of `QueuePut` (64 × 64 B), `QueueGet` (64 items), and `QueueAck` (64 delivery IDs).
+
+### Command
+
+```
+cargo test --release -p rvisor-warden-data --test guest_worker_relay bench_shm_vs_unix_same_run -- --ignored --nocapture --test-threads=1
+```
+
+### Environment
+
+- Branch `data-guest-shm-bridge` (parent commit `ec002aac`), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` profile (optimised).
+- AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, x86_64, Linux `6.18.58.1-microsoft-standard-WSL2`.
+- 1-minute host load average at run start: `4.68` (5m `8.88`, 15m `9.49`).
+
+### Results (3 trials, median [min-max])
+
+| Workload | `WorkerRelayDataFile` (`RingPair` shm) | `DataFile` (Unix -> `rvisor-infra-data`) | Speedup (median) |
+|---|---:|---:|---:|
+| Ping 1c p50 (µs) | 0.61 [0.60–0.61] | 25.33 [24.65–26.56] | 41.5× lower |
+| Ping 1c p99 (µs) | 0.72 [0.65–0.92] | 72.88 [68.62–88.83] | 101.2× lower |
+| Ping 1c mean (µs) | 0.70 [0.68–0.72] | 27.98 [25.02–29.06] | 40.0× lower |
+| RingAppend+Fetch 64B B=64 (M msgs/s) | 6.06 [4.94–6.76] | 0.70 [0.70–0.71] | 8.6× higher |
+| RingAppend+Fetch 64B B=64 (MiB/s) | 369.66 [301.40–412.52] | 42.98 [42.62–43.11] | 8.6× higher |
+| RingAppend+Fetch 64B B=256 (M msgs/s) | 6.69 [6.67–7.04] | 2.29 [2.26–2.35] | 2.9× higher |
+| RingAppend+Fetch 64B B=256 (MiB/s) | 408.26 [406.95–429.45] | 139.75 [138.13–143.55] | 2.9× higher |
+| QueuePut+Get+Ack 64B B=64 (M msgs/s) | 3.62 [3.01–3.70] | 0.56 [0.50–0.59] | 6.4× higher |
+| QueuePut+Get+Ack 64B B=64 (MiB/s) | 220.70 [183.86–226.07] | 34.39 [30.45–36.29] | 6.4× higher |
+
+### What it decides
+
+Every single row has completely disjoint min–max spreads across all 3 trials: bridging `/run/rvisor/data` directly over `rvisor_ring::RingPair` shared memory to `WorkerDataDaemon` (with inline dispatch and no mio wake-thread hop) cuts single-request `RVDT` v1 RTT by **41.5×** at p50 (`0.61 µs` vs `25.33 µs`) and **101×** at p99 (`0.72 µs` vs `72.88 µs`), and increases same-worker `Ring` and `Queue` throughput by **2.9×–8.6×**.
+
+### Raw output
+
+```text
+trial 0 (shm first)  shm=BenchSample { ping_p50_us: 0.601, ping_p99_us: 0.652, ping_mean_us: 0.6763695000000001, ring_b64_mmsgs_s: 4.9381275762172985, ring_b64_mib_s: 301.3993881968566, ring_b256_mmsgs_s: 6.688883514556787, ring_b256_mib_s: 408.25705044902264, queue_b64_mmsgs_s: 3.012432402664308, queue_b64_mib_s: 183.86428238917895 }
+trial 0 (shm first)  unix=BenchSample { ping_p50_us: 25.328, ping_p99_us: 72.877, ping_mean_us: 27.975872499999998, ring_b64_mmsgs_s: 0.706312206240339, ring_b64_mib_s: 43.109875869161314, ring_b256_mmsgs_s: 2.263161957633679, ring_b256_mib_s: 138.13244370322747, queue_b64_mmsgs_s: 0.5946094748975855, queue_b64_mib_s: 36.29208220810459 }
+trial 1 (unix first) unix=BenchSample { ping_p50_us: 26.56, ping_p99_us: 88.827, ping_mean_us: 29.0640025, ring_b64_mmsgs_s: 0.6982605565813077, ring_b64_mib_s: 42.61844217415208, ring_b256_mmsgs_s: 2.2896245555937123, ring_b256_mib_s: 139.74759250449904, queue_b64_mmsgs_s: 0.4988819976482391, queue_b64_mib_s: 30.449340676772405 }
+trial 1 (unix first) shm=BenchSample { ping_p50_us: 0.611, ping_p99_us: 0.721, ping_mean_us: 0.7245949999999999, ring_b64_mmsgs_s: 6.056535105475505, ring_b64_mib_s: 369.66156649630767, ring_b256_mmsgs_s: 6.667540392272237, ring_b256_mib_s: 406.95436964552226, queue_b64_mmsgs_s: 3.703956100017811, queue_b64_mib_s: 226.07153930772773 }
+trial 2 (shm first)  shm=BenchSample { ping_p50_us: 0.611, ping_p99_us: 0.921, ping_mean_us: 0.7026335, ring_b64_mmsgs_s: 6.758649064328399, ring_b64_mib_s: 412.5152016802001, ring_b256_mmsgs_s: 7.0360884273605775, ring_b256_mib_s: 429.4487565527696, queue_b64_mmsgs_s: 3.6159652776934212, queue_b64_mib_s: 220.7010057185926 }
+trial 2 (shm first)  unix=BenchSample { ping_p50_us: 24.646, ping_p99_us: 68.618, ping_mean_us: 25.015022500000004, ring_b64_mmsgs_s: 0.7041306570764658, ring_b64_mib_s: 42.97672467507726, ring_b256_mmsgs_s: 2.351924142214679, ring_b256_mib_s: 143.55005750822016, queue_b64_mmsgs_s: 0.5634495845010514, queue_b64_mib_s: 34.390233429019254 }
+```
