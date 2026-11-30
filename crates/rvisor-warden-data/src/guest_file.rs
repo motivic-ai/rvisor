@@ -54,7 +54,7 @@
 //!   safe std and mio do not offer.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -71,6 +71,8 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
+use super::scope::{ConnFilter, DataScope, ScopeState, read_and_observe};
+
 /// Default guest directory of the data file.
 pub const DATA_FILE_DIR: &[u8] = b"/run/rvisor";
 /// Guest path of the data file under the default directory.
@@ -82,9 +84,10 @@ pub const MAX_CONNS: usize = 64;
 /// Receive buffer per connection.
 pub const RX_BUF: usize = 64 << 10;
 
-const NODE_NAME: &[u8] = b"data";
-/// Major 240 is the first of Linux's local/experimental character majors.
-const NODE_RDEV: u64 = makedev(240, 0);
+/// Node name of the data file inside [`DATA_FILE_DIR`] (`/run/rvisor`).
+pub const DATA_FILE_NAME: &[u8] = b"data";
+/// Device number of the data file character node (major 240: Linux local/experimental char).
+pub const DATA_FILE_RDEV: u64 = makedev(240, 0);
 /// Never a connection id: ids start at 1, and `O_PATH` descriptions carry 0.
 const STOP: Token = Token(0);
 const INTEREST: Interest = Interest::READABLE.add(Interest::WRITABLE);
@@ -102,11 +105,18 @@ struct State {
     drained: bool,
     eof: bool,
     rx_err: Option<Errno>,
+    filter: Option<ConnFilter>,
 }
 
 impl State {
     fn readable(&self) -> bool {
-        self.start < self.end || self.eof || self.rx_err.is_some()
+        self.start < self.end
+            || self.eof
+            || self.rx_err.is_some()
+            || self
+                .filter
+                .as_ref()
+                .is_some_and(ConnFilter::has_injectable_local_replies)
     }
 
     fn events(&self) -> PollEvents {
@@ -117,7 +127,8 @@ impl State {
         }
     }
 
-    /// Move what the socket holds into the buffer, until it would block or the buffer is full.
+    /// Move what the socket holds (and any frame-boundary-aligned local error replies) into
+    /// the receive buffer, until it would block or the buffer is full.
     fn fill(&mut self) {
         if self.start == self.end {
             (self.start, self.end) = (0, 0);
@@ -126,16 +137,56 @@ impl State {
             (self.start, self.end) = (0, self.end - self.start);
         }
         self.drained = false;
+
+        // Drain any locally-synthesized error frames first when at a clean upstream boundary.
+        // If `rx` fills before all local replies are copied out, stop before reading upstream
+        // so a local error frame is never split by upstream bytes.
+        if let Some(ref mut filter) = self.filter
+            && filter.has_injectable_local_replies()
+        {
+            let n = filter.drain_local_replies_into(&mut self.rx[self.end..]);
+            self.end += n;
+            if filter.has_local_replies() {
+                return;
+            }
+        }
+
         while self.end < self.rx.len() && !self.eof && self.rx_err.is_none() {
-            match self.stream.read(&mut self.rx[self.end..]) {
+            match read_and_observe(
+                &mut self.stream,
+                &mut self.rx[self.end..],
+                self.filter.as_mut(),
+            ) {
                 Ok(0) => self.eof = true,
-                Ok(n) => self.end += n,
+                Ok(n) => {
+                    self.end += n;
+                    if let Some(ref mut filter) = self.filter
+                        && filter.has_injectable_local_replies()
+                    {
+                        let added = filter.drain_local_replies_into(&mut self.rx[self.end..]);
+                        self.end += added;
+                        if filter.has_local_replies() {
+                            return;
+                        }
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.drained = true;
-                    return;
+                    break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => self.rx_err = Some(errno(&e)),
+            }
+        }
+
+        if let Some(ref mut filter) = self.filter
+            && self.end < self.rx.len()
+            && filter.has_injectable_local_replies()
+        {
+            let n = filter.drain_local_replies_into(&mut self.rx[self.end..]);
+            self.end += n;
+            if filter.has_local_replies() {
+                self.drained = false;
             }
         }
     }
@@ -179,22 +230,62 @@ impl Conn {
         Err(Errno::EAGAIN)
     }
 
-    fn write(&self, data: &[u8]) -> Result<usize, Errno> {
-        let mut st = self.state();
-        match st.stream.write(data) {
-            Ok(n) => {
-                if n < data.len() {
-                    st.ready.0 &= !PollEvents::OUT.0;
+    fn write(
+        &self,
+        data: &[u8],
+        shared: &Shared,
+        thread: &RegisteredThread,
+    ) -> Result<usize, Errno> {
+        let mut notify_in = false;
+        let res = {
+            let mut st = self.state();
+            if st.filter.is_some() {
+                let State {
+                    stream,
+                    ready,
+                    filter,
+                    ..
+                } = &mut *st;
+                let f = filter.as_mut().expect("checked");
+                match f.write(stream, data) {
+                    Ok((n, produced_reply)) => {
+                        if f.has_tx_pending() || n < data.len() {
+                            ready.0 &= !PollEvents::OUT.0;
+                        }
+                        if produced_reply {
+                            st.fill();
+                            notify_in = st.readable();
+                        }
+                        Ok(n)
+                    }
+                    Err(e) => {
+                        if e == Errno::EAGAIN {
+                            ready.0 &= !PollEvents::OUT.0;
+                        }
+                        Err(e)
+                    }
                 }
-                Ok(n)
-            }
-            Err(e) => {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    st.ready.0 &= !PollEvents::OUT.0;
+            } else {
+                match st.stream.write(data) {
+                    Ok(n) => {
+                        if n < data.len() {
+                            st.ready.0 &= !PollEvents::OUT.0;
+                        }
+                        Ok(n)
+                    }
+                    Err(e) => {
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            st.ready.0 &= !PollEvents::OUT.0;
+                        }
+                        Err(errno(&e))
+                    }
                 }
-                Err(errno(&e))
             }
+        };
+        if notify_in {
+            shared.notify(self, PollEvents::IN, thread);
         }
+        res
     }
 
     fn readiness(&self) -> PollEvents {
@@ -307,6 +398,14 @@ fn wake_loop(mut poll: Poll, shared: &Shared, domain: &Arc<QuiescenceDomain>) {
             let mut ev = guest_events(event);
             {
                 let mut st = conn.state();
+                if ev.contains(PollEvents::OUT) && st.filter.is_some() {
+                    let State { stream, filter, .. } = &mut *st;
+                    if let Some(f) = filter.as_mut()
+                        && matches!(f.flush_tx(stream), Ok(false))
+                    {
+                        ev.0 &= !PollEvents::OUT.0;
+                    }
+                }
                 st.ready |= ev;
                 if event.is_readable() || event.is_read_closed() || event.is_error() {
                     st.fill();
@@ -325,6 +424,7 @@ fn wake_loop(mut poll: Poll, shared: &Shared, domain: &Arc<QuiescenceDomain>) {
 /// [`FileOps`] of the guest data file; one host connection per open file description.
 pub struct DataFile {
     socket: PathBuf,
+    scope: Option<Arc<ScopeState>>,
     shared: Arc<Shared>,
     registry: Registry,
     waker: Waker,
@@ -341,8 +441,35 @@ impl DataFile {
         dir: &[u8],
         socket: impl Into<PathBuf>,
     ) -> Result<Arc<Self>, Errno> {
-        let file = Self::new(vfs, socket.into()).map_err(|e| errno(&e))?;
-        let file = Arc::new(file);
+        Self::install_inner(vfs, thread, fs_ctx, dir, socket.into(), None)
+    }
+
+    /// Create a scoped data file enforcing `scope` (namespace pinning, guest opcode allowlist,
+    /// and per-sandbox `object_id` / `session_id` isolation).
+    pub fn install_scoped(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        dir: &[u8],
+        socket: impl Into<PathBuf>,
+        scope: DataScope,
+    ) -> Result<Arc<Self>, Errno> {
+        Self::install_inner(vfs, thread, fs_ctx, dir, socket.into(), Some(scope))
+    }
+
+    fn install_inner(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        dir: &[u8],
+        socket: PathBuf,
+        scope: Option<DataScope>,
+    ) -> Result<Arc<Self>, Errno> {
+        let file = match scope {
+            Some(s) => Self::new_scoped(vfs, socket, s),
+            None => Self::new(vfs, socket),
+        }
+        .map_err(|e| errno(&e))?;
         vfs.register_file_ops(DATA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
 
         let mut prefix = Vec::with_capacity(dir.len());
@@ -355,18 +482,32 @@ impl DataFile {
             }
         }
         let at = vfs.lookup_path(thread, fs_ctx, dir, LookupFlags::MUST_BE_DIR)?;
-        let spec = CreateInodeSpec::char_dev(0o666, NODE_RDEV, DATA_FILE_KIND, 0);
+        let spec = CreateInodeSpec::char_dev(0o666, DATA_FILE_RDEV, DATA_FILE_KIND, 0);
         let created = vfs
             .mounts()
             .get_fs_for_thread(thread, at.mount)
             .ok_or(Errno::ENOENT)
-            .and_then(|fs| fs.create_entry(thread, at.dentry, NODE_NAME, &spec, false));
+            .and_then(|fs| fs.create_entry(thread, at.dentry, DATA_FILE_NAME, &spec, false));
         vfs.unpin_path(thread, at);
         created?;
         Ok(file)
     }
 
-    fn new(vfs: &Vfs, socket: PathBuf) -> io::Result<Self> {
+    /// Construct an unscoped [`DataFile`] backed by `socket` without creating a directory entry.
+    pub fn new(vfs: &Vfs, socket: impl Into<PathBuf>) -> io::Result<Arc<Self>> {
+        Self::build(vfs, socket.into(), None)
+    }
+
+    /// Construct a scoped [`DataFile`] enforcing `scope` without creating a directory entry.
+    pub fn new_scoped(
+        vfs: &Vfs,
+        socket: impl Into<PathBuf>,
+        scope: DataScope,
+    ) -> io::Result<Arc<Self>> {
+        Self::build(vfs, socket.into(), Some(ScopeState::new(scope)))
+    }
+
+    fn build(vfs: &Vfs, socket: PathBuf, scope: Option<Arc<ScopeState>>) -> io::Result<Arc<Self>> {
         let poll = Poll::new()?;
         let registry = poll.registry().try_clone()?;
         let waker = Waker::new(&registry, STOP)?;
@@ -383,13 +524,14 @@ impl DataFile {
         let wake_thread = thread::Builder::new()
             .name("data-file-wake".into())
             .spawn(move || wake_loop(poll, &bg, &domain))?;
-        Ok(Self {
+        Ok(Arc::new(Self {
             socket,
+            scope,
             shared,
             registry,
             waker,
             wake_thread: Some(wake_thread),
-        })
+        }))
     }
 
     /// Number of open file descriptions holding a host connection.
@@ -431,7 +573,7 @@ impl FileOps for DataFile {
         if !ctx.flags.is_writable() {
             return Err(Errno::EBADF);
         }
-        self.conn(ctx)?.write(data)
+        self.conn(ctx)?.write(data, &self.shared, ctx.thread)
     }
 
     fn poll_readiness(&self, ctx: &FileOpContext<'_>) -> PollEvents {
@@ -490,6 +632,7 @@ impl FileOps for DataFile {
                 drained: false,
                 eof: false,
                 rx_err: None,
+                filter: self.scope.as_ref().map(|s| ConnFilter::new(Arc::clone(s))),
             }),
         };
         conns.insert(id, Arc::new(conn));
