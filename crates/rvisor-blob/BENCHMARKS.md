@@ -135,3 +135,69 @@ Prior to freezing workspace dependencies, a standalone comparator run on the sam
 - `arm64` Linux hardware (NEON / SHA2 crypto extensions) and bare-metal NVMe I/O.
 - Real WAN S3 latency/egress (tested locally via latency-injected `MockS3Server`).
 - 64-thread multi-socket NUMA scaling.
+
+---
+
+## Step 11 — HTTP/1.1 Keep-Alive & TLS Session Reuse (`RustlsHttpTransport`)
+
+Reproducible loopback comparator for `RustlsHttpTransport` HTTP/1.1 keep-alive connection pooling and TLS session resumption (`Resumption::in_memory_sessions(256)`) against `PlainHttpTransport` (`Connection: close`) and `RustlsHttpTransport::with_keep_alive(false)`.
+
+### Command
+
+```sh
+cargo bench -p rvisor-blob --bench http_keepalive
+```
+
+Benchmark source: [`benches/http_keepalive.rs`](benches/http_keepalive.rs).
+
+### Environment
+
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads), 80 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+- **Toolchain & Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` (`--release` optimized)
+- **Commit:** `storage-s3-keepalive` (on top of `origin/main` `681a1881`)
+
+### Raw Output (3 Trials × 500 Requests, 50 Warmup)
+
+```text
+rvisor-blob HTTP/1.1 Keep-Alive & TLS Session Reuse Benchmark (loopback, EC P-256)
+
+=== HEAD (0 B body) (3 trials x 500 reqs, warmup 50) ===
+transport                                        | trial1 us | trial2 us | trial3 us |   min / med / max | conns
+-----------------------------------------------------------------------------------------------------------------
+PlainHttpTransport (http, close)                 |    153.38 |    148.02 |    149.81 | 148.0/149.8/153.4 |  1550
+RustlsHttpTransport (http, keep-alive)           |     91.25 |     85.80 |     84.71 |  84.7/ 85.8/ 91.2 |     1
+RustlsHttpTransport (https, close, full hs)      |    538.96 |    564.90 |    548.75 | 539.0/548.7/564.9 |  1550
+RustlsHttpTransport (https, close, resumed)      |    449.49 |    463.27 |    495.69 | 449.5/463.3/495.7 |  1550
+RustlsHttpTransport (https, keep-alive)          |    106.17 |    109.18 |    109.33 | 106.2/109.2/109.3 |     1
+  delta (https keep-alive vs PlainHttpTransport close): -40.64 us/req
+  delta (https keep-alive vs http keep-alive):          +23.38 us/req
+  delta (https close full vs PlainHttpTransport close): +398.93 us/req
+  delta (https close res. vs PlainHttpTransport close): +313.46 us/req
+  savings (https close full -> https keep-alive):       439.57 us/req (5.03x faster)
+  savings (https close res. -> https keep-alive):       354.10 us/req (4.24x faster)
+
+=== GET 64 KiB (3 trials x 500 reqs, warmup 50) ===
+transport                                        | trial1 us | trial2 us | trial3 us |   min / med / max | conns
+-----------------------------------------------------------------------------------------------------------------
+PlainHttpTransport (http, close)                 |    195.41 |    199.31 |    186.24 | 186.2/195.4/199.3 |  1550
+RustlsHttpTransport (http, keep-alive)           |    109.24 |    104.46 |    104.12 | 104.1/104.5/109.2 |     1
+RustlsHttpTransport (https, close, full hs)      |    556.72 |    552.33 |    585.94 | 552.3/556.7/585.9 |  1550
+RustlsHttpTransport (https, close, resumed)      |    530.43 |    580.35 |    591.51 | 530.4/580.4/591.5 |  1550
+RustlsHttpTransport (https, keep-alive)          |    166.81 |    172.89 |    114.46 | 114.5/166.8/172.9 |     1
+  delta (https keep-alive vs PlainHttpTransport close): -28.60 us/req
+  delta (https keep-alive vs http keep-alive):          +62.35 us/req
+  delta (https close full vs PlainHttpTransport close): +361.31 us/req
+  delta (https close res. vs PlainHttpTransport close): +384.95 us/req
+  savings (https close full -> https keep-alive):       389.90 us/req (3.34x faster)
+  savings (https close res. -> https keep-alive):       413.54 us/req (3.48x faster)
+```
+
+### Decision
+
+- **HTTP/1.1 keep-alive + TLS session resumption enabled by default in `RustlsHttpTransport`:**
+  - `HEAD` reused-connection TLS delta is **`-40.64 us/req`** vs `PlainHttpTransport` (`Connection: close`) and **`+23.38 us/req`** vs plain HTTP keep-alive (saving **`439.57 us/req`**, **5.03× faster** than full-handshake `Connection: close`, reusing 1 TCP/TLS connection across all 1,550 requests).
+  - `GET 64 KiB` reused-connection TLS delta is **`-28.60 us/req`** vs `PlainHttpTransport` (`Connection: close`) and **`+62.35 us/req`** vs plain HTTP keep-alive (saving **`389.90 us/req`**, **3.34× faster** than full-handshake `Connection: close`).
+  - Both workloads meet the Step 11 target (`< 100 us/req` reused-connection delta).
+  - Bounded idle pool (`MAX_IDLE_PER_HOST = 8`, `MAX_IDLE_TOTAL = 32`, `DEFAULT_IDLE_TTL = 30s`) with `Resumption::in_memory_sessions(256)` keeps memory/FD usage bounded while cutting fresh-connection handshake cost by ~85 us/req on `HEAD` after idle eviction.
+- **Not measured on this host:** `arm64` Linux TLS crypto performance and WAN S3 RTT / server-side idle-timeout churn.
