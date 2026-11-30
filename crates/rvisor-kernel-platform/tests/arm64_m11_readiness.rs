@@ -220,11 +220,20 @@ fn arm64_m11_precopy_dirty_convergence_and_destination_resume() {
 
     // Pre-copy rounds:
     //   Round 1: dirty all 512 pages (stride 1 page)
-    //   Round 2: read + `DC CVAU` on untouched page 1 (must NOT fault), `DC ZVA` on page 3 (MUST
-    //            fault as `Access::WRITE`), plus dirty 64 strided pages (stride 8 -> indices
-    //            0, 8, 16, ..., 504). Total unique dirty pages = 65 (64 strided + page 3).
+    //   Round 2: read + `DC CVAU` on untouched page 1 (must NOT fault), optional `DC ZVA` on
+    //            page 3 when the host supports EL0 `DC ZVA` within one 4 KiB page (MUST fault
+    //            as `Access::WRITE`), plus dirty 64 strided pages (stride 8 -> indices
+    //            0, 8, 16, ..., 504). Total unique dirty pages = 65 (or 64 without DC ZVA).
     //   Round 3: dirty 4 pages (stride 128 -> indices 0, 128, 256, 384)
     //   Round 4 (stop-the-world): 0 writes -> must converge to 0 dirty pages!
+    let dczva_supported = arm64_host_info()
+        .dczid_block_bytes
+        .is_some_and(|b| b <= PAGE_SIZE as u32);
+    let (zva_probe, round2_expected_dirty) = if dczva_supported {
+        (DATA_VA + 3 * PAGE_SIZE, 65)
+    } else {
+        (0, 64)
+    };
     let rounds: &[(usize, u64, u64, u64, u64, usize)] = &[
         (512, PAGE_SIZE, 1u64 << 32, 0, 0, 512),
         (
@@ -232,8 +241,8 @@ fn arm64_m11_precopy_dirty_convergence_and_destination_resume() {
             8 * PAGE_SIZE,
             2u64 << 32,
             DATA_VA + PAGE_SIZE, // page 1: read + DC CVAU only (no write fault)
-            DATA_VA + 3 * PAGE_SIZE, // page 3: DC ZVA (must fault as Access::WRITE)
-            65,
+            zva_probe,           // page 3: DC ZVA (must fault as Access::WRITE when enabled)
+            round2_expected_dirty,
         ),
         (4, 128 * PAGE_SIZE, 3u64 << 32, 0, 0, 4),
         (0, PAGE_SIZE, 4u64 << 32, 0, 0, 0),
@@ -679,7 +688,11 @@ fn arm64_m11_host_info_and_cross_backend_caps_consistency() {
         info.ami_cpu_caps_mask,
         arm64_ami_cpu_caps_mask(&info.features)
     );
-    assert_eq!(info.page_size_bytes, PAGE_SIZE as u32);
+    assert!(
+        info.page_size_bytes.is_power_of_two() && info.page_size_bytes >= PAGE_SIZE as u32,
+        "unexpected host page size {}",
+        info.page_size_bytes
+    );
 
     let systrap = SeccompTrapPlatform::new().expect("SeccompTrapPlatform");
     let ptrace = PtracePlatform::new().expect("PtracePlatform");
@@ -893,69 +906,76 @@ fn arm64_m11_vdso_bracketed_calibration_and_cross_host_monotonicity() {
     // SAFETY: `dst_space` is alive with an empty vDSO hole.
     let dst_vdso =
         unsafe { install_arm64_vdso(&host, &plat, dst_space) }.expect("install dst vdso");
-    let dst_vvar_ptr = dst_vdso.vvar_region().base as *mut u8;
-    // SAFETY: `dst_vvar_ptr` is a live 4 KiB page owned by `dst_vdso`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            snapshot_vvar_bytes.as_ptr(),
-            dst_vvar_ptr,
-            PAGE_SIZE as usize,
+    {
+        let dst_vvar_ptr = dst_vdso.vvar_region().base as *mut u8;
+        // SAFETY: `dst_vvar_ptr` is a live 4 KiB page owned by `dst_vdso`. Neither
+        // `dst_vdso.updater()` nor `dst_vdso.updater_mut()` is touched anywhere after
+        // `install_arm64_vdso`, and `dst_vdso` remains alive for this entire inner block.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                snapshot_vvar_bytes.as_ptr(),
+                dst_vvar_ptr,
+                PAGE_SIZE as usize,
+            );
+        }
+        // Re-wrap the restored page with `VvarUpdater::from_restored_raw` (which must clear
+        // `mult` to 0 while preserving `mono_clamp_ns` so stale source counter ticks can never be
+        // interpreted on a destination host) and re-calibrate for the destination host.
+        // SAFETY: `dst_vvar_ptr` points to a valid page-aligned `VvarPage` restored from
+        // snapshot; `dst_vdso`'s internal updater is never accessed after installation, and
+        // `restored_updater` goes out of scope at the end of this block before
+        // `dst_vdso.uninstall(...)` releases the backing region.
+        let mut restored_updater =
+            unsafe { VvarUpdater::from_restored_raw(dst_vvar_ptr as *mut _) }
+                .expect("from_restored_raw");
+        let pre_cal = restored_updater.snapshot();
+        assert_eq!(
+            pre_cal.mult, 0,
+            "from_restored_raw must disarm vDSO fast path (mult == 0) until destination calibrates"
+        );
+        assert!(
+            pre_cal.mono_clamp_ns >= frozen.mono_clamp_ns,
+            "from_restored_raw must preserve mono_clamp_ns across restore"
+        );
+        let dst_vvar = restored_updater
+            .calibrate_from_host(&host)
+            .expect("destination bracketed calibration");
+        assert!(
+            dst_vvar.mult != 0 && dst_vvar.cntfrq_hz > 0,
+            "destination calibration must succeed without fallback"
+        );
+
+        let mono_after = read_guest_clock(
+            &plat,
+            dst_space,
+            dst_vcpu,
+            dst_ts_host,
+            ts_va,
+            CLOCK_MONOTONIC,
+        );
+        let real_after = read_guest_clock(
+            &plat,
+            dst_space,
+            dst_vcpu,
+            dst_ts_host,
+            ts_va,
+            CLOCK_REALTIME,
+        );
+        assert!(
+            mono_after >= mono_before,
+            "CLOCK_MONOTONIC regressed across restore: before={mono_before}, after={mono_after}"
+        );
+        assert!(
+            mono_after - mono_before < 5_000_000_000,
+            "CLOCK_MONOTONIC jumped implausibly (>5s): delta={} ns",
+            mono_after - mono_before
+        );
+        assert!(
+            real_after.abs_diff(real_before) < 5_000_000_000,
+            "CLOCK_REALTIME jumped implausibly (>5s): before={real_before}, after={real_after}"
         );
     }
-    // Re-wrap the restored page with `VvarUpdater::from_restored_raw` (which must clear
-    // `mult` to 0 while preserving `mono_clamp_ns` so stale source counter ticks can never be
-    // interpreted on a destination host) and re-calibrate for the destination host.
-    // SAFETY: `dst_vvar_ptr` points to a valid page-aligned `VvarPage` restored from snapshot.
-    let mut restored_updater = unsafe { VvarUpdater::from_restored_raw(dst_vvar_ptr as *mut _) }
-        .expect("from_restored_raw");
-    let pre_cal = restored_updater.snapshot();
-    assert_eq!(
-        pre_cal.mult, 0,
-        "from_restored_raw must disarm vDSO fast path (mult == 0) until destination calibrates"
-    );
-    assert!(
-        pre_cal.mono_clamp_ns >= frozen.mono_clamp_ns,
-        "from_restored_raw must preserve mono_clamp_ns across restore"
-    );
-    let dst_vvar = restored_updater
-        .calibrate_from_host(&host)
-        .expect("destination bracketed calibration");
-    assert!(
-        dst_vvar.mult != 0 && dst_vvar.cntfrq_hz > 0,
-        "destination calibration must succeed without fallback"
-    );
 
-    let mono_after = read_guest_clock(
-        &plat,
-        dst_space,
-        dst_vcpu,
-        dst_ts_host,
-        ts_va,
-        CLOCK_MONOTONIC,
-    );
-    let real_after = read_guest_clock(
-        &plat,
-        dst_space,
-        dst_vcpu,
-        dst_ts_host,
-        ts_va,
-        CLOCK_REALTIME,
-    );
-    assert!(
-        mono_after >= mono_before,
-        "CLOCK_MONOTONIC regressed across restore: before={mono_before}, after={mono_after}"
-    );
-    assert!(
-        mono_after - mono_before < 5_000_000_000,
-        "CLOCK_MONOTONIC jumped implausibly (>5s): delta={} ns",
-        mono_after - mono_before
-    );
-    assert!(
-        real_after.abs_diff(real_before) < 5_000_000_000,
-        "CLOCK_REALTIME jumped implausibly (>5s): before={real_before}, after={real_after}"
-    );
-
-    let _ = restored_updater;
     dst_vdso
         .uninstall(&host, &plat, dst_space)
         .expect("uninstall dst vdso");
