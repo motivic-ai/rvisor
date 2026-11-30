@@ -15,7 +15,9 @@ pub mod json;
 pub mod membership_adapter;
 pub mod policy;
 pub mod pool_scaler;
+pub mod reconcile;
 pub mod rollout;
+pub mod shadow;
 pub mod signals;
 pub mod state_machine;
 

@@ -1194,12 +1194,14 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
         println!("(no workers)");
     } else {
         println!(
-            "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
-            "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "RECLAIMABLE", "ACTIVE"
+            "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+            "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "REGION", "AZ", "RECLAIMABLE", "ACTIVE"
         );
         for w in &workers {
             let endpoint = w.endpoint.as_deref().unwrap_or("-");
             let arch = w.arch.as_deref().unwrap_or("-");
+            let region = w.region_id.as_deref().unwrap_or("-");
+            let az = w.az_id.as_deref().unwrap_or("-");
             let reclaim = w
                 .reclaimable
                 .map_or_else(|| "-".to_owned(), |b| b.to_string());
@@ -1207,8 +1209,8 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 .active_sandboxes
                 .map_or_else(|| "-".to_owned(), |n| n.to_string());
             println!(
-                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
-                w.worker_id, w.state, endpoint, arch, reclaim, active
+                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                w.worker_id, w.state, endpoint, arch, region, az, reclaim, active
             );
         }
     }
@@ -1389,12 +1391,14 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             println!("(no workers)");
         } else {
             println!(
-                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
-                "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "RECLAIMABLE", "ACTIVE"
+                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "REGION", "AZ", "RECLAIMABLE", "ACTIVE"
             );
             for w in &resp.workers {
                 let endpoint = w.endpoint.as_deref().unwrap_or("-");
                 let arch = w.arch.as_deref().unwrap_or("-");
+                let region = w.region_id.as_deref().unwrap_or("-");
+                let az = w.az_id.as_deref().unwrap_or("-");
                 let reclaim = w
                     .reclaimable
                     .map_or_else(|| "-".to_owned(), |b| b.to_string());
@@ -1402,8 +1406,8 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                     .active_sandboxes
                     .map_or_else(|| "-".to_owned(), |n| n.to_string());
                 println!(
-                    "{:<10} {:<10} {:<24} {:<10} {:<12} {:<8}",
-                    w.worker_id, w.state, endpoint, arch, reclaim, active
+                    "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                    w.worker_id, w.state, endpoint, arch, region, az, reclaim, active
                 );
             }
         }
@@ -3968,7 +3972,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --api-key-file <PATH>        Read that key from PATH, written with a fresh random key (mode 0600) if missing;\n\
              \x20                              the env file names PATH, never the key\n\
              \x20 --insecure-no-auth           Allow a non-loopback --listen without a key\n\
-             \x20 --client-env <PATH>          Write RVISOR_API_URL, RVISOR_API_KEY and RVISOR_SPEC_DIGEST (mode 0600) to PATH,\n\
+             \x20 --client-env <PATH>          Write RVISOR_API_URL, RVISOR_RPC_URL, RVISOR_API_KEY and RVISOR_SPEC_DIGEST (mode 0600) to PATH,\n\
              \x20                              the one file a client on another machine needs\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
