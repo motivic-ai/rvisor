@@ -34,7 +34,8 @@ pub use extent_tree::{
     EXTENT_TREE_VERSION, ExtentBacking, ExtentEntry, ExtentKey, ExtentTreeConfig, ExtentTreeNode,
     ExtentTreeReader, ExtentTreeWriteStats, ExtentTreeWriter, ExtentUpdate, InternalChild,
     MAX_TREE_DEPTH, OBJECT_NS_ADDRESS_SPACE, OBJECT_NS_FILE_CONTENT, OBJECT_NS_GPU_MEMORY,
-    address_space_object_id, file_content_object_id, gpu_memory_object_id,
+    OBJECT_NS_SHARED_ANON, address_space_object_id, file_content_object_id, gpu_memory_object_id,
+    is_shared_anon_object_id, shared_anon_object_id, shared_anon_raw_id,
 };
 pub use handover::{
     BlueHandoverCallbacks, BlueHandoverOutcome, CrashInjector, CrashPoint, ExtentPayloadDescriptor,

@@ -2161,7 +2161,11 @@ impl TcpShard {
                         delivered_bytes.div_ceil(rcv_mss).min(u8::MAX as usize) as u8;
                     opts.unacked_data_segs = opts.unacked_data_segs.saturating_add(segs_delivered);
                     let quickack = (opts.opt_flags & OPT_FLAG_QUICKACK) != 0;
-                    if !self.config.enable_delayed_ack || quickack || opts.unacked_data_segs >= 2 {
+                    if !self.config.enable_delayed_ack
+                        || quickack
+                        || opts.unacked_data_segs >= 2
+                        || tuple.remote_addr().is_loopback()
+                    {
                         send_immediate_ack = true;
                     } else {
                         hot.flags |= HOT_FLAG_NEED_ACK;

@@ -656,7 +656,14 @@ impl NetStack {
         (frames.len(), actions)
     }
 
-    /// Drain all queued outbound external TX frames into `sink` (zero-copy when pending in TCP shards).
+    /// Drain all queued outbound external TX frames into `sink` without holding `tx_queue` across
+    /// sink I/O (ring pushes / `eventfd` wakeups). Unsent frames on sink backpressure are prepended
+    /// back to the front of `tx_queue` in FIFO order.
+    ///
+    /// # Concurrency
+    /// Callers must serialize concurrent invocations of `drain_tx_batch` (single-drainer
+    /// contract, satisfied by `WardenShmNicPump`'s `shared.tx` lock) to preserve strict FIFO
+    /// frame ordering.
     pub fn drain_tx_batch(
         &self,
         sink: &mut impl TxFrameSink,
@@ -664,19 +671,48 @@ impl NetStack {
     ) -> (usize, DeferredActions) {
         let (_, actions) = self.with_tx(now_us, |tx| self.tcp.flush_all_pending_tx(now_us, tx));
 
+        let mut local = {
+            let mut q = self.tx_queue.lock().unwrap();
+            if q.is_empty() {
+                return (0, actions);
+            }
+            core::mem::take(&mut *q)
+        };
+
         let mut drained = 0usize;
-        let mut q = self.tx_queue.lock().unwrap();
-        while let Some(frame) = q.pop_front() {
+        while let Some(frame) = local.pop_front() {
             let ok = sink.emit_in_place(frame.meta, frame.bytes.len(), |dst| {
                 dst.copy_from_slice(&frame.bytes);
             });
             if !ok {
-                q.push_front(frame);
+                local.push_front(frame);
+                let mut q = self.tx_queue.lock().unwrap();
+                while let Some(unsent) = local.pop_back() {
+                    q.push_front(unsent);
+                }
                 break;
             }
             drained += 1;
         }
         (drained, actions)
+    }
+
+    /// Move all queued outbound external TX frames into `out` without copying payloads or
+    /// holding `tx_queue` during subsequent NIC ring emission (`O(1)` swap when `out` is empty).
+    pub fn drain_tx_frames(
+        &self,
+        out: &mut VecDeque<CapturedFrame>,
+        now_us: u64,
+    ) -> (usize, DeferredActions) {
+        let (_, actions) = self.with_tx(now_us, |tx| self.tcp.flush_all_pending_tx(now_us, tx));
+        let mut q = self.tx_queue.lock().unwrap();
+        let n = q.len();
+        if out.is_empty() {
+            core::mem::swap(out, &mut *q);
+        } else {
+            out.append(&mut *q);
+        }
+        (n, actions)
     }
 
     /// Advance all TCP/reassembly timers at `now_us` and drain any pending loopback frames.
