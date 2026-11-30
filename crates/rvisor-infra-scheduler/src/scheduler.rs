@@ -2125,6 +2125,25 @@ impl SchedulerServer {
         self.shared.lock_state().worker_table.row_by_id(worker_id)
     }
 
+    /// Return the interned [`rvisor_protocol::GpuSlotClass`] inventory advertised by `worker_id`.
+    pub fn worker_gpu_classes(&self, worker_id: WorkerId) -> Vec<rvisor_protocol::GpuSlotClass> {
+        self.shared
+            .lock_state()
+            .worker_table
+            .worker_gpu_classes(worker_id)
+    }
+
+    /// Return all worker IDs in the columnar [`WorkerTable`] matching `req`.
+    pub fn filter_workers_by_gpu_requirement(
+        &self,
+        req: &crate::gpu_class::GpuClassRequirement,
+    ) -> Vec<WorkerId> {
+        self.shared
+            .lock_state()
+            .worker_table
+            .filter_workers_by_gpu_requirement(req)
+    }
+
     /// Evaluate a batch of placement requests against this scheduler's live columnar
     /// [`WorkerTable`], active [`ReservationTracker`], and live WebAssembly [`PluginHost`].
     pub fn place_batch(&self, requests: &[BatchPlacementRequest]) -> BatchPlacementResult {
@@ -3192,6 +3211,11 @@ fn handle_worker_connection(
             );
             let host_meta = WorkerHostMeta::from_probe(&join_req.probe, lease_expires_at);
             state.worker_table.upsert(row, host_meta);
+            state.worker_table.set_worker_gpu_classes(
+                worker_id,
+                join_req.probe.gpu_count,
+                &join_req.probe.gpu_classes,
+            );
             state.reservations.advance_lease_term(worker_id, lease_term);
             let now = Instant::now();
             state.session_leases.retain(|_, at| now < *at);

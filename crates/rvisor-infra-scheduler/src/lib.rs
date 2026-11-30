@@ -17,6 +17,7 @@ pub mod blackout;
 pub mod bursting;
 pub mod constraint_hooks;
 pub mod filter;
+pub mod gpu_class;
 pub mod hook_chain;
 mod log_handle;
 pub mod membership_bridge;
@@ -60,8 +61,13 @@ pub use constraint_hooks::{
 pub use filter::{
     AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,
     MIN_X86_64_USER_VA_BITS, PlacementCandidate, REQUIRED_PAGE_SIZE_BYTES, StageContext, StageSpec,
-    check_host_guardrails, classify_affinity, compute_placement_score, deterministic_tie_breaker,
-    filter_candidate, resolve_sticky_target, run_builtin_stages, select_worker,
+    candidate_matches_gpu_requirement, check_host_guardrails, classify_affinity,
+    compute_placement_score, deterministic_tie_breaker, filter_candidate, resolve_sticky_target,
+    run_builtin_stages, select_worker, select_worker_with_gpu_requirement,
+};
+pub use gpu_class::{
+    GpuClassId, GpuClassInterner, GpuClassRequirement, WorkerGpuSlot, gpu_model_matches,
+    is_gpu_slot_checkpointable,
 };
 pub use hook_chain::{
     BuiltinOomFallback, BuiltinPlacementFallback, BurstPlacementContext, ChainEvalOutcome,

@@ -6,6 +6,9 @@
 
 use std::fmt;
 
+use rvisor_protocol::HostProbe;
+
+use crate::probe::{ProbeError, gpu_facts_from_host_probe};
 use crate::registry::{MachineCatalogEntry, MachineRegistry};
 use crate::version::{BinaryVersion, VersionRolloutWindow};
 
@@ -35,6 +38,24 @@ pub struct HostHardwareFacts {
     pub observed_gpu_count: u16,
     /// Monotonic `vN` version of the worker binary.
     pub binary_version: BinaryVersion,
+}
+
+impl HostHardwareFacts {
+    /// Populate `observed_gpu_kind` and `observed_gpu_count` from a worker's [`HostProbe`]
+    /// (`gpu_classes` and `gpu_count`).
+    ///
+    /// When `probe.gpu_classes` is non-empty, both `observed_gpu_kind` and `observed_gpu_count`
+    /// are derived via [`gpu_facts_from_host_probe`]. When `probe.gpu_classes` is empty,
+    /// `observed_gpu_count` is updated from `probe.gpu_count` and `observed_gpu_kind` is cleared
+    /// if `probe.gpu_count == 0`.
+    pub fn apply_host_probe_gpu_classes(&mut self, probe: &HostProbe) -> Result<(), ProbeError> {
+        let (kind, count) = gpu_facts_from_host_probe(probe)?;
+        self.observed_gpu_count = count;
+        if kind.is_some() || count == 0 {
+            self.observed_gpu_kind = kind;
+        }
+        Ok(())
+    }
 }
 
 /// Configurable tolerance bounds for [`MachineRegistry::verify_hello_facts`].
@@ -363,5 +384,232 @@ impl MachineRegistry {
             binary_version: facts.binary_version,
             registry_digest: self.registry_digest(),
         })
+    }
+
+    /// Validate a worker's [`HostProbe`] GPU inventory (`gpu_count` and `gpu_classes`) against
+    /// the frozen [`MachineProfile`] for `machine_type`.
+    ///
+    /// - When `probe.gpu_classes` is non-empty, derives the canonical GPU kind and physical
+    ///   count via [`gpu_facts_from_host_probe`] and enforces exact model and count agreement
+    ///   (rejecting heterogeneous GPUs and model/count mismatches).
+    /// - When `probe.gpu_classes` is empty (CPU-only host or legacy v2/v3 join without
+    ///   `gpu_classes`), validates `probe.gpu_count == entry.profile.gpu_count`.
+    pub fn verify_host_probe_gpu_classes(
+        &self,
+        machine_type: &str,
+        probe: &HostProbe,
+    ) -> Result<(), HelloVerifyError> {
+        let entry = self
+            .get(machine_type)
+            .ok_or_else(|| HelloVerifyError::UnknownMachineType {
+                machine_type: machine_type.to_owned(),
+            })?;
+
+        if probe.gpu_classes.is_empty() {
+            if probe.gpu_count != entry.profile.gpu_count {
+                return Err(HelloVerifyError::GpuMismatch {
+                    expected_kind: entry.profile.gpu_kind.clone(),
+                    expected_count: entry.profile.gpu_count,
+                    observed_kind: None,
+                    observed_count: probe.gpu_count,
+                });
+            }
+            return Ok(());
+        }
+
+        let (observed_kind, observed_count) = match gpu_facts_from_host_probe(probe) {
+            Ok(pair) => pair,
+            Err(ProbeError::HeterogeneousGpus { first, other }) => {
+                return Err(HelloVerifyError::GpuMismatch {
+                    expected_kind: entry.profile.gpu_kind.clone(),
+                    expected_count: entry.profile.gpu_count,
+                    observed_kind: Some(format!("heterogeneous:{first}+{other}")),
+                    observed_count: probe.gpu_count,
+                });
+            }
+            Err(_) => {
+                return Err(HelloVerifyError::GpuMismatch {
+                    expected_kind: entry.profile.gpu_kind.clone(),
+                    expected_count: entry.profile.gpu_count,
+                    observed_kind: None,
+                    observed_count: probe.gpu_count,
+                });
+            }
+        };
+
+        if observed_count != entry.profile.gpu_count || observed_kind != entry.profile.gpu_kind {
+            return Err(HelloVerifyError::GpuMismatch {
+                expected_kind: entry.profile.gpu_kind.clone(),
+                expected_count: entry.profile.gpu_count,
+                observed_kind,
+                observed_count,
+            });
+        }
+        Ok(())
+    }
+
+    /// Verify both `Hello` [`HostHardwareFacts`] and [`HostProbe::gpu_classes`] consistency
+    /// against the frozen [`MachineRegistry`].
+    pub fn verify_hello_facts_with_probe(
+        &self,
+        facts: &HostHardwareFacts,
+        probe: &HostProbe,
+        tolerances: &VerifyTolerances,
+    ) -> Result<VerifiedHostProfile, HelloVerifyError> {
+        let verified = self.verify_hello_facts(facts, tolerances)?;
+        self.verify_host_probe_gpu_classes(&facts.machine_type, probe)?;
+        Ok(verified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_protocol::{GpuClass, GpuSlotClass, HostArch};
+
+    fn base_probe(gpu_count: u16, gpu_classes: Vec<GpuSlotClass>) -> HostProbe {
+        HostProbe {
+            arch: HostArch::X86_64,
+            cpu_feature_fingerprint: [0u8; 32],
+            total_memory_mib: 65_536,
+            total_cpu_millis: 16_000,
+            has_kvm: true,
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            gpu_count,
+            kernel_major: 6,
+            kernel_minor: 8,
+            page_size_bytes: 4096,
+            user_va_bits: 47,
+            warden_build_digest: [0u8; 32],
+            gpu_classes,
+        }
+    }
+
+    fn h100_slot(count: u16, mig_profile: &str) -> GpuSlotClass {
+        GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x2330,
+                memory_mib: if mig_profile.is_empty() {
+                    81_920
+                } else {
+                    10_240
+                },
+                driver_version: "580.105.08".into(),
+                mig_profile: mig_profile.into(),
+            },
+            model: "NVIDIA H100 80GB HBM3".into(),
+            count,
+        }
+    }
+
+    fn l4_slot(count: u16) -> GpuSlotClass {
+        GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x27b8,
+                memory_mib: 23_034,
+                driver_version: "580.105.08".into(),
+                mig_profile: String::new(),
+            },
+            model: "NVIDIA L4".into(),
+            count,
+        }
+    }
+
+    #[test]
+    fn host_probe_gpu_classes_verify_against_builtin_machine_registry() {
+        let registry = MachineRegistry::builtin();
+
+        // Find the builtin H100 (8x nvidia-h100) and CPU entries.
+        let h100_entry = registry
+            .entries()
+            .find(|e| e.profile.gpu_kind.as_deref() == Some("nvidia-h100"))
+            .expect("builtin H100 class");
+        let cpu_entry = registry
+            .entries()
+            .find(|e| e.profile.gpu_count == 0)
+            .expect("builtin CPU class");
+
+        // 1. Whole-card H100 matches builtin H100 class.
+        let h100_probe = base_probe(
+            h100_entry.profile.gpu_count,
+            vec![h100_slot(h100_entry.profile.gpu_count, "")],
+        );
+        registry
+            .verify_host_probe_gpu_classes(&h100_entry.profile.machine_type, &h100_probe)
+            .expect("whole-card H100 should verify");
+
+        // 2. H100 partitioned into whole-card + MIG slices still maps to nvidia-h100 with physical count.
+        let mig_probe = base_probe(
+            h100_entry.profile.gpu_count,
+            vec![h100_slot(7, "1g.10gb"), h100_slot(7, "")],
+        );
+        registry
+            .verify_host_probe_gpu_classes(&h100_entry.profile.machine_type, &mig_probe)
+            .expect("H100 with MIG slices should verify against H100 machine class");
+
+        // 3. Apply probe GPU classes into HostHardwareFacts and run combined verify_hello_facts_with_probe.
+        let mut facts = HostHardwareFacts {
+            machine_type: h100_entry.profile.machine_type.clone(),
+            arch: h100_entry.profile.arch.clone(),
+            observed_vcpus: h100_entry.profile.cpu_millis / 1000,
+            observed_ram_mib: h100_entry.profile.ram_mib,
+            observed_disk_mib: h100_entry.profile.disk_mib,
+            observed_cpu_caps_mask: h100_entry.cpu_caps_mask,
+            observed_numa_nodes: h100_entry.profile.numa_nodes,
+            observed_gpu_kind: None,
+            observed_gpu_count: 0,
+            binary_version: BinaryVersion::new(1).unwrap(),
+        };
+        facts.apply_host_probe_gpu_classes(&h100_probe).unwrap();
+        assert_eq!(facts.observed_gpu_kind.as_deref(), Some("nvidia-h100"));
+        assert_eq!(facts.observed_gpu_count, h100_entry.profile.gpu_count);
+        registry
+            .verify_hello_facts_with_probe(&facts, &h100_probe, &VerifyTolerances::default())
+            .expect("combined hello + probe verification succeeds");
+
+        // 4. Model mismatch (L4 probe claiming H100 machine class) is rejected.
+        let l4_mismatch_probe = base_probe(
+            h100_entry.profile.gpu_count,
+            vec![l4_slot(h100_entry.profile.gpu_count)],
+        );
+        let err = registry
+            .verify_host_probe_gpu_classes(&h100_entry.profile.machine_type, &l4_mismatch_probe)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HelloVerifyError::GpuMismatch {
+                expected_kind: Some(ref exp),
+                observed_kind: Some(ref obs),
+                ..
+            } if exp == "nvidia-h100" && obs == "nvidia-l4"
+        ));
+
+        // 5. Heterogeneous GPUs on one host are rejected.
+        let hetero_probe = base_probe(
+            h100_entry.profile.gpu_count,
+            vec![h100_slot(4, ""), l4_slot(4)],
+        );
+        assert!(matches!(
+            registry.verify_host_probe_gpu_classes(&h100_entry.profile.machine_type, &hetero_probe),
+            Err(HelloVerifyError::GpuMismatch { .. })
+        ));
+
+        // 6. Empty gpu_classes: matches CPU machine class (0 GPUs) and legacy count-only check,
+        //    and rejects count mismatch.
+        let cpu_probe = base_probe(0, Vec::new());
+        registry
+            .verify_host_probe_gpu_classes(&cpu_entry.profile.machine_type, &cpu_probe)
+            .expect("CPU probe matches CPU machine class");
+        assert!(matches!(
+            registry.verify_host_probe_gpu_classes(&h100_entry.profile.machine_type, &cpu_probe),
+            Err(HelloVerifyError::GpuMismatch {
+                expected_count,
+                observed_count: 0,
+                ..
+            }) if expected_count == h100_entry.profile.gpu_count
+        ));
     }
 }

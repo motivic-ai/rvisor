@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use rvisor_protocol::{HostProbe, JobCreateRequest, JobTier, WorkerId};
 
+use crate::gpu_class::GpuClassRequirement;
 pub use crate::stages::{
     BUILTIN_STAGES, FilterReject, MIN_ARM64_USER_VA_BITS, MIN_X86_64_USER_VA_BITS,
     REQUIRED_PAGE_SIZE_BYTES, StageContext, StageSpec, check_host_guardrails, run_builtin_stages,
@@ -247,6 +248,16 @@ pub fn filter_candidate(
     run_builtin_stages(&ctx)
 }
 
+/// Return `true` when `candidate.probe` satisfies `gpu_req` (matching `probe.gpu_classes`,
+/// or `probe.gpu_count` for count-only requests when `gpu_classes` is empty).
+#[inline]
+pub fn candidate_matches_gpu_requirement(
+    candidate: &PlacementCandidate<'_>,
+    gpu_req: &GpuClassRequirement,
+) -> bool {
+    gpu_req.matches_probe(candidate.probe)
+}
+
 /// Select the highest-scoring eligible worker passing all built-in filter stages
 /// using the default spread policy (`seed = 0`).
 pub fn select_worker<'a>(
@@ -255,9 +266,27 @@ pub fn select_worker<'a>(
     excluded_workers: &HashSet<WorkerId>,
     now: Instant,
 ) -> Option<WorkerId> {
+    select_worker_with_gpu_requirement(candidates, request, None, excluded_workers, now)
+}
+
+/// Select the highest-scoring eligible worker passing all built-in filter stages and an
+/// optional [`GpuClassRequirement`] (matching `HostProbe::gpu_classes` or `gpu_count`),
+/// using the default spread policy (`seed = 0`).
+pub fn select_worker_with_gpu_requirement<'a>(
+    candidates: impl IntoIterator<Item = PlacementCandidate<'a>>,
+    request: &JobCreateRequest,
+    gpu_req: Option<&GpuClassRequirement>,
+    excluded_workers: &HashSet<WorkerId>,
+    now: Instant,
+) -> Option<WorkerId> {
     let tier = request.flags.tier().ok()?;
     let mut best: Option<(i64, WorkerId)> = None;
     for candidate in candidates {
+        if let Some(req) = gpu_req
+            && !candidate_matches_gpu_requirement(&candidate, req)
+        {
+            continue;
+        }
         if filter_candidate(&candidate, request, excluded_workers, now).is_err() {
             continue;
         }
