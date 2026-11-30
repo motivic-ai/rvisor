@@ -215,7 +215,10 @@ impl SandboxControl {
     /// still starting) and arm the hard-kill grace deadline.
     pub fn request_terminate(&self, grace_ms: u32) -> TerminateDelivery {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
+        if !guard.exit_finalized {
+            guard.stop_after_snapshot = false;
+        }
+        if guard.closed || guard.exit_finalized {
             return TerminateDelivery::AlreadyGone;
         }
         self.terminate_locked(&mut guard, grace_ms)
@@ -260,7 +263,10 @@ impl SandboxControl {
     pub fn mark_force_fence_killed(&self) {
         self.force_fence_killed.store(true, Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
+        if !guard.exit_finalized {
+            guard.stop_after_snapshot = false;
+        }
+        if guard.closed || guard.exit_finalized {
             return;
         }
         let now = Instant::now();
@@ -1050,7 +1056,12 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                     },
                 });
                 let _ = spec.reply_writer.send(&failed_event, spec.correlation_id);
-                shared.record_sandbox_exit(rec, &spec.socket_path, &spec.exit_journal_path);
+                shared.record_sandbox_exit(
+                    &spec.control,
+                    rec,
+                    &spec.socket_path,
+                    &spec.exit_journal_path,
+                );
                 return;
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
@@ -1348,15 +1359,13 @@ fn monitor_warden_until_exit(
     } else {
         synthesized_exit(&active, ExitReason::Failed, -1)
     };
-    let mut exit_record = exit_record;
-    control.finalize_exit(&mut exit_record);
-
-    shared.record_sandbox_exit(
+    let reason = shared.record_sandbox_exit(
+        &control,
         exit_record,
         &active.control_socket_path,
         &active.exit_journal_path,
     );
-    control.mark_exited(exit_record.reason);
+    control.mark_exited(reason);
 }
 
 /// SIGKILL the process supervising a job and reap it. A bare job's supervisor is first asked
@@ -1667,6 +1676,64 @@ mod tests {
         let mut rec = killed_record();
         control.finalize_exit(&mut rec);
         assert_eq!(rec.reason, ExitReason::Killed);
+    }
+
+    #[test]
+    fn terminate_after_stop_after_snapshot_clears_moved_rewrite() {
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        assert_eq!(
+            control.request_terminate(1_000),
+            TerminateDelivery::Delivered
+        );
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Killed);
+    }
+
+    #[test]
+    fn terminate_after_close_before_finalize_clears_moved_rewrite() {
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        control.mark_closed();
+        assert_eq!(
+            control.request_terminate(1_000),
+            TerminateDelivery::AlreadyGone
+        );
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Killed);
+    }
+
+    #[test]
+    fn force_fence_kill_after_stop_after_snapshot_clears_moved_rewrite() {
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        control.mark_force_fence_killed();
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Killed);
+
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        control.mark_closed();
+        control.mark_force_fence_killed();
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Killed);
+    }
+
+    #[test]
+    fn terminate_after_finalize_returns_already_gone() {
+        let control = SandboxControl::new();
+        assert!(control.stop_after_snapshot());
+        let mut rec = killed_record();
+        control.finalize_exit(&mut rec);
+        assert_eq!(rec.reason, ExitReason::Moved);
+        assert_eq!(
+            control.request_terminate(1_000),
+            TerminateDelivery::AlreadyGone
+        );
     }
 
     #[test]

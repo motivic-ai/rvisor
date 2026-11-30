@@ -102,7 +102,7 @@ impl Console {
 
     fn push(&self, bytes: &[u8]) {
         let mut inner = self.lock();
-        if inner.exit.is_some() {
+        if inner.eof || inner.exit.is_some() {
             return;
         }
         inner.end += bytes.len() as u64;
@@ -256,26 +256,35 @@ impl ConsoleHub {
         });
     }
 
-    /// Record a job's exit: wait (bounded) for its stdout to drain to end of file,
-    /// then let attached streams send `Exit` after the last output byte.
-    pub fn finish(&self, console: &Arc<Console>, reason: ExitReason, code: i32) {
+    /// Wait (bounded) for a job's stdout to drain to end of file.
+    pub fn drain(&self, console: &Arc<Console>) {
         self.send(Cmd::Drain {
             console: Arc::clone(console),
             deadline: Instant::now() + DRAIN_BOUND,
         });
-        {
-            let inner = console.lock();
-            let (mut inner, _) = console
-                .drained
-                .wait_timeout_while(inner, DRAIN_BOUND + DRAIN_SLACK, |i| !i.eof)
-                .unwrap_or_else(|e| e.into_inner());
-            inner.eof = true;
-            inner.exit = Some((reason, code));
-            inner.ring.shrink_to_fit();
-        }
+        let inner = console.lock();
+        let (mut inner, _) = console
+            .drained
+            .wait_timeout_while(inner, DRAIN_BOUND + DRAIN_SLACK, |i| !i.eof)
+            .unwrap_or_else(|e| e.into_inner());
+        inner.eof = true;
+        inner.ring.shrink_to_fit();
+    }
+
+    /// Record a job's final exit status on an already-drained console and wake attached
+    /// streams so they send `Exit` after the last output byte.
+    pub fn complete_exit(&self, console: &Arc<Console>, reason: ExitReason, code: i32) {
+        console.lock().exit = Some((reason, code));
         self.send(Cmd::Wake {
             console: Arc::clone(console),
         });
+    }
+
+    /// Record a job's exit: wait (bounded) for its stdout to drain to end of file,
+    /// then let attached streams send `Exit` after the last output byte.
+    pub fn finish(&self, console: &Arc<Console>, reason: ExitReason, code: i32) {
+        self.drain(console);
+        self.complete_exit(console, reason, code);
     }
 
     /// Stop the console thread; pipes and streams it holds are closed.

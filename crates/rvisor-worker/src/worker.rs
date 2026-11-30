@@ -94,6 +94,9 @@ const MAX_PENDING_LEASE_RENEWS: usize = 32;
 const MAX_CONCURRENT_SNAPSHOTS: usize = 8;
 /// How long a `Stop`/`Move` snapshot waits for the killed sandbox's exit before replying.
 const STOP_EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How long an inbound `TerminateRequest` that rewrote a pending `Moved` exit in
+/// `exit_outbox` waits for the scheduler's `ExitAck` before replying.
+const REWRITTEN_EXIT_ACK_WAIT: Duration = Duration::from_secs(2);
 
 /// Measured phase timings for the one-round-trip worker `join` path.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -167,6 +170,11 @@ struct WorkerState {
     exited_console_order: VecDeque<JobId>,
     exited_console_bytes: usize,
     exit_outbox: HashMap<ExitOutboxKey, ExitRecord>,
+    /// Minimum `ExitReport` correlation ID required to retire an outbox entry whose
+    /// `ExitReason::Moved` was rewritten to `ExitReason::Killed` by a racing terminate,
+    /// so an in-flight `ExitAck` for the earlier `Moved` report cannot drop the rewrite.
+    rewritten_exit_min_corr: HashMap<ExitOutboxKey, u64>,
+    outbox_revision: u64,
     watermarks: WatermarkTracker,
     exposure: ExposureTracker,
 }
@@ -459,6 +467,7 @@ pub struct WorkerShared {
     hooks: WorkerHooks,
     state: Mutex<WorkerState>,
     outbox_cv: Condvar,
+    outbox_ack_cv: Condvar,
     telemetry_mu: Mutex<TelemetryWake>,
     telemetry_cv: Condvar,
     lease_mu: Mutex<LeaseWake>,
@@ -483,6 +492,18 @@ impl WorkerShared {
         stream
             .peer_addr()
             .is_ok_and(|peer| peer_authorized(self.peer_key.as_ref(), peer.ip(), msg))
+    }
+
+    fn drain_console(&self, console: Option<&Arc<Console>>) {
+        if let (Some(hub), Some(console)) = (&self.consoles, console) {
+            hub.drain(console);
+        }
+    }
+
+    fn complete_console_exit(&self, console: Option<&Arc<Console>>, reason: ExitReason, code: i32) {
+        if let (Some(hub), Some(console)) = (&self.consoles, console) {
+            hub.complete_exit(console, reason, code);
+        }
     }
 
     fn finish_console(&self, console: Option<&Arc<Console>>, reason: ExitReason, code: i32) {
@@ -751,10 +772,11 @@ impl WorkerShared {
 
     pub(crate) fn record_sandbox_exit(
         &self,
-        record: ExitRecord,
+        control: &SandboxControl,
+        mut record: ExitRecord,
         socket_path: &Path,
         exit_journal_path: &Path,
-    ) {
+    ) -> ExitReason {
         // The exit is reported only once the output is drained, so whoever sees the job
         // exited can read all of it.
         let console = {
@@ -764,10 +786,11 @@ impl WorkerShared {
                 .get(&record.job_id)
                 .and_then(|entry| entry.console.clone())
         };
-        self.finish_console(console.as_ref(), record.reason, record.exit_code);
+        self.drain_console(console.as_ref());
         crate::stage_trace::emit("exit_recorded", record.job_id);
         let persisted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            control.finalize_exit(&mut record);
             let now_ms = now_unix_ms();
             if let Some(entry) = state.sandboxes.remove(&record.job_id) {
                 state.release(entry.record.limits);
@@ -789,14 +812,16 @@ impl WorkerShared {
             state.exposure.unregister_job(record.job_id);
             state.prune_expired_entries(now_ms);
             state.record_exited_sandbox(record.job_id, record.epoch);
-            if let Some(console) = console {
+            if let Some(console) = console.clone() {
                 state.keep_exited_console(record.job_id, record.epoch, console);
             }
             state
                 .exit_outbox
                 .insert((record.job_id, record.attempt, record.epoch), record);
+            state.outbox_revision = state.outbox_revision.wrapping_add(1);
             self.persist_locked(&state)
         };
+        self.complete_console_exit(console.as_ref(), record.reason, record.exit_code);
 
         let _ = self.hooks.tls_signer.revoke_job_keys(record.job_id);
         let gpu_reason = if matches!(record.reason, ExitReason::Killed | ExitReason::Signaled) {
@@ -829,6 +854,7 @@ impl WorkerShared {
         }
 
         self.outbox_cv.notify_all();
+        record.reason
     }
 
     pub(crate) fn remaining_fenced_lease_ms(&self) -> u64 {
@@ -1159,6 +1185,8 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         exited_console_order: VecDeque::new(),
         exited_console_bytes: 0,
         exit_outbox,
+        rewritten_exit_min_corr: HashMap::new(),
+        outbox_revision: 0,
         watermarks,
         exposure,
     };
@@ -1236,6 +1264,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         hooks: WorkerHooks::default_for_gpu_count(probe.gpu_count),
         state: Mutex::new(worker_state),
         outbox_cv: Condvar::new(),
+        outbox_ack_cv: Condvar::new(),
         telemetry_mu: Mutex::new(TelemetryWake::default()),
         telemetry_cv: Condvar::new(),
         lease_mu: Mutex::new(LeaseWake::default()),
@@ -1430,6 +1459,7 @@ fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
         queue.latest = None;
     }
     shared.outbox_cv.notify_all();
+    shared.outbox_ack_cv.notify_all();
     shared.shutdown_cv.notify_all();
     shared.telemetry_cv.notify_all();
     shared.lease_cv.notify_all();
@@ -1641,7 +1671,7 @@ fn run_connection_loop(
                 attempt,
                 epoch,
             } => {
-                handle_exit_ack(&shared, job_id, attempt, epoch);
+                handle_exit_ack(&shared, job_id, attempt, epoch, hdr.correlation_id);
             }
             WorkerMessage::LeaseRenewResponse(resp) => {
                 if shared.negotiated_protocol_version >= 2 {
@@ -2268,10 +2298,17 @@ fn handle_terminate_request(
     };
 
     let status = match lookup {
+        Lookup::Immediate(TerminateStatus::AlreadyExited) => {
+            cancel_moved_exit_in_outbox(shared, req.job_id, req.epoch, inbound)?;
+            TerminateStatus::AlreadyExited
+        }
         Lookup::Immediate(s) => s,
         Lookup::Deliver(control) => match control.request_terminate(req.grace_ms) {
             TerminateDelivery::Delivered => TerminateStatus::Delivered,
-            TerminateDelivery::AlreadyGone => TerminateStatus::AlreadyExited,
+            TerminateDelivery::AlreadyGone => {
+                cancel_moved_exit_in_outbox(shared, req.job_id, req.epoch, inbound)?;
+                TerminateStatus::AlreadyExited
+            }
         },
     };
 
@@ -2373,6 +2410,83 @@ fn send_console_reply(
         msg,
         correlation_id,
     )
+}
+
+/// If a racing `Stop`/`Move` already finalized `ExitReason::Moved` into `exit_outbox`
+/// for `(job_id, epoch)` and it has not yet been acknowledged by the scheduler, rewrite
+/// it to `ExitReason::Killed`, persist the journal, wake the outbox flusher, and (for
+/// inbound API callers on their own thread) wait for the scheduler's `ExitAck` so the
+/// terminal exit is committed to the log before the caller observes `AlreadyExited`.
+fn cancel_moved_exit_in_outbox(
+    shared: &WorkerShared,
+    job_id: JobId,
+    epoch: PlacementEpoch,
+    inbound: bool,
+) -> io::Result<()> {
+    let wait_key = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matching_key = state.exit_outbox.iter().find_map(|(&key, rec)| {
+            (key.0 == job_id
+                && key.2 == epoch
+                && (rec.reason == ExitReason::Moved
+                    || state.rewritten_exit_min_corr.contains_key(&key)))
+            .then_some(key)
+        });
+        let Some(key) = matching_key else {
+            return Ok(());
+        };
+        let mut needs_notify = false;
+        if let Some(rec) = state.exit_outbox.get_mut(&key)
+            && rec.reason == ExitReason::Moved
+        {
+            let prev = *rec;
+            rec.reason = ExitReason::Killed;
+            let min_corr = shared.next_correlation_id();
+            let prev_min_corr = state.rewritten_exit_min_corr.insert(key, min_corr);
+            if let Err(err) = shared.persist_locked(&state) {
+                if let Some(entry) = state.exit_outbox.get_mut(&key) {
+                    *entry = prev;
+                }
+                match prev_min_corr {
+                    Some(c) => {
+                        state.rewritten_exit_min_corr.insert(key, c);
+                    }
+                    None => {
+                        state.rewritten_exit_min_corr.remove(&key);
+                    }
+                }
+                return Err(err);
+            }
+            state.outbox_revision = state.outbox_revision.wrapping_add(1);
+            needs_notify = true;
+        }
+        if needs_notify {
+            drop(state);
+            shared.outbox_cv.notify_all();
+        }
+        key
+    };
+
+    if inbound {
+        let deadline = Instant::now() + REWRITTEN_EXIT_ACK_WAIT;
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.shutdown && state.exit_outbox.contains_key(&wait_key) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_state, timeout) = shared
+                .outbox_ack_cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next_state;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn handle_drain_request(
@@ -3340,21 +3454,46 @@ fn run_pass(
     }
 }
 
-fn handle_exit_ack(shared: &WorkerShared, job_id: JobId, attempt: Attempt, epoch: PlacementEpoch) {
-    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (job_id, attempt, epoch);
-    if let Some(removed) = state.exit_outbox.remove(&key) {
-        state.trim_exited_sandboxes();
-        if let Err(err) = shared.persist_locked(&state) {
-            state.exit_outbox.insert(key, removed);
-            eprintln!("rvisor-worker: failed to persist worker journal on ExitAck: {err}");
+fn handle_exit_ack(
+    shared: &WorkerShared,
+    job_id: JobId,
+    attempt: Attempt,
+    epoch: PlacementEpoch,
+    correlation_id: u64,
+) {
+    let acked = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (job_id, attempt, epoch);
+        if let Some(&min_corr) = state.rewritten_exit_min_corr.get(&key)
+            && correlation_id < min_corr
+        {
+            return;
         }
+        if let Some(removed) = state.exit_outbox.remove(&key) {
+            let prev_min_corr = state.rewritten_exit_min_corr.remove(&key);
+            state.trim_exited_sandboxes();
+            if let Err(err) = shared.persist_locked(&state) {
+                state.exit_outbox.insert(key, removed);
+                if let Some(c) = prev_min_corr {
+                    state.rewritten_exit_min_corr.insert(key, c);
+                }
+                eprintln!("rvisor-worker: failed to persist worker journal on ExitAck: {err}");
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    };
+    if acked {
+        shared.outbox_ack_cv.notify_all();
     }
 }
 
 fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
     loop {
-        let (lease_term, pending): (LeaseTerm, Vec<ExitRecord>) = {
+        let (lease_term, rev, pending): (LeaseTerm, u64, Vec<(ExitRecord, u64)>) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.shutdown {
@@ -3363,7 +3502,11 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
                 if !state.exit_outbox.is_empty() {
                     let mut recs: Vec<ExitRecord> = state.exit_outbox.values().copied().collect();
                     recs.sort_by_key(|r| (r.job_id, r.attempt.0, r.epoch.0));
-                    break (state.lease_term, recs);
+                    let pending = recs
+                        .into_iter()
+                        .map(|r| (r, shared.next_correlation_id()))
+                        .collect();
+                    break (state.lease_term, state.outbox_revision, pending);
                 }
                 state = shared
                     .outbox_cv
@@ -3372,22 +3515,24 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
             }
         };
 
-        for record in pending {
+        for (record, corr) in pending {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
             let msg = WorkerMessage::ExitReport(ExitReport { lease_term, record });
-            let corr = shared.next_correlation_id();
             if cp_writer.send(&msg, corr).is_err() {
                 return;
             }
             crate::stage_trace::emit("exit_sent", record.job_id);
         }
 
-        // Sleep until either a new exit/drain/shutdown wakes us or retry interval elapses.
+        // Sleep until either a new/updated exit, drain, or shutdown wakes us, or retry interval elapses.
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown {
             return;
+        }
+        if state.outbox_revision != rev {
+            continue;
         }
         let _ = shared
             .outbox_cv
@@ -3480,6 +3625,8 @@ mod tests {
             exited_console_order: VecDeque::new(),
             exited_console_bytes: 0,
             exit_outbox: HashMap::new(),
+            rewritten_exit_min_corr: HashMap::new(),
+            outbox_revision: 0,
             watermarks: WatermarkTracker::new(),
             exposure: ExposureTracker::new(ExposureConfig::from_worker_flags(false, 0, None, None)),
         }
@@ -3639,6 +3786,7 @@ mod tests {
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
             outbox_cv: Condvar::new(),
+            outbox_ack_cv: Condvar::new(),
             telemetry_mu: Mutex::new(TelemetryWake::default()),
             telemetry_cv: Condvar::new(),
             lease_mu: Mutex::new(LeaseWake::default()),
