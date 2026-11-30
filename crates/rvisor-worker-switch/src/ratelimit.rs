@@ -73,6 +73,12 @@ impl Bucket {
         }
         self.tokens_milli = self.tokens_milli.saturating_sub((cost as u128) * 1000);
     }
+
+    #[inline]
+    fn refund(&mut self, cost: u64) {
+        let cap = (self.burst as u128) * 1000;
+        self.tokens_milli = (self.tokens_milli + (cost as u128) * 1000).min(cap);
+    }
 }
 
 /// Combined bytes/sec and packets/sec token-bucket limiter for one sandbox direction.
@@ -91,6 +97,16 @@ impl SandboxRateLimiter {
         }
     }
 
+    /// Return the effective [`RateLimits`] configured for this limiter.
+    pub const fn limits(&self) -> RateLimits {
+        RateLimits {
+            bytes_per_sec: self.bytes.rate_per_sec,
+            burst_bytes: self.bytes.burst,
+            packets_per_sec: self.packets.rate_per_sec,
+            burst_packets: self.packets.burst,
+        }
+    }
+
     /// Atomically check and consume `byte_count` bytes and `packet_count` packets.
     ///
     /// Returns `true` if allowed (consuming from both buckets) or `false` if either
@@ -105,6 +121,13 @@ impl SandboxRateLimiter {
         self.bytes.consume(byte_count);
         self.packets.consume(packet_count);
         true
+    }
+
+    /// Give back what [`Self::allow`] took for a frame that was not delivered after all.
+    #[inline]
+    pub fn refund(&mut self, byte_count: u64, packet_count: u64) {
+        self.bytes.refund(byte_count);
+        self.packets.refund(packet_count);
     }
 }
 

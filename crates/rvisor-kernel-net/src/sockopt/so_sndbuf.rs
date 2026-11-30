@@ -15,6 +15,7 @@ pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
     let req = read_i32(val)?.max(0) as u32;
     let effective = req.saturating_mul(2).clamp(MIN_SO_SNDBUF, MAX_SO_BUF);
     target.options_mut().sndbuf = effective;
+    target.options_mut().sndbuf_locked = true;
     target.on_set_sndbuf(effective);
     Ok(())
 }

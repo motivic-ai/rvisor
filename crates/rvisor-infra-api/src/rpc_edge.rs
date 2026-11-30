@@ -1370,15 +1370,19 @@ mod tests {
             certs: CertificateKeySource::new(),
             service_tokens: crate::service_auth::ServiceTokenStore::new(),
             router_tokens: crate::router_tokens::RouterTokenStore::new(),
+            functions: Arc::new(crate::functions::FunctionPoolStore::default()),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
+            cron_triggers: crate::cron::CronTriggerStore::new(),
             membership: None,
             worker_rpc_timeout: Duration::from_secs(1),
             terminate_wait_timeout: Duration::from_secs(1),
             default_wait_timeout_ms: 1000,
             enable_batch_tier: false,
             stop: Arc::new(AtomicBool::new(false)),
+            attaches: crate::console::AttachSlots::new(1),
+            peer_key: None,
         }
     }
 
