@@ -7,7 +7,7 @@
 
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{PeerCredentials, net_errno};
+use crate::abi::{AF_UNIX, PeerCredentials, SOL_SOCKET, net_errno};
 
 // Linux default/min/max socket buffer limits.
 pub const DEFAULT_SO_BUF: u32 = 212_992;
@@ -135,6 +135,9 @@ pub struct SocketOptions {
     pub broadcast: bool,
     pub keepalive: bool,
     pub passcred: bool,
+    pub has_bpf_filter: bool,
+    pub no_check: bool,
+    pub timestamp: bool,
     pub sndbuf: u32,
     pub rcvbuf: u32,
     /// Set by `SO_SNDBUF` / `SO_RCVBUF` (Linux `SOCK_SNDBUF_LOCK` / `SOCK_RCVBUF_LOCK`).
@@ -154,6 +157,9 @@ pub struct SocketOptions {
     pub tcp_user_timeout: u32,
     // IP / IPv6 options
     pub ip_ttl: i32,
+    pub ip_multicast_ttl: u8,
+    pub ip_multicast_loop: bool,
+    pub ip_multicast_if: [u8; 4],
     pub ipv6_v6only: bool,
     pub ipv6_unicast_hops: i32,
 }
@@ -166,6 +172,9 @@ impl Default for SocketOptions {
             broadcast: false,
             keepalive: false,
             passcred: false,
+            has_bpf_filter: false,
+            no_check: false,
+            timestamp: false,
             sndbuf: DEFAULT_SO_BUF,
             rcvbuf: DEFAULT_SO_BUF,
             sndbuf_locked: false,
@@ -182,6 +191,9 @@ impl Default for SocketOptions {
             tcp_maxseg: DEFAULT_TCP_MAXSEG,
             tcp_user_timeout: 0,
             ip_ttl: DEFAULT_IP_TTL,
+            ip_multicast_ttl: 1,
+            ip_multicast_loop: true,
+            ip_multicast_if: [0; 4],
             ipv6_v6only: false,
             ipv6_unicast_hops: DEFAULT_IPV6_UNICAST_HOPS,
         }
@@ -256,6 +268,9 @@ pub fn getsockopt(
     optname: i32,
     out: &mut [u8],
 ) -> Result<usize, Errno> {
+    if level != SOL_SOCKET && target.domain() == i32::from(AF_UNIX) {
+        return Err(net_errno::EOPNOTSUPP);
+    }
     generated::dispatch_get(target, level, optname, out)
 }
 
@@ -266,6 +281,9 @@ pub fn setsockopt(
     optname: i32,
     val: &[u8],
 ) -> Result<(), Errno> {
+    if level != SOL_SOCKET && target.domain() == i32::from(AF_UNIX) {
+        return Err(net_errno::EOPNOTSUPP);
+    }
     generated::dispatch_set(target, level, optname, val)
 }
 

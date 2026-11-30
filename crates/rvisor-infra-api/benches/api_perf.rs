@@ -45,12 +45,13 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, CertificateKeySource, CertificateMaterial,
     DEFAULT_APPS_DOMAIN, DEFAULT_BATCH_WINDOW, DomainKind, DomainOwnership, ExposureMode,
     IngressDirectory, IngressLookupOutcome, IngressRemoteSigner, IngressSignError,
     IngressSignRateLimit, IngressSignRequest, IngressTarget, IngressTlsMode, MultiShardConfig,
-    PLATFORM_WILDCARD_CERT_ID, PrivateKeyBytes, ShardEndpoint, TenantAliasDirectory,
+    PLATFORM_WILDCARD_CERT_ID, PrivateKeyBytes, ShardEndpoint, SpecStore, TenantAliasDirectory,
     TenantQuotaMode, TenantRecord, TenantRegistry, TierQuota,
     build_tls13_server_cert_verify_payload, validate_tls13_server_cert_verify_payload,
 };
@@ -142,20 +143,32 @@ struct BenchIngestCluster {
 
 impl BenchIngestCluster {
     fn start(label: &str, shard_count: u16, batch_window: Duration) -> Self {
-        Self::start_inner(label, shard_count, batch_window, false)
+        Self::start_inner(
+            TempDirGuard::new(label),
+            shard_count,
+            batch_window,
+            false,
+            None,
+        )
     }
 
     fn start_with_rpc(label: &str, shard_count: u16, batch_window: Duration) -> Self {
-        Self::start_inner(label, shard_count, batch_window, true)
+        Self::start_inner(
+            TempDirGuard::new(label),
+            shard_count,
+            batch_window,
+            true,
+            None,
+        )
     }
 
     fn start_inner(
-        label: &str,
+        temp_dir: TempDirGuard,
         shard_count: u16,
         batch_window: Duration,
         enable_rpc: bool,
+        specs: Option<SpecStore>,
     ) -> Self {
-        let temp_dir = TempDirGuard::new(label);
         let mut shard_logs = Vec::with_capacity(usize::from(shard_count));
         let mut shard_servers = Vec::with_capacity(usize::from(shard_count));
         let mut endpoints = Vec::with_capacity(usize::from(shard_count));
@@ -199,6 +212,9 @@ impl BenchIngestCluster {
         .with_tenants(tenants);
         if enable_rpc {
             api_cfg = api_cfg.with_rpc_listen("127.0.0.1:0".parse().expect("parse rpc addr"));
+        }
+        if let Some(specs) = specs {
+            api_cfg = api_cfg.with_spec_store(specs);
         }
         let api = ApiServer::start(api_cfg).expect("start ApiServer");
 
@@ -1763,6 +1779,80 @@ fn run_arm6_fresh_connection() {
     );
 }
 
+/// Arm 7: what composing and writing the spec adds to a create. One server with a
+/// `LocalDirStore` spec store, keep-alive c=1, the three forms interleaved: `spec_digest`,
+/// inline creates that each write a new spec blob, inline creates that rewrite the same one.
+fn run_arm7_inline_spec() {
+    const WARMUP: usize = 200;
+    const CREATES: usize = 2_000;
+    println!("\n## Arm 7: inline image/argv/env/tty vs spec_digest (1 shard, c=1, keep-alive)");
+    let temp_dir = TempDirGuard::new("inline-spec");
+    let store = Arc::new(LocalDirStore::open(temp_dir.path().join("blobs")).expect("blob dir"));
+    let (image, _) = store.put_data(b"bench image").expect("put image");
+    let specs = SpecStore::new(store)
+        .with_image_alias("bench", image)
+        .expect("alias");
+    let cluster = BenchIngestCluster::start_inner(
+        temp_dir,
+        1,
+        Duration::from_micros(100),
+        false,
+        Some(specs),
+    );
+    let mut client = KeepAliveHttpClient::connect(cluster.addr());
+    let digest = "ab".repeat(32);
+    let labels = ["spec_digest", "inline, new spec", "inline, same spec"];
+    let mut latencies_ns: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(CREATES));
+    let mut req_hex = String::with_capacity(32);
+    let mut body = String::with_capacity(256);
+    for i in 0..WARMUP + CREATES {
+        for (form, lats) in latencies_ns.iter_mut().enumerate() {
+            format_request_id_hex(70 + form as u64, 0, i as u64, &mut req_hex);
+            body.clear();
+            let _ = match form {
+                0 => write!(
+                    &mut body,
+                    r#"{{"request_id":"{req_hex}","spec_digest":"{digest}","memory_mib":256}}"#
+                ),
+                1 => write!(
+                    &mut body,
+                    r#"{{"request_id":"{req_hex}","image":"bench","argv":["/bin/sh","-c","echo {i}"],"env":{{"TERM":"xterm"}},"memory_mib":256}}"#
+                ),
+                _ => write!(
+                    &mut body,
+                    r#"{{"request_id":"{req_hex}","image":"bench","argv":["/bin/sh","-c","echo"],"env":{{"TERM":"xterm"}},"memory_mib":256}}"#
+                ),
+            };
+            let t0 = Instant::now();
+            let (status, resp_body) =
+                client.post_json("/v1/sandboxes", &cluster.bearer_header, &body);
+            let elapsed_ns = t0.elapsed().as_nanos() as u64;
+            assert_eq!(
+                status, 201,
+                "{} create failed ({status}): {resp_body}",
+                labels[form]
+            );
+            if i >= WARMUP {
+                lats.push(elapsed_ns);
+            }
+        }
+    }
+    for (label, lats) in labels.iter().zip(&mut latencies_ns) {
+        let lat = summarize_ns(lats);
+        println!(
+            "{label:<18} n={CREATES}: p50 {:.1} us, p95 {:.1} us, p99 {:.1} us, mean {:.1} us",
+            lat.p50 / 1e3,
+            lat.p95 / 1e3,
+            lat.p99 / 1e3,
+            lat.mean / 1e3
+        );
+    }
+    assert_eq!(
+        cluster.committed_counts().iter().sum::<usize>(),
+        3 * (WARMUP + CREATES)
+    );
+}
+
 fn main() {
     println!("=== rvisor-infra-api release performance benchmark ===");
     println!(
@@ -1773,13 +1863,14 @@ fn main() {
         .skip(1)
         .filter(|a| a.starts_with("arm"))
         .collect();
-    let arms: [(&str, fn()); 6] = [
+    let arms: [(&str, fn()); 7] = [
         ("arm1", run_arm1_ingest),
         ("arm2", run_arm2_ingress_directory),
         ("arm3", run_arm3_alias_directory),
         ("arm4", run_arm4_internal_signer),
         ("arm5", run_arm5_http_vs_rvrp),
         ("arm6", run_arm6_fresh_connection),
+        ("arm7", run_arm7_inline_spec),
     ];
     for (name, run) in arms {
         if only.is_empty() || only.iter().any(|a| a == name) {

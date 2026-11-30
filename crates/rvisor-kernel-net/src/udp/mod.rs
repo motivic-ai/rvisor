@@ -191,6 +191,8 @@ pub struct UdpTable {
     rows: ColumnStore<{ UdpRow::SIZE }>,
     rx_queues: Vec<VecDeque<UdpRxDatagram>>,
     sockopts: Vec<SocketOptions>,
+    bind_seq: Vec<u64>,
+    next_bind_seq: u64,
     free_list: Vec<u32>,
     next_slot: u32,
     live_count: usize,
@@ -208,6 +210,8 @@ impl UdpTable {
             rows: ColumnStore::with_capacity(c),
             rx_queues: Vec::with_capacity(c),
             sockopts: Vec::with_capacity(c),
+            bind_seq: Vec::with_capacity(c),
+            next_bind_seq: 1,
             free_list: Vec::new(),
             next_slot: 0,
             live_count: 0,
@@ -260,6 +264,7 @@ impl UdpTable {
             self.rows.ensure_row(slot);
             self.rx_queues.push(VecDeque::new());
             self.sockopts.push(SocketOptions::default());
+            self.bind_seq.push(0);
             slot
         };
         let prev = self.read_gen(idx);
@@ -293,6 +298,7 @@ impl UdpTable {
         };
         row.encode(self.rows.row_bytes_mut(idx));
         self.rx_queues[idx].clear();
+        self.bind_seq[idx] = 0;
         self.sockopts[idx] = SocketOptions {
             rcvbuf: DEFAULT_UDP_RCVBUF,
             sndbuf: DEFAULT_UDP_RCVBUF,
@@ -335,6 +341,8 @@ impl UdpTable {
         row.local_port = port;
         row.flags |= UDP_FLAG_BOUND;
         row.encode(self.rows.row_bytes_mut(idx));
+        self.bind_seq[idx] = self.next_bind_seq;
+        self.next_bind_seq = self.next_bind_seq.wrapping_add(1);
         Ok(SocketAddr::new(addr.ip, port))
     }
 
@@ -586,8 +594,29 @@ impl UdpTable {
             return UdpDeliverOutcome::PortUnreachable;
         };
 
-        let h = flow_hash_from_tuple(&dgram.dst_ip, &dgram.src_ip, dgram.dst_port, dgram.src_port);
-        let chosen = pool[(h as usize) % pool.len()];
+        let chosen = if pool.len() == 1 {
+            pool[0]
+        } else {
+            let reuseport = pool.iter().all(|id| {
+                let r = UdpRow::decode(self.rows.row_bytes(id.index as usize));
+                (r.flags & UDP_FLAG_REUSEPORT) != 0
+            });
+            if reuseport {
+                let h = flow_hash_from_tuple(
+                    &dgram.dst_ip,
+                    &dgram.src_ip,
+                    dgram.dst_port,
+                    dgram.src_port,
+                );
+                pool[(h as usize) % pool.len()]
+            } else {
+                // Linux unicast SO_REUSEADDR delivers to the most recently bound socket.
+                *pool
+                    .iter()
+                    .max_by_key(|id| self.bind_seq[id.index as usize])
+                    .expect("non-empty pool")
+            }
+        };
         let idx = chosen.index as usize;
         let mut row = UdpRow::decode(self.rows.row_bytes(idx));
         if self.rx_queues[idx].len() >= MAX_UDP_RX_QUEUE_PACKETS
@@ -872,11 +901,16 @@ impl UdpTable {
             }
         }
 
+        let bind_seq: Vec<u64> = (0..n).map(|i| (i as u64) + 1).collect();
+        let next_bind_seq = (n as u64) + 1;
+
         Ok(Self {
             headers,
             rows,
             rx_queues,
             sockopts,
+            bind_seq,
+            next_bind_seq,
             free_list,
             next_slot: snap.next_slot,
             live_count,

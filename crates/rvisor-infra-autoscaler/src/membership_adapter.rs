@@ -639,7 +639,8 @@ pub fn membership_event_to_rollout_event(
         }),
         MembershipEvent::WorkerJoined(_)
         | MembershipEvent::WorkerDeparted { .. }
-        | MembershipEvent::GroupReplicasUpdated { .. } => None,
+        | MembershipEvent::GroupReplicasUpdated { .. }
+        | MembershipEvent::RegionStatusChanged(_) => None,
     }
 }
 

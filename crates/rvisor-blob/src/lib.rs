@@ -25,7 +25,8 @@ pub mod tls;
 pub use rvisor_protocol::{BlobClass, BlobId, BlobTag, Digest, HashAlgorithm};
 
 pub use envelope::{
-    COLD_BOOT_SPEC_VERSION, ColdBootSpec, ENVELOPE_HEADER_LEN, IndexEnvelope, IndexKind,
+    COLD_BOOT_SPEC_VERSION, COLD_BOOT_SPEC_VERSION_FLAGS, ColdBootSpec, ENVELOPE_HEADER_LEN,
+    IndexEnvelope, IndexKind,
 };
 pub use error::BlobError;
 pub use external::{
