@@ -363,6 +363,7 @@ mod live {
             vfs: Some(Arc::clone(&vfs)),
             net: None,
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
+            guest_cpu: rvisor_kernel_arch::CpuFeatures::default(),
         });
 
         let as_handle = mm

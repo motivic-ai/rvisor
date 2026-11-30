@@ -47,6 +47,16 @@ pub struct DirectRunArgs {
     /// original, lazily restores from the snapshot, and prints timing metrics.
     pub snapshot_roundtrip_dir: Option<PathBuf>,
     pub guest_args: Vec<OsString>,
+    pub net: DirectNetArgs,
+}
+
+/// `--job-id <shard>:<seq>` and `--nic-socket <path>` for `--run`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DirectNetArgs {
+    /// Job identity; `eth0`'s addresses and `/run/rvisor/meta` derive from it.
+    pub job_id: Option<JobId>,
+    /// Unix socket to receive the switch's shared-memory NIC from.
+    pub nic_socket: Option<PathBuf>,
 }
 
 /// Where `--image` reads its blobs from.
@@ -103,6 +113,7 @@ where
     let mut image: Option<PathBuf> = None;
     let mut pager_socket: Option<PathBuf> = None;
     let mut job_id: Option<PathBuf> = None;
+    let mut nic_socket: Option<PathBuf> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -168,6 +179,11 @@ where
                     set_once(&mut job_id, "--job-id", val)?;
                     continue;
                 }
+                "--nic-socket" => {
+                    let val = take_path_value("--nic-socket", iter.next())?;
+                    set_once(&mut nic_socket, "--nic-socket", val)?;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -192,6 +208,8 @@ where
             set_once(&mut pager_socket, "--pager-socket", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--job-id=") {
             set_once(&mut job_id, "--job-id", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--nic-socket=") {
+            set_once(&mut nic_socket, "--nic-socket", val)?;
         } else {
             return Err(format!("unexpected argument `{}`", arg.to_string_lossy()));
         }
@@ -216,6 +234,9 @@ where
                 "`--image` cannot be combined with `--run`, `--rootfs`, `--control-socket`, `--exit-journal`, or `--snapshot-roundtrip`"
                     .into(),
             );
+        }
+        if nic_socket.is_some() {
+            return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
         }
         let blobs = match (blob_dir, pager_socket, job_id) {
             (Some(dir), None, None) => BlobSource::Dir(dir),
@@ -245,10 +266,6 @@ where
         }));
     }
 
-    if job_id.is_some() {
-        return Err("`--job-id` is only valid with `--image` and `--pager-socket`".into());
-    }
-
     if let Some(elf_path) = run_elf {
         if has_control_flags || pager_socket.is_some() {
             return Err(
@@ -259,13 +276,40 @@ where
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
         }
+        if nic_socket.is_some() && snapshot_roundtrip_dir.is_some() {
+            return Err("`--nic-socket` cannot be combined with `--snapshot-roundtrip`".into());
+        }
+        if nic_socket.is_some() && job_id.is_none() {
+            return Err("`--nic-socket` requires `--job-id <shard>:<sequence>`".into());
+        }
+        let job_id = job_id
+            .map(|v| {
+                v.to_str().and_then(parse_job_id).ok_or_else(|| {
+                    format!(
+                        "invalid `--job-id {}`: expected `<shard>:<sequence>`",
+                        v.to_string_lossy()
+                    )
+                })
+            })
+            .transpose()?;
         return Ok(WardenCommand::DirectRun(DirectRunArgs {
             elf_path,
             rootfs,
             platform,
             snapshot_roundtrip_dir,
             guest_args,
+            net: DirectNetArgs { job_id, nic_socket },
         }));
+    }
+
+    if nic_socket.is_some() {
+        return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
+    }
+    if job_id.is_some() {
+        return Err(
+            "`--job-id` is only valid with `--run <elf-path>` or `--image` with `--pager-socket`"
+                .into(),
+        );
     }
 
     if rootfs.is_some() {
@@ -375,7 +419,7 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
      rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\n  \
-     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
      rvisor-warden [--platform <p>] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n"
@@ -430,6 +474,7 @@ mod tests {
                 platform: PlatformBackend::Auto,
                 snapshot_roundtrip_dir: None,
                 guest_args: vec![],
+                net: DirectNetArgs::default(),
             })
         );
 
@@ -454,6 +499,30 @@ mod tests {
                     OsString::from("--control-socket"),
                     OsString::from("literal"),
                 ],
+                net: DirectNetArgs::default(),
+            })
+        );
+
+        let with_nic = parse_args([
+            "--run",
+            "/bin/guest",
+            "--job-id=3:42",
+            "--nic-socket",
+            "/tmp/nic.sock",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_nic,
+            WardenCommand::DirectRun(DirectRunArgs {
+                elf_path: PathBuf::from("/bin/guest"),
+                rootfs: None,
+                platform: PlatformBackend::Auto,
+                snapshot_roundtrip_dir: None,
+                guest_args: vec![],
+                net: DirectNetArgs {
+                    job_id: Some(JobId::new(3, 42)),
+                    nic_socket: Some(PathBuf::from("/tmp/nic.sock")),
+                },
             })
         );
     }
@@ -492,6 +561,27 @@ mod tests {
         assert!(parse_args(["--run"]).is_err());
         assert!(parse_args(["--run", ""]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--run", "/bin/b"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--nic-socket", "/tmp/n"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--job-id", "1"]).is_err());
+        assert!(parse_args(["--run", "/bin/a", "--job-id", "x:1"]).is_err());
+        assert!(
+            parse_args([
+                "--run=/bin/a",
+                "--snapshot-roundtrip=/tmp/s",
+                "--job-id=1:2",
+                "--nic-socket=/tmp/n"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--control-socket=/a",
+                "--blob-dir=/b",
+                "--exit-journal=/c",
+                "--job-id=1:2"
+            ])
+            .is_err()
+        );
         assert!(
             parse_args([
                 "--rootfs",
@@ -590,6 +680,11 @@ mod tests {
         assert!(parse_args(["--image", "zz", "--blob-dir", "/b"]).is_err());
         assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--run", "/a"]).is_err());
         assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--rootfs", "/r"]).is_err());
+        for net in [["--job-id", "1:2"], ["--nic-socket", "/n.sock"]] {
+            let err =
+                parse_args(["--image", &hex, "--blob-dir", "/b", net[0], net[1]]).unwrap_err();
+            assert!(err.contains(net[0]), "{err}");
+        }
 
         let paged = parse_args([
             "--image",
@@ -616,6 +711,19 @@ mod tests {
             parse_args([
                 "--image",
                 &hex,
+                "--pager-socket",
+                "/p",
+                "--job-id",
+                "1:1",
+                "--nic-socket",
+                "/n.sock"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
                 "--blob-dir",
                 "/b",
                 "--pager-socket",
@@ -626,7 +734,6 @@ mod tests {
             .is_err()
         );
         assert!(parse_args(["--run", "/a", "--pager-socket", "/p"]).is_err());
-        assert!(parse_args(["--run", "/a", "--job-id", "1:1"]).is_err());
     }
 
     #[test]

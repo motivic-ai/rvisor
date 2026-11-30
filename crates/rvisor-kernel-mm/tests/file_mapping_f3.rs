@@ -3870,3 +3870,140 @@ fn f3_file_fault_around_map_error_releases_shared_slice_with_zero_leaks() {
     drop(mm);
     assert_eq!(pool.live_frames(), 0);
 }
+
+#[test]
+fn f3_insert_file_content_extent_and_prefault_file_range_cow_and_sparse() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let as_h = mm.create_address_space(&thread).unwrap();
+    let pspace = mm.platform_space(as_h).unwrap();
+
+    // 8-page lazy file: populate pages [0..3) and [5..7) via insert_file_content_extent,
+    // leaving gaps at [3..5) and [7..8) to demand-fault through TestLazyBacking.
+    let mut backing_data = vec![0u8; 8 * PAGE_SIZE];
+    for p in 0..8usize {
+        backing_data[p * PAGE_SIZE..(p + 1) * PAGE_SIZE].fill(0x10 + p as u8);
+    }
+    let backing = Arc::new(TestLazyBacking {
+        data: backing_data,
+        readahead_pages: 1,
+        io_error_page: None,
+        hole_page: None,
+        cow_on_write: true,
+        page_in_calls: AtomicUsize::new(0),
+    });
+    let fc = mm
+        .create_file_content_with_backing(
+            &thread,
+            8 * PAGE_U64,
+            Arc::clone(&backing) as Arc<dyn FileBacking>,
+        )
+        .unwrap();
+
+    let run1 = pool.alloc_extent(3).unwrap();
+    for p in 0..3u64 {
+        pool.copy_to_guest(run1.extent, p * PAGE_U64, &[0x10 + p as u8; PAGE_SIZE])
+            .unwrap();
+    }
+    mm.insert_file_content_extent(fc, 0, run1, true).unwrap();
+
+    let run2 = pool.alloc_extent(2).unwrap();
+    for p in 0..2u64 {
+        pool.copy_to_guest(run2.extent, p * PAGE_U64, &[0x15 + p as u8; PAGE_SIZE])
+            .unwrap();
+    }
+    mm.insert_file_content_extent(fc, 5, run2, true).unwrap();
+
+    // Map MAP_PRIVATE RW and prefault.
+    let va_priv = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            0,
+            8 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE,
+            fc,
+            0,
+        )
+        .unwrap();
+    let installed = mm.prefault_file_range(as_h, va_priv, 8 * PAGE_U64).unwrap();
+    assert_eq!(installed, 5, "only the 5 resident pages should bulk-map");
+    assert_eq!(
+        backing.page_in_calls.load(Ordering::Relaxed),
+        0,
+        "prefault_file_range must never trigger lazy FileBacking::page_in"
+    );
+
+    // Resident pages are mapped READ-ONLY (CoW-safe), gaps are unmapped.
+    for p in 0..8u64 {
+        let va = va_priv + p * PAGE_U64;
+        if p < 3 || (5..7).contains(&p) {
+            assert_eq!(mm.installed_prot(as_h, va).unwrap(), Some(Prot::READ));
+            assert!(platform.lookup_page(pspace, va).is_some());
+        } else {
+            assert_eq!(mm.installed_prot(as_h, va).unwrap(), None);
+            assert!(platform.lookup_page(pspace, va).is_none());
+        }
+    }
+
+    // Write to bulk-mapped private page 1 -> CoW break without mutating FileContent!
+    assert_eq!(
+        mm.handle_fault(as_h, va_priv + PAGE_U64, Access::WRITE)
+            .unwrap(),
+        FaultResolution::CowBroken {
+            page_va: va_priv + PAGE_U64,
+            installed_prot: Prot::READ.union(Prot::WRITE),
+        }
+    );
+    mm.copy_out(as_h, va_priv + PAGE_U64, &[0xEEu8; 16])
+        .unwrap();
+    let mut fc_buf = [0u8; 16];
+    mm.read_file(fc, PAGE_U64, &mut fc_buf).unwrap();
+    assert_eq!(
+        fc_buf, [0x11u8; 16],
+        "MAP_PRIVATE CoW write must not mutate underlying FileContent"
+    );
+
+    // Missing gap page 3 still demand-faults cleanly through lazy backing!
+    let mut gap_buf = [0u8; 16];
+    mm.copy_in(as_h, va_priv + 3 * PAGE_U64, &mut gap_buf)
+        .unwrap();
+    assert_eq!(gap_buf, [0x13u8; 16]);
+    assert_eq!(backing.page_in_calls.load(Ordering::Relaxed), 1);
+
+    // MAP_SHARED RW with cow_on_write extents also installs READ-ONLY so writes copy-up + dirty!
+    let va_shared = mm
+        .mmap_file(
+            &thread,
+            as_h,
+            0,
+            8 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_SHARED,
+            fc,
+            0,
+        )
+        .unwrap();
+    let shared_installed = mm
+        .prefault_file_range(as_h, va_shared, 8 * PAGE_U64)
+        .unwrap();
+    assert_eq!(shared_installed, 6, "5 preloaded + 1 demand-faulted page 3");
+    assert_eq!(
+        mm.installed_prot(as_h, va_shared).unwrap(),
+        Some(Prot::READ),
+        "cow_on_write MAP_SHARED must install RO so writes trigger copy-up & dirty tracking"
+    );
+    assert!(!mm.file_content_is_dirty(fc));
+    mm.handle_fault(as_h, va_shared, Access::WRITE).unwrap();
+    assert!(mm.file_content_is_dirty(fc));
+
+    mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
+}

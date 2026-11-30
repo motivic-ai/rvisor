@@ -3293,4 +3293,340 @@ impl<P: Platform> MmManager<P> {
         }
         Ok(st.backing_valid_bytes)
     }
+
+    /// Populate a caller-allocated resident [`ExtentSlice`] into `fc`'s page cache
+    /// at `[file_page_start, file_page_start + slice.page_count)` for any still-missing
+    /// in-bounds pages (without overwriting already-cached pages).
+    ///
+    /// Ownership of `slice`'s refcount transfers to `fc` (any out-of-bounds or
+    /// already-resident subranges are released cleanly with zero locks held).
+    pub fn insert_file_content_extent(
+        &self,
+        fc: Handle<FileContent>,
+        file_page_start: u64,
+        slice: ExtentSlice,
+        cow_on_write: bool,
+    ) -> Result<(), MmError> {
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "insert_file_content_extent must be invoked with zero kernel locks held"
+        );
+        if slice.page_count == 0 {
+            return Ok(());
+        }
+        let Some(end_page) = file_page_start.checked_add(slice.page_count as u64) else {
+            let _ = self.pool.release_range(slice);
+            return Err(MmError::InvalidArgument);
+        };
+        let fc_slot = match self.get_fc_slot(fc) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = self.pool.release_range(slice);
+                return Err(e);
+            }
+        };
+
+        let (result, discarded) = {
+            let Some(mut fc_w) = self.fc_lock.write(&self.fc_table, fc) else {
+                let _ = self.pool.release_range(slice);
+                return Err(MmError::InvalidFileContent);
+            };
+            let (res, disc, size, cached_pages, commit) = {
+                let mut st = fc_slot
+                    .state
+                    .try_write()
+                    .expect("fc_lock guarantees exclusivity");
+                if st.destroyed {
+                    (Err(MmError::InvalidFileContent), vec![slice], 0, 0, false)
+                } else {
+                    let max_pages = valid_file_pages(st.size);
+                    let mut disc = Vec::new();
+                    if file_page_start >= max_pages {
+                        disc.push(slice);
+                        (Ok(()), disc, st.size, st.extents.cached_pages(), false)
+                    } else {
+                        let clipped = if end_page > max_pages {
+                            let keep = (max_pages - file_page_start) as u32;
+                            let (l, r) = slice.split_at(keep).expect("clipped split in bounds");
+                            disc.push(r);
+                            l
+                        } else {
+                            slice
+                        };
+                        let cow = cow_on_write || self.pool.is_shared(clipped);
+                        disc.extend(st.extents.insert_missing_only(FileExtent::new(
+                            file_page_start,
+                            clipped,
+                            cow,
+                        )));
+                        (Ok(()), disc, st.size, st.extents.cached_pages(), true)
+                    }
+                }
+            };
+            if commit {
+                self.commit_fc_meta(&mut fc_w, fc, size, cached_pages);
+            }
+            (res, disc)
+        };
+
+        self.release_slices(discarded);
+        result
+    }
+
+    /// Bulk-install guest page-table mappings for already-resident [`FileContent`]
+    /// extents overlapping `[start_va, start_va + len)` in `as_handle`.
+    ///
+    /// - Installs one `Platform::map` per contiguous resident extent sub-run that is
+    ///   not yet backed in `as_handle`'s `ActiveState`.
+    /// - Respects VMA protections and copy-on-write invariants:
+    ///   - `MAP_PRIVATE` VMAs are installed read-only (`vma.prot & !Prot::WRITE`) so
+    ///     subsequent writes still fault and copy-on-write without mutating `FileContent`.
+    ///   - `MAP_SHARED` VMAs backed by `cow_on_write` extents are installed read-only
+    ///     so subsequent writes still trigger copy-up and dirty tracking.
+    ///   - VMAs whose effective install protection is `Prot::NONE` (including write-only
+    ///     writable VMAs) are skipped so writes fault normally.
+    /// - Never triggers lazy `FileBacking::page_in` for non-resident gaps; missing pages
+    ///   continue to demand-fault on first guest access.
+    ///
+    /// Returns the number of 4 KiB pages newly installed into `Platform`.
+    pub fn prefault_file_range(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        start_va: u64,
+        len: u64,
+    ) -> Result<u64, MmError> {
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "prefault_file_range must be invoked with zero kernel locks held"
+        );
+        if len == 0 {
+            return Ok(0);
+        }
+        if !start_va.is_multiple_of(PAGE_SIZE_U64) || !len.is_multiple_of(PAGE_SIZE_U64) {
+            return Err(MmError::InvalidArgument);
+        }
+        let end_va = start_va.checked_add(len).ok_or(MmError::InvalidArgument)?;
+        let slot = self.get_slot(as_handle)?;
+
+        let mut total_installed = 0u64;
+        let mut cursor = start_va;
+
+        while cursor < end_va {
+            let map_r = self
+                .mapping_lock
+                .read(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+
+            let next_vma = {
+                let idx = slot
+                    .vma_index
+                    .try_read()
+                    .expect("mapping_lock guarantees reader safety");
+                let entries = idx.entries();
+                let pos = entries.partition_point(|e| e.end <= cursor);
+                entries.get(pos).copied().filter(|e| e.start < end_va)
+            };
+            let Some(vma) = next_vma else {
+                break;
+            };
+
+            let ov_start = cursor.max(vma.start);
+            let ov_end = end_va.min(vma.end);
+            cursor = ov_end;
+
+            if !vma.is_file_backed() || vma.prot == Prot::NONE {
+                continue;
+            }
+            let ro_prot = Prot(vma.prot.0 & !Prot::WRITE.0);
+            if vma.flags.is_private() && ro_prot == Prot::NONE {
+                continue;
+            }
+
+            let fc = vma.file_content;
+            let Ok(fc_slot) = self.get_fc_slot(fc) else {
+                continue;
+            };
+
+            // Lock hierarchy: AddressSpaceMapping (40, read) -> FileContent (50, read)
+            // -> AddressSpaceActive (100, write), then DROP Level 40 before Platform::map!
+            let Some(fc_r) = self.fc_lock.read(&self.fc_table, fc) else {
+                continue;
+            };
+            let mut active_w = self
+                .active_lock
+                .write(&self.as_table, as_handle)
+                .ok_or(MmError::InvalidAddressSpace)?;
+            drop(map_r);
+
+            let vma_fp_start = vma.file_offset_at(ov_start) / PAGE_SIZE_U64;
+            let vma_fp_end = vma.file_offset_at(ov_end) / PAGE_SIZE_U64;
+
+            let resident_extents: Vec<(u64, ExtentSlice, bool)> = {
+                let st = fc_slot
+                    .state
+                    .try_read()
+                    .expect("fc_lock guarantees reader safety");
+                if st.destroyed {
+                    Vec::new()
+                } else {
+                    let eof_pages = valid_file_pages(st.size);
+                    let clamped_fp_end = vma_fp_end.min(eof_pages);
+                    if vma_fp_start >= clamped_fp_end {
+                        Vec::new()
+                    } else {
+                        let exts = st.extents.extents();
+                        let lo = exts.partition_point(|e| e.end_page() <= vma_fp_start);
+                        let mut out = Vec::new();
+                        for ext in &exts[lo..] {
+                            if ext.file_page >= clamped_fp_end {
+                                break;
+                            }
+                            let s = ext.file_page.max(vma_fp_start);
+                            let e = ext.end_page().min(clamped_fp_end);
+                            if s < e {
+                                let rel = (s - ext.file_page) as u32;
+                                let cnt = (e - s) as u32;
+                                if let Ok(sub) = ext.slice.subrange(rel, cnt) {
+                                    out.push((s, sub, ext.cow_on_write));
+                                }
+                            }
+                        }
+                        out
+                    }
+                }
+            };
+
+            if resident_extents.is_empty() {
+                drop(active_w);
+                drop(fc_r);
+                continue;
+            }
+
+            let unbacked_gaps = {
+                let active = slot
+                    .active
+                    .try_read()
+                    .expect("active_lock guarantees exclusivity");
+                active.unbacked_gaps(ov_start, ov_end)
+            };
+
+            if unbacked_gaps.is_empty() {
+                drop(active_w);
+                drop(fc_r);
+                continue;
+            }
+
+            let mut ei = 0usize;
+            let mut gi = 0usize;
+            let mut newly_installed_in_vma = 0u64;
+            let mut map_err: Option<MmError> = None;
+
+            while ei < resident_extents.len() && gi < unbacked_gaps.len() {
+                let (ext_fp, ext_slice, cow_on_write) = resident_extents[ei];
+                let ext_va_start = ov_start + (ext_fp - vma_fp_start) * PAGE_SIZE_U64;
+                let ext_va_end = ext_va_start + (ext_slice.page_count as u64) * PAGE_SIZE_U64;
+
+                let (gap_va_start, gap_pages) = unbacked_gaps[gi];
+                let gap_va_end = gap_va_start + (gap_pages as u64) * PAGE_SIZE_U64;
+
+                let run_va_start = ext_va_start.max(gap_va_start);
+                let run_va_end = ext_va_end.min(gap_va_end);
+
+                if run_va_start < run_va_end {
+                    let target_prot =
+                        if vma.flags.is_private() || (vma.prot.write() && cow_on_write) {
+                            ro_prot
+                        } else {
+                            vma.prot
+                        };
+                    if target_prot != Prot::NONE {
+                        let rel_pages = ((run_va_start - ext_va_start) / PAGE_SIZE_U64) as u32;
+                        let run_pages = ((run_va_end - run_va_start) / PAGE_SIZE_U64) as u32;
+                        let sub_slice = ext_slice
+                            .subrange(rel_pages, run_pages)
+                            .expect("prefault intersection subrange in bounds");
+                        let run_file_page = ext_fp + u64::from(rel_pages);
+
+                        match self.pool.share_range(sub_slice) {
+                            Ok(mapped_slice) => {
+                                let extent_run = match self.pool.extent_run(mapped_slice) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        let _ = self.pool.release_range(mapped_slice);
+                                        map_err = Some(MmError::from(e));
+                                        break;
+                                    }
+                                };
+                                if target_prot.write() {
+                                    fc_slot.dirty.store(true, Ordering::Release);
+                                    let _ = self.pool.mark_slice_dirty(mapped_slice);
+                                }
+                                let guest_range = GuestRange::new(
+                                    run_va_start,
+                                    (run_pages as u64) * PAGE_SIZE_U64,
+                                );
+                                if let Err(e) = self.platform.map_extent(
+                                    slot.platform_space,
+                                    guest_range,
+                                    extent_run,
+                                    target_prot,
+                                ) {
+                                    let _ = self.pool.release_range(mapped_slice);
+                                    map_err = Some(MmError::from(e));
+                                    break;
+                                }
+                                let mut active = slot
+                                    .active
+                                    .try_write()
+                                    .expect("active_lock guarantees exclusivity");
+                                active.insert(ActiveRun::new_file(
+                                    run_va_start,
+                                    mapped_slice,
+                                    vma.prot,
+                                    Some(target_prot),
+                                    vma.flags,
+                                    fc,
+                                    run_file_page,
+                                    false,
+                                ));
+                                newly_installed_in_vma += u64::from(run_pages);
+                            }
+                            Err(e) => {
+                                map_err = Some(MmError::from(e));
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if ext_va_end <= gap_va_end {
+                    ei += 1;
+                } else {
+                    gi += 1;
+                }
+            }
+
+            if newly_installed_in_vma > 0 {
+                let (backed, installed) = {
+                    let active = slot
+                        .active
+                        .try_read()
+                        .expect("active_lock guarantees exclusivity");
+                    (active.backed_pages(), active.installed_pages())
+                };
+                self.bump_active_meta(&mut active_w, backed, installed);
+                total_installed += newly_installed_in_vma;
+            }
+            drop(active_w);
+            drop(fc_r);
+
+            if let Some(err) = map_err {
+                return Err(err);
+            }
+        }
+
+        Ok(total_installed)
+    }
 }

@@ -783,11 +783,30 @@ impl IngressDirectory for ApiIngressDirectory {
             Err(ApiClientError::ApiError {
                 status: 403,
                 ref code,
-                ..
+                directory_version,
             }) if code == "forbidden" => {
-                // Auth/RBAC rejection (e.g., wrong bearer token): fail closed without
-                // misclassifying as `CustomDomainUnverified` or polluting the negative cache.
-                Err(IngressResolveError::Unavailable)
+                if self
+                    .config
+                    .client
+                    .bearer_token
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("rvrt_"))
+                {
+                    // A scoped router token (`rvrt_...`) receives `403 forbidden` for any host
+                    // outside its `(tenant_id, service_id)` scope (unknown, unverified, revoked,
+                    // or another service), while a revoked/invalid token receives `401`.
+                    self.store_negative_cache(
+                        &key,
+                        IngressResolveError::NotFound,
+                        directory_version,
+                        Instant::now(),
+                    );
+                    Err(IngressResolveError::NotFound)
+                } else {
+                    // Auth/RBAC rejection (e.g., wrong bearer token): fail closed without
+                    // misclassifying as `CustomDomainUnverified` or polluting the negative cache.
+                    Err(IngressResolveError::Unavailable)
+                }
             }
             Err(ApiClientError::ApiError {
                 status,
