@@ -48,6 +48,10 @@ name = "systrap_mt"
 harness = false
 
 [[bench]]
+name = "trap_split"
+harness = false
+
+[[bench]]
 name = "cpu_features"
 harness = false
 

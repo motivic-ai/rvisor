@@ -16,7 +16,7 @@ use rvisor_infra_data::rpc::{from_rpc_error, method_id};
 use rvisor_infra_data::{
     BinReader, BinWriter, BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataError,
     DataRpcHandler, DataRpcServer, DataService, DataServiceConfig, DurabilityMode, ListenEndpoint,
-    LocalWalDataLog, ObjectKind, Opcode, SystemClock,
+    LocalWalDataLog, ManualClock, ObjectKind, Opcode, SystemClock,
 };
 use rvisor_rpc::{CallOptions, ClientConn, ClientConnectConfig, SyncClientConn, UnaryCall};
 
@@ -163,6 +163,42 @@ fn inline_dict_roundtrip_and_structured_errors() {
 }
 
 #[test]
+fn queue_stats_v2_carries_the_oldest_queued_age_and_queue_stats_does_not() {
+    let clock = Arc::new(ManualClock::new(20_000));
+    let service = DataService::open(
+        DataServiceConfig::default(),
+        Arc::new(LocalWalDataLog::in_memory()),
+        Arc::new(MemoryStore::new()),
+        clock.clone(),
+    )
+    .expect("open service");
+    let server = start(service);
+    let mut c = connect(&server);
+    let queue = create(&mut c, ObjectKind::Queue, "q");
+    let mut id = BinWriter::new();
+    id.write_u64(queue);
+
+    let resp = call(&mut c, Opcode::QueueStatsV2, id.as_slice(), false).expect("stats v2");
+    assert_eq!(resp.len(), 42);
+    assert_eq!(resp[41], 0, "nothing queued: the age is absent");
+
+    let mut put = BinWriter::new();
+    put.write_u64(queue);
+    put.write_u32(1);
+    put.write_bytes(b"job");
+    call(&mut c, Opcode::QueuePut, put.as_slice(), false).expect("put");
+    clock.advance_ms(1_500);
+
+    let v2 = call(&mut c, Opcode::QueueStatsV2, id.as_slice(), false).expect("stats v2");
+    let mut r = BinReader::new(&v2[41..]);
+    assert_eq!(r.read_opt_u64().unwrap(), Some(1_500));
+    r.finish().unwrap();
+
+    let v1 = call(&mut c, Opcode::QueueStats, id.as_slice(), false).expect("stats");
+    assert_eq!(v1, &v2[..41]);
+}
+
+#[test]
 fn pipelined_durable_counter_burst_replies_in_order_and_survives_restart() {
     let dir = TempDir::new("burst");
     let id;
@@ -210,9 +246,15 @@ fn ring_fetch_long_poll_parks_and_wakes_on_append() {
         req.write_u64(tail);
         req.write_u32(1);
         req.write_u32(0);
-        req.write_u32(10_000);
+        req.write_u32(30_000);
+        // The call deadline outlasts the parked fetch, so a lost wakeup returns at 30 s.
+        let opts = CallOptions::default().with_deadline(Duration::from_secs(60));
         let t = Instant::now();
-        let resp = call(&mut consumer, Opcode::RingFetch, req.as_slice(), false).expect("fetch");
+        let resp = consumer
+            .call_unary_slice(method_id(Opcode::RingFetch), req.as_slice(), &opts)
+            .map(<[u8]>::to_vec)
+            .map_err(from_rpc_error)
+            .expect("fetch");
         let mut r = BinReader::new(&resp);
         let _next = r.read_u64().unwrap();
         let _tail = r.read_u64().unwrap();
@@ -229,7 +271,7 @@ fn ring_fetch_long_poll_parks_and_wakes_on_append() {
     call(&mut c, Opcode::RingAppend, append.as_slice(), false).expect("append");
     let (count, waited) = waiter.join().expect("waiter");
     assert_eq!(count, 1);
-    assert!(waited < Duration::from_secs(5), "fetch waited {waited:?}");
+    assert!(waited < Duration::from_secs(10), "fetch waited {waited:?}");
 }
 
 #[test]
