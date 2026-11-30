@@ -2476,3 +2476,172 @@ fn export_restore_signals_holds_and_tx_resolution_resume_vs_clone() {
     fx.vfs.close(&fx.thread, &fx.fds, hold_fd).unwrap();
     fx.vfs.close(&fx.thread, &fx.fds, snap_fd).unwrap();
 }
+
+#[test]
+fn add_custom_node_validates_kind_and_name_and_dispatches_file_ops() {
+    use rvisor_kernel_fs::{FileKind, FileOpContext, FileOps, S_IFCHR, S_IFMT, Stat, makedev};
+    use rvisor_warden_guestfs::CustomNodeSpec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct EchoOps {
+        tag: u8,
+        opens: AtomicUsize,
+        releases: AtomicUsize,
+    }
+
+    impl EchoOps {
+        fn new(tag: u8) -> Arc<Self> {
+            Arc::new(Self {
+                tag,
+                opens: AtomicUsize::new(0),
+                releases: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl FileOps for EchoOps {
+        fn on_open(
+            &self,
+            _thread: &RegisteredThread,
+            inode_backend_id: u64,
+            _flags: OpenFlags,
+        ) -> Result<(u64, u64), Errno> {
+            let id = self.opens.fetch_add(1, Ordering::Relaxed) as u64 + 1;
+            Ok((inode_backend_id, id))
+        }
+
+        fn read(&self, ctx: &FileOpContext<'_>, buf: &mut [u8]) -> Result<usize, Errno> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.tag;
+            if buf.len() >= 2 {
+                buf[1] = ctx.backend_aux as u8;
+                Ok(2)
+            } else {
+                Ok(1)
+            }
+        }
+
+        fn write(&self, _ctx: &FileOpContext<'_>, data: &[u8]) -> Result<usize, Errno> {
+            Ok(data.len())
+        }
+
+        fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
+            ctx.fs.ok_or(Errno::EBADF)?.stat_inode(ctx.inode)
+        }
+
+        fn release(&self, _ctx: &FileOpContext<'_>) {
+            self.releases.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let fx = MountedGuestFs::new(GuestFsConfig::new(
+        JobId::new(1, 2),
+        "tmpl",
+        "reg",
+        JobTier::OnDemand,
+    ));
+    let ops_a = EchoOps::new(b'A');
+    let ops_b = EchoOps::new(b'B');
+    let kind = FileKind(FileKind::CUSTOM_BASE + 24);
+    let rdev = makedev(240, 0);
+
+    let spec = CustomNodeSpec {
+        mode: 0o666,
+        rdev,
+        kind,
+    };
+
+    // Rejects non-custom FileKind.
+    assert_eq!(
+        fx.guestfs.add_custom_node(
+            &fx.vfs,
+            &fx.thread,
+            b"badkind",
+            CustomNodeSpec {
+                kind: FileKind::ATTR,
+                ..spec
+            },
+            Arc::clone(&ops_a) as Arc<dyn FileOps>,
+        ),
+        Err(Errno::EINVAL)
+    );
+
+    // Rejects invalid names.
+    for bad in [&b""[..], b".", b"..", b"sub/data", b"/data"] {
+        assert_eq!(
+            fx.guestfs.add_custom_node(
+                &fx.vfs,
+                &fx.thread,
+                bad,
+                spec,
+                Arc::clone(&ops_a) as Arc<dyn FileOps>,
+            ),
+            Err(Errno::EINVAL),
+            "name {bad:?} should fail with EINVAL"
+        );
+    }
+
+    // Install `/run/rvisor/data`.
+    fx.guestfs
+        .add_custom_node(
+            &fx.vfs,
+            &fx.thread,
+            b"data",
+            spec,
+            Arc::clone(&ops_a) as Arc<dyn FileOps>,
+        )
+        .expect("add /run/rvisor/data");
+
+    // Duplicate name fails with EEXIST and does NOT overwrite the registered FileOps.
+    assert_eq!(
+        fx.guestfs.add_custom_node(
+            &fx.vfs,
+            &fx.thread,
+            b"data",
+            spec,
+            Arc::clone(&ops_b) as Arc<dyn FileOps>,
+        ),
+        Err(Errno::EEXIST)
+    );
+    // Colliding with a built-in GuestFs file also fails with EEXIST.
+    assert_eq!(
+        fx.guestfs.add_custom_node(
+            &fx.vfs,
+            &fx.thread,
+            b"events",
+            CustomNodeSpec {
+                kind: FileKind(FileKind::CUSTOM_BASE + 25),
+                ..spec
+            },
+            Arc::clone(&ops_b) as Arc<dyn FileOps>,
+        ),
+        Err(Errno::EEXIST)
+    );
+
+    let fd = fx
+        .vfs
+        .open(
+            &fx.thread,
+            fx.ctx,
+            &fx.fds,
+            b"/run/rvisor/data",
+            OpenFlags::RDWR,
+            0,
+        )
+        .expect("open /run/rvisor/data");
+    let st = fx.vfs.fstat(&fx.thread, &fx.fds, fd).expect("fstat");
+    assert_eq!(st.mode & S_IFMT, S_IFCHR);
+    assert_eq!(st.mode & 0o777, 0o666);
+    assert_eq!(st.rdev, rdev);
+
+    let mut buf = [0u8; 2];
+    assert_eq!(fx.vfs.read(&fx.thread, &fx.fds, fd, &mut buf), Ok(2));
+    assert_eq!(buf, [b'A', 1]);
+    assert_eq!(ops_a.opens.load(Ordering::Relaxed), 1);
+    assert_eq!(ops_b.opens.load(Ordering::Relaxed), 0);
+
+    fx.vfs.close(&fx.thread, &fx.fds, fd).expect("close");
+    assert_eq!(ops_a.releases.load(Ordering::Relaxed), 1);
+}

@@ -141,7 +141,10 @@ fn cpu_sleep(ctx: &mut SyscallCtx<'_>, clock: CpuClock, args: &SyscallArgs) -> S
             return SyscallOutcome::Return(0);
         }
         ctx.tasks.restart_record_mut(ctx.owner).clear();
-        let slice = ClockId::Monotonic.deadline_after((target - now).min(CPU_SLICE_NANOS));
+        let slice = ctx
+            .tasks
+            .clock_rebase()
+            .deadline_after(ClockId::Monotonic, (target - now).min(CPU_SLICE_NANOS));
         match ctx.tasks.sleep_interruptible(ctx.owner, ctx.thread, slice, nr) {
             SleepResult::Completed => continue,
             SleepResult::InterruptedByStop { .. } => break RestartKind::StopTheWorld,

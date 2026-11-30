@@ -153,18 +153,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 tables: &[],
                 secrets_provider: None,
             };
-            struct VdsoFreezeGuard<'a>(Option<&'a GuestVdso>);
-            impl Drop for VdsoFreezeGuard<'_> {
-                fn drop(&mut self) {
-                    if let Some(vdso) = self.0 {
-                        vdso.thaw();
-                    }
-                }
-            }
-            if let Some(vdso) = &self.vdso {
-                vdso.freeze_for_snapshot();
-            }
-            let _vdso_freeze = VdsoFreezeGuard(self.vdso.as_deref());
+            let _vdso_freeze = self.vdso.as_deref().map(GuestVdso::freeze_for_snapshot);
             let caller_supplied_guestfs = options.guestfs_state.is_some();
             let kick = |task| self.vcpus.kick_task(task);
             let mut stw_err: Option<WardenError> = None;

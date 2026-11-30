@@ -110,7 +110,7 @@ use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
@@ -120,7 +120,8 @@ use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
-    SIG_SETMASK, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSYS, SIGTRAP,
+    SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSYS,
+    SIGTRAP,
 };
 use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, Timespec};
 use rvisor_kernel_arch::arm64::{
@@ -333,7 +334,9 @@ const SOCK_SEQPACKET: usize = 5;
 const SOCK_CLOEXEC: usize = 0x8_0000;
 const SOL_SOCKET: c_int = 1;
 const SCM_RIGHTS: c_int = 1;
+const MSG_PEEK: usize = 0x02;
 const MSG_DONTWAIT: usize = 0x40;
+const MSG_PEEK_DONTWAIT: u32 = (MSG_PEEK | MSG_DONTWAIT) as u32;
 const MSG_NOSIGNAL: usize = 0x4000;
 const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 
@@ -400,6 +403,9 @@ const _: () = {
     assert!(SIGFPE > SIGBUS);
     assert!(SIGBUS > SIGTRAP);
     assert!(SIGTRAP > SIGILL);
+    // Stub SIGSEGV handler checks `(si_code - 1) as u32 <= 1` to accept only SEGV_MAPERR|SEGV_ACCERR.
+    assert!(SEGV_MAPERR == 1);
+    assert!(SEGV_ACCERR == 2);
     assert!(
         GUEST_MASK_H0 | (GUEST_MASK_H1 << 16) | (GUEST_MASK_H2 << 32) | (GUEST_MASK_H3 << 48)
             == GUEST_BLOCKED_SIGMASK
@@ -435,6 +441,10 @@ const SECCOMP_DATA_ARGS0_LO: u32 = 16;
 const SECCOMP_DATA_ARGS0_HI: u32 = 20;
 const SECCOMP_DATA_ARGS1_LO: u32 = 24;
 const SECCOMP_DATA_ARGS1_HI: u32 = 28;
+const SECCOMP_DATA_ARGS3_LO: u32 = 40;
+const SECCOMP_DATA_ARGS3_HI: u32 = 44;
+const SECCOMP_DATA_ARGS4_LO: u32 = 48;
+const SECCOMP_DATA_ARGS4_HI: u32 = 52;
 
 /// `SECCOMP_RET_TRAP | tag` codes delivered in `siginfo.si_errno` for sign-extended
 /// and zero-extended `-514` (`-ERESTARTNOHAND`) / `-516` (`-ERESTART_RESTARTBLOCK`).
@@ -601,7 +611,11 @@ struct MmReqPage {
     mm_arg3: u64,
     mm_arg4: u64,
     mm_arg5: u64,
-    _pad_cl0: [u8; 0x38],
+    /// Relative timeout (`struct timespec`) for MM-thread `FUTEX_WAIT` lifeline probing.
+    /// Zero (`0, 0`) disables the timeout (traditional `PR_SET_PDEATHSIG` mode).
+    lifeline_tv_sec: i64,
+    lifeline_tv_nsec: i64,
+    _pad_cl0: [u8; 0x28],
 
     // Cache line 1 (0x080..0x100): spawner-thread request
     spawn_seq: AtomicU32,
@@ -714,6 +728,9 @@ struct SpawnRequest {
     child_sock_fd: i32,
     reply_fd: i32,
     max_fd_fallback: u32,
+    /// Non-zero: skip `PR_SET_PDEATHSIG(SIGKILL)` and `getppid() == warden_pid` in the
+    /// stub leader so the stub can outlive its spawning warden during live handover.
+    skip_pdeathsig: u32,
     probe_start_slot: u64,
     entry_off: u64,
     result: isize,
@@ -743,6 +760,8 @@ const _: () = {
     assert!(offset_of!(MmReqPage, mm_arg3) == 0x030);
     assert!(offset_of!(MmReqPage, mm_arg4) == 0x038);
     assert!(offset_of!(MmReqPage, mm_arg5) == 0x040);
+    assert!(offset_of!(MmReqPage, lifeline_tv_sec) == 0x048);
+    assert!(offset_of!(MmReqPage, lifeline_tv_nsec) == 0x050);
     assert!(offset_of!(MmReqPage, spawn_seq) == 0x080);
     assert!(offset_of!(MmReqPage, spawn_slot) == 0x084);
     assert!(offset_of!(MmReqPage, stub_pid) == 0x088);
@@ -784,7 +803,7 @@ const _: () = {
     assert!(offset_of!(Regs, orig_x0) == 280);
     assert!(offset_of!(VcpuShm, fp_buf) == 0x300);
     assert!(VCPU_ALLOWED_SYSCALLS.len() + 48 <= MAX_BPF_INSNS);
-    assert!(MM_ALLOWED_SYSCALLS.len() + 13 <= MAX_BPF_INSNS);
+    assert!(MM_ALLOWED_SYSCALLS.len() + 26 <= MAX_BPF_INSNS);
 
     assert!(offset_of!(SpawnRequest, state) == 0);
     assert!(offset_of!(SpawnRequest, warden_pid) == 4);
@@ -795,6 +814,7 @@ const _: () = {
     assert!(offset_of!(SpawnRequest, child_sock_fd) == 24);
     assert!(offset_of!(SpawnRequest, reply_fd) == 28);
     assert!(offset_of!(SpawnRequest, max_fd_fallback) == 32);
+    assert!(offset_of!(SpawnRequest, skip_pdeathsig) == 36);
     assert!(offset_of!(SpawnRequest, probe_start_slot) == 40);
     assert!(offset_of!(SpawnRequest, entry_off) == 48);
     assert!(offset_of!(SpawnRequest, result) == 56);
@@ -1183,7 +1203,11 @@ global_asm!(
     "mov x0, x21",                          // &mm_req.mm_seq (RO shared futex)
     "mov x1, #0",                           // FUTEX_WAIT (shared)
     "mov w2, w23",                          // expected == last_seq
-    "mov x3, #0",
+    "ldp x9, x10, [x21, #{OFF_MM_LIFELINE_TS}]",
+    "orr x9, x9, x10",
+    "add x10, x21, #{OFF_MM_LIFELINE_TS}",
+    "cmp x9, #0",
+    "csel x3, x10, xzr, ne",                // NULL when lifeline disabled, else &lifeline_ts
     "mov x4, #0",
     "mov x5, #0",
     "mov x8, #98",                          // SYS_FUTEX
@@ -1192,7 +1216,27 @@ global_asm!(
     "stlr wzr, [x11]",
     "cmn x0, #14",                          // -EFAULT (fail closed if kernel rejects RO futex)
     "b.eq .Lst_arm64_mm_fatal",
-    "b .Lst_arm64_mm_futex_loop",
+    "cmn x0, #110",                         // -ETIMEDOUT -> probe lifeline socket
+    "b.ne .Lst_arm64_mm_futex_loop",
+    // Lifeline probe: recvfrom(STUB_SOCK_FD=3, sp_scratch, 1, MSG_PEEK|MSG_DONTWAIT, NULL, NULL).
+    // Never reads from `sp_scratch` (stack is RW to guest).
+    "sub sp, sp, #16",
+    "mov x0, #{STUB_SOCK_FD}",
+    "mov x1, sp",
+    "mov x2, #1",
+    "mov x3, #{MSG_PEEK_DONTWAIT}",
+    "mov x4, #0",
+    "mov x5, #0",
+    "mov x8, #207",                         // SYS_RECVFROM
+    "svc #0",
+    "add sp, sp, #16",
+    "cbz x0, .Lst_arm64_mm_fatal",          // EOF: all warden copies of parent_sock closed
+    "tbz x0, #63, .Lst_arm64_mm_futex_loop", // >0: queued message, peer alive
+    "cmn x0, #11",                          // -EAGAIN: peer alive, no message queued
+    "b.eq .Lst_arm64_mm_futex_loop",
+    "cmn x0, #4",                           // -EINTR: retry
+    "b.eq .Lst_arm64_mm_futex_loop",
+    "b .Lst_arm64_mm_fatal",
 
     ".Lst_arm64_mm_clear_sleep_dispatch:",
     "add x11, x20, #{OFF_MM_SLEEPING}",
@@ -1638,16 +1682,19 @@ global_asm!(
     "str w13, [x20, #{OFF_SIG_EXIT_KIND}]",
     "b .Lst_arm64_sig_publish_exit",
 
-    // 2. SIGSEGV (11): user-sent / non-kernel SIGSEGV (`si_code <= 0`, e.g. SI_USER / SI_TKILL)
-    //    is ALWAYS `EXIT_SIGNAL` — ignore any stale `thread.fault_code` ESR record left behind
-    //    by Linux arm64 `setup_sigframe` from an earlier trap.
-    //    Hardware faults (`si_code > 0`, e.g. SEGV_MAPERR / SEGV_ACCERR) extract `ESR_MAGIC`
-    //    (0x4553_5201) from `ucontext.__reserved` and report `EXIT_FAULT`.
+    // 2. SIGSEGV (11): only address/protection page faults (`SEGV_MAPERR` = 1 or
+    //    `SEGV_ACCERR` = 2) extract `ESR_MAGIC` (0x4553_5201) from `ucontext.__reserved`
+    //    and report `EXIT_FAULT`. Every other `si_code` — user-sent (`SI_USER <= 0`,
+    //    `SI_TKILL`) as well as non-page-fault kernel SIGSEGV (`SI_KERNEL` = 0x80,
+    //    `SEGV_PKUERR`, `SEGV_MTEAERR`, `SEGV_MTESERR`) — is ALWAYS `EXIT_SIGNAL`,
+    //    ignoring any stale `thread.fault_code` ESR record left behind by Linux arm64
+    //    `setup_sigframe` from an earlier trap.
     ".Lst_arm64_sig_not_sys:",
     "cmp w24, #11",
     "b.ne .Lst_arm64_sig_not_segv",
-    "cmp w9, #0",                           // w9 still holds si_code
-    "b.le .Lst_arm64_sig_other",
+    "sub w10, w9, #1",                      // w9 holds si_code; SEGV_MAPERR(1)->0, SEGV_ACCERR(2)->1
+    "cmp w10, #1",                          // unsigned > 1 rejects <= 0 and >= 3
+    "b.hi .Lst_arm64_sig_other",
     "add x10, x22, #{UC_RESERVED}",
     "mov x11, #0",
     "movz w12, #0x5201",
@@ -2013,7 +2060,10 @@ global_asm!(
     // Child process: pure-asm bootstrap (zero Rust code, zero glibc/rseq/TLS,
     // zero stack accesses until pivoting into `stub_reserved`).
     ".Lst_arm64_spawner_child:",
-    // 1. PR_SET_PDEATHSIG(SIGKILL) + verify ppid == warden_pid.
+    // 1. Unless transferable lifeline mode is enabled (`skip_pdeathsig != 0`),
+    //    set PR_SET_PDEATHSIG(SIGKILL) + verify ppid == warden_pid.
+    "ldr w9, [x19, #{REQ_SKIP_PDEATHSIG}]",
+    "cbnz w9, .Lst_arm64_child_skip_pdeathsig",
     "mov x0, #1",                           // PR_SET_PDEATHSIG
     "mov x1, #9",                           // SIGKILL
     "mov x2, #0",
@@ -2028,6 +2078,7 @@ global_asm!(
     "ldrsw x9, [x19, #{REQ_WARDEN_PID}]",
     "cmp x0, x9",
     "b.ne .Lst_arm64_child_die_102",
+    ".Lst_arm64_child_skip_pdeathsig:",
 
     // 2. Probe a free 256 KiB slot inside ARM64_LAYOUT.stub_reserved (256 MiB stride).
     "mov x22, #0",                          // probe counter
@@ -2332,6 +2383,7 @@ global_asm!(
     STUB_SOCK_FD = const STUB_SOCK_FD,
     STUB_REPLY_FD = const STUB_REPLY_FD,
     STUB_REPLY_FD_NEXT = const (STUB_REPLY_FD + 1),
+    MSG_PEEK_DONTWAIT = const MSG_PEEK_DONTWAIT,
     SECCOMP_SET_MODE_FILTER = const SECCOMP_SET_MODE_FILTER,
     SECCOMP_FILTER_FLAG_NEW_LISTENER = const SECCOMP_FILTER_FLAG_NEW_LISTENER,
     SYS_SECCOMP = const SYS_SECCOMP,
@@ -2382,6 +2434,7 @@ global_asm!(
     OFF_MM_ARG3 = const offset_of!(MmReqPage, mm_arg3),
     OFF_MM_ARG4 = const offset_of!(MmReqPage, mm_arg4),
     OFF_MM_ARG5 = const offset_of!(MmReqPage, mm_arg5),
+    OFF_MM_LIFELINE_TS = const offset_of!(MmReqPage, lifeline_tv_sec),
     OFF_MM_SPAWN_SEQ = const offset_of!(MmReqPage, spawn_seq),
     OFF_MM_SPAWN_SLOT = const offset_of!(MmReqPage, spawn_slot),
     OFF_MM_STUB_PID = const offset_of!(MmReqPage, stub_pid),
@@ -2437,6 +2490,7 @@ global_asm!(
     REQ_CHILD_SOCK_FD = const offset_of!(SpawnRequest, child_sock_fd),
     REQ_REPLY_FD = const offset_of!(SpawnRequest, reply_fd),
     REQ_MAX_FD_FALLBACK = const offset_of!(SpawnRequest, max_fd_fallback),
+    REQ_SKIP_PDEATHSIG = const offset_of!(SpawnRequest, skip_pdeathsig),
     REQ_PROBE_START_SLOT = const offset_of!(SpawnRequest, probe_start_slot),
     REQ_ENTRY_OFF = const offset_of!(SpawnRequest, entry_off),
     REQ_RESULT = const offset_of!(SpawnRequest, result),
@@ -2521,6 +2575,16 @@ fn read_cntvct() -> u64 {
 }
 
 #[inline]
+fn ns_to_timespec(ns: u64) -> (i64, i64) {
+    if ns == 0 {
+        return (0, 0);
+    }
+    let sec = (ns / 1_000_000_000).min(i64::MAX as u64) as i64;
+    let nsec = (ns % 1_000_000_000) as i64;
+    (sec, nsec)
+}
+
+#[inline]
 fn spin_ns_to_ticks(spin_ns: u64) -> u64 {
     if spin_ns == 0 {
         return 0;
@@ -2549,15 +2613,24 @@ fn monotonic_nanos() -> u64 {
 }
 
 /// Decode arm64 `ESR_EL1` (`ESR_MAGIC` signal context) into precise [`Access`].
+///
+/// Matches Linux `arch/arm64/mm/fault.c::is_write_abort`: Data Abort (`EC = 0x24`)
+/// reports [`Access::WRITE`] only when `WnR` (bit 6) is set and `CM` (bit 8, cache
+/// maintenance) is clear. On ARMv8, EL0 cache-maintenance instructions (`DC CVAU`,
+/// `DC CVAC`, `DC CIVAC`, `DC CVAP`) set both `WnR = 1` and `CM = 1` even though
+/// they only require read permission, whereas `DC ZVA` sets `WnR = 1, CM = 0` and
+/// remains [`Access::WRITE`].
 #[inline]
 fn decode_arm64_esr(esr: u64) -> Access {
+    const ESR_ELX_WNR: u64 = 1 << 6;
+    const ESR_ELX_CM: u64 = 1 << 8;
     let ec = (esr >> 26) & 0x3f;
     match ec {
         // Instruction Abort from a lower Exception level (EL0).
         0x20 => Access::EXEC,
-        // Data Abort from a lower Exception level (EL0); bit 6 = WnR.
+        // Data Abort from a lower Exception level (EL0).
         0x24 => {
-            if ((esr >> 6) & 1) != 0 {
+            if (esr & ESR_ELX_WNR) != 0 && (esr & ESR_ELX_CM) == 0 {
                 Access::WRITE
             } else {
                 Access::READ
@@ -2982,8 +3055,11 @@ fn build_mm_bpf(
     mm_end_off: u32,
 ) -> ([SockFilter; MAX_BPF_INSNS], u16) {
     let m = MM_ALLOWED_SYSCALLS.len();
-    let pwrite_idx = 8 + m;
-    let kill_idx = pwrite_idx + 3;
+    let pwrite_nr_idx = 8 + m;
+    let recvfrom_nr_idx = pwrite_nr_idx + 1;
+    let pwrite_chk_idx = recvfrom_nr_idx + 1;
+    let recvfrom_chk_idx = pwrite_chk_idx + 2;
+    let kill_idx = recvfrom_chk_idx + 12;
     let allow_idx = kill_idx + 1;
     let total = allow_idx + 1;
     assert!(total <= MAX_BPF_INSNS);
@@ -3059,25 +3135,62 @@ fn build_mm_bpf(
             k: nr,
         };
     }
-    // pwrite64 only on the reply memfd (an fd is an `int`: the kernel ignores the high half).
-    f[pwrite_idx] = SockFilter {
+    // Argument-restricted syscalls: `pwrite64(STUB_REPLY_FD, ..)` and lifeline
+    // `recvfrom(STUB_SOCK_FD, buf, len, MSG_PEEK|MSG_DONTWAIT, NULL, NULL)`.
+    f[pwrite_nr_idx] = SockFilter {
         code: BPF_JMP_JEQ_K,
-        jt: 0,
-        jf: (kill_idx - pwrite_idx - 1) as u8,
+        jt: (pwrite_chk_idx - pwrite_nr_idx - 1) as u8,
+        jf: 0,
         k: sys::SYS_PWRITE64 as u32,
     };
-    f[pwrite_idx + 1] = SockFilter {
+    f[recvfrom_nr_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (recvfrom_chk_idx - recvfrom_nr_idx - 1) as u8,
+        jf: (kill_idx - recvfrom_nr_idx - 1) as u8,
+        k: sys::SYS_RECVFROM as u32,
+    };
+    // pwrite64 only on the reply memfd (an fd is an `int`: the kernel ignores the high half).
+    f[pwrite_chk_idx] = SockFilter {
         code: BPF_LD_W_ABS,
         jt: 0,
         jf: 0,
         k: SECCOMP_DATA_ARGS0_LO,
     };
-    f[pwrite_idx + 2] = SockFilter {
+    f[pwrite_chk_idx + 1] = SockFilter {
         code: BPF_JMP_JEQ_K,
-        jt: (allow_idx - pwrite_idx - 3) as u8,
-        jf: 0,
+        jt: (allow_idx - (pwrite_chk_idx + 2)) as u8,
+        jf: (kill_idx - (pwrite_chk_idx + 2)) as u8,
         k: STUB_REPLY_FD as u32,
     };
+    // recvfrom only with exact 64-bit arg0 == STUB_SOCK_FD (3), arg3 == MSG_PEEK|MSG_DONTWAIT
+    // (0x42), and arg4 == 0 (src_addr == NULL).
+    let recvfrom_checks: [(usize, u32, u32); 6] = [
+        (recvfrom_chk_idx, SECCOMP_DATA_ARGS0_LO, STUB_SOCK_FD as u32),
+        (recvfrom_chk_idx + 2, SECCOMP_DATA_ARGS0_HI, 0),
+        (
+            recvfrom_chk_idx + 4,
+            SECCOMP_DATA_ARGS3_LO,
+            MSG_PEEK_DONTWAIT,
+        ),
+        (recvfrom_chk_idx + 6, SECCOMP_DATA_ARGS3_HI, 0),
+        (recvfrom_chk_idx + 8, SECCOMP_DATA_ARGS4_LO, 0),
+        (recvfrom_chk_idx + 10, SECCOMP_DATA_ARGS4_HI, 0),
+    ];
+    for (idx, off, val) in recvfrom_checks {
+        f[idx] = SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: off,
+        };
+        let last = idx == recvfrom_chk_idx + 10;
+        f[idx + 1] = SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: if last { (allow_idx - idx - 2) as u8 } else { 0 },
+            jf: (kill_idx - idx - 2) as u8,
+            k: val,
+        };
+    }
     f[kill_idx] = SockFilter {
         code: BPF_RET_K,
         jt: 0,
@@ -3563,6 +3676,7 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, PlatformError> {
             child_sock_fd: -1,
             reply_fd: -1,
             max_fd_fallback: FALLBACK_MAX_FD_CAP as u32,
+            skip_pdeathsig: 0,
             probe_start_slot: 0,
             entry_off: 0,
             result: 0,
@@ -3621,6 +3735,7 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, PlatformError> {
 }
 
 impl StubSpawner {
+    #[allow(clippy::too_many_arguments)]
     fn spawn_stub(
         &self,
         code_fd: i32,
@@ -3629,6 +3744,7 @@ impl StubSpawner {
         parent_sock_fd: i32,
         child_sock_fd: i32,
         reply_fd: i32,
+        skip_pdeathsig: bool,
     ) -> Result<i32, PlatformError> {
         let _guard = self
             .lock
@@ -3648,6 +3764,10 @@ impl StubSpawner {
             core::ptr::write_volatile(&raw mut (*req_ptr).child_sock_fd, child_sock_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).reply_fd, reply_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).max_fd_fallback, fallback_max_close_fd());
+            core::ptr::write_volatile(
+                &raw mut (*req_ptr).skip_pdeathsig,
+                u32::from(skip_pdeathsig),
+            );
             core::ptr::write_volatile(
                 &raw mut (*req_ptr).probe_start_slot,
                 random_probe_start_slot(),
@@ -3699,11 +3819,14 @@ struct NotifWatcherShared {
 }
 
 impl NotifWatcherShared {
-    fn register(&self, notif_fd: OwnedFd, stub: Weak<StubProcess>) -> Result<u64, PlatformError> {
-        let raw_fd = notif_fd.as_raw_fd();
+    fn register(
+        &self,
+        fd_arc: Arc<OwnedFd>,
+        stub: Weak<StubProcess>,
+    ) -> Result<u64, PlatformError> {
+        let raw_fd = fd_arc.as_raw_fd();
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         assert!(token != NOTIF_TOKEN_NONE && token != NOTIF_SHUTDOWN_TOKEN);
-        let fd_arc = Arc::new(notif_fd);
         let mut entries = self
             .entries
             .lock()
@@ -4122,6 +4245,15 @@ struct MmInner {
 /// Spawn sequence number of slot 0, the first spawn of every stub.
 const SLOT0_SPAWN_SEQ: u32 = 1;
 
+/// Live handover state machine for [`StubProcess::handover_state`].
+const HANDOVER_IDLE: u8 = 0;
+const HANDOVER_EXPORTING: u8 = 1;
+const HANDOVER_FENCED: u8 = 2;
+const HANDOVER_ABORTING: u8 = 3;
+const HANDOVER_COMMITTED: u8 = 4;
+const HANDOVER_STAGED: u8 = 5;
+const HANDOVER_DESTROYING: u8 = 6;
+
 /// Lock order:
 /// `vcpu.binding` -> `stub.mm_lock` -> `stub.slots`, and
 /// `slot.run` -> `vcpu.kick_mu` -> `slot.notif_mu`; `vcpu.inner` and `stub.reap_lock` are leaves.
@@ -4132,6 +4264,19 @@ struct StubProcess {
     pid: i32,
     /// Chosen base address of this stub inside `ARM64_LAYOUT.stub_reserved`.
     stub_base: u64,
+    /// `true` if this warden spawned the stub (and therefore owns `wait4` reaping);
+    /// `false` if this stub was adopted via live handover (reaping is owned by subreaper/init,
+    /// liveness is checked strictly via `pidfd` `POLLIN`).
+    is_child: bool,
+    /// Atomic live-handover state machine (`HANDOVER_*`), transitioned via `compare_exchange`:
+    /// - `Idle`: normal execution and teardown ownership.
+    /// - `Exporting` / `Fenced` / `Aborting`: fenced against `map`/`protect`/`unmap`/`run`/
+    ///   `bind_slot`/`get_fp_state`/`pull_fp_from_other_space_slow`/`destroy_address_space` (`EBUSY`).
+    /// - `Committed` / `Staged`: ownership transferred (Blue) or not yet activated (Green);
+    ///   teardown/drop only unmaps and closes fds without killing or reaping the stub.
+    handover_state: AtomicU8,
+    /// Lifeline probe interval in nanoseconds (`0` = `PR_SET_PDEATHSIG` mode, non-handoverable).
+    lifeline_ns: u64,
     /// Kernel process handle (Linux 5.3+) preventing PID-reuse signal delivery even
     /// at the kernel level; always combined with `reap_lock`.
     pidfd: Option<OwnedFd>,
@@ -4142,6 +4287,9 @@ struct StubProcess {
     notif_watcher: Arc<NotifWatcherShared>,
     /// Monotonic token registered with `NotifWatcherShared` (`NOTIF_TOKEN_NONE = 0` when unregistered).
     notif_token: AtomicU64,
+    /// Owned handle to the `SECCOMP_FILTER_FLAG_NEW_LISTENER` fd so live handover export
+    /// can duplicate it and rollback can re-register it after `unregister_notif()`.
+    notif_fd: Option<Arc<OwnedFd>>,
     spin_ticks: u64,
     spin_adaptive: bool,
     /// MM RPC waits; touched only under `mm_lock` (or before the stub is shared).
@@ -4241,6 +4389,7 @@ impl StubProcess {
         };
 
         let spin_ticks = spin_ns_to_ticks(config.spin_ns);
+        let (lifeline_tv_sec, lifeline_tv_nsec) = ns_to_timespec(config.handover_lifeline_ns);
         let mm_req_ptr = ro_raw as *mut MmReqPage;
         let shm_ptr = shm_raw as *mut ShmControl;
 
@@ -4249,6 +4398,8 @@ impl StubProcess {
         // SAFETY: Both pages are uniquely accessed by warden before `clone`.
         unsafe {
             core::ptr::write_volatile(&raw mut (*mm_req_ptr).spin_ticks, spin_ticks);
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).lifeline_tv_sec, lifeline_tv_sec);
+            core::ptr::write_volatile(&raw mut (*mm_req_ptr).lifeline_tv_nsec, lifeline_tv_nsec);
             raw_atomic(&raw const (*mm_req_ptr).mm_spin_hint)
                 .store(u32::from(!config.adaptive), Ordering::Relaxed);
             raw_atomic(&raw const (*shm_ptr).hdr.state).store(STATE_BOOTING, Ordering::Relaxed);
@@ -4265,6 +4416,7 @@ impl StubProcess {
             parent_sock.as_raw_fd(),
             child_sock.as_raw_fd(),
             reply_fd.as_raw_fd(),
+            config.handover_lifeline_ns > 0,
         ) {
             Ok(pid) => pid,
             Err(e) => {
@@ -4285,10 +4437,14 @@ impl StubProcess {
         let mut stub = Self {
             pid,
             stub_base: 0,
+            is_child: true,
+            handover_state: AtomicU8::new(HANDOVER_IDLE),
+            lifeline_ns: config.handover_lifeline_ns,
             pidfd,
             reap_lock: Mutex::new(false),
             notif_watcher,
             notif_token: AtomicU64::new(NOTIF_TOKEN_NONE),
+            notif_fd: None,
             spin_ticks,
             spin_adaptive: config.adaptive,
             mm_backoff: SpinBackoff::default(),
@@ -4356,12 +4512,13 @@ impl StubProcess {
 
         // Receive the spawner's `SECCOMP_FILTER_FLAG_NEW_LISTENER` fd queued by Thread 0.
         let notif_fd = match recv_fd_over_socket_nonblock(stub.parent_sock.as_raw_fd()) {
-            Ok(fd) => fd,
+            Ok(fd) => Arc::new(fd),
             Err(e) => {
                 stub.terminate_and_reap();
                 return Err(e);
             }
         };
+        stub.notif_fd = Some(Arc::clone(&notif_fd));
 
         let stub_arc = Arc::new(stub);
         match stub_arc
@@ -4744,7 +4901,8 @@ impl StubProcess {
         decode_stub_dead_error(code)
     }
 
-    /// Non-blocking check whether the stub child has exited; reaps under `reap_lock`.
+    /// Non-blocking check whether the stub has exited; reaps under `reap_lock` when `is_child`,
+    /// or polls `pidfd` (`POLLIN`) when adopted (`!is_child`, where `wait4` would return `ECHILD`).
     fn poll_stub_exited(&self) -> bool {
         let mut reaped = self
             .reap_lock
@@ -4752,6 +4910,13 @@ impl StubProcess {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *reaped {
             return true;
+        }
+        if !self.is_child {
+            let exited = self.pidfd.as_ref().is_none_or(pidfd_exited);
+            if exited {
+                *reaped = true;
+            }
+            return exited;
         }
         match sys::wait4(self.pid, sys::WNOHANG) {
             Ok((rc, _)) if rc == self.pid => {
@@ -5078,6 +5243,9 @@ impl StubProcess {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         if mm.slot0_pending {
             // First bind in this stub: slot 0 was kicked by `StubProcess::spawn` and no slot
             // has been adopted since, so no guest code has ever run here and only sealed stub
@@ -5309,13 +5477,30 @@ impl StubProcess {
             .clone()
     }
 
+    #[inline]
+    fn is_fenced(&self) -> bool {
+        self.handover_state.load(Ordering::Acquire) != HANDOVER_IDLE
+    }
+
+    #[inline]
+    fn skips_teardown(&self) -> bool {
+        matches!(
+            self.handover_state.load(Ordering::Acquire),
+            HANDOVER_COMMITTED | HANDOVER_STAGED
+        )
+    }
+
     /// Unmap everything below the stub window (`[0, stub_base)`) on Thread 0, then send
     /// `SIGKILL` to every vCPU process and the stub without waiting for `wait4`.
     ///
     /// `munmap` returns only after every CPU running the stub's mm has flushed its TLB, so
     /// no stub thread can touch any guest page afterwards. Returns `false` if either step
-    /// fails (caller falls back to synchronous [`Self::terminate_and_reap`]).
+    /// fails or if this stub is `Committed`/`Staged` (caller falls back to synchronous
+    /// [`Self::terminate_and_reap`]).
     fn revoke_guest_memory_and_kill(&self) -> bool {
+        if self.skips_teardown() {
+            return false;
+        }
         let revoked = {
             let mut mm = self
                 .mm_lock
@@ -5332,17 +5517,20 @@ impl StubProcess {
         }
         if let Some(ref pidfd) = self.pidfd {
             pidfd_send_signal(pidfd.as_raw_fd(), SIGKILL).is_ok()
-        } else {
+        } else if self.is_child {
             sys::kill(self.pid, SIGKILL).is_ok()
+        } else {
+            false
         }
     }
 
     /// Kill (`SIGKILL`) every vCPU process and the stub, and synchronously reap (`wait4`)
-    /// the stub child under `reap_lock`. Idempotent. vCPU processes are children of the
-    /// spawner thread; once the stub is gone they are reparented to the reaper with `SIGCHLD`.
-    /// A slot 0 thread not adopted yet (`MmInner::slot0_pending`) is in no slot table and
-    /// dies by its `PR_SET_PDEATHSIG(SIGKILL)` or `getppid` check when the stub dies.
+    /// the stub child under `reap_lock` (or wait via bounded `pidfd` `POLLIN` for an adopted
+    /// non-child stub). Idempotent, and a no-op when `Committed` or `Staged`.
     fn terminate_and_reap(&self) {
+        if self.skips_teardown() {
+            return;
+        }
         for slot in self.all_slots() {
             let _ = slot.signal(SIGKILL);
         }
@@ -5355,15 +5543,19 @@ impl StubProcess {
         }
         if let Some(ref pidfd) = self.pidfd {
             let _ = pidfd_send_signal(pidfd.as_raw_fd(), SIGKILL);
-        } else {
+        } else if self.is_child {
             let _ = sys::kill(self.pid, SIGKILL);
         }
-        loop {
-            match sys::wait4(self.pid, 0) {
-                Ok((rc, _)) if rc == self.pid => break,
-                Err(e) if e == Errno::EINTR.raw() => continue,
-                _ => break,
+        if self.is_child {
+            loop {
+                match sys::wait4(self.pid, 0) {
+                    Ok((rc, _)) if rc == self.pid => break,
+                    Err(e) if e == Errno::EINTR.raw() => continue,
+                    _ => break,
+                }
             }
+        } else if let Some(ref pidfd) = self.pidfd {
+            let _ = poll_in(pidfd.as_raw_fd(), INTERNAL_RPC_TIMEOUT_NS);
         }
         *reaped = true;
     }
@@ -5403,7 +5595,9 @@ fn lock_or_kill<'a>(
 impl Drop for StubProcess {
     fn drop(&mut self) {
         self.unregister_notif();
-        self.terminate_and_reap();
+        if !self.skips_teardown() {
+            self.terminate_and_reap();
+        }
         // SAFETY: `shm_ptr` and `ro_ptr` came from successful `mmap`s owned by `StubProcess`.
         unsafe {
             let _ = sys::munmap(self.shm_ptr as usize, SHM_SIZE);
@@ -5645,6 +5839,535 @@ impl<K: Copy + Eq, V> ShardedMap<K, V> {
 }
 
 // ---------------------------------------------------------------------------
+// Live stub handover (Blue -> Green): wire format, ABI digest, and staging
+// ---------------------------------------------------------------------------
+
+/// Magic header for [`LiveStubExportV1`] binary serialization.
+pub const LIVE_STUB_EXPORT_MAGIC: [u8; 4] = *b"RVLS";
+/// Current wire format version for [`LiveStubExportV1`].
+pub const LIVE_STUB_EXPORT_VERSION: u16 = 1;
+/// Architecture tag for Linux arm64 (`aarch64`) in [`LiveStubExportV1`].
+pub const LIVE_STUB_ARCH_ARM64: u8 = 1;
+/// Lifeline mode 1: MM-thread timed futex + `recvfrom(MSG_PEEK | MSG_DONTWAIT)` on `parent_sock`.
+pub const LIVE_STUB_LIFELINE_SOCKET_PEEK: u8 = 1;
+/// Exact number of file descriptors transferred per live arm64 stub space.
+pub const LIVE_STUB_FD_COUNT: usize = 6;
+
+const LIVE_STUB_EXPORT_HEADER_LEN: usize = 96;
+
+/// One parked vCPU thread slot inside a live arm64 stub process.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LiveStubSlotV1 {
+    pub index: u32,
+    pub tid: i32,
+}
+
+/// Platform-owned wire metadata describing one live arm64 `SeccompTrapPlatform`
+/// address space exported for Blue -> Green warden handover.
+///
+/// Accompanied by exactly [`LIVE_STUB_FD_COUNT`] (`6`) file descriptors sent over
+/// `SCM_RIGHTS`, indexed by `*_idx` (`pidfd`, `parent_sock`, `ro_fd`, `shm_fd`,
+/// `reply_fd`, `notif_fd`). Slot `pidfd`s are reopened and verified by Green.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveStubExportV1 {
+    pub version: u16,
+    pub arch: u8,
+    pub stub_abi_digest: [u8; 32],
+    pub old_space_id: u64,
+    pub stub_pid: i32,
+    pub stub_base: u64,
+    pub mm_seq: u32,
+    pub spawn_seq: u32,
+    pub lifeline_mode: u8,
+    pub pidfd_idx: u32,
+    pub parent_sock_idx: u32,
+    pub ro_fd_idx: u32,
+    pub shm_fd_idx: u32,
+    pub reply_fd_idx: u32,
+    pub notif_fd_idx: u32,
+    pub slots: Vec<LiveStubSlotV1>,
+}
+
+impl LiveStubExportV1 {
+    /// Deterministically serialize this descriptor into a little-endian byte buffer.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(LIVE_STUB_EXPORT_HEADER_LEN + self.slots.len() * 8);
+        out.extend_from_slice(&LIVE_STUB_EXPORT_MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.push(self.arch);
+        out.push(self.lifeline_mode);
+        out.extend_from_slice(&self.stub_abi_digest);
+        out.extend_from_slice(&self.old_space_id.to_le_bytes());
+        out.extend_from_slice(&self.stub_pid.to_le_bytes());
+        out.extend_from_slice(&self.mm_seq.to_le_bytes());
+        out.extend_from_slice(&self.stub_base.to_le_bytes());
+        out.extend_from_slice(&self.spawn_seq.to_le_bytes());
+        out.extend_from_slice(&self.pidfd_idx.to_le_bytes());
+        out.extend_from_slice(&self.parent_sock_idx.to_le_bytes());
+        out.extend_from_slice(&self.ro_fd_idx.to_le_bytes());
+        out.extend_from_slice(&self.shm_fd_idx.to_le_bytes());
+        out.extend_from_slice(&self.reply_fd_idx.to_le_bytes());
+        out.extend_from_slice(&self.notif_fd_idx.to_le_bytes());
+        out.extend_from_slice(&(self.slots.len() as u32).to_le_bytes());
+        debug_assert_eq!(out.len(), LIVE_STUB_EXPORT_HEADER_LEN);
+        for slot in &self.slots {
+            out.extend_from_slice(&slot.index.to_le_bytes());
+            out.extend_from_slice(&slot.tid.to_le_bytes());
+        }
+        out
+    }
+
+    /// Deserialize a [`LiveStubExportV1`] from bytes produced by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PlatformError> {
+        if bytes.len() < LIVE_STUB_EXPORT_HEADER_LEN {
+            return Err(PlatformError::InvalidArgument);
+        }
+        if bytes[0..4] != LIVE_STUB_EXPORT_MAGIC {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let read_u16 = |off: usize| u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
+        let read_u32 = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let read_i32 = |off: usize| i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let read_u64 = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+
+        let version = read_u16(4);
+        let arch = bytes[6];
+        let lifeline_mode = bytes[7];
+        let mut stub_abi_digest = [0u8; 32];
+        stub_abi_digest.copy_from_slice(&bytes[8..40]);
+        let old_space_id = read_u64(40);
+        let stub_pid = read_i32(48);
+        let mm_seq = read_u32(52);
+        let stub_base = read_u64(56);
+        let spawn_seq = read_u32(64);
+        let pidfd_idx = read_u32(68);
+        let parent_sock_idx = read_u32(72);
+        let ro_fd_idx = read_u32(76);
+        let shm_fd_idx = read_u32(80);
+        let reply_fd_idx = read_u32(84);
+        let notif_fd_idx = read_u32(88);
+        let slot_count = read_u32(92) as usize;
+        if slot_count == 0 || slot_count as u64 > MAX_VCPU_SLOTS || spawn_seq == 0 {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let expected_len = LIVE_STUB_EXPORT_HEADER_LEN
+            .checked_add(
+                slot_count
+                    .checked_mul(8)
+                    .ok_or(PlatformError::InvalidArgument)?,
+            )
+            .ok_or(PlatformError::InvalidArgument)?;
+        if bytes.len() != expected_len {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let mut slots = Vec::with_capacity(slot_count);
+        for i in 0..slot_count {
+            let off = LIVE_STUB_EXPORT_HEADER_LEN + i * 8;
+            slots.push(LiveStubSlotV1 {
+                index: read_u32(off),
+                tid: read_i32(off + 4),
+            });
+        }
+        Ok(Self {
+            version,
+            arch,
+            stub_abi_digest,
+            old_space_id,
+            stub_pid,
+            stub_base,
+            mm_seq,
+            spawn_seq,
+            lifeline_mode,
+            pidfd_idx,
+            parent_sock_idx,
+            ro_fd_idx,
+            shm_fd_idx,
+            reply_fd_idx,
+            notif_fd_idx,
+            slots,
+        })
+    }
+}
+
+/// An adopted live stub space that has been passively validated and mapped by Green
+/// before `Commit`, with zero stub RPCs issued.
+///
+/// Dropping a [`StagedLiveSpace`] before activation closes only Green's duplicated
+/// descriptors and mappings without killing or signalling the live stub, so Blue can
+/// roll back cleanly.
+pub struct StagedLiveSpace {
+    stub: StubProcess,
+}
+
+impl StagedLiveSpace {
+    /// Activate this staged space on `platform` after `Commit`, registering `notif_fd`,
+    /// draining any stale `KICK_SIG`, confirming MM-thread liveness, and returning its
+    /// freshly allocated [`SpaceId`].
+    pub fn activate(self, platform: &SeccompTrapPlatform) -> Result<SpaceId, PlatformError> {
+        platform.activate_live_space(self)
+    }
+
+    /// Return the OS PID of the staged stub process.
+    pub fn stub_pid(&self) -> i32 {
+        self.stub.pid
+    }
+}
+
+/// Minimal FIPS 180-4 SHA-256 hasher (zero external dependencies) for `stub_abi_digest`.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (dst, &chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k, &wi) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn update_u32(&mut self, v: u32) {
+        self.update(&v.to_le_bytes());
+    }
+
+    fn update_u64(&mut self, v: u64) {
+        self.update(&v.to_le_bytes());
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+        let mut out = [0u8; 32];
+        for (i, &word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Deterministic SHA-256 digest of the sealed arm64 stub code bytes, layout constants,
+/// command/state/exit opcodes, and BPF templates.
+pub fn stub_abi_digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let mut h = Sha256::new();
+        h.update(b"rvisor-arm64-systrap-abi-v1");
+        let start = (&raw const __rvisor_arm64_stub_code_start) as usize;
+        let end = (&raw const __rvisor_arm64_stub_code_end) as usize;
+        let len = end - start;
+        // SAFETY: `start..end` is immutable `.text` embedded in this binary.
+        let code_slice = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
+        h.update_u64(len as u64);
+        h.update(code_slice);
+
+        let (entry_off, mm_off, vcpu_off, end_off) = stub_section_offsets();
+        for v in [
+            entry_off,
+            mm_off,
+            vcpu_off,
+            end_off,
+            STUB_CODE_OFFSET,
+            STUB_CODE_SIZE,
+            MM_REQ_OFFSET,
+            MM_REQ_SIZE as u64,
+            SLOT_RO_OFFSET,
+            SLOT_RO_STRIDE,
+            RO_SIZE as u64,
+            SHM_OFFSET,
+            SHM_GLOBAL_SIZE as u64,
+            SLOT_SHM_OFFSET,
+            SLOT_SHM_STRIDE,
+            SHM_SIZE as u64,
+            ALTSTACKS_OFFSET,
+            ALTSTACK_STRIDE,
+            MAX_VCPU_SLOTS,
+            STUB_REGION_SIZE,
+            MM_REPLY_SIZE as u64,
+            STUB_SOCK_FD as u64,
+            STUB_REPLY_FD as u64,
+            FD_CACHE_BASE,
+            FD_CACHE_SLOTS as u64,
+        ] {
+            h.update_u64(v);
+        }
+        for v in [
+            STATE_BOOTING,
+            STATE_STUB_READY,
+            STATE_WARDEN_CMD,
+            STATE_STUB_RUNNING,
+            STATE_STUB_EXIT,
+            STATE_STUB_DEAD,
+            CMD_RESUME,
+            CMD_MMAP,
+            CMD_MPROTECT,
+            CMD_MUNMAP,
+            CMD_GET_FP,
+            CMD_SET_FP,
+            CMD_DRAIN_KICK,
+            CMD_MMAP_INSTALL,
+            CMD_MMAP_FD,
+            CMD_CLOSE,
+            EXIT_SYSCALL,
+            EXIT_FAULT,
+            EXIT_SIGNAL,
+            EXIT_KICKED,
+            EXIT_NOTIF_SYSCALL,
+            TRAP_DATA_NORMAL,
+            TRAP_DATA_NEG_514,
+            TRAP_DATA_ZERO_514,
+            TRAP_DATA_NEG_516,
+            TRAP_DATA_ZERO_516,
+            KICK_SIG as u32,
+        ] {
+            h.update_u32(v);
+        }
+        let hash_filters = |h: &mut Sha256, insns: &[SockFilter], count: u16| {
+            h.update_u32(u32::from(count));
+            for insn in &insns[..count as usize] {
+                h.update(&insn.code.to_le_bytes());
+                h.update(&[insn.jt, insn.jf]);
+                h.update_u32(insn.k);
+            }
+        };
+        let (vf, vlen) = build_vcpu_bpf(0, vcpu_off as u32, end_off as u32);
+        let (mf, mlen) = build_mm_bpf(0, mm_off as u32, vcpu_off as u32);
+        let (nf, nlen) = build_noclone_bpf(0, vcpu_off as u32, end_off as u32);
+        hash_filters(&mut h, &vf, vlen);
+        hash_filters(&mut h, &mf, mlen);
+        hash_filters(&mut h, &nf, nlen);
+        h.finalize()
+    })
+}
+
+fn dup_cloexec_std(fd: i32) -> Result<std::os::fd::OwnedFd, PlatformError> {
+    use std::os::fd::FromRawFd;
+    let dup = sys::fcntl_dupfd_cloexec(fd).map_err(errno_to_platform_error)?;
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` just returned a fresh owned file descriptor.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) })
+}
+
+fn parse_pidfd_pid(pidfd: i32) -> Result<i32, PlatformError> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{pidfd}"))
+        .map_err(|_| PlatformError::InvalidArgument)?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .map(str::trim)
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&pid| pid > 0)
+        .ok_or(PlatformError::InvalidArgument)
+}
+
+fn stat_regular_fd(fd: i32, expected_size: usize) -> Result<u64, PlatformError> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `fd` is a valid open descriptor owned by the caller; `ManuallyDrop` ensures
+    // `File` never closes it.
+    let file = core::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let meta = file
+        .metadata()
+        .map_err(|_| PlatformError::InvalidArgument)?;
+    if !meta.file_type().is_file() || meta.len() != expected_size as u64 {
+        return Err(PlatformError::InvalidArgument);
+    }
+    Ok(meta.ino())
+}
+
+fn verify_socket_fd(fd: i32) -> Result<(), PlatformError> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileTypeExt;
+    // SAFETY: `fd` is a valid open descriptor owned by the caller; `ManuallyDrop` ensures
+    // `File` never closes it.
+    let file = core::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let meta = file
+        .metadata()
+        .map_err(|_| PlatformError::InvalidArgument)?;
+    if !meta.file_type().is_socket() {
+        return Err(PlatformError::InvalidArgument);
+    }
+    Ok(())
+}
+
+fn verify_stub_proc_maps(
+    pid: i32,
+    stub_base: u64,
+    ro_ino: u64,
+    shm_ino: u64,
+) -> Result<(), PlatformError> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .map_err(|_| PlatformError::InvalidArgument)?;
+    let code_start = stub_base + STUB_CODE_OFFSET;
+    let code_end = code_start + STUB_CODE_SIZE;
+    let ro_start = stub_base + MM_REQ_OFFSET;
+    let ro_end = ro_start + RO_SIZE as u64;
+    let shm_start = stub_base + SHM_OFFSET;
+    let shm_end = shm_start + SHM_SIZE as u64;
+
+    let mut found_code = false;
+    let mut found_ro = false;
+    let mut found_shm = false;
+
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else {
+            continue;
+        };
+        let Some(perms) = fields.next() else {
+            continue;
+        };
+        let Some(offset_hex) = fields.next() else {
+            continue;
+        };
+        let Some(_dev) = fields.next() else {
+            continue;
+        };
+        let Some(inode_str) = fields.next() else {
+            continue;
+        };
+        let Some((s_hex, e_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end), Ok(off), Ok(ino)) = (
+            u64::from_str_radix(s_hex, 16),
+            u64::from_str_radix(e_hex, 16),
+            u64::from_str_radix(offset_hex, 16),
+            inode_str.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if start == code_start && end == code_end && perms == "r-xs" && off == 0 {
+            found_code = true;
+        } else if start == ro_start && end == ro_end && perms == "r--s" && off == 0 && ino == ro_ino
+        {
+            found_ro = true;
+        } else if start == shm_start
+            && end == shm_end
+            && perms == "rw-s"
+            && off == 0
+            && ino == shm_ino
+        {
+            found_shm = true;
+        }
+    }
+
+    if found_code && found_ro && found_shm {
+        Ok(())
+    } else {
+        Err(PlatformError::InvalidArgument)
+    }
+}
+
+fn verify_adopted_vcpu_process(stub_pid: i32, tid: i32) -> Option<OwnedFd> {
+    let pidfd = try_pidfd_open(tid)?;
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    let field = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(str::trim)
+            .and_then(|v| v.parse::<i32>().ok())
+    };
+    let ours =
+        field("Tgid:") == Some(tid) && field("PPid:") == Some(stub_pid) && !pidfd_exited(&pidfd);
+    ours.then_some(pidfd)
+}
+
+// ---------------------------------------------------------------------------
 // SeccompTrapPlatform
 // ---------------------------------------------------------------------------
 
@@ -5812,15 +6535,616 @@ impl SeccompTrapPlatform {
             .get(vcpu, vcpu.0 as usize)
             .ok_or(PlatformError::InvalidArgument)
     }
+
+    /// Export a live address space from Blue for Blue -> Green warden handover.
+    ///
+    /// Fences the space (`map`/`protect`/`unmap`/`run`/`bind_slot`/`get_fp_state`/
+    /// `destroy_address_space` and cross-space FP pulls from this space return `EBUSY`),
+    /// unregisters `notif_fd` from Blue's `NotifWatcher`, adopts any pending slot 0,
+    /// evicts the stub backing-fd cache via `CMD_CLOSE`, verifies every live slot is
+    /// parked with even `run_gen`, and duplicates the 6 stub descriptors (`pidfd`,
+    /// `parent_sock`, `ro_fd`, `shm_fd`, `reply_fd`, `notif_fd`) while keeping Blue's
+    /// originals alive so [`Self::abort_space_handoff`] can roll back cleanly.
+    ///
+    /// If export fails after `notif_fd` has been unregistered and rollback fails to
+    /// re-register `notif_fd`, the space stays fenced (`EBUSY`) so Blue cannot resume
+    /// with broken `USER_NOTIF`; the caller should retry [`Self::abort_space_handoff`]
+    /// (not [`Self::commit_space_handoff`]).
+    pub fn export_space_live(
+        &self,
+        space: SpaceId,
+    ) -> Result<(LiveStubExportV1, Vec<std::os::fd::OwnedFd>), PlatformError> {
+        let stub = self.get_space(space)?;
+        if stub.lifeline_ns == 0 || stub.pidfd.is_none() || stub.notif_fd.is_none() {
+            return Err(PlatformError::Unsupported);
+        }
+        if let Err(cur) = stub.handover_state.compare_exchange(
+            HANDOVER_IDLE,
+            HANDOVER_EXPORTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            return Err(match cur {
+                HANDOVER_COMMITTED | HANDOVER_STAGED | HANDOVER_DESTROYING => {
+                    PlatformError::InvalidArgument
+                }
+                _ => PlatformError::Backend(Errno::EBUSY.raw()),
+            });
+        }
+
+        let mut notif_unregistered = false;
+
+        let res: Result<(LiveStubExportV1, Vec<std::os::fd::OwnedFd>), PlatformError> = (|| {
+            let mut mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            if stub.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+
+            // Adopt pending slot 0 so Green always sees `slot0_pending == false`.
+            if mm.slot0_pending {
+                let slot = stub.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
+                mm.slot0_pending = false;
+                let mut table = stub
+                    .slots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                debug_assert!(table.slots.is_empty());
+                table.slots.push(slot);
+                table.free.push(0);
+            }
+
+            // Verify every live slot is parked (`try_lock`, even `run_gen`, alive) BEFORE
+            // unregistering `notif_fd` or evicting `fd_cache`. Because `handover_state` is
+            // already `Exporting` (`!= Idle`), no concurrent `run()`, `bind_slot()`, or
+            // `CMD_GET_FP` can enter any slot after these checks pass.
+            let slots_snapshot = stub.all_slots();
+            let mut exported_slots = Vec::with_capacity(slots_snapshot.len());
+            for slot in &slots_snapshot {
+                let _run_guard = match slot.run.try_lock() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                    }
+                };
+                let run_gen = stub.slot_run_gen(slot.index).load(Ordering::Acquire);
+                if (run_gen & 1) != 0 {
+                    return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+                }
+                if slot.exited() {
+                    return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+                }
+                exported_slots.push(LiveStubSlotV1 {
+                    index: slot.index,
+                    tid: slot.tid,
+                });
+            }
+
+            if stub.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+
+            // Unregister notif_fd from Blue's watcher only after slot/liveness checks pass.
+            stub.unregister_notif();
+            notif_unregistered = true;
+
+            // Evict every occupied entry in the stub fd cache so Green starts clean.
+            for i in 0..FD_CACHE_SLOTS {
+                if mm.fd_cache[i].take().is_some() {
+                    stub.rpc_mm_prepare_locked(
+                        &mm,
+                        CMD_CLOSE,
+                        [0, 0, 0, 0, 0, FD_CACHE_BASE + i as u64],
+                    );
+                    stub.rpc_mm_submit_locked(&mut mm)?;
+                }
+            }
+            mm.next_victim = 0;
+
+            if stub.poll_stub_exited() {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+
+            let pidfd_raw = stub
+                .pidfd
+                .as_ref()
+                .ok_or(PlatformError::Unsupported)?
+                .as_raw_fd();
+            let notif_raw = stub
+                .notif_fd
+                .as_ref()
+                .ok_or(PlatformError::Unsupported)?
+                .as_raw_fd();
+
+            let fds = vec![
+                dup_cloexec_std(pidfd_raw)?,
+                dup_cloexec_std(stub.parent_sock.as_raw_fd())?,
+                dup_cloexec_std(stub._ro_fd.as_raw_fd())?,
+                dup_cloexec_std(stub._shm_fd.as_raw_fd())?,
+                dup_cloexec_std(stub._reply_fd.as_raw_fd())?,
+                dup_cloexec_std(notif_raw)?,
+            ];
+
+            let export = LiveStubExportV1 {
+                version: LIVE_STUB_EXPORT_VERSION,
+                arch: LIVE_STUB_ARCH_ARM64,
+                stub_abi_digest: stub_abi_digest(),
+                old_space_id: space.0,
+                stub_pid: stub.pid,
+                stub_base: stub.stub_base,
+                mm_seq: mm.mm_seq,
+                spawn_seq: mm.spawn_seq,
+                lifeline_mode: LIVE_STUB_LIFELINE_SOCKET_PEEK,
+                pidfd_idx: 0,
+                parent_sock_idx: 1,
+                ro_fd_idx: 2,
+                shm_fd_idx: 3,
+                reply_fd_idx: 4,
+                notif_fd_idx: 5,
+                slots: exported_slots,
+            };
+            Ok((export, fds))
+        })(
+        );
+
+        if res.is_ok() {
+            stub.handover_state
+                .store(HANDOVER_FENCED, Ordering::Release);
+        } else if !notif_unregistered {
+            stub.handover_state.store(HANDOVER_IDLE, Ordering::Release);
+        } else if let Some(ref notif_fd) = stub.notif_fd
+            && let Ok(token) = stub
+                .notif_watcher
+                .register(Arc::clone(notif_fd), Arc::downgrade(&stub))
+        {
+            stub.notif_token.store(token, Ordering::Release);
+            stub.handover_state.store(HANDOVER_IDLE, Ordering::Release);
+        } else {
+            // Rollback failed to re-register `notif_fd`: keep the space Fenced rather than
+            // returning to `Idle` with `NOTIF_TOKEN_NONE`.
+            stub.handover_state
+                .store(HANDOVER_FENCED, Ordering::Release);
+        }
+        res
+    }
+
+    /// Finalize live handover on Blue after `Commit`: detach `space` from this platform
+    /// and drop Blue's mappings/fds without killing or reaping the live stub.
+    pub fn commit_space_handoff(&self, space: SpaceId) -> Result<(), PlatformError> {
+        let stub = self.get_space(space)?;
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_FENCED,
+                HANDOVER_COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let removed = self.spaces.remove(space, space.0 as usize);
+        // Always clear any vCPU bindings/live-FP pointers referring to `space`, even if
+        // a concurrent `destroy_address_space` removed the map entry after `HANDOVER_COMMITTED`.
+        let bound: Vec<VcpuId> = stub
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_vcpu
+            .keys()
+            .copied()
+            .collect();
+        for vcpu in bound {
+            let Ok(state) = self.get_vcpu(vcpu) else {
+                continue;
+            };
+            {
+                let mut vi = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if vi.live.is_some_and(|(s, _)| s == space) {
+                    vi.live = None;
+                    state.live_space.store(0, Ordering::Release);
+                }
+            }
+            let mut binding = state
+                .binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            binding.spaces.retain(|&s| s != space);
+            if binding.last.as_ref().is_some_and(|(s, _)| *s == space) {
+                binding.last = None;
+            }
+        }
+        drop(removed);
+        Ok(())
+    }
+
+    /// Roll back a fenced live handover on Blue before `Commit`: re-register `notif_fd`
+    /// with Blue's `NotifWatcher` and clear the fence so Blue can resume running `space`.
+    pub fn abort_space_handoff(&self, space: SpaceId) -> Result<(), PlatformError> {
+        let stub = self.get_space(space)?;
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_FENCED,
+                HANDOVER_ABORTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let Some(ref notif_fd) = stub.notif_fd else {
+            stub.handover_state
+                .store(HANDOVER_FENCED, Ordering::Release);
+            return Err(PlatformError::InvalidArgument);
+        };
+        match stub
+            .notif_watcher
+            .register(Arc::clone(notif_fd), Arc::downgrade(&stub))
+        {
+            Ok(token) => {
+                stub.notif_token.store(token, Ordering::Release);
+                stub.handover_state.store(HANDOVER_IDLE, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => {
+                stub.handover_state
+                    .store(HANDOVER_FENCED, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+
+    /// Passively validate and stage a live stub space on Green before `Commit`.
+    ///
+    /// Issues ZERO stub RPCs so Blue's `mm_seq` and slot states remain untouched in case
+    /// of rollback. Dropping the returned [`StagedLiveSpace`] closes only Green's
+    /// descriptors and mappings without harming Blue's live stub.
+    pub fn import_space_live(
+        &self,
+        export: &LiveStubExportV1,
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> Result<StagedLiveSpace, PlatformError> {
+        use std::os::fd::IntoRawFd;
+
+        if export.version != LIVE_STUB_EXPORT_VERSION
+            || export.arch != LIVE_STUB_ARCH_ARM64
+            || export.lifeline_mode != LIVE_STUB_LIFELINE_SOCKET_PEEK
+            || export.stub_abi_digest != stub_abi_digest()
+            || export.stub_pid <= 0
+            || export.spawn_seq == 0
+            || export.slots.is_empty()
+            || export.slots.len() as u64 > MAX_VCPU_SLOTS
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        if !ARM64_LAYOUT
+            .stub_reserved
+            .contains_range(export.stub_base, STUB_REGION_SIZE)
+            || !(export.stub_base - STUB_RESERVED_START).is_multiple_of(STUB_BASE_STEP)
+        {
+            return Err(PlatformError::InvalidAddress);
+        }
+        if fds.len() != LIVE_STUB_FD_COUNT {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        let indices = [
+            export.pidfd_idx,
+            export.parent_sock_idx,
+            export.ro_fd_idx,
+            export.shm_fd_idx,
+            export.reply_fd_idx,
+            export.notif_fd_idx,
+        ];
+        let mut seen = [false; LIVE_STUB_FD_COUNT];
+        for &idx in &indices {
+            let i = idx as usize;
+            if i >= LIVE_STUB_FD_COUNT || seen[i] {
+                return Err(PlatformError::InvalidArgument);
+            }
+            seen[i] = true;
+        }
+        let mut slots_fd: Vec<Option<OwnedFd>> = fds
+            .into_iter()
+            .map(|f| Some(OwnedFd::new(f.into_raw_fd())))
+            .collect();
+        let pidfd = slots_fd[export.pidfd_idx as usize].take().unwrap();
+        let parent_sock = slots_fd[export.parent_sock_idx as usize].take().unwrap();
+        let ro_fd = slots_fd[export.ro_fd_idx as usize].take().unwrap();
+        let shm_fd = slots_fd[export.shm_fd_idx as usize].take().unwrap();
+        let reply_fd = slots_fd[export.reply_fd_idx as usize].take().unwrap();
+        let notif_fd = slots_fd[export.notif_fd_idx as usize].take().unwrap();
+
+        // 1. Validate pidfd identity and liveness.
+        if parse_pidfd_pid(pidfd.as_raw_fd())? != export.stub_pid {
+            return Err(PlatformError::InvalidArgument);
+        }
+        if pidfd_exited(&pidfd) {
+            return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+        }
+
+        // 2. Validate socket and seccomp user-notif fd types.
+        verify_socket_fd(parent_sock.as_raw_fd())?;
+        let notif_link = std::fs::read_link(format!("/proc/self/fd/{}", notif_fd.as_raw_fd()))
+            .map_err(|_| PlatformError::InvalidArgument)?;
+        if notif_link.to_string_lossy() != "anon_inode:seccomp notify" {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        // 3. Validate memfd sizes, types, and exact `/proc/<stub_pid>/maps` inodes/offsets.
+        let ro_ino = stat_regular_fd(ro_fd.as_raw_fd(), RO_SIZE)?;
+        let shm_ino = stat_regular_fd(shm_fd.as_raw_fd(), SHM_SIZE)?;
+        let _reply_ino = stat_regular_fd(reply_fd.as_raw_fd(), MM_REPLY_SIZE)?;
+        verify_stub_proc_maps(export.stub_pid, export.stub_base, ro_ino, shm_ino)?;
+
+        // 4. Map reply, RO, and SHM memfds RW (`MAP_SHARED`).
+        let mm_reply = SharedMapping::new(&reply_fd, MM_REPLY_SIZE)?;
+        // SAFETY: `ro_fd` was verified to be a regular file of exact size `RO_SIZE`.
+        let ro_raw = unsafe {
+            sys::mmap(
+                0,
+                RO_SIZE,
+                (PROT_READ | PROT_WRITE) as usize,
+                MAP_SHARED as usize,
+                ro_fd.as_raw_fd(),
+                0,
+            )
+        }
+        .map_err(errno_to_platform_error)?;
+
+        // SAFETY: `shm_fd` was verified to be a regular file of exact size `SHM_SIZE`.
+        let shm_raw = match unsafe {
+            sys::mmap(
+                0,
+                SHM_SIZE,
+                (PROT_READ | PROT_WRITE) as usize,
+                MAP_SHARED as usize,
+                shm_fd.as_raw_fd(),
+                0,
+            )
+        } {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                // SAFETY: Clean up `ro_raw` on partial failure.
+                unsafe {
+                    let _ = sys::munmap(ro_raw, RO_SIZE);
+                }
+                return Err(errno_to_platform_error(e));
+            }
+        };
+
+        let unmap_both = || {
+            // SAFETY: Both mappings were created above and are not yet owned by `StubProcess`.
+            unsafe {
+                let _ = sys::munmap(shm_raw, SHM_SIZE);
+                let _ = sys::munmap(ro_raw, RO_SIZE);
+            }
+        };
+
+        // 5. Cross-check shared-memory and stub-RO headers using raw volatile/atomic reads.
+        let mm_req_ptr = ro_raw as *const MmReqPage;
+        let shm_ptr = shm_raw as *const ShmControl;
+        // SAFETY: Both pointers are page-aligned live mappings of `RO_SIZE`/`SHM_SIZE`.
+        let (shm_stub_base, ro_mm_seq, ro_spawn_seq, ro_stub_pid, ro_life_sec, ro_life_nsec) = unsafe {
+            (
+                core::ptr::read_volatile(&raw const (*shm_ptr).hdr.stub_base),
+                raw_atomic(&raw const (*mm_req_ptr).mm_seq).load(Ordering::Acquire),
+                raw_atomic(&raw const (*mm_req_ptr).spawn_seq).load(Ordering::Acquire),
+                core::ptr::read_volatile(&raw const (*mm_req_ptr).stub_pid),
+                core::ptr::read_volatile(&raw const (*mm_req_ptr).lifeline_tv_sec),
+                core::ptr::read_volatile(&raw const (*mm_req_ptr).lifeline_tv_nsec),
+            )
+        };
+        if shm_stub_base != export.stub_base
+            || ro_mm_seq != export.mm_seq
+            || ro_spawn_seq != export.spawn_seq
+            || ro_stub_pid != export.stub_pid as u32
+            || ro_life_sec < 0
+            || !(0..1_000_000_000).contains(&ro_life_nsec)
+            || (ro_life_sec == 0 && ro_life_nsec == 0)
+        {
+            unmap_both();
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        // 6. Reopen and verify every slot's `pidfd` and check even `SlotRo.run_gen`.
+        let mut adopted_slots = Vec::with_capacity(export.slots.len());
+        let mut seen_tids = Vec::with_capacity(export.slots.len());
+        for (expected_idx, slot_desc) in export.slots.iter().enumerate() {
+            if slot_desc.index != expected_idx as u32
+                || slot_desc.tid <= 0
+                || seen_tids.contains(&slot_desc.tid)
+            {
+                unmap_both();
+                return Err(PlatformError::InvalidArgument);
+            }
+            seen_tids.push(slot_desc.tid);
+            let Some(slot_pidfd) = verify_adopted_vcpu_process(export.stub_pid, slot_desc.tid)
+            else {
+                unmap_both();
+                return Err(PlatformError::InvalidArgument);
+            };
+            let slot_ro_ptr = (ro_raw as *const u8)
+                .wrapping_add(MM_REQ_SIZE + (slot_desc.index as usize) * SLOT_RO_STRIDE as usize)
+                .cast::<SlotRo>();
+            // SAFETY: `slot_desc.index < MAX_VCPU_SLOTS` lies within `ro_raw..+RO_SIZE`.
+            let run_gen = unsafe { raw_atomic_u64(&raw const (*slot_ro_ptr).run_gen) }
+                .load(Ordering::Acquire);
+            if (run_gen & 1) != 0 {
+                unmap_both();
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
+            adopted_slots.push(Arc::new(Slot {
+                index: slot_desc.index,
+                tid: slot_desc.tid,
+                pidfd: slot_pidfd,
+                kicked_at: AtomicU64::new(0),
+                run: Mutex::new(SlotRun {
+                    fp_owner: None,
+                    run_gen,
+                }),
+                notif_mu: Mutex::new(()),
+                backoff: SpinBackoff::default(),
+            }));
+        }
+
+        // 7. Re-check stub liveness AFTER reopening all slot pidfds (prevents PID-recycling race).
+        if pidfd_exited(&pidfd) {
+            unmap_both();
+            return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+        }
+
+        let imported_lifeline_ns = (ro_life_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ro_life_nsec as u64);
+        let free_slots: Vec<u32> = (0..adopted_slots.len() as u32).collect();
+
+        let stub = StubProcess {
+            pid: export.stub_pid,
+            stub_base: export.stub_base,
+            is_child: false,
+            // Staged: dropping before `activate` MUST NOT kill Blue's live stub.
+            handover_state: AtomicU8::new(HANDOVER_STAGED),
+            lifeline_ns: imported_lifeline_ns,
+            pidfd: Some(pidfd),
+            reap_lock: Mutex::new(false),
+            notif_watcher: self.notif_watcher.shared(),
+            notif_token: AtomicU64::new(NOTIF_TOKEN_NONE),
+            notif_fd: Some(Arc::new(notif_fd)),
+            spin_ticks: spin_ns_to_ticks(self.config.spin_ns),
+            spin_adaptive: self.config.adaptive,
+            mm_backoff: SpinBackoff::default(),
+            parent_sock,
+            _ro_fd: ro_fd,
+            ro_ptr: ro_raw as *mut u8,
+            _shm_fd: shm_fd,
+            shm_ptr: shm_raw as *mut u8,
+            mm_reply,
+            _reply_fd: reply_fd,
+            mm_lock: Mutex::new(MmInner {
+                mm_seq: export.mm_seq,
+                spawn_seq: export.spawn_seq,
+                slot0_pending: false,
+                fd_cache: (0..FD_CACHE_SLOTS).map(|_| None).collect(),
+                next_victim: 0,
+            }),
+            slots: Mutex::new(SlotTable {
+                slots: adopted_slots,
+                by_vcpu: HashMap::new(),
+                free: free_slots,
+            }),
+        };
+
+        Ok(StagedLiveSpace { stub })
+    }
+
+    /// Activate a [`StagedLiveSpace`] on Green after `Commit`.
+    ///
+    /// Takes teardown ownership, updates stub-RO spin/lifeline config from Green,
+    /// registers `notif_fd` with Green's `NotifWatcher`, drains any stale `KICK_SIG`
+    /// on every slot, issues a lightweight no-op MM RPC (`mprotect(0, 0, 0)`) to verify
+    /// lock-step MM-thread liveness, and publishes a fresh [`SpaceId`].
+    pub fn activate_live_space(
+        &self,
+        mut staged: StagedLiveSpace,
+    ) -> Result<SpaceId, PlatformError> {
+        drop(self.dying.sweep(None));
+        if self.config.handover_lifeline_ns > 0 {
+            staged.stub.lifeline_ns = self.config.handover_lifeline_ns;
+        }
+        let stub = Arc::new(staged.stub);
+        // Green now owns teardown after `Commit`.
+        if stub
+            .handover_state
+            .compare_exchange(
+                HANDOVER_STAGED,
+                HANDOVER_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        // Apply Green's spin/lifeline settings to stub-RO `MmReqPage`.
+        // Order the two volatile stores with a Release fence so the non-zero field lands first.
+        // Because `OFF_MM_LIFELINE_TS` (0x48) is 8-byte rather than 16-byte aligned, the stub's
+        // `ldp` is not single-copy atomic across both words; the `CMD_MPROTECT(0, 0, 0)` liveness
+        // RPC issued right below immediately wakes the MM thread so its next sleep always reads
+        // the settled pair.
+        let req = stub.mm_req();
+        let (life_sec, life_nsec) = ns_to_timespec(stub.lifeline_ns);
+        // SAFETY: Green is now the sole writer of `MmReqPage` after `Commit`.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*req).spin_ticks, stub.spin_ticks);
+            if life_sec > 0 {
+                core::ptr::write_volatile(&raw mut (*req).lifeline_tv_sec, life_sec);
+                core::sync::atomic::fence(Ordering::Release);
+                core::ptr::write_volatile(&raw mut (*req).lifeline_tv_nsec, life_nsec);
+            } else {
+                core::ptr::write_volatile(&raw mut (*req).lifeline_tv_nsec, life_nsec);
+                core::sync::atomic::fence(Ordering::Release);
+                core::ptr::write_volatile(&raw mut (*req).lifeline_tv_sec, life_sec);
+            }
+            raw_atomic(&raw const (*req).mm_spin_hint)
+                .store(u32::from(!stub.spin_adaptive), Ordering::Relaxed);
+        }
+
+        let notif_fd = stub
+            .notif_fd
+            .as_ref()
+            .ok_or(PlatformError::InvalidArgument)?;
+        let token = self
+            .notif_watcher
+            .shared()
+            .register(Arc::clone(notif_fd), Arc::downgrade(&stub))?;
+        stub.notif_token.store(token, Ordering::Release);
+
+        // Drain any stale `KICK_SIG (64)` left over from Blue on every slot.
+        for slot in stub.all_slots() {
+            let mut run = slot
+                .run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stub.rpc_drain_kick_locked(slot.index, &mut run)?;
+        }
+
+        // Confirm MM thread is live and in lock-step with `mm_seq` via a zero-length mprotect.
+        {
+            let mut mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stub.rpc_mprotect_locked(&mut mm, 0, 0, 0)?;
+        }
+
+        let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        self.spaces.insert(id, id.0 as usize, stub);
+        Ok(id)
+    }
 }
 
 impl Drop for SeccompTrapPlatform {
     fn drop(&mut self) {
-        // Kill and synchronously reap all remaining stub processes before joining `NotifWatcher`.
+        // Kill and synchronously reap all remaining non-handed-off stub processes before
+        // joining `NotifWatcher`.
         let remaining = self.spaces.drain_values();
         for stub in remaining {
             stub.unregister_notif();
-            stub.terminate_and_reap();
+            if !stub.skips_teardown() {
+                stub.terminate_and_reap();
+            }
         }
         drop(self.dying.take_all());
         self.notif_watcher.shutdown_and_join();
@@ -5853,6 +7177,26 @@ impl Platform for SeccompTrapPlatform {
     }
 
     fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        {
+            let stub = self.get_space(space)?;
+            if let Err(cur) = stub.handover_state.compare_exchange(
+                HANDOVER_IDLE,
+                HANDOVER_DESTROYING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                return match cur {
+                    HANDOVER_EXPORTING | HANDOVER_FENCED | HANDOVER_ABORTING => {
+                        Err(PlatformError::Backend(Errno::EBUSY.raw()))
+                    }
+                    HANDOVER_COMMITTED | HANDOVER_STAGED => {
+                        let _ = self.spaces.remove(space, space.0 as usize);
+                        Ok(())
+                    }
+                    _ => Err(PlatformError::InvalidArgument),
+                };
+            }
+        }
         let Some(stub) = self.spaces.remove(space, space.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
         };
@@ -5995,6 +7339,9 @@ impl Platform for SeccompTrapPlatform {
     ) -> Result<(), PlatformError> {
         validate_guest_range(&ARM64_LAYOUT, at)?;
         let stub = self.get_space(space)?;
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         // Keep `resolved._fd_guard` alive across `sendmsg(SCM_RIGHTS)` and the stub `mmap` RPC.
         // A device descriptor never enters the fd cache: it is passed, mapped and closed.
         let (resolved, region) = match src {
@@ -6014,6 +7361,9 @@ impl Platform for SeccompTrapPlatform {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         let res = stub.rpc_mmap_locked(
             &mut mm,
             StubMmapArgs {
@@ -6037,6 +7387,9 @@ impl Platform for SeccompTrapPlatform {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         stub.rpc_mprotect_locked(&mut mm, at.start, at.len, prot_to_linux(prot) as u64)
     }
 
@@ -6047,12 +7400,18 @@ impl Platform for SeccompTrapPlatform {
             .mm_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
         stub.rpc_munmap_locked(&mut mm, at.start, at.len)
     }
 
     fn run(&self, vcpu: VcpuId, space: SpaceId, regs: &mut Regs) -> Result<Exit, PlatformError> {
         let vcpu_state = self.get_vcpu(vcpu)?;
         let stub = self.get_space(space)?;
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
 
         // 1. Mark vCPU running & consume pre-latched kick BEFORE blocking on `slot.run`
         //    (without publishing `active` yet, preventing cross-vCPU spurious kicks).
@@ -6121,6 +7480,9 @@ impl Platform for SeccompTrapPlatform {
                 .run
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stub.is_fenced() {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
             if run.fp_owner == Some(vcpu) {
                 let live_fp = stub.rpc_get_fp_locked(index, &mut run)?;
                 let mut vi = vcpu_state
@@ -6291,6 +7653,9 @@ impl SeccompTrapPlatform {
                 .run
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if other_stub.is_fenced() {
+                return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+            }
             if run.fp_owner == Some(vcpu) {
                 let pulled = other_stub.rpc_get_fp_locked(index, &mut run)?;
                 run.fp_owner = None;
@@ -6329,6 +7694,9 @@ impl SeccompTrapPlatform {
             .run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stub.is_fenced() {
+            return Err(PlatformError::Backend(Errno::EBUSY.raw()));
+        }
 
         // Hot path: same vCPU, same slot, FP untouched by warden -> zero syscalls,
         // zero `vcpu_state.inner` lock, zero 528-byte `FpState` copy!
@@ -6591,12 +7959,14 @@ mod tests {
         arg0: u64,
         arg1: u64,
     ) -> u32 {
+        eval_bpf_full(prog, nr, arch, ip, [arg0, arg1, 0, 0, 0, 0])
+    }
+
+    fn eval_bpf_full(prog: &[SockFilter], nr: u32, arch: u32, ip: u64, args: [u64; 6]) -> u32 {
         let mut acc: u32 = 0;
         let mut pc: usize = 0;
         let ip_lo = ip as u32;
         let ip_hi = (ip >> 32) as u32;
-        let arg0_lo = arg0 as u32;
-        let arg0_hi = (arg0 >> 32) as u32;
         loop {
             let insn = prog[pc];
             match insn.code {
@@ -6606,10 +7976,14 @@ mod tests {
                         SECCOMP_DATA_ARCH => arch,
                         SECCOMP_DATA_IP_LO => ip_lo,
                         SECCOMP_DATA_IP_HI => ip_hi,
-                        SECCOMP_DATA_ARGS0_LO => arg0_lo,
-                        SECCOMP_DATA_ARGS0_HI => arg0_hi,
-                        SECCOMP_DATA_ARGS1_LO => arg1 as u32,
-                        SECCOMP_DATA_ARGS1_HI => (arg1 >> 32) as u32,
+                        SECCOMP_DATA_ARGS0_LO => args[0] as u32,
+                        SECCOMP_DATA_ARGS0_HI => (args[0] >> 32) as u32,
+                        SECCOMP_DATA_ARGS1_LO => args[1] as u32,
+                        SECCOMP_DATA_ARGS1_HI => (args[1] >> 32) as u32,
+                        SECCOMP_DATA_ARGS3_LO => args[3] as u32,
+                        SECCOMP_DATA_ARGS3_HI => (args[3] >> 32) as u32,
+                        SECCOMP_DATA_ARGS4_LO => args[4] as u32,
+                        SECCOMP_DATA_ARGS4_HI => (args[4] >> 32) as u32,
                         other => panic!("unexpected BPF_LD_W_ABS offset {other}"),
                     };
                     pc += 1;
@@ -6763,6 +8137,10 @@ mod tests {
         assert_eq!(decode_arm64_esr(0x20u64 << 26), Access::EXEC);
         assert_eq!(decode_arm64_esr(0x9200_0007), Access::READ);
         assert_eq!(decode_arm64_esr(0x9200_0047), Access::WRITE);
+        // Cache maintenance (`CM = 1` bit 8) with `WnR = 1` bit 6 (e.g. `DC CVAU`,
+        // `DC CVAC`, `DC CIVAC`) is a read abort per Linux `is_write_abort`.
+        assert_eq!(decode_arm64_esr(0x9200_0147), Access::READ);
+        assert_eq!(decode_arm64_esr(0x9200_0107), Access::READ);
         assert_eq!(decode_arm64_esr(0), Access::UNKNOWN);
         assert_eq!(decode_arm64_esr(0x22u64 << 26), Access::UNKNOWN);
     }
@@ -7137,6 +8515,70 @@ mod tests {
                 };
                 assert_eq!(eval_bpf(prog, pwrite, AUDIT_ARCH_AARCH64, ip, fd), want);
             }
+            // recvfrom only with exact 64-bit arg0 == STUB_SOCK_FD (3), arg3 == 0x42
+            // (MSG_PEEK | MSG_DONTWAIT), and arg4 == 0 (src_addr == NULL).
+            let recvfrom = sys::SYS_RECVFROM as u32;
+            assert_eq!(
+                eval_bpf_full(
+                    prog,
+                    recvfrom,
+                    AUDIT_ARCH_AARCH64,
+                    ip,
+                    [
+                        STUB_SOCK_FD as u64,
+                        0x1000,
+                        1,
+                        MSG_PEEK_DONTWAIT as u64,
+                        0,
+                        0
+                    ],
+                ),
+                SECCOMP_RET_ALLOW
+            );
+            for bad_args in [
+                [0, 0, 1, MSG_PEEK_DONTWAIT as u64, 0, 0],
+                [STUB_REPLY_FD as u64, 0, 1, MSG_PEEK_DONTWAIT as u64, 0, 0],
+                [
+                    STUB_SOCK_FD as u64 | (1 << 32),
+                    0,
+                    1,
+                    MSG_PEEK_DONTWAIT as u64,
+                    0,
+                    0,
+                ],
+                [STUB_SOCK_FD as u64, 0, 1, 0, 0, 0],
+                [STUB_SOCK_FD as u64, 0, 1, MSG_DONTWAIT as u64, 0, 0],
+                [
+                    STUB_SOCK_FD as u64,
+                    0,
+                    1,
+                    MSG_PEEK_DONTWAIT as u64 | (1 << 32),
+                    0,
+                    0,
+                ],
+                [
+                    STUB_SOCK_FD as u64,
+                    0,
+                    1,
+                    MSG_PEEK_DONTWAIT as u64,
+                    0x1000,
+                    0,
+                ],
+                [
+                    STUB_SOCK_FD as u64,
+                    0,
+                    1,
+                    MSG_PEEK_DONTWAIT as u64,
+                    1 << 32,
+                    0,
+                ],
+            ] {
+                assert_eq!(
+                    eval_bpf_full(prog, recvfrom, AUDIT_ARCH_AARCH64, ip, bad_args),
+                    SECCOMP_RET_KILL_PROCESS,
+                    "recvfrom with bad args {bad_args:#x?} must be killed"
+                );
+            }
             assert_eq!(
                 eval_bpf(prog, 222, 0xC000_003E, ip, 0),
                 SECCOMP_RET_KILL_PROCESS
@@ -7173,5 +8615,78 @@ mod tests {
         let expected: Vec<u64> = (2u64..=200).step_by(2).map(|k| k * 10).collect();
         assert_eq!(drained, expected);
         assert!(map.drain_values().is_empty());
+    }
+
+    #[test]
+    fn sha256_matches_nist_vector_and_live_stub_export_roundtrips() {
+        // FIPS 180-4 SHA-256("abc")
+        let mut h = Sha256::new();
+        h.update(b"abc");
+        let digest = h.finalize();
+        assert_eq!(
+            digest,
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+
+        let export = LiveStubExportV1 {
+            version: LIVE_STUB_EXPORT_VERSION,
+            arch: LIVE_STUB_ARCH_ARM64,
+            stub_abi_digest: stub_abi_digest(),
+            old_space_id: 42,
+            stub_pid: 12345,
+            stub_base: STUB_RESERVED_START + STUB_BASE_STEP,
+            mm_seq: 7,
+            spawn_seq: 2,
+            lifeline_mode: LIVE_STUB_LIFELINE_SOCKET_PEEK,
+            pidfd_idx: 0,
+            parent_sock_idx: 1,
+            ro_fd_idx: 2,
+            shm_fd_idx: 3,
+            reply_fd_idx: 4,
+            notif_fd_idx: 5,
+            slots: vec![
+                LiveStubSlotV1 {
+                    index: 0,
+                    tid: 12346,
+                },
+                LiveStubSlotV1 {
+                    index: 1,
+                    tid: 12347,
+                },
+            ],
+        };
+        let bytes = export.to_bytes();
+        let decoded = LiveStubExportV1::from_bytes(&bytes).expect("roundtrip decode");
+        assert_eq!(decoded, export);
+
+        // Corrupt magic and truncated payload must fail cleanly.
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&bad_magic),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&bytes[..bytes.len() - 1]),
+            Err(PlatformError::InvalidArgument)
+        );
+
+        // Empty slots and `spawn_seq == 0` must be rejected by `from_bytes`.
+        let mut empty_slots = export.clone();
+        empty_slots.slots.clear();
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&empty_slots.to_bytes()),
+            Err(PlatformError::InvalidArgument)
+        );
+        let mut zero_spawn_seq = export;
+        zero_spawn_seq.spawn_seq = 0;
+        assert_eq!(
+            LiveStubExportV1::from_bytes(&zero_spawn_seq.to_bytes()),
+            Err(PlatformError::InvalidArgument)
+        );
     }
 }

@@ -321,4 +321,19 @@ impl SockoptTarget for NetlinkSocket {
     fn options_mut(&mut self) -> &mut SocketOptions {
         &mut self.options
     }
+
+    fn netlink_groups(&self) -> u32 {
+        self.addr.groups
+    }
+
+    fn set_netlink_group(&mut self, group: i32, add: bool) {
+        if (1..=32).contains(&group) {
+            let bit = 1u32 << ((group - 1) as u32);
+            if add {
+                self.addr.groups |= bit;
+            } else {
+                self.addr.groups &= !bit;
+            }
+        }
+    }
 }
