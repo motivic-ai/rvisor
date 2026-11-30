@@ -5,22 +5,25 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobId, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore, hash_index,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind,
+    LocalDirStore, hash_index,
 };
 use rvisor_image::{
-    BuildIndex, CommandForm, IMAGE_BUILD_SPEC_MAGIC, ImageBuildSpec, ImageConfig, ImageError,
-    ImageOverlay, ImageReader, IngestOptions, RunStepContext, RunStepOutput, StepRunner,
-    ingest_build_context, ingest_dir,
+    BuildIndex, IMAGE_BUILD_SPEC_MAGIC, ImageBuildExecutor, ImageBuildSpec, ImageConfig,
+    ImageError, ImageOverlay, ImageReader, IngestOptions, RunStepContext, RunStepOutput,
+    StepRunner, ingest_build_context, ingest_dir,
 };
 use rvisor_protocol::{Attempt, ExitReason, JobId, PlacementEpoch, RECORD_VERSION};
 use rvisor_worker::{
-    ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, ImageBuildStats, exit_record_for_build,
+    CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, ImageBuildStats,
+    MAX_IMAGE_BUILD_SPEC_BYTES, exit_record_for_build,
 };
 
 struct TempDir {
@@ -655,7 +658,270 @@ fn default_runner_allows_metadata_and_copy_only_builds_and_rejects_run() {
     ));
     assert_eq!(runner.stats().succeeded, 1);
     assert_eq!(runner.stats().failed, 1);
+}
 
-    // Silence unused import warning for CommandForm if any while confirming command form type.
-    let _ = CommandForm::Shell("echo".into());
+/// Wrapper around a [`BlobStore`] that counts `get` / `get_range` calls so tests
+/// can prove oversized specs are rejected from `head` before any body read.
+struct CountingGetStore<S> {
+    inner: S,
+    get_calls: AtomicUsize,
+}
+
+impl<S> CountingGetStore<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            get_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn get_calls(&self) -> usize {
+        self.get_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl<S: BlobStore> BlobStore for CountingGetStore<S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+#[test]
+fn oversized_spec_blob_rejected_before_read() {
+    let tmp = TempDir::new("oversized-spec");
+    let raw_store = LocalDirStore::open(tmp.path().join("shared")).expect("open shared");
+    let shared = Arc::new(CountingGetStore::new(raw_store));
+    let step_root = tmp.path().join("step-stores");
+    fs::create_dir_all(&step_root).expect("mkdir step_root");
+
+    // Store an index blob strictly larger than MAX_IMAGE_BUILD_SPEC_BYTES.
+    let mut payload = Vec::with_capacity(MAX_IMAGE_BUILD_SPEC_BYTES as usize + 64);
+    payload.extend_from_slice(&IMAGE_BUILD_SPEC_MAGIC);
+    payload.resize(MAX_IMAGE_BUILD_SPEC_BYTES as usize + 1, b'A');
+    let oversized_env = IndexEnvelope::new(IndexKind::Spec, Vec::new(), payload);
+    let (oversized_id, meta) = shared
+        .put_index(&oversized_env)
+        .expect("put oversized spec blob");
+    assert!(
+        meta.size > MAX_IMAGE_BUILD_SPEC_BYTES,
+        "encoded envelope size {} must exceed cap {}",
+        meta.size,
+        MAX_IMAGE_BUILD_SPEC_BYTES
+    );
+
+    let runner = ImageBuildJobRunner::new(
+        shared.clone(),
+        ImageBuildConfig::default().with_step_store_root(&step_root),
+    );
+    let err = runner
+        .execute_job(
+            test_job_id(60),
+            oversized_id,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect_err("oversized spec blob must be rejected");
+
+    assert!(matches!(err, ImageBuildError::InvalidSpec(_)));
+    assert_eq!(err.exit_reason(), ExitReason::Failed);
+    assert_eq!(
+        shared.get_calls(),
+        0,
+        "oversized spec blob must be rejected via head() before reading body"
+    );
+    assert_eq!(runner.stats().failed, 1);
+    assert!(dir_entries(&step_root).is_empty());
+}
+
+/// StepRunner that returns an error whose message mimics cancellation without
+/// the external cancel flag being set.
+struct SpoofedCancelErrorRunner;
+
+impl StepRunner for SpoofedCancelErrorRunner {
+    fn run_step(&self, _ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        Err(ImageError::BuildPlan("image build cancelled".into()))
+    }
+}
+
+#[test]
+fn spoofed_cancellation_error_maps_to_execution_not_cancelled() {
+    let tmp = TempDir::new("spoofed-cancel");
+    let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
+    let base_id = build_base_image(&shared, tmp.path());
+
+    let ctx_dir = tmp.path().join("context");
+    fs::create_dir_all(&ctx_dir).expect("mkdir context");
+    fs::write(ctx_dir.join("Dockerfile"), "FROM base:test\nRUN spoof\n").expect("write Dockerfile");
+    let ctx = ingest_build_context(shared.as_ref(), &ctx_dir, &IngestOptions::default())
+        .expect("ingest context");
+    let spec = ImageBuildSpec::new(ctx.image_id).with_stage_base_blob("base:test", base_id);
+    let (spec_id, _) = spec.store(shared.as_ref()).expect("store spec");
+
+    let runner = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+        .with_step_runner(Arc::new(SpoofedCancelErrorRunner));
+
+    let err = runner
+        .execute_job(test_job_id(61), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect_err("spoofed cancellation error must fail");
+
+    assert!(
+        matches!(err, ImageBuildError::Execution(ImageError::BuildPlan(_))),
+        "expected ImageBuildError::Execution, got {err:?}"
+    );
+    assert_eq!(err.exit_reason(), ExitReason::Failed);
+    assert_eq!(runner.stats().failed, 1);
+    assert_eq!(runner.stats().cancelled, 0);
+}
+
+/// StepRunner that panics unconditionally to verify RAII cleanup on unwind.
+struct PanickingStepRunner;
+
+impl StepRunner for PanickingStepRunner {
+    fn run_step(&self, _ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        panic!("simulated step runner panic");
+    }
+}
+
+#[test]
+fn panic_inside_step_runner_cleans_up_isolated_step_store() {
+    let tmp = TempDir::new("panic-cleanup");
+    let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
+    let step_root = tmp.path().join("step-stores");
+    fs::create_dir_all(&step_root).expect("mkdir step_root");
+    let base_id = build_base_image(&shared, tmp.path());
+
+    let ctx_dir = tmp.path().join("context");
+    fs::create_dir_all(&ctx_dir).expect("mkdir context");
+    fs::write(ctx_dir.join("Dockerfile"), "FROM base:test\nRUN boom\n").expect("write Dockerfile");
+    let ctx = ingest_build_context(shared.as_ref(), &ctx_dir, &IngestOptions::default())
+        .expect("ingest context");
+    let spec = ImageBuildSpec::new(ctx.image_id).with_stage_base_blob("base:test", base_id);
+    let (spec_id, _) = spec.store(shared.as_ref()).expect("store spec");
+
+    let runner = ImageBuildJobRunner::new(
+        shared.clone(),
+        ImageBuildConfig::default().with_step_store_root(&step_root),
+    )
+    .with_step_runner(Arc::new(PanickingStepRunner));
+
+    let unwind = catch_unwind(AssertUnwindSafe(|| {
+        let _ = runner.execute_job(test_job_id(62), spec_id, Arc::new(AtomicBool::new(false)));
+    }));
+    assert!(unwind.is_err(), "panic must propagate out of execute_job");
+    assert!(
+        dir_entries(&step_root).is_empty(),
+        "isolated step store directory must be removed during panic unwind"
+    );
+}
+
+/// StepRunner that sleeps on the first RUN step so a mid-build deadline expires
+/// before the second RUN step executes.
+struct SlowFirstStepRunner {
+    sleep_duration: Duration,
+    calls: AtomicUsize,
+}
+
+impl StepRunner for SlowFirstStepRunner {
+    fn run_step(&self, _ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            std::thread::sleep(self.sleep_duration);
+            let mut overlay = ImageOverlay::new();
+            overlay.write_file("/slow-step1.txt", b"done")?;
+            Ok(RunStepOutput::Overlay(overlay))
+        } else {
+            panic!("second RUN step must not execute after deadline expiry");
+        }
+    }
+}
+
+#[test]
+fn mid_build_deadline_expiry_sets_aborted_by_timeout() {
+    let tmp = TempDir::new("mid-build-timeout");
+    let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
+    let step_root = tmp.path().join("step-stores");
+    fs::create_dir_all(&step_root).expect("mkdir step_root");
+    let base_id = build_base_image(&shared, tmp.path());
+
+    let ctx_dir = tmp.path().join("context");
+    fs::create_dir_all(&ctx_dir).expect("mkdir context");
+    let dockerfile = "FROM base:test\nRUN slow-step-one\nRUN step-two\n";
+    fs::write(ctx_dir.join("Dockerfile"), dockerfile).expect("write Dockerfile");
+    let ctx = ingest_build_context(shared.as_ref(), &ctx_dir, &IngestOptions::default())
+        .expect("ingest context");
+    let spec = ImageBuildSpec::new(ctx.image_id).with_stage_base_blob("base:test", base_id);
+    let (spec_id, _) = spec.store(shared.as_ref()).expect("store spec");
+
+    // 1. Direct CancellableStepRunner test: step 1 sleeps past the deadline,
+    //    step 2 aborts and sets `was_aborted_by_timeout() == true`.
+    let inner = Arc::new(SlowFirstStepRunner {
+        sleep_duration: Duration::from_millis(60),
+        calls: AtomicUsize::new(0),
+    });
+    let cancellable = CancellableStepRunner::new(inner.clone(), Arc::new(AtomicBool::new(false)))
+        .with_deadline(Instant::now() + Duration::from_millis(20));
+
+    let exec_err = ImageBuildExecutor::new(shared.as_ref())
+        .with_step_runner(&cancellable)
+        .execute_spec(&spec)
+        .expect_err("mid-build deadline expiry must fail executor");
+    assert!(matches!(exec_err, ImageError::BuildPlan(_)));
+    assert!(
+        cancellable.was_aborted_by_timeout(),
+        "CancellableStepRunner must record timeout abort reason"
+    );
+    assert!(!cancellable.was_aborted_by_cancel());
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+
+    // 2. End-to-end through ImageBuildJobRunner with mid-build timeout.
+    let inner_e2e = Arc::new(SlowFirstStepRunner {
+        sleep_duration: Duration::from_millis(60),
+        calls: AtomicUsize::new(0),
+    });
+    let runner = ImageBuildJobRunner::new(
+        shared.clone(),
+        ImageBuildConfig::default()
+            .with_step_store_root(&step_root)
+            .with_timeout(Duration::from_millis(20)),
+    )
+    .with_step_runner(inner_e2e.clone());
+
+    let err = runner
+        .execute_job(test_job_id(63), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect_err("mid-build timeout must return TimedOut");
+    assert!(matches!(err, ImageBuildError::TimedOut { .. }));
+    assert_eq!(err.exit_reason(), ExitReason::Killed);
+    assert_eq!(inner_e2e.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.stats().failed, 1);
+    assert_eq!(runner.stats().cancelled, 0);
+    assert!(dir_entries(&step_root).is_empty());
+
+    // 3. Duration::MAX timeout must not panic on Instant addition.
+    let max_timeout_runner = ImageBuildJobRunner::new(
+        shared.clone(),
+        ImageBuildConfig::default().with_timeout(Duration::MAX),
+    );
+    let _ =
+        max_timeout_runner.execute_job(test_job_id(64), spec_id, Arc::new(AtomicBool::new(false)));
 }

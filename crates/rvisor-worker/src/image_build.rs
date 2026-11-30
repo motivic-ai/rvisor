@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobId, BlobStore, LocalDirStore};
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore, LocalDirStore};
 use rvisor_image::{
     BaseImageResolver, ImageBuildExecutor, ImageBuildSpec, ImageError, IngestOptions,
     RejectRunStepRunner, RunStepContext, RunStepOutput, StepRunner,
@@ -24,6 +24,12 @@ use rvisor_image::{
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, RECORD_VERSION, WorkerId,
 };
+
+/// Maximum allowed byte size of an `ImageBuildSpec` (`RVBS`) blob loaded from
+/// the shared [`BlobStore`] (4 MiB). Enforced via [`BlobStore::head`] before
+/// reading the blob body so oversized blobs fail closed without unbounded memory
+/// allocation.
+pub const MAX_IMAGE_BUILD_SPEC_BYTES: u64 = 4 * 1024 * 1024;
 
 const ABORT_NONE: u8 = 0;
 const ABORT_CANCELLED: u8 = 1;
@@ -446,7 +452,10 @@ impl ImageBuildJobRunner {
         cancel: Arc<AtomicBool>,
     ) -> Result<ImageBuildOutcome, ImageBuildError> {
         let started = Instant::now();
-        let deadline = self.config.timeout.map(|limit| started + limit);
+        let deadline = self
+            .config
+            .timeout
+            .and_then(|limit| started.checked_add(limit));
 
         if cancel.load(Ordering::Acquire) {
             self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
@@ -463,7 +472,40 @@ impl ImageBuildJobRunner {
         }
 
         // Load and strictly validate the `RVBS` ImageBuildSpec before creating
-        // any per-build step store directory.
+        // any per-build step store directory. Check class and size via `head`
+        // first so missing, non-index, or oversized blobs fail closed without
+        // reading the full body into memory.
+        if spec_blob_id.tag.class() != BlobClass::Index {
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            return Err(ImageBuildError::InvalidSpec(format!(
+                "spec blob {spec_blob_id:?} has class {:?}, expected {:?}",
+                spec_blob_id.tag.class(),
+                BlobClass::Index
+            )));
+        }
+        let meta = match self.shared_store.head(&spec_blob_id) {
+            Ok(Some(meta)) => meta,
+            Ok(None) | Err(BlobError::NotFound(_)) => {
+                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                return Err(ImageBuildError::InvalidSpec(format!(
+                    "spec blob {spec_blob_id:?} not found"
+                )));
+            }
+            Err(err) => {
+                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                return Err(ImageBuildError::InvalidSpec(format!(
+                    "failed to stat spec blob {spec_blob_id:?}: {err}"
+                )));
+            }
+        };
+        if meta.size > MAX_IMAGE_BUILD_SPEC_BYTES {
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            return Err(ImageBuildError::InvalidSpec(format!(
+                "spec blob {spec_blob_id:?} size {} exceeds maximum {} bytes",
+                meta.size, MAX_IMAGE_BUILD_SPEC_BYTES
+            )));
+        }
+
         let env = self.shared_store.get_index(&spec_blob_id).map_err(|err| {
             self.stats.failed.fetch_add(1, Ordering::Relaxed);
             ImageBuildError::InvalidSpec(format!(

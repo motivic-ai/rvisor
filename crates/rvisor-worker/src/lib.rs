@@ -46,7 +46,7 @@ pub use hooks::{
 };
 pub use image_build::{
     CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner,
-    ImageBuildOutcome, ImageBuildStats, exit_record_for_build,
+    ImageBuildOutcome, ImageBuildStats, MAX_IMAGE_BUILD_SPEC_BYTES, exit_record_for_build,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
