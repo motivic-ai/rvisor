@@ -364,6 +364,11 @@ class Phase2AttachTicketTests(unittest.TestCase):
                 self.assertEqual(ticket.session_id, "0123456789abcdef0123456789abcdef")
                 self.assertEqual(ticket.expires_at_unix_ms, 1700000030000)
                 self.assertEqual(ticket.fallback_attach_url, "/v1/sandboxes/0:42/attach")
+                rendered = repr(ticket)
+                self.assertNotIn("ed25519.exec.sig", rendered)
+                self.assertIn("[REDACTED]", rendered)
+                with self.assertRaises(ValueError):
+                    VersionInfo.from_text("v\u00b2")
 
                 sb = Sandbox.create(wait_ready=False, client=client)
                 sb_ticket = sb.issue_attach_ticket(kind="pty", offset=0, kill_on_close=False)

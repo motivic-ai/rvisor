@@ -289,7 +289,7 @@ class VersionInfo:
     @classmethod
     def from_text(cls, text: str, *, header_tag: str | None = None) -> VersionInfo:
         tag = text.strip()
-        if not tag.startswith("v") or len(tag) < 2 or not tag[1:].isdigit():
+        if not tag.startswith("v") or len(tag) < 2 or not (tag[1:].isascii() and tag[1:].isdigit()):
             raise ValueError(f"invalid plain-text /v1/version payload {tag!r}: expected 'v<N>'")
         return cls(
             binary_version=int(tag[1:]),
@@ -559,6 +559,14 @@ class AttachTicket:
     session_id: str
     expires_at_unix_ms: int
     fallback_attach_url: str
+
+    def __repr__(self) -> str:
+        return (
+            f"AttachTicket(ticket='[REDACTED]', target_addr={self.target_addr!r}, "
+            f"target_kind={self.target_kind!r}, session_id={self.session_id!r}, "
+            f"expires_at_unix_ms={self.expires_at_unix_ms!r}, "
+            f"fallback_attach_url={self.fallback_attach_url!r})"
+        )
 
     def validate(self) -> None:
         if not isinstance(self.ticket, str) or not _is_ascii_graphic(self.ticket):
