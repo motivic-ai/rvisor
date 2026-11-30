@@ -6,6 +6,7 @@
 
 pub mod api_client;
 pub mod attach_proxy;
+pub mod blackout;
 pub mod control_stream;
 pub mod crypto;
 pub mod packet;

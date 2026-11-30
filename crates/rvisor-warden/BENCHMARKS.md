@@ -1701,3 +1701,452 @@ worker NIC attach stage (connect, send NIC, register): p50 119 us p90 158 us p99
 The end-to-end comparison decides nothing. Create-to-Ready p50 is 55–89 ms without the NIC and 52–84 ms with it. Within a trial the gap is -6 to +8 ms either way, and the trial-to-trial spread (up to 34 ms) is wider than any gap. p99 is set by host load.
 
 The worker's own share of network setup, measured inside the same runs, is 119–127 us p50 and 158–170 us p90: about 0.2% of a 60 ms create. Its p99 of about 5 ms is scheduling delay on the loaded host. This run does not separate the warden's side (receiving the NIC, starting the pump thread); it sits inside the end-to-end numbers above. M6 demo 5 ("network setup adds nothing measurable to create time") holds at this resolution. A quiet host is needed to bound it tighter.
+
+---
+
+## Guest `clock_gettime(CLOCK_MONOTONIC)` through the vDSO (`vdso_clock`)
+
+Guest-side cost per call of a static musl arm64 guest (`fixtures/vdso_clock.rs`) reading `CLOCK_MONOTONIC`: natively on the container kernel vs under in-process `rvisor-warden` (`RunningSandbox::launch_native`, default arm64 backend `PtracePlatform` at this commit), each through musl's `clock_gettime` (which resolves `__kernel_clock_gettime@LINUX_2.6.39` from `AT_SYSINFO_EHDR`) and as a raw `svc #0`. Timing is the guest's own (`clock_gettime` around the loop), so it is what guest code pays.
+
+- **Command:** `cargo bench -p rvisor-warden --bench vdso_clock` (run twice back to back; each invocation runs 5 interleaved trials)
+- **Commit:** `5c20421`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (optimised); fixture built by the bench's loader (`rustc -O`, `aarch64-unknown-linux-musl`, `+crt-static`)
+- **Machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB) running Docker Desktop `rvisor-dev:arm64`: `Linux 6.12.54-linuxkit aarch64`, 11 vCPUs, 7.7 GiB RAM, `CNTFRQ_EL0 = 24 MHz`, default Docker seccomp. Shared VM: another agent's `cargo test` container was running during both invocations.
+- **Exit status:** `0` both invocations
+- **Not measured:** gVisor `runsc` column (no `runsc` in this VM; arm64 hardware request tracked on issue #14 / #229); `SeccompTrapPlatform` as the warden backend (not the arm64 default at this commit, see PR #269).
+
+### Raw Output
+
+```text
+##### invocation 1
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 warden
+trial 1: native Linux, musl vDSO             22.97 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall          237.85 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden, musl vDSO            26.34 ns/call  (run-loop syscall exits: 3)
+trial 1: rvisor-warden, raw syscall      110940.91 ns/call  (run-loop syscall exits: 20003)
+trial 2: native Linux, musl vDSO             23.04 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall          236.55 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden, musl vDSO            26.47 ns/call  (run-loop syscall exits: 3)
+trial 2: rvisor-warden, raw syscall      112026.43 ns/call  (run-loop syscall exits: 20003)
+trial 3: native Linux, musl vDSO             23.03 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall          237.97 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden, musl vDSO            26.48 ns/call  (run-loop syscall exits: 3)
+trial 3: rvisor-warden, raw syscall      115371.28 ns/call  (run-loop syscall exits: 20003)
+trial 4: native Linux, musl vDSO             24.36 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall          241.72 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden, musl vDSO            27.31 ns/call  (run-loop syscall exits: 3)
+trial 4: rvisor-warden, raw syscall      117676.24 ns/call  (run-loop syscall exits: 20003)
+trial 5: native Linux, musl vDSO             23.07 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall          237.33 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden, musl vDSO            26.51 ns/call  (run-loop syscall exits: 3)
+trial 5: rvisor-warden, raw syscall      113642.65 ns/call  (run-loop syscall exits: 20003)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 23.04 | 22.97 | 24.36 |
+| native Linux, raw syscall | 237.85 | 236.55 | 241.72 |
+| rvisor-warden, musl vDSO | 26.48 | 26.34 | 27.31 |
+| rvisor-warden, raw syscall | 113642.65 | 110940.91 | 117676.24 |
+##### invocation 2
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 warden
+trial 1: native Linux, musl vDSO             22.99 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall          238.12 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden, musl vDSO            26.39 ns/call  (run-loop syscall exits: 3)
+trial 1: rvisor-warden, raw syscall      110399.17 ns/call  (run-loop syscall exits: 20003)
+trial 2: native Linux, musl vDSO             23.08 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall          235.50 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden, musl vDSO            26.49 ns/call  (run-loop syscall exits: 3)
+trial 2: rvisor-warden, raw syscall      110445.82 ns/call  (run-loop syscall exits: 20003)
+trial 3: native Linux, musl vDSO             23.21 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall          236.68 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden, musl vDSO            26.84 ns/call  (run-loop syscall exits: 3)
+trial 3: rvisor-warden, raw syscall      111909.48 ns/call  (run-loop syscall exits: 20003)
+trial 4: native Linux, musl vDSO             22.95 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall          236.68 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden, musl vDSO            26.52 ns/call  (run-loop syscall exits: 3)
+trial 4: rvisor-warden, raw syscall      108104.31 ns/call  (run-loop syscall exits: 20003)
+trial 5: native Linux, musl vDSO             24.83 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall          254.88 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden, musl vDSO            26.76 ns/call  (run-loop syscall exits: 3)
+trial 5: rvisor-warden, raw syscall       99463.80 ns/call  (run-loop syscall exits: 20003)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 23.08 | 22.95 | 24.83 |
+| native Linux, raw syscall | 236.68 | 235.50 | 254.88 |
+| rvisor-warden, musl vDSO | 26.52 | 26.39 | 26.84 |
+| rvisor-warden, raw syscall | 110399.17 | 99463.80 | 111909.48 |
+```
+
+### Findings
+
+- Under the warden a musl `clock_gettime(CLOCK_MONOTONIC)` costs **26.48 / 26.52 ns** (medians of the two invocations; all 10 trials 26.34–27.31 ns), against **23.04 / 23.08 ns** for the host kernel's own vDSO on the same machine (+3.4 ns, in line with the +3.6 ns that `rvisor-kernel-platform/BENCHMARKS_VDSO.md` measured for the same vDSO outside the warden), and **~110 µs** when the same read traps through `PtracePlatform` (medians 113,642.65 / 110,399.17 ns; spread 99.5–117.7 µs): about **4,200x** less per call. The spread on each vDSO row is far smaller than the gap between rows.
+- Run-loop syscall exits stay at **3** (musl start-up and exit) whatever the vDSO call count; the raw-syscall rows add exactly one exit per call. `tests/vdso_arm64.rs` asserts the same thing (0 extra exits for 10,000 calls).
+- Decision: guests get the vDSO by default on Linux arm64 (`rvisor-warden/src/vdso.rs`).
+
+## x86-64 Guest `clock_gettime(CLOCK_MONOTONIC)`: vDSO vs Trap on Every Backend, vs `runsc` (`vdso_clock`)
+
+This uses the same bench and fixture as the arm64 section above, extended on x86-64 with one row pair per native backend (`SeccompTrapPlatform`, `PtracePlatform`, `KvmPlatform`) and a `runsc --rootless --network=none --platform=systrap do` row pair on the same binary. All rows come from one invocation.
+
+- **Command:** `cargo bench -p rvisor-warden --bench vdso_clock`, run 5 times back to back (each invocation: 5 interleaved trials per row; vDSO rows 2,000,000 calls, raw-syscall rows 200,000 native / 20,000 sandboxed)
+- **Commit:** `e199955f637ec38837bbd27731e30364d9157e1a`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (`--release`)
+- **Machine:** AMD Ryzen 9 9950X3D (Zen 5, 16 cores / 32 threads, `x86_64`), Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. KVM is nested under Hyper-V, so KVM trap numbers are not bare-metal. The host was shared (load average 13–17 on 32 threads during the runs).
+- **`runsc`:** `release-20261123.2`, `--platform=systrap`, rootless
+- **Exit status:** `0` for all 5 invocations
+
+### Summary (median of the 5 per-invocation medians; range of those medians)
+
+| Case | ns/call | Range |
+|---|---:|---:|
+| native Linux, musl vDSO | 17.71 | 17.16–18.98 |
+| native Linux, raw syscall | 149.85 | 148.13–156.35 |
+| rvisor-warden `SeccompTrap`, musl vDSO | 21.27 | 20.60–21.35 |
+| rvisor-warden `SeccompTrap`, raw syscall | 2,074.83 | 1,876.58–2,423.87 |
+| rvisor-warden `Ptrace`, musl vDSO | 21.15 | 20.46–21.83 |
+| rvisor-warden `Ptrace`, raw syscall | 25,584.89 | 23,200.24–27,299.06 |
+| rvisor-warden `Kvm`, musl vDSO | 21.27 | 20.54–21.84 |
+| rvisor-warden `Kvm`, raw syscall | 9,503.75 | 8,829.68–10,295.87 |
+| `runsc` systrap, musl vDSO | 509.55 | 508.84–509.77 |
+| `runsc` systrap, raw syscall | 3,149.25 | 2,778.93–3,696.30 |
+
+### Raw Output
+
+```text
+=== invocation 1
+runsc version release-20261123.2
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 sandboxed
+trial 1: native Linux, musl vDSO                     17.62 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall                  149.00 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden systrap, musl vDSO            20.95 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden systrap, raw syscall        2725.09 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden ptrace, musl vDSO             21.83 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden ptrace, raw syscall        26850.01 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden kvm, musl vDSO                22.42 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden kvm, raw syscall           11147.39 ns/call  (run-loop syscall exits: 20004)
+trial 1: runsc systrap, musl vDSO                   507.68 ns/call  (run-loop syscall exits: 0)
+trial 1: runsc systrap, raw syscall                2968.81 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, musl vDSO                     17.61 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall                  151.15 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden systrap, musl vDSO            21.18 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden systrap, raw syscall        1875.19 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden ptrace, musl vDSO             21.17 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden ptrace, raw syscall        25736.83 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden kvm, musl vDSO                21.10 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden kvm, raw syscall           10295.87 ns/call  (run-loop syscall exits: 20004)
+trial 2: runsc systrap, musl vDSO                   509.23 ns/call  (run-loop syscall exits: 0)
+trial 2: runsc systrap, raw syscall                3162.56 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, musl vDSO                     17.71 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall                  151.44 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden systrap, musl vDSO            21.35 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden systrap, raw syscall        1930.77 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden ptrace, musl vDSO             21.14 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden ptrace, raw syscall        27373.37 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden kvm, musl vDSO                21.18 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden kvm, raw syscall            8139.65 ns/call  (run-loop syscall exits: 20004)
+trial 3: runsc systrap, musl vDSO                   509.26 ns/call  (run-loop syscall exits: 0)
+trial 3: runsc systrap, raw syscall                3112.97 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, musl vDSO                     18.02 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall                  156.12 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden systrap, musl vDSO            22.13 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden systrap, raw syscall        2707.24 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden ptrace, musl vDSO             22.22 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden ptrace, raw syscall        27299.06 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden kvm, musl vDSO                21.84 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden kvm, raw syscall           12525.78 ns/call  (run-loop syscall exits: 20004)
+trial 4: runsc systrap, musl vDSO                   510.66 ns/call  (run-loop syscall exits: 0)
+trial 4: runsc systrap, raw syscall                4887.88 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, musl vDSO                     18.54 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall                  155.84 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden systrap, musl vDSO            21.78 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden systrap, raw syscall        2423.87 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden ptrace, musl vDSO             22.23 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden ptrace, raw syscall        28530.21 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden kvm, musl vDSO                22.04 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden kvm, raw syscall            9452.58 ns/call  (run-loop syscall exits: 20004)
+trial 5: runsc systrap, musl vDSO                   509.23 ns/call  (run-loop syscall exits: 0)
+trial 5: runsc systrap, raw syscall                3149.25 ns/call  (run-loop syscall exits: 0)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 17.71 | 17.61 | 18.54 |
+| native Linux, raw syscall | 151.44 | 149.00 | 156.12 |
+| rvisor-warden systrap, musl vDSO | 21.35 | 20.95 | 22.13 |
+| rvisor-warden systrap, raw syscall | 2423.87 | 1875.19 | 2725.09 |
+| rvisor-warden ptrace, musl vDSO | 21.83 | 21.14 | 22.23 |
+| rvisor-warden ptrace, raw syscall | 27299.06 | 25736.83 | 28530.21 |
+| rvisor-warden kvm, musl vDSO | 21.84 | 21.10 | 22.42 |
+| rvisor-warden kvm, raw syscall | 10295.87 | 8139.65 | 12525.78 |
+| runsc systrap, musl vDSO | 509.23 | 507.68 | 510.66 |
+| runsc systrap, raw syscall | 3149.25 | 2968.81 | 4887.88 |
+=== invocation 2
+runsc version release-20261123.2
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 sandboxed
+trial 1: native Linux, musl vDSO                     21.64 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall                  167.41 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden systrap, musl vDSO            23.03 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden systrap, raw syscall        2689.30 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden ptrace, musl vDSO             22.85 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden ptrace, raw syscall        25557.30 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden kvm, musl vDSO                21.09 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden kvm, raw syscall            9080.67 ns/call  (run-loop syscall exits: 20004)
+trial 1: runsc systrap, musl vDSO                   514.39 ns/call  (run-loop syscall exits: 0)
+trial 1: runsc systrap, raw syscall                5083.23 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, musl vDSO                     19.47 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall                  164.08 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden systrap, musl vDSO            21.96 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden systrap, raw syscall        2491.25 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden ptrace, musl vDSO             21.80 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden ptrace, raw syscall        27820.89 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden kvm, musl vDSO                22.90 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden kvm, raw syscall           10470.86 ns/call  (run-loop syscall exits: 20004)
+trial 2: runsc systrap, musl vDSO                   510.18 ns/call  (run-loop syscall exits: 0)
+trial 2: runsc systrap, raw syscall                3588.73 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, musl vDSO                     18.98 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall                  156.35 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden systrap, musl vDSO            21.35 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden systrap, raw syscall        1866.49 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden ptrace, musl vDSO             21.34 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden ptrace, raw syscall        24020.69 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden kvm, musl vDSO                22.14 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden kvm, raw syscall           10559.77 ns/call  (run-loop syscall exits: 20004)
+trial 3: runsc systrap, musl vDSO                   509.06 ns/call  (run-loop syscall exits: 0)
+trial 3: runsc systrap, raw syscall                2874.75 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, musl vDSO                     17.66 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall                  150.83 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden systrap, musl vDSO            20.59 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden systrap, raw syscall        1928.00 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden ptrace, musl vDSO             21.13 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden ptrace, raw syscall        23782.12 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden kvm, musl vDSO                21.11 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden kvm, raw syscall            9173.90 ns/call  (run-loop syscall exits: 20004)
+trial 4: runsc systrap, musl vDSO                   509.66 ns/call  (run-loop syscall exits: 0)
+trial 4: runsc systrap, raw syscall                2803.58 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, musl vDSO                     17.35 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall                  145.82 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden systrap, musl vDSO            20.95 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden systrap, raw syscall        1852.79 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden ptrace, musl vDSO             20.70 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden ptrace, raw syscall        25995.00 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden kvm, musl vDSO                21.27 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden kvm, raw syscall            9505.24 ns/call  (run-loop syscall exits: 20004)
+trial 5: runsc systrap, musl vDSO                   508.90 ns/call  (run-loop syscall exits: 0)
+trial 5: runsc systrap, raw syscall                2886.02 ns/call  (run-loop syscall exits: 0)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 18.98 | 17.35 | 21.64 |
+| native Linux, raw syscall | 156.35 | 145.82 | 167.41 |
+| rvisor-warden systrap, musl vDSO | 21.35 | 20.59 | 23.03 |
+| rvisor-warden systrap, raw syscall | 1928.00 | 1852.79 | 2689.30 |
+| rvisor-warden ptrace, musl vDSO | 21.34 | 20.70 | 22.85 |
+| rvisor-warden ptrace, raw syscall | 25557.30 | 23782.12 | 27820.89 |
+| rvisor-warden kvm, musl vDSO | 21.27 | 21.09 | 22.90 |
+| rvisor-warden kvm, raw syscall | 9505.24 | 9080.67 | 10559.77 |
+| runsc systrap, musl vDSO | 509.66 | 508.90 | 514.39 |
+| runsc systrap, raw syscall | 2886.02 | 2803.58 | 5083.23 |
+=== invocation 3
+runsc version release-20261123.2
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 sandboxed
+trial 1: native Linux, musl vDSO                     17.56 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall                  148.93 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden systrap, musl vDSO            21.05 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden systrap, raw syscall        2204.77 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden ptrace, musl vDSO             21.07 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden ptrace, raw syscall        27136.05 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden kvm, musl vDSO                21.70 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden kvm, raw syscall            9763.33 ns/call  (run-loop syscall exits: 20004)
+trial 1: runsc systrap, musl vDSO                   509.21 ns/call  (run-loop syscall exits: 0)
+trial 1: runsc systrap, raw syscall                3227.92 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, musl vDSO                     18.12 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall                  151.50 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden systrap, musl vDSO            22.29 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden systrap, raw syscall        1891.13 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden ptrace, musl vDSO             21.62 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden ptrace, raw syscall        26532.19 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden kvm, musl vDSO                20.93 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden kvm, raw syscall            9503.75 ns/call  (run-loop syscall exits: 20004)
+trial 2: runsc systrap, musl vDSO                   509.55 ns/call  (run-loop syscall exits: 0)
+trial 2: runsc systrap, raw syscall                3171.29 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, musl vDSO                     17.66 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall                  149.46 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden systrap, musl vDSO            21.27 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden systrap, raw syscall        2481.84 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden ptrace, musl vDSO             21.15 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden ptrace, raw syscall        24501.08 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden kvm, musl vDSO                22.09 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden kvm, raw syscall           11905.86 ns/call  (run-loop syscall exits: 20004)
+trial 3: runsc systrap, musl vDSO                   509.79 ns/call  (run-loop syscall exits: 0)
+trial 3: runsc systrap, raw syscall                2876.99 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, musl vDSO                     17.97 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall                  147.81 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden systrap, musl vDSO            21.35 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden systrap, raw syscall        1914.59 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden ptrace, musl vDSO             21.83 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden ptrace, raw syscall        26504.95 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden kvm, musl vDSO                21.22 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden kvm, raw syscall            9227.89 ns/call  (run-loop syscall exits: 20004)
+trial 4: runsc systrap, musl vDSO                   509.65 ns/call  (run-loop syscall exits: 0)
+trial 4: runsc systrap, raw syscall                3384.81 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, musl vDSO                     17.76 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall                  148.35 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden systrap, musl vDSO            21.26 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden systrap, raw syscall        2315.84 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden ptrace, musl vDSO             21.00 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden ptrace, raw syscall        26384.14 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden kvm, musl vDSO                21.25 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden kvm, raw syscall            9246.18 ns/call  (run-loop syscall exits: 20004)
+trial 5: runsc systrap, musl vDSO                   507.52 ns/call  (run-loop syscall exits: 0)
+trial 5: runsc systrap, raw syscall                3125.46 ns/call  (run-loop syscall exits: 0)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 17.76 | 17.56 | 18.12 |
+| native Linux, raw syscall | 148.93 | 147.81 | 151.50 |
+| rvisor-warden systrap, musl vDSO | 21.27 | 21.05 | 22.29 |
+| rvisor-warden systrap, raw syscall | 2204.77 | 1891.13 | 2481.84 |
+| rvisor-warden ptrace, musl vDSO | 21.15 | 21.00 | 21.83 |
+| rvisor-warden ptrace, raw syscall | 26504.95 | 24501.08 | 27136.05 |
+| rvisor-warden kvm, musl vDSO | 21.25 | 20.93 | 22.09 |
+| rvisor-warden kvm, raw syscall | 9503.75 | 9227.89 | 11905.86 |
+| runsc systrap, musl vDSO | 509.55 | 507.52 | 509.79 |
+| runsc systrap, raw syscall | 3171.29 | 2876.99 | 3384.81 |
+=== invocation 4
+runsc version release-20261123.2
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 sandboxed
+trial 1: native Linux, musl vDSO                     18.51 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall                  183.50 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden systrap, musl vDSO            23.24 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden systrap, raw syscall        2735.08 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden ptrace, musl vDSO             22.61 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden ptrace, raw syscall        29951.80 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden kvm, musl vDSO                21.74 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden kvm, raw syscall            9225.85 ns/call  (run-loop syscall exits: 20004)
+trial 1: runsc systrap, musl vDSO                   508.92 ns/call  (run-loop syscall exits: 0)
+trial 1: runsc systrap, raw syscall                2778.93 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, musl vDSO                     17.43 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall                  148.13 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden systrap, musl vDSO            20.60 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden systrap, raw syscall        1854.57 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden ptrace, musl vDSO             20.84 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden ptrace, raw syscall        23270.58 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden kvm, musl vDSO                20.72 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden kvm, raw syscall            8963.00 ns/call  (run-loop syscall exits: 20004)
+trial 2: runsc systrap, musl vDSO                   508.27 ns/call  (run-loop syscall exits: 0)
+trial 2: runsc systrap, raw syscall                2730.54 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, musl vDSO                     16.68 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall                  141.31 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden systrap, musl vDSO            20.17 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden systrap, raw syscall        1770.13 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden ptrace, musl vDSO             20.13 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden ptrace, raw syscall        21353.10 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden kvm, musl vDSO                19.76 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden kvm, raw syscall            8829.68 ns/call  (run-loop syscall exits: 20004)
+trial 3: runsc systrap, musl vDSO                   508.78 ns/call  (run-loop syscall exits: 0)
+trial 3: runsc systrap, raw syscall                2568.92 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, musl vDSO                     16.56 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall                  148.08 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden systrap, musl vDSO            19.87 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden systrap, raw syscall        1876.58 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden ptrace, musl vDSO             19.84 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden ptrace, raw syscall        21737.44 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden kvm, musl vDSO                19.91 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden kvm, raw syscall            8725.52 ns/call  (run-loop syscall exits: 20004)
+trial 4: runsc systrap, musl vDSO                   508.84 ns/call  (run-loop syscall exits: 0)
+trial 4: runsc systrap, raw syscall                2838.17 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, musl vDSO                     17.16 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall                  148.38 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden systrap, musl vDSO            21.37 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden systrap, raw syscall        2133.40 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden ptrace, musl vDSO             20.46 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden ptrace, raw syscall        23200.24 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden kvm, musl vDSO                20.54 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden kvm, raw syscall            8809.87 ns/call  (run-loop syscall exits: 20004)
+trial 5: runsc systrap, musl vDSO                   509.22 ns/call  (run-loop syscall exits: 0)
+trial 5: runsc systrap, raw syscall                2884.07 ns/call  (run-loop syscall exits: 0)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 17.16 | 16.56 | 18.51 |
+| native Linux, raw syscall | 148.13 | 141.31 | 183.50 |
+| rvisor-warden systrap, musl vDSO | 20.60 | 19.87 | 23.24 |
+| rvisor-warden systrap, raw syscall | 1876.58 | 1770.13 | 2735.08 |
+| rvisor-warden ptrace, musl vDSO | 20.46 | 19.84 | 22.61 |
+| rvisor-warden ptrace, raw syscall | 23200.24 | 21353.10 | 29951.80 |
+| rvisor-warden kvm, musl vDSO | 20.54 | 19.76 | 21.74 |
+| rvisor-warden kvm, raw syscall | 8829.68 | 8725.52 | 9225.85 |
+| runsc systrap, musl vDSO | 508.84 | 508.27 | 509.22 |
+| runsc systrap, raw syscall | 2778.93 | 2568.92 | 2884.07 |
+=== invocation 5
+runsc version release-20261123.2
+vdso_clock: 5 trials; vDSO 2000000 calls, syscall 200000 native / 20000 sandboxed
+trial 1: native Linux, musl vDSO                     17.12 ns/call  (run-loop syscall exits: 0)
+trial 1: native Linux, raw syscall                  145.32 ns/call  (run-loop syscall exits: 0)
+trial 1: rvisor-warden systrap, musl vDSO            20.50 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden systrap, raw syscall        2074.83 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden ptrace, musl vDSO             20.55 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden ptrace, raw syscall        23127.25 ns/call  (run-loop syscall exits: 20004)
+trial 1: rvisor-warden kvm, musl vDSO                20.65 ns/call  (run-loop syscall exits: 4)
+trial 1: rvisor-warden kvm, raw syscall            8788.90 ns/call  (run-loop syscall exits: 20004)
+trial 1: runsc systrap, musl vDSO                   509.77 ns/call  (run-loop syscall exits: 0)
+trial 1: runsc systrap, raw syscall                3414.54 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, musl vDSO                     17.63 ns/call  (run-loop syscall exits: 0)
+trial 2: native Linux, raw syscall                  149.46 ns/call  (run-loop syscall exits: 0)
+trial 2: rvisor-warden systrap, musl vDSO            20.90 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden systrap, raw syscall        2016.51 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden ptrace, musl vDSO             21.14 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden ptrace, raw syscall        27975.27 ns/call  (run-loop syscall exits: 20004)
+trial 2: rvisor-warden kvm, musl vDSO                21.05 ns/call  (run-loop syscall exits: 4)
+trial 2: rvisor-warden kvm, raw syscall            9232.64 ns/call  (run-loop syscall exits: 20004)
+trial 2: runsc systrap, musl vDSO                   510.83 ns/call  (run-loop syscall exits: 0)
+trial 2: runsc systrap, raw syscall                9769.38 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, musl vDSO                     19.75 ns/call  (run-loop syscall exits: 0)
+trial 3: native Linux, raw syscall                  190.48 ns/call  (run-loop syscall exits: 0)
+trial 3: rvisor-warden systrap, musl vDSO            23.73 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden systrap, raw syscall        3203.03 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden ptrace, musl vDSO             22.93 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden ptrace, raw syscall        26007.59 ns/call  (run-loop syscall exits: 20004)
+trial 3: rvisor-warden kvm, musl vDSO                21.29 ns/call  (run-loop syscall exits: 4)
+trial 3: rvisor-warden kvm, raw syscall           11386.00 ns/call  (run-loop syscall exits: 20004)
+trial 3: runsc systrap, musl vDSO                   508.80 ns/call  (run-loop syscall exits: 0)
+trial 3: runsc systrap, raw syscall                3036.19 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, musl vDSO                     17.65 ns/call  (run-loop syscall exits: 0)
+trial 4: native Linux, raw syscall                  149.85 ns/call  (run-loop syscall exits: 0)
+trial 4: rvisor-warden systrap, musl vDSO            20.99 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden systrap, raw syscall        1914.68 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden ptrace, musl vDSO             21.05 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden ptrace, raw syscall        24753.07 ns/call  (run-loop syscall exits: 20004)
+trial 4: rvisor-warden kvm, musl vDSO                21.51 ns/call  (run-loop syscall exits: 4)
+trial 4: rvisor-warden kvm, raw syscall            9102.18 ns/call  (run-loop syscall exits: 20004)
+trial 4: runsc systrap, musl vDSO                   512.75 ns/call  (run-loop syscall exits: 0)
+trial 4: runsc systrap, raw syscall                7998.51 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, musl vDSO                     18.70 ns/call  (run-loop syscall exits: 0)
+trial 5: native Linux, raw syscall                  170.31 ns/call  (run-loop syscall exits: 0)
+trial 5: rvisor-warden systrap, musl vDSO            21.84 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden systrap, raw syscall        3099.98 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden ptrace, musl vDSO             21.59 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden ptrace, raw syscall        25584.89 ns/call  (run-loop syscall exits: 20004)
+trial 5: rvisor-warden kvm, musl vDSO                21.31 ns/call  (run-loop syscall exits: 4)
+trial 5: rvisor-warden kvm, raw syscall            9684.98 ns/call  (run-loop syscall exits: 20004)
+trial 5: runsc systrap, musl vDSO                   509.57 ns/call  (run-loop syscall exits: 0)
+trial 5: runsc systrap, raw syscall                3696.30 ns/call  (run-loop syscall exits: 0)
+
+| case | median ns/call | min | max |
+|---|---|---|---|
+| native Linux, musl vDSO | 17.65 | 17.12 | 19.75 |
+| native Linux, raw syscall | 149.85 | 145.32 | 190.48 |
+| rvisor-warden systrap, musl vDSO | 20.99 | 20.50 | 23.73 |
+| rvisor-warden systrap, raw syscall | 2074.83 | 1914.68 | 3203.03 |
+| rvisor-warden ptrace, musl vDSO | 21.14 | 20.55 | 22.93 |
+| rvisor-warden ptrace, raw syscall | 25584.89 | 23127.25 | 27975.27 |
+| rvisor-warden kvm, musl vDSO | 21.29 | 20.65 | 21.51 |
+| rvisor-warden kvm, raw syscall | 9232.64 | 8788.90 | 11386.00 |
+| runsc systrap, musl vDSO | 509.77 | 508.80 | 512.75 |
+| runsc systrap, raw syscall | 3696.30 | 3036.19 | 9769.38 |
+```
+
+### Findings
+
+- The x86-64 guest vDSO is on by default on all three backends. `clock_gettime` costs 21.2–21.3 ns per call under rvisor, about 3.5 ns more than native (17.7 ns), with spreads well under 1 ns. That is about 98× (`SeccompTrap`), 450× (`Kvm`) and 1,200× (`Ptrace`) less than a trapped call on the same backend, and about 24× less than `runsc --platform=systrap` on this host (509.6 ns).
+- Every sandboxed vDSO trial made 4 run-loop syscall exits in total (musl startup, the result `write`, and `exit_group`) for 2,000,000 `clock_gettime` calls. This matches `tests/vdso_x86_64.rs`, which asserts that 100,000 calls add no exits on each backend.
+- Why `runsc`'s own vDSO costs about 0.5 µs per call here was not investigated (it may fall back to a slower clock source on this WSL2/Hyper-V machine). This is not a claim about `runsc` in general.

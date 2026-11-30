@@ -2867,7 +2867,7 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, ApiClientError> {
 // 10. Strict Pure-Std RFC 8259 JSON Parser & Serializer
 // ===========================================================================
 
-mod json {
+pub(crate) mod json {
     use std::collections::BTreeMap;
     use std::fmt::Write as _;
 
@@ -2876,14 +2876,14 @@ mod json {
     const MAX_DEPTH: usize = 64;
 
     #[derive(Clone, Debug, PartialEq)]
-    pub(super) enum JsonNumber {
+    pub(crate) enum JsonNumber {
         Uint(u64),
         Int(i64),
         Float(f64),
     }
 
     impl JsonNumber {
-        pub(super) fn as_u64(&self) -> Option<u64> {
+        pub(crate) fn as_u64(&self) -> Option<u64> {
             match *self {
                 Self::Uint(v) => Some(v),
                 Self::Int(v) => u64::try_from(v).ok(),
@@ -2893,7 +2893,7 @@ mod json {
     }
 
     #[derive(Clone, Debug, PartialEq)]
-    pub(super) enum JsonValue {
+    pub(crate) enum JsonValue {
         Null,
         Bool(bool),
         Number(JsonNumber),
@@ -2903,49 +2903,49 @@ mod json {
     }
 
     impl JsonValue {
-        pub(super) fn as_bool(&self) -> Option<bool> {
+        pub(crate) fn as_bool(&self) -> Option<bool> {
             match *self {
                 Self::Bool(b) => Some(b),
                 _ => None,
             }
         }
 
-        pub(super) fn as_u64(&self) -> Option<u64> {
+        pub(crate) fn as_u64(&self) -> Option<u64> {
             match self {
                 Self::Number(n) => n.as_u64(),
                 _ => None,
             }
         }
 
-        pub(super) fn as_str(&self) -> Option<&str> {
+        pub(crate) fn as_str(&self) -> Option<&str> {
             match self {
                 Self::String(s) => Some(s.as_str()),
                 _ => None,
             }
         }
 
-        pub(super) fn as_array(&self) -> Option<&[JsonValue]> {
+        pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
             match self {
                 Self::Array(arr) => Some(arr.as_slice()),
                 _ => None,
             }
         }
 
-        pub(super) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
             match self {
                 Self::Object(obj) => Some(obj),
                 _ => None,
             }
         }
 
-        pub(super) fn to_json_string(&self) -> String {
+        pub(crate) fn to_json_string(&self) -> String {
             let mut out = String::new();
             write_value(self, &mut out);
             out
         }
     }
 
-    pub(super) fn parse_bytes(bytes: &[u8]) -> Result<JsonValue, ApiClientError> {
+    pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<JsonValue, ApiClientError> {
         let text = std::str::from_utf8(bytes).map_err(|_| {
             ApiClientError::InvalidResponse("JSON payload is not valid UTF-8".into())
         })?;

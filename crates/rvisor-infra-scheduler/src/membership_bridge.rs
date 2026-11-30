@@ -624,7 +624,8 @@ impl MembershipWorkerBridge {
                 self.stats.events_applied = self.stats.events_applied.saturating_add(1);
                 Some(delta)
             }
-            MembershipEvent::GroupReplicasUpdated { .. } => None,
+            MembershipEvent::GroupReplicasUpdated { .. }
+            | MembershipEvent::RegionStatusChanged(_) => None,
         }
     }
 

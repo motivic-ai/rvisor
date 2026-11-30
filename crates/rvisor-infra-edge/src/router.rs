@@ -29,6 +29,11 @@ use rustix::net::{AddressFamily, RecvFlags, SocketType, ipproto};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
+use crate::blackout::{
+    BlackoutAction, BlackoutCounters, BlackoutCountersSnapshot, BlackoutError,
+    DEFAULT_DATA_PREFIX_48, JobIdRegionPartition, PeerRegistrationError, RegionHealthRecord,
+    RegionHealthTracker, RegionStatusEvent, RegionTransition, extract_home_region_from_any_prefix,
+};
 use crate::control_stream::{DEFAULT_CONTROL_PREFIX_48, extract_sandbox_from_control_ipv6};
 use crate::crypto::ReplayWindow;
 use crate::packet::{Ipv4TransportInfo, ParsedPacket, parse_ip_packet};
@@ -162,8 +167,12 @@ pub struct EdgeRouterConfig {
     pub max_total_held: usize,
     /// Maximum time a packet is held waiting for a cold lookup before dropping.
     pub hold_ttl: Duration,
+    /// Dedicated `/48` IPv6 prefix for sandbox data-plane packets (`fd00:7276:0000::/48`).
+    pub data_prefix_48: [u8; 6],
     /// Dedicated `/48` IPv6 prefix for control-endpoint packets (`fd00:7276:0001::/48`).
     pub control_prefix_48: [u8; 6],
+    /// Bit partition of the 16-bit `JobId::shard` into `(region_id, local_shard)` for `O(1)` home-region hints.
+    pub job_id_region_partition: JobIdRegionPartition,
     /// Optional 32-byte HMAC-SHA256 key (`JoinResponse.tunnel_key`) for intra-region
     /// edge <-> worker switch authentication.
     pub intra_region_key: Option<[u8; 32]>,
@@ -209,7 +218,9 @@ impl Default for EdgeRouterConfig {
             max_held_per_key: 16,
             max_total_held: 4096,
             hold_ttl: Duration::from_millis(50),
+            data_prefix_48: DEFAULT_DATA_PREFIX_48,
             control_prefix_48: DEFAULT_CONTROL_PREFIX_48,
+            job_id_region_partition: JobIdRegionPartition::DEFAULT,
             intra_region_key: None,
             udp_recv_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
             udp_send_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
@@ -241,6 +252,7 @@ pub enum DropReason {
     InvalidControlAddress,
     StaleEpoch,
     InvalidTunnelFrame,
+    RegionBlackedOut,
 }
 
 /// Key identifying a cold lookup currently holding packets.
@@ -366,6 +378,9 @@ pub struct EdgeRouterMetrics {
     pub hairpin_auth_failures: u64,
     pub hairpin_replay_rejects: u64,
     pub malformed_packets_dropped: u64,
+    pub blackout_fenced_packets: u64,
+    pub blackout_evicted_routes: u64,
+    pub blackout_relay_drops: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -535,6 +550,10 @@ pub struct EdgeRouter {
     total_held: usize,
 
     region_peers: HashMap<u16, PeerState>,
+    region_health: RegionHealthTracker,
+    retired_region_keys: HashMap<u16, HashSet<(u16, [u8; 32])>>,
+    retired_region_key_ids: HashMap<u16, HashSet<u16>>,
+    blackout_counters: Arc<BlackoutCounters>,
     metrics: EdgeRouterMetrics,
 }
 
@@ -559,19 +578,53 @@ impl EdgeRouter {
             pending_holds: HashMap::new(),
             total_held: 0,
             region_peers: HashMap::new(),
+            region_health: RegionHealthTracker::new(),
+            retired_region_keys: HashMap::new(),
+            retired_region_key_ids: HashMap::new(),
+            blackout_counters: Arc::new(BlackoutCounters::new()),
             metrics: EdgeRouterMetrics::default(),
         }
     }
 
-    /// Register or update a remote regional peer edge for L10 hairpin relay. An update keeps
-    /// the nonce sequence, and keeps the receive replay state unless `rx_key` or `key_id`
-    /// changed (frames sealed under the old key no longer authenticate, so resetting is safe).
-    /// A retired `(key_id, rx_key)` must never be registered again: its replay state is gone,
-    /// so every frame captured under it would be accepted once more.
-    pub fn add_remote_region_peer(&mut self, peer: RemoteRegionPeer) {
+    /// Register or update a remote regional peer edge for L10 hairpin relay, enforcing
+    /// blackout fencing and Pitfall #11 (a retired `(key_id, rx_key)` can never be re-registered).
+    ///
+    /// An update with the same `(key_id, rx_key)` keeps the nonce sequence and receive replay
+    /// state. Rotating to a new `(key_id, rx_key)` retires the previous `(key_id, rx_key)`
+    /// permanently and resets the receive replay window for the fresh key.
+    pub fn try_add_remote_region_peer(
+        &mut self,
+        peer: RemoteRegionPeer,
+    ) -> Result<(), PeerRegistrationError> {
+        if let Some(blackout_epoch) = self.region_health.active_blackout_epoch(peer.region_id) {
+            return Err(PeerRegistrationError::RegionBlackedOut {
+                region_id: peer.region_id,
+                blackout_epoch,
+            });
+        }
+        if self
+            .retired_region_keys
+            .get(&peer.region_id)
+            .is_some_and(|retired| retired.contains(&(peer.key_id, peer.rx_key)))
+        {
+            return Err(PeerRegistrationError::RetiredKeyReused {
+                region_id: peer.region_id,
+                key_id: peer.key_id,
+            });
+        }
         match self.region_peers.get_mut(&peer.region_id) {
             Some(state) => {
                 if state.peer.rx_key != peer.rx_key || state.peer.key_id != peer.key_id {
+                    self.retired_region_keys
+                        .entry(peer.region_id)
+                        .or_default()
+                        .insert((state.peer.key_id, state.peer.rx_key));
+                    if state.peer.key_id != peer.key_id {
+                        self.retired_region_key_ids
+                            .entry(peer.region_id)
+                            .or_default()
+                            .insert(state.peer.key_id);
+                    }
                     state.rx = RxWindows::default();
                 }
                 state.peer = peer;
@@ -581,6 +634,147 @@ impl EdgeRouter {
                     .insert(peer.region_id, PeerState::new(peer));
             }
         }
+        Ok(())
+    }
+
+    /// Register or update a remote regional peer edge for L10 hairpin relay. An update keeps
+    /// the nonce sequence, and keeps the receive replay state unless `rx_key` or `key_id`
+    /// changed (frames sealed under the old key no longer authenticate, so resetting is safe).
+    /// A retired `(key_id, rx_key)` must never be registered again: its replay state is gone,
+    /// so every frame captured under it would be accepted once more.
+    ///
+    /// Prefer [`Self::try_add_remote_region_peer`] when handling blackout recovery so rejected
+    /// retired keys or blacked-out regions surface explicitly.
+    pub fn add_remote_region_peer(&mut self, peer: RemoteRegionPeer) {
+        let _ = self.try_add_remote_region_peer(peer);
+    }
+
+    /// Apply a control-plane [`RegionStatusEvent`] (`GET /v1/internal/regions/status` / `EventHub`).
+    ///
+    /// On [`crate::blackout::RegionState::Blackout`]:
+    /// 1. Immediately evicts `event.region_id`'s outbound relay peer and permanently retires its
+    ///    inbound `(key_id, rx_key)` pair so late or resurrected pre-blackout packets are dropped.
+    /// 2. Immediately evicts all cached sandbox routes pointing to `event.region_id` while
+    ///    preserving `highest_seen_epoch` so stale placements cannot repopulate the cache.
+    /// 3. Fences `event.region_id` at `event.epoch` until a strictly higher-epoch recovery event
+    ///    (`epoch > blackout_epoch`) arrives.
+    pub fn apply_region_status(
+        &mut self,
+        event: RegionStatusEvent,
+    ) -> Result<BlackoutAction, BlackoutError> {
+        match self.region_health.apply(event)? {
+            RegionTransition::EnteredBlackout {
+                region_id, epoch, ..
+            } => {
+                let evicted_peer = if let Some(peer_state) = self.region_peers.remove(&region_id) {
+                    self.retired_region_keys
+                        .entry(region_id)
+                        .or_default()
+                        .insert((peer_state.peer.key_id, peer_state.peer.rx_key));
+                    self.retired_region_key_ids
+                        .entry(region_id)
+                        .or_default()
+                        .insert(peer_state.peer.key_id);
+                    true
+                } else {
+                    false
+                };
+
+                let stale_entries: Vec<(JobId, WorkerId)> = self
+                    .location_cache
+                    .iter()
+                    .filter(|(_, cached)| cached.location.region_id == region_id)
+                    .map(|(&job_id, cached)| (job_id, cached.location.worker_id))
+                    .collect();
+                let evicted_routes = stale_entries.len();
+                for (job_id, worker_id) in stale_entries {
+                    self.location_cache.remove(&job_id);
+                    if let Some(set) = self.worker_index.get_mut(&worker_id) {
+                        set.remove(&job_id);
+                        if set.is_empty() {
+                            self.worker_index.remove(&worker_id);
+                        }
+                    }
+                }
+                if evicted_routes > 0 {
+                    self.metrics.blackout_evicted_routes += evicted_routes as u64;
+                    self.blackout_counters
+                        .add_evicted_routes(evicted_routes as u64);
+                }
+
+                Ok(BlackoutAction::BlackoutApplied {
+                    region_id,
+                    epoch,
+                    evicted_peer,
+                    evicted_routes,
+                })
+            }
+            RegionTransition::Recovered {
+                region_id,
+                new_state,
+                epoch,
+            } => Ok(BlackoutAction::Recovered {
+                region_id,
+                state: new_state,
+                epoch,
+            }),
+            RegionTransition::Updated {
+                region_id,
+                new_state,
+                epoch,
+                ..
+            } => Ok(BlackoutAction::Updated {
+                region_id,
+                state: new_state,
+                epoch,
+            }),
+            RegionTransition::Unchanged {
+                region_id,
+                state,
+                epoch,
+            } => Ok(BlackoutAction::Unchanged {
+                region_id,
+                state,
+                epoch,
+            }),
+        }
+    }
+
+    /// Return `true` if `region_id` is currently fenced in `RegionState::Blackout`.
+    #[inline]
+    pub fn is_region_blacked_out(&self, region_id: u16) -> bool {
+        self.region_health.is_blacked_out(region_id)
+    }
+
+    /// Return the current tracked [`RegionHealthRecord`] for `region_id`, if any.
+    #[inline]
+    pub fn region_health(&self, region_id: u16) -> Option<RegionHealthRecord> {
+        self.region_health.region_record(region_id)
+    }
+
+    /// Return a shared handle to the lock-free `Release`/`Acquire` blackout counters.
+    pub fn blackout_counters(&self) -> Arc<BlackoutCounters> {
+        Arc::clone(&self.blackout_counters)
+    }
+
+    /// Zero-allocation `O(1)` extraction of a destination sandbox IPv6's home `region_id` hint
+    /// under either `config.data_prefix_48` or `config.control_prefix_48`.
+    #[inline]
+    pub const fn home_region_hint_for_ipv6(&self, addr: Ipv6Addr) -> Option<u16> {
+        extract_home_region_from_any_prefix(
+            self.config.data_prefix_48,
+            self.config.control_prefix_48,
+            self.config.job_id_region_partition,
+            addr,
+        )
+    }
+
+    /// Zero-allocation `O(1)` extraction of a [`JobId`]'s home `region_id` hint.
+    #[inline]
+    pub const fn home_region_hint_for_job(&self, job_id: JobId) -> u16 {
+        self.config
+            .job_id_region_partition
+            .home_region_of_job(job_id)
     }
 
     /// Register a remote public IP as belonging to `origin_region_id` for L10 outbound hairpin.
@@ -626,10 +820,15 @@ impl EdgeRouter {
             .map(|e| &e.location)
     }
 
-    /// Apply a `SandboxLocation` update respecting monotonic `PlacementEpoch` fencing.
+    /// Apply a `SandboxLocation` update respecting monotonic `PlacementEpoch` fencing
+    /// and active region blackout fencing.
     ///
-    /// Returns `true` if applied or refreshed, `false` if rejected as stale.
+    /// Returns `true` if applied or refreshed, `false` if rejected as stale or blacked out.
     pub fn update_location_cache(&mut self, loc: SandboxLocation, now: Instant) -> bool {
+        if self.region_health.is_blacked_out(loc.region_id) {
+            self.metrics.stale_epochs_rejected += 1;
+            return false;
+        }
         if let Some(&highest) = self.highest_seen_epoch.get(&loc.job_id) {
             if loc.epoch < highest {
                 self.metrics.stale_epochs_rejected += 1;
@@ -1009,6 +1208,11 @@ impl EdgeRouter {
                 epoch: loc.epoch,
             }
         } else {
+            if self.region_health.is_blacked_out(loc.region_id) {
+                self.metrics.blackout_relay_drops += 1;
+                self.blackout_counters.inc_relay_drops();
+                return FastRouteOutcome::Dropped(DropReason::RegionBlackedOut);
+            }
             // L10 cross-region hairpin relay: authenticate & encrypt with ChaCha20-Poly1305.
             let Some(peer_state) = self.region_peers.get_mut(&loc.region_id) else {
                 return FastRouteOutcome::Dropped(DropReason::UnknownRemoteRegion);
@@ -1308,7 +1512,11 @@ impl EdgeRouter {
                 let Ok(moved) = MovedPayload::decode(payload) else {
                     return WorkerControlAction::Dropped(DropReason::InvalidTunnelFrame);
                 };
-                // Moved must strictly advance epoch to prevent routing loops.
+                // Moved must strictly advance epoch and never point to a blacked-out region.
+                if self.region_health.is_blacked_out(moved.new_region_id) {
+                    self.metrics.stale_epochs_rejected += 1;
+                    return WorkerControlAction::IgnoredStaleEpoch;
+                }
                 if let Some(&highest) = self.highest_seen_epoch.get(&hdr.job_id)
                     && moved.new_epoch <= highest
                 {
@@ -1370,6 +1578,11 @@ impl EdgeRouter {
                 if let Some(origin_region_id) = origin_region
                     && origin_region_id != self.config.local_region_id
                 {
+                    if self.region_health.is_blacked_out(origin_region_id) {
+                        self.metrics.blackout_relay_drops += 1;
+                        self.blackout_counters.inc_relay_drops();
+                        return WorkerControlAction::Dropped(DropReason::RegionBlackedOut);
+                    }
                     let Some(peer_state) = self.region_peers.get_mut(&origin_region_id) else {
                         return WorkerControlAction::Dropped(DropReason::UnknownRemoteRegion);
                     };
@@ -1421,12 +1634,34 @@ impl EdgeRouter {
             return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
         }
 
+        let src_region_id = meta.header.src_region_id;
+        if self.region_health.is_blacked_out(src_region_id) {
+            self.metrics.blackout_fenced_packets += 1;
+            self.blackout_counters.inc_fenced_packets();
+            return InterRegionAction::Dropped(DropReason::RegionBlackedOut);
+        }
+
+        let is_retired_key_id = self
+            .retired_region_key_ids
+            .get(&src_region_id)
+            .is_some_and(|retired| retired.contains(&meta.key_id));
+
         let (rx_key, expected_key_id) = {
-            let Some(peer_state) = self.region_peers.get(&meta.header.src_region_id) else {
+            let Some(peer_state) = self.region_peers.get(&src_region_id) else {
+                if is_retired_key_id {
+                    self.metrics.blackout_fenced_packets += 1;
+                    self.blackout_counters.inc_fenced_packets();
+                    return InterRegionAction::Dropped(DropReason::RegionBlackedOut);
+                }
                 self.metrics.hairpin_auth_failures += 1;
                 return InterRegionAction::Dropped(DropReason::UnknownRemoteRegion);
             };
             if peer_state.peer.key_id != meta.key_id {
+                if is_retired_key_id {
+                    self.metrics.blackout_fenced_packets += 1;
+                    self.blackout_counters.inc_fenced_packets();
+                    return InterRegionAction::Dropped(DropReason::RegionBlackedOut);
+                }
                 self.metrics.hairpin_auth_failures += 1;
                 return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
             }
@@ -2019,6 +2254,43 @@ impl EdgeUdpNode {
 
     pub fn add_remote_region_peer(&self, peer: RemoteRegionPeer) {
         self.router.lock().unwrap().add_remote_region_peer(peer);
+    }
+
+    pub fn try_add_remote_region_peer(
+        &self,
+        peer: RemoteRegionPeer,
+    ) -> Result<(), PeerRegistrationError> {
+        self.router.lock().unwrap().try_add_remote_region_peer(peer)
+    }
+
+    pub fn apply_region_status(
+        &self,
+        event: RegionStatusEvent,
+    ) -> Result<BlackoutAction, BlackoutError> {
+        self.router.lock().unwrap().apply_region_status(event)
+    }
+
+    pub fn is_region_blacked_out(&self, region_id: u16) -> bool {
+        self.router.lock().unwrap().is_region_blacked_out(region_id)
+    }
+
+    pub fn region_health(&self, region_id: u16) -> Option<RegionHealthRecord> {
+        self.router.lock().unwrap().region_health(region_id)
+    }
+
+    pub fn blackout_counters(&self) -> BlackoutCountersSnapshot {
+        self.router.lock().unwrap().blackout_counters().snapshot()
+    }
+
+    pub fn update_location_cache(&self, loc: SandboxLocation) -> bool {
+        self.router
+            .lock()
+            .unwrap()
+            .update_location_cache(loc, Instant::now())
+    }
+
+    pub fn home_region_hint_for_ipv6(&self, addr: Ipv6Addr) -> Option<u16> {
+        self.router.lock().unwrap().home_region_hint_for_ipv6(addr)
     }
 
     pub fn register_remote_public_ip(&self, ip: IpAddr, origin_region_id: u16) {

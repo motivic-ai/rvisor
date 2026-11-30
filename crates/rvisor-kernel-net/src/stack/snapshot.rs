@@ -517,6 +517,7 @@ fn decode_sockopts(r: &mut Reader<'_>) -> Result<SocketOptions, SnapshotError> {
         ip_ttl: r.take_i32()?,
         ipv6_v6only: (flags & (1 << 10)) != 0,
         ipv6_unicast_hops: r.take_i32()?,
+        ..SocketOptions::default()
     })
 }
 

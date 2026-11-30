@@ -327,3 +327,49 @@ fn gpu_mmap_and_pin_guest_maps_device_files_and_teardown_leaks_nothing() {
     assert_eq!(*driver.early_closes.lock().unwrap(), 0);
     assert!(proxy.passthrough().open_fds().is_empty());
 }
+
+#[test]
+fn gpu_device_copy_read_write_syscalls_work_end_to_end() {
+    let elf = compile_guest();
+    let live = Arc::new(Mutex::new(BTreeMap::new()));
+    let proxy = proxy(Driver::new(Arc::clone(&live)));
+    let registry = Arc::new(TestRegistry {
+        platform: sandbox::platform_registry(),
+        live: Arc::clone(&live),
+        ever: Mutex::new(Vec::new()),
+    });
+    let run = run_guest(
+        &elf,
+        &[b"/bin/gpu_guest", b"devcopy"],
+        GUEST_TIMEOUT,
+        |vfs, thread, dev| {
+            let reg = Arc::clone(&registry) as Arc<dyn DeviceRegistry>;
+            install_nvidia_devices_mappable(vfs, thread, dev, Arc::clone(&proxy), reg).unwrap();
+        },
+        |_| {},
+    );
+    eprintln!("guest stdout:\n{}", run.stdout);
+    assert!(!run.timed_out, "guest timed out; stdout: {}", run.stdout);
+    assert_eq!(run.exit, TaskExit::GroupExited(0), "stdout: {}", run.stdout);
+    assert!(run.stdout.contains(PASS_MARKER), "stdout: {}", run.stdout);
+
+    // Verify the bytes read(2) copied out into device-mapped memory landed in the host backing.
+    let driver = proxy.passthrough().broker();
+    let sys = driver.backing(driver.fd_of(HOST_NODE, 0));
+    let mut sys_span = [0u8; 32];
+    sys.read_exact_at(&mut sys_span, PAGE - 16).unwrap();
+    assert_eq!(&sys_span, b"GPU_DEVICE_COPY_OUT_TO_DEV_MEM!!");
+
+    // UVM guest-direct writes landed in the backing file and were untouched by the
+    // refused warden read(2) (EFAULT).
+    let uvm = driver.backing(driver.fd_of("/dev/nvidia-uvm", 0));
+    let mut uvm_bytes = [0u8; 16];
+    uvm.read_exact_at(&mut uvm_bytes, UVM_VA).unwrap();
+    assert_eq!(&uvm_bytes, b"UVM_DIRECT_RW!!!");
+
+    // Teardown leaked nothing.
+    assert!(live.lock().unwrap().is_empty(), "registrations leaked");
+    assert_eq!(driver.open_count(), 0, "broker descriptors leaked");
+    assert_eq!(*driver.early_closes.lock().unwrap(), 0);
+    assert!(proxy.passthrough().open_fds().is_empty());
+}
