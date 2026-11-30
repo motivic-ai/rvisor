@@ -30,6 +30,7 @@ pub mod journal;
 pub mod live_upgrade;
 pub mod mtls;
 pub mod net;
+pub mod pager_hook;
 pub mod peer_auth;
 pub mod pool;
 pub mod probe;
@@ -83,6 +84,7 @@ pub use live_upgrade::{
 #[cfg(unix)]
 pub use live_upgrade::{recv_handover, send_handover, send_handover_ack};
 pub use net::{EgressUplinkMode, NetConfig};
+pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
 pub use telemetry::{
