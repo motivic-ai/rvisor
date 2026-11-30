@@ -85,6 +85,10 @@ pub const fn decode_accept4_flags(flags: i32) -> Result<(bool, bool), Errno> {
 pub const FIONREAD: u64 = 0x541B;
 /// Alias for [`FIONREAD`].
 pub const SIOCINQ: u64 = FIONREAD;
+/// Query unsent bytes queued in the socket send buffer (`TIOCOUTQ` / `SIOCOUTQ`).
+pub const TIOCOUTQ: u64 = 0x5411;
+/// Alias for [`TIOCOUTQ`].
+pub const SIOCOUTQ: u64 = TIOCOUTQ;
 /// Set or clear non-blocking I/O mode (`O_NONBLOCK`) on a socket.
 pub const FIONBIO: u64 = 0x5421;
 /// Get interface flags (`IFF_*`).

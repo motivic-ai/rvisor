@@ -971,7 +971,7 @@ impl<P: Platform> MmManager<P> {
                 };
                 drop(map_w);
                 let is_device = device.is_some();
-                let install = device.map(|d| (DeviceRun::new(start, end, d.map), prot));
+                let install = device.map(|d| DeviceRun::new(start, end, prot, d.map));
                 let ranges = [(start, end)];
                 let unmap_res = self.unmap_and_install_locked(active_w, &slot, &ranges, install);
                 self.release_pending_rmap_unpins(thread, &pending_unpins);
@@ -1065,7 +1065,7 @@ impl<P: Platform> MmManager<P> {
             return Err(MmError::InvalidAddressSpace);
         };
         drop(map_w);
-        let install = Some((DeviceRun::new(start, end, device.map), prot));
+        let install = Some(DeviceRun::new(start, end, prot, device.map));
         let released = self
             .unmap_and_install_locked(active_w, slot, &[], install)
             .map_err(|e| self.undo_device_vma(thread, as_handle, true, start, end, e))?;
@@ -1262,9 +1262,16 @@ impl<P: Platform> MmManager<P> {
             .try_read()
             .expect("active_lock guarantees exclusivity")
             .overlapping(start, end);
+        let has_device_updates = !device_ranges.is_empty();
         for range in device_ranges {
             self.platform
                 .protect(slot.platform_space, range, new_prot)?;
+        }
+        if has_device_updates {
+            slot.devices
+                .try_write()
+                .expect("active_lock guarantees exclusivity")
+                .set_prot(start, end, new_prot);
         }
 
         // Commit updated vma_prot and installed_prot into ActiveState.
@@ -2526,6 +2533,43 @@ impl<P: Platform> MmManager<P> {
                             }
                         }
                         None => {
+                            let devices = slot
+                                .devices
+                                .try_read()
+                                .expect("active_lock guarantees reader safety");
+                            if let Some(dev_run) = devices.find(cur_va) {
+                                if !dev_run.prot.read() {
+                                    return Err(MmError::Fault {
+                                        addr: cur_va,
+                                        copied,
+                                    });
+                                }
+                                let Some(io) = dev_run.map.io.as_ref() else {
+                                    return Err(MmError::Fault {
+                                        addr: cur_va,
+                                        copied,
+                                    });
+                                };
+                                let chunk_len = remaining.min((dev_run.end - cur_va) as usize);
+                                let off = dev_run.io_offset + (cur_va - dev_run.start);
+                                match io.read(off, &mut dst[copied..copied + chunk_len]) {
+                                    Ok(n) if n == chunk_len => copied += chunk_len,
+                                    Ok(n) => {
+                                        let n = n.min(chunk_len);
+                                        return Err(MmError::Fault {
+                                            addr: cur_va + n as u64,
+                                            copied: copied + n,
+                                        });
+                                    }
+                                    Err(_) => {
+                                        return Err(MmError::Fault {
+                                            addr: cur_va,
+                                            copied,
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
                             fault_page = Some(align_down(cur_va, self.layout.page_size));
                             break;
                         }
@@ -2607,6 +2651,43 @@ impl<P: Platform> MmManager<P> {
                     let cur_va = guest_addr + (copied as u64);
                     let remaining = src.len() - copied;
                     let Some(first_run) = active.find(cur_va) else {
+                        let devices = slot
+                            .devices
+                            .try_read()
+                            .expect("active_lock guarantees reader safety");
+                        if let Some(dev_run) = devices.find(cur_va) {
+                            if !dev_run.prot.write() {
+                                return Err(MmError::Fault {
+                                    addr: cur_va,
+                                    copied,
+                                });
+                            }
+                            let Some(io) = dev_run.map.io.as_ref() else {
+                                return Err(MmError::Fault {
+                                    addr: cur_va,
+                                    copied,
+                                });
+                            };
+                            let chunk_len = remaining.min((dev_run.end - cur_va) as usize);
+                            let off = dev_run.io_offset + (cur_va - dev_run.start);
+                            match io.write(off, &src[copied..copied + chunk_len]) {
+                                Ok(n) if n == chunk_len => copied += chunk_len,
+                                Ok(n) => {
+                                    let n = n.min(chunk_len);
+                                    return Err(MmError::Fault {
+                                        addr: cur_va + n as u64,
+                                        copied: copied + n,
+                                    });
+                                }
+                                Err(_) => {
+                                    return Err(MmError::Fault {
+                                        addr: cur_va,
+                                        copied,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
                         outcome = Step::NeedFault(align_down(cur_va, self.layout.page_size));
                         break;
                     };
@@ -3365,7 +3446,7 @@ impl<P: Platform> MmManager<P> {
         mut active_w: RowWriteGuard<'_, AddressSpace>,
         slot: &SpaceSlot,
         ranges: &[(u64, u64)],
-        device: Option<(DeviceRun, Prot)>,
+        device: Option<DeviceRun>,
     ) -> Result<Vec<ExtentSlice>, MmError> {
         let removed = {
             let mut active = slot
@@ -3428,8 +3509,9 @@ impl<P: Platform> MmManager<P> {
         }
         // On error the new mapping's hold drops after the unlock with the others.
         let mut refused = None;
-        if let Some((run, prot)) = device {
+        if let Some(run) = device {
             let dev = run.device_range();
+            let prot = run.prot;
             if first_err.is_some() {
                 refused = Some(run);
             } else if let Err(err) =

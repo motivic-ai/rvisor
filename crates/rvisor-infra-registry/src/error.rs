@@ -70,6 +70,10 @@ pub enum RegistryError {
     LeaseLapsed(BlobId),
     /// A family's base image is still uploaded, with everything it references, so it stays pinned.
     BaseImageInUse(FamilyId),
+    /// GC sweep is temporarily paused (for example during a planned region evacuation).
+    SweepPaused { reason: String },
+    /// Target region is currently fenced in blackout state and cannot accept evacuation traffic.
+    RegionBlackout { region: String },
     /// Underlying blob store or envelope error.
     Blob(BlobError),
     /// A live root provider failed during mark; GC aborts fail-closed and deletes nothing.
@@ -110,6 +114,10 @@ impl fmt::Display for RegistryError {
                 "the base image of family {} is still uploaded and whole; only a lost one can be unpinned",
                 fid.0
             ),
+            Self::SweepPaused { reason } => write!(f, "GC sweep is paused: {reason}"),
+            Self::RegionBlackout { region } => {
+                write!(f, "region '{region}' is in blackout state")
+            }
             Self::Blob(err) => write!(f, "blob error: {err}"),
             Self::RootSource { source, message } => {
                 write!(f, "root source '{source}' failed: {message}")
