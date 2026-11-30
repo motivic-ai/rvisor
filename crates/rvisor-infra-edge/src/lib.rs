@@ -5,6 +5,7 @@
 //! and resumable exec/PTY control stream router (T7c).
 
 pub mod api_client;
+pub mod attach_proxy;
 pub mod control_stream;
 pub mod crypto;
 pub mod packet;
@@ -14,6 +15,7 @@ pub mod router;
 pub mod service_domains;
 pub mod service_router;
 pub mod sni_proxy;
+pub mod svid_mtls;
 pub mod tunnel;
 
 pub use crate::service_router::DEFAULT_SERVICE_AUTH_REQUIRED;
@@ -309,6 +311,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         "run" => run_edge_daemon(&args[1..]),
         "service-router" => run_service_router_cli(&args[1..]),
+        "attach-proxy" => run_attach_proxy_cli(&args[1..]),
         other => Err(format!(
             "unknown subcommand `{other}` (run `rvisor-infra-edge --help`)"
         )),
@@ -880,12 +883,183 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let s = hex.trim();
+    if !s.len().is_multiple_of(2) {
+        return Err(format!("hex string `{s}` has odd length"));
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex byte `{}`", pair[0] as char))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex byte `{}`", pair[1] as char))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn parse_ticket_pubkey_arg(raw: &str) -> Result<rvisor_infra_svid::AttachTicketPublicKey, String> {
+    let (kid_s, hex_s) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --ticket-pubkey `{raw}` (expected <kid:hex64>)"))?;
+    let kid: u32 = kid_s
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid kid in --ticket-pubkey `{raw}`: {e}"))?;
+    let bytes = decode_hex_bytes(hex_s)?;
+    let public_key: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "invalid --ticket-pubkey `{raw}`: expected 32-byte Ed25519 key, got {} bytes",
+            v.len()
+        )
+    })?;
+    Ok(rvisor_infra_svid::AttachTicketPublicKey { kid, public_key })
+}
+
+fn parse_ticket_pubkey_file_arg(
+    raw: &str,
+) -> Result<rvisor_infra_svid::AttachTicketPublicKey, String> {
+    let (kid_s, path) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --ticket-pubkey-file `{raw}` (expected <kid:path>)"))?;
+    let kid: u32 = kid_s
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid kid in --ticket-pubkey-file `{raw}`: {e}"))?;
+    let data = std::fs::read(path.trim())
+        .map_err(|e| format!("failed to read --ticket-pubkey-file `{path}`: {e}"))?;
+    let key_bytes = if data.len() == 32 {
+        data
+    } else if let Ok(text) = std::str::from_utf8(&data) {
+        decode_hex_bytes(text)?
+    } else {
+        return Err(format!(
+            "invalid key file `{path}`: expected 32 raw bytes or 64 hex chars"
+        ));
+    };
+    let public_key: [u8; 32] = key_bytes.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "invalid key file `{path}`: expected 32-byte Ed25519 key, got {} bytes",
+            v.len()
+        )
+    })?;
+    Ok(rvisor_infra_svid::AttachTicketPublicKey { kid, public_key })
+}
+
+fn parse_attach_route_arg(raw: &str) -> Result<(JobId, SocketAddr, PlacementEpoch), String> {
+    let (job_s, target_s) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --route `{raw}` (expected <shard:seq=addr[@epoch]>)"))?;
+    let job_id = crate::attach_proxy::parse_job_id_str(job_s)?;
+    let (addr_s, epoch) = if let Some((a, ep_s)) = target_s.rsplit_once('@') {
+        let ep: u64 = ep_s
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid epoch in --route `{raw}`: {e}"))?;
+        (a.trim(), PlacementEpoch(ep))
+    } else {
+        (target_s.trim(), PlacementEpoch(1))
+    };
+    let addr: SocketAddr = addr_s
+        .parse()
+        .map_err(|e| format!("invalid target addr in --route `{raw}`: {e}"))?;
+    Ok((job_id, addr, epoch))
+}
+
+fn run_attach_proxy_cli(args: &[String]) -> Result<(), String> {
+    let listen_addr: SocketAddr = parse_str_flag(args, "--listen")
+        .unwrap_or("127.0.0.1:0")
+        .parse()
+        .map_err(|e| format!("invalid --listen addr: {e}"))?;
+    let connect_timeout_ms = parse_u64_flag(args, "--connect-timeout-ms").unwrap_or(5_000);
+    let handshake_timeout_ms = parse_u64_flag(args, "--handshake-timeout-ms").unwrap_or(5_000);
+    let run_ms = parse_u64_flag(args, "--run-ms");
+
+    let control_prefix_48: [u8; 6] = if let Some(hex) = parse_str_flag(args, "--control-prefix") {
+        let bytes = decode_hex_bytes(hex)?;
+        bytes.try_into().map_err(|v: Vec<u8>| {
+            format!(
+                "invalid --control-prefix `{hex}`: expected 6 bytes (12 hex chars), got {}",
+                v.len()
+            )
+        })?
+    } else {
+        crate::control_stream::DEFAULT_CONTROL_PREFIX_48
+    };
+
+    let warden_auth_key = parse_str_flag(args, "--warden-auth-key")
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_default();
+
+    let mut keys = Vec::new();
+    for raw in parse_all_str_flags(args, "--ticket-pubkey") {
+        keys.push(parse_ticket_pubkey_arg(raw)?);
+    }
+    for raw in parse_all_str_flags(args, "--ticket-pubkey-file") {
+        keys.push(parse_ticket_pubkey_file_arg(raw)?);
+    }
+    let key_count = keys.len();
+    let verifier = Arc::new(rvisor_infra_svid::AttachTicketVerifier::new(keys));
+
+    let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+    let route_args = parse_all_str_flags(args, "--route");
+    for (idx, raw) in route_args.iter().enumerate() {
+        let (job_id, worker_addr, epoch) = parse_attach_route_arg(raw)?;
+        dir.set_location(
+            job_id,
+            LookupResult::Found(SandboxLocation {
+                job_id,
+                worker_id: (idx as u64) + 1,
+                worker_addr,
+                epoch,
+                network_id: 1,
+                region_id: 1,
+            }),
+        );
+    }
+    let route_count = route_args.len();
+
+    let cfg = crate::attach_proxy::AttachProxyConfig {
+        listen_addr,
+        control_prefix_48,
+        warden_auth_key,
+        connect_timeout: Duration::from_millis(connect_timeout_ms),
+        handshake_timeout: Duration::from_millis(handshake_timeout_ms),
+        ..crate::attach_proxy::AttachProxyConfig::default()
+    };
+
+    let mut proxy = crate::attach_proxy::AttachProxy::start(cfg, verifier, dir)
+        .map_err(|e| format!("start attach-proxy: {e}"))?;
+    println!(
+        "rvisor-infra-edge attach-proxy ready listen={} keys={} routes={}",
+        proxy.local_addr(),
+        key_count,
+        route_count
+    );
+    let _ = std::io::stdout().flush();
+
+    if let Some(ms) = run_ms {
+        thread::sleep(Duration::from_millis(ms));
+        proxy.shutdown();
+    } else {
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+    Ok(())
+}
+
 fn print_usage() {
     println!(
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
          \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--api-host-check] [--host-cache-ttl-ms MS] [--auth-poll-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
+         \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\
          \x20 bench-sni [--connections N] [--payload B] Measure SNI TCP proxy overhead\n\

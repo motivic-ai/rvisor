@@ -16,6 +16,10 @@
 //!   a warden.
 //! - [`SnapshotCommittedHook`]: off-loop notification seam fired strictly when
 //!   a snapshot commits (consumed by storage's `FamilyRegistry` / GC).
+//! - [`JobLifecycleHook`] / [`JobSpawnContext`]: composable per-job lifecycle
+//!   seam invoked after a warden or bare process exists (with known `pid` and
+//!   `uid`) and strictly before `StartColdBoot` / `StartFromManifest`, plus an
+//!   idempotent `on_exit_committed` teardown on every job-ending path.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -30,8 +34,8 @@ use rvisor_blob::{
     LocalDirStore, MIN_ENVELOPE_VERSION, format_key,
 };
 use rvisor_protocol::{
-    BlobId, JobId, PlacementEpoch, RefusalReason, SnapshotMode, SnapshotParts, SpawnItem,
-    SpawnSource,
+    Attempt, BlobId, JobId, JobRuntime, PlacementEpoch, RefusalReason, SnapshotMode, SnapshotParts,
+    SpawnItem, SpawnSource, TenantId,
 };
 use rvisor_warden_gpu::scrub::{
     CleanMarkStoreError, FileCleanMarkStore, GpuHealthChecker, GpuLeaseState, GpuScrubManager,
@@ -1320,6 +1324,66 @@ impl GpuCleanupHook {
 
     pub fn on_worker_drain(&self) -> usize {
         self.adapter.on_worker_drain()
+    }
+}
+
+/// Context passed to [`JobLifecycleHook::after_spawn`] once the job's process
+/// (warden or bare supervisor) exists with a known OS process id and user id,
+/// strictly before `StartColdBoot` or `StartFromManifest` is sent.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct JobSpawnContext {
+    pub job_id: JobId,
+    pub tenant_id: TenantId,
+    pub attempt: Attempt,
+    pub epoch: PlacementEpoch,
+    pub pid: u32,
+    pub uid: u32,
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
+    pub runtime: JobRuntime,
+    pub is_prestarted_pool: bool,
+}
+
+/// Composable per-job lifecycle seam invoked by `rvisor-worker`.
+///
+/// Designed as the single extension point for per-job host setup and teardown:
+/// - cgroup v2 isolation (`pids.max`, `memory.max`, `cpu.max`, `cgroup.kill`, issue #464)
+/// - pager job registration/unregistration with `SO_PEERCRED` (`pid`, `uid`, issue #469)
+/// - `gpuio` device cgroup attachment and cleanup (issue #331)
+pub trait JobLifecycleHook: Send + Sync {
+    /// Invoked after the job's process exists (whether freshly spawned or acquired
+    /// from [`crate::pool::WardenPool`]) and strictly BEFORE `StartColdBoot` /
+    /// `StartFromManifest` is sent to the warden.
+    ///
+    /// Returning `Err` fails startup cleanly: the worker kills and reaps the
+    /// process, invokes [`Self::on_exit_committed`] across all hooks for cleanup,
+    /// and records the startup failure so an uncapped or unregistered process never
+    /// starts guest code.
+    fn after_spawn(&self, ctx: &JobSpawnContext) -> io::Result<()>;
+
+    /// Invoked when a job ends or its exit is committed, on every path that ends a
+    /// job (normal exit, startup failure after `after_spawn`, terminate,
+    /// self-fence/kill, restart-recovered exit, or abandoned/reaped process).
+    ///
+    /// Receives the exact `(job_id, attempt, epoch)` placement tuple so a delayed
+    /// or repeated teardown for an older placement can never affect a newer live
+    /// placement of the same `job_id`.
+    ///
+    /// Implementations MUST be idempotent: this may be called more than once for
+    /// the same placement, or for a placement whose `after_spawn` failed or never ran.
+    fn on_exit_committed(&self, job_id: JobId, attempt: u32, epoch: PlacementEpoch);
+}
+
+/// Return the effective UID of the current worker process (inherited by spawned
+/// child processes) without `unsafe`, matching Linux `SO_PEERCRED`.
+pub(crate) fn current_process_uid() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::geteuid().as_raw()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
     }
 }
 
