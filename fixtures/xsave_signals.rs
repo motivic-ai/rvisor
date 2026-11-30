@@ -36,6 +36,8 @@ const SA_SIGINFO: u64 = 4;
 const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTORER: u64 = 0x0400_0000;
 const AT_MINSIGSTKSZ: u64 = 51;
+/// Legacy x86-64 `MINSIGSTKSZ` enforced by Linux `sigaltstack(2)` (`ENOMEM` below this).
+const MINSIGSTKSZ: u64 = 2048;
 const SYS_RT_SIGACTION: i64 = 13;
 const SYS_RT_SIGPROCMASK: i64 = 14;
 const SYS_SCHED_YIELD: i64 = 24;
@@ -466,17 +468,31 @@ fn nested_round() {
 }
 
 fn altstack_round() {
-    let min = unsafe { getauxval(AT_MINSIGSTKSZ) };
-    if min == 0 {
+    let raw_min = unsafe { getauxval(AT_MINSIGSTKSZ) };
+    if raw_min == 0 {
         return fail("altstack: no AT_MINSIGSTKSZ");
     }
+    // Linux x86-64 `AT_MINSIGSTKSZ` reports the signal-frame size, which on AVX2-only
+    // hosts (~1536–1776 B) is smaller than legacy `MINSIGSTKSZ` (2048 B), while
+    // `sigaltstack(2)` still rejects `ss_size < MINSIGSTKSZ` with `ENOMEM`.
+    let size = raw_min.max(MINSIGSTKSZ);
+    assert!(
+        size <= 32 * 1024,
+        "altstack size {size} (AT_MINSIGSTKSZ={raw_min}) exceeds ALT_BUF headroom"
+    );
     let base = (&raw mut ALT_BUF).cast::<u8>() as u64 + 64 * 1024;
     unsafe {
         ALT_SP = base;
-        ALT_SIZE = min;
+        ALT_SIZE = size;
     }
-    let ss: [u64; 3] = [base, 0, min];
-    assert_eq!(unsafe { syscall(SYS_SIGALTSTACK, ss.as_ptr(), 0usize) }, 0);
+    let ss: [u64; 3] = [base, 0, size];
+    let ret = unsafe { syscall(SYS_SIGALTSTACK, ss.as_ptr(), 0usize) };
+    assert_eq!(
+        ret,
+        0,
+        "SYS_SIGALTSTACK failed (ret={ret}, errno={}, AT_MINSIGSTKSZ={raw_min}, ss_size={size})",
+        std::io::Error::last_os_error()
+    );
     sigaction(SIGUSR1, SA_ONSTACK);
     MODE.store(M_ALT, SeqCst);
     let a = pattern(0xa17);
@@ -486,9 +502,11 @@ fn altstack_round() {
     unsafe { syscall(SYS_SIGALTSTACK, disable.as_ptr(), 0usize) };
     sigaction(SIGUSR1, 0);
     match (same(&a, &o, true), ALT_BAD.load(SeqCst)) {
-        (Ok(()), 0) => say(&format!("ok altstack (AT_MINSIGSTKSZ {min})\n")),
+        (Ok(()), 0) => say(&format!(
+            "ok altstack (AT_MINSIGSTKSZ {raw_min}, ss_size {size})\n"
+        )),
         (Ok(()), _) => fail(&format!(
-            "altstack: frame outside an AT_MINSIGSTKSZ ({min}) stack"
+            "altstack: frame outside an altstack of {size} bytes (AT_MINSIGSTKSZ {raw_min})"
         )),
         (Err(e), _) => fail(&format!("altstack: {e}")),
     }
