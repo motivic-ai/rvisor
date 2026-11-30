@@ -1598,3 +1598,40 @@ trial 5: deadline-driven=11.31 ms (timer_switches=2) | 5ms-tick=11.19 ms (timer_
 - **Busy-path wakeups.** Over 5,000 active send+ACK rounds, the deadline-driven thread makes **2–3** voluntary context switches against **5** for the 5 ms tick; elapsed times overlap (`10.70–11.32 ms` vs `10.65–11.19 ms`), confirming no per-op wake storm.
 - **Memory.** The network attach (`NetSubsystem`, `/proc/net`, the timer thread) adds about **1.4 MiB** of `VmRSS` to an idle sandbox: p50 15,372 KiB `[15,288–15,408]` against 13,928 KiB `[13,764–14,020]` with no networking (series spreads 120 KiB and 256 KiB; ranges disjoint by 1,268 KiB). Against the 5 ms build (`15,464–15,704`, spread 240 KiB), this build (`15,248–15,412`, spread 164 KiB) is 180 KiB lower with non-overlapping ranges.
 - **Start-up.** Start to ready p50 is 10.59 ms with networking and 9.13 ms without, but the ranges overlap (`[9.44–17.10]` against `[8.24–19.73]`). Start-up cost is **not decided** at this resolution; a quiet host is needed to settle it.
+
+## Create to Ready through `rvisor-worker` with and without the NIC attach (`worker_net`, M6 demo 5)
+
+Two in-process `rvisor-worker`s, one started with `--net` and one without, drive real `rvisor-warden` processes on the default `SeccompTrapPlatform`. The test plays the control plane for both. Spawns alternate between the two workers: one without a NIC, then one with. Each spawn is timed from writing its `SpawnBatch` to reading its `SpawnReadyEvent(Ready)`; the guest then exits 0 and its exit is read outside the timed window. With `--net` the timed path also covers the worker's attach (connect to the warden's NIC socket, send the shared-memory NIC, `register_sandbox`) and the warden's receipt of the NIC and start of its pump. Each trial is 100 spawns per worker, and an invocation is 3 trials. With `RVISOR_STAGE_TRACE` set, the worker's `nic_attach` -> `nic_attached` stage is reported per job.
+
+- **Command:** `RVISOR_STAGE_TRACE=<fresh file> cargo test --release -p rvisor-warden --test worker_net -- --ignored --nocapture bench`
+- **Commit:** `f9e0c76`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. The host was shared, with a load average of 107–122 from other agents' builds and tests during both invocations.
+- **Exit status:** `0` for both invocations, which ran back to back.
+
+### Raw Output
+
+```text
+run 1
+trial 0 no NIC: create->Ready p50 89.32 ms p90 187.76 ms p99 1865.98 ms (n=100)
+trial 0 NIC   : create->Ready p50 83.56 ms p90 155.63 ms p99 1178.11 ms (n=100)
+trial 1 no NIC: create->Ready p50 60.21 ms p90 118.47 ms p99 249.52 ms (n=100)
+trial 1 NIC   : create->Ready p50 60.56 ms p90 110.74 ms p99 266.91 ms (n=100)
+trial 2 no NIC: create->Ready p50 60.72 ms p90 87.32 ms p99 921.15 ms (n=100)
+trial 2 NIC   : create->Ready p50 63.87 ms p90 104.26 ms p99 269.57 ms (n=100)
+worker NIC attach stage (connect, send NIC, register): p50 127 us p90 170 us p99 5120 us (n=300)
+run 2
+trial 0 no NIC: create->Ready p50 63.79 ms p90 94.53 ms p99 1744.44 ms (n=100)
+trial 0 NIC   : create->Ready p50 71.53 ms p90 103.02 ms p99 2875.46 ms (n=100)
+trial 1 no NIC: create->Ready p50 57.72 ms p90 77.07 ms p99 151.08 ms (n=100)
+trial 1 NIC   : create->Ready p50 59.79 ms p90 88.68 ms p99 111.29 ms (n=100)
+trial 2 no NIC: create->Ready p50 54.97 ms p90 74.85 ms p99 246.10 ms (n=100)
+trial 2 NIC   : create->Ready p50 52.50 ms p90 80.56 ms p99 180.46 ms (n=100)
+worker NIC attach stage (connect, send NIC, register): p50 119 us p90 158 us p99 5335 us (n=300)
+```
+
+### Decision
+
+The end-to-end comparison decides nothing. Create-to-Ready p50 is 55–89 ms without the NIC and 52–84 ms with it. Within a trial the gap is -6 to +8 ms either way, and the trial-to-trial spread (up to 34 ms) is wider than any gap. p99 is set by host load.
+
+The worker's own share of network setup, measured inside the same runs, is 119–127 us p50 and 158–170 us p90: about 0.2% of a 60 ms create. Its p99 of about 5 ms is scheduling delay on the loaded host. This run does not separate the warden's side (receiving the NIC, starting the pump thread); it sits inside the end-to-end numbers above. M6 demo 5 ("network setup adds nothing measurable to create time") holds at this resolution. A quiet host is needed to bound it tighter.

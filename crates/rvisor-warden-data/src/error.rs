@@ -112,6 +112,16 @@ impl WardenDataError {
             _ => Self::RemoteError { code, message },
         }
     }
+
+    /// Returns `true` if this error indicates a broken or disconnected shared-memory transport
+    /// (`Closed`, `TimedOut`, `Io`, or `Ring`), meaning the caller should tear down and reconnect
+    /// its [`super::client::WardenDataClient`] rather than reusing the dead `RingPair`.
+    pub fn is_transport_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Closed | Self::TimedOut | Self::Io(_) | Self::Ring(_)
+        )
+    }
 }
 
 fn parse_delivery_not_found_id(msg: &str) -> Option<u64> {

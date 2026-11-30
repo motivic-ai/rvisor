@@ -804,6 +804,36 @@ struct QueuedItem {
     payload: Vec<u8>,
 }
 
+/// Portable snapshot of a ready (unclaimed) message in [`LocalMultiReaderQueue`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuedItemSnapshot {
+    pub seq: u64,
+    pub attempts: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Portable snapshot of an in-flight (claimed) message in [`LocalMultiReaderQueue`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InFlightItemSnapshot {
+    pub delivery_id: u64,
+    pub consumer_id: u64,
+    pub seq: u64,
+    pub attempts: u32,
+    pub payload: Vec<u8>,
+    pub remaining_visibility: Duration,
+}
+
+/// Complete portable snapshot of a [`LocalMultiReaderQueue`] (ready + in-flight items and metadata)
+/// for side-by-side worker daemon state handover.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalQueueSnapshot {
+    pub capacity: usize,
+    pub default_visibility: Duration,
+    pub next_seq: u64,
+    pub ready: Vec<QueuedItemSnapshot>,
+    pub in_flight: Vec<InFlightItemSnapshot>,
+}
+
 #[derive(Clone, Debug)]
 struct InFlightItem {
     item: QueuedItem,
@@ -1257,5 +1287,139 @@ impl LocalMultiReaderQueue {
     pub fn tracked_expiry_count(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.expiries.len()
+    }
+
+    /// Capture a deterministic portable snapshot of this queue's ready and in-flight messages and
+    /// metadata for side-by-side daemon upgrade handover.
+    pub fn export_snapshot(&self) -> LocalQueueSnapshot {
+        self.export_snapshot_at(Instant::now())
+    }
+
+    /// Capture a deterministic portable snapshot evaluated at monotonic timestamp `now`.
+    pub fn export_snapshot_at(&self, now: Instant) -> LocalQueueSnapshot {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reclaim_expired_at(now);
+        let ready: Vec<QueuedItemSnapshot> = guard
+            .ready
+            .iter()
+            .map(|item| QueuedItemSnapshot {
+                seq: item.seq,
+                attempts: item.attempts,
+                payload: item.payload.clone(),
+            })
+            .collect();
+        let mut in_flight: Vec<InFlightItemSnapshot> = guard
+            .expiries
+            .iter()
+            .filter_map(|&(deadline, delivery_id)| {
+                let entry = guard.in_flight.get(&delivery_id)?;
+                Some(InFlightItemSnapshot {
+                    delivery_id,
+                    consumer_id: entry.consumer_id,
+                    seq: entry.item.seq,
+                    attempts: entry.item.attempts,
+                    payload: entry.item.payload.clone(),
+                    remaining_visibility: deadline.saturating_duration_since(now),
+                })
+            })
+            .collect();
+        in_flight.sort_by_key(|i| (i.remaining_visibility, i.delivery_id));
+        LocalQueueSnapshot {
+            capacity: guard.capacity,
+            default_visibility: guard.default_visibility,
+            next_seq: guard.next_seq,
+            ready,
+            in_flight,
+        }
+    }
+
+    /// Reconstruct a [`LocalMultiReaderQueue`] from a previously exported [`LocalQueueSnapshot`],
+    /// preserving ready items, in-flight deliveries, remaining visibility windows, and sequence
+    /// numbers.
+    pub fn from_snapshot(
+        snap: LocalQueueSnapshot,
+        delivery_id_gen: Arc<AtomicU64>,
+    ) -> Result<Self, WorkerDataError> {
+        Self::from_snapshot_at(snap, delivery_id_gen, Instant::now())
+    }
+
+    /// Reconstruct a [`LocalMultiReaderQueue`] from `snap` anchored at monotonic timestamp `now`.
+    pub fn from_snapshot_at(
+        snap: LocalQueueSnapshot,
+        delivery_id_gen: Arc<AtomicU64>,
+        now: Instant,
+    ) -> Result<Self, WorkerDataError> {
+        if snap.capacity == 0 {
+            return Err(WorkerDataError::InvalidConfig(
+                "queue snapshot capacity must be >= 1".into(),
+            ));
+        }
+        if snap.default_visibility > MAX_VISIBILITY_TIMEOUT {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "queue snapshot default_visibility {}ms exceeds maximum {MAX_VISIBILITY_TIMEOUT_MS}ms",
+                snap.default_visibility.as_millis()
+            )));
+        }
+        let total = snap.ready.len().saturating_add(snap.in_flight.len());
+        if total > snap.capacity {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "queue snapshot item count {total} exceeds capacity {}",
+                snap.capacity
+            )));
+        }
+
+        let mut ready = VecDeque::with_capacity(snap.ready.len().min(4096));
+        for item in snap.ready {
+            ready.push_back(QueuedItem {
+                seq: item.seq,
+                attempts: item.attempts,
+                payload: item.payload,
+            });
+        }
+
+        let mut in_flight = HashMap::with_capacity(snap.in_flight.len());
+        let mut expiries = BTreeSet::new();
+        let mut max_delivery_id = 0u64;
+        for item in snap.in_flight {
+            if in_flight.contains_key(&item.delivery_id) {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "duplicate in-flight delivery_id {} in queue snapshot",
+                    item.delivery_id
+                )));
+            }
+            let vis = item.remaining_visibility.min(MAX_VISIBILITY_TIMEOUT);
+            let deadline = now.checked_add(vis).unwrap_or(now);
+            max_delivery_id = max_delivery_id.max(item.delivery_id);
+            expiries.insert((deadline, item.delivery_id));
+            in_flight.insert(
+                item.delivery_id,
+                InFlightItem {
+                    item: QueuedItem {
+                        seq: item.seq,
+                        attempts: item.attempts,
+                        payload: item.payload,
+                    },
+                    consumer_id: item.consumer_id,
+                    deadline,
+                },
+            );
+        }
+
+        if max_delivery_id > 0 {
+            delivery_id_gen.fetch_max(max_delivery_id.saturating_add(1), Ordering::AcqRel);
+        }
+
+        Ok(Self {
+            inner: Mutex::new(MultiReaderInner {
+                capacity: snap.capacity,
+                default_visibility: snap.default_visibility,
+                next_seq: snap.next_seq,
+                ready,
+                in_flight,
+                expiries,
+            }),
+            ready_cv: Condvar::new(),
+            delivery_id_gen,
+        })
     }
 }

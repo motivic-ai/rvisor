@@ -10158,3 +10158,122 @@ step=edge-15-gso+gro+egso exit=0
 ```
 
 </details>
+
+---
+
+## `guest_tcp_3col` Two-Host Real-NIC Mode (`RVISOR_NET_ROLE=peer|guest|multihost_smoke`)
+
+`crates/rvisor-infra-edge/benches/guest_tcp_3col.rs` supports a 2-host real-NIC mode alongside the single-host 3-column and `rvisor-warden` Layer 2 modes. It splits the peer side (`RemoteTcpEchoGuard` for native Linux / `runsc` + `EdgeUdpNode` + resettable `RemoteNetStackPeerGuard` at `198.51.100.10:9090` for rvisor) onto a second host so all 3 columns traverse a real network hop.
+
+- **Roles (`RVISOR_NET_ROLE`)**:
+  - `peer`: binds `RVISOR_LISTEN=<peer_ip>:<port>`, hosts the native TCP echo server, `EdgeUdpNode` (RVTN v2 HMAC-SHA256), and `RemoteNetStackPeerGuard`, resetting peer `NetStack` state and advancing `PlacementEpoch` on each `NEXT_TRIAL`.
+  - `guest`: connects to `RVISOR_NET_PEER_ADDR=<peer_ip>:<port>`, runs interleaved trials across `native Linux`, `gVisor runsc` (controlled by `RVISOR_RUNSC_NETWORK=sandbox|host|unavailable`), and `rvisor Layer 4` (`SeccompTrapPlatform`, plus `KvmPlatform` when `/dev/kvm` is available), and prints the 3-column summary table.
+  - `multihost_smoke`: self-contained 1-trial loopback smoke (`127.0.0.1:0`, 20 warmup + 100 measured 64 B RTTs, `32 x 16 KiB = 512 KiB` bulk echo) exercising the full control protocol and dataplane in one process.
+- **Note on `rvisor-warden` binary rows**: multihost runs rvisor Layer 4 HMAC-SHA256 in-process; `rvisor-warden` binary rows remain single-host Layer 2 until `rvisor-warden` accepts egress port blocks.
+
+### Exact Commands for Rented 2-Host Hardware Runs (`#229`)
+
+Run on Host A (peer / edge host):
+
+```bash
+RVISOR_NET_ROLE=peer RVISOR_LISTEN=<peer_ip>:<port> \
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+```
+
+Run on Host B (guest / worker host):
+
+```bash
+RVISOR_NET_ROLE=guest RVISOR_NET_PEER_ADDR=<peer_ip>:<port> \
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+```
+
+Optional environment variables on the guest host:
+- `RVISOR_RUNSC_NETWORK=sandbox|host|unavailable` (unset leaves the `runsc` column empty with a reason because `--network=sandbox` requires root/netns routing to the remote NIC)
+- `RVISOR_TRIALS` (default `3`), `RVISOR_RTT_WARMUP` (default `20`), `RVISOR_RTT_ITERS` (default `200`, max `2048`), `RVISOR_BULK_CHUNKS` (default `128`), `RVISOR_BULK_CHUNK_BYTES` (default `16384`), `GUEST_TCP_3COL_SNDBUF` (default `0`)
+
+### Local Loopback Functional Smoke (NOT a Real 2-Host NIC Measurement)
+
+> [!NOTE]
+> The numbers below were collected on a single WSL2 host over `127.0.0.1` loopback solely to verify protocol, dataplane, drop-free operation, and clean teardown of `multihost_smoke` and separate `peer`/`guest` processes. Single-host WSL2 loopback is **not** a real 2-host NIC measurement; real 2-host hardware numbers belong to the rented-host run (`#229`).
+
+- **Base commit**: `f4c61889` (`main`) + this branch's `guest_tcp_3col.rs` multihost commit
+- **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile**: `bench` (`--release` / optimized)
+- **OS / Kernel**: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`
+- **Hardware**: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores / 32 hardware threads), `/dev/kvm` available, `runsc version release-20261123.2 | spec: 1.2.1`
+- **Not verified here**: real 2-host NIC RTT/goodput, `runsc --network=sandbox` over a routed remote NIC
+
+#### 1. `multihost_smoke` (1-process loopback)
+
+Command:
+
+```bash
+RVISOR_NET_ROLE=multihost_smoke cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+```
+
+Verbatim output (exit `0`):
+
+```text
+role=peer waiting up to 900s for guest
+=== Two-Host 3-Column Live Guest TCP Benchmark (native Linux | gVisor runsc | rvisor Layer 4 HMAC) ===
+mode=multihost_smoke (loopback) trials=1
+workload: rtt_warmup=20 rtt_iters=100 (64 B echo), bulk=32x16384 B (512 KiB sent + echoed), rvisor SO_SNDBUF request=0
+rvisor_tcp_config: TcpConfig::default() (mtu=1500, rcvbuf=262144->4194304, sndbuf=262144->4194304, autotuning=true)
+udp_socket_buffers: requested=4194304 B effective=(rcv=8388608 B, snd=8388608 B)
+runsc_version: runsc version release-20261123.2 | spec: 1.2.1
+kvm_available: true
+role=guest connecting to peer control listener (deadline 600s)
+role=peer handshake: trials=1 rtt_warmup=20 rtt_iters=100 bulk=32x16384B
+role=peer socket buffers rcv/snd bytes: edge=8388608/8388608 peer_udp=8388608/8388608
+
+=== Per-Trial Raw Output (multihost_smoke (loopback)) ===
+  trial 1 | native Linux (remote TCP echo)                           | rtt p50=   20.76 us p99=   70.74 us avg=   24.56 us | bulk=  8329.4 Mbps ( 992.9 MiB/s,    0.50 ms) | mss=65483 retrans=0/-
+  trial 1 | rvisor L4 (SeccompTrap, RVTN v2 HMAC remote)             | rtt p50=  530.00 us p99=  743.01 us avg=  547.11 us | bulk=   392.5 Mbps (  46.8 MiB/s,   10.69 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, RVTN v2 HMAC remote)             | rtt p50=  400.85 us p99=  797.94 us avg=  422.16 us | bulk=   377.3 Mbps (  45.0 MiB/s,   11.12 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+
+=== Summary Table — Two-Host 3-Column (multihost_smoke (loopback), 1-Trial Median [min–max]) ===
+| Runtime / Path | 64 B Echo RTT p50 | 64 B Echo RTT p99 | 512 KiB Echo Goodput (Mbps) | 512 KiB Echo Goodput (MiB/s) | Total Retrans (`guest/peer`) |
+|---|---:|---:|---:|---:|---:|
+| native Linux (remote TCP echo) | **20.76 us** `[20.76–20.76]` | **70.74 us** `[70.74–70.74]` | **8329.4 Mbps** `[8329.4–8329.4]` | **992.9 MiB/s** `[992.9–992.9]` | `0 / —` |
+| runsc (`--platform=systrap --network=sandbox`) | — (requires root/netns routing to remote NIC for --network=sandbox (set RVISOR_RUNSC_NETWORK=sandbox when configured, or RVISOR_RUNSC_NETWORK=host for hostinet reference)) | — | — | — | — |
+| rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256) | **530.00 us** `[530.00–530.00]` | **743.01 us** `[743.01–743.01]` | **392.5 Mbps** `[392.5–392.5]` | **46.8 MiB/s** `[46.8–46.8]` | `0 / —` |
+| rvisor Layer 4 (`KvmPlatform`, RVTN v2 HMAC-SHA256) | **400.85 us** `[400.85–400.85]` | **797.94 us** `[797.94–797.94]` | **377.3 Mbps** `[377.3–377.3]` | **45.0 MiB/s** `[45.0–45.0]` | `0 / —` |
+edge_tunnel_packets: rx=1135 tx=1348
+role=guest done
+role=peer done
+```
+
+#### 2. Live 2-Process Loopback (`peer` + `guest`)
+
+Commands (using an ephemeral loopback port):
+
+```bash
+# Process 1 (peer)
+RVISOR_NET_ROLE=peer RVISOR_LISTEN=127.0.0.1:<ephemeral_port> \
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+
+# Process 2 (guest)
+RVISOR_NET_ROLE=guest RVISOR_NET_PEER_ADDR=127.0.0.1:<ephemeral_port> \
+  RVISOR_TRIALS=1 RVISOR_RTT_WARMUP=20 RVISOR_RTT_ITERS=100 RVISOR_BULK_CHUNKS=32 \
+  cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+```
+
+Verbatim output (both processes exited `0`, zero drops, zero retransmits):
+
+```text
+=== Per-Trial Raw Output (multi-host real hop) ===
+  trial 1 | native Linux (remote TCP echo)                           | rtt p50=   19.24 us p99=   47.12 us avg=   22.76 us | bulk=  9249.2 Mbps (1102.6 MiB/s,    0.45 ms) | mss=65483 retrans=0/-
+  trial 1 | rvisor L4 (SeccompTrap, RVTN v2 HMAC remote)             | rtt p50=  164.37 us p99=  320.12 us avg=  175.53 us | bulk=   238.4 Mbps (  28.4 MiB/s,   17.59 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, RVTN v2 HMAC remote)             | rtt p50=  184.94 us p99=  727.51 us avg=  211.43 us | bulk=   273.6 Mbps (  32.6 MiB/s,   15.33 ms) | mss= 1448 retrans=0/- shm_drops=0 udp_drops=0
+
+=== Summary Table — Two-Host 3-Column (multi-host real hop, 1-Trial Median [min–max]) ===
+| Runtime / Path | 64 B Echo RTT p50 | 64 B Echo RTT p99 | 512 KiB Echo Goodput (Mbps) | 512 KiB Echo Goodput (MiB/s) | Total Retrans (`guest/peer`) |
+|---|---:|---:|---:|---:|---:|
+| native Linux (remote TCP echo) | **19.24 us** `[19.24–19.24]` | **47.12 us** `[47.12–47.12]` | **9249.2 Mbps** `[9249.2–9249.2]` | **1102.6 MiB/s** `[1102.6–1102.6]` | `0 / —` |
+| runsc (`--platform=systrap --network=sandbox`) | — (requires root/netns routing to remote NIC for --network=sandbox (set RVISOR_RUNSC_NETWORK=sandbox when configured, or RVISOR_RUNSC_NETWORK=host for hostinet reference)) | — | — | — | — |
+| rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256) | **164.37 us** `[164.37–164.37]` | **320.12 us** `[320.12–320.12]` | **238.4 Mbps** `[238.4–238.4]` | **28.4 MiB/s** `[28.4–28.4]` | `0 / —` |
+| rvisor Layer 4 (`KvmPlatform`, RVTN v2 HMAC-SHA256) | **184.94 us** `[184.94–184.94]` | **727.51 us** `[727.51–727.51]` | **273.6 Mbps** `[273.6–273.6]` | **32.6 MiB/s** `[32.6–32.6]` | `0 / —` |
+edge_tunnel_packets: rx=1124 tx=1356
+role=guest done
+role=peer done
+```

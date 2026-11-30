@@ -41,7 +41,8 @@ pub use shard::{
 pub use transport::{PartitionControl, TcpTransport};
 pub use wal::{RaftWal, WalDurability, WalWriter};
 pub use wire::{
-    ClusterConfig, ConfChange, EntryKind, LogEntry, MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES,
-    MAX_RAFT_FRAME_PAYLOAD, MAX_SNAPSHOT_BYTES, NodeId, RAFT_FRAME_HEADER_LEN, RAFT_FRAME_MAGIC,
-    RAFT_WIRE_VERSION, RaftFrameHeader, RaftRpc, RaftWireError, read_raft_frame, write_raft_frame,
+    ClusterConfig, ConfChange, DEFAULT_SNAPSHOT_CHUNK_BYTES, EntryKind, LogEntry,
+    MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES, MAX_RAFT_FRAME_PAYLOAD, MAX_SNAPSHOT_BYTES,
+    MAX_TOTAL_SNAPSHOT_BYTES, NodeId, RAFT_FRAME_HEADER_LEN, RAFT_FRAME_MAGIC, RAFT_WIRE_VERSION,
+    RaftFrameHeader, RaftRpc, RaftWireError, read_raft_frame, write_raft_frame,
 };

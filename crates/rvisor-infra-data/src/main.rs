@@ -98,12 +98,12 @@ fn usage() -> &'static str {
      Shutdown: SIGTERM or SIGINT drains and exits 0. New requests are refused with Draining (not\n\
      applied; retry on another member), requests already running are answered, and the listener\n\
      is closed once the connections in its backlog are taken (a later connect is refused). A Raft\n\
-     member stops its Raft node once none of its connections is executing a request (the group\n\
-     elects a successor after its election timeout). Each connection gets a stream-0 Draining\n\
-     frame and is closed, and the WAL is synced. If connections are still open after\n\
-     --shutdown-timeout-ms, the WAL is synced anyway and the exit status is 1; one second later,\n\
-     or on a second signal, the process exits 1 at once without the final sync. Buffered mode\n\
-     writes each record to the WAL file before acknowledging it, so no process exit loses an\n\
+     member transfers leadership to a caught-up voter (if leader and shutdown budget remains) and\n\
+     stops its Raft node once none of its connections is executing a request. Each connection gets\n\
+     a stream-0 Draining frame and is closed, and the WAL is synced. If connections are still open\n\
+     after --shutdown-timeout-ms, the WAL is synced anyway and the exit status is 1; one second\n\
+     later, or on a second signal, the process exits 1 at once without the final sync. Buffered\n\
+     mode writes each record to the WAL file before acknowledging it, so no process exit loses an\n\
      acknowledged write; only a host crash before writeback does, which the final sync of a clean\n\
      stop rules out. A supervisor's grace before SIGKILL must exceed --shutdown-timeout-ms plus\n\
      one second for that sync.\n"
@@ -523,8 +523,7 @@ fn run() -> Result<(), String> {
         .with_max_connections(cli.max_connections)
         .with_shutdown_timeout(cli.shutdown_timeout);
     if let Some(raft_log) = &raft_log {
-        let raft_log = Arc::clone(raft_log);
-        server = server.on_writes_stopped(move || raft_log.shutdown());
+        server = server.with_raft_shutdown(Arc::clone(raft_log));
     }
 
     if let Some(ref addr_file) = cli.addr_file {

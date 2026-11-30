@@ -8,6 +8,10 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+rvisor-protocol = { workspace = true }
 
 [lints]
 workspace = true

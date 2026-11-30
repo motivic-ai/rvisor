@@ -1035,6 +1035,137 @@ pub struct ListPageStats {
 /// Maximum keys per `DeleteObjects` request (AWS limit).
 pub const DELETE_OBJECTS_MAX: usize = 1000;
 
+/// Default S3 lifecycle rule ID for [`VersionedGcLifecycleConfig`].
+pub const DEFAULT_VERSIONED_GC_LIFECYCLE_RULE_ID: &str = "rvisor-versioned-gc-cleanup";
+
+const MAX_LIFECYCLE_RULE_ID_CHARS: usize = 255;
+
+/// Configuration for the S3 bucket lifecycle rule that cleans up noncurrent object versions
+/// and expired delete markers produced by versioned-bucket GC.
+///
+/// S3 rejects a single `<Rule>` that combines `<Expiration><Days>...</Days></Expiration>` with
+/// `<ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker>`. This helper emits only
+/// `<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`
+/// (when [`Self::expire_delete_markers`] is `true`) alongside
+/// `<NoncurrentVersionExpiration><NoncurrentDays>...</NoncurrentDays></NoncurrentVersionExpiration>`,
+/// scoped strictly to the store's configured key prefix.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionedGcLifecycleConfig {
+    /// S3 lifecycle rule identifier (non-empty, at most 255 characters).
+    pub rule_id: String,
+    /// Number of days after becoming noncurrent before old object versions expire (`>= 1`).
+    pub noncurrent_days: u32,
+    /// Optional S3 `NewerNoncurrentVersions` cap (`Some(0)` is rejected as invalid).
+    pub newer_noncurrent_versions: Option<u32>,
+    /// When `true`, emits `<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`.
+    pub expire_delete_markers: bool,
+}
+
+impl Default for VersionedGcLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            rule_id: DEFAULT_VERSIONED_GC_LIFECYCLE_RULE_ID.to_owned(),
+            noncurrent_days: 1,
+            newer_noncurrent_versions: None,
+            expire_delete_markers: true,
+        }
+    }
+}
+
+impl VersionedGcLifecycleConfig {
+    /// Create a [`VersionedGcLifecycleConfig`] with default settings (`noncurrent_days = 1`,
+    /// `expire_delete_markers = true`, `newer_noncurrent_versions = None`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the S3 lifecycle rule `<ID>`.
+    pub fn with_rule_id(mut self, rule_id: impl Into<String>) -> Self {
+        self.rule_id = rule_id.into();
+        self
+    }
+
+    /// Set `<NoncurrentDays>` (must be `>= 1`).
+    pub fn with_noncurrent_days(mut self, noncurrent_days: u32) -> Self {
+        self.noncurrent_days = noncurrent_days;
+        self
+    }
+
+    /// Set optional `<NewerNoncurrentVersions>` (if `Some(n)`, `n` must be `>= 1`).
+    pub fn with_newer_noncurrent_versions(mut self, count: Option<u32>) -> Self {
+        self.newer_noncurrent_versions = count;
+        self
+    }
+
+    /// Set whether to emit `<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`.
+    pub fn with_expire_delete_markers(mut self, expire_delete_markers: bool) -> Self {
+        self.expire_delete_markers = expire_delete_markers;
+        self
+    }
+
+    /// Validate all configuration invariants before generating lifecycle XML.
+    pub fn validate(&self) -> Result<(), BlobError> {
+        if self.rule_id.is_empty() {
+            return Err(BlobError::InvalidConfig(
+                "versioned GC lifecycle rule_id must not be empty".into(),
+            ));
+        }
+        if self.rule_id.chars().count() > MAX_LIFECYCLE_RULE_ID_CHARS {
+            return Err(BlobError::InvalidConfig(format!(
+                "versioned GC lifecycle rule_id exceeds {MAX_LIFECYCLE_RULE_ID_CHARS} characters"
+            )));
+        }
+        if self.noncurrent_days == 0 {
+            return Err(BlobError::InvalidConfig(
+                "versioned GC lifecycle noncurrent_days must be >= 1".into(),
+            ));
+        }
+        if self.newer_noncurrent_versions == Some(0) {
+            return Err(BlobError::InvalidConfig(
+                "versioned GC lifecycle newer_noncurrent_versions must be >= 1 when set".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Build an S3 `LifecycleConfiguration` XML document for versioned-GC noncurrent version
+/// expiration and expired delete-marker cleanup scoped to `prefix`.
+///
+/// Validates `cfg` and XML-escapes both `cfg.rule_id` and `prefix`.
+pub fn build_versioned_gc_lifecycle_xml(
+    prefix: &str,
+    cfg: &VersionedGcLifecycleConfig,
+) -> Result<String, BlobError> {
+    cfg.validate()?;
+    let escaped_id = xml_escape(&cfg.rule_id);
+    let escaped_prefix = xml_escape(prefix);
+
+    let mut xml = String::with_capacity(320 + escaped_id.len() + escaped_prefix.len());
+    xml.push_str(
+        "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ID>",
+    );
+    xml.push_str(&escaped_id);
+    xml.push_str("</ID><Filter><Prefix>");
+    xml.push_str(&escaped_prefix);
+    xml.push_str("</Prefix></Filter><Status>Enabled</Status>");
+    if cfg.expire_delete_markers {
+        xml.push_str(
+            "<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>",
+        );
+    }
+    xml.push_str("<NoncurrentVersionExpiration><NoncurrentDays>");
+    xml.push_str(&cfg.noncurrent_days.to_string());
+    xml.push_str("</NoncurrentDays>");
+    if let Some(newer) = cfg.newer_noncurrent_versions {
+        xml.push_str("<NewerNoncurrentVersions>");
+        xml.push_str(&newer.to_string());
+        xml.push_str("</NewerNoncurrentVersions>");
+    }
+    xml.push_str("</NoncurrentVersionExpiration></Rule></LifecycleConfiguration>");
+    Ok(xml)
+}
+
 /// S3 API operation issued by [`S3Store`], for per-API request accounting.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum S3Api {
@@ -1316,6 +1447,19 @@ impl S3Store {
         } else {
             Err(http_status_err(&resp))
         }
+    }
+
+    /// Install a versioned-GC bucket lifecycle rule scoped strictly to this store's configured
+    /// key prefix via `PUT /<bucket>?lifecycle`.
+    ///
+    /// Builds the XML with [`build_versioned_gc_lifecycle_xml`] using `self.prefix()` and
+    /// submits it through [`Self::put_bucket_lifecycle`] (with SigV4 signing and `Content-MD5`).
+    pub fn install_versioned_gc_lifecycle(
+        &self,
+        cfg: &VersionedGcLifecycleConfig,
+    ) -> Result<(), BlobError> {
+        let xml = build_versioned_gc_lifecycle_xml(&self.normalized_prefix, cfg)?;
+        self.put_bucket_lifecycle(&xml)
     }
 
     /// Retrieve the bucket's lifecycle XML configuration via `GET /<bucket>?lifecycle`.

@@ -105,6 +105,7 @@ impl CliFixture {
         )
         .unwrap();
         fs::write(guest_dir.join("hold"), "").unwrap();
+        fs::write(guest_dir.join("signal"), "").unwrap();
         fs::write(guest_dir.join("lifetime"), "7200\n").unwrap();
         fs::write(guest_dir.join("snapshot"), "").unwrap();
         fs::write(guest_dir.join("fork"), "").unwrap();
@@ -166,6 +167,7 @@ fn cli_help_and_usage_errors() {
     let text = stdout_str(&help);
     assert!(text.contains("Usage: rvisor-guest"));
     assert!(text.contains("events"));
+    assert!(text.contains("signal"));
     assert!(text.contains("limits"));
 
     let no_args = Command::new(bin_path()).output().unwrap();
@@ -495,4 +497,104 @@ fn cli_maintenance_hold_snapshot_fork_lifetime_and_limits() {
         .unwrap();
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr_str(&missing).contains("not inside an rvisor sandbox"));
+}
+
+#[test]
+fn cli_signal_get_set_clear_and_rejections() {
+    let fx = CliFixture::new("signal");
+
+    // Empty `signal get` in text and JSON modes
+    let empty_text = fx.run_cli(&["signal", "get"]);
+    assert!(
+        empty_text.status.success(),
+        "stderr: {}",
+        stderr_str(&empty_text)
+    );
+    assert!(stdout_str(&empty_text).is_empty());
+
+    let empty_json = fx.run_cli(&["signal", "get", "--json"]);
+    assert!(empty_json.status.success());
+    assert_eq!(stdout_str(&empty_json).trim(), "{}");
+
+    // Populated `/run/rvisor/signal` read in text and JSON modes (including `--root=` override)
+    fs::write(
+        fx.guest_dir.join("signal"),
+        "cloned 10\nresumed 34\nmaintenance 12\n",
+    )
+    .unwrap();
+    let read_text = fx.run_cli(&["signal", "get"]);
+    assert!(read_text.status.success());
+    assert_eq!(
+        stdout_str(&read_text),
+        "cloned 10\nresumed 34\nmaintenance 12\n"
+    );
+
+    let read_json = Command::new(bin_path())
+        .env_remove("RVISOR_GUEST_DIR")
+        .arg("signal")
+        .arg("get")
+        .arg(format!("--root={}", fx.guest_dir.display()))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        read_json.status.success(),
+        "stderr: {}",
+        stderr_str(&read_json)
+    );
+    let json_out = stdout_str(&read_json);
+    assert!(json_out.contains("\"cloned\": 10"));
+    assert!(json_out.contains("\"resumed\": 34"));
+    assert!(json_out.contains("\"maintenance\": 12"));
+
+    // `signal set maintenance SIGUSR1 --json`
+    let set_out = fx.run_cli(&["signal", "set", "maintenance", "SIGUSR1", "--json"]);
+    assert!(set_out.status.success(), "stderr: {}", stderr_str(&set_out));
+    let set_json = stdout_str(&set_out);
+    assert!(set_json.contains("\"event\": \"maintenance\""));
+    assert!(set_json.contains("\"signal\": \"SIGUSR1\""));
+    assert!(set_json.contains("\"signo\": 10"));
+    assert!(set_json.contains("\"updated\": true"));
+    assert_eq!(
+        fs::read_to_string(fx.guest_dir.join("signal")).unwrap(),
+        "maintenance SIGUSR1\n"
+    );
+
+    // `signal clear maintenance --json`
+    let clear_out = fx.run_cli(&["signal", "clear", "maintenance", "--json"]);
+    assert!(
+        clear_out.status.success(),
+        "stderr: {}",
+        stderr_str(&clear_out)
+    );
+    let clear_json = stdout_str(&clear_out);
+    assert!(clear_json.contains("\"event\": \"maintenance\""));
+    assert!(clear_json.contains("\"signo\": 0"));
+    assert!(clear_json.contains("\"cleared\": true"));
+    assert_eq!(
+        fs::read_to_string(fx.guest_dir.join("signal")).unwrap(),
+        "maintenance clear\n"
+    );
+
+    // Rejections: uncatchable signals (exit 1), invalid signal number (exit 1), bad event/arity (exit 2)
+    for bad_sig in ["SIGKILL", "9", "SIGSTOP", "19", "99"] {
+        let out = fx.run_cli(&["signal", "set", "maintenance", bad_sig]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for signal `{bad_sig}`, stdout: {}, stderr: {}",
+            stdout_str(&out),
+            stderr_str(&out)
+        );
+    }
+
+    let bad_event = fx.run_cli(&["signal", "set", "unknown_event", "SIGUSR1"]);
+    assert_eq!(bad_event.status.code(), Some(2));
+    assert!(stderr_str(&bad_event).contains("invalid signal event"));
+
+    let missing_arg = fx.run_cli(&["signal", "set", "maintenance"]);
+    assert_eq!(missing_arg.status.code(), Some(2));
+
+    let missing_clear_arg = fx.run_cli(&["signal", "clear"]);
+    assert_eq!(missing_clear_arg.status.code(), Some(2));
 }

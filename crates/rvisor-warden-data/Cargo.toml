@@ -19,6 +19,7 @@ mio = { workspace = true }
 
 [dev-dependencies]
 rvisor-infra-data = { workspace = true }
+rvisor-worker-data = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
 rvisor-kernel-frames = { workspace = true }
 rvisor-kernel-mm = { workspace = true }
