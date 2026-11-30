@@ -829,6 +829,30 @@ impl ProcContext {
         truncate_comm(&self.proc_info(pid).comm)
     }
 
+    fn caller_tgid(&self) -> Option<u32> {
+        if let Some(cb) = &self.current_tgid_fn
+            && let Some(pid) = cb()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+        current_proc_tgid().filter(|&pid| pid > 0)
+    }
+
+    /// Linux `fs/proc/base.c:comm_write` requires `same_thread_group(current, target)`
+    /// and returns `-EINVAL` otherwise (even as root). When a caller TGID is explicitly
+    /// bound (via `current_tgid_fn` or `enter_proc_tgid`), reject cross-thread-group
+    /// `comm` writes; when unbound (unit tests without a bound task context), stay
+    /// permissive.
+    fn check_same_thread_group_comm_write(&self, target_pid: u32) -> Result<(), Errno> {
+        if let Some(caller) = self.caller_tgid()
+            && caller != target_pid
+        {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
+
     fn write_task_comm(
         &self,
         pid: u32,
@@ -836,6 +860,7 @@ impl ProcContext {
         task: Handle<Task>,
         data: &[u8],
     ) -> Result<usize, Errno> {
+        self.check_same_thread_group_comm_write(pid)?;
         let raw = data.split(|&b| b == 0).next().unwrap_or(data);
         let s = core::str::from_utf8(raw).map_err(|_| Errno::EINVAL)?;
         let comm = truncate_comm(s);
@@ -864,15 +889,7 @@ impl ProcContext {
     }
 
     fn resolve_self_tgid(&self, thread: &RegisteredThread) -> u32 {
-        if let Some(cb) = &self.current_tgid_fn
-            && let Some(pid) = cb()
-            && pid > 0
-        {
-            return pid;
-        }
-        if let Some(pid) = current_proc_tgid()
-            && pid > 0
-        {
+        if let Some(pid) = self.caller_tgid() {
             return pid;
         }
         let init_tg = self.tasks.init_thread_group();
@@ -1484,6 +1501,7 @@ impl AttrOps for PidAttrNode {
         }
         match self.kind {
             PID_FILE_COMM => {
+                self.ctx.check_same_thread_group_comm_write(pid)?;
                 let raw = data.split(|&b| b == 0).next().unwrap_or(data);
                 let s = core::str::from_utf8(raw).map_err(|_| Errno::EINVAL)?;
                 let comm = truncate_comm(s);

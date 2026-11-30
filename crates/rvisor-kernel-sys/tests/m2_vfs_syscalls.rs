@@ -2849,6 +2849,7 @@ fn procfs_task_comm_libcuda_syscalls() {
             )
             .unwrap();
         assert_eq!(other.tid, 3);
+        env.tasks.set_comm(other.task, b"other_proc");
 
         let _tgid_guard = rvisor_kernel_fs::enter_proc_tgid(1);
 
@@ -2941,6 +2942,25 @@ fn procfs_task_comm_libcuda_syscalls() {
             env.err("openat", &[AT_FDCWD, foreign, O_RDONLY, 0]),
             Errno::ENOENT
         );
+
+        // Cross-process `comm` writes (`/proc/3/comm` and `/proc/3/task/3/comm`)
+        // must fail with EINVAL and leave process 3's comm unchanged.
+        for other_path in ["/proc/3/comm", "/proc/3/task/3/comm"] {
+            let p = env.cstr(other_path);
+            let wfd = env.ok(
+                "openat",
+                &[AT_FDCWD, p, O_WRONLY | O_CREAT | O_TRUNC, 0o666],
+            );
+            let bad = env.put(b"hijacked");
+            assert_eq!(env.err("write", &[wfd, bad, 8]), Errno::EINVAL);
+            env.ok("close", &[wfd]);
+
+            let rfd = env.ok("openat", &[AT_FDCWD, p, O_RDONLY, 0]);
+            let rbuf = env.alloc(64);
+            let n = env.ok("read", &[rfd, rbuf, 64]) as usize;
+            assert_eq!(&env.read(rbuf, n), b"other_proc\n");
+            env.ok("close", &[rfd]);
+        }
 
         // Exiting worker TID 2 removes it from `getdents64` and makes lookup return ENOENT.
         assert!(!env.tasks.exit_task(worker.owner, 0, &env.thread));

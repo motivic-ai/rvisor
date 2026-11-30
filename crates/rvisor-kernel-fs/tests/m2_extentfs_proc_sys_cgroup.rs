@@ -4846,6 +4846,7 @@ fn procfs_task_dir_comm_stat_status_libcuda_open_creat_trunc_and_thread_exit() {
         .unwrap();
     let pid3 = other.tid;
     assert_eq!(pid3, 3);
+    env.tasks.set_comm(other.task, b"other_proc");
 
     with_proc_tgid(pid1, || {
         // Initial worker comm was inherited from parent by `clone_thread`.
@@ -4961,7 +4962,8 @@ fn procfs_task_dir_comm_stat_status_libcuda_open_creat_trunc_and_thread_exit() {
         assert!(tid_entries.contains(&"stat".to_string()));
         assert!(tid_entries.contains(&"status".to_string()));
 
-        // Nonexistent TID and TID from another process MUST return `ENOENT`.
+        // Nonexistent TID and TID from another process MUST return `ENOENT`, and
+        // `O_CREAT` on a non-existent file under an existing TID dir returns `EACCES`.
         assert_eq!(
             env.vfs
                 .open(
@@ -4974,6 +4976,19 @@ fn procfs_task_dir_comm_stat_status_libcuda_open_creat_trunc_and_thread_exit() {
                 )
                 .unwrap_err(),
             Errno::ENOENT
+        );
+        assert_eq!(
+            env.vfs
+                .open(
+                    &env.thread,
+                    env.fs_ctx,
+                    &env.fds,
+                    b"/proc/self/task/2/nonexistent",
+                    OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::TRUNC,
+                    0o666,
+                )
+                .unwrap_err(),
+            Errno::EACCES
         );
         assert_eq!(
             env.vfs
@@ -4994,6 +5009,61 @@ fn procfs_task_dir_comm_stat_status_libcuda_open_creat_trunc_and_thread_exit() {
                 .unwrap_err(),
             Errno::ENOENT
         );
+
+        // Same-thread-group write via explicit `/proc/1/task/2/comm` succeeds.
+        env.write_all(b"/proc/1/task/2/comm", b"same_tg_ok\n")
+            .unwrap();
+        assert_eq!(
+            env.read_to_string(b"/proc/1/task/2/comm").unwrap(),
+            "same_tg_ok\n"
+        );
+        assert_eq!(
+            env.read_to_string(b"/proc/self/task/2/comm").unwrap(),
+            "same_tg_ok\n"
+        );
+
+        // Cross-process `comm` writes MUST fail with `EINVAL` (Linux `comm_write`
+        // `same_thread_group` check) and leave the target process's `comm` unchanged.
+        assert_eq!(
+            env.write_all(b"/proc/3/comm", b"hijacked\n").unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            env.write_all(b"/proc/3/task/3/comm", b"hijacked\n")
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(env.read_to_string(b"/proc/3/comm").unwrap(), "other_proc\n");
+        assert_eq!(
+            env.read_to_string(b"/proc/3/task/3/comm").unwrap(),
+            "other_proc\n"
+        );
+
+        // Switching to process 3: it can write its own `comm`, but cannot write
+        // process 1's `/proc/1/comm` or `/proc/1/task/2/comm`.
+        with_proc_tgid(pid3, || {
+            env.write_all(b"/proc/3/task/3/comm", b"other_self\n")
+                .unwrap();
+            assert_eq!(
+                env.read_to_string(b"/proc/3/task/3/comm").unwrap(),
+                "other_self\n"
+            );
+            assert_eq!(env.read_to_string(b"/proc/3/comm").unwrap(), "other_self\n");
+            assert_eq!(
+                env.write_all(b"/proc/1/comm", b"hijack1\n").unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(
+                env.write_all(b"/proc/1/task/2/comm", b"hijack2\n")
+                    .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(env.read_to_string(b"/proc/1/comm").unwrap(), "cuda_host\n");
+            assert_eq!(
+                env.read_to_string(b"/proc/1/task/2/comm").unwrap(),
+                "same_tg_ok\n"
+            );
+        });
 
         // Exit worker thread TID 2: it disappears from `/proc/self/task`, lookups return
         // `ENOENT`, and the already-open FD returns `ESRCH`.
