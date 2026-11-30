@@ -831,11 +831,13 @@ pub fn validate_control_snapshot_request(
     if wants_gpu && !wants_mem {
         return Err("GPU snapshot requires SnapshotParts::MEMORY".into());
     }
-    if has_gpus
-        && let Some(gpus) = installed_gpus
-        && let Err(reason) = gpus.is_checkpointable()
-    {
-        return Err(format!("NotCheckpointable: {reason}"));
+    if has_gpus {
+        let Some(gpus) = installed_gpus else {
+            return Err("GPU sandbox state is no longer live (torn down)".into());
+        };
+        if let Err(reason) = gpus.is_checkpointable() {
+            return Err(format!("NotCheckpointable: {reason}"));
+        }
     }
     Ok(())
 }

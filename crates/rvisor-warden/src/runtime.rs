@@ -1523,12 +1523,16 @@ impl RunningSandbox {
     /// Pre-lock check for whether the sandbox's current GPU state is eligible for
     /// GPU checkpointing, returning a human-readable refusal reason if not.
     ///
-    /// Returns `Ok(())` when no GPUs are attached (or after teardown).
+    /// Returns `Ok(())` when no GPUs are attached, and fails closed if a GPU
+    /// sandbox's [`InstalledSandboxGpus`] has already been torn down.
     pub fn check_gpu_checkpointable(&self) -> Result<(), String> {
-        self.installed_gpus
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or(Ok(()), |g| g.is_checkpointable())
+        match &self.installed_gpus {
+            None => Ok(()),
+            Some(weak) => match weak.upgrade() {
+                Some(gpus) => gpus.is_checkpointable(),
+                None => Err("GPU sandbox state is no longer live (torn down)".into()),
+            },
+        }
     }
 
     /// Weak handle to the sandbox's installed GPU proxies, if any.

@@ -1110,9 +1110,10 @@ fn validate_control_snapshot_request_enforces_step13_invariants() {
             .unwrap_err()
             .contains("GPU snapshot requires SnapshotParts::MEMORY")
     );
-    assert_eq!(
-        validate_control_snapshot_request(true, None, proto_all),
-        Ok(())
+    assert!(
+        validate_control_snapshot_request(true, None, proto_all)
+            .unwrap_err()
+            .contains("GPU sandbox state is no longer live")
     );
 }
 
@@ -1488,6 +1489,40 @@ mod linux_fs_guard_tests {
             .vfs()
             .close(&thread, sandbox_fs.fd_table(), fd_ctl)
             .unwrap();
+
+        // Also verify a non-GPU SandboxFs (gpu_file_kind == None) fails closed on
+        // /dev/null even when SnapshotParts::GPU is set.
+        let non_gpu_q = QuiescenceDomain::new();
+        let non_gpu_tasks = Arc::new(TaskTables::new(Arc::clone(&non_gpu_q)).unwrap());
+        let non_gpu_thread = non_gpu_q.register();
+        let non_gpu_fs = SandboxFs::build(
+            &non_gpu_thread,
+            &non_gpu_tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+        let non_gpu_guard = non_gpu_fs.snapshot_guard();
+        let non_gpu_null = non_gpu_fs
+            .vfs()
+            .open(
+                &non_gpu_thread,
+                non_gpu_fs.fs_ctx(),
+                non_gpu_fs.fd_table(),
+                b"/dev/null",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        assert!(
+            non_gpu_guard.check_for_parts(gpu_and_mem).is_err(),
+            "non-GPU SandboxFs must refuse open /dev/null even under SnapshotParts::GPU"
+        );
+        non_gpu_fs
+            .vfs()
+            .close(&non_gpu_thread, non_gpu_fs.fd_table(), non_gpu_null)
+            .unwrap();
+        non_gpu_fs.teardown(&non_gpu_thread);
         drop(sandbox_fs);
         drop(thread);
         let _ = broker_thread.join();

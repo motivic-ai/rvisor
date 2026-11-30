@@ -476,17 +476,12 @@ fn start_sandbox_from_manifest(
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
     check_minimum_warden_build(u64::from(manifest.min_build), WARDEN_BINARY_VERSION)?;
-    if crate::gpu_snapshot::validate_gpu_manifest_for_restore(
+    let gpu_manifest_validated = crate::gpu_snapshot::validate_gpu_manifest_for_restore(
         &manifest,
         args.gpus.as_ref(),
         store.as_ref(),
     )?
-    .is_some()
-    {
-        return Err(WardenError::Gpu(
-            crate::gpu_snapshot::probe_live_gpu_checkpoint_driver_unavailable("restore"),
-        ));
-    }
+    .is_some();
     let invalid = |msg: &str| WardenError::Snapshot(SnapshotError::InvalidManifest(msg.into()));
     let options = match req.mode {
         SpawnMode::Resume if manifest.job_id == req.job_id => {
@@ -498,6 +493,11 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
+    if gpu_manifest_validated {
+        return Err(WardenError::Gpu(
+            crate::gpu_snapshot::probe_live_gpu_checkpoint_driver_unavailable("restore"),
+        ));
+    }
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
