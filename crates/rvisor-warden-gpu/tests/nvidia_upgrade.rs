@@ -1523,8 +1523,15 @@ mod linux_broker {
         let mut uuid_buf = vec![0u8; Nv0000CtrlGpuGetUuidFromGpuIdParams::SIZE];
         mem.read_bytes(B, &mut uuid_buf).unwrap();
         let uuid_rep = Nv0000CtrlGpuGetUuidFromGpuIdParams::from_bytes(&uuid_buf).unwrap();
-        let raw_uuid: [u8; 16] = uuid_rep.gpu_uuid[..16].try_into().unwrap();
-        assert_eq!(GpuUuid(raw_uuid), host_uuid);
+        let len = (uuid_rep.uuid_str_len as usize).min(uuid_rep.gpu_uuid.len());
+        let uuid_str = std::str::from_utf8(&uuid_rep.gpu_uuid[..len])
+            .expect("UTF-8 UUID string")
+            .trim_end_matches('\0');
+        assert_eq!(
+            uuid_str,
+            host_uuid.to_string(),
+            "post-handover GPU UUID string must match assigned host GPU"
+        );
 
         // 8. Warden B frees OS-descriptor object -> broker unmaps 2 MiB transient mapping!
         let free_os = Nvos00Parameters {
