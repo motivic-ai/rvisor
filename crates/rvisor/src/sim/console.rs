@@ -3,8 +3,9 @@
 //! `GET /v1/sandboxes/<id>/output`.
 //!
 //! The shell echoes what it reads, prints `sim$ ` and knows `echo TEXT`, `exit [N]`,
-//! `signal N` (exit as if killed by signal N), `flood KIB` (print that much, until Ctrl-C) and
-//! `drop` (close the connection without an exit frame). Ctrl-D on an empty line and end of
+//! `signal N` (exit as if killed by signal N), `flood KIB` (print that much, until Ctrl-C),
+//! `drop` (close the connection without an exit frame) and `silence` (send nothing more, not
+//! even heartbeats, and keep the connection open). Ctrl-D on an empty line and end of
 //! stdin exit 0. A resize is reported as a line of output.
 
 use std::collections::VecDeque;
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_sdk::console::{
     CONSOLE_PROTOCOL, FRAME_EXIT, FRAME_OUTPUT, FRAME_RESIZE, FRAME_START, FRAME_STDIN,
@@ -167,10 +168,15 @@ struct Session<'a> {
     pending: VecDeque<Vec<u8>>,
     line: Vec<u8>,
     flood_left: usize,
+    silent: bool,
+    last_sent: Instant,
 }
 
 impl Session<'_> {
     fn output(&mut self, bytes: &[u8]) {
+        if self.silent {
+            return;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.consoles.entry(self.id).or_default().push(bytes);
         drop(state);
@@ -183,7 +189,7 @@ impl Session<'_> {
     fn flush(&mut self) -> bool {
         while let Some(buf) = self.pending.pop_front() {
             match self.tx.try_send(buf) {
-                Ok(()) => {}
+                Ok(()) => self.last_sent = Instant::now(),
                 Err(TrySendError::Full(buf)) => {
                     self.pending.push_front(buf);
                     break;
@@ -243,6 +249,7 @@ impl Session<'_> {
             "signal" => return Some(End::Exit(ExitReason::Signaled, arg.parse().unwrap_or(15))),
             "flood" => self.flood_left = arg.parse::<usize>().unwrap_or(1) * 1024,
             "drop" => return Some(End::Drop),
+            "silence" => self.silent = true,
             other => self.output(format!("sim: {other}: command not found\r\n").as_bytes()),
         }
         None
@@ -336,7 +343,13 @@ pub(super) fn run_session(
         pending: VecDeque::from([hello]),
         line: Vec::new(),
         flood_left: 0,
+        silent: false,
+        last_sent: Instant::now(),
     };
+    let heartbeat = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .console_heartbeat;
     if !exited {
         session.output(PROMPT);
     }
@@ -356,8 +369,20 @@ pub(super) fn run_session(
         if let Some(exit) = exited_elsewhere {
             break Some(End::Exit(exit.reason, exit.exit_code));
         }
+        if !heartbeat.is_zero()
+            && !session.silent
+            && session.pending.is_empty()
+            && session.last_sent.elapsed() >= heartbeat
+        {
+            session.pending.push_back(frame(FRAME_OUTPUT, &[]));
+        }
         let busy = !session.pending.is_empty() || session.flood_left > 0;
-        let wait = Duration::from_millis(if busy { 2 } else { 100 });
+        let idle = if heartbeat.is_zero() {
+            Duration::from_millis(100)
+        } else {
+            heartbeat.min(Duration::from_millis(100))
+        };
+        let wait = if busy { Duration::from_millis(2) } else { idle };
         let _ = reader.get_ref().set_read_timeout(Some(wait));
         match reader.read(&mut scratch) {
             Ok(0) => break None,
