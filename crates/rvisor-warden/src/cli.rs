@@ -1,17 +1,19 @@
 //! Command-line argument parsing for `rvisor-warden`.
 //!
-//! Supports two execution modes:
+//! Supports three execution modes:
 //! 1. Control-socket supervision mode (worker / Gate G1 contract):
 //!    `rvisor-warden --control-socket <path> --blob-dir <dir> --exit-journal <path>`
 //! 2. Direct local execution mode (Issue #6 conformance/benchmark contract):
 //!    `rvisor-warden [--rootfs <dir>] --run <elf-path> [-- <guest-args...>]`
+//! 3. Direct boot from an `RVIM` image served as the guest's `/`:
+//!    `rvisor-warden --image <blob-id-hex> --blob-dir <dir> [-- <argv...>]`
 //!
-//! Both modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`).
+//! All modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
+use rvisor_protocol::{BlobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
 use crate::runtime::PlatformBackend;
@@ -44,6 +46,16 @@ pub struct DirectRunArgs {
     pub guest_args: Vec<OsString>,
 }
 
+/// Arguments for booting directly from an `RVIM` image (`--image`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectImageArgs {
+    pub image: BlobId,
+    pub blob_dir: PathBuf,
+    pub platform: PlatformBackend,
+    /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
+    pub guest_args: Vec<OsString>,
+}
+
 /// Parsed top-level CLI command for `rvisor-warden`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WardenCommand {
@@ -51,6 +63,8 @@ pub enum WardenCommand {
     ControlSocket(ControlSocketArgs),
     /// Execute a static ELF directly without a control socket or blob directory.
     DirectRun(DirectRunArgs),
+    /// Boot the entry program of an `RVIM` image with the image mounted as `/`.
+    DirectImage(DirectImageArgs),
     /// Print CLI help text and exit 0.
     Help,
     /// Print binary version and exit 0.
@@ -75,6 +89,7 @@ where
     let mut platform: Option<PathBuf> = None;
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut gpu_flags = GpuFlags::default();
+    let mut image: Option<PathBuf> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -125,6 +140,11 @@ where
                     set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
                     continue;
                 }
+                "--image" => {
+                    let val = take_path_value("--image", iter.next())?;
+                    set_once(&mut image, "--image", val)?;
+                    continue;
+                }
                 flag if GPU_FLAGS.contains(&flag) => {
                     let val = iter
                         .next()
@@ -150,6 +170,8 @@ where
             set_once(&mut platform, "--platform", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--snapshot-roundtrip=") {
             set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--image=") {
+            set_once(&mut image, "--image", val)?;
         } else if let Some((flag, val)) = arg
             .to_str()
             .and_then(|s| s.split_once('='))
@@ -169,6 +191,36 @@ where
         Some(name) => PlatformBackend::parse(&name.to_string_lossy())
             .map_err(|e| format!("`--platform`: {e}"))?,
     };
+
+    if let Some(image) = image {
+        if run_elf.is_some()
+            || control_socket.is_some()
+            || exit_journal.is_some()
+            || rootfs.is_some()
+            || snapshot_roundtrip_dir.is_some()
+        {
+            return Err(
+                "`--image` cannot be combined with `--run`, `--rootfs`, `--control-socket`, `--exit-journal`, or `--snapshot-roundtrip`"
+                    .into(),
+            );
+        }
+        if gpus.is_some() {
+            return Err("`--image` cannot be combined with GPU flags yet".into());
+        }
+        let Some(blob_dir) = blob_dir else {
+            return Err("`--image` requires `--blob-dir <dir>`".into());
+        };
+        let image = image
+            .to_str()
+            .and_then(parse_blob_id_hex)
+            .ok_or("`--image` must be a 66-hex-digit blob id (tag byte + digest)")?;
+        return Ok(WardenCommand::DirectImage(DirectImageArgs {
+            image,
+            blob_dir,
+            platform,
+            guest_args,
+        }));
+    }
 
     if let Some(elf_path) = run_elf {
         if has_control_flags {
@@ -244,6 +296,18 @@ fn utf8(flag: &str, value: OsString) -> Result<String, String> {
         .map_err(|_| format!("`{flag}` value must be UTF-8"))
 }
 
+/// Parse the hex form of a 33-byte [`BlobId`] wire encoding.
+pub fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
+    if s.len() != BlobId::WIRE_LEN * 2 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; BlobId::WIRE_LEN];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(BlobId::from_bytes(out))
+}
+
 fn take_path_value(flag: &str, value: Option<OsString>) -> Result<PathBuf, String> {
     let Some(val) = value else {
         return Err(format!("`{flag}` requires a path value"));
@@ -289,6 +353,7 @@ pub fn usage_text() -> &'static str {
     "Usage:\n  \
      rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>\n  \
      rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] --image <blob-id-hex> --blob-dir <dir> [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\n\
      GPUs (either mode): --gpu-broker <socket> with --nvidia-driver <version> and\n  \
@@ -529,5 +594,27 @@ mod tests {
             );
             assert_eq!(control("--platform=systrap"), PlatformBackend::SeccompTrap);
         }
+    }
+
+    #[test]
+    fn parses_direct_image_mode() {
+        let hex = format!("01{}", "ab".repeat(32));
+        let cmd =
+            parse_args(["--image", &hex, "--blob-dir", "/b", "--", "/bin/cat", "/x"]).unwrap();
+        let mut wire = [0xabu8; BlobId::WIRE_LEN];
+        wire[0] = 1;
+        assert_eq!(
+            cmd,
+            WardenCommand::DirectImage(DirectImageArgs {
+                image: BlobId::from_bytes(wire),
+                blob_dir: PathBuf::from("/b"),
+                platform: PlatformBackend::Auto,
+                guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
+            })
+        );
+        assert!(parse_args(["--image", &hex]).is_err());
+        assert!(parse_args(["--image", "zz", "--blob-dir", "/b"]).is_err());
+        assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--run", "/a"]).is_err());
+        assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--rootfs", "/r"]).is_err());
     }
 }

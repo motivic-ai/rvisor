@@ -143,6 +143,9 @@ pub struct ApiConfig {
     pub terminate_wait_timeout: Duration,
     /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
     pub default_wait_timeout_ms: u64,
+    /// Accept `"tier":"batch"` creates. Off by default (interim rollout gate): turn it on only once
+    /// every log replica, scheduler and API front runs a build at or after `c468eec`.
+    pub enable_batch_tier: bool,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -181,6 +184,7 @@ impl fmt::Debug for ApiConfig {
             .field("worker_rpc_timeout", &self.worker_rpc_timeout)
             .field("terminate_wait_timeout", &self.terminate_wait_timeout)
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
+            .field("enable_batch_tier", &self.enable_batch_tier)
             .finish()
     }
 }
@@ -210,6 +214,7 @@ impl ApiConfig {
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
+            enable_batch_tier: false,
         }
     }
 
@@ -323,6 +328,12 @@ impl ApiConfig {
         self
     }
 
+    /// Accept or refuse `JobTier::Batch` creates (see [`Self::enable_batch_tier`]).
+    pub fn with_batch_tier(mut self, enabled: bool) -> Self {
+        self.enable_batch_tier = enabled;
+        self
+    }
+
     /// Override the default wait-ready timeout for `POST /v1/sandboxes?wait=true`.
     pub fn with_default_wait_timeout(mut self, timeout: Duration) -> Self {
         self.default_wait_timeout_ms =
@@ -433,6 +444,7 @@ impl ApiServer {
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
+            enable_batch_tier: config.enable_batch_tier,
             stop: Arc::clone(&stop),
         });
 
