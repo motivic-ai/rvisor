@@ -692,6 +692,12 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
         return handle_internal_service_auth_snapshot(req, state, signer_auth.router_scope());
     }
 
+    if (req.path == "/v1/internal/ingress/certs/fetch" || req.path == SERVICE_AUTH_VERIFY_PATH)
+        && signer_auth.router_scope().is_some()
+    {
+        return router_scope_forbidden(Some(state.ingress.directory_version()));
+    }
+
     if req.method != "POST" {
         return HttpResponse::error(
             true,
@@ -704,18 +710,12 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
     }
 
     if req.path == "/v1/internal/ingress/certs/fetch" {
-        if signer_auth.router_scope().is_some() {
-            return router_scope_forbidden(Some(state.ingress.directory_version()));
-        }
         return handle_internal_cert_fetch(req, state);
     }
     if req.path == "/v1/internal/ingress/sign" {
         return handle_internal_ingress_sign(req, state, signer_auth.router_scope());
     }
     if req.path == SERVICE_AUTH_VERIFY_PATH {
-        if signer_auth.router_scope().is_some() {
-            return router_scope_forbidden(Some(state.ingress.directory_version()));
-        }
         return handle_internal_service_auth_verify(req, state);
     }
 

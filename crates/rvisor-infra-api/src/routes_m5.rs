@@ -1424,7 +1424,10 @@ fn handle_ingress_upsert_route(
 /// Service-scoped tokens die with the service: once no route names it, by delete or retarget.
 fn drop_tokens_if_service_gone(state: &ApiState, old: &IngressRouteRecord) {
     if let IngressTarget::ReplicaPool { service_id, .. } = &old.target
-        && state.ingress.service_auth(service_id).is_none()
+        && state
+            .ingress
+            .service_auth(service_id)
+            .is_none_or(|(owner, _, _)| owner != old.tenant_id)
     {
         state
             .service_tokens
