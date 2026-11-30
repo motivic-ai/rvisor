@@ -1068,7 +1068,7 @@ impl UnixTable {
                 return Err(Errno::EPIPE);
             }
             match ep.sock_type {
-                UnixSockType::Stream | UnixSockType::SeqPacket => {
+                UnixSockType::Stream => {
                     if dest_addr.is_some() {
                         return match ep.state {
                             UnixConnState::Connected { .. } => Err(net_errno::EISCONN),
@@ -1078,6 +1078,21 @@ impl UnixTable {
                     let peer = match ep.state {
                         UnixConnState::Connected { peer } => peer,
                         _ => return Err(net_errno::ENOTCONN),
+                    };
+                    (ep.sock_type, Some(peer), ep.local_addr.clone())
+                }
+                UnixSockType::SeqPacket => {
+                    // Linux `unix_seqpacket_sendmsg` ignores any destination address on
+                    // a connected `SOCK_SEQPACKET` socket.
+                    let peer = match ep.state {
+                        UnixConnState::Connected { peer } => peer,
+                        _ => {
+                            return if dest_addr.is_some() {
+                                Err(net_errno::EOPNOTSUPP)
+                            } else {
+                                Err(net_errno::ENOTCONN)
+                            };
+                        }
                     };
                     (ep.sock_type, Some(peer), ep.local_addr.clone())
                 }
@@ -1091,7 +1106,9 @@ impl UnixTable {
             }
         };
 
-        let target_id = if let Some(addr) = dest_addr {
+        let target_id = if sender_type == UnixSockType::Dgram
+            && let Some(addr) = dest_addr
+        {
             self.resolve_addr(addr)?
         } else {
             maybe_peer.ok_or(net_errno::EDESTADDRREQ)?
@@ -1135,40 +1152,65 @@ impl UnixTable {
             match pair.get_both() {
                 (same_slot, None) => {
                     let ep = same_slot.live_mut(sender_id)?;
-                    if ep.shut_wr {
+                    if ep.shut_wr || ep.shut_rd {
                         Err(Errno::EPIPE)
                     } else if ep.sock_type != sender_type {
                         Err(net_errno::EPROTOTYPE)
                     } else {
                         let sender_passcred = ep.options.passcred;
                         let sender_sndbuf = ep.options.sndbuf as usize;
+                        let sender_sndbuf_locked = ep.options.sndbuf_locked;
+                        let effective_creds = if caller_creds.pid == 0 && ep.creator_creds.pid != 0
+                        {
+                            ep.creator_creds
+                        } else {
+                            caller_creds
+                        };
                         enqueue_into_target(
                             ep,
                             sender_type,
                             sender_sndbuf,
+                            sender_sndbuf_locked,
                             sender_passcred,
                             sender_addr,
                             data,
                             control,
-                            caller_creds,
+                            effective_creds,
                         )
                     }
                 }
                 (sender_slot, Some(target_slot)) => {
-                    let sender_info = (|| -> Result<(usize, bool), Errno> {
-                        let s_ep = sender_slot.live_ref(sender_id)?;
-                        if s_ep.shut_wr {
-                            return Err(Errno::EPIPE);
-                        }
-                        if s_ep.sock_type.is_connection_oriented() && s_ep.peer_closed {
-                            return Err(Errno::EPIPE);
-                        }
-                        Ok((s_ep.options.sndbuf as usize, s_ep.options.passcred))
-                    })();
+                    let sender_info =
+                        (|| -> Result<(usize, bool, bool, PeerCredentials), Errno> {
+                            let s_ep = sender_slot.live_ref(sender_id)?;
+                            if s_ep.shut_wr {
+                                return Err(Errno::EPIPE);
+                            }
+                            if s_ep.sock_type.is_connection_oriented() && s_ep.peer_closed {
+                                return Err(Errno::EPIPE);
+                            }
+                            let effective_creds =
+                                if caller_creds.pid == 0 && s_ep.creator_creds.pid != 0 {
+                                    s_ep.creator_creds
+                                } else {
+                                    caller_creds
+                                };
+                            Ok((
+                                s_ep.options.sndbuf as usize,
+                                s_ep.options.sndbuf_locked,
+                                s_ep.options.passcred,
+                                effective_creds,
+                            ))
+                        })();
 
                     match sender_info {
                         Err(e) => Err(e),
-                        Ok((sender_sndbuf, sender_passcred)) => {
+                        Ok((
+                            sender_sndbuf,
+                            sender_sndbuf_locked,
+                            sender_passcred,
+                            effective_creds,
+                        )) => {
                             let target_res = target_slot.live_mut(target_id).map_err(|_| {
                                 if sender_type.is_connection_oriented() {
                                     Errno::EPIPE
@@ -1181,18 +1223,19 @@ impl UnixTable {
                                 Ok(t_ep) => {
                                     if t_ep.sock_type != sender_type {
                                         Err(net_errno::EPROTOTYPE)
-                                    } else if t_ep.shut_rd && sender_type.is_connection_oriented() {
+                                    } else if t_ep.shut_rd {
                                         Err(Errno::EPIPE)
                                     } else {
                                         enqueue_into_target(
                                             t_ep,
                                             sender_type,
                                             sender_sndbuf,
+                                            sender_sndbuf_locked,
                                             sender_passcred,
                                             sender_addr,
                                             data,
                                             control,
-                                            caller_creds,
+                                            effective_creds,
                                         )
                                     }
                                 }
@@ -1263,11 +1306,10 @@ impl UnixTable {
                 return Err(Errno::EINVAL);
             }
 
-            if ep.shut_rd {
-                return Ok(RecvOutput::default());
-            }
-
             if ep.recv_queue.is_empty() {
+                if ep.shut_rd {
+                    return Ok(RecvOutput::default());
+                }
                 if ep.sock_type.is_connection_oriented() {
                     if ep.peer_reset {
                         if !peek {
@@ -1826,7 +1868,12 @@ fn compute_connected_readiness(ep: &UnixEndpoint, peer: Option<&UnixEndpoint>) -
                 if p.shut_rd {
                     true
                 } else if ep.sock_type == UnixSockType::Stream {
-                    p.has_recv_space()
+                    let limit = if ep.options.sndbuf_locked {
+                        ep.options.sndbuf as usize
+                    } else {
+                        p.recv_buf_limit()
+                    };
+                    p.recv_bytes < limit
                 } else {
                     let limit = p.recv_buf_limit().max(ep.options.sndbuf as usize);
                     (p.sock_type != UnixSockType::Dgram || p.recv_queue.len() < UNIX_MAX_DGRAM_QLEN)
@@ -1847,6 +1894,7 @@ fn enqueue_into_target(
     target: &mut UnixEndpoint,
     sock_type: UnixSockType,
     sender_sndbuf: usize,
+    sender_sndbuf_locked: bool,
     sender_passcred: bool,
     sender_addr: UnixAddr,
     data: &[u8],
@@ -1863,7 +1911,13 @@ fn enqueue_into_target(
         if data.is_empty() && control.rights.is_empty() && control.creds.is_none() {
             return Ok(0);
         }
-        let limit = target.recv_buf_limit();
+        // Linux `unix_stream_sendmsg` enforces the sender's `SO_SNDBUF` when set;
+        // if the sender left `SO_SNDBUF` at default, fall back to the receiver's `SO_RCVBUF`.
+        let limit = if sender_sndbuf_locked {
+            sender_sndbuf
+        } else {
+            target.recv_buf_limit()
+        };
         let avail = limit.saturating_sub(target.recv_bytes);
         if (!data.is_empty() && avail == 0)
             || (data.is_empty() && target.recv_queue.len() >= UNIX_MAX_DGRAM_QLEN)
