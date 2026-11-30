@@ -860,7 +860,7 @@ mod linux_broker {
     use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
     use rvisor_warden_gpu::inventory::host_gpu_inventory;
     use rvisor_warden_gpu::nvidia::{
-        GpuUuid, HostGpuConfig, IoctlCaller, NV01_ROOT_CLIENT, NvidiaProxy, NvidiaUpgradeState,
+        HostGpuConfig, IoctlCaller, NV01_ROOT_CLIENT, NvidiaProxy, NvidiaUpgradeState,
         VIRTUAL_GPU_ID_BASE,
     };
     use rvisor_warden_gpu::passthrough::{
