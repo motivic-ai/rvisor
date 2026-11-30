@@ -3,10 +3,10 @@
 **Owned crates:** `rvisor-lease`, `rvisor-infra-data`, `rvisor-worker-data`, `rvisor-warden-data` (all `#![forbid(unsafe_code)]`, no external Rust dependencies on `main`).  
 **Where things stand and what is next:** `docs/roadmap/data.md`. This file is the handbook: what exists, how to use it, what was measured.  
 **Coordinated cross-swath surfaces:**
-- `devex`: Python SDK data primitives (`python/src/rvisor/{data,data_client,sdk,errors}.py`), `rvisor local up` launching `rvisor-infra-data` (`crates/rvisor/src/local.rs`), `e2e/run_e2e.py --tier data`, and unified binary framing (`crates/rvisor-rpc`, PR #185).
-- `storage`: `rvisor-ring` shared-memory fast path, `rvisor-blob` >64 KiB large-value spilling (`DataService::live_blob_roots()`), and lease evaluation on `rvisor-infra-volume` (Issue #110, PR #178).
-- `control`: `rvisor-worker --personality data` (PR #182), `rvisor_infra_log::raft` as the only regional replication path (PRs #248, #296, #329; asks in issue #301), `QueueStats` as the function-pool signal for `rvisor-infra-autoscaler`, and the `bare` supervised-process runtime (PR #327, open) under which `rvisor-infra-data` replicas are meant to run.
-- `kernel`: the guest data file `/run/rvisor/data` (`rvisor_warden_data::DataFile`, PR #285, open) needs a file table in the warden binary (issue #300).
+- `devex`: Python SDK data primitives (`python/src/rvisor/{data,data_client,sdk,errors}.py`, `DrainingError` in PR #570; `QueueStatsV2` & `file:///run/rvisor/data` in PR #631), `rvisor local up` launching `rvisor-infra-data` (`crates/rvisor/src/local.rs`), `e2e/run_e2e.py --tier data`, and unified binary framing (`crates/rvisor-rpc`, PR #185 & #425).
+- `storage`: `rvisor-ring` shared-memory fast path, `rvisor-blob` >64 KiB large-value spilling (`DataService::live_blob_roots()` + `BlobRoots` `0x000A` / `DataBlobRootSource`, PR #460; atomic `LocalDirStore` delete PR #572; registry wiring PR #586), and lease evaluation on `rvisor-infra-volume` (Issue #110, PR #178).
+- `control`: `rvisor-worker --personality data` (PR #182), `rvisor_infra_log::raft` as the only regional replication path (PRs #248, #296, #329; control PR #434 merged, adopted in PR #630), `QueueStats` / `QueueStatsV2` (`0x0206`, PR #421; autoscaler PR #611) as the function-pool signal for `rvisor-infra-autoscaler`, and the `bare` supervised-process runtime (PR #327, merged) under which `rvisor-infra-data` replicas are meant to run.
+- `kernel`: the guest data file `/run/rvisor/data` (`rvisor_warden_data::DataFile`, PR #285, enqueued) wired into `rvisor-warden` via `GuestFs::add_custom_node` (PR #596, stacked on #285; issue #300).
 
 ---
 
@@ -27,6 +27,11 @@
 | **#329** (`[data]`) | Sessions replicated through Raft, answers from local state confirmed by ReadIndex, WAL format v2 | **Merged** | non-author review, CI green |
 | **#315** (`[data]`) | `RVRP` v2 experiment (`src/rpc.rs`, `tests/rvrp_bench.rs`); decision to keep serving `RVDT` v1 | **Merged** | non-author review, CI green |
 | **#337** (`[data]`) | Rented NVMe comparator run recorded (`COMPARATOR_BENCHMARKS.md`, "Rented NVMe run") | **Merged** | docs only |
+| **#461** (`[data]`) | Leader/follower WAL group commit (interim; see `docs/roadmap/data.md` open decision 1) and `DictPut` clone removal | **Merged** | non-author review, CI green |
+| **#421** (`[data]`) | `QueueStatsV2` (`0x0206`) exposing `oldest_queued_age_ms` with zero extra per-message memory | **Merged** | non-author review, CI green |
+| **#496** (`[data]`) | Test-flake hardening under high host load in `rvisor-infra-data` | **Merged** | non-author review, CI green |
+| **#460** (`[contract][data]`) | Spilled blobs as registry GC roots (`BlobRoots` `0x000A`, `DataBlobRootSource`, `tests/registry_gc.rs`) | **Merged** | non-author review, CI green |
+| **#512** (`[data]`) | RVRP flush-hook re-measurement after PR #425 (stay on `RVDT` v1) | **Merged** | non-author review, CI green |
 
 Open pull requests and branches are listed in `docs/roadmap/data.md`, "In Flight".
 
@@ -37,7 +42,7 @@ Open pull requests and branches are listed in `docs/roadmap/data.md`, "In Flight
 | Crate | Tier | Stability & Interfaces |
 |---|---|---|
 | `rvisor-lease` | Shared | `LeaseEngine`, `Clock`/`SystemClock`/`ManualClock`, `FencingToken`, `LeaseMode::{Exclusive, Reentrant, Shared}`, `AcquireOutcome`, `LeaseCheckOk` / `LeaseCheckError::{Expired, Taken, NotHeld}`, two-part recall/progress/pause timers, `on_leader_change`, canonical `RVLC`/`RVLS` codecs, `VolumeLeaseAdapter`. |
-| `rvisor-infra-data` | Infra | Standalone binary `rvisor-infra-data --listen <tcp\|unix://...> --state-dir <dir> --addr-file <path> --durability <memory\|buffered\|fdatasync> [--region <name>] [--node-id <id> --raft-listen <addr> [--raft-addr-file <path>] --raft-peer <id>=<raft>[,<client>]...] [--remote-region <name=addr>]`. With `--node-id` it is one member of a Raft group (tested with three; every mutation goes through `rvisor_infra_log::raft`; linearizable reads pay one ReadIndex round, `FLAG_STALE_OK` reads answer locally). A node that is not the leader answers `NotLeader` with a leader hint (`WIRE_PROTOCOL.md` section 6); the shipped clients surface that (`DataError::NotLeader`, Python `NotLeaderError(leader_addr)`) and do not reconnect by themselves, so the caller does. Exposes `DataService::live_blob_roots()` for `rvisor-infra-registry` GC pinning of >64 KiB spilled blobs. Speaks `RVDT` v1 (`WIRE_PROTOCOL.md`) on TCP and Unix sockets. It has no signal handling yet: SIGTERM stops it like a crash (acknowledged `fdatasync` writes survive; a clean stop is in progress). |
+| `rvisor-infra-data` | Infra | Standalone binary `rvisor-infra-data --listen <tcp\|unix://...> --state-dir <dir> --addr-file <path> --durability <memory\|buffered\|fdatasync> [--region <name>] [--node-id <id> --raft-listen <addr> [--raft-addr-file <path>] --raft-peer <id>=<raft>[,<client>]...] [--remote-region <name=addr>]`. With `--node-id` it is one member of a Raft group (tested with three; every mutation goes through `rvisor_infra_log::raft`; linearizable reads pay one ReadIndex round, `FLAG_STALE_OK` reads answer locally; sound leader leases in PR #630). A node that is not the leader answers `NotLeader` with a leader hint (`WIRE_PROTOCOL.md` section 6); the shipped clients surface that (`DataError::NotLeader`, Python `NotLeaderError(leader_addr)`) and do not reconnect by themselves, so the caller does. Exposes `QueueStatsV2` (`0x0206`, `oldest_queued_age_ms`) and `BlobRoots` (`0x000A`) / `DataBlobRootSource` for `rvisor-infra-registry` GC pinning of >64 KiB spilled blobs. Speaks `RVDT` v1 (`WIRE_PROTOCOL.md`) on TCP and Unix sockets. Bounded SIGTERM drain (`--shutdown-timeout-ms`, `Draining` stream-0 notice) is enqueued in PR #412. |
 | `rvisor-worker-data` | Worker | `run_data_relay_main(&[String])` (wired into `rvisor-worker --personality data` via PR #182), `WorkerDataDaemon`, `LocalShmQueueProducer`/`LocalShmQueueConsumer` over `rvisor_ring::ShmRing`, `LocalMultiReaderQueue`, `LocalRing`. Zero dependency on `rvisor-infra-data`. |
 | `rvisor-warden-data` | Warden | `WardenDataClient` over `rvisor_ring::RingPair`, `LeaseGuardian` (monotonic local expiry guard for stopping guest before distributed lease expiry), `DataSessionSnapshot` (strips 100% of leases and queue claims on snapshot/clone so restored sandboxes cannot split-brain). Zero dependency on `rvisor-infra-data`. |
 | Python SDK (`devex`) | SDK | `rvisor.{Ring, Queue, Dict, Counter, Lock, RLock, RWLock, Future}`, `App.run()` ephemeral session lifecycle & automatic reaping, `RVISOR_DATA_URL` env var (`tcp://...`, `host:port`, `unix:///...`). Pure Python 3.10+ stdlib binary client (zero JSON, zero wheels). |
@@ -108,16 +113,16 @@ Source: `crates/rvisor-infra-data/BENCHMARKS.md`, sections "Regional Replication
 
 ### 6. Wire Protocol (`RVDT` v1 served; `RVRP` v2 measured, not adopted)
 - The binary and every client (`DataClient`, `python/src/rvisor/data_client.py`) speak `RVDT` v1 (`WIRE_PROTOCOL.md`).
-- `rvisor-rpc`'s `RvrpServer` with the PR #231 hooks was measured against it in the same run (`BENCHMARKS.md`, "`RVDT` v1 server vs `RVRP` v2", `cargo test --release -p rvisor-infra-data --test rvrp_bench -- --ignored --nocapture --test-threads=1`): long-poll wakes behind in 12 of 12 pairs (0.71–0.96); `DictGet` 1 client, `RingAppend` 64 B pipelined and durable `CounterAdd` at P=16 behind in 11 of 12 (probable small losses, the last not shown level); the other rows undecided. No row was shown level. Cause: parked calls cross threads twice and `flush_durable_batch` never runs for them (issue #321).
-- The service moves to `RVRP` when every row is level after that hook lands. Until then `python/src/rvisor/data.py` stays on `RVDT`.
+- `rvisor-rpc`'s `RvrpServer` was re-measured after PR #425's flush hook (PR #512, `BENCHMARKS.md`): parked durable bursts now commit in the flush hook, but long-poll wakes still leaned behind in 28/36 same-trial pairs and no row was shown level; decision stays on `RVDT` v1. (Follow-up PR #635 adds `AsyncRingWaiter` and 64–1,024 connection scaling benchmarks showing `RvrpServer` spawns `N+2` OS threads and stays 4–14% behind `RVDT`.)
+- Until `RVRP` is level or its auth/TLS trade is explicitly prioritized, `python/src/rvisor/data.py` stays on `RVDT`.
 
 ---
 
 ## Not Verified
 
-- Multi-host replication over real NICs and disks (harness in PR #367; no run yet). Every replication number above is loopback on one host.
+- Multi-host replication over real NICs and disks (harness enqueued in PR #367; rented 4-VM run next). Every replication number above is loopback on one host.
 - Cross-region sync over a WAN (tested over loopback TCP and Unix sockets).
 - Any `arm64` benchmark (`arm64` unit and integration tests run on the `Linux (arm64)` CI runner).
-- A guest using data primitives under the `rvisor-warden` binary (PR #285 runs it in a test harness; issue #300).
-- `rvisor-infra-data` supervised as a `bare` job (PR #327 is open).
+- A guest using data primitives under the `rvisor-warden` binary (PR #285 enqueued; `rvisor-warden --data-socket` in PR #596, stacked on #285; issue #300).
+- `rvisor-infra-data` supervised as a `bare` job under `rvisor-worker` (`JobRuntime::Bare` merged in PR #327; bounded SIGTERM PR #412 enqueued; 3-node rolling-restart test next).
 - Durable numbers on the WSL2 host are dominated by its virtual disk (about 1.0–1.5 ms per `fdatasync`); only the "Rented NVMe run" rows speak for a real disk.
