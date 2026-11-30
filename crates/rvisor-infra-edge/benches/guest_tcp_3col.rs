@@ -3765,10 +3765,20 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let trials: usize = std::env::var("RVISOR_3COL_TRIALS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(15);
+            .unwrap_or(15)
+            .max(1);
         let state = host_state();
         println!(
             "=== Layer 2 pairs: in-process harness vs rvisor-warden binary, trials={trials} ==="
+        );
+        println!("kvm_available: {}", state.kvm.is_some());
+        match std::env::var_os("RVISOR_WARDEN_BIN") {
+            Some(_) => println!("rvisor_warden: RVISOR_WARDEN_BIN"),
+            None => println!("rvisor_warden: cargo build --release -p rvisor-warden"),
+        }
+        println!(
+            "thread_cpu: {}",
+            std::env::var_os("RVISOR_3COL_THREAD_CPU").is_some()
         );
         let mut ratios: Vec<(&str, Vec<f64>)> = vec![("SeccompTrap", Vec::new())];
         if state.kvm.is_some() {
@@ -3870,8 +3880,12 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                         for t in tasks.flatten() {
                             let dir = t.path();
                             let tid: u64 = t.file_name().to_string_lossy().parse().unwrap_or(0);
-                            let comm = fs::read_to_string(dir.join("comm")).unwrap_or_default();
-                            let stat = fs::read_to_string(dir.join("stat")).unwrap_or_default();
+                            let Ok(stat) = fs::read_to_string(dir.join("stat")) else {
+                                continue;
+                            };
+                            let Ok(comm) = fs::read_to_string(dir.join("comm")) else {
+                                continue;
+                            };
                             let after = stat.rsplit_once(')').map_or("", |(_, r)| r);
                             let f: Vec<u64> = after
                                 .split_whitespace()
@@ -3887,11 +3901,12 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                                     .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
                                     .unwrap_or(0u64)
                             };
-                            if ticks > 0 || last.contains_key(&tid) || !comm.is_empty() {
+                            let trimmed = comm.trim_end();
+                            if ticks > 0 || !trimmed.is_empty() {
                                 last.insert(
                                     tid,
                                     (
-                                        format!("{prefix}{}", comm.trim_end()),
+                                        format!("{prefix}{trimmed}"),
                                         ticks,
                                         field("voluntary_ctxt_switches:"),
                                         field("nonvoluntary_ctxt_switches:"),
@@ -3932,6 +3947,15 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                     "    {label} thread {comm:<22} x{n:<3} cpu={:>6} ms vcs={vcs:>7} nvcs={nvcs:>6}",
                     ticks * 10
                 );
+            }
+        }
+    }
+
+    impl Drop for ThreadSampler {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
             }
         }
     }

@@ -1544,7 +1544,7 @@ The rows are interleaved, so each trial pairs one in-process run with one warden
 | Layer 2, `kvm` | `1.01` `[0.95–1.08]` | `0.78` `[0.57–0.87]` |
 
 - **Latency: no gap.** Every RTT ratio range straddles `1.00`.
-- **Loopback throughput: not decided.** On systrap the range crosses 1 (`0.74–4.23`). The `4.23` is one in-process trial that stalled at `1,878 Mbps`. On kvm the per-trial results scatter widely in both rows: from `1.5` to `4.5 Gbps` in-process and from `0.35` to `4.2 Gbps` under the warden. The warden fell below `2 Gbps` in 4 of 9 trials, the in-process row in 2 of 9. The ratio is `<= 1.00` in all 9 pairs, but one warden trial at `352 Mbps` drives the minimum. With per-trial scatter this wide, the kvm loopback gap is not called.
+- **Loopback throughput: not decided.** On systrap the range crosses 1 (`0.74–4.23`). The `4.23` is one in-process trial that stalled at `1,878 Mbps`. On kvm the per-trial results scatter widely in both rows: from `1.5` to `4.5 Gbps` in-process and from `0.35` to `4.2 Gbps` under the warden. The warden fell below `2 Gbps` in 4 of 9 trials, the in-process row in 2 of 9. Eight of 9 pairs are below 1 (one pair, invocation 3 trial 1, is `1.0046`), and one warden trial at `352 Mbps` drives the minimum. With per-trial scatter this wide, the kvm loopback gap is not called.
 - **Layer 2 goodput: the warden is lower in this set.** All 18 pairs are below 1, at `0.82x` on systrap and `0.78x` on kvm, with no pair above `0.98`. Its cause is **not isolated**. What differs on the Layer 2 path, all unverified as causes:
   - the guest-side `WardenShmNicPump` and its ring wakeups are in a different process from the switch, so every `eventfd` handoff is a cross-address-space switch;
   - the warden's NIC driver (`crates/rvisor-warden/src/services.rs`) writes straight into the ring through a `RingSink` and polls timers on a separate 5 ms `TimerThread`, while the bench's in-process driver stages frames in a `VecTxSink` and also polls timers from the pump thread every 5 ms;
@@ -1562,7 +1562,7 @@ What does not contribute, by construction:
 - `rvisor-warden --run` is now a measured column next to native and `runsc`, for in-sandbox loopback TCP (systrap, kvm) and for sandbox-to-sandbox TCP through the switch. Its latency matches the in-process rows.
 - Against `runsc --network=none` on systrap loopback, p50 is `9.4x` lower and bulk `52x` higher.
 - Against `runsc --network=sandbox` over `veth`, Layer 2 echo p50 is `1.31x` lower, but goodput is lower too: `1,738` vs `2,170 Mbps`, `0.80x`. The `runsc` goodput spread (`1,018–3,234`) is wider than that gap, and the path is warden switch-local vs `runsc` over `veth`, not the same wire. So the goodput comparison against `runsc` is not decided.
-- The Layer 2 goodput gap between the warden and the in-process harness (`~0.8x`) is recorded as measured in one 9-trial set, cause open (see above). It is a candidate for the step 4 hill-climb, together with GSO.
+- The Layer 2 goodput gap between the warden and the in-process harness (`~0.8x`) is recorded as measured in one 9-trial set, cause open (see above). Re-measured pair by pair in section 6.3 below, where the gap moves between invocations on this shared host. It remains a candidate for quiet-host measurement alongside GSO.
 - The in-process rows stay. Until the warden takes egress port blocks they are the only Layer 1/3/4 rows, and they separate netstack cost from process-boundary cost.
 
 #### Not Measured Here
@@ -1935,32 +1935,33 @@ veth_2netns: active (veth0 10.200.0.1:40507 <-> veth1 10.200.0.2, mtu 1500, unpr
 The order inside a pair alternates trial by trial. Each pair prints the warden/in-process 2 MiB goodput ratio and the bench process's CPU (utime+stime of itself and its reaped children, 100 Hz) for each member. With `RVISOR_3COL_THREAD_CPU=1` the warden's threads and its children are also sampled every 5 ms.
 
 Setup:
-- **Commit:** `f90f231`, on the old #265 base `2934bf2`.
+- **Commit:** `f90f231`, on the old #265 base `2934bf2` (note: subsequent commits on PR #334 fixed `ThreadSampler` disappearing-thread handling and added a run header + `Drop` guard without changing the Layer 2 dataplane).
 - **Toolchain and profile:** `rustc 1.100.0`, `bench` profile.
-- **Wardens:** release builds of #265 `cfaba17` (5 ms timer tick) and of #534 (deadline-driven timers).
+- **Wardens:** release builds of #265 `cfaba17` (5 ms timer tick) and of #534 `9c180af` (deadline-driven timers, before its rebase onto `main`).
 - **Machine:** AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, load average 17–43.
+- **Sampler disclosure:** `RVISOR_3COL_THREAD_CPU=1` was set during the 8-pair CPU run below. Because the sampler thread runs inside the bench process only during warden members, `self_cpu_ms()` charges its ~10 ms polling cost to the warden column (confirmed in an A/B at `5f0801b3`: systrap warden 120 ms median with sampler off vs 130 ms with sampler on; the KVM warden CPU gap still holds with the sampler off).
 
-Medians, as printed:
+Excerpt of medians and CPU output from `f90f231` (per-trial goodput lines omitted for the 15-pair and 4x10-pair runs; lines prefixed with `#` are annotations added outside the benchmark's stdout):
 
 ```text
-15 pairs, warden of this branch's base:
+# 15 pairs, warden of this branch's base (RVISOR_3COL_THREAD_CPU unset):
 === Layer 2 pairs: in-process harness vs rvisor-warden binary, trials=15 ===
 SeccompTrap: warden/in-process 2 MiB goodput median 0.84 [0.43-26.89], 12 of 15 pairs below 1
 Kvm: warden/in-process 2 MiB goodput median 0.82 [0.49-1.56], 12 of 15 pairs below 1
-4 invocations of 10 pairs, alternating the two wardens:
-=== invocation 1 warden=265 load 35.93
+# 4 invocations of 10 pairs, alternating the two wardens (RVISOR_3COL_THREAD_CPU unset):
+# invocation 1 warden=#265 (cfaba17) load=35.93
 SeccompTrap: warden/in-process 2 MiB goodput median 0.80 [0.36-1.18], 9 of 10 pairs below 1
 Kvm: warden/in-process 2 MiB goodput median 0.66 [0.30-2.02], 6 of 10 pairs below 1
-=== invocation 1 warden=timers load 39.48
+# invocation 1 warden=#534 (9c180af) load=39.48
 SeccompTrap: warden/in-process 2 MiB goodput median 0.79 [0.54-3.43], 8 of 10 pairs below 1
 Kvm: warden/in-process 2 MiB goodput median 1.26 [0.13-1.89], 4 of 10 pairs below 1
-=== invocation 2 warden=265 load 40.97
+# invocation 2 warden=#265 (cfaba17) load=40.97
 SeccompTrap: warden/in-process 2 MiB goodput median 1.32 [0.39-2.68], 5 of 10 pairs below 1
 Kvm: warden/in-process 2 MiB goodput median 1.29 [0.41-4.15], 4 of 10 pairs below 1
-=== invocation 2 warden=timers load 42.88
+# invocation 2 warden=#534 (9c180af) load=42.88
 SeccompTrap: warden/in-process 2 MiB goodput median 1.04 [0.15-1.57], 5 of 10 pairs below 1
 Kvm: warden/in-process 2 MiB goodput median 0.87 [0.16-1.72], 6 of 10 pairs below 1
-8 pairs, deadline-timer warden, CPU per member (whole run, including the RTT phase):
+# 8 pairs, deadline-timer warden (#534 9c180af), RVISOR_3COL_THREAD_CPU=1, CPU per member (whole run incl. RTT phase):
   trial 1 | SeccompTrap cpu in-process 150 ms, warden 380 ms (whole run incl. RTT phase)
   trial 1 | Kvm cpu in-process 170 ms, warden 200 ms (whole run incl. RTT phase)
   trial 2 | SeccompTrap cpu in-process 370 ms, warden 220 ms (whole run incl. RTT phase)
@@ -1979,12 +1980,13 @@ Kvm: warden/in-process 2 MiB goodput median 0.87 [0.16-1.72], 6 of 10 pairs belo
   trial 8 | Kvm cpu in-process 160 ms, warden 250 ms (whole run incl. RTT phase)
 SeccompTrap: warden/in-process 2 MiB goodput median 0.95 [0.51-2.10], 5 of 8 pairs below 1
 Kvm: warden/in-process 2 MiB goodput median 1.05 [0.63-11.79], 4 of 8 pairs below 1
-per-thread sample of the first systrap warden run (last value per thread, summed per name):
+# per-thread sample of two successive systrap warden trials from the 8-pair run (last value per thread, summed per name):
     warden systrap thread child:warden-timers    x2   cpu=    70 ms vcs=   1038 nvcs=   182
     warden systrap thread rvisor-warden-n        x2   cpu=    10 ms vcs=    422 nvcs=   324
     warden systrap thread warden-net-time        x1   cpu=     0 ms vcs=    993 nvcs=     0
     warden systrap thread warden-timers          x2   cpu=    10 ms vcs=     42 nvcs=    27
     warden systrap thread warden-vcpu-0          x2   cpu=    60 ms vcs=    950 nvcs=   734
+# second systrap warden trial:
     warden systrap thread child:warden-timers    x2   cpu=    20 ms vcs=    234 nvcs=    62
     warden systrap thread rvisor-warden-n        x2   cpu=    10 ms vcs=    440 nvcs=   105
     warden systrap thread warden-net-time        x1   cpu=     0 ms vcs=    699 nvcs=     5
