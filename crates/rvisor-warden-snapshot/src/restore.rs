@@ -31,7 +31,7 @@ use crate::capture::{
     LazyBackedRange, SnapshotEngine, SnapshotLineage, TableLineage, hash_dir_and_free,
 };
 use crate::error::SnapshotError;
-use crate::extent_tree::{ExtentBacking, ExtentTreeReader};
+use crate::extent_tree::{ExtentBacking, ExtentTreeReader, shared_anon_raw_id};
 use crate::manifest::{SnapshotManifest, SnapshotParts, TableImageIndex};
 use crate::profile::{BlobProfile, BlobProfileRecorder};
 use crate::schema::SchemaRegistry;
@@ -838,9 +838,14 @@ impl SnapshotEngine {
             .as_ref()
             .map(|k| Arc::new(BlobProfileRecorder::new(k.clone())));
 
-        let mut restored_spaces = Vec::new();
-        let mut restored_files = Vec::new();
-        let mut lazy_backing_files = Vec::new();
+        let mut mm_guard = RestoreMmCleanupGuard {
+            mm: input.mm,
+            thread: input.thread,
+            spaces: Vec::new(),
+            files: Vec::new(),
+            lazy_files: Vec::new(),
+            armed: true,
+        };
         let mut backings = Vec::new();
         let mut extent_tree: Option<Arc<ExtentTreeReader>> = None;
         let mut warm_cache: Option<Arc<WarmPageCache>> = None;
@@ -868,7 +873,10 @@ impl SnapshotEngine {
                     )
                 })?;
 
-                // Recreate FileContents with lazy SnapshotExtentBacking.
+                // Recreate FileContents (and shared-anonymous backing objects) with lazy
+                // SnapshotExtentBacking. Each shared-anonymous object is restored ONCE and
+                // tracked in `lazy_backing_files` + `lineage.shared_anon_fcs` so every
+                // address space referencing it shares the exact same `Handle<FileContent>`.
                 let mut fc_by_oid: HashMap<u64, Handle<FileContent>> = HashMap::new();
                 for fc_desc in &manifest.file_contents {
                     let max_file_pages = fc_desc.size.div_ceil(PAGE_SIZE_U64);
@@ -889,6 +897,15 @@ impl SnapshotEngine {
                         fc_desc.size,
                         Arc::clone(&backing) as Arc<dyn FileBacking>,
                     )?;
+                    if let Some(raw_shared_id) = shared_anon_raw_id(fc_desc.object_id) {
+                        mm_guard.lazy_files.push(fc_handle);
+                        lineage.shared_anon_fcs.insert(fc_handle, fc_desc.object_id);
+                        lineage.next_shared_anon_id = lineage
+                            .next_shared_anon_id
+                            .max(raw_shared_id.saturating_add(1));
+                    } else {
+                        mm_guard.files.push((fc_desc.object_id, fc_handle));
+                    }
                     if options.bulk_map_preloaded && preload_report.pages_preloaded > 0 {
                         let runs =
                             cache.contiguous_runs_in_range(fc_desc.object_id, 0, max_file_pages);
@@ -904,7 +921,6 @@ impl SnapshotEngine {
                         }
                     }
                     fc_by_oid.insert(fc_desc.object_id, fc_handle);
-                    restored_files.push((fc_desc.object_id, fc_handle));
                     backings.push(backing);
                     if max_file_pages > 0 {
                         lineage.lazy_backed_objects.insert(fc_desc.object_id);
@@ -924,6 +940,7 @@ impl SnapshotEngine {
                 // Recreate AddressSpaces with lazy SnapshotExtentBacking VMAs.
                 for space_desc in &manifest.memory_spaces {
                     let as_handle = mm.create_address_space(thread)?;
+                    mm_guard.spaces.push((space_desc.object_id, as_handle));
                     if space_desc.brk_start != 0 {
                         let _ = mm.init_brk(as_handle, space_desc.brk_start);
                         if space_desc.brk_current > space_desc.brk_start {
@@ -937,7 +954,9 @@ impl SnapshotEngine {
                             continue;
                         }
                         let prot = Prot(vma.prot);
-                        // MAP_SHARED file-backed VMAs bind directly to the restored FileContent.
+                        // MAP_SHARED file-backed and shared-anonymous VMAs bind directly to the
+                        // single restored `FileContent` so all sharing address spaces observe
+                        // each other's writes immediately.
                         // MAP_PRIVATE file-backed VMAs may carry CoW-broken private pages under
                         // `space_desc.object_id`, so they restore via SnapshotExtentBacking with
                         // fallback to `fid` below.
@@ -988,6 +1007,7 @@ impl SnapshotEngine {
                             vma.len,
                             Arc::clone(&backing) as Arc<dyn FileBacking>,
                         )?;
+                        mm_guard.lazy_files.push(lazy_fc);
                         let abi_flags = if vma_flags.is_shared() {
                             MAP_SHARED | MAP_FIXED
                         } else {
@@ -1016,7 +1036,6 @@ impl SnapshotEngine {
                                     mm.prefault_file_range(as_handle, vma.start, vma.len)?;
                             }
                         }
-                        lazy_backing_files.push(lazy_fc);
                         backings.push(backing);
                         if let Some(link) = file_link {
                             lineage.lazy_file_links.insert(lazy_fc, link);
@@ -1044,7 +1063,6 @@ impl SnapshotEngine {
                     if space_has_lazy {
                         lineage.lazy_backed_objects.insert(space_desc.object_id);
                     }
-                    restored_spaces.push((space_desc.object_id, as_handle));
                 }
                 // NOTE: Do NOT walk `tree.collect_all()` into a per-page `HashMap` here!
                 // Startup stays strictly O(VMAs + FileContents + hot BlobProfile); subsequent
@@ -1153,6 +1171,11 @@ impl SnapshotEngine {
         // Silence unused import warning for DeferredItem if used only via TaskTables types.
         let _ = core::mem::size_of::<DeferredItem>();
 
+        mm_guard.armed = false;
+        let restored_spaces = core::mem::take(&mut mm_guard.spaces);
+        let restored_files = core::mem::take(&mut mm_guard.files);
+        let lazy_backing_files = core::mem::take(&mut mm_guard.lazy_files);
+
         Ok(RestoreResult {
             manifest_id: *manifest_id,
             manifest,
@@ -1175,6 +1198,37 @@ impl SnapshotEngine {
             clone_waiter_task_wakes,
             clone_waiter_deferred_wakes,
         })
+    }
+}
+
+/// RAII rollback guard destroying partially-restored address spaces and file
+/// contents (spaces first so all VMA/rmap references drop cleanly) if
+/// [`SnapshotEngine::restore_snapshot`] returns an error before completing.
+struct RestoreMmCleanupGuard<'a, P: Platform> {
+    mm: Option<&'a MmManager<P>>,
+    thread: Option<&'a RegisteredThread>,
+    spaces: Vec<(u64, Handle<AddressSpace>)>,
+    files: Vec<(u64, Handle<FileContent>)>,
+    lazy_files: Vec<Handle<FileContent>>,
+    armed: bool,
+}
+
+impl<P: Platform> Drop for RestoreMmCleanupGuard<'_, P> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let (Some(mm), Some(thread)) = (self.mm, self.thread) {
+            for (_, as_h) in self.spaces.drain(..) {
+                let _ = mm.destroy_address_space(thread, as_h);
+            }
+            for fc in self.lazy_files.drain(..) {
+                let _ = mm.destroy_file_content(thread, fc);
+            }
+            for (_, fc) in self.files.drain(..) {
+                let _ = mm.destroy_file_content(thread, fc);
+            }
+        }
     }
 }
 

@@ -1,0 +1,1139 @@
+#![forbid(unsafe_code)]
+
+//! Integration tests for Issue #449: preserving anonymous `MAP_SHARED` memory
+//! sharing across multiple address spaces on snapshot capture and restore
+//! (full, delta round-trip, sub-range offset mapping, legacy manifest
+//! backward compatibility, and clean error rollback).
+
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
+
+use rvisor_blob::{BlobStore, MemoryStore};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_SHARED};
+use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
+use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
+use rvisor_kernel_core::{
+    DirtyFrames, Exit, GuestRange, Host, HostError, HostRegion, MapSource, Platform, PlatformCaps,
+    PlatformError, Prot, RegionId, SpaceId, VcpuConfig, VcpuId, init_host,
+};
+use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
+use rvisor_kernel_mm::{MappingFlags, MappingKind, MmConfig, MmManager};
+use rvisor_kernel_table::{DeferredList, QuiescenceDomain, TableSet};
+use rvisor_kernel_task::{ClockRebase, StopTheWorldCoordinator, TaskTables};
+use rvisor_protocol::{HostArch, JobId};
+use rvisor_warden_snapshot::{
+    BlobProfile, CaptureInput, CaptureOptions, ExtentBacking, ExtentTreeConfig, ExtentTreeWriter,
+    ExtentUpdate, HostResourceRebuilder, LogicalPageRange, MemorySpaceDesc, RebuildContext,
+    RestoreInput, RestoreOptions, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SchemaRegistry,
+    SnapshotEngine, SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts,
+    VmaSnapshotDesc, address_space_object_id, is_shared_anon_object_id,
+};
+
+const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+
+#[repr(C, align(4096))]
+struct AtomicPage([AtomicU8; PAGE_SIZE]);
+
+impl AtomicPage {
+    fn new_zeroed() -> Self {
+        Self([const { AtomicU8::new(0) }; PAGE_SIZE])
+    }
+
+    fn snapshot_bytes(&self) -> [u8; PAGE_SIZE] {
+        let mut out = [0u8; PAGE_SIZE];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.0[i].load(Ordering::Acquire);
+        }
+        out
+    }
+}
+
+struct HostRegionState {
+    pages: Arc<Vec<AtomicPage>>,
+    baseline: Vec<[u8; PAGE_SIZE]>,
+}
+
+struct SharedAnonTestHost {
+    next_region_id: AtomicU64,
+    regions: Mutex<HashMap<RegionId, HostRegionState>>,
+    rng_counter: AtomicU64,
+    start: Instant,
+}
+
+impl SharedAnonTestHost {
+    fn new() -> Self {
+        Self {
+            next_region_id: AtomicU64::new(1),
+            regions: Mutex::new(HashMap::new()),
+            rng_counter: AtomicU64::new(0x1111_2222_3333_4444),
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Host for SharedAnonTestHost {
+    fn page_size(&self) -> usize {
+        PAGE_SIZE
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        if len == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        let page_count = len.div_ceil(PAGE_SIZE);
+        let actual_len = page_count
+            .checked_mul(PAGE_SIZE)
+            .ok_or(HostError::OutOfMemory)?;
+        let mut pages = Vec::with_capacity(page_count);
+        for _ in 0..page_count {
+            pages.push(AtomicPage::new_zeroed());
+        }
+        let arc = Arc::new(pages);
+        let base = arc.as_ptr().expose_provenance();
+        let id = RegionId(self.next_region_id.fetch_add(1, Ordering::Relaxed));
+        let baseline = vec![[0u8; PAGE_SIZE]; page_count];
+        self.regions.lock().unwrap().insert(
+            id,
+            HostRegionState {
+                pages: arc,
+                baseline,
+            },
+        );
+        Ok(HostRegion {
+            id,
+            base,
+            len: actual_len,
+        })
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
+    fn map_readonly_private(
+        &self,
+        _source_id: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<HostRegion, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        self.regions
+            .lock()
+            .unwrap()
+            .remove(&region)
+            .map(|_| ())
+            .ok_or(HostError::NotFound)
+    }
+
+    fn discard_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+    ) -> Result<(), HostError> {
+        let regions = self.regions.lock().unwrap();
+        let state = regions.get(&region).ok_or(HostError::NotFound)?;
+        let pages = state
+            .pages
+            .get(page_offset..page_offset + page_count)
+            .ok_or(HostError::InvalidArgument)?;
+        for byte in pages.iter().flat_map(|p| &p.0) {
+            byte.store(0, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn dirty_pages(
+        &self,
+        region: RegionId,
+        page_offset: usize,
+        page_count: usize,
+        bitmap_out: &mut [u64],
+    ) -> Result<usize, HostError> {
+        bitmap_out.fill(0);
+        let mut regions = self.regions.lock().unwrap();
+        let state = regions.get_mut(&region).ok_or(HostError::NotFound)?;
+        let mut dirty_count = 0usize;
+        for i in 0..page_count {
+            let p = page_offset + i;
+            if p >= state.pages.len() {
+                break;
+            }
+            let cur = state.pages[p].snapshot_bytes();
+            if cur != state.baseline[p] {
+                bitmap_out[i / 64] |= 1u64 << (i % 64);
+                state.baseline[p] = cur;
+                dirty_count += 1;
+            }
+        }
+        Ok(dirty_count)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        let mut x = self
+            .rng_counter
+            .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        for chunk in buf.chunks_mut(8) {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        1_000_000_000_000u64
+            .saturating_add(self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        1_760_000_000_000_000_000u64
+            .saturating_add(self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+    }
+
+    fn write_console(&self, _bytes: &[u8]) {}
+}
+
+static TEST_HOST: OnceLock<SharedAnonTestHost> = OnceLock::new();
+
+fn ensure_host() {
+    let h = TEST_HOST.get_or_init(SharedAnonTestHost::new);
+    let _ = init_host(h);
+}
+
+struct MockPlatform {
+    caps: PlatformCaps,
+    layout: AddressSpaceLayout,
+    next_space_id: AtomicU64,
+    spaces: RwLock<HashMap<SpaceId, RwLock<BTreeMap<u64, Prot>>>>,
+}
+
+impl MockPlatform {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            caps: PlatformCaps {
+                arch: ArchKind::Arm64,
+                cpu_feature_masking: false,
+                native_dirty_tracking: false,
+                precise_fault_access: true,
+                device_mapping: false,
+                vcpu_thread_movable: true,
+                fp_state: Arm64::DEFAULT_FP_LAYOUT,
+            },
+            layout: ARM64_LAYOUT,
+            next_space_id: AtomicU64::new(1),
+            spaces: RwLock::new(HashMap::new()),
+        })
+    }
+}
+
+impl Platform for MockPlatform {
+    fn caps(&self) -> PlatformCaps {
+        self.caps
+    }
+
+    fn layout(&self) -> AddressSpaceLayout {
+        self.layout
+    }
+
+    fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+        let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
+        self.spaces
+            .write()
+            .unwrap()
+            .insert(id, RwLock::new(BTreeMap::new()));
+        Ok(id)
+    }
+
+    fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
+        self.spaces
+            .write()
+            .unwrap()
+            .remove(&space)
+            .map(|_| ())
+            .ok_or(PlatformError::InvalidArgument)
+    }
+
+    fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+        Ok(cfg.id)
+    }
+
+    fn destroy_vcpu(&self, _vcpu: VcpuId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn map(
+        &self,
+        space: SpaceId,
+        at: GuestRange,
+        _src: MapSource,
+        prot: Prot,
+    ) -> Result<(), PlatformError> {
+        let spaces = self.spaces.read().unwrap();
+        let s = spaces.get(&space).ok_or(PlatformError::InvalidArgument)?;
+        let mut pages = s.write().unwrap();
+        let count = at.len / self.layout.page_size;
+        for i in 0..count {
+            pages.insert(at.start + i * self.layout.page_size, prot);
+        }
+        Ok(())
+    }
+
+    fn protect(&self, space: SpaceId, at: GuestRange, prot: Prot) -> Result<(), PlatformError> {
+        let spaces = self.spaces.read().unwrap();
+        let s = spaces.get(&space).ok_or(PlatformError::InvalidArgument)?;
+        let mut pages = s.write().unwrap();
+        let count = at.len / self.layout.page_size;
+        for i in 0..count {
+            let va = at.start + i * self.layout.page_size;
+            if let Some(p) = pages.get_mut(&va) {
+                *p = prot;
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap(&self, space: SpaceId, at: GuestRange) -> Result<(), PlatformError> {
+        let spaces = self.spaces.read().unwrap();
+        let s = spaces.get(&space).ok_or(PlatformError::InvalidArgument)?;
+        let mut pages = s.write().unwrap();
+        let count = at.len / self.layout.page_size;
+        for i in 0..count {
+            pages.remove(&(at.start + i * self.layout.page_size));
+        }
+        Ok(())
+    }
+
+    fn run(&self, _vcpu: VcpuId, _space: SpaceId, _regs: &mut Regs) -> Result<Exit, PlatformError> {
+        Ok(Exit::Syscall)
+    }
+
+    fn get_fp_state(&self, _vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
+        out.fill(0);
+        Ok(())
+    }
+
+    fn set_fp_state(&self, _vcpu: VcpuId, _data: &[u8]) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn kick(&self, _vcpu: VcpuId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn set_dirty_tracking(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn take_dirty(&self) -> Option<DirtyFrames> {
+        None
+    }
+}
+
+struct TestSandbox {
+    quiescence: Arc<QuiescenceDomain>,
+    pool: Arc<ExtentPool>,
+    mm: MmManager<MockPlatform>,
+    tasks: TaskTables,
+    stw: StopTheWorldCoordinator,
+    clocks: ClockRebase,
+}
+
+impl TestSandbox {
+    fn new() -> Self {
+        ensure_host();
+        let quiescence = QuiescenceDomain::new();
+        let table_set = TableSet::new(Arc::clone(&quiescence));
+        let pool = Arc::new(ExtentPool::new());
+        let platform = MockPlatform::new();
+        let mm = MmManager::new(&table_set, Arc::clone(&pool), platform, MmConfig::default())
+            .expect("MmManager::new");
+        let tasks = TaskTables::new(Arc::clone(&quiescence)).expect("TaskTables::new");
+        let stw = StopTheWorldCoordinator::new();
+        let clocks = ClockRebase::new();
+        Self {
+            quiescence,
+            pool,
+            mm,
+            tasks,
+            stw,
+            clocks,
+        }
+    }
+}
+
+fn job(seq: u64) -> JobId {
+    JobId::new(1, seq)
+}
+
+fn read_bytes(
+    mm: &MmManager<MockPlatform>,
+    as_h: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::AddressSpace>,
+    va: u64,
+    len: usize,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    mm.copy_in(as_h, va, &mut buf).expect("copy_in");
+    buf
+}
+
+fn write_bytes(
+    mm: &MmManager<MockPlatform>,
+    as_h: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::AddressSpace>,
+    va: u64,
+    data: &[u8],
+) {
+    mm.copy_out(as_h, va, data).expect("copy_out");
+}
+
+#[test]
+fn full_snapshot_restore_preserves_shared_anon_across_forked_spaces() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let src = TestSandbox::new();
+    let thread = src.quiescence.register();
+
+    let rw = Prot::READ.union(Prot::WRITE);
+    let shared_va = 0x1000_0000u64;
+    let as_a = src.mm.create_address_space(&thread).unwrap();
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            shared_va,
+            2 * PAGE_SIZE_U64,
+            rw,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    write_bytes(&src.mm, as_a, shared_va, b"initial-page-0-data");
+    write_bytes(
+        &src.mm,
+        as_a,
+        shared_va + PAGE_SIZE_U64,
+        b"initial-page-1-data",
+    );
+
+    // Fork space B from space A: both share the anonymous MAP_SHARED pages.
+    let as_b = src.mm.fork_cow(&thread, as_a).unwrap();
+    assert_eq!(
+        read_bytes(&src.mm, as_b, shared_va, 19),
+        b"initial-page-0-data"
+    );
+
+    let mut lineage = SnapshotLineage::new();
+    let input = CaptureInput {
+        quiescence: &src.quiescence,
+        stw: &src.stw,
+        tasks: &src.tasks,
+        clock_rebase: Some(&src.clocks),
+        mm: Some(&src.mm),
+        address_spaces: &[(1, as_a), (2, as_b)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let opts = CaptureOptions::durable_full(job(100), HostArch::Arm64);
+    let committed =
+        SnapshotEngine::capture_snapshot(&input, &store, opts, &mut lineage, |_| {}).unwrap();
+
+    // Shared anonymous backing is deduplicated into a shared-anon FileContentDesc.
+    assert!(
+        !committed.manifest.file_contents.is_empty(),
+        "expected shared-anon FileContentDesc in manifest"
+    );
+    assert!(
+        committed
+            .manifest
+            .file_contents
+            .iter()
+            .all(|fc| is_shared_anon_object_id(fc.object_id))
+    );
+
+    // Verify both RestoreMode::Resume and RestoreMode::Clone preserve A <-> B sharing.
+    for (idx, restore_opts) in [
+        RestoreOptions::resume(1),
+        RestoreOptions::clone_sandbox(1, job(200), Some("clone-net".into())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dst = TestSandbox::new();
+        let dst_thread = dst.quiescence.register();
+        let schema = SchemaRegistry::new();
+        let mut deferred = DeferredList::new();
+        let mut r_input = RestoreInput {
+            schema_registry: &schema,
+            clock_rebase: &dst.clocks,
+            tasks: Some(&dst.tasks),
+            mm: Some(&dst.mm),
+            thread: Some(&dst_thread),
+            deferred: Some(&mut deferred),
+            tables: &mut [],
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+        let restored = SnapshotEngine::restore_snapshot(
+            &store,
+            &committed.manifest_id,
+            restore_opts,
+            &mut r_input,
+        )
+        .unwrap();
+
+        assert_eq!(restored.restored_spaces.len(), 2);
+        assert!(
+            restored.restored_files.is_empty(),
+            "shared-anon backings belong in lazy_backing_files, not restored_files"
+        );
+        assert_eq!(
+            restored.lazy_backing_files.len(),
+            committed.manifest.file_contents.len(),
+            "shared-anon region must be restored ONCE and shared by both spaces"
+        );
+
+        let ra = restored.restored_spaces[0].1;
+        let rb = restored.restored_spaces[1].1;
+
+        // 1. Pre-snapshot bytes visible in both spaces.
+        assert_eq!(
+            read_bytes(&dst.mm, ra, shared_va, 19),
+            b"initial-page-0-data",
+            "mode {idx}: space A pre-snapshot page 0"
+        );
+        assert_eq!(
+            read_bytes(&dst.mm, rb, shared_va + PAGE_SIZE_U64, 19),
+            b"initial-page-1-data",
+            "mode {idx}: space B pre-snapshot page 1"
+        );
+
+        // 2. Write through space A -> immediately visible in space B.
+        write_bytes(&dst.mm, ra, shared_va, b"written-by-space-AA");
+        assert_eq!(
+            read_bytes(&dst.mm, rb, shared_va, 19),
+            b"written-by-space-AA",
+            "mode {idx}: space B must observe space A write"
+        );
+
+        // 3. Write through space B -> immediately visible in space A.
+        write_bytes(
+            &dst.mm,
+            rb,
+            shared_va + PAGE_SIZE_U64,
+            b"written-by-space-BB",
+        );
+        assert_eq!(
+            read_bytes(&dst.mm, ra, shared_va + PAGE_SIZE_U64, 19),
+            b"written-by-space-BB",
+            "mode {idx}: space A must observe space B write"
+        );
+
+        for (_, as_h) in restored.restored_spaces {
+            dst.mm.destroy_address_space(&dst_thread, as_h).unwrap();
+        }
+        for fc in restored.lazy_backing_files {
+            dst.mm.destroy_file_content(&dst_thread, fc).unwrap();
+        }
+        // Only the trampoline page (1 frame) remains live until MmManager drops.
+        drop(dst.mm);
+        assert_eq!(dst.pool.live_frames(), 0, "mode {idx}: zero leaked frames");
+    }
+
+    src.mm.destroy_address_space(&thread, as_b).unwrap();
+    src.mm.destroy_address_space(&thread, as_a).unwrap();
+    drop(src.mm);
+    assert_eq!(src.pool.live_frames(), 0);
+}
+
+#[test]
+fn delta_snapshot_after_restore_preserves_shared_anon_and_untouched_pages() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let src = TestSandbox::new();
+    let thread = src.quiescence.register();
+
+    let rw = Prot::READ.union(Prot::WRITE);
+    let shared_va = 0x2000_0000u64;
+    let as_a = src.mm.create_address_space(&thread).unwrap();
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            shared_va,
+            3 * PAGE_SIZE_U64,
+            rw,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    write_bytes(&src.mm, as_a, shared_va, &[0x11; 64]);
+    write_bytes(&src.mm, as_a, shared_va + PAGE_SIZE_U64, &[0x22; 64]);
+    write_bytes(&src.mm, as_a, shared_va + 2 * PAGE_SIZE_U64, &[0x33; 64]);
+
+    let as_b = src.mm.fork_cow(&thread, as_a).unwrap();
+
+    // Snapshot 1 (Full).
+    let mut lineage0 = SnapshotLineage::new();
+    let cap1 = CaptureInput {
+        quiescence: &src.quiescence,
+        stw: &src.stw,
+        tasks: &src.tasks,
+        clock_rebase: Some(&src.clocks),
+        mm: Some(&src.mm),
+        address_spaces: &[(1, as_a), (2, as_b)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let snap1 = SnapshotEngine::capture_snapshot(
+        &cap1,
+        &store,
+        CaptureOptions::durable_full(job(301), HostArch::Arm64),
+        &mut lineage0,
+        |_| {},
+    )
+    .unwrap();
+
+    // Restore 1 into fresh sandbox.
+    let mid = TestSandbox::new();
+    let mid_thread = mid.quiescence.register();
+    let schema = SchemaRegistry::new();
+    let mut r_in1 = RestoreInput {
+        schema_registry: &schema,
+        clock_rebase: &mid.clocks,
+        tasks: Some(&mid.tasks),
+        mm: Some(&mid.mm),
+        thread: Some(&mid_thread),
+        deferred: None,
+        tables: &mut [],
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let res1 = SnapshotEngine::restore_snapshot(
+        &store,
+        &snap1.manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in1,
+    )
+    .unwrap();
+    let (a1, b1) = (res1.restored_spaces[0].1, res1.restored_spaces[1].1);
+
+    // Mutate ONLY page 1 through space B (pages 0 and 2 stay unfaulted/lazy!).
+    write_bytes(&mid.mm, b1, shared_va + PAGE_SIZE_U64, &[0x99; 64]);
+    assert_eq!(
+        read_bytes(&mid.mm, a1, shared_va + PAGE_SIZE_U64, 64),
+        vec![0x99; 64]
+    );
+
+    // Snapshot 2 (Delta) from restored sandbox using `res1.lineage`!
+    let mut lineage1 = res1.lineage;
+    let cap2 = CaptureInput {
+        quiescence: &mid.quiescence,
+        stw: &mid.stw,
+        tasks: &mid.tasks,
+        clock_rebase: Some(&mid.clocks),
+        mm: Some(&mid.mm),
+        address_spaces: &[(1, a1), (2, b1)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let snap2 = SnapshotEngine::capture_snapshot(
+        &cap2,
+        &store,
+        CaptureOptions::durable_delta(job(301), HostArch::Arm64),
+        &mut lineage1,
+        |_| {},
+    )
+    .unwrap();
+
+    // Shared-anon object_id set must stay stable across restore -> delta capture.
+    assert_eq!(
+        snap2.manifest.file_contents, snap1.manifest.file_contents,
+        "delta capture after restore must reuse the same shared-anon object IDs"
+    );
+
+    // Restore 2 into a third fresh sandbox and verify delta mutation + untouched lazy pages + live sharing!
+    let dst = TestSandbox::new();
+    let dst_thread = dst.quiescence.register();
+    let mut r_in2 = RestoreInput {
+        schema_registry: &schema,
+        clock_rebase: &dst.clocks,
+        tasks: Some(&dst.tasks),
+        mm: Some(&dst.mm),
+        thread: Some(&dst_thread),
+        deferred: None,
+        tables: &mut [],
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let res2 = SnapshotEngine::restore_snapshot(
+        &store,
+        &snap2.manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in2,
+    )
+    .unwrap();
+    let (a2, b2) = (res2.restored_spaces[0].1, res2.restored_spaces[1].1);
+
+    // Verify all 3 pages (untouched page 0, delta-mutated page 1, untouched page 2).
+    assert_eq!(read_bytes(&dst.mm, a2, shared_va, 64), vec![0x11; 64]);
+    assert_eq!(read_bytes(&dst.mm, b2, shared_va, 64), vec![0x11; 64]);
+    assert_eq!(
+        read_bytes(&dst.mm, a2, shared_va + PAGE_SIZE_U64, 64),
+        vec![0x99; 64]
+    );
+    assert_eq!(
+        read_bytes(&dst.mm, b2, shared_va + PAGE_SIZE_U64, 64),
+        vec![0x99; 64]
+    );
+    assert_eq!(
+        read_bytes(&dst.mm, a2, shared_va + 2 * PAGE_SIZE_U64, 64),
+        vec![0x33; 64]
+    );
+    assert_eq!(
+        read_bytes(&dst.mm, b2, shared_va + 2 * PAGE_SIZE_U64, 64),
+        vec![0x33; 64]
+    );
+
+    // Verify live sharing STILL works after second restore (both directions).
+    write_bytes(&dst.mm, a2, shared_va, &[0xAA; 64]);
+    assert_eq!(read_bytes(&dst.mm, b2, shared_va, 64), vec![0xAA; 64]);
+    write_bytes(&dst.mm, b2, shared_va + 2 * PAGE_SIZE_U64, &[0xBB; 64]);
+    assert_eq!(
+        read_bytes(&dst.mm, a2, shared_va + 2 * PAGE_SIZE_U64, 64),
+        vec![0xBB; 64]
+    );
+
+    for (_, as_h) in res2.restored_spaces {
+        dst.mm.destroy_address_space(&dst_thread, as_h).unwrap();
+    }
+    for fc in res2.lazy_backing_files {
+        dst.mm.destroy_file_content(&dst_thread, fc).unwrap();
+    }
+    drop(dst.mm);
+    assert_eq!(dst.pool.live_frames(), 0);
+
+    for (_, as_h) in res1.restored_spaces {
+        mid.mm.destroy_address_space(&mid_thread, as_h).unwrap();
+    }
+    for fc in res1.lazy_backing_files {
+        mid.mm.destroy_file_content(&mid_thread, fc).unwrap();
+    }
+    drop(mid.mm);
+    assert_eq!(mid.pool.live_frames(), 0);
+
+    src.mm.destroy_address_space(&thread, as_b).unwrap();
+    src.mm.destroy_address_space(&thread, as_a).unwrap();
+    drop(src.mm);
+    assert_eq!(src.pool.live_frames(), 0);
+}
+
+#[test]
+fn subrange_offset_mapping_preserves_shared_anon_aliasing() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let src = TestSandbox::new();
+    let thread = src.quiescence.register();
+
+    let rw = Prot::READ.union(Prot::WRITE);
+    let va_a = 0x3000_0000u64;
+    let va_b = 0x4000_0000u64;
+
+    let as_a = src.mm.create_address_space(&thread).unwrap();
+    let as_b = src.mm.create_address_space(&thread).unwrap();
+
+    // Space A maps [0..2 pages], Space B maps [page 1..page 2] of the SAME shared extent.
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            va_a,
+            2 * PAGE_SIZE_U64,
+            rw,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_b,
+            va_b,
+            PAGE_SIZE_U64,
+            rw,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+
+    let shared_slice = src.pool.alloc_extent(2).unwrap();
+    src.mm
+        .map_shared_anon_slice(as_a, va_a, shared_slice)
+        .unwrap();
+    src.mm
+        .map_shared_anon_slice(as_b, va_b, shared_slice.subrange(1, 1).unwrap())
+        .unwrap();
+    src.pool.release_range(shared_slice).unwrap();
+
+    write_bytes(&src.mm, as_a, va_a, &[0xA0; 32]);
+    write_bytes(&src.mm, as_a, va_a + PAGE_SIZE_U64, &[0xB1; 32]);
+    assert_eq!(read_bytes(&src.mm, as_b, va_b, 32), vec![0xB1; 32]);
+
+    // Capture Full snapshot S1.
+    let mut lineage0 = SnapshotLineage::new();
+    let cap1 = CaptureInput {
+        quiescence: &src.quiescence,
+        stw: &src.stw,
+        tasks: &src.tasks,
+        clock_rebase: Some(&src.clocks),
+        mm: Some(&src.mm),
+        address_spaces: &[(1, as_a), (2, as_b)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let snap1 = SnapshotEngine::capture_snapshot(
+        &cap1,
+        &store,
+        CaptureOptions::durable_full(job(401), HostArch::Arm64),
+        &mut lineage0,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(snap1.manifest.file_contents.len(), 1);
+    assert_eq!(snap1.manifest.file_contents[0].size, 2 * PAGE_SIZE_U64);
+
+    // Restore 1 and verify offset aliasing.
+    let mid = TestSandbox::new();
+    let mid_thread = mid.quiescence.register();
+    let schema = SchemaRegistry::new();
+    let mut r_in1 = RestoreInput {
+        schema_registry: &schema,
+        clock_rebase: &mid.clocks,
+        tasks: Some(&mid.tasks),
+        mm: Some(&mid.mm),
+        thread: Some(&mid_thread),
+        deferred: None,
+        tables: &mut [],
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let res1 = SnapshotEngine::restore_snapshot(
+        &store,
+        &snap1.manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in1,
+    )
+    .unwrap();
+    let (a1, b1) = (res1.restored_spaces[0].1, res1.restored_spaces[1].1);
+
+    assert_eq!(read_bytes(&mid.mm, a1, va_a, 32), vec![0xA0; 32]);
+    assert_eq!(
+        read_bytes(&mid.mm, a1, va_a + PAGE_SIZE_U64, 32),
+        vec![0xB1; 32]
+    );
+    assert_eq!(read_bytes(&mid.mm, b1, va_b, 32), vec![0xB1; 32]);
+
+    // Write to page 1 in space A -> appears at offset 0 of space B.
+    write_bytes(&mid.mm, a1, va_a + PAGE_SIZE_U64, &[0xCC; 32]);
+    assert_eq!(read_bytes(&mid.mm, b1, va_b, 32), vec![0xCC; 32]);
+
+    // Write to offset 0 in space B -> appears at page 1 of space A, page 0 untouched.
+    write_bytes(&mid.mm, b1, va_b, &[0xDD; 32]);
+    assert_eq!(
+        read_bytes(&mid.mm, a1, va_a + PAGE_SIZE_U64, 32),
+        vec![0xDD; 32]
+    );
+    assert_eq!(read_bytes(&mid.mm, a1, va_a, 32), vec![0xA0; 32]);
+
+    // Delta snapshot S2 + Restore 2: sub-range offset aliasing must STILL hold!
+    let mut lineage1 = res1.lineage;
+    let cap2 = CaptureInput {
+        quiescence: &mid.quiescence,
+        stw: &mid.stw,
+        tasks: &mid.tasks,
+        clock_rebase: Some(&mid.clocks),
+        mm: Some(&mid.mm),
+        address_spaces: &[(1, a1), (2, b1)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let snap2 = SnapshotEngine::capture_snapshot(
+        &cap2,
+        &store,
+        CaptureOptions::durable_delta(job(401), HostArch::Arm64),
+        &mut lineage1,
+        |_| {},
+    )
+    .unwrap();
+
+    let dst = TestSandbox::new();
+    let dst_thread = dst.quiescence.register();
+    let mut r_in2 = RestoreInput {
+        schema_registry: &schema,
+        clock_rebase: &dst.clocks,
+        tasks: Some(&dst.tasks),
+        mm: Some(&dst.mm),
+        thread: Some(&dst_thread),
+        deferred: None,
+        tables: &mut [],
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let res2 = SnapshotEngine::restore_snapshot(
+        &store,
+        &snap2.manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in2,
+    )
+    .unwrap();
+    let (a2, b2) = (res2.restored_spaces[0].1, res2.restored_spaces[1].1);
+
+    assert_eq!(read_bytes(&dst.mm, a2, va_a, 32), vec![0xA0; 32]);
+    assert_eq!(
+        read_bytes(&dst.mm, a2, va_a + PAGE_SIZE_U64, 32),
+        vec![0xDD; 32]
+    );
+    assert_eq!(read_bytes(&dst.mm, b2, va_b, 32), vec![0xDD; 32]);
+
+    write_bytes(&dst.mm, a2, va_a + PAGE_SIZE_U64, &[0xEE; 32]);
+    assert_eq!(read_bytes(&dst.mm, b2, va_b, 32), vec![0xEE; 32]);
+
+    for (_, as_h) in res2.restored_spaces {
+        dst.mm.destroy_address_space(&dst_thread, as_h).unwrap();
+    }
+    for fc in res2.lazy_backing_files {
+        dst.mm.destroy_file_content(&dst_thread, fc).unwrap();
+    }
+    drop(dst.mm);
+    assert_eq!(dst.pool.live_frames(), 0);
+
+    for (_, as_h) in res1.restored_spaces {
+        mid.mm.destroy_address_space(&mid_thread, as_h).unwrap();
+    }
+    for fc in res1.lazy_backing_files {
+        mid.mm.destroy_file_content(&mid_thread, fc).unwrap();
+    }
+    drop(mid.mm);
+    assert_eq!(mid.pool.live_frames(), 0);
+
+    src.mm.destroy_address_space(&thread, as_b).unwrap();
+    src.mm.destroy_address_space(&thread, as_a).unwrap();
+    drop(src.mm);
+    assert_eq!(src.pool.live_frames(), 0);
+}
+
+#[test]
+fn legacy_manifest_anonymous_map_shared_without_file_object_id_restores_cleanly() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va = 0x5000_0000u64;
+    let oid = address_space_object_id(1);
+    let mut page_data = vec![0u8; PAGE_SIZE];
+    page_data[..16].copy_from_slice(b"legacy-anon-data");
+    let data_blob = store.put_data(&page_data).unwrap().0;
+
+    let writer = ExtentTreeWriter::new(store.as_ref(), ExtentTreeConfig::default()).unwrap();
+    let (tree_root, _) = writer
+        .apply_updates(
+            None,
+            &[ExtentUpdate::set(
+                oid,
+                va / PAGE_SIZE_U64,
+                1,
+                ExtentBacking::Blob {
+                    blob_id: data_blob,
+                    blob_offset: 0,
+                    len: PAGE_SIZE as u32,
+                },
+            )],
+        )
+        .unwrap();
+
+    // Legacy manifest: anonymous MAP_SHARED VMA has `file_object_id: None` and no
+    // shared-anon entry in `file_contents`.
+    let manifest = SnapshotManifest {
+        format_version: SNAPSHOT_MANIFEST_VERSION,
+        schema_epoch: 1,
+        min_build: 1,
+        arch: HostArch::Arm64,
+        job_id: job(501),
+        parts: SnapshotParts::MEMORY,
+        mode: SnapshotMode::Full,
+        durable: true,
+        family_id: 1,
+        parent_manifest: None,
+        sandbox_epoch: 1,
+        saved_clocks: SavedClocks::default(),
+        table_entries: Vec::new(),
+        memory_tree_root: Some(tree_root),
+        memory_spaces: vec![MemorySpaceDesc {
+            object_id: oid,
+            brk_start: 0,
+            brk_current: 0,
+            vmas: vec![VmaSnapshotDesc {
+                start: va,
+                len: PAGE_SIZE_U64,
+                prot: Prot::READ.union(Prot::WRITE).0,
+                kind: MappingKind::Anonymous as u8,
+                flags: MappingFlags::SHARED.union(MappingFlags::ANONYMOUS).0,
+                file_object_id: None,
+                file_offset: 0,
+            }],
+        }],
+        file_contents: Vec::new(),
+        fs_roots: Vec::new(),
+        gpu_meta: None,
+        transient_secrets: None,
+        live_tasks: Vec::new(),
+        guest_cpu: None,
+    };
+    let (manifest_id, _) = manifest.commit(store.as_ref()).unwrap();
+
+    let dst = TestSandbox::new();
+    let dst_thread = dst.quiescence.register();
+    let schema = SchemaRegistry::new();
+    let mut r_in = RestoreInput {
+        schema_registry: &schema,
+        clock_rebase: &dst.clocks,
+        tasks: Some(&dst.tasks),
+        mm: Some(&dst.mm),
+        thread: Some(&dst_thread),
+        deferred: None,
+        tables: &mut [],
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let res = SnapshotEngine::restore_snapshot(
+        &store,
+        &manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in,
+    )
+    .unwrap();
+    let as_h = res.restored_spaces[0].1;
+    assert_eq!(read_bytes(&dst.mm, as_h, va, 16), b"legacy-anon-data");
+
+    for (_, h) in res.restored_spaces {
+        dst.mm.destroy_address_space(&dst_thread, h).unwrap();
+    }
+    for fc in res.lazy_backing_files {
+        dst.mm.destroy_file_content(&dst_thread, fc).unwrap();
+    }
+    drop(dst.mm);
+    assert_eq!(dst.pool.live_frames(), 0);
+}
+
+struct FailingRebuilder;
+
+impl HostResourceRebuilder for FailingRebuilder {
+    fn name(&self) -> &str {
+        "failing-rebuilder"
+    }
+
+    fn rebuild(&self, _ctx: &RebuildContext<'_>) -> Result<(), SnapshotError> {
+        Err(SnapshotError::HookFailed {
+            hook_name: "failing-rebuilder".into(),
+            reason: "injected restore failure".into(),
+        })
+    }
+}
+
+#[test]
+fn restore_error_cleans_up_shared_anon_file_contents_without_leaks() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let src = TestSandbox::new();
+    let thread = src.quiescence.register();
+
+    let rw = Prot::READ.union(Prot::WRITE);
+    let shared_va = 0x6000_0000u64;
+    let as_a = src.mm.create_address_space(&thread).unwrap();
+    src.mm
+        .mmap_anonymous(
+            &thread,
+            as_a,
+            shared_va,
+            2 * PAGE_SIZE_U64,
+            rw,
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    write_bytes(&src.mm, as_a, shared_va, b"warm-shared-bytes");
+    let as_b = src.mm.fork_cow(&thread, as_a).unwrap();
+
+    let mut lineage = SnapshotLineage::new();
+    let cap = CaptureInput {
+        quiescence: &src.quiescence,
+        stw: &src.stw,
+        tasks: &src.tasks,
+        clock_rebase: Some(&src.clocks),
+        mm: Some(&src.mm),
+        address_spaces: &[(1, as_a), (2, as_b)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+    let snap = SnapshotEngine::capture_snapshot(
+        &cap,
+        &store,
+        CaptureOptions::durable_full(job(601), HostArch::Arm64),
+        &mut lineage,
+        |_| {},
+    )
+    .unwrap();
+
+    let shared_oid = snap.manifest.file_contents[0].object_id;
+    let profile = BlobProfile::new(
+        "shared-anon-warm",
+        vec![LogicalPageRange::new(shared_oid, 0, 2)],
+    );
+
+    let dst = TestSandbox::new();
+    let dst_thread = dst.quiescence.register();
+    let schema = SchemaRegistry::new();
+    let fail = FailingRebuilder;
+    let mut r_opts = RestoreOptions::resume(1);
+    r_opts.preload_profile = Some(profile);
+    r_opts.bulk_map_preloaded = true;
+
+    let mut r_in = RestoreInput {
+        schema_registry: &schema,
+        clock_rebase: &dst.clocks,
+        tasks: Some(&dst.tasks),
+        mm: Some(&dst.mm),
+        thread: Some(&dst_thread),
+        deferred: None,
+        tables: &mut [],
+        resource_rebuilders: &[&fail],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let err = SnapshotEngine::restore_snapshot(&store, &snap.manifest_id, r_opts, &mut r_in)
+        .err()
+        .expect("expected injected restore failure");
+    assert!(matches!(err, SnapshotError::HookFailed { .. }));
+
+    // RAII cleanup guard must have destroyed all restored spaces and shared-anon FileContents
+    // without leaking any frames or double-destroying handles.
+    drop(dst.mm);
+    assert_eq!(dst.pool.live_frames(), 0);
+
+    src.mm.destroy_address_space(&thread, as_b).unwrap();
+    src.mm.destroy_address_space(&thread, as_a).unwrap();
+    drop(src.mm);
+    assert_eq!(src.pool.live_frames(), 0);
+}
