@@ -35,6 +35,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         "diff" => cmd_diff(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "triage" => cmd_triage(&args[1..]),
+        "-V" | "--version" => {
+            write_stdout_ignore_broken_pipe(&format!("{}\n", crate::version_string()))
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -49,6 +52,7 @@ pub fn print_usage() {
     eprintln!(
         "rvisor-conformance — gVisor Linux syscall conformance harness\n\n\
          Usage:\n\
+         \x20 rvisor-conformance -V | --version\n\
          \x20 rvisor-conformance catalog --gvisor-dir <path> [--arch x86_64|aarch64] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--json] [--out <file>]\n\
          \x20 rvisor-conformance presets\n\
          \x20 rvisor-conformance build   --gvisor-dir <path> [--out-dir <dir>] [--cache-dir <dir>] [--arch x86_64|aarch64] [--tier <tier>] [--preset <preset>] [--category <cat>] [--filter <substr>] [--jobs <n>] [--cxx <compiler>] [--force] [--rebuild-deps]\n\
@@ -627,10 +631,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let s = &matrix.summary;
     println!(
-        "\nConformance run summary (runner={}, wall={}):\n\
+        "\nConformance run summary (runner={}, binary_version={}, wall={}):\n\
          \x20 Binaries: {} total | {} passed | {} failed | {} skipped | {} crashed | {} timed_out | {} error\n\
          \x20 Subtests: {} total | {} passed | {} failed | {} skipped | {} crashed | {} not_run",
         matrix.host.runner,
+        matrix.binary_version,
         format_duration_ms(matrix.wall_elapsed_ms),
         s.binaries_total,
         s.binaries_passed,

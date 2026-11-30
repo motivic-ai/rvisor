@@ -245,6 +245,7 @@ fn make_worker_config(
         inherit_warden_stdout: false,
         peer_key_file: None,
         cgroup_root: None,
+        pager_admin_sock: None,
         net: None,
         spec_validator: None,
         snapshot_committed_hook: None,

@@ -92,6 +92,7 @@ impl Default for LoadgenConfig {
 /// Completed load generator report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadgenReport {
+    pub binary_version: String,
     pub target: String,
     pub tier: LoadgenTier,
     pub requests: usize,
@@ -116,6 +117,7 @@ impl LoadgenReport {
     pub fn format_human(&self) -> String {
         let mut out = String::new();
         out.push_str("=== rvisor loadgen ===\n");
+        out.push_str(&format!("binary_version   : {}\n", self.binary_version));
         out.push_str(&format!("target           : {}\n", self.target));
         out.push_str(&format!("tier             : {}\n", self.tier.as_str()));
         out.push_str(&format!(
@@ -146,7 +148,8 @@ impl LoadgenReport {
     /// Format compact RFC 8259 JSON without external crates.
     pub fn format_json(&self) -> String {
         format!(
-            "{{\"target\":\"{}\",\"tier\":\"{}\",\"requests\":{},\"concurrency\":{},\"retries_sent\":{},\"retries_matched\":{},\"terminates_sent\":{},\"terminates_ok\":{},\"terminate_errors\":{},\"elapsed_ms\":{:.3},\"creates_per_sec\":{:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"max_ms\":{:.3},\"duplicates\":{},\"losses\":{}}}",
+            "{{\"binary_version\":\"{}\",\"target\":\"{}\",\"tier\":\"{}\",\"requests\":{},\"concurrency\":{},\"retries_sent\":{},\"retries_matched\":{},\"terminates_sent\":{},\"terminates_ok\":{},\"terminate_errors\":{},\"elapsed_ms\":{:.3},\"creates_per_sec\":{:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"max_ms\":{:.3},\"duplicates\":{},\"losses\":{}}}",
+            escape_json(&self.binary_version),
             escape_json(&self.target),
             self.tier.as_str(),
             self.requests,
@@ -254,6 +257,7 @@ pub fn run_loadgen(config: &LoadgenConfig) -> Result<LoadgenReport, String> {
     let target = parse_target(&config.target)?;
     if config.requests == 0 {
         return Ok(LoadgenReport {
+            binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
             target: config.target.clone(),
             tier: config.tier,
             requests: 0,
@@ -576,6 +580,7 @@ fn aggregate_results(
     };
 
     LoadgenReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         target: config.target.clone(),
         tier: config.tier,
         requests: n,
