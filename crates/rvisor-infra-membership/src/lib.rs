@@ -10,6 +10,7 @@ pub mod client;
 mod codec;
 pub mod error;
 pub mod events;
+pub mod mtls;
 pub mod node;
 pub mod server;
 pub mod state_machine;
@@ -19,6 +20,10 @@ pub mod wire;
 pub use client::{MembershipClient, PingReply, RemoteEventStream};
 pub use error::{MembershipError, RpcErrorCode, RpcErrorInfo};
 pub use events::{EventHub, EventSubscription, MAX_SUBSCRIBER_QUEUE_LEN, RecvTimeoutError};
+pub use mtls::{
+    DEFAULT_MEMBERSHIP_MTLS_TIMEOUT, MembershipMtlsConfig, MembershipMtlsConnector,
+    MembershipMtlsError, MembershipMtlsListener, MembershipPeerRole, VerifiedMembershipPeer,
+};
 pub use node::MembershipNode;
 pub use server::{
     DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_IDLE_READ_TIMEOUT, DEFAULT_MAX_CONNECTIONS,

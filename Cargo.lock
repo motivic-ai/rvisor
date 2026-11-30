@@ -1143,6 +1143,7 @@ name = "rvisor-infra-membership"
 version = "0.1.0"
 dependencies = [
  "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-protocol",
 ]
 
