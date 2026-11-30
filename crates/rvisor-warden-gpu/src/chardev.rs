@@ -30,9 +30,10 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED};
@@ -53,6 +54,12 @@ use crate::passthrough::{
 };
 use crate::pinned::AddressSpaceId;
 
+pub use crate::chardev_handover::{
+    MAX_CHARDEV_HANDOVER_LEASE_FDS, MAX_CHARDEV_HANDOVER_PROXY_STATE_BYTES,
+    NVIDIA_CHARDEV_HANDOVER_MAGIC, NVIDIA_CHARDEV_HANDOVER_VERSION, NvidiaChardevHandoverState,
+    install_nvidia_devices_from_handover,
+};
+
 /// File kind of `/dev/nvidiactl`, `/dev/nvidia<N>`, and `/dev/nvidia-uvm`.
 pub const NVIDIA_FILE_KIND: FileKind = FileKind::GPU_NVIDIA;
 /// File kind of `/dev/dxg`.
@@ -67,8 +74,8 @@ pub const NVIDIA_UVM_MAJOR: u32 = 510;
 pub const DXG_MAJOR: u32 = 10;
 pub const DXG_MINOR: u32 = 63;
 
-const NODE_CTL: u64 = u64::MAX;
-const NODE_UVM: u64 = u64::MAX - 1;
+pub(crate) const NODE_CTL: u64 = u64::MAX;
+pub(crate) const NODE_UVM: u64 = u64::MAX - 1;
 const NODE_DXG: u64 = 0;
 const NVIDIA_POLL_EVENTS: u32 = PollEvents::IN.0 | PollEvents::PRI.0;
 /// Linux `DEFAULT_POLLMASK` (`POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM`) for files without `.poll`.
@@ -160,6 +167,7 @@ fn install<B: BrokerTransport + 'static>(
         waiters,
         registry,
         leases: Mutex::new(BTreeMap::new()),
+        handed_over: Arc::new(AtomicBool::new(false)),
     });
     if let Err(err) =
         vfs.try_register_file_ops(NVIDIA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>)
@@ -172,7 +180,7 @@ fn install<B: BrokerTransport + 'static>(
 
 /// Readiness listeners of blocked `poll`/`epoll` callers on NVIDIA files.
 #[derive(Default)]
-struct PollWaiters {
+pub(crate) struct PollWaiters {
     next: AtomicU64,
     list: Mutex<Vec<(u64, Arc<dyn ReadinessListener>)>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -215,7 +223,9 @@ impl PollWaiters {
 }
 
 /// One thread per proxy: wake all waiters per broker notification, and once more at the end.
-fn spawn_poll_waker(mut notifier: Box<dyn PollNotifier>) -> io::Result<Arc<PollWaiters>> {
+pub(crate) fn spawn_poll_waker(
+    mut notifier: Box<dyn PollNotifier>,
+) -> io::Result<Arc<PollWaiters>> {
     let waiters = Arc::new(PollWaiters::default());
     let bg = Arc::clone(&waiters);
     let handle = thread::Builder::new()
@@ -258,7 +268,7 @@ pub fn install_dxg_device<B: BrokerTransport + 'static>(
     add_node(thread, dev, b"dxg", rdev, DXG_FILE_KIND, NODE_DXG)
 }
 
-fn add_node(
+pub(crate) fn add_node(
     thread: &RegisteredThread,
     dev: &Filesystem,
     name: &[u8],
@@ -281,9 +291,40 @@ pub struct NvidiaDeviceFile<B: BrokerTransport + 'static> {
     registry: Option<Arc<dyn DeviceRegistry>>,
     /// The open files' share of each broker descriptor; every mapping holds another.
     leases: Mutex<BTreeMap<u32, Arc<FdLease<B>>>>,
+    /// Shared handover flag: once set on outgoing Warden A after standby commit,
+    /// dropping any [`FdLease`] skips `proxy.close_fd` so broker descriptors now
+    /// owned by Warden B remain open.
+    handed_over: Arc<AtomicBool>,
 }
 
 impl<B: BrokerTransport + 'static> NvidiaDeviceFile<B> {
+    pub(crate) fn from_handover_parts(
+        proxy: Arc<NvidiaProxy<B>>,
+        waiters: Option<Arc<PollWaiters>>,
+        registry: Option<Arc<dyn DeviceRegistry>>,
+        open_lease_fds: &[u32],
+    ) -> Self {
+        let handed_over = Arc::new(AtomicBool::new(false));
+        let mut leases = BTreeMap::new();
+        for &fd in open_lease_fds {
+            leases.insert(
+                fd,
+                Arc::new(FdLease {
+                    proxy: Arc::clone(&proxy),
+                    fd: GuestFd(fd),
+                    handed_over: Arc::clone(&handed_over),
+                }),
+            );
+        }
+        Self {
+            proxy,
+            waiters,
+            registry,
+            leases: Mutex::new(leases),
+            handed_over,
+        }
+    }
+
     /// Number of registered `poll`/`epoll` waiters (for teardown checks).
     pub fn poll_waiter_count(&self) -> usize {
         self.waiters.as_ref().map_or(0, |w| w.len())
@@ -293,16 +334,87 @@ impl<B: BrokerTransport + 'static> NvidiaDeviceFile<B> {
     pub fn poll_waker(&self) -> Option<PollWaker> {
         self.waiters.as_ref().map(|w| PollWaker(Arc::clone(w)))
     }
+
+    /// Marks this device file as handed over to a standby warden so that
+    /// dropping any remaining [`FdLease`] skips `proxy.close_fd`.
+    pub fn mark_handed_over(&self) {
+        self.handed_over.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Self::mark_handed_over`] has been called.
+    pub fn is_handed_over(&self) -> bool {
+        self.handed_over.load(Ordering::Acquire)
+    }
+
+    /// The underlying [`NvidiaProxy`].
+    pub fn proxy(&self) -> &Arc<NvidiaProxy<B>> {
+        &self.proxy
+    }
+
+    /// Sorted [`GuestFd`] ids currently held in `self.leases`.
+    pub fn open_lease_fds(&self) -> Vec<u32> {
+        self.lock_leases().keys().copied().collect()
+    }
+
+    /// Quiesces the underlying [`NvidiaProxy`], drains in-flight ioctls up to
+    /// `timeout`, and exports a validated [`NvidiaChardevHandoverState`].
+    ///
+    /// On error after quiescing, clears the upgrade fence before returning so
+    /// Warden A can continue serving.
+    pub fn quiesce_and_export_handover(
+        &self,
+        timeout: Duration,
+    ) -> Result<NvidiaChardevHandoverState, PassthroughError> {
+        let proxy_state = self.proxy.quiesce_and_export_upgrade_state(timeout)?;
+        let open_lease_fds = self.open_lease_fds();
+        let state = NvidiaChardevHandoverState {
+            proxy_state,
+            open_lease_fds,
+        };
+        if let Err(err) = state.validate() {
+            self.proxy.resume_after_aborted_upgrade();
+            return Err(err);
+        }
+        Ok(state)
+    }
+
+    /// Clears the upgrade quiesce fence after an aborted handover so Warden A
+    /// resumes normal ioctl service.
+    pub fn resume_after_aborted_handover(&self) {
+        self.proxy.resume_after_aborted_upgrade();
+    }
+
+    /// Promotes a standby proxy to `Active` after broker `CommitActive` succeeds.
+    pub fn commit_active(&self) {
+        self.proxy.commit_active();
+    }
+
+    /// Best-effort warden-side `MAP_SHARED` view of a restored GPU device
+    /// descriptor for fault-tolerant `copy_in` / `copy_out`.
+    #[cfg(target_os = "linux")]
+    pub fn map_restored_device_io(
+        &self,
+        fd: &OwnedFd,
+        offset: u64,
+        len: u64,
+        page_size: u64,
+        may_write: bool,
+    ) -> Option<Arc<dyn DeviceIo>> {
+        map_warden_device_io(fd, offset, len, page_size, may_write)
+    }
 }
 
 struct FdLease<B: BrokerTransport> {
     proxy: Arc<NvidiaProxy<B>>,
     fd: GuestFd,
+    handed_over: Arc<AtomicBool>,
 }
 
 impl<B: BrokerTransport> Drop for FdLease<B> {
     fn drop(&mut self) {
-        let _ = self.proxy.close_fd(self.fd);
+        if !self.handed_over.load(Ordering::Acquire) {
+            let _ = self.proxy.close_fd(self.fd);
+        }
     }
 }
 
@@ -414,6 +526,7 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
         let lease = Arc::new(FdLease {
             proxy: Arc::clone(&self.proxy),
             fd: guest_fd,
+            handed_over: Arc::clone(&self.handed_over),
         });
         self.lock_leases().insert(guest_fd.0, lease);
         Ok((u64::from(guest_fd.0), node))

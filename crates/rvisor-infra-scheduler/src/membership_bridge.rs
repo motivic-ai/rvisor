@@ -310,13 +310,22 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Monotonic per-lease lifecycle lattice matching C0 membership state transitions:
-/// within a single `LeaseTerm`, transitions only move forward (`Active -> Draining -> Departed`).
+/// Per-lease lifecycle state matching C0 membership transitions:
+/// within a single `LeaseTerm`, `Active <-> Cordoned` is reversible for ops cordoning,
+/// while `Draining` and `Departed` are irreversible forward transitions
+/// (`Active | Cordoned -> Draining -> Departed`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum WorkerPhase {
     Active = 0,
-    Draining = 1,
-    Departed = 2,
+    Cordoned = 1,
+    Draining = 2,
+    Departed = 3,
+}
+
+impl WorkerPhase {
+    const fn blocks_placement(self) -> bool {
+        !matches!(self, Self::Active)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -338,6 +347,8 @@ enum AppliedTransition {
         lease_expires_at: Instant,
         became_draining: bool,
     },
+    Cordoned,
+    Uncordoned,
     Draining {
         worker_id: WorkerId,
         lease_term: LeaseTerm,
@@ -529,7 +540,7 @@ impl MembershipWorkerBridge {
             if !rec.status.is_departed() {
                 live_ids.insert(rec.worker_id);
             }
-            match self.apply_worker_record_inner(rec, table, reservations, now) {
+            match self.apply_worker_record_inner(rec, table, reservations, now, true) {
                 RecordApplyOutcome::Applied(delta) => {
                     summary.upserted += 1;
                     deltas.push(delta);
@@ -595,7 +606,7 @@ impl MembershipWorkerBridge {
     ) -> Option<AppliedTransition> {
         match event {
             MembershipEvent::WorkerJoined(rec) => {
-                match self.apply_worker_record_inner(rec, table, reservations, now) {
+                match self.apply_worker_record_inner(rec, table, reservations, now, false) {
                     RecordApplyOutcome::Applied(delta) | RecordApplyOutcome::Evicted(delta) => {
                         self.stats.events_applied = self.stats.events_applied.saturating_add(1);
                         Some(delta)
@@ -604,6 +615,22 @@ impl MembershipWorkerBridge {
                     | RecordApplyOutcome::HistoricalDeparted
                     | RecordApplyOutcome::StaleIgnored => None,
                 }
+            }
+            MembershipEvent::WorkerCordoned {
+                worker_id,
+                lease_term,
+            } => {
+                let delta = self.apply_cordoned_inner(*worker_id, *lease_term, table)?;
+                self.stats.events_applied = self.stats.events_applied.saturating_add(1);
+                Some(delta)
+            }
+            MembershipEvent::WorkerUncordoned {
+                worker_id,
+                lease_term,
+            } => {
+                let delta = self.apply_uncordoned_inner(*worker_id, *lease_term, table)?;
+                self.stats.events_applied = self.stats.events_applied.saturating_add(1);
+                Some(delta)
             }
             MembershipEvent::WorkerDraining {
                 worker_id,
@@ -666,20 +693,24 @@ impl MembershipWorkerBridge {
             return false;
         };
 
-        let incoming_phase = if outcome.status.is_draining() {
-            WorkerPhase::Draining
-        } else {
-            WorkerPhase::Active
+        let incoming_phase = match outcome.status {
+            WorkerStatus::Active => WorkerPhase::Active,
+            WorkerStatus::Cordoned => WorkerPhase::Cordoned,
+            WorkerStatus::Draining { .. } => WorkerPhase::Draining,
+            WorkerStatus::Departed { .. } => WorkerPhase::Departed,
         };
 
         let prev = self.observed.get(&outcome.worker_id).copied();
         let effective_phase = match prev {
-            Some(p) if p.lease_term == outcome.lease_term => p.phase.max(incoming_phase),
+            Some(p) if p.lease_term == outcome.lease_term && p.phase >= WorkerPhase::Draining => {
+                p.phase.max(incoming_phase)
+            }
             _ => incoming_phase,
         };
-        let was_draining_in_table = table
-            .index_of(outcome.worker_id)
-            .is_some_and(|idx| table.row(idx).is_draining());
+        let became_draining = effective_phase == WorkerPhase::Draining
+            && prev.is_none_or(|p| {
+                p.lease_term != outcome.lease_term || p.phase < WorkerPhase::Draining
+            });
 
         self.observed.insert(
             outcome.worker_id,
@@ -693,12 +724,14 @@ impl MembershipWorkerBridge {
 
         reservations.advance_lease_term(outcome.worker_id, outcome.lease_term);
         let updated_deadline = table.set_lease_expires_at(outcome.worker_id, expires_at);
-        if effective_phase == WorkerPhase::Draining {
+        if effective_phase.blocks_placement() {
             table.set_draining(outcome.worker_id, true);
+        } else if prev.is_some_and(|p| p.phase == WorkerPhase::Cordoned) {
+            table.set_draining(outcome.worker_id, false);
         }
         if updated_deadline {
             self.stats.workers_renewed = self.stats.workers_renewed.saturating_add(1);
-            if effective_phase == WorkerPhase::Draining && !was_draining_in_table {
+            if became_draining {
                 self.stats.workers_draining = self.stats.workers_draining.saturating_add(1);
             }
             self.stats.events_applied = self.stats.events_applied.saturating_add(1);
@@ -712,9 +745,11 @@ impl MembershipWorkerBridge {
         table: &mut WorkerTable,
         reservations: &mut ReservationTracker,
         now: Instant,
+        from_snapshot: bool,
     ) -> RecordApplyOutcome {
         let incoming_phase = match rec.status {
             WorkerStatus::Active => WorkerPhase::Active,
+            WorkerStatus::Cordoned => WorkerPhase::Cordoned,
             WorkerStatus::Draining { .. } => WorkerPhase::Draining,
             WorkerStatus::Departed { .. } => WorkerPhase::Departed,
         };
@@ -761,7 +796,14 @@ impl MembershipWorkerBridge {
         let locality = membership_locality_to_worker_locality(&rec.locality);
         let is_same_term = prev_fence.is_some_and(|p| p.lease_term == rec.lease_term);
         let effective_phase = if is_same_term {
-            prev_fence.unwrap().phase.max(incoming_phase)
+            let prev_phase = prev_fence.unwrap().phase;
+            if prev_phase >= WorkerPhase::Draining {
+                prev_phase.max(incoming_phase)
+            } else if from_snapshot {
+                incoming_phase
+            } else {
+                prev_phase.max(incoming_phase)
+            }
         } else {
             incoming_phase
         };
@@ -780,12 +822,9 @@ impl MembershipWorkerBridge {
             return RecordApplyOutcome::StaleIgnored;
         };
 
-        let was_draining_in_table =
-            existing_same_term_idx.is_some_and(|idx| table.row(idx).is_draining());
         let became_draining = effective_phase == WorkerPhase::Draining
-            && (!was_draining_in_table
-                || prev_fence
-                    .is_none_or(|p| p.lease_term != rec.lease_term || p.phase < effective_phase));
+            && prev_fence
+                .is_none_or(|p| p.lease_term != rec.lease_term || p.phase < WorkerPhase::Draining);
 
         // Preserve live capacity/telemetry and existing lease deadline when re-syncing the
         // exact same `(lease_term, lease_renewal_seq)` so snapshot refreshes never artificially
@@ -800,7 +839,7 @@ impl MembershipWorkerBridge {
             existing.reclaim_notice_ms = rec.probe.reclaim_notice_ms;
             existing.total_cpu_millis = rec.probe.total_cpu_millis;
             existing.total_memory_mib = rec.probe.total_memory_mib;
-            existing.draining = u8::from(effective_phase == WorkerPhase::Draining);
+            existing.draining = u8::from(effective_phase.blocks_placement());
 
             let deadline = if is_renewal {
                 fresh_deadline
@@ -819,7 +858,7 @@ impl MembershipWorkerBridge {
                 locality,
                 &rec.probe,
             );
-            row.draining = u8::from(effective_phase == WorkerPhase::Draining);
+            row.draining = u8::from(effective_phase.blocks_placement());
             (row, fresh_deadline, true)
         };
 
@@ -867,6 +906,9 @@ impl MembershipWorkerBridge {
         let mut effective_record = rec.clone();
         if effective_phase == WorkerPhase::Draining && !effective_record.status.is_draining() {
             effective_record.status = WorkerStatus::Draining { drain_until_ms: 0 };
+        } else if effective_phase == WorkerPhase::Cordoned && !effective_record.status.is_cordoned()
+        {
+            effective_record.status = WorkerStatus::Cordoned;
         }
 
         RecordApplyOutcome::Applied(AppliedTransition::Synced {
@@ -875,6 +917,102 @@ impl MembershipWorkerBridge {
             lease_expires_at,
             became_draining,
         })
+    }
+
+    fn apply_cordoned_inner(
+        &mut self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+        table: &mut WorkerTable,
+    ) -> Option<AppliedTransition> {
+        let prev = self.observed.get(&worker_id).copied();
+        if let Some(prev) = prev {
+            if lease_term < prev.lease_term {
+                self.stats.stale_events_ignored = self.stats.stale_events_ignored.saturating_add(1);
+                return None;
+            }
+            if lease_term == prev.lease_term && prev.phase >= WorkerPhase::Draining {
+                self.stats.stale_events_ignored = self.stats.stale_events_ignored.saturating_add(1);
+                return None;
+            }
+        }
+
+        let already_cordoned =
+            prev.is_some_and(|p| p.lease_term == lease_term && p.phase == WorkerPhase::Cordoned);
+        let renewal_seq = prev
+            .filter(|p| p.lease_term == lease_term)
+            .map_or(0, |p| p.lease_renewal_seq);
+        let lease_duration_ms = prev
+            .filter(|p| p.lease_term == lease_term)
+            .map_or(0, |p| p.lease_duration_ms);
+        self.observed.insert(
+            worker_id,
+            WorkerFenceState {
+                lease_term,
+                lease_renewal_seq: renewal_seq,
+                lease_duration_ms,
+                phase: WorkerPhase::Cordoned,
+            },
+        );
+
+        let was_blocked_in_table = table
+            .index_of(worker_id)
+            .is_some_and(|idx| table.row(idx).is_draining());
+        // Stop new placements on the worker without evicting running jobs or triggering drain hooks.
+        let updated = table.set_draining(worker_id, true);
+        if updated && (!already_cordoned || !was_blocked_in_table) {
+            Some(AppliedTransition::Cordoned)
+        } else {
+            None
+        }
+    }
+
+    fn apply_uncordoned_inner(
+        &mut self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+        table: &mut WorkerTable,
+    ) -> Option<AppliedTransition> {
+        let prev = self.observed.get(&worker_id).copied();
+        if let Some(prev) = prev {
+            if lease_term < prev.lease_term {
+                self.stats.stale_events_ignored = self.stats.stale_events_ignored.saturating_add(1);
+                return None;
+            }
+            if lease_term == prev.lease_term && prev.phase >= WorkerPhase::Draining {
+                self.stats.stale_events_ignored = self.stats.stale_events_ignored.saturating_add(1);
+                return None;
+            }
+        }
+
+        let already_active =
+            prev.is_some_and(|p| p.lease_term == lease_term && p.phase == WorkerPhase::Active);
+        let renewal_seq = prev
+            .filter(|p| p.lease_term == lease_term)
+            .map_or(0, |p| p.lease_renewal_seq);
+        let lease_duration_ms = prev
+            .filter(|p| p.lease_term == lease_term)
+            .map_or(0, |p| p.lease_duration_ms);
+        self.observed.insert(
+            worker_id,
+            WorkerFenceState {
+                lease_term,
+                lease_renewal_seq: renewal_seq,
+                lease_duration_ms,
+                phase: WorkerPhase::Active,
+            },
+        );
+
+        let was_blocked_in_table = table
+            .index_of(worker_id)
+            .is_some_and(|idx| table.row(idx).is_draining());
+        // Re-admit the uncordoned worker for new placements immediately.
+        let updated = table.set_draining(worker_id, false);
+        if updated && (!already_active || was_blocked_in_table) {
+            Some(AppliedTransition::Uncordoned)
+        } else {
+            None
+        }
     }
 
     fn apply_draining_inner(
@@ -1490,6 +1628,7 @@ fn dispatch_deltas_to_sink<S: MembershipWorkerSink>(
                     sink.on_worker_draining(record.worker_id, record.lease_term);
                 }
             }
+            AppliedTransition::Cordoned | AppliedTransition::Uncordoned => {}
             AppliedTransition::Draining {
                 worker_id,
                 lease_term,
@@ -2076,5 +2215,192 @@ mod tests {
         );
         server.shutdown();
         node.shutdown();
+    }
+
+    #[test]
+    fn cordoned_worker_stops_new_placements_and_uncordon_readmits_without_eviction() {
+        let mut bridge = MembershipWorkerBridge::default();
+        let sink = Arc::new(RecordingSink::new());
+        let stop = AtomicBool::new(false);
+        let now = Instant::now();
+        let loc = MembershipLocality::new("us-east-1", "us-east-1a", "vpc-1");
+
+        // 1. Join worker -> Active and eligible for placement.
+        let rec = sample_record(10, 2, false, WorkerStatus::Active, loc.clone());
+        apply_event_to_sink(
+            &mut bridge,
+            &MembershipEvent::WorkerJoined(rec.clone()),
+            &sink,
+            now,
+            &stop,
+        );
+        {
+            let g = sink.tables.lock().unwrap();
+            let row = g.0.row_by_id(10).expect("worker present");
+            assert!(!row.is_draining());
+            assert!(
+                g.0.host_meta[g.0.index_of(10).unwrap()]
+                    .passes_host_liveness_and_guardrails(row.is_draining(), now)
+            );
+        }
+
+        // 2. WorkerCordoned -> stops new placements WITHOUT removing worker or firing draining hook.
+        apply_event_to_sink(
+            &mut bridge,
+            &MembershipEvent::WorkerCordoned {
+                worker_id: 10,
+                lease_term: LeaseTerm(2),
+            },
+            &sink,
+            now + Duration::from_millis(5),
+            &stop,
+        );
+        {
+            let g = sink.tables.lock().unwrap();
+            let row =
+                g.0.row_by_id(10)
+                    .expect("cordoned worker must remain in table");
+            assert!(
+                row.is_draining(),
+                "cordoned worker must block new placements"
+            );
+            assert!(
+                !g.0.host_meta[g.0.index_of(10).unwrap()]
+                    .passes_host_liveness_and_guardrails(row.is_draining(), now)
+            );
+        }
+        assert_eq!(bridge.stats().workers_draining, 0);
+        assert_eq!(bridge.stats().workers_departed, 0);
+        assert!(sink.draining.lock().unwrap().is_empty());
+        assert!(sink.departed.lock().unwrap().is_empty());
+
+        // Queued pre-cordon WorkerJoined(Active) for the same lease_term must NOT uncordon it.
+        apply_event_to_sink(
+            &mut bridge,
+            &MembershipEvent::WorkerJoined(rec.clone()),
+            &sink,
+            now + Duration::from_millis(6),
+            &stop,
+        );
+        assert!(
+            sink.tables
+                .lock()
+                .unwrap()
+                .0
+                .row_by_id(10)
+                .unwrap()
+                .is_draining()
+        );
+
+        // 3. WorkerUncordoned -> restores Active so worker immediately accepts new placements.
+        apply_event_to_sink(
+            &mut bridge,
+            &MembershipEvent::WorkerUncordoned {
+                worker_id: 10,
+                lease_term: LeaseTerm(2),
+            },
+            &sink,
+            now + Duration::from_millis(10),
+            &stop,
+        );
+        {
+            let g = sink.tables.lock().unwrap();
+            let row = g.0.row_by_id(10).expect("uncordoned worker present");
+            assert!(
+                !row.is_draining(),
+                "uncordoned worker must accept new placements again"
+            );
+            assert!(
+                g.0.host_meta[g.0.index_of(10).unwrap()]
+                    .passes_host_liveness_and_guardrails(row.is_draining(), now)
+            );
+        }
+
+        // 4. Authoritative snapshot can transition Active -> Cordoned -> Active.
+        let mut snap_rec = rec.clone();
+        snap_rec.status = WorkerStatus::Cordoned;
+        apply_snapshot_to_sink(
+            &mut bridge,
+            &[snap_rec],
+            &sink,
+            now + Duration::from_millis(15),
+            &stop,
+        );
+        assert!(
+            sink.tables
+                .lock()
+                .unwrap()
+                .0
+                .row_by_id(10)
+                .unwrap()
+                .is_draining()
+        );
+        assert_eq!(bridge.stats().workers_draining, 0);
+
+        apply_snapshot_to_sink(
+            &mut bridge,
+            &[rec],
+            &sink,
+            now + Duration::from_millis(20),
+            &stop,
+        );
+        assert!(
+            !sink
+                .tables
+                .lock()
+                .unwrap()
+                .0
+                .row_by_id(10)
+                .unwrap()
+                .is_draining()
+        );
+
+        // 5. Cordoned -> Draining fires draining hook, and subsequent Uncordoned is rejected as stale.
+        apply_event_to_sink(
+            &mut bridge,
+            &MembershipEvent::WorkerCordoned {
+                worker_id: 10,
+                lease_term: LeaseTerm(2),
+            },
+            &sink,
+            now + Duration::from_millis(25),
+            &stop,
+        );
+        apply_event_to_sink(
+            &mut bridge,
+            &MembershipEvent::WorkerDraining {
+                worker_id: 10,
+                lease_term: LeaseTerm(2),
+                drain_until_ms: 60_000,
+            },
+            &sink,
+            now + Duration::from_millis(30),
+            &stop,
+        );
+        assert_eq!(bridge.stats().workers_draining, 1);
+        assert_eq!(sink.draining.lock().unwrap().len(), 1);
+
+        let stale_before = bridge.stats().stale_events_ignored;
+        apply_event_to_sink(
+            &mut bridge,
+            &MembershipEvent::WorkerUncordoned {
+                worker_id: 10,
+                lease_term: LeaseTerm(2),
+            },
+            &sink,
+            now + Duration::from_millis(35),
+            &stop,
+        );
+        assert_eq!(bridge.stats().stale_events_ignored, stale_before + 1);
+        assert!(
+            sink.tables
+                .lock()
+                .unwrap()
+                .0
+                .row_by_id(10)
+                .unwrap()
+                .is_draining(),
+            "draining worker must never be uncordoned back to Active"
+        );
     }
 }
