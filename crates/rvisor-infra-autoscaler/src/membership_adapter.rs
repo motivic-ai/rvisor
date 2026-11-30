@@ -592,7 +592,7 @@ pub fn worker_record_to_drain_target(
         ),
         probe: rec.probe.clone(),
         draining: rec.status.is_draining() || rec.status.is_departed(),
-        rebalance_cordoned: false,
+        rebalance_cordoned: rec.status.is_cordoned(),
         free_cpu_millis,
         free_memory_mib,
         active_jobs,
@@ -638,6 +638,8 @@ pub fn membership_event_to_rollout_event(
             instance_id: CloudInstanceId::new(format!("worker-{worker_id}")),
         }),
         MembershipEvent::WorkerJoined(_)
+        | MembershipEvent::WorkerCordoned { .. }
+        | MembershipEvent::WorkerUncordoned { .. }
         | MembershipEvent::WorkerDeparted { .. }
         | MembershipEvent::GroupReplicasUpdated { .. }
         | MembershipEvent::RegionStatusChanged(_) => None,
@@ -1012,5 +1014,64 @@ mod tests {
             total >= Duration::from_secs(2),
             "retry budget {total:?} must cover Raft election + check_quorum window"
         );
+    }
+
+    #[test]
+    fn cordoned_worker_emits_no_drain_triggers_and_is_not_treated_as_draining_or_departed() {
+        let now_ms = 1_750_000_000_000u64;
+
+        // Ops-only WorkerCordoned / WorkerUncordoned NEVER emit a rollout/drain trigger,
+        // even for reclaimable spot workers.
+        let cordon_ev = MembershipEvent::WorkerCordoned {
+            worker_id: 77,
+            lease_term: LeaseTerm(4),
+        };
+        let uncordon_ev = MembershipEvent::WorkerUncordoned {
+            worker_id: 77,
+            lease_term: LeaseTerm(4),
+        };
+        assert_eq!(
+            membership_event_to_rollout_event(&cordon_ev, true, now_ms),
+            None
+        );
+        assert_eq!(
+            membership_event_to_rollout_event(&cordon_ev, false, now_ms),
+            None
+        );
+        assert_eq!(
+            membership_event_to_rollout_event(&uncordon_ev, true, now_ms),
+            None
+        );
+        assert_eq!(
+            membership_event_to_rollout_event(&uncordon_ev, false, now_ms),
+            None
+        );
+
+        let rec = WorkerRecord {
+            worker_id: 77,
+            identity: "ops-cordoned-spot".into(),
+            listen_addr: "127.0.0.1:41077".into(),
+            probe: sample_join_req("ops-cordoned-spot", 41077, true).probe,
+            locality: MembershipLocality::new("us-east-1", "us-east-1a", "vpc-1"),
+            lease_term: LeaseTerm(4),
+            lease_renewal_seq: 2,
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0u8; 32],
+            telemetry_interval_ms: 5_000,
+            status: WorkerStatus::Cordoned,
+        };
+
+        // Rollout state preserves distinction: healthy (not departed), not draining, no reclaim notice.
+        let rollout_state = worker_record_to_rollout_state(&rec, false);
+        assert!(rollout_state.healthy);
+        assert!(!rollout_state.draining);
+        assert!(!rollout_state.has_reclaim_notice);
+
+        // Drain target projection marks rebalance_cordoned = true (do not migrate jobs onto a
+        // cordoned host) while keeping draining = false (not evacuating or departed).
+        let target = worker_record_to_drain_target(&rec, 1, 4000, 8192, 3);
+        assert!(!target.draining);
+        assert!(target.rebalance_cordoned);
     }
 }

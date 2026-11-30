@@ -485,21 +485,39 @@ fn handle_subscribe_stream(
             return;
         }
         seq += 1;
-        if let WorkerStatus::Draining { drain_until_ms } = status {
-            if write_membership_frame(
-                stream,
-                seq,
-                &MembershipMessage::Event(MembershipEvent::WorkerDraining {
-                    worker_id: wid,
-                    lease_term: lt,
-                    drain_until_ms,
-                }),
-            )
-            .is_err()
-            {
-                return;
+        match status {
+            WorkerStatus::Draining { drain_until_ms } => {
+                if write_membership_frame(
+                    stream,
+                    seq,
+                    &MembershipMessage::Event(MembershipEvent::WorkerDraining {
+                        worker_id: wid,
+                        lease_term: lt,
+                        drain_until_ms,
+                    }),
+                )
+                .is_err()
+                {
+                    return;
+                }
+                seq += 1;
             }
-            seq += 1;
+            WorkerStatus::Cordoned => {
+                if write_membership_frame(
+                    stream,
+                    seq,
+                    &MembershipMessage::Event(MembershipEvent::WorkerCordoned {
+                        worker_id: wid,
+                        lease_term: lt,
+                    }),
+                )
+                .is_err()
+                {
+                    return;
+                }
+                seq += 1;
+            }
+            WorkerStatus::Active | WorkerStatus::Departed { .. } => {}
         }
     }
 
@@ -604,6 +622,32 @@ fn dispatch_rpc(node: &MembershipNode, msg: MembershipMessage) -> MembershipMess
                 error: None,
             },
             Err(err) => MembershipMessage::MarkDrainingReply {
+                record: None,
+                error: Some(RpcErrorInfo::from_error(&err)),
+            },
+        },
+        MembershipMessage::MarkCordoned {
+            worker_id,
+            lease_term,
+        } => match node.mark_cordoned(worker_id, lease_term) {
+            Ok(record) => MembershipMessage::MarkCordonedReply {
+                record: Some(record),
+                error: None,
+            },
+            Err(err) => MembershipMessage::MarkCordonedReply {
+                record: None,
+                error: Some(RpcErrorInfo::from_error(&err)),
+            },
+        },
+        MembershipMessage::UncordonWorker {
+            worker_id,
+            lease_term,
+        } => match node.uncordon_worker(worker_id, lease_term) {
+            Ok(record) => MembershipMessage::UncordonWorkerReply {
+                record: Some(record),
+                error: None,
+            },
+            Err(err) => MembershipMessage::UncordonWorkerReply {
                 record: None,
                 error: Some(RpcErrorInfo::from_error(&err)),
             },
