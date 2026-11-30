@@ -16,7 +16,7 @@
 //! ```text
 //! Header (32 bytes, 8-byte aligned):
 //!   0..4   magic           = b"RVIM"
-//!   4..6   version         = 1u16
+//!   4..6   version         = 1u16 (no xattrs) or 2u16 (with trailing xattrs section)
 //!   6..8   flags           = 0u16 (reserved)
 //!   8..12  root_inode      = 1u32
 //!   12..16 inode_count     : u32 (>= 1)
@@ -33,8 +33,11 @@
 //! Variable tail:
 //!   string_pool : string_pool_len bytes (raw POSIX names and symlink targets)
 //!   config      : config_len bytes (ImageConfig UTF-8 length-prefixed lists and strings)
+//!   xattrs      : (version == 2 only) length-prefixed per-inode extended attributes table,
+//!                 strictly sorted by ascending inode_id and ascending unique xattr name
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use rvisor_blob::{BlobClass, BlobId, IndexEnvelope, IndexKind};
@@ -44,11 +47,29 @@ use crate::error::ImageError;
 /// Binary magic header identifying an `ImageIndex` payload (`"RVIM"`).
 pub const IMAGE_MAGIC: [u8; 4] = *b"RVIM";
 
-/// Current `ImageIndex` binary payload format version.
-pub const IMAGE_VERSION: u16 = 1;
+/// Current `ImageIndex` binary payload format version (`2`, adding optional trailing xattrs).
+///
+/// Images with no extended attributes continue to encode as version `1` for 100% byte-level
+/// compatibility with existing `RVIM` v1 digests and readers.
+pub const IMAGE_VERSION: u16 = 2;
 
 /// Minimum supported `ImageIndex` binary payload format version.
 pub const MIN_IMAGE_VERSION: u16 = 1;
+
+/// Standard Linux extended attribute name for file capabilities (`security.capability`).
+pub const XATTR_SECURITY_CAPABILITY: &[u8] = b"security.capability";
+
+/// Maximum length of a single extended attribute name in bytes (matching Linux `XATTR_NAME_MAX`).
+pub const MAX_XATTR_NAME_LEN: usize = 255;
+
+/// Maximum length of a single extended attribute value in bytes (matching Linux `XATTR_SIZE_MAX`).
+pub const MAX_XATTR_VALUE_LEN: usize = 64 * 1024;
+
+/// Maximum number of extended attributes attached to a single inode.
+pub const MAX_XATTRS_PER_INODE: usize = 64;
+
+/// Maximum total extended attribute bytes (`sum(name.len() + value.len())`) across one image.
+pub const MAX_TOTAL_XATTR_BYTES_PER_IMAGE: usize = 4 * 1024 * 1024;
 
 /// Fixed byte length of the `ImageIndex` payload header.
 pub const IMAGE_HEADER_LEN: usize = 32;
@@ -161,6 +182,101 @@ impl InodeKind {
     }
 }
 
+/// Encode `(major, minor)` into the Linux userspace 64-bit `stat::st_rdev` format
+/// (matching glibc/musl `makedev` and `ingest::decode_rdev`).
+pub const fn encode_linux_rdev(major: u32, minor: u32) -> u64 {
+    let maj = major as u64;
+    let min = minor as u64;
+    (min & 0xff) | ((maj & 0xfff) << 8) | ((min & !0xff) << 12) | ((maj & !0xfff) << 32)
+}
+
+/// One extended attribute `(name, value)` pair attached to an [`ImageInode`].
+///
+/// Attribute names are raw non-empty byte strings without embedded NUL bytes (following Linux's
+/// namespace convention such as `security.capability` or `user.key`). Attribute values may carry
+/// arbitrary binary payloads (for example Linux v2/v3 `vfs_cap_data`).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ImageXattr {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+impl ImageXattr {
+    /// Construct a new [`ImageXattr`] from raw name and value bytes.
+    pub fn new(name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// Validate a single extended attribute name (non-empty, bounded by [`MAX_XATTR_NAME_LEN`], no
+/// embedded NUL bytes).
+pub fn validate_xattr_name(name: &[u8]) -> Result<(), ImageError> {
+    if name.is_empty() {
+        return Err(ImageError::InvalidFormat(
+            "xattr name must not be empty".into(),
+        ));
+    }
+    if name.len() > MAX_XATTR_NAME_LEN {
+        return Err(ImageError::InvalidFormat(format!(
+            "xattr name length {} exceeds MAX_XATTR_NAME_LEN ({MAX_XATTR_NAME_LEN})",
+            name.len()
+        )));
+    }
+    if name.contains(&0) {
+        return Err(ImageError::InvalidFormat(
+            "xattr name must not contain NUL bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a single extended attribute value (bounded by [`MAX_XATTR_VALUE_LEN`]).
+pub fn validate_xattr_value(value: &[u8]) -> Result<(), ImageError> {
+    if value.len() > MAX_XATTR_VALUE_LEN {
+        return Err(ImageError::InvalidFormat(format!(
+            "xattr value length {} exceeds MAX_XATTR_VALUE_LEN ({MAX_XATTR_VALUE_LEN})",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a per-inode xattr list (bounded count, valid names/values, strictly ascending unique
+/// names) and return the total `name.len() + value.len()` bytes.
+pub(crate) fn validate_inode_xattrs(
+    ino: ImageInodeId,
+    xattrs: &[ImageXattr],
+) -> Result<usize, ImageError> {
+    if xattrs.len() > MAX_XATTRS_PER_INODE {
+        return Err(ImageError::InvalidFormat(format!(
+            "inode {ino} has {} xattrs, exceeding MAX_XATTRS_PER_INODE ({MAX_XATTRS_PER_INODE})",
+            xattrs.len()
+        )));
+    }
+    let mut prev_name: Option<&[u8]> = None;
+    let mut bytes = 0usize;
+    for x in xattrs {
+        validate_xattr_name(&x.name)?;
+        validate_xattr_value(&x.value)?;
+        if let Some(prev) = prev_name
+            && prev >= x.name.as_slice()
+        {
+            return Err(ImageError::InvalidFormat(format!(
+                "inode {ino} xattrs are not strictly sorted with unique names"
+            )));
+        }
+        prev_name = Some(&x.name);
+        bytes = bytes
+            .checked_add(x.name.len())
+            .and_then(|n| n.checked_add(x.value.len()))
+            .ok_or_else(|| ImageError::InvalidFormat("xattr byte count overflow".into()))?;
+    }
+    Ok(bytes)
+}
+
 /// Runtime container configuration extracted from an OCI or Docker image config.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImageConfig {
@@ -207,9 +323,7 @@ impl ImageInode {
     /// Encode `(rdev_major, rdev_minor)` into the Linux userspace 64-bit `stat::st_rdev` format
     /// (matching glibc/musl `makedev` and `ingest::decode_rdev`).
     pub const fn linux_rdev(&self) -> u64 {
-        let maj = self.rdev_major as u64;
-        let min = self.rdev_minor as u64;
-        (min & 0xff) | ((maj & 0xfff) << 8) | ((min & !0xff) << 12) | ((maj & !0xfff) << 32)
+        encode_linux_rdev(self.rdev_major, self.rdev_minor)
     }
 
     /// If this inode is a directory, return `(dirent_start, dirent_count)`.
@@ -399,9 +513,16 @@ pub struct ImageIndex {
     pub extents: Vec<ImageExtent>,
     /// Raw byte pool storing directory entry names and symlink targets.
     pub string_pool: Vec<u8>,
+    /// Optional per-inode extended attributes, keyed by `ImageInodeId` (`1..=inodes.len()`),
+    /// with each inode's list strictly sorted by unique `name` bytes.
+    pub xattrs: BTreeMap<ImageInodeId, Vec<ImageXattr>>,
 }
 
 impl ImageIndex {
+    /// Return `true` if any inode in this image carries at least one extended attribute.
+    pub fn has_xattrs(&self) -> bool {
+        self.xattrs.values().any(|list| !list.is_empty())
+    }
     /// Validate every structural invariant of this [`ImageIndex`].
     pub fn validate(&self) -> Result<(), ImageError> {
         if self.inodes.is_empty() {
@@ -661,6 +782,25 @@ impl ImageIndex {
             }
         }
 
+        // Validate extended attributes (bounded sizes/counts, sorted unique names, valid inode IDs).
+        let mut total_xattr_bytes = 0usize;
+        for (&ino, list) in &self.xattrs {
+            if !ino.is_valid() || (ino.0 as usize) > inode_count {
+                return Err(ImageError::InvalidFormat(format!(
+                    "xattrs entry references out-of-bounds inode {ino} (1..={inode_count})"
+                )));
+            }
+            let inode_bytes = validate_inode_xattrs(ino, list)?;
+            total_xattr_bytes = total_xattr_bytes.checked_add(inode_bytes).ok_or_else(|| {
+                ImageError::InvalidFormat("total xattr byte count overflow".into())
+            })?;
+            if total_xattr_bytes > MAX_TOTAL_XATTR_BYTES_PER_IMAGE {
+                return Err(ImageError::InvalidFormat(format!(
+                    "total xattr bytes {total_xattr_bytes} exceeds MAX_TOTAL_XATTR_BYTES_PER_IMAGE ({MAX_TOTAL_XATTR_BYTES_PER_IMAGE})"
+                )));
+            }
+        }
+
         self.validate_tree()
     }
 
@@ -697,6 +837,10 @@ impl ImageIndex {
     }
 
     /// Encode this image index into its binary `RVIM` payload (excluding the `RVIX` envelope).
+    ///
+    /// When no inode carries extended attributes, emits `version = 1` (100% byte-identical to
+    /// `RVIM` v1). When at least one inode carries extended attributes, emits `version = 2` with
+    /// the deterministic trailing xattrs section appended after `config`.
     pub fn encode_payload(&self) -> Result<Vec<u8>, ImageError> {
         self.validate()?;
 
@@ -704,6 +848,17 @@ impl ImageIndex {
         encode_config(&mut config_bytes, &self.config)?;
         let config_len = u32::try_from(config_bytes.len())
             .map_err(|_| ImageError::InvalidFormat("encoded config exceeds u32".into()))?;
+
+        let has_xattrs = self.has_xattrs();
+        let version: u16 = if has_xattrs {
+            IMAGE_VERSION
+        } else {
+            MIN_IMAGE_VERSION
+        };
+        let mut xattr_bytes = Vec::new();
+        if has_xattrs {
+            encode_xattrs(&mut xattr_bytes, &self.xattrs)?;
+        }
 
         let inode_count = self.inodes.len() as u32;
         let dirent_count = self.dirents.len() as u32;
@@ -716,11 +871,12 @@ impl ImageIndex {
             .and_then(|n| n.checked_add(self.extents.len() * EXTENT_RECORD_LEN))
             .and_then(|n| n.checked_add(self.string_pool.len()))
             .and_then(|n| n.checked_add(config_bytes.len()))
+            .and_then(|n| n.checked_add(xattr_bytes.len()))
             .ok_or_else(|| ImageError::InvalidFormat("image payload size overflow".into()))?;
 
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&IMAGE_MAGIC);
-        out.extend_from_slice(&IMAGE_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
         out.extend_from_slice(&ROOT_INODE_ID.0.to_le_bytes());
         out.extend_from_slice(&inode_count.to_le_bytes());
@@ -740,6 +896,9 @@ impl ImageIndex {
         }
         out.extend_from_slice(&self.string_pool);
         out.extend_from_slice(&config_bytes);
+        if has_xattrs {
+            out.extend_from_slice(&xattr_bytes);
+        }
 
         debug_assert_eq!(out.len(), total_len);
         Ok(out)
@@ -842,7 +1001,7 @@ impl ImageIndex {
                 actual: payload.len(),
             });
         }
-        if payload.len() > expected_total {
+        if version == MIN_IMAGE_VERSION && payload.len() > expected_total {
             return Err(ImageError::InvalidFormat(format!(
                 "image payload has {} trailing bytes",
                 payload.len() - expected_total
@@ -872,6 +1031,11 @@ impl ImageIndex {
 
         let string_pool = payload[pool_start..config_start].to_vec();
         let config = decode_config(&payload[config_start..expected_total])?;
+        let xattrs = if version == IMAGE_VERSION {
+            decode_xattrs(&payload[expected_total..], inode_count)?
+        } else {
+            BTreeMap::new()
+        };
 
         let index = Self {
             config,
@@ -880,6 +1044,7 @@ impl ImageIndex {
             dirents,
             extents,
             string_pool,
+            xattrs,
         };
         index.validate()?;
         Ok(index)
@@ -1003,6 +1168,181 @@ fn decode_string_list(
     Ok(items)
 }
 
+fn encode_xattrs(
+    out: &mut Vec<u8>,
+    xattrs: &BTreeMap<ImageInodeId, Vec<ImageXattr>>,
+) -> Result<(), ImageError> {
+    let non_empty_count = xattrs.values().filter(|list| !list.is_empty()).count();
+    let inode_xattr_count = u32::try_from(non_empty_count)
+        .map_err(|_| ImageError::InvalidFormat("xattrs inode count exceeds u32".into()))?;
+    out.extend_from_slice(&inode_xattr_count.to_le_bytes());
+
+    for (&ino, list) in xattrs {
+        if list.is_empty() {
+            continue;
+        }
+        let entry_count = u32::try_from(list.len())
+            .map_err(|_| ImageError::InvalidFormat("inode xattr count exceeds u32".into()))?;
+        out.extend_from_slice(&ino.0.to_le_bytes());
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        for entry in list {
+            let name_len = u32::try_from(entry.name.len())
+                .map_err(|_| ImageError::InvalidFormat("xattr name length exceeds u32".into()))?;
+            let value_len = u32::try_from(entry.value.len())
+                .map_err(|_| ImageError::InvalidFormat("xattr value length exceeds u32".into()))?;
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&value_len.to_le_bytes());
+            out.extend_from_slice(&entry.name);
+            out.extend_from_slice(&entry.value);
+        }
+    }
+    Ok(())
+}
+
+fn decode_xattrs(
+    bytes: &[u8],
+    inode_count: usize,
+) -> Result<BTreeMap<ImageInodeId, Vec<ImageXattr>>, ImageError> {
+    let mut cursor = 0usize;
+    let inode_xattr_count = read_u32(bytes, &mut cursor)? as usize;
+    if inode_xattr_count == 0 {
+        return Err(ImageError::InvalidFormat(
+            "v2 image xattrs section must contain at least one inode entry".into(),
+        ));
+    }
+    if inode_xattr_count > inode_count {
+        return Err(ImageError::InvalidFormat(format!(
+            "xattrs inode count {inode_xattr_count} exceeds inode_count {inode_count}"
+        )));
+    }
+    let remaining = bytes.len() - cursor;
+    if inode_xattr_count > remaining / 8 {
+        return Err(ImageError::BufferTooShort {
+            expected: cursor.saturating_add(inode_xattr_count.saturating_mul(8)),
+            actual: bytes.len(),
+        });
+    }
+
+    let mut map = BTreeMap::new();
+    let mut prev_ino: Option<u32> = None;
+    let mut total_bytes = 0usize;
+
+    for _ in 0..inode_xattr_count {
+        let raw_ino = read_u32(bytes, &mut cursor)?;
+        let ino = ImageInodeId(raw_ino);
+        if !ino.is_valid() || (raw_ino as usize) > inode_count {
+            return Err(ImageError::InvalidFormat(format!(
+                "xattrs entry references out-of-bounds inode {ino} (1..={inode_count})"
+            )));
+        }
+        if let Some(prev) = prev_ino
+            && raw_ino <= prev
+        {
+            return Err(ImageError::InvalidFormat(format!(
+                "xattrs inode IDs are not strictly ascending at inode {ino}"
+            )));
+        }
+        prev_ino = Some(raw_ino);
+
+        let entry_count = read_u32(bytes, &mut cursor)? as usize;
+        if entry_count == 0 {
+            return Err(ImageError::InvalidFormat(format!(
+                "xattrs entry for inode {ino} has zero attributes"
+            )));
+        }
+        if entry_count > MAX_XATTRS_PER_INODE {
+            return Err(ImageError::InvalidFormat(format!(
+                "inode {ino} has {entry_count} xattrs, exceeding MAX_XATTRS_PER_INODE ({MAX_XATTRS_PER_INODE})"
+            )));
+        }
+        let rem = bytes.len() - cursor;
+        if entry_count > rem / 8 {
+            return Err(ImageError::BufferTooShort {
+                expected: cursor.saturating_add(entry_count.saturating_mul(8)),
+                actual: bytes.len(),
+            });
+        }
+
+        let mut list = Vec::with_capacity(entry_count);
+        let mut prev_name: Option<Vec<u8>> = None;
+        for _ in 0..entry_count {
+            let name_len = read_u32(bytes, &mut cursor)? as usize;
+            let value_len = read_u32(bytes, &mut cursor)? as usize;
+            if name_len == 0 {
+                return Err(ImageError::InvalidFormat(
+                    "xattr name must not be empty".into(),
+                ));
+            }
+            if name_len > MAX_XATTR_NAME_LEN {
+                return Err(ImageError::InvalidFormat(format!(
+                    "xattr name length {name_len} exceeds MAX_XATTR_NAME_LEN ({MAX_XATTR_NAME_LEN})"
+                )));
+            }
+            if value_len > MAX_XATTR_VALUE_LEN {
+                return Err(ImageError::InvalidFormat(format!(
+                    "xattr value length {value_len} exceeds MAX_XATTR_VALUE_LEN ({MAX_XATTR_VALUE_LEN})"
+                )));
+            }
+            total_bytes = total_bytes
+                .checked_add(name_len)
+                .and_then(|n| n.checked_add(value_len))
+                .ok_or_else(|| {
+                    ImageError::InvalidFormat("total xattr byte count overflow".into())
+                })?;
+            if total_bytes > MAX_TOTAL_XATTR_BYTES_PER_IMAGE {
+                return Err(ImageError::InvalidFormat(format!(
+                    "total xattr bytes {total_bytes} exceeds MAX_TOTAL_XATTR_BYTES_PER_IMAGE ({MAX_TOTAL_XATTR_BYTES_PER_IMAGE})"
+                )));
+            }
+
+            let name_end = cursor
+                .checked_add(name_len)
+                .ok_or_else(|| ImageError::InvalidFormat("xattr name offset overflow".into()))?;
+            let value_end = name_end
+                .checked_add(value_len)
+                .ok_or_else(|| ImageError::InvalidFormat("xattr value offset overflow".into()))?;
+            if value_end > bytes.len() {
+                return Err(ImageError::BufferTooShort {
+                    expected: value_end,
+                    actual: bytes.len(),
+                });
+            }
+
+            let name = &bytes[cursor..name_end];
+            if name.contains(&0) {
+                return Err(ImageError::InvalidFormat(
+                    "xattr name must not contain NUL bytes".into(),
+                ));
+            }
+            if let Some(prev) = prev_name.as_deref()
+                && prev >= name
+            {
+                return Err(ImageError::InvalidFormat(format!(
+                    "inode {ino} xattrs are not strictly sorted with unique names"
+                )));
+            }
+            let name_vec = name.to_vec();
+            let value_vec = bytes[name_end..value_end].to_vec();
+            cursor = value_end;
+
+            prev_name = Some(name_vec.clone());
+            list.push(ImageXattr {
+                name: name_vec,
+                value: value_vec,
+            });
+        }
+        map.insert(ino, list);
+    }
+
+    if cursor != bytes.len() {
+        return Err(ImageError::InvalidFormat(format!(
+            "image xattrs section has {} trailing bytes",
+            bytes.len() - cursor
+        )));
+    }
+    Ok(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,6 +1388,7 @@ mod tests {
             ],
             extents: Vec::new(),
             string_pool: b"abc".to_vec(),
+            xattrs: BTreeMap::new(),
         }
     }
 

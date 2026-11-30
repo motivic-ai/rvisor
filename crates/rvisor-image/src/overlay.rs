@@ -1569,6 +1569,7 @@ impl<'a> OverlayTree<'a> {
             dirents,
             extents,
             string_pool,
+            xattrs: Default::default(),
         };
         let envelope = index.to_envelope()?;
         let (image_id, _) = store.put_index(&envelope)?;
