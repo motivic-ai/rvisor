@@ -769,6 +769,76 @@ user	3m2.848s
 sys	12m2.203s
 ```
 
+## Raft Leader Reads: Sound Leader Lease vs ReadIndex (decided: sound leader leases enabled by default)
+
+- **Command:**
+  ```sh
+  cargo test --release -p rvisor-infra-data --test replication_bench bench_3node_raft_leader_reads_lease_vs_read_index -- --ignored --nocapture --test-threads=1
+  ```
+- **Commit:** `af27095ca0953e2ee220edf33f0224429bdf36f2` (branch `data-raft-lease`, stacked on control PR #434 `control-raft-followups`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. Shared host: 1-minute load average 16.76 at start, 26.25 at end (32 logical CPUs).
+- **What it measures:** 3-node `WalDurability::Fdatasync` Raft cluster over TCP loopback (`127.0.0.1:0`), 5 trials, 2 s per cell after 200 ms warmup, alternating mode order on every trial (odd trials: `ReadIndex` then `LeaderLease`; even trials: `LeaderLease` then `ReadIndex`) within the same invocation. Both modes serve linearizable reads (`FLAG_STALE_OK` unset) on 64 B `DictGet` and `CounterGet` with 1 and 16 closed-loop clients:
+  - `ReadIndex`: `RaftConfig::lease_reads = false`; every linearizable read pays a `ReadIndex` quorum heartbeat round.
+  - `LeaderLease`: `RaftConfig::lease_reads = true`, `lease_margin_ms = 30` (default `heartbeat_interval_ms = 30`, `election_timeout_min_ms = 120`); `RaftDataLog::linearize_barrier()` checks `ReplicatedLog::has_lease()` (lock-free atomic deadline check) and falls back to `ReadIndex` whenever the lease is inactive or expired.
+
+| op | clients | mode | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | speedup vs ReadIndex (min-max, med) | errors |
+|---|---:|---|---:|---:|---:|---:|---:|
+| DictGet | 1 | ReadIndex | 2339-2509 | 336-412 | 500-2772 | 1.00x | 0 |
+| DictGet | 1 | LeaderLease | 10546-17371 | 23-90 | 145-178 | 4.51x-7.33x (4.75x) | 0 |
+| DictGet | 16 | ReadIndex | 25309-29481 | 537-619 | 644-2499 | 1.00x | 0 |
+| DictGet | 16 | LeaderLease | 152902-691144 | 16-113 | 109-179 | 5.19x-27.30x (21.43x) | 0 |
+| CounterGet | 1 | ReadIndex | 2085-2865 | 332-479 | 671-1449 | 1.00x | 0 |
+| CounterGet | 1 | LeaderLease | 10587-31062 | 16-91 | 145-154 | 3.69x-13.97x (5.56x) | 0 |
+| CounterGet | 16 | ReadIndex | 25971-29276 | 556-582 | 665-2220 | 1.00x | 0 |
+| CounterGet | 16 | LeaderLease | 144592-721942 | 16-113 | 94-194 | 5.07x-27.80x (6.19x) | 0 |
+
+- **Decision:** enable sound leader leases by default in `rvisor-infra-data` Raft mode (with `--no-raft-lease-reads` and `--raft-lease-margin-ms` overrides in `main.rs`, and automatic `ReadIndex` fallback in `RaftDataLog::linearize_barrier()` when `has_lease()` is false). Every row is decisively outside the spread across all 5 alternating trials with 0 errors and 0 redirects: 1-client linearizable read throughput improves by 3.69x-13.97x (p50 down from 332-479 us to 16-91 us), and 16-client throughput improves by 5.07x-27.80x (up to 691k-722k ops/s, matching leader-local `CounterGetStale` while preserving linearizability).
+- **Not verified here:** bare-metal Linux (non-WSL2), idle host, arm64, or cross-host network latency (where avoiding a quorum RTT per read will widen the advantage further).
+
+```text
+trial=1/5 op=DictGet clients=1 mode=ReadIndex ops/s=2509 p50_us=388 p99_us=500 redirects=0 errors=0
+trial=1/5 op=DictGet clients=1 mode=LeaderLease ops/s=12514 p50_us=80 p99_us=150 redirects=0 errors=0
+trial=1/5 op=DictGet clients=16 mode=ReadIndex ops/s=25309 p50_us=619 p99_us=1755 redirects=0 errors=0
+trial=1/5 op=DictGet clients=16 mode=LeaderLease ops/s=677408 p50_us=16 p99_us=117 redirects=0 errors=0
+trial=1/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2865 p50_us=332 p99_us=1145 redirects=0 errors=0
+trial=1/5 op=CounterGet clients=1 mode=LeaderLease ops/s=10587 p50_us=91 p99_us=154 redirects=0 errors=0
+trial=1/5 op=CounterGet clients=16 mode=ReadIndex ops/s=27028 p50_us=582 p99_us=995 redirects=0 errors=0
+trial=1/5 op=CounterGet clients=16 mode=LeaderLease ops/s=167325 p50_us=111 p99_us=179 redirects=0 errors=0
+trial=2/5 op=DictGet clients=1 mode=LeaderLease ops/s=11307 p50_us=85 p99_us=145 redirects=0 errors=0
+trial=2/5 op=DictGet clients=1 mode=ReadIndex ops/s=2458 p50_us=392 p99_us=567 redirects=0 errors=0
+trial=2/5 op=DictGet clients=16 mode=LeaderLease ops/s=152902 p50_us=113 p99_us=178 redirects=0 errors=0
+trial=2/5 op=DictGet clients=16 mode=ReadIndex ops/s=29481 p50_us=537 p99_us=644 redirects=0 errors=0
+trial=2/5 op=CounterGet clients=1 mode=LeaderLease ops/s=14398 p50_us=78 p99_us=148 redirects=0 errors=0
+trial=2/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2587 p50_us=366 p99_us=1449 redirects=0 errors=0
+trial=2/5 op=CounterGet clients=16 mode=LeaderLease ops/s=243301 p50_us=38 p99_us=177 redirects=0 errors=0
+trial=2/5 op=CounterGet clients=16 mode=ReadIndex ops/s=29276 p50_us=578 p99_us=946 redirects=0 errors=0
+trial=3/5 op=DictGet clients=1 mode=ReadIndex ops/s=2339 p50_us=412 p99_us=582 redirects=0 errors=0
+trial=3/5 op=DictGet clients=1 mode=LeaderLease ops/s=10546 p50_us=90 p99_us=158 redirects=0 errors=0
+trial=3/5 op=DictGet clients=16 mode=ReadIndex ops/s=25317 p50_us=619 p99_us=1262 redirects=0 errors=0
+trial=3/5 op=DictGet clients=16 mode=LeaderLease ops/s=691144 p50_us=16 p99_us=109 redirects=0 errors=0
+trial=3/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2224 p50_us=479 p99_us=874 redirects=0 errors=0
+trial=3/5 op=CounterGet clients=1 mode=LeaderLease ops/s=31062 p50_us=16 p99_us=149 redirects=0 errors=0
+trial=3/5 op=CounterGet clients=16 mode=ReadIndex ops/s=25971 p50_us=580 p99_us=2220 redirects=0 errors=0
+trial=3/5 op=CounterGet clients=16 mode=LeaderLease ops/s=721942 p50_us=16 p99_us=94 redirects=0 errors=0
+trial=4/5 op=DictGet clients=1 mode=LeaderLease ops/s=11368 p50_us=88 p99_us=161 redirects=0 errors=0
+trial=4/5 op=DictGet clients=1 mode=ReadIndex ops/s=2394 p50_us=336 p99_us=2772 redirects=0 errors=0
+trial=4/5 op=DictGet clients=16 mode=LeaderLease ops/s=322739 p50_us=19 p99_us=179 redirects=0 errors=0
+trial=4/5 op=DictGet clients=16 mode=ReadIndex ops/s=28213 p50_us=562 p99_us=685 redirects=0 errors=0
+trial=4/5 op=CounterGet clients=1 mode=LeaderLease ops/s=11190 p50_us=85 p99_us=150 redirects=0 errors=0
+trial=4/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2293 p50_us=406 p99_us=682 redirects=0 errors=0
+trial=4/5 op=CounterGet clients=16 mode=LeaderLease ops/s=168697 p50_us=111 p99_us=194 redirects=0 errors=0
+trial=4/5 op=CounterGet clients=16 mode=ReadIndex ops/s=27506 p50_us=575 p99_us=715 redirects=0 errors=0
+trial=5/5 op=DictGet clients=1 mode=ReadIndex ops/s=2370 p50_us=407 p99_us=712 redirects=0 errors=0
+trial=5/5 op=DictGet clients=1 mode=LeaderLease ops/s=17371 p50_us=23 p99_us=178 redirects=0 errors=0
+trial=5/5 op=DictGet clients=16 mode=ReadIndex ops/s=27493 p50_us=537 p99_us=2499 redirects=0 errors=0
+trial=5/5 op=DictGet clients=16 mode=LeaderLease ops/s=589134 p50_us=16 p99_us=120 redirects=0 errors=0
+trial=5/5 op=CounterGet clients=1 mode=ReadIndex ops/s=2085 p50_us=467 p99_us=671 redirects=0 errors=0
+trial=5/5 op=CounterGet clients=1 mode=LeaderLease ops/s=17147 p50_us=76 p99_us=145 redirects=0 errors=0
+trial=5/5 op=CounterGet clients=16 mode=ReadIndex ops/s=28527 p50_us=556 p99_us=665 redirects=0 errors=0
+trial=5/5 op=CounterGet clients=16 mode=LeaderLease ops/s=144592 p50_us=113 p99_us=178 redirects=0 errors=0
+```
+
 ## Raw Output
 
 ```text
@@ -1743,4 +1813,197 @@ commit: 6164b6547575c88b4c21474c07e03c1a7491a568
   RingFetch long-poll wake 1c            RVDT                  4980-15491       wakes/s 
   RingFetch long-poll wake 1c            RVRP                  4320-11440       wakes/s ratio 0.38-1.79 (median 0.70) ahead 4/12
   RingFetch long-poll wake 1c            RVRP-inl-fetch        5026-14047       wakes/s ratio 0.33-2.35 (median 0.88) ahead 4/12
+```
+
+## Single Raft Group vs Sharded Multi-Raft (1 vs 16 Shards) — roadmap open decision 5
+
+- **Commit:** `7dc3e1b7942cc079278f0fd0f0e9e970b2288213`
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`opt-level = 3`)
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D (16C/32T), 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. `fdatasync` lands on a single shared WSL2 VHDX, not real NVMe. Shared host; 1-minute load average `6.93` at start and `16.11` at end (32 logical CPUs).
+- **Command:**
+  ```sh
+  ulimit -n 16384 && cargo test --release -p rvisor-infra-data --test multiraft_bench bench_multiraft_1_vs_16_shards_durable -- --ignored --nocapture --test-threads=1
+  ```
+- **What it measures:** 1 three-node Raft group vs 16 independent three-node Raft groups (48 Raft nodes + 48 `DataServer` TCP listeners in-process on `127.0.0.1:0`), every node running `WalDurability::Fdatasync` in a fresh temp directory per cell. Sixteen concurrent client threads each own one object (`shard = client_id % shards`) and issue durable `P=1` writes (`DictPut` with distinct 16 B keys + 64 B values, and `CounterAdd 1`) for 2 s after 200 ms warm-up. Four trials in one invocation, alternating `(1, 16)` on odd trials and `(16, 1)` on even trials.
+
+### Summary (4 trials, min-max; ratio = 16-shard / 1-shard within the same trial)
+
+| workload | shards | ops/s (min-max) | p50 us (min-max) | p99 us (min-max) | ratio (16s/1s) min-max (med) | errors |
+|---|---:|---:|---:|---:|---:|---:|
+| DictPut 16c P=1 durable | 1 | 2196-3772 | 4103-5960 | 6774-20196 | 1.00x | 0 |
+| DictPut 16c P=1 durable | 16 | 3839-4315 | 3589-3656 | 5646-10328 | 1.12-1.84 (1.56x) | 0 |
+| CounterAdd 16c P=1 durable | 1 | 3160-4791 | 3444-4353 | 5288-16073 | 1.00x | 0 |
+| CounterAdd 16c P=1 durable | 16 | 3855-4370 | 3595-3654 | 5554-9186 | 0.91-1.22 (1.14x) | 0 |
+
+### Process footprint (`/proc/self/status` sampled before and after starting each topology)
+
+| workload | shards | VmRSS KiB (min-max) | VmRSS delta KiB | Threads (min-max) | Threads delta |
+|---|---:|---:|---:|---:|---:|
+| DictPut 16c P=1 durable | 1 | 4924-145648 | +76..+1752 | 27-29 | +25..+27 |
+| DictPut 16c P=1 durable | 16 | 22772-136532 | +3760..+7836 | 402-410 | +400..+408 |
+| CounterAdd 16c P=1 durable | 1 | 41792-158140 | +64..+132 | 27-29 | +25..+27 |
+| CounterAdd 16c P=1 durable | 16 | 57504-158776 | +3756..+5340 | 402-406 | +400..+404 |
+
+### Reading it (not yet settled for multi-host production)
+
+- **`DictPut 16c P=1 durable`:** 16 shards wins in all 4 trials outside the spread (`3839-4315` vs `2196-3772 ops/s`, same-trial ratio `1.12x-1.84x`, median `1.56x`), with lower and tighter latency (`p50 3.59-3.66 ms` vs `4.10-5.96 ms`, `p99 5.65-10.33 ms` vs `6.77-20.20 ms`).
+- **`CounterAdd 16c P=1 durable`:** spreads overlap (`3855-4370` vs `3160-4791 ops/s`, same-trial ratio `0.91x-1.22x`, median `1.14x`, 3/4 trials >= 1.10x and trial 4 at 0.91x). Nothing is decided here on this host.
+- **Why scaling is sub-linear on this host:** in 1-shard mode, Raft group-commits up to 16 concurrent client proposals into one 3-node `fdatasync` round; in 16-shard mode, each shard has 1 client (`P=1`), issuing up to 16 independent 3-node `fdatasync` rounds concurrently against the **same single WSL2 VHDX**. Zero redirects and zero errors occurred across all 16 cells.
+- **Resource cost:** each 3-node Raft group + `DataServer`s adds ~25 threads (`+25..+27` for 1 shard vs `+400..+408` for 16 shards) and ~3.8–7.8 MiB startup RSS for 16 shards (cumulative `VmRSS` grows across sequential cells as the allocator retains freed arenas). Running 16 in-process shards requires raising the default soft `RLIMIT_NOFILE=1024` (e.g., `ulimit -n 16384`).
+- **Not verified here:** a rented 3-host NVMe cluster with independent local NVMe devices and real cross-host network RTT is required to make the final Roadmap Open Decision 5 call on single Raft group vs sharded Multi-Raft.
+
+### Raw output (`7dc3e1b7`)
+
+```text
+=== rvisor-infra-data: Single Raft group (1) vs Sharded Multi-Raft (16) ===
+soft RLIMIT_NOFILE=16384; comparing 1 vs 16 shards (48 Raft nodes + 48 DataServers)
+clients=16 trials=4 warmup_ms=200 run_ms=2000
+trial=1/4 op=DictPut shards= 1 ops/s=2196 p50_us=5842 p99_us=20196 redirects=0 errors=0 rss_kib=4924 (delta=+1752) threads=27 (delta=+25)
+trial=1/4 op=DictPut shards=16 ops/s=4049 p50_us=3589 p99_us=9567 redirects=0 errors=0 rss_kib=22772 (delta=+7836) threads=410 (delta=+408)
+trial=1/4 op=DictPut ratio(16s/1s)=1.84x
+trial=1/4 op=CounterAdd shards= 1 ops/s=3160 p50_us=4353 p99_us=16073 redirects=0 errors=0 rss_kib=41792 (delta=+132) threads=27 (delta=+25)
+trial=1/4 op=CounterAdd shards=16 ops/s=3855 p50_us=3654 p99_us=9186 redirects=0 errors=0 rss_kib=57504 (delta=+5340) threads=404 (delta=+402)
+trial=1/4 op=CounterAdd ratio(16s/1s)=1.22x
+trial=2/4 op=DictPut shards=16 ops/s=4230 p50_us=3653 p99_us=5999 redirects=0 errors=0 rss_kib=63576 (delta=+4764) threads=404 (delta=+402)
+trial=2/4 op=DictPut shards= 1 ops/s=3772 p50_us=4103 p99_us=6774 redirects=0 errors=0 rss_kib=77976 (delta=+120) threads=29 (delta=+27)
+trial=2/4 op=DictPut ratio(16s/1s)=1.12x
+trial=2/4 op=CounterAdd shards=16 ops/s=4178 p50_us=3644 p99_us=6355 redirects=0 errors=0 rss_kib=94348 (delta=+4536) threads=404 (delta=+402)
+trial=2/4 op=CounterAdd shards= 1 ops/s=3781 p50_us=3890 p99_us=9112 redirects=0 errors=0 rss_kib=95340 (delta=+124) threads=29 (delta=+27)
+trial=2/4 op=CounterAdd ratio(16s/1s)=1.10x
+trial=3/4 op=DictPut shards= 1 ops/s=2705 p50_us=5020 p99_us=15263 redirects=0 errors=0 rss_kib=101140 (delta=+76) threads=27 (delta=+25)
+trial=3/4 op=DictPut shards=16 ops/s=3839 p50_us=3656 p99_us=10328 redirects=0 errors=0 rss_kib=115140 (delta=+4224) threads=402 (delta=+400)
+trial=3/4 op=DictPut ratio(16s/1s)=1.42x
+trial=3/4 op=CounterAdd shards= 1 ops/s=3539 p50_us=3935 p99_us=13318 redirects=0 errors=0 rss_kib=124992 (delta=+100) threads=27 (delta=+25)
+trial=3/4 op=CounterAdd shards=16 ops/s=4163 p50_us=3595 p99_us=9128 redirects=0 errors=0 rss_kib=132840 (delta=+3828) threads=402 (delta=+400)
+trial=3/4 op=CounterAdd ratio(16s/1s)=1.18x
+trial=4/4 op=DictPut shards=16 ops/s=4315 p50_us=3599 p99_us=5646 redirects=0 errors=0 rss_kib=136532 (delta=+3760) threads=402 (delta=+400)
+trial=4/4 op=DictPut shards= 1 ops/s=2529 p50_us=5960 p99_us=12650 redirects=0 errors=0 rss_kib=145648 (delta=+80) threads=27 (delta=+25)
+trial=4/4 op=DictPut ratio(16s/1s)=1.71x
+trial=4/4 op=CounterAdd shards=16 ops/s=4370 p50_us=3599 p99_us=5554 redirects=0 errors=0 rss_kib=158776 (delta=+3756) threads=406 (delta=+404)
+trial=4/4 op=CounterAdd shards= 1 ops/s=4791 p50_us=3444 p99_us=5288 redirects=0 errors=0 rss_kib=158140 (delta=+64) threads=27 (delta=+25)
+trial=4/4 op=CounterAdd ratio(16s/1s)=0.91x
+```
+
+## `RVDT` v1 vs `RVRP` v2: 64–1024 Connection Scaling & Long-Poll Wake Diagnosis (Open Decision 4 + Step 7)
+
+**Decision: stay on `RVDT` v1; keep the direct `AsyncRingWaiter` optimization in `src/rpc.rs`.**
+1. **High-fanout scaling (64 / 256 / 1024 connections):** Both `DataServer` (`RVDT`) and `RvrpServer` (`RVRP`) spawn `N + 2` OS threads (`+66`, `+258`, `+1026`), because `RvrpServer` currently runs one `rvrpc-srv-conn` thread + one `mio::Poll` (epoll fd + eventfd waker = 3 server fds/conn vs `RVDT`'s 2 server fds/conn) per accepted connection rather than a shared N-to-M reactor. `RVDT` wins **12 of 12** same-trial pairs across 64, 256, and 1024 connections (median `RVRP / RVDT` 0.91 at 64c, 0.89 at 256c, 0.86 at 1024c; 10–18 µs lower p50). `RVRP` uses ~86 MiB less `VmRSS` at 1024 connections (+159.1–161.1 MiB vs `RVDT` +246.0–249.0 MiB, peak ~204–206 MiB vs ~291–293 MiB) because `RVDT`'s `handle_connection` allocates 256 KiB `BufReader` + 256 KiB `BufWriter` per connection vs `RvrpServer`'s 64 KiB `read_buf` + 64 KiB `OutBuf` + 16 KiB `reply_slab`.
+2. **Long-poll `RingFetch` wake diagnosis + `AsyncRingWaiter` fix:** Fine-grained stage timestamps located both parts of the PR #512 gap:
+   - **Worker-hop cost (~38 µs in `parked-sync`):** Previously (`RVRP-wk-fetch`), `RingFetch` always parked on a per-connection `ConnWorker` thread, paying `RingObject::cv` -> worker wake (32.4 µs) **plus** `UnaryResponder::finish` / `eventfd` `waker.wake()` (19.4 µs) -> `epoll_wait` -> `drive_write` (65.8 µs). In the back-to-back `racing` benchmark shape, only 82/1500 fetches even parked in `RingObject::cv` because the event-loop-to-worker handoff lost the race to `RingAppend`, yet every call still paid the worker-to-event-loop wake.
+   - **Fix inside `rvisor-infra-data` (`AsyncRingWaiter` + `AsyncGate`):** `DataRpcHandler` now checks `RingObject::try_fetch_or_register_waiter` inline (returning `Ready` immediately when data is present) and otherwise registers an `AsyncRingWaiter` directly on `RingObject` without spawning a `ConnWorker`. `RingObject::append_batch` encodes ready inline entries and completes the `UnaryResponder` directly on the producer thread (`notify->woke` drops from 32.4 µs to 0.1 µs). Across 12 same-trial pairs (2 × 6 trials), `RVRP` beats `RVRP-wk-fetch` **12/12** (median ratio vs `RVDT` rises from **0.86 / 0.83** to **0.96 / 0.95**), matching blocking `RVRP-inl-fetch` (**0.97 / 0.94**) while staying non-blocking, cancellable (`CancelStream` and `FRAME_CANCEL`), and preserving per-connection arrival order (`AsyncGate`).
+   - **Irreducible remaining `RvrpServer` cost (~4–5%, ~5–10 µs):** `RVRP` still trails `RVDT` in 10 of 12 same-trial pairs (median 0.95–0.96). Stage timestamps attribute this to `rvisor-rpc::RvrpServer`: +4.1–4.3 µs on inbound `send -> app_in` (`epoll_wait` + `drive_read_bounded` issuing `read` + extra `read(WouldBlock)` vs `RVDT`'s single blocking `read()`) and +1–5 µs on outbound wake+write (`eventfd` `waker.wake()` + `epoll_wait` + `shared.inner` mutex locks + `reply_slab`/`OutBuf` copy vs `RVDT`'s `Condvar` wake + direct `write()`).
+
+- **Commands:**
+  ```sh
+  ulimit -n 16384
+  RVRP_BENCH_TRIALS=4 cargo test --release -p rvisor-infra-data --test rvrp_bench rvdt_vs_rvrp_fanout_scaling -- --ignored --nocapture --test-threads=1
+  cargo test --release -p rvisor-infra-data --test rvrp_bench rvdt_vs_rvrp_longpoll_stages -- --ignored --nocapture --test-threads=1
+  RVRP_BENCH_CASE=RingFetch RVRP_BENCH_TRIALS=6 cargo test --release -p rvisor-infra-data --test rvrp_bench rvdt_vs_rvrp_same_run -- --ignored --nocapture --test-threads=1
+  ```
+  (The third command was run twice back to back, runs A and B.)
+- **Commit:** `641d4cdcd26e0cd2d242e638e3878c7410236602` (branch `data-rvrp-fanout`, clean tree; printed in each log).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. Shared host: 1-minute load average 12.40 (start), 10.71 (mid), 9.67 (end) on 32 logical CPUs.
+- **Not verified here:** bare-metal Linux, arm64, TLS, Unix sockets, or >1024 connections. In-process `VmRSS` deltas reflect glibc arena retention across trials in the same process (first trial delta is higher than later trials; both before->peak and delta are reported).
+
+### Summary: High-Fanout Connection Scaling (4 trials per tier, alternating `RVDT`/`RVRP` order)
+
+| Connections | `RVDT` ops/s (p50 µs) | `RVRP` ops/s (p50 µs) | `RVRP / RVDT` (ahead) | `RVDT` RSS delta / peak | `RVRP` RSS delta / peak | Threads delta (`RVDT` / `RVRP`) |
+|---:|---|---|---|---:|---:|---:|
+| 64 | 132,224–134,243 (115.4–116.3) | 115,006–122,978 (126.3–128.9) | 0.86–0.93, med 0.91 (0/4) | +8.4–18.8 / 22.0–25.9 MiB | +8.4–9.8 / 23.0–25.6 MiB | +66 / +66 |
+| 256 | 132,012–141,897 (111.8–117.4) | 115,363–123,234 (124.8–131.6) | 0.82–0.92, med 0.89 (0/4) | +33.8–59.4 / 76.6–79.4 MiB | +33.8–38.7 / 78.1–79.3 MiB | +258 / +258 |
+| 1024 | 124,778–143,742 (112.0–120.0) | 106,778–116,251 (131.2–135.1) | 0.81–0.87, med 0.86 (0/4) | +246.0–249.0 / 290.3–293.2 MiB | +159.1–161.1 / 204.0–206.1 MiB | +1026 / +1026 |
+
+### Summary: Long-Poll `RingFetch` Stage Breakdown (`parked-sync`, 1500/1500 parked, p50 / p99 µs)
+
+| Variant | `send->app_in` | `app_in->notify` | `notify->woke` | `woke->enc` | `enc->disp` | `disp->recv` | Total (`send->cons_recv`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `RVDT` | 47.2 / 91.9 | 0.3 / 4.7 | 32.3 / 67.1 | 1.2 / 2.6 | 31.9 / 52.8 | 16.3 / 47.2 | **131.6 / 217.9** |
+| `RVRP` (direct `AsyncRingWaiter`) | 51.5 / 93.4 | 0.3 / 0.4 | **0.1 / 0.4** | 0.3 / 0.6 | 18.9 / 39.4 | 63.4 / 102.4 | **137.1 / 208.8** |
+| `RVRP-wk-fetch` (before: `ConnWorker`) | 52.8 / 89.9 | 0.2 / 0.4 | 32.4 / 60.0 | 1.4 / 2.7 | 19.4 / 38.0 | 65.8 / 118.9 | **174.9 / 264.5** |
+| `RVRP-inl-fetch` (blocking event loop) | 51.3 / 82.4 | 0.3 / 4.7 | 32.2 / 57.4 | 1.3 / 2.7 | 0.1 / 0.5 | 48.9 / 77.9 | **136.2 / 191.4** |
+
+### Summary: Long-Poll `RingFetch` Same-Run Before vs After (2 × 6 trials = 12 trials)
+
+| Variant | Run A wakes/s (`ratio` vs `RVDT`, ahead) | Run B wakes/s (`ratio` vs `RVDT`, ahead) | Combined ahead vs `RVDT` | `RVRP` ahead vs `RVRP-wk-fetch` |
+|---|---|---|---|---|
+| `RVDT` | 6,010–6,900 | 5,464–7,734 | — | — |
+| `RVRP` (direct `AsyncRingWaiter`) | 6,030–6,304 (0.89–1.00, med **0.96**, 1/6) | 5,758–6,104 (0.74–1.08, med **0.95**, 1/6) | 2/12 | **12/12** |
+| `RVRP-wk-fetch` (before) | 5,166–5,793 (0.77–0.89, med 0.86, 0/6) | 4,955–5,470 (0.70–0.97, med 0.83, 0/6) | 0/12 | — |
+| `RVRP-inl-fetch` (blocking) | 5,817–6,558 (0.88–1.01, med 0.97, 1/6) | 5,395–6,250 (0.81–1.00, med 0.94, 0/6) | 1/12 | — |
+
+### Raw output (`641d4cdc`)
+
+```text
+=== rvisor-infra-data: Open Decision 4 — High-Fanout Connection Scaling (RVDT vs RVRP) ===
+commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
+RLIMIT_NOFILE (soft): 16384, trials: 4
+=== tier: 64 concurrent connections (16 active workers round-robin DictGet 64B) ===
+  trial 1/4   64c RVDT      134243 ops/s  p50=  115.4us p99=   204.1us  rss=  3.2-> 22.0MiB (delta +18.8MiB)  threads=+66
+  trial 1/4   64c RVRP      121121 ops/s  p50=  126.5us p99=   229.7us  rss= 13.2-> 23.0MiB (delta  +9.8MiB)  threads=+66
+  trial 2/4   64c RVRP      122978 ops/s  p50=  126.3us p99=   208.6us  rss= 14.8-> 23.2MiB (delta  +8.4MiB)  threads=+66
+  trial 2/4   64c RVDT      132224 ops/s  p50=  116.1us p99=   230.7us  rss= 15.1-> 24.7MiB (delta  +9.6MiB)  threads=+66
+  trial 3/4   64c RVDT      134144 ops/s  p50=  115.8us p99=   235.5us  rss= 15.3-> 24.6MiB (delta  +9.3MiB)  threads=+66
+  trial 3/4   64c RVRP      115006 ops/s  p50=  128.9us p99=   291.0us  rss= 15.9-> 25.3MiB (delta  +9.4MiB)  threads=+66
+  trial 4/4   64c RVRP      120277 ops/s  p50=  127.3us p99=   229.4us  rss= 17.2-> 25.6MiB (delta  +8.4MiB)  threads=+66
+  trial 4/4   64c RVDT      132370 ops/s  p50=  116.3us p99=   199.9us  rss= 17.5-> 25.9MiB (delta  +8.4MiB)  threads=+66
+  summary 64c RVDT: 132224-134243 ops/s  p50=115.4-116.3us  rss_delta=8.4-18.8MiB  threads=+66
+  summary 64c RVRP: 115006-122978 ops/s  p50=126.3-128.9us  rss_delta=8.4-9.8MiB  threads=+66  ratio 0.86-0.93 (med 0.91) ahead 0/4
+=== tier: 256 concurrent connections (16 active workers round-robin DictGet 64B) ===
+  trial 1/4  256c RVDT      141897 ops/s  p50=  111.8us p99=   276.6us  rss= 17.2-> 76.6MiB (delta +59.4MiB)  threads=+258
+  trial 1/4  256c RVRP      123234 ops/s  p50=  124.8us p99=   215.3us  rss= 39.4-> 78.1MiB (delta +38.7MiB)  threads=+258
+  trial 2/4  256c RVRP      115363 ops/s  p50=  131.6us p99=   256.8us  rss= 44.4-> 78.4MiB (delta +34.0MiB)  threads=+258
+  trial 2/4  256c RVDT      141238 ops/s  p50=  113.3us p99=   271.7us  rss= 44.7-> 78.8MiB (delta +34.1MiB)  threads=+258
+  trial 3/4  256c RVDT      132012 ops/s  p50=  117.4us p99=   207.4us  rss= 40.6-> 77.4MiB (delta +36.9MiB)  threads=+258
+  trial 3/4  256c RVRP      121750 ops/s  p50=  125.8us p99=   225.8us  rss= 40.6-> 79.2MiB (delta +38.6MiB)  threads=+258
+  trial 4/4  256c RVRP      121875 ops/s  p50=  126.5us p99=   223.0us  rss= 45.5-> 79.3MiB (delta +33.8MiB)  threads=+258
+  trial 4/4  256c RVDT      134775 ops/s  p50=  115.1us p99=   204.0us  rss= 45.5-> 79.4MiB (delta +33.8MiB)  threads=+258
+  summary 256c RVDT: 132012-141897 ops/s  p50=111.8-117.4us  rss_delta=33.8-59.4MiB  threads=+258
+  summary 256c RVRP: 115363-123234 ops/s  p50=124.8-131.6us  rss_delta=33.8-38.7MiB  threads=+258  ratio 0.82-0.92 (med 0.89) ahead 0/4
+=== tier: 1024 concurrent connections (16 active workers round-robin DictGet 64B) ===
+  trial 1/4 1024c RVDT      124778 ops/s  p50=  120.0us p99=   245.2us  rss= 41.3->290.3MiB (delta +249.0MiB)  threads=+1026
+  trial 1/4 1024c RVRP      106778 ops/s  p50=  135.1us p99=   312.1us  rss= 42.9->204.0MiB (delta +161.1MiB)  threads=+1026
+  trial 2/4 1024c RVRP      114930 ops/s  p50=  131.3us p99=   259.0us  rss= 45.9->205.0MiB (delta +159.1MiB)  threads=+1026
+  trial 2/4 1024c RVDT      131895 ops/s  p50=  116.7us p99=   203.1us  rss= 46.8->292.8MiB (delta +246.0MiB)  threads=+1026
+  trial 3/4 1024c RVDT      143742 ops/s  p50=  112.0us p99=   285.7us  rss= 44.4->291.4MiB (delta +247.0MiB)  threads=+1026
+  trial 3/4 1024c RVRP      116251 ops/s  p50=  131.2us p99=   258.0us  rss= 44.9->206.0MiB (delta +161.1MiB)  threads=+1026
+  trial 4/4 1024c RVRP      115545 ops/s  p50=  131.8us p99=   231.9us  rss= 46.5->206.1MiB (delta +159.6MiB)  threads=+1026
+  trial 4/4 1024c RVDT      135232 ops/s  p50=  117.2us p99=   231.6us  rss= 46.9->293.2MiB (delta +246.4MiB)  threads=+1026
+  summary 1024c RVDT: 124778-143742 ops/s  p50=112.0-120.0us  rss_delta=246.0-249.0MiB  threads=+1026
+  summary 1024c RVRP: 106778-116251 ops/s  p50=131.2-135.1us  rss_delta=159.1-161.1MiB  threads=+1026  ratio 0.81-0.87 (med 0.86) ahead 0/4
+
+=== rvisor-infra-data: Step 7 — Long-Poll RingFetch Wake Stage Breakdown ===
+commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
+--- mode: parked-sync (1500 cycles) ---
+  [parked-sync] RVDT           parked=1500/1500  total p50= 131.6us p99=  217.9us
+      send->app_in= 47.2/  91.9  app_in->notify= 0.3/  4.7  notify->woke= 32.3/  67.1  woke->enc= 1.2/  2.6  enc->disp= 31.9/  52.8  disp->recv= 16.3/  47.2  (notify->prod_recv= 65.1/ 117.8) [p50/p99 us]
+  [parked-sync] RVRP           parked=1500/1500  total p50= 137.1us p99=  208.8us
+      send->app_in= 51.5/  93.4  app_in->notify= 0.3/  0.4  notify->woke=  0.1/   0.4  woke->enc= 0.3/  0.6  enc->disp= 18.9/  39.4  disp->recv= 63.4/ 102.4  (notify->prod_recv= 68.1/ 111.1) [p50/p99 us]
+  [parked-sync] RVRP-wk-fetch  parked=1500/1500  total p50= 174.9us p99=  264.5us
+      send->app_in= 52.8/  89.9  app_in->notify= 0.2/  0.4  notify->woke= 32.4/  60.0  woke->enc= 1.4/  2.7  enc->disp= 19.4/  38.0  disp->recv= 65.8/ 118.9  (notify->prod_recv= 66.3/ 105.0) [p50/p99 us]
+  [parked-sync] RVRP-inl-fetch parked=1500/1500  total p50= 136.2us p99=  191.4us
+      send->app_in= 51.3/  82.4  app_in->notify= 0.3/  4.7  notify->woke= 32.2/  57.4  woke->enc= 1.3/  2.7  enc->disp=  0.1/   0.5  disp->recv= 48.9/  77.9  (notify->prod_recv= 65.6/ 101.0) [p50/p99 us]
+--- mode: racing (1500 cycles) ---
+  [racing     ] RVDT           parked=1397/1500  total p50= 129.1us p99=  190.1us
+      send->app_in= 49.3/  77.5  app_in->notify= 0.2/  2.2  notify->woke= 31.5/  59.8  woke->enc= 1.2/  2.4  enc->disp= 31.4/  58.7  disp->recv= 14.3/  41.0  (notify->prod_recv= 63.1/ 106.0) [p50/p99 us]
+  [racing     ] RVRP           parked=1422/1500  total p50= 143.7us p99=  208.7us
+      send->app_in= 58.0/  90.4  app_in->notify= 0.3/  1.0  notify->woke=  0.1/   0.3  woke->enc= 0.5/  0.9  enc->disp= 20.3/  38.6  disp->recv= 63.3/ 102.7  (notify->prod_recv= 71.2/ 114.7) [p50/p99 us]
+  [racing     ] RVRP-wk-fetch  parked=  82/1500  total p50= 167.8us p99=  289.5us
+      send->app_in= 59.0/ 101.6  app_in->notify= 0.3/  0.6  notify->woke= 35.0/  98.1  woke->enc= 1.4/  2.6  enc->disp= 20.7/  37.3  disp->recv= 65.9/ 122.0  (notify->prod_recv= 51.1/  93.0) [p50/p99 us]
+  [racing     ] RVRP-inl-fetch parked=1421/1500  total p50= 145.7us p99=  214.0us
+      send->app_in= 58.4/  99.1  app_in->notify= 0.2/  4.6  notify->woke= 34.2/  62.9  woke->enc= 1.4/  2.4  enc->disp=  0.1/   0.5  disp->recv= 51.5/  89.0  (notify->prod_recv= 68.6/ 110.1) [p50/p99 us]
+
+=== Run A: RingFetch long-poll wake 1c (6 trials) ===
+commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
+  RingFetch long-poll wake 1c            RVDT                  6010-6900        wakes/s
+  RingFetch long-poll wake 1c            RVRP                  6030-6304        wakes/s ratio 0.89-1.00 (median 0.96) ahead 1/6
+  RingFetch long-poll wake 1c            RVRP-wk-fetch         5166-5793        wakes/s ratio 0.77-0.89 (median 0.86) ahead 0/6
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        5817-6558        wakes/s ratio 0.88-1.01 (median 0.97) ahead 1/6
+
+=== Run B: RingFetch long-poll wake 1c (6 trials, back to back) ===
+commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
+  RingFetch long-poll wake 1c            RVDT                  5464-7734        wakes/s
+  RingFetch long-poll wake 1c            RVRP                  5758-6104        wakes/s ratio 0.74-1.08 (median 0.95) ahead 1/6
+  RingFetch long-poll wake 1c            RVRP-wk-fetch         4955-5470        wakes/s ratio 0.70-0.97 (median 0.83) ahead 0/6
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        5395-6250        wakes/s ratio 0.81-1.00 (median 0.94) ahead 0/6
 ```

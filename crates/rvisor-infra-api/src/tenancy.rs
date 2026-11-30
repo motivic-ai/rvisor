@@ -1798,6 +1798,7 @@ mod tests {
             JobSummary {
                 job_id: JobId::new(0, 1),
                 tenant_id: 7,
+                runtime: rvisor_protocol::JobRuntime::Rvisor,
                 state: JobState::Running,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1809,6 +1810,7 @@ mod tests {
             JobSummary {
                 job_id: JobId::new(0, 2),
                 tenant_id: 7,
+                runtime: rvisor_protocol::JobRuntime::Rvisor,
                 state: JobState::Running,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1881,6 +1883,7 @@ mod tests {
             JobSummary {
                 job_id: JobId::new(0, 1),
                 tenant_id: 7,
+                runtime: rvisor_protocol::JobRuntime::Rvisor,
                 state: JobState::Exited,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1892,6 +1895,7 @@ mod tests {
             JobSummary {
                 job_id: JobId::new(0, 2),
                 tenant_id: 7,
+                runtime: rvisor_protocol::JobRuntime::Rvisor,
                 state: JobState::Running,
                 worker_id: 1,
                 attempt: Attempt(1),
@@ -1970,6 +1974,7 @@ mod tests {
         let stale_snapshot = vec![JobSummary {
             job_id: JobId::new(0, 1),
             tenant_id: 42,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             state: JobState::Running,
             worker_id: 1,
             attempt: Attempt(1),
@@ -2110,6 +2115,7 @@ mod tests {
         let preexisting = vec![JobSummary {
             job_id: JobId::new(0, 1),
             tenant_id: 66,
+            runtime: rvisor_protocol::JobRuntime::Rvisor,
             state: JobState::Running,
             worker_id: 1,
             attempt: Attempt(1),

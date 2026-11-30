@@ -149,3 +149,46 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
   - `cargo xtask test rvisor-infra-volume` (30 passed, 0 failed including debug-scaled bench tests)
   - `cargo xtask check` (all policy, fmt, check, and clippy `-D warnings` checks passed)
 - **Not verified on this machine:** Multi-host physical-network Raft clusters, NVMe fsync WAL latency, and bare-metal 64-thread Linux contention scaling (WSL2 single-host environment; all benchmarks ran single-threaded with `--test-threads=1` to isolate state-machine CPU/allocation cost).
+
+---
+
+# `rvisor-infra-volume` Extent Compaction Benchmark (M9 V4/V5)
+
+Reproducible before-vs-after benchmark evaluating [`VolumeCompactor`](src/compactor.rs) (`compact_volume_extents`) on a fragmented random-write workload (`16 files × 64 scattered 4 KiB writes = 1,024 fragmented extents / 1,024 unique data blobs`, `4.0 MiB` total logical data) over `LocalDirStore`.
+
+## Command
+
+```sh
+cargo bench -p rvisor-infra-volume --bench extent_compaction
+```
+
+Benchmark source: [`benches/extent_compaction.rs`](benches/extent_compaction.rs).
+
+## Authoritative Run
+
+- **Branch / Base commit:** `storage-volume-roots-compactor` (based on `origin/main` `9726fcb3`)
+- **Build profile:** `bench` (`--release` / optimized)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), 78 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2)
+
+### Verbatim Raw Output
+
+```text
+=== rvisor-infra-volume EXTENT COMPACTION BENCHMARK (16 files x 64 random 4 KiB writes = 1024 extents, 4.0 MiB, LocalDirStore, 3 trials) ===
+  trial 1: extents 1024 -> 16 | blobs 1024 -> 16 | compact  29.034 ms | seq-read before   5.634 ms ( 710.0 MiB/s) -> after   0.527 ms (7590.3 MiB/s) | speedup 10.69x
+  trial 2: extents 1024 -> 16 | blobs 1024 -> 16 | compact  30.198 ms | seq-read before   5.756 ms ( 694.9 MiB/s) -> after   0.348 ms (11502.3 MiB/s) | speedup 16.55x
+  trial 3: extents 1024 -> 16 | blobs 1024 -> 16 | compact  70.767 ms | seq-read before   7.623 ms ( 524.8 MiB/s) -> after   0.474 ms (8441.9 MiB/s) | speedup 16.09x
+  SUMMARY (3 trials): extents 1024 -> 16 (64.0x fewer) | blobs 1024 -> 16 (64.0x fewer)
+    Compaction wall time   : med  30.198 ms (min  29.034, max  70.767 ms)
+    Seq read BEFORE compact: med   5.756 ms (min   5.634, max   7.623 ms) |  694.9 MiB/s
+    Seq read AFTER compact : med   0.474 ms (min   0.348, max   0.527 ms) | 8441.9 MiB/s
+    Seq read speedup       : 12.15x
+```
+
+### Observations
+
+- **64.0x reduction in extent and blob count:** Compacting 16 fragmented files reduced total extents from `1,024` to `16` and unique backing blobs from `1,024` to `16` (1 contiguous 256 KiB blob per file), with byte-for-byte identical checksums before and after.
+- **12.15x sequential read speedup (median):** Full 4.0 MiB sequential read latency dropped from `5.756 ms` (`694.9 MiB/s`, spread `5.634..7.623 ms`) to `0.474 ms` (`8,441.9 MiB/s`, spread `0.348..0.527 ms`) because `LocalDirStore` executes 16 contiguous file reads instead of 1,024 per-page `open+read+close` syscalls.
+- **Low compaction overhead:** A full pass over 4.0 MiB (reading 1,024 blobs, writing 16 packed blobs, and committing 16 conditional `CompactInode` WAL entries) completed in `30.198 ms` median (`29.034..70.767 ms` across 3 trials; trial 3 reflects WSL2 fsync jitter).
+- **Not verified on this machine:** Cold-cache NVMe/S3 object-store latency and multi-node Raft replication latency during compaction (WSL2 single-host `LocalDirStore` + `LocalWalVolumeLog`).
