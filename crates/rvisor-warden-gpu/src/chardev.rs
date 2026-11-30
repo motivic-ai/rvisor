@@ -118,37 +118,54 @@ fn install<B: BrokerTransport + 'static>(
     registry: Option<Arc<dyn DeviceRegistry>>,
 ) -> Result<Arc<NvidiaDeviceFile<B>>, Errno> {
     let gpus = proxy.assigned_gpus().len() as u32;
-    let notifier = proxy
-        .passthrough()
-        .broker()
-        .poll_notifier()
-        .map_err(|e| passthrough_errno(&e))?;
-    let waiters = notifier
-        .map(spawn_poll_waker)
-        .transpose()
-        .map_err(|_| Errno::EAGAIN)?;
+    let mut created: Vec<Vec<u8>> = Vec::with_capacity(gpus as usize + 2);
+    let rollback = |created: &[Vec<u8>]| {
+        for prev in created.iter().rev() {
+            let _ = dev.unlink(thread, dev.root_dentry(), prev);
+        }
+    };
+    let mut create = |name: &[u8], rdev: u64, tag: u64| -> Result<(), Errno> {
+        if let Err(err) = add_node(thread, dev, name, rdev, NVIDIA_FILE_KIND, tag) {
+            rollback(&created);
+            return Err(err);
+        }
+        created.push(name.to_vec());
+        Ok(())
+    };
+    let ctl = makedev(NVIDIA_MAJOR, NVIDIA_CTL_MINOR);
+    create(b"nvidiactl", ctl, NODE_CTL)?;
+    let uvm = makedev(NVIDIA_UVM_MAJOR, 0);
+    create(b"nvidia-uvm", uvm, NODE_UVM)?;
+    for minor in 0..gpus {
+        let name = format!("nvidia{minor}");
+        let rdev = makedev(NVIDIA_MAJOR, minor);
+        create(name.as_bytes(), rdev, u64::from(minor))?;
+    }
+    let notifier = match proxy.passthrough().broker().poll_notifier() {
+        Ok(notifier) => notifier,
+        Err(e) => {
+            rollback(&created);
+            return Err(passthrough_errno(&e));
+        }
+    };
+    let waiters = match notifier.map(spawn_poll_waker).transpose() {
+        Ok(waiters) => waiters,
+        Err(_) => {
+            rollback(&created);
+            return Err(Errno::EAGAIN);
+        }
+    };
     let file = Arc::new(NvidiaDeviceFile {
         proxy,
         waiters,
         registry,
         leases: Mutex::new(BTreeMap::new()),
     });
-    vfs.register_file_ops(NVIDIA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
-    let ctl = makedev(NVIDIA_MAJOR, NVIDIA_CTL_MINOR);
-    add_node(thread, dev, b"nvidiactl", ctl, NVIDIA_FILE_KIND, NODE_CTL)?;
-    let uvm = makedev(NVIDIA_UVM_MAJOR, 0);
-    add_node(thread, dev, b"nvidia-uvm", uvm, NVIDIA_FILE_KIND, NODE_UVM)?;
-    for minor in 0..gpus {
-        let name = format!("nvidia{minor}");
-        let rdev = makedev(NVIDIA_MAJOR, minor);
-        add_node(
-            thread,
-            dev,
-            name.as_bytes(),
-            rdev,
-            NVIDIA_FILE_KIND,
-            u64::from(minor),
-        )?;
+    if let Err(err) =
+        vfs.try_register_file_ops(NVIDIA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>)
+    {
+        rollback(&created);
+        return Err(err);
     }
     Ok(file)
 }
