@@ -1,6 +1,7 @@
 //! Per-sandbox VFS: the root filesystem ([`RootSource`]), the standard mounts
 //! (`/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/tmp`,
-//! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console.
+//! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console,
+//! or to a guest terminal ([`crate::tty`]) when the config asks for one.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -24,12 +25,15 @@ use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
+use rvisor_warden_data::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile};
 use rvisor_warden_gpu::sandbox::SandboxGpus;
-use rvisor_warden_guestfs::{GuestFs, GuestFsConfig};
+use rvisor_warden_guestfs::{CustomNodeSpec, GuestFs, GuestFsConfig};
 use rvisor_warden_snapshot::SnapshotError;
 
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
+use crate::services::NicSource;
+use crate::tty::{TtyConsole, TtyHandle, TtySize};
 
 /// Where a sandbox's `/` comes from.
 #[derive(Clone, Default)]
@@ -66,14 +70,20 @@ pub struct SandboxFsConfig {
     pub root: RootSource,
     /// Identity served under `/run/rvisor/meta/*`; `eth0` derives from its job id.
     pub guest: GuestFsConfig,
+    /// `--tty`: guest fds 0/1/2 are a terminal of this size instead of plain
+    /// console files.
+    pub tty: Option<TtySize>,
     /// GPU device files in `/dev`, through the sandbox's broker; `None` adds nothing.
     pub gpus: Option<SandboxGpus>,
-    /// Unix socket to receive the switch's shared-memory NIC from (`eth0`).
-    pub nic_socket: Option<PathBuf>,
+    /// Where to receive the switch's shared-memory NIC from (`eth0`).
+    pub nic: Option<NicSource>,
     /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
     pub arm64_hwcap: u64,
     /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
     pub arm64_hwcap2: u64,
+    /// Optional host Unix socket path for `/run/rvisor/data`. When `None`, `/run/rvisor/data`
+    /// is not created.
+    pub data_socket: Option<PathBuf>,
 }
 
 impl Default for SandboxFsConfig {
@@ -82,10 +92,12 @@ impl Default for SandboxFsConfig {
             stderr_passthrough: false,
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
+            tty: None,
             gpus: None,
-            nic_socket: None,
+            nic: None,
             arm64_hwcap: 0,
             arm64_hwcap2: 0,
+            data_socket: None,
         }
     }
 }
@@ -104,6 +116,14 @@ impl SandboxFsConfig {
             ..Self::default()
         }
     }
+
+    /// With `tty`, guest fds 0/1/2 are a 24x80 terminal, as with `--tty`.
+    pub fn with_tty(self, tty: bool) -> Self {
+        Self {
+            tty: tty.then(TtySize::default),
+            ..self
+        }
+    }
 }
 
 const CONSOLE_KIND: FileKind = FileKind::CONSOLE;
@@ -112,6 +132,11 @@ const STDOUT: u64 = 1;
 const STDERR: u64 = 2;
 /// Directories the warden creates on the root (when missing) for its own mounts.
 pub const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
+
+/// Contents written to `/etc/resolv.conf` when a sandbox attaches a switch NIC
+/// (`--nic-socket`). Points guest resolvers at `rvisor-worker-switch`'s DNS
+/// proxy (`100.64.0.53` IPv4 / `fd00:7276:2::53` IPv6).
+pub const DEFAULT_NIC_RESOLV_CONF: &[u8] = b"nameserver 100.64.0.53\nnameserver fd00:7276:2::53\n";
 
 /// A sandbox's assembled VFS, FD table and root `FsContext`, handed to the run loop
 /// through `KernelConfig.vfs` and the init task's [`Self::init_task_files`].
@@ -125,7 +150,9 @@ pub struct SandboxFs {
     tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
+    tty: Option<TtyConsole>,
     guestfs_mount: Handle<Mount>,
+    data_file: Option<Arc<DataFile>>,
     live: bool,
 }
 
@@ -176,7 +203,7 @@ impl SandboxFs {
         let fs_ctx = vfs
             .create_root_fs_context(thread, 0)
             .map_err(fs_err("create root fs context"))?;
-        let processes = ProcProcessRegistry::new();
+        let processes = Arc::clone(vfs.proc_processes());
         let stdin_queue = tasks.wait_table().create_queue(thread)?;
         let fd_table = FdTable::with_default_limit();
         let guestfs = GuestFs::new(
@@ -196,7 +223,9 @@ impl SandboxFs {
             tmpfs: tmpfs_root.into_iter().collect(),
             processes,
             guestfs,
+            tty: None,
             guestfs_mount: Handle::INVALID,
+            data_file: None,
             live: true,
         };
 
@@ -209,7 +238,35 @@ impl SandboxFs {
             config.arm64_hwcap,
             config.arm64_hwcap2,
         )?;
-        sandbox.install_console(thread, tasks, config.stderr_passthrough)?;
+        if config.nic.is_some() {
+            sandbox.install_resolv_conf(thread)?;
+        }
+        if let Some(ref sock) = config.data_socket {
+            let file =
+                DataFile::new(&sandbox.vfs, sock.clone()).map_err(|source| WardenError::Io {
+                    context: "create /run/rvisor/data",
+                    source,
+                })?;
+            sandbox
+                .guestfs
+                .add_custom_node(
+                    &sandbox.vfs,
+                    thread,
+                    DATA_FILE_NAME,
+                    CustomNodeSpec {
+                        mode: 0o666,
+                        rdev: DATA_FILE_RDEV,
+                        kind: DATA_FILE_KIND,
+                    },
+                    Arc::clone(&file) as Arc<dyn FileOps>,
+                )
+                .map_err(fs_err("install /run/rvisor/data"))?;
+            sandbox.data_file = Some(file);
+        }
+        match config.tty {
+            Some(size) => sandbox.tty = Some(TtyConsole::install(&sandbox, thread, size)?),
+            None => sandbox.install_console(thread, tasks, config.stderr_passthrough)?,
+        }
         let _ = sandbox.vfs.fs_contexts().set_umask(sandbox.fs_ctx, 0o022);
         Ok(sandbox)
     }
@@ -299,6 +356,23 @@ impl SandboxFs {
             )
             .map_err(fs_err("mount /run/rvisor"))?;
         self.tmpfs.extend([Arc::new(shm), Arc::new(tmp)]);
+        Ok(())
+    }
+
+    fn install_resolv_conf(&self, thread: &RegisteredThread) -> Result<(), WardenError> {
+        match self.vfs.mkdir(thread, self.fs_ctx, b"/etc", 0o755) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(errno) => return Err(fs_error("mkdir /etc".to_owned(), errno)),
+        }
+        // Unlink any pre-existing regular file or symlink (e.g. a stock Ubuntu
+        // dangling symlink to `/run/systemd/resolve/stub-resolv.conf`) so we
+        // replace `/etc/resolv.conf` instead of following a symlink target.
+        match self.vfs.unlink(thread, self.fs_ctx, b"/etc/resolv.conf") {
+            Ok(()) | Err(Errno::ENOENT) => {}
+            Err(errno) => return Err(fs_error("unlink /etc/resolv.conf".to_owned(), errno)),
+        }
+        self.write_file(thread, b"/etc/resolv.conf", 0o644, DEFAULT_NIC_RESOLV_CONF)
+            .map_err(fs_err("write /etc/resolv.conf"))?;
         Ok(())
     }
 
@@ -506,6 +580,14 @@ impl SandboxFs {
             info.exe = Some(exe);
         }
         self.processes.upsert(tgid, info);
+        if let Some(tty) = &self.tty {
+            tty.attach_init(&self.vfs, tgid);
+        }
+    }
+
+    /// Resizes the sandbox's terminal, when it has one.
+    pub fn tty_handle(&self) -> Option<TtyHandle> {
+        self.tty.as_ref().map(TtyConsole::handle)
     }
 
     /// The init task's FD table and a pin on the root `FsContext`; the task
@@ -546,6 +628,7 @@ impl SandboxFs {
     /// image is in place); see [`FsSnapshotGuard::check`].
     pub fn snapshot_guard(&self) -> FsSnapshotGuard {
         FsSnapshotGuard {
+            tty: self.tty.is_some(),
             root_empty: self.root_empty,
             vfs: Arc::downgrade(&self.vfs),
             fs_ctx: self.fs_ctx,
@@ -581,6 +664,9 @@ impl SandboxFs {
         if !std::mem::take(&mut self.live) {
             return;
         }
+        if let Some(tty) = self.tty.take() {
+            tty.shutdown(&self.vfs, thread);
+        }
         self.vfs.close_all_fds(thread, &self.fd_table);
         self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
@@ -607,8 +693,9 @@ impl Drop for SandboxFs {
 /// empty root with the console on fds 0/1/2. A live snapshot is therefore refused
 /// unless the root is [`RootSource::Empty`] and the init task's fd table (which
 /// description and fd flags each fd has), its cwd, root, umask and controlling
-/// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot, and
-/// no tmpfs file has been mapped (its pages live in a `FileContent` capture skips).
+/// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot, no
+/// tmpfs file has been mapped (its pages live in a `FileContent` capture skips),
+/// and no advisory file locks (POSIX, OFD, or `flock`) are held.
 ///
 /// Open FDs on `/run/rvisor` (`guestfs_mount`) are exempted so a guest can hold
 /// `/run/rvisor/snapshot` open while triggering a snapshot. Note that open
@@ -621,6 +708,7 @@ impl Drop for SandboxFs {
 /// console fds, and writes under `/run/rvisor`.
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
+    tty: bool,
     root_empty: bool,
     vfs: Weak<Vfs>,
     fs_ctx: Handle<FsContext>,
@@ -643,6 +731,9 @@ impl FsSnapshotGuard {
     }
 
     fn uncaptured_state(&self) -> Option<&'static str> {
+        if self.tty {
+            return Some("the sandbox has a terminal");
+        }
         if !self.root_empty {
             return Some("the root filesystem is not captured");
         }
@@ -683,12 +774,16 @@ impl FsSnapshotGuard {
         if vfs.mem_store().ever_paged() {
             return Some("guest mapped a tmpfs file");
         }
+        if vfs.locks().any() {
+            return Some("guest holds advisory file locks");
+        }
         None
     }
 
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
         Self {
+            tty: false,
             root_empty: true,
             vfs: Weak::new(),
             fs_ctx: Handle::INVALID,
@@ -916,6 +1011,21 @@ impl FileOps for ConsoleOps {
     }
 }
 
+/// Told by the stdin pump thread when the warden's stdin has data or ended.
+pub(crate) trait StdinWake: Send + Sync {
+    fn wake(&self, events: PollEvents);
+}
+
+/// Subscribe to the process-wide stdin pump (starting it on first use).
+pub(crate) fn stdin_subscribe(waker: Weak<dyn StdinWake>) {
+    stdin_pump().lock().wakers.push(waker);
+}
+
+/// Take buffered stdin: `Ok(0)` at end of input, `EAGAIN` when there is none yet.
+pub(crate) fn stdin_read(buf: &mut [u8]) -> Result<usize, Errno> {
+    stdin_pump().read(buf)
+}
+
 /// Wakes one sandbox's stdin readers from the pump thread.
 struct StdinWaker {
     tasks: Arc<TaskTables>,
@@ -927,10 +1037,12 @@ struct StdinWaker {
 impl StdinWaker {
     fn subscribe(self: &Arc<Self>) {
         if !self.subscribed.swap(true, Ordering::AcqRel) {
-            stdin_pump().lock().wakers.push(Arc::downgrade(self));
+            stdin_subscribe(Arc::downgrade(self) as _);
         }
     }
+}
 
+impl StdinWake for StdinWaker {
     fn wake(&self, events: PollEvents) {
         let thread = self.tasks.quiescence().register();
         let mut deferred = DeferredList::new();
@@ -958,7 +1070,7 @@ struct StdinPump {
 struct StdinState {
     buf: VecDeque<u8>,
     eof: bool,
-    wakers: Vec<Weak<StdinWaker>>,
+    wakers: Vec<Weak<dyn StdinWake>>,
 }
 
 fn stdin_pump() -> &'static StdinPump {
@@ -1017,9 +1129,13 @@ impl StdinPump {
             let n = match stdin.read(&mut chunk) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    crate::tty::wait_stdin();
+                    continue;
+                }
                 Err(_) => 0,
             };
-            let wakers: Vec<Arc<StdinWaker>> = {
+            let wakers: Vec<Arc<dyn StdinWake>> = {
                 let mut st = self.lock();
                 if n == 0 {
                     st.eof = true;
@@ -1041,5 +1157,190 @@ impl StdinPump {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_fs::{
+        F_OFD_SETLK, F_SETLK, F_UNLCK, F_WRLCK, Flock, LOCK_EX, LOCK_NB, LOCK_UN, SEEK_SET,
+    };
+    use rvisor_kernel_table::QuiescenceDomain;
+
+    #[test]
+    fn live_snapshot_of_a_sandbox_with_a_terminal_is_refused() {
+        let guard = FsSnapshotGuard {
+            tty: true,
+            ..FsSnapshotGuard::detached()
+        };
+        let err = guard.check().unwrap_err().to_string();
+        assert!(err.contains("the sandbox has a terminal"), "{err}");
+    }
+
+    struct NoopContentHost;
+
+    impl FileContentHost for NoopContentHost {
+        fn create_file_content(
+            &self,
+            _thread: &RegisteredThread,
+            _size: u64,
+            _backing: Option<Arc<dyn FileBacking>>,
+        ) -> Result<Handle<FileContent>, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn read_file(
+            &self,
+            _fc: Handle<FileContent>,
+            _offset: u64,
+            _dst: &mut [u8],
+        ) -> Result<usize, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn write_file(
+            &self,
+            _fc: Handle<FileContent>,
+            _offset: u64,
+            _src: &[u8],
+        ) -> Result<usize, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn truncate_file(&self, _fc: Handle<FileContent>, _new_size: u64) -> Result<(), Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn file_size(&self, _fc: Handle<FileContent>) -> Result<u64, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn is_page_dirty_writable(&self, _fc: Handle<FileContent>, _file_page: u64) -> bool {
+            false
+        }
+        fn has_dirty_pages(&self, _fc: Handle<FileContent>) -> bool {
+            false
+        }
+        fn resident_page_runs(
+            &self,
+            _fc: Handle<FileContent>,
+        ) -> Result<Vec<(u64, u64, bool)>, Errno> {
+            Ok(Vec::new())
+        }
+        fn destroy_file_content(
+            &self,
+            _thread: &RegisteredThread,
+            _fc: Handle<FileContent>,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn release_file_content(&self, _thread: &RegisteredThread, _fc: Handle<FileContent>) {}
+    }
+
+    #[test]
+    fn snapshot_guard_refuses_held_file_locks_and_allows_after_unlock() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let mut thread = quiescence.register();
+        let spawned = tasks
+            .spawn_init_process(&thread, rvisor_kernel_task::TaskHandleSet::default())
+            .unwrap();
+        let fs = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+        let guard = fs.snapshot_guard();
+        assert!(guard.check().is_ok(), "clean boot state allows snapshot");
+
+        // 1. POSIX record lock on console stdout (fd 1): no fd-table or tmpfs change.
+        let mut wr = Flock {
+            l_type: F_WRLCK,
+            l_whence: SEEK_SET as i16,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        let mut un = Flock {
+            l_type: F_UNLCK,
+            ..wr
+        };
+        fs.vfs()
+            .fcntl_lock(
+                fs.fd_table(),
+                1,
+                F_SETLK,
+                &mut wr,
+                1,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        let err = guard.check().unwrap_err().to_string();
+        assert!(
+            err.contains("advisory file locks"),
+            "expected lock refusal, got: {err}"
+        );
+        fs.vfs()
+            .fcntl_lock(
+                fs.fd_table(),
+                1,
+                F_SETLK,
+                &mut un,
+                1,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        assert!(guard.check().is_ok(), "POSIX unlock restores eligibility");
+
+        // 2. OFD record lock on fd 1.
+        fs.vfs()
+            .fcntl_lock(
+                fs.fd_table(),
+                1,
+                F_OFD_SETLK,
+                &mut wr,
+                1,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        let err = guard.check().unwrap_err().to_string();
+        assert!(
+            err.contains("advisory file locks"),
+            "expected OFD lock refusal, got: {err}"
+        );
+        fs.vfs()
+            .fcntl_lock(
+                fs.fd_table(),
+                1,
+                F_OFD_SETLK,
+                &mut un,
+                1,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        assert!(guard.check().is_ok(), "OFD unlock restores eligibility");
+
+        // 3. flock(2) on fd 1.
+        fs.vfs()
+            .flock(
+                fs.fd_table(),
+                1,
+                LOCK_EX | LOCK_NB,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        let err = guard.check().unwrap_err().to_string();
+        assert!(
+            err.contains("advisory file locks"),
+            "expected flock refusal, got: {err}"
+        );
+        fs.vfs()
+            .flock(fs.fd_table(), 1, LOCK_UN, &spawned.owner, &mut thread)
+            .unwrap();
+        assert!(guard.check().is_ok(), "flock unlock restores eligibility");
     }
 }

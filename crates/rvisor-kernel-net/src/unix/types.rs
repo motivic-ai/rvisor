@@ -266,13 +266,6 @@ impl UnixEndpoint {
         self.options.rcvbuf as usize
     }
 
-    pub fn has_recv_space(&self) -> bool {
-        if self.sock_type == UnixSockType::Dgram && self.recv_queue.len() >= UNIX_MAX_DGRAM_QLEN {
-            return false;
-        }
-        self.recv_bytes < self.recv_buf_limit()
-    }
-
     pub fn take_reusable_buf(&mut self, cap_hint: usize) -> Vec<u8> {
         if let Some(mut buf) = self.recycled_buf.take() {
             buf.clear();
@@ -318,7 +311,7 @@ impl SockoptTarget for UnixEndpoint {
     }
 
     fn peer_credentials(&self) -> Option<PeerCredentials> {
-        self.peer_creds
+        self.peer_creds.or(self.listen_creds)
     }
 
     fn options(&self) -> &SocketOptions {

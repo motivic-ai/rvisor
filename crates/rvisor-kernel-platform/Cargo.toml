@@ -11,6 +11,7 @@ readme.workspace = true
 rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
 rvisor-kernel-core = { workspace = true }
+rvisor-kernel-frames = { workspace = true }
 
 [features]
 # `BackingRegistry::register_device_for_test`, for this crate's own tests and benches only.
@@ -68,4 +69,8 @@ harness = false
 
 [[bench]]
 name = "fork_cost"
+harness = false
+
+[[bench]]
+name = "kvm_dirty_log"
 harness = false

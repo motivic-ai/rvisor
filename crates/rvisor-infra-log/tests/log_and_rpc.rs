@@ -78,6 +78,7 @@ fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
         },
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     }
 }
 
@@ -860,6 +861,8 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             failed_message: String::new(),
             exit: Some(exit),
             exit_count: 1,
+            last_snapshot: Some([0x77; 32]),
+            incarnation: 2,
         },
         ControlMessage::QueryJobReply {
             found: false,
@@ -873,6 +876,8 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             failed_message: String::new(),
             exit: None,
             exit_count: 0,
+            last_snapshot: None,
+            incarnation: 0,
         },
         ControlMessage::ListJobs,
         ControlMessage::ListJobsReply {
@@ -2452,7 +2457,9 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
     let snap = log.encode_snapshot().unwrap();
     assert_eq!(owners(&ShardLog::from_snapshot(&snap).unwrap()), expected);
 
-    // A log with no owners writes the snapshot format older binaries read.
+    // A log with no owners/snapshots writes the snapshot format older binaries read.
+    // Recording a manifest owner adds 32 bytes for `last_snapshot` on the job plus
+    // 8 + 40 bytes for the trailing `manifest_owners` section.
     let mut plain = ShardLog::in_memory(shard, term);
     plain
         .append_create(term, make_create([0x63; 16], 10_000), 1_000)
@@ -2463,7 +2470,7 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
         .unwrap();
     assert_eq!(
         plain.encode_snapshot().unwrap().len(),
-        plain_snap.len() + 8 + 40
+        plain_snap.len() + 32 + 8 + 40
     );
 
     // Over the RPC surface the tenant still comes from the job, not from the caller.
@@ -2641,4 +2648,370 @@ fn rvsc_shard_capabilities_tcp_roundtrip_and_old_peer_fallback() {
     let probed = probe_shard_capabilities(old_addr, Duration::from_secs(2));
     assert_eq!(probed, ShardCapabilities::V1);
     old_handle.join().expect("old peer thread");
+}
+
+#[test]
+fn record_manifest_owner_persists_last_snapshot_across_wal_and_snapshot() {
+    let tmp = TempDir::new("rvisor-log-last-snapshot");
+    let shard = 4u16;
+    let term = LeaderTerm(1);
+    let m1 = [0xD1; 32];
+    let m2 = [0xD2; 32];
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let job1 = log
+        .append_create(term, make_create([0x81; 16], 50_000), 1_000)
+        .unwrap()
+        .job_id;
+    let job2 = log
+        .append_create(term, make_create([0x82; 16], 50_000), 1_000)
+        .unwrap()
+        .job_id;
+
+    assert_eq!(log.job(job1).unwrap().last_snapshot, None);
+    assert_eq!(log.job(job2).unwrap().last_snapshot, None);
+
+    // First record sets both manifest_owners and job1.last_snapshot.
+    assert!(log.record_manifest_owner(term, job1, m1).unwrap());
+    assert_eq!(log.job(job1).unwrap().last_snapshot, Some(m1));
+    assert!(log.manifest_owned(99, &m1));
+
+    // Exact repeat is idempotent (returns false, does not advance log_index).
+    let idx = log.log_index();
+    assert!(!log.record_manifest_owner(term, job1, m1).unwrap());
+    assert_eq!(log.log_index(), idx);
+
+    // Second job of the SAME tenant recording the ALREADY-OWNED manifest m1 still updates
+    // job2.last_snapshot durably and returns Ok(true).
+    assert!(log.record_manifest_owner(term, job2, m1).unwrap());
+    assert_eq!(log.log_index(), idx + 1);
+    assert_eq!(log.job(job2).unwrap().last_snapshot, Some(m1));
+
+    // Updating job1 to a newer snapshot m2 updates last_snapshot while keeping m1 owned.
+    assert!(log.record_manifest_owner(term, job1, m2).unwrap());
+    assert_eq!(log.job(job1).unwrap().last_snapshot, Some(m2));
+    assert!(log.manifest_owned(99, &m1));
+    assert!(log.manifest_owned(99, &m2));
+
+    // WAL replay preserves last_snapshot on both jobs.
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(log.job(job1).unwrap().last_snapshot, Some(m2));
+    assert_eq!(log.job(job2).unwrap().last_snapshot, Some(m1));
+
+    // Compaction + snapshot recovery preserves last_snapshot on both jobs.
+    log.compact(2_000).unwrap();
+    drop(log);
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(log.job(job1).unwrap().last_snapshot, Some(m2));
+    assert_eq!(log.job(job2).unwrap().last_snapshot, Some(m1));
+
+    // SharedShardLog::query_job surfaces last_snapshot.
+    let shared = SharedShardLog::new(log);
+    assert_eq!(shared.query_job(job1).last_snapshot, Some(m2));
+    assert_eq!(shared.query_job(job2).last_snapshot, Some(m1));
+    assert_eq!(shared.query_job(JobId::new(shard, 999)).last_snapshot, None);
+}
+
+#[test]
+fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
+    // QueryJobReply with last_snapshot = None omits trailing bytes so older decoders accept it,
+    // and decoding a legacy frame with no trailing bytes yields last_snapshot = None.
+    let reply_none = ControlMessage::QueryJobReply {
+        found: true,
+        job_id: JobId::new(1, 5),
+        state: JobState::Pending,
+        create_request: Some(make_create([0x91; 16], 10_000)),
+        placement: None,
+        ready: false,
+        control_endpoint: String::new(),
+        failed_code: 0,
+        failed_message: String::new(),
+        exit: None,
+        exit_count: 0,
+        last_snapshot: None,
+        incarnation: 0,
+    };
+    let bytes_none = reply_none.encode_frame(1).unwrap();
+    let (_, decoded_none) = ControlMessage::decode_frame(&bytes_none).unwrap();
+    assert_eq!(decoded_none, reply_none);
+
+    let reply_some = ControlMessage::QueryJobReply {
+        found: true,
+        job_id: JobId::new(1, 5),
+        state: JobState::Exited,
+        create_request: Some(make_create([0x91; 16], 10_000)),
+        placement: None,
+        ready: false,
+        control_endpoint: String::new(),
+        failed_code: 0,
+        failed_message: String::new(),
+        exit: None,
+        exit_count: 1,
+        last_snapshot: Some([0xEE; 32]),
+        incarnation: 0,
+    };
+    let bytes_some = reply_some.encode_frame(2).unwrap();
+    // Adding Some(digest) appends exactly 1 presence byte + 32 digest bytes.
+    assert_eq!(bytes_some.len(), bytes_none.len() + 33);
+    let (_, decoded_some) = ControlMessage::decode_frame(&bytes_some).unwrap();
+    assert_eq!(decoded_some, reply_some);
+
+    // Explicitly verify RemoveManifestOwner and RemoveManifestOwnerReply wire round-trip.
+    let req = ControlMessage::RemoveManifestOwner {
+        tenant_id: 77,
+        manifest: [0x55; 32],
+    };
+    let (_, dec_req) = ControlMessage::decode_frame(&req.encode_frame(3).unwrap()).unwrap();
+    assert_eq!(dec_req, req);
+
+    for rep in [
+        ControlMessage::RemoveManifestOwnerReply {
+            removed: true,
+            error: None,
+        },
+        ControlMessage::RemoveManifestOwnerReply {
+            removed: false,
+            error: None,
+        },
+        ControlMessage::RemoveManifestOwnerReply {
+            removed: false,
+            error: Some("stale term".into()),
+        },
+    ] {
+        let (_, dec) = ControlMessage::decode_frame(&rep.encode_frame(4).unwrap()).unwrap();
+        assert_eq!(dec, rep);
+    }
+}
+
+#[test]
+fn live_job_roots_includes_stopped_jobs_and_owner_recorded_manifests() {
+    let shard = 2u16;
+    let term = LeaderTerm(1);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let mut log = ShardLog::in_memory(shard, term);
+
+    // 1. Live job with base manifest + spec.
+    let mut live_req = make_create([0xA1; 16], 50_000);
+    live_req.manifest_digest = [0x11; 32];
+    live_req.spec_digest = [0x12; 32];
+    let live_job = log.append_create(term, live_req, 1_000).unwrap().job_id;
+
+    // 2. Stopped job (ExitReason::Moved) with last_snapshot = m_stop.
+    let mut stopped_req = make_create([0xA2; 16], 50_000);
+    stopped_req.manifest_digest = [0x21; 32];
+    stopped_req.spec_digest = [0x00; 32];
+    let stopped_job = log.append_create(term, stopped_req, 1_000).unwrap().job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(stopped_job, 10, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+    let m_stop = [0x22; 32];
+    assert!(
+        log.record_manifest_owner(term, stopped_job, m_stop)
+            .unwrap()
+    );
+    log.append_exit(
+        term,
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: stopped_job,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Moved,
+            exited_at_unix_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    // 3. Running job snapshotted as a fork template (m_fork), then exited normally (ExitReason::Exited).
+    let mut fork_req = make_create([0xA3; 16], 50_000);
+    fork_req.manifest_digest = [0x31; 32];
+    fork_req.spec_digest = [0x00; 32];
+    let fork_job = log.append_create(term, fork_req, 1_000).unwrap().job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(fork_job, 11, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+    let m_fork = [0x33; 32];
+    assert!(log.record_manifest_owner(term, fork_job, m_fork).unwrap());
+    // Also owned by a second tenant to verify deduplication in sentinel rows.
+    let mut other_tenant_req = make_create([0xA4; 16], 50_000);
+    other_tenant_req.tenant_id = 777;
+    other_tenant_req.manifest_digest = [0x41; 32];
+    other_tenant_req.spec_digest = [0x00; 32];
+    let other_job = log
+        .append_create(term, other_tenant_req, 1_000)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(other_job, 12, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+    assert!(log.record_manifest_owner(term, other_job, m_fork).unwrap());
+    // Exit both fork_job and other_job normally (not stopped).
+    for (jid, wid) in [(fork_job, 11), (other_job, 12)] {
+        log.append_exit(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: jid,
+                worker_id: wid,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: ExitReason::Exited,
+                exited_at_unix_ms: 2_500,
+            },
+        )
+        .unwrap();
+    }
+
+    let roots = log.live_job_roots();
+    assert_eq!(
+        roots,
+        vec![
+            LiveJobRoot {
+                job_id: live_job,
+                manifest_blob: Some(BlobId::new(tag, [0x11; 32])),
+                spec_blob: Some(BlobId::new(tag, [0x12; 32])),
+            },
+            LiveJobRoot {
+                job_id: stopped_job,
+                manifest_blob: Some(BlobId::new(tag, m_stop)),
+                spec_blob: None,
+            },
+            LiveJobRoot {
+                job_id: JobId::new(shard, 0),
+                manifest_blob: Some(BlobId::new(tag, m_fork)),
+                spec_blob: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn remove_manifest_owner_clears_ownership_last_snapshot_and_roots_with_tenant_isolation() {
+    let tmp = TempDir::new("rvisor-log-remove-manifest-owner");
+    let shard = 6u16;
+    let term = LeaderTerm(1);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let m_a_only = [0xE1; 32];
+    let m_shared = [0xE2; 32];
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+
+    // V1 capability gate rejects remove_manifest_owner.
+    log.set_state_machine_version(SHARD_SM_VERSION_V1);
+    assert!(matches!(
+        log.remove_manifest_owner(term, 10, m_a_only),
+        Err(LogError::UnsupportedCapability {
+            feature: "remove_manifest_owner",
+            required: SHARD_SM_VERSION_V2,
+            effective: SHARD_SM_VERSION_V1,
+        })
+    ));
+    log.set_state_machine_version(SHARD_SM_VERSION_V2);
+
+    // Validation errors: stale term and zero digest.
+    assert!(matches!(
+        log.remove_manifest_owner(LeaderTerm(0), 10, m_a_only),
+        Err(LogError::StaleLeaderTerm { .. })
+    ));
+    assert!(log.remove_manifest_owner(term, 10, [0u8; 32]).is_err());
+
+    // Create two jobs for tenant 10 and one job for tenant 20, place and stop all three.
+    let mk_stopped = |log: &mut ShardLog, req_byte: u8, tenant_id: u64, snap: [u8; 32]| {
+        let mut req = make_create([req_byte; 16], 50_000);
+        req.tenant_id = tenant_id;
+        req.manifest_digest = [0x01; 32];
+        req.spec_digest = [0x00; 32];
+        let jid = log.append_create(term, req, 1_000).unwrap().job_id;
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(jid, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+        )
+        .unwrap();
+        assert!(log.record_manifest_owner(term, jid, snap).unwrap());
+        log.append_exit(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: jid,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: ExitReason::Moved,
+                exited_at_unix_ms: 2_000,
+            },
+        )
+        .unwrap();
+        jid
+    };
+
+    let job_a1 = mk_stopped(&mut log, 0xB1, 10, m_a_only);
+    let job_a2 = mk_stopped(&mut log, 0xB2, 10, m_shared);
+    let job_b1 = mk_stopped(&mut log, 0xB3, 20, m_shared);
+
+    // Remove m_a_only for tenant 10: clears ownership, clears job_a1.last_snapshot, drops GC root.
+    assert!(log.remove_manifest_owner(term, 10, m_a_only).unwrap());
+    assert!(!log.manifest_owned(10, &m_a_only));
+    assert_eq!(log.job(job_a1).unwrap().last_snapshot, None);
+    let roots_after_a1: Vec<BlobId> = log
+        .live_job_roots()
+        .into_iter()
+        .filter_map(|r| r.manifest_blob)
+        .collect();
+    assert!(!roots_after_a1.contains(&BlobId::new(tag, m_a_only)));
+    assert!(roots_after_a1.contains(&BlobId::new(tag, m_shared)));
+
+    // Repeat call is idempotent and does not advance log_index.
+    let idx = log.log_index();
+    assert!(!log.remove_manifest_owner(term, 10, m_a_only).unwrap());
+    assert_eq!(log.log_index(), idx);
+
+    // Tenant isolation: removing (tenant 10, m_shared) clears tenant 10's job_a2.last_snapshot
+    // and ownership, without touching tenant 20's ownership or job_b1.last_snapshot.
+    assert!(log.remove_manifest_owner(term, 10, m_shared).unwrap());
+    assert!(!log.manifest_owned(10, &m_shared));
+    assert_eq!(log.job(job_a2).unwrap().last_snapshot, None);
+    assert!(log.manifest_owned(20, &m_shared));
+    assert_eq!(log.job(job_b1).unwrap().last_snapshot, Some(m_shared));
+    assert!(
+        log.live_job_roots()
+            .iter()
+            .any(|r| r.manifest_blob == Some(BlobId::new(tag, m_shared)))
+    );
+
+    // WAL replay preserves the removals and tenant isolation.
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert!(!log.manifest_owned(10, &m_a_only));
+    assert!(!log.manifest_owned(10, &m_shared));
+    assert!(log.manifest_owned(20, &m_shared));
+    assert_eq!(log.job(job_a1).unwrap().last_snapshot, None);
+    assert_eq!(log.job(job_a2).unwrap().last_snapshot, None);
+    assert_eq!(log.job(job_b1).unwrap().last_snapshot, Some(m_shared));
+
+    // Removing tenant 20's ownership clears job_b1.last_snapshot and empties GC roots.
+    assert!(log.remove_manifest_owner(term, 20, m_shared).unwrap());
+    assert!(!log.manifest_owned(20, &m_shared));
+    assert_eq!(log.job(job_b1).unwrap().last_snapshot, None);
+    assert!(log.live_job_roots().is_empty());
+
+    // Compaction + snapshot recovery preserves the fully cleared state.
+    log.compact(3_000).unwrap();
+    drop(log);
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert!(!log.manifest_owned(20, &m_shared));
+    assert_eq!(log.job(job_b1).unwrap().last_snapshot, None);
+    assert!(log.live_job_roots().is_empty());
 }

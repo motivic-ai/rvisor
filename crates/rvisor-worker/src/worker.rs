@@ -30,20 +30,22 @@ use rvisor_protocol::{
 };
 
 use crate::bare;
+use crate::cgroup::{CgroupPolicy, CgroupV2Hook, detect_delegated_cgroup_root};
 use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
 };
 use crate::hooks::{
-    GpuCleanupReason, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent, SnapshotCommittedHook,
-    SpecValidatorHook, WorkerHooks,
+    GpuCleanupReason, JobLifecycleHook, JobSpawnContext, ReadOnlyLocalDirSpecValidator,
+    SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, WorkerHooks,
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
 use crate::journal::{
     ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, JournalData, JournalStore,
     TombstoneRecord, now_unix_ms,
 };
+use crate::net::WorkerNet;
 use crate::peer_auth::{PeerKey, peer_authorized};
 use crate::pool::{WardenPool, WardenPoolConfig};
 use crate::probe::{ProbeOptions, default_identity, probe_host};
@@ -581,9 +583,11 @@ pub struct WorkerShared {
     negotiated_protocol_version: u16,
     telemetry_interval_ms: u32,
     pool: WardenPool,
+    net: Option<WorkerNet>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
     snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
+    job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
     hooks: WorkerHooks,
     state: Mutex<WorkerState>,
     outbox_cv: Condvar,
@@ -608,7 +612,35 @@ impl WorkerShared {
         self.consoles.as_ref()
     }
 
-    fn console_peer_authorized(&self, stream: &TcpStream, msg: &WorkerMessage) -> bool {
+    pub(crate) fn run_after_spawn_hooks(&self, ctx: &JobSpawnContext) -> io::Result<()> {
+        for hook in &self.job_lifecycle_hooks {
+            hook.after_spawn(ctx)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_on_exit_committed_hooks(
+        &self,
+        job_id: JobId,
+        attempt: u32,
+        epoch: PlacementEpoch,
+    ) {
+        for hook in self.job_lifecycle_hooks.iter().rev() {
+            if catch_unwind(AssertUnwindSafe(|| {
+                hook.on_exit_committed(job_id, attempt, epoch)
+            }))
+            .is_err()
+            {
+                eprintln!(
+                    "rvisor-worker: job lifecycle hook panicked in on_exit_committed \
+                     for job {}/{} attempt {} epoch {}",
+                    job_id.shard, job_id.sequence, attempt, epoch.0
+                );
+            }
+        }
+    }
+
+    fn inbound_peer_authorized(&self, stream: &TcpStream, msg: &WorkerMessage) -> bool {
         stream
             .peer_addr()
             .is_ok_and(|peer| peer_authorized(self.peer_key.as_ref(), peer.ip(), msg))
@@ -635,6 +667,10 @@ impl WorkerShared {
     /// Access the cross-swath TLS signer and GPU cleanup hooks owned by this worker.
     pub fn hooks(&self) -> &WorkerHooks {
         &self.hooks
+    }
+
+    pub(crate) fn net(&self) -> Option<&WorkerNet> {
+        self.net.as_ref()
     }
 
     /// Persist the current state snapshot into `--journal-dir` atomically while
@@ -872,11 +908,13 @@ impl WorkerShared {
         self.finish_console(console.as_ref(), ExitReason::Failed, code);
         let _ = reply_writer.send(&failed_event, correlation_id);
         self.outbox_cv.notify_all();
+        self.detach_net(job_id);
         let _ = self.hooks.tls_signer.revoke_job_keys(job_id);
         let _ = self
             .hooks
             .gpu_cleanup
             .on_job_cleanup(job_id, GpuCleanupReason::StartupFailed);
+        self.run_on_exit_committed_hooks(job_id, attempt.0, epoch);
     }
 
     pub(crate) fn rollback_reattached_in_memory(&self, job_id: JobId) {
@@ -888,6 +926,12 @@ impl WorkerShared {
                 .remove(&(entry.record.request_id, entry.record.attempt));
         }
         state.exposure.unregister_job(job_id);
+    }
+
+    fn detach_net(&self, job_id: JobId) {
+        if let Some(net) = &self.net {
+            net.detach(job_id);
+        }
     }
 
     pub(crate) fn record_sandbox_exit(
@@ -908,6 +952,9 @@ impl WorkerShared {
         };
         self.drain_console(console.as_ref());
         crate::stage_trace::emit("exit_recorded", record.job_id);
+        // Before the exit reaches the outbox, so no exit report precedes the unregistration.
+        self.detach_net(record.job_id);
+        let _ = fs::remove_file(crate::net::nic_socket_path(socket_path));
         let persisted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             control.finalize_exit(&mut record);
@@ -956,6 +1003,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(record.job_id, gpu_reason);
+        self.run_on_exit_committed_hooks(record.job_id, record.attempt.0, record.epoch);
 
         match persisted {
             Ok(()) => {
@@ -1041,7 +1089,7 @@ fn raise_nofile_soft_limit_to_hard() {
 fn raise_nofile_soft_limit_to_hard() {}
 
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
-pub fn run(config: WorkerConfig) -> io::Result<()> {
+pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     let total_start = Instant::now();
     raise_nofile_soft_limit_to_hard();
     let peer_key = config
@@ -1049,6 +1097,27 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         .as_deref()
         .map(PeerKey::read)
         .transpose()?;
+    let mut job_lifecycle_hooks = std::mem::take(&mut config.job_lifecycle_hooks);
+    if let Some(ref cgroup_root) = config.cgroup_root {
+        let cgroup_hook = CgroupV2Hook::open(cgroup_root, CgroupPolicy::default())?;
+        // Install cgroup v2 first so `after_spawn` applies limits before downstream
+        // hooks run, and `on_exit_committed` tears down the cgroup last (LIFO).
+        job_lifecycle_hooks.insert(0, Arc::new(cgroup_hook));
+    } else if let Some(detected_root) = detect_delegated_cgroup_root() {
+        if let Ok(cgroup_hook) = CgroupV2Hook::open(&detected_root, CgroupPolicy::default()) {
+            job_lifecycle_hooks.insert(0, Arc::new(cgroup_hook));
+        } else {
+            eprintln!(
+                "rvisor-worker: cgroup v2 limits disabled (detected subtree `{}` is unusable)",
+                detected_root.display()
+            );
+        }
+    } else {
+        eprintln!(
+            "rvisor-worker: cgroup v2 limits disabled \
+             (no --cgroup-root configured and no delegated cgroup v2 subtree detected)"
+        );
+    }
     fs::create_dir_all(&config.blob_dir)?;
     let journal = JournalStore::open(config.journal_dir.clone())?;
     let loaded = journal.load()?;
@@ -1132,6 +1201,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     let mut recovered_sandboxes: HashMap<JobId, ActiveSandboxEntry> = HashMap::new();
     let mut reattached_wardens: Vec<ReattachedWarden> = Vec::new();
     let mut consumed_exit_journals: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    let mut recovered_exits: Vec<(JobId, u32, PlacementEpoch)> = Vec::new();
     let mut used_cpu_millis: u32 = 0;
     let mut used_memory_mib: u32 = 0;
 
@@ -1193,6 +1263,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                         }
                     }
                 }
+                recovered_exits.push((record.job_id, record.attempt.0, record.epoch));
                 exit_outbox.insert((record.job_id, record.attempt, record.epoch), record);
                 consumed_exit_journals.push((
                     active.control_socket_path,
@@ -1222,7 +1293,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
     let bound_addr = listener.local_addr()?;
     if peer_key.is_none() && !bound_addr.ip().is_loopback() {
         eprintln!(
-            "rvisor-worker: no --peer-key-file: console requests on --listen {bound_addr} are served to loopback peers only"
+            "rvisor-worker: no --peer-key-file: requests on --listen {bound_addr} are served to loopback peers only"
         );
     }
     if let Some(ref addr_file) = config.addr_file {
@@ -1352,6 +1423,16 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         }
     }
 
+    let net = match &config.net {
+        Some(cfg) => Some(WorkerNet::start(
+            cfg,
+            join_resp.worker_id,
+            config.region_id,
+            join_resp.tunnel_key,
+        )?),
+        None => None,
+    };
+
     // Start the pre-started idle warden pool strictly OFF the join critical path.
     let consoles = if config.inherit_warden_stdout {
         None
@@ -1366,6 +1447,7 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
                 blob_dir: config.blob_dir.clone(),
                 socket_dir: journal.dir().to_path_buf(),
                 inherit_stdout: config.inherit_warden_stdout,
+                nic_socket: net.is_some(),
             },
             consoles.clone(),
         )?
@@ -1407,9 +1489,11 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         negotiated_protocol_version,
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
         pool,
+        net,
         snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
         snapshot_committed_hook,
+        job_lifecycle_hooks,
         hooks: WorkerHooks::default_for_gpu_count(probe.gpu_count),
         state: Mutex::new(worker_state),
         outbox_cv: Condvar::new(),
@@ -1427,6 +1511,10 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
         next_corr_id: AtomicU64::new(1_000_000),
         next_snapshot_id: AtomicU64::new(1),
     });
+
+    for (job_id, attempt, epoch) in recovered_exits {
+        shared.run_on_exit_committed_hooks(job_id, attempt, epoch);
+    }
 
     let cp_writer = Arc::new(FrameWriter::with_protocol_version(
         cp_stream.try_clone()?,
@@ -1579,6 +1667,9 @@ pub fn run(config: WorkerConfig) -> io::Result<()> {
 }
 
 fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
+    if let Some(net) = &shared.net {
+        net.stop();
+    }
     {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
@@ -1768,15 +1859,17 @@ fn run_connection_loop(
         };
 
         let (hdr, msg) = frame;
-        // An inbound `--listen` peer may deliver only what the API sends there: a direct
-        // `TerminateRequest` or `SnapshotRequest` (fenced by terms, not authenticated: issue #419)
-        // and the console requests (authenticated by `peer_auth`). Everything else arrives on the
-        // outbound control-plane session the worker opened itself.
+        // An inbound `--listen` peer may deliver only what the API sends there: direct
+        // terminate, snapshot, and console requests (all gated by `peer_auth`: HMAC-SHA256 when
+        // `--peer-key-file` is set, loopback-only otherwise; issue #419). Everything else arrives
+        // on the outbound control-plane session the worker opened itself.
         if is_inbound_peer
             && !matches!(
                 msg,
                 WorkerMessage::TerminateRequest(_)
+                    | WorkerMessage::AuthenticatedTerminateRequest(_)
                     | WorkerMessage::SnapshotRequest(_)
+                    | WorkerMessage::AuthenticatedSnapshotRequest(_)
                     | WorkerMessage::ConsoleAttachRequest(_)
                     | WorkerMessage::ConsoleReadRequest(_)
             )
@@ -1799,6 +1892,17 @@ fn run_connection_loop(
                 }
             }
             WorkerMessage::TerminateRequest(req) => {
+                if is_inbound_peer
+                    && !shared
+                        .inbound_peer_authorized(&stream, &WorkerMessage::TerminateRequest(req))
+                {
+                    let resp = WorkerMessage::TerminateResponse(TerminateResponse {
+                        job_id: req.job_id,
+                        status: TerminateStatus::NotFound,
+                    });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
                 if let Err(err) = handle_terminate_request(
                     &shared,
                     &writer,
@@ -1808,6 +1912,33 @@ fn run_connection_loop(
                 ) {
                     eprintln!(
                         "rvisor-worker: journal persistence error during TerminateRequest: {err}"
+                    );
+                    return Err(err);
+                }
+            }
+            WorkerMessage::AuthenticatedTerminateRequest(auth_req) => {
+                if is_inbound_peer
+                    && !shared.inbound_peer_authorized(
+                        &stream,
+                        &WorkerMessage::AuthenticatedTerminateRequest(auth_req),
+                    )
+                {
+                    let resp = WorkerMessage::TerminateResponse(TerminateResponse {
+                        job_id: auth_req.req.job_id,
+                        status: TerminateStatus::NotFound,
+                    });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
+                if let Err(err) = handle_terminate_request(
+                    &shared,
+                    &writer,
+                    hdr.correlation_id,
+                    auth_req.req,
+                    is_inbound_peer,
+                ) {
+                    eprintln!(
+                        "rvisor-worker: journal persistence error during AuthenticatedTerminateRequest: {err}"
                     );
                     return Err(err);
                 }
@@ -1836,22 +1967,71 @@ fn run_connection_loop(
             }
             WorkerMessage::ConsoleAttachRequest(req) => {
                 let authorized = shared
-                    .console_peer_authorized(&stream, &WorkerMessage::ConsoleAttachRequest(req));
+                    .inbound_peer_authorized(&stream, &WorkerMessage::ConsoleAttachRequest(req));
                 handle_console_attach(&shared, hdr.correlation_id, req, authorized, stream);
                 return Ok(());
             }
             WorkerMessage::ConsoleReadRequest(req) => {
                 let authorized = shared
-                    .console_peer_authorized(&stream, &WorkerMessage::ConsoleReadRequest(req));
+                    .inbound_peer_authorized(&stream, &WorkerMessage::ConsoleReadRequest(req));
                 handle_console_read(&shared, hdr.correlation_id, req, authorized, &stream);
             }
-            WorkerMessage::SnapshotRequest(req) => {
-                if writer.protocol_version() >= 2
-                    && let Err(err) =
-                        handle_snapshot_request(&shared, &writer, hdr.correlation_id, req, peer)
+            WorkerMessage::SnapshotRequest(req) if writer.protocol_version() >= 2 => {
+                if is_inbound_peer
+                    && !shared
+                        .inbound_peer_authorized(&stream, &WorkerMessage::SnapshotRequest(req))
+                {
+                    let resp = WorkerMessage::SnapshotResponse(SnapshotResponse {
+                        job_id: req.job_id,
+                        epoch: req.epoch,
+                        status: SnapshotStatus::NotFound,
+                        captured_parts: SnapshotParts::NONE,
+                        manifest: BlobId::ZERO,
+                        dirty_bytes: 0,
+                        message: String::new(),
+                    });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
+                if let Err(err) =
+                    handle_snapshot_request(&shared, &writer, hdr.correlation_id, req, peer)
                 {
                     eprintln!(
                         "rvisor-worker: journal persistence error during SnapshotRequest: {err}"
+                    );
+                    return Err(err);
+                }
+            }
+            WorkerMessage::AuthenticatedSnapshotRequest(auth_req)
+                if writer.protocol_version() >= 2 =>
+            {
+                if is_inbound_peer
+                    && !shared.inbound_peer_authorized(
+                        &stream,
+                        &WorkerMessage::AuthenticatedSnapshotRequest(auth_req),
+                    )
+                {
+                    let resp = WorkerMessage::SnapshotResponse(SnapshotResponse {
+                        job_id: auth_req.req.job_id,
+                        epoch: auth_req.req.epoch,
+                        status: SnapshotStatus::NotFound,
+                        captured_parts: SnapshotParts::NONE,
+                        manifest: BlobId::ZERO,
+                        dirty_bytes: 0,
+                        message: String::new(),
+                    });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
+                if let Err(err) = handle_snapshot_request(
+                    &shared,
+                    &writer,
+                    hdr.correlation_id,
+                    auth_req.req,
+                    peer,
+                ) {
+                    eprintln!(
+                        "rvisor-worker: journal persistence error during AuthenticatedSnapshotRequest: {err}"
                     );
                     return Err(err);
                 }
@@ -2232,7 +2412,8 @@ fn admit_fresh_item(
         shared.sandbox_paths(item.job_id, item.attempt, item.epoch)
     };
     let now = Instant::now();
-    // v3 changed no warden message, and a fresh warden has agreed to nothing yet.
+    // Start fresh wardens at DEFAULT_FRAME_VERSION (v2) before Hello negotiation;
+    // the supervisor upgrades rvisor wardens up to negotiated_protocol_version post-Ready.
     let warden_protocol_version = shared
         .negotiated_protocol_version
         .min(DEFAULT_FRAME_VERSION);
@@ -2250,6 +2431,9 @@ fn admit_fresh_item(
         },
         JobRuntime::Bare => None,
     };
+    if !bare && let Some(ref console) = console {
+        console.attach_control(&control);
+    }
 
     let record = ActiveSandboxRecord {
         job_id: item.job_id,
@@ -2302,6 +2486,7 @@ fn admit_fresh_item(
         item,
         worker_id: state.worker_id,
         warden_protocol_version,
+        max_warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
         exit_journal_path,
         warden_bin: bare_bin.unwrap_or_else(|| shared.warden_bin.clone()),
@@ -2725,6 +2910,12 @@ fn run_warden_renew_loop(shared: Arc<WorkerShared>) {
             }
         };
 
+        if let Some(net) = &shared.net {
+            net.renew(
+                job.deadline
+                    .unwrap_or_else(|| Instant::now() + Duration::from_millis(job.fallback_ms)),
+            );
+        }
         for control in job.controls {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
@@ -2852,8 +3043,8 @@ fn try_acquire_snapshot_slot_below(
     None
 }
 
-/// A snapshot from an inbound peer is taken only when the peer is on this host (issue 419:
-/// the `--listen` port is not authenticated); any other peer is answered like an unknown job.
+/// A snapshot from an inbound peer is authorized by `inbound_peer_authorized` before dispatch
+/// (HMAC-SHA256 when `--peer-key-file` is set, loopback-only otherwise; issue #419).
 /// An inbound peer never raises the leader term, and a wrong lease term reads as an unknown job.
 fn handle_snapshot_request(
     shared: &Arc<WorkerShared>,
@@ -2872,12 +3063,12 @@ fn handle_snapshot_request(
     }
 
     let not_found = || Lookup::Immediate(SnapshotStatus::NotFound, "sandbox not found".into());
-    let lookup = if peer == Peer::Remote {
+    let lookup = if peer == Peer::Remote && shared.peer_key.is_none() {
         not_found()
     } else {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if peer == Peer::Loopback && req.lease_term != state.lease_term {
+        if peer != Peer::ControlPlane && req.lease_term != state.lease_term {
             not_found()
         } else if state.shutdown
             || state.self_fenced
@@ -3932,9 +4123,11 @@ mod tests {
             negotiated_protocol_version: PROTOCOL_VERSION,
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
+            net: None,
             snapshot_backend: backend,
             spec_validator: None,
             snapshot_committed_hook,
+            job_lifecycle_hooks: Vec::new(),
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
             outbox_cv: Condvar::new(),
@@ -4858,5 +5051,235 @@ mod tests {
         for tid in 2..=4u64 {
             assert!(cache.get(JobId::new(1, tid), epoch).is_some());
         }
+    }
+
+    #[test]
+    fn run_on_exit_committed_hooks_isolates_panics_and_preserves_lifo_order() {
+        type ExitCall = (&'static str, JobId, u32, PlacementEpoch);
+
+        let tmp = TestTempDir::new("rvisor-unit-hook-panic");
+        let st = test_worker_state(30_000, 5_000);
+        let calls: Arc<Mutex<Vec<ExitCall>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct TrackingHook {
+            name: &'static str,
+            panic_on_exit: bool,
+            calls: Arc<Mutex<Vec<ExitCall>>>,
+        }
+        impl JobLifecycleHook for TrackingHook {
+            fn after_spawn(&self, _ctx: &JobSpawnContext) -> io::Result<()> {
+                Ok(())
+            }
+            fn on_exit_committed(&self, job_id: JobId, attempt: u32, epoch: PlacementEpoch) {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((self.name, job_id, attempt, epoch));
+                if self.panic_on_exit {
+                    panic!("injected hook panic");
+                }
+            }
+        }
+
+        let mut shared = Arc::try_unwrap(make_test_shared(
+            &tmp,
+            st,
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        shared.job_lifecycle_hooks = vec![
+            Arc::new(TrackingHook {
+                name: "first",
+                panic_on_exit: false,
+                calls: Arc::clone(&calls),
+            }),
+            Arc::new(TrackingHook {
+                name: "middle_panic",
+                panic_on_exit: true,
+                calls: Arc::clone(&calls),
+            }),
+            Arc::new(TrackingHook {
+                name: "last",
+                panic_on_exit: false,
+                calls: Arc::clone(&calls),
+            }),
+        ];
+
+        let job_id = JobId::new(4, 99);
+        let epoch = PlacementEpoch(7);
+        shared.run_on_exit_committed_hooks(job_id, 3, epoch);
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec![
+                ("last", job_id, 3, epoch),
+                ("middle_panic", job_id, 3, epoch),
+                ("first", job_id, 3, epoch),
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_runtime_passes_job_runtime_bare_to_after_spawn_and_commits_on_exit() {
+        use rvisor_warden_control::WardenControlMessage;
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = TestTempDir::new("rvisor-unit-bare-hook");
+        let st = test_worker_state(30_000, 5_000);
+        let after_spawn_ctxs: Arc<Mutex<Vec<JobSpawnContext>>> = Arc::new(Mutex::new(Vec::new()));
+        let exit_calls: Arc<Mutex<Vec<(JobId, u32, PlacementEpoch)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        struct BareCheckHook {
+            after_spawn_ctxs: Arc<Mutex<Vec<JobSpawnContext>>>,
+            exit_calls: Arc<Mutex<Vec<(JobId, u32, PlacementEpoch)>>>,
+        }
+        impl JobLifecycleHook for BareCheckHook {
+            fn after_spawn(&self, ctx: &JobSpawnContext) -> io::Result<()> {
+                self.after_spawn_ctxs.lock().unwrap().push(*ctx);
+                Ok(())
+            }
+            fn on_exit_committed(&self, job_id: JobId, attempt: u32, epoch: PlacementEpoch) {
+                self.exit_calls
+                    .lock()
+                    .unwrap()
+                    .push((job_id, attempt, epoch));
+            }
+        }
+
+        let mut shared_inner = Arc::try_unwrap(make_test_shared(
+            &tmp,
+            st,
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        shared_inner.job_lifecycle_hooks = vec![Arc::new(BareCheckHook {
+            after_spawn_ctxs: Arc::clone(&after_spawn_ctxs),
+            exit_calls: Arc::clone(&exit_calls),
+        })];
+        let shared = Arc::new(shared_inner);
+
+        let started_marker = tmp.0.join("bare-started");
+        let stub_bin = tmp.0.join("fake-bare.sh");
+        fs::write(
+            &stub_bin,
+            format!(
+                "#!/bin/sh\ntouch \"{}\"\nexec sleep 10\n",
+                started_marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&stub_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&stub_bin, perms).unwrap();
+
+        let job_id = JobId::new(2, 55);
+        let attempt = Attempt(2);
+        let epoch = PlacementEpoch(4);
+        let (socket_path, exit_journal_path) = shared.sandbox_paths(job_id, attempt, epoch);
+        let bare_job_dir = crate::bare::job_dir(&exit_journal_path);
+        fs::create_dir_all(&bare_job_dir).unwrap();
+
+        let sock_for_server = socket_path.clone();
+        let fake_server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started_marker.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let listener = UnixListener::bind(&sock_for_server).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = crate::wire::WardenFrameReader::new();
+            let crate::wire::FrameRead::Frame(_, WardenControlMessage::StartColdBoot(s)) =
+                reader.read_next(&mut stream).unwrap()
+            else {
+                panic!("expected StartColdBoot");
+            };
+            crate::wire::write_warden_frame_with_version(
+                &mut stream,
+                PROTOCOL_VERSION,
+                &WardenControlMessage::Ready,
+                1,
+            )
+            .unwrap();
+            crate::wire::write_warden_frame_with_version(
+                &mut stream,
+                PROTOCOL_VERSION,
+                &WardenControlMessage::Exited(ExitRecord {
+                    record_version: rvisor_protocol::RECORD_VERSION,
+                    job_id: s.job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: s.worker_id,
+                    epoch: s.epoch,
+                    attempt: s.attempt,
+                    exit_code: 0,
+                    exited_at_unix_ms: now_unix_ms(),
+                }),
+                2,
+            )
+            .unwrap();
+        });
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_client = TcpStream::connect(tcp_listener.local_addr().unwrap()).unwrap();
+        let (_tcp_server, _) = tcp_listener.accept().unwrap();
+        let reply_writer = Arc::new(FrameWriter::with_protocol_version(
+            tcp_client,
+            PROTOCOL_VERSION,
+        ));
+        let control = Arc::new(SandboxControl::new_with_version(PROTOCOL_VERSION));
+
+        let spec = crate::supervisor::FreshLaunchSpec {
+            item: SpawnItem {
+                request_id: [0xAB; 16],
+                job_id,
+                attempt,
+                epoch,
+                source: SpawnSource::Bare { spec: BlobId::ZERO },
+                mode: rvisor_protocol::SpawnMode::Clone,
+                limits: JobLimits {
+                    cpu_millis: 500,
+                    memory_mib: 64,
+                },
+                deadline_unix_ms: now_unix_ms() + 60_000,
+                tenant_id: 77,
+            },
+            worker_id: 1,
+            warden_protocol_version: PROTOCOL_VERSION,
+            max_warden_protocol_version: PROTOCOL_VERSION,
+            socket_path,
+            exit_journal_path,
+            warden_bin: stub_bin,
+            bare_job_dir: Some(bare_job_dir),
+            inherit_warden_stdout: false,
+            blob_dir: tmp.0.join("blobs"),
+            correlation_id: 1,
+            reply_writer,
+            control,
+            prestarted: None,
+            console: None,
+        };
+
+        let handle = crate::supervisor::spawn_fresh_supervisor(Arc::clone(&shared), spec).unwrap();
+        handle.join().unwrap();
+        fake_server.join().unwrap();
+
+        let ctxs = after_spawn_ctxs.lock().unwrap();
+        assert_eq!(ctxs.len(), 1);
+        assert_eq!(ctxs[0].job_id, job_id);
+        assert_eq!(ctxs[0].attempt, attempt);
+        assert_eq!(ctxs[0].epoch, epoch);
+        assert_eq!(ctxs[0].runtime, JobRuntime::Bare);
+        assert!(ctxs[0].pid > 0);
+        assert!(!ctxs[0].is_prestarted_pool);
+
+        let exits = exit_calls.lock().unwrap();
+        assert_eq!(*exits, vec![(job_id, attempt.0, epoch)]);
     }
 }

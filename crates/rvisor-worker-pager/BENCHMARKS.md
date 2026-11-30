@@ -962,3 +962,141 @@ Run 3 (load 12.39-13.73):
 - **Warm pager boot (`27.5–40.6 ms`) adds ~2–4 ms over local blob dir (`24.8–50.6 ms`)** and stays **2.19x–2.50x faster than `runsc` (`62.4–101.5 ms`)** on the same locally present Ubuntu tree.
 - Not measured: real WAN AWS S3 (see `#533`), `arm64` Linux, or dynamic `/bin/bash` init directly (waits on kernel `#430`).
 
+---
+
+## Native `arm64` Linux Hardware Run — `rvisor-worker-pager::bench` (AWS Graviton3, Issue `#828` / `#139`)
+
+Reproducible native `aarch64` hardware run settling `VerifyMode::{Eager, Lazy, SkipTrusted}`, fetch-unit sweep, `PutMemfd` upload vs dedupe hit, latency-injected prefetch speedup, and 32-job concurrent warm resolve scaling on AWS Graviton3 (`Neoverse-V1`).
+
+### Command
+
+```sh
+cargo test --release -p rvisor-worker-pager --test bench -- --ignored --nocapture --test-threads=1
+```
+
+### Environment
+
+- **Commit:** `d1fab8803db079cb9582b9eaa87ab93c24058399` (`main`)
+- **Build profile:** `--release` (optimized)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Machine:** AWS EC2 `c7g.xlarge` spot (`aarch64`, 4 vCPU AWS Graviton3 `Neoverse-V1`, 8 GiB RAM)
+- **OS / Kernel:** Ubuntu 24.04.5 LTS (`aarch64`), Linux `7.0.0-1018-aws aarch64`
+- **Source run:** Issue `#828` (exited `0`)
+
+### Verbatim Raw Output
+
+```text
+running 4 tests
+test bench_cold_vs_prefetched_latency_injected_s3 ... 
+=== 4. LATENCY-INJECTED S3 (2 ms RTT, 16 x 256 KiB working set) ===
+  cold sequential faults:   46.09 ms | after WorkingSetList prefetch:    0.43 ms (106.0x speedup)
+ok
+test bench_concurrent_warm_resolve ... 
+=== 5. CONCURRENT WARM CACHE-HIT RESOLVE (distinct jobs, 256 KiB units) ===
+  path   | blobs    | jobs |   resolves/s |   p50 (us) |   p99 (us)
+  ring   | one      |    2 |        92557 |      20.98 |      26.29
+  ring   | one      |    8 |       158260 |      46.53 |     104.33
+  ring   | one      |   32 |       150036 |     196.79 |     359.55
+  ring   | one each |    2 |        91398 |      21.26 |      27.95
+  ring   | one each |    8 |       170405 |      34.84 |     107.59
+  ring   | one each |   32 |       158374 |     172.01 |     406.69
+  direct | one      |    2 |       478966 |       4.08 |       4.58
+  direct | one      |    8 |       724416 |       4.75 |     147.46
+  direct | one      |   32 |       704655 |       5.45 |     513.08
+  direct | one each |    2 |       554143 |       3.52 |       3.97
+  direct | one each |    8 |       728590 |       4.30 |      98.92
+  direct | one each |   32 |       749049 |       4.38 |     583.50
+ok
+test bench_fetch_unit_sweep_and_put_memfd ... 
+=== 2. FETCH UNIT SWEEP: EAGER COLD RESOLVE OVER RingPair (32 MiB total) ===
+    unit_kib |   units |  mean (us) |   p99 (us) |      GiB/s
+          64 |     512 |     522.00 |     950.82 |       0.12
+         128 |     256 |     542.75 |    1745.51 |       0.22
+         256 |     128 |     526.46 |     911.74 |       0.46
+         512 |      64 |     643.48 |     937.32 |       0.76
+        1024 |      32 |     808.92 |    1030.10 |       1.21
+
+=== 3. PutMemfd PRIVATE-COPY UPLOAD VS FRESHNESS-F DEDUPE HIT (1 MiB, n=64) ===
+  cold upload (pread+hash+put) | mean=  899.85 us | p50=  885.83 us | p99= 1220.13 us
+  dedupe hit  (pread+hash+hit) | mean=  521.34 us | p50=  516.96 us | p99=  822.77 us
+ok
+test bench_verify_modes_and_cache_hit_latency ... 
+=== 1. VERIFY MODE: COLD 256 KiB FETCH OVER RingPair (128 units, release) ===
+  mode         |  mean (us) |   p50 (us) |   p95 (us) |   p99 (us) |      GiB/s
+  Eager        |     574.31 |     417.70 |     936.81 |     957.32 |       0.43
+  WarmCacheHit |      20.22 |      19.98 |      22.18 |      25.97 |        n/a
+  Lazy         |     529.18 |     304.42 |     932.69 |     942.83 |       0.46
+  SkipTrusted  |     530.88 |     262.67 |     940.69 |     958.73 |       0.46
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.74s
+```
+
+### Decisions Confirmed on Native `arm64`
+
+1. **`VerifyMode::Eager` remains the right default on `arm64`:** Cold `256 KiB` eager resolve adds only `+45.1 µs` mean (`574.31` vs `529.18 µs`, `+8.5%`) / `+113.3 µs` p50 (`417.70` vs `304.42 µs`) over `Lazy`, and identical `p99` (`957.32` vs `942.83 µs`), which is negligible relative to remote S3 RTT while preventing unverified cache poisoning.
+2. **Warm cache hits & concurrency scale cleanly on 4-vCPU Graviton3:** Single-client warm resolve over `RingPair` + `SCM_RIGHTS` takes **`19.98 µs` p50** (`25.97 µs` p99); concurrent warm resolves saturate 4 vCPUs at **`158k–170k resolves/s`** over `RingPair` at `8` jobs (`150k–158k resolves/s` at `32` jobs) and **`705k–749k resolves/s`** (`3.52–5.45 µs` p50) direct at `32` jobs, with no contention cliff between shared-blob (`one`) and distinct-blob (`one each`) workloads.
+3. **`WorkingSetList` prefetch delivers `106.0×` speedup (`46.09 ms -> 0.43 ms`)** against 2 ms RTT S3 on native `arm64`.
+4. **Not measured in this run:** Real WAN AWS S3 cross-host `BlobProfile` prefetch (recorded below in `#1068`) and 64-core bare-metal Linux scaling (run used a 4-vCPU `c7g.xlarge` instance).
+
+---
+
+## Real AWS S3 Cross-Host `BlobProfile` (`RVBP`) Prefetch (EC2 `c7i.large` + AWS S3 `us-east-1`, `#1068`)
+
+Recorded from the unattended AWS run in Issue `#1068` (Run 3a follow-up to `#828`) comparing two independent `PagerDaemon` instances sharing a real AWS S3 bucket in `us-east-1`: Worker A executes a `4 MiB` (`16 × 256 KiB`) working set across `32 × 512 KiB` (`16 MiB` total) blobs and uploads a tenant-scoped `BlobProfile` (`RVBP`), then Worker B boots with an empty local cache and runs cold demand vs 8-worker parallel `BlobProfile` prefetch vs local warm cache hit.
+
+- **Commit:** `6fa6f10fe3a608bfa1a04555daf30526e75d0c20`
+- **Machine:** AWS EC2 `c7i.large` (2 vCPU Intel Xeon Platinum 8488C, 4 GiB RAM) in `us-east-1c`
+- **S3 target:** `https://s3.us-east-1.amazonaws.com` (`us-east-1`, virtual-hosted style `path_style=false`, scoped temporary EC2 IAM profile via IMDSv2; bucket name redacted as `<BENCH_BUCKET>`)
+- **OS / Kernel:** Ubuntu 24.04.5 LTS (`Linux 7.0.0-1018-aws x86_64`)
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
+- **Command:**
+
+```sh
+RVISOR_PAGER_S3_ENDPOINT="https://s3.us-east-1.amazonaws.com" \
+RVISOR_PAGER_S3_REGION="us-east-1" \
+RVISOR_PAGER_S3_BUCKET="<BENCH_BUCKET>" \
+RVISOR_PAGER_S3_PATH_STYLE="false" \
+cargo test --release -p rvisor-worker-pager --test cross_host_prefetch_bench -- --ignored --nocapture --test-threads=1
+```
+
+### Summary (3-Trial Median [Min..Max], `16 MiB` total / `4 MiB` working set, 8 prefetch workers)
+
+| Variant | Wall Time (ms) | Speedup | S3 Requests |
+|---|---:|---:|---|
+| Worker B cold (no profile, on-demand) | `1120.00` `[1035.61..1246.45]` | `1.00×` | `GET=32 HEAD=16 PUT=0` (total `48`) |
+| Worker B cold + `RVBP` profile prefetch | **`281.55`** `[265.57..297.13]` | **`3.98×`** | `GET=34 HEAD=17 PUT=0` (total `51`; resolve: **`0`**) |
+| Worker B warm cache (local hit) | **`1.55`** `[1.46..1.84]` | **`722.05×`** | `GET=0 HEAD=0 PUT=0` (total `0`) |
+
+Breakdown of `Worker B cold + RVBP profile prefetch` median: parallel prefetch **`279.86 ms`** + warm resolve **`1.76 ms`** (`0` post-prefetch S3 `GET`/`HEAD` requests).
+
+### Raw Output (`cross_host_prefetch_bench`, real AWS S3 `us-east-1`)
+
+```text
+running 1 test
+
+=== M4 CROSS-HOST PAGER COLD-FETCH VS RVBP PROFILE PREFETCH (3 TRIALS) ===
+backend          : remote-s3 (endpoint=https://s3.us-east-1.amazonaws.com, bucket=<BENCH_BUCKET>, prefix=rvisor-pager-bench/5bac0326a6c2d44c/, path_style=false)
+workload         : 32 x 512 KiB blobs (16 MiB total), 16 x 256 KiB working set (4 MiB)
+prefetch_workers : 8
+trial 1: cold=1246.45ms | cold+prefetch=265.57ms (prefetch=263.55ms + resolve=2.02ms) | warm=1.84ms
+trial 2: cold=1120.00ms | cold+prefetch=297.13ms (prefetch=295.37ms + resolve=1.76ms) | warm=1.55ms
+trial 3: cold=1035.61ms | cold+prefetch=281.55ms (prefetch=279.86ms + resolve=1.69ms) | warm=1.46ms
+
+variant                                    |   wall_ms med [min..max] |   speedup | S3 requests
+-------------------------------------------+--------------------------+-----------+-------------------------------------
+Worker B cold (no profile, on-demand)      | 1120.00 [1035.61..1246.45] |     1.00x | GET=32 HEAD=16 PUT=0 (total=48)
+Worker B cold + RVBP profile prefetch      | 281.55 [265.57..297.13] |     3.98x | GET=34 HEAD=17 PUT=0 (total=51) (resolve: GET=0 HEAD=0 PUT=0 (total=0))
+  (breakdown: parallel prefetch=279.86ms + warm resolve=1.76ms)
+Worker B warm cache (local hit)            |   1.55 [  1.46..  1.84] |   722.05x | GET=0 HEAD=0 PUT=0 (total=0)
+[cleanup] purged 134 object versions under remote prefix "rvisor-pager-bench/5bac0326a6c2d44c/"
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 10.30s
+```
+
+### Decision Confirmed on Real AWS S3
+
+1. **Tenant-scoped `BlobProfile` (`RVBP`) prefetch delivers a `3.98×` cold-start speedup on real AWS S3 (`1,120.00 ms -> 281.55 ms` median, non-overlapping spreads `[1,035.61..1,246.45]` vs `[265.57..297.13] ms`):** With 8 prefetch workers over `RustlsHttpTransport` (HTTP/1.1 keep-alive + TLS session reuse), Worker B absorbs almost all S3 round-trip latency up front (`279.86 ms`), resolves the entire `4 MiB` working set locally in **`1.76 ms`** with **`0` post-prefetch S3 calls**, and incurs only `+3` S3 requests (`1 HEAD + 2 GET` to fetch the profile index and blob).
+2. **Warm local pager cache hits are `722.05×` faster than cold on-demand S3 (`1.55 ms` vs `1,120.00 ms`):** Confirms the value of retaining warm working sets in `PagerCache` under `--max-tenant-bytes`.
+3. **Not measured in this run:** Cross-region WAN S3 latency (this run measured in-region `us-east-1c` -> `s3.us-east-1.amazonaws.com`; cross-region RTT multiplies sequential demand latency proportionally more than parallel prefetch).
+

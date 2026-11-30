@@ -28,6 +28,7 @@ pub mod json;
 pub mod registry;
 mod rpc;
 pub mod types;
+pub mod workflows;
 
 pub use client::{
     Client, ClientConfig, read_api_key_file, resolve_api_key_from_env, resolve_api_key_with,
@@ -44,8 +45,7 @@ pub use cron::{
 pub use error::{Error, Result};
 pub use functions::{
     CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionPool, FunctionPoolList,
-    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, UpdateFunctionPoolRequest, job_runtime_str,
-    parse_job_runtime, validate_function_name,
+    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, UpdateFunctionPoolRequest, validate_function_name,
 };
 pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
@@ -71,7 +71,20 @@ pub use types::{
     SnapshotMode, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
     TerminateOutcome, TerminateResponse, TierQuotaConfig, TierQuotaUsage,
     UpsertIngressRouteRequest, WaitOptions, WorkerInfo, create_mode_str, decode_hex, encode_hex,
-    exit_reason_str, format_job_id, generate_request_id, job_tier_str, parse_create_mode,
-    parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_kv_lines,
-    parse_preemption_outcome, parse_request_id, preemption_outcome_str, validate_path_segment,
+    exit_reason_str, format_job_id, generate_request_id, job_runtime_str, job_tier_str,
+    parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_runtime,
+    parse_job_tier, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    preemption_outcome_str, validate_path_segment,
+};
+pub use workflows::{
+    CreateWorkflowRequest, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
+    DeleteWorkflowResponse, MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN,
+    MAX_RUN_ID_LEN, MAX_STEP_ERROR_LEN, MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN,
+    MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN, PatchWorkflowRequest,
+    RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse,
+    WorkflowRun, WorkflowRunListResponse, WorkflowRunStatus, WorkflowStepCheckpointResponse,
+    WorkflowStepRecord, WorkflowStepStatus, validate_description, validate_entry_function,
+    validate_idempotency_key, validate_output_digest, validate_run_id, validate_step_error,
+    validate_step_key, validate_steps_spec, validate_workflow_name, validate_workflow_retries,
+    validate_workflow_timeout_ms,
 };

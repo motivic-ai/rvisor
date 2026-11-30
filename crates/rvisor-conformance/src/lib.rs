@@ -6,8 +6,8 @@
 //! Modules:
 //! - [`build_parser`]: Starlark/Bazel parser for `test/syscalls/linux/BUILD` and `test/syscalls/BUILD`.
 //! - [`catalog`]: Automatic target classification into progressive tiers (`g1-adjacent`,
-//!   `single-thread`, `threaded`), curated Issue #6 presets (`tier0`/`g1-adjacent`,
-//!   `tier1`/`vfs-proc`, `tier2`/`threads-readiness-pty`), and category tags.
+//!   `single-thread`, `threaded`), curated presets (`tier0`/`g1-adjacent`,
+//!   `tier1`/`vfs-proc`, `tier2`/`threads-readiness-pty`, `tier3`/`net-sockets`), and category tags.
 //! - [`elf`]: Pure-Rust ELF header/program-header inspector verifying zero `PT_INTERP`.
 //! - [`builder`]: Reproducible fully-static C++ builder (`abseil-cpp` + `googletest` + gVisor tests).
 //! - [`gtest`]: per-case results from GoogleTest stdout and `--gtest_list_tests`.

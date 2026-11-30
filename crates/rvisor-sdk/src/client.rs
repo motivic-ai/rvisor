@@ -33,6 +33,12 @@ use crate::types::{
     TerminateResponse, UpsertIngressRouteRequest, WaitOptions, WorkerInfo, encode_hex,
     format_job_id, generate_request_id, parse_kv_lines, validate_path_segment,
 };
+use crate::workflows::{
+    CreateWorkflowRequest, DeleteWorkflowResponse, PatchWorkflowRequest, RecordWorkflowStepRequest,
+    StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse, WorkflowRun,
+    WorkflowRunListResponse, WorkflowStepCheckpointResponse, validate_run_id, validate_step_key,
+    validate_workflow_name,
+};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -382,12 +388,13 @@ impl Client {
             && let Some(tier) = to_rpc_tier(req.tier)
         {
             if rpc_can_create(req) {
+                let preemption_outcome = req.preemption_outcome.unwrap_or_default();
                 let body = edge::CreateSandboxRequest {
                     request_id,
                     spec_digest: req.spec_digest.unwrap_or_default(),
                     image_digest: req.image_digest.unwrap_or_default(),
                     tier,
-                    preemption: to_rpc_preemption(req.preemption_outcome),
+                    preemption: to_rpc_preemption(preemption_outcome),
                     wait_ready: req.wait_ready.unwrap_or(false),
                     cpu_millis: req.cpu_millis.unwrap_or(0),
                     memory_mib: req.memory_mib.unwrap_or(0),
@@ -396,9 +403,10 @@ impl Client {
                 .encode();
                 let raw = rpc.call(METHOD_CREATE_SANDBOX, &body, "CreateSandbox")?;
                 let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, req.preemption_outcome));
+                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
             }
             if rpc_can_restore(req) {
+                let preemption_outcome = req.preemption_outcome.unwrap_or_default();
                 let (mode, job_id) = match req.mode {
                     CreateMode::Clone => (edge::RestoreMode::Clone, JobId::ZERO),
                     CreateMode::Resume => {
@@ -413,7 +421,7 @@ impl Client {
                     job_shard: job_id.shard,
                     job_seq: job_id.sequence,
                     tier,
-                    preemption: to_rpc_preemption(req.preemption_outcome),
+                    preemption: to_rpc_preemption(preemption_outcome),
                     wait_ready: req.wait_ready.unwrap_or(false),
                     cpu_millis: req.cpu_millis.unwrap_or(0),
                     memory_mib: req.memory_mib.unwrap_or(0),
@@ -422,7 +430,7 @@ impl Client {
                 .encode();
                 let raw = rpc.call(METHOD_RESTORE_SANDBOX, &body, "RestoreSandbox")?;
                 let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, req.preemption_outcome));
+                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
             }
         }
         let idempotency_key = encode_hex(&request_id);
@@ -1241,6 +1249,186 @@ impl Client {
         let val = parse_json(resp.body_str()?.trim())?;
         CertificateMetadata::from_json_value(&val)
     }
+
+    // -----------------------------------------------------------------------
+    // Workflows (/v1/workflows, /v1/internal/workflows)
+    // -----------------------------------------------------------------------
+
+    /// `POST /v1/workflows` — create a workflow definition.
+    pub fn create_workflow(&self, req: &CreateWorkflowRequest) -> Result<WorkflowDefinition> {
+        let path = "/v1/workflows";
+        let payload = req.to_json_value()?.to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(path, &resp, &[201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowDefinition::from_json_value(&val)
+    }
+
+    /// `GET /v1/workflows[?tenant_id=<id>]` — list workflow definitions.
+    pub fn list_workflows(&self, tenant_id: Option<u64>) -> Result<WorkflowListResponse> {
+        let path = append_tenant_query("/v1/workflows".to_owned(), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowListResponse::from_json_value(&val)
+    }
+
+    /// `GET /v1/internal/workflows[?tenant_id=<id>]` — admin-only discovery of all workflow
+    /// definitions across tenants (or filtered to one `tenant_id`).
+    pub fn list_internal_workflows(&self, tenant_id: Option<u64>) -> Result<WorkflowListResponse> {
+        let path = append_tenant_query("/v1/internal/workflows".to_owned(), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowListResponse::from_json_value(&val)
+    }
+
+    /// `GET /v1/workflows/<name>[?tenant_id=<id>]` — fetch a workflow definition.
+    pub fn get_workflow(&self, name: &str, tenant_id: Option<u64>) -> Result<WorkflowDefinition> {
+        validate_workflow_name(name)?;
+        let path = append_tenant_query(format!("/v1/workflows/{name}"), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowDefinition::from_json_value(&val)
+    }
+
+    /// `PATCH /v1/workflows/<name>[?tenant_id=<id>]` — update mutable fields on a workflow
+    /// definition (with omitted vs JSON `null` clearing semantics on `description` and
+    /// `entry_function`).
+    pub fn patch_workflow(
+        &self,
+        name: &str,
+        req: &PatchWorkflowRequest,
+    ) -> Result<WorkflowDefinition> {
+        validate_workflow_name(name)?;
+        let payload = req.to_json_value()?.to_json_string();
+        let path = append_tenant_query(format!("/v1/workflows/{name}"), req.tenant_id)?;
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("PATCH", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowDefinition::from_json_value(&val)
+    }
+
+    /// `DELETE /v1/workflows/<name>[?tenant_id=<id>]` — delete a workflow definition, cancelling
+    /// any currently running runs while leaving historical runs queryable.
+    pub fn delete_workflow(
+        &self,
+        name: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<DeleteWorkflowResponse> {
+        validate_workflow_name(name)?;
+        let path = append_tenant_query(format!("/v1/workflows/{name}"), tenant_id)?;
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        DeleteWorkflowResponse::from_json_value(&val)
+    }
+
+    /// `POST /v1/workflows/<name>/runs[?tenant_id=<id>]` — start a new workflow run (or
+    /// idempotently return the existing run when `idempotency_key` matches).
+    pub fn start_workflow_run(
+        &self,
+        name: &str,
+        req: &StartWorkflowRunRequest,
+    ) -> Result<WorkflowRun> {
+        validate_workflow_name(name)?;
+        let payload = req.to_json_value()?.to_json_string();
+        let path = append_tenant_query(format!("/v1/workflows/{name}/runs"), req.tenant_id)?;
+        let mut headers = vec![("Content-Type", "application/json")];
+        if let Some(ref idem) = req.idempotency_key {
+            headers.push(("Idempotency-Key", idem.as_str()));
+        }
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200, 201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowRun::from_json_value(&val)
+    }
+
+    /// `GET /v1/workflows/<name>/runs[?tenant_id=<id>]` — list runs for a workflow.
+    pub fn list_workflow_runs(
+        &self,
+        name: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<WorkflowRunListResponse> {
+        validate_workflow_name(name)?;
+        let path = append_tenant_query(format!("/v1/workflows/{name}/runs"), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowRunListResponse::from_json_value(&val)
+    }
+
+    /// `GET /v1/workflows/<name>/runs/<run_id>[?tenant_id=<id>]` — fetch a single workflow run
+    /// including its durable step journal.
+    pub fn get_workflow_run(
+        &self,
+        name: &str,
+        run_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<WorkflowRun> {
+        validate_workflow_name(name)?;
+        validate_run_id(run_id)?;
+        let path = append_tenant_query(format!("/v1/workflows/{name}/runs/{run_id}"), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowRun::from_json_value(&val)
+    }
+
+    /// `POST /v1/workflows/<name>/runs/<run_id>/cancel[?tenant_id=<id>]` — idempotently cancel
+    /// a running workflow run.
+    pub fn cancel_workflow_run(
+        &self,
+        name: &str,
+        run_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<WorkflowRun> {
+        validate_workflow_name(name)?;
+        validate_run_id(run_id)?;
+        let path = append_tenant_query(
+            format!("/v1/workflows/{name}/runs/{run_id}/cancel"),
+            tenant_id,
+        )?;
+        let resp = self.http()?.request("POST", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowRun::from_json_value(&val)
+    }
+
+    /// `POST /v1/workflows/<name>/runs/<run_id>/steps/<step_key>[?tenant_id=<id>]` — record or
+    /// advance a durable step checkpoint on a running workflow.
+    pub fn record_workflow_step(
+        &self,
+        name: &str,
+        run_id: &str,
+        step_key: &str,
+        req: &RecordWorkflowStepRequest,
+    ) -> Result<WorkflowStepCheckpointResponse> {
+        validate_workflow_name(name)?;
+        validate_run_id(run_id)?;
+        validate_step_key(step_key)?;
+        let payload = req.to_json_value()?.to_json_string();
+        let path = append_tenant_query(
+            format!("/v1/workflows/{name}/runs/{run_id}/steps/{step_key}"),
+            req.tenant_id,
+        )?;
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowStepCheckpointResponse::from_json_value(&val)
+    }
 }
 
 pub(crate) fn append_tenant_query(path: String, tenant_id: Option<u64>) -> Result<String> {
@@ -1253,11 +1441,14 @@ pub(crate) fn append_tenant_query(path: String, tenant_id: Option<u64>) -> Resul
     }
 }
 
-/// `RVRP` `CreateSandbox` carries no resume/clone mode, manifest digest, shape class, deadline,
-/// batch `within_ms`, or inline spec (`argv`/`env`/`tty`); requests using those stay on HTTP or
-/// route to `RestoreSandbox`.
+/// `RVRP` `CreateSandbox` carries no resume/clone mode, non-`rvisor` runtime, manifest digest,
+/// shape class, deadline, batch `within_ms`, or inline spec (`argv`/`env`/`tty`); requests using
+/// those stay on HTTP or route to `RestoreSandbox`.
 fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
     matches!(req.mode, CreateMode::Create)
+        && req
+            .runtime
+            .is_none_or(|rt| rt == rvisor_protocol::JobRuntime::Rvisor)
         && req.job_id.is_none()
         && req.manifest_digest.is_none()
         && req.shape_class.is_none()
@@ -1269,8 +1460,8 @@ fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
 }
 
 /// `RVRP` `RestoreSandbox` handles `clone` and `resume` requests that carry a `manifest_digest`
-/// and no HTTP-only fields (`spec_digest`, `image_digest`, `image`, `shape_class`,
-/// `deadline_unix_ms`, `within_ms`, `argv`, `env`, `tty`).
+/// and no HTTP-only fields (`runtime != rvisor`, `spec_digest`, `image_digest`, `image`,
+/// `shape_class`, `deadline_unix_ms`, `within_ms`, `argv`, `env`, `tty`).
 fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
     let valid_mode_and_id = match req.mode {
         CreateMode::Clone => req.job_id.is_none(),
@@ -1278,6 +1469,9 @@ fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
         CreateMode::Create => false,
     };
     valid_mode_and_id
+        && req
+            .runtime
+            .is_none_or(|rt| rt == rvisor_protocol::JobRuntime::Rvisor)
         && req.manifest_digest.is_some()
         && req.spec_digest.is_none()
         && req.image_digest.is_none()

@@ -24,8 +24,9 @@ pub mod shm_ring;
 pub use daemon::{
     DEFAULT_HELLO_TIMEOUT, DEFAULT_MAX_QUEUE_CAPACITY, DEFAULT_MAX_QUEUES,
     DEFAULT_MAX_READERS_PER_RING, DEFAULT_MAX_RING_CAPACITY, DEFAULT_MAX_RINGS,
-    DEFAULT_MAX_SESSIONS, PeerCredValidator, UpstreamDataRelay, WorkerDataConfig, WorkerDataDaemon,
-    WorkerDataHandle, WorkerDataStats, run_data_relay_main,
+    DEFAULT_MAX_SESSIONS, DEFAULT_SHUTDOWN_TIMEOUT, NamedQueueSnapshot, NamedRingSnapshot,
+    PeerCredValidator, UpstreamDataRelay, WorkerDataConfig, WorkerDataDaemon, WorkerDataHandle,
+    WorkerDataSnapshot, WorkerDataStats, run_data_relay_main,
 };
 pub use error::{StatusCode, WorkerDataError};
 pub use proto::{
@@ -39,8 +40,11 @@ pub use rvisor_lease::FencingToken;
 pub use rvisor_ring::RingConfig;
 pub use shm_queue::{
     DEFAULT_SHM_QUEUE_MAX_MSG_LEN, DEFAULT_SHM_QUEUE_RING_CAPACITY, DEFAULT_SHM_QUEUE_SPIN_ITERS,
-    LocalMultiReaderQueue, LocalShmQueueConsumer, LocalShmQueueMultiProducer,
-    LocalShmQueueProducer, MAX_VISIBILITY_TIMEOUT, MAX_VISIBILITY_TIMEOUT_MS,
-    create_local_shm_queue, default_shm_queue_ring_config,
+    InFlightItemSnapshot, LocalMultiReaderQueue, LocalQueueSnapshot, LocalShmQueueConsumer,
+    LocalShmQueueMultiProducer, LocalShmQueueProducer, MAX_VISIBILITY_TIMEOUT,
+    MAX_VISIBILITY_TIMEOUT_MS, QueuedItemSnapshot, create_local_shm_queue,
+    default_shm_queue_ring_config,
 };
-pub use shm_ring::{LocalRing, LocalRingFetch, LocalRingInfo};
+pub use shm_ring::{
+    LocalRing, LocalRingCursorSnapshot, LocalRingFetch, LocalRingInfo, LocalRingSnapshot,
+};

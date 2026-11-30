@@ -85,6 +85,10 @@ pub const fn decode_accept4_flags(flags: i32) -> Result<(bool, bool), Errno> {
 pub const FIONREAD: u64 = 0x541B;
 /// Alias for [`FIONREAD`].
 pub const SIOCINQ: u64 = FIONREAD;
+/// Query unsent bytes queued in the socket send buffer (`TIOCOUTQ` / `SIOCOUTQ`).
+pub const TIOCOUTQ: u64 = 0x5411;
+/// Alias for [`TIOCOUTQ`].
+pub const SIOCOUTQ: u64 = TIOCOUTQ;
 /// Set or clear non-blocking I/O mode (`O_NONBLOCK`) on a socket.
 pub const FIONBIO: u64 = 0x5421;
 /// Get interface flags (`IFF_*`).
@@ -539,9 +543,22 @@ pub fn encode_cmsgs(cmsgs: &[LinuxCmsg], max_len: usize) -> (Vec<u8>, bool) {
                 out.resize(target_padded, 0);
             }
             LinuxCmsg::Credentials(creds) => {
+                if remaining < CMSG_HDR_LEN {
+                    truncated = true;
+                    continue;
+                }
                 let clen = cmsg_len(PeerCredentials::WIRE_LEN);
+                let cred_bytes = creds.to_le_bytes();
                 if remaining < clen {
                     truncated = true;
+                    let data_copy = remaining - CMSG_HDR_LEN;
+                    let hdr = LinuxCmsgHdr {
+                        cmsg_len: remaining as u64,
+                        cmsg_level: SOL_SOCKET,
+                        cmsg_type: SCM_CREDENTIALS,
+                    };
+                    out.extend_from_slice(&hdr.encode());
+                    out.extend_from_slice(&cred_bytes[..data_copy]);
                     continue;
                 }
                 let hdr = LinuxCmsgHdr {
@@ -550,7 +567,7 @@ pub fn encode_cmsgs(cmsgs: &[LinuxCmsg], max_len: usize) -> (Vec<u8>, bool) {
                     cmsg_type: SCM_CREDENTIALS,
                 };
                 out.extend_from_slice(&hdr.encode());
-                out.extend_from_slice(&creds.to_le_bytes());
+                out.extend_from_slice(&cred_bytes);
                 let target_padded = (out.len() - clen + cmsg_align(clen)).min(max_len);
                 out.resize(target_padded, 0);
             }
@@ -559,9 +576,21 @@ pub fn encode_cmsgs(cmsgs: &[LinuxCmsg], max_len: usize) -> (Vec<u8>, bool) {
                 cmsg_type,
                 data,
             } => {
+                if remaining < CMSG_HDR_LEN {
+                    truncated = true;
+                    continue;
+                }
                 let clen = cmsg_len(data.len());
                 if remaining < clen {
                     truncated = true;
+                    let data_copy = remaining - CMSG_HDR_LEN;
+                    let hdr = LinuxCmsgHdr {
+                        cmsg_len: remaining as u64,
+                        cmsg_level: *level,
+                        cmsg_type: *cmsg_type,
+                    };
+                    out.extend_from_slice(&hdr.encode());
+                    out.extend_from_slice(&data[..data_copy]);
                     continue;
                 }
                 let hdr = LinuxCmsgHdr {
@@ -728,5 +757,31 @@ mod tests {
             decode_cmsgs(&short).unwrap(),
             vec![LinuxCmsg::Rights(vec![3, 4])]
         );
+
+        // Partial Credentials truncation (CMSG_HDR_LEN <= remaining < 28) matches Linux `put_cmsg`:
+        // writes truncated cmsghdr with cmsg_len == remaining + partial payload and sets MSG_CTRUNC.
+        let (partial_cred, cred_trunc) = encode_cmsgs(&[LinuxCmsg::Credentials(creds)], 20);
+        assert!(cred_trunc);
+        assert_eq!(partial_cred.len(), 20);
+        let hdr = LinuxCmsgHdr::decode(&partial_cred).unwrap();
+        assert_eq!(hdr.cmsg_len, 20);
+        assert_eq!(hdr.cmsg_level, SOL_SOCKET);
+        assert_eq!(hdr.cmsg_type, SCM_CREDENTIALS);
+        assert_eq!(&partial_cred[16..20], &123i32.to_le_bytes());
+
+        // Partial Raw truncation similarly writes truncated cmsghdr + prefix bytes.
+        let raw_cmsg = LinuxCmsg::Raw {
+            level: 41,
+            cmsg_type: 50,
+            data: vec![0xAA; 20],
+        };
+        let (partial_raw, raw_trunc) = encode_cmsgs(&[raw_cmsg], 24);
+        assert!(raw_trunc);
+        assert_eq!(partial_raw.len(), 24);
+        let rhdr = LinuxCmsgHdr::decode(&partial_raw).unwrap();
+        assert_eq!(rhdr.cmsg_len, 24);
+        assert_eq!(rhdr.cmsg_level, 41);
+        assert_eq!(rhdr.cmsg_type, 50);
+        assert_eq!(&partial_raw[16..24], &[0xAA; 8]);
     }
 }

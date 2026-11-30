@@ -615,6 +615,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
         image: ingested.image_id,
         argv: vec!["/bin/missing-exec".into()],
         env: vec![],
+        tty: false,
     };
     let (bad_path_spec_id, _) = store.put_cold_boot_spec(&bad_path_spec).unwrap();
 
@@ -733,6 +734,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
             image: ingested.image_id,
             argv: vec![],
             env: vec![],
+            tty: false,
         };
         let (valid_spec_id, _) = store.put_cold_boot_spec(&valid_spec).unwrap();
         let start_valid = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
@@ -796,6 +798,7 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         image: data_id,
         argv: vec!["/init".into(), "--fast".into()],
         env: vec!["K=V".into()],
+        tty: false,
     };
     let (raw_spec_id, _) = store.put_cold_boot_spec(&raw_spec).unwrap();
     let resolved_raw = resolve_cold_boot_from_store(&store, &raw_spec_id).unwrap();
@@ -826,6 +829,7 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         image: ingested.image_id,
         argv: vec![],
         env: vec!["A=2".into(), "B=3".into()],
+        tty: false,
     };
     let (img_spec_id, _) = store.put_cold_boot_spec(&img_spec).unwrap();
     let resolved_img = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
@@ -882,6 +886,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
             image: elf_id,
             argv: vec!["spinloop".into()],
             env: vec![],
+            tty: false,
         })
         .unwrap();
 
@@ -931,6 +936,8 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         exit_journal: journal_path.clone(),
         pager_socket: None,
         platform: PlatformBackend::Auto,
+        nic_socket: None,
+        data_socket: None,
         gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
@@ -1024,6 +1031,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
             image: ingested.image_id,
             argv: vec![],
             env: vec![],
+            tty: false,
         })
         .unwrap();
 
@@ -1041,6 +1049,8 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         exit_journal: journal_path.clone(),
         pager_socket: None,
         platform: PlatformBackend::Auto,
+        nic_socket: None,
+        data_socket: None,
         gpus: None,
     };
     let plat_for_server = Arc::clone(&platform);
@@ -1115,6 +1125,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
                 image: elf_id,
                 argv: vec!["stubborn".into()],
                 env: vec![],
+                tty: false,
             })
             .unwrap();
 
@@ -1142,6 +1153,8 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             exit_journal: journal_path.clone(),
             pager_socket: None,
             platform: PlatformBackend::Auto,
+            nic_socket: None,
+            data_socket: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1219,6 +1232,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
                 image: elf_id,
                 argv: vec!["spinner".into()],
                 env: vec![],
+                tty: false,
             })
             .unwrap();
 
@@ -1229,6 +1243,8 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             exit_journal: journal_path.clone(),
             pager_socket: None,
             platform: PlatformBackend::Auto,
+            nic_socket: None,
+            data_socket: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1283,6 +1299,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
                 image: elf_id,
                 argv: vec!["spinner".into()],
                 env: vec![],
+                tty: false,
             })
             .unwrap();
 
@@ -1293,6 +1310,8 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             exit_journal: journal_path.clone(),
             pager_socket: None,
             platform: PlatformBackend::Auto,
+            nic_socket: None,
+            data_socket: None,
             gpus: None,
         };
         let plat_for_server = Arc::clone(&platform);
@@ -1381,6 +1400,8 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            data_socket: None,
+            tty: None,
             gpus: None,
             guest_args: vec![OsString::from("--flag"), OsString::from("val")],
             net: Default::default(),
@@ -1411,6 +1432,8 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            data_socket: None,
+            tty: None,
             gpus: None,
             guest_args: vec![],
             net: Default::default(),
@@ -1431,6 +1454,8 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
             snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
+            data_socket: None,
+            tty: None,
             gpus: None,
             guest_args: vec![],
             net: Default::default(),
@@ -1474,6 +1499,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
             image: ingested.image_id,
             argv: vec![huge_prog],
             env: vec![],
+            tty: false,
         })
         .unwrap();
 
@@ -1483,6 +1509,8 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         exit_journal: journal_path.clone(),
         pager_socket: None,
         platform: PlatformBackend::Auto,
+        nic_socket: None,
+        data_socket: None,
         gpus: None,
     };
     let server_thread = thread::spawn(move || {

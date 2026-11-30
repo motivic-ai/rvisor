@@ -21,12 +21,21 @@ pub use host::{BackingEntry, BackingRegistry, ConsoleSink, PortableHost, RegionK
 pub use systrap::SeccompTrapConfig;
 
 #[cfg(target_os = "linux")]
-pub use host::LinuxHost;
+pub use host::{ExportedRegion, LinuxHost};
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use cpu::host_cpu_features;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub use cpu::{
+    Arm64HostInfo, X86_64HostInfo, arm64_ami_cpu_caps_mask, decode_clflush_line_bytes,
+    decode_ctr_dminline_bytes, decode_ctr_iminline_bytes, decode_dczid_block_bytes,
+    x86_64_ami_cpu_caps_mask,
+};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use cpu::{guest_pac_keys_disabled, host_cpu_features};
+pub use cpu::{arm64_host_info, guest_pac_keys_disabled, host_cpu_features};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use cpu::{host_cpu_features, x86_64_host_info};
 
 #[cfg(all(
     target_os = "linux",
@@ -35,12 +44,19 @@ pub use cpu::{guest_pac_keys_disabled, host_cpu_features};
 pub use ptrace::PtracePlatform;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use kvm::{KvmPageTableStats, KvmPlatform};
+pub use kvm::{KvmDirtyMode, KvmPageTableStats, KvmPlatform};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub use systrap::SeccompTrapPlatform;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use systrap::{
+    LIVE_STUB_ARCH_ARM64, LIVE_STUB_EXPORT_MAGIC, LIVE_STUB_EXPORT_VERSION, LIVE_STUB_FD_COUNT,
+    LIVE_STUB_LIFELINE_SOCKET_PEEK, LiveStubExportV1, LiveStubSlotV1, StagedLiveSpace,
+    stub_abi_digest,
+};
 
 pub use vdso::arm64::{
     ARM64_VDSO_PAGE, ARM64_VDSO_SONAME, ARM64_VDSO_VERSION, ARM64_VVAR_PAGE, InstalledArm64Vdso,
@@ -51,8 +67,8 @@ pub use vdso::x86_64::{
     X86_64_VVAR_PAGE, build_x86_64_vdso_image, install_x86_64_vdso,
 };
 pub use vdso::{
-    VDSO_PAGE_SIZE, VdsoInstallError, VvarData, VvarError, VvarPage, VvarUpdater,
-    compute_mult_shift, elf_sysv_hash, lookup_vdso_soname, lookup_vdso_symbol,
+    PooledVvar, VDSO_PAGE_SIZE, VdsoInstallError, VvarData, VvarError, VvarPage, VvarUpdater,
+    compute_mult_shift, elf_sysv_hash, guest_vdso_for_host, lookup_vdso_soname, lookup_vdso_symbol,
     read_vvar_consistent, ticks_to_nanos, ticks_to_nanos_ceil, try_read_vvar_consistent,
     vdso_page_for_layout, vvar_page_for_layout,
 };

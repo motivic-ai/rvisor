@@ -16,20 +16,33 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Shrink target/debug artifacts and prevent incremental-cache disk exhaustion on CI runners (#905).
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   linux:
     name: Linux (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      # Cap concurrent rustc/linker jobs across ALL steps (not only Step 14) so
+      # cold-cache rebuilds and Step 20 targeted test runs cannot OOM 4-vCPU
+      # Blacksmith VMs (#1023, #1054).
+      CARGO_BUILD_JOBS: ${{ matrix.build_jobs }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
             runner: blacksmith-4vcpu-ubuntu-2404
+            build_jobs: "2"
+            nextest_threads: "4"
           - arch: arm64
             runner: blacksmith-4vcpu-ubuntu-2404-arm
+            build_jobs: "2"
+            nextest_threads: "3"
 
     steps:
       - name: Checkout repository
@@ -60,15 +73,43 @@ jobs:
           set -o pipefail
           python3 .github/scripts/ci-plan.py --event | tee -a "$GITHUB_OUTPUT"
 
+      - name: Configure low-memory host linker (ld.lld)
+        if: steps.plan.outputs.check != 'false'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          ld_ver=$(echo 'fn main(){}' | rustc - -C link-arg=-Wl,--version -o "$tmp" 2>&1 || true)
+          echo "$ld_ver" | head -n 5
+          if echo "$ld_ver" | grep -qi 'lld'; then
+            echo "Default host linker is already lld"
+          else
+            sysroot=$(rustc --print sysroot)
+            host=$(rustc -vV | awk '/^host:/ { print $2 }')
+            gcc_ld_dir="$sysroot/lib/rustlib/$host/bin/gcc-ld"
+            triple_env="CARGO_TARGET_$(echo "$host" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"
+            if [ -x "$gcc_ld_dir/ld.lld" ]; then
+              echo "Enabling bundled ld.lld via $triple_env"
+              echo "$triple_env=-C link-arg=-B$gcc_ld_dir -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            elif command -v ld.lld >/dev/null 2>&1; then
+              echo "Enabling system ld.lld via $triple_env"
+              echo "$triple_env=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            else
+              echo "ld.lld unavailable; keeping default linker and capping build jobs to 1"
+              echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
+            fi
+          fi
+
       - name: Restore compiled dependencies (saved by runs on main)
         if: steps.plan.outputs.check != 'false'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: ci-debug0
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        if: steps.plan.outputs.tests != 'none'
+        if: steps.plan.outputs.tests != 'none' || steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
@@ -117,13 +158,31 @@ jobs:
       - name: Run default workspace tests (main stays green)
         if: steps.plan.outputs.tests != 'none'
         timeout-minutes: 20
+        env:
+          TEST_FILTER: ${{ steps.plan.outputs.test_filter }}
         run: |
           set -euo pipefail
-          extra=()
+          df -h /
+          free -h
+          echo "=== Phase 1: compile workspace test binaries (CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-auto}) ==="
+          cargo nextest run --no-run ${{ steps.plan.outputs.tests }}
+          echo "=== Phase 1 complete ==="
+          df -h /
+          free -h
+          echo "=== Phase 2: run filtered tests (test-threads=${{ matrix.nextest_threads }}) ==="
+          filter="$TEST_FILTER"
           if [ "${{ steps.plan.outputs.stack }}" != "false" ] || [ "${{ steps.plan.outputs.warden }}" != "false" ]; then
-            extra=(-E 'not binary(real_worker_lease)')
+            if [ -n "$filter" ]; then
+              filter="($filter) & not binary(real_worker_lease)"
+            else
+              filter='not binary(real_worker_lease)'
+            fi
           fi
-          cargo nextest run --no-tests=pass --status-level fail --final-status-level slow ${{ steps.plan.outputs.tests }} "${extra[@]}"
+          extra=()
+          if [ -n "$filter" ]; then
+            extra=(-E "$filter")
+          fi
+          cargo nextest run --no-tests=pass --test-threads ${{ matrix.nextest_threads }} --status-level fail --final-status-level slow ${{ steps.plan.outputs.tests }} "${extra[@]}"
 
       - name: Run doc tests (main pushes only)
         if: github.ref == 'refs/heads/main' && steps.plan.outputs.tests != 'none'
@@ -147,13 +206,21 @@ jobs:
       - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
         if: steps.plan.outputs.stack != 'false'
         run: |
+          set -euo pipefail
           target/debug/rvisor local smoke --mode sim
           target/debug/rvisor local smoke --mode sim --strict-g1
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
-          cargo test -p rvisor --test cli_and_local_stack -- cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp local_smoke_real_reports_rvrp_endpoint
-          cargo test -p rvisor --test local_stack_sigterm sigterm_reaps_real_control_plane_daemons_when_built
-          cargo test -p rvisor --test local_remote_listen
-          cargo test -p rvisor-sdk --test rpc_client
+          if [ "${{ steps.plan.outputs.tests }}" = "--workspace" ]; then
+            cargo nextest run --workspace --no-tests=fail --status-level pass -E 'package(rvisor) & binary(cli_and_local_stack) & (test(cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack) | test(local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp) | test(local_smoke_real_reports_rvrp_endpoint))'
+            cargo nextest run --workspace --no-tests=fail --status-level pass -E 'package(rvisor) & binary(local_stack_sigterm) & test(sigterm_reaps_real_control_plane_daemons_when_built)'
+            cargo nextest run --workspace --no-tests=fail --status-level pass -E 'package(rvisor) & binary(local_remote_listen)'
+            cargo nextest run --workspace --no-tests=fail --status-level pass -E 'package(rvisor-sdk) & binary(rpc_client)'
+          else
+            cargo test -p rvisor --test cli_and_local_stack -- cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp local_smoke_real_reports_rvrp_endpoint
+            cargo test -p rvisor --test local_stack_sigterm sigterm_reaps_real_control_plane_daemons_when_built
+            cargo test -p rvisor --test local_remote_listen
+            cargo test -p rvisor-sdk --test rpc_client
+          fi
           PYTHONDONTWRITEBYTECODE=1 timeout 900 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,rpc,frontend,m5,data,compute,perf --perf-iters 15
 
       - name: Real-worker local stack (rvisor-worker + rvisor-warden) and live real-guest Python E2E
@@ -163,14 +230,39 @@ jobs:
           set -euo pipefail
           cargo xtask fixtures --arch ${{ matrix.arch }}
           timeout 120 target/debug/rvisor local smoke --mode real --worker real --bin-dir target/debug
-          RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
-          RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-scheduler --test real_worker_lease -- --nocapture
+          if [ "${{ steps.plan.outputs.tests }}" = "--workspace" ]; then
+            # Reuse Step 14's unified --workspace test binaries instead of triggering
+            # per-crate `-p` feature-unification rebuilds (including wasmtime) (#1054).
+            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor) & binary(local_real_worker)'
+            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-scheduler) & binary(real_worker_lease)'
+            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-api) & binary(create_inline_spec_real_worker)'
+            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-data) & binary(bare_supervised_raft)'
+          else
+            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
+            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-scheduler --test real_worker_lease -- --nocapture
+            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-api --test create_inline_spec_real_worker -- --nocapture
+            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-data --test bare_supervised_raft -- --nocapture
+          fi
           PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
         if: steps.plan.outputs.warden != 'false'
         timeout-minutes: 5
-        run: cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture
+        run: |
+          set -euo pipefail
+          df -h /
+          # Reuse the fixtures built in step 11 and sibling binaries built in step 17
+          # and Step 14's unified --workspace test binary instead of triggering a
+          # second mismatched `-p` cargo link (#905, #1054).
+          if [ "${{ steps.plan.outputs.tests }}" = "--workspace" ]; then
+            RVISOR_FIXTURES_DIR="$PWD/target/fixtures/aarch64-linux-musl" \
+            RVISOR_X86_64_FIXTURES_DIR="$PWD/target/fixtures/x86_64-linux-musl" \
+            cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass --run-ignored all -E 'package(rvisor-conformance) & binary(acceptance_i1)'
+          else
+            RVISOR_FIXTURES_DIR="$PWD/target/fixtures/aarch64-linux-musl" \
+            RVISOR_X86_64_FIXTURES_DIR="$PWD/target/fixtures/x86_64-linux-musl" \
+            cargo test -p rvisor-conformance --test acceptance_i1 -- --include-ignored --nocapture
+          fi
 
       - name: Run 3-column runtime scoreboard with live rvisor-warden (main pushes only; avoids --release rebuild on PRs/queue)
         if: github.ref == 'refs/heads/main' && steps.plan.outputs.warden != 'false'

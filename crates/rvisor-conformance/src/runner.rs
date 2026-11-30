@@ -1353,6 +1353,7 @@ fn run_rvisor_control_socket(
             image: image_blob,
             argv,
             env,
+            tty: false,
         };
         let (spec_blob, _) = store
             .put_cold_boot_spec(&spec)

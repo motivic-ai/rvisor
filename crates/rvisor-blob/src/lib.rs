@@ -25,7 +25,8 @@ pub mod tls;
 pub use rvisor_protocol::{BlobClass, BlobId, BlobTag, Digest, HashAlgorithm};
 
 pub use envelope::{
-    COLD_BOOT_SPEC_VERSION, ColdBootSpec, ENVELOPE_HEADER_LEN, IndexEnvelope, IndexKind,
+    COLD_BOOT_SPEC_VERSION, COLD_BOOT_SPEC_VERSION_FLAGS, ColdBootSpec, ENVELOPE_HEADER_LEN,
+    IndexEnvelope, IndexKind,
 };
 pub use error::BlobError;
 pub use external::{
@@ -44,13 +45,15 @@ pub use hash::{
 pub use key::{format_key, hex_decode_32, hex_encode, parse_key};
 pub use mock_s3::MockS3Server;
 pub use replication::{
-    ReplicatedRegionStore, ReplicationConfig, ReplicationFlushReport, ReplicationStats,
-    ReplicationTopology,
+    EvacuationConfig, EvacuationPassReport, EvacuationReport, ReplicatedRegionStore,
+    ReplicationConfig, ReplicationFlushReport, ReplicationStats, ReplicationTopology,
+    evacuate_region_blobs_once, evacuate_region_until_converged,
 };
 pub use s3::{
-    DELETE_OBJECTS_MAX, HeadObjectResponse, HttpRequest, HttpResponse, HttpTransport,
-    ListPageStats, ObjectVersion, PlainHttpTransport, S3Api, S3Config, S3RequestCounter,
-    S3RequestCounts, S3Store,
+    DEFAULT_VERSIONED_GC_LIFECYCLE_RULE_ID, DELETE_OBJECTS_MAX, HeadObjectResponse, HttpRequest,
+    HttpResponse, HttpTransport, ListPageStats, ObjectVersion, PlainHttpTransport, S3Api, S3Config,
+    S3RequestCounter, S3RequestCounts, S3Store, VersionedGcLifecycleConfig,
+    build_versioned_gc_lifecycle_xml,
 };
 pub use sigv4::{
     ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sign_request,

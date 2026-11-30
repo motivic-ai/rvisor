@@ -17,7 +17,9 @@ use crate::abi::{
 };
 use crate::iface::InterfaceTable;
 use crate::netlink::route::{build_error_msg, dispatch_route_message};
-use crate::netlink::wire::{NETLINK_ROUTE, NlMsgHeader, parse_netlink_messages};
+use crate::netlink::wire::{
+    NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, NlMsgHeader, parse_netlink_messages,
+};
 use crate::sockopt::{SocketOptions, SockoptTarget};
 
 /// Netlink socket address (`struct sockaddr_nl`).
@@ -108,12 +110,13 @@ pub struct NetlinkSocket {
 }
 
 impl NetlinkSocket {
-    /// Create a new `AF_NETLINK` socket (supports `SOCK_DGRAM` and `SOCK_RAW`, `NETLINK_ROUTE`).
+    /// Create a new `AF_NETLINK` socket (supports `SOCK_DGRAM` and `SOCK_RAW`,
+    /// `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT`).
     pub fn new(sock_type: i32, protocol: i32, wait_token: WaitToken) -> Result<Self, Errno> {
         if sock_type != SOCK_DGRAM && sock_type != SOCK_RAW {
             return Err(net_errno::ESOCKTNOSUPPORT);
         }
-        if protocol != NETLINK_ROUTE {
+        if protocol != NETLINK_ROUTE && protocol != NETLINK_KOBJECT_UEVENT {
             return Err(net_errno::EPROTONOSUPPORT);
         }
         Ok(Self {
@@ -188,6 +191,10 @@ impl NetlinkSocket {
             let assigned = ports.allocate(0)?;
             self.addr.port_id = assigned;
             self.bound = true;
+        }
+
+        if self.protocol == NETLINK_KOBJECT_UEVENT {
+            return Err(net_errno::ECONNREFUSED);
         }
 
         let messages = match parse_netlink_messages(data) {
@@ -313,5 +320,20 @@ impl SockoptTarget for NetlinkSocket {
 
     fn options_mut(&mut self) -> &mut SocketOptions {
         &mut self.options
+    }
+
+    fn netlink_groups(&self) -> u32 {
+        self.addr.groups
+    }
+
+    fn set_netlink_group(&mut self, group: i32, add: bool) {
+        if (1..=32).contains(&group) {
+            let bit = 1u32 << ((group - 1) as u32);
+            if add {
+                self.addr.groups |= bit;
+            } else {
+                self.addr.groups &= !bit;
+            }
+        }
     }
 }

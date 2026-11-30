@@ -134,6 +134,7 @@ fn job_create_req(
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     }
 }
 
@@ -400,6 +401,7 @@ fn composite_live_root_source_merges_dedupes_and_fails_closed() {
         image: data_job,
         argv: vec!["/bin/fn".into()],
         env: vec![],
+        tty: false,
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     let (data_spilled, _) = store.put_data(b"data-service-spilled-blob").unwrap();

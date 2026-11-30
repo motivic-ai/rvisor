@@ -188,6 +188,7 @@ pub struct WorkerSummary {
 
 /// All log client/server RPC messages framed with [`ControlFrameHeader`] (`"RVSC"`).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ControlMessage {
     Ping,
     Pong {
@@ -270,6 +271,8 @@ pub enum ControlMessage {
         failed_message: String,
         exit: Option<ExitRecord>,
         exit_count: u64,
+        last_snapshot: Option<Digest>,
+        incarnation: u64,
     },
     ListJobs,
     ListJobsReply {
@@ -314,6 +317,16 @@ pub enum ControlMessage {
         supported_version: ShardStateMachineVersion,
         effective_version: ShardStateMachineVersion,
     },
+    /// Remove `(tenant_id, manifest)` ownership and clear `last_snapshot` on matching jobs
+    /// of `tenant_id` so the manifest stops being a registry GC root.
+    RemoveManifestOwner {
+        tenant_id: TenantId,
+        manifest: Digest,
+    },
+    RemoveManifestOwnerReply {
+        removed: bool,
+        error: Option<String>,
+    },
 }
 
 impl ControlMessage {
@@ -347,6 +360,8 @@ impl ControlMessage {
     const MSG_MANIFEST_OWNED_REPLY: u16 = 28;
     const MSG_GET_SHARD_CAPABILITIES: u16 = 29;
     const MSG_SHARD_CAPABILITIES_REPLY: u16 = 30;
+    const MSG_REMOVE_MANIFEST_OWNER: u16 = 31;
+    const MSG_REMOVE_MANIFEST_OWNER_REPLY: u16 = 32;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -563,6 +578,8 @@ impl ControlMessage {
                 failed_message,
                 exit,
                 exit_count,
+                last_snapshot,
+                incarnation,
             } => {
                 payload.push(u8::from(*found));
                 payload.extend_from_slice(&job_id.to_le_bytes());
@@ -593,6 +610,20 @@ impl ControlMessage {
                     }
                 }
                 put_u64(&mut payload, *exit_count);
+                // Optional trailing fields: omitted when `None`/`0` so older decoders accept them.
+                if *incarnation != 0 {
+                    match last_snapshot {
+                        None => payload.push(0),
+                        Some(digest) => {
+                            payload.push(1);
+                            payload.extend_from_slice(digest);
+                        }
+                    }
+                    put_u64(&mut payload, *incarnation);
+                } else if let Some(digest) = last_snapshot {
+                    payload.push(1);
+                    payload.extend_from_slice(digest);
+                }
                 Self::MSG_QUERY_JOB_REPLY
             }
             Self::ListJobs => Self::MSG_LIST_JOBS,
@@ -688,6 +719,19 @@ impl ControlMessage {
                 put_u16(&mut payload, *supported_version);
                 put_u16(&mut payload, *effective_version);
                 Self::MSG_SHARD_CAPABILITIES_REPLY
+            }
+            Self::RemoveManifestOwner {
+                tenant_id,
+                manifest,
+            } => {
+                put_u64(&mut payload, *tenant_id);
+                payload.extend_from_slice(manifest);
+                Self::MSG_REMOVE_MANIFEST_OWNER
+            }
+            Self::RemoveManifestOwnerReply { removed, error } => {
+                payload.push(u8::from(*removed));
+                put_opt_str(&mut payload, error.as_deref())?;
+                Self::MSG_REMOVE_MANIFEST_OWNER_REPLY
             }
         };
 
@@ -1014,6 +1058,25 @@ impl ControlMessage {
                     }
                 };
                 let exit_count = cur.get_u64()?;
+                let last_snapshot = if cur.remaining() == 0 {
+                    None
+                } else {
+                    match cur.get_u8()? {
+                        0 => None,
+                        1 => Some(cur.get_array::<32>()?),
+                        v => {
+                            return Err(WireError::InvalidDiscriminant {
+                                field: "query_job_reply.last_snapshot_present",
+                                value: v as u64,
+                            });
+                        }
+                    }
+                };
+                let incarnation = if cur.remaining() == 0 {
+                    0
+                } else {
+                    cur.get_u64()?
+                };
                 Self::QueryJobReply {
                     found,
                     job_id,
@@ -1026,6 +1089,8 @@ impl ControlMessage {
                     failed_message,
                     exit,
                     exit_count,
+                    last_snapshot,
+                    incarnation,
                 }
             }
             Self::MSG_LIST_JOBS => Self::ListJobs,
@@ -1129,6 +1194,17 @@ impl ControlMessage {
             Self::MSG_SHARD_CAPABILITIES_REPLY => Self::ShardCapabilitiesReply {
                 supported_version: cur.get_u16()?,
                 effective_version: cur.get_u16()?,
+            },
+            Self::MSG_REMOVE_MANIFEST_OWNER => Self::RemoveManifestOwner {
+                tenant_id: cur.get_u64()?,
+                manifest: cur.get_array::<32>()?,
+            },
+            Self::MSG_REMOVE_MANIFEST_OWNER_REPLY => Self::RemoveManifestOwnerReply {
+                removed: cur.get_bool("remove_manifest_owner_reply.removed")?,
+                error: cur.get_opt_str(
+                    "remove_manifest_owner_reply.error_present",
+                    "remove_manifest_owner_reply.error",
+                )?,
             },
             v => {
                 return Err(WireError::InvalidDiscriminant {

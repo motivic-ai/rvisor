@@ -9,14 +9,33 @@
 //! sysfs/CPUID/PCI facts at `Hello` purely to verify against the registry. Owned by the `control`
 //! swath.
 
+pub mod catalog;
+pub mod hillclimb;
 pub mod manifest;
+pub mod probe;
 pub mod registry;
 pub mod verify;
 pub mod version;
 
+pub use catalog::{
+    AmiGateError, AmiRolloutDecision, AmiRolloutGate, AmiSignerKey, AmiTrustedKey,
+    CATALOG_SCHEMA_VERSION, CatalogError, KNOWN_ARM64_CPU_CAPS_MASK, KNOWN_X86_CPU_CAPS_MASK,
+    MAX_CATALOG_JSON_BYTES, MAX_CATALOG_PROFILES, MIN_MEMORY_MIB, MachineCatalogSnapshot,
+    SignedAmiBundle, validate_profile,
+};
+
+pub use hillclimb::{
+    HillclimbError, HillclimbPolicy, HillclimbReport, HillclimbVerdict, StageDelta,
+    evaluate_ami_candidate,
+};
 pub use manifest::{
     AmiManifest, AmiManifestError, BootBudgetViolation, BootStage, BootStageBudget, BootSummary,
     BootTrace, StagePercentiles,
+};
+pub use probe::{
+    ProbeError, SysfsProbePaths, collect_host_hardware_facts, collect_linux_host_facts,
+    nvidia_gpu_kind_from_pci_device, parse_cpu_list_count, parse_cpuinfo_caps_mask,
+    parse_meminfo_total_mib, probe_ephemeral_disk_mib, probe_pci_gpus,
 };
 pub use registry::{
     ARCH_AARCH64, ARCH_X86_64, CloudProvider, CpuClassRequirement, MachineCatalogEntry,

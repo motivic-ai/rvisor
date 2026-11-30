@@ -354,6 +354,7 @@ fn run(args: &Args) -> Result<(), String> {
         image: image_id,
         argv: args.argv.clone(),
         env: args.env.clone(),
+        tty: false,
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).map_err(err)?;
     writeln!(

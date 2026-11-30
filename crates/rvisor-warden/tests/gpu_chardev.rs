@@ -187,9 +187,13 @@ impl Broker {
 fn guest_elf() -> &'static Path {
     static ELF: OnceLock<PathBuf> = OnceLock::new();
     ELF.get_or_init(|| {
+        static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let out = dir.join("gpu_probe");
-        let partial = dir.join(format!("gpu_probe.{}", std::process::id()));
+        let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let build_dir = TempDir(dir.join(format!("gpu_probe_build.{}.{seq}", std::process::id())));
+        fs::create_dir_all(&build_dir.0).expect("create probe build dir");
+        let partial = build_dir.0.join("gpu_probe");
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guests/gpu_probe.rs");
         let child = Command::new("rustc")
             .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
@@ -205,7 +209,11 @@ fn guest_elf() -> &'static Path {
             status.success(),
             "rustc failed building the probe: {status}"
         );
-        fs::rename(&partial, &out).expect("install the probe");
+        if let Err(err) = fs::rename(&partial, &out)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            panic!("install the probe: {err}");
+        }
         out
     })
 }
@@ -528,6 +536,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
             image,
             argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
             env: vec![],
+            tty: false,
         })
         .unwrap();
     let gpu = nvidia_gpu(3);

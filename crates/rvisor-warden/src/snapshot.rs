@@ -16,7 +16,7 @@ use rvisor_kernel_core::Platform;
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_sys::VcpuRegistry;
 use rvisor_kernel_table::QuiescenceDomain;
-use rvisor_kernel_task::{ClockOffsets, ClockRebase, StopTheWorldCoordinator, TaskTables};
+use rvisor_kernel_task::{ClockOffsets, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
@@ -27,6 +27,7 @@ use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
 use crate::error::WardenError;
 use crate::fs_mount::FsSnapshotGuard;
+use crate::vdso::GuestVdso;
 
 /// Connect to a host `PagerDaemon` over its Unix socket (`rvisor-ring` shared-memory
 /// IPC) and wrap the session as a thread-safe [`PagerClientBlobStore`] usable directly
@@ -102,7 +103,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) teardown_gate: Arc<RwLock<bool>>,
     pub(crate) commit_gate: Arc<RwLock<()>>,
     pub(crate) lineage: Mutex<SnapshotLineage>,
-    pub(crate) clock_rebase: ClockRebase,
+    pub(crate) vdso: Option<Arc<GuestVdso>>,
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
     pub(crate) fs_guard: FsSnapshotGuard,
@@ -145,13 +146,14 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 tasks: &self.tasks,
                 stw: &self.stw,
                 quiescence: &self.quiescence,
-                clock_rebase: Some(&self.clock_rebase),
+                clock_rebase: Some(self.tasks.clock_rebase()),
                 mm: Some(mm.as_ref()),
                 address_spaces: &[],
                 file_contents: &[],
                 tables: &[],
                 secrets_provider: None,
             };
+            let _vdso_freeze = self.vdso.as_deref().map(GuestVdso::freeze_for_snapshot);
             let kick = |task| self.vcpus.kick_task(task);
             let mut stw_err: Option<WardenError> = None;
             let res = SnapshotEngine::prepare_snapshot_stopped_with(
@@ -468,7 +470,7 @@ mod tests {
                 teardown_gate: Arc::new(RwLock::new(true)),
                 commit_gate: Arc::new(RwLock::new(())),
                 lineage: Mutex::new(SnapshotLineage::new()),
-                clock_rebase: ClockRebase::new(),
+                vdso: None,
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
@@ -546,7 +548,7 @@ mod tests {
                 teardown_gate: Arc::new(RwLock::new(true)),
                 commit_gate: Arc::new(RwLock::new(())),
                 lineage: Mutex::new(SnapshotLineage::new()),
-                clock_rebase: ClockRebase::new(),
+                vdso: None,
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),

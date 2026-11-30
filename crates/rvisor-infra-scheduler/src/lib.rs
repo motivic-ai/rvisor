@@ -11,12 +11,16 @@
 //! - **Standalone log mode** (`--log <host:port>`): connects to an external
 //!   `rvisor-infra-log` server over `"RVSC"` while serving workers (`"RVSP"`) on `--listen`.
 
+pub mod admission_policy;
 pub mod batch;
+pub mod blackout;
 pub mod bursting;
+pub mod constraint_hooks;
 pub mod filter;
 pub mod hook_chain;
 mod log_handle;
 pub mod membership_bridge;
+pub mod mtls;
 pub mod plugin;
 pub mod reservations;
 mod scheduler;
@@ -24,11 +28,22 @@ pub mod stages;
 pub mod table;
 pub mod wire;
 
+pub use admission_policy::{
+    AmiCatalogFilterHook, CatalogScoredWorker, HookPriority, JobPlacementRequirements,
+    JoinAdmissionError, RequirementsResolveError, ResolvedPlacementRequirements,
+    VerifiedWorkerProfile, WorkerCatalogSnapshot, WorkerJoinAdmissionPolicy, ami_str_to_host_arch,
+    compute_catalog_worker_score, host_arch_to_ami_str,
+};
+
 pub use batch::{
     BATCH_FLEET_HEADROOM_PERCENT, BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT,
     DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL, DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom,
     MAX_BATCH_DEFER_MS, batch_promote_at, discover_membership_shard_count,
     effective_batch_room_shards,
+};
+pub use blackout::{
+    BlackoutAction, BlackoutConfigError, BlackoutHoldReason, BlackoutJobSpec, BlackoutPlan,
+    BlackoutStats, RegionBlackoutCoordinator, RegionPeerConfig, ReplicationGroup,
 };
 pub use bursting::{
     BPS_SCALE, ConstraintError, DEFAULT_DISK_MIB, DEFAULT_MAX_OBSERVATIONS, EqPeakHoldEstimator,
@@ -36,6 +51,11 @@ pub use bursting::{
     OomCandidate, OomContext, OomEvictionDecision, OomPolicyConfig, TrackedJobUsage, UsageEstimate,
     UsageEstimator, UsageObservation, WorkerCapacityLedger, WorkerHardwareProfile,
     WorkerLedgerSnapshot, WorkerOomCore, is_oom_eviction_allowed,
+};
+pub use constraint_hooks::{
+    AmiRolloutVersionHook, GpuAffinityScarcityHook, MachinePerfTierHook, ProductionPlacementConfig,
+    RegionLocalityHook, SensitiveNumaPoolHook, WorkerHardwareIndex, WorkerPlacementMeta,
+    build_production_placement_chain, perf_score_to_milli,
 };
 pub use filter::{
     AffinityTier, BUILTIN_STAGES, BuiltinPolicy, FilterReject, MIN_ARM64_USER_VA_BITS,
@@ -54,6 +74,10 @@ pub use membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipSource,
     MembershipWorkerBridge, MembershipWorkerSink, SnapshotReconcileSummary,
     membership_locality_to_worker_locality,
+};
+pub use mtls::{
+    DEFAULT_SCHEDULER_MTLS_TIMEOUT, SchedulerMtlsConfig, SchedulerMtlsError, SchedulerMtlsListener,
+    VerifiedSchedulerPeer, VerifiedWorkerPeer, WorkerMtlsConnector,
 };
 pub use plugin::{
     BatchDecisionTrace, BatchMemoryLayout, BatchPlacementRequest, BatchPlacementResult,

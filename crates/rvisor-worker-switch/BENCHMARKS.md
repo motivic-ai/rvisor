@@ -1485,3 +1485,197 @@ An earlier three-pair run of before against after, at a 1-minute load of about 1
   can resolve.
 - Not measured: lists longer than four entries. The check is linear in the list, and a worker
   configures a handful of entries.
+
+---
+
+## Host-socket uplink download asymmetry re-measurement (post-`#610`, Phase 2 Step 9)
+
+At commit `a793791` (above), `egress_uplink_3col` showed a 3.8x download asymmetry: `1,108.1` Mbit/s
+download (`9.6%` uplink thread busy) against `4,237.9` Mbit/s upload (`77.4%` busy), attributed to
+late guest acknowledgements on 32 KiB GSO frames. PR `#610` fixed delayed-ACK MSS-segment counting
+for GSO frames in `rvisor-kernel-net`. This re-measurement checks whether any download bottleneck
+remains in `HostSocketUplink` after `#610` and after the Step 9 hardening changes (7/8 small-tenant
+reserve, `is_running()` health check + `egress_uplink_down_drops`, prompt lease-expiry teardown, and
+UDP admission-before-eviction).
+
+### Environment & reproduction
+
+- **Command**: `cargo bench -p rvisor-worker-switch --bench egress_uplink_3col` (5 interleaved trials
+  across all 4 columns).
+- **Commits**:
+  - Baseline (pre-Step-9, post-`#610`): `a0036747753d435bccec26ccd6ce7c83050b9a53` (`a003674`), 1-minute load average `7.03` after run.
+  - Post-Step-9 hardening (branch `net-step9-uplink-hardening`): 1-minute load average `12.12` before and `11.87` after run.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (optimised).
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`, shared with other agents.
+- **`runsc`**: `release-20261123.2`, `--platform=systrap --network=sandbox`, over veth MTU 1500 inside `unshare -Urn`.
+
+### Summary (median `[min-max]` over 5 trials)
+
+#### Baseline on `main` post-`#610` (`a003674`, load ~7.0)
+
+| metric | native Linux (loopback) | native Linux (veth mtu 1500) | runsc systrap --network=sandbox (veth mtu 1500) | rvisor guest stack -> switch -> uplink (host leg loopback) |
+|---|---:|---:|---:|---:|
+| connect p50 (us) | 18.6 [18.1-19.2] | 16.5 [15.2-18.7] | 245.5 [240.8-259.4] | 182.2 [181.4-184.1] |
+| connect p90 (us) | 24.9 [22.1-28.1] | 23.5 [20.7-28.9] | 353.9 [309.2-359.8] | 226.4 [219.7-241.4] |
+| upload goodput (Mbit/s) | 23532.7 [22674.5-24672.8] | 25245.4 [23949.3-34422.2] | 24848.9 [17594.1-29545.8] | 6024.8 [5944.3-6142.0] |
+| download goodput (Mbit/s) | 37713.3 [32138.7-37965.3] | 37329.1 [27850.1-39940.7] | 24046.8 [21845.7-26073.3] | 8995.2 [8278.5-9356.8] |
+| uplink CPU, upload (ms/GB) | n/a | n/a | n/a | 1077.2 [1053.7-1104.8] |
+| uplink CPU, download (ms/GB) | n/a | n/a | n/a | 530.3 [503.6-590.6] |
+| uplink thread busy, upload (%) | n/a | n/a | n/a | 81.1 [80.5-83.0] |
+| uplink thread busy, download (%) | n/a | n/a | n/a | 59.6 [57.7-63.7] |
+
+#### Post-Step-9 hardening (`net-step9-uplink-hardening`, load ~12.0)
+
+| metric | native Linux (loopback) | native Linux (veth mtu 1500) | runsc systrap --network=sandbox (veth mtu 1500) | rvisor guest stack -> switch -> uplink (host leg loopback) |
+|---|---:|---:|---:|---:|
+| connect p50 (us) | 19.4 [19.2-22.8] | 18.8 [15.9-23.5] | 328.3 [263.4-360.3] | 221.8 [196.4-248.2] |
+| connect p90 (us) | 24.2 [21.5-47.2] | 22.1 [18.2-39.9] | 495.4 [370.0-527.8] | 281.4 [238.5-307.8] |
+| upload goodput (Mbit/s) | 19938.6 [13531.8-21765.2] | 18607.9 [13202.1-22744.2] | 14481.1 [12237.5-22313.2] | 4297.3 [3016.5-5833.7] |
+| download goodput (Mbit/s) | 33653.3 [22879.3-35812.8] | 23927.9 [17789.8-38031.6] | 13701.4 [11014.5-20190.6] | 7332.9 [5878.2-9017.5] |
+| uplink CPU, upload (ms/GB) | n/a | n/a | n/a | 1478.5 [1124.6-1631.9] |
+| uplink CPU, download (ms/GB) | n/a | n/a | n/a | 668.2 [592.1-765.8] |
+| uplink thread busy, upload (%) | n/a | n/a | n/a | 79.9 [61.5-82.6] |
+| uplink thread busy, download (%) | n/a | n/a | n/a | 60.0 [54.3-67.7] |
+
+### Conclusions & decisions
+
+1. **The `1.1 Gbit/s` download asymmetry is completely eliminated by `#610`.** Download jumped from
+   `1,108.1` Mbit/s (`9.6%` uplink busy at `a793791`) to `8,995.2` Mbit/s (`59.6%` busy) on `main`
+   (`a003674`) and `7,332.9` Mbit/s (`60.0%` busy) under higher host load on the hardening branch —
+   now **1.5x–1.7x faster than upload** (`6,024.8` / `4,297.3` Mbit/s) with `retrans total 0` in
+   every trial.
+2. **Why download is now faster than upload:** Probe counters show the gateway stack emits `~2,016`
+   x `33 KiB` GSO frames on download (`gso_enabled: true`), whereas the guest stack in
+   `tests/support/mod.rs` uses `TcpConfig::default()` (`gso_enabled: false`) and emits `~46,350` x
+   `1.4 KiB` MSS frames on upload.
+3. **No extra dataplane complexity added to `relay_turn`:** A direct-copy variant bypassing the
+   `to_host`/`to_sandbox` staging vectors on empty-buffer turns was tested in `rvisor-only` and
+   3-column runs; on this shared host, run-to-run variance (~20%) was far wider than any copy
+   difference, so `relay_turn` stays in its simpler form per the Core Engineering Rule.
+4. **Not measured here:** Bare-metal Linux, native arm64, real WAN RTT / `netem` delay, or multiple
+   concurrent bulk flows.
+
+<details><summary>Raw summary output (baseline a003674 and post-Step-9 hardening)</summary>
+
+```text
+=== Baseline a003674 (load_after=7.03) ===
+egress_uplink_3col: 5 interleaved trials; 200 connects, 64 MiB each way
+trial 0 rvisor uplink: connect p50=181.7 us, p90=226.9 us, up=6142.0 Mbps, down=9225.7 Mbps, up_cpu=1081.3 ms/GB (83.0%), down_cpu=503.6 ms/GB (58.1%)
+trial 1 rvisor uplink: connect p50=181.4 us, p90=219.7 us, up=6123.0 Mbps, down=8623.5 Mbps, up_cpu=1053.7 ms/GB (80.7%), down_cpu=590.6 ms/GB (63.7%)
+trial 2 rvisor uplink: connect p50=182.2 us, p90=224.5 us, up=6024.8 Mbps, down=9356.8 Mbps, up_cpu=1077.2 ms/GB (81.1%), down_cpu=527.0 ms/GB (61.6%)
+trial 3 rvisor uplink: connect p50=183.2 us, p90=241.4 us, up=5944.3 Mbps, down=8995.2 Mbps, up_cpu=1104.8 ms/GB (82.1%), down_cpu=530.3 ms/GB (59.6%)
+trial 4 rvisor uplink: connect p50=184.1 us, p90=226.4 us, up=5994.8 Mbps, down=8278.5 Mbps, up_cpu=1074.8 ms/GB (80.5%), down_cpu=557.3 ms/GB (57.7%)
+uplink stats: tcp_opened=1010, tcp_open=0, bytes_to_host=335544410, bytes_to_sandbox=335544325, inbox_drops=0, nic_full=0, relay_turns=8663, sandbox_send_full=2745, host_write_full=0, running=true
+runsc: runsc version release-20261123.2
+
+=== Post-Step-9 hardening (load_before=12.12, load_after=11.87) ===
+egress_uplink_3col: 5 interleaved trials; 200 connects, 64 MiB each way
+probe upload (trial 4): wall 125.2 ms; rvisor-uplink cpu 79%; frames guest->uplink 46350, uplink->guest 739; retrans total 0
+probe download (trial 4): wall 59.7 ms; rvisor-uplink cpu 68%; frames guest->uplink 652, uplink->guest 2010 (33439 B avg); retrans total 0
+uplink stats: tcp_opened=1010, tcp_open=0, bytes_to_host=335544410, bytes_to_sandbox=335544325, inbox_drops=0, nic_full=0, relay_turns=8778, sandbox_send_full=2698, host_write_full=0, running=true
+switch stats: egress_uplink_frames=238933, egress_uplink_down_drops=0, egress_return_frames=16803, egress_return_drops=0
+runsc: runsc version release-20261123.2
+```
+
+</details>
+
+---
+
+## Quiet x86-64 `l2_wakeup_bench` Run (`c8i.2xlarge`, Issue `#1059` Cell 1 — Settles Open Decision 2)
+
+### Environment & Reproduction
+
+- **Date**: 2026-11-30
+- **Issue**: `#1059` (Cell 1, Phase 2 Step 3 under `#229`)
+- **Commit**: `6fa6f10fe3a608bfa1a04555daf30526e75d0c20` (`6fa6f10f`, `origin/main`)
+- **Command**:
+  ```bash
+  ulimit -n 16384 && cargo bench -p rvisor-worker-switch --bench l2_wakeup_bench
+  ```
+- **Toolchain & Build Profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (`--release` optimised)
+- **Hardware / OS / Kernel**: AWS EC2 `c8i.2xlarge` (Intel Xeon 6975P-C Granite Rapids, 8 vCPU / 4 cores × 2 threads, 16 GiB RAM, AWS Nitro nested KVM `--cpu-options NestedVirtualization=enabled`, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws x86_64`), `net.core.rmem_max=4194304`, `net.core.wmem_max=4194304`. Quiet dedicated instance (no concurrent builds).
+- **Operational FD finding**: `100` idle `WardenShmNicPump` instances hold `1,436` file descriptors, which exceeds Ubuntu's default `ulimit -n 1024` soft limit; `ulimit -n 16384` was required for the run (matching the arm64 `#373` finding). Production workers hosting dense sandboxes must raise `RLIMIT_NOFILE` accordingly.
+
+### Summary (5 Interleaved Trials, Median `[min–max]`)
+
+| Strategy | RTT p50 (us) | RTT p99 (us) | pump CPU / RTT (us) | idle CPU, 100 pumps (% core) | trickle CPU, 100 pumps (% core) |
+|---|---:|---:|---:|---:|---:|
+| blocking, 25ms (old) | 35.04 `[32.96–52.20]` | 56.02 `[46.76–70.58]` | 27.73 `[26.91–39.65]` | 2.436 `[2.229–3.306]` | 12.80 `[12.50–14.43]` |
+| inline TX (`rx_spin = 0`, default) | **30.12** `[27.57–36.24]` | **42.86** `[40.31–46.58]` | **19.24** `[13.59–20.26]` | **0.090** `[0.089–0.092]` | **7.27** `[4.09–7.75]` |
+| inline TX + 25us spin | **4.71** `[4.46–4.78]` | **14.32** `[11.29–15.64]` | **10.20** `[9.42–10.31]` | **0.091** `[0.087–0.092]` | **31.88** `[30.68–32.92]` |
+| inline TX + 50us spin | 4.71 `[4.40–4.82]` | 12.18 `[11.07–14.79]` | 9.77 `[9.54–10.15]` | 0.090 `[0.089–0.093]` | 56.96 `[55.75–57.98]` |
+
+### Decisions Guided by These Numbers (Settles Open Decision 2)
+
+1. **Keep `WardenNicPumpConfig::rx_spin = 0` (`inline TX`) as the dense multi-tenant default:**
+   - Across 5 interleaved trials on a quiet Granite Rapids x86-64 host, `inline TX` (`rx_spin = 0`) delivers **`30.12 us`** p50 RTT (`42.86 us` p99), **`0.090%`** idle CPU across 100 pumps (a **27×** reduction from the old `25 ms` blocking pump's `2.436%`), and **`7.27%`** trickle CPU across 100 pumps.
+   - Enabling `rx_spin = 25 us` raises trickle CPU to **`31.88%`** of a core across 100 pumps (**`4.4×`** higher, costing an extra **`24.6%`** of a core per 100 trickling sandboxes), and `rx_spin = 50 us` burns **`56.96%`** of a core with zero p50 RTT improvement over `25 us` (`4.71 us` vs `4.71 us`). For dense multi-tenant workers where idle and trickle efficiency govern packing density, `rx_spin = 0` remains the right default (consistent with the quiet arm64 Neoverse-V1 run in `#373`, where `25 us` spin cost `7.4×` trickle CPU).
+2. **Keep `rx_spin = 25 us` as the documented opt-in for latency-sensitive / dedicated-core sandboxes:**
+   - On a quiet x86-64 host, `rx_spin = 25 us` cuts 64 B RTT p50 by **`6.4×`** (`30.12 -> 4.71 us`, disjoint spreads `[27.57–36.24]` vs `[4.46–4.78]`) and p99 by **`3.0×`** (`42.86 -> 14.32 us`) while keeping idle CPU unchanged at **`0.091%`** across 100 pumps and lowering active pump CPU/RTT (`19.24 -> 10.20 us` by avoiding `eventfd` sleep/wake syscalls on back-to-back traffic). Operators running latency-critical or dedicated-core sandboxes can opt into `WardenNicPumpConfig::rx_spin = Duration::from_micros(25)`.
+3. **File descriptor budget for dense workers:** `100` idle pumps require `1,436` FDs; workers should configure `ulimit -n >= 16384` (or scale linearly with max sandboxes per worker).
+
+### What Was Not Measured Here
+
+- Bare-metal Linux without AWS Nitro nested virtualization (`c8i.2xlarge` has `NestedVirtualization=enabled` hypervisor).
+- Native `arm64` in this same invocation (see `#373` Neoverse-V1 section above for the separate arm64 run).
+- Cross-process warden/switch (`SCM_RIGHTS`) and the production `Switch::run` epoll loop (the bench runs pumps and a spinning switch thread in one process).
+
+### Raw Output (Verbatim from Issue `#1059`, Hostname Redacted)
+
+<details>
+<summary>Host metadata and <code>l2_wakeup_bench</code> output at <code>6fa6f10fe3a608bfa1a04555daf30526e75d0c20</code></summary>
+
+```text
+=== HOST METADATA ===
+commit: 6fa6f10fe3a608bfa1a04555daf30526e75d0c20
+Linux <redacted> 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+Ubuntu 24.04.5 LTS
+Architecture:                            x86_64
+CPU(s):                                  8
+Model name:                              Intel(R) Xeon(R) 6975P-C
+Thread(s) per core:                      2
+Core(s) per socket:                      4
+Socket(s):                               1
+Virtualization:                          VT-x
+Virtualization type:                     full
+               total        used        free      shared  buff/cache   available
+Mem:              15           1          11           0           3          14
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+=== Cell 1: l2_wakeup_bench (Open Decision 2) ===
+=== L2 wakeup strategy: WardenShmNicPump + Switch local forwarding ===
+trials=5 rtt=200+2000 x 64 B echo | idle/trickle: 100 pumps, 3 s window, trickle 1 frame/pump/10 ms
+  trial 1 | blocking, 25ms (old)     | rtt p50=  32.96 us p99=  65.64 us cpu/rtt= 29.14 us | idle= 3.306% | trickle= 14.43%
+  trial 1 | inline TX                | rtt p50=  27.57 us p99=  40.31 us cpu/rtt= 13.59 us | idle= 0.089% | trickle=  7.75%
+  trial 1 | inline TX + 25us spin    | rtt p50=   4.71 us p99=  14.81 us cpu/rtt= 10.31 us | idle= 0.091% | trickle= 31.88%
+  trial 1 | inline TX + 50us spin    | rtt p50=   4.82 us p99=  11.90 us cpu/rtt= 10.14 us | idle= 0.089% | trickle= 56.96%
+  trial 2 | blocking, 25ms (old)     | rtt p50=  35.04 us p99=  56.02 us cpu/rtt= 26.91 us | idle= 2.229% | trickle= 12.80%
+  trial 2 | inline TX                | rtt p50=  30.12 us p99=  42.86 us cpu/rtt= 19.98 us | idle= 0.090% | trickle=  6.68%
+  trial 2 | inline TX + 25us spin    | rtt p50=   4.61 us p99=  14.25 us cpu/rtt=  9.79 us | idle= 0.091% | trickle= 31.36%
+  trial 2 | inline TX + 50us spin    | rtt p50=   4.82 us p99=  12.63 us cpu/rtt= 10.15 us | idle= 0.089% | trickle= 57.98%
+  trial 3 | blocking, 25ms (old)     | rtt p50=  52.20 us p99=  70.58 us cpu/rtt= 39.65 us | idle= 2.436% | trickle= 13.83%
+  trial 3 | inline TX                | rtt p50=  36.24 us p99=  46.58 us cpu/rtt= 19.24 us | idle= 0.089% | trickle=  7.52%
+  trial 3 | inline TX + 25us spin    | rtt p50=   4.78 us p99=  15.64 us cpu/rtt= 10.20 us | idle= 0.092% | trickle= 32.92%
+  trial 3 | inline TX + 50us spin    | rtt p50=   4.55 us p99=  14.79 us cpu/rtt=  9.54 us | idle= 0.090% | trickle= 56.60%
+  trial 4 | blocking, 25ms (old)     | rtt p50=  36.25 us p99=  50.80 us cpu/rtt= 27.60 us | idle= 2.387% | trickle= 12.68%
+  trial 4 | inline TX                | rtt p50=  30.41 us p99=  42.07 us cpu/rtt= 20.26 us | idle= 0.091% | trickle=  4.09%
+  trial 4 | inline TX + 25us spin    | rtt p50=   4.71 us p99=  11.29 us cpu/rtt= 10.31 us | idle= 0.087% | trickle= 32.44%
+  trial 4 | inline TX + 50us spin    | rtt p50=   4.71 us p99=  12.18 us cpu/rtt=  9.77 us | idle= 0.093% | trickle= 55.75%
+  trial 5 | blocking, 25ms (old)     | rtt p50=  33.56 us p99=  46.76 us cpu/rtt= 27.73 us | idle= 2.439% | trickle= 12.50%
+  trial 5 | inline TX                | rtt p50=  30.04 us p99=  44.33 us cpu/rtt= 13.96 us | idle= 0.092% | trickle=  7.27%
+  trial 5 | inline TX + 25us spin    | rtt p50=   4.46 us p99=  14.32 us cpu/rtt=  9.42 us | idle= 0.090% | trickle= 30.68%
+  trial 5 | inline TX + 50us spin    | rtt p50=   4.40 us p99=  11.07 us cpu/rtt=  9.57 us | idle= 0.092% | trickle= 57.15%
+
+| Strategy | RTT p50 (us) | RTT p99 (us) | pump CPU / RTT (us) | idle CPU, 100 pumps (% core) | trickle CPU, 100 pumps (% core) |
+|---|---:|---:|---:|---:|---:|
+| blocking, 25ms (old) | 35.04 `[32.96–52.20]` | 56.02 `[46.76–70.58]` | 27.73 `[26.91–39.65]` | 2.436 `[2.229–3.306]` | 12.80 `[12.50–14.43]` |
+| inline TX | 30.12 `[27.57–36.24]` | 42.86 `[40.31–46.58]` | 19.24 `[13.59–20.26]` | 0.090 `[0.089–0.092]` | 7.27 `[4.09–7.75]` |
+| inline TX + 25us spin | 4.71 `[4.46–4.78]` | 14.32 `[11.29–15.64]` | 10.20 `[9.42–10.31]` | 0.091 `[0.087–0.092]` | 31.88 `[30.68–32.92]` |
+| inline TX + 50us spin | 4.71 `[4.40–4.82]` | 12.18 `[11.07–14.79]` | 9.77 `[9.54–10.15]` | 0.090 `[0.089–0.093]` | 56.96 `[55.75–57.98]` |
+step=l2-wakeup exit=0
+```
+
+</details>

@@ -150,7 +150,7 @@ impl UnixTable {
             .lock()
             .expect("path_ns poisoned")
             .iter()
-            .map(|(k, &v)| (k.clone(), v))
+            .map(|(k, &(v, _))| (k.clone(), v))
             .collect();
 
         UnixTableSnapshot {
@@ -239,7 +239,11 @@ impl UnixTable {
 
         let abstract_ns: BTreeMap<Vec<u8>, EndpointId> =
             snap.abstract_bindings.iter().cloned().collect();
-        let path_ns: BTreeMap<Vec<u8>, EndpointId> = snap.path_bindings.iter().cloned().collect();
+        let path_ns: BTreeMap<Vec<u8>, crate::unix::PathBinding> = snap
+            .path_bindings
+            .iter()
+            .map(|(k, id)| (k.clone(), (*id, None)))
+            .collect();
 
         Self {
             sandbox_epoch: epoch,
@@ -536,6 +540,9 @@ fn decode_options(cur: &mut Cursor<'_>) -> Result<SocketOptions, SnapshotError> 
         broadcast: cur.read_bool()?,
         keepalive: cur.read_bool()?,
         passcred: cur.read_bool()?,
+        has_bpf_filter: false,
+        no_check: false,
+        timestamp: false,
         sndbuf: cur.read_u32()?,
         rcvbuf: cur.read_u32()?,
         sndbuf_locked: false,
@@ -563,6 +570,7 @@ fn decode_options(cur: &mut Cursor<'_>) -> Result<SocketOptions, SnapshotError> 
         ip_ttl: cur.read_i32()?,
         ipv6_v6only: cur.read_bool()?,
         ipv6_unicast_hops: cur.read_i32()?,
+        ..SocketOptions::default()
     })
 }
 

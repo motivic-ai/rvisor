@@ -102,6 +102,7 @@ fn make_request(
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     }
 }
 
@@ -1065,6 +1066,8 @@ fn cluster_safety_wal_error_halts_node_and_bad_snapshot_never_acks() {
             last_included_index: 10,
             last_included_term: LeaderTerm(5),
             config: cfg,
+            offset: 0,
+            done: true,
             data: wrong_shard_snap,
         };
         let mut stream = TcpStream::connect(addr2).expect("connect to node 2");

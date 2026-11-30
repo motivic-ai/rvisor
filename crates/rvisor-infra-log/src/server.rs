@@ -104,6 +104,8 @@ pub struct JobQueryStatus {
     pub failed_message: String,
     pub exit: Option<ExitRecord>,
     pub exit_count: u64,
+    pub last_snapshot: Option<Digest>,
+    pub incarnation: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -398,7 +400,10 @@ impl SharedShardLog {
     pub fn query_job(&self, job_id: JobId) -> JobQueryStatus {
         let guard = self.lock_state();
         let (status, _) = snapshot_ready_status(&guard, job_id);
-        let create_request = guard.log.job(job_id).map(|e| e.create_request);
+        let (create_request, last_snapshot, incarnation) = match guard.log.job(job_id) {
+            Some(e) => (Some(e.create_request), e.last_snapshot, e.incarnation),
+            None => (None, None, 0),
+        };
         JobQueryStatus {
             found: status.found,
             job_id: status.job_id,
@@ -411,6 +416,8 @@ impl SharedShardLog {
             failed_message: status.failed_message,
             exit: status.exit,
             exit_count: status.exit_count,
+            last_snapshot,
+            incarnation,
         }
     }
 
@@ -462,11 +469,12 @@ impl SharedShardLog {
         workers
     }
 
-    /// Return manifest/spec blob roots for every live job, sorted by [`JobId`].
+    /// Return manifest/spec blob roots for every live job, stopped job with a snapshot,
+    /// and owner-recorded snapshot manifest, sorted deterministically.
     pub fn live_job_roots(&self) -> Vec<LiveJobRoot> {
         let guard = self.lock_state();
         let mut roots = guard.log.live_job_roots();
-        roots.sort_unstable_by_key(|r| r.job_id);
+        roots.sort_unstable_by_key(|r| (r.job_id, r.manifest_blob, r.spec_blob));
         roots
     }
 
@@ -478,6 +486,19 @@ impl SharedShardLog {
             .log
             .record_manifest_owner(term, job_id, manifest)
             .map(|_| ())
+    }
+
+    /// Remove `(tenant_id, manifest)` ownership and clear `last_snapshot` on matching jobs
+    /// belonging to `tenant_id`. Returns `Ok(true)` if anything was removed, `Ok(false)` if
+    /// already absent (idempotent).
+    pub fn remove_manifest_owner(
+        &self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, LogError> {
+        let mut guard = self.lock_state();
+        let term = guard.log.leader_term();
+        guard.log.remove_manifest_owner(term, tenant_id, manifest)
     }
 
     /// Whether `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
@@ -606,6 +627,8 @@ impl SharedShardLog {
                     failed_message: st.failed_message,
                     exit: st.exit,
                     exit_count: st.exit_count,
+                    last_snapshot: st.last_snapshot,
+                    incarnation: st.incarnation,
                 }
             }
             ControlMessage::ListJobs => ControlMessage::ListJobsReply {
@@ -646,6 +669,19 @@ impl SharedShardLog {
                     effective_version: caps.effective_version,
                 }
             }
+            ControlMessage::RemoveManifestOwner {
+                tenant_id,
+                manifest,
+            } => match self.remove_manifest_owner(tenant_id, manifest) {
+                Ok(removed) => ControlMessage::RemoveManifestOwnerReply {
+                    removed,
+                    error: None,
+                },
+                Err(err) => ControlMessage::RemoveManifestOwnerReply {
+                    removed: false,
+                    error: Some(err.to_string()),
+                },
+            },
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -659,7 +695,8 @@ impl SharedShardLog {
             | ControlMessage::LiveJobRootsReply { .. }
             | ControlMessage::RecordManifestOwnerReply { .. }
             | ControlMessage::ManifestOwnedReply { .. }
-            | ControlMessage::ShardCapabilitiesReply { .. } => {
+            | ControlMessage::ShardCapabilitiesReply { .. }
+            | ControlMessage::RemoveManifestOwnerReply { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",
                 )));
@@ -1240,6 +1277,8 @@ impl LogClient {
                 failed_message,
                 exit,
                 exit_count,
+                last_snapshot,
+                incarnation,
             } => Ok(JobQueryStatus {
                 found,
                 job_id,
@@ -1252,6 +1291,8 @@ impl LogClient {
                 failed_message,
                 exit,
                 exit_count,
+                last_snapshot,
+                incarnation,
             }),
             _ => Err(RpcError::Wire(WireError::InvalidField("query_job_reply"))),
         }
@@ -1348,6 +1389,32 @@ impl LogClient {
             }),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "shard_capabilities_reply",
+            ))),
+        }
+    }
+
+    /// Remove `(tenant_id, manifest)` ownership and clear `last_snapshot` on matching jobs
+    /// of `tenant_id`. Returns `Ok(Ok(true))` if removed, `Ok(Ok(false))` if already absent,
+    /// or `Ok(Err(message))` if the shard log rejected the request.
+    pub fn remove_manifest_owner(
+        &mut self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<Result<bool, String>, RpcError> {
+        match self.round_trip(&ControlMessage::RemoveManifestOwner {
+            tenant_id,
+            manifest,
+        })? {
+            ControlMessage::RemoveManifestOwnerReply {
+                removed,
+                error: None,
+            } => Ok(Ok(removed)),
+            ControlMessage::RemoveManifestOwnerReply {
+                removed: false,
+                error: Some(err),
+            } => Ok(Err(err)),
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "remove_manifest_owner_reply",
             ))),
         }
     }

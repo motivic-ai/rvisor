@@ -25,6 +25,9 @@
 //! - `DELETE /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
 //! - `POST /v1/gc/run`
 //! - `POST /v1/gc/families/run`
+//! - `GET /v1/replication/status`
+//! - `POST /v1/regions/<id>/state`
+//! - `POST /v1/regions/<id>/evacuate`
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,10 +35,16 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_blob::{BlobClass, BlobId, FamilyId, format_key, hex_decode_32, parse_key};
+use rustls_pki_types::{CertificateDer, ServerName};
+use rvisor_blob::split::WardenBuildTrustStore;
+use rvisor_blob::{
+    BlobClass, BlobId, BlobStore, EvacuationConfig, EvacuationReport, FamilyId, format_key,
+    hex_decode_32, parse_key,
+};
 
 use crate::error::RegistryError;
 use crate::family::{
@@ -43,6 +52,9 @@ use crate::family::{
     ProfileHintKey, SnapshotLease, validate_workload_key,
 };
 use crate::gc::{GarbageCollector, GcReport};
+use crate::region::{
+    RegionHealthState, RegionReplicationController, RegionStateTransition, ReplicationStatus,
+};
 use crate::registry::ManifestRegistry;
 use crate::state::{
     BuildEntry, ManifestMetadata, SnapshotEntry, TemplateEntry, validate_blob_id,
@@ -95,7 +107,7 @@ impl HttpResponse {
         Self::json(status, reason, format!("{{\"error\":\"{escaped}\"}}\n"))
     }
 
-    fn write_to(&self, stream: &mut TcpStream) -> io::Result<()> {
+    fn write_to<W: Write>(&self, stream: &mut W) -> io::Result<()> {
         let header = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.status,
@@ -115,6 +127,7 @@ pub struct RegistryHttpHandler {
     gc: Arc<GarbageCollector>,
     families: Option<Arc<FamilyRegistry>>,
     family_collector: Option<Arc<FamilyCollector>>,
+    replication: Option<Arc<RegionReplicationController>>,
 }
 
 impl RegistryHttpHandler {
@@ -125,6 +138,7 @@ impl RegistryHttpHandler {
             gc,
             families: None,
             family_collector: None,
+            replication: None,
         }
     }
 
@@ -137,6 +151,24 @@ impl RegistryHttpHandler {
     ) -> Self {
         self.families = Some(families);
         self.family_collector = Some(collector);
+        self
+    }
+
+    /// Attach a [`RegionReplicationController`] to serve `/v1/replication/status`,
+    /// `/v1/regions/<id>/state`, and `/v1/regions/<id>/evacuate`.
+    pub fn with_replication(mut self, replication: Arc<RegionReplicationController>) -> Self {
+        self.replication = Some(replication);
+        self
+    }
+
+    /// Configure a [`WardenBuildTrustStore`] and [`BlobStore`] on the underlying registry so
+    /// `POST /v1/builds/<version>` cryptographically verifies signed `RVWB` build manifests.
+    pub fn with_build_trust_store(
+        self,
+        trust_store: Arc<WardenBuildTrustStore>,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Self {
+        self.registry.set_build_trust_store(trust_store, blob_store);
         self
     }
 
@@ -156,6 +188,15 @@ impl RegistryHttpHandler {
                 "Method Not Allowed",
                 "unsupported method for /v1/gc/families/run",
             ),
+            ("GET", "/v1/replication/status") => self.handle_get_replication_status(),
+            (_, "/v1/replication/status") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/replication/status",
+            ),
+            (method, path) if path.starts_with("/v1/regions/") => {
+                self.handle_region_subpath(method, &path["/v1/regions/".len()..], &req.body)
+            }
             ("POST", "/v1/families") => self.handle_post_family(&req.body),
             ("GET", "/v1/families") => self.handle_get_families(),
             (_, "/v1/families") => HttpResponse::json_error(
@@ -1212,12 +1253,263 @@ impl RegistryHttpHandler {
             Err(err) => map_registry_error(err),
         }
     }
+
+    fn require_replication(&self) -> Result<&Arc<RegionReplicationController>, HttpResponse> {
+        self.replication.as_ref().ok_or_else(|| {
+            HttpResponse::json_error(
+                501,
+                "Not Implemented",
+                "region replication controller not configured",
+            )
+        })
+    }
+
+    fn handle_get_replication_status(&self) -> HttpResponse {
+        let replication = match self.require_replication() {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let status = replication.status();
+        HttpResponse::json(200, "OK", format_replication_status_json(&status))
+    }
+
+    fn handle_region_subpath(&self, method: &str, rest: &str, body: &[u8]) -> HttpResponse {
+        let Some((region_id, action)) = rest.split_once('/') else {
+            return HttpResponse::json_error(404, "Not Found", "unknown /v1/regions endpoint");
+        };
+        if !is_valid_segment(region_id) {
+            return HttpResponse::json_error(400, "Bad Request", "invalid region id");
+        }
+        match action {
+            "state" => match method {
+                "POST" => self.handle_post_region_state(region_id, body),
+                _ => HttpResponse::json_error(
+                    405,
+                    "Method Not Allowed",
+                    "unsupported method for /v1/regions/<id>/state",
+                ),
+            },
+            "evacuate" => match method {
+                "POST" => self.handle_post_region_evacuate(region_id, body),
+                _ => HttpResponse::json_error(
+                    405,
+                    "Method Not Allowed",
+                    "unsupported method for /v1/regions/<id>/evacuate",
+                ),
+            },
+            _ => HttpResponse::json_error(404, "Not Found", "unknown /v1/regions endpoint"),
+        }
+    }
+
+    fn handle_post_region_state(&self, region_id: &str, body: &[u8]) -> HttpResponse {
+        let replication = match self.require_replication() {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if let Err(resp) = reject_unknown_json_keys(&obj, &["state"]) {
+            return resp;
+        }
+        let state_str = match obj.get("state") {
+            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'state' must be a string",
+                );
+            }
+            None => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing required field 'state'",
+                );
+            }
+        };
+        let state = match RegionHealthState::parse(state_str) {
+            Ok(s) => s,
+            Err(err) => return map_registry_error(err),
+        };
+        match replication.set_region_state(region_id, state) {
+            Ok(transition) => {
+                HttpResponse::json(200, "OK", format_region_state_transition_json(&transition))
+            }
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_post_region_evacuate(&self, region_id: &str, body: &[u8]) -> HttpResponse {
+        let replication = match self.require_replication() {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if let Err(resp) = reject_unknown_json_keys(
+            &obj,
+            &[
+                "target_region",
+                "max_passes",
+                "max_blobs",
+                "max_closure_depth",
+            ],
+        ) {
+            return resp;
+        }
+        let target_region = match obj.get("target_region") {
+            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'target_region' must be a string",
+                );
+            }
+            None => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing required field 'target_region'",
+                );
+            }
+        };
+
+        let mut cfg = EvacuationConfig::default();
+        if let Some(val) = obj.get("max_passes") {
+            match val {
+                JsonVal::Num(n) => {
+                    let passes = match u32::try_from(*n).ok().and_then(|v| usize::try_from(v).ok())
+                    {
+                        Some(v) => v,
+                        None => {
+                            return HttpResponse::json_error(
+                                400,
+                                "Bad Request",
+                                "field 'max_passes' exceeds u32",
+                            );
+                        }
+                    };
+                    cfg.max_passes = passes;
+                }
+                JsonVal::Null => {}
+                _ => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'max_passes' must be an unsigned integer",
+                    );
+                }
+            }
+        }
+        if let Some(val) = obj.get("max_blobs") {
+            match val {
+                JsonVal::Num(n) => {
+                    let blobs = match usize::try_from(*n) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return HttpResponse::json_error(
+                                400,
+                                "Bad Request",
+                                "field 'max_blobs' exceeds usize",
+                            );
+                        }
+                    };
+                    cfg.max_closure_blobs = blobs;
+                }
+                JsonVal::Null => {}
+                _ => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'max_blobs' must be an unsigned integer",
+                    );
+                }
+            }
+        }
+        if let Some(val) = obj.get("max_closure_depth") {
+            match val {
+                JsonVal::Num(n) => {
+                    let depth = match usize::try_from(*n) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return HttpResponse::json_error(
+                                400,
+                                "Bad Request",
+                                "field 'max_closure_depth' exceeds usize",
+                            );
+                        }
+                    };
+                    cfg.max_closure_depth = depth;
+                }
+                JsonVal::Null => {}
+                _ => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'max_closure_depth' must be an unsigned integer",
+                    );
+                }
+            }
+        }
+
+        match replication.evacuate_region(region_id, target_region, &cfg) {
+            Ok(report) => HttpResponse::json(200, "OK", format_evacuation_report_json(&report)),
+            Err(err) => map_registry_error(err),
+        }
+    }
 }
 
 /// Listening HTTP/1.1 server for `rvisor-infra-registry`.
 pub struct RegistryHttpServer {
     listener: TcpListener,
     handler: RegistryHttpHandler,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+}
+
+/// Handle for a background [`RegistryHttpServer`] that shuts down cleanly on [`Self::stop`]
+/// or drop.
+pub struct RegistryHttpServerHandle {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl RegistryHttpServerHandle {
+    /// Return the bound local socket address of the running server.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Signal the server accept loop to stop and join the listener thread.
+    pub fn stop(&mut self) {
+        if !self.shutdown.swap(true, Ordering::AcqRel) {
+            let wake_addr = match self.addr {
+                SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                    SocketAddr::from(([127, 0, 0, 1], v4.port()))
+                }
+                SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                    SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port()))
+                }
+                other => other,
+            };
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RegistryHttpServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl RegistryHttpServer {
@@ -1229,7 +1521,11 @@ impl RegistryHttpServer {
     ) -> Result<Self, RegistryError> {
         let listener = TcpListener::bind(listen_addr)?;
         let handler = RegistryHttpHandler::new(registry, gc);
-        Ok(Self { listener, handler })
+        Ok(Self {
+            listener,
+            handler,
+            tls_config: None,
+        })
     }
 
     /// Attach a [`FamilyRegistry`] and [`FamilyCollector`] to serve `/v1/families`,
@@ -1240,6 +1536,30 @@ impl RegistryHttpServer {
         collector: Arc<FamilyCollector>,
     ) -> Self {
         self.handler = self.handler.with_families(families, collector);
+        self
+    }
+
+    /// Enable TLS 1.3 (typically mTLS via `rvisor-infra-svid`) on all accepted connections.
+    pub fn with_tls_config(mut self, tls_config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls_config = Some(tls_config);
+        self
+    }
+
+    /// Attach a [`RegionReplicationController`] to serve `/v1/replication/status`,
+    /// `/v1/regions/<id>/state`, and `/v1/regions/<id>/evacuate`.
+    pub fn with_replication(mut self, replication: Arc<RegionReplicationController>) -> Self {
+        self.handler = self.handler.with_replication(replication);
+        self
+    }
+
+    /// Configure a [`WardenBuildTrustStore`] and [`BlobStore`] on the underlying registry so
+    /// `POST /v1/builds/<version>` cryptographically verifies signed `RVWB` build manifests.
+    pub fn with_build_trust_store(
+        mut self,
+        trust_store: Arc<WardenBuildTrustStore>,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Self {
+        self.handler = self.handler.with_build_trust_store(trust_store, blob_store);
         self
     }
 
@@ -1262,12 +1582,14 @@ impl RegistryHttpServer {
     /// Accept connections and serve HTTP/1.1 requests until the process exits or listener errors.
     pub fn serve_forever(self) -> Result<(), RegistryError> {
         let handler = Arc::new(self.handler);
+        let tls_config = self.tls_config;
         for incoming in self.listener.incoming() {
             match incoming {
                 Ok(stream) => {
                     let handler = Arc::clone(&handler);
+                    let tls_config = tls_config.clone();
                     thread::spawn(move || {
-                        handle_connection(stream, &handler);
+                        handle_connection(stream, &handler, tls_config);
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1276,21 +1598,436 @@ impl RegistryHttpServer {
         }
         Ok(())
     }
+
+    /// Spawn the accept loop on a background thread and return a [`RegistryHttpServerHandle`]
+    /// that stops the server cleanly on drop.
+    pub fn spawn_until_stopped(self) -> io::Result<RegistryHttpServerHandle> {
+        let addr = self.listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = Arc::clone(&shutdown);
+        let listener = self.listener;
+        let handler = Arc::new(self.handler);
+        let tls_config = self.tls_config;
+
+        let join = thread::spawn(move || {
+            while !shutdown_thread.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        if shutdown_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let handler = Arc::clone(&handler);
+                        let tls_config = tls_config.clone();
+                        thread::spawn(move || {
+                            handle_connection(stream, &handler, tls_config);
+                        });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(RegistryHttpServerHandle {
+            addr,
+            shutdown,
+            join: Some(join),
+        })
+    }
 }
 
-fn handle_connection(mut stream: TcpStream, handler: &RegistryHttpHandler) {
+/// Parsed HTTP/1.1 response received over mTLS by [`RegistryMtlsClient`].
+#[derive(Clone, Debug)]
+pub struct MtlsHttpResponse {
+    pub status: u16,
+    pub reason: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    pub peer_certificates: Vec<CertificateDer<'static>>,
+}
+
+impl MtlsHttpResponse {
+    /// Returns the server's peer certificate chain presented during the TLS 1.3 handshake.
+    pub fn peer_certificates(&self) -> &[CertificateDer<'static>] {
+        &self.peer_certificates
+    }
+}
+
+/// Synchronous mTLS 1.3 HTTP/1.1 client for [`RegistryHttpServer`].
+#[derive(Clone)]
+pub struct RegistryMtlsClient {
+    addr: SocketAddr,
+    server_name: ServerName<'static>,
+    tls_config: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+}
+
+impl RegistryMtlsClient {
+    /// Construct a new synchronous mTLS HTTP/1.1 client targeting `addr`.
+    pub fn new(
+        addr: SocketAddr,
+        server_name: ServerName<'static>,
+        tls_config: Arc<rustls::ClientConfig>,
+        timeout: Duration,
+    ) -> Result<Self, RegistryError> {
+        if timeout.is_zero() {
+            return Err(RegistryError::InvalidInput(
+                "mTLS HTTP client timeout must be non-zero".into(),
+            ));
+        }
+        Ok(Self {
+            addr,
+            server_name,
+            tls_config,
+            timeout,
+        })
+    }
+
+    /// Execute a single HTTP/1.1 request over a fresh TLS 1.3 mTLS connection.
+    pub fn request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> Result<MtlsHttpResponse, RegistryError> {
+        send_mtls_http_request(
+            self.addr,
+            self.server_name.clone(),
+            Arc::clone(&self.tls_config),
+            method,
+            path_and_query,
+            body,
+            self.timeout,
+        )
+    }
+}
+
+/// Execute a single synchronous HTTP/1.1 request over TLS 1.3 mTLS against [`RegistryHttpServer`].
+pub fn send_mtls_http_request(
+    addr: SocketAddr,
+    server_name: ServerName<'static>,
+    tls_config: Arc<rustls::ClientConfig>,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<MtlsHttpResponse, RegistryError> {
+    if timeout.is_zero() {
+        return Err(RegistryError::InvalidInput(
+            "mTLS HTTP client timeout must be non-zero".into(),
+        ));
+    }
+    if method.is_empty()
+        || method
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err(RegistryError::InvalidInput(format!(
+            "invalid HTTP method {method:?}"
+        )));
+    }
+    if !path_and_query.starts_with('/')
+        || path_and_query
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err(RegistryError::InvalidInput(format!(
+            "invalid HTTP request target {path_and_query:?}"
+        )));
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(RegistryError::InvalidInput(format!(
+            "HTTP request body exceeds {MAX_BODY_BYTES} bytes"
+        )));
+    }
+
+    let stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let conn = rustls::ClientConnection::new(tls_config, server_name)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+
+    while tls_stream.conn.is_handshaking() {
+        match tls_stream.conn.complete_io(&mut tls_stream.sock) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let header = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+    );
+    tls_stream.write_all(header.as_bytes())?;
+    if !body.is_empty() {
+        tls_stream.write_all(body)?;
+    }
+    tls_stream.flush()?;
+
+    let (status, reason, content_type, resp_body) = read_http_response(&mut tls_stream)?;
+    let peer_certificates = tls_stream
+        .conn
+        .peer_certificates()
+        .map(|certs| certs.iter().map(|c| c.clone().into_owned()).collect())
+        .unwrap_or_default();
+
+    tls_stream.conn.send_close_notify();
+    let _ = tls_stream.conn.complete_io(&mut tls_stream.sock);
+
+    Ok(MtlsHttpResponse {
+        status,
+        reason,
+        content_type,
+        body: resp_body,
+        peer_certificates,
+    })
+}
+
+fn read_http_response<R: Read>(
+    stream: &mut R,
+) -> Result<(u16, String, String, Vec<u8>), RegistryError> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            if pos > MAX_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP response headers exceed limit",
+                )
+                .into());
+            }
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES + 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceed limit",
+            )
+            .into());
+        }
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF before HTTP response headers",
+            )
+            .into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let header_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP response headers are not valid UTF-8",
+        )
+    })?;
+
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty HTTP response status line",
+        )
+    })?;
+    let mut status_parts = status_line.splitn(3, ' ');
+    let version = status_parts.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response version")
+    })?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported HTTP response version {version:?}"),
+        )
+        .into());
+    }
+    let status_str = status_parts.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response status")
+    })?;
+    let status: u16 = status_str.parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid HTTP response status {status_str:?}"),
+        )
+    })?;
+    let reason = status_parts.next().unwrap_or("").to_owned();
+
+    let mut content_length: Option<usize> = None;
+    let mut content_type = String::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed HTTP response header line",
+            )
+            .into());
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported Transfer-Encoding in registry HTTP response",
+            )
+            .into());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let parsed = val.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Content-Length in HTTP response",
+                )
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "conflicting Content-Length headers in HTTP response",
+                )
+                .into());
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = val.to_owned();
+        }
+    }
+
+    let body_start = header_end + 4;
+    let body = match content_length {
+        Some(len) => {
+            if len > MAX_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("HTTP response body exceeds {MAX_BODY_BYTES} bytes"),
+                )
+                .into());
+            }
+            let mut body = Vec::with_capacity(len);
+            if buf.len() > body_start {
+                let already = &buf[body_start..];
+                let take = already.len().min(len);
+                body.extend_from_slice(&already[..take]);
+            }
+            while body.len() < len {
+                let remaining = len - body.len();
+                let to_read = remaining.min(chunk.len());
+                let n = match stream.read(&mut chunk[..to_read]) {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading HTTP response body",
+                    )
+                    .into());
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body
+        }
+        None => {
+            let mut body = Vec::new();
+            if buf.len() > body_start {
+                body.extend_from_slice(&buf[body_start..]);
+            }
+            if body.len() > MAX_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("HTTP response body exceeds {MAX_BODY_BYTES} bytes"),
+                )
+                .into());
+            }
+            loop {
+                let n = match stream.read(&mut chunk) {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                if n == 0 {
+                    break;
+                }
+                if body.len().saturating_add(n) > MAX_BODY_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("HTTP response body exceeds {MAX_BODY_BYTES} bytes"),
+                    )
+                    .into());
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body
+        }
+    };
+
+    Ok((status, reason, content_type, body))
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    handler: &RegistryHttpHandler,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-    let response = match read_http_request(&mut stream) {
+    let Some(tls_config) = tls_config else {
+        let response = match read_http_request(&mut stream) {
+            Ok(req) => handler.handle(&req),
+            Err((status, reason, msg)) => HttpResponse::json_error(status, reason, &msg),
+        };
+        let _ = response.write_to(&mut stream);
+        return;
+    };
+
+    let Ok(conn) = rustls::ServerConnection::new(tls_config) else {
+        return;
+    };
+    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+    while tls_stream.conn.is_handshaking() {
+        match tls_stream.conn.complete_io(&mut tls_stream.sock) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                while tls_stream.conn.wants_write() {
+                    match tls_stream.conn.write_tls(&mut tls_stream.sock) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = tls_stream.sock.flush();
+                return;
+            }
+        }
+    }
+
+    let response = match read_http_request(&mut tls_stream) {
         Ok(req) => handler.handle(&req),
         Err((status, reason, msg)) => HttpResponse::json_error(status, reason, &msg),
     };
 
-    let _ = response.write_to(&mut stream);
+    if response.write_to(&mut tls_stream).is_ok() {
+        tls_stream.conn.send_close_notify();
+        let _ = tls_stream.conn.complete_io(&mut tls_stream.sock);
+    }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str, String)> {
+fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, (u16, &'static str, String)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
 
@@ -1750,14 +2487,19 @@ fn parse_decimal_u64(raw: &str) -> Option<u64> {
 
 fn map_registry_error(err: RegistryError) -> HttpResponse {
     match err {
-        RegistryError::InvalidInput(msg) | RegistryError::InvalidGcConfig(msg) => {
+        RegistryError::InvalidInput(msg)
+        | RegistryError::InvalidGcConfig(msg)
+        | RegistryError::BuildVerificationFailed(msg) => {
             HttpResponse::json_error(400, "Bad Request", &msg)
         }
+        RegistryError::UnauthorizedBuild(msg) => HttpResponse::json_error(403, "Forbidden", &msg),
         RegistryError::NotFound(msg) => HttpResponse::json_error(404, "Not Found", &msg),
         RegistryError::MarkAborted { .. }
         | RegistryError::BlobNotUploaded(_)
         | RegistryError::LeaseLapsed(_)
-        | RegistryError::BaseImageInUse(_) => {
+        | RegistryError::BaseImageInUse(_)
+        | RegistryError::SweepPaused { .. }
+        | RegistryError::RegionBlackout { .. } => {
             HttpResponse::json_error(409, "Conflict", &err.to_string())
         }
         other => HttpResponse::json_error(500, "Internal Server Error", &other.to_string()),
@@ -1973,6 +2715,97 @@ fn format_gc_report_json(report: &GcReport) -> String {
     )
 }
 
+fn format_string_array_json(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(&json_escape(item));
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+fn format_replication_status_json(status: &ReplicationStatus) -> String {
+    let mut groups_json = String::from("{");
+    for (idx, (group, members)) in status.groups.iter().enumerate() {
+        if idx > 0 {
+            groups_json.push(',');
+        }
+        groups_json.push('"');
+        groups_json.push_str(&json_escape(group));
+        groups_json.push_str("\":");
+        groups_json.push_str(&format_string_array_json(members));
+    }
+    groups_json.push('}');
+
+    let mut states_json = String::from("{");
+    for (idx, (region, state)) in status.region_states.iter().enumerate() {
+        if idx > 0 {
+            states_json.push(',');
+        }
+        states_json.push('"');
+        states_json.push_str(&json_escape(region));
+        states_json.push_str("\":\"");
+        states_json.push_str(state.as_str());
+        states_json.push('"');
+    }
+    states_json.push('}');
+
+    let pause_reason = match &status.sweep_pause_reason {
+        Some(reason) => format!("\"{}\"", json_escape(reason)),
+        None => "null".to_owned(),
+    };
+
+    let s = &status.stats;
+    format!(
+        "{{\"local_region\":\"{}\",\"groups\":{},\"same_group_peers\":{},\"region_states\":{},\"blackout_regions\":{},\"sweep_paused\":{},\"sweep_pause_reason\":{},\"stats\":{{\"enqueued\":{},\"replicated\":{},\"skipped_existing\":{},\"retried\":{},\"failed\":{},\"dropped_queue_full\":{},\"pending\":{},\"eager_fetches\":{},\"eager_fetch_hits\":{},\"blackout_skips\":{}}}}}\n",
+        json_escape(&status.local_region),
+        groups_json,
+        format_string_array_json(&status.same_group_peers),
+        states_json,
+        format_string_array_json(&status.blackout_regions),
+        status.sweep_paused,
+        pause_reason,
+        s.enqueued,
+        s.replicated,
+        s.skipped_existing,
+        s.retried,
+        s.failed,
+        s.dropped_queue_full,
+        s.pending,
+        s.eager_fetches,
+        s.eager_fetch_hits,
+        s.blackout_skips,
+    )
+}
+
+fn format_region_state_transition_json(transition: &RegionStateTransition) -> String {
+    format!(
+        "{{\"region\":\"{}\",\"previous_state\":\"{}\",\"state\":\"{}\",\"blackout\":{}}}\n",
+        json_escape(&transition.region),
+        transition.previous_state.as_str(),
+        transition.state.as_str(),
+        transition.blackout,
+    )
+}
+
+fn format_evacuation_report_json(report: &EvacuationReport) -> String {
+    format!(
+        "{{\"passes\":{},\"roots_inspected\":{},\"blobs_inspected\":{},\"blobs_copied\":{},\"blobs_already_present\":{},\"bytes_copied\":{},\"converged\":{}}}\n",
+        report.passes,
+        report.roots_inspected,
+        report.blobs_inspected,
+        report.blobs_copied,
+        report.blobs_already_present,
+        report.bytes_copied,
+        report.converged,
+    )
+}
+
 fn json_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -2165,5 +2998,83 @@ impl<'a> JsonParser<'a> {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_invalid_data(
+        res: Result<(u16, String, String, Vec<u8>), RegistryError>,
+        substr: &str,
+    ) {
+        let err = res.expect_err("expected InvalidData error");
+        match err {
+            RegistryError::Io(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+                assert!(
+                    io_err.to_string().contains(substr),
+                    "expected error containing {substr:?}, got {io_err:?}"
+                );
+            }
+            other => panic!("expected RegistryError::Io(InvalidData), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_http_response_rejects_transfer_encoding_alone() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let mut cursor = io::Cursor::new(&raw[..]);
+        assert_invalid_data(
+            read_http_response(&mut cursor),
+            "unsupported Transfer-Encoding in registry HTTP response",
+        );
+    }
+
+    #[test]
+    fn read_http_response_rejects_transfer_encoding_with_content_length() {
+        let cases: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nContent-Length: 5\r\n\r\nhello",
+        ];
+        for raw in cases {
+            let mut cursor = io::Cursor::new(*raw);
+            assert_invalid_data(
+                read_http_response(&mut cursor),
+                "unsupported Transfer-Encoding in registry HTTP response",
+            );
+        }
+    }
+
+    #[test]
+    fn read_http_response_rejects_conflicting_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello";
+        let mut cursor = io::Cursor::new(&raw[..]);
+        assert_invalid_data(
+            read_http_response(&mut cursor),
+            "conflicting Content-Length headers",
+        );
+    }
+
+    #[test]
+    fn read_http_response_enforces_exact_max_header_bytes() {
+        let prefix = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Pad: ";
+        let exact_pad = MAX_HEADER_BYTES - prefix.len();
+        let mut exact_raw = format!("{prefix}{}\r\n\r\nhello", "a".repeat(exact_pad)).into_bytes();
+        let mut exact_cursor = io::Cursor::new(&exact_raw[..]);
+        let (status, reason, _ct, body) =
+            read_http_response(&mut exact_cursor).expect("exact MAX_HEADER_BYTES should succeed");
+        assert_eq!(status, 200);
+        assert_eq!(reason, "OK");
+        assert_eq!(body, b"hello");
+
+        exact_raw.clear();
+        let over_raw = format!("{prefix}{}\r\n\r\nhello", "a".repeat(exact_pad + 1)).into_bytes();
+        let mut over_cursor = io::Cursor::new(&over_raw[..]);
+        assert_invalid_data(
+            read_http_response(&mut over_cursor),
+            "HTTP response headers exceed limit",
+        );
     }
 }

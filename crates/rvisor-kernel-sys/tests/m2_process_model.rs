@@ -30,8 +30,9 @@ use rvisor_kernel_core::{
     VcpuConfig, VcpuId, init_host,
 };
 use rvisor_kernel_frames::ExtentPool;
-use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, Vfs};
-use rvisor_kernel_mm::{MmConfig, MmManager};
+use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, ProcProcessProvider, Vfs};
+use rvisor_kernel_mm::{MmConfig, MmManager, VdsoConfig};
+use rvisor_kernel_platform::vdso::{vdso_page_for_layout, vvar_page_for_layout};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink, LinuxHost};
 use rvisor_kernel_sys::process::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_NEWNS,
@@ -109,18 +110,23 @@ fn musl_target(arch: ArchKind) -> (&'static str, &'static str) {
     }
 }
 
-/// `proc-model` fixture for `arch`: prebuilt by `cargo xtask fixtures`, or
-/// compiled on demand with `rustc` into a fresh temporary file.
 fn proc_model_fixture(arch: ArchKind) -> Arc<Vec<u8>> {
-    static CACHE: Mutex<Vec<(ArchKind, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+    fixture(arch, "proc-model")
+}
+
+/// Fixture `name` (`fixtures/<name with _>.rs`) for `arch`: prebuilt by `cargo xtask
+/// fixtures`, or compiled on demand with `rustc` into a fresh temporary file.
+fn fixture(arch: ArchKind, name: &'static str) -> Arc<Vec<u8>> {
+    type Cache = Vec<(ArchKind, &'static str, Arc<Vec<u8>>)>;
+    static CACHE: Mutex<Cache> = Mutex::new(Vec::new());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, b)) = cache.iter().find(|(a, _)| *a == arch) {
+    if let Some((_, _, b)) = cache.iter().find(|(a, n, _)| *a == arch && *n == name) {
         return Arc::clone(b);
     }
     let (target, subdir) = musl_target(arch);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let prebuilt = root.join("target/fixtures").join(subdir).join("proc-model");
-    let src = root.join("fixtures/proc_model.rs");
+    let prebuilt = root.join("target/fixtures").join(subdir).join(name);
+    let src = root.join(format!("fixtures/{}.rs", name.replace('-', "_")));
     let fresh = |p: &PathBuf| {
         let (Ok(b), Ok(s)) = (std::fs::metadata(p), std::fs::metadata(&src)) else {
             return false;
@@ -130,12 +136,21 @@ fn proc_model_fixture(arch: ArchKind) -> Arc<Vec<u8>> {
     let bytes = if fresh(&prebuilt) {
         std::fs::read(&prebuilt).expect("read proc-model fixture")
     } else {
+        struct BuildDir(PathBuf);
+        impl Drop for BuildDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let out = std::env::temp_dir().join(format!(
-            "rvisor-proc-model-{subdir}-{}-{}",
+        let build_dir = BuildDir(std::env::temp_dir().join(format!(
+            "rvisor-{name}-{subdir}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        )));
+        std::fs::create_dir_all(&build_dir.0).expect("create fixture build dir");
+        let out = build_dir.0.join(name);
         let output = std::process::Command::new("rustc")
             .current_dir(&root)
             .args([
@@ -156,19 +171,17 @@ fn proc_model_fixture(arch: ArchKind) -> Arc<Vec<u8>> {
             .arg(&out)
             .arg(&src)
             .output()
-            .expect("invoke rustc for proc-model fixture (or run `cargo xtask fixtures`)");
-        let bytes = std::fs::read(&out);
-        let _ = std::fs::remove_file(&out);
+            .expect("invoke rustc for the fixture (or run `cargo xtask fixtures`)");
         assert!(
             output.status.success(),
-            "building proc-model for {target} failed: {}\n{}",
+            "building {name} for {target} failed: {}\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
-        bytes.expect("read compiled proc-model")
+        std::fs::read(&out).expect("read compiled fixture")
     };
     let bytes = Arc::new(bytes);
-    cache.push((arch, Arc::clone(&bytes)));
+    cache.push((arch, name, Arc::clone(&bytes)));
     bytes
 }
 
@@ -281,11 +294,27 @@ struct Env {
 
 impl Env {
     fn new(arch: ArchKind) -> (Self, NewTask) {
-        Self::with_guest_cpu(arch, rvisor_kernel_arch::CpuFeatures::default())
+        Self::with_config(
+            arch,
+            MmConfig::default(),
+            rvisor_kernel_arch::CpuFeatures::default(),
+        )
+    }
+
+    fn with_mm_config(arch: ArchKind, mm_config: MmConfig) -> (Self, NewTask) {
+        Self::with_config(arch, mm_config, rvisor_kernel_arch::CpuFeatures::default())
     }
 
     fn with_guest_cpu(
         arch: ArchKind,
+        guest_cpu: rvisor_kernel_arch::CpuFeatures,
+    ) -> (Self, NewTask) {
+        Self::with_config(arch, MmConfig::default(), guest_cpu)
+    }
+
+    fn with_config(
+        arch: ArchKind,
+        mm_config: MmConfig,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
     ) -> (Self, NewTask) {
         let _ = host_state();
@@ -298,7 +327,7 @@ impl Env {
                 tasks.table_set(),
                 Arc::clone(&pool),
                 Arc::clone(&platform),
-                MmConfig::default(),
+                mm_config,
             )
             .unwrap(),
         );
@@ -1166,9 +1195,111 @@ fn execve_replaces_image_resets_handlers_and_closes_cloexec() {
             "comm is the exec path's basename"
         );
         assert_eq!(usr2.handler, SIG_IGN, "ignored stays ignored");
+        let tgid = env
+            .tasks
+            .task_meta(&env.thread, init.owner.handle())
+            .unwrap()
+            .tgid;
+        let info = env.vfs.proc_processes().process_info(tgid).unwrap();
+        assert_eq!(info.exe.as_deref(), Some("/proc-model"), "/proc/<pid>/exe");
+        assert_eq!(info.cmdline, ["/proc-model", "x"], "/proc/<pid>/cmdline");
         assert!(files.get_fd_flags(keep_fd).is_ok());
         assert_eq!(files.get_fd_flags(cloexec_fd), Err(Errno::EBADF));
         drop(files);
+        env.teardown(init);
+    }
+}
+
+/// A forked child, a thread and an exec'd image all map the one `vvar` page and the
+/// vDSO image, and `execve` announces the vDSO in the new image's auxv.
+#[test]
+fn fork_clone_and_execve_keep_the_vdso_pages_and_at_sysinfo_ehdr() {
+    const AT_NULL: u64 = 0;
+    const AT_SYSINFO_EHDR: u64 = 33;
+    for arch in ARCHES {
+        let layout = NullPlatform::new(arch).layout();
+        let vvar_va = vvar_page_for_layout(&layout).unwrap();
+        let vdso_va = vdso_page_for_layout(&layout).unwrap();
+        let image = b"\x7fELF stand-in vDSO image".to_vec();
+        let (mut env, mut init) = Env::with_mm_config(
+            arch,
+            MmConfig {
+                vdso: Some(VdsoConfig {
+                    vvar_va,
+                    vdso_va,
+                    image: image.clone(),
+                }),
+                ..MmConfig::default()
+            },
+        );
+        assert_eq!(GuestMm::vdso_base(env.mm.as_ref()), Some(vdso_va));
+        let vvar = env.mm.vvar_slice().unwrap();
+        // What the warden's `vvar` writer publishes, as every address space sees it.
+        let publish = |env: &Env, word: u32| {
+            env.pool
+                .copy_to_guest(vvar.extent, 0, &word.to_le_bytes())
+                .unwrap()
+        };
+        let sees = |env: &Env, a: Handle<AddressSpace>, word: u32| {
+            let mut got = vec![0u8; image.len()];
+            env.mm.copy_in(a, vdso_va, &mut got).unwrap();
+            assert_eq!(got, image, "{arch:?}: vDSO image");
+            assert_eq!(env.read_u32(a, vvar_va), word, "{arch:?}: vvar page");
+        };
+        publish(&env, 1);
+        sees(&env, init.address_space, 1);
+
+        let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        ret(env.clone(&mut init, flags, page + 0x800, 0, 0, 0));
+        let thread = env.take_spawned();
+        assert_eq!(thread.address_space, init.address_space);
+
+        ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let mut child = env.take_spawned();
+        assert_ne!(child.address_space, init.address_space);
+        sees(&env, child.address_space, 1);
+
+        // The forked child execs: a third address space.
+        let elf = proc_model_fixture(arch);
+        env.put_file(&child, b"/proc-model", &elf);
+        let (path, argv) = (page + 0x100, page + 0x400);
+        env.write(child.address_space, path, b"/proc-model\0");
+        env.write(child.address_space, argv, &path.to_le_bytes());
+        env.write(child.address_space, argv + 8, &0u64.to_le_bytes());
+        assert_eq!(
+            env.sys(&mut child, "execve", [path, argv, argv + 8, 0, 0, 0]),
+            SyscallOutcome::NoWriteReturn
+        );
+        let read_u64 = |env: &Env, addr: u64| {
+            let mut b = [0u8; 8];
+            env.mm.copy_in(child.address_space, addr, &mut b).unwrap();
+            u64::from_le_bytes(b)
+        };
+        // Stack at entry: argc, argv[0], NULL, envp NULL, then auxv pairs.
+        let sp = env.tasks.general_regs(&child.owner).sp;
+        assert_eq!(read_u64(&env, sp), 1, "argc");
+        let mut at = sp + 8 * 4;
+        let mut sysinfo_ehdr = None;
+        loop {
+            let (key, value) = (read_u64(&env, at), read_u64(&env, at + 8));
+            if key == AT_NULL {
+                break;
+            }
+            if key == AT_SYSINFO_EHDR {
+                sysinfo_ehdr = Some(value);
+            }
+            at += 16;
+        }
+        assert_eq!(sysinfo_ehdr, Some(vdso_va), "{arch:?}: AT_SYSINFO_EHDR");
+
+        // One page behind all three address spaces: a later publish reaches each.
+        publish(&env, 2);
+        sees(&env, init.address_space, 2);
+        sees(&env, child.address_space, 2);
+
+        env.exit(thread, TaskExit::Exited(0));
+        env.exit(child, TaskExit::Exited(0));
         env.teardown(init);
     }
 }
@@ -1758,6 +1889,13 @@ impl<P: Platform + 'static> TaskSpawner for ThreadSpawner<P> {
         self.handles.lock().unwrap().push(h);
         Ok(())
     }
+
+    fn spawn_service(&self, name: &'static str, f: Box<dyn FnOnce() + Send>) -> bool {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(f)
+            .is_ok()
+    }
 }
 
 /// A live sandbox: VFS with `/bin/proc-model`, init task running on a real platform.
@@ -1773,7 +1911,13 @@ struct Live<P: Platform + 'static> {
 
 impl<P: Platform + 'static> Live<P> {
     fn boot(platform: Arc<P>, mode: &str) -> Self {
+        Self::boot_fixture(platform, "proc-model", mode)
+    }
+
+    /// Boot `/bin/<name>` with `argv[1] = mode`.
+    fn boot_fixture(platform: Arc<P>, name: &'static str, mode: &str) -> Self {
         let arch = platform.caps().arch;
+        let path = format!("/bin/{name}");
         let quiescence = QuiescenceDomain::new();
         let pool = Arc::new(ExtentPool::with_min_slab_pages(512));
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
@@ -1799,14 +1943,14 @@ impl<P: Platform + 'static> Live<P> {
         let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
         let files = FdTable::with_default_limit();
         vfs.mkdir(&thread, fs_ctx, b"/bin", 0o755).unwrap();
-        let elf = proc_model_fixture(arch);
+        let elf = fixture(arch, name);
         {
             let fd = vfs
                 .open(
                     &thread,
                     fs_ctx,
                     &files,
-                    b"/bin/proc-model",
+                    path.as_bytes(),
                     OpenFlags(OpenFlags::WRONLY.0 | OpenFlags::CREAT.0),
                     0o755,
                 )
@@ -1840,9 +1984,9 @@ impl<P: Platform + 'static> Live<P> {
                 },
             )
             .unwrap();
-        let argv: [&[u8]; 2] = [b"/bin/proc-model", mode.as_bytes()];
+        let argv: [&[u8]; 2] = [path.as_bytes(), mode.as_bytes()];
         let mut spec = rvisor_kernel_sys::ElfLoadSpec::new(&argv, &[b"HOME=/"]);
-        spec.execfn = Some(b"/bin/proc-model");
+        spec.execfn = Some(path.as_bytes());
         let loaded =
             rvisor_kernel_sys::load_static_elf64(&mm, &thread, as_handle, &elf, &spec).unwrap();
         loaded.install_into_task(&tasks, &mut owner);
@@ -1903,8 +2047,16 @@ impl<P: Platform + 'static> Live<P> {
 }
 
 fn run_mode<P: Platform + 'static>(platform: Arc<P>, mode: &str) -> (TaskExit, String) {
+    run_fixture(platform, "proc-model", mode)
+}
+
+fn run_fixture<P: Platform + 'static>(
+    platform: Arc<P>,
+    name: &'static str,
+    mode: &str,
+) -> (TaskExit, String) {
     let console = Console::capture();
-    let live = Live::boot(platform, mode);
+    let live = Live::boot_fixture(platform, name, mode);
     let exit = live.finish(Duration::from_secs(60));
     (exit, console.text())
 }
@@ -1941,6 +2093,21 @@ fn check_modes<P: Platform + 'static>(make: impl Fn() -> Arc<P>, spinning_siblin
         }
         let (exit, out) = run_mode(make(), mode);
         assert_eq!((exit, out.as_str()), (want_exit, want_out), "mode {mode}");
+    }
+}
+
+/// Interval timers (`fixtures/itimer.rs`): `ITIMER_REAL` interrupts a blocked
+/// syscall (or restarts it under `SA_RESTART`) and reaches a guest spinning in
+/// user mode, re-arms with its interval, CPU-time timers count only running
+/// time, and timers survive `execve` but not `fork`.
+fn check_itimers<P: Platform + 'static>(make: impl Fn() -> Arc<P>) {
+    for mode in ["pause", "spin", "interval", "cpu", "restart", "exec"] {
+        let (exit, out) = run_fixture(make(), "itimer", mode);
+        assert_eq!(
+            (exit, out.as_str()),
+            (TaskExit::GroupExited(0), format!("{mode} ok\n").as_str()),
+            "itimer {mode}"
+        );
     }
 }
 
@@ -2053,6 +2220,28 @@ mod live_x86_64 {
     }
 
     #[test]
+    fn live_ptrace_itimers() {
+        check_itimers(|| Arc::new(PtracePlatform::with_registry(reg()).unwrap()));
+    }
+
+    #[test]
+    fn live_systrap_itimers() {
+        check_itimers(|| Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()));
+    }
+
+    #[test]
+    fn live_kvm_itimers() {
+        if matches!(
+            KvmPlatform::with_registry(reg()),
+            Err(PlatformError::Unsupported)
+        ) {
+            eprintln!("SKIPPED: KvmPlatform unsupported on this host");
+            return;
+        }
+        check_itimers(|| Arc::new(KvmPlatform::with_registry(reg()).unwrap()));
+    }
+
+    #[test]
     fn live_ptrace_stw_parks_every_task() {
         check_stw_parks_every_task(Arc::new(PtracePlatform::with_registry(reg()).unwrap()));
     }
@@ -2086,5 +2275,15 @@ mod live_arm64 {
     #[test]
     fn live_systrap_stw_parks_every_task() {
         check_stw_parks_every_task(Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()));
+    }
+
+    #[test]
+    fn live_ptrace_itimers() {
+        check_itimers(|| Arc::new(PtracePlatform::with_registry(reg()).unwrap()));
+    }
+
+    #[test]
+    fn live_systrap_itimers() {
+        check_itimers(|| Arc::new(SeccompTrapPlatform::with_registry(reg()).unwrap()));
     }
 }

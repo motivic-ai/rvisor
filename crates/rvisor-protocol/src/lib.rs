@@ -8,16 +8,27 @@
 //! evolves.
 
 pub mod console;
+pub mod constraints;
 pub mod ids;
 pub mod peer_auth;
 pub mod records;
 pub mod warden;
 pub mod worker;
 
+pub use constraints::{
+    ATTACH_SESSION_ID_HEX_LEN, ATTACH_TICKET_QUERY_PARAM, AttachKind, AttachTargetKind,
+    AttachTicketRequest, AttachTicketResponse, ConstraintError, GpuRequirement, GuestArch, GuestOs,
+    JobSchedulingConstraints, LogicalRegion, MAX_CPU_CAPS, MAX_CPU_TOKEN_LEN, MAX_REGION_NAME_LEN,
+    ResourceRange, SANDBOXES_PATH_PREFIX, VERSION_ENDPOINT_PATH, VersionInfo,
+    X_RVISOR_BINARY_VERSION_HEADER, from_f32_score, validate_region_name, vcpus_f32_to_millis,
+};
+
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm, JobId,
-    LeaderTerm, LeaseTerm, PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId,
-    WorkerId, deterministic_cron_firing_id,
+    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
+    JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, JobId, LeaderTerm,
+    LeaseTerm, MAX_JOB_LOCAL_SHARD, MAX_JOB_REGION_ID, PlacementEpoch, PolicyId, RequestId,
+    ShapeClassId, ShardId, TenantId, WorkerId, deterministic_cron_firing_id, pack_shard_id,
+    shard_local_id, shard_region_id,
 };
 pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
@@ -28,15 +39,35 @@ pub use warden::{
     WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 pub use worker::{
-    AdmitDecision, CancelRequest, CancelResponse, CancelStatus, ConsoleAttachRequest,
-    ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, DrainRequest,
-    DrainResponse, ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest,
-    JoinResponse, LeaseRenewRequest, LeaseRenewResponse, ReadyOutcome, RefusalReason,
-    ShardWatermark, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
-    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
-    TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
+    AdmitDecision, AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CancelRequest,
+    CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
+    ConsoleReadResponse, ConsoleStatus, DrainRequest, DrainResponse, ExitReport, FrameHeader,
+    HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse, LeaseRenewRequest,
+    LeaseRenewResponse, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem,
+    SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse,
+    TerminateStatus, WorkerMessage,
 };
 pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
+
+/// Single source of truth for the monotonic `vN` binary version across workspace binaries
+/// (`rvisor-warden`, `rvisor-worker`, `rvisor-infra-*`, `rvisor` CLI, `rvisor-bench`).
+pub const BINARY_VERSION: u64 = 1;
+
+/// Canonical wire/HTTP tag corresponding to [`BINARY_VERSION`].
+pub const BINARY_VERSION_TAG: &str = "v1";
+
+/// Minimum and default requested/limit vCPU allocation in millicores (`0.125` vCPU).
+pub const MIN_VCPU_MILLIS: u32 = 125;
+
+/// Minimum and default requested/limit RAM allocation in MiB (`256 MiB`).
+pub const MIN_RAM_MIB: u32 = 256;
+
+/// Minimum and default root disk allocation in MiB (`10 GiB`).
+pub const MIN_DISK_MIB: u64 = 10_240;
+
+/// Default TTL in milliseconds for direct-attach tickets (`60 s`).
+pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 
 /// Current wire protocol version.
 ///
@@ -45,8 +76,10 @@ pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 ///
 /// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item), `SpawnItem::tenant_id`,
-/// and the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and changes no
-/// other layout. `tenant_id` and the console messages joined version 3 before any release; a build
+/// the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and
+/// [`WardenControlMessage::ConsoleResize`] (tag 114, sent over a worker-to-warden control session
+/// only once both ends negotiated version >= 3 via `Hello`/`HelloAck`), and changes no other
+/// layout. `tenant_id` and the console messages joined version 3 before any release; a build
 /// from between #327 and them does not interoperate at version 3 with a build that has them.
 ///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
@@ -73,7 +106,8 @@ pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
 /// First version whose `SpawnItem` carries `tenant_id` (a `u64` after `deadline_unix_ms`).
 pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
 
-/// First version that carries the console messages ([`ConsoleAttachRequest`] and the rest).
+/// First version that carries the console messages ([`ConsoleAttachRequest`],
+/// [`WardenControlMessage::ConsoleResize`], and the rest).
 pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).

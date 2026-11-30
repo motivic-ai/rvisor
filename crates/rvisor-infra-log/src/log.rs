@@ -6,13 +6,13 @@
 //! `LeaderTerm` fencing, tracks two-phase move epochs, and provides O(1) live placement
 //! lookups.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use rvisor_protocol::{
-    Attempt, CreateMode, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm,
-    PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, RequestId, ShardId, TenantId,
-    WireError, WorkerId, is_supported_record_version,
+    Attempt, BlobClass, BlobId, BlobTag, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm,
+    JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementKind, PlacementRecord,
+    RECORD_VERSION, RequestId, ShardId, TenantId, WireError, WorkerId, is_supported_record_version,
 };
 
 use crate::error::LogError;
@@ -62,6 +62,8 @@ impl ShardCapabilities {
 const MIN_DEDUP_ENTRY_LEN: usize = 16 + JobId::WIRE_LEN + 8;
 const MIN_JOB_ENTRY_LEN: usize = JobId::WIRE_LEN + 1 + 1 + 6 * 8 + JobCreateRequest::WIRE_LEN;
 const MANIFEST_OWNER_LEN: usize = 8 + 32;
+const SNAPSHOT_MANIFEST_BLOB_TAG: BlobTag =
+    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
 const JOB_SLAB_SHIFT: usize = 12;
 const JOB_SLAB_CHUNK_LEN: usize = 1 << JOB_SLAB_SHIFT; // 4,096 entries per chunk
 const JOB_SLAB_MASK: usize = JOB_SLAB_CHUNK_LEN - 1;
@@ -165,6 +167,13 @@ impl JobTable {
             .iter()
             .flat_map(|c| c.iter().filter_map(Option::as_ref))
             .chain(self.sparse.values())
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut JobEntry> {
+        self.chunks
+            .iter_mut()
+            .flat_map(|c| c.iter_mut().filter_map(Option::as_mut))
+            .chain(self.sparse.values_mut())
     }
 }
 
@@ -291,6 +300,10 @@ pub struct JobEntry {
     pub incarnation: u64,
     pub created_log_index: u64,
     pub updated_log_index: u64,
+    /// Most recent committed snapshot manifest recorded for this job via
+    /// [`ShardLog::record_manifest_owner`], cleared if ownership is removed via
+    /// [`ShardLog::remove_manifest_owner`].
+    pub last_snapshot: Option<Digest>,
 }
 
 /// Outcome of [`ShardLog::append_create`].
@@ -613,39 +626,75 @@ impl ShardLog {
         self.placements.values()
     }
 
-    /// Return manifest and spec blob roots for every currently live job in this shard.
+    /// Return manifest and spec blob roots for every live job, every stopped job
+    /// (`JobState::Exited` with [`ExitReason::Moved`]) carrying a `last_snapshot`,
+    /// and every owner-recorded snapshot manifest in this shard.
     ///
     /// Consumed by `rvisor-infra-registry` at garbage-collection mark time so
-    /// live jobs remain GC roots without per-job registry writes.
+    /// live jobs, stopped jobs, and tenant-owned snapshot manifests remain GC roots
+    /// without per-job registry writes.
     pub fn live_job_roots(&self) -> Vec<LiveJobRoot> {
         let mut roots = Vec::new();
+        let mut emitted_manifests: HashSet<BlobId, FastBuildHasher> =
+            HashSet::with_hasher(FastBuildHasher::new());
+
         for entry in self.jobs.values() {
-            if !entry.state.is_live() {
-                continue;
+            if entry.state.is_live() {
+                let tag = entry.create_request.blob_tag;
+                let manifest_blob = if entry.create_request.manifest_digest != [0u8; 32] {
+                    let mb = BlobId::new(tag, entry.create_request.manifest_digest);
+                    emitted_manifests.insert(mb);
+                    Some(mb)
+                } else {
+                    None
+                };
+                let spec_blob = if entry.create_request.spec_digest != [0u8; 32] {
+                    Some(BlobId::new(tag, entry.create_request.spec_digest))
+                } else {
+                    None
+                };
+                roots.push(LiveJobRoot {
+                    job_id: entry.job_id,
+                    manifest_blob,
+                    spec_blob,
+                });
+            } else if entry.state == JobState::Exited
+                && entry
+                    .last_exit
+                    .is_some_and(|e| e.reason == ExitReason::Moved)
+                && let Some(digest) = entry.last_snapshot
+                && digest != [0u8; 32]
+            {
+                let mb = BlobId::new(entry.create_request.blob_tag, digest);
+                emitted_manifests.insert(mb);
+                roots.push(LiveJobRoot {
+                    job_id: entry.job_id,
+                    manifest_blob: Some(mb),
+                    spec_blob: None,
+                });
             }
-            let tag = entry.create_request.blob_tag;
-            let manifest_blob = if entry.create_request.manifest_digest != [0u8; 32] {
-                Some(rvisor_protocol::BlobId::new(
-                    tag,
-                    entry.create_request.manifest_digest,
-                ))
-            } else {
-                None
-            };
-            let spec_blob = if entry.create_request.spec_digest != [0u8; 32] {
-                Some(rvisor_protocol::BlobId::new(
-                    tag,
-                    entry.create_request.spec_digest,
-                ))
-            } else {
-                None
-            };
-            roots.push(LiveJobRoot {
-                job_id: entry.job_id,
-                manifest_blob,
-                spec_blob,
-            });
         }
+
+        if !self.manifest_owners.is_empty() {
+            let mut extra_manifests = BTreeSet::new();
+            for &(_tenant_id, manifest) in &self.manifest_owners {
+                if manifest != [0u8; 32] {
+                    let mb = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, manifest);
+                    if !emitted_manifests.contains(&mb) {
+                        extra_manifests.insert(mb);
+                    }
+                }
+            }
+            let sentinel = JobId::new(self.shard_id, 0);
+            for mb in extra_manifests {
+                roots.push(LiveJobRoot {
+                    job_id: sentinel,
+                    manifest_blob: Some(mb),
+                    spec_blob: None,
+                });
+            }
+        }
+
         roots
     }
 
@@ -659,9 +708,11 @@ impl ShardLog {
         !self.manifest_owners.is_empty()
     }
 
-    /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on.
+    /// Record that `manifest` is a snapshot of `job_id`: the job's tenant owns it from now on
+    /// and `job_id`'s `last_snapshot` is updated to `Some(manifest)`.
     /// The tenant is read from the job's create record, never taken from the caller.
-    /// Returns `false` (and writes nothing) when the pair is already recorded.
+    /// Returns `false` (and writes nothing) when the pair is already recorded AND `job_id`'s
+    /// `last_snapshot` is already `Some(manifest)`.
     pub fn record_manifest_owner(
         &mut self,
         leader_term: LeaderTerm,
@@ -687,13 +738,14 @@ impl ShardLog {
                 "manifest_owner.manifest must be non-zero",
             )));
         }
-        let tenant_id = self
+        let entry = self
             .jobs
             .get(&job_id.sequence)
-            .ok_or(LogError::JobNotFound(job_id))?
-            .create_request
-            .tenant_id;
-        if self.manifest_owners.contains(&(tenant_id, manifest)) {
+            .ok_or(LogError::JobNotFound(job_id))?;
+        let tenant_id = entry.create_request.tenant_id;
+        if self.manifest_owners.contains(&(tenant_id, manifest))
+            && entry.last_snapshot == Some(manifest)
+        {
             return Ok(false);
         }
         let next_index = self
@@ -706,12 +758,75 @@ impl ShardLog {
                 payload: WalPayload::ManifestOwner {
                     tenant_id,
                     manifest,
+                    job_id: Some(job_id),
                 },
             })?;
         }
         self.log_index = next_index;
         self.manifest_owners.insert((tenant_id, manifest));
+        if let Some(entry) = self.jobs.get_mut(&job_id.sequence) {
+            entry.last_snapshot = Some(manifest);
+        }
         Ok(true)
+    }
+
+    /// Remove `(tenant_id, manifest)` from `manifest_owners` and clear `last_snapshot` on any
+    /// job belonging to `tenant_id` whose `last_snapshot == Some(manifest)`.
+    ///
+    /// Returns `Ok(false)` without writing WAL when neither ownership nor any matching
+    /// `last_snapshot` exists (idempotent).
+    pub fn remove_manifest_owner(
+        &mut self,
+        leader_term: LeaderTerm,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, LogError> {
+        if self.state_machine_version < SHARD_SM_VERSION_V2 {
+            return Err(LogError::UnsupportedCapability {
+                feature: "remove_manifest_owner",
+                required: SHARD_SM_VERSION_V2,
+                effective: self.state_machine_version,
+            });
+        }
+        self.check_leader_term(leader_term)?;
+        if manifest == [0u8; 32] {
+            return Err(LogError::Wire(WireError::InvalidField(
+                "remove_manifest_owner.manifest must be non-zero",
+            )));
+        }
+        let has_owner = self.manifest_owners.contains(&(tenant_id, manifest));
+        let has_job_snap = self.jobs.values().any(|entry| {
+            entry.create_request.tenant_id == tenant_id && entry.last_snapshot == Some(manifest)
+        });
+        if !has_owner && !has_job_snap {
+            return Ok(false);
+        }
+        let next_index = self
+            .log_index
+            .checked_add(1)
+            .ok_or(LogError::CounterOverflow("log_index"))?;
+        if let Some(wal) = &mut self.wal {
+            wal.append(&WalRecord {
+                log_index: next_index,
+                payload: WalPayload::RemoveManifestOwner {
+                    tenant_id,
+                    manifest,
+                },
+            })?;
+        }
+        self.log_index = next_index;
+        self.apply_remove_manifest_owner_committed(tenant_id, manifest);
+        Ok(true)
+    }
+
+    fn apply_remove_manifest_owner_committed(&mut self, tenant_id: TenantId, manifest: Digest) {
+        self.manifest_owners.remove(&(tenant_id, manifest));
+        for entry in self.jobs.values_mut() {
+            if entry.create_request.tenant_id == tenant_id && entry.last_snapshot == Some(manifest)
+            {
+                entry.last_snapshot = None;
+            }
+        }
     }
 
     /// Advance the shard's [`LeaderTerm`] to a strictly higher term.
@@ -826,6 +941,7 @@ impl ShardLog {
                                 incarnation: 1,
                                 created_log_index: next_index,
                                 updated_log_index: next_index,
+                                last_snapshot: None,
                             },
                         );
                         Ok(CreateOutcome {
@@ -913,6 +1029,15 @@ impl ShardLog {
                     .jobs
                     .get(&target.sequence)
                     .ok_or(LogError::JobNotFound(target))?;
+                if (request.expected_incarnation != 0 || request.flags.resume_require_stopped())
+                    && self.state_machine_version < SHARD_SM_VERSION_V2
+                {
+                    return Err(LogError::UnsupportedCapability {
+                        feature: "resume_precondition",
+                        required: SHARD_SM_VERSION_V2,
+                        effective: self.state_machine_version,
+                    });
+                }
                 if existing.state.is_live() {
                     return Err(LogError::JobAlreadyLive(target));
                 }
@@ -928,6 +1053,28 @@ impl ShardLog {
                         job_id: target,
                         expected: existing.create_request.runtime,
                         got: request.runtime,
+                    });
+                }
+                if request.expected_incarnation != 0
+                    && existing.incarnation != request.expected_incarnation
+                {
+                    return Err(LogError::ResumePreconditionFailed {
+                        job_id: target,
+                        expected_incarnation: request.expected_incarnation,
+                        actual_incarnation: existing.incarnation,
+                        last_exit_reason: existing.last_exit.map(|e| e.reason),
+                    });
+                }
+                if request.flags.resume_require_stopped()
+                    && !existing
+                        .last_exit
+                        .is_some_and(|e| e.reason == ExitReason::Moved)
+                {
+                    return Err(LogError::ResumePreconditionFailed {
+                        job_id: target,
+                        expected_incarnation: request.expected_incarnation,
+                        actual_incarnation: existing.incarnation,
+                        last_exit_reason: existing.last_exit.map(|e| e.reason),
                     });
                 }
                 target
@@ -1536,7 +1683,7 @@ impl ShardLog {
             }
             let state = JobState::from_u8(cur.get_u8()?)?;
             let flags = cur.get_u8()?;
-            if flags & !0x07 != 0 {
+            if flags & !0x0F != 0 {
                 return Err(LogError::Corruption(
                     "unknown job flags bits in snapshot".into(),
                 ));
@@ -1606,6 +1753,18 @@ impl ShardLog {
             } else {
                 None
             };
+            let last_snapshot = if flags & 0x08 != 0 {
+                let digest = cur.get_array::<32>()?;
+                if digest == [0u8; 32] {
+                    return Err(LogError::Corruption(format!(
+                        "invalid zero last_snapshot in snapshot for job {:?}",
+                        job_id
+                    )));
+                }
+                Some(digest)
+            } else {
+                None
+            };
 
             match state {
                 JobState::Pending => {
@@ -1661,6 +1820,7 @@ impl ShardLog {
                     incarnation,
                     created_log_index,
                     updated_log_index,
+                    last_snapshot,
                 },
             );
         }
@@ -1752,6 +1912,7 @@ impl ShardLog {
                         incarnation: 1,
                         created_log_index: log_index,
                         updated_log_index: log_index,
+                        last_snapshot: None,
                     },
                 );
             }
@@ -2063,9 +2224,46 @@ impl ShardLog {
             WalPayload::ManifestOwner {
                 tenant_id,
                 manifest,
+                job_id,
             } => {
+                if manifest == [0u8; 32] {
+                    return Err(LogError::Corruption(format!(
+                        "WAL manifest owner has zero digest at index {idx}"
+                    )));
+                }
+                if let Some(jid) = job_id {
+                    if jid.shard != self.shard_id {
+                        return Err(LogError::Corruption(format!(
+                            "WAL manifest owner for wrong shard {:?} (expected {}) at index {idx}",
+                            jid, self.shard_id
+                        )));
+                    }
+                    if !self.jobs.contains_key(&jid.sequence) {
+                        return Err(LogError::Corruption(format!(
+                            "WAL manifest owner for unknown job {:?} at index {idx}",
+                            jid
+                        )));
+                    }
+                }
                 self.log_index = idx;
                 self.manifest_owners.insert((tenant_id, manifest));
+                if let Some(jid) = job_id
+                    && let Some(entry) = self.jobs.get_mut(&jid.sequence)
+                {
+                    entry.last_snapshot = Some(manifest);
+                }
+            }
+            WalPayload::RemoveManifestOwner {
+                tenant_id,
+                manifest,
+            } => {
+                if manifest == [0u8; 32] {
+                    return Err(LogError::Corruption(format!(
+                        "WAL remove manifest owner has zero digest at index {idx}"
+                    )));
+                }
+                self.log_index = idx;
+                self.apply_remove_manifest_owner_committed(tenant_id, manifest);
             }
         }
         Ok(())
@@ -2117,6 +2315,9 @@ impl ShardLog {
             if entry.last_exit.is_some() {
                 flags |= 0x04;
             }
+            if entry.last_snapshot.is_some() {
+                flags |= 0x08;
+            }
             out.push(flags);
             out.extend_from_slice(&entry.next_epoch.0.to_le_bytes());
             out.extend_from_slice(&entry.exit_count.to_le_bytes());
@@ -2133,6 +2334,9 @@ impl ShardLog {
             }
             if let Some(e) = &entry.last_exit {
                 out.extend_from_slice(&e.encode()?);
+            }
+            if let Some(snap) = &entry.last_snapshot {
+                out.extend_from_slice(snap);
             }
         }
 

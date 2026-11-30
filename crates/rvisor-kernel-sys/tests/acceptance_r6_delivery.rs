@@ -606,7 +606,10 @@ fn r6_syscall_restart_preserves_args_saved_mask_and_reuses_for_stop() {
     assert_eq!(prev, orig_mask);
 
     let orig_x0 = arg_page;
-    let saved_deadline = ClockId::Monotonic.deadline_after(500_000_000);
+    let saved_deadline = env
+        .tasks
+        .clock_rebase()
+        .deadline_after(ClockId::Monotonic, 500_000_000);
     {
         let g = env.tasks.general_regs_mut(env.owner.as_mut().unwrap());
         g.pc = 0x0000_0000_0040_1004; // pc right after 4-byte `svc #0`

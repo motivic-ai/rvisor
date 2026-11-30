@@ -49,6 +49,7 @@ const CMD_MOVE_ABORT: u8 = 6;
 const CMD_COMPACT: u8 = 7;
 const CMD_MANIFEST_OWNER: u8 = 8;
 const CMD_SET_SM_VERSION: u8 = 9;
+const CMD_REMOVE_MANIFEST_OWNER: u8 = 10;
 
 const REPLY_OK: u8 = 0;
 const REPLY_ERR: u8 = 1;
@@ -102,6 +103,12 @@ pub enum ShardCommand {
     /// Deterministically advance the replicated shard state-machine version across all replicas
     /// at a single Raft log index once every current voter supports `version`.
     SetStateMachineVersion { version: ShardStateMachineVersion },
+    /// Remove `(tenant_id, manifest)` ownership and clear `last_snapshot` on matching jobs of
+    /// `tenant_id`. Gated on [`SHARD_SM_VERSION_V2`].
+    RemoveManifestOwner {
+        tenant_id: TenantId,
+        manifest: Digest,
+    },
 }
 
 impl ShardCommand {
@@ -232,6 +239,16 @@ impl ShardCommand {
                 out.extend_from_slice(&version.to_le_bytes());
                 Ok(out)
             }
+            Self::RemoveManifestOwner {
+                tenant_id,
+                manifest,
+            } => {
+                let mut out = Vec::with_capacity(1 + 8 + 32);
+                out.push(CMD_REMOVE_MANIFEST_OWNER);
+                out.extend_from_slice(&tenant_id.to_le_bytes());
+                out.extend_from_slice(manifest);
+                Ok(out)
+            }
         }
     }
 }
@@ -359,6 +376,13 @@ impl StateMachine for ShardStateMachine {
                     encode_err_reply(&format!("unknown shard command tag: {tag}"))
                 } else {
                     self.apply_set_sm_version(&payload[1..])
+                }
+            }
+            CMD_REMOVE_MANIFEST_OWNER => {
+                if self.supported_version < SHARD_SM_VERSION_V2 {
+                    encode_err_reply(&format!("unknown shard command tag: {tag}"))
+                } else {
+                    self.apply_remove_manifest_owner(active_term, &payload[1..])
                 }
             }
             other => encode_err_reply(&format!("unknown shard command tag: {other}")),
@@ -653,6 +677,21 @@ impl ShardStateMachine {
             .record_manifest_owner(active_term, JobId::from_le_bytes(job), manifest)
         {
             Ok(_) => vec![REPLY_OK],
+            Err(e) => encode_err_reply(&e.to_string()),
+        }
+    }
+
+    fn apply_remove_manifest_owner(&mut self, active_term: LeaderTerm, body: &[u8]) -> Vec<u8> {
+        if body.len() != 40 {
+            return encode_err_reply("invalid remove manifest owner command length");
+        }
+        let tenant_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        let manifest: Digest = body[8..40].try_into().unwrap();
+        match self
+            .log
+            .remove_manifest_owner(active_term, tenant_id, manifest)
+        {
+            Ok(removed) => vec![REPLY_OK, u8::from(removed)],
             Err(e) => encode_err_reply(&e.to_string()),
         }
     }
@@ -1236,6 +1275,41 @@ impl ReplicatedShardLog {
         check_ok_reply(&receipt.response).map(|_| ())
     }
 
+    /// Replicate removal of `(tenant_id, manifest)` ownership and clearing of matching
+    /// `last_snapshot` pointers on `tenant_id`'s jobs.
+    ///
+    /// Refused before proposing to Raft whenever `effective_version() < SHARD_SM_VERSION_V2`.
+    pub fn remove_manifest_owner(
+        &self,
+        tenant_id: TenantId,
+        manifest: Digest,
+    ) -> Result<bool, RaftError> {
+        let eff = self.ensure_effective_version_activated()?;
+        if eff < SHARD_SM_VERSION_V2 {
+            return Err(RaftError::StateMachine(
+                LogError::UnsupportedCapability {
+                    feature: "remove_manifest_owner",
+                    required: SHARD_SM_VERSION_V2,
+                    effective: eff,
+                }
+                .to_string(),
+            ));
+        }
+        let payload = ShardCommand::RemoveManifestOwner {
+            tenant_id,
+            manifest,
+        }
+        .encode()?;
+        let receipt = self.node.propose(payload)?;
+        let body = check_ok_reply(&receipt.response)?;
+        if body.len() != 1 {
+            return Err(RaftError::Wire(
+                "invalid remove_manifest_owner reply length".into(),
+            ));
+        }
+        Ok(body[0] != 0)
+    }
+
     /// Linearizable check that `manifest` is a recorded snapshot of one of `tenant_id`'s jobs.
     pub fn manifest_owned(&self, tenant_id: TenantId, manifest: Digest) -> Result<bool, RaftError> {
         self.node
@@ -1327,11 +1401,12 @@ impl ReplicatedShardLog {
             .linearizable_query(move |sm| sm.log.job(job_id).cloned())
     }
 
-    /// Linearizable query returning manifest/spec blob roots for every live job.
+    /// Linearizable query returning manifest/spec blob roots for every live job,
+    /// stopped job with a snapshot, and owner-recorded snapshot manifest.
     pub fn live_job_roots(&self) -> Result<Vec<LiveJobRoot>, RaftError> {
         self.node.linearizable_query(|sm| {
             let mut roots = sm.log.live_job_roots();
-            roots.sort_unstable_by_key(|r| r.job_id);
+            roots.sort_unstable_by_key(|r| (r.job_id, r.manifest_blob, r.spec_blob));
             roots
         })
     }
@@ -1649,6 +1724,7 @@ mod tests {
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
         }
     }
 

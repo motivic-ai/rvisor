@@ -85,6 +85,8 @@ struct RaftDataCluster {
     compact_bytes: u64,
     compact_entries: u64,
     compact_trailing_entries: u64,
+    max_snapshot_bytes: u64,
+    configure: Box<dyn Fn(&mut RaftConfig)>,
 }
 
 impl RaftDataCluster {
@@ -96,7 +98,7 @@ impl RaftDataCluster {
         label: &str,
         durability: WalDurability,
         start_ms: u64,
-        configure: impl Fn(&mut RaftConfig),
+        configure: impl Fn(&mut RaftConfig) + 'static,
     ) -> Self {
         let def = DataServiceConfig::default();
         Self::start_3node_full(
@@ -106,6 +108,7 @@ impl RaftDataCluster {
             def.raft_compact_bytes,
             def.raft_compact_entries,
             def.raft_compact_trailing_entries,
+            def.raft_max_snapshot_bytes,
             configure,
         )
     }
@@ -118,6 +121,26 @@ impl RaftDataCluster {
         compact_entries: u64,
         compact_trailing_entries: u64,
     ) -> Self {
+        Self::start_3node_with_compact_and_max_snapshot(
+            label,
+            durability,
+            start_ms,
+            compact_bytes,
+            compact_entries,
+            compact_trailing_entries,
+            DataServiceConfig::default().raft_max_snapshot_bytes,
+        )
+    }
+
+    fn start_3node_with_compact_and_max_snapshot(
+        label: &str,
+        durability: WalDurability,
+        start_ms: u64,
+        compact_bytes: u64,
+        compact_entries: u64,
+        compact_trailing_entries: u64,
+        max_snapshot_bytes: u64,
+    ) -> Self {
         Self::start_3node_full(
             label,
             durability,
@@ -125,10 +148,12 @@ impl RaftDataCluster {
             compact_bytes,
             compact_entries,
             compact_trailing_entries,
+            max_snapshot_bytes,
             |_| {},
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_3node_full(
         label: &str,
         durability: WalDurability,
@@ -136,7 +161,8 @@ impl RaftDataCluster {
         compact_bytes: u64,
         compact_entries: u64,
         compact_trailing_entries: u64,
-        configure: impl Fn(&mut RaftConfig),
+        max_snapshot_bytes: u64,
+        configure: impl Fn(&mut RaftConfig) + 'static,
     ) -> Self {
         let temp_dir = TempDirGuard::new(label);
         let clock = Arc::new(ManualClock::new(start_ms));
@@ -183,6 +209,7 @@ impl RaftDataCluster {
                 raft_compact_bytes: compact_bytes,
                 raft_compact_entries: compact_entries,
                 raft_compact_trailing_entries: compact_trailing_entries,
+                raft_max_snapshot_bytes: max_snapshot_bytes,
                 ..DataServiceConfig::default()
             };
             let svc = Arc::new(
@@ -226,9 +253,11 @@ impl RaftDataCluster {
             compact_bytes,
             compact_entries,
             compact_trailing_entries,
+            max_snapshot_bytes,
+            configure: Box::new(configure),
         };
         cluster
-            .wait_for_leader(Duration::from_secs(30), None)
+            .wait_for_leader(Duration::from_secs(45), None)
             .expect("initial 3-node Raft leader elected");
         cluster
     }
@@ -322,6 +351,7 @@ impl RaftDataCluster {
         rcfg.election_timeout_min_ms = ELECTION_TIMEOUT_MIN_MS;
         rcfg.election_timeout_max_ms = 2 * ELECTION_TIMEOUT_MIN_MS;
         rcfg.check_quorum_timeout_ms = SLOW_DISK_CHECK_QUORUM_MS;
+        (self.configure)(&mut rcfg);
         let raft = Arc::new(
             RaftNode::spawn(rcfg, DataRaftStateMachine::new("us-east", 1), Some(bound))
                 .expect("respawn RaftNode"),
@@ -333,6 +363,7 @@ impl RaftDataCluster {
             raft_compact_bytes: self.compact_bytes,
             raft_compact_entries: self.compact_entries,
             raft_compact_trailing_entries: self.compact_trailing_entries,
+            raft_max_snapshot_bytes: self.max_snapshot_bytes,
             ..DataServiceConfig::default()
         };
         let svc = Arc::new(
@@ -2521,4 +2552,561 @@ fn raft_auto_compaction_disabled_when_zero_and_single_node_noop() {
             "node {nid} should not auto-compact when raft_compact_bytes == 0"
         );
     }
+}
+
+#[test]
+fn estimated_snapshot_bytes_matches_encoded_snapshot_across_all_primitives() {
+    use rvisor_infra_data::LockMode;
+
+    let svc = Arc::new(DataService::in_memory());
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .expect("start server")
+        .spawn();
+    let mut cli = DataClient::connect(server.bound_addr()).expect("connect");
+
+    let (session_id, _) = cli.open_session(60_000, "est-sess").unwrap();
+    let ring = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "est", "ring"))
+        .unwrap();
+    let queue = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "est", "queue"))
+        .unwrap();
+    let dict = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "est", "dict"))
+        .unwrap();
+    let ctr = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "est", "ctr"))
+        .unwrap();
+    let lock = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "est", "lock"))
+        .unwrap();
+    let fut = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "est", "fut"))
+        .unwrap();
+
+    // Populate all primitives with durable mutations so they are logged in the snapshot.
+    let item_a = vec![b'r'; 512];
+    let item_b = vec![b'q'; 768];
+    cli.ring_append_batch(
+        ring.object_id,
+        &[item_a.as_slice(), item_b.as_slice()],
+        true,
+    )
+    .unwrap();
+    let _ = cli
+        .ring_fetch(ring.object_id, "reader-alpha", 0, 1, 64 * 1024, 0)
+        .unwrap();
+
+    cli.queue_put_batch(
+        queue.object_id,
+        &[item_a.as_slice(), item_b.as_slice()],
+        true,
+    )
+    .unwrap();
+    // Leave one item in-flight and one ready.
+    let _ = cli
+        .queue_get(queue.object_id, "worker-1", 1, 0, 30_000, false)
+        .unwrap();
+
+    cli.dict_put(
+        dict.object_id,
+        &[
+            (b"k1".to_vec(), vec![b'd'; 1024]),
+            (b"k2".to_vec(), vec![b'e'; 256]),
+        ],
+        true,
+    )
+    .unwrap();
+    cli.dict_delete(dict.object_id, &[b"k2".as_slice()], true)
+        .unwrap();
+
+    cli.counter_add(ctr.object_id, 42, true).unwrap();
+    cli.lock_acquire(lock.object_id, "holder-1", LockMode::Exclusive, 30_000, 0)
+        .unwrap();
+    cli.future_resolve(fut.object_id, fut.write_token, false, 0, b"resolved-body")
+        .unwrap();
+    let _ = cli
+        .future_subscribe(fut.object_id, fut.read_token, "sub-1", 0)
+        .unwrap();
+
+    let est = svc.estimated_snapshot_bytes();
+    let encoded = svc
+        .encode_snapshot(42, LeaderTerm(3))
+        .expect("encode snapshot");
+    let actual = encoded.len();
+    let diff = est.abs_diff(actual);
+    assert!(
+        diff <= 256,
+        "estimated_snapshot_bytes ({est}) drifted too far from actual ({actual}), diff={diff}"
+    );
+
+    // Verify wire compatibility by restoring into a fresh DataService.
+    let restored = DataService::in_memory();
+    let (idx, term) = restored.restore_snapshot(&encoded).expect("restore");
+    assert_eq!(idx, 42);
+    assert_eq!(term, LeaderTerm(3));
+    assert_eq!(restored.estimated_snapshot_bytes(), est);
+
+    let _ = cli.close_session(session_id);
+    drop(cli);
+    drop(server);
+}
+
+#[test]
+fn raft_auto_compaction_skips_oversized_state_without_churn_and_resumes_when_shrunk() {
+    let max_snap_bytes: u64 = 8 * 1024 * 1024; // explicit 8 MiB ceiling for fast deterministic test
+    let cluster = RaftDataCluster::start_3node_with_compact_and_max_snapshot(
+        "auto-compact-oversized",
+        WalDurability::InMemory,
+        300_000,
+        8 * 1024 * 1024, // 8 MiB byte trigger (triggers once live ring > max_snap_bytes)
+        200,             // 200 entries trigger (fires after delete + small dict writes)
+        8,               // 8 trailing entries
+        max_snap_bytes,
+    );
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(30), None)
+        .expect("initial leader");
+    let initial_term = cluster.replicas[&leader_id].raft.leader_term();
+
+    let mut cli = cluster.replicas[&leader_id].client();
+
+    let mut ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "ovr", "big-ring");
+    ring_req.max_bytes = 32 * 1024 * 1024;
+    ring_req.capacity = 200_000;
+    let ring = cli.create_or_open(&ring_req).unwrap();
+    let dict = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ovr", "small-kv"))
+        .unwrap();
+
+    // Push ~9.6 MiB into the ring (> max_snap_bytes = 8 MiB) in 64 KiB batches.
+    let payload = vec![b'x'; 1024];
+    let batch: Vec<&[u8]> = vec![payload.as_slice(); 64];
+    for _ in 0..150u32 {
+        cli.ring_append_batch(ring.object_id, &batch, true)
+            .expect("ring append should succeed without leader churn");
+    }
+
+    let commit_big = cluster.replicas[&leader_id].raft.commit_index();
+    cluster.wait_all_applied(commit_big, Duration::from_secs(30));
+
+    // Confirm all 3 nodes report estimated_snapshot_bytes > max_snap_bytes.
+    for (&nid, rep) in &cluster.replicas {
+        let est = rep
+            .raft
+            .query_state(|sm| sm.service().estimated_snapshot_bytes())
+            .expect("query_state");
+        assert!(
+            est as u64 > max_snap_bytes,
+            "node {nid} expected est ({est}) > max_snap_bytes ({max_snap_bytes})"
+        );
+    }
+
+    // Let multiple reaper ticks fire while live state exceeds max_snap_bytes and continue
+    // issuing writes; leadership must stay completely stable (no spin-retry stalls/elections).
+    for i in 0..10u32 {
+        thread::sleep(Duration::from_millis(40));
+        cli.dict_put(
+            dict.object_id,
+            &[(format!("probe-{i}").into_bytes(), b"ok".to_vec())],
+            true,
+        )
+        .expect("probe write while oversized should not hit NotLeader");
+    }
+
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.leader_term(),
+        initial_term,
+        "leadership term must not churn while live state exceeds max_snap_bytes"
+    );
+    assert!(
+        cluster.replicas[&leader_id].raft.is_leader(),
+        "initial leader must remain leader"
+    );
+
+    // Now delete the oversized ring so live state shrinks well below max_snap_bytes.
+    assert!(cli.delete_object(ring.object_id).unwrap());
+
+    // Write enough small dict entries to exceed the 200-entry compaction trigger after the
+    // oversized pre-check backoff (2s) elapses.
+    for i in 0..80u32 {
+        cli.dict_put(
+            dict.object_id,
+            &[(format!("after-{i:03}").into_bytes(), b"small".to_vec())],
+            true,
+        )
+        .unwrap();
+    }
+    let commit_after = cluster.replicas[&leader_id].raft.commit_index();
+    cluster.wait_all_applied(commit_after, Duration::from_secs(15));
+
+    // Wait past the 2s pre-check backoff so automatic compaction resumes on all 3 nodes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let all_compacted = cluster
+            .replicas
+            .values()
+            .all(|rep| rep.raft.snapshot_index() >= commit_big);
+        if all_compacted {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for auto-compaction to resume after state shrank below max_snap_bytes; snap_indices={:?}",
+            cluster
+                .replicas
+                .iter()
+                .map(|(&id, r)| (id, r.raft.snapshot_index(), r.raft.applied_index()))
+                .collect::<Vec<_>>()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Verify data integrity of the remaining small dict after compaction.
+    let got = cli
+        .dict_get(dict.object_id, &[b"after-079".as_slice()], false)
+        .unwrap();
+    assert_eq!(
+        got[0].as_ref().map(|it| it.value.as_slice()),
+        Some(b"small".as_slice())
+    );
+}
+
+/// Planned explicit leadership transfer (`RaftDataLog::transfer_leadership(Some(target_id), ...)`)
+/// for node evacuation: target becomes leader, old leader steps down and redirects to target,
+/// committed writes survive intact, and lock fencing tokens remain strictly monotonic (`t2 > t1`).
+#[test]
+fn raft_explicit_transfer_leadership_for_evacuation() {
+    let cluster = RaftDataCluster::start_3node("explicit-transfer", WalDurability::InMemory, 1_000);
+    let old_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+    let target_id = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != old_leader_id)
+        .expect("follower target");
+
+    let mut old_cli = cluster.replicas[&old_leader_id].client();
+    let ctr = old_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "evac", "hits"))
+        .expect("create counter")
+        .object_id;
+    let lock_obj = old_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "evac", "lease"))
+        .expect("create lock")
+        .object_id;
+
+    assert_eq!(old_cli.counter_add(ctr, 10, true).expect("counter_add"), 10);
+    let g1 = old_cli
+        .lock_acquire(lock_obj, "holder-1", LockMode::Exclusive, 5_000, 0)
+        .expect("acquire lock on old leader");
+    let t1 = g1.fencing_token;
+
+    let transferred = cluster.replicas[&old_leader_id]
+        .raft_log
+        .transfer_leadership(Some(target_id), Duration::from_secs(2))
+        .expect("transfer_leadership to explicit target");
+    assert_eq!(transferred, target_id);
+
+    // Wait briefly for target's leader status and ReadIndex barrier to settle.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if cluster.replicas[&target_id].raft_log.is_leader()
+            && !cluster.replicas[&old_leader_id].raft_log.is_leader()
+            && cluster.replicas[&target_id].raft_log.read_index().is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        cluster.replicas[&target_id].raft_log.is_leader(),
+        "target node {target_id} should be leader after transfer"
+    );
+    assert!(
+        !cluster.replicas[&old_leader_id].raft_log.is_leader(),
+        "old leader node {old_leader_id} should have stepped down"
+    );
+
+    // Old leader must reject writes with NotLeader pointing to target.
+    let target_addr = cluster.replicas[&target_id].client_addr.clone();
+    match old_cli.counter_add(ctr, 1, true) {
+        Err(DataError::NotLeader { leader_addr, .. }) => {
+            assert_eq!(leader_addr, target_addr);
+        }
+        other => panic!("expected NotLeader redirect to {target_addr}, got {other:?}"),
+    }
+
+    // New leader has all prior writes and accepts new writes & strictly monotonic lock leases.
+    let mut target_cli = cluster.replicas[&target_id].client();
+    assert_eq!(target_cli.counter_get(ctr, false).expect("counter_get"), 10);
+    assert_eq!(
+        target_cli
+            .counter_add(ctr, 5, true)
+            .expect("counter_add on target"),
+        15
+    );
+
+    // Release or expire lock, then re-acquire on the new leader and assert t2 > t1.
+    target_cli
+        .lock_release(lock_obj, "holder-1", t1)
+        .expect("release lock on new leader");
+    let g2 = target_cli
+        .lock_acquire(lock_obj, "holder-2", LockMode::Exclusive, 5_000, 0)
+        .expect("acquire lock on new leader");
+    let t2 = g2.fencing_token;
+    assert!(
+        t2 > t1,
+        "fencing token must be strictly monotonic across transfer: t1={t1}, t2={t2}"
+    );
+}
+
+/// End-to-end Raft §7 chunked `InstallSnapshot` above the legacy 31.75 MiB single-frame
+/// `MAX_SNAPSHOT_BYTES` ceiling: write ~33 MiB of durable Ring + Dict state while node 3 is
+/// stopped, compact the leader's Raft log (proving automatic compaction succeeds above 32 MiB
+/// under `DEFAULT_RAFT_MAX_SNAPSHOT_BYTES`), restart node 3, verify chunked snapshot transfer
+/// and exact payload recovery after transferring leadership to node 3.
+#[test]
+fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
+    let mut cluster = RaftDataCluster::start_3node_full(
+        "chunked-snap-33mib",
+        WalDurability::Fdatasync,
+        500_000,
+        33 * 1024 * 1024, // 33 MiB auto-compact trigger (strictly > 31.75 MiB MAX_SNAPSHOT_BYTES)
+        0,                // byte-only trigger
+        0, // compact all the way to applied_index so lagging node must install snapshot
+        DataServiceConfig::default().raft_max_snapshot_bytes,
+        |rcfg| {
+            // In unoptimized debug builds (especially 4-vCPU arm64 CI), encoding/restoring +
+            // fdatasync'ing a 33 MiB snapshot (including `query_state` during `sync_from_log`)
+            // can take ~10s; widen Raft election/quorum/op timeouts to avoid spurious elections
+            // and timeouts while synchronous encoding runs.
+            rcfg.election_timeout_min_ms = 12_000;
+            rcfg.election_timeout_max_ms = 15_000;
+            rcfg.check_quorum_timeout_ms = 20_000;
+            rcfg.default_timeout = Duration::from_secs(30);
+        },
+    );
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(45), None)
+        .expect("initial leader");
+    let lagging_id = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader_id)
+        .expect("lagging follower");
+
+    // Stop the lagging follower before writing >32 MiB of durable state.
+    cluster.kill_node(lagging_id);
+
+    let mut cli = cluster.replicas[&leader_id].client();
+    let mut ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "chunked", "big-ring");
+    ring_req.max_bytes = 64 * 1024 * 1024;
+    ring_req.capacity = 10_000;
+    let ring = cli.create_or_open(&ring_req).expect("create ring");
+    let dict = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "chunked", "kv"))
+        .expect("create dict");
+
+    // Commit the Dict entries BEFORE the Ring write loop so no in-flight proposals race
+    // synchronous debug-build snapshot serialization once the final Ring batch crosses 33 MiB.
+    let dict_entries: Vec<(Vec<u8>, Vec<u8>)> = (0..32u32)
+        .map(|i| {
+            (
+                format!("chunked-key-{i:02}").into_bytes(),
+                format!("chunked-val-{i:02}-payload").into_bytes(),
+            )
+        })
+        .collect();
+    cli.dict_put(dict.object_id, &dict_entries, true)
+        .expect("dict_put");
+
+    // Write 66 batches x 16 items x 32 KiB = 33 MiB inline (< 64 KiB blob spill threshold),
+    // strictly exceeding legacy MAX_SNAPSHOT_BYTES (31.75 MiB). Batches 0..64 (~32.5 MiB) stay
+    // strictly below the 33 MiB auto-compaction trigger; ONLY the final batch (65) crosses it,
+    // so `ring_append_batch` returns cleanly before synchronous snapshot encoding begins.
+    const BATCHES: usize = 66;
+    const ITEMS_PER_BATCH: usize = 16;
+    const ITEM_LEN: usize = 32 * 1024;
+    const TOTAL_ITEMS: usize = BATCHES * ITEMS_PER_BATCH;
+
+    let mut item_bufs: Vec<Vec<u8>> = Vec::with_capacity(ITEMS_PER_BATCH);
+    for b in 0..BATCHES {
+        item_bufs.clear();
+        for j in 0..ITEMS_PER_BATCH {
+            let seq = (b * ITEMS_PER_BATCH + j) as u64;
+            let fill = ((seq % 251) as u8).wrapping_add(1);
+            let mut buf = vec![fill; ITEM_LEN];
+            buf[..8].copy_from_slice(&seq.to_le_bytes());
+            buf[ITEM_LEN - 8..].copy_from_slice(&(!seq).to_le_bytes());
+            item_bufs.push(buf);
+        }
+        let slices: Vec<&[u8]> = item_bufs.iter().map(Vec::as_slice).collect();
+        cli.ring_append_batch(ring.object_id, &slices, true)
+            .expect("ring_append_batch");
+    }
+
+    let commit_idx = cluster.replicas[&leader_id].raft.commit_index();
+    cluster.wait_all_applied(commit_idx, Duration::from_secs(45));
+
+    // Confirm leader snapshot estimate strictly exceeds legacy MAX_SNAPSHOT_BYTES (31.75 MiB).
+    let leader_est = cluster.replicas[&leader_id]
+        .raft
+        .query_state(|sm| sm.service().estimated_snapshot_bytes())
+        .expect("query_state");
+    assert!(
+        leader_est > rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES,
+        "expected leader estimated_snapshot_bytes ({leader_est}) > MAX_SNAPSHOT_BYTES ({})",
+        rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES
+    );
+
+    // Wait for automatic compaction on both live voters to succeed above 31.75 MiB so whichever
+    // voter leads when the lagging follower restarts must stream the >32 MiB chunked snapshot.
+    // Auto-compaction fires only once the 66th batch (>= 33 MiB) has been applied, so
+    // `snapshot_index` is guaranteed to cover all 33 MiB (> MAX_SNAPSHOT_BYTES = 31.75 MiB).
+    let min_oversized_snap_idx = commit_idx;
+    let compact_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let all_live_compacted = cluster
+            .replicas
+            .iter()
+            .filter(|&(&id, _)| id != lagging_id)
+            .all(|(_, rep)| rep.raft.snapshot_index() >= min_oversized_snap_idx);
+        if all_live_compacted {
+            break;
+        }
+        assert!(
+            Instant::now() < compact_deadline,
+            "timed out waiting for >32 MiB auto-compaction on live replicas; snaps={:?} min_snap={min_oversized_snap_idx} commit={commit_idx}",
+            cluster
+                .replicas
+                .iter()
+                .filter(|&(&id, _)| id != lagging_id)
+                .map(|(&id, r)| (id, r.raft.snapshot_index()))
+                .collect::<Vec<_>>()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let leader_snap_idx = cluster
+        .replicas
+        .iter()
+        .filter(|&(&id, _)| id != lagging_id)
+        .map(|(_, rep)| rep.raft.snapshot_index())
+        .min()
+        .expect("live replicas");
+    assert!(leader_snap_idx >= min_oversized_snap_idx);
+
+    // Restart the lagging follower: because the leader's log is compacted past the follower's
+    // log, the leader must stream the >32 MiB snapshot via Raft §7 chunked InstallSnapshot.
+    cluster.restart_node(lagging_id);
+
+    let catchup_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let rep = &cluster.replicas[&lagging_id];
+        if rep.raft.applied_index() >= commit_idx && rep.raft.snapshot_index() >= leader_snap_idx {
+            break;
+        }
+        assert!(
+            Instant::now() < catchup_deadline,
+            "timed out waiting for lagging node {lagging_id} to install >32 MiB chunked snapshot; applied={} snap={} target_commit={commit_idx} leader_snap={leader_snap_idx}",
+            rep.raft.applied_index(),
+            rep.raft.snapshot_index()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Verify stale reads on the recovered follower before leadership transfer.
+    let mut lagging_cli = cluster.replicas[&lagging_id].client();
+    let stale_keys: Vec<&[u8]> = dict_entries.iter().map(|(k, _)| k.as_slice()).collect();
+    let stale_got = lagging_cli
+        .dict_get(dict.object_id, &stale_keys, true)
+        .expect("stale dict_get on recovered follower");
+    assert_eq!(stale_got.len(), dict_entries.len());
+    for (i, ((_, expected_val), got)) in dict_entries.iter().zip(stale_got.iter()).enumerate() {
+        assert_eq!(
+            got.as_ref().map(|it| it.value.as_slice()),
+            Some(expected_val.as_slice()),
+            "stale dict value mismatch at index {i}"
+        );
+    }
+
+    // Transfer leadership to the recovered follower and verify linearizable reads across all
+    // 33 MiB of Ring payloads and all Dict entries. Query the current leader dynamically in case
+    // leadership rotated between the live voters during 33 MiB debug-build compaction.
+    let current_leader = cluster
+        .wait_for_leader(Duration::from_secs(30), None)
+        .expect("current leader before transfer");
+    if current_leader != lagging_id {
+        let transferred = cluster.replicas[&current_leader]
+            .raft_log
+            .transfer_leadership(Some(lagging_id), Duration::from_secs(30))
+            .expect("transfer leadership to recovered follower");
+        assert_eq!(transferred, lagging_id);
+    }
+
+    let leader_deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < leader_deadline {
+        if cluster.replicas[&lagging_id].raft_log.is_leader()
+            && cluster.replicas[&lagging_id].raft_log.read_index().is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        cluster.replicas[&lagging_id].raft_log.is_leader(),
+        "recovered node {lagging_id} should be leader after transfer"
+    );
+
+    // Linearizable Dict verification.
+    let lin_got = lagging_cli
+        .dict_get(dict.object_id, &stale_keys, false)
+        .expect("linearizable dict_get on new leader");
+    for (i, ((_, expected_val), got)) in dict_entries.iter().zip(lin_got.iter()).enumerate() {
+        assert_eq!(
+            got.as_ref().map(|it| it.value.as_slice()),
+            Some(expected_val.as_slice()),
+            "linearizable dict value mismatch at index {i}"
+        );
+    }
+
+    // Linearizable Ring stats + full payload verification.
+    let stats = lagging_cli
+        .ring_stats(ring.object_id)
+        .expect("ring_stats on new leader");
+    assert_eq!(stats.len, TOTAL_ITEMS as u64);
+    assert_eq!(stats.total_bytes, (TOTAL_ITEMS * ITEM_LEN) as u64);
+
+    let mut verified = 0usize;
+    let mut next_seq = 0u64;
+    while verified < TOTAL_ITEMS {
+        let fetched = lagging_cli
+            .ring_fetch(
+                ring.object_id,
+                "verify-chunked-reader",
+                next_seq,
+                64,
+                4 * 1024 * 1024,
+                0,
+            )
+            .expect("ring_fetch on new leader");
+        assert!(
+            !fetched.items.is_empty(),
+            "ring_fetch returned empty at verified={verified}/{TOTAL_ITEMS}"
+        );
+        for item in fetched.items {
+            let seq = verified as u64;
+            assert_eq!(item.seq, seq, "unexpected ring seq");
+            assert_eq!(item.payload.len(), ITEM_LEN, "item {seq} length mismatch");
+            let fill = ((seq % 251) as u8).wrapping_add(1);
+            assert_eq!(&item.payload[..8], &seq.to_le_bytes());
+            assert_eq!(&item.payload[ITEM_LEN - 8..], &(!seq).to_le_bytes());
+            assert!(
+                item.payload[8..ITEM_LEN - 8].iter().all(|&b| b == fill),
+                "item {seq} interior payload corrupted"
+            );
+            verified += 1;
+            next_seq = item.seq + 1;
+        }
+    }
+    assert_eq!(verified, TOTAL_ITEMS);
 }

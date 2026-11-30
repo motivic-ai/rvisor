@@ -724,6 +724,7 @@ fn f10_fork_zombie_wait4_reparenting_and_subreaper() {
         WaitChildResult {
             pid: gc_alive.tgid,
             wstatus: wstatus_exited(22),
+            cpu: Default::default(),
         }
     );
 
@@ -935,7 +936,7 @@ fn f7_futex_wait_wake_bitset_timeout_signal_and_shared_key() {
     );
 
     // Timeout -> ETIMEDOUT after deadline.
-    let dl = ClockId::Monotonic.deadline_after(20_000_000); // 20 ms
+    let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 20_000_000); // 20 ms
     let t0 = Instant::now();
     assert_eq!(
         tasks.futex_table().futex_wait(
@@ -953,7 +954,7 @@ fn f7_futex_wait_wake_bitset_timeout_signal_and_shared_key() {
     assert_eq!(tasks.futex_table().live_waiter_count(), 0);
 
     // Signal interrupt -> EINTR, keeping deadline in RestartRecord.
-    let dl_long = ClockId::Monotonic.deadline_after(5_000_000_000);
+    let dl_long = ClockRebase::new().deadline_after(ClockId::Monotonic, 5_000_000_000);
     let p0_task = p0.task;
     let p0_tg = p0.thread_group;
     let s_tasks = Arc::clone(&tasks);
@@ -1339,7 +1340,7 @@ fn f7_futex_cmp_requeue_same_and_cross_bucket_high_contention() {
                 let mut i = 0usize;
                 while !t_done.load(Ordering::Acquire) {
                     let k = keys[(idx + i) % keys.len()];
-                    let dl = ClockId::Monotonic.deadline_after(2_000_000); // 2 ms
+                    let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 2_000_000); // 2 ms
                     let _ = t_tasks.futex_table().futex_wait(
                         &t_tasks,
                         &mut w.owner,
@@ -1703,7 +1704,7 @@ fn s3_stw_8_threads_20_cycles_mixed_workloads() {
                     }
                     2 | 3 => {
                         // Workload B: Interruptible wait (sleep / readiness wait).
-                        let dl = ClockId::Monotonic.deadline_after(15_000_000);
+                        let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 15_000_000);
                         let res = t_tasks.sleep_interruptible(&mut owner, &mut reg, dl, 101);
                         if matches!(res, SleepResult::InterruptedByStop { .. }) {
                             assert!(t_tasks.restart_record(&owner).deadline().is_some());
@@ -1718,7 +1719,9 @@ fn s3_stw_8_threads_20_cycles_mixed_workloads() {
                         let dl = t_tasks
                             .restart_record(&owner)
                             .deadline()
-                            .unwrap_or_else(|| ClockId::Monotonic.deadline_after(20_000_000));
+                            .unwrap_or_else(|| {
+                                ClockRebase::new().deadline_after(ClockId::Monotonic, 20_000_000)
+                            });
                         let res = t_tasks.futex_table().futex_wait(
                             &t_tasks,
                             &mut owner,
@@ -1743,7 +1746,7 @@ fn s3_stw_8_threads_20_cycles_mixed_workloads() {
                     _ => {
                         // Workload D: Brief WaitKind::Short (simulated pager fetch, 1-2ms).
                         let ticket = t_tasks.prepare_wait(task);
-                        let dl = ClockId::Monotonic.deadline_after(2_000_000);
+                        let dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 2_000_000);
                         let res = t_tasks.wait_with_ticket(
                             &owner,
                             &mut reg,
@@ -1902,7 +1905,7 @@ fn s3_stw_stuck_short_wait_times_out_and_resumes_others_unharmed() {
                     &mut reg,
                     ticket,
                     WaitKind::Interruptible,
-                    Some(ClockId::Monotonic.deadline_after(100_000_000)),
+                    Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 100_000_000)),
                 );
                 if res == WaitResult::InterruptedByStop {
                     let (o, _) = t_tasks.park_if_stop_requested(owner, &mut reg);
@@ -2114,7 +2117,7 @@ fn s5a_clock_rebase_and_s5b_sandbox_epoch() {
     assert!(offsets_neg.monotonic_offset_ns < 0);
 
     // Verify RestartRecord deadline adjustment on parked tasks during restore!
-    let armed_dl = ClockId::Monotonic.deadline_after(10_000_000_000);
+    let armed_dl = ClockRebase::new().deadline_after(ClockId::Monotonic, 10_000_000_000);
     tasks
         .restart_record_mut(&mut sp.owner)
         .set_deadline(armed_dl);
@@ -2279,7 +2282,8 @@ fn regression_futex_unqueue_vs_concurrent_requeue_stress() {
             while !t_done.load(Ordering::Acquire) {
                 let k = keys[(idx + i) % keys.len()];
                 // Ultra-short 50-150 us timeout forces constant `unqueue_waiter` racing requeues!
-                let dl = ClockId::Monotonic.deadline_after(50_000 + ((i as u64 % 3) * 50_000));
+                let dl = ClockRebase::new()
+                    .deadline_after(ClockId::Monotonic, 50_000 + ((i as u64 % 3) * 50_000));
                 let res = t_tasks.futex_table().futex_wait(
                     &t_tasks,
                     &mut w.owner,
@@ -2539,7 +2543,7 @@ fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
                     &mut reg,
                     ticket,
                     WaitKind::Interruptible,
-                    Some(ClockId::Monotonic.deadline_after(10_000_000)),
+                    Some(ClockRebase::new().deadline_after(ClockId::Monotonic, 10_000_000)),
                 );
                 let _ = t_kick.swap(false, Ordering::AcqRel);
                 let (o, _) = t_tasks.park_if_stop_requested(owner, &mut reg);
@@ -2911,4 +2915,78 @@ fn regression_process_lifecycle_races_and_clone_reset_exclusive() {
     assert_eq!(tasks.tasks_table().stats().live_rows, 0);
     assert_eq!(tasks.thread_groups_table().stats().live_rows, 0);
     assert_eq!(tasks.signal_handlers_table().stats().live_rows, 0);
+}
+
+#[test]
+fn clock_rebase_delegates_to_vvar_clock_source_and_falls_back_cleanly() {
+    use core::sync::atomic::AtomicBool;
+    use rvisor_kernel_task::VvarClockSource;
+
+    let _host = common::test_host();
+
+    struct MockVvar {
+        active: AtomicBool,
+        mono_ns: u64,
+        real_ns: u64,
+    }
+    impl VvarClockSource for MockVvar {
+        fn now_nanos(&self, clock: ClockId) -> Option<u64> {
+            if !self.active.load(Ordering::Acquire) {
+                return None;
+            }
+            match clock {
+                ClockId::Monotonic | ClockId::MonotonicRaw | ClockId::MonotonicCoarse => {
+                    Some(self.mono_ns)
+                }
+                ClockId::Realtime | ClockId::RealtimeCoarse => Some(self.real_ns),
+                ClockId::Boottime => None,
+            }
+        }
+    }
+
+    let rebase = ClockRebase::from_offsets(ClockOffsets {
+        monotonic_offset_ns: 100_000_000,
+        realtime_offset_ns: 0,
+        boottime_offset_ns: 350_000_000,
+    });
+    let mock = Arc::new(MockVvar {
+        active: AtomicBool::new(true),
+        mono_ns: 9_000_000_000,
+        real_ns: 1_800_000_000_000_000_000,
+    });
+    assert!(rebase.set_vdso_clock_source(Arc::clone(&mock) as Arc<dyn VvarClockSource>));
+    // OnceLock rejects a second installation.
+    assert!(!rebase.set_vdso_clock_source(Arc::clone(&mock) as Arc<dyn VvarClockSource>));
+
+    // Active: now_nanos serves from VvarClockSource, Boottime adds (boottime_off - mono_off).
+    assert_eq!(rebase.now_nanos(ClockId::Monotonic), 9_000_000_000);
+    assert_eq!(rebase.now_nanos(ClockId::MonotonicRaw), 9_000_000_000);
+    assert_eq!(rebase.now_nanos(ClockId::MonotonicCoarse), 9_000_000_000);
+    assert_eq!(
+        rebase.now_nanos(ClockId::Realtime),
+        1_800_000_000_000_000_000
+    );
+    assert_eq!(
+        rebase.now_nanos(ClockId::RealtimeCoarse),
+        1_800_000_000_000_000_000
+    );
+    assert_eq!(rebase.now_nanos(ClockId::Boottime), 9_250_000_000);
+
+    // host_now_nanos always bypasses VvarClockSource.
+    assert_ne!(rebase.host_now_nanos(ClockId::Monotonic), 9_000_000_000);
+
+    // Frozen/fallback (returns None): seamlessly falls back to host_now_nanos.
+    mock.active.store(false, Ordering::Release);
+    let host_mono = rebase.host_now_nanos(ClockId::Monotonic);
+    let fallback_mono = rebase.now_nanos(ClockId::Monotonic);
+    assert!(
+        fallback_mono >= host_mono && fallback_mono.saturating_sub(host_mono) < 1_000_000_000,
+        "fallback monotonic {fallback_mono} must match host_now_nanos {host_mono}"
+    );
+    let host_boot = rebase.host_now_nanos(ClockId::Boottime);
+    let fallback_boot = rebase.now_nanos(ClockId::Boottime);
+    assert!(
+        fallback_boot >= host_boot && fallback_boot.saturating_sub(host_boot) < 1_000_000_000,
+        "fallback boottime {fallback_boot} must match host_now_nanos {host_boot}"
+    );
 }

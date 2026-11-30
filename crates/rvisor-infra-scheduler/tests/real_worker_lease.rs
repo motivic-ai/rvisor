@@ -190,6 +190,7 @@ impl Stack {
             image,
             argv: vec!["spinloop".into()],
             env: Vec::new(),
+            tty: false,
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("store spec");
 
@@ -264,6 +265,7 @@ impl Stack {
             affinity_hint: AffinityHint::default(),
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
         };
         let job = self
             .log
