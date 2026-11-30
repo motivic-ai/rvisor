@@ -1,12 +1,63 @@
 #![forbid(unsafe_code)]
 
-//! Hermetic black-box CLI integration tests for offline `rvisor machines` subcommands
-//! (`ls`, `show`, `cpu-class`, `check-version`) backed by `rvisor-infra-ami`.
+//! Hermetic black-box CLI integration tests for `rvisor machines` subcommands
+//! (`ls`, `show`, `cpu-class`, `check-version`, `probe`, `hillclimb`) backed by `rvisor-infra-ami`.
 
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rvisor_infra_ami::MachineRegistry;
+use rvisor_infra_ami::{MachineCatalogSnapshot, MachineRegistry};
 use rvisor_sdk::{JsonValue, parse_json};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempFixtureDir {
+    root: PathBuf,
+}
+
+impl TempFixtureDir {
+    fn new(label: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rvisor-machines-cli-{}-{}-{}",
+            label,
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&root).expect("create temp fixture dir");
+        Self { root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn write(&self, rel: &str, contents: &str) -> PathBuf {
+        let full = self.root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&full, contents).expect("write fixture file");
+        full
+    }
+}
+
+impl Drop for TempFixtureDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn hex_digest(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
 
 fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")
@@ -499,6 +550,10 @@ fn machines_help_flags_succeed() {
         &["machines", "show", "--help"][..],
         &["machines", "cpu-class", "--help"][..],
         &["machines", "check-version", "--help"][..],
+        &["machines", "probe", "--help"][..],
+        &["machines", "hillclimb", "--help"][..],
+        &["machines", "help", "probe"][..],
+        &["machines", "help", "hillclimb"][..],
     ] {
         let out = run_rvisor(args);
         assert!(
@@ -509,6 +564,601 @@ fn machines_help_flags_succeed() {
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("Usage:"),
             "missing Usage in {args:?}"
+        );
+    }
+}
+
+#[test]
+fn machines_probe_synthetic_sysfs_verify_and_catalog() {
+    let fx = TempFixtureDir::new("probe-g6e");
+
+    // Populate a synthetic g6e.12xlarge host: 48 vCPUs, 393216 MiB RAM, 4x NVIDIA L40S,
+    // AVX-512 AI flags (superset of X86_BASELINE), 1 NUMA node, 3623936 MiB ephemeral NVMe.
+    fx.write("sys/devices/system/cpu/online", "0-23,24-47\n");
+    fx.write("sys/devices/system/node/online", "0\n");
+    fx.write(
+        "proc/meminfo",
+        &format!(
+            "MemTotal:       {} kB\nMemFree:        1048576 kB\n",
+            393_216u64 * 1024
+        ),
+    );
+    fx.write(
+        "proc/cpuinfo",
+        "\
+processor\t: 0
+flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
+
+processor\t: 1
+flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
+",
+    );
+    for idx in 0..4 {
+        let base = format!("sys/bus/pci/devices/0000:00:1{idx}.0");
+        fx.write(&format!("{base}/vendor"), "0x10de\n");
+        fx.write(&format!("{base}/device"), "0x26b9\n");
+        fx.write(&format!("{base}/class"), "0x030200\n");
+    }
+    fx.write(
+        "sys/block/nvme0n1/size",
+        &format!("{}\n", 1_811_968u64 * 2048),
+    );
+    fx.write("sys/block/nvme0n1/removable", "0\n");
+    fx.write(
+        "sys/block/nvme1n1/size",
+        &format!("{}\n", 1_811_968u64 * 2048),
+    );
+    fx.write("sys/block/nvme1n1/removable", "0\n");
+    fx.write("sys/block/loop0/size", "999999999\n");
+    fx.write("sys/block/loop0/removable", "0\n");
+
+    let sys_root = fx.path().join("sys");
+    let proc_root = fx.path().join("proc");
+    let sys_str = sys_root.to_str().unwrap();
+    let proc_str = proc_root.to_str().unwrap();
+
+    // 1. Human probe output
+    let out = run_rvisor(&[
+        "machines",
+        "probe",
+        "--sysfs-root",
+        sys_str,
+        "--proc-root",
+        proc_str,
+        "--arch",
+        "x86_64",
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let human = String::from_utf8_lossy(&out.stdout);
+    assert!(human.contains("arch: x86_64"));
+    assert!(human.contains("vcpus: 48"));
+    assert!(human.contains("ram_mib: 393216"));
+    assert!(human.contains("disk_mib: 3623936"));
+    assert!(human.contains("avx512f"));
+    assert!(human.contains("gpu: 4x nvidia-l40s"));
+
+    // 2. JSON probe output
+    let out = run_rvisor(&[
+        "machines",
+        "probe",
+        "--sysfs-root",
+        sys_str,
+        "--proc-root",
+        proc_str,
+        "--arch",
+        "x86_64",
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    let obj = val.as_object().unwrap();
+    assert_eq!(obj.get("arch").and_then(JsonValue::as_str), Some("x86_64"));
+    assert_eq!(obj.get("vcpus").and_then(JsonValue::as_u64), Some(48));
+    assert_eq!(
+        obj.get("ram_mib").and_then(JsonValue::as_u64),
+        Some(393_216)
+    );
+    assert_eq!(
+        obj.get("disk_mib").and_then(JsonValue::as_u64),
+        Some(3_623_936)
+    );
+    assert_eq!(obj.get("numa_nodes").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(
+        obj.get("gpu_kind").and_then(JsonValue::as_str),
+        Some("nvidia-l40s")
+    );
+    assert_eq!(obj.get("gpu_count").and_then(JsonValue::as_u64), Some(4));
+
+    // 3. --verify matching profile (human + json) -> exit 0
+    let out = run_rvisor(&[
+        "machines",
+        "probe",
+        "--sysfs-root",
+        sys_str,
+        "--proc-root",
+        proc_str,
+        "--arch",
+        "x86_64",
+        "--verify",
+        "g6e.12xlarge",
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("verify: PASS"));
+
+    let out = run_rvisor(&[
+        "machines",
+        "probe",
+        "--sysfs-root",
+        sys_str,
+        "--proc-root",
+        proc_str,
+        "--arch",
+        "x86_64",
+        "--verify",
+        "g6e.12xlarge",
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    let obj = val.as_object().unwrap();
+    assert_eq!(obj.get("verified").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        obj.get("machine_type").and_then(JsonValue::as_str),
+        Some("g6e.12xlarge")
+    );
+    assert_eq!(obj.get("mismatch"), Some(&JsonValue::Null));
+    assert!(obj.get("profile").and_then(JsonValue::as_object).is_some());
+    assert_eq!(
+        obj.get("registry_digest")
+            .and_then(JsonValue::as_str)
+            .map(str::len),
+        Some(64)
+    );
+
+    // 4. --verify mismatched profile (human + json) -> exit 1
+    let out = run_rvisor(&[
+        "machines",
+        "probe",
+        "--sysfs-root",
+        sys_str,
+        "--proc-root",
+        proc_str,
+        "--arch",
+        "x86_64",
+        "--verify",
+        "m8a.16xlarge",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("m8a.16xlarge"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run_rvisor(&[
+        "machines",
+        "probe",
+        "--sysfs-root",
+        sys_str,
+        "--proc-root",
+        proc_str,
+        "--arch",
+        "x86_64",
+        "--verify",
+        "m8a.16xlarge",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    let obj = val.as_object().unwrap();
+    assert_eq!(
+        obj.get("verified").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let mismatch = obj.get("mismatch").and_then(JsonValue::as_object).unwrap();
+    assert_eq!(
+        mismatch.get("kind").and_then(JsonValue::as_str),
+        Some("cpu_count_mismatch")
+    );
+    assert_eq!(
+        mismatch.get("expected_vcpus").and_then(JsonValue::as_u64),
+        Some(64)
+    );
+    assert_eq!(
+        mismatch.get("observed_vcpus").and_then(JsonValue::as_u64),
+        Some(48)
+    );
+
+    // 5. --verify unknown machine type -> exit 3 (matching `machines show`)
+    let out = run_rvisor(&[
+        "machines",
+        "probe",
+        "--sysfs-root",
+        sys_str,
+        "--proc-root",
+        proc_str,
+        "--arch",
+        "x86_64",
+        "--verify",
+        "unknown.99xlarge",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown.99xlarge"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 6. --catalog custom JSON snapshot works with `probe --verify` and `ls`
+    let snapshot =
+        MachineCatalogSnapshot::from_registry(&MachineRegistry::builtin(), 1_700_000_000);
+    let catalog_path = fx.write("catalog.json", &snapshot.to_canonical_json());
+    let catalog_str = catalog_path.to_str().unwrap();
+
+    let out = run_rvisor(&[
+        "machines",
+        "probe",
+        "--sysfs-root",
+        sys_str,
+        "--proc-root",
+        proc_str,
+        "--arch",
+        "x86_64",
+        "--catalog",
+        catalog_str,
+        "--verify",
+        "g6e.12xlarge",
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        val.as_object()
+            .unwrap()
+            .get("verified")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn machines_probe_live_linux_host_smoke() {
+    let out = run_rvisor(&["machines", "probe", "--json"]);
+    assert!(
+        out.status.success(),
+        "live probe failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    let obj = val.as_object().unwrap();
+    let arch = obj.get("arch").and_then(JsonValue::as_str).unwrap();
+    assert!(arch == "x86_64" || arch == "aarch64", "arch={arch}");
+    assert!(obj.get("vcpus").and_then(JsonValue::as_u64).unwrap() >= 1);
+    assert!(obj.get("ram_mib").and_then(JsonValue::as_u64).unwrap() >= 1);
+    assert!(obj.get("numa_nodes").and_then(JsonValue::as_u64).unwrap() >= 1);
+}
+
+#[test]
+fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
+    let fx = TempFixtureDir::new("hillclimb");
+    let reg_digest = hex_digest(&MachineRegistry::builtin().registry_digest());
+    let rootfs_digest = "11".repeat(32);
+
+    let make_manifest_json = |ami_id: &str, arch: &str, region: &str| {
+        format!(
+            r#"{{
+              "ami_id": "{ami_id}",
+              "region": "{region}",
+              "arch": "{arch}",
+              "kernel_version": "6.12.18-rvisor",
+              "worker_version": "v12",
+              "warden_version": "v12",
+              "rootfs_sha256": "{rootfs_digest}",
+              "kernel_cmdline": ["console=ttyS0", "quiet"],
+              "sysctl_profile": {{"vm.max_map_count": "1048576"}},
+              "registry_digest": "{reg_digest}"
+            }}"#
+        )
+    };
+
+    // Baseline using `summary` (total = 4500 + 1100 + 250 + 120 + 80 + 200 = 6250ms)
+    let baseline_json = format!(
+        r#"{{
+          "manifest": {},
+          "summary": {{
+            "sample_count": 20,
+            "instance_launch": {{"p50_ms": 4500, "p95_ms": 4500, "max_ms": 4500}},
+            "kernel_boot":     {{"p50_ms": 1100, "p95_ms": 1100, "max_ms": 1100}},
+            "init_to_worker":  {{"p50_ms": 250,  "p95_ms": 250,  "max_ms": 250}},
+            "svid_attest":     {{"p50_ms": 120,  "p95_ms": 120,  "max_ms": 120}},
+            "hello_join":      {{"p50_ms": 80,   "p95_ms": 80,   "max_ms": 80}},
+            "first_job_ready": {{"p50_ms": 200,  "p95_ms": 200,  "max_ms": 200}},
+            "total":           {{"p50_ms": 6250, "p95_ms": 6250, "max_ms": 6250}}
+          }}
+        }}"#,
+        make_manifest_json("ami-base-001", "x86_64", "us-west")
+    );
+    let baseline_path = fx.write("baseline.json", &baseline_json);
+    let baseline_str = baseline_path.to_str().unwrap();
+
+    // Candidate 1 (Promote): using `traces` array, total = 5650ms (-600ms)
+    let promote_json = format!(
+        r#"{{
+          "manifest": {},
+          "traces": [
+            {{
+              "instance_launch_ms": 4200,
+              "kernel_boot_ms": 850,
+              "init_to_worker_ms": 200,
+              "svid_attest_ms": 120,
+              "hello_join_ms": 80,
+              "first_job_ready_ms": 200
+            }}
+          ]
+        }}"#,
+        make_manifest_json("ami-cand-promote", "x86_64", "us-west")
+    );
+    let promote_path = fx.write("cand-promote.json", &promote_json);
+    let promote_str = promote_path.to_str().unwrap();
+
+    // Human table mode -> exit 0
+    let out = run_rvisor(&[
+        "machines",
+        "hillclimb",
+        "--baseline",
+        baseline_str,
+        "--candidate",
+        promote_str,
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let human = String::from_utf8_lossy(&out.stdout);
+    assert!(human.contains("verdict: PROMOTE"));
+    assert!(human.contains("ami-base-001"));
+    assert!(human.contains("ami-cand-promote"));
+    assert!(human.contains("instance_launch"));
+    assert!(human.contains("-600ms"));
+
+    // Markdown mode -> exit 0
+    let out = run_rvisor(&[
+        "machines",
+        "hillclimb",
+        "--baseline",
+        baseline_str,
+        "--candidate",
+        promote_str,
+        "--markdown",
+    ]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("### AMI Hillclimb:"));
+
+    // JSON mode -> exit 0
+    let out = run_rvisor(&[
+        "machines",
+        "hillclimb",
+        "--baseline",
+        baseline_str,
+        "--candidate",
+        promote_str,
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    let obj = val.as_object().unwrap();
+    assert_eq!(
+        obj.get("verdict").and_then(JsonValue::as_str),
+        Some("promote")
+    );
+    assert_eq!(
+        obj.get("delta_total_p95_ms").and_then(JsonValue::as_i64),
+        Some(-600)
+    );
+    assert_eq!(
+        obj.get("stage_deltas")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(6)
+    );
+
+    // Candidate 2 (Hold): -50ms improvement (within 100ms noise band) -> exit 0
+    let hold_json = format!(
+        r#"{{
+          "manifest": {},
+          "traces": [
+            {{
+              "instance_launch_ms": 4500,
+              "kernel_boot_ms": 1050,
+              "init_to_worker_ms": 250,
+              "svid_attest_ms": 120,
+              "hello_join_ms": 80,
+              "first_job_ready_ms": 200
+            }}
+          ]
+        }}"#,
+        make_manifest_json("ami-cand-hold", "x86_64", "us-west")
+    );
+    let hold_path = fx.write("cand-hold.json", &hold_json);
+    let out = run_rvisor(&[
+        "machines",
+        "hillclimb",
+        "--baseline",
+        baseline_str,
+        "--candidate",
+        hold_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        val.as_object()
+            .unwrap()
+            .get("verdict")
+            .and_then(JsonValue::as_str),
+        Some("hold")
+    );
+
+    // Candidate 3 (Reject): kernel_boot regressed +300ms (> 250ms default) -> exit 1
+    let reject_json = format!(
+        r#"{{
+          "manifest": {},
+          "traces": [
+            {{
+              "instance_launch_ms": 3500,
+              "kernel_boot_ms": 1400,
+              "init_to_worker_ms": 250,
+              "svid_attest_ms": 120,
+              "hello_join_ms": 80,
+              "first_job_ready_ms": 200
+            }}
+          ]
+        }}"#,
+        make_manifest_json("ami-cand-reject", "x86_64", "us-west")
+    );
+    let reject_path = fx.write("cand-reject.json", &reject_json);
+    let reject_str = reject_path.to_str().unwrap();
+
+    let out = run_rvisor(&[
+        "machines",
+        "hillclimb",
+        "--baseline",
+        baseline_str,
+        "--candidate",
+        reject_str,
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    let obj = val.as_object().unwrap();
+    assert_eq!(
+        obj.get("verdict").and_then(JsonValue::as_str),
+        Some("reject")
+    );
+    let kb = obj
+        .get("stage_deltas")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .find(|d| {
+            d.as_object()
+                .unwrap()
+                .get("stage")
+                .and_then(JsonValue::as_str)
+                == Some("kernel_boot")
+        })
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(kb.get("regressed").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        kb.get("delta_p95_ms").and_then(JsonValue::as_i64),
+        Some(300)
+    );
+
+    // Policy override: raise max_stage_p95_regression_ms to 400 -> now promotes (exit 0)
+    let out = run_rvisor(&[
+        "machines",
+        "hillclimb",
+        "--baseline",
+        baseline_str,
+        "--candidate",
+        reject_str,
+        "--max-stage-p95-regression-ms",
+        "400",
+        "--json",
+    ]);
+    assert!(out.status.success());
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        val.as_object()
+            .unwrap()
+            .get("verdict")
+            .and_then(JsonValue::as_str),
+        Some("promote")
+    );
+
+    // Budget override: tighten max_kernel_boot_ms to 500 -> reject (exit 1), unless --allow-budget-violations
+    let budget_path = fx.write("budget.json", r#"{"max_kernel_boot_ms": 500}"#);
+    let budget_str = budget_path.to_str().unwrap();
+    let out = run_rvisor(&[
+        "machines",
+        "hillclimb",
+        "--baseline",
+        baseline_str,
+        "--candidate",
+        promote_str,
+        "--budget",
+        budget_str,
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        val.as_object()
+            .unwrap()
+            .get("budget_violations")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(1)
+    );
+
+    let out = run_rvisor(&[
+        "machines",
+        "hillclimb",
+        "--baseline",
+        baseline_str,
+        "--candidate",
+        promote_str,
+        "--budget",
+        budget_str,
+        "--allow-budget-violations",
+        "--json",
+    ]);
+    assert!(out.status.success());
+
+    // Malformed / missing / invalid files -> exit 2
+    let bad_path = fx.write("malformed.json", "{ not valid json");
+    let bad_str = bad_path.to_str().unwrap();
+    let missing_path = fx.path().join("does-not-exist.json");
+    let missing_str = missing_path.to_str().unwrap();
+
+    for args in [
+        &["machines", "hillclimb"][..],
+        &["machines", "hillclimb", "--baseline", baseline_str][..],
+        &[
+            "machines",
+            "hillclimb",
+            "--baseline",
+            missing_str,
+            "--candidate",
+            promote_str,
+        ][..],
+        &[
+            "machines",
+            "hillclimb",
+            "--baseline",
+            bad_str,
+            "--candidate",
+            promote_str,
+        ][..],
+    ] {
+        let out = run_rvisor(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
