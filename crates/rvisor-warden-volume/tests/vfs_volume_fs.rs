@@ -749,7 +749,7 @@ impl VolumeTransport for MockTransport {
 // ---------------------------------------------------------------------------
 
 struct SandboxVfs {
-    _domain: Arc<QuiescenceDomain>,
+    domain: Arc<QuiescenceDomain>,
     vfs: Arc<Vfs>,
     _root_mem: MemFs,
     thread: RegisteredThread,
@@ -770,7 +770,7 @@ impl SandboxVfs {
         let ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
         let fds = FdTable::with_default_limit();
         Self {
-            _domain: domain,
+            domain,
             vfs,
             _root_mem: root_mem,
             thread,
@@ -922,12 +922,16 @@ fn single_sandbox_full_vfs_lifecycle() {
         6
     );
 
-    // fstat & stat report live size & mode
+    // fstat & stat report live size, mode, and matching inode numbers for locally-created files
     let fst = sb.vfs.fstat(&sb.thread, &sb.fds, fd).unwrap();
     assert_eq!(fst.size, 12);
     assert_eq!(fst.mode & S_IFMT, S_IFREG);
     let st = sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/alpha.txt").unwrap();
     assert_eq!(st.size, 12);
+    assert_eq!(
+        st.ino, fst.ino,
+        "stat(path).ino must match fstat(fd).ino for locally-created files"
+    );
 
     // ftruncate shrinks file to 5 bytes
     sb.vfs.ftruncate(&sb.thread, &sb.fds, fd, 5).unwrap();
@@ -1488,4 +1492,377 @@ fn error_handling_and_open_flags() {
         sb.vfs.rmdir(&sb.thread, sb.ctx, b"/vol/nonempty"),
         Err(Errno::ENOTEMPTY)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: dup()ed FDs — flush publishes without closing OpenHandle until final release
+// ---------------------------------------------------------------------------
+
+#[test]
+fn duped_fd_flush_and_release_lifecycle() {
+    let server = SharedMockVolumeServer::new(505);
+    let blobs = MockBlobStore::new();
+
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let _ha = sb_a.mount_volume(b"/shared", &server, &blobs, 505, JobId::new(5, 1));
+    let _hb = sb_b.mount_volume(b"/shared", &server, &blobs, 505, JobId::new(5, 2));
+
+    let fd1 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/shared/duped.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    let fd2 = sb_a.vfs.dup(&sb_a.thread, &sb_a.fds, fd1).unwrap();
+    assert_ne!(fd1, fd2);
+
+    // Write via fd1, then close fd1: `flush` must publish dirty data without closing the
+    // underlying `OpenHandle` since fd2 still references the same open file description.
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd1, b"part1-")
+            .unwrap(),
+        6
+    );
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd1).unwrap();
+
+    // Sandbox B can already observe the flushed bytes published when fd1 closed.
+    let fd_b1 = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/duped.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(fd_b1), b"part1-");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b1).unwrap();
+
+    // Continue writing and reading on fd2 (underlying OpenHandle is still live!).
+    assert_eq!(
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd2, b"part2")
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        sb_a.vfs.fstat(&sb_a.thread, &sb_a.fds, fd2).unwrap().size,
+        11
+    );
+    assert_eq!(
+        sb_a.vfs
+            .lseek(&sb_a.thread, &sb_a.fds, fd2, SeekFrom::Start(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(sb_a.read_all(fd2), b"part1-part2");
+
+    // Closing fd2 triggers final `flush` + `release`, publishing part2 and closing OpenHandle.
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd2).unwrap();
+
+    let fd_b2 = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/duped.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(fd_b2), b"part1-part2");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b2).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Concurrent O_APPEND writers on one VolumeFs mount are atomic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn concurrent_o_append_writers_are_atomic() {
+    const THREADS: usize = 4;
+    const RECORDS_PER_THREAD: usize = 25;
+    const RECORD_LEN: usize = 16;
+
+    let server = SharedMockVolumeServer::new(606);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _h = sb.mount_volume(b"/vol", &server, &blobs, 606, JobId::new(6, 1));
+
+    // Create the target log file first.
+    let init_fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/append.log",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, init_fd).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for tid in 0..THREADS {
+        let domain = Arc::clone(&sb.domain);
+        let vfs = Arc::clone(&sb.vfs);
+        let ctx = sb.ctx;
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let thread = domain.register();
+            let fds = FdTable::with_default_limit();
+            let fd = vfs
+                .open(
+                    &thread,
+                    ctx,
+                    &fds,
+                    b"/vol/append.log",
+                    OpenFlags::WRONLY | OpenFlags::APPEND,
+                    0,
+                )
+                .unwrap();
+            barrier.wait();
+            for seq in 0..RECORDS_PER_THREAD {
+                let rec = format!("T{tid:02}-SEQ{seq:04}-END\n");
+                assert_eq!(rec.len(), RECORD_LEN);
+                let n = vfs.write(&thread, &fds, fd, rec.as_bytes()).unwrap();
+                assert_eq!(n, RECORD_LEN);
+            }
+            vfs.close(&thread, &fds, fd).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let expected_total = THREADS * RECORDS_PER_THREAD * RECORD_LEN;
+    let rfd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/append.log",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.vfs.fstat(&sb.thread, &sb.fds, rfd).unwrap().size as usize,
+        expected_total
+    );
+    let data = sb.read_all(rfd);
+    sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+    assert_eq!(data.len(), expected_total);
+    let (chunks, remainder) = data.as_chunks::<RECORD_LEN>();
+    assert!(remainder.is_empty());
+    let mut actual_records: Vec<String> = chunks
+        .iter()
+        .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
+        .collect();
+    actual_records.sort();
+
+    let mut expected_records = Vec::with_capacity(THREADS * RECORDS_PER_THREAD);
+    for tid in 0..THREADS {
+        for seq in 0..RECORDS_PER_THREAD {
+            expected_records.push(format!("T{tid:02}-SEQ{seq:04}-END\n"));
+        }
+    }
+    expected_records.sort();
+    assert_eq!(
+        actual_records, expected_records,
+        "concurrent O_APPEND must not lose or overwrite any record"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: revalidate with an open FD does not clobber re-materialized entry_meta
+// ---------------------------------------------------------------------------
+
+#[test]
+fn revalidate_with_open_fd_does_not_clobber_rematerialized_entry() {
+    let server = SharedMockVolumeServer::new(707);
+    let blobs = MockBlobStore::new();
+
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let _ha = sb_a.mount_volume(b"/shared", &server, &blobs, 707, JobId::new(7, 1));
+    let _hb = sb_b.mount_volume(b"/shared", &server, &blobs, 707, JobId::new(7, 2));
+
+    // Sandbox A creates /shared/f, writes initial bytes, closes, then keeps `fd_old` open.
+    let init_fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/shared/f",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, init_fd, b"old-v1-data")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, init_fd).unwrap();
+
+    let fd_old = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/shared/f",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+
+    // Case 1: Sandbox B unlinks & recreates /shared/f (new vol_ino) with new content.
+    sb_b.vfs
+        .unlink(&sb_b.thread, sb_b.ctx, b"/shared/f")
+        .unwrap();
+    let fd_b = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/f",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_b.vfs
+        .write(&sb_b.thread, &sb_b.fds, fd_b, b"new-content-from-b")
+        .unwrap();
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b).unwrap();
+
+    // Sandbox A triggers lookup/revalidate while `fd_old` is still open.
+    let st_new = sb_a.vfs.stat(&sb_a.thread, sb_a.ctx, b"/shared/f").unwrap();
+    assert_eq!(st_new.size, 18);
+    let fd_new = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/shared/f",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_a.read_all(fd_new), b"new-content-from-b");
+
+    // Closing `fd_old` frees the purged old inode; it MUST NOT clobber the new /shared/f.
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_old).unwrap();
+
+    let st_after = sb_a.vfs.stat(&sb_a.thread, sb_a.ctx, b"/shared/f").unwrap();
+    assert_eq!(st_after.size, 18);
+    assert_eq!(st_after.ino, st_new.ino);
+
+    // Case 2: Sandbox B modifies the SAME vol_ino in place while Sandbox A holds `fd_new`.
+    let fd_b2 = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/f",
+            OpenFlags::RDWR | OpenFlags::TRUNC,
+            0,
+        )
+        .unwrap();
+    sb_b.vfs
+        .write(&sb_b.thread, &sb_b.fds, fd_b2, b"in-place-update-v3!!")
+        .unwrap();
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b2).unwrap();
+
+    // Sandbox A revalidates (same `vol_ino`, new VFS `Handle<Inode>`) while `fd_new` is open.
+    let st_v3 = sb_a.vfs.stat(&sb_a.thread, sb_a.ctx, b"/shared/f").unwrap();
+    assert_eq!(st_v3.size, 20);
+    // Close the stale `fd_new` -> must NOT clobber the newly re-materialized inode's entry_meta
+    // or backend_to_vol mapping for the same `vol_ino`!
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_new).unwrap();
+
+    let fd_v3 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/shared/f",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_a.read_all(fd_v3), b"in-place-update-v3!!");
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_v3).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Vfs::link records Unsupported without corrupting existing inode mappings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn link_records_unsupported_without_corrupting_mappings() {
+    let server = SharedMockVolumeServer::new(808);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let handle = sb.mount_volume(b"/vol", &server, &blobs, 808, JobId::new(8, 1));
+
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/orig.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, fd, b"original-payload")
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+
+    // Calling Vfs::link triggers `on_entry_created` with the already-mapped `orig.txt` inode.
+    // VolumeFs must record `VolumeClientError::Unsupported` and preserve `orig.txt`'s mapping.
+    let _ = sb
+        .vfs
+        .link(&sb.thread, sb.ctx, b"/vol/orig.txt", b"/vol/hardlink.txt");
+    let err = handle.take_last_error();
+    assert!(
+        matches!(err, Some(VolumeClientError::Unsupported(_))),
+        "expected Unsupported error on Vfs::link, got {err:?}"
+    );
+
+    // Original file must remain intact and readable with its original payload.
+    let rfd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/orig.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb.read_all(rfd), b"original-payload");
+    sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
 }

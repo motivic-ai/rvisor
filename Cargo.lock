@@ -1365,7 +1365,6 @@ dependencies = [
  "rvisor-kernel-core",
  "rvisor-kernel-fs",
  "rvisor-kernel-table",
- "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-ring",
 ]
