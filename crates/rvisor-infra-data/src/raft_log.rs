@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_log::raft::{NodeId, RaftError, RaftNode, ReplicatedLog, StateMachine};
@@ -335,6 +336,37 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             | RaftError::Wire(_)
             | RaftError::StateMachine(_) => DataError::InternalError(err.to_string()),
         }
+    }
+}
+
+impl<S: StateMachine> RaftDataLog<RaftNode<S>> {
+    /// Perform a Raft §3.10 planned leadership transfer to `target` (or the most caught-up voter
+    /// when `None`), bounded by `timeout`.
+    ///
+    /// Returns `Ok(new_leader_id)` once this node observes another leader, or a mapped
+    /// [`DataError`] (e.g., `NotLeader`, `Timeout`, `InvalidArgument`, or `Draining`).
+    pub fn transfer_leadership(
+        &self,
+        target: Option<NodeId>,
+        timeout: Duration,
+    ) -> Result<NodeId, DataError> {
+        self.log
+            .transfer_leadership(target, timeout)
+            .map_err(|e| self.map_raft_error(e))
+    }
+
+    /// Attempt a bounded planned leadership transfer if this replica is currently leader and
+    /// `transfer_budget > Duration::ZERO`, then unconditionally stop the Raft node.
+    ///
+    /// Returns `Some(new_leader_id)` when leadership transferred cleanly before stopping.
+    pub fn graceful_shutdown(&self, transfer_budget: Duration) -> Option<NodeId> {
+        let transferred = if !transfer_budget.is_zero() && self.is_leader() {
+            self.transfer_leadership(None, transfer_budget).ok()
+        } else {
+            None
+        };
+        self.shutdown();
+        transferred
     }
 }
 
