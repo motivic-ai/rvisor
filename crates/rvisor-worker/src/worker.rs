@@ -112,6 +112,146 @@ const STOP_EXIT_WAIT: Duration = Duration::from_secs(10);
 /// `exit_outbox` waits for the scheduler's `ExitAck` before replying.
 const REWRITTEN_EXIT_ACK_WAIT: Duration = Duration::from_secs(2);
 
+/// Default prefix for per-tenant `--data-namespace` passed to `rvisor-warden`.
+pub const DEFAULT_DATA_NAMESPACE_PREFIX: &str = "tenant";
+
+/// Maximum byte length for `--data-namespace-prefix` so `"{prefix}-{u64::MAX}"`
+/// (with `"-18446744073709551615"` = 21 bytes) never exceeds `rvisor_worker_data::MAX_NAME_LEN`.
+pub const MAX_DATA_NAMESPACE_PREFIX_LEN: usize = rvisor_worker_data::MAX_NAME_LEN - 21;
+
+/// Validate a `--data-namespace-prefix` value.
+///
+/// Must be non-empty, fit within [`MAX_DATA_NAMESPACE_PREFIX_LEN`], and contain only
+/// printable ASCII namespace characters (`[A-Za-z0-9._:/-]`), guaranteeing every
+/// formatted `"{prefix}-{tenant_id}"` passes `rvisor-warden`'s `--data-namespace`
+/// validation (`DataScope` / `MAX_NAME_LEN`, no NUL bytes).
+pub fn validate_data_namespace_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.is_empty() {
+        return Err("`--data-namespace-prefix` must not be empty".into());
+    }
+    if prefix.len() > MAX_DATA_NAMESPACE_PREFIX_LEN {
+        return Err(format!(
+            "`--data-namespace-prefix` length {} exceeds maximum {MAX_DATA_NAMESPACE_PREFIX_LEN} bytes",
+            prefix.len()
+        ));
+    }
+    if !prefix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        return Err(
+            "`--data-namespace-prefix` must contain only ASCII letters, digits, '-', '_', '.', ':', or '/'"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Format the per-tenant `--data-namespace` passed to `rvisor-warden`.
+///
+/// `tenant_id` MUST come from `SpawnItem::tenant_id` (never from the guest spec).
+pub fn format_data_namespace(prefix: Option<&str>, tenant_id: TenantId) -> String {
+    let prefix = prefix.unwrap_or(DEFAULT_DATA_NAMESPACE_PREFIX);
+    format!("{prefix}-{tenant_id}")
+}
+
+/// Which data endpoint `rvisor-worker` wires into `rvisor-warden`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WardenDataEndpoint {
+    /// Forward `/run/rvisor/data` to an `rvisor-infra-data` host Unix socket (`--data-socket`).
+    DataSocket(PathBuf),
+    /// Connect `/run/rvisor/data` to a local `WorkerDataDaemon` relay socket (`--data-worker-socket`).
+    DataWorkerSocket(PathBuf),
+}
+
+/// Validated worker-wide `/run/rvisor/data` configuration for `JobRuntime::Rvisor` sandboxes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WardenDataConfig {
+    pub endpoint: WardenDataEndpoint,
+    pub namespace_prefix: String,
+}
+
+impl WardenDataConfig {
+    /// Validate and construct a [`WardenDataConfig`] from worker CLI/config options.
+    ///
+    /// Fails closed if both `data_socket` and `data_worker_socket` are set, if a configured
+    /// socket path is empty, or if `namespace_prefix` is invalid. Returns `Ok(None)` when
+    /// neither socket is configured.
+    pub fn from_options(
+        data_socket: Option<PathBuf>,
+        data_worker_socket: Option<PathBuf>,
+        namespace_prefix: Option<String>,
+    ) -> Result<Option<Self>, String> {
+        if let Some(ref prefix) = namespace_prefix {
+            validate_data_namespace_prefix(prefix)?;
+        }
+        match (data_socket, data_worker_socket) {
+            (Some(_), Some(_)) => {
+                Err("`--data-socket` and `--data-worker-socket` are mutually exclusive".into())
+            }
+            (Some(path), None) => {
+                if path.as_os_str().is_empty() {
+                    return Err("`--data-socket` path must not be empty".into());
+                }
+                Ok(Some(Self {
+                    endpoint: WardenDataEndpoint::DataSocket(path),
+                    namespace_prefix: namespace_prefix
+                        .unwrap_or_else(|| DEFAULT_DATA_NAMESPACE_PREFIX.to_owned()),
+                }))
+            }
+            (None, Some(path)) => {
+                if path.as_os_str().is_empty() {
+                    return Err("`--data-worker-socket` path must not be empty".into());
+                }
+                Ok(Some(Self {
+                    endpoint: WardenDataEndpoint::DataWorkerSocket(path),
+                    namespace_prefix: namespace_prefix
+                        .unwrap_or_else(|| DEFAULT_DATA_NAMESPACE_PREFIX.to_owned()),
+                }))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Format the per-tenant `--data-namespace` for `tenant_id`.
+    pub fn namespace_for_tenant(&self, tenant_id: TenantId) -> String {
+        format_data_namespace(Some(&self.namespace_prefix), tenant_id)
+    }
+
+    /// Build the exact `rvisor-warden` CLI flags for `tenant_id`.
+    pub fn to_warden_args(&self, tenant_id: TenantId) -> Vec<String> {
+        let (flag, path) = match &self.endpoint {
+            WardenDataEndpoint::DataSocket(p) => ("--data-socket", p),
+            WardenDataEndpoint::DataWorkerSocket(p) => ("--data-worker-socket", p),
+        };
+        vec![
+            flag.to_owned(),
+            path.to_string_lossy().into_owned(),
+            "--data-namespace".to_owned(),
+            self.namespace_for_tenant(tenant_id),
+        ]
+    }
+}
+
+/// Build `rvisor-warden` CLI arguments for `/run/rvisor/data` isolation.
+///
+/// Returns an empty `Vec` when neither `data_socket` nor `data_worker_socket` is set.
+/// Rejects mutually exclusive sockets, empty socket paths, and invalid namespace prefixes.
+/// `tenant_id` MUST come from `SpawnItem::tenant_id` (never from the guest spec).
+pub fn warden_data_args(
+    data_socket: Option<&Path>,
+    data_worker_socket: Option<&Path>,
+    namespace_prefix: Option<&str>,
+    tenant_id: TenantId,
+) -> Result<Vec<String>, String> {
+    let cfg = WardenDataConfig::from_options(
+        data_socket.map(Path::to_path_buf),
+        data_worker_socket.map(Path::to_path_buf),
+        namespace_prefix.map(str::to_owned),
+    )?;
+    Ok(cfg.map(|c| c.to_warden_args(tenant_id)).unwrap_or_default())
+}
+
 /// Wire protocol version used to frame `JoinRequest` for `probe`.
 ///
 /// Uses `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `probe.gpu_classes` is empty so
@@ -648,6 +788,7 @@ pub struct WorkerShared {
     telemetry_interval_ms: u32,
     pool: WardenPool,
     net: Option<WorkerNet>,
+    data_config: Option<WardenDataConfig>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
     snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
@@ -880,6 +1021,7 @@ impl WorkerShared {
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
             net: None,
+            data_config: None,
             snapshot_backend,
             spec_validator: None,
             snapshot_committed_hook: None,
@@ -1160,6 +1302,17 @@ impl WorkerShared {
 
     pub(crate) fn net(&self) -> Option<&WorkerNet> {
         self.net.as_ref()
+    }
+
+    pub(crate) fn has_data_endpoint(&self) -> bool {
+        self.data_config.is_some()
+    }
+
+    pub(crate) fn warden_data_args(&self, tenant_id: TenantId) -> Vec<String> {
+        self.data_config
+            .as_ref()
+            .map(|cfg| cfg.to_warden_args(tenant_id))
+            .unwrap_or_default()
     }
 
     /// The tenant the spawn push names, on a control-plane session new enough to carry one.
@@ -1587,6 +1740,12 @@ fn raise_nofile_soft_limit_to_hard() {}
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
 pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     let total_start = Instant::now();
+    let data_config = WardenDataConfig::from_options(
+        config.data_socket.clone(),
+        config.data_worker_socket.clone(),
+        config.data_namespace_prefix.clone(),
+    )
+    .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
     raise_nofile_soft_limit_to_hard();
     let peer_key = config
         .peer_key_file
@@ -2111,6 +2270,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
         pool,
         net,
+        data_config,
         snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
         snapshot_committed_hook,
@@ -3018,13 +3178,14 @@ fn admit_fresh_item(
         return Ok(ItemAdmission::Refuse(reason));
     }
 
-    // GPU jobs and bare jobs must never consume an idle pre-started non-GPU warden.
+    // GPU jobs, bare jobs, and data-scoped jobs must never consume an idle pre-started warden
+    // (data-scoped jobs carry a per-tenant `--data-namespace` at warden spawn time).
     let gpu_count: u16 = if !bare && shared.gpu_broker.is_some() {
         1
     } else {
         0
     };
-    let prestarted = if bare || gpu_count > 0 {
+    let prestarted = if bare || gpu_count > 0 || shared.has_data_endpoint() {
         None
     } else {
         shared.pool.try_acquire()
@@ -4841,6 +5002,7 @@ mod tests {
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
             net: None,
+            data_config: None,
             snapshot_backend: backend,
             spec_validator: None,
             snapshot_committed_hook,
