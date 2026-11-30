@@ -1040,6 +1040,7 @@ dependencies = [
  "crc32c",
  "rvisor-blob",
  "rvisor-infra-log",
+ "rvisor-infra-registry",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-rpc",
