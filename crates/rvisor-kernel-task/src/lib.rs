@@ -60,7 +60,7 @@ pub mod tables;
 pub mod wait;
 pub mod wait_queue;
 
-pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN, CapSets, TaskCaps};
+pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN, CAP_SYS_NICE, CapSets, TaskCaps};
 pub use clock::{
     ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, VvarClockSource,
     apply_signed_offset, timespec_to_nanos,
@@ -80,11 +80,14 @@ pub use itimer::{GroupItimers, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, ItimerV
 pub use process::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ExitStatus, ExitTaskResult,
     ForkOptions, GroupStop, PROC_STATE_ALIVE, PROC_STATE_REAPED, PROC_STATE_ZOMBIE,
-    ProcessLifecycleState, ThreadCloneOptions, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WALL,
-    WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSKIP_EXITED, WSTATUS_CONTINUED,
-    WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult, make_sigchld_info, wcoredump,
-    wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped, wstatus_exited,
-    wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
+    PTRACE_EVENT_EXEC, PTRACE_O_EXITKILL, PTRACE_O_MASK, PTRACE_O_SUSPEND_SECCOMP,
+    PTRACE_O_TRACECLONE, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEEXIT, PTRACE_O_TRACEFORK,
+    PTRACE_O_TRACESECCOMP, PTRACE_O_TRACESYSGOOD, PTRACE_O_TRACEVFORK, PTRACE_O_TRACEVFORKDONE,
+    ProcessLifecycleState, PtraceState, ThreadCloneOptions, WAIT_EVENT_CONTINUED,
+    WAIT_EVENT_STOPPED, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WNOWAIT,
+    WSKIP_EXITED, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult,
+    make_sigchld_info, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped,
+    wstatus_exited, wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
 };
 pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 pub use resources::{

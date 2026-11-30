@@ -331,9 +331,10 @@ pub struct TaskTables {
     deferred_pool: Arc<DeferredPool<DeferredItem>>,
     clock_rebase: ClockRebase,
 
-    // Sandbox init (`pid 1`) handle, runtime PID/TID index, and STW coordination gate
+    // Sandbox init (`pid 1`) handle, runtime PID/TID index, ptrace table, and STW coordination gate
     pub(crate) init_tg: AtomicHandle<ThreadGroup>,
     pub(crate) pid_index: RwLock<PidIndex>,
+    pub(crate) ptrace: RwLock<HashMap<Handle<ThreadGroup>, crate::process::PtraceState>>,
     stw_active_fast: AtomicBool,
     /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
     pub(crate) coarse_clock: AtomicU64,
@@ -470,6 +471,7 @@ impl TaskTables {
             clock_rebase: ClockRebase::new(),
             init_tg: AtomicHandle::invalid(),
             pid_index: RwLock::new(PidIndex::default()),
+            ptrace: RwLock::new(HashMap::new()),
             stw_active_fast: AtomicBool::new(false),
             coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
@@ -796,6 +798,7 @@ impl TaskTables {
         self.clone_process_with_exit_signal(
             parent_tg,
             share_sighand,
+            false,
             SIGCHLD,
             inherited_blocked,
             thread,
@@ -803,10 +806,12 @@ impl TaskTables {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn clone_process_with_exit_signal(
         &self,
         parent_tg: Handle<ThreadGroup>,
         share_sighand: bool,
+        clear_sighand: bool,
         exit_signal: i32,
         inherited_blocked: SigSet,
         thread: &RegisteredThread,
@@ -827,9 +832,12 @@ impl TaskTables {
                     .sh_lock
                     .read(&self.signal_handlers, parent_sh)
                     .ok_or(HostError::NotFound)?;
-                let copied = *sh_guard.read(&self.sh_actions);
+                let mut copied = *sh_guard.read(&self.sh_actions);
                 drop(sh_guard);
                 drop(tg_guard);
+                if clear_sighand {
+                    copied = copied.reset_for_execve();
+                }
                 self.alloc_signal_handlers(copied, thread)?
             }
         };
@@ -937,12 +945,13 @@ impl TaskTables {
         let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let tgid = tid;
         let eff_blocked = inherited_blocked.without_uncatchable();
-        let resources = if parent_tg.is_valid() {
+        let mut resources = if parent_tg.is_valid() {
             self.group_resources(parent_tg)
         } else {
             None
         }
         .unwrap_or_else(GroupResources::linux_default);
+        resources.flags &= !crate::resources::GROUP_FLAG_DID_EXEC;
 
         let mut tg_draft = match self.thread_groups.alloc_draft(thread) {
             Ok(d) => d,
@@ -1165,7 +1174,7 @@ impl TaskTables {
             id.comm_lo.store(0, Ordering::Relaxed);
             id.comm_hi.store(0, Ordering::Relaxed);
             id.pdeathsig.store(0, Ordering::Relaxed);
-            id._pad.store(0, Ordering::Relaxed);
+            id.flags.store(0, Ordering::Relaxed);
         });
         self.task_caps.init(draft, |c| {
             c.effective

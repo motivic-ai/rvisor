@@ -52,13 +52,20 @@ define_plain! {
     }
 }
 
+/// Bit in [`GroupResources::flags`] set once the process has called `execve(2)`.
+pub const GROUP_FLAG_DID_EXEC: u32 = 1 << 0;
+
+/// Bit in [`TaskIdentity::flags`] set once `prctl(PR_SET_NO_NEW_PRIVS, 1)` is called.
+pub const TASK_FLAG_NO_NEW_PRIVS: u32 = 1 << 0;
+
 define_plain! {
     /// Process-wide resource state guarded by `LockLevel::ThreadGroupSignal` (264 bytes).
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub struct GroupResources {
         pub limits: [RLimit; RLIM_NLIMITS],
         pub dumpable: u32,
-        pub _pad: u32,
+        /// Bitmask of `GROUP_FLAG_*` (e.g. `GROUP_FLAG_DID_EXEC`).
+        pub flags: u32,
     }
 }
 
@@ -97,7 +104,7 @@ impl GroupResources {
                 INF,                                 // RTTIME
             ],
             dumpable: SUID_DUMP_USER,
-            _pad: 0,
+            flags: 0,
         }
     }
 }
@@ -109,7 +116,8 @@ define_atomic_row! {
         pub comm_lo: AtomicU64,
         pub comm_hi: AtomicU64,
         pub pdeathsig: AtomicU32,
-        pub _pad: AtomicU32,
+        /// Bitmask of `TASK_FLAG_*` (e.g. `TASK_FLAG_NO_NEW_PRIVS`).
+        pub flags: AtomicU32,
     }
 }
 
@@ -178,6 +186,86 @@ impl TaskTables {
     pub(crate) fn group_resources(&self, tg: Handle<ThreadGroup>) -> Option<GroupResources> {
         let guard = self.tg_signal_lock.read(&self.thread_groups, tg)?;
         Some(*guard.read(&self.tg_resources))
+    }
+
+    /// Record that `tg` has completed an `execve(2)` (used by `setpgid(2)` to
+    /// return `EACCES` when a parent tries to move a child after exec).
+    pub fn mark_did_exec(&self, tg: Handle<ThreadGroup>) {
+        if let Some(mut guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
+            guard.write(&self.tg_resources).flags |= GROUP_FLAG_DID_EXEC;
+        }
+    }
+
+    /// Whether `tg` has called `execve(2)` since it was forked.
+    pub fn did_exec(&self, tg: Handle<ThreadGroup>) -> bool {
+        self.tg_signal_lock
+            .read(&self.thread_groups, tg)
+            .is_some_and(|g| (g.read(&self.tg_resources).flags & GROUP_FLAG_DID_EXEC) != 0)
+    }
+
+    /// Read scheduling nice value (`-20..=19`, default `0`) of `tg`.
+    pub fn nice(&self, tg: Handle<ThreadGroup>) -> Result<i32, Errno> {
+        let guard = self
+            .tg_signal_lock
+            .read(&self.thread_groups, tg)
+            .ok_or(Errno::ESRCH)?;
+        let raw = ((guard.read(&self.tg_resources).flags >> 8) & 0xff) as u8 as i8;
+        Ok(i32::from(raw))
+    }
+
+    /// Set scheduling nice value of `tg`, clamped to Linux's `-20..=19` range.
+    ///
+    /// Lowering the nice value (raising scheduling priority) below the current
+    /// value requires `can_raise` (`CAP_SYS_NICE`); otherwise returns `Errno::EACCES`.
+    pub fn set_nice(
+        &self,
+        tg: Handle<ThreadGroup>,
+        prio: i32,
+        can_raise: bool,
+    ) -> Result<(), Errno> {
+        let clamped_new = prio.clamp(-20, 19);
+        let mut guard = self
+            .tg_signal_lock
+            .write(&self.thread_groups, tg)
+            .ok_or(Errno::ESRCH)?;
+        let res = guard.write(&self.tg_resources);
+        let cur_nice = i32::from(((res.flags >> 8) & 0xff) as u8 as i8);
+        if clamped_new < cur_nice && !can_raise {
+            return Err(Errno::EACCES);
+        }
+        res.flags = (res.flags & !0xff00) | (u32::from(clamped_new as i8 as u8) << 8);
+        Ok(())
+    }
+
+    /// Whether `PR_SET_NO_NEW_PRIVS` is set on `task`.
+    pub fn no_new_privs(&self, task: Handle<Task>) -> bool {
+        self.task_identity
+            .get_guarded(&self.tasks, task)
+            .is_some_and(|id| (id.flags.load(Ordering::Acquire) & TASK_FLAG_NO_NEW_PRIVS) != 0)
+    }
+
+    /// Irreversibly enable `PR_SET_NO_NEW_PRIVS` on `task`.
+    pub fn set_no_new_privs(&self, task: Handle<Task>) -> Result<(), Errno> {
+        let id = self
+            .task_identity
+            .get_guarded(&self.tasks, task)
+            .ok_or(Errno::ESRCH)?;
+        id.flags.fetch_or(TASK_FLAG_NO_NEW_PRIVS, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Raw identity flags of `task` (used to inherit `no_new_privs` on `fork`/`clone`).
+    pub(crate) fn task_identity_flags(&self, task: Handle<Task>) -> u32 {
+        self.task_identity
+            .get_guarded(&self.tasks, task)
+            .map_or(0, |id| id.flags.load(Ordering::Acquire))
+    }
+
+    /// Seed `task`'s identity flags (used on `fork`/`clone`).
+    pub(crate) fn set_task_identity_flags(&self, task: Handle<Task>, flags: u32) {
+        if let Some(id) = self.task_identity.get_guarded(&self.tasks, task) {
+            id.flags.store(flags, Ordering::Release);
+        }
     }
 
     /// Task `comm` as a NUL-padded 16-byte buffer (`PR_GET_NAME`).
