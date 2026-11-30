@@ -5654,3 +5654,119 @@ commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
   RingFetch long-poll wake 1c            RVRP-wk-fetch         4955-5470        wakes/s ratio 0.70-0.97 (median 0.83) ahead 0/6
   RingFetch long-poll wake 1c            RVRP-inl-fetch        5395-6250        wakes/s ratio 0.81-1.00 (median 0.94) ahead 0/6
 ```
+
+## `RVDT` v1 Plaintext TCP vs mTLS 1.3 (`rvisor-infra-svid`) — Phase 2 Step 4
+
+**Decision: stay on `RVDT` v1 with single-owner `BufferedConn` (no `try_clone()`).** Adding internal mTLS 1.3 (`rustls` + `rvisor-infra-svid` Ed25519 X.509-SVID + `PeerPolicy`, session resumption disabled so every connection verifies the live trust bundle) costs **~7–14% throughput** on small and pipelined in-memory RPCs (median `mTLS / Plain` **0.86–0.93×**, ~1.9–2.4M ops/s on 16c P=16 `DictGet` and ~1.8–2.1M ops/s on 16c P=16 `CounterAdd`) and **~20%** on AEAD-heavy 64 KiB `RingAppend` batches (median **0.80×**, ~482–530k msgs/s ≈ 482–530 MiB/s on 1 core). At 256–1,024 concurrent connections, steady-state `DictGet` throughput stays within **0.90–0.92×** median of plaintext, full mutual TLS 1.3 + Ed25519 SVID handshake adds ~0.4–1.0 ms median connect+ping latency, and `VmRSS` delta rises by ~30–50 KiB per connection (both client and server TLS state in-process). Replacing split `BufReader`/`BufWriter` + `try_clone()` with single-owner `BufferedConn` also halves server socket fd usage (1 fd/conn instead of 2) while preserving B1 complete-frame-gated pipelined flush coalescing over TLS 1.3. This does **not** shift the `RVDT` vs `RvrpServer` decision.
+
+- **Command:**
+  ```sh
+  ulimit -n 16384 && timeout 300 cargo test --release -p rvisor-infra-data --test mtls_bench -- --ignored --nocapture --test-threads=1
+  ```
+- **Commit:** `data-p24-mtls-svid` (stacked on `61b3782c` / PR #921).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2`. Shared host: 1-minute load average 7.95 at start (32 logical CPUs).
+- **What runs:** both variants in-process on `127.0.0.1:0` over identical fresh in-memory `DataService`s, alternating `Plain` / `mTLS1.3` order across 3 trials (150 ms warmup, 1 s measurement window per variant).
+- **Not verified here:** bare-metal Linux, arm64, multi-host NICs, or >1,024 concurrent connections. In-process `VmRSS` deltas reflect glibc arena retention across trials in the same process and include both client and server TLS state.
+
+### Summary: Workloads (3 trials, alternating `Plain` / `mTLS1.3` order)
+
+| Workload | `Plain` min–max | `mTLS1.3` min–max | `mTLS1.3 / Plain` (median) |
+|---|---:|---:|---|
+| `DictGet 64B 1c P=1 mem` (ops/s) | 12,750–49,211 | 11,687–37,672 | 0.77–1.18 (med **0.92**) |
+| `DictGet 64B 1c P=16 mem` (ops/s) | 171,166–197,056 | 148,931–178,689 | 0.87–0.91 (med **0.87**) |
+| `DictGet 64B 16c P=1 mem` (ops/s) | 147,904–682,338 | 127,015–259,685 | 0.38–0.94 (med **0.86**) |
+| `DictGet 64B 16c P=16 mem` (ops/s) | 2,108,661–2,153,598 | 1,916,971–2,392,086 | 0.89–1.12 (med **0.93**) |
+| `CounterAdd 16c P=16 mem` (ops/s) | 2,055,712–2,246,727 | 1,846,012–2,139,298 | 0.90–0.95 (med **0.90**) |
+| `RingAppend 1024B 1c B=64 mem` (msgs/s) | 600,050–817,985 | 482,335–530,001 | 0.65–0.80 (med **0.80**) |
+
+### Summary: Connection Scaling (3 trials per tier, 16 active workers round-robin `DictGet 64B`)
+
+| Connections | `Plain` ops/s (conn+ping p50) | `mTLS1.3` ops/s (conn+ping p50) | `mTLS1.3 / Plain` (median) | `Plain` RSS delta | `mTLS1.3` RSS delta | Threads delta |
+|---:|---|---|---|---:|---:|---:|
+| 64 | 129,349–168,203 (1.30–9.44 ms) | 138,085–362,183 (1.59–7.10 ms) | 1.07–2.40 (med 1.46; WSL2 jitter) | +6.4–14.6 MiB | +7.9–16.0 MiB | +82 |
+| 256 | 130,684–196,937 (1.25–3.23 ms) | 117,155–120,157 (1.58–1.92 ms) | 0.61–0.91 (med **0.90**) | +18.1–39.5 MiB | +32.4–42.2 MiB | +274 |
+| 1024 | 112,293–130,188 (1.24–1.46 ms) | 116,305–171,833 (1.62–2.48 ms) | 0.89–1.53 (med **0.92**) | +107.6–153.4 MiB | +123.4–204.3 MiB | +1042 |
+
+### Raw output
+
+```text
+=== rvisor-infra-data: Plaintext TCP vs mTLS 1.3 Connection Scaling (64 / 256 / 1024c) ===
+trials: 3, active workers: 16 round-robin DictGet 64B
+=== tier: 64 concurrent connections ===
+  trial 1/3   64c Plain     168203 ops/s  p50=  88.1us p99=  293.5us  conn+ping= 180.8ms (p50=9442.2us p99=90171.2us)  rss=  4.1-> 18.7MiB (delta  +14.6MiB)  threads=+82
+  trial 1/3   64c mTLS1.3   246277 ops/s  p50=  39.7us p99=  368.1us  conn+ping=  16.1ms (p50=3184.2us p99= 6700.6us)  rss= 15.6-> 31.5MiB (delta  +16.0MiB)  threads=+82
+  trial 2/3   64c mTLS1.3   362183 ops/s  p50=  21.9us p99=  204.2us  conn+ping=  31.8ms (p50=7102.5us p99=11178.7us)  rss= 32.7-> 40.7MiB (delta   +7.9MiB)  threads=+82
+  trial 2/3   64c Plain     150934 ops/s  p50=  97.6us p99=  338.4us  conn+ping=  10.8ms (p50=1529.6us p99= 5275.3us)  rss= 43.2-> 49.7MiB (delta   +6.4MiB)  threads=+82
+  trial 3/3   64c Plain     129349 ops/s  p50= 116.8us p99=  288.6us  conn+ping=  10.2ms (p50=1301.7us p99= 5470.3us)  rss= 50.9-> 59.0MiB (delta   +8.2MiB)  threads=+82
+  trial 3/3   64c mTLS1.3   138085 ops/s  p50= 102.4us p99=  425.8us  conn+ping=  16.6ms (p50=1585.3us p99= 5914.9us)  rss= 59.3-> 67.8MiB (delta   +8.5MiB)  threads=+82
+  summary 64c Plain: 129349-168203 ops/s  hs_p50=1301.7-9442.2us  rss_delta=+6.4..+14.6MiB
+  summary 64c mTLS : 138085-362183 ops/s  hs_p50=1585.3-7102.5us  rss_delta=+7.9..+16.0MiB  ratio 1.07-2.40 (med 1.46)
+=== tier: 256 concurrent connections ===
+  trial 1/3  256c Plain     196937 ops/s  p50=  62.8us p99=  291.9us  conn+ping= 184.1ms (p50=3227.5us p99=69537.1us)  rss= 67.1->106.6MiB (delta  +39.5MiB)  threads=+274
+  trial 1/3  256c mTLS1.3   119516 ops/s  p50= 130.3us p99=  217.5us  conn+ping=  35.2ms (p50=1917.0us p99= 5251.1us)  rss= 84.8->127.0MiB (delta  +42.2MiB)  threads=+274
+  trial 2/3  256c mTLS1.3   120157 ops/s  p50= 129.6us p99=  210.5us  conn+ping=  30.9ms (p50=1619.9us p99= 5248.8us)  rss=110.8->143.2MiB (delta  +32.4MiB)  threads=+274
+  trial 2/3  256c Plain     132494 ops/s  p50= 117.7us p99=  193.7us  conn+ping=  25.1ms (p50=1253.9us p99= 5190.6us)  rss=110.6->128.7MiB (delta  +18.1MiB)  threads=+274
+  trial 3/3  256c Plain     130684 ops/s  p50= 118.4us p99=  200.1us  conn+ping=  31.4ms (p50=1268.8us p99= 5287.2us)  rss=107.7->135.0MiB (delta  +27.3MiB)  threads=+274
+  trial 3/3  256c mTLS1.3   117155 ops/s  p50= 130.7us p99=  241.5us  conn+ping=  30.4ms (p50=1581.1us p99= 5691.2us)  rss=105.2->142.1MiB (delta  +36.8MiB)  threads=+274
+  summary 256c Plain: 130684-196937 ops/s  hs_p50=1253.9-3227.5us  rss_delta=+18.1..+39.5MiB
+  summary 256c mTLS : 117155-120157 ops/s  hs_p50=1581.1-1917.0us  rss_delta=+32.4..+42.2MiB  ratio 0.61-0.91 (med 0.90)
+=== tier: 1024 concurrent connections ===
+  trial 1/3 1024c Plain     130188 ops/s  p50= 119.2us p99=  204.3us  conn+ping= 163.7ms (p50=1457.7us p99=21758.3us)  rss=104.0->257.3MiB (delta +153.4MiB)  threads=+1042
+  trial 1/3 1024c mTLS1.3   116305 ops/s  p50= 134.5us p99=  237.8us  conn+ping= 135.0ms (p50=1717.4us p99= 5460.2us)  rss=206.7->411.0MiB (delta +204.3MiB)  threads=+1042
+  trial 2/3 1024c mTLS1.3   116401 ops/s  p50= 134.6us p99=  256.7us  conn+ping= 130.8ms (p50=1619.3us p99= 5716.3us)  rss=310.2->440.6MiB (delta +130.4MiB)  threads=+1042
+  trial 2/3 1024c Plain     126121 ops/s  p50= 122.6us p99=  232.1us  conn+ping=  84.9ms (p50=1257.5us p99= 5033.7us)  rss=313.4->444.3MiB (delta +130.8MiB)  threads=+1042
+  trial 3/3 1024c Plain     112293 ops/s  p50= 117.9us p99= 1009.8us  conn+ping=  87.3ms (p50=1238.7us p99= 5189.8us)  rss=323.0->430.7MiB (delta +107.6MiB)  threads=+1042
+  trial 3/3 1024c mTLS1.3   171833 ops/s  p50=  37.9us p99= 1564.5us  conn+ping= 292.4ms (p50=2482.8us p99=13574.4us)  rss=324.0->447.4MiB (delta +123.4MiB)  threads=+1042
+  summary 1024c Plain: 112293-130188 ops/s  hs_p50=1238.7-1457.7us  rss_delta=+107.6..+153.4MiB
+  summary 1024c mTLS : 116305-171833 ops/s  hs_p50=1619.3-2482.8us  rss_delta=+123.4..+204.3MiB  ratio 0.89-1.53 (med 0.92)
+
+=== rvisor-infra-data: Plaintext TCP vs mTLS 1.3 (rvisor-infra-svid) Workloads ===
+trials: 3, warmup: 150ms, measure: 1s
+--- trial 1/3 ---
+  DictGet 64B 1c P=1 mem         Plain           49211 ops/s  p50=    16.3us p99=    83.2us
+  DictGet 64B 1c P=1 mem         mTLS1.3         37672 ops/s  p50=    18.0us p99=   132.1us
+  DictGet 64B 1c P=16 mem        Plain          171166 ops/s  p50=    88.3us p99=   153.8us
+  DictGet 64B 1c P=16 mem        mTLS1.3        148931 ops/s  p50=   102.8us p99=   173.7us
+  DictGet 64B 16c P=1 mem        Plain          682338 ops/s  p50=    16.2us p99=   121.6us
+  DictGet 64B 16c P=1 mem        mTLS1.3        259685 ops/s  p50=    32.6us p99=   185.0us
+  DictGet 64B 16c P=16 mem       Plain         2127412 ops/s  p50=   121.4us p99=   190.8us
+  DictGet 64B 16c P=16 mem       mTLS1.3       2392086 ops/s  p50=   125.6us p99=   208.2us
+  CounterAdd 16c P=16 mem        Plain         2246727 ops/s  p50=   118.7us p99=   228.5us
+  CounterAdd 16c P=16 mem        mTLS1.3       2139298 ops/s  p50=   128.7us p99=   261.8us
+  RingAppend 1024B 1c B=64 mem   Plain          817985 msgs/s p50=    48.4us p99=   215.7us
+  RingAppend 1024B 1c B=64 mem   mTLS1.3        530001 msgs/s p50=   123.1us p99=   289.7us
+--- trial 2/3 ---
+  DictGet 64B 1c P=1 mem         mTLS1.3         24228 ops/s  p50=    18.6us p99=   147.1us
+  DictGet 64B 1c P=1 mem         Plain           20482 ops/s  p50=    20.5us p99=   146.3us
+  DictGet 64B 1c P=16 mem        mTLS1.3        163873 ops/s  p50=    92.7us p99=   164.4us
+  DictGet 64B 1c P=16 mem        Plain          189039 ops/s  p50=    81.6us p99=   140.8us
+  DictGet 64B 16c P=1 mem        mTLS1.3        146643 ops/s  p50=   123.4us p99=   198.2us
+  DictGet 64B 16c P=1 mem        Plain          155882 ops/s  p50=   112.6us p99=   179.0us
+  DictGet 64B 16c P=16 mem       mTLS1.3       1965230 ops/s  p50=   133.1us p99=   211.5us
+  DictGet 64B 16c P=16 mem       Plain         2108661 ops/s  p50=   120.6us p99=   182.5us
+  CounterAdd 16c P=16 mem        mTLS1.3       1846012 ops/s  p50=   132.2us p99=   236.5us
+  CounterAdd 16c P=16 mem        Plain         2055712 ops/s  p50=   120.2us p99=   209.4us
+  RingAppend 1024B 1c B=64 mem   mTLS1.3        482335 msgs/s p50=   126.5us p99=   222.1us
+  RingAppend 1024B 1c B=64 mem   Plain          600050 msgs/s p50=    99.2us p99=   180.1us
+--- trial 3/3 ---
+  DictGet 64B 1c P=1 mem         Plain           12750 ops/s  p50=    75.4us p99=   135.0us
+  DictGet 64B 1c P=1 mem         mTLS1.3         11687 ops/s  p50=    81.0us p99=   138.4us
+  DictGet 64B 1c P=16 mem        Plain          197056 ops/s  p50=    77.9us p99=   136.6us
+  DictGet 64B 1c P=16 mem        mTLS1.3        178689 ops/s  p50=    85.4us p99=   154.3us
+  DictGet 64B 16c P=1 mem        Plain          147904 ops/s  p50=   110.3us p99=   158.5us
+  DictGet 64B 16c P=1 mem        mTLS1.3        127015 ops/s  p50=   125.0us p99=   194.0us
+  DictGet 64B 16c P=16 mem       Plain         2153598 ops/s  p50=   118.8us p99=   178.9us
+  DictGet 64B 16c P=16 mem       mTLS1.3       1916971 ops/s  p50=   132.0us p99=   192.9us
+  CounterAdd 16c P=16 mem        Plain         2092516 ops/s  p50=   117.6us p99=   200.5us
+  CounterAdd 16c P=16 mem        mTLS1.3       1884110 ops/s  p50=   129.8us p99=   223.4us
+  RingAppend 1024B 1c B=64 mem   Plain          620424 msgs/s p50=    98.3us p99=   177.3us
+  RingAppend 1024B 1c B=64 mem   mTLS1.3        496393 msgs/s p50=   122.7us p99=   216.9us
+--- summary over 3 trials: min-max rate; ratio = mTLS1.3 / Plain ---
+  DictGet 64B 1c P=1 mem         Plain     12750-49211     ops/s  | mTLS     11687-37672     | ratio 0.77-1.18 (med 0.92)
+  DictGet 64B 1c P=16 mem        Plain    171166-197056    ops/s  | mTLS    148931-178689    | ratio 0.87-0.91 (med 0.87)
+  DictGet 64B 16c P=1 mem        Plain    147904-682338    ops/s  | mTLS    127015-259685    | ratio 0.38-0.94 (med 0.86)
+  DictGet 64B 16c P=16 mem       Plain   2108661-2153598   ops/s  | mTLS   1916971-2392086   | ratio 0.89-1.12 (med 0.93)
+  CounterAdd 16c P=16 mem        Plain   2055712-2246727   ops/s  | mTLS   1846012-2139298   | ratio 0.90-0.95 (med 0.90)
+  RingAppend 1024B 1c B=64 mem   Plain    600050-817985    msgs/s | mTLS    482335-530001    | ratio 0.65-0.80 (med 0.80)
+```

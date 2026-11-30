@@ -517,6 +517,10 @@ impl BrokerTransport for GpuioBrokerTransport {
         Ok(self.register_local_fd(owned))
     }
 
+    fn export_device_fd(&self, fd: BrokerFdId) -> Result<OwnedFd, PassthroughError> {
+        self.export_owned_fd(fd)
+    }
+
     fn map_transient(
         &self,
         extent: ExtentRun,

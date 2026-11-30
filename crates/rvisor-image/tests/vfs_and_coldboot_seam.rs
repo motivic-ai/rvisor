@@ -234,6 +234,7 @@ fn linux_rdev_encoding_matches_glibc_makedev() {
         }],
         extents: vec![],
         string_pool: b"null".to_vec(),
+        xattrs: Default::default(),
     };
     idx.validate().unwrap();
 }

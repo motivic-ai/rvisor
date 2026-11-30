@@ -60,6 +60,11 @@ pub fn init_linux_host() {
     let _ = host_state();
 }
 
+/// The `BackingRegistry` of the `PtracePlatform` guests run on (device descriptors).
+pub fn platform_registry() -> Arc<BackingRegistry> {
+    host_state().platform.registry()
+}
+
 /// Fresh `<tmp>/<prefix>-<pid>-<n>` directory removed on drop.
 pub struct TempDir(pub PathBuf);
 

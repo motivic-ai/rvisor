@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use rvisor_kernel_arch::AddressSpaceLayout;
 use rvisor_kernel_core::{
-    ExtentRun, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot, SpaceId,
+    DeviceRange, ExtentRun, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
+    SpaceId,
 };
 
 /// Thin wrapper over a [`Platform`] implementation exposing only the
@@ -69,6 +70,17 @@ impl<P: Platform> PlatformOps<P> {
         prot: Prot,
     ) -> Result<(), PlatformError> {
         self.inner.map(space, at, MapSource::Extents(run), prot)
+    }
+
+    #[inline]
+    pub(crate) fn map_device(
+        &self,
+        space: SpaceId,
+        at: GuestRange,
+        dev: DeviceRange,
+        prot: Prot,
+    ) -> Result<(), PlatformError> {
+        self.inner.map(space, at, MapSource::Device(dev), prot)
     }
 
     #[inline]

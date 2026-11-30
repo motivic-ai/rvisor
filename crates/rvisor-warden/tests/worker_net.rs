@@ -638,9 +638,11 @@ impl Worker {
             pass_interval_ms: 0,
             inherit_warden_stdout: std::env::var_os("RVISOR_WORKER_NET_GUEST_STDOUT").is_some(),
             peer_key_file: None,
+            cgroup_root: None,
             net,
             spec_validator: None,
             snapshot_committed_hook: None,
+            job_lifecycle_hooks: Vec::new(),
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);

@@ -515,6 +515,12 @@ fn curated_issue_6_presets_filter_exact_tiers() {
         Preset::parse("threads-readiness-pty").unwrap(),
         Preset::ThreadsReadinessPty
     );
+    assert_eq!(Preset::parse("tier3").unwrap(), Preset::NetSockets);
+    assert_eq!(Preset::parse("net-sockets").unwrap(), Preset::NetSockets);
+    assert_eq!(
+        Preset::parse("tier3:net-sockets").unwrap(),
+        Preset::NetSockets
+    );
     assert!(Preset::parse("nonexistent").is_err());
 
     // Tier 0 (g1-adjacent)
@@ -576,6 +582,33 @@ fn curated_issue_6_presets_filter_exact_tiers() {
         assert_eq!(Preset::for_binary(name), Some(Preset::ThreadsReadinessPty));
     }
 
+    // Tier 3 (net-sockets)
+    for name in [
+        "socket_test",
+        "tcp_socket_test",
+        "udp_socket_test",
+        "socket_unix_stream_test",
+        "socket_unix_dgram_local_test",
+        "socket_unix_seqpacket_local_test",
+        "socket_unix_pair_test",
+        "socket_ip_tcp_loopback_test",
+        "socket_ip_udp_loopback_test",
+        "socket_ipv4_udp_unbound_loopback_test",
+        "socket_ipv6_udp_unbound_loopback_test",
+        "socket_netlink_route_test",
+        "socket_netlink_uevent_test",
+        "socket_domain_test",
+        "socket_capability_test",
+        "socket_blocking_local_test",
+        "socket_non_stream_blocking_local_test",
+    ] {
+        assert!(
+            Preset::NetSockets.matches_binary(name),
+            "tier3 should match {name}"
+        );
+        assert_eq!(Preset::for_binary(name), Some(Preset::NetSockets));
+    }
+
     assert!(!Preset::G1Adjacent.matches_binary("socket_tcp_test"));
     assert_eq!(Preset::for_binary("socket_tcp_test"), None);
 
@@ -583,7 +616,13 @@ fn curated_issue_6_presets_filter_exact_tiers() {
     #[cfg(unix)]
     {
         let tmp = TempDir::new("rvisor-preset-dir").unwrap();
-        for name in ["brk_test", "pipe_test", "futex_test", "socket_tcp_test"] {
+        for name in [
+            "brk_test",
+            "pipe_test",
+            "futex_test",
+            "tcp_socket_test",
+            "socket_tcp_test",
+        ] {
             write_exec_script(&tmp.path().join(name), "#!/bin/sh\nexit 0\n");
         }
         let t0 = discover_binaries(tmp.path(), None, Some(Preset::G1Adjacent), None, None).unwrap();
@@ -607,6 +646,11 @@ fn curated_issue_6_presets_filter_exact_tiers() {
         assert_eq!(
             t2.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
             vec!["futex_test"]
+        );
+        let t3 = discover_binaries(tmp.path(), None, Some(Preset::NetSockets), None, None).unwrap();
+        assert_eq!(
+            t3.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            vec!["tcp_socket_test"]
         );
     }
 }

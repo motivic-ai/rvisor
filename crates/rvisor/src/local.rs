@@ -129,7 +129,7 @@ pub struct LocalUpOptions {
     pub api_key_file: Option<PathBuf>,
     /// Serve a non-loopback `bind_host` without a key.
     pub insecure_no_auth: bool,
-    /// Mode 0600 file with what a client on another machine needs: URL, key, spec digest.
+    /// Mode 0600 file with what a client on another machine needs: API/RPC URLs, key, spec digest.
     pub client_env: Option<PathBuf>,
     pub startup_timeout: Duration,
     pub null_worker_capacity: u32,
@@ -406,6 +406,7 @@ pub fn install_termination_flag() -> Arc<AtomicBool> {
 pub struct LocalStack {
     api_addr: SocketAddr,
     api_url: String,
+    rpc_addr: Option<SocketAddr>,
     rpc_url: Option<String>,
     data_addr: Option<SocketAddr>,
     data_url: Option<String>,
@@ -480,6 +481,7 @@ impl LocalStack {
                 Ok(real_parts) => Self {
                     api_addr: real_parts.api_addr,
                     api_url: format!("http://{}", real_parts.api_addr),
+                    rpc_addr: real_parts.rpc_addr,
                     rpc_url: real_parts.rpc_url(),
                     data_addr: None,
                     data_url: None,
@@ -554,6 +556,12 @@ impl LocalStack {
                 "RVISOR_API_URL={}\n",
                 client_api_url(opts.bind_host, stack.api_addr)
             );
+            if let Some(rpc_addr) = stack.rpc_addr {
+                content.push_str(&format!(
+                    "RVISOR_RPC_URL={}\n",
+                    client_rpc_url(opts.bind_host, rpc_addr)
+                ));
+            }
             if let Some(ref key) = opts.api_key {
                 content.push_str(&format!("RVISOR_API_KEY={key}\n"));
             }
@@ -770,6 +778,7 @@ impl LocalStack {
         Ok(Self {
             api_addr,
             api_url,
+            rpc_addr: None,
             rpc_url: None,
             data_addr: None,
             data_url: None,
@@ -797,6 +806,7 @@ impl LocalStack {
         Ok(Self {
             api_addr: parts.api_addr,
             api_url: format!("http://{}", parts.api_addr),
+            rpc_addr: parts.rpc_addr,
             rpc_url: parts.rpc_url(),
             data_addr: None,
             data_url: None,
@@ -874,14 +884,26 @@ impl LocalShellGuest {
     }
 }
 
+/// Format an endpoint URL as a client elsewhere sees it: an unspecified bind stays unspecified,
+/// so a remote client must name the address it reaches instead of dialing its own loopback.
+fn client_endpoint_url(scheme: &str, bind_host: IpAddr, addr: SocketAddr) -> String {
+    if bind_host.is_unspecified() {
+        format!("{scheme}://{}", SocketAddr::new(bind_host, addr.port()))
+    } else {
+        format!("{scheme}://{addr}")
+    }
+}
+
 /// The API's URL as a client elsewhere sees it: an unspecified bind stays unspecified, so a
 /// client must name the address it reaches instead of dialing its own loopback.
 fn client_api_url(bind_host: IpAddr, api_addr: SocketAddr) -> String {
-    if bind_host.is_unspecified() {
-        format!("http://{}", SocketAddr::new(bind_host, api_addr.port()))
-    } else {
-        format!("http://{api_addr}")
-    }
+    client_endpoint_url("http", bind_host, api_addr)
+}
+
+/// The RVRP endpoint URL as a client elsewhere sees it: an unspecified bind stays unspecified,
+/// so a client must name the address it reaches instead of dialing its own loopback.
+fn client_rpc_url(bind_host: IpAddr, rpc_addr: SocketAddr) -> String {
+    client_endpoint_url("rvrp", bind_host, rpc_addr)
 }
 
 /// Write `path` (mode 0600) with a fresh random key unless it already exists.
@@ -1102,6 +1124,24 @@ pub fn seed_ubuntu_shell_blob(
     Ok(shell_guest)
 }
 
+/// Build the `rvisor-infra-scheduler` command. Both `WorkerKind::Warden` (`rvisor-worker`) and
+/// `WorkerKind::Null` (`rvisor-bench null-worker`) renew their leases automatically (#432, #914),
+/// so `--lease-duration-ms` is omitted and the scheduler uses its real default lease duration.
+fn build_scheduler_command(
+    sched_bin: &Path,
+    sched_state: &Path,
+    sched_addr_file: &Path,
+) -> Command {
+    let mut cmd = Command::new(sched_bin);
+    cmd.arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--state-dir")
+        .arg(sched_state)
+        .arg("--addr-file")
+        .arg(sched_addr_file);
+    cmd
+}
+
 impl RealParts {
     fn rpc_url(&self) -> Option<String> {
         self.rpc_addr.map(|a| format!("rvrp://{a}"))
@@ -1267,20 +1307,7 @@ fn start_real_components(
     let sched_addr_file = state_dir.join("sched.addr");
     let api_addr_file = state_dir.join("api.addr");
 
-    let mut sched_cmd = Command::new(&sched_bin);
-    sched_cmd
-        .arg("--listen")
-        .arg("127.0.0.1:0")
-        .arg("--state-dir")
-        .arg(&sched_state)
-        .arg("--addr-file")
-        .arg(&sched_addr_file);
-    if opts.worker == WorkerKind::Null {
-        // `rvisor-bench null-worker` does not renew its lease yet; keep a long lease so
-        // null-worker sessions are not fenced after the default 25 s window.
-        // `rvisor-worker` renews leases automatically (#432) and uses the scheduler default.
-        sched_cmd.args(["--lease-duration-ms", "2592000000"]);
-    }
+    let mut sched_cmd = build_scheduler_command(&sched_bin, &sched_state, &sched_addr_file);
     let mut sched_child = ChildGuard::spawn(&mut sched_cmd, "rvisor-infra-scheduler")?;
     let sched_addr = wait_for_addr_or_stdout(
         &sched_addr_file,
@@ -2078,18 +2105,53 @@ mod tests {
     #[test]
     fn client_url_keeps_an_unspecified_bind_unspecified() {
         let bound = SocketAddr::from(([127, 0, 0, 1], 7411));
-        for (host, url) in [
-            ("0.0.0.0", "http://0.0.0.0:7411"),
-            ("::", "http://[::]:7411"),
-            ("127.0.0.1", "http://127.0.0.1:7411"),
+        for (host, http_url, rpc_url) in [
+            ("0.0.0.0", "http://0.0.0.0:7411", "rvrp://0.0.0.0:7411"),
+            ("::", "http://[::]:7411", "rvrp://[::]:7411"),
+            (
+                "127.0.0.1",
+                "http://127.0.0.1:7411",
+                "rvrp://127.0.0.1:7411",
+            ),
         ] {
-            assert_eq!(client_api_url(host.parse().unwrap(), bound), url);
+            let bind_host: IpAddr = host.parse().unwrap();
+            assert_eq!(client_api_url(bind_host, bound), http_url);
+            assert_eq!(client_rpc_url(bind_host, bound), rpc_url);
         }
         let specific = SocketAddr::from(([192, 0, 2, 10], 7411));
         assert_eq!(
             client_api_url(specific.ip(), specific),
             "http://192.0.2.10:7411"
         );
+        assert_eq!(
+            client_rpc_url(specific.ip(), specific),
+            "rvrp://192.0.2.10:7411"
+        );
+    }
+
+    #[test]
+    fn scheduler_command_omits_lease_duration_standin() {
+        let cmd = build_scheduler_command(
+            Path::new("/bin/rvisor-infra-scheduler"),
+            Path::new("/tmp/sched-state"),
+            Path::new("/tmp/sched.addr"),
+        );
+        let args: Vec<&str> = cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf-8 arg"))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--listen",
+                "127.0.0.1:0",
+                "--state-dir",
+                "/tmp/sched-state",
+                "--addr-file",
+                "/tmp/sched.addr",
+            ]
+        );
+        assert!(!args.contains(&"--lease-duration-ms"));
     }
 
     #[test]

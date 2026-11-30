@@ -422,6 +422,11 @@ class WorkerInfo:
     arch: str | None = None
     reclaimable: bool | None = None
     draining: bool | None = None
+    region_id: str | None = None
+    az_id: str | None = None
+    vpc_id: str | None = None
+    cpus: int | None = None
+    mem_mb: int | None = None
     cpu_millis_total: int | None = None
     cpu_millis_available: int | None = None
     memory_mib_total: int | None = None
@@ -448,6 +453,11 @@ class WorkerInfo:
             arch=_opt_str(data, "arch"),
             reclaimable=_opt_bool(data, "reclaimable"),
             draining=_opt_bool(data, "draining"),
+            region_id=_opt_str(data, "region_id") or None,
+            az_id=_opt_str(data, "az_id") or None,
+            vpc_id=_opt_str(data, "vpc_id") or None,
+            cpus=_opt_int(data, "cpus"),
+            mem_mb=_opt_int(data, "mem_mb"),
             cpu_millis_total=_opt_int(data, "cpu_millis_total", "cpu_millis"),
             cpu_millis_available=_opt_int(data, "cpu_millis_available"),
             memory_mib_total=_opt_int(data, "memory_mib_total", "memory_mib"),

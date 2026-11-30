@@ -33,7 +33,8 @@ use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
-    SIG_SETMASK, SIGBUS, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SigInfo,
+    SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG,
+    SigInfo,
 };
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64, FpState, UserPtRegs, regset};
 use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
@@ -1828,18 +1829,27 @@ fn run_guest_once(
         drain_pending_signal(exec_tid, SIG_KICK)?;
     }
 
-    if stop_sig == SIGSEGV || stop_sig == SIGBUS {
-        return Ok(Exit::Fault {
+    Ok(classify_stop_signal(stop_sig, &siginfo))
+}
+
+fn classify_stop_signal(stop_sig: i32, siginfo: &SigInfo) -> Exit {
+    // Only address/protection faults (`SIGSEGV` + `SEGV_MAPERR`/`SEGV_ACCERR`) produce
+    // `Exit::Fault`. Non-page-fault `SIGSEGV` (`SI_USER`, `SI_KERNEL`, MTE, etc.) and every
+    // `SIGBUS` (`BUS_ADRERR` past the end of a device or a shrunk file, `BUS_ADRALN`
+    // alignment faults, etc.) are reported as `Exit::Signal`, matching `ptrace/x86_64.rs`
+    // and both systrap backends.
+    if stop_sig == SIGSEGV && (siginfo.code == SEGV_MAPERR || siginfo.code == SEGV_ACCERR) {
+        return Exit::Fault {
             addr: siginfo.addr(),
             access: Access::UNKNOWN,
-        });
+        };
     }
 
-    Ok(Exit::Signal(SignalInfo {
+    Exit::Signal(SignalInfo {
         signo: siginfo.signo,
         code: siginfo.code,
         addr: siginfo.addr(),
-    }))
+    })
 }
 
 // ============================================================================
@@ -2186,5 +2196,54 @@ impl Platform for PtracePlatform {
 
     fn take_dirty(&self) -> Option<DirtyFrames> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_abi::signal::{BUS_ADRALN, BUS_ADRERR, SI_KERNEL, SI_USER, SIGBUS};
+
+    #[test]
+    fn classify_stop_signal_restricts_exit_fault_to_page_fault_segv_codes() {
+        let addr = 0x0000_0000_1234_5678u64;
+
+        for code in [SEGV_MAPERR, SEGV_ACCERR] {
+            let info = SigInfo::fault(SIGSEGV, code, addr);
+            assert_eq!(
+                classify_stop_signal(SIGSEGV, &info),
+                Exit::Fault {
+                    addr,
+                    access: Access::UNKNOWN,
+                },
+                "SIGSEGV with si_code={code} must map to Exit::Fault"
+            );
+        }
+
+        for code in [SI_USER, SI_KERNEL, 9 /* SEGV_MTESERR */] {
+            let info = SigInfo::fault(SIGSEGV, code, addr);
+            assert_eq!(
+                classify_stop_signal(SIGSEGV, &info),
+                Exit::Signal(SignalInfo {
+                    signo: SIGSEGV,
+                    code,
+                    addr,
+                }),
+                "non-page-fault SIGSEGV with si_code={code} must map to Exit::Signal"
+            );
+        }
+
+        for code in [BUS_ADRERR, BUS_ADRALN] {
+            let info = SigInfo::fault(SIGBUS, code, addr);
+            assert_eq!(
+                classify_stop_signal(SIGBUS, &info),
+                Exit::Signal(SignalInfo {
+                    signo: SIGBUS,
+                    code,
+                    addr,
+                }),
+                "SIGBUS with si_code={code} must map to Exit::Signal"
+            );
+        }
     }
 }

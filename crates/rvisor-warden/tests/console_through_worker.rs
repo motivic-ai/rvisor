@@ -193,7 +193,9 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         snapshot_committed_hook: None,
         inherit_warden_stdout: false,
         peer_key_file: None,
+        cgroup_root: None,
         net: None,
+        job_lifecycle_hooks: Vec::new(),
     };
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
 
