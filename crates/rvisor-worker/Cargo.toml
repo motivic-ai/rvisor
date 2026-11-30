@@ -43,3 +43,7 @@ harness = false
 [[bench]]
 name = "console"
 harness = false
+
+[[bench]]
+name = "live_upgrade_cutover"
+harness = false
