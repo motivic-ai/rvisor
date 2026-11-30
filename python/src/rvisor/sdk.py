@@ -89,6 +89,7 @@ from .errors import (
     ConfigurationError,
     DataError,
     DataTimeoutError,
+    DrainingError,
     FutureError,
     FutureResolvedError,
     LockContendedError,
@@ -774,9 +775,20 @@ class Sandbox:
             snapshot=snapshot,
         )
 
-    def attach(self, *, offset: int = 0, kill_on_close: bool = False) -> ConsoleSession:
+    def attach(
+        self,
+        *,
+        offset: int = 0,
+        kill_on_close: bool = False,
+        heartbeat_timeout: float | None = None,
+    ) -> ConsoleSession:
         """Attach to this sandbox's console (`rvisor-console/1`); see `ConsoleSession`."""
-        return self._client.attach_console(self._info.job_id, offset=offset, kill_on_close=kill_on_close)
+        return self._client.attach_console(
+            self._info.job_id,
+            offset=offset,
+            kill_on_close=kill_on_close,
+            heartbeat_timeout=heartbeat_timeout,
+        )
 
     def interact(
         self,
@@ -785,6 +797,7 @@ class Sandbox:
         raw: bool | None = None,
         stdin_fd: int = 0,
         stdout_fd: int = 1,
+        heartbeat_timeout: float | None = 10.0,
     ) -> int:
         """Attach the local terminal to this sandbox's console until its main process exits,
         and return the status to exit with (see `rvisor.console.interact`).
@@ -792,7 +805,7 @@ class Sandbox:
         `with rvisor.Sandbox(spec_digest=..., wait_ready=True) as sb: sys.exit(sb.interact(kill_on_close=True))`
         is `rvisor shell`: the sandbox is terminated on the way out.
         """
-        with self.attach(kill_on_close=kill_on_close) as session:
+        with self.attach(kill_on_close=kill_on_close, heartbeat_timeout=heartbeat_timeout) as session:
             return console_interact(session, raw=raw, stdin_fd=stdin_fd, stdout_fd=stdout_fd)
 
     def output(self, *, offset: int = 0) -> SandboxOutput:
@@ -1420,6 +1433,7 @@ class _RvisorNamespace:
     TimeoutError = TimeoutError
     DataError = DataError
     DataTimeoutError = DataTimeoutError
+    DrainingError = DrainingError
     NotLeaderError = NotLeaderError
     RingLaggedError = RingLaggedError
     LockError = LockError
