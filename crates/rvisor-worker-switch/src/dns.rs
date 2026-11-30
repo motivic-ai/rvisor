@@ -155,17 +155,39 @@ impl UpstreamResolver for UdpUpstreamResolver {
             .map_err(|e| DnsError::UpstreamFailure(format!("timeout failed: {e}")))?;
         sock.send_to(query_wire, self.upstream)
             .map_err(|e| DnsError::UpstreamFailure(format!("send failed: {e}")))?;
+        let deadline = std::time::Instant::now() + self.timeout;
+        let expected_txid = (query_wire.len() >= 2).then(|| [query_wire[0], query_wire[1]]);
         let mut buf = vec![0u8; 4096];
-        let (n, _) = sock
-            .recv_from(&mut buf)
-            .map_err(|e| DnsError::UpstreamFailure(format!("recv failed: {e}")))?;
-        buf.truncate(n);
-        Ok(buf)
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(DnsError::UpstreamFailure(
+                    "recv timed out waiting for matching DNS reply".into(),
+                ));
+            }
+            sock.set_read_timeout(Some(remaining))
+                .map_err(|e| DnsError::UpstreamFailure(format!("timeout failed: {e}")))?;
+            let (n, peer) = sock
+                .recv_from(&mut buf)
+                .map_err(|e| DnsError::UpstreamFailure(format!("recv failed: {e}")))?;
+            if peer != self.upstream {
+                continue;
+            }
+            if let Some(txid) = expected_txid
+                && (n < 2 || buf[..2] != txid)
+            {
+                continue;
+            }
+            buf.truncate(n);
+            return Ok(buf);
+        }
     }
 }
 
 /// Parse `nameserver` entries from a `/etc/resolv.conf`-formatted string into
 /// UDP port 53 [`SocketAddr`]s, preserving order and deduplicating entries.
+/// Unscoped IPv6 link-local addresses (`fe80::/10`) are skipped because
+/// `SocketAddr` cannot carry an interface scope ID via `IpAddr::parse`.
 pub fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for raw_line in contents.lines() {
@@ -177,9 +199,11 @@ pub fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
         let Some(addr_str) = parts.next() else {
             continue;
         };
-        // Strip optional IPv6 scope/zone identifier (e.g. `fe80::1%eth0`).
         let ip_str = addr_str.split('%').next().unwrap_or(addr_str);
         if let Ok(ip) = ip_str.parse::<IpAddr>() {
+            if matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+                continue;
+            }
             let sock = SocketAddr::new(ip, 53);
             if !out.contains(&sock) {
                 out.push(sock);
@@ -1292,7 +1316,6 @@ options timeout:2 attempts:2
                 "1.1.1.1:53".parse::<SocketAddr>().unwrap(),
                 "8.8.8.8:53".parse::<SocketAddr>().unwrap(),
                 "[2606:4700:4700::1111]:53".parse::<SocketAddr>().unwrap(),
-                "[fe80::1]:53".parse::<SocketAddr>().unwrap(),
             ]
         );
     }

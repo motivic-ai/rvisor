@@ -2428,7 +2428,7 @@ Both workloads pass identical `apt-get` options across all three columns: `-o AP
 - **Commands:**
   - Workload B: `cargo test --release -p rvisor-warden --test m6_demo1_ubuntu_apt bench_m6_demo1_hermetic_3col -- --ignored --nocapture`
   - Workload A: `cargo test --release -p rvisor-warden --test m6_demo1_ubuntu_apt bench_m6_demo1_real_internet_3col -- --ignored --nocapture`
-- **Commit:** identical code to the commit containing this record on branch `net-step2-m6-demo1`
+- **Commit:** `fbdb0507` (branch `net-step2-m6-demo1`)
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`opt-level = 3`)
 - **Comparator:** gVisor `runsc version release-20261123.2`, `--platform=systrap --rootless --ignore-cgroups --network=host`
 - **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 hardware threads, `x86_64`, 64-byte cache lines, 4 KiB pages), 78 GiB RAM, Ubuntu 24.04 under WSL2, **Linux `6.18.58.1-microsoft-standard-WSL2`**. Shared host; 1-minute load average `5.23` at start and `9.85` at end.
