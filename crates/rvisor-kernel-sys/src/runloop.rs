@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSTOP, SIGTERM, SigInfo, SigSet,
+    SEGV_ACCERR, SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSTOP, SIGTERM, SigInfo, SigSet,
 };
 use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
 use rvisor_kernel_arch::x86_64::{
@@ -441,7 +441,16 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
 ) -> Result<RunLoopOutcome, RunLoopError> {
     let guest_arch = platform.caps().arch;
     let insn_len = syscall_insn_len(guest_arch);
+    let page_mask = !(mm.layout().page_size - 1);
     let mut stats = RunLoopStats::default();
+    // On imprecise platforms (e.g. `ptrace`, which reports `Access::UNKNOWN`),
+    // a concurrent vCPU in the same `AddressSpace` can map or upgrade a page
+    // (or its fault-around window) between hardware trap and `handle_fault`
+    // acquiring `active_lock`. `handle_fault` then sees `cur_prot.contains(safe_prot)`
+    // and returns `SEGV_ACCERR`. Track `(pc, page_va)` so a stale concurrent
+    // fault retries once and succeeds, while a genuine permission fault
+    // immediately faults again at the same `(pc, page_va)` and delivers `SIGSEGV`.
+    let mut imprecise_accerr_retry: Option<(u64, u64)> = None;
 
     // Bind `/proc/self` to this task's TGID for the lifetime of its run loop.
     let _proc_tgid_guard = tasks
@@ -619,6 +628,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
         // 6. Handle the platform exit reason.
         match exit {
             Exit::Syscall => {
+                imprecise_accerr_retry = None;
                 stats.syscalls += 1;
 
                 let (nr, args, orig_arg0, post_svc_pc, bypass_seccomp) = match guest_arch {
@@ -851,19 +861,38 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
 
             Exit::Fault { addr, access } => {
                 stats.faults += 1;
-                if let Err(err) = mm.handle_fault(address_space, addr, access) {
-                    if let Some(siginfo) = err.to_siginfo() {
-                        // If a synchronous fault occurs while attempting to re-execute a
-                        // rewound `StopTheWorld` syscall instruction, clear the STW
-                        // restart record so the fault signal is delivered immediately.
-                        if tasks.restart_record(&owner).kind()
-                            == rvisor_kernel_task::RestartKind::StopTheWorld
-                        {
-                            tasks.restart_record_mut(&mut owner).clear();
+                match mm.handle_fault(address_space, addr, access) {
+                    Ok(_) => {
+                        imprecise_accerr_retry = None;
+                    }
+                    Err(err) => {
+                        let is_imprecise_accerr = access.is_imprecise()
+                            && matches!(err, FaultError::SigSegv { code, .. } if code == SEGV_ACCERR);
+                        let pc = tasks.general_regs(&owner).pc;
+                        let page_va = addr & page_mask;
+                        if is_imprecise_accerr && imprecise_accerr_retry != Some((pc, page_va)) {
+                            imprecise_accerr_retry = Some((pc, page_va));
+                        } else {
+                            imprecise_accerr_retry = None;
+                            if let Some(siginfo) = err.to_siginfo() {
+                                // If a synchronous fault occurs while attempting to re-execute a
+                                // rewound `StopTheWorld` syscall instruction, clear the STW
+                                // restart record so the fault signal is delivered immediately.
+                                if tasks.restart_record(&owner).kind()
+                                    == rvisor_kernel_task::RestartKind::StopTheWorld
+                                {
+                                    tasks.restart_record_mut(&mut owner).clear();
+                                }
+                                let _ = tasks.force_task_signal(
+                                    &mut owner,
+                                    siginfo.signo,
+                                    siginfo,
+                                    thread,
+                                );
+                            } else {
+                                return Err(RunLoopError::Fault(err));
+                            }
                         }
-                        let _ = tasks.force_task_signal(&mut owner, siginfo.signo, siginfo, thread);
-                    } else {
-                        return Err(RunLoopError::Fault(err));
                     }
                 }
                 drain_task_deferred_with_hooks(tasks, &mut owner, thread, hooks, &mut stats);
@@ -871,6 +900,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
             }
 
             Exit::Signal(siginfo) => {
+                imprecise_accerr_retry = None;
                 stats.traps += 1;
                 if tasks.restart_record(&owner).kind()
                     == rvisor_kernel_task::RestartKind::StopTheWorld

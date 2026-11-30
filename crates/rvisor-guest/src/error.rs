@@ -42,6 +42,15 @@ pub enum GuestError {
         message: String,
     },
 
+    /// The warden or control plane rejected a transaction on `/run/rvisor/snapshot`
+    /// or `/run/rvisor/fork` with a structured `error <message>` response.
+    TransactionError {
+        /// Path of the transaction file that returned the error.
+        path: PathBuf,
+        /// Human-readable error message returned by the warden.
+        message: String,
+    },
+
     /// The caller supplied an invalid key, request field, or parameter.
     InvalidInput {
         /// Human-readable description of the invalid argument.
@@ -82,6 +91,11 @@ impl GuestError {
     /// Returns `true` if file content failed to parse.
     pub fn is_parse_error(&self) -> bool {
         matches!(self, Self::ParseError { .. })
+    }
+
+    /// Returns `true` if the warden returned a structured transaction error.
+    pub fn is_transaction_error(&self) -> bool {
+        matches!(self, Self::TransactionError { .. })
     }
 
     /// Returns `true` if a bounded wait timed out.
@@ -131,6 +145,13 @@ impl GuestError {
         }
     }
 
+    pub(crate) fn transaction_error(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
+        Self::TransactionError {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn invalid_input(message: impl Into<String>) -> Self {
         Self::InvalidInput {
             message: message.into(),
@@ -168,6 +189,9 @@ impl fmt::Display for GuestError {
                 line: None,
                 message,
             } => write!(f, "failed to parse `{}`: {message}", path.display()),
+            Self::TransactionError { path, message } => {
+                write!(f, "transaction error on `{}`: {message}", path.display())
+            }
             Self::InvalidInput { message } => write!(f, "invalid input: {message}"),
             Self::Timeout { waited } => {
                 write!(
