@@ -878,3 +878,149 @@ fn relay_end_to_end_svid_mtls_failover_and_peer_authorization() {
         "plaintext relay must fail against mTLS server"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 4: Stalled/trickling TLS handshake strictly respects deadline and
+//         fails over to a healthy mTLS leader within `self.timeout`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stalled_tls_handshake_respects_deadline_and_fails_over() {
+    let now = now_unix_secs();
+    let authority = TwoLoopAuthority::new(
+        TRUST_DOMAIN,
+        now,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .unwrap();
+    let trust_bundle = authority.trust_bundle_store();
+
+    let worker_id = SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "w-stall")).unwrap();
+    let worker_leaf = authority
+        .issue_leaf(&worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_tls = build_volume_relay_client_tls(
+        Arc::new(RotatingSvidStore::new(&worker_leaf).unwrap()),
+        trust_bundle.clone(),
+        TRUST_DOMAIN,
+        REGION,
+        Some("vol-stall".into()),
+    )
+    .unwrap();
+    let sni = parse_server_name(DEFAULT_VOLUME_TLS_SERVER_NAME).unwrap();
+
+    // Spawn a healthy mTLS leader.
+    let vol_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-stall", "node-1")).unwrap();
+    let vol_leaf = authority
+        .issue_leaf(&vol_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let server_policy = PeerPolicy::roles_in_region(TRUST_DOMAIN, REGION, [SvidRoleKind::Worker]);
+    let server_tls = build_mtls_server_config(
+        Arc::new(RotatingSvidStore::new(&vol_leaf).unwrap()),
+        trust_bundle,
+        server_policy,
+    )
+    .unwrap();
+    let healthy = MockRvvmServer::start(MockAction::Leader { session_id: 777 }, Some(server_tls));
+
+    // Spawn a trickling peer that accepts TCP, consumes ClientHello, sends 1 TLS record header
+    // byte (0x16), and then stalls until the test finishes.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    stall_listener.set_nonblocking(true).unwrap();
+    let stall_stop = Arc::new(AtomicBool::new(false));
+    let stall_stop_bg = Arc::clone(&stall_stop);
+    let stall_thread = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stall_stop_bg.load(Ordering::Relaxed) {
+            match stall_listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    // Send a single incomplete TLS record byte (Handshake record type 0x16) and
+                    // stall, exercising rustls `complete_io` partial-progress deadline tracking.
+                    let _ = s.write_all(&[0x16]);
+                    let _ = s.flush();
+                    held.push(s);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+    struct StopGuard {
+        stop: Arc<AtomicBool>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+    let _stall_guard = StopGuard {
+        stop: stall_stop,
+        join: Some(stall_thread),
+    };
+
+    let job_id = JobId::new(1, 90);
+    let tenant_id = 90u64;
+    let epoch = PlacementEpoch(1);
+    let open = encode_open_session(1, 55, job_id, epoch);
+
+    // 1. Single-endpoint relay against the trickling TLS peer must time out promptly near its
+    //    configured timeout (not double or loop indefinitely).
+    let single_timeout = Duration::from_millis(250);
+    let single_relay = SocketVolumeRelayBackend::with_timeout(
+        VolumeRelayEndpoint::Tcp(stall_addr.to_string()),
+        single_timeout,
+    )
+    .with_tls_config(sni.clone(), Arc::clone(&worker_tls))
+    .unwrap();
+    let start = std::time::Instant::now();
+    let err = single_relay
+        .forward(job_id, tenant_id, epoch, 55, 0, &open)
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(err, PagerError::Io(_)),
+        "expected Io timeout against stalled TLS peer, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "stalled TLS handshake exceeded bounded timeout: elapsed={elapsed:?}"
+    );
+
+    // 2. Multi-endpoint relay [stalled_tls_peer, healthy_leader] caps per-endpoint connect budget
+    //    so it fails over cleanly to the healthy mTLS leader within the overall timeout.
+    let cluster_relay = SocketVolumeRelayBackend::with_cluster_timeout(
+        vec![
+            VolumeRelayEndpoint::Tcp(stall_addr.to_string()),
+            VolumeRelayEndpoint::Tcp(healthy.addr.to_string()),
+        ],
+        Duration::from_millis(800),
+    )
+    .unwrap()
+    .with_tls_config(sni, worker_tls)
+    .unwrap();
+    let reply = cluster_relay
+        .forward(job_id, tenant_id, epoch, 55, 0, &open)
+        .expect("cluster relay should fail over past stalled TLS peer to healthy mTLS leader");
+    assert!(matches!(
+        decode_response(&reply),
+        Ok(VolumeResponse::SessionOpened {
+            session_id: 777,
+            ..
+        })
+    ));
+    assert_eq!(healthy.requests.load(Ordering::Relaxed), 1);
+}

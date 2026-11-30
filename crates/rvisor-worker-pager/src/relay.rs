@@ -195,11 +195,33 @@ enum RelayStream {
 fn complete_client_handshake(
     conn: &mut ClientConnection,
     stream: &mut TcpStream,
+    deadline: Instant,
 ) -> io::Result<()> {
     while conn.is_handshaking() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "TLS handshake with volume endpoint timed out",
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let _ = stream.set_write_timeout(Some(rem));
         match conn.complete_io(stream) {
+            Ok((0, 0)) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "EOF during TLS handshake with volume endpoint",
+                ));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("TLS handshake with volume endpoint timed out: {e}"),
+                ));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -265,7 +287,7 @@ impl RelayStream {
                             tls_cfg.server_name.clone(),
                         )
                         .map_err(io::Error::other)?;
-                        complete_client_handshake(&mut conn, &mut stream)?;
+                        complete_client_handshake(&mut conn, &mut stream, deadline)?;
                         Ok(Self::TcpTls(Box::new(StreamOwned::new(conn, stream))))
                     }
                     None => Ok(Self::Tcp(stream)),
@@ -767,10 +789,32 @@ impl SocketVolumeRelayBackend {
         }
     }
 
-    fn round_trip_on(stream: &mut RelayStream, frame: &[u8]) -> Result<Vec<u8>, RoundTripError> {
-        stream.write_all(frame).map_err(RoundTripError::WriteIo)?;
-        stream.flush().map_err(RoundTripError::WriteIo)?;
+    fn refresh_deadline_timeouts(
+        stream: &RelayStream,
+        deadline: Instant,
+        stage: &str,
+    ) -> Result<(), RoundTripError> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(RoundTripError::TimedOut(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("volume relay RPC timed out before {stage}"),
+            )));
+        }
+        stream.set_timeouts(rem);
+        Ok(())
+    }
 
+    fn round_trip_on(
+        stream: &mut RelayStream,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, RoundTripError> {
+        Self::refresh_deadline_timeouts(stream, deadline, "write")?;
+        stream.write_all(frame).map_err(classify_write_err)?;
+        stream.flush().map_err(classify_write_err)?;
+
+        Self::refresh_deadline_timeouts(stream, deadline, "header read")?;
         let mut hdr = [0u8; VOLUME_FRAME_HEADER_LEN];
         stream.read_exact(&mut hdr).map_err(classify_read_err)?;
         if hdr[0..4] != VOLUME_FRAME_MAGIC {
@@ -796,6 +840,7 @@ impl SocketVolumeRelayBackend {
             ))));
         }
 
+        Self::refresh_deadline_timeouts(stream, deadline, "body read")?;
         let mut reply = Vec::with_capacity(total_len);
         reply.extend_from_slice(&hdr);
         reply.resize(total_len, 0);
@@ -803,6 +848,14 @@ impl SocketVolumeRelayBackend {
             .read_exact(&mut reply[VOLUME_FRAME_HEADER_LEN..])
             .map_err(classify_read_err)?;
         Ok(reply)
+    }
+}
+
+fn classify_write_err(err: io::Error) -> RoundTripError {
+    if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+        RoundTripError::TimedOut(err)
+    } else {
+        RoundTripError::WriteIo(err)
     }
 }
 
@@ -877,8 +930,7 @@ impl SocketVolumeRelayBackend {
 
         // Try a pooled connection first (never holding the pool lock across network I/O).
         if let Some(mut pooled) = self.pop_pooled(idx) {
-            pooled.set_timeouts(remaining);
-            match Self::round_trip_on(&mut pooled, payload) {
+            match Self::round_trip_on(&mut pooled, payload, deadline) {
                 Ok(reply) => {
                     self.return_pooled(idx, pooled);
                     return EndpointAttempt::Reply(reply);
@@ -897,20 +949,26 @@ impl SocketVolumeRelayBackend {
         }
 
         let rem_connect = deadline.saturating_duration_since(Instant::now());
+        if rem_connect.is_zero() {
+            return EndpointAttempt::Fatal(PagerError::Io(io::Error::new(
+                ErrorKind::TimedOut,
+                "volume relay RPC timed out before connect",
+            )));
+        }
+        let connect_budget = if self.endpoints.len() > 1 {
+            (rem_connect / 2)
+                .max(Duration::from_millis(50))
+                .min(rem_connect)
+                .min(Duration::from_secs(5))
+        } else {
+            rem_connect
+        };
         let mut fresh =
-            match RelayStream::connect(&self.endpoints[idx], rem_connect, self.tls.as_ref()) {
+            match RelayStream::connect(&self.endpoints[idx], connect_budget, self.tls.as_ref()) {
                 Ok(s) => s,
                 Err(e) => return EndpointAttempt::ConnectIo(e),
             };
-        let rem_io = deadline.saturating_duration_since(Instant::now());
-        if rem_io.is_zero() {
-            return EndpointAttempt::Fatal(PagerError::Io(io::Error::new(
-                ErrorKind::TimedOut,
-                "volume relay RPC timed out after connect",
-            )));
-        }
-        fresh.set_timeouts(rem_io);
-        match Self::round_trip_on(&mut fresh, payload) {
+        match Self::round_trip_on(&mut fresh, payload, deadline) {
             Ok(reply) => {
                 self.return_pooled(idx, fresh);
                 EndpointAttempt::Reply(reply)
