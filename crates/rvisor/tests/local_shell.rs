@@ -73,6 +73,7 @@ fn seed_ubuntu_shell_blob_imports_rootfs_and_stores_bash_spec() {
         .expect("read cold boot spec");
     assert_eq!(spec.image.to_bytes(), seeded.image_id);
     assert_eq!(spec.argv, vec!["/bin/bash".to_owned()]);
+    assert!(spec.tty, "ubuntu shell ColdBootSpec must request a PTY");
     assert!(spec.env.iter().any(|e| e.starts_with("PATH=")));
     assert!(spec.env.iter().any(|e| e == "TERM=xterm-256color"));
     assert!(
