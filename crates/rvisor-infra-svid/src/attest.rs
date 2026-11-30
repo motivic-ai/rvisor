@@ -319,8 +319,8 @@ impl NodeAttestor for BareMetalKeyAttestor {
     fn attest(&self, evidence: &[u8]) -> Result<SvidId, AttestationError> {
         let parsed = BareMetalEvidence::decode(evidence)?;
         let now = (self.clock)();
-        let skew = (now - parsed.timestamp_unix_secs).abs();
-        if skew > self.max_clock_skew_secs {
+        let skew = now.abs_diff(parsed.timestamp_unix_secs);
+        if skew > self.max_clock_skew_secs as u64 {
             return Err(AttestationError::InvalidEvidence(format!(
                 "attestation timestamp outside freshness window (skew {skew}s > {}s)",
                 self.max_clock_skew_secs
@@ -564,7 +564,7 @@ impl NodeAttestor for AwsIidAttestor {
             AttestationError::InvalidEvidence(format!("invalid AWS pendingTime: {e}"))
         })?;
         let now = (self.clock)();
-        let age = now - pending_unix;
+        let age = now.saturating_sub(pending_unix);
         if age > self.config.max_document_age_secs {
             return Err(AttestationError::InvalidEvidence(format!(
                 "AWS IID document too old ({age}s > {}s)",
@@ -574,7 +574,7 @@ impl NodeAttestor for AwsIidAttestor {
         if age < -self.config.max_future_skew_secs {
             return Err(AttestationError::InvalidEvidence(format!(
                 "AWS IID pendingTime is too far in the future ({}s)",
-                -age
+                age.saturating_neg()
             )));
         }
 
@@ -770,5 +770,31 @@ impl AttestorRegistry {
             .get(provider)
             .ok_or(AttestationError::Unconfigured)?;
         attestor.attest(evidence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_metal_attest_i64_min_timestamp_does_not_panic() {
+        let attestor = BareMetalKeyAttestor::new(300).with_clock(|| 1_700_000_000);
+        let evidence = BareMetalEvidence {
+            host_id: "host-1".into(),
+            timestamp_unix_secs: i64::MIN,
+            nonce: [0u8; 16],
+            signature: [0u8; 64],
+        }
+        .encode()
+        .expect("encode evidence");
+
+        let err = attestor
+            .attest(&evidence)
+            .expect_err("i64::MIN timestamp must fail freshness check");
+        assert!(
+            matches!(err, AttestationError::InvalidEvidence(_)),
+            "expected InvalidEvidence, got {err:?}"
+        );
     }
 }
