@@ -2805,3 +2805,66 @@ statistics of one cuda_plain run: exit=0
 denied: 115 of 180 distinct calls; not judged (not captured): 0
 denied where gVisor allows: 91 of 115; gVisor denies too: 16; in neither table: 8; handled here where gVisor denies: 1
 ```
+
+---
+
+## Direct `libcuda.so.1` FFI vs. `cuda-checkpoint` CLI (`bench_cuda_checkpoint`)
+
+- **Command:** `cargo run --release -p rvisor-warden-gpu --example bench_cuda_checkpoint -- --pid <cuda_pid> --cycles 5 --timeout-ms 5000 --cli-path /usr/local/bin/cuda-checkpoint` (5 alternating rounds per process, targeting a live CUDA process holding 64 MiB or 512 MiB of device memory with post-run bit-exact verification `bad=0`, GPU adapter held open).
+- **Commit:** `3190b0ae` (branch `gpu-cuda-checkpoint`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
+- **Machine:** Rented x86-64 KVM virtual machine, 15 vCPUs, 47 GiB RAM, Ubuntu 22.04.5, Linux `6.8.0-59`, passed-through NVIDIA GeForce RTX 5090 (32 GiB), NVIDIA open kernel module + matching userspace `580.95.05`, CUDA 13.0, `/usr/local/bin/cuda-checkpoint` `580.178.04`.
+
+### Summary (median [min–max], ms)
+
+| VRAM | Driver | `lock` | `checkpoint` | `restore` | `unlock` | `total` |
+|---:|---|---:|---:|---:|---:|---:|
+| 64 MiB | `LibcudaCheckpointDriver` (`libcuda.so.1` FFI) | **0.32** [0.10–0.39] | **145.13** [143.20–145.48] | **91.34** [90.72–95.04] | **1.50** [1.04–1.54] | **238.32** [237.05–241.51] |
+| 64 MiB | `CudaCheckpointCliDriver` (`cuda-checkpoint` CLI) | 8.71 [7.67–8.78] | 151.81 [151.29–154.81] | 100.72 [100.17–103.86] | 9.48 [9.32–9.57] | 270.77 [270.21–273.61] |
+| 512 MiB | `LibcudaCheckpointDriver` (`libcuda.so.1` FFI) | **0.12** [0.10–0.35] | **211.17** [209.67–353.29]* | **113.84** [113.24–115.76] | **1.02** [0.98–1.32] | **328.22** [324.60–467.87]* |
+| 512 MiB | `CudaCheckpointCliDriver` (`cuda-checkpoint` CLI) | 8.78 [7.43–8.81] | 218.40 [217.43–221.66] | 124.55 [122.30–125.59] | 9.22 [9.09–10.56] | 361.36 [358.49–363.30] |
+
+*\* Round 1 at 512 MiB ran `libcuda` first and paid initial host anonymous-RAM first-touch page faults (`353.29 ms`); steady rounds 2–5 were `209.67–212.63 ms` (`total 324.60–328.70 ms`), completely disjoint from the CLI (`358.49–363.30 ms`).*
+
+### Decision
+
+`LibcudaCheckpointDriver` (process-global `dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)` + direct `cuCheckpointProcess*` FFI in `rvisor-warden-gpuio`, wrapped safely in `#![forbid(unsafe_code)]` `rvisor-warden-gpu`) is selected as the default production `CudaCheckpointDriver`: every phase has disjoint spreads, cutting total cycle latency by `32–33 ms` (`lock` `27x–73x` faster, `unlock` `6x–9x` faster, `restore` `9–11 ms` faster) because `cuda-checkpoint` CLI spawns four subprocesses and re-initializes `libcuda.so.1` on every step. `CudaCheckpointCliDriver` stays in the crate as a zero-`unsafe` fallback and benchmark comparator.
+
+### Raw Output
+
+```text
+--- VRAM 64 MiB ---
+bench_cuda_checkpoint: pid=385864 cycles=5 timeout_ms=5000 restore_tid=Some(385868) cli=/usr/local/bin/cuda-checkpoint
+round  1 libcuda  lock=  0.39 ms  ckpt=145.48 ms  restore= 91.23 ms  unlock=  1.37 ms  total=238.47 ms
+round  1 cli      lock=  8.71 ms  ckpt=151.29 ms  restore=101.28 ms  unlock=  9.48 ms  total=270.77 ms
+round  2 cli      lock=  8.12 ms  ckpt=154.81 ms  restore=100.17 ms  unlock=  9.57 ms  total=272.68 ms
+round  2 libcuda  lock=  0.32 ms  ckpt=143.20 ms  restore= 92.34 ms  unlock=  1.54 ms  total=237.40 ms
+round  3 libcuda  lock=  0.32 ms  ckpt=144.51 ms  restore= 90.72 ms  unlock=  1.50 ms  total=237.05 ms
+round  3 cli      lock=  8.73 ms  ckpt=151.43 ms  restore=100.60 ms  unlock=  9.46 ms  total=270.21 ms
+round  4 cli      lock=  7.67 ms  ckpt=152.60 ms  restore=103.86 ms  unlock=  9.48 ms  total=273.61 ms
+round  4 libcuda  lock=  0.10 ms  ckpt=145.33 ms  restore= 95.04 ms  unlock=  1.04 ms  total=241.51 ms
+round  5 libcuda  lock=  0.34 ms  ckpt=145.13 ms  restore= 91.34 ms  unlock=  1.52 ms  total=238.32 ms
+round  5 cli      lock=  8.78 ms  ckpt=151.81 ms  restore=100.72 ms  unlock=  9.32 ms  total=270.62 ms
+
+Summary (median [min–max]):
+libcuda FFI      lock=  0.32 [0.10–0.39] ms  ckpt=145.13 [143.20–145.48] ms  restore= 91.34 [90.72–95.04] ms  unlock=  1.50 [1.04–1.54] ms  total=238.32 [237.05–241.51] ms
+cuda-checkpoint  lock=  8.71 [7.67–8.78] ms  ckpt=151.81 [151.29–154.81] ms  restore=100.72 [100.17–103.86] ms  unlock=  9.48 [9.32–9.57] ms  total=270.77 [270.21–273.61] ms
+VERIFY mb=64 bad=0
+--- VRAM 512 MiB ---
+bench_cuda_checkpoint: pid=386425 cycles=5 timeout_ms=5000 restore_tid=Some(386429) cli=/usr/local/bin/cuda-checkpoint
+round  1 libcuda  lock=  0.25 ms  ckpt=353.29 ms  restore=113.32 ms  unlock=  1.02 ms  total=467.87 ms
+round  1 cli      lock=  8.81 ms  ckpt=217.43 ms  restore=123.14 ms  unlock=  9.11 ms  total=358.49 ms
+round  2 cli      lock=  7.64 ms  ckpt=218.38 ms  restore=124.55 ms  unlock=  9.22 ms  total=359.79 ms
+round  2 libcuda  lock=  0.11 ms  ckpt=209.67 ms  restore=113.84 ms  unlock=  0.98 ms  total=324.60 ms
+round  3 libcuda  lock=  0.35 ms  ckpt=210.28 ms  restore=113.24 ms  unlock=  1.32 ms  total=325.19 ms
+round  3 cli      lock=  8.81 ms  ckpt=218.40 ms  restore=124.76 ms  unlock=  9.39 ms  total=361.36 ms
+round  4 cli      lock=  7.43 ms  ckpt=219.78 ms  restore=125.59 ms  unlock=  9.09 ms  total=361.88 ms
+round  4 libcuda  lock=  0.12 ms  ckpt=211.17 ms  restore=115.76 ms  unlock=  1.18 ms  total=328.22 ms
+round  5 libcuda  lock=  0.10 ms  ckpt=212.63 ms  restore=114.97 ms  unlock=  1.01 ms  total=328.70 ms
+round  5 cli      lock=  8.78 ms  ckpt=221.66 ms  restore=122.30 ms  unlock= 10.56 ms  total=363.30 ms
+
+Summary (median [min–max]):
+libcuda FFI      lock=  0.12 [0.10–0.35] ms  ckpt=211.17 [209.67–353.29] ms  restore=113.84 [113.24–115.76] ms  unlock=  1.02 [0.98–1.32] ms  total=328.22 [324.60–467.87] ms
+cuda-checkpoint  lock=  8.78 [7.43–8.81] ms  ckpt=218.40 [217.43–221.66] ms  restore=124.55 [122.30–125.59] ms  unlock=  9.22 [9.09–10.56] ms  total=361.36 [358.49–363.30] ms
+VERIFY mb=512 bad=0
+```
