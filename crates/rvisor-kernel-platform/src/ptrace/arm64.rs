@@ -24,7 +24,7 @@
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
@@ -514,56 +514,113 @@ fn read_pt_and_tls(tid: i32, regs: &mut Regs) -> Result<(), PlatformError> {
 
 /// Linux aarch64 `SYS_sched_setaffinity` (`asm-generic/unistd.h`).
 const SYS_SCHED_SETAFFINITY: usize = 122;
-/// Linux aarch64 `SYS_getcpu` (`asm-generic/unistd.h`).
-const SYS_GETCPU: usize = 168;
+/// Linux aarch64 `SYS_sched_getaffinity` (`asm-generic/unistd.h`).
+const SYS_SCHED_GETAFFINITY: usize = 123;
 
 /// Default bounded adaptive spin window (50 µs) for `CtrlHandle` and `ExecRunner`
 /// thread hand-offs, matching `SeccompTrapPlatform`'s default spin cap.
 const DEFAULT_HANDOFF_SPIN_NS: u64 = 50_000;
-const SPIN_MAX_LEVEL: u32 = 6;
+/// Match `SeccompTrapPlatform`'s `SPIN_MAX_LEVEL = 10` (`2^10 - 1 = 1023` skips
+/// between probes under 1-CPU oversubscription -> <0.1% probe rate, below p99).
+const SPIN_MAX_LEVEL: u32 = 10;
 const WAIT_BIT: u32 = 1u32 << 31;
 const SEQ_MASK: u32 = !WAIT_BIT;
 
-#[inline]
-fn current_cpu() -> Option<u32> {
-    let mut cpu: u32 = 0;
-    // SAFETY: `SYS_getcpu(&cpu, NULL, NULL)` writes a `u32` CPU id into `cpu`;
-    // touches zero TLS/libc so it is safe on raw kernel threads (`ctrl_thread_entry`).
-    let ret = unsafe { sys::syscall3(SYS_GETCPU, (&mut cpu as *mut u32) as usize, 0, 0) };
-    sys::decode_ret(ret).ok().map(|_| cpu)
-}
+/// Round-robin cursor spreading co-pinned tracer/tracee pairs across allowed host CPUs.
+static COSCHED_RR: AtomicUsize = AtomicUsize::new(0);
 
-/// Best-effort single-CPU affinity hint for a traced stub thread so tracer and
-/// tracee ping-pong on the same core without cross-CPU wakeup IPIs.
+const CPUSET_MAX_CPUS: usize = 1024;
+const CPUSET_WORDS: usize = CPUSET_MAX_CPUS / 64;
+
+/// Read the calling thread's `sched_getaffinity` mask and popcount.
 ///
 /// Touches zero TLS/libc so it is safe on raw kernel threads (`ctrl_thread_entry`).
-fn pin_tid_to_cpu(tid: i32, cpu: u32) -> bool {
-    const MAX_CPUS: usize = 1024;
-    let idx = cpu as usize;
-    if idx >= MAX_CPUS {
-        return false;
-    }
-    let mut mask = [0u64; MAX_CPUS / 64];
-    mask[idx / 64] = 1u64 << (idx % 64);
-    // SAFETY: `mask` is a valid 128-byte Linux `cpu_set_t` buffer.
+fn read_allowed_cpus() -> Option<([u64; CPUSET_WORDS], usize, usize)> {
+    let mut allowed = [0u64; CPUSET_WORDS];
+    // SAFETY: `allowed` is a valid 128-byte Linux `cpu_set_t` buffer.
     let ret = unsafe {
         sys::syscall3(
+            SYS_SCHED_GETAFFINITY,
+            0,
+            core::mem::size_of_val(&allowed),
+            allowed.as_mut_ptr() as usize,
+        )
+    };
+    let bytes = sys::decode_ret(ret).ok()?;
+    let words = (bytes / 8).min(CPUSET_WORDS);
+    let mut count = 0usize;
+    for &w in &allowed[..words] {
+        count += w.count_ones() as usize;
+    }
+    Some((allowed, words, count))
+}
+
+/// Return the `pick`-th set CPU bit (0-indexed) in a Linux `cpu_set_t` word slice.
+fn pick_nth_cpu_in_mask(allowed: &[u64], pick: usize) -> Option<usize> {
+    let mut seen = 0usize;
+    for (wi, &w) in allowed.iter().enumerate() {
+        let mut bits = w;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            if seen == pick {
+                return Some(wi * 64 + b);
+            }
+            seen += 1;
+            bits &= bits - 1;
+        }
+    }
+    None
+}
+
+/// Best-effort single-CPU affinity hint for a tracer/tracee pair so `ptrace` +
+/// `wait4` ping-pong on the same core without cross-CPU wakeup IPIs or CFS
+/// idle-CPU chasing.
+///
+/// Respects the current thread's `sched_getaffinity` mask (cpuset / `taskset`).
+/// Pins self first, then `tracee_tid`; if pinning `tracee_tid` fails, restores
+/// self's original affinity mask so neither thread is left pinned alone.
+/// Touches zero TLS/libc so it is safe on raw kernel threads (`ctrl_thread_entry`).
+fn coschedule_tracer_and_tracee(tracee_tid: i32) {
+    let Some((allowed, words, count)) = read_allowed_cpus() else {
+        return;
+    };
+    if count <= 1 {
+        // Already confined to a single CPU (e.g. `taskset -c 0`); nothing to pin.
+        return;
+    }
+    let pick = COSCHED_RR.fetch_add(1, Ordering::Relaxed) % count;
+    let Some(cpu) = pick_nth_cpu_in_mask(&allowed[..words], pick) else {
+        return;
+    };
+    let mut mask = [0u64; CPUSET_WORDS];
+    mask[cpu / 64] = 1u64 << (cpu % 64);
+    let mask_bytes = words * 8;
+    // Pin self first; only proceed to pin `tracee_tid` if self succeeds.
+    // SAFETY: `mask` is valid for `mask_bytes <= size_of_val(&mask)`.
+    let r_self =
+        unsafe { sys::syscall3(SYS_SCHED_SETAFFINITY, 0, mask_bytes, mask.as_ptr() as usize) };
+    if sys::decode_ret(r_self).is_err() {
+        return;
+    }
+    // SAFETY: `mask` is valid for `mask_bytes <= size_of_val(&mask)`.
+    let r_tracee = unsafe {
+        sys::syscall3(
             SYS_SCHED_SETAFFINITY,
-            tid as usize,
-            core::mem::size_of_val(&mask),
+            tracee_tid as usize,
+            mask_bytes,
             mask.as_ptr() as usize,
         )
     };
-    sys::decode_ret(ret).is_ok()
-}
-
-#[inline]
-fn maybe_coschedule_tracee(tid: i32, pinned_cpu: &mut Option<u32>) {
-    if let Some(cpu) = current_cpu()
-        && *pinned_cpu != Some(cpu)
-        && pin_tid_to_cpu(tid, cpu)
-    {
-        *pinned_cpu = Some(cpu);
+    if sys::decode_ret(r_tracee).is_err() {
+        // Roll back self's affinity mask so the tracer is not stranded on one CPU.
+        let _ = unsafe {
+            sys::syscall3(
+                SYS_SCHED_SETAFFINITY,
+                0,
+                mask_bytes,
+                allowed.as_ptr() as usize,
+            )
+        };
     }
 }
 
@@ -588,6 +645,13 @@ fn read_cntvct() -> u64 {
 }
 
 fn handoff_spin_ticks() -> u64 {
+    // On a single-CPU affinity mask (`taskset -c 0` / 1-vCPU container), caller
+    // and peer cannot run concurrently, so spinning only burns CPU until preemption.
+    if let Some((_, _, count)) = read_allowed_cpus()
+        && count <= 1
+    {
+        return 0;
+    }
     static TICKS: OnceLock<u64> = OnceLock::new();
     *TICKS.get_or_init(|| {
         let freq = read_cntfrq();
@@ -1413,9 +1477,9 @@ extern "C" fn ctrl_thread_entry(shared_ptr: *const CtrlShared) -> ! {
         }
     };
 
+    coschedule_tracer_and_tracee(stub_pid);
     let mut cur_seq = CTRL_SEQ_READY;
     let mut peer_backoff = LocalSpinBackoff::default();
-    let mut pinned_cpu: Option<u32> = None;
     loop {
         let req_seq = next_seq(cur_seq);
         let spin = if peer_backoff.try_spin() {
@@ -1434,9 +1498,6 @@ extern "C" fn ctrl_thread_entry(shared_ptr: *const CtrlShared) -> ! {
 
         // SAFETY: Caller wrote `cmd` before publishing `req_seq`.
         let cmd = unsafe { *shared.cmd.get() };
-        if !matches!(cmd, CtrlCmd::Shutdown) {
-            maybe_coschedule_tracee(stub_pid, &mut pinned_cpu);
-        }
         let resp = match cmd {
             CtrlCmd::Map {
                 addr,
@@ -1994,9 +2055,9 @@ fn exec_runner_main(stub_tgid: i32, exec_tid: i32, shared_ptr: *const RunnerShar
         return;
     }
 
+    coschedule_tracer_and_tracee(exec_tid);
     let mut cur_seq = RUNNER_SEQ_READY;
     let mut cached_tpidr_el0: Option<u64> = None;
-    let mut pinned_cpu: Option<u32> = None;
     let mut peer_backoff = LocalSpinBackoff::default();
 
     loop {
@@ -2025,7 +2086,6 @@ fn exec_runner_main(stub_tgid: i32, exec_tid: i32, shared_ptr: *const RunnerShar
                 kick,
                 workaround,
             } => {
-                maybe_coschedule_tracee(exec_tid, &mut pinned_cpu);
                 // SAFETY: Caller holds `&mut Regs`, optional `&FpState`, and `&VcpuKickState`
                 // alive across this synchronous call.
                 let regs_ref = unsafe { &mut *regs };
@@ -2829,5 +2889,21 @@ mod tests {
                 "SIGBUS with si_code={code} must map to Exit::Signal"
             );
         }
+    }
+
+    #[test]
+    fn pick_nth_cpu_in_mask_handles_sparse_multiword_and_empty_masks() {
+        assert_eq!(pick_nth_cpu_in_mask(&[], 0), None);
+        assert_eq!(pick_nth_cpu_in_mask(&[0, 0], 0), None);
+        assert_eq!(pick_nth_cpu_in_mask(&[1u64 << 3], 0), Some(3));
+        assert_eq!(pick_nth_cpu_in_mask(&[1u64 << 3], 1), None);
+
+        // Sparse CPUs across 3 64-bit words: 2, 5, 65, 130.
+        let sparse = [(1u64 << 2) | (1u64 << 5), 1u64 << 1, 1u64 << 2];
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 0), Some(2));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 1), Some(5));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 2), Some(65));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 3), Some(130));
+        assert_eq!(pick_nth_cpu_in_mask(&sparse, 4), None);
     }
 }

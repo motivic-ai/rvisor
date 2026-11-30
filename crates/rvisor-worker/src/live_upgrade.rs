@@ -11,6 +11,7 @@
 //! - Instant CD pickup of versioned `rvisor-warden-v<N>` binaries and atomic `rvisor-warden`
 //!   symlinks via [`WardenBinaryResolver`].
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -32,8 +33,11 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 use rvisor_protocol::{JobId, LeaderTerm, LeaseTerm, WorkerId};
+use rvisor_warden_gpu::scrub::GpuSlotKey;
 use rvisor_worker_switch::{SwitchUpgradeError, UpgradeCommitSummary, UpgradePrepareSummary};
 
+use crate::gpu_broker::{BrokerAdoptionReport, GpuBrokerManager};
+use crate::hooks::GpuCleanupHook;
 #[cfg(unix)]
 use crate::net::{NetConfig, StandbyWorkerNet, WorkerNet};
 
@@ -1125,6 +1129,104 @@ impl WorkerUpgradeCoordinator {
         }
         result
     }
+
+    /// Release outgoing (blue) worker ownership of confined `gpuio` broker child
+    /// handles for all jobs in `envelope` after handover has committed (`HandedOff`),
+    /// without killing any broker process or removing its cgroup/socket/record.
+    ///
+    /// Refuses with [`UpgradeError::InvalidState`] if the coordinator is not in
+    /// [`WorkerUpgradeState::HandedOff`] so a rolled-back upgrade never drops
+    /// broker ownership prematurely.
+    pub fn release_gpu_brokers_after_handoff(
+        &self,
+        envelope: &HandoverEnvelope,
+        gpu_broker: &GpuBrokerManager,
+    ) -> Result<usize, UpgradeError> {
+        if self.state != WorkerUpgradeState::HandedOff {
+            return Err(UpgradeError::InvalidState {
+                expected: WorkerUpgradeState::HandedOff,
+                actual: self.state,
+            });
+        }
+        let handed_over = handover_job_ids(envelope);
+        Ok(gpu_broker.release_handover_ownership(&handed_over))
+    }
+
+    /// Execute the handover over `sock` and, upon [`HandoverAck::Accepted`] commit,
+    /// release outgoing (blue) worker GPU broker ownership for all handed-over jobs
+    /// without killing any broker processes.
+    ///
+    /// On rejection or transport error, atomically rolls back to
+    /// [`WorkerUpgradeState::Active`] and retains full GPU broker ownership.
+    #[cfg(unix)]
+    pub fn execute_handover_with_gpu(
+        &mut self,
+        sock: &UnixStream,
+        envelope: &HandoverEnvelope,
+        fds: &[BorrowedFd<'_>],
+        gpu_broker: Option<&GpuBrokerManager>,
+        ack_timeout: Duration,
+    ) -> Result<(HandoverAck, usize), UpgradeError> {
+        let ack = self.execute_handover(sock, envelope, fds, ack_timeout)?;
+        let released = match gpu_broker {
+            Some(mgr) => self.release_gpu_brokers_after_handoff(envelope, mgr)?,
+            None => 0,
+        };
+        Ok((ack, released))
+    }
+}
+
+/// Extract the set of [`JobId`]s carried in `envelope`.
+pub fn handover_job_ids(envelope: &HandoverEnvelope) -> HashSet<JobId> {
+    envelope.jobs.iter().map(|j| j.job_id).collect()
+}
+
+/// Summary of GPU broker adoption and slot-lease restoration performed on the
+/// standby (green) worker when accepting a live-upgrade [`HandoverEnvelope`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GpuHandoverAdoptionSummary {
+    /// Result of adopting live brokers and cleaning up dead/orphan brokers.
+    pub broker_report: BrokerAdoptionReport,
+    /// Total number of GPU slots restored as actively leased for adopted jobs.
+    pub leased_slots_restored: usize,
+    /// Per-job slot-lease restoration errors, if any.
+    pub lease_restore_errors: Vec<(JobId, String)>,
+}
+
+/// Adopt live `gpuio` brokers for jobs listed in `envelope`, tear down any dead
+/// handed-over or unreferenced orphan brokers, register adopted broker sockets
+/// with `gpu_cleanup`, and restore active GPU slot leases for live adopted jobs.
+///
+/// Slots belonging to brokers that already died (`broker_report.dead_cleaned`)
+/// are NOT marked leased so they remain `Dirty` and eligible for scrubbing.
+pub fn adopt_handover_gpu_state(
+    envelope: &HandoverEnvelope,
+    gpu_broker: &GpuBrokerManager,
+    gpu_cleanup: &GpuCleanupHook,
+    job_gpu_slots: &HashMap<JobId, Vec<GpuSlotKey>>,
+) -> GpuHandoverAdoptionSummary {
+    let handed_over = handover_job_ids(envelope);
+    let broker_report = gpu_broker.adopt_handover_brokers(&handed_over);
+    let mut leased_slots_restored = 0usize;
+    let mut lease_restore_errors = Vec::new();
+
+    for adopted in &broker_report.adopted {
+        gpu_cleanup.register_gpuio_broker(adopted.job_id, adopted.socket_path.clone());
+        if let Some(slots) = job_gpu_slots.get(&adopted.job_id)
+            && !slots.is_empty()
+        {
+            match gpu_cleanup.adopt_leased_slots(adopted.job_id, slots) {
+                Ok(()) => leased_slots_restored += slots.len(),
+                Err(err) => lease_restore_errors.push((adopted.job_id, err)),
+            }
+        }
+    }
+
+    GpuHandoverAdoptionSummary {
+        broker_report,
+        leased_slots_restored,
+        lease_restore_errors,
+    }
 }
 
 /// Summary returned by [`WorkerUpgradeCoordinator::execute_handover_with_net`] on commit.
@@ -1195,6 +1297,20 @@ pub struct CommittedWorkerHandover {
     pub listen_fds: Vec<OwnedFd>,
     pub job_fds: Vec<OwnedFd>,
     pub net: Option<WorkerNet>,
+}
+
+#[cfg(unix)]
+impl CommittedWorkerHandover {
+    /// Adopt live handed-over `gpuio` brokers, clean up dead/orphan brokers,
+    /// and restore active GPU slot leases for all live handed-over GPU jobs.
+    pub fn adopt_gpu_state(
+        &self,
+        gpu_broker: &GpuBrokerManager,
+        gpu_cleanup: &GpuCleanupHook,
+        job_gpu_slots: &HashMap<JobId, Vec<GpuSlotKey>>,
+    ) -> GpuHandoverAdoptionSummary {
+        adopt_handover_gpu_state(&self.envelope, gpu_broker, gpu_cleanup, job_gpu_slots)
+    }
 }
 
 #[cfg(unix)]

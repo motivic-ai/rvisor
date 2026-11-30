@@ -749,6 +749,14 @@ pub trait GpuScrubAdapter: fmt::Debug + Send + Sync {
         Err("GPU slot acquisition is not supported by this adapter".into())
     }
 
+    /// Restore active GPU slot leases for a live job handed over during worker
+    /// live self-upgrade, preventing the slots from being scrubbed or re-assigned
+    /// while the handed-over sandbox is still running.
+    fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
+        let _ = (job_id, slots);
+        Err("GPU slot lease adoption is not supported by this adapter".into())
+    }
+
     /// Register an optional `rvisor-warden-gpuio` broker Unix socket for `job_id`.
     fn register_gpuio_broker(&self, job_id: JobId, broker_socket: PathBuf);
 
@@ -946,6 +954,34 @@ impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
         guard.job_brokers.insert(job_id, broker_socket);
     }
 
+    fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots {
+            match guard.slots.get(&slot.host_minor) {
+                Some(GpuSlotState::Assigned(owner)) if *owner != job_id => {
+                    return Err(format!(
+                        "GPU minor {} is already assigned to {owner:?}, cannot adopt for {job_id:?}",
+                        slot.host_minor
+                    ));
+                }
+                Some(GpuSlotState::Faulted(reason)) => {
+                    return Err(format!(
+                        "GPU minor {} is faulted ({reason}), cannot adopt for {job_id:?}",
+                        slot.host_minor
+                    ));
+                }
+                Some(_) => {}
+                None => return Err(format!("unknown GPU minor {}", slot.host_minor)),
+            }
+        }
+        for slot in slots {
+            guard
+                .slots
+                .insert(slot.host_minor, GpuSlotState::Assigned(job_id));
+        }
+        Ok(())
+    }
+
     fn on_job_cleanup(&self, job_id: JobId, reason: GpuCleanupReason) -> GpuCleanupReport {
         let (slots_marked_dirty, broker_path) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1045,6 +1081,9 @@ struct PersistedGpuScrubState {
     scrubber: Box<dyn GpuScrubber + Send>,
     health_checker: Box<dyn GpuHealthChecker + Send>,
     minor_to_slots: BTreeMap<u32, Vec<GpuSlotKey>>,
+    /// Slots actively leased to handed-over jobs whose clean mark was already
+    /// removed by the outgoing (blue) worker before live-upgrade cutover.
+    adopted_leases: HashMap<GpuSlotKey, JobId>,
     job_slots: HashMap<JobId, Vec<GpuSlotKey>>,
     job_brokers: HashMap<JobId, PathBuf>,
     cleanups_completed: u64,
@@ -1105,6 +1144,7 @@ impl PersistedGpuScrubAdapter {
                 scrubber,
                 health_checker,
                 minor_to_slots,
+                adopted_leases: HashMap::new(),
                 job_slots: HashMap::new(),
                 job_brokers: HashMap::new(),
                 cleanups_completed: 0,
@@ -1125,21 +1165,25 @@ impl PersistedGpuScrubAdapter {
 
     /// Inspect the current [`GpuLeaseState`] of `slot`.
     pub fn slot_state(&self, slot: &GpuSlotKey) -> Option<GpuLeaseState> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .manager
-            .state(slot)
-            .cloned()
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&job_id) = guard.adopted_leases.get(slot) {
+            return Some(GpuLeaseState::Assigned {
+                job_id,
+                generation: 0,
+            });
+        }
+        guard.manager.state(slot).cloned()
     }
 
     /// Return all slots currently in [`GpuLeaseState::Clean`].
     pub fn assignable_slots(&self) -> Vec<GpuSlotKey> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
             .manager
             .assignable_slots()
+            .into_iter()
+            .filter(|slot| !guard.adopted_leases.contains_key(slot))
+            .collect()
     }
 
     /// Return all slots currently quarantined in [`GpuLeaseState::Faulted`].
@@ -1151,13 +1195,16 @@ impl PersistedGpuScrubAdapter {
             .faulted_slots()
     }
 
-    /// Return all slots currently in [`GpuLeaseState::Dirty`].
+    /// Return all slots currently in [`GpuLeaseState::Dirty`] (excluding slots
+    /// actively leased by handed-over jobs).
     pub fn dirty_slots(&self) -> Vec<GpuSlotKey> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut dirty = Vec::new();
         for slots in guard.minor_to_slots.values() {
             for slot in slots {
-                if guard.manager.state(slot).is_some_and(|st| st.is_dirty()) {
+                if !guard.adopted_leases.contains_key(slot)
+                    && guard.manager.state(slot).is_some_and(|st| st.is_dirty())
+                {
                     dirty.push(*slot);
                 }
             }
@@ -1173,6 +1220,15 @@ impl PersistedGpuScrubAdapter {
     ) -> Result<(), ScrubManagerError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for slot in slots {
+            if let Some(&owner) = guard.adopted_leases.get(slot) {
+                return Err(ScrubManagerError::NotAssignable {
+                    slot: *slot,
+                    state: GpuLeaseState::Assigned {
+                        job_id: owner,
+                        generation: 0,
+                    },
+                });
+            }
             match guard.manager.state(slot) {
                 Some(GpuLeaseState::Clean { .. }) => {}
                 Some(other) => {
@@ -1195,9 +1251,73 @@ impl PersistedGpuScrubAdapter {
         Ok(())
     }
 
+    /// Restore active GPU slot leases for a live job handed over during worker
+    /// live self-upgrade.
+    ///
+    /// Prevents `slots` from being re-assigned to another job or scrubbed while
+    /// the handed-over sandbox is still running. When `job_id` later exits on
+    /// the green worker, [`GpuScrubAdapter::on_job_cleanup`] releases the
+    /// adopted lease back to [`GpuLeaseState::Dirty`] awaiting scrub.
+    pub fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots {
+            if let Some(&owner) = guard.adopted_leases.get(slot)
+                && owner != job_id
+            {
+                return Err(format!(
+                    "GPU slot {slot:?} is already leased to {owner:?}, cannot adopt for {job_id:?}"
+                ));
+            }
+            match guard.manager.state(slot) {
+                Some(GpuLeaseState::Assigned { job_id: owner, .. }) if *owner != job_id => {
+                    return Err(format!(
+                        "GPU slot {slot:?} is already assigned to {owner:?}, cannot adopt for {job_id:?}"
+                    ));
+                }
+                Some(GpuLeaseState::Faulted { reason }) => {
+                    return Err(format!(
+                        "GPU slot {slot:?} is faulted ({reason}), cannot adopt for {job_id:?}"
+                    ));
+                }
+                Some(state @ (GpuLeaseState::Scrubbing | GpuLeaseState::HealthChecking)) => {
+                    return Err(format!(
+                        "GPU slot {slot:?} is in {state:?}, cannot adopt for {job_id:?}"
+                    ));
+                }
+                Some(_) => {}
+                None => return Err(format!("unknown GPU slot {slot:?}")),
+            }
+        }
+        for slot in slots {
+            if guard.manager.state(slot).is_some_and(|st| st.is_clean()) {
+                guard
+                    .manager
+                    .assign(slot, job_id)
+                    .map_err(|e| e.to_string())?;
+            } else if guard.manager.state(slot).is_some_and(|st| st.is_dirty()) {
+                guard.adopted_leases.insert(*slot, job_id);
+            }
+            let entries = guard.job_slots.entry(job_id).or_default();
+            if !entries.contains(slot) {
+                entries.push(*slot);
+            }
+        }
+        Ok(())
+    }
+
     /// Scrub and health-check a single `Dirty` slot, persisting its clean mark on success.
     pub fn scrub_slot(&self, slot: &GpuSlotKey) -> Result<GpuLeaseState, ScrubManagerError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&job_id) = guard.adopted_leases.get(slot) {
+            return Err(ScrubManagerError::InvalidTransition {
+                slot: *slot,
+                from: GpuLeaseState::Assigned {
+                    job_id,
+                    generation: 0,
+                },
+                attempted: "begin_scrub",
+            });
+        }
         let PersistedGpuScrubState {
             manager,
             scrubber,
@@ -1310,11 +1430,20 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
         guard.job_brokers.insert(job_id, broker_socket);
     }
 
+    fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
+        PersistedGpuScrubAdapter::adopt_leased_slots(self, job_id, slots)
+    }
+
     fn on_job_cleanup(&self, job_id: JobId, reason: GpuCleanupReason) -> GpuCleanupReport {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slots = guard.job_slots.remove(&job_id).unwrap_or_default();
         let mut slots_marked_dirty = 0usize;
         for slot in slots {
+            if guard.adopted_leases.get(&slot) == Some(&job_id) {
+                guard.adopted_leases.remove(&slot);
+                slots_marked_dirty += 1;
+                continue;
+            }
             let res = match reason {
                 GpuCleanupReason::SandboxExited => guard.manager.release_on_exit(&slot, job_id),
                 GpuCleanupReason::SandboxKilled
@@ -1342,7 +1471,10 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
             .minor_to_slots
             .values()
             .flatten()
-            .filter(|slot| guard.manager.state(slot).is_some_and(|st| st.is_dirty()))
+            .filter(|slot| {
+                !guard.adopted_leases.contains_key(slot)
+                    && guard.manager.state(slot).is_some_and(|st| st.is_dirty())
+            })
             .count()
     }
 }
@@ -1419,6 +1551,10 @@ impl GpuCleanupHook {
         count: u16,
     ) -> Result<Vec<GpuSlotKey>, String> {
         self.adapter.acquire_clean_slots(job_id, count)
+    }
+
+    pub fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
+        self.adapter.adopt_leased_slots(job_id, slots)
     }
 
     pub fn register_gpuio_broker(&self, job_id: JobId, broker_socket: PathBuf) {

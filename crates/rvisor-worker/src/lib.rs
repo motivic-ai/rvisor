@@ -49,14 +49,15 @@ pub use cli::{CliAction, Personality, WorkerConfig, main_entry, parse_args};
 pub use exposure::{
     DEFAULT_INITIAL_DRAIN_RATE_BPS, ExposureConfig, ExposureTracker, JobExposureEntry,
     LocalSnapshotBackend, SnapshotBackend, SnapshotExecution, SnapshotTask,
-    WARDEN_SNAPSHOT_TIMEOUT, WardenSnapshotBackend,
+    WARDEN_SNAPSHOT_TIMEOUT, WardenSnapshotBackend, is_not_checkpointable_error,
 };
 pub use family_hook::{DEFAULT_SNAPSHOT_LEASE_TTL_MS, FamilyHookStats, FamilyRegistrySnapshotHook};
 pub use gpu_broker::{
-    ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DEFAULT_BROKER_READY_TIMEOUT, DeviceCgroupFactory,
-    DeviceCgroupHandle, DeviceRule, GpuBrokerConfig, GpuBrokerError, GpuBrokerHandle,
-    GpuBrokerManager, LinuxDeviceCgroupFactory, OrphanCleanupOutcome, PersistedGpuBrokerRecord,
-    WardenGpuFlags, format_nvidia_gpu_spec, resolve_nvidia_driver_profile,
+    ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, AdoptedGpuBroker, BrokerAdoptionReport,
+    DEFAULT_BROKER_READY_TIMEOUT, DeviceCgroupFactory, DeviceCgroupHandle, DeviceRule,
+    GpuBrokerConfig, GpuBrokerError, GpuBrokerHandle, GpuBrokerManager, LinuxDeviceCgroupFactory,
+    OrphanCleanupOutcome, PersistedGpuBrokerRecord, WardenGpuFlags, format_nvidia_gpu_spec,
+    is_broker_alive, resolve_nvidia_driver_profile,
 };
 pub use hooks::{
     BlobSpecValidator, DefaultGpuCleanupAdapter, GpuBrokerCleaner, GpuCleanupHook,
@@ -82,10 +83,11 @@ pub use live_upgrade::{
     send_handover_request,
 };
 pub use live_upgrade::{
-    HANDOVER_ACK_MAGIC, HANDOVER_ENVELOPE_MAGIC, HANDOVER_FORMAT_VERSION, HandoverAck,
-    HandoverEnvelope, HandoverJobRecord, JobRunLayout, MAX_FDS_PER_BATCH, MAX_HANDOVER_FDS,
-    MAX_HANDOVER_JOBS, UpgradeError, WardenBinaryResolver, WorkerNetHandoverOutcome,
-    WorkerUpgradeCoordinator, WorkerUpgradeState, format_job_dir_name, parse_job_dir_name,
+    GpuHandoverAdoptionSummary, HANDOVER_ACK_MAGIC, HANDOVER_ENVELOPE_MAGIC,
+    HANDOVER_FORMAT_VERSION, HandoverAck, HandoverEnvelope, HandoverJobRecord, JobRunLayout,
+    MAX_FDS_PER_BATCH, MAX_HANDOVER_FDS, MAX_HANDOVER_JOBS, UpgradeError, WardenBinaryResolver,
+    WorkerNetHandoverOutcome, WorkerUpgradeCoordinator, WorkerUpgradeState,
+    adopt_handover_gpu_state, format_job_dir_name, handover_job_ids, parse_job_dir_name,
     scan_job_run_dirs,
 };
 pub use net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
@@ -98,4 +100,4 @@ pub use probe::{
 pub use telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch,
 };
-pub use worker::{JoinTrace, join_request_frame_version};
+pub use worker::{JoinTrace, ReclaimDrainReport, WorkerShared, join_request_frame_version};

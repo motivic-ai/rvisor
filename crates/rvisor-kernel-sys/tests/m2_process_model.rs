@@ -803,7 +803,7 @@ fn thread_exit_wakes_non_private_futex_wait_on_cleartid() {
             ArchKind::Arm64 => a64::SYS_FUTEX,
             ArchKind::X86_64 => x64::SYS_FUTEX,
         };
-        let key = FutexKey::Private {
+        let key = FutexKey::SharedPrivate {
             address_space: init.address_space,
             uaddr: ctid,
         };
