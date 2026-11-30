@@ -7406,3 +7406,80 @@ from one binary.
   trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  137.85 us p99=  215.63 us avg=  135.42 us | bulk=  2560.7 Mbps ( 305.3 MiB/s,    6.55 ms) | mss= 1448 retrans=0/0
   trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  313.77 us p99=  426.74 us avg=  315.82 us | bulk=  1105.8 Mbps ( 131.8 MiB/s,   15.17 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
 ```
+
+
+## 13. Per-Request Cost of the API-Fed Hashed-Token Check (`ServiceAuthConfig::HashedTokens`, Issue 278)
+
+### Environment & Reproduction
+
+- **Command**: `cargo bench -p rvisor-infra-edge --bench service_auth_bench`, run 3 times back to back.
+- **Commit**: `1a22c16` (bench code as of `5704bda`, unchanged since).
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized).
+- **Machine**: AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, x86-64. Shared host: load average 21–24 during the runs, from other agents' builds.
+
+### What is measured
+
+`ServiceAuthConfig::allows(&HeaderMap)`, the call `ServiceRouter` makes on every request before it touches the pool or scale-from-zero. One process times every case, interleaved round by round (15 rounds x 200,000 calls per case); each line is the median and min–max over the rounds in ns per call. `hashed_*` include `Instant::now()` for the staleness check, the `RwLock` read, `Authorization` parsing, the `token_id` lookup and, on a known id, `SHA-256(domain || salt || token)` with a constant-time compare. `bearer_plain_1_hit` is the existing plaintext `BearerTokens` mode with one token.
+
+### Summary (medians of the 3 invocations, ns per call)
+
+| case | inv 1 | inv 2 | inv 3 |
+|---|---|---|---|
+| `public` | 1.1 | 1.1 | 1.2 |
+| `bearer_plain_1_hit` | 13.4 | 13.5 | 13.6 |
+| `hashed_1_hit` | 182.3 | 187.5 | 185.9 |
+| `hashed_1024_hit` | 182.7 | 187.4 | 185.3 |
+| `hashed_1024_wrong_secret` | 182.6 | 187.6 | 186.5 |
+| `hashed_1024_unknown_id` | 43.7 | 44.1 | 44.4 |
+| `hashed_1_no_header` | 28.7 | 28.9 | 28.9 |
+| `hashed_1_stale` | 32.6 | 32.8 | 32.8 |
+
+### Decision Guided by These Numbers
+
+- A presented token with a known id costs 182–188 ns, about 170 ns over the plaintext compare; that is the SHA-256. 1 and 1,024 tokens per snapshot are within each other's spread (the id is a hash-map key), and a wrong secret costs the same as a hit.
+- Kept as is: one SHA-256 per request, no cache of verified tokens. The warm-H2 refusal measured for issue 210 (PR 288, `auth_wake_bench`) costs 0.05–0.08 ms of router CPU, so the hash is under 0.4% of the cheapest request the router serves; a cache would hold plaintext-equivalent state to save it.
+- The API's copy of this check (`rvisor_infra_api::ServiceAuthSnapshot::verify`, 139–155 ns in `crates/rvisor-infra-api/BENCHMARKS.md`) ran in another run, so the two are not compared here.
+
+### What Was Not Measured Here
+
+- The check inside a running router under load (it is one call on the request path; Section 7 and PR 288 cover the router itself).
+- The feed's poll cost on the API (one `GET /v1/internal/ingress/service-auth` per router per second by default).
+- arm64.
+
+### Raw Output (3 Invocations at `1a22c16`)
+
+```
+=== Invocation 1
+# ServiceRouter auth gate: ns per ServiceAuthConfig::allows call
+# 15 interleaved rounds x 200000 calls per case; median [min-max]
+public                          1.1 [1.1-1.2]
+bearer_plain_1_hit             13.4 [13.2-14.1]
+hashed_1_hit                  182.3 [177.7-184.6]
+hashed_1024_hit               182.7 [177.2-185.0]
+hashed_1024_wrong_secret      182.6 [177.5-184.7]
+hashed_1024_unknown_id         43.7 [42.8-44.4]
+hashed_1_no_header             28.7 [28.1-29.5]
+hashed_1_stale                 32.6 [31.5-34.3]
+=== Invocation 2
+# ServiceRouter auth gate: ns per ServiceAuthConfig::allows call
+# 15 interleaved rounds x 200000 calls per case; median [min-max]
+public                          1.1 [1.1-1.3]
+bearer_plain_1_hit             13.5 [13.2-13.9]
+hashed_1_hit                  187.5 [182.8-188.6]
+hashed_1024_hit               187.4 [183.9-188.1]
+hashed_1024_wrong_secret      187.6 [181.1-188.0]
+hashed_1024_unknown_id         44.1 [43.0-44.6]
+hashed_1_no_header             28.9 [28.5-29.0]
+hashed_1_stale                 32.8 [31.7-32.9]
+=== Invocation 3
+# ServiceRouter auth gate: ns per ServiceAuthConfig::allows call
+# 15 interleaved rounds x 200000 calls per case; median [min-max]
+public                          1.2 [1.1-2.0]
+bearer_plain_1_hit             13.6 [13.3-20.9]
+hashed_1_hit                  185.9 [184.2-222.6]
+hashed_1024_hit               185.3 [184.5-221.9]
+hashed_1024_wrong_secret      186.5 [184.4-223.8]
+hashed_1024_unknown_id         44.4 [43.6-69.2]
+hashed_1_no_header             28.9 [28.6-31.4]
+hashed_1_stale                 32.8 [32.2-37.0]
+```
