@@ -134,6 +134,7 @@ fn build_manifest(parts: SnapshotParts, gpu_meta: Option<GpuSnapshotMeta>) -> Sn
         transient_secrets: None,
         live_tasks: Vec::new(),
         guest_cpu: None,
+        guestfs_state: None,
     }
 }
 

@@ -25,6 +25,9 @@ from .types import (
     AliasBinding,
     AliasListResponse,
     ApiKeyMetadata,
+    AttachTargetKind,
+    AttachTicket,
+    AttachTicketKind,
     CertificateList,
     CertificateMetadata,
     CreateMode,
@@ -42,6 +45,9 @@ from .types import (
     FrontendWorkersResponse,
     FunctionPool,
     FunctionPoolList,
+    GpuConstraint,
+    GuestArch,
+    GuestOs,
     HealthStatus,
     IngressLookupResponse,
     IngressRouteRecord,
@@ -52,9 +58,12 @@ from .types import (
     MAX_CRON_EXPR_LEN,
     MAX_CRON_TARGET_LEN,
     MAX_SCALE_WINDOW_MS,
+    MIN_DISK_MIB,
+    MIN_RAM_MIB,
     PreemptionOutcome,
     RevokedServiceToken,
     SandboxInfo,
+    SchedulingConstraints,
     ServiceAuthMode,
     ServiceTokenList,
     Snapshot,
@@ -64,7 +73,10 @@ from .types import (
     TenantRecord,
     TerminateOutcome,
     TerminateResponse,
+    VERSION_ENDPOINT_PATH,
+    VersionInfo,
     WorkerInfo,
+    X_RVISOR_BINARY_VERSION_HEADER,
     parse_kv_lines,
     validate_cron_trigger_name,
     validate_digest,
@@ -367,6 +379,53 @@ class Client(WorkflowsMixin):
                 return HealthStatus(status=kv["status"])
         return HealthStatus(status=text or "ok")
 
+    def version(self) -> VersionInfo:
+        """Call `GET /v1/version` and return server binary version metadata."""
+        resp = self._request("GET", VERSION_ENDPOINT_PATH)
+        raw_hdr = resp.header(X_RVISOR_BINARY_VERSION_HEADER)
+        header_tag = raw_hdr.strip() if raw_hdr and raw_hdr.strip() else None
+        parsed = self._try_parse_json(resp)
+        if isinstance(parsed, dict):
+            try:
+                return VersionInfo.from_dict(parsed, header_tag=header_tag)
+            except ValueError as exc:
+                raise TransportError(f"invalid /v1/version JSON payload: {exc}") from exc
+        text = self._decode_text(resp).strip()
+        try:
+            return VersionInfo.from_text(text, header_tag=header_tag)
+        except ValueError as exc:
+            raise TransportError(str(exc)) from exc
+
+    def issue_attach_ticket(
+        self,
+        job_id: str,
+        *,
+        kind: str | AttachTicketKind = AttachTicketKind.PTY,
+        offset: int = 0,
+        kill_on_close: bool = False,
+    ) -> AttachTicket:
+        """Mint a direct interactive attach ticket via `POST /v1/sandboxes/<id>/attach-ticket`."""
+        jid = validate_job_id(job_id)
+        kind_enum = AttachTicketKind.coerce(kind)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError(f"offset must be a non-negative integer, got {offset!r}")
+        if not isinstance(kill_on_close, bool):
+            raise ValueError(f"kill_on_close must be a bool, got {kill_on_close!r}")
+
+        payload = {
+            "kind": kind_enum.value,
+            "offset": offset,
+            "kill_on_close": kill_on_close,
+        }
+        resp = self._request("POST", f"/v1/sandboxes/{jid}/attach-ticket", json_body=payload)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /attach-ticket")
+        try:
+            return AttachTicket.from_dict(parsed)
+        except ValueError as exc:
+            raise TransportError(f"invalid attach-ticket response: {exc}") from exc
+
     def create_sandbox(
         self,
         *,
@@ -390,6 +449,20 @@ class Client(WorkflowsMixin):
         deadline_unix_ms: int | None = None,
         wait_ready: bool | None = None,
         name: str | None = None,
+        constraints: SchedulingConstraints | None = None,
+        arch: str | GuestArch | None = None,
+        os: str | GuestOs | None = None,
+        cpu_caps: Sequence[str] | None = None,
+        cpu_perf: float | None = None,
+        cpu_class: str | None = None,
+        gpu: GpuConstraint | None = None,
+        region: str | None = None,
+        vcpus: float | None = None,
+        vcpus_limit: float | None = None,
+        ram_mib: int | None = None,
+        ram_mib_limit: int | None = None,
+        disk_mib: int | None = None,
+        sensitive: bool | None = None,
     ) -> SandboxInfo:
         """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`."""
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
@@ -438,8 +511,61 @@ class Client(WorkflowsMixin):
                     "argv/env/tty cannot be combined with spec_digest, manifest_digest, or mode='resume'"
                 )
 
+        has_constraint_kwargs = any(
+            v is not None
+            for v in (
+                arch,
+                os,
+                cpu_caps,
+                cpu_perf,
+                cpu_class,
+                gpu,
+                region,
+                vcpus,
+                vcpus_limit,
+                ram_mib,
+                ram_mib_limit,
+                disk_mib,
+                sensitive,
+            )
+        )
+        if constraints is not None and has_constraint_kwargs:
+            raise ValueError(
+                "cannot specify both 'constraints' and individual scheduling constraint keyword arguments"
+            )
+        effective_constraints: SchedulingConstraints | None = constraints
+        if effective_constraints is not None and not isinstance(
+            effective_constraints, SchedulingConstraints
+        ):
+            raise ValueError(
+                f"constraints must be a SchedulingConstraints instance, got {effective_constraints!r}"
+            )
+        if has_constraint_kwargs:
+            effective_constraints = SchedulingConstraints(
+                arch=arch,
+                os=GuestOs.LINUX if os is None else os,
+                cpu_caps=() if cpu_caps is None else cpu_caps,
+                cpu_perf=cpu_perf,
+                cpu_class=cpu_class,
+                gpu=gpu,
+                region=region,
+                vcpus=0.125 if vcpus is None else vcpus,
+                vcpus_limit=vcpus_limit,
+                ram_mib=MIN_RAM_MIB if ram_mib is None else ram_mib,
+                ram_mib_limit=ram_mib_limit,
+                disk_mib=MIN_DISK_MIB if disk_mib is None else disk_mib,
+                sensitive=False if sensitive is None else sensitive,
+            )
+        constraint_payload: dict[str, Any] | None = None
+        if effective_constraints is not None:
+            if cpu_millis is not None or memory_mib is not None:
+                raise ValueError(
+                    "cannot specify legacy 'cpu_millis' or 'memory_mib' together with scheduling constraints"
+                )
+            constraint_payload = effective_constraints.to_payload_fields()
+
         # RVRP CreateSandbox has no resume/clone mode, non-rvisor runtime, manifest digest, shape
-        # class, deadline, batch tier, or inline spec (argv/env/tty).
+        # class, deadline, batch tier, inline spec (argv/env/tty), or #794 scheduling constraints.
         if (
             self._rpc is not None
             and mode_enum == CreateMode.CREATE
@@ -450,6 +576,7 @@ class Client(WorkflowsMixin):
             and deadline_unix_ms is None
             and not inline_spec
             and within_ms is None
+            and effective_constraints is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
         ):
             return self._rpc.create_sandbox(
@@ -476,6 +603,7 @@ class Client(WorkflowsMixin):
             and not inline_spec
             and shape_class is None
             and deadline_unix_ms is None
+            and effective_constraints is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
             and (
                 (mode_enum == CreateMode.CLONE and job_id is None)
@@ -538,6 +666,8 @@ class Client(WorkflowsMixin):
             payload["wait_ready"] = bool(wait_ready)
         if name is not None:
             payload["name"] = str(name)
+        if constraint_payload is not None:
+            payload.update(constraint_payload)
 
         path = "/v1/sandboxes?wait=false" if wait_ready is False else "/v1/sandboxes"
         resp = self._request(

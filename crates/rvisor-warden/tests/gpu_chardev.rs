@@ -645,6 +645,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         transient_secrets: None,
         live_tasks: Vec::new(),
         guest_cpu: None,
+        guestfs_state: None,
     };
     let (manifest_id, _) = non_gpu_manifest.commit(&store).unwrap();
 

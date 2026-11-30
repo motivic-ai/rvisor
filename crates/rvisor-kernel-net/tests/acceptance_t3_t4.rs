@@ -1639,7 +1639,7 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
     assert_eq!(recvd.src.port_id, 0);
 
     let msgs = parse_netlink_messages(&rx[..recvd.bytes]).unwrap();
-    assert_eq!(msgs.len(), 3); // lo + eth0 + NLMSG_DONE
+    assert_eq!(msgs.len(), 2); // lo + eth0 (NLMSG_DONE follows in its own datagram)
     assert_eq!(msgs[0].header.nlmsg_type, RTM_NEWLINK);
     assert_eq!(msgs[0].header.nlmsg_flags & NLM_F_MULTI, NLM_F_MULTI);
     assert_eq!(msgs[0].header.nlmsg_seq, 101);
@@ -1726,10 +1726,13 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
         DEFAULT_TXQLEN
     );
 
-    // Last message is NLMSG_DONE with matching seq and pid.
-    assert_eq!(msgs[2].header.nlmsg_type, NLMSG_DONE);
-    assert_eq!(msgs[2].header.nlmsg_seq, 101);
-    assert_eq!(msgs[2].header.nlmsg_pid, bound.port_id);
+    // Following datagram is NLMSG_DONE with matching seq and pid (Linux netlink_dump framing).
+    let r_done = sock.recv(&mut rx, MsgFlags::EMPTY).unwrap();
+    let done_msgs = parse_netlink_messages(&rx[..r_done.bytes]).unwrap();
+    assert_eq!(done_msgs.len(), 1);
+    assert_eq!(done_msgs[0].header.nlmsg_type, NLMSG_DONE);
+    assert_eq!(done_msgs[0].header.nlmsg_seq, 101);
+    assert_eq!(done_msgs[0].header.nlmsg_pid, bound.port_id);
 
     // --- 2. Targeted RTM_GETLINK by IFLA_IFNAME with NLM_F_ACK ---
     let mut get_eth0 = NetlinkMsgBuilder::new(RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK, 102, 0);
@@ -1780,15 +1783,14 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
         .unwrap();
     let r_addr = sock.recv(&mut rx, MsgFlags::EMPTY).unwrap();
     let addr_msgs = parse_netlink_messages(&rx[..r_addr.bytes]).unwrap();
-    // 4 addresses (127.0.0.1, ::1, 100.64.0.2, sandbox_ipv6) + NLMSG_DONE = 5.
-    assert_eq!(addr_msgs.len(), 5);
-    assert_eq!(addr_msgs.last().unwrap().header.nlmsg_type, NLMSG_DONE);
+    // 4 addresses (127.0.0.1, ::1, 100.64.0.2, sandbox_ipv6); NLMSG_DONE follows in its own datagram.
+    assert_eq!(addr_msgs.len(), 4);
 
     let mut saw_lo_v4 = false;
     let mut saw_lo_v6 = false;
     let mut saw_eth0_v4 = false;
     let mut saw_eth0_v6 = false;
-    for m in &addr_msgs[..4] {
+    for m in &addr_msgs {
         assert_eq!(m.header.nlmsg_type, RTM_NEWADDR);
         assert_eq!(m.header.nlmsg_seq, 201);
         let a = IfAddrMsg::from_bytes(m.payload).unwrap();
@@ -1856,6 +1858,10 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
         }
     }
     assert!(saw_lo_v4 && saw_lo_v6 && saw_eth0_v4 && saw_eth0_v6);
+    let r_addr_done = sock.recv(&mut rx, MsgFlags::EMPTY).unwrap();
+    let addr_done_msgs = parse_netlink_messages(&rx[..r_addr_done.bytes]).unwrap();
+    assert_eq!(addr_done_msgs.len(), 1);
+    assert_eq!(addr_done_msgs[0].header.nlmsg_type, NLMSG_DONE);
 
     // --- 4. RTM_GETROUTE dump (IPv4 + IPv6) ---
     let mut req_rt = NetlinkMsgBuilder::new(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 301, 0);
@@ -1864,12 +1870,11 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
         .unwrap();
     let r_rt = sock.recv(&mut rx, MsgFlags::EMPTY).unwrap();
     let rt_msgs = parse_netlink_messages(&rx[..r_rt.bytes]).unwrap();
-    assert_eq!(rt_msgs.last().unwrap().header.nlmsg_type, NLMSG_DONE);
-    assert!(rt_msgs.len() >= 8);
+    assert!(rt_msgs.len() >= 7);
 
     let mut saw_gateway_route = false;
     let mut saw_v6_default = false;
-    for m in &rt_msgs[..rt_msgs.len() - 1] {
+    for m in &rt_msgs {
         assert_eq!(m.header.nlmsg_type, RTM_NEWROUTE);
         assert_eq!(m.header.nlmsg_seq, 301);
         let rtm = RtMsg::from_bytes(m.payload).unwrap();
@@ -1909,6 +1914,10 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
         }
     }
     assert!(saw_gateway_route && saw_v6_default);
+    let r_rt_done = sock.recv(&mut rx, MsgFlags::EMPTY).unwrap();
+    let rt_done_msgs = parse_netlink_messages(&rx[..r_rt_done.bytes]).unwrap();
+    assert_eq!(rt_done_msgs.len(), 1);
+    assert_eq!(rt_done_msgs[0].header.nlmsg_type, NLMSG_DONE);
 
     // --- 5. Unknown request returns NLMSG_ERROR(-EOPNOTSUPP) echoing seq & header ---
     let unknown = NetlinkMsgBuilder::new(999, NLM_F_REQUEST, 404, 0).finish();

@@ -881,17 +881,23 @@ impl MembershipWorkerBridge {
             },
         );
 
+        let gpu_classes_changed = table.worker_gpu_count(rec.worker_id)
+            != Some(rec.probe.gpu_count)
+            || table.worker_gpu_classes(rec.worker_id) != rec.probe.gpu_classes;
+
         if is_same_term
             && existing_same_term_idx.is_some()
             && !is_renewal
             && !became_draining
             && !row_changed
+            && !gpu_classes_changed
         {
             return RecordApplyOutcome::Unchanged;
         }
 
         let host_meta = WorkerHostMeta::from_probe(&rec.probe, lease_expires_at);
         table.upsert(row, host_meta);
+        table.set_worker_gpu_classes(rec.worker_id, rec.probe.gpu_count, &rec.probe.gpu_classes);
         reservations.advance_lease_term(rec.worker_id, rec.lease_term);
 
         if !is_same_term {

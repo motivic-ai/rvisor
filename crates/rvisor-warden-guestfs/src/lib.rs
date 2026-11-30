@@ -26,8 +26,10 @@ pub mod lifetime;
 pub mod maintenance;
 pub mod meta;
 pub mod signal;
+pub mod snapshot;
 pub mod transaction;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +53,10 @@ pub use lifetime::Lifetime;
 pub use maintenance::{ActiveMaintenance, MaintenanceKind};
 pub use meta::{SandboxMeta, format_job_id, format_job_tier};
 pub use signal::{GuestSignalSink, parse_signal_spec};
+pub use snapshot::{
+    GUESTFS_SNAPSHOT_MAGIC, GUESTFS_SNAPSHOT_VERSION, GuestFsOpenFd, GuestFsSnapshotDecodeError,
+    GuestFsSnapshotState, SavedHold, SavedSignalRegistration, SavedTxEntry, SavedTxStatus,
+};
 pub use transaction::{
     FnTxBackend, ForkTxRequest, GuestTxBackend, PendingTransaction, PendingTxBackend,
     SnapshotTxRequest, TxKind, TxOutcome, TxRequest, TxResponse, TxRole, TxSubmission,
@@ -569,6 +575,111 @@ impl GuestFs {
     ) -> usize {
         self.tx
             .resolve_pending_for_clone(new_job_id, new_epoch, snapshot_id, manifest_digest)
+    }
+
+    /// Resolve all waiting open transaction FDs as a durable-manifest resume (`role parent`,
+    /// `outcome resumed`), optionally attaching `snapshot_id` and `manifest_digest`.
+    pub fn resolve_pending_for_resume(
+        &self,
+        job_id: JobId,
+        snapshot_id: Option<String>,
+        manifest_digest: Option<String>,
+    ) -> usize {
+        self.tx
+            .resolve_pending_for_resume(job_id, snapshot_id, manifest_digest)
+    }
+
+    // -----------------------------------------------------------------------
+    // Snapshot / Restore state persistence (Issue #659)
+    // -----------------------------------------------------------------------
+
+    /// Export all serializable `/run/rvisor` state (event counters, lifetime,
+    /// signal registrations, active holds, pending/completed transactions, and the
+    /// caller-collected open `/run/rvisor/*` FDs).
+    ///
+    /// `resolve_tgid` maps each live `Handle<ThreadGroup>` to its guest `tgid`;
+    /// signal registrations whose thread group no longer resolves are skipped.
+    pub fn export_snapshot_state(
+        &self,
+        mut open_fds: Vec<GuestFsOpenFd>,
+        resolve_tgid: impl Fn(Handle<ThreadGroup>) -> Option<u32>,
+    ) -> GuestFsSnapshotState {
+        open_fds.sort_by_key(|f| f.fd);
+
+        let mut signals: Vec<SavedSignalRegistration> = self
+            .signals
+            .export_entries()
+            .into_iter()
+            .filter_map(|(tg, event, signo)| {
+                resolve_tgid(tg).map(|tgid| SavedSignalRegistration { tgid, event, signo })
+            })
+            .collect();
+        signals.sort_by_key(|s| (s.tgid, s.event, s.signo));
+
+        let (next_tx_gen, transactions) = self.tx.export_snapshot();
+
+        GuestFsSnapshotState {
+            events: self.events.snapshot(),
+            lifetime: self.lifetime.get(),
+            next_tx_gen,
+            signals,
+            holds: self.holds.export_all(),
+            open_fds,
+            events_open_seen: self.events.export_open_seen(),
+            transactions,
+        }
+    }
+
+    /// Restore serialized `/run/rvisor` state into this fresh [`GuestFs`] instance.
+    ///
+    /// Call this AFTER re-opening the saved `/run/rvisor/*` FDs (passing the resulting
+    /// `old_open_id -> new_open_id` mapping in `open_id_map`) and BEFORE firing
+    /// [`Self::record_resume`] or [`Self::on_clone_restore`] so restored signal
+    /// registrations are dispatched automatically on restore/clone.
+    ///
+    /// Returns the list of restored transaction `new_open_id`s whose `AttrFileStore`
+    /// entries should be marked as already transacted (`mark_transaction_done`).
+    pub fn restore_snapshot_state(
+        &self,
+        state: &GuestFsSnapshotState,
+        open_id_map: &HashMap<u64, u64>,
+        resolve_tg: impl Fn(u32) -> Option<Handle<ThreadGroup>>,
+    ) -> Result<Vec<u64>, Errno> {
+        state.validate().map_err(|_| Errno::EINVAL)?;
+        for hold in &state.holds {
+            if !open_id_map.contains_key(&hold.open_id) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        for &(open_id, _) in &state.events_open_seen {
+            if !open_id_map.contains_key(&open_id) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        for tx in &state.transactions {
+            if !open_id_map.contains_key(&tx.open_id) {
+                return Err(Errno::EINVAL);
+            }
+        }
+
+        self.events
+            .restore_state(state.events, &state.events_open_seen, open_id_map);
+        self.lifetime.set(state.lifetime);
+
+        let mut resolved_signals = Vec::with_capacity(state.signals.len());
+        for sig in &state.signals {
+            if let Some(tg) = resolve_tg(sig.tgid) {
+                resolved_signals.push((tg, sig.event, sig.signo));
+            }
+        }
+        self.signals.restore_entries(&resolved_signals)?;
+
+        self.holds.restore_holds(&state.holds, open_id_map);
+
+        let restored_tx_open_ids =
+            self.tx
+                .restore_entries(state.next_tx_gen, &state.transactions, open_id_map);
+        Ok(restored_tx_open_ids)
     }
 
     /// Snapshot all currently pending transactions in ascending `tx_gen` order.

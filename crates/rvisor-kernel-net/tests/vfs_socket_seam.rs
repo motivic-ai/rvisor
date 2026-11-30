@@ -4903,3 +4903,122 @@ fn wave4_udp_tos_tclass_ttl_hoplimit_pktinfo_pmtud_rcvbuf_and_timestamp() {
         sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
     }
 }
+
+#[test]
+fn tcp_recvmsg_orders_so_timestamp_before_tcp_inq() {
+    let sb = TestSandbox::new(9876);
+    let listener = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .bind(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            listener,
+            &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+    let bound = sb
+        .net
+        .getsockname(&sb.vfs, &sb.thread, &sb.fds, listener)
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 8)
+        .unwrap();
+
+    let client = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_INET as i32, SOCK_STREAM, 0)
+        .unwrap();
+    sb.net
+        .connect(&sb.vfs, &sb.thread, &sb.fds, client, &bound)
+        .unwrap();
+    let (accepted, _) = sb
+        .net
+        .accept4(&sb.vfs, &sb.thread, &sb.fds, listener, 0)
+        .unwrap();
+
+    // Enable both TCP_INQ (36) and SO_TIMESTAMP (29) on the accepted socket.
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            accepted,
+            IPPROTO_TCP,
+            36,
+            &1i32.to_ne_bytes(),
+        )
+        .unwrap();
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            accepted,
+            SOL_SOCKET,
+            29,
+            &1i32.to_ne_bytes(),
+        )
+        .unwrap();
+
+    sb.net
+        .sendto(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            client,
+            b"hello world",
+            MsgFlags::EMPTY,
+            None,
+        )
+        .unwrap();
+
+    let mut buf = [0u8; 5];
+    let out = sb
+        .net
+        .recvmsg(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            accepted,
+            &mut buf,
+            MsgFlags::EMPTY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(out.bytes, 5);
+    assert_eq!(&buf, b"hello");
+    assert_eq!(out.extra_cmsgs.len(), 2);
+
+    match &out.extra_cmsgs[0] {
+        LinuxCmsg::Raw {
+            level,
+            cmsg_type,
+            data,
+        } => {
+            assert_eq!(*level, 1);
+            assert_eq!(*cmsg_type, 29);
+            assert_eq!(data.len(), 16);
+        }
+        other => panic!("expected SO_TIMESTAMP cmsg first, got {other:?}"),
+    }
+    match &out.extra_cmsgs[1] {
+        LinuxCmsg::Raw {
+            level,
+            cmsg_type,
+            data,
+        } => {
+            assert_eq!(*level, 6);
+            assert_eq!(*cmsg_type, 36);
+            assert_eq!(i32::from_ne_bytes(data.as_slice().try_into().unwrap()), 6);
+        }
+        other => panic!("expected TCP_CM_INQ cmsg second, got {other:?}"),
+    }
+
+    for fd in [accepted, client, listener] {
+        sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    }
+}
