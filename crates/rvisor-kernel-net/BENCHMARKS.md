@@ -18,6 +18,7 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **TSval monotonic** | TCP timestamps never go backwards within a connection (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bulk` (`-- netstack`) | Linux 6.18.58 (A/B interleaved, 11 + 9 pairs) | `7c8e877` | [Below](#tcp-timestamps-monotonic-per-connection) |
 | **Bounded `tx_queue`** | `tx_queue` drops at the tail past 4096 frames (section 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- netstack` | Linux 6.18.58 (A/B interleaved, 5 pairs) | `45554df` | [Below](#bounded-tx_queue-drop-tail-past-4096-frames) |
 | **Burst recovery** | One flow overshoots a 512 KiB drop-tail queue in slow start (section 8, virtual time); recovery without RTOs (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- burst` (`-- bulk`, `-- netstack`) | Linux 6.18.58 (virtual time; 8 A/B pairs for cost) | `00ed633` | [Below](#recovery-from-a-burst-of-drops-at-a-bounded-queue) |
+| **Slow-start overshoot (Phase 2 Step 9)** | Same-run comparison of today's slow start vs HyStart++ RFC 9406 (`4 ms`) vs lower-floor HyStart++ (`500 us`/`250 us`) vs `1 MiB max_sndbuf` (section 9, 20 interleaved rounds + `guest_tcp_3col` 20 interleaved L2 pairs & full L1–L4) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- slowstart`; `RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=20 cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` | Linux 6.18.58 (20 interleaved rounds / pairs) | `net-step9-hystart` (on `1817a7cb`) | [Below](#phase-2-step-9-tcp-slow-start-overshoot-comparison) |
 | **Native arm64** | First arm64 run of `t2_tcp_bench` and `tls_split`, one invocation each (issue `#373`) | `cargo bench -q -p rvisor-kernel-net --bench t2_tcp_bench`, then `--bench tls_split` | Linux 7.0.0 arm64, Neoverse-V1 (1x) | `3cd2f55` | [Below](#native-arm64-run-of-t2_tcp_bench-and-tls_split-issue-373) |
 
 ---
@@ -3535,3 +3536,192 @@ target/release/rvisor-conformance run \
 ## What Was Not Run / Cannot Be Verified Here
 
 - **arm64 Linux** and **KVM backend** were not run (measured on `x86_64` WSL2 Linux using `systrap`).
+
+## Phase 2 Step 9: TCP Slow-Start Overshoot Comparison
+
+Compares slow-start overshoot mitigations on top of `#501` (BDP send-buffer autotuning), `#548` (PRR + pipe + OOO caps + PAWS), and `#610` (MSS-counted delayed ACK):
+
+- **A — Today (`TcpConfig::default()`, `max_sndbuf = 4 MiB`, `hystart_min_rtt_thresh_us = 0`)**
+- **B — HyStart++ RFC 9406 (`max_sndbuf = 4 MiB`, `hystart_min_rtt_thresh_us = 4_000` us)**
+- **C1 — Lower-floor HyStart++ (`max_sndbuf = 4 MiB`, `hystart_min_rtt_thresh_us = 500` us)**
+- **C2 — Lower-floor HyStart++ (`max_sndbuf = 4 MiB`, `hystart_min_rtt_thresh_us = 250` us)**
+- **D1 — 1 MiB `max_sndbuf` (`max_sndbuf = 1 MiB`, `hystart_min_rtt_thresh_us = 0`)**
+- **D2 — 1 MiB `max_sndbuf` + Lower-floor HyStart++ (`max_sndbuf = 1 MiB`, `hystart_min_rtt_thresh_us = 250` us)**
+
+### Provenance
+
+- **Commands:**
+  ```bash
+  cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- slowstart
+  timeout 300 env RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=20 cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+  timeout 300 env GUEST_TCP_3COL_SNDBUF=2097152 RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=20 cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+  timeout 300 cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
+  ```
+- **Branch / Base commit:** `net-step9-hystart` branched from `origin/main` `1817a7cb` (interim before final commit SHA)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--bench` (`opt-level = 3`)
+- **Machine & OS:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 physical cores / 32 hardware threads), nested KVM enabled
+
+### Decision From These Measurements
+
+**Decision (settled): Keep today's default (`max_sndbuf = 4 MiB`, `hystart_min_rtt_thresh_us = 0`) as `TcpConfig::default()`, and expose RFC 9406 HyStart++ as opt-in via `TcpConfig::hystart_min_rtt_thresh_us` (`0` = disabled, `HYSTART_MIN_RTT_THRESH_US = 4_000` us for RFC 9406).**
+
+1. **Zero retransmits and zero ring drops are ALREADY achieved on `guest_tcp_3col` with today's default (`#501` + `#548` + `#610`):**
+   - `guest_tcp_3col` Layer 2 (20 interleaved pairs = 80 runs across `SeccompTrap` and `Kvm`, in-process and `rvisor-warden` binary, default autotuning): **`0 / 0` retransmits, `0 / 0` fast recoveries, `0 / 0` RTOs across all 80 runs.**
+   - `guest_tcp_3col` Layer 2 (20 interleaved pairs = 80 runs, explicit `GUEST_TCP_3COL_SNDBUF=2097152` = 4 MiB): **`0 / 0` retransmits, `0 / 0` fast recoveries, `0 / 0` RTOs across all 80 runs.**
+   - `guest_tcp_3col` full Layers 1–4 (3 trials each, `SeccompTrap` and `Kvm`, including Layer 3 NAT + RVTN plain UDP and Layer 4 NAT + RVTN HMAC-SHA256): **`0 / 0` retransmits across every layer and every trial.**
+   - `t2_tcp_bench -- slowstart` autotuned sub-ms to 1 ms RTT (`50 us`, `200 us`, `1 ms` through a 512 KiB drop-tail queue at 2 Gbps, plus 20 interleaved rounds at 1 ms RTT): **`0 [0–0]` drops, `0 [0–0]` retransmits, `1930 / 1923 / 1867` Mbps (100% of unbounded).**
+2. **HyStart++ RFC 9406 (`4 ms` floor) is identical to today on every row:** a 512 KiB queue at 2 Gbps drains in at most `512 KiB / (2 Gbps / 8) = 2.097 ms`, which is `< 4 ms`, so RFC 9406's 4 ms floor is physically unreachable before overflow.
+3. **Lower-floor HyStart++ (`500 us` / `250 us`) does not eliminate bounded-queue drops and regresses `1 ms` explicit `SO_SNDBUF`:** RFC 9406's 5 rounds of Conservative Slow Start (CSS) still multiply `cwnd` by `1.25^5 = 3.05×`, overflowing a shallow 512 KiB queue; on `1 ms` RTT with `SO_SNDBUF = 4 MiB`, exiting slow start early puts CUBIC into convex probing at the queue edge, regressing goodput `1867 -> 1839 Mbps`, retransmits `931 -> 1220`, and fast recoveries `2 -> 13`.
+4. **1 MiB `max_sndbuf` is a WAN tradeoff, not a clean win:** on 5–20 ms autotuned flows through a 512 KiB queue it eliminates drops (`0` vs `445–961`) and raises goodput by `+6–12%`, **at the cost of a 2.39× (-58.2%) throughput collapse on 10 Gbps 10 ms lossless WAN links** (`0.710` vs `1.697 Gbps`), while offering zero benefit on local/SHM links or explicit `SO_SNDBUF` callers.
+5. **Zero steady-state cost:** `HyStartState` lives in `Option<Box<HyStartState>>` on `AuxConnState` (always `None` when `hystart_min_rtt_thresh_us == 0` or once slow start exits), preserving the `420 B/conn` V1 columnar row size.
+
+### What Was Not Run / Cannot Be Verified Here
+
+- Real-NIC 2-host WAN links with deep (4–16 MiB) router queues where RFC 9406's `4 ms` floor can trigger before tail drop; `t2_tcp_bench -- slowstart` uses virtual-time `EmulatedPath` and `guest_tcp_3col` runs on a single WSL2 host with nested KVM.
+
+### Raw Output — `t2_tcp_bench -- slowstart`
+
+<details>
+<summary>Verbatim output of <code>cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- slowstart</code></summary>
+
+```text
+## 9. Slow-Start Comparison — Autotuned send buffer (no SO_SNDBUF) (2000 Mbps, 512 KiB drop-tail queue, 32 MiB, virtual time)
+| RTT | Variant | Goodput (Mbps) | Time (ms) | Drops | Retrans | FastRec | RTOs |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 50 us | A: today (4 MiB, off) | 1930 | 139.1 | 0 | 0 | 0 | 0 |
+| 50 us | B: HyStart++ RFC9406 (4ms) | 1930 | 139.1 | 0 | 0 | 0 | 0 |
+| 50 us | C1: HyStart++ low (500us) | 1930 | 139.1 | 0 | 0 | 0 | 0 |
+| 50 us | C2: HyStart++ low (250us) | 1930 | 139.1 | 0 | 0 | 0 | 0 |
+| 50 us | D1: 1 MiB max_sndbuf (off) | 1930 | 139.1 | 0 | 0 | 0 | 0 |
+| 50 us | D2: 1 MiB + HyStart++ 250us | 1930 | 139.1 | 0 | 0 | 0 | 0 |
+| 200 us | A: today (4 MiB, off) | 1923 | 139.6 | 0 | 0 | 0 | 0 |
+| 200 us | B: HyStart++ RFC9406 (4ms) | 1923 | 139.6 | 0 | 0 | 0 | 0 |
+| 200 us | C1: HyStart++ low (500us) | 1923 | 139.6 | 0 | 0 | 0 | 0 |
+| 200 us | C2: HyStart++ low (250us) | 1923 | 139.6 | 0 | 0 | 0 | 0 |
+| 200 us | D1: 1 MiB max_sndbuf (off) | 1923 | 139.6 | 0 | 0 | 0 | 0 |
+| 200 us | D2: 1 MiB + HyStart++ 250us | 1923 | 139.6 | 0 | 0 | 0 | 0 |
+| 1000 us | A: today (4 MiB, off) | 1867 | 143.7 | 0 | 0 | 0 | 0 |
+| 1000 us | B: HyStart++ RFC9406 (4ms) | 1867 | 143.7 | 0 | 0 | 0 | 0 |
+| 1000 us | C1: HyStart++ low (500us) | 1867 | 143.7 | 0 | 0 | 0 | 0 |
+| 1000 us | C2: HyStart++ low (250us) | 1867 | 143.7 | 0 | 0 | 0 | 0 |
+| 1000 us | D1: 1 MiB max_sndbuf (off) | 1867 | 143.7 | 0 | 0 | 0 | 0 |
+| 1000 us | D2: 1 MiB + HyStart++ 250us | 1867 | 143.7 | 0 | 0 | 0 | 0 |
+| 5000 us | A: today (4 MiB, off) | 1192 | 225.1 | 961 | 961 | 2 | 0 |
+| 5000 us | B: HyStart++ RFC9406 (4ms) | 1192 | 225.1 | 961 | 961 | 2 | 0 |
+| 5000 us | C1: HyStart++ low (500us) | 1192 | 225.1 | 961 | 961 | 2 | 0 |
+| 5000 us | C2: HyStart++ low (250us) | 1192 | 225.1 | 961 | 961 | 2 | 0 |
+| 5000 us | D1: 1 MiB max_sndbuf (off) | 1331 | 201.7 | 0 | 0 | 0 | 0 |
+| 5000 us | D2: 1 MiB + HyStart++ 250us | 1331 | 201.7 | 0 | 0 | 0 | 0 |
+| 10000 us | A: today (4 MiB, off) | 605 | 443.6 | 445 | 445 | 2 | 0 |
+| 10000 us | B: HyStart++ RFC9406 (4ms) | 605 | 443.6 | 445 | 445 | 2 | 0 |
+| 10000 us | C1: HyStart++ low (500us) | 605 | 443.6 | 445 | 445 | 2 | 0 |
+| 10000 us | C2: HyStart++ low (250us) | 605 | 443.6 | 445 | 445 | 2 | 0 |
+| 10000 us | D1: 1 MiB max_sndbuf (off) | 675 | 397.9 | 0 | 0 | 0 | 0 |
+| 10000 us | D2: 1 MiB + HyStart++ 250us | 675 | 397.9 | 0 | 0 | 0 | 0 |
+| 20000 us | A: today (4 MiB, off) | 320 | 837.7 | 445 | 445 | 2 | 0 |
+| 20000 us | B: HyStart++ RFC9406 (4ms) | 320 | 837.7 | 445 | 445 | 2 | 0 |
+| 20000 us | C1: HyStart++ low (500us) | 320 | 837.7 | 445 | 445 | 2 | 0 |
+| 20000 us | C2: HyStart++ low (250us) | 320 | 837.7 | 445 | 445 | 2 | 0 |
+| 20000 us | D1: 1 MiB max_sndbuf (off) | 339 | 792.9 | 0 | 0 | 0 | 0 |
+| 20000 us | D2: 1 MiB + HyStart++ 250us | 339 | 792.9 | 0 | 0 | 0 | 0 |
+
+## 9. Slow-Start Comparison — Explicit SO_SNDBUF = 2 MiB (4 MiB doubled, burst workload) (2000 Mbps, 512 KiB drop-tail queue, 32 MiB, virtual time)
+| RTT | Variant | Goodput (Mbps) | Time (ms) | Drops | Retrans | FastRec | RTOs |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 50 us | A: today (4 MiB, off) | 1499 | 179.1 | 646 | 646 | 2 | 0 |
+| 50 us | B: HyStart++ RFC9406 (4ms) | 1499 | 179.1 | 646 | 646 | 2 | 0 |
+| 50 us | C1: HyStart++ low (500us) | 1499 | 179.1 | 646 | 646 | 2 | 0 |
+| 50 us | C2: HyStart++ low (250us) | 1499 | 179.1 | 646 | 646 | 2 | 0 |
+| 50 us | D1: 1 MiB max_sndbuf (off) | 1499 | 179.1 | 646 | 646 | 2 | 0 |
+| 50 us | D2: 1 MiB + HyStart++ 250us | 1499 | 179.1 | 646 | 646 | 2 | 0 |
+| 200 us | A: today (4 MiB, off) | 1495 | 179.6 | 691 | 692 | 3 | 0 |
+| 200 us | B: HyStart++ RFC9406 (4ms) | 1495 | 179.6 | 691 | 692 | 3 | 0 |
+| 200 us | C1: HyStart++ low (500us) | 1495 | 179.6 | 691 | 692 | 3 | 0 |
+| 200 us | C2: HyStart++ low (250us) | 1495 | 179.6 | 691 | 692 | 3 | 0 |
+| 200 us | D1: 1 MiB max_sndbuf (off) | 1495 | 179.6 | 691 | 692 | 3 | 0 |
+| 200 us | D2: 1 MiB + HyStart++ 250us | 1495 | 179.6 | 691 | 692 | 3 | 0 |
+| 1000 us | A: today (4 MiB, off) | 1867 | 143.7 | 931 | 931 | 2 | 0 |
+| 1000 us | B: HyStart++ RFC9406 (4ms) | 1867 | 143.7 | 931 | 931 | 2 | 0 |
+| 1000 us | C1: HyStart++ low (500us) | 1839 | 146.0 | 851 | 1220 | 13 | 0 |
+| 1000 us | C2: HyStart++ low (250us) | 1839 | 146.0 | 851 | 1220 | 13 | 0 |
+| 1000 us | D1: 1 MiB max_sndbuf (off) | 1867 | 143.7 | 931 | 931 | 2 | 0 |
+| 1000 us | D2: 1 MiB + HyStart++ 250us | 1839 | 146.0 | 851 | 1220 | 13 | 0 |
+| 5000 us | A: today (4 MiB, off) | 1313 | 204.5 | 654 | 654 | 2 | 0 |
+| 5000 us | B: HyStart++ RFC9406 (4ms) | 1313 | 204.5 | 654 | 654 | 2 | 0 |
+| 5000 us | C1: HyStart++ low (500us) | 1313 | 204.5 | 654 | 654 | 2 | 0 |
+| 5000 us | C2: HyStart++ low (250us) | 1313 | 204.5 | 654 | 654 | 2 | 0 |
+| 5000 us | D1: 1 MiB max_sndbuf (off) | 1313 | 204.5 | 654 | 654 | 2 | 0 |
+| 5000 us | D2: 1 MiB + HyStart++ 250us | 1313 | 204.5 | 654 | 654 | 2 | 0 |
+| 10000 us | A: today (4 MiB, off) | 665 | 403.4 | 509 | 509 | 2 | 0 |
+| 10000 us | B: HyStart++ RFC9406 (4ms) | 665 | 403.4 | 509 | 509 | 2 | 0 |
+| 10000 us | C1: HyStart++ low (500us) | 665 | 403.4 | 509 | 509 | 2 | 0 |
+| 10000 us | C2: HyStart++ low (250us) | 665 | 403.4 | 509 | 509 | 2 | 0 |
+| 10000 us | D1: 1 MiB max_sndbuf (off) | 665 | 403.4 | 509 | 509 | 2 | 0 |
+| 10000 us | D2: 1 MiB + HyStart++ 250us | 665 | 403.4 | 509 | 509 | 2 | 0 |
+| 20000 us | A: today (4 MiB, off) | 337 | 797.4 | 509 | 509 | 2 | 0 |
+| 20000 us | B: HyStart++ RFC9406 (4ms) | 337 | 797.4 | 509 | 509 | 2 | 0 |
+| 20000 us | C1: HyStart++ low (500us) | 337 | 797.4 | 509 | 509 | 2 | 0 |
+| 20000 us | C2: HyStart++ low (250us) | 337 | 797.4 | 509 | 509 | 2 | 0 |
+| 20000 us | D1: 1 MiB max_sndbuf (off) | 337 | 797.4 | 509 | 509 | 2 | 0 |
+| 20000 us | D2: 1 MiB + HyStart++ 250us | 337 | 797.4 | 509 | 509 | 2 | 0 |
+
+## 9b. Lossless High-BDP Check (10 Gbps bottleneck, unbounded queue, 64 MiB, autotuned, virtual time)
+| RTT | Variant | Goodput (Gbps) | Time (ms) | Retrans |
+|---:|---|---:|---:|---:|
+| 1 ms | A: today (4 MiB, off) | 4.972 | 108.0 | 0 |
+| 1 ms | B: HyStart++ RFC9406 (4ms) | 4.972 | 108.0 | 0 |
+| 1 ms | C1: HyStart++ low (500us) | 4.972 | 108.0 | 0 |
+| 1 ms | C2: HyStart++ low (250us) | 4.972 | 108.0 | 0 |
+| 1 ms | D1: 1 MiB max_sndbuf (off) | 4.630 | 116.0 | 0 |
+| 1 ms | D2: 1 MiB + HyStart++ 250us | 4.630 | 116.0 | 0 |
+| 10 ms | A: today (4 MiB, off) | 1.697 | 316.4 | 0 |
+| 10 ms | B: HyStart++ RFC9406 (4ms) | 1.697 | 316.4 | 0 |
+| 10 ms | C1: HyStart++ low (500us) | 1.697 | 316.4 | 0 |
+| 10 ms | C2: HyStart++ low (250us) | 1.697 | 316.4 | 0 |
+| 10 ms | D1: 1 MiB max_sndbuf (off) | 0.710 | 755.8 | 0 |
+| 10 ms | D2: 1 MiB + HyStart++ 250us | 0.710 | 755.8 | 0 |
+
+## 9c. 20 Interleaved Rounds (1 ms RTT, 2 Gbps, 512 KiB queue, 8 MiB, autotuned — median [min–max])
+| Variant | Goodput (Mbps) | Drops [min–max] | Retrans [min–max] | Wall time (ms) median [min–max] |
+|---|---:|---:|---:|---:|
+| A: today (4 MiB, off) | 844 | 0 [0–0] | 0 [0–0] | 8.67 [8.52–8.80] |
+| B: HyStart++ RFC9406 (4ms) | 844 | 0 [0–0] | 0 [0–0] | 8.69 [8.42–8.76] |
+| C1: HyStart++ low (500us) | 844 | 0 [0–0] | 0 [0–0] | 8.69 [8.44–8.77] |
+| C2: HyStart++ low (250us) | 844 | 0 [0–0] | 0 [0–0] | 8.72 [8.47–9.19] |
+| D1: 1 MiB max_sndbuf (off) | 844 | 0 [0–0] | 0 [0–0] | 8.68 [8.45–8.75] |
+| D2: 1 MiB + HyStart++ 250us | 844 | 0 [0–0] | 0 [0–0] | 8.69 [8.44–8.88] |
+```
+
+</details>
+
+### Raw Output — `guest_tcp_3col` (Default `TcpConfig::default()`, Layers 1–4 & 20 Interleaved L2 Pairs)
+
+<details>
+<summary>Summary of <code>guest_tcp_3col</code> full L1–L4 (3 trials) and Layer 2 (20 interleaved pairs default + 20 interleaved pairs 4 MiB <code>SO_SNDBUF</code>)</summary>
+
+```text
+=== Summary Table — Workload 2: External TCP Peer — Like-for-Like & Layer-by-Layer (3-Trial Median [min–max]) ===
+| Runtime / Path | 64 B Echo RTT p50 | 64 B Echo RTT p99 | 2 MiB Echo Goodput (Mbps) | 2 MiB Echo Goodput (MiB/s) | Total Retrans (`a/peer`, 3 trials) |
+|---|---:|---:|---:|---:|---:|
+| rvisor Layer 1 (`SeccompTrapPlatform`, direct NIC -> peer `NetStack`) | **70.41 us** `[69.22–71.25]` | **178.91 us** `[167.66–216.80]` | **4932.8 Mbps** `[3984.6–5446.0]` | **588.0 MiB/s** `[475.0–649.2]` | `0 / 0` |
+| rvisor Layer 2 (`SeccompTrapPlatform`, + `WardenShmNicPump` + `Switch` local) | **241.04 us** `[233.10–244.72]` | **348.55 us** `[316.54–460.05]` | **3572.4 Mbps** `[2916.0–3912.1]` | **425.9 MiB/s** `[347.6–466.4]` | `0 / 0` |
+| rvisor Layer 2 (`KvmPlatform`, + `WardenShmNicPump` + `Switch` local) | **192.39 us** `[186.99–201.99]` | **281.16 us** `[274.63–307.90]` | **2992.8 Mbps** `[2675.5–3225.1]` | **356.8 MiB/s** `[318.9–384.5]` | `0 / 0` |
+| rvisor-warden binary Layer 2 (`SeccompTrap`, `--nic-socket` + `Switch` local) | **242.13 us** `[237.91–244.40]` | **337.07 us** `[321.02–341.69]` | **2346.8 Mbps** `[2162.8–2373.2]` | **279.8 MiB/s** `[257.8–282.9]` | `0 / 0` |
+| rvisor-warden binary Layer 2 (`Kvm`, `--nic-socket` + `Switch` local) | **189.63 us** `[189.01–195.30]` | **296.63 us** `[291.71–297.09]` | **2162.3 Mbps** `[1925.7–2356.5]` | **257.8 MiB/s** `[229.6–280.9]` | `0 / 0` |
+| rvisor Layer 3 (`SeccompTrapPlatform`, + NAT + `Switch` RVTN v2 plain UDP + `EdgeUdpNode`) | **344.38 us** `[330.88–344.67]` | **455.14 us** `[419.88–479.40]` | **1468.4 Mbps** `[1417.9–1539.7]` | **175.0 MiB/s** `[169.0–183.5]` | `0 / 0` |
+| rvisor Layer 4 (`SeccompTrapPlatform`, + RVTN v2 HMAC-SHA256 — Full Production Stack) | **349.06 us** `[343.50–353.52]` | **535.99 us** `[494.87–625.89]` | **1223.2 Mbps** `[1107.7–1262.9]` | **145.8 MiB/s** `[132.1–150.5]` | `0 / 0` |
+| rvisor Layer 1 (`KvmPlatform`, direct NIC -> peer `NetStack`) | **83.64 us** `[56.77–94.37]` | **138.73 us** `[137.19–163.97]` | **4725.9 Mbps** `[4258.2–5058.9]` | **563.4 MiB/s** `[507.6–603.1]` | `0 / 0` |
+| rvisor Layer 4 (`KvmPlatform`, + RVTN v2 HMAC-SHA256 — Full Production Stack) | **309.71 us** `[305.84–310.26]` | **403.49 us** `[393.92–475.09]` | **1456.5 Mbps** `[1352.2–1473.1]` | **173.6 MiB/s** `[161.2–175.6]` | `0 / 0` |
+
+=== Layer 2 pairs (20 interleaved trials x 4 rows = 80 runs, default autotuning) ===
+SeccompTrap: warden/in-process 2 MiB goodput median 0.73 [0.46-2.01], 16 of 20 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.73 [0.50-1.47], 17 of 20 pairs below 1
+Retransmits across all 80 runs: 0/0 (0 fast recoveries, 0 RTOs, 0 PAWS drops)
+
+=== Layer 2 pairs (20 interleaved trials x 4 rows = 80 runs, GUEST_TCP_3COL_SNDBUF=2097152 = 4 MiB) ===
+SeccompTrap: warden/in-process 2 MiB goodput median 0.71 [0.57-0.82], 20 of 20 pairs below 1
+Kvm: warden/in-process 2 MiB goodput median 0.65 [0.51-0.83], 20 of 20 pairs below 1
+Retransmits across all 80 runs: 0/0 (0 fast recoveries, 0 RTOs, 0 PAWS drops)
+```
+
+</details>

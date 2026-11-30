@@ -1,7 +1,9 @@
 //! TCP congestion control algorithms: RFC 8312 CUBIC (default) and RFC 5681 NewReno,
 //! selectable per-connection via `TCP_CONGESTION`.
 
-use crate::tcp::columns::{CongestionAlgo, SackCubicRackRow, TcpHotRow, WARM_FLAG_FAST_CONV};
+use crate::tcp::columns::{
+    CongestionAlgo, SackCubicRackRow, TcpHotRow, WARM_FLAG_FAST_CONV, seq_ge, seq_le,
+};
 
 /// RFC 8312 CUBIC multiplicative decrease factor `beta_cubic = 0.7` (7/10).
 const CUBIC_BETA_NUM: f64 = 0.7;
@@ -9,6 +11,151 @@ const CUBIC_BETA_NUM: f64 = 0.7;
 const CUBIC_C: f64 = 0.4;
 /// Initial congestion window in segments (RFC 6928 IW10).
 pub const INITIAL_CWND_SEGS: u32 = 10;
+
+/// RFC 9406 HyStart++ standard minimum RTT-increase threshold (4 ms).
+pub const HYSTART_MIN_RTT_THRESH_US: u32 = 4_000;
+/// RFC 9406 HyStart++ maximum RTT-increase threshold (16 ms).
+pub const HYSTART_MAX_RTT_THRESH_US: u32 = 16_000;
+/// RFC 9406 HyStart++ minimum RTT samples per round before detecting delay increase.
+pub const HYSTART_N_RTT_SAMPLE: u8 = 8;
+/// RFC 9406 HyStart++ Conservative Slow Start (CSS) growth divisor.
+pub const HYSTART_CSS_GROWTH_DIVISOR: u32 = 4;
+/// RFC 9406 HyStart++ maximum rounds spent in Conservative Slow Start before entering CA.
+pub const HYSTART_CSS_ROUNDS: u8 = 5;
+/// Number of slow-start RTT probes tracked per connection.
+const HYSTART_PROBE_RING: usize = 16;
+
+/// RFC 9406 HyStart++ per-connection slow-start state.
+///
+/// Held inside `Option<Box<HyStartState>>` on `AuxConnState` so steady-state and idle
+/// connections pay zero extra heap memory and zero hot-path overhead once slow start exits.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HyStartState {
+    /// Whether a round is currently being tracked (`window_end` is valid).
+    pub round_active: bool,
+    /// Sequence number (`snd_nxt`) marking the end of the current RTT round.
+    pub window_end: u32,
+    /// Minimum RTT observed in the previous round (microseconds; 0 = unset).
+    pub last_round_min_rtt_us: u32,
+    /// Minimum RTT observed in the current round (microseconds; 0 = unset).
+    pub current_round_min_rtt_us: u32,
+    /// Number of RTT samples collected in the current round.
+    pub rtt_sample_count: u8,
+    /// Whether the connection is currently in Conservative Slow Start (CSS).
+    pub in_css: bool,
+    /// Baseline min RTT recorded when entering CSS (microseconds).
+    pub css_baseline_min_rtt_us: u32,
+    /// Number of rounds completed in CSS.
+    pub css_rounds: u8,
+    /// Circular buffer of `(seq_end, xmit_ts_us)` probes for microsecond RTT sampling
+    /// when `flight > SentSegTracker::MAX_SENT_RECORDS`.
+    probes: [(u32, u64); HYSTART_PROBE_RING],
+    probe_head: u8,
+    probe_len: u8,
+    next_probe_seq: u32,
+}
+
+impl HyStartState {
+    /// Record an evenly-spaced transmit timestamp probe while in slow start.
+    #[inline]
+    pub fn record_send(&mut self, seq_end: u32, cwnd: u32, now_us: u64) {
+        if (self.probe_len as usize) >= HYSTART_PROBE_RING {
+            return;
+        }
+        if self.probe_len == 0 || seq_ge(seq_end, self.next_probe_seq) {
+            let tail = (self.probe_head as usize + self.probe_len as usize) % HYSTART_PROBE_RING;
+            self.probes[tail] = (seq_end, now_us);
+            self.probe_len += 1;
+            let step = (cwnd / HYSTART_PROBE_RING as u32).max(1);
+            self.next_probe_seq = seq_end.wrapping_add(step);
+        }
+    }
+
+    /// Consume probes acknowledged by `ack` and return the newest microsecond RTT sample.
+    #[inline]
+    pub fn sample_probe_rtt(&mut self, ack: u32, now_us: u64) -> Option<u32> {
+        let mut rtt: Option<u32> = None;
+        while self.probe_len > 0 {
+            let head = self.probe_head as usize;
+            let (seq_end, xmit_us) = self.probes[head];
+            if !seq_le(seq_end, ack) {
+                break;
+            }
+            self.probe_head = ((head + 1) % HYSTART_PROBE_RING) as u8;
+            self.probe_len -= 1;
+            let sample = now_us.saturating_sub(xmit_us);
+            if sample > 0 {
+                rtt = Some(sample.min(u32::MAX as u64) as u32);
+            }
+        }
+        rtt
+    }
+
+    /// Update RFC 9406 HyStart++ round boundaries, CSS entry/revert, and CSS-to-CA exit.
+    ///
+    /// Called on new-data ACKs while `hot.cwnd < hot.ssthresh` and not in loss recovery.
+    #[inline]
+    pub fn on_ack_rtt(&mut self, hot: &mut TcpHotRow, rtt_us: Option<u32>, min_rtt_thresh_us: u32) {
+        if min_rtt_thresh_us == 0 || hot.cwnd >= hot.ssthresh {
+            return;
+        }
+
+        // Round boundary tracking (RFC 9406 §4.2).
+        if !self.round_active {
+            self.round_active = true;
+            self.window_end = hot.snd_nxt;
+            self.last_round_min_rtt_us = 0;
+            self.current_round_min_rtt_us = 0;
+            self.rtt_sample_count = 0;
+        } else if seq_ge(hot.snd_una, self.window_end) {
+            self.last_round_min_rtt_us = self.current_round_min_rtt_us;
+            self.current_round_min_rtt_us = 0;
+            self.rtt_sample_count = 0;
+            self.window_end = hot.snd_nxt;
+            if self.in_css {
+                self.css_rounds = self.css_rounds.saturating_add(1);
+                if self.css_rounds >= HYSTART_CSS_ROUNDS {
+                    // RFC 9406 §4.2: exit CSS into Congestion Avoidance.
+                    hot.ssthresh = hot.cwnd;
+                    self.in_css = false;
+                    self.round_active = false;
+                    return;
+                }
+            }
+        }
+
+        // Per-round minimum RTT tracking and delay-increase detection.
+        let Some(rtt) = rtt_us.filter(|&r| r > 0) else {
+            return;
+        };
+        if self.current_round_min_rtt_us == 0 || rtt < self.current_round_min_rtt_us {
+            self.current_round_min_rtt_us = rtt;
+        }
+        self.rtt_sample_count = self.rtt_sample_count.saturating_add(1);
+
+        if !self.in_css {
+            if self.rtt_sample_count >= HYSTART_N_RTT_SAMPLE && self.last_round_min_rtt_us > 0 {
+                let rtt_thresh = (self.last_round_min_rtt_us / 8)
+                    .min(HYSTART_MAX_RTT_THRESH_US)
+                    .max(min_rtt_thresh_us);
+                if self.current_round_min_rtt_us
+                    >= self.last_round_min_rtt_us.saturating_add(rtt_thresh)
+                {
+                    self.in_css = true;
+                    self.css_baseline_min_rtt_us = self.current_round_min_rtt_us;
+                    self.css_rounds = 0;
+                }
+            }
+        } else if self.rtt_sample_count >= HYSTART_N_RTT_SAMPLE
+            && self.current_round_min_rtt_us < self.css_baseline_min_rtt_us
+        {
+            // RFC 9406 §4.2: delay increase was transient; revert to standard slow start.
+            self.in_css = false;
+            self.css_baseline_min_rtt_us = 0;
+            self.css_rounds = 0;
+        }
+    }
+}
 
 /// Snapshot of pre-recovery congestion state used to undo spurious loss recovery
 /// (Eifel / D-SACK undo).
@@ -60,11 +207,17 @@ pub fn on_ack(
     acked_bytes: u32,
     mss: u32,
     now_us: u64,
+    in_css: bool,
 ) {
     let mss = mss.max(1);
     if hot.cwnd < hot.ssthresh {
-        // Slow start (RFC 5681 / RFC 8312 §4.1): increase cwnd by acked bytes (capped at 2*MSS per ACK for ABC).
-        let inc = acked_bytes.min(mss.saturating_mul(2));
+        // Slow start (RFC 5681 / RFC 8312 §4.1 / RFC 9406 §4.2 CSS):
+        // increase cwnd by acked bytes (capped at 2*MSS per ACK for ABC), divided by
+        // HYSTART_CSS_GROWTH_DIVISOR while in Conservative Slow Start.
+        let mut inc = acked_bytes.min(mss.saturating_mul(2));
+        if in_css {
+            inc /= HYSTART_CSS_GROWTH_DIVISOR;
+        }
         hot.cwnd = hot.cwnd.saturating_add(inc);
         return;
     }
@@ -282,6 +435,7 @@ mod tests {
             mss,
             mss,
             100_000,
+            false,
         );
         assert_eq!(hot.cwnd, 21 * mss);
 
@@ -327,8 +481,109 @@ mod tests {
                 mss,
                 mss,
                 300_000 + i * 1_000,
+                false,
             );
         }
         assert_eq!(hot_r.cwnd, 11 * mss);
+    }
+
+    #[test]
+    fn hystart_css_entry_growth_revert_and_ca_exit() {
+        let mss = 1460u32;
+        let mut hot = TcpHotRow {
+            cwnd: 20 * mss,
+            ssthresh: u32::MAX,
+            snd_una: 1000,
+            snd_nxt: 2000,
+            ..Default::default()
+        };
+        let mut warm = SackCubicRackRow::default();
+        let mut hs = HyStartState::default();
+
+        // Round 1: establish baseline min RTT = 10_000 us (10 ms).
+        for i in 0..HYSTART_N_RTT_SAMPLE {
+            hot.snd_una = 1000 + u32::from(i) * 100;
+            hs.on_ack_rtt(
+                &mut hot,
+                Some(10_000 + u32::from(i) * 100),
+                HYSTART_MIN_RTT_THRESH_US,
+            );
+        }
+        assert!(!hs.in_css);
+
+        // Round 2: advance snd_una past window_end (2000), RTT rises by 5 ms (>= 4 ms floor).
+        hot.snd_una = 2000;
+        hot.snd_nxt = 4000;
+        for i in 0..HYSTART_N_RTT_SAMPLE {
+            hot.snd_una = 2000 + u32::from(i) * 100;
+            hs.on_ack_rtt(&mut hot, Some(15_000), HYSTART_MIN_RTT_THRESH_US);
+        }
+        assert!(
+            hs.in_css,
+            "should enter CSS after N_RTT_SAMPLE elevated RTTs"
+        );
+        assert_eq!(hs.css_baseline_min_rtt_us, 15_000);
+
+        // In CSS, cwnd grows by acked / CSS_GROWTH_DIVISOR (1/4).
+        let before = hot.cwnd;
+        on_ack(
+            CongestionAlgo::Cubic,
+            &mut hot,
+            &mut warm,
+            mss,
+            mss,
+            50_000,
+            hs.in_css,
+        );
+        assert_eq!(hot.cwnd, before + mss / HYSTART_CSS_GROWTH_DIVISOR);
+
+        // Round 3: RTT drops back below css_baseline_min_rtt_us -> revert to standard slow start.
+        hot.snd_una = 4000;
+        hot.snd_nxt = 6000;
+        for i in 0..HYSTART_N_RTT_SAMPLE {
+            hot.snd_una = 4000 + u32::from(i) * 100;
+            hs.on_ack_rtt(&mut hot, Some(12_000), HYSTART_MIN_RTT_THRESH_US);
+        }
+        assert!(
+            !hs.in_css,
+            "should revert to standard slow start when RTT drops"
+        );
+
+        // Round 4: RTT jumps again (+5 ms over 12 ms -> 17 ms) -> re-enter CSS.
+        hot.snd_una = 6000;
+        hot.snd_nxt = 8000;
+        for i in 0..HYSTART_N_RTT_SAMPLE {
+            hot.snd_una = 6000 + u32::from(i) * 100;
+            hs.on_ack_rtt(&mut hot, Some(17_000), HYSTART_MIN_RTT_THRESH_US);
+        }
+        assert!(hs.in_css);
+
+        // Advance through HYSTART_CSS_ROUNDS (5) rounds with elevated RTT -> exit to CA.
+        for r in 0..HYSTART_CSS_ROUNDS {
+            let base = 8000 + u32::from(r) * 2000;
+            hot.snd_una = base;
+            hot.snd_nxt = base + 2000;
+            hs.on_ack_rtt(&mut hot, Some(18_000), HYSTART_MIN_RTT_THRESH_US);
+        }
+        assert!(!hs.in_css);
+        assert_eq!(
+            hot.ssthresh, hot.cwnd,
+            "should exit CSS into CA with ssthresh = cwnd"
+        );
+    }
+
+    #[test]
+    fn hystart_probe_ring_samples_microsecond_rtt() {
+        let mut hs = HyStartState::default();
+        for i in 1..=20u32 {
+            hs.record_send(i * 1460, 16 * 1460, u64::from(i) * 100);
+        }
+        // First 16 probes stored; acknowledging up to 4*1460 yields RTT for probe 4.
+        let rtt = hs.sample_probe_rtt(4 * 1460, 4 * 100 + 250);
+        assert_eq!(rtt, Some(250));
+        // More probes can now be recorded after freeing slots.
+        hs.record_send(21 * 1460, 16 * 1460, 2100);
+        let rtt2 = hs.sample_probe_rtt(21 * 1460, 2100 + 375);
+        assert_eq!(rtt2, Some(375));
     }
 }

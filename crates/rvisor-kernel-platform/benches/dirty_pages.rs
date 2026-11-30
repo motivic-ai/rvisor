@@ -41,9 +41,19 @@ mod linux_bench {
     const O_NONBLOCK: c_int = 0x800;
     const O_CLOEXEC: c_int = 0x80000;
     const EINTR: i32 = 4;
+    const ENXIO: i32 = 6;
     const ENOTTY: i32 = 25;
     const EINVAL: i32 = 22;
     const ENOSYS: i32 = 38;
+    const SEEK_DATA: c_int = 3;
+    const SEEK_HOLE: c_int = 4;
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const MAP_SHARED: c_int = 1;
+    const MADV_PAGEOUT: c_int = 21;
+
+    // Linux 6.5+ `cachestat(2)` (`include/uapi/asm-generic/unistd.h` / `syscall_64.tbl`).
+    const SYS_CACHESTAT: c_long = 451;
 
     const PAGEMAP_PRESENT: u64 = 1u64 << 63;
     const PAGEMAP_SWAPPED: u64 = 1u64 << 62;
@@ -135,9 +145,37 @@ mod linux_bench {
         mode: u64,
     }
 
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct CachestatRange {
+        off: u64,
+        len: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct Cachestat {
+        nr_cache: u64,
+        nr_dirty: u64,
+        nr_writeback: u64,
+        nr_evicted: u64,
+        nr_recently_evicted: u64,
+    }
+
     unsafe extern "C" {
         fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
         fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
+        fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
         fn syscall(num: c_long, ...) -> c_long;
     }
 
@@ -327,6 +365,88 @@ mod linux_bench {
             cursor = arg.walk_end;
         }
         Ok(dirty_count)
+    }
+
+    fn scan_seek_data(memfd: RawFd, pages: usize, bitmap: &mut [u64]) -> usize {
+        let words = pages.div_ceil(64);
+        bitmap[..words].fill(0);
+
+        let end = (pages * PAGE) as i64;
+        let mut cursor = 0i64;
+        let mut dirty_count = 0usize;
+
+        while cursor < end {
+            // SAFETY: `memfd` is a valid open memfd descriptor.
+            let data = unsafe { lseek(memfd, cursor, SEEK_DATA) };
+            if data < 0 {
+                let err = last_errno();
+                if err == ENXIO {
+                    break;
+                }
+                panic!("lseek(SEEK_DATA) failed: errno {err}");
+            }
+            if data >= end {
+                break;
+            }
+            // SAFETY: `memfd` is a valid open memfd descriptor and `data < end`.
+            let hole = unsafe { lseek(memfd, data, SEEK_HOLE) };
+            if hole < 0 {
+                let err = last_errno();
+                panic!("lseek(SEEK_HOLE) failed: errno {err}");
+            }
+            let run_end = hole.min(end);
+            if run_end <= data {
+                break;
+            }
+            let s = (data as usize) / PAGE;
+            let e = (run_end as usize) / PAGE;
+            dirty_count += set_bitmap_range(bitmap, s, e);
+            cursor = run_end;
+        }
+        dirty_count
+    }
+
+    fn scan_cachestat_hybrid(
+        memfd: RawFd,
+        pm_fd: RawFd,
+        base: usize,
+        pages: usize,
+        bitmap: &mut [u64],
+    ) -> Result<usize, i32> {
+        let mut range = CachestatRange {
+            off: 0,
+            len: (pages * PAGE) as u64,
+        };
+        let mut cs = Cachestat::default();
+        // SAFETY: `memfd` is a valid open descriptor; `range` and `cs` match Linux UAPI.
+        let rc = unsafe {
+            syscall(
+                SYS_CACHESTAT,
+                memfd as c_long,
+                &raw mut range,
+                &raw mut cs,
+                0 as c_long,
+            )
+        };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+
+        if cs.nr_cache == 0 && cs.nr_evicted == 0 {
+            let words = pages.div_ceil(64);
+            bitmap[..words].fill(0);
+            return Ok(0);
+        }
+
+        if cs.nr_evicted == 0
+            && let Ok(pm_count) =
+                scan_pagemap_ioctl(pm_fd, base, pages, RegionKind::SharedMemfd, bitmap)
+            && pm_count == cs.nr_cache as usize
+        {
+            return Ok(pm_count);
+        }
+
+        Ok(scan_seek_data(memfd, pages, bitmap))
     }
 
     fn scan_uffd_wp_async(
@@ -720,6 +840,318 @@ mod linux_bench {
         }
     }
 
+    fn bench_shared_memfd(host: &LinuxHost, pm_fd: RawFd, patterns: &[Pattern]) {
+        println!(
+            "\n=== SharedMemfd dirty scan: pread vs PAGEMAP_SCAN (warden-VMA only!) vs seek_data vs cachestat_hybrid ==="
+        );
+        for &mib in &[16usize, 64usize] {
+            let iters = if mib == 16 { 200 } else { 100 };
+            let bytes = mib * 1024 * 1024;
+            let pages = bytes / PAGE;
+            let words = pages.div_ceil(64);
+
+            for &pattern in patterns {
+                let region = host.alloc_backing(bytes).expect("alloc_backing");
+                let memfd = host
+                    .registry()
+                    .get(region.id)
+                    .expect("SharedMemfd in registry")
+                    .fd;
+                let expected = pattern.apply(region.base, pages, RegionKind::SharedMemfd);
+
+                let mut bm_pread = vec![0u64; words];
+                let mut bm_scan = vec![0u64; words];
+                let mut bm_seek = vec![0u64; words];
+                let mut bm_cs = vec![0u64; words];
+
+                let n_pread = scan_pagemap_pread(
+                    pm_fd,
+                    region.base,
+                    pages,
+                    RegionKind::SharedMemfd,
+                    &mut bm_pread,
+                );
+                assert_eq!(n_pread, expected, "SharedMemfd pread count mismatch");
+
+                let scan_supported = match scan_pagemap_ioctl(
+                    pm_fd,
+                    region.base,
+                    pages,
+                    RegionKind::SharedMemfd,
+                    &mut bm_scan,
+                ) {
+                    Ok(n) => {
+                        assert_eq!(n, expected, "SharedMemfd scan count mismatch");
+                        assert_eq!(bm_scan, bm_pread);
+                        true
+                    }
+                    Err(ENOTTY | EINVAL) => false,
+                    Err(e) => panic!("unexpected PAGEMAP_SCAN error: errno {e}"),
+                };
+
+                let n_seek = scan_seek_data(memfd, pages, &mut bm_seek);
+                assert_eq!(n_seek, expected, "SharedMemfd seek_data count mismatch");
+                assert_eq!(bm_seek, bm_pread, "SharedMemfd seek_data bitmap mismatch");
+
+                let cs_supported =
+                    match scan_cachestat_hybrid(memfd, pm_fd, region.base, pages, &mut bm_cs) {
+                        Ok(n) => {
+                            assert_eq!(n, expected, "SharedMemfd cachestat_hybrid count mismatch");
+                            assert_eq!(
+                                bm_cs, bm_pread,
+                                "SharedMemfd cachestat_hybrid bitmap mismatch"
+                            );
+                            true
+                        }
+                        Err(ENOSYS | EINVAL) => false,
+                        Err(e) => panic!("unexpected cachestat error: errno {e}"),
+                    };
+
+                // Time pread.
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let n = scan_pagemap_pread(
+                        pm_fd,
+                        region.base,
+                        pages,
+                        RegionKind::SharedMemfd,
+                        &mut bm_pread,
+                    );
+                    black_box(n);
+                }
+                let pread_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                // Time PAGEMAP_SCAN (warden-VMA only).
+                let scan_str = if scan_supported {
+                    let t1 = Instant::now();
+                    for _ in 0..iters {
+                        let n = scan_pagemap_ioctl(
+                            pm_fd,
+                            region.base,
+                            pages,
+                            RegionKind::SharedMemfd,
+                            &mut bm_scan,
+                        )
+                        .unwrap();
+                        black_box(n);
+                    }
+                    let us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    format!("{us:8.1} us")
+                } else {
+                    "  n/a      ".to_string()
+                };
+
+                // Time lseek(SEEK_DATA / SEEK_HOLE).
+                let t2 = Instant::now();
+                for _ in 0..iters {
+                    let n = scan_seek_data(memfd, pages, &mut bm_seek);
+                    black_box(n);
+                }
+                let seek_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                // Time cachestat_hybrid.
+                let cs_str = if cs_supported {
+                    let t3 = Instant::now();
+                    for _ in 0..iters {
+                        let n = scan_cachestat_hybrid(memfd, pm_fd, region.base, pages, &mut bm_cs)
+                            .unwrap();
+                        black_box(n);
+                    }
+                    let us = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    format!("{us:8.1} us")
+                } else {
+                    "  n/a      ".to_string()
+                };
+
+                println!(
+                    "{mib:2} MiB | {:11} | dirty={expected:5} | pread: {pread_us:8.1} us | pm_scan*: {scan_str} | seek_data: {seek_us:8.1} us | cachestat_hybrid: {cs_str}",
+                    pattern.label()
+                );
+
+                host.release_region(region.id).expect("release_region");
+            }
+        }
+        println!(
+            "(* pm_scan/pread only see warden-resident PTEs; they miss cross-mapping & swapped pages)"
+        );
+    }
+
+    fn bench_shared_memfd_edge_cases(host: &LinuxHost, pm_fd: RawFd) {
+        println!(
+            "\n=== SharedMemfd correctness + latency: cross-mapping (stub) & MADV_PAGEOUT (swap) ==="
+        );
+        let mib = 16usize;
+        let bytes = mib * 1024 * 1024;
+        let pages = bytes / PAGE;
+        let words = pages.div_ceil(64);
+        let iters = 100usize;
+
+        // 1. Cross-mapping (stub-written) pages never faulted into warden VMA.
+        for &pattern in &[
+            Pattern::Sparse1Pct,
+            Pattern::Contig25Pct,
+            Pattern::Strided25Pct,
+        ] {
+            let region = host.alloc_backing(bytes).expect("alloc_backing");
+            let memfd = host
+                .registry()
+                .get(region.id)
+                .expect("SharedMemfd in registry")
+                .fd;
+            // SAFETY: fresh second MAP_SHARED mapping simulating a stub process.
+            let peer = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    bytes,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    memfd,
+                    0,
+                )
+            };
+            assert_ne!(peer as isize, -1, "peer mmap failed: {}", last_errno());
+
+            let expected = pattern.apply(peer as usize, pages, RegionKind::SharedMemfd);
+
+            let mut bm_pm = vec![0u64; words];
+            let mut bm_seek = vec![0u64; words];
+            let mut bm_cs = vec![0u64; words];
+
+            let n_pm = scan_pagemap_ioctl(
+                pm_fd,
+                region.base,
+                pages,
+                RegionKind::SharedMemfd,
+                &mut bm_pm,
+            )
+            .unwrap_or_else(|_| {
+                scan_pagemap_pread(
+                    pm_fd,
+                    region.base,
+                    pages,
+                    RegionKind::SharedMemfd,
+                    &mut bm_pm,
+                )
+            });
+            let n_seek = scan_seek_data(memfd, pages, &mut bm_seek);
+            assert_eq!(n_seek, expected, "cross-mapping seek_data count mismatch");
+
+            let cs_res = scan_cachestat_hybrid(memfd, pm_fd, region.base, pages, &mut bm_cs);
+            if let Ok(n_cs) = cs_res {
+                assert_eq!(
+                    n_cs, expected,
+                    "cross-mapping cachestat_hybrid count mismatch"
+                );
+                assert_eq!(bm_cs, bm_seek, "cross-mapping bitmap mismatch");
+            }
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                black_box(scan_seek_data(memfd, pages, &mut bm_seek));
+            }
+            let seek_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let cs_str = if cs_res.is_ok() {
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    black_box(
+                        scan_cachestat_hybrid(memfd, pm_fd, region.base, pages, &mut bm_cs)
+                            .unwrap(),
+                    );
+                }
+                let us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                format!("{us:8.1} us")
+            } else {
+                "  n/a      ".to_string()
+            };
+
+            println!(
+                "cross-map | {mib:2} MiB | {:11} | expected={expected:5} | pm_scan={n_pm:5} (MISSED!) | seek_data: {seek_us:8.1} us ({n_seek}) | cachestat_hybrid: {cs_str}",
+                pattern.label()
+            );
+
+            // SAFETY: `peer` was mapped above with length `bytes`.
+            unsafe {
+                munmap(peer, bytes);
+            }
+            host.release_region(region.id).expect("release_region");
+        }
+
+        // 2. Swapped-out (MADV_PAGEOUT) pages.
+        for &pattern in &[Pattern::Contig25Pct, Pattern::Strided25Pct] {
+            let region = host.alloc_backing(bytes).expect("alloc_backing");
+            let memfd = host
+                .registry()
+                .get(region.id)
+                .expect("SharedMemfd in registry")
+                .fd;
+            let expected = pattern.apply(region.base, pages, RegionKind::SharedMemfd);
+
+            // SAFETY: `[region.base, region.base + bytes)` is a live SharedMemfd mapping.
+            let madv_rc = unsafe { madvise(region.base as *mut c_void, bytes, MADV_PAGEOUT) };
+            let madv_err = if madv_rc == 0 { 0 } else { last_errno() };
+
+            let mut bm_pm = vec![0u64; words];
+            let mut bm_seek = vec![0u64; words];
+            let mut bm_cs = vec![0u64; words];
+
+            let n_pm = scan_pagemap_ioctl(
+                pm_fd,
+                region.base,
+                pages,
+                RegionKind::SharedMemfd,
+                &mut bm_pm,
+            )
+            .unwrap_or_else(|_| {
+                scan_pagemap_pread(
+                    pm_fd,
+                    region.base,
+                    pages,
+                    RegionKind::SharedMemfd,
+                    &mut bm_pm,
+                )
+            });
+            let n_seek = scan_seek_data(memfd, pages, &mut bm_seek);
+            assert_eq!(n_seek, expected, "MADV_PAGEOUT seek_data count mismatch");
+
+            let cs_res = scan_cachestat_hybrid(memfd, pm_fd, region.base, pages, &mut bm_cs);
+            if let Ok(n_cs) = cs_res {
+                assert_eq!(
+                    n_cs, expected,
+                    "MADV_PAGEOUT cachestat_hybrid count mismatch"
+                );
+                assert_eq!(bm_cs, bm_seek, "MADV_PAGEOUT bitmap mismatch");
+            }
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                black_box(scan_seek_data(memfd, pages, &mut bm_seek));
+            }
+            let seek_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let cs_str = if cs_res.is_ok() {
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    black_box(
+                        scan_cachestat_hybrid(memfd, pm_fd, region.base, pages, &mut bm_cs)
+                            .unwrap(),
+                    );
+                }
+                let us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                format!("{us:8.1} us")
+            } else {
+                "  n/a      ".to_string()
+            };
+
+            println!(
+                "pageout   | {mib:2} MiB | {:11} | madv_err={madv_err} | expected={expected:5} | pm_scan={n_pm:5} | seek_data: {seek_us:8.1} us ({n_seek}) | cachestat_hybrid: {cs_str}",
+                pattern.label()
+            );
+
+            host.release_region(region.id).expect("release_region");
+        }
+    }
+
     pub fn run() {
         let host = LinuxHost::new();
         assert_eq!(
@@ -753,6 +1185,8 @@ mod linux_bench {
             }
         }
 
+        bench_shared_memfd(&host, pm_fd.as_raw_fd(), &patterns);
+        bench_shared_memfd_edge_cases(&host, pm_fd.as_raw_fd());
         bench_uffd_wp_async(&host, pm_fd.as_raw_fd());
     }
 }

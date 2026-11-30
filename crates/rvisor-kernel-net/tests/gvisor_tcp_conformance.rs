@@ -2563,7 +2563,9 @@ fn gvisor_newreno_selection_via_tcp_congestion_and_halving() {
         .stack
         .tcp_getsockopt(sock, IPPROTO_TCP, TCP_CONGESTION, &mut cc_out, net.now_us)
         .unwrap();
-    assert_eq!(&cc_out[..n], b"reno");
+    assert_eq!(n, 16);
+    assert_eq!(&cc_out[..5], b"reno\0");
+    assert!(cc_out[5..].iter().all(|&b| b == 0));
 
     let cwnd0 = net.stack.tcp_engine().hot_row(sock).unwrap().cwnd;
     net.stack.tcp_send(sock, &[0x33; 4000], net.now_us).unwrap();
