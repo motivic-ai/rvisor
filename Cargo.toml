@@ -45,6 +45,7 @@ rvisor-worker-data = { path = "crates/rvisor-worker-data" }
 
 # Infra tier
 rvisor-infra-log = { path = "crates/rvisor-infra-log" }
+rvisor-infra-api = { path = "crates/rvisor-infra-api" }
 rvisor-infra-membership = { path = "crates/rvisor-infra-membership" }
 rvisor-infra-scheduler = { path = "crates/rvisor-infra-scheduler" }
 rvisor-infra-data = { path = "crates/rvisor-infra-data" }
