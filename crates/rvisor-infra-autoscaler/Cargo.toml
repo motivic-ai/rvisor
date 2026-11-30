@@ -19,3 +19,7 @@ rvisor-infra-log = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "des_backtest"
+harness = false
