@@ -61,7 +61,7 @@ State at 04:20Z on 2026-11-30. Every code branch named below is pushed and indep
 | Rented NVMe run after group-commit change (#473) & review follow-ups | #504 `data-nvme-473` | approved (`Closes #473`); merged `origin/main` after #512 `BENCHMARKS.md` conflict, verifying |
 | CRC32C on the WAL path, slice-by-16 vs hardware (`--features crc-bench`) | #492 `data-crc32c` | approved; merged `origin/main` (brings in #567 arm64 flake fix + #512), verifying |
 | Multi-Raft 1 vs 16 sharded groups durable benchmark (`tests/multiraft_bench.rs`, Open Decision 5) | #644 `data-multiraft-bench` | approved; merged `origin/main` after #512 `BENCHMARKS.md` conflict, verifying |
-| Raft `OutcomeUnknown` clean redirects + sound leader leases + same-run bench (Step 6) | #630 `data-raft-lease` | approved (`4.5x–27.8x` speedup over ReadIndex); unstacked cleanly onto `origin/main` after control #434 merged, verifying |
+| Raft `OutcomeUnknown` clean redirects + sound leader leases + same-run bench (Step 6) | #658 `data-raft-lease` (re-opened from #630) | approved (`4.5x–27.8x` speedup over ReadIndex); unstacked cleanly onto `origin/main` after control #434 merged, CI running |
 | `RVDT` vs `RVRP` 64–1024 conn scaling + long-poll wake diagnosis + `AsyncRingWaiter` (Open Decision 4 + Step 7) | #635 `data-rvrp-fanout` | Round 2 approved; rebased cleanly onto `origin/main` after #512 merged, verifying |
 
 ### Approved stacked drafts (5 PRs — waiting for `#504` or `#285` to land)
@@ -100,7 +100,7 @@ State at 04:20Z on 2026-11-30. Every code branch named below is pushed and indep
    - **Status:** Rust side **merged** (PR #421, `QueueStatsV2`, `0x0206`). Control wired `QueueSignalPoller` into `rvisor-infra-autoscaler` (PR #611, #538, enqueued). Devex opened PR #631 for Python SDK support (#616).
 
 6. **Adopt control's Raft follow-ups (issue #301, their PR #434) when they merge.**
-   - **Status:** Control PR #434 is **merged**. Our adoption (**PR #630**, `data-raft-lease`) is approved, unstacked cleanly onto `origin/main`, and verifying to enqueue. Same-run 5-trial WSL2 benchmark shows sound leader leases beat per-read ReadIndex by **4.51×–7.33×** (1c `DictGet`), **5.19×–27.30×** (16c `DictGet`), and **5.07×–27.80×** (16c `CounterGet`) with zero errors and disjoint spreads.
+   - **Status:** Control PR #434 is **merged**. Our adoption (**PR #658**, `data-raft-lease`, re-opened against `main` from #630) is approved, unstacked cleanly onto `origin/main`, and awaiting CI to enqueue. Same-run 5-trial WSL2 benchmark shows sound leader leases beat per-read ReadIndex by **4.51×–7.33×** (1c `DictGet`), **5.19×–27.30×** (16c `DictGet`), and **5.07×–27.80×** (16c `CounterGet`) with zero errors and disjoint spreads.
 
 7. **Move to `RVRP` v2 only if level with `RVDT` v1.**
    - **Status:** PR #512 (flush hook) is **merged** (`68dd5580`); **PR #635** (`data-rvrp-fanout`, Round 2 approved, rebased onto `origin/main` and verifying to enqueue) diagnosed the long-poll wake gap via stage timestamps and implemented `AsyncRingWaiter` (`notify->woke` dropped from `32.4 µs` to `0.1 µs`, raising `RVRP/RVDT` from `0.83–0.86` to `0.95–0.96`, beating worker-parked `RVRP` 12/12). It also settled Open Decision 4 (64/256/1024 connections): `rvisor_rpc::RvrpServer` spawns `N+2` OS threads (not N-to-M), `RVDT` wins 12/12 pairs (`RVRP/RVDT` median `0.91`/`0.89`/`0.86`), while `RVRP` uses ~86 MiB less RSS at 1024 connections. Decision: stay on `RVDT` v1, keep `AsyncRingWaiter` in `src/rpc.rs`; remaining ~4–5% (~5–10 µs) gap is irreducible inside `rvisor-rpc::RvrpServer` unless put to the owner as an auth/TLS trade.
@@ -219,7 +219,7 @@ Open:
 - **storage, issue #463 (PR #586 open):** the registry's root source over `BlobRoots` and `--data-addr`, now unblocked by #572 (step 8).
 - **The owner (open product questions):** the SDK word for cross-region consistency (`consistency='regional' | 'global'`), and whether `RWLock` stays a top-level SDK commitment.
 
-Answered and closed: control PR #327 (`JobRuntime::Bare`, merged); control issue #301 / PR #434 (Raft follow-ups + sound leader lease, merged; adopted in our PR #630); control issue #577 (data ack on #434); devex issue #321 (`rvisor-rpc` flush hook, contract PR #425); devex issue #427 / PR #570 (Python `DrainingError`, merged `03f624b7`); storage PR #234 (`CompositeLiveRootSource`); storage issue #484 / PR #572 (atomic `LocalDirStore` conditional delete, merged `27879b64`).
+Answered and closed: control PR #327 (`JobRuntime::Bare`, merged); control issue #301 / PR #434 (Raft follow-ups + sound leader lease, merged; adopted in our PR #658, re-opened from #630); control issue #577 (data ack on #434); devex issue #321 (`rvisor-rpc` flush hook, contract PR #425); devex issue #427 / PR #570 (Python `DrainingError`, merged `03f624b7`); storage PR #234 (`CompositeLiveRootSource`); storage issue #484 / PR #572 (atomic `LocalDirStore` conditional delete, merged `27879b64`).
 
 Hardware, through the orchestrator (issue #229; bare metal is not to be had):
 
