@@ -141,6 +141,15 @@ pub struct GpuHandoverInlineMeta {
 impl GpuHandoverInlineMeta {
     const HEADER_LEN: usize = 4 + 2 + 1 + 1 + 4 + 2;
 
+    /// Return the canonical `"RVGW"` v1 metadata for a sandbox with no GPU attached.
+    pub fn no_gpu() -> Self {
+        Self {
+            has_gpu: false,
+            broker_socket_path: Vec::new(),
+            device_fd_count: 0,
+        }
+    }
+
     /// Encode this metadata into a versioned `"RVGW"` v1 wire frame.
     pub fn encode(&self) -> Result<Vec<u8>, HandoverError> {
         if self.broker_socket_path.len() > MAX_BROKER_SOCKET_PATH_BYTES {
@@ -330,6 +339,128 @@ pub struct BlueGpuHandoverResult {
     pub exported_device_fds: usize,
 }
 
+/// Prepare Blue-side GPU handover payloads into `fds`, `extents`, and `external_fds`,
+/// returning `(encoded_inline_payload, exported_device_fds)`.
+///
+/// Marks `state.quiesced = true` immediately after `quiesce_and_export_handover`
+/// succeeds so any subsequent error triggers [`rollback_blue_gpu`].
+#[cfg(unix)]
+pub(crate) fn prepare_blue_gpu_payload<B: BrokerTransport + 'static>(
+    state: &mut BlueGpuHandoverState<B>,
+    broker_socket_path: &[u8],
+    quiesce_timeout: Duration,
+    fds: &mut Vec<OwnedFd>,
+    extents: &mut Vec<ExtentPayloadDescriptor>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] external_fds: &mut Vec<
+        ExternalFdDescriptor,
+    >,
+) -> Result<(Vec<u8>, usize), HandoverError> {
+    let (inline_meta, exported_device_fds) = if let Some(ref dev) = state.device_file {
+        if broker_socket_path.len() > MAX_BROKER_SOCKET_PATH_BYTES {
+            return Err(HandoverError::InvalidEnvelope(format!(
+                "gpu handover broker_socket_path length {} exceeds limit {MAX_BROKER_SOCKET_PATH_BYTES}",
+                broker_socket_path.len()
+            )));
+        }
+
+        // 1. Quiesce Blue's NvidiaDeviceFile and export `"RVGH"` v1 chardev state.
+        let handover_state = dev
+            .quiesce_and_export_handover(quiesce_timeout)
+            .map_err(|e| {
+                HandoverError::Callback(format!("quiesce_and_export_handover failed: {e}"))
+            })?;
+        // Mark quiesced immediately so any subsequent error in `prepare` triggers
+        // `resume_after_aborted_handover()` via `run_blue_handover`'s `thaw_on_rollback`.
+        state.quiesced = true;
+
+        let chardev_bytes = handover_state.encode().map_err(|e| {
+            HandoverError::Callback(format!("encode NvidiaChardevHandoverState failed: {e}"))
+        })?;
+        let chardev_fd = create_payload_fd(&chardev_bytes)?;
+        let chardev_fd_idx = u32::try_from(fds.len())
+            .map_err(|_| HandoverError::Protocol("handover FD count overflows u32".into()))?;
+        fds.push(chardev_fd);
+        extents.push(ExtentPayloadDescriptor {
+            object_id: 0,
+            label: EXTENT_LABEL_GPU_CHARDEV.to_owned(),
+            byte_len: chardev_bytes.len() as u64,
+            fd_index: chardev_fd_idx,
+            sha256: None,
+        });
+
+        // 2. Duplicate all registered GPU backing device FDs without removing them
+        //    from Blue's BackingRegistry (preserving clean rollback).
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut exported_device_fds = 0usize;
+        #[cfg(target_os = "linux")]
+        if let Some(ref reg) = state.backing_registry {
+            let exported = reg.export_devices().map_err(|e| {
+                HandoverError::Callback(format!("export BackingRegistry devices failed: {e}"))
+            })?;
+            for (device_id, fd) in exported {
+                let fd_index = u32::try_from(fds.len()).map_err(|_| {
+                    HandoverError::Protocol("handover FD count overflows u32".into())
+                })?;
+                fds.push(fd);
+                external_fds.push(ExternalFdDescriptor {
+                    kind: ExternalFdKind::CustomPipe,
+                    logical_id: device_id,
+                    label: EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE.to_owned(),
+                    fd_index,
+                });
+                exported_device_fds += 1;
+            }
+        }
+
+        let device_fd_count = u32::try_from(exported_device_fds).map_err(|_| {
+            HandoverError::Protocol("exported GPU backing device FD count overflows u32".into())
+        })?;
+
+        (
+            GpuHandoverInlineMeta {
+                has_gpu: true,
+                broker_socket_path: broker_socket_path.to_vec(),
+                device_fd_count,
+            },
+            exported_device_fds,
+        )
+    } else {
+        (GpuHandoverInlineMeta::no_gpu(), 0)
+    };
+
+    let inline_payload = inline_meta.encode()?;
+    Ok((inline_payload, exported_device_fds))
+}
+
+/// Resume Blue's quiesced GPU chardevs after an aborted or rejected handover.
+#[cfg(unix)]
+pub(crate) fn rollback_blue_gpu<B: BrokerTransport + 'static>(state: &mut BlueGpuHandoverState<B>) {
+    if state.quiesced {
+        if let Some(ref dev) = state.device_file {
+            dev.resume_after_aborted_handover();
+            assert!(
+                !dev.is_handed_over(),
+                "Blue NvidiaDeviceFile must not be marked handed_over on rollback"
+            );
+        }
+        state.quiesced = false;
+    }
+}
+
+/// Mark Blue's GPU devices handed over strictly BEFORE dropping them after `Commit`,
+/// ensuring Blue's `FdLease`s never close broker descriptors now owned by Green.
+#[cfg(unix)]
+pub(crate) fn retire_blue_gpu_after_commit<B: BrokerTransport + 'static>(
+    state: &mut BlueGpuHandoverState<B>,
+) {
+    if let Some(dev) = state.device_file.take() {
+        dev.mark_handed_over();
+        drop(dev);
+    }
+    state.quiesced = false;
+    state.retired = true;
+}
+
 /// Execute the Blue side of a GPU `RVHO` blue-green handover over
 /// [`UnixSocketHandoverTransport`].
 #[cfg(unix)]
@@ -354,91 +485,21 @@ pub fn handover_gpu_blue<B: BrokerTransport + 'static>(
 
             let mut fds: Vec<OwnedFd> = Vec::new();
             let mut extents: Vec<ExtentPayloadDescriptor> = Vec::new();
-            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut external_fds: Vec<ExternalFdDescriptor> = Vec::new();
 
-            let inline_meta = if let Some(ref dev) = self.state.device_file {
-                if self.config.broker_socket_path.len() > MAX_BROKER_SOCKET_PATH_BYTES {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "gpu handover broker_socket_path length {} exceeds limit {MAX_BROKER_SOCKET_PATH_BYTES}",
-                        self.config.broker_socket_path.len()
-                    )));
-                }
-
-                // 1. Quiesce Blue's NvidiaDeviceFile and export `"RVGH"` v1 chardev state.
-                let handover_state = dev
-                    .quiesce_and_export_handover(self.config.quiesce_timeout)
-                    .map_err(|e| {
-                        HandoverError::Callback(format!("quiesce_and_export_handover failed: {e}"))
-                    })?;
-                // Mark quiesced immediately so any subsequent error in `prepare` triggers
-                // `resume_after_aborted_handover()` via `run_blue_handover`'s `thaw_on_rollback`.
-                self.state.quiesced = true;
-
-                let chardev_bytes = handover_state.encode().map_err(|e| {
-                    HandoverError::Callback(format!(
-                        "encode NvidiaChardevHandoverState failed: {e}"
-                    ))
-                })?;
-                let chardev_fd = create_payload_fd(&chardev_bytes)?;
-                let chardev_fd_idx = fds.len() as u32;
-                fds.push(chardev_fd);
-                extents.push(ExtentPayloadDescriptor {
-                    object_id: 0,
-                    label: EXTENT_LABEL_GPU_CHARDEV.to_owned(),
-                    byte_len: chardev_bytes.len() as u64,
-                    fd_index: chardev_fd_idx,
-                    sha256: None,
-                });
-
-                // 2. Duplicate all registered GPU backing device FDs without removing them
-                //    from Blue's BackingRegistry (preserving clean rollback).
-                #[cfg(target_os = "linux")]
-                if let Some(ref reg) = self.state.backing_registry {
-                    let exported = reg.export_devices().map_err(|e| {
-                        HandoverError::Callback(format!(
-                            "export BackingRegistry devices failed: {e}"
-                        ))
-                    })?;
-                    for (device_id, fd) in exported {
-                        let fd_index = u32::try_from(fds.len()).map_err(|_| {
-                            HandoverError::Protocol("handover FD count overflows u32".into())
-                        })?;
-                        fds.push(fd);
-                        external_fds.push(ExternalFdDescriptor {
-                            kind: ExternalFdKind::CustomPipe,
-                            logical_id: device_id,
-                            label: EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE.to_owned(),
-                            fd_index,
-                        });
-                    }
-                }
-
-                self.exported_device_fds = external_fds.len();
-                let device_fd_count = u32::try_from(external_fds.len()).map_err(|_| {
-                    HandoverError::Protocol(
-                        "exported GPU backing device FD count overflows u32".into(),
-                    )
-                })?;
-
-                GpuHandoverInlineMeta {
-                    has_gpu: true,
-                    broker_socket_path: self.config.broker_socket_path.clone(),
-                    device_fd_count,
-                }
-            } else {
-                self.exported_device_fds = 0;
-                GpuHandoverInlineMeta {
-                    has_gpu: false,
-                    broker_socket_path: Vec::new(),
-                    device_fd_count: 0,
-                }
-            };
+            let (inline_payload, exported_device_fds) = prepare_blue_gpu_payload(
+                self.state,
+                &self.config.broker_socket_path,
+                self.config.quiesce_timeout,
+                &mut fds,
+                &mut extents,
+                &mut external_fds,
+            )?;
+            self.exported_device_fds = exported_device_fds;
 
             let expected_fd_count = u32::try_from(fds.len()).map_err(|_| {
                 HandoverError::Protocol("handover expected FD count overflows u32".into())
             })?;
-            let inline_payload = inline_meta.encode()?;
             let envelope = HandoverEnvelope {
                 metadata: HandoverMetadata {
                     build_id: self.config.build_id,
@@ -470,28 +531,14 @@ pub fn handover_gpu_blue<B: BrokerTransport + 'static>(
                 );
                 self.lock_checks_passed += 1;
             }
-            if self.state.quiesced {
-                if let Some(ref dev) = self.state.device_file {
-                    dev.resume_after_aborted_handover();
-                    assert!(
-                        !dev.is_handed_over(),
-                        "Blue NvidiaDeviceFile must not be marked handed_over on rollback"
-                    );
-                }
-                self.state.quiesced = false;
-            }
+            rollback_blue_gpu(self.state);
         }
 
         fn exit_after_commit(&mut self) {
             // Mark handed over strictly BEFORE asserting or dropping Blue's
             // `NvidiaDeviceFile` so even an unwind panic can NEVER cause
             // Blue's `FdLease`s to call `proxy.close_fd` on live broker FDs.
-            if let Some(dev) = self.state.device_file.take() {
-                dev.mark_handed_over();
-                drop(dev);
-            }
-            self.state.quiesced = false;
-            self.state.retired = true;
+            retire_blue_gpu_after_commit(self.state);
             assert_eq!(
                 held_lock_count(),
                 0,
@@ -579,6 +626,256 @@ pub struct GreenGpuHandoverResult<B: BrokerTransport + 'static> {
     pub lock_checks_passed: usize,
 }
 
+/// Validate GPU inline metadata, extract `"RVGH"` chardev state and GPU backing
+/// device FDs from `fd_slots`, import backing devices, attach to the broker in
+/// `Standby`, and install GPU chardevs in standby mode.
+///
+/// Consumes only the GPU extent and GPU backing-device FD slots from `fd_slots`,
+/// leaving all non-GPU extents, tables, and external FDs intact for the caller.
+#[cfg(unix)]
+pub(crate) fn stage_green_gpu_from_envelope<B: GpuHandoverTransport>(
+    config: &mut GreenGpuHandoverConfig<'_, B>,
+    envelope: &HandoverEnvelope,
+    fd_slots: &mut [Option<OwnedFd>],
+    allow_empty_inline_payload: bool,
+) -> Result<StagedGreenGpuState<B>, HandoverError> {
+    let inline_meta = if allow_empty_inline_payload && envelope.inline_payload.is_empty() {
+        GpuHandoverInlineMeta::no_gpu()
+    } else {
+        GpuHandoverInlineMeta::decode(&envelope.inline_payload)?
+    };
+
+    if !inline_meta.has_gpu {
+        if !inline_meta.broker_socket_path.is_empty() {
+            return Err(HandoverError::InvalidEnvelope(
+                "has_gpu is false, but inline metadata carries a non-empty broker_socket_path"
+                    .into(),
+            ));
+        }
+        if envelope
+            .extents
+            .iter()
+            .any(|e| e.label == EXTENT_LABEL_GPU_CHARDEV)
+        {
+            return Err(HandoverError::InvalidEnvelope(format!(
+                "has_gpu is false, but envelope carries `{EXTENT_LABEL_GPU_CHARDEV}` extent"
+            )));
+        }
+        if inline_meta.device_fd_count != 0
+            || envelope
+                .external_fds
+                .iter()
+                .any(|e| e.label == EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE)
+        {
+            return Err(HandoverError::InvalidEnvelope(
+                "has_gpu is false, but envelope declares GPU backing device FDs".into(),
+            ));
+        }
+
+        let staged = StagedGreenGpuState {
+            device_file: None,
+            broker_socket_path: Vec::new(),
+            imported_device_ids: Vec::new(),
+        };
+        if let Some(ref mut hook) = config.on_staged {
+            hook(&staged)?;
+        }
+        return Ok(staged);
+    }
+
+    // 1. Read & decode the `"RVGH"` v1 `NvidiaChardevHandoverState` payload FD.
+    let mut chardev_bytes_opt: Option<Vec<u8>> = None;
+    for desc in &envelope.extents {
+        if desc.label != EXTENT_LABEL_GPU_CHARDEV {
+            continue;
+        }
+        if chardev_bytes_opt.is_some() {
+            return Err(HandoverError::InvalidEnvelope(format!(
+                "duplicate `{EXTENT_LABEL_GPU_CHARDEV}` extent payload"
+            )));
+        }
+        let fd = fd_slots
+            .get_mut(desc.fd_index as usize)
+            .and_then(Option::take)
+            .ok_or_else(|| {
+                HandoverError::InvalidEnvelope(format!("missing extent fd_index {}", desc.fd_index))
+            })?;
+        let expected_len = usize::try_from(desc.byte_len).map_err(|_| {
+            HandoverError::Protocol(format!(
+                "extent `{}` byte_len exceeds usize: {}",
+                desc.label, desc.byte_len
+            ))
+        })?;
+        chardev_bytes_opt = Some(read_payload_fd(&fd, &desc.label, expected_len)?);
+    }
+
+    let chardev_bytes = chardev_bytes_opt.ok_or_else(|| {
+        HandoverError::InvalidEnvelope(format!(
+            "missing required `{EXTENT_LABEL_GPU_CHARDEV}` extent payload"
+        ))
+    })?;
+    let chardev_state = NvidiaChardevHandoverState::decode(&chardev_bytes).map_err(|e| {
+        HandoverError::Protocol(format!("decode NvidiaChardevHandoverState failed: {e}"))
+    })?;
+
+    // 2. Validate and collect all transferred GPU backing device FDs.
+    let mut seen_device_ids = BTreeSet::new();
+    let mut device_fds: Vec<(u32, OwnedFd)> = Vec::new();
+    for ext in &envelope.external_fds {
+        if ext.kind != ExternalFdKind::CustomPipe
+            || ext.label != EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE
+        {
+            continue;
+        }
+        if !seen_device_ids.insert(ext.logical_id) {
+            return Err(HandoverError::InvalidEnvelope(format!(
+                "duplicate GPU backing device logical_id {}",
+                ext.logical_id
+            )));
+        }
+        let fd = fd_slots
+            .get_mut(ext.fd_index as usize)
+            .and_then(Option::take)
+            .ok_or_else(|| {
+                HandoverError::InvalidEnvelope(format!(
+                    "missing GPU backing device fd_index {}",
+                    ext.fd_index
+                ))
+            })?;
+        device_fds.push((ext.logical_id, fd));
+    }
+
+    if device_fds.len() != inline_meta.device_fd_count as usize {
+        return Err(HandoverError::InvalidEnvelope(format!(
+            "GPU backing device FD count mismatch: inline metadata declares {}, envelope carries {}",
+            inline_meta.device_fd_count,
+            device_fds.len()
+        )));
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut imported_device_ids = Vec::with_capacity(device_fds.len());
+    if !device_fds.is_empty() {
+        let reg = config.backing_registry.as_ref().ok_or_else(|| {
+            HandoverError::Callback(
+                "envelope carries GPU backing device FDs, but Green has no BackingRegistry".into(),
+            )
+        })?;
+        #[cfg(target_os = "linux")]
+        {
+            for (device_id, fd) in device_fds {
+                if let Err(err) = reg.import_device(device_id, fd) {
+                    unregister_imported_devices(Some(reg), &imported_device_ids);
+                    return Err(HandoverError::Callback(format!(
+                        "import GPU backing device_id {device_id} failed: {err}"
+                    )));
+                }
+                imported_device_ids.push(device_id);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = reg;
+            return Err(HandoverError::Callback(
+                "GPU backing device FD import is only supported on Linux".into(),
+            ));
+        }
+    }
+
+    // 3. Connect standby broker transport; roll back imported device IDs on error.
+    let standby_transport = match (config.connect_standby)(&inline_meta.broker_socket_path) {
+        Ok(t) => t,
+        Err(err) => {
+            unregister_imported_devices(config.backing_registry.as_ref(), &imported_device_ids);
+            return Err(err);
+        }
+    };
+
+    // 4. Install `NvidiaDeviceFile` strictly in `BrokerRole::Standby`.
+    let device_file = match install_nvidia_devices_from_handover(
+        config.vfs,
+        config.thread,
+        config.dev_fs,
+        standby_transport,
+        chardev_state,
+        config.device_registry.clone(),
+        &mut config.pin_rebind,
+    ) {
+        Ok(dev) => dev,
+        Err(err) => {
+            unregister_imported_devices(config.backing_registry.as_ref(), &imported_device_ids);
+            return Err(HandoverError::Callback(format!(
+                "install_nvidia_devices_from_handover failed: {err}"
+            )));
+        }
+    };
+
+    let staged = StagedGreenGpuState {
+        device_file: Some(device_file),
+        broker_socket_path: inline_meta.broker_socket_path,
+        imported_device_ids,
+    };
+
+    // 5. Run optional inspection hook while strictly in standby. If it rejects,
+    //    mark handed over BEFORE dropping so `FdLease::drop` never closes Blue's FDs.
+    if let Some(ref mut hook) = config.on_staged
+        && let Err(err) = hook(&staged)
+    {
+        cleanup_staged_green_gpu(staged, config.backing_registry.as_ref());
+        return Err(err);
+    }
+
+    Ok(staged)
+}
+
+/// Promote a staged Green GPU handover state from `Standby` to `Active` on `Commit`,
+/// advancing the broker epoch.
+#[cfg(unix)]
+pub(crate) fn commit_staged_green_gpu<B: GpuHandoverTransport>(
+    staged: StagedGreenGpuState<B>,
+    backing_registry: Option<&Arc<BackingRegistry>>,
+) -> Result<CommittedGreenGpuState<B>, HandoverError> {
+    let broker_epoch = if let Some(ref dev) = staged.device_file {
+        let epoch = match dev.proxy().passthrough().broker().commit_broker_active() {
+            Ok(epoch) => epoch,
+            Err(err) => {
+                dev.mark_handed_over();
+                unregister_imported_devices(backing_registry, &staged.imported_device_ids);
+                return Err(HandoverError::Callback(format!(
+                    "broker commit_active failed: {err}"
+                )));
+            }
+        };
+        dev.commit_active();
+        Some(epoch)
+    } else {
+        None
+    };
+
+    Ok(CommittedGreenGpuState {
+        device_file: staged.device_file,
+        broker_epoch,
+        imported_device_ids: staged.imported_device_ids,
+    })
+}
+
+/// Clean up a staged (uncommitted) Green GPU handover state without affecting Blue's
+/// live broker descriptors.
+#[cfg(unix)]
+pub(crate) fn cleanup_staged_green_gpu<B: BrokerTransport + 'static>(
+    staged: StagedGreenGpuState<B>,
+    backing_registry: Option<&Arc<BackingRegistry>>,
+) {
+    // CRITICAL SAFETY INVARIANT: mark handed over strictly BEFORE dropping
+    // Green's staged `NvidiaDeviceFile` so pre-populated `FdLease`s NEVER
+    // send `close_fd` against Blue's still-live broker descriptors.
+    if let Some(ref dev) = staged.device_file {
+        dev.mark_handed_over();
+    }
+    unregister_imported_devices(backing_registry, &staged.imported_device_ids);
+    drop(staged);
+}
+
 /// Execute the Green side of a GPU `RVHO` blue-green handover over
 /// [`UnixSocketHandoverTransport`].
 #[cfg(unix)]
@@ -607,216 +904,11 @@ pub fn handover_gpu_green<B: GpuHandoverTransport>(
                 &mut self.lock_checks_passed,
             )?;
 
-            let inline_meta = GpuHandoverInlineMeta::decode(&envelope.inline_payload)?;
-
-            if !inline_meta.has_gpu {
-                if !inline_meta.broker_socket_path.is_empty() {
-                    return Err(HandoverError::InvalidEnvelope(
-                        "has_gpu is false, but inline metadata carries a non-empty broker_socket_path"
-                            .into(),
-                    ));
-                }
-                if envelope
-                    .extents
-                    .iter()
-                    .any(|e| e.label == EXTENT_LABEL_GPU_CHARDEV)
-                {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "has_gpu is false, but envelope carries `{EXTENT_LABEL_GPU_CHARDEV}` extent"
-                    )));
-                }
-                if inline_meta.device_fd_count != 0
-                    || envelope
-                        .external_fds
-                        .iter()
-                        .any(|e| e.label == EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE)
-                {
-                    return Err(HandoverError::InvalidEnvelope(
-                        "has_gpu is false, but envelope declares GPU backing device FDs".into(),
-                    ));
-                }
-
-                let staged = StagedGreenGpuState {
-                    device_file: None,
-                    broker_socket_path: Vec::new(),
-                    imported_device_ids: Vec::new(),
-                };
-                if let Some(ref mut hook) = self.config.on_staged {
-                    hook(&staged)?;
-                }
-                self.staged = Some(staged);
-                check_no_held_locks(
-                    "green::gpu::load_and_upgrade::exit",
-                    &mut self.lock_checks_passed,
-                )?;
-                return Ok(());
-            }
-
             let mut fd_slots: Vec<Option<OwnedFd>> = fds.into_iter().map(Some).collect();
-
-            // 1. Read & decode the `"RVGH"` v1 `NvidiaChardevHandoverState` payload FD.
-            let mut chardev_bytes_opt: Option<Vec<u8>> = None;
-            for desc in &envelope.extents {
-                if desc.label != EXTENT_LABEL_GPU_CHARDEV {
-                    continue;
-                }
-                if chardev_bytes_opt.is_some() {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "duplicate `{EXTENT_LABEL_GPU_CHARDEV}` extent payload"
-                    )));
-                }
-                let fd = fd_slots
-                    .get_mut(desc.fd_index as usize)
-                    .and_then(Option::take)
-                    .ok_or_else(|| {
-                        HandoverError::InvalidEnvelope(format!(
-                            "missing extent fd_index {}",
-                            desc.fd_index
-                        ))
-                    })?;
-                let expected_len = usize::try_from(desc.byte_len).map_err(|_| {
-                    HandoverError::Protocol(format!(
-                        "extent `{}` byte_len exceeds usize: {}",
-                        desc.label, desc.byte_len
-                    ))
-                })?;
-                chardev_bytes_opt = Some(read_payload_fd(&fd, &desc.label, expected_len)?);
-            }
-
-            let chardev_bytes = chardev_bytes_opt.ok_or_else(|| {
-                HandoverError::InvalidEnvelope(format!(
-                    "missing required `{EXTENT_LABEL_GPU_CHARDEV}` extent payload"
-                ))
-            })?;
-            let chardev_state =
-                NvidiaChardevHandoverState::decode(&chardev_bytes).map_err(|e| {
-                    HandoverError::Protocol(format!(
-                        "decode NvidiaChardevHandoverState failed: {e}"
-                    ))
-                })?;
-
-            // 2. Validate and collect all transferred GPU backing device FDs.
-            let mut seen_device_ids = BTreeSet::new();
-            let mut device_fds: Vec<(u32, OwnedFd)> = Vec::new();
-            for ext in &envelope.external_fds {
-                if ext.kind != ExternalFdKind::CustomPipe
-                    || ext.label != EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE
-                {
-                    continue;
-                }
-                if !seen_device_ids.insert(ext.logical_id) {
-                    return Err(HandoverError::InvalidEnvelope(format!(
-                        "duplicate GPU backing device logical_id {}",
-                        ext.logical_id
-                    )));
-                }
-                let fd = fd_slots
-                    .get_mut(ext.fd_index as usize)
-                    .and_then(Option::take)
-                    .ok_or_else(|| {
-                        HandoverError::InvalidEnvelope(format!(
-                            "missing GPU backing device fd_index {}",
-                            ext.fd_index
-                        ))
-                    })?;
-                device_fds.push((ext.logical_id, fd));
-            }
-
-            if device_fds.len() != inline_meta.device_fd_count as usize {
-                return Err(HandoverError::InvalidEnvelope(format!(
-                    "GPU backing device FD count mismatch: inline metadata declares {}, envelope carries {}",
-                    inline_meta.device_fd_count,
-                    device_fds.len()
-                )));
-            }
-
-            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-            let mut imported_device_ids = Vec::with_capacity(device_fds.len());
-            if !device_fds.is_empty() {
-                let reg = self.config.backing_registry.as_ref().ok_or_else(|| {
-                    HandoverError::Callback(
-                        "envelope carries GPU backing device FDs, but Green has no BackingRegistry"
-                            .into(),
-                    )
-                })?;
-                #[cfg(target_os = "linux")]
-                {
-                    for (device_id, fd) in device_fds {
-                        if let Err(err) = reg.import_device(device_id, fd) {
-                            unregister_imported_devices(Some(reg), &imported_device_ids);
-                            return Err(HandoverError::Callback(format!(
-                                "import GPU backing device_id {device_id} failed: {err}"
-                            )));
-                        }
-                        imported_device_ids.push(device_id);
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = reg;
-                    return Err(HandoverError::Callback(
-                        "GPU backing device FD import is only supported on Linux".into(),
-                    ));
-                }
-            }
-
-            // 3. Connect standby broker transport; roll back imported device IDs on error.
-            let standby_transport =
-                match (self.config.connect_standby)(&inline_meta.broker_socket_path) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        unregister_imported_devices(
-                            self.config.backing_registry.as_ref(),
-                            &imported_device_ids,
-                        );
-                        return Err(err);
-                    }
-                };
-
-            // 4. Install `NvidiaDeviceFile` strictly in `BrokerRole::Standby`.
-            let device_file = match install_nvidia_devices_from_handover(
-                self.config.vfs,
-                self.config.thread,
-                self.config.dev_fs,
-                standby_transport,
-                chardev_state,
-                self.config.device_registry.clone(),
-                &mut self.config.pin_rebind,
-            ) {
-                Ok(dev) => dev,
-                Err(err) => {
-                    unregister_imported_devices(
-                        self.config.backing_registry.as_ref(),
-                        &imported_device_ids,
-                    );
-                    return Err(HandoverError::Callback(format!(
-                        "install_nvidia_devices_from_handover failed: {err}"
-                    )));
-                }
-            };
-
-            let staged = StagedGreenGpuState {
-                device_file: Some(device_file),
-                broker_socket_path: inline_meta.broker_socket_path,
-                imported_device_ids,
-            };
-
-            // 5. Run optional inspection hook while strictly in standby. If it rejects,
-            //    mark handed over BEFORE dropping so `FdLease::drop` never closes Blue's FDs.
-            if let Some(ref mut hook) = self.config.on_staged
-                && let Err(err) = hook(&staged)
-            {
-                if let Some(ref dev) = staged.device_file {
-                    dev.mark_handed_over();
-                }
-                unregister_imported_devices(
-                    self.config.backing_registry.as_ref(),
-                    &staged.imported_device_ids,
-                );
-                return Err(err);
-            }
-
+            let staged =
+                stage_green_gpu_from_envelope(&mut self.config, envelope, &mut fd_slots, false)?;
             self.staged = Some(staged);
+
             check_no_held_locks(
                 "green::gpu::load_and_upgrade::exit",
                 &mut self.lock_checks_passed,
@@ -834,31 +926,8 @@ pub fn handover_gpu_green<B: GpuHandoverTransport>(
                 HandoverError::Callback("resume_guest called without staged GPU state".into())
             })?;
 
-            let broker_epoch = if let Some(ref dev) = staged.device_file {
-                let epoch = match dev.proxy().passthrough().broker().commit_broker_active() {
-                    Ok(epoch) => epoch,
-                    Err(err) => {
-                        dev.mark_handed_over();
-                        unregister_imported_devices(
-                            self.config.backing_registry.as_ref(),
-                            &staged.imported_device_ids,
-                        );
-                        return Err(HandoverError::Callback(format!(
-                            "broker commit_active failed: {err}"
-                        )));
-                    }
-                };
-                dev.commit_active();
-                Some(epoch)
-            } else {
-                None
-            };
-
-            self.committed = Some(CommittedGreenGpuState {
-                device_file: staged.device_file,
-                broker_epoch,
-                imported_device_ids: staged.imported_device_ids,
-            });
+            let committed = commit_staged_green_gpu(staged, self.config.backing_registry.as_ref())?;
+            self.committed = Some(committed);
 
             check_no_held_locks(
                 "green::gpu::resume_guest::exit",
@@ -882,17 +951,7 @@ pub fn handover_gpu_green<B: GpuHandoverTransport>(
     impl<B: GpuHandoverTransport> GreenGpuCallbacks<'_, B> {
         fn cleanup_staged(&mut self) {
             if let Some(staged) = self.staged.take() {
-                // CRITICAL SAFETY INVARIANT: mark handed over strictly BEFORE dropping
-                // Green's staged `NvidiaDeviceFile` so pre-populated `FdLease`s NEVER
-                // send `close_fd` against Blue's still-live broker descriptors.
-                if let Some(ref dev) = staged.device_file {
-                    dev.mark_handed_over();
-                }
-                unregister_imported_devices(
-                    self.config.backing_registry.as_ref(),
-                    &staged.imported_device_ids,
-                );
-                drop(staged);
+                cleanup_staged_green_gpu(staged, self.config.backing_registry.as_ref());
             }
         }
     }

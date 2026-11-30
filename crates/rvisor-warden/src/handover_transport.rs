@@ -40,18 +40,28 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 #[cfg(unix)]
 use rvisor_warden_data::{DataSessionSnapshot, HandoverRestoreResult, LeaseGuardian};
 #[cfg(unix)]
+use rvisor_warden_gpu::passthrough::BrokerTransport;
+#[cfg(unix)]
 use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, BlueHandoverOutcome, CaptureOptions, CommittedSnapshot, CrashInjector,
-    CrashPoint, ExtentPayloadDescriptor, ExternalFdDescriptor, GreenHandoverCallbacks,
-    GreenHandoverOutcome, HandoverEnvelope, HandoverError, HandoverMetadata, HandoverTransport,
-    LeaseFence, MAX_HANDOVER_ENVELOPE_BYTES, MAX_HANDOVER_FDS, RestoreOptions, SnapshotManifest,
-    TableImageDescriptor, run_blue_handover, run_green_handover,
+    CrashPoint, ExtentPayloadDescriptor, ExternalFdDescriptor, ExternalFdKind,
+    GreenHandoverCallbacks, GreenHandoverOutcome, HandoverEnvelope, HandoverError,
+    HandoverMetadata, HandoverTransport, LeaseFence, MAX_HANDOVER_ENVELOPE_BYTES, MAX_HANDOVER_FDS,
+    RestoreOptions, SnapshotManifest, TableImageDescriptor, run_blue_handover, run_green_handover,
 };
 
 #[cfg(unix)]
 use crate::error::WardenError;
 #[cfg(unix)]
 use crate::fs_mount::SandboxFsConfig;
+#[cfg(unix)]
+use crate::gpu_handover::{
+    BlueGpuHandoverState, CommittedGreenGpuState, EXTENT_LABEL_GPU_CHARDEV,
+    EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE, GpuHandoverInlineMeta, GpuHandoverTransport,
+    GreenGpuHandoverConfig, StagedGreenGpuState, cleanup_staged_green_gpu, commit_staged_green_gpu,
+    prepare_blue_gpu_payload, retire_blue_gpu_after_commit, rollback_blue_gpu,
+    stage_green_gpu_from_envelope,
+};
 #[cfg(unix)]
 use crate::runtime::{LiveSnapshotter, PlatformBackend, RunningSandbox, now_unix_ms};
 #[cfg(unix)]
@@ -957,6 +967,594 @@ pub fn handover_live_sandbox_green_with_data(
             table_fds: cb.table_fds,
         },
         data_restore: cb.data_restore,
+    }
+}
+
+// ===========================================================================
+// GPU-Aware Live Blue-Green Handover Driver (Step 13)
+// ===========================================================================
+
+/// Configuration for the Blue side of a GPU-aware live blue-green handover.
+#[cfg(unix)]
+pub struct BlueGpuLiveHandoverConfig {
+    /// Base live sandbox handover configuration.
+    pub base: BlueLiveHandoverConfig,
+    /// Optional [`DataSessionSnapshot`] to attach alongside the GPU handover state.
+    pub data_snapshot: Option<DataSessionSnapshot>,
+    /// Raw Unix socket path bytes for the live `rvisor-warden-gpuio` broker.
+    pub broker_socket_path: Vec<u8>,
+    /// Timeout for quiescing Blue's GPU chardevs before exporting `"RVGH"` state.
+    pub quiesce_timeout: Duration,
+}
+
+/// Perform a live blue-green sandbox handover with optional GPU broker & chardev
+/// handover state (Step 13).
+///
+/// When `gpu_state` is `None`, encodes [`GpuHandoverInlineMeta::no_gpu`] into
+/// `envelope.inline_payload` and behaves identically to
+/// [`handover_live_sandbox_blue_with_data`].
+///
+/// When `gpu_state` is `Some`:
+/// - Inside `prepare()` (while the guest is stopped under `StopTheWorldGuard`),
+///   quiesces Blue's `NvidiaDeviceFile`, attaches the `"RVGH"` chardev handover
+///   extent (`EXTENT_LABEL_GPU_CHARDEV`), exports `BackingRegistry::export_devices()`
+///   FDs as `ExternalFdKind::CustomPipe` with `label = EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE`
+///   and `logical_id = device_id`, and encodes `"RVGW"` [`GpuHandoverInlineMeta`]
+///   into `envelope.inline_payload`.
+/// - On rollback (`thaw_on_rollback`), resumes Blue's GPU chardevs via
+///   `resume_after_aborted_handover()` without disrupting the live sandbox or
+///   broker connection.
+/// - On commit (`exit_after_commit`), calls `mark_handed_over()` on Blue's GPU
+///   devices strictly BEFORE dropping them so dropping Blue never revokes Green's
+///   active broker descriptors.
+#[cfg(unix)]
+pub fn handover_live_sandbox_blue_with_gpu<B: BrokerTransport + 'static>(
+    snapshotter: &LiveSnapshotter,
+    store: &Arc<dyn BlobStore>,
+    transport: &mut UnixSocketHandoverTransport,
+    lease_fence: &mut LeaseFence,
+    injector: &CrashInjector,
+    config: BlueGpuLiveHandoverConfig,
+    mut gpu_state: Option<&mut BlueGpuHandoverState<B>>,
+) -> Result<BlueLiveHandoverResult, WardenError> {
+    let encoded_data_snapshot = match config.data_snapshot.as_ref() {
+        Some(snap) => Some(snap.encode().map_err(|e| {
+            WardenError::Internal(format!("encode DataSessionSnapshot for handover: {e}"))
+        })?),
+        None => None,
+    };
+    let stw_start = Instant::now();
+
+    // Honor `BlueBeforePrepare` before even stopping the world.
+    if let Err(err) = injector.check(CrashPoint::BlueBeforePrepare) {
+        transport.close();
+        return Ok(BlueLiveHandoverResult {
+            outcome: BlueHandoverOutcome {
+                final_phase: rvisor_warden_snapshot::HandoverPhase::RolledBack,
+                guest_owned_by_blue: true,
+                commit_sent: false,
+                ack_received: false,
+                rolled_back: false,
+                exited_without_thaw: false,
+                error: Some(err),
+            },
+            committed_snapshot: None,
+            stw_pause: stw_start.elapsed(),
+        });
+    }
+
+    let BlueGpuLiveHandoverConfig {
+        base:
+            BlueLiveHandoverConfig {
+                build_id,
+                min_compatible_build,
+                schema_epoch,
+                job_id,
+                placement_epoch,
+                handover_id,
+                capture_options,
+                table_images,
+                external_fds,
+            },
+        data_snapshot: _,
+        broker_socket_path,
+        quiesce_timeout,
+    } = config;
+
+    let mut table_images_opt = Some(table_images);
+    let mut external_fds_opt = Some(external_fds);
+    let mut data_snapshot_bytes_opt = encoded_data_snapshot;
+    let mut outcome_slot: Option<BlueHandoverOutcome> = None;
+
+    let committed = snapshotter.snapshot_and_end(store, capture_options, &mut |committed| {
+        struct LiveBlueGpuCallbacks<'a, 'b, B: BrokerTransport + 'static> {
+            committed: &'a CommittedSnapshot,
+            build_id: u32,
+            min_compatible_build: u32,
+            schema_epoch: u32,
+            job_id: JobId,
+            placement_epoch: PlacementEpoch,
+            handover_id: u64,
+            broker_socket_path: &'a [u8],
+            quiesce_timeout: Duration,
+            table_images: Option<Vec<(TableImageDescriptor, OwnedFd)>>,
+            external_fds: Option<Vec<(ExternalFdDescriptor, OwnedFd)>>,
+            data_snapshot_bytes: Option<Vec<u8>>,
+            gpu_state: Option<&'b mut BlueGpuHandoverState<B>>,
+        }
+
+        impl<B: BrokerTransport + 'static> BlueHandoverCallbacks<OwnedFd>
+            for LiveBlueGpuCallbacks<'_, '_, B>
+        {
+            fn prepare(&mut self) -> Result<(HandoverEnvelope, Vec<OwnedFd>), HandoverError> {
+                let mut fds: Vec<OwnedFd> = Vec::new();
+
+                // 1. Pack the encoded SnapshotManifest into a zero-copy anonymous payload FD.
+                let manifest_bytes = self
+                    .committed
+                    .manifest
+                    .encode()
+                    .map_err(HandoverError::from)?;
+                let manifest_fd = create_payload_fd(&manifest_bytes)?;
+                let manifest_fd_idx = u32::try_from(fds.len()).map_err(|_| {
+                    HandoverError::Protocol("handover FD count overflows u32".into())
+                })?;
+                fds.push(manifest_fd);
+
+                let mut extents = vec![ExtentPayloadDescriptor {
+                    object_id: 0,
+                    label: "snapshot_manifest".into(),
+                    byte_len: manifest_bytes.len() as u64,
+                    fd_index: manifest_fd_idx,
+                    sha256: None,
+                }];
+
+                // 1b. Optionally attach an encoded DataSessionSnapshot payload FD.
+                if let Some(data_bytes) = self.data_snapshot_bytes.take() {
+                    let data_fd = create_payload_fd(&data_bytes)?;
+                    let data_fd_idx = u32::try_from(fds.len()).map_err(|_| {
+                        HandoverError::Protocol("handover FD count overflows u32".into())
+                    })?;
+                    fds.push(data_fd);
+                    extents.push(ExtentPayloadDescriptor {
+                        object_id: 0,
+                        label: DATA_SESSION_SNAPSHOT_EXTENT_LABEL.into(),
+                        byte_len: data_bytes.len() as u64,
+                        fd_index: data_fd_idx,
+                        sha256: None,
+                    });
+                }
+
+                // 2. Attach any table image FDs.
+                let mut tables = Vec::new();
+                if let Some(items) = self.table_images.take() {
+                    for (mut desc, fd) in items {
+                        desc.fd_index = u32::try_from(fds.len()).map_err(|_| {
+                            HandoverError::Protocol("handover FD count overflows u32".into())
+                        })?;
+                        fds.push(fd);
+                        tables.push(desc);
+                    }
+                }
+
+                // 3. Attach any caller-supplied external host FDs (console, pipes, NIC, pager).
+                let mut ext_descs = Vec::new();
+                if let Some(items) = self.external_fds.take() {
+                    for (mut desc, fd) in items {
+                        desc.fd_index = u32::try_from(fds.len()).map_err(|_| {
+                            HandoverError::Protocol("handover FD count overflows u32".into())
+                        })?;
+                        fds.push(fd);
+                        ext_descs.push(desc);
+                    }
+                }
+
+                // 4. Attach optional GPU chardev handover state ("RVGH") + GPU backing device FDs
+                //    + "RVGW" inline metadata.
+                let inline_payload = if let Some(ref mut state) = self.gpu_state {
+                    let (payload, _exported) = prepare_blue_gpu_payload(
+                        state,
+                        self.broker_socket_path,
+                        self.quiesce_timeout,
+                        &mut fds,
+                        &mut extents,
+                        &mut ext_descs,
+                    )?;
+                    payload
+                } else {
+                    GpuHandoverInlineMeta::no_gpu().encode()?
+                };
+
+                let expected_fd_count = u32::try_from(fds.len()).map_err(|_| {
+                    HandoverError::Protocol("handover expected FD count overflows u32".into())
+                })?;
+
+                let envelope = HandoverEnvelope {
+                    metadata: HandoverMetadata {
+                        build_id: self.build_id,
+                        min_compatible_build: self.min_compatible_build,
+                        schema_epoch: self.schema_epoch,
+                        job_id: self.job_id,
+                        placement_epoch: self.placement_epoch,
+                        handover_id: self.handover_id,
+                    },
+                    tables,
+                    extents,
+                    external_fds: ext_descs,
+                    manifest_id: Some(self.committed.manifest_id),
+                    inline_payload,
+                    expected_fd_count,
+                };
+                Ok((envelope, fds))
+            }
+
+            fn thaw_on_rollback(&mut self) {
+                if let Some(ref mut state) = self.gpu_state {
+                    rollback_blue_gpu(state);
+                }
+                // `snapshot_and_end` thaws automatically when we return `false`.
+            }
+
+            fn exit_after_commit(&mut self) {
+                if let Some(ref mut state) = self.gpu_state {
+                    retire_blue_gpu_after_commit(state);
+                }
+                // `snapshot_and_end` queues SIGKILL before unfreezing when we return `true`.
+            }
+        }
+
+        impl<B: BrokerTransport + 'static> Drop for LiveBlueGpuCallbacks<'_, '_, B> {
+            fn drop(&mut self) {
+                if let Some(ref mut state) = self.gpu_state {
+                    rollback_blue_gpu(state);
+                }
+            }
+        }
+
+        let mut cb = LiveBlueGpuCallbacks {
+            committed,
+            build_id,
+            min_compatible_build,
+            schema_epoch,
+            job_id,
+            placement_epoch,
+            handover_id,
+            broker_socket_path: &broker_socket_path,
+            quiesce_timeout,
+            table_images: table_images_opt.take(),
+            external_fds: external_fds_opt.take(),
+            data_snapshot_bytes: data_snapshot_bytes_opt.take(),
+            gpu_state: gpu_state.as_deref_mut(),
+        };
+        let out = run_blue_handover(transport, lease_fence, injector, &mut cb);
+        let should_kill_blue = out.commit_sent;
+        outcome_slot = Some(out);
+        should_kill_blue
+    })?;
+
+    let stw_pause = stw_start.elapsed();
+    let outcome = outcome_slot.ok_or_else(|| {
+        WardenError::Internal("snapshot_and_end did not invoke handover closure".into())
+    })?;
+
+    Ok(BlueLiveHandoverResult {
+        outcome,
+        committed_snapshot: Some(committed),
+        stw_pause,
+    })
+}
+
+/// Configuration for the Green side of a GPU-aware live blue-green handover.
+#[cfg(unix)]
+pub struct GreenGpuLiveHandoverConfig<'a, B: GpuHandoverTransport> {
+    /// Base live sandbox handover configuration.
+    pub base: GreenLiveHandoverConfig,
+    /// Data-plane handover configuration (FS mounts + optional `LeaseGuardian`).
+    pub data: GreenDataHandoverConfig,
+    /// Optional GPU handover staging configuration.
+    ///
+    /// Required when the incoming envelope carries `has_gpu == true`; may be `None`
+    /// for a non-GPU sandbox (an envelope carrying GPU state when `gpu` is `None`
+    /// is rejected fail-closed before `Ready`).
+    pub gpu: Option<GreenGpuHandoverConfig<'a, B>>,
+}
+
+/// Result returned by [`handover_live_sandbox_green_with_gpu`].
+#[cfg(unix)]
+pub struct GreenGpuLiveHandoverResult<B: BrokerTransport + 'static> {
+    /// Live sandbox handover result (outcome, resumed `RunningSandbox`, non-GPU FDs/extents).
+    pub handover: GreenLiveHandoverResult,
+    /// Result of restoring any transferred [`DataSessionSnapshot`].
+    pub data_restore: Option<HandoverRestoreResult>,
+    /// Committed active GPU state (present iff `Commit` succeeded and GPU config was supplied).
+    pub gpu_committed: Option<CommittedGreenGpuState<B>>,
+    /// `true` if `abort_staged` ran on pre-commit failure, rejection, or crash.
+    pub aborted: bool,
+}
+
+/// Perform the Green side of a GPU-aware live blue-green handover over `transport`
+/// (Step 13).
+///
+/// - During `load_and_upgrade()`: validates the manifest, stages any incoming GPU
+///   handover payload (`"RVGW"` inline metadata, `"RVGH"` chardev state,
+///   `EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE` backing FDs imported into Green's
+///   `BackingRegistry`, standby broker attachment, and `NvidiaDeviceFile` installed
+///   strictly in `BrokerRole::Standby`), and restores any `DataSessionSnapshot`.
+/// - During `resume_guest()` (only after receiving `Commit`): promotes Green's
+///   standby broker connection to active (`commit_broker_active`, advancing broker
+///   epoch) and restores/resumes the live sandbox via
+///   [`RunningSandbox::restore_on_backend_with_fs`].
+/// - During `abort_staged()` or on any panic/early drop before commit: cleans up
+///   staged GPU devices (`mark_handed_over()` strictly before drop), unregisters
+///   imported backing device IDs, and releases all staged resources without
+///   affecting Blue's active broker.
+#[cfg(unix)]
+pub fn handover_live_sandbox_green_with_gpu<B: GpuHandoverTransport>(
+    store: &Arc<dyn BlobStore>,
+    transport: &mut UnixSocketHandoverTransport,
+    lease_fence: &mut LeaseFence,
+    injector: &CrashInjector,
+    config: GreenGpuLiveHandoverConfig<'_, B>,
+) -> GreenGpuLiveHandoverResult<B> {
+    struct LiveGreenGpuCallbacks<'a, 'b, B: GpuHandoverTransport> {
+        store: &'a Arc<dyn BlobStore>,
+        backend: PlatformBackend,
+        restore_options: Option<RestoreOptions>,
+        fs_config: Option<SandboxFsConfig>,
+        guardian: Option<Arc<LeaseGuardian>>,
+        now_wall_ms: Option<u64>,
+        gpu_config: Option<GreenGpuHandoverConfig<'b, B>>,
+        staged_gpu: Option<StagedGreenGpuState<B>>,
+        gpu_committed: Option<CommittedGreenGpuState<B>>,
+        data_restore: Option<HandoverRestoreResult>,
+        staged_manifest_id: Option<BlobId>,
+        sandbox: Option<(RunningSandbox, LiveRestoreInfo)>,
+        external_fds: Vec<(ExternalFdDescriptor, OwnedFd)>,
+        extent_payloads: Vec<(ExtentPayloadDescriptor, Vec<u8>)>,
+        table_fds: Vec<(TableImageDescriptor, OwnedFd)>,
+        aborted: bool,
+    }
+
+    impl<B: GpuHandoverTransport> LiveGreenGpuCallbacks<'_, '_, B> {
+        fn cleanup_staged(&mut self) {
+            if let Some(staged_gpu) = self.staged_gpu.take() {
+                let backing_reg = self
+                    .gpu_config
+                    .as_ref()
+                    .and_then(|c| c.backing_registry.as_ref());
+                cleanup_staged_green_gpu(staged_gpu, backing_reg);
+            }
+            self.staged_manifest_id = None;
+            self.external_fds.clear();
+            self.extent_payloads.clear();
+            self.table_fds.clear();
+        }
+    }
+
+    impl<B: GpuHandoverTransport> Drop for LiveGreenGpuCallbacks<'_, '_, B> {
+        fn drop(&mut self) {
+            self.cleanup_staged();
+        }
+    }
+
+    impl<B: GpuHandoverTransport> GreenHandoverCallbacks<OwnedFd> for LiveGreenGpuCallbacks<'_, '_, B> {
+        fn load_and_upgrade(
+            &mut self,
+            envelope: &HandoverEnvelope,
+            fds: Vec<OwnedFd>,
+        ) -> Result<(), HandoverError> {
+            let manifest_id = envelope.manifest_id.ok_or_else(|| {
+                HandoverError::InvalidEnvelope(
+                    "live handover envelope is missing manifest_id".into(),
+                )
+            })?;
+
+            // Verify manifest is readable and compatible before signalling Ready.
+            let _manifest = SnapshotManifest::load(self.store.as_ref(), &manifest_id)
+                .map_err(HandoverError::from)?;
+
+            let mut fd_slots: Vec<Option<OwnedFd>> = fds.into_iter().map(Some).collect();
+
+            // 1. Stage optional GPU handover state (consuming only the GPU extent and
+            //    GPU backing-device FD slots from `fd_slots`). Store `self.staged_gpu`
+            //    immediately so any subsequent error or panic cleans up via `Drop`.
+            if let Some(ref mut gpu_cfg) = self.gpu_config {
+                let staged_gpu =
+                    stage_green_gpu_from_envelope(gpu_cfg, envelope, &mut fd_slots, true)?;
+                self.staged_gpu = Some(staged_gpu);
+            } else {
+                if !envelope.inline_payload.is_empty() {
+                    let meta = GpuHandoverInlineMeta::decode(&envelope.inline_payload)?;
+                    if meta.has_gpu {
+                        return Err(HandoverError::Callback(
+                            "envelope carries GPU handover state, but Green has no GreenGpuHandoverConfig"
+                                .into(),
+                        ));
+                    }
+                }
+                if envelope
+                    .extents
+                    .iter()
+                    .any(|e| e.label == EXTENT_LABEL_GPU_CHARDEV)
+                    || envelope
+                        .external_fds
+                        .iter()
+                        .any(|e| e.label == EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE)
+                {
+                    return Err(HandoverError::InvalidEnvelope(
+                        "envelope carries GPU handover payloads, but Green has no GreenGpuHandoverConfig"
+                            .into(),
+                    ));
+                }
+            }
+
+            // 2. Read all non-GPU extent payloads.
+            let mut extents_out = Vec::with_capacity(envelope.extents.len());
+            for desc in &envelope.extents {
+                if desc.label == EXTENT_LABEL_GPU_CHARDEV {
+                    continue;
+                }
+                let fd = fd_slots
+                    .get_mut(desc.fd_index as usize)
+                    .and_then(Option::take)
+                    .ok_or_else(|| {
+                        HandoverError::InvalidEnvelope(format!(
+                            "missing extent fd_index {}",
+                            desc.fd_index
+                        ))
+                    })?;
+                let expected_len = usize::try_from(desc.byte_len).map_err(|_| {
+                    HandoverError::Protocol(format!(
+                        "extent `{}` byte_len exceeds usize: {}",
+                        desc.label, desc.byte_len
+                    ))
+                })?;
+                let bytes = read_payload_fd(&fd, &desc.label, expected_len)?;
+                extents_out.push((desc.clone(), bytes));
+            }
+
+            // 3. Restore any transferred DataSessionSnapshot before signalling Ready.
+            let data_restore = if let Some(ref guardian) = self.guardian {
+                let wall_ms = self.now_wall_ms.unwrap_or_else(now_unix_ms);
+                let res =
+                    restore_data_session_handover(&extents_out, guardian, Instant::now(), wall_ms)?;
+                if let Some(ref r) = res
+                    && !r.expired_leases.is_empty()
+                {
+                    let expired_count = r.expired_leases.len();
+                    self.data_restore = res;
+                    return Err(HandoverError::Callback(format!(
+                        "{expired_count} held data lease(s) expired during handover",
+                    )));
+                }
+                res
+            } else {
+                None
+            };
+
+            // 4. Collect table FDs.
+            let mut tables_out = Vec::with_capacity(envelope.tables.len());
+            for desc in &envelope.tables {
+                let fd = fd_slots
+                    .get_mut(desc.fd_index as usize)
+                    .and_then(Option::take)
+                    .ok_or_else(|| {
+                        HandoverError::InvalidEnvelope(format!(
+                            "missing table fd_index {}",
+                            desc.fd_index
+                        ))
+                    })?;
+                tables_out.push((desc.clone(), fd));
+            }
+
+            // 5. Collect all non-GPU external FDs.
+            let mut ext_out = Vec::with_capacity(envelope.external_fds.len());
+            for desc in &envelope.external_fds {
+                if desc.kind == ExternalFdKind::CustomPipe
+                    && desc.label == EXTERNAL_FD_LABEL_GPU_BACKING_DEVICE
+                {
+                    continue;
+                }
+                let fd = fd_slots
+                    .get_mut(desc.fd_index as usize)
+                    .and_then(Option::take)
+                    .ok_or_else(|| {
+                        HandoverError::InvalidEnvelope(format!(
+                            "missing external fd_index {}",
+                            desc.fd_index
+                        ))
+                    })?;
+                ext_out.push((desc.clone(), fd));
+            }
+
+            self.data_restore = data_restore;
+            self.staged_manifest_id = Some(manifest_id);
+            self.extent_payloads = extents_out;
+            self.table_fds = tables_out;
+            self.external_fds = ext_out;
+            Ok(())
+        }
+
+        fn resume_guest(&mut self) -> Result<(), HandoverError> {
+            let manifest_id = self.staged_manifest_id.ok_or_else(|| {
+                HandoverError::Callback("resume_guest called without staged manifest_id".into())
+            })?;
+            let opts = self.restore_options.take().ok_or_else(|| {
+                HandoverError::Callback("resume_guest called more than once".into())
+            })?;
+            let fs_cfg = self.fs_config.take().unwrap_or_default();
+
+            // Promote Green's standby GPU broker connection to Active BEFORE resuming the
+            // guest so the resumed guest never observes a Standby broker.
+            if let Some(staged_gpu) = self.staged_gpu.take() {
+                let backing_reg = self
+                    .gpu_config
+                    .as_ref()
+                    .and_then(|c| c.backing_registry.as_ref());
+                let committed = commit_staged_green_gpu(staged_gpu, backing_reg)?;
+                self.gpu_committed = Some(committed);
+            }
+
+            let (mut sandbox, info) = RunningSandbox::restore_on_backend_with_fs(
+                self.backend,
+                self.store,
+                &manifest_id,
+                opts,
+                fs_cfg,
+            )
+            .map_err(|e| HandoverError::Callback(format!("Green restore failed: {e}")))?;
+            if let Some(guardian) = self.guardian.as_ref()
+                && sandbox.lease_guardian().is_none()
+            {
+                sandbox
+                    .attach_lease_guardian(Arc::clone(guardian))
+                    .map_err(|e| {
+                        HandoverError::Callback(format!("Green attach_lease_guardian failed: {e}"))
+                    })?;
+            }
+            self.sandbox = Some((sandbox, info));
+            Ok(())
+        }
+
+        fn abort_staged(&mut self) {
+            self.cleanup_staged();
+            self.aborted = true;
+        }
+    }
+
+    let green_build_id = config.base.green_build_id;
+    let mut cb = LiveGreenGpuCallbacks {
+        store,
+        backend: config.base.backend,
+        restore_options: Some(config.base.restore_options),
+        fs_config: Some(config.data.fs_config),
+        guardian: config.data.guardian,
+        now_wall_ms: config.data.now_wall_ms,
+        gpu_config: config.gpu,
+        staged_gpu: None,
+        gpu_committed: None,
+        data_restore: None,
+        staged_manifest_id: None,
+        sandbox: None,
+        external_fds: Vec::new(),
+        extent_payloads: Vec::new(),
+        table_fds: Vec::new(),
+        aborted: false,
+    };
+
+    let outcome = run_green_handover(transport, green_build_id, lease_fence, injector, &mut cb);
+
+    GreenGpuLiveHandoverResult {
+        handover: GreenLiveHandoverResult {
+            outcome,
+            sandbox: cb.sandbox.take(),
+            external_fds: std::mem::take(&mut cb.external_fds),
+            extent_payloads: std::mem::take(&mut cb.extent_payloads),
+            table_fds: std::mem::take(&mut cb.table_fds),
+        },
+        data_restore: cb.data_restore.take(),
+        gpu_committed: cb.gpu_committed.take(),
+        aborted: cb.aborted,
     }
 }
 
