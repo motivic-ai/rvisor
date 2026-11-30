@@ -1683,6 +1683,7 @@ impl RunningSandbox {
             fork_handler,
         )?;
         self.guestfs.set_tx_backend(Arc::clone(&backend) as _);
+        backend.dispatch_pending(&self.guestfs);
         self.guest_tx = Some(handle);
         Ok(backend)
     }

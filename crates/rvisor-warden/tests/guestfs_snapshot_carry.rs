@@ -973,4 +973,56 @@ mod linux_x86_64 {
             "resumed guest should read fd 64 successfully:\n{out}"
         );
     }
+
+    #[test]
+    fn attach_snapshot_tx_backend_dispatches_preexisting_pending_tx() {
+        let console = ConsoleTestGuard::install();
+        let tmp = TempDirGuard::new("rvisor-guestfs-preexisting-tx-659");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
+        let orig_job = JobId::new(6, 595);
+
+        let elf = build_carry_fds_and_hold_elf();
+        let mut parent =
+            RunningSandbox::launch_on_backend(PlatformBackend::Auto, cold_boot(elf, "carry-guest"))
+                .expect("launch carry-guest");
+
+        // Deterministically wait until the guest has already submitted its snapshot
+        // transaction under the default PendingTxBackend before attaching the live
+        // snapshot tx backend.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while parent.guestfs().pending_transactions().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "guest should submit /run/rvisor/snapshot before backend attach; console:\n{}",
+                console.capture.text()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let tx_backend = parent
+            .attach_snapshot_tx_backend(Arc::clone(&store), HostArch::X86_64, orig_job)
+            .expect("attach snapshot tx backend");
+
+        let pcomp = parent
+            .recv_completion_timeout(Duration::from_secs(15))
+            .expect("parent should complete after pre-attach pending tx dispatch");
+        let parent_out = console.capture.text();
+        assert_eq!(
+            pcomp.result.expect("parent run loop ok"),
+            TaskExit::GroupExited(0),
+            "parent console:\n{parent_out}"
+        );
+        assert_eq!(pcomp.live_frames_after_teardown, 0);
+        assert!(parent_out.contains("EBUSY_OK"), "parent:\n{parent_out}");
+        assert!(parent_out.contains("pause 5000"), "parent:\n{parent_out}");
+        assert!(parent_out.contains("CLOEXEC_OK"), "parent:\n{parent_out}");
+        assert!(parent_out.contains("CARRY_DONE"), "parent:\n{parent_out}");
+
+        let digest_hex = parent_out
+            .lines()
+            .find_map(|line| line.strip_prefix("manifest_digest "))
+            .expect("manifest_digest present in parent output");
+        let manifest_id = parse_blob_id_hex(digest_hex).expect("valid BlobId");
+        assert_eq!(tx_backend.last_manifest_id(), Some(manifest_id));
+    }
 }
