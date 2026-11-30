@@ -441,6 +441,12 @@ pub trait NicPort: Send + Sync {
 
     /// Stop signalling and clear any pending signal on [`tx_wake_fd`](Self::tx_wake_fd).
     fn disarm_tx_wakeup(&self) {}
+
+    /// Downcast to [`crate::shm_nic::SharedMemNicPort`] when this port is backed by shared-memory
+    /// rings (used by switch live self-upgrade to clone/detach ring descriptors).
+    fn as_shm_nic(&self) -> Option<&crate::shm_nic::SharedMemNicPort> {
+        None
+    }
 }
 
 /// Result of [`NicPort::arm_tx_wakeup`].

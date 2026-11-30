@@ -518,6 +518,7 @@ fn snapshot_parts_validation_and_manifest_roundtrip() {
         gpu_meta: None,
         transient_secrets: None,
         live_tasks: Vec::new(),
+        guest_cpu: None,
     };
     let (id, _) = fs_only_manifest.commit(&store).unwrap();
     let loaded = SnapshotManifest::load(&store, &id).unwrap();
@@ -1451,7 +1452,10 @@ fn in_memory_fork_zero_upload_and_blob_profile_repack_survival() {
         .map(|b| b.stats().warm_cache_hits)
         .sum();
     let total_ondemand_reads: u64 = rest3.backings.iter().map(|b| b.stats().blob_reads).sum();
-    assert_eq!(total_warm_hits, hot_pages.len() as u64);
+    assert_eq!(
+        rest3.preload_report.pages_bulk_mapped + total_warm_hits,
+        hot_pages.len() as u64
+    );
     assert_eq!(
         total_ondemand_reads, 0,
         "warm-preloaded pages must incur 0 on-demand BlobStore reads"
@@ -2633,6 +2637,7 @@ fn restore_handles_high_and_max_sandbox_epoch_resume_sync_and_arch_mismatch() {
             gpu_meta: None,
             transient_secrets: None,
             live_tasks: Vec::new(),
+            guest_cpu: None,
         };
         m.commit(store.as_ref()).unwrap().0
     };
@@ -5487,4 +5492,257 @@ fn live_task_signal_state_is_captured_and_refused_when_it_cannot_be() {
     stop.store(true, Ordering::Release);
     runner.join().unwrap();
     mm.destroy_address_space(&reg, as_h).unwrap();
+}
+
+#[test]
+fn warm_bulk_map_resume_clone_cow_sparse_and_subsequent_delta() {
+    let _host = test_host();
+
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new();
+    let q = QuiescenceDomain::new();
+    let ts = TableSet::new(Arc::clone(&q));
+    let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+    let mm = MmManager::new(
+        &ts,
+        Arc::clone(&pool),
+        Arc::clone(&platform),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg = q.register();
+    let stw = StopTheWorldCoordinator::new();
+    let clk = ClockRebase::new();
+    let sr = SchemaRegistry::new();
+
+    let as_h = mm.create_address_space(&reg).unwrap();
+    let total_pages = 32u64;
+    let va = mm
+        .mmap_anonymous(
+            &reg,
+            as_h,
+            0x2000_0000,
+            total_pages * PAGE_SIZE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+    for p in 0..total_pages {
+        mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &page_pattern(1, p))
+            .unwrap();
+    }
+
+    let mut lineage = SnapshotLineage::new();
+    let mut cap_opts = CaptureOptions::durable_full(JobId::new(9, 1), HostArch::Arm64);
+    cap_opts.parts = SnapshotParts::MEMORY;
+    let spaces = [(1u64, as_h)];
+    let empty_tables: [&dyn rvisor_warden_snapshot::SnapshotTableSource; 0] = [];
+    let cap_in = CaptureInput {
+        tasks: &tasks,
+        stw: &stw,
+        quiescence: &q,
+        clock_rebase: Some(&clk),
+        mm: Some(&mm),
+        address_spaces: &spaces,
+        file_contents: &[],
+        tables: &empty_tables,
+        secrets_provider: None,
+    };
+    let full =
+        SnapshotEngine::capture_snapshot(&cap_in, &store, cap_opts, &mut lineage, |_| {}).unwrap();
+    mm.destroy_address_space(&reg, as_h).unwrap();
+
+    // Build a partial/sparse BlobProfile covering [0..12) and [20..28) (20 of 32 pages),
+    // leaving [12..20) and [28..32) non-preloaded to verify demand-faulting on gaps.
+    let space_oid = full.manifest.memory_spaces[0].object_id;
+    let base_page = va / PAGE_SIZE_U64;
+    let profile = BlobProfile::new(
+        "sparse-bulk-map-test",
+        vec![
+            LogicalPageRange::new(space_oid, base_page, 12),
+            LogicalPageRange::new(space_oid, base_page + 20, 8),
+        ],
+    );
+
+    // 1. RestoreMode::Resume with bulk_map_preloaded = true.
+    let pool2 = Arc::new(ExtentPool::new());
+    let platform2 = MockPlatform::new();
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::clone(&pool2),
+        Arc::clone(&platform2),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let mut r_opts = RestoreOptions::resume(1);
+    r_opts.preload_profile = Some(profile.clone());
+    r_opts.bulk_map_preloaded = true;
+    let mut empty_targets: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: Some(&tasks2),
+        mm: Some(&mm2),
+        thread: Some(&reg2),
+        deferred: None,
+        tables: &mut empty_targets,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let mut res =
+        SnapshotEngine::restore_snapshot(&store, &full.manifest_id, r_opts, &mut r_in).unwrap();
+    assert_eq!(res.preload_report.pages_preloaded, 20);
+    assert_eq!(res.preload_report.pages_bulk_mapped, 20);
+    assert_eq!(
+        res.warm_cache.as_ref().unwrap().len(),
+        0,
+        "bulk-mapped anonymous VMA pages should be evicted from WarmPageCache staging"
+    );
+
+    let ras = res.restored_spaces[0].1;
+    let mut buf = [0u8; PAGE_SIZE];
+
+    // Read all 20 preloaded pages -> ZERO page_in_calls and ZERO blob_reads!
+    for p in (0..12u64).chain(20..28u64) {
+        assert_eq!(
+            mm2.installed_prot(ras, va + p * PAGE_SIZE_U64).unwrap(),
+            Some(Prot::READ),
+            "bulk-mapped MAP_PRIVATE RW page must be installed read-only (CoW)"
+        );
+        mm2.copy_in(ras, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        assert_eq!(buf, page_pattern(1, p));
+    }
+    let page_in_before_gaps: u64 = res.backings.iter().map(|b| b.stats().page_in_calls).sum();
+    let blob_reads_before_gaps: u64 = res.backings.iter().map(|b| b.stats().blob_reads).sum();
+    assert_eq!(
+        page_in_before_gaps, 0,
+        "reading bulk-mapped preloaded pages must incur 0 page_in_calls"
+    );
+    assert_eq!(blob_reads_before_gaps, 0);
+
+    // Non-preloaded gap pages [12..20) and [28..32) are not yet installed and demand-fault cleanly.
+    assert_eq!(
+        mm2.installed_prot(ras, va + 12 * PAGE_SIZE_U64).unwrap(),
+        None
+    );
+    for p in (12..20u64).chain(28..32u64) {
+        mm2.copy_in(ras, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        assert_eq!(buf, page_pattern(1, p));
+    }
+    let page_in_after_gaps: u64 = res.backings.iter().map(|b| b.stats().page_in_calls).sum();
+    assert!(
+        page_in_after_gaps > 0,
+        "non-preloaded gap pages must demand-fault through SnapshotExtentBacking"
+    );
+
+    // Write to bulk-mapped private pages 2 and 21 -> CoW breaks without mutating lazy_fc!
+    let mutated_2 = page_pattern(99, 2);
+    let mutated_21 = page_pattern(99, 21);
+    mm2.copy_out(ras, va + 2 * PAGE_SIZE_U64, &mutated_2)
+        .unwrap();
+    mm2.copy_out(ras, va + 21 * PAGE_SIZE_U64, &mutated_21)
+        .unwrap();
+    let lazy_fc = res.lazy_backing_files[0];
+    let mut fc_check = [0u8; PAGE_SIZE];
+    mm2.read_file(lazy_fc, 2 * PAGE_SIZE_U64, &mut fc_check)
+        .unwrap();
+    assert_eq!(
+        fc_check,
+        page_pattern(1, 2),
+        "MAP_PRIVATE CoW write after warm bulk-map must not mutate underlying FileContent"
+    );
+
+    // Take a subsequent Delta snapshot after warm bulk-mapped restore + writes!
+    let mut delta_opts = CaptureOptions::durable_delta(JobId::new(9, 1), HostArch::Arm64);
+    delta_opts.parts = SnapshotParts::MEMORY;
+    let spaces2 = [(1u64, ras)];
+    let cap_in2 = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw,
+        quiescence: &q2,
+        clock_rebase: Some(&clk),
+        mm: Some(&mm2),
+        address_spaces: &spaces2,
+        file_contents: &[],
+        tables: &empty_tables,
+        secrets_provider: None,
+    };
+    let delta =
+        SnapshotEngine::capture_snapshot(&cap_in2, &store, delta_opts, &mut res.lineage, |_| {})
+            .unwrap();
+    assert_eq!(
+        delta.stats.dirty_pages_committed, 2,
+        "subsequent Delta after warm bulk-map must commit exactly the 2 written pages"
+    );
+
+    // Destroy ras + lazy_backing_files -> zero leaked frames!
+    mm2.destroy_address_space(&reg2, ras).unwrap();
+    for fc in res.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, fc).unwrap();
+    }
+    assert_eq!(
+        pool2.live_frames(),
+        1,
+        "only shared trampoline frame should remain after teardown"
+    );
+
+    // 2. RestoreMode::Clone from the Delta with bulk_map_preloaded = true and verify all 32 pages!
+    let pool3 = Arc::new(ExtentPool::new());
+    let platform3 = MockPlatform::new();
+    let q3 = QuiescenceDomain::new();
+    let ts3 = TableSet::new(Arc::clone(&q3));
+    let tasks3 = TaskTables::new(Arc::clone(&q3)).unwrap();
+    let mm3 = MmManager::new(
+        &ts3,
+        Arc::clone(&pool3),
+        Arc::clone(&platform3),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg3 = q3.register();
+    let mut c_opts = RestoreOptions::clone_sandbox(1, JobId::new(9, 2), Some("10.0.0.2/32".into()));
+    c_opts.preload_profile = Some(profile);
+    c_opts.bulk_map_preloaded = true;
+    let mut empty_targets3: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut c_in = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: Some(&tasks3),
+        mm: Some(&mm3),
+        thread: Some(&reg3),
+        deferred: None,
+        tables: &mut empty_targets3,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let clone_res =
+        SnapshotEngine::restore_snapshot(&store, &delta.manifest_id, c_opts, &mut c_in).unwrap();
+    assert_eq!(clone_res.preload_report.pages_bulk_mapped, 20);
+    assert!(clone_res.reseeded_rng_seed.is_some());
+
+    let cas = clone_res.restored_spaces[0].1;
+    for p in 0..total_pages {
+        mm3.copy_in(cas, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        let expected = match p {
+            2 => mutated_2,
+            21 => mutated_21,
+            _ => page_pattern(1, p),
+        };
+        assert_eq!(
+            buf, expected,
+            "page {p} mismatch after Delta + Clone bulk-map"
+        );
+    }
+    mm3.destroy_address_space(&reg3, cas).unwrap();
+    for fc in clone_res.lazy_backing_files {
+        mm3.destroy_file_content(&reg3, fc).unwrap();
+    }
+    assert_eq!(pool3.live_frames(), 1);
 }

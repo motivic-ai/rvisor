@@ -23,7 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
-use rvisor_infra_data::proto::{BinReader, BinWriter, read_raw_frame, write_frame};
+use rvisor_infra_data::longpoll_probe;
+use rvisor_infra_data::proto::{BinReader, BinWriter, RawFrameHeader, read_raw_frame, write_frame};
 use rvisor_infra_data::rpc::{method_id, rpc_flags};
 use rvisor_infra_data::{
     BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataRpcHandler, DataRpcServer, DataServer,
@@ -218,11 +219,14 @@ enum Proto {
     /// `RVRP` with wire-durable bursts parked on the connection worker, the shape before
     /// `flush_durable_batch` ran for parked calls (two thread hops per wave).
     RvrpWorker,
+    /// `RVRP` with `RingFetch` parked on the per-connection `ConnWorker` thread (the shape
+    /// before direct `AsyncRingWaiter` registration).
+    RvrpWorkerFetch,
     /// `RVRP` with `RingFetch` run inline on the event loop, long-poll wait included.
     RvrpInlineFetch,
 }
 
-const PROTOS: usize = 4;
+const PROTOS: usize = 5;
 
 impl Proto {
     fn name(self) -> &'static str {
@@ -230,6 +234,7 @@ impl Proto {
             Self::Rvdt => "RVDT",
             Self::Rvrp => "RVRP",
             Self::RvrpWorker => "RVRP-worker",
+            Self::RvrpWorkerFetch => "RVRP-wk-fetch",
             Self::RvrpInlineFetch => "RVRP-inl-fetch",
         }
     }
@@ -242,15 +247,25 @@ enum Server {
 
 impl Server {
     fn start(proto: Proto, service: DataService) -> Self {
+        Self::start_with_max_conns(proto, service, 1024)
+    }
+
+    fn start_with_max_conns(proto: Proto, service: DataService, max_conns: usize) -> Self {
         let svc = Arc::new(service);
         let ep = ListenEndpoint::Tcp("127.0.0.1:0".into());
         match proto {
-            Proto::Rvdt => Self::Rvdt(DataServer::bind(ep, svc).expect("bind rvdt").spawn()),
-            Proto::Rvrp | Proto::RvrpWorker | Proto::RvrpInlineFetch => {
+            Proto::Rvdt => Self::Rvdt(
+                DataServer::bind(ep, svc)
+                    .expect("bind rvdt")
+                    .with_max_connections(max_conns)
+                    .spawn(),
+            ),
+            Proto::Rvrp | Proto::RvrpWorker | Proto::RvrpWorkerFetch | Proto::RvrpInlineFetch => {
                 let handler = DataRpcHandler::new(svc)
                     .durable_on_worker(proto == Proto::RvrpWorker)
+                    .worker_ring_fetch(proto == Proto::RvrpWorkerFetch)
                     .inline_ring_fetch(proto == Proto::RvrpInlineFetch);
-                Self::Rvrp(DataRpcServer::start(ep, handler, 1024).expect("bind rvrp"))
+                Self::Rvrp(DataRpcServer::start(ep, handler, max_conns).expect("bind rvrp"))
             }
         }
     }
@@ -559,7 +574,12 @@ fn row(label: &str, unit: &str, proto: Proto, r: Res) {
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn rvdt_vs_rvrp_same_run() {
     const DURABLE: &[Proto] = &[Proto::Rvdt, Proto::Rvrp, Proto::RvrpWorker];
-    const LONG_POLL: &[Proto] = &[Proto::Rvdt, Proto::Rvrp, Proto::RvrpInlineFetch];
+    const LONG_POLL: &[Proto] = &[
+        Proto::Rvdt,
+        Proto::Rvrp,
+        Proto::RvrpWorkerFetch,
+        Proto::RvrpInlineFetch,
+    ];
     const BOTH: &[Proto] = &[Proto::Rvdt, Proto::Rvrp];
     // (label, unit, workload, variants; RVDT first)
     type Case = (
@@ -649,6 +669,598 @@ fn rvdt_vs_rvrp_same_run() {
                 "  {label:<38} {:<14} {lo:>11.0}-{hi:<11.0} {unit:<7} {ratio}",
                 proto.name()
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open Decision 4: 64 / 256 / 1024 connection scaling + RSS/Threads
+// ---------------------------------------------------------------------------
+
+/// Read soft `Max open files` (`RLIMIT_NOFILE`) from `/proc/self/limits`.
+fn soft_nofile_limit() -> Option<usize> {
+    let text = fs::read_to_string("/proc/self/limits").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Max open files") {
+            let mut parts = rest.split_whitespace();
+            let soft = parts.next()?;
+            if soft == "unlimited" {
+                return Some(usize::MAX);
+            }
+            return soft.parse().ok();
+        }
+    }
+    None
+}
+
+/// Read `(VmRSS_kib, Threads)` from `/proc/self/status`.
+fn proc_self_rss_and_threads() -> (u64, u64) {
+    let Ok(text) = fs::read_to_string("/proc/self/status") else {
+        return (0, 0);
+    };
+    let mut rss = 0u64;
+    let mut threads = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(v) = rest.split_whitespace().next()
+        {
+            rss = v.parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Threads:")
+            && let Some(v) = rest.split_whitespace().next()
+        {
+            threads = v.parse().unwrap_or(0);
+        }
+    }
+    (rss, threads)
+}
+
+/// Lightweight single-FD client for high-fanout scaling (no `try_clone`, no 256 KiB buffers)
+/// so 1024 concurrent clients stay within `RLIMIT_NOFILE` and add minimal client RSS.
+struct FanoutClient {
+    stream: TcpStream,
+    proto: Proto,
+    sid: u64,
+    tx: Vec<u8>,
+    rx: Vec<u8>,
+}
+
+impl FanoutClient {
+    fn connect(addr: SocketAddr, proto: Proto) -> Self {
+        let stream = TcpStream::connect(addr).expect("fanout connect");
+        stream.set_nodelay(true).expect("nodelay");
+        stream
+            .set_read_timeout(Some(TIMEOUT))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(TIMEOUT))
+            .expect("write timeout");
+        let mut c = Self {
+            stream,
+            proto,
+            sid: 1,
+            tx: Vec::with_capacity(256),
+            rx: Vec::with_capacity(256),
+        };
+        if proto != Proto::Rvdt {
+            let hello = HelloPayload {
+                min_version: rvisor_rpc::MIN_PROTOCOL_VERSION,
+                max_version: rvisor_rpc::CURRENT_PROTOCOL_VERSION,
+                max_message_bytes: 16 * 1024 * 1024,
+                initial_stream_window: rvisor_rpc::DEFAULT_STREAM_WINDOW,
+                initial_conn_window: rvisor_rpc::DEFAULT_CONN_WINDOW,
+            }
+            .encode();
+            let hdr = RpcHeader {
+                frame_type: FRAME_HELLO,
+                flags: 0,
+                method_id: 0,
+                stream_id: 0,
+                payload_len: hello.len() as u32,
+                aux: 0,
+            };
+            c.tx.clear();
+            c.tx.extend_from_slice(&hdr.encode());
+            c.tx.extend_from_slice(&hello);
+            c.stream.write_all(&c.tx).expect("fanout hello write");
+            let mut h = [0u8; 16];
+            c.stream.read_exact(&mut h).expect("fanout hello read hdr");
+            let rh = RpcHeader::decode(&h);
+            assert!(rh.frame_type == FRAME_HELLO && rh.flags & FLAG_ACK != 0);
+            c.rx.resize(rh.payload_len as usize, 0);
+            c.stream
+                .read_exact(&mut c.rx)
+                .expect("fanout hello read body");
+        }
+        c
+    }
+
+    fn call(&mut self, op: Opcode, payload: &[u8]) -> &[u8] {
+        self.tx.clear();
+        if self.proto == Proto::Rvdt {
+            let hdr = FrameHeader::request(op, 0, self.sid, payload.len() as u32);
+            self.sid += 1;
+            self.tx.extend_from_slice(&hdr.encode());
+            self.tx.extend_from_slice(payload);
+            self.stream.write_all(&self.tx).expect("fanout rvdt write");
+            let mut h = [0u8; 24];
+            self.stream
+                .read_exact(&mut h)
+                .expect("fanout rvdt read hdr");
+            let raw = RawFrameHeader::decode(&h);
+            let rh = raw.validate(true).expect("fanout rvdt validate");
+            assert_eq!(rh.status, StatusCode::Ok, "fanout rvdt status");
+            self.rx.resize(rh.payload_len as usize, 0);
+            self.stream
+                .read_exact(&mut self.rx)
+                .expect("fanout rvdt read body");
+            &self.rx
+        } else {
+            let sid = self.sid as u32;
+            self.sid += 2;
+            let hdr = RpcHeader {
+                frame_type: FRAME_OPEN,
+                flags: FLAG_HALF_CLOSE | FLAG_NO_META,
+                method_id: method_id(op),
+                stream_id: sid,
+                payload_len: payload.len() as u32,
+                aux: u32::MAX,
+            };
+            self.tx.extend_from_slice(&hdr.encode());
+            self.tx.extend_from_slice(payload);
+            self.stream.write_all(&self.tx).expect("fanout rvrp write");
+            let mut h = [0u8; 16];
+            self.stream
+                .read_exact(&mut h)
+                .expect("fanout rvrp read hdr");
+            let rh = RpcHeader::decode(&h);
+            self.rx.resize(rh.payload_len as usize, 0);
+            self.stream
+                .read_exact(&mut self.rx)
+                .expect("fanout rvrp read body");
+            assert!(
+                rh.frame_type == FRAME_DATA && rh.flags & FLAG_END_STREAM != 0 && rh.aux == 0,
+                "fanout rvrp unexpected frame type {} aux {}",
+                rh.frame_type,
+                rh.aux
+            );
+            &self.rx
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct FanoutRes {
+    res: Res,
+    rss_before_kib: u64,
+    rss_peak_kib: u64,
+    rss_delta_kib: u64,
+    threads_delta: u64,
+}
+
+fn run_fanout_once(proto: Proto, total_conns: usize) -> FanoutRes {
+    const ACTIVE_WORKERS: usize = 16;
+    const WARMUP_PER_WORKER: usize = 64;
+    const SAMPLES_PER_WORKER: usize = 1024;
+
+    let (rss_before_kib, threads_before) = proc_self_rss_and_threads();
+    let server = Server::start_with_max_conns(proto, DataService::in_memory(), total_conns + 32);
+    let addr = server.addr();
+
+    // Seed one Dict with one 64B value over a short-lived setup connection.
+    let get_payload = {
+        let mut setup = server.connect();
+        let dict = create(setup.as_mut(), ObjectKind::Dict, "fanout");
+        let mut put = BinWriter::new();
+        put.write_u64(dict);
+        put.write_u32(1);
+        put.write_bytes(b"k");
+        put.write_bytes(&[0x42; 64]);
+        setup.call(Opcode::DictPut, 0, put.as_slice());
+        let mut get = BinWriter::new();
+        get.write_u64(dict);
+        get.write_u32(1);
+        get.write_bytes(b"k");
+        get.into_vec()
+    };
+
+    // Open all `total_conns` connections and execute 1 warmup DictGet on each so every
+    // server connection thread and buffer is initialized before sampling RSS / Threads.
+    let mut all_conns: Vec<FanoutClient> = Vec::with_capacity(total_conns);
+    for _ in 0..total_conns {
+        let mut c = FanoutClient::connect(addr, proto);
+        let resp = c.call(Opcode::DictGet, &get_payload);
+        assert_eq!(u32::from_le_bytes(resp[..4].try_into().unwrap()), 1);
+        all_conns.push(c);
+    }
+
+    let (rss_peak_kib, threads_peak) = proc_self_rss_and_threads();
+    let rss_delta_kib = rss_peak_kib.saturating_sub(rss_before_kib);
+    let threads_delta = threads_peak.saturating_sub(threads_before);
+
+    // Partition connections evenly across ACTIVE_WORKERS client threads.
+    let workers = ACTIVE_WORKERS.min(total_conns);
+    let per_worker = total_conns / workers;
+    let mut shards: Vec<Vec<FanoutClient>> = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let chunk = all_conns.split_off(all_conns.len() - per_worker);
+        shards.push(chunk);
+    }
+    // Give any remainder to the first shard.
+    if !all_conns.is_empty() {
+        shards[0].extend(all_conns);
+    }
+
+    let start = Barrier::new(workers + 1);
+    let end = Barrier::new(workers + 1);
+    let (elapsed, lats) = thread::scope(|s| {
+        let handles: Vec<_> = shards
+            .into_iter()
+            .map(|mut conns| {
+                let (start, end, get_payload) = (&start, &end, &get_payload);
+                s.spawn(move || {
+                    let warm = catch_unwind(AssertUnwindSafe(|| {
+                        let n = conns.len();
+                        for i in 0..WARMUP_PER_WORKER {
+                            conns[i % n].call(Opcode::DictGet, get_payload);
+                        }
+                    }));
+                    let mut lats = Vec::with_capacity(SAMPLES_PER_WORKER);
+                    start.wait();
+                    let run = warm.and_then(|()| {
+                        catch_unwind(AssertUnwindSafe(|| {
+                            let n = conns.len();
+                            for i in 0..SAMPLES_PER_WORKER {
+                                let t = Instant::now();
+                                conns[i % n].call(Opcode::DictGet, get_payload);
+                                lats.push(t.elapsed().as_nanos() as u64);
+                            }
+                        }))
+                    });
+                    end.wait();
+                    drop(conns);
+                    if let Err(e) = run {
+                        resume_unwind(e);
+                    }
+                    lats
+                })
+            })
+            .collect();
+        start.wait();
+        let t0 = Instant::now();
+        end.wait();
+        let elapsed = t0.elapsed();
+        let lats: Vec<u64> = handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("fanout worker"))
+            .collect();
+        (elapsed, lats)
+    });
+
+    drop(server);
+    thread::sleep(Duration::from_millis(20));
+
+    FanoutRes {
+        res: summarize(workers * SAMPLES_PER_WORKER, elapsed, lats),
+        rss_before_kib,
+        rss_peak_kib,
+        rss_delta_kib,
+        threads_delta,
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn rvdt_vs_rvrp_fanout_scaling() {
+    let trials = env::var("RVRP_BENCH_TRIALS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3usize);
+    let tiers: Vec<usize> = env::var("RVRP_FANOUT_CONNS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse().ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![64, 256, 1024]);
+    let soft_nofile = soft_nofile_limit().unwrap_or(1024);
+
+    println!(
+        "=== rvisor-infra-data: Open Decision 4 — High-Fanout Connection Scaling (RVDT vs RVRP) ==="
+    );
+    println!("commit: {}", checkout_commit());
+    println!("RLIMIT_NOFILE (soft): {soft_nofile}, trials: {trials}");
+
+    for &conns in &tiers {
+        // Client uses 1 fd/conn; RVDT server uses 2 fds/conn; RVRP server uses 3 fds/conn
+        // (tcp + mio epoll + eventfd waker). Require 4*conns + 256 headroom.
+        let required_fds = conns * 4 + 256;
+        if soft_nofile < required_fds {
+            println!(
+                "  SKIP {conns}c: RLIMIT_NOFILE={soft_nofile} < required {required_fds} \
+                 (raise with `ulimit -n {required_fds}`)"
+            );
+            continue;
+        }
+        println!(
+            "=== tier: {conns} concurrent connections (16 active workers round-robin DictGet 64B) ==="
+        );
+        let mut rvdt_trials = Vec::with_capacity(trials);
+        let mut rvrp_trials = Vec::with_capacity(trials);
+        for trial in 0..trials {
+            let order = if trial % 2 == 0 {
+                [Proto::Rvdt, Proto::Rvrp]
+            } else {
+                [Proto::Rvrp, Proto::Rvdt]
+            };
+            let mut rvdt_r = None;
+            let mut rvrp_r = None;
+            for proto in order {
+                let r = run_fanout_once(proto, conns);
+                println!(
+                    "  trial {}/{trials} {:>4}c {:<5} {:>10.0} ops/s  p50={:>7.1}us p99={:>8.1}us  \
+                     rss={:>5.1}->{:>5.1}MiB (delta {:>+5.1}MiB)  threads=+{:<4}",
+                    trial + 1,
+                    conns,
+                    proto.name(),
+                    r.res.rate,
+                    r.res.p50_us,
+                    r.res.p99_us,
+                    r.rss_before_kib as f64 / 1024.0,
+                    r.rss_peak_kib as f64 / 1024.0,
+                    r.rss_delta_kib as f64 / 1024.0,
+                    r.threads_delta,
+                );
+                if proto == Proto::Rvdt {
+                    rvdt_r = Some(r);
+                } else {
+                    rvrp_r = Some(r);
+                }
+            }
+            rvdt_trials.push(rvdt_r.unwrap());
+            rvrp_trials.push(rvrp_r.unwrap());
+        }
+        let mut ratios: Vec<f64> = rvdt_trials
+            .iter()
+            .zip(&rvrp_trials)
+            .map(|(d, r)| r.res.rate / d.res.rate)
+            .collect();
+        ratios.sort_by(f64::total_cmp);
+        let ahead = ratios.iter().filter(|&&x| x > 1.0).count();
+        let range = |xs: &[FanoutRes], f: fn(&FanoutRes) -> f64| -> (f64, f64) {
+            (
+                xs.iter().map(f).fold(f64::MAX, f64::min),
+                xs.iter().map(f).fold(0.0, f64::max),
+            )
+        };
+        let (d_lo, d_hi) = range(&rvdt_trials, |x| x.res.rate);
+        let (r_lo, r_hi) = range(&rvrp_trials, |x| x.res.rate);
+        let (dp50_lo, dp50_hi) = range(&rvdt_trials, |x| x.res.p50_us);
+        let (rp50_lo, rp50_hi) = range(&rvrp_trials, |x| x.res.p50_us);
+        let (drss_lo, drss_hi) = range(&rvdt_trials, |x| x.rss_delta_kib as f64 / 1024.0);
+        let (rrss_lo, rrss_hi) = range(&rvrp_trials, |x| x.rss_delta_kib as f64 / 1024.0);
+        let d_thr = rvdt_trials
+            .iter()
+            .map(|x| x.threads_delta)
+            .max()
+            .unwrap_or(0);
+        let r_thr = rvrp_trials
+            .iter()
+            .map(|x| x.threads_delta)
+            .max()
+            .unwrap_or(0);
+        println!(
+            "  summary {conns}c RVDT: {d_lo:.0}-{d_hi:.0} ops/s  p50={dp50_lo:.1}-{dp50_hi:.1}us  \
+             rss_delta={drss_lo:.1}-{drss_hi:.1}MiB  threads=+{d_thr}"
+        );
+        println!(
+            "  summary {conns}c RVRP: {r_lo:.0}-{r_hi:.0} ops/s  p50={rp50_lo:.1}-{rp50_hi:.1}us  \
+             rss_delta={rrss_lo:.1}-{rrss_hi:.1}MiB  threads=+{r_thr}  \
+             ratio {:.2}-{:.2} (med {:.2}) ahead {ahead}/{trials}",
+            ratios[0],
+            ratios[ratios.len() - 1],
+            median(&ratios)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 7: Fine-grained long-poll RingFetch wake stage breakdown
+// ---------------------------------------------------------------------------
+
+struct StageStats {
+    cycles: usize,
+    parked_cycles: usize,
+    send_to_append_enter: Vec<u64>,
+    append_enter_to_notify: Vec<u64>,
+    notify_to_fetch_woke: Vec<u64>,
+    fetch_woke_to_encoded: Vec<u64>,
+    encoded_to_dispatched: Vec<u64>,
+    dispatched_to_cons_recv: Vec<u64>,
+    notify_to_prod_recv: Vec<u64>,
+    total_e2e: Vec<u64>,
+}
+
+fn pct(xs: &mut [u64], p: usize) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    xs.sort_unstable();
+    xs[(xs.len() - 1) * p / 100] as f64 / 1000.0
+}
+
+fn run_longpoll_stages(proto: Proto, guaranteed_parked: bool, cycles: usize) -> StageStats {
+    longpoll_probe::set_enabled(true);
+    let server = Server::start(proto, DataService::in_memory());
+    let ring = create(server.connect().as_mut(), ObjectKind::Ring, "lp-stages");
+    let mut consumer = server.connect();
+    let mut producer = server.connect();
+
+    let mut stats_req = BinWriter::new();
+    stats_req.write_u64(ring);
+    let mut r = BinReader::new(producer.call(Opcode::RingStats, 0, stats_req.as_slice()));
+    let _earliest = r.read_u64().expect("earliest");
+    let tail = r.read_u64().expect("tail");
+
+    let mut append = BinWriter::new();
+    append.write_u64(ring);
+    append.write_u32(1);
+    append.write_bytes(&[7u8; 64]);
+
+    let (tx, rx) = mpsc::channel::<(u64, u64)>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+
+    let res = thread::scope(|s| {
+        s.spawn(move || {
+            let mut cursor = tail;
+            for _ in 0..cycles + 100 {
+                if guaranteed_parked && go_rx.recv().is_err() {
+                    break;
+                }
+                let mut req = BinWriter::new();
+                req.write_u64(ring);
+                req.write_str("");
+                req.write_u64(cursor);
+                req.write_u32(1);
+                req.write_u32(0);
+                req.write_u32(5_000);
+                let resp = consumer.call(Opcode::RingFetch, 0, req.as_slice());
+                let cons_recv_ns = longpoll_probe::now_ns();
+                let mut r = BinReader::new(resp);
+                cursor = r.read_u64().expect("next_seq");
+                let _tail = r.read_u64();
+                assert_eq!(r.read_u32().expect("count"), 1);
+                tx.send((cursor, cons_recv_ns)).expect("signal");
+            }
+        });
+
+        for _ in 0..100 {
+            longpoll_probe::reset_cycle();
+            if guaranteed_parked {
+                go_tx.send(()).unwrap();
+                while longpoll_probe::fetch_parked_ns() == 0 {
+                    thread::yield_now();
+                }
+            }
+            producer.call(Opcode::RingAppend, 0, append.as_slice());
+            rx.recv().expect("warmup recv");
+        }
+
+        let mut st = StageStats {
+            cycles,
+            parked_cycles: 0,
+            send_to_append_enter: Vec::with_capacity(cycles),
+            append_enter_to_notify: Vec::with_capacity(cycles),
+            notify_to_fetch_woke: Vec::with_capacity(cycles),
+            fetch_woke_to_encoded: Vec::with_capacity(cycles),
+            encoded_to_dispatched: Vec::with_capacity(cycles),
+            dispatched_to_cons_recv: Vec::with_capacity(cycles),
+            notify_to_prod_recv: Vec::with_capacity(cycles),
+            total_e2e: Vec::with_capacity(cycles),
+        };
+
+        for _ in 0..cycles {
+            longpoll_probe::reset_cycle();
+            if guaranteed_parked {
+                go_tx.send(()).unwrap();
+                while longpoll_probe::fetch_parked_ns() == 0 {
+                    thread::yield_now();
+                }
+            }
+            let prod_send_ns = longpoll_probe::now_ns();
+            producer.call(Opcode::RingAppend, 0, append.as_slice());
+            let prod_recv_ns = longpoll_probe::now_ns();
+            let (_cursor, cons_recv_ns) = rx.recv().expect("recv");
+            let snap = longpoll_probe::snapshot();
+
+            st.total_e2e.push(cons_recv_ns.saturating_sub(prod_send_ns));
+            if snap.append_enter_ns >= prod_send_ns {
+                st.send_to_append_enter
+                    .push(snap.append_enter_ns - prod_send_ns);
+            }
+            if snap.append_notify_ns >= snap.append_enter_ns && snap.append_enter_ns > 0 {
+                st.append_enter_to_notify
+                    .push(snap.append_notify_ns - snap.append_enter_ns);
+            }
+            if prod_recv_ns >= snap.append_notify_ns && snap.append_notify_ns > 0 {
+                st.notify_to_prod_recv
+                    .push(prod_recv_ns - snap.append_notify_ns);
+            }
+            if snap.fetch_parked_ns > 0 {
+                st.parked_cycles += 1;
+                if snap.fetch_woke_ns >= snap.append_notify_ns && snap.append_notify_ns > 0 {
+                    st.notify_to_fetch_woke
+                        .push(snap.fetch_woke_ns - snap.append_notify_ns);
+                }
+                if snap.fetch_encoded_ns >= snap.fetch_woke_ns && snap.fetch_woke_ns > 0 {
+                    st.fetch_woke_to_encoded
+                        .push(snap.fetch_encoded_ns - snap.fetch_woke_ns);
+                }
+            }
+            if snap.reply_dispatched_ns >= snap.fetch_encoded_ns && snap.fetch_encoded_ns > 0 {
+                st.encoded_to_dispatched
+                    .push(snap.reply_dispatched_ns - snap.fetch_encoded_ns);
+            }
+            if cons_recv_ns >= snap.reply_dispatched_ns && snap.reply_dispatched_ns > 0 {
+                st.dispatched_to_cons_recv
+                    .push(cons_recv_ns - snap.reply_dispatched_ns);
+            }
+        }
+        st
+    });
+
+    longpoll_probe::set_enabled(false);
+    res
+}
+
+fn print_stage_stats(mode: &str, proto: Proto, st: &mut StageStats) {
+    println!(
+        "  [{mode:<11}] {:<14} parked={:>4}/{}  total p50={:>6.1}us p99={:>7.1}us",
+        proto.name(),
+        st.parked_cycles,
+        st.cycles,
+        pct(&mut st.total_e2e, 50),
+        pct(&mut st.total_e2e, 99),
+    );
+    println!(
+        "      send->app_in={:>5.1}/{:>6.1}  app_in->notify={:>4.1}/{:>5.1}  \
+         notify->woke={:>5.1}/{:>6.1}  woke->enc={:>4.1}/{:>5.1}  \
+         enc->disp={:>5.1}/{:>6.1}  disp->recv={:>5.1}/{:>6.1}  \
+         (notify->prod_recv={:>5.1}/{:>6.1}) [p50/p99 us]",
+        pct(&mut st.send_to_append_enter, 50),
+        pct(&mut st.send_to_append_enter, 99),
+        pct(&mut st.append_enter_to_notify, 50),
+        pct(&mut st.append_enter_to_notify, 99),
+        pct(&mut st.notify_to_fetch_woke, 50),
+        pct(&mut st.notify_to_fetch_woke, 99),
+        pct(&mut st.fetch_woke_to_encoded, 50),
+        pct(&mut st.fetch_woke_to_encoded, 99),
+        pct(&mut st.encoded_to_dispatched, 50),
+        pct(&mut st.encoded_to_dispatched, 99),
+        pct(&mut st.dispatched_to_cons_recv, 50),
+        pct(&mut st.dispatched_to_cons_recv, 99),
+        pct(&mut st.notify_to_prod_recv, 50),
+        pct(&mut st.notify_to_prod_recv, 99),
+    );
+}
+
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn rvdt_vs_rvrp_longpoll_stages() {
+    const CYCLES: usize = 1_500;
+    println!("=== rvisor-infra-data: Step 7 — Long-Poll RingFetch Wake Stage Breakdown ===");
+    println!("commit: {}", checkout_commit());
+    for (mode, guaranteed_parked) in [("parked-sync", true), ("racing", false)] {
+        println!("--- mode: {mode} ({CYCLES} cycles) ---");
+        for proto in [
+            Proto::Rvdt,
+            Proto::Rvrp,
+            Proto::RvrpWorkerFetch,
+            Proto::RvrpInlineFetch,
+        ] {
+            let mut st = run_longpoll_stages(proto, guaranteed_parked, CYCLES);
+            print_stage_stats(mode, proto, &mut st);
         }
     }
 }
