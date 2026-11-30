@@ -316,7 +316,7 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     assert_eq!(
         r1.body.trim(),
         format!(
-            r#"{{"job_id":"0:1","preemption_outcome":"stop","spec_digest":"{spec}","state":"pending","tier":"spot"}}"#
+            r#"{{"job_id":"0:1","preemption_outcome":"stop","runtime":"rvisor","spec_digest":"{spec}","state":"pending","tier":"spot"}}"#
         )
     );
 
