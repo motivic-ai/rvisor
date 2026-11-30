@@ -18,6 +18,7 @@ use rvisor_infra_registry::{
     LogClientLiveRootSource, ManifestRegistry, RegionReplicationController, RegistryHttpServer,
     SweepGate, SystemClock, VolumeRootSource, VolumeServiceRootSource,
 };
+use rvisor_protocol::BINARY_VERSION_TAG;
 
 struct CliArgs {
     listen: String,
@@ -309,6 +310,10 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                     ));
                 }
             }
+            "-V" | "--version" => {
+                println!("rvisor-infra-registry {BINARY_VERSION_TAG}");
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -396,7 +401,9 @@ fn print_usage() {
          \x20 --abort-on-missing-index <bool>      Abort sweep on missing index blob (default: true)\n\
          \x20 --region <name>                      Local region name; enables multi-region replication & evacuation routes\n\
          \x20 --replication-group <g>=<r1,r2,...>  Named replication group with comma-separated regions (repeatable, requires --region)\n\
-         \x20 --peer-blob-dir <region>=<dir>       Peer region local blob store directory (repeatable, requires --region)",
+         \x20 --peer-blob-dir <region>=<dir>       Peer region local blob store directory (repeatable, requires --region)\n\
+         \x20 -V, --version                        Print monotonic binary version ({BINARY_VERSION_TAG}) and exit\n\
+         \x20 -h, --help                           Print usage and exit",
         DataServiceLiveRootSource::DEFAULT_MAX_TOTAL,
         VolumeServiceRootSource::DEFAULT_MAX_TOTAL,
     );

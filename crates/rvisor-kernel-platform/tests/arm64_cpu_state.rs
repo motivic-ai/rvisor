@@ -1,7 +1,6 @@
 //! What CPU state an arm64 guest keeps on both backends: pointer-authentication keys, and SVE
 //! state beyond FPSIMD across a fault and across an FP reload (signal delivery, `rt_sigreturn`,
-//! stop-the-world and a vCPU move all reload FP through `set_fp_state`; `PtracePlatform` also
-//! writes FP on every resume).
+//! stop-the-world and a vCPU move all reload FP through `set_fp_state`).
 
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
@@ -224,10 +223,11 @@ fn arm64_guest_pointer_authentication_does_not_depend_on_the_host_process() {
     }
 }
 
-/// On a host with SVE a guest can execute SVE whatever its auxv says. `SeccompTrapPlatform`
-/// keeps it across a fault (the host signal frame carries it) and drops all but FPSIMD on an FP
-/// reload. `PtracePlatform` drops it on every resume: it writes `NT_PRFPREG` each time, and Linux
-/// zero-pads Z, P and FFR behind it. At a 128-bit vector length only `p1` tells kept from dropped.
+/// On a host with SVE a guest can execute SVE whatever its auxv says. Both `SeccompTrapPlatform`
+/// and `PtracePlatform` keep it across a fault on the same vCPU/runner (neither reloads
+/// `NT_PRFPREG` when FP was untouched) and drop all but FPSIMD on an FP reload (`set_fp_state`
+/// writes `NT_PRFPREG`, behind which Linux zero-pads Z, P and FFR). At a 128-bit vector length
+/// only `p1` tells kept from dropped.
 #[test]
 fn arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload() {
     if host_cpu_features().hwcap & HWCAP_SVE == 0 {
@@ -294,12 +294,7 @@ fn arm64_sve_state_survives_a_fault_and_is_dropped_by_an_fp_reload() {
             "{name}: VL {vl} bytes; after a fault z0 {}/{vl} p1 {}/{vl}; after an FP reload z0 {}/{vl} p1 {}/{vl}",
             x[10], x[11], x[12], x[13]
         );
-        let after_fault = if name == "ptrace" { (16, 0) } else { (vl, vl) };
-        assert_eq!(
-            (x[10], x[11]),
-            after_fault,
-            "{name}: SVE state across a fault"
-        );
+        assert_eq!((x[10], x[11]), (vl, vl), "{name}: SVE state across a fault");
         assert_eq!(
             (x[12], x[13]),
             (16, 0),

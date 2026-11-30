@@ -73,16 +73,17 @@ impl EventFd {
         self.inner.lock().unwrap().counter
     }
 
-    /// Query non-blocking `POLL*` readiness (`POLLIN` if `counter > 0`, `POLLOUT` if `counter < u64::MAX - 1`).
+    /// Query non-blocking `POLL*` readiness (`POLLIN | POLLRDNORM` if `counter > 0`,
+    /// `POLLOUT | POLLWRNORM` if `counter < u64::MAX - 1`).
     pub fn poll_readiness(&self) -> PollEvents {
         let _guard = self.lock.read();
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
         if inner.counter > 0 {
-            ev |= PollEvents::IN;
+            ev |= PollEvents::IN | PollEvents::RDNORM;
         }
         if inner.counter < EVENTFD_MAX_COUNTER {
-            ev |= PollEvents::OUT;
+            ev |= PollEvents::OUT | PollEvents::WRNORM;
         }
         ev
     }
@@ -113,10 +114,12 @@ impl EventFd {
                 inner.counter = 0;
                 v
             };
-            let _ =
-                tasks
-                    .wait_table()
-                    .notify(self.wq, PollEvents::OUT.bits(), thread, &mut deferred);
+            let _ = tasks.wait_table().notify(
+                self.wq,
+                (PollEvents::OUT | PollEvents::WRNORM).bits(),
+                thread,
+                &mut deferred,
+            );
             out
         };
         if !deferred.is_empty() {
@@ -194,7 +197,7 @@ impl EventFd {
             if inner.counter > 0 {
                 let _ = tasks.wait_table().notify(
                     self.wq,
-                    PollEvents::IN.bits(),
+                    (PollEvents::IN | PollEvents::RDNORM).bits(),
                     thread,
                     &mut deferred,
                 );

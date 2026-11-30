@@ -1,6 +1,6 @@
-//! arm64 `SeccompTrapPlatform` live stub descriptor handover benchmark (Phase 2B Step 8).
+//! `SeccompTrapPlatform` live stub descriptor handover benchmark (Linux aarch64 & x86-64).
 //!
-//! Measures three aspects of M8/M10 live stub handover on arm64 Linux:
+//! Measures three aspects of M8/M10 live stub handover on Linux:
 //!
 //! 1. **Part 1 — Transferable lifeline spawn/teardown cost:** strictly interleaved A/B
 //!    of `new_address_space` + `destroy_address_space` with `lifeline_ns = 0`
@@ -22,18 +22,27 @@
 //! - `LIVE_HANDOVER_IDLE_MS` (default 2000)
 //! - `LIVE_HANDOVER_ITERS` (default 50)
 
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 fn main() {
-    eprintln!("live_handover benchmark requires Linux aarch64");
+    eprintln!("live_handover benchmark requires Linux aarch64 or x86_64");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 fn main() {
-    arm64_bench::run();
+    bench::run();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-mod arm64_bench {
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod bench {
     use core::ffi::{c_int, c_void};
     use std::env;
     use std::fs;
@@ -44,15 +53,13 @@ mod arm64_bench {
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_abi::errno::Errno;
-    use rvisor_kernel_arch::Arch;
-    use rvisor_kernel_arch::arm64::Arm64;
     use rvisor_kernel_core::{
         Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, SpaceId,
         VcpuConfig, VcpuId,
     };
     use rvisor_kernel_platform::{
         BackingRegistry, LIVE_STUB_FD_COUNT, LinuxHost, LiveStubExportV1, SeccompTrapConfig,
-        SeccompTrapPlatform, guest_pac_keys_disabled, host_cpu_features,
+        SeccompTrapPlatform,
     };
 
     const PAGE: u64 = 4096;
@@ -61,20 +68,141 @@ mod arm64_bench {
     const RW: Prot = Prot::READ.union(Prot::WRITE);
     const RX: Prot = Prot::READ.union(Prot::EXEC);
 
-    // Infinite SYS_getpid loop:
-    //   0: mov x8, #172     (0xD280_1588)
-    //   4: svc #0           (0xD400_0001)
-    //   8: b -8             (0x17FF_FFFE -> branches back to PC+0)
-    const GETPID_LOOP: [u32; 3] = [0xD280_1588, 0xD400_0001, 0x17FF_FFFE];
-
-    const SYS_SENDMSG: usize = 211;
-    const SYS_RECVMSG: usize = 212;
     const SOL_SOCKET: c_int = 1;
     const SCM_RIGHTS: c_int = 1;
     const MSG_NOSIGNAL: usize = 0x4000;
     const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
     const MSG_CTRUNC: c_int = 0x8;
     const MAX_SCM_FDS: usize = 16;
+
+    #[cfg(target_arch = "aarch64")]
+    mod arch {
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::Arm64;
+        use rvisor_kernel_platform::{guest_pac_keys_disabled, host_cpu_features};
+
+        pub type Regs = <Arm64 as Arch>::Regs;
+
+        pub const SYS_SENDMSG: usize = 211;
+        pub const SYS_RECVMSG: usize = 212;
+
+        // Infinite SYS_getpid loop:
+        //   0: mov x8, #172     (0xD280_1588)
+        //   4: svc #0           (0xD400_0001)
+        //   8: b -8             (0x17FF_FFFE -> branches back to PC+0)
+        const GETPID_LOOP: [u32; 3] = [0xD280_1588, 0xD400_0001, 0x17FF_FFFE];
+
+        pub fn raw_syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
+            let ret: isize;
+            // SAFETY: Raw Linux aarch64 syscall with validated arguments.
+            unsafe {
+                core::arch::asm!(
+                    "svc #0",
+                    inlateout("x8") nr => _,
+                    inlateout("x0") a0 as isize => ret,
+                    in("x1") a1,
+                    in("x2") a2,
+                    options(nostack),
+                );
+            }
+            ret
+        }
+
+        pub fn write_code_loop(base: usize) {
+            // SAFETY: `base` points to a mapped writable page from `alloc_backing`.
+            unsafe {
+                let dst = base as *mut u32;
+                for (i, &insn) in GETPID_LOOP.iter().enumerate() {
+                    dst.add(i).write(insn);
+                }
+            }
+        }
+
+        pub fn initial_regs(pc: u64, sp: u64) -> Regs {
+            Arm64::init_user_regs(pc, sp)
+        }
+
+        pub fn assert_getpid_exit(regs: &Regs) {
+            assert_eq!(regs.pt.x[8], 172, "expected SYS_getpid (172)");
+        }
+
+        pub fn print_banner() {
+            let feat = host_cpu_features();
+            println!(
+                "live_handover (arm64 SeccompTrapPlatform) | pac_disabled={} | dczid={:#x} | ctr={:#x}",
+                guest_pac_keys_disabled(),
+                feat.dczid_el0,
+                feat.ctr_el0
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod arch {
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::x86_64::X86_64;
+        use rvisor_kernel_platform::{LIVE_STUB_FD_COUNT, x86_64_host_info};
+
+        pub type Regs = <X86_64 as Arch>::Regs;
+
+        pub const SYS_SENDMSG: usize = 46;
+        pub const SYS_RECVMSG: usize = 47;
+
+        // Infinite SYS_getpid loop (7-byte patchable `mov eax, 39; syscall` site):
+        //   0: mov eax, 39      (b8 27 00 00 00)
+        //   5: syscall          (0f 05)
+        //   7: jmp -9           (eb f7 -> branches back to offset 0)
+        const GETPID_LOOP: [u8; 9] = [
+            0xb8, 0x27, 0x00, 0x00, 0x00, // mov eax, 39 (SYS_getpid)
+            0x0f, 0x05, // syscall
+            0xeb, 0xf7, // jmp -9
+        ];
+
+        pub fn raw_syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
+            let ret: isize;
+            // SAFETY: Raw Linux x86-64 syscall with validated arguments.
+            unsafe {
+                core::arch::asm!(
+                    "syscall",
+                    inlateout("rax") nr as isize => ret,
+                    in("rdi") a0,
+                    in("rsi") a1,
+                    in("rdx") a2,
+                    lateout("rcx") _,
+                    lateout("r11") _,
+                    options(nostack),
+                );
+            }
+            ret
+        }
+
+        pub fn write_code_loop(base: usize) {
+            // SAFETY: `base` points to a mapped writable page from `alloc_backing`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    GETPID_LOOP.as_ptr(),
+                    base as *mut u8,
+                    GETPID_LOOP.len(),
+                );
+            }
+        }
+
+        pub fn initial_regs(pc: u64, sp: u64) -> Regs {
+            X86_64::init_user_regs(pc, sp)
+        }
+
+        pub fn assert_getpid_exit(regs: &Regs) {
+            assert_eq!(regs.orig_rax, 39, "expected SYS_getpid (39)");
+        }
+
+        pub fn print_banner() {
+            let info = x86_64_host_info();
+            println!(
+                "live_handover (x86_64 SeccompTrapPlatform) | fsgsbase={} | xcr0={:#x} | fd_count={}",
+                info.has_fsgsbase, info.xcr0_mask, LIVE_STUB_FD_COUNT
+            );
+        }
+    }
 
     #[repr(C)]
     struct IoVec {
@@ -100,22 +228,6 @@ mod arm64_bench {
         cmsg_len: usize,
         cmsg_level: c_int,
         cmsg_type: c_int,
-    }
-
-    fn raw_syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
-        let ret: isize;
-        // SAFETY: Raw Linux aarch64 syscall with validated arguments.
-        unsafe {
-            core::arch::asm!(
-                "svc #0",
-                inlateout("x8") nr => _,
-                inlateout("x0") a0 as isize => ret,
-                in("x1") a1,
-                in("x2") a2,
-                options(nostack),
-            );
-        }
-        ret
     }
 
     fn cmsg_align(len: usize) -> usize {
@@ -162,8 +274,8 @@ mod arm64_bench {
             _pad1: 0,
         };
         loop {
-            let rc = raw_syscall3(
-                SYS_SENDMSG,
+            let rc = arch::raw_syscall3(
+                arch::SYS_SENDMSG,
                 sock.as_raw_fd() as isize as usize,
                 (&raw const msg) as usize,
                 MSG_NOSIGNAL,
@@ -200,8 +312,8 @@ mod arm64_bench {
         };
 
         let n = loop {
-            let rc = raw_syscall3(
-                SYS_RECVMSG,
+            let rc = arch::raw_syscall3(
+                arch::SYS_RECVMSG,
                 sock.as_raw_fd() as isize as usize,
                 (&raw mut msg) as usize,
                 MSG_CMSG_CLOEXEC,
@@ -276,16 +388,6 @@ mod arm64_bench {
             "  {label:<32} p50={:7.1} us  p95={:7.1} us  min={:7.1}  max={:7.1}",
             s.p50, s.p95, s.min, s.max
         );
-    }
-
-    fn write_code_loop(base: usize) {
-        // SAFETY: `base` points to a mapped writable page from `alloc_backing`.
-        unsafe {
-            let dst = base as *mut u32;
-            for (i, &insn) in GETPID_LOOP.iter().enumerate() {
-                dst.add(i).write(insn);
-            }
-        }
     }
 
     fn map_page(plat: &SeccompTrapPlatform, space: SpaceId, va: u64, region: RegionId, prot: Prot) {
@@ -549,7 +651,7 @@ mod arm64_bench {
 
         let code_region = host.alloc_backing(PAGE as usize).expect("code_region");
         let data_region = host.alloc_backing(PAGE as usize).expect("data_region");
-        write_code_loop(code_region.base);
+        arch::write_code_loop(code_region.base);
 
         let mut cur_space = plat_a.new_address_space().expect("new_address_space");
         map_page(&plat_a, cur_space, CODE_VA, code_region.id, RX);
@@ -571,8 +673,9 @@ mod arm64_bench {
                     cpu_features: Default::default(),
                 })
                 .expect("new_vcpu b");
-            let mut r = Arm64::init_user_regs(CODE_VA, DATA_VA + PAGE);
+            let mut r = arch::initial_regs(CODE_VA, DATA_VA + PAGE);
             assert_eq!(plat_a.run(va, cur_space, &mut r), Ok(Exit::Syscall));
+            arch::assert_getpid_exit(&r);
             vcpus_a.push(va);
             vcpus_b.push(vb);
             regs_vec.push(r);
@@ -623,6 +726,7 @@ mod arm64_bench {
                 Ok(Exit::Syscall)
             );
             let t5 = Instant::now();
+            arch::assert_getpid_exit(&regs_vec[0]);
 
             if iter >= warmup {
                 export_ns.push((t1 - t0).as_nanos() as u64);
@@ -673,6 +777,7 @@ mod arm64_bench {
                     Ok(Exit::Syscall)
                 );
                 let t1 = Instant::now();
+                arch::assert_getpid_exit(&regs_vec[0]);
                 if iter >= warmup {
                     abort_ns.push((t1 - t0).as_nanos() as u64);
                 }
@@ -690,13 +795,7 @@ mod arm64_bench {
     }
 
     pub fn run() {
-        let feat = host_cpu_features();
-        println!(
-            "live_handover (arm64 SeccompTrapPlatform) | pac_disabled={} | dczid={:#x} | ctr={:#x}",
-            guest_pac_keys_disabled(),
-            feat.dczid_el0,
-            feat.ctr_el0
-        );
+        arch::print_banner();
 
         let spawn_iters = env_usize("LIVE_HANDOVER_SPAWN_ITERS", 50);
         let idle_spaces = env_usize("LIVE_HANDOVER_IDLE_SPACES", 32);

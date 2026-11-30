@@ -195,7 +195,41 @@ jobs:
 
       - name: Build local stack binaries once (debug profile)
         if: steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'
-        run: cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
+        run: |
+          set -euo pipefail
+          bins=(rvisor rvisor-infra-scheduler rvisor-infra-api rvisor-bench rvisor-infra-data rvisor-worker rvisor-warden rvisor-warden-gpuio)
+          missing=()
+          for b in "${bins[@]}"; do
+            if [ ! -x "target/debug/$b" ]; then
+              missing+=("$b")
+            fi
+          done
+          # When Step 15 compiled --workspace tests, Cargo already built all 8 stack
+          # binaries (every crate has integration tests). Running a non-workspace
+          # `cargo build --bin ...` here rebuilds `ring` + 27 crates (28-43s) and
+          # invalidates Step 15's workspace test artifacts, forcing Step 20 to
+          # recompile 31 crates + `tokio-rustls` for ~2.5-3 minutes.
+          if [ "${{ steps.plan.outputs.tests }}" = "--workspace" ] && [ "${#missing[@]}" -eq 0 ]; then
+            echo "Reusing all ${#bins[@]} local stack binaries built during --workspace test compilation"
+          else
+            cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden --bin rvisor-warden-gpuio
+          fi
+
+      - name: Run GPU E2E (scripted driver & broker)
+        if: steps.plan.outputs.gpu != 'false'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.plan.outputs.tests }}" = "--workspace" ] \
+            && [ -x target/debug/rvisor-warden ] \
+            && [ -x target/debug/rvisor-warden-gpuio ] \
+            && [ -x target/debug/rvisor-bench ]; then
+            echo "Reusing GPU E2E binaries built during --workspace test compilation"
+          else
+            cargo build --bin rvisor-warden --bin rvisor-warden-gpuio --bin rvisor-bench
+          fi
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s e2e -p 'test_gpu_e2e.py' -v
+          PYTHONDONTWRITEBYTECODE=1 timeout 180 python3 e2e/run_gpu_e2e.py --json
 
       - name: Run Python SDK unit tests and e2e self-test
         if: steps.plan.outputs.stack != 'false'

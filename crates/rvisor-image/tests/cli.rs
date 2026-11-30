@@ -544,3 +544,22 @@ fn import_budget_flags_enforce_limits_and_reject_bad_values() {
     ]));
     assert!(kv.contains_key("image_id"));
 }
+
+#[test]
+fn binary_reports_monotonic_version_tag() {
+    let expected = format!("rvisor-image {}\n", rvisor_protocol::BINARY_VERSION_TAG);
+    for arg in ["-V", "--version", "version"] {
+        let out = run(&[arg]);
+        assert!(
+            out.status.success(),
+            "arg {arg} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    }
+    // Reject trailing garbage after `version` or `--version` with exit code 2.
+    for extra in [&["version", "extra"][..], &["--version", "extra"][..]] {
+        let out = run(extra);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {extra:?}");
+    }
+}

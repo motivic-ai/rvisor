@@ -694,9 +694,12 @@ fn attach_ticket_guard_end_to_end_claims_replay_rotation_and_bounded_eviction() 
     );
 
     // 7. Tampered signature rejected.
+    // Mutate the second-to-last base64url character so all 6 bits belong to the
+    // signature payload; the final character carries unused trailing bits that
+    // strict base64url decoding rejects as Malformed before signature check (#1238).
     let mut tampered = exec_tok.clone().into_bytes();
-    let last = tampered.len() - 1;
-    tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+    let idx = tampered.len() - 2;
+    tampered[idx] = if tampered[idx] == b'A' { b'B' } else { b'A' };
     let tampered = String::from_utf8(tampered).unwrap();
     assert_eq!(
         guard.verify_and_consume(&tampered, &ctx_exec, now_ms + 100),

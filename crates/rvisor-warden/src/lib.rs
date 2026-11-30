@@ -3,6 +3,7 @@
 //! Per-sandbox `rvisor-warden` runtime, CLI, cold-boot spec/image resolver,
 //! control-socket lifecycle manager, and direct `--run` execution mode (Package R8).
 
+pub mod cgroup;
 pub mod cli;
 pub mod control;
 pub mod cpu_snapshot;
@@ -14,6 +15,11 @@ pub mod gpu_snapshot;
 pub mod guestfs_bridge;
 pub mod handover_transport;
 pub mod image;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod live_stub_handover;
 pub mod net_handover;
 pub mod pager_session;
 pub mod pass_driver;

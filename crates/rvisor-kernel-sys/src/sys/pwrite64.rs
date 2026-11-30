@@ -33,6 +33,7 @@ pub(crate) fn check_pwrite(
         | FileKind::INET_SOCKET
         | FileKind::NETLINK_SOCKET
         | FileKind::EVENTFD
+        | FileKind::SIGNALFD
         | FileKind::EPOLL => return Err(Errno::ESPIPE),
         _ => {}
     }

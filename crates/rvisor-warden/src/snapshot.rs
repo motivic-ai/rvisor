@@ -210,13 +210,14 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             let kick = |task| self.vcpus.kick_task(task);
             let mut stw_err: Option<WardenError> = None;
             let mut as_handle_to_raw_id: HashMap<Handle<AddressSpace>, u32> = HashMap::new();
+            let capture_parts = options.parts;
             let res = SnapshotEngine::prepare_snapshot_stopped_with(
                 &input,
                 options,
                 &lineage_guard,
                 kick,
                 || {
-                    self.fs_guard.check()?;
+                    self.fs_guard.check_for_parts(capture_parts)?;
                     let alive = self.tasks.alive_tasks();
                     if alive.is_empty() {
                         stw_err = Some(WardenError::SandboxExited);
@@ -354,11 +355,14 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     .map(|(id, ft)| (*id, ft.as_ref()))
                     .collect();
 
-                if let Some(vfs_blobs) = self.fs_guard.capture_vfs_and_proc_state(
-                    &fs_contexts,
-                    &fd_table_refs,
-                    &live_tgids,
-                )? {
+                if capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::FILESYSTEM)
+                    && let Some(vfs_blobs) = self.fs_guard.capture_vfs_and_proc_state(
+                        &fs_contexts,
+                        &fd_table_refs,
+                        &live_tgids,
+                        capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::GPU),
+                    )?
+                {
                     frozen.push_fs_root_blob(
                         RVFS_MOUNT_PATH,
                         RVFS_FS_KIND,

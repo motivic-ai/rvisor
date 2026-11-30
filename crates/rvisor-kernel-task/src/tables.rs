@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
@@ -262,6 +262,19 @@ struct StwGateState {
     progress_seq: u64,
 }
 
+/// Callback invoked strictly outside `LockLevel::ThreadGroupSignal` whenever a
+/// signal is queued to a task or thread group, allowing `signalfd` instances in
+/// `rvisor-kernel-fs` to wake `read`/`poll`/`epoll` waiters.
+pub trait SignalFdNotifier: Send + Sync {
+    fn on_signal_queued(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Option<Handle<Task>>,
+        signo: i32,
+        thread: &RegisteredThread,
+    );
+}
+
 /// Complete columnar task, thread-group, signal, wait-table, and futex subsystem.
 pub struct TaskTables {
     table_set: TableSet,
@@ -331,6 +344,7 @@ pub struct TaskTables {
 
     pub(crate) next_tid: AtomicU32,
     max_rt_pending: AtomicU32,
+    signalfd_notifier: RwLock<Option<Weak<dyn SignalFdNotifier>>>,
 }
 
 impl TaskTables {
@@ -464,6 +478,7 @@ impl TaskTables {
             stw_cv: Condvar::new(),
             next_tid: AtomicU32::new(1),
             max_rt_pending: AtomicU32::new(DEFAULT_MAX_RT_PENDING),
+            signalfd_notifier: RwLock::new(None),
         })
     }
 
@@ -2419,6 +2434,9 @@ impl TaskTables {
             let _ = self.waiters.wake_signal(task);
         }
 
+        drop(tg_guard);
+        self.notify_signalfd(tg, Some(task), signo, thread);
+
         Ok(true)
     }
 
@@ -2587,6 +2605,9 @@ impl TaskTables {
         if !wake_all && !woke_sleeping && fallback_target.is_valid() {
             let _ = self.waiters.wake_signal(fallback_target);
         }
+
+        drop(tg_guard);
+        self.notify_signalfd(tg, None, signo, thread);
 
         Ok(true)
     }
@@ -2778,6 +2799,48 @@ impl TaskTables {
         ((task_pend | tg_pend) & !eff_blocked) != 0
     }
 
+    /// Install the `signalfd` wake notifier (wired once by `rvisor-kernel-fs::Vfs`).
+    pub fn set_signalfd_notifier(&self, notifier: Weak<dyn SignalFdNotifier>) {
+        *self.signalfd_notifier.write().unwrap() = Some(notifier);
+    }
+
+    #[inline]
+    fn notify_signalfd(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Option<Handle<Task>>,
+        signo: i32,
+        thread: &RegisteredThread,
+    ) {
+        let notifier = self
+            .signalfd_notifier
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(n) = notifier {
+            n.on_signal_queued(tg, task, signo, thread);
+        }
+    }
+
+    /// Lock-free union of all pending signals for `(task, tg)` (used by `signalfd` `poll_readiness`).
+    #[inline]
+    pub fn pending_signals_for_handles(
+        &self,
+        task: Handle<Task>,
+        tg: Handle<ThreadGroup>,
+    ) -> SigSet {
+        let task_pend = self
+            .task_atomics
+            .get_guarded(&self.tasks, task)
+            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
+        let tg_pend = self
+            .tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
+        SigSet(task_pend | tg_pend)
+    }
+
     /// Read the union of all pending (including currently blocked) signals for
     /// `task` (`rt_sigpending(2)`).
     pub fn pending_signals(&self, owner: &PrivateOwner<Task>, thread: &RegisteredThread) -> SigSet {
@@ -2785,15 +2848,7 @@ impl TaskTables {
         let Some(meta) = self.task_meta(thread, task) else {
             return SigSet::EMPTY;
         };
-        let task_pend = self
-            .task_atomics
-            .get_guarded(&self.tasks, task)
-            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
-        let tg_pend = self
-            .tg_atomics
-            .get_guarded(&self.thread_groups, meta.thread_group)
-            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
-        SigSet(task_pend | tg_pend)
+        self.pending_signals_for_handles(task, meta.thread_group)
     }
 
     /// Dequeue the next unblocked deliverable signal for `owner`, resolving its

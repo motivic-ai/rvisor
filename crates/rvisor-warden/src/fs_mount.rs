@@ -22,11 +22,12 @@ use rvisor_kernel_core::kind::{
 };
 use rvisor_kernel_core::{Platform, host};
 use rvisor_kernel_fs::{
-    CgroupConfig, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs, ExtentFsConfig,
-    ExtentImageSource, FD_CLOEXEC, FdTable, FileContentHost, FileDescSpec, FileKind, FileOpContext,
-    FileOps, MountFlags, OpenFlags, PinnedFile, PollEvents, ProcFsConfig, ProcLimits,
-    ProcProcessInfo, ProcProcessProvider, ProcProcessRegistry, RestoredVfsState, S_IFCHR, Stat,
-    SysFsConfig, TmpFs, TmpFsConfig, UtimeSpec, Vfs, VfsSnapshot, VfsSnapshotError, makedev,
+    CgroupConfig, CgroupController, CreateInodeSpec, DevFs, DevPtsFs, EpollRegistry, ExtentFs,
+    ExtentFsConfig, ExtentImageSource, FD_CLOEXEC, FdTable, FileContentHost, FileDescSpec,
+    FileKind, FileOpContext, FileOps, FsContextState, MountFlags, OpenFlags, PinnedFile,
+    PollEvents, ProcFsConfig, ProcLimits, ProcProcessInfo, ProcProcessProvider,
+    ProcProcessRegistry, RestoredVfsState, S_IFCHR, Stat, SysFsConfig, TmpFs, TmpFsConfig,
+    UtimeSpec, Vfs, VfsSnapshot, VfsSnapshotError, makedev,
 };
 use rvisor_kernel_mm::{FileBacking, MmManager};
 #[cfg(target_os = "linux")]
@@ -34,17 +35,21 @@ use rvisor_kernel_platform::BackingRegistry;
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
+use rvisor_warden_control::{HostCgroupSnapshot, HostMemoryEvents};
 use rvisor_warden_data::{
     DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile, DataScope, LeaseGuardian,
     WorkerRelayDataFile,
 };
 use rvisor_warden_gpu::chardev::DeviceRegistry;
-use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
+use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxDevices, SandboxGpus};
 use rvisor_warden_guestfs::{
     CustomNodeSpec, GuestFs, GuestFsConfig, GuestFsOpenFd, GuestFsSnapshotState,
 };
-use rvisor_warden_snapshot::SnapshotError;
+use rvisor_warden_snapshot::{SnapshotError, SnapshotParts};
 
+use crate::cgroup::{
+    HostCgroupBridge, cgroup_config_from_host_snapshot, sync_host_snapshot_into_controller,
+};
 use crate::cli::validate_data_namespace;
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
@@ -239,6 +244,10 @@ pub struct SandboxFsConfig {
     /// Optional safety margin override for `data_lease_guardian` (defaults to
     /// `rvisor_warden_data::DEFAULT_SAFETY_MARGIN`).
     pub data_lease_safety_margin: Option<Duration>,
+    /// Optional host nested `<job_cgroup>/guest` directory (`--guest-cgroup <path>` or
+    /// auto-discovered from `/proc/self/cgroup`). When set, `/sys/fs/cgroup` is seeded
+    /// from its limits, PSI, and `memory.events` and exposes a live [`HostCgroupBridge`].
+    pub guest_cgroup_dir: Option<PathBuf>,
 }
 
 impl Default for SandboxFsConfig {
@@ -257,6 +266,7 @@ impl Default for SandboxFsConfig {
             data_namespace: None,
             data_lease_guardian: None,
             data_lease_safety_margin: None,
+            guest_cgroup_dir: None,
         }
     }
 }
@@ -305,12 +315,17 @@ pub struct SandboxFs {
     fs_ctx: Handle<FsContext>,
     stdin_queue: Handle<WaitQueue>,
     extent_root: Option<Arc<ExtentFs>>,
+    tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
     tty: Option<TtyConsole>,
+    devfs_mount: Handle<Mount>,
     guestfs_mount: Handle<Mount>,
+    gpu_file_kind: Option<FileKind>,
     data_file: Option<WardenDataFile>,
     installed_gpus: Option<Arc<InstalledSandboxGpus>>,
+    cgroup_controller: Option<Arc<CgroupController>>,
+    host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
     live: bool,
 }
 
@@ -326,7 +341,7 @@ impl SandboxFs {
         let vfs = Vfs::with_content_host(Arc::clone(tasks), Arc::clone(&content_host))?;
         let quiescence = Arc::clone(vfs.quiescence());
 
-        let extent_root = match &config.root {
+        let (extent_root, tmpfs_root) = match &config.root {
             RootSource::Image(image) => {
                 let efs = ExtentFs::new(
                     Arc::clone(&quiescence),
@@ -339,7 +354,7 @@ impl SandboxFs {
                 .map_err(fs_err("mount ExtentFs root"))?;
                 vfs.mount_root(thread, efs.filesystem(), MountFlags::EMPTY)
                     .map_err(fs_err("mount ExtentFs root"))?;
-                Some(Arc::new(efs))
+                (Some(Arc::new(efs)), None)
             }
             RootSource::Empty | RootSource::HostDir(_) => {
                 let root = TmpFs::new(
@@ -354,7 +369,7 @@ impl SandboxFs {
                 .map_err(fs_err("create tmpfs root"))?;
                 vfs.mount_root(thread, root.filesystem(), MountFlags::EMPTY)
                     .map_err(fs_err("mount tmpfs root"))?;
-                None
+                (None, Some(Arc::new(root)))
             }
         };
 
@@ -377,12 +392,17 @@ impl SandboxFs {
             fs_ctx,
             stdin_queue,
             extent_root,
+            tmpfs: tmpfs_root.into_iter().collect(),
             processes,
             guestfs,
             tty: None,
+            devfs_mount: Handle::INVALID,
             guestfs_mount: Handle::INVALID,
+            gpu_file_kind: None,
             data_file: None,
             installed_gpus: None,
+            cgroup_controller: None,
+            host_cgroup_bridge: None,
             live: true,
         };
 
@@ -394,9 +414,11 @@ impl SandboxFs {
         }
         sandbox.mount_standard(
             thread,
+            tasks,
             config.gpus.as_ref(),
             config.arm64_hwcap,
             config.arm64_hwcap2,
+            config.guest_cgroup_dir.as_deref(),
         )?;
         if config.nic.is_some() {
             sandbox.install_resolv_conf(thread)?;
@@ -538,9 +560,13 @@ impl SandboxFs {
             }),
         );
 
+        let mut devfs_mount = Handle::INVALID;
         let mut guestfs_mount = Handle::INVALID;
+        let mut gpu_file_kind = None;
         let mut mount_err: Option<WardenError> = None;
         let mut installed_gpus_out: Option<Arc<InstalledSandboxGpus>> = None;
+        let mut cgroup_controller_out: Option<Arc<CgroupController>> = None;
+        let mut host_cgroup_bridge_out: Option<Arc<HostCgroupBridge>> = None;
 
         let restored = vfs_snapshot
             .restore_with_post_root(&vfs, thread, |vfs, thread| {
@@ -582,9 +608,14 @@ impl SandboxFs {
                                 move |region| resolve_backing_region(&resolver_registry, region),
                             ));
                         }
+                        gpu_file_kind = Some(match gpus.devices {
+                            SandboxDevices::Nvidia { .. } => FileKind::GPU_NVIDIA,
+                            SandboxDevices::Dxg { .. } => FileKind::GPU_DXG,
+                        });
                         installed_gpus_out = Some(Arc::new(installed));
                     }
-                    vfs.mount_at(thread, root_ctx, b"/dev", dev, MountFlags::RDONLY)
+                    devfs_mount = vfs
+                        .mount_at(thread, root_ctx, b"/dev", dev, MountFlags::RDONLY)
                         .map_err(fs_err("mount /dev"))?;
                     let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())
                         .map_err(fs_err("create devpts"))?;
@@ -619,13 +650,37 @@ impl SandboxFs {
                         .map_err(fs_err("create /proc/net"))?;
                     vfs.mount_sysfs(thread, root_ctx, b"/sys", SysFsConfig::default())
                         .map_err(fs_err("mount /sys"))?;
-                    vfs.mount_cgroupfs(
-                        thread,
-                        root_ctx,
-                        b"/sys/fs/cgroup",
-                        CgroupConfig::default(),
-                    )
-                    .map_err(fs_err("mount /sys/fs/cgroup"))?;
+                    let host_cgroup_seed = match config.guest_cgroup_dir.as_deref() {
+                        Some(dir) => Some((dir.to_path_buf(), HostCgroupSnapshot::read_from(dir)?)),
+                        None => None,
+                    };
+                    let cgroup_cfg = match &host_cgroup_seed {
+                        Some((_, snapshot)) => {
+                            cgroup_config_from_host_snapshot(snapshot, Some(Arc::clone(tasks)))
+                        }
+                        None => CgroupConfig {
+                            tasks: Some(Arc::clone(tasks)),
+                            ..CgroupConfig::default()
+                        },
+                    };
+                    let cgroupfs = vfs
+                        .mount_cgroupfs(thread, root_ctx, b"/sys/fs/cgroup", cgroup_cfg)
+                        .map_err(fs_err("mount /sys/fs/cgroup"))?;
+                    let cgroup_controller = Arc::clone(cgroupfs.controller());
+                    if let Some((dir, snapshot)) = host_cgroup_seed {
+                        let mut prev_events = HostMemoryEvents::default();
+                        sync_host_snapshot_into_controller(
+                            &cgroup_controller,
+                            &snapshot,
+                            &mut prev_events,
+                        );
+                        host_cgroup_bridge_out = Some(Arc::new(HostCgroupBridge::new(
+                            dir,
+                            Arc::clone(&cgroup_controller),
+                            prev_events,
+                        )));
+                    }
+                    cgroup_controller_out = Some(cgroup_controller);
                     guestfs_mount = vfs
                         .mount_at(
                             thread,
@@ -733,12 +788,17 @@ impl SandboxFs {
             fs_ctx: init_fs_ctx,
             stdin_queue,
             extent_root: None,
+            tmpfs: Vec::new(),
             processes,
             guestfs,
             tty: None,
+            devfs_mount,
             guestfs_mount,
+            gpu_file_kind,
             data_file: None,
             installed_gpus: installed_gpus_out,
+            cgroup_controller: cgroup_controller_out,
+            host_cgroup_bridge: host_cgroup_bridge_out,
             live: true,
         };
 
@@ -801,9 +861,11 @@ impl SandboxFs {
     fn mount_standard(
         &mut self,
         thread: &RegisteredThread,
+        tasks: &Arc<TaskTables>,
         gpus: Option<&SandboxGpus>,
         arm64_hwcap: u64,
         arm64_hwcap2: u64,
+        guest_cgroup_dir: Option<&Path>,
     ) -> Result<(), WardenError> {
         let vfs = &self.vfs;
         let ctx = self.fs_ctx;
@@ -845,9 +907,14 @@ impl SandboxFs {
                         resolve_backing_region(&resolver_registry, region)
                     }));
             }
+            self.gpu_file_kind = Some(match gpus.devices {
+                SandboxDevices::Nvidia { .. } => FileKind::GPU_NVIDIA,
+                SandboxDevices::Dxg { .. } => FileKind::GPU_DXG,
+            });
             self.installed_gpus = Some(Arc::new(installed));
         }
-        vfs.mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
+        self.devfs_mount = vfs
+            .mount_at(thread, ctx, b"/dev", dev, MountFlags::RDONLY)
             .map_err(fs_err("mount /dev"))?;
         let devpts = DevPtsFs::new(Arc::clone(&quiescence), thread, vfs.pty_registry())
             .map_err(fs_err("create devpts"))?;
@@ -859,7 +926,7 @@ impl SandboxFs {
             MountFlags::EMPTY,
         )
         .map_err(fs_err("mount /dev/pts"))?;
-        let _shm = vfs
+        let shm = vfs
             .mount_tmpfs(thread, ctx, b"/dev/shm", TmpFsConfig::default())
             .map_err(fs_err("mount /dev/shm"))?;
 
@@ -887,11 +954,38 @@ impl SandboxFs {
             .map_err(fs_err("create /proc/net"))?;
         vfs.mount_sysfs(thread, ctx, b"/sys", SysFsConfig::default())
             .map_err(fs_err("mount /sys"))?;
-        vfs.mount_cgroupfs(thread, ctx, b"/sys/fs/cgroup", CgroupConfig::default())
+        let host_cgroup_seed = match guest_cgroup_dir {
+            Some(dir) => Some((dir.to_path_buf(), HostCgroupSnapshot::read_from(dir)?)),
+            None => None,
+        };
+        let cgroup_cfg = match &host_cgroup_seed {
+            Some((_, snapshot)) => {
+                cgroup_config_from_host_snapshot(snapshot, Some(Arc::clone(tasks)))
+            }
+            None => CgroupConfig {
+                tasks: Some(Arc::clone(tasks)),
+                ..CgroupConfig::default()
+            },
+        };
+        let cgroupfs = vfs
+            .mount_cgroupfs(thread, ctx, b"/sys/fs/cgroup", cgroup_cfg)
             .map_err(fs_err("mount /sys/fs/cgroup"))?;
-        let _tmp = vfs
+        let cgroup_controller = Arc::clone(cgroupfs.controller());
+        if let Some((dir, snapshot)) = host_cgroup_seed {
+            let mut prev_events = HostMemoryEvents::default();
+            sync_host_snapshot_into_controller(&cgroup_controller, &snapshot, &mut prev_events);
+            self.host_cgroup_bridge = Some(Arc::new(HostCgroupBridge::new(
+                dir,
+                Arc::clone(&cgroup_controller),
+                prev_events,
+            )));
+        }
+        self.cgroup_controller = Some(cgroup_controller);
+        let tmp = vfs
             .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
             .map_err(fs_err("mount /tmp"))?;
+        self.tmpfs.push(Arc::new(shm));
+        self.tmpfs.push(Arc::new(tmp));
         self.guestfs_mount = vfs
             .mount_at(
                 thread,
@@ -1286,19 +1380,54 @@ impl SandboxFs {
 
     /// Snapshot guard + live VFS/guestfs/proc capture handle for this sandbox.
     pub fn snapshot_guard(&self) -> FsSnapshotGuard {
+        let base_fds = if self.guestfs_mount.is_valid() {
+            let thread = self.vfs.quiescence().register();
+            let pin = thread.pin();
+            fd_state(&self.fd_table)
+                .into_iter()
+                .filter(|&(_, file, _)| {
+                    self.vfs
+                        .file_table()
+                        .meta_lockfree(&pin, file)
+                        .is_none_or(|m| m.mount != self.guestfs_mount)
+                })
+                .collect()
+        } else {
+            fd_state(&self.fd_table)
+        };
         FsSnapshotGuard {
             tty: self.tty.is_some(),
             root_is_tmpfs: self.extent_root.is_none(),
             vfs: Arc::downgrade(&self.vfs),
             fs_ctx: self.fs_ctx,
+            base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
             fds: Arc::downgrade(&self.fd_table),
+            base_fds,
+            devfs_mount: self.devfs_mount,
             guestfs_mount: self.guestfs_mount,
             guestfs: Arc::downgrade(&self.guestfs),
+            gpu_file_kind: self.gpu_file_kind,
+            tmpfs: self
+                .tmpfs
+                .iter()
+                .map(|t| (Arc::downgrade(t), tmpfs_usage(t)))
+                .collect(),
         }
     }
 
     pub fn guestfs(&self) -> &Arc<GuestFs> {
         &self.guestfs
+    }
+
+    /// Live [`CgroupController`] mounted at `/sys/fs/cgroup`.
+    pub fn cgroup_controller(&self) -> Option<&Arc<CgroupController>> {
+        self.cgroup_controller.as_ref()
+    }
+
+    /// Host-to-guest nested cgroup v2 synchronization bridge, if a host `<job_cgroup>/guest`
+    /// directory was configured or discovered.
+    pub fn host_cgroup_bridge(&self) -> Option<&Arc<HostCgroupBridge>> {
+        self.host_cgroup_bridge.as_ref()
     }
 
     /// Restore serialized `/run/rvisor` state (`GuestFsSnapshotState` bytes) into this
@@ -1848,15 +1977,43 @@ pub struct FsSnapshotGuard {
     root_is_tmpfs: bool,
     vfs: Weak<Vfs>,
     fs_ctx: Handle<FsContext>,
+    base_ctx: Option<FsContextState>,
     fds: Weak<FdTable>,
+    base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
+    devfs_mount: Handle<Mount>,
     guestfs_mount: Handle<Mount>,
     guestfs: Weak<GuestFs>,
+    gpu_file_kind: Option<FileKind>,
+    tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
 }
 
 impl FsSnapshotGuard {
-    /// Call with the guest stopped, so the answer still holds at capture.
+    /// Call with the guest stopped, checking memory-only snapshot invariants
+    /// (no uncaptured open FD, `FsContext`, `TmpFs`, or advisory lock changes).
     pub fn check(&self) -> Result<(), SnapshotError> {
-        match self.uncaptured_state() {
+        match self.uncaptured_state(false, false) {
+            None => Ok(()),
+            Some(why) => Err(SnapshotError::InvalidArgument(format!(
+                "live snapshot refused: {why}; snapshots do not capture files, fds or sockets yet"
+            ))),
+        }
+    }
+
+    /// Call with the guest stopped, applying snapshot-parts-aware rules:
+    ///
+    /// - When `parts` includes [`SnapshotParts::FILESYSTEM`], mutable `TmpFs` trees,
+    ///   `FsContext` state (`cwd`/`root`/`umask`), and supported open FDs are captured
+    ///   into `RVFS0001` (`VfsSnapshot`), so only genuinely uncaptured state (`--tty`,
+    ///   `ExtentFs` root, `mmap`-promoted `TmpFs`, held advisory file locks) is rejected
+    ///   here and unsupported FDs fail closed during `VfsSnapshot::capture_filtered`.
+    /// - When `parts` does not include [`SnapshotParts::FILESYSTEM`], open FDs,
+    ///   `FsContext`, and `TmpFs` remain strictly checked against the boot baseline,
+    ///   exempting `/run/rvisor` and (when `parts` includes [`SnapshotParts::GPU`])
+    ///   registered GPU device nodes installed in `/dev` for this sandbox.
+    pub fn check_for_parts(&self, parts: SnapshotParts) -> Result<(), SnapshotError> {
+        let allow_fs_capture = parts.contains(SnapshotParts::FILESYSTEM);
+        let allow_gpu_dev_fds = parts.contains(SnapshotParts::GPU);
+        match self.uncaptured_state(allow_fs_capture, allow_gpu_dev_fds) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
                 "live snapshot refused: {why}"
@@ -1866,12 +2023,13 @@ impl FsSnapshotGuard {
 
     /// Capture `RVFS0001` (`VfsSnapshot`), `console_fds_v1`, and `proc_meta_v1` while
     /// the guest is stopped under STW. Fails closed if any open FD is of an unsupported
-    /// kind (sockets, PTYs, GPU device FDs, etc.).
+    /// kind (sockets, PTYs, non-exempted GPU device FDs, etc.).
     pub(crate) fn capture_vfs_and_proc_state(
         &self,
         fs_contexts: &[(u32, Handle<FsContext>)],
         fd_tables: &[(u32, &FdTable)],
         live_tgids: &[u32],
+        allow_gpu_dev_fds: bool,
     ) -> Result<Option<CapturedVfsBlobs>, SnapshotError> {
         let Some(vfs) = self.vfs.upgrade() else {
             return Ok(None);
@@ -1902,6 +2060,12 @@ impl FsSnapshotGuard {
         let mut console_desc_ids: HashMap<Handle<FileDescription>, u32> = HashMap::new();
         let mut next_console_desc_id: u32 = 1;
         let guestfs_mount = self.guestfs_mount;
+        let devfs_mount = self.devfs_mount;
+        let gpu_kind = if allow_gpu_dev_fds && devfs_mount.is_valid() {
+            self.gpu_file_kind.map(FileKind::raw)
+        } else {
+            None
+        };
 
         let vfs_snap =
             VfsSnapshot::capture_filtered(&vfs, &thread, ctxs, tables, |table_id, fd, fh| {
@@ -1911,6 +2075,10 @@ impl FsSnapshotGuard {
                 };
                 if guestfs_mount.is_valid() && meta.mount == guestfs_mount {
                     // Handled by `capture_guestfs_state` into `manifest.guestfs_state`.
+                    return true;
+                }
+                if gpu_kind.is_some_and(|kind| meta.mount == devfs_mount && meta.kind == kind) {
+                    // Handled by GPU snapshot capture when `SnapshotParts::GPU` is requested.
                     return true;
                 }
                 if meta.kind == CONSOLE_KIND.0 {
@@ -2069,7 +2237,11 @@ impl FsSnapshotGuard {
         }
     }
 
-    fn uncaptured_state(&self) -> Option<&'static str> {
+    fn uncaptured_state(
+        &self,
+        allow_fs_capture: bool,
+        allow_gpu_dev_fds: bool,
+    ) -> Option<&'static str> {
         if self.tty {
             return Some("the sandbox has a terminal");
         }
@@ -2079,6 +2251,56 @@ impl FsSnapshotGuard {
         let Some(vfs) = self.vfs.upgrade() else {
             return Some("the sandbox filesystem is gone");
         };
+        if !allow_fs_capture {
+            let Some(fds) = self.fds.upgrade() else {
+                return Some("the sandbox filesystem is gone");
+            };
+            let cur_fds = fd_state(&fds);
+            if cur_fds != self.base_fds {
+                // Exempt open FDs mounted on `/run/rvisor`: they are captured into
+                // `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
+                // registrations, active `/run/rvisor/hold` records, and pending transaction
+                // state, and restored at their exact original FD numbers on resume/clone (#659).
+                //
+                // When capturing `SnapshotParts::GPU`, also exempt open FDs referring to the
+                // specific registered GPU device nodes installed in `/dev` for this sandbox.
+                let gpu_kind = if allow_gpu_dev_fds && self.devfs_mount.is_valid() {
+                    self.gpu_file_kind.map(FileKind::raw)
+                } else {
+                    None
+                };
+                let allowed = (self.guestfs_mount.is_valid() || gpu_kind.is_some()) && {
+                    let thread = vfs.quiescence().register();
+                    let pin = thread.pin();
+                    let filtered: Vec<_> = cur_fds
+                        .into_iter()
+                        .filter(|&(_, file, _)| {
+                            vfs.file_table().meta_lockfree(&pin, file).is_none_or(|m| {
+                                let is_guestfs =
+                                    self.guestfs_mount.is_valid() && m.mount == self.guestfs_mount;
+                                let is_gpu_dev = gpu_kind.is_some_and(|kind| {
+                                    m.mount == self.devfs_mount && m.kind == kind
+                                });
+                                !(is_guestfs || is_gpu_dev)
+                            })
+                        })
+                        .collect();
+                    filtered == self.base_fds
+                };
+                if !allowed {
+                    return Some("guest changed its open fds");
+                }
+            }
+            if vfs.fs_contexts().snapshot(self.fs_ctx).ok() != self.base_ctx {
+                return Some("guest changed its cwd, root, umask or controlling tty");
+            }
+            let unchanged = |(t, base): &(Weak<TmpFs>, _)| {
+                t.upgrade().is_some_and(|t| tmpfs_usage(&t) == *base)
+            };
+            if !self.tmpfs.iter().all(unchanged) {
+                return Some("guest changed a tmpfs");
+            }
+        }
         if vfs.mem_store().ever_paged() {
             return Some("guest mapped a tmpfs file");
         }
@@ -2095,9 +2317,14 @@ impl FsSnapshotGuard {
             root_is_tmpfs: true,
             vfs: Weak::new(),
             fs_ctx: Handle::INVALID,
+            base_ctx: None,
             fds: Weak::new(),
+            base_fds: Vec::new(),
+            devfs_mount: Handle::INVALID,
             guestfs_mount: Handle::INVALID,
             guestfs: Weak::new(),
+            gpu_file_kind: None,
+            tmpfs: Vec::new(),
         }
     }
 }
@@ -2107,6 +2334,11 @@ fn fd_state(fds: &FdTable) -> Vec<(u32, Handle<FileDescription>, u32)> {
         .into_iter()
         .map(|(fd, file)| (fd, file, fds.get_fd_flags(fd).unwrap_or(0)))
         .collect()
+}
+
+fn tmpfs_usage(t: &TmpFs) -> (u64, u64) {
+    let s = t.stats();
+    (s.used_bytes, s.used_inodes)
 }
 
 fn fs_error(context: String, errno: Errno) -> WardenError {
