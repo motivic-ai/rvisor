@@ -23,8 +23,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use rvisor_protocol::{HostArch, HostProbe, LeaseTerm, ShapeClassId, WorkerId};
+use rvisor_protocol::{GpuSlotClass, HostArch, HostProbe, LeaseTerm, ShapeClassId, WorkerId};
 
+use crate::gpu_class::{GpuClassInterner, GpuClassRequirement, WorkerGpuSlot};
 use crate::stages::{REQUIRED_PAGE_SIZE_BYTES, min_va_bits_for_arch};
 
 /// Default shape class assigned to G1 `JoinRequest` workers whose wire probe
@@ -314,6 +315,10 @@ pub struct WorkerTable {
     pub last_telemetry_ms: Vec<u64>,
     // Host-only guardrail/liveness metadata
     pub host_meta: Vec<WorkerHostMeta>,
+    // Interned GPU slot classes and per-worker GPU inventory (parallel to `host_meta`)
+    gpu_classes: GpuClassInterner,
+    worker_gpu_slots: Vec<Vec<WorkerGpuSlot>>,
+    worker_gpu_count: Vec<u16>,
     // O(1) lookup by worker_id
     id_to_index: HashMap<WorkerId, usize>,
     // Bounded offline/historical locality memory surviving worker drain/eviction (M5 Demo 5)
@@ -355,6 +360,9 @@ impl WorkerTable {
             lease_term: Vec::with_capacity(cap),
             last_telemetry_ms: Vec::with_capacity(cap),
             host_meta: Vec::with_capacity(cap),
+            gpu_classes: GpuClassInterner::new(),
+            worker_gpu_slots: Vec::with_capacity(cap),
+            worker_gpu_count: Vec::with_capacity(cap),
             id_to_index: HashMap::with_capacity(cap),
             remembered_locality: HashMap::new(),
             remembered_order: VecDeque::new(),
@@ -470,10 +478,109 @@ impl WorkerTable {
         self.lease_term.push(row.lease_term);
         self.last_telemetry_ms.push(row.last_telemetry_ms);
         self.host_meta.push(meta);
+        self.worker_gpu_slots.push(Vec::new());
+        self.worker_gpu_count.push(0);
         self.id_to_index.insert(row.worker_id, idx);
         self.soa_dirty = true;
         self.eligibility_dirty = true;
         idx
+    }
+
+    /// Intern `classes` and record per-worker GPU inventory (`gpu_count` and `gpu_classes`)
+    /// for an existing worker row. Returns `false` if `worker_id` is not present in the table.
+    pub fn set_worker_gpu_classes(
+        &mut self,
+        worker_id: WorkerId,
+        gpu_count: u16,
+        classes: &[GpuSlotClass],
+    ) -> bool {
+        let Some(idx) = self.index_of(worker_id) else {
+            return false;
+        };
+        let slots: Vec<WorkerGpuSlot> = classes
+            .iter()
+            .map(|slot| WorkerGpuSlot {
+                class_id: self.gpu_classes.intern(&slot.class),
+                model: slot.model.clone(),
+                count: slot.count,
+            })
+            .collect();
+        self.worker_gpu_slots[idx] = slots;
+        self.worker_gpu_count[idx] = gpu_count;
+        true
+    }
+
+    /// Borrow the shard-wide [`GpuClassInterner`].
+    #[inline]
+    pub fn gpu_class_interner(&self) -> &GpuClassInterner {
+        &self.gpu_classes
+    }
+
+    /// Return the interned GPU slot entries advertised by `worker_id`, if present.
+    #[inline]
+    pub fn worker_gpu_slots(&self, worker_id: WorkerId) -> Option<&[WorkerGpuSlot]> {
+        let idx = self.index_of(worker_id)?;
+        Some(self.worker_gpu_slots[idx].as_slice())
+    }
+
+    /// Return the physical `gpu_count` advertised by `worker_id`, if present.
+    #[inline]
+    pub fn worker_gpu_count(&self, worker_id: WorkerId) -> Option<u16> {
+        let idx = self.index_of(worker_id)?;
+        Some(self.worker_gpu_count[idx])
+    }
+
+    /// Reconstruct the [`GpuSlotClass`] inventory advertised by `worker_id`.
+    pub fn worker_gpu_classes(&self, worker_id: WorkerId) -> Vec<GpuSlotClass> {
+        let Some(idx) = self.index_of(worker_id) else {
+            return Vec::new();
+        };
+        self.worker_gpu_slots[idx]
+            .iter()
+            .filter_map(|slot| {
+                let class = self.gpu_classes.get(slot.class_id)?.clone();
+                Some(GpuSlotClass {
+                    class,
+                    model: slot.model.clone(),
+                    count: slot.count,
+                })
+            })
+            .collect()
+    }
+
+    /// Evaluate whether `worker_id` satisfies `req` using its interned [`GpuClass`] inventory
+    /// (falling back to legacy `gpu_count` only for count-only requirements when `gpu_classes`
+    /// is empty).
+    pub fn worker_matches_gpu_requirement(
+        &self,
+        worker_id: WorkerId,
+        req: &GpuClassRequirement,
+    ) -> bool {
+        if req.count == 0 {
+            return true;
+        }
+        let Some(idx) = self.index_of(worker_id) else {
+            return false;
+        };
+        let slots = &self.worker_gpu_slots[idx];
+        if !slots.is_empty() {
+            return slots.iter().any(|slot| {
+                let Some(class) = self.gpu_classes.get(slot.class_id) else {
+                    return false;
+                };
+                req.matches_slot(class, &slot.model, slot.count)
+            });
+        }
+        req.is_count_only() && self.worker_gpu_count[idx] >= req.count
+    }
+
+    /// Return all worker IDs in this table that satisfy `req`.
+    pub fn filter_workers_by_gpu_requirement(&self, req: &GpuClassRequirement) -> Vec<WorkerId> {
+        self.worker_id
+            .iter()
+            .copied()
+            .filter(|&wid| self.worker_matches_gpu_requirement(wid, req))
+            .collect()
     }
 
     /// Remove a worker in O(1) via swap-remove while preserving its remembered locality.
@@ -497,6 +604,8 @@ impl WorkerTable {
         self.lease_term.swap_remove(idx);
         self.last_telemetry_ms.swap_remove(idx);
         self.host_meta.swap_remove(idx);
+        self.worker_gpu_slots.swap_remove(idx);
+        self.worker_gpu_count.swap_remove(idx);
 
         if idx != last {
             let moved_id = self.worker_id[idx];

@@ -9,6 +9,7 @@ readme.workspace = true
 
 [dependencies]
 ring = { workspace = true }
+rvisor-protocol = { workspace = true }
 sha2 = { workspace = true }
 
 [lints]
