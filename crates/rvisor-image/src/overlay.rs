@@ -769,9 +769,9 @@ pub(crate) fn note_extent_end(ends: &mut HashMap<BlobId, u64>, id: BlobId, end: 
 // ---------------------------------------------------------------------------
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct TaggedExtent {
-    ext: ResolvedExtent,
-    from_base: bool,
+pub(crate) struct TaggedExtent {
+    pub(crate) ext: ResolvedExtent,
+    pub(crate) from_base: bool,
 }
 
 enum OverlayFileBody<'a> {
@@ -1589,7 +1589,7 @@ impl<'a> OverlayTree<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stage_new_bytes<'a, S: BlobStore + ?Sized>(
+pub(crate) fn stage_new_bytes<'a, S: BlobStore + ?Sized>(
     store: &StoreRef<'_, S>,
     bytes: &'a [u8],
     opts: &IngestOptions,
@@ -1621,12 +1621,12 @@ fn stage_new_bytes<'a, S: BlobStore + ?Sized>(
     }
 }
 
-enum PendingSliceSource {
+pub(crate) enum PendingSliceSource {
     PackedRun(usize),
     Split(Vec<BlobSlice>),
 }
 
-fn record_written_slice(written_blob_sizes: &mut HashMap<BlobId, u64>, s: BlobSlice) {
+pub(crate) fn record_written_slice(written_blob_sizes: &mut HashMap<BlobId, u64>, s: BlobSlice) {
     note_extent_end(
         written_blob_sizes,
         s.blob_id,
@@ -1634,7 +1634,10 @@ fn record_written_slice(written_blob_sizes: &mut HashMap<BlobId, u64>, s: BlobSl
     );
 }
 
-fn slices_to_tagged_extents(base_file_offset: u64, slices: &[BlobSlice]) -> Vec<TaggedExtent> {
+pub(crate) fn slices_to_tagged_extents(
+    base_file_offset: u64,
+    slices: &[BlobSlice],
+) -> Vec<TaggedExtent> {
     let mut out = Vec::with_capacity(slices.len());
     let mut cur = base_file_offset;
     for s in slices {
@@ -1671,7 +1674,7 @@ fn push_coalesced(out: &mut Vec<TaggedExtent>, te: TaggedExtent) {
 
 /// Splice sorted, non-overlapping `(start, end, replacement)` ranges onto `base_extents` clipped
 /// to `new_size` in a single O(N + M) pass; untouched extents are kept as they are.
-fn splice_extents(
+pub(crate) fn splice_extents(
     base_extents: &[TaggedExtent],
     new_size: u64,
     patches: &[(u64, u64, Vec<TaggedExtent>)],
@@ -1846,7 +1849,7 @@ fn validate_and_sort_extents(
     Ok(sorted)
 }
 
-fn validate_patches(
+pub(crate) fn validate_patches(
     new_size: u64,
     patches: &[OverlayExtentPatch],
     external_extents: &mut HashMap<BlobId, u64>,
