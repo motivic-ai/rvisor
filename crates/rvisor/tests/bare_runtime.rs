@@ -1,0 +1,186 @@
+#![forbid(unsafe_code)]
+
+//! Hermetic CLI integration tests for `--runtime <rvisor|bare>` on `rvisor create`,
+//! `rvisor inspect`, and `rvisor ls` against the in-process simulator (`SimServer`).
+
+use std::process::Command;
+
+use rvisor::sim::{SimConfig, SimServer};
+use rvisor_sdk::{JsonValue, parse_json};
+
+const ADMIN_KEY: &str = "rvk_cli_bare_admin";
+const SPEC_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+fn rvisor_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_rvisor")
+}
+
+#[test]
+fn cli_create_inspect_and_ls_expose_runtime() {
+    let srv = SimServer::start(SimConfig {
+        api_key: Some(ADMIN_KEY.to_owned()),
+        ..SimConfig::default()
+    })
+    .expect("start sim");
+    let url = srv.api_url();
+
+    // 1. Create a bare job with --runtime bare --spec-digest (JSON).
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "create",
+            "--runtime",
+            "bare",
+            "--spec-digest",
+            SPEC_HEX,
+            "--json",
+        ])
+        .output()
+        .expect("run create --runtime bare");
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    let obj = val.as_object().unwrap();
+    let bare_id = obj
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    assert_eq!(obj.get("runtime").and_then(JsonValue::as_str), Some("bare"));
+    assert_eq!(
+        obj.get("preemption_outcome").and_then(JsonValue::as_str),
+        Some("terminate")
+    );
+
+    // 2. Create an rvisor sandbox with --runtime rvisor (human output).
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "create",
+            "--runtime",
+            "rvisor",
+        ])
+        .output()
+        .expect("run create --runtime rvisor");
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("runtime: rvisor"), "stdout={stdout}");
+
+    // 3. `rvisor inspect <bare_id>` human + JSON.
+    let out = Command::new(rvisor_bin())
+        .args(["--url", &url, "--api-key", ADMIN_KEY, "inspect", &bare_id])
+        .output()
+        .expect("run inspect");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("runtime: bare"), "stdout={stdout}");
+
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "inspect",
+            &bare_id,
+            "--json",
+        ])
+        .output()
+        .expect("run inspect --json");
+    assert!(out.status.success());
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        val.as_object()
+            .unwrap()
+            .get("runtime")
+            .and_then(JsonValue::as_str),
+        Some("bare")
+    );
+
+    // 4. `rvisor ls` human table + JSON.
+    let out = Command::new(rvisor_bin())
+        .args(["--url", &url, "--api-key", ADMIN_KEY, "ls"])
+        .output()
+        .expect("run ls");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("RUNTIME"), "stdout={stdout}");
+    assert!(stdout.contains("bare"), "stdout={stdout}");
+    assert!(stdout.contains("rvisor"), "stdout={stdout}");
+
+    let out = Command::new(rvisor_bin())
+        .args(["--url", &url, "--api-key", ADMIN_KEY, "ls", "--json"])
+        .output()
+        .expect("run ls --json");
+    assert!(out.status.success());
+    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+    let arr = val
+        .as_object()
+        .unwrap()
+        .get("sandboxes")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(arr.len(), 2);
+    let runtimes: Vec<&str> = arr
+        .iter()
+        .map(|item| {
+            item.as_object()
+                .unwrap()
+                .get("runtime")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+        })
+        .collect();
+    assert!(runtimes.contains(&"bare"), "runtimes={runtimes:?}");
+    assert!(runtimes.contains(&"rvisor"), "runtimes={runtimes:?}");
+}
+
+#[test]
+fn cli_rejects_invalid_runtime_and_bare_without_admin_key() {
+    let srv = SimServer::start(SimConfig::default()).expect("start open-mode sim");
+    let url = srv.api_url();
+
+    // 1. Invalid runtime value fails client-side before hitting the server.
+    let out = Command::new(rvisor_bin())
+        .args(["--url", &url, "create", "--runtime", "vm"])
+        .output()
+        .expect("run create --runtime vm");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid runtime"), "stderr={stderr}");
+
+    // 2. Open-mode sim refuses --runtime bare with 403 forbidden_runtime.
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--url",
+            &url,
+            "create",
+            "--runtime",
+            "bare",
+            "--spec-digest",
+            SPEC_HEX,
+        ])
+        .output()
+        .expect("run create --runtime bare in open mode");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("403") || stderr.contains("forbidden_runtime"),
+        "stderr={stderr}"
+    );
+}

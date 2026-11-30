@@ -40,8 +40,8 @@ pub use ingress_certs::{
 pub use json::{JsonNumber, JsonObject, JsonValue, parse_json, write_escaped_string};
 pub use rpc::is_rpc_url;
 pub use rvisor_protocol::{
-    Attempt, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome, RequestId,
-    ShapeClassId, WorkerId,
+    Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
+    RequestId, ShapeClassId, WorkerId,
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use types::{
@@ -57,7 +57,8 @@ pub use types::{
     SnapshotMode, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
     TerminateOutcome, TerminateResponse, TierQuotaConfig, TierQuotaUsage,
     UpsertIngressRouteRequest, WaitOptions, WorkerInfo, create_mode_str, decode_hex, encode_hex,
-    exit_reason_str, format_job_id, generate_request_id, job_tier_str, parse_create_mode,
-    parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_kv_lines,
-    parse_preemption_outcome, parse_request_id, preemption_outcome_str, validate_path_segment,
+    exit_reason_str, format_job_id, generate_request_id, job_runtime_str, job_tier_str,
+    parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_runtime,
+    parse_job_tier, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    preemption_outcome_str, validate_path_segment,
 };

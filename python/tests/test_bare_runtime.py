@@ -1,0 +1,234 @@
+"""Unit and mock-HTTP tests for `runtime: rvisor | bare` (#603) in the Python SDK."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+import unittest
+
+import rvisor
+from rvisor import ApiError, Client, JobRuntime, PreemptionOutcome, Sandbox, SandboxInfo
+
+SPEC_HEX = "22" * 32
+ADMIN_KEY = "rvk_py_bare_admin"
+TENANT_KEY = "rvk_py_bare_tenant"
+
+
+class _FakeRpc:
+    """Stub RpcTransport that records any unexpected RVRP calls."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def create_sandbox(self, **kwargs):  # type: ignore[no-untyped-def]
+        self.calls.append("create_sandbox")
+        return SandboxInfo(job_id="0:99", state="pending")
+
+    def restore_sandbox(self, **kwargs):  # type: ignore[no-untyped-def]
+        self.calls.append("restore_sandbox")
+        return SandboxInfo(job_id="0:99", state="pending")
+
+    def close(self) -> None:
+        pass
+
+
+class _BareApiState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.next_seq = 1
+        self.sandboxes: dict[str, dict[str, object]] = {}
+        self.last_create_payload: dict[str, object] | None = None
+
+
+def _make_handler(state: _BareApiState):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def _send_json(self, status: int, body: dict[str, object]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path != "/v1/sandboxes":
+                self._send_json(404, {"error": "not_found", "message": "not found"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            auth = (self.headers.get("Authorization") or "").strip()
+            runtime = payload.get("runtime", "rvisor")
+            with state.lock:
+                state.last_create_payload = payload
+                if runtime == "bare":
+                    if auth != f"Bearer {ADMIN_KEY}":
+                        self._send_json(
+                            403,
+                            {
+                                "error": "forbidden_runtime",
+                                "message": "runtime `bare` requires admin key",
+                            },
+                        )
+                        return
+                    if not payload.get("spec_digest") or payload.get("preemption_outcome") != "terminate":
+                        self._send_json(
+                            400,
+                            {"error": "invalid_request", "message": "invalid bare request"},
+                        )
+                        return
+                jid = f"0:{state.next_seq}"
+                state.next_seq += 1
+                rec: dict[str, object] = {
+                    "job_id": jid,
+                    "state": "pending",
+                    "runtime": runtime,
+                    "tier": payload.get("tier", "on-demand"),
+                    "preemption_outcome": payload.get("preemption_outcome", "move"),
+                }
+                if payload.get("spec_digest"):
+                    rec["spec_digest"] = payload["spec_digest"]
+                state.sandboxes[jid] = rec
+            self._send_json(201, rec)
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            auth = (self.headers.get("Authorization") or "").strip()
+            is_admin = auth == f"Bearer {ADMIN_KEY}"
+            with state.lock:
+                if path == "/v1/sandboxes":
+                    items = [
+                        rec
+                        for rec in state.sandboxes.values()
+                        if is_admin or rec.get("runtime") != "bare"
+                    ]
+                    self._send_json(200, {"sandboxes": items})
+                    return
+                if path.startswith("/v1/sandboxes/"):
+                    jid = path[len("/v1/sandboxes/") :]
+                    rec = state.sandboxes.get(jid)
+                    if rec is None or (not is_admin and rec.get("runtime") == "bare"):
+                        self._send_json(404, {"error": "not_found", "message": "not found"})
+                        return
+                    self._send_json(200, rec)
+                    return
+            self._send_json(404, {"error": "not_found", "message": "not found"})
+
+    return Handler
+
+
+class BareRuntimeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = _BareApiState()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.state))
+        host, port = self.server.server_address
+        self.url = f"http://{host}:{port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def test_sandbox_info_parses_runtime_json_and_kv(self) -> None:
+        info = SandboxInfo.from_dict({"job_id": "0:1", "state": "running", "runtime": "bare"})
+        self.assertEqual(info.runtime, JobRuntime.BARE)
+        self.assertEqual(info.to_dict()["runtime"], "bare")
+
+        info_rv = SandboxInfo.from_dict({"job_id": "0:2", "state": "pending", "runtime": "rvisor"})
+        self.assertEqual(info_rv.runtime, JobRuntime.RVISOR)
+
+        info_none = SandboxInfo.from_dict({"job_id": "0:3", "state": "pending"})
+        self.assertIsNone(info_none.runtime)
+        self.assertNotIn("runtime", info_none.to_dict())
+
+        kv = SandboxInfo.from_kv_text("job_id=0:4\nstate=pending\nruntime=bare\n")
+        self.assertEqual(kv.runtime, JobRuntime.BARE)
+
+        kv_none = SandboxInfo.from_kv_text("job_id=0:5\nstate=pending\n")
+        self.assertIsNone(kv_none.runtime)
+
+    def test_client_validates_runtime_values(self) -> None:
+        client = Client(self.url, api_key=ADMIN_KEY)
+        for bad in ("vm", "", "docker", JobRuntime.VM, 123):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                client.create_sandbox(runtime=bad)  # type: ignore[arg-type]
+
+    def test_create_get_list_bare_and_rvisor_over_http(self) -> None:
+        admin = Client(self.url, api_key=ADMIN_KEY)
+        tenant = Client(self.url, api_key=TENANT_KEY)
+        open_client = Client(self.url)
+
+        # Tenant and open mode are refused with 403 forbidden_runtime.
+        for c in (tenant, open_client):
+            with self.assertRaises(ApiError) as ctx:
+                c.create_sandbox(runtime="bare", spec_digest=SPEC_HEX)
+            self.assertEqual(ctx.exception.status, 403)
+            self.assertEqual(ctx.exception.code, "forbidden_runtime")
+
+        # Admin creates bare job; preemption_outcome defaults to terminate.
+        bare = admin.create_sandbox(runtime=JobRuntime.BARE, spec_digest=SPEC_HEX)
+        self.assertEqual(bare.runtime, JobRuntime.BARE)
+        self.assertEqual(bare.preemption_outcome, PreemptionOutcome.TERMINATE)
+        self.assertEqual(self.state.last_create_payload["runtime"], "bare")  # type: ignore[index]
+        self.assertEqual(self.state.last_create_payload["preemption_outcome"], "terminate")  # type: ignore[index]
+
+        fetched = admin.get_sandbox(bare.job_id)
+        self.assertEqual(fetched.runtime, JobRuntime.BARE)
+
+        # Explicit preemption_outcome="move" is sent as-is and rejected by server (400).
+        with self.assertRaises(ApiError) as ctx:
+            admin.create_sandbox(
+                runtime="bare",
+                spec_digest=SPEC_HEX,
+                preemption_outcome="move",
+            )
+        self.assertEqual(ctx.exception.status, 400)
+
+        # High-level Sandbox.create supports runtime="bare" and exposes .runtime.
+        sb = Sandbox.create(runtime="bare", spec_digest=SPEC_HEX, client=admin)
+        self.assertEqual(sb.runtime, JobRuntime.BARE)
+
+        # Tenant creates rvisor sandbox and does not see bare jobs in list.
+        rv = tenant.create_sandbox(runtime="rvisor")
+        self.assertEqual(rv.runtime, JobRuntime.RVISOR)
+        tenant_list = tenant.list_sandboxes()
+        self.assertEqual([s.job_id for s in tenant_list], [rv.job_id])
+        self.assertEqual(tenant_list[0].runtime, JobRuntime.RVISOR)
+
+        admin_list = admin.list_sandboxes()
+        self.assertEqual(len(admin_list), 3)
+        self.assertEqual(
+            {s.runtime for s in admin_list},
+            {JobRuntime.BARE, JobRuntime.RVISOR},
+        )
+
+    def test_bare_runtime_falls_back_from_rvrp_to_http(self) -> None:
+        client = Client(self.url, api_key=ADMIN_KEY)
+        fake_rpc = _FakeRpc()
+        client._rpc = fake_rpc  # type: ignore[assignment]
+
+        # runtime="bare" MUST bypass RVRP and use HTTP so runtime is not silently dropped.
+        bare = client.create_sandbox(runtime="bare", spec_digest=SPEC_HEX)
+        self.assertEqual(fake_rpc.calls, [])
+        self.assertEqual(bare.runtime, JobRuntime.BARE)
+
+        # Ordinary runtime="rvisor" still uses RVRP when configured.
+        rv = client.create_sandbox(runtime="rvisor")
+        self.assertEqual(fake_rpc.calls, ["create_sandbox"])
+        self.assertEqual(rv.job_id, "0:99")
+
+    def test_job_runtime_exported_from_package_root(self) -> None:
+        self.assertIs(rvisor.JobRuntime, JobRuntime)
+        self.assertEqual(JobRuntime.RVISOR.value, "rvisor")
+        self.assertEqual(JobRuntime.BARE.value, "bare")
+
+
+if __name__ == "__main__":
+    unittest.main()

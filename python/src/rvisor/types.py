@@ -279,6 +279,7 @@ class SandboxInfo:
 
     job_id: str
     state: str
+    runtime: JobRuntime | None = None
     worker_id: int | None = None
     attempt: int | None = None
     epoch: int | None = None
@@ -336,6 +337,9 @@ class SandboxInfo:
         job_id = validate_job_id(raw_id)
         state = _opt_str(data, "state") or "unknown"
 
+        runtime_raw = _opt_str(data, "runtime")
+        runtime = JobRuntime.coerce(runtime_raw) if runtime_raw else None
+
         tier_raw = _opt_str(data, "tier")
         tier = JobTier.coerce(tier_raw) if tier_raw else None
 
@@ -357,6 +361,7 @@ class SandboxInfo:
         return cls(
             job_id=job_id,
             state=state,
+            runtime=runtime,
             worker_id=_opt_int(data, "worker_id"),
             attempt=_opt_int(data, "attempt"),
             epoch=_opt_int(data, "epoch"),
@@ -383,6 +388,8 @@ class SandboxInfo:
             "job_id": self.job_id,
             "state": self.state,
         }
+        if self.runtime is not None:
+            out["runtime"] = self.runtime.value
         if self.worker_id is not None:
             out["worker_id"] = self.worker_id
         if self.attempt is not None:

@@ -41,6 +41,7 @@ from .types import (
     IngressRouteRecord,
     IssuedApiKey,
     IssuedServiceToken,
+    JobRuntime,
     JobTier,
     PreemptionOutcome,
     RevokedServiceToken,
@@ -357,6 +358,7 @@ class Client:
         *,
         request_id: str | None = None,
         mode: str | CreateMode = CreateMode.CREATE,
+        runtime: str | JobRuntime | None = None,
         job_id: str | None = None,
         manifest_digest: str | None = None,
         spec_digest: str | None = None,
@@ -367,7 +369,7 @@ class Client:
         tty: bool | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
         within_ms: int | None = None,
-        preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        preemption_outcome: str | PreemptionOutcome | None = None,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         shape_class: int | None = None,
@@ -378,8 +380,24 @@ class Client:
         """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`."""
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
         mode_enum = CreateMode.coerce(mode)
+        runtime_enum: JobRuntime | None = None
+        if runtime is not None:
+            if not isinstance(runtime, (str, JobRuntime)):
+                raise ValueError(f"invalid runtime {runtime!r} (expected 'rvisor' or 'bare')")
+            runtime_enum = JobRuntime.coerce(runtime)
+            if runtime_enum not in (JobRuntime.RVISOR, JobRuntime.BARE):
+                raise ValueError(
+                    f"unsupported sandbox runtime {runtime_enum.value!r} (expected 'rvisor' or 'bare')"
+                )
         tier_enum = JobTier.coerce(tier)
-        po_enum = PreemptionOutcome.coerce(preemption_outcome)
+        if preemption_outcome is None:
+            po_enum = (
+                PreemptionOutcome.TERMINATE
+                if runtime_enum == JobRuntime.BARE
+                else PreemptionOutcome.MOVE
+            )
+        else:
+            po_enum = PreemptionOutcome.coerce(preemption_outcome)
 
         if mode_enum == CreateMode.CLONE and not manifest_digest:
             raise ValueError("manifest_digest is required when mode='clone'")
@@ -409,11 +427,12 @@ class Client:
                     "argv/env/tty cannot be combined with spec_digest, manifest_digest, or mode='resume'"
                 )
 
-        # RVRP CreateSandbox has no resume/clone mode, manifest digest, shape class, deadline, batch tier,
-        # or inline spec (argv/env/tty).
+        # RVRP CreateSandbox has no resume/clone mode, non-rvisor runtime, manifest digest, shape
+        # class, deadline, batch tier, or inline spec (argv/env/tty).
         if (
             self._rpc is not None
             and mode_enum == CreateMode.CREATE
+            and runtime_enum in (None, JobRuntime.RVISOR)
             and job_id is None
             and manifest_digest is None
             and shape_class is None
@@ -438,6 +457,7 @@ class Client:
         if (
             self._rpc is not None
             and mode_enum in (CreateMode.CLONE, CreateMode.RESUME)
+            and runtime_enum in (None, JobRuntime.RVISOR)
             and manifest_digest is not None
             and spec_digest is None
             and image_digest is None
@@ -472,6 +492,8 @@ class Client:
             "tier": tier_enum.value,
             "preemption_outcome": po_enum.value,
         }
+        if runtime_enum is not None:
+            payload["runtime"] = runtime_enum.value
         if job_id is not None:
             payload["job_id"] = validate_job_id(job_id)
         if manifest_digest is not None:

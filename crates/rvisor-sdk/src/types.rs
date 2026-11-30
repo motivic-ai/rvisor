@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    Attempt, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome, RequestId,
-    ShapeClassId, WorkerId,
+    Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
+    RequestId, ShapeClassId, WorkerId,
 };
 
 use crate::error::{Error, Result};
@@ -192,6 +192,22 @@ pub fn parse_create_mode(s: &str) -> Result<CreateMode> {
     }
 }
 
+/// Convert [`JobRuntime`] to its wire string.
+pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
+    runtime.as_str()
+}
+
+/// Parse [`JobRuntime`] from its wire string.
+pub fn parse_job_runtime(s: &str) -> Result<JobRuntime> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rvisor" => Ok(JobRuntime::Rvisor),
+        "bare" => Ok(JobRuntime::Bare),
+        other => Err(Error::InvalidInput(format!(
+            "invalid runtime `{other}`: expected `rvisor` or `bare`"
+        ))),
+    }
+}
+
 /// Convert [`JobTier`] to its wire string.
 pub const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
@@ -280,6 +296,7 @@ impl HealthResponse {
 pub struct CreateSandboxRequest {
     pub request_id: Option<RequestId>,
     pub mode: CreateMode,
+    pub runtime: Option<JobRuntime>,
     pub job_id: Option<JobId>,
     pub manifest_digest: Option<Digest>,
     pub spec_digest: Option<Digest>,
@@ -339,6 +356,14 @@ impl CreateSandboxRequest {
 
     pub fn with_mode(mut self, mode: CreateMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    pub fn with_runtime(mut self, runtime: JobRuntime) -> Self {
+        self.runtime = Some(runtime);
+        if runtime == JobRuntime::Bare && self.preemption_outcome == PreemptionOutcome::default() {
+            self.preemption_outcome = PreemptionOutcome::Terminate;
+        }
         self
     }
 
@@ -482,6 +507,9 @@ impl CreateSandboxRequest {
             JsonValue::from(encode_hex(&request_id)),
         );
         obj.insert("mode".into(), JsonValue::from(create_mode_str(self.mode)));
+        if let Some(rt) = self.runtime {
+            obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
+        }
         if let Some(id) = self.job_id {
             obj.insert("job_id".into(), JsonValue::from(format_job_id(id)));
         }
@@ -603,6 +631,7 @@ impl SandboxExit {
 pub struct SandboxInfo {
     pub job_id: JobId,
     pub state: String,
+    pub runtime: Option<JobRuntime>,
     pub worker_id: Option<WorkerId>,
     pub attempt: Option<Attempt>,
     pub epoch: Option<PlacementEpoch>,
@@ -658,6 +687,9 @@ impl SandboxInfo {
         let mut obj = JsonObject::new();
         obj.insert("job_id".into(), JsonValue::from(self.id_string()));
         obj.insert("state".into(), JsonValue::from(self.state.as_str()));
+        if let Some(rt) = self.runtime {
+            obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
+        }
         if let Some(w) = self.worker_id {
             obj.insert("worker_id".into(), JsonValue::from(w));
         }
@@ -713,6 +745,10 @@ impl SandboxInfo {
             .and_then(JsonValue::as_str)
             .unwrap_or("unknown")
             .to_owned();
+        let runtime = match obj.get("runtime").and_then(JsonValue::as_str) {
+            Some(s) => Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
         let worker_id = obj.get("worker_id").and_then(JsonValue::as_u64);
         let attempt = obj
             .get("attempt")
@@ -761,6 +797,7 @@ impl SandboxInfo {
         Ok(Self {
             job_id,
             state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -790,6 +827,10 @@ impl SandboxInfo {
             .get("state")
             .cloned()
             .unwrap_or_else(|| "unknown".to_owned());
+        let runtime = match map.get("runtime") {
+            Some(s) => Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
         let worker_id = map.get("worker_id").and_then(|s| s.parse::<u64>().ok());
         let attempt = map
             .get("attempt")
@@ -853,6 +894,7 @@ impl SandboxInfo {
         Ok(Self {
             job_id,
             state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -873,6 +915,9 @@ impl SandboxInfo {
         let mut out = String::new();
         let _ = writeln!(out, "job_id={}", self.id_string());
         let _ = writeln!(out, "state={}", self.state);
+        if let Some(rt) = self.runtime {
+            let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
+        }
         if let Some(w) = self.worker_id {
             let _ = writeln!(out, "worker_id={w}");
         }

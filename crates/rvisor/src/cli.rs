@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use rvisor_sdk::{
     AttachOptions, Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error,
-    ExecRequest, ForkRequest, JsonObject, JsonValue, SandboxInfo, ServiceAuthMode,
-    ServiceTokenScope, SnapshotMode, SnapshotRequest, StoreCertificateRequest,
+    ExecRequest, ForkRequest, JobRuntime, JsonObject, JsonValue, PreemptionOutcome, SandboxInfo,
+    ServiceAuthMode, ServiceTokenScope, SnapshotMode, SnapshotRequest, StoreCertificateRequest,
     UpsertIngressRouteRequest, WaitOptions, WorkerInfo, exit_reason_str, format_job_id,
-    job_tier_str, parse_create_mode, parse_digest, parse_job_id, parse_job_tier,
-    parse_preemption_outcome, parse_request_id, preemption_outcome_str,
+    job_runtime_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id,
+    parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
+    preemption_outcome_str,
 };
 
 use crate::local::{
@@ -310,6 +311,7 @@ fn cmd_health(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
 
 fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut req = CreateSandboxRequest::new();
+    let mut explicit_preemption = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -324,6 +326,10 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             "--mode" => {
                 let raw = next_value(args, &mut i, "--mode")?;
                 req.mode = parse_create_mode(&raw).map_err(CliExit::from_sdk)?;
+            }
+            "--runtime" => {
+                let raw = next_value(args, &mut i, "--runtime")?;
+                req.runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
             }
             "--job-id" | "--sandbox-id" => {
                 let flag = args[i].clone();
@@ -357,6 +363,7 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
                 req.preemption_outcome =
                     parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?;
+                explicit_preemption = true;
             }
             "--cpu-millis" => {
                 let raw = next_value(args, &mut i, "--cpu-millis")?;
@@ -389,6 +396,10 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             }
         }
         i += 1;
+    }
+
+    if req.runtime == Some(JobRuntime::Bare) && !explicit_preemption {
+        req.preemption_outcome = PreemptionOutcome::Terminate;
     }
 
     let client = global.build_client()?;
@@ -426,10 +437,11 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         println!("(no sandboxes)");
     } else {
         println!(
-            "{:<14} {:<16} {:<10} {:<10} {:<10}",
-            "JOB_ID", "STATE", "WORKER", "TIER", "EXIT_CODE"
+            "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
+            "JOB_ID", "STATE", "RUNTIME", "WORKER", "TIER", "EXIT_CODE"
         );
         for sb in &list {
+            let runtime = sb.runtime.map_or("-", job_runtime_str);
             let worker = sb
                 .worker_id
                 .map_or_else(|| "-".to_owned(), |w| w.to_string());
@@ -439,9 +451,10 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |e| e.exit_code.to_string());
             println!(
-                "{:<14} {:<16} {:<10} {:<10} {:<10}",
+                "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
                 sb.id_string(),
                 sb.state,
+                runtime,
                 worker,
                 tier,
                 exit
@@ -2860,6 +2873,9 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     }
     println!("job_id: {}", info.id_string());
     println!("state: {}", info.state);
+    if let Some(rt) = info.runtime {
+        println!("runtime: {}", job_runtime_str(rt));
+    }
     if let Some(w) = info.worker_id {
         println!("worker_id: {w}");
     }
@@ -2990,6 +3006,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --request-id <32-HEX>                   Explicit idempotency request ID\n\
              \x20 --mode <create|resume>                  Create new or resume existing sandbox (default: create)\n\
+             \x20 --runtime <rvisor|bare>                 Isolation runtime (default: rvisor; bare requires admin key)\n\
              \x20 --job-id <SHARD:SEQ>                    Target job ID when --mode resume (alias: --sandbox-id)\n\
              \x20 --image <REF>                           Image reference\n\
              \x20 --image-digest <64-HEX>                 Content digest of image\n\
