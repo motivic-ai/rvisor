@@ -104,6 +104,8 @@ pub enum VolumeClientError {
     PermissionDenied(String),
     /// Caller supplied an invalid argument or unaligned range.
     InvalidArgument(String),
+    /// Operation is not supported by the current volume protocol or mount configuration.
+    Unsupported(String),
     /// Open file handle is unknown or already closed.
     InvalidHandle(OpenHandle),
     /// Transport connection to the volume relay or service was lost.
@@ -237,7 +239,9 @@ impl VolumeClientError {
             Self::LockContended { .. } => wire_code::INVALID_ARGUMENT,
             Self::QuotaExceeded(_) => wire_code::QUOTA_EXCEEDED,
             Self::PermissionDenied(_) => wire_code::PERMISSION_DENIED,
-            Self::InvalidArgument(_) | Self::InvalidHandle(_) => wire_code::INVALID_ARGUMENT,
+            Self::InvalidArgument(_) | Self::InvalidHandle(_) | Self::Unsupported(_) => {
+                wire_code::INVALID_ARGUMENT
+            }
             Self::ExternalPinMismatch(_) => wire_code::EXTERNAL_PIN_MISMATCH,
             Self::BlobIo(_) => wire_code::BLOB,
             Self::Wire(_) | Self::UnexpectedResponse(_) => wire_code::WIRE,
@@ -330,6 +334,7 @@ impl fmt::Display for VolumeClientError {
             Self::QuotaExceeded(msg) => write!(f, "quota exceeded: {msg}"),
             Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
             Self::InvalidHandle(h) => write!(f, "invalid or closed open handle {h}"),
             Self::Disconnected(msg) => write!(f, "volume transport disconnected: {msg}"),
             Self::Timeout => f.write_str("volume transport operation timed out"),
