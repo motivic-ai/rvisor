@@ -1468,3 +1468,93 @@ fn a_busy_worker_is_not_reported_as_too_old() {
         thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bare_job_has_no_console_on_attach_or_output() {
+    use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+
+    let (tmp, _cp, mut w) = setup("rvisor-console-bare", "noread", 0, &[]);
+    let store = LocalDirStore::open(tmp.0.join("blobs")).expect("open blob dir");
+    let (image, _) = store
+        .put_data(&fs::read("/bin/sh").expect("read /bin/sh"))
+        .expect("put image");
+    let (spec, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image,
+            argv: vec!["sh".into(), "-c".into(), "echo hi; sleep 30".into()],
+            env: vec!["PATH=/usr/bin:/bin".into()],
+        })
+        .expect("put bare spec");
+
+    let job = JobId::new(1, 55);
+    let mut request_id = [0u8; 16];
+    request_id[..8].copy_from_slice(&job.sequence.to_le_bytes());
+    request_id[8] = job.shard as u8;
+    let item = SpawnItem {
+        request_id,
+        job_id: job,
+        attempt: Attempt(1),
+        epoch: EPOCH,
+        source: SpawnSource::Bare { spec },
+        mode: SpawnMode::Clone,
+        limits: JobLimits {
+            cpu_millis: 100,
+            memory_mib: 64,
+        },
+        deadline_unix_ms: 4_000_000_000_000,
+        tenant_id: 1,
+    };
+    send_msg(
+        &mut w.cp,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LEADER,
+            lease_term: LEASE,
+            items: vec![item],
+        }),
+        job.sequence,
+    );
+    match w.next_reply() {
+        WorkerMessage::SpawnAdmitReply(r) => assert_eq!(r.decision, AdmitDecision::Admitted),
+        other => panic!("expected SpawnAdmitReply, got {other:?}"),
+    }
+    match w.next_reply() {
+        WorkerMessage::SpawnReadyEvent(ev) => {
+            assert!(matches!(ev.outcome, ReadyOutcome::Ready { .. }), "{ev:?}")
+        }
+        other => panic!("expected SpawnReadyEvent, got {other:?}"),
+    }
+
+    assert_eq!(
+        w.attach_with(job, 0, LEADER).err(),
+        Some(ConsoleStatus::NoConsole)
+    );
+    assert_eq!(
+        w.read_output(job, 0, LEASE, EPOCH),
+        (ConsoleStatus::NoConsole, 0, Vec::new())
+    );
+
+    // Cleanly terminate the bare job so no sleep process lingers, and verify
+    // exited bare jobs also report NoConsole.
+    let (_, reply) = w.rpc(WorkerMessage::TerminateRequest(TerminateRequest {
+        leader_term: LEADER,
+        lease_term: LEASE,
+        job_id: job,
+        epoch: EPOCH,
+        grace_ms: 0,
+    }));
+    assert!(
+        matches!(reply, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered),
+        "{reply:?}"
+    );
+    w.wait_exit(job);
+
+    assert_eq!(
+        w.attach_with(job, 0, LEADER).err(),
+        Some(ConsoleStatus::NoConsole)
+    );
+    assert_eq!(
+        w.read_output(job, 0, LEASE, EPOCH),
+        (ConsoleStatus::NoConsole, 0, Vec::new())
+    );
+}
