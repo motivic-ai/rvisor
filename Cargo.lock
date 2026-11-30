@@ -1150,6 +1150,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-data",
  "rvisor-infra-log",
+ "rvisor-infra-volume",
  "rvisor-protocol",
 ]
 
