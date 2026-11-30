@@ -195,7 +195,16 @@ jobs:
 
       - name: Build local stack binaries once (debug profile)
         if: steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'
-        run: cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
+        run: cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden --bin rvisor-warden-gpuio
+
+      - name: Run GPU E2E (scripted driver & broker)
+        if: steps.plan.outputs.gpu != 'false'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cargo build --bin rvisor-warden --bin rvisor-warden-gpuio --bin rvisor-bench
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s e2e -p 'test_gpu_e2e.py' -v
+          PYTHONDONTWRITEBYTECODE=1 timeout 180 python3 e2e/run_gpu_e2e.py --json
 
       - name: Run Python SDK unit tests and e2e self-test
         if: steps.plan.outputs.stack != 'false'
