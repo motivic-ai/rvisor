@@ -20,6 +20,7 @@ pub mod cli;
 pub mod console;
 pub mod exposure;
 pub mod family_hook;
+pub mod gpu_broker;
 pub mod hooks;
 pub mod imds;
 pub mod journal;
@@ -39,13 +40,19 @@ pub use exposure::{
     WARDEN_SNAPSHOT_TIMEOUT, WardenSnapshotBackend,
 };
 pub use family_hook::{DEFAULT_SNAPSHOT_LEASE_TTL_MS, FamilyHookStats, FamilyRegistrySnapshotHook};
+pub use gpu_broker::{
+    ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DEFAULT_BROKER_READY_TIMEOUT, DeviceCgroupFactory,
+    DeviceCgroupHandle, DeviceRule, GpuBrokerConfig, GpuBrokerError, GpuBrokerHandle,
+    GpuBrokerManager, LinuxDeviceCgroupFactory, OrphanCleanupOutcome, PersistedGpuBrokerRecord,
+    WardenGpuFlags, resolve_nvidia_driver_profile,
+};
 pub use hooks::{
-    BlobSpecValidator, DefaultGpuCleanupAdapter, GpuCleanupHook, GpuCleanupReason,
-    GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC,
-    MAX_SPEC_ENVELOPE_REFS, ReadOnlyLocalDirSpecValidator, RedactedKeyMaterial,
-    SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId, TlsSignError,
-    TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook, WorkerHooks,
-    is_image_build_spec_envelope, validate_tls13_server_verify_payload,
+    BlobSpecValidator, DefaultGpuCleanupAdapter, GpuBrokerCleaner, GpuCleanupHook,
+    GpuCleanupReason, GpuCleanupReport, GpuScrubAdapter, GpuSlotState, IMAGE_BUILD_SPEC_MAGIC,
+    MAX_SPEC_ENVELOPE_REFS, PersistedGpuScrubAdapter, ReadOnlyLocalDirSpecValidator,
+    RedactedKeyMaterial, SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, TlsKeyId,
+    TlsSignError, TlsSignRateLimit, TlsSignatureScheme, TlsSignerBackend, TlsSignerHook,
+    WorkerHooks, is_image_build_spec_envelope, validate_tls13_server_verify_payload,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
