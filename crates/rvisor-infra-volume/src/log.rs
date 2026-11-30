@@ -4,17 +4,23 @@
 //! standalone on [`LocalWalVolumeLog`] today and plug directly onto `rvisor-infra-log`'s
 //! replicated Raft group without changing state-machine logic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use rvisor_infra_log::raft::{RaftError, ReplicatedLog};
+use rvisor_infra_log::raft::{NodeId, RaftError, RaftNode, ReplicatedLog, StateMachine};
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::VolumeError;
+use crate::raft_sm::VolumeRaftStateMachine;
+
+type SnapshotProvider = Arc<dyn Fn() -> Result<Option<(u64, Vec<u8>)>, VolumeError> + Send + Sync>;
+type CompactedIndexProvider = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Binary magic bytes at the start of a local volume WAL file (`"RVWL"`).
 pub const WAL_MAGIC: [u8; 4] = *b"RVWL";
@@ -72,31 +78,63 @@ pub trait VolumeLog: Send + Sync {
 
     /// Return the highest log index ever appended (`0` if empty).
     fn last_index(&self) -> u64;
+
+    /// Optional canonical `RVVR` state-machine snapshot `(applied_index, bytes)` covering all
+    /// committed entries `<= applied_index`.
+    ///
+    /// Returns `Ok(None)` for uncompacted local WALs or stateless `NoopStateMachine` logs;
+    /// stateful [`RaftVolumeLog::from_node`] instances return their latest state-machine snapshot
+    /// so [`crate::VolumeService::open`] and [`crate::VolumeService::sync_from_log`] recover
+    /// seamlessly across Raft log compaction and `InstallSnapshot` catch-up.
+    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, VolumeError> {
+        Ok(None)
+    }
+
+    /// Highest log index compacted out of the retained log (`0` if never compacted).
+    ///
+    /// Monotonically non-decreasing. Checked after [`Self::replay_from`] by
+    /// [`crate::VolumeService::open`] and [`crate::VolumeService::sync_from_log`] so a
+    /// concurrent compaction cannot silently create a gap between `state_snapshot()` and
+    /// `replay_from()`.
+    fn compacted_up_to(&self) -> u64 {
+        0
+    }
 }
 
 /// Consensus-backed [`VolumeLog`] adapter bridging any [`rvisor_infra_log::raft::ReplicatedLog`]
-/// (e.g. a 3- or 5-node `RaftNode<NoopStateMachine>` cluster) directly into [`crate::VolumeService`].
+/// (e.g. a 3- or 5-node `RaftNode<VolumeRaftStateMachine>` or `RaftNode<NoopStateMachine>` cluster)
+/// directly into [`crate::VolumeService`].
 ///
 /// Maps `RaftError::NotLeader` / `StaleLeaderTerm` into [`VolumeError::NotLeader`] (wire code `27`)
 /// so volume clients and relays can redirect or retry against the current consensus leader.
 ///
 /// # Failover & Compaction Notes
 /// - **Leader failover:** After a replica wins election, callers MUST complete
-///   `self.inner().read_index()` (committing the new leader's Raft `Noop` barrier) before opening
-///   [`crate::VolumeService`] / calling `replay_from(1)` so `commit_index` reflects all committed
-///   entries from prior terms.
-/// - **Compaction:** When backed by a stateless `NoopStateMachine`, [`Self::compact_up_to`]
-///   truncates Raft log entries up to `up_to_index` without encoding a `VolumeService` snapshot;
-///   callers should invoke `compact_up_to` only once a durable external volume checkpoint/snapshot
-///   covers `up_to_index` (or use a stateful `StateMachine`).
+///   `self.read_index()` (committing the new leader's Raft `Noop` barrier) before opening
+///   [`crate::VolumeService`] / calling [`crate::VolumeService::sync_from_log`] so `commit_index`
+///   and `applied_index` reflect all committed entries from prior terms.
+/// - **Stateful Raft compaction & `InstallSnapshot`:** Construct via [`Self::from_node`] over
+///   `Arc<RaftNode<VolumeRaftStateMachine>>` so `compact_up_to` encodes CRC32C-verified `RVVR`
+///   snapshots off the Raft actor thread (`begin_async_snapshot`), lagging followers recover via
+///   `InstallSnapshot`, and [`crate::VolumeService::open`] restores the compacted snapshot plus
+///   any trailing log entries automatically.
+/// - **Stateless `NoopStateMachine` fallback:** [`Self::new`] continues to accept any
+///   `ReplicatedLog` (such as `RaftNode<NoopStateMachine>`); when stateless, `compact_up_to`
+///   truncates entries without encoding a `VolumeService` snapshot.
 pub struct RaftVolumeLog<L: ReplicatedLog + ?Sized> {
     log: Arc<L>,
+    peer_addrs: Arc<RwLock<HashMap<NodeId, String>>>,
+    snapshot_provider: Option<SnapshotProvider>,
+    compacted_provider: Option<CompactedIndexProvider>,
 }
 
 impl<L: ReplicatedLog + ?Sized> Clone for RaftVolumeLog<L> {
     fn clone(&self) -> Self {
         Self {
             log: Arc::clone(&self.log),
+            peer_addrs: Arc::clone(&self.peer_addrs),
+            snapshot_provider: self.snapshot_provider.as_ref().map(Arc::clone),
+            compacted_provider: self.compacted_provider.as_ref().map(Arc::clone),
         }
     }
 }
@@ -105,8 +143,11 @@ impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftVolumeLog<L> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RaftVolumeLog")
             .field("node_id", &self.log.node_id())
+            .field("is_leader", &self.log.is_leader())
+            .field("leader_id", &self.log.leader_id())
             .field("leader_term", &self.log.leader_term())
             .field("last_index", &self.log.last_index())
+            .field("has_snapshot_provider", &self.snapshot_provider.is_some())
             .finish()
     }
 }
@@ -114,26 +155,118 @@ impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftVolumeLog<L> {
 impl<L: ReplicatedLog + ?Sized> RaftVolumeLog<L> {
     /// Wrap a [`ReplicatedLog`] replica as a [`VolumeLog`].
     pub fn new(log: Arc<L>) -> Self {
-        Self { log }
+        Self {
+            log,
+            peer_addrs: Arc::new(RwLock::new(HashMap::new())),
+            snapshot_provider: None,
+            compacted_provider: None,
+        }
+    }
+
+    /// Attach a `NodeId -> client address` lookup table used to populate
+    /// [`VolumeError::NotLeader::leader_hint`].
+    pub fn with_peer_addrs(self, peer_addrs: HashMap<NodeId, String>) -> Self {
+        *self.peer_addrs.write().unwrap_or_else(|e| e.into_inner()) = peer_addrs;
+        self
+    }
+
+    /// Register or update a single peer's client service address hint.
+    pub fn set_peer_addr(&self, node_id: NodeId, addr: String) {
+        self.peer_addrs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(node_id, addr);
     }
 
     /// Borrow the underlying [`ReplicatedLog`] handle.
     pub fn inner(&self) -> &Arc<L> {
         &self.log
     }
+
+    /// Execute a linearizable Raft `ReadIndex` barrier on this replica.
+    pub fn read_index(&self) -> Result<u64, VolumeError> {
+        self.log.read_index().map_err(|e| self.map_raft_error(e))
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.log.is_leader()
+    }
+
+    pub fn leader_id(&self) -> Option<NodeId> {
+        self.log.leader_id()
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.log.node_id()
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.log.local_addr()
+    }
+
+    pub fn add_learner(&self, node_id: NodeId, addr: SocketAddr) -> Result<u64, VolumeError> {
+        self.log
+            .add_learner(node_id, addr)
+            .map_err(|e| self.map_raft_error(e))
+    }
+
+    pub fn promote_learner(&self, node_id: NodeId) -> Result<u64, VolumeError> {
+        self.log
+            .promote_learner(node_id)
+            .map_err(|e| self.map_raft_error(e))
+    }
+
+    pub fn remove_voter(&self, node_id: NodeId) -> Result<u64, VolumeError> {
+        self.log
+            .remove_voter(node_id)
+            .map_err(|e| self.map_raft_error(e))
+    }
+
+    pub fn shutdown(&self) {
+        self.log.shutdown();
+    }
+
+    pub fn kill(&self) {
+        self.log.kill();
+    }
+
+    fn resolve_leader_hint(&self, leader_hint: Option<NodeId>) -> Option<String> {
+        let id = leader_hint?;
+        if let Some(addr) = self
+            .peer_addrs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+        {
+            return Some(addr.clone());
+        }
+        Some(format!("node-{id}"))
+    }
+
+    fn map_raft_error(&self, err: RaftError) -> VolumeError {
+        map_raft_error_with_resolver(
+            err,
+            |hint| self.resolve_leader_hint(hint),
+            || self.resolve_leader_hint(self.log.leader_id()),
+        )
+    }
 }
 
-fn map_raft_error(err: RaftError) -> VolumeError {
+fn map_raft_error_with_resolver(
+    err: RaftError,
+    resolve_hint: impl FnOnce(Option<NodeId>) -> Option<String>,
+    resolve_current_leader: impl FnOnce() -> Option<String>,
+) -> VolumeError {
     match err {
         RaftError::NotLeader {
             leader_hint,
             current_term,
         } => VolumeError::NotLeader {
-            leader_hint: leader_hint.map(|id| format!("node-{id}")),
+            leader_hint: resolve_hint(leader_hint),
             term: current_term,
         },
         RaftError::StaleLeaderTerm { actual, .. } => VolumeError::NotLeader {
-            leader_hint: None,
+            leader_hint: resolve_current_leader(),
             term: actual,
         },
         RaftError::Timeout | RaftError::OutcomeUnknown { .. } => {
@@ -146,14 +279,105 @@ fn map_raft_error(err: RaftError) -> VolumeError {
     }
 }
 
+#[cfg(test)]
+fn map_raft_error(err: RaftError) -> VolumeError {
+    map_raft_error_with_resolver(err, |hint| hint.map(|id| format!("node-{id}")), || None)
+}
+
+impl<S: StateMachine> RaftVolumeLog<RaftNode<S>> {
+    /// Perform a Raft §3.10 planned leadership transfer to `target` (or the most caught-up voter
+    /// when `None`), bounded by `timeout`.
+    pub fn transfer_leadership(
+        &self,
+        target: Option<NodeId>,
+        timeout: Duration,
+    ) -> Result<NodeId, VolumeError> {
+        self.log
+            .transfer_leadership(target, timeout)
+            .map_err(|e| self.map_raft_error(e))
+    }
+
+    /// Attempt a bounded planned leadership transfer if this replica is currently leader and
+    /// `transfer_budget > Duration::ZERO`, then unconditionally stop the Raft node.
+    pub fn graceful_shutdown(&self, transfer_budget: Duration) -> Option<NodeId> {
+        let transferred = if !transfer_budget.is_zero() && self.is_leader() {
+            self.transfer_leadership(None, transfer_budget).ok()
+        } else {
+            None
+        };
+        self.shutdown();
+        transferred
+    }
+}
+
+impl RaftVolumeLog<RaftNode<VolumeRaftStateMachine>> {
+    /// Wrap a stateful [`RaftNode<VolumeRaftStateMachine>`] as a snapshot-capable
+    /// [`RaftVolumeLog`].
+    ///
+    /// Automatically exposes [`VolumeRaftStateMachine`] checkpoints through
+    /// [`VolumeLog::state_snapshot`] so [`crate::VolumeService`] recovers compacted state
+    /// seamlessly across failover, restarts, and `InstallSnapshot` catch-up without stalling the
+    /// Raft actor thread during binary encoding or CRC32C computation.
+    pub fn from_node(node: Arc<RaftNode<VolumeRaftStateMachine>>) -> Self {
+        let snap_node = Arc::clone(&node);
+        let provider: SnapshotProvider = Arc::new(move || {
+            let frozen = snap_node
+                .query_state(|sm| {
+                    if sm.last_applied_index() == 0 {
+                        None
+                    } else {
+                        Some(sm.capture_frozen_snapshot())
+                    }
+                })
+                .map_err(|e| match e {
+                    RaftError::Timeout => {
+                        VolumeError::Io(io::Error::new(ErrorKind::TimedOut, e.to_string()))
+                    }
+                    RaftError::Corruption(msg) => VolumeError::CorruptLog(msg),
+                    other => VolumeError::Io(io::Error::other(other.to_string())),
+                })?;
+            let Some(frozen) = frozen else {
+                return Ok(None);
+            };
+            let idx = frozen.applied_index();
+            let bytes = frozen.encode()?;
+            Ok(Some((idx, bytes)))
+        });
+        let compacted_node = Arc::clone(&node);
+        let compacted_provider: CompactedIndexProvider = Arc::new(move || {
+            // Fence with the Raft actor loop before reading the `snapshot_index` atomic:
+            // `NodeCmd::ReplayFrom` clamps against `core.snapshot_index()` and replies in Step 4
+            // before `publish_status()` stores the new atomic watermark at the end of the loop
+            // iteration. A subsequent `query_state` runs in the next iteration (strictly after
+            // `publish_status()`). Fail closed (`u64::MAX`) if the actor timed out or stopped.
+            if compacted_node.query_state(|_| ()).is_err() {
+                return u64::MAX;
+            }
+            compacted_node.snapshot_index()
+        });
+        Self {
+            log: node,
+            peer_addrs: Arc::new(RwLock::new(HashMap::new())),
+            snapshot_provider: Some(provider),
+            compacted_provider: Some(compacted_provider),
+        }
+    }
+}
+
 impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
     fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
-        let receipt = self.log.propose(payload.to_vec()).map_err(map_raft_error)?;
+        let receipt = self
+            .log
+            .propose(payload.to_vec())
+            .map_err(|e| self.map_raft_error(e))?;
         Ok(receipt.index)
     }
 
     fn replay_from(&self, from_index: u64) -> Result<Vec<LogEntry>, VolumeError> {
-        let entries = self.log.replay_from(from_index).map_err(map_raft_error)?;
+        let entries = self
+            .log
+            .replay_from(from_index)
+            .map_err(|e| self.map_raft_error(e))?;
         Ok(entries
             .into_iter()
             .map(|e| LogEntry {
@@ -169,11 +393,24 @@ impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
     }
 
     fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError> {
-        self.log.compact_up_to(up_to_index).map_err(map_raft_error)
+        self.log
+            .compact_up_to(up_to_index)
+            .map_err(|e| self.map_raft_error(e))
     }
 
     fn last_index(&self) -> u64 {
         self.log.last_index()
+    }
+
+    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, VolumeError> {
+        match &self.snapshot_provider {
+            Some(provider) => provider(),
+            None => Ok(None),
+        }
+    }
+
+    fn compacted_up_to(&self) -> u64 {
+        self.compacted_provider.as_ref().map_or(0, |f| f())
     }
 }
 
@@ -198,7 +435,7 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
-fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
     crc = !crc;
     for &b in bytes {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
@@ -621,6 +858,11 @@ impl VolumeLog for LocalWalVolumeLog {
     fn last_index(&self) -> u64 {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.last_index
+    }
+
+    fn compacted_up_to(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.compacted_up_to
     }
 }
 

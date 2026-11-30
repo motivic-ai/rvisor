@@ -24,6 +24,7 @@ from .types import (
     AcmeChallenge,
     AliasBinding,
     AliasListResponse,
+    ApiDeletedSnapshot,
     ApiKeyMetadata,
     AttachTargetKind,
     AttachTicket,
@@ -85,6 +86,7 @@ from .types import (
     validate_job_id,
     validate_path_segment,
     validate_request_id,
+    validate_snapshot_manifest_digest,
 )
 from .workflows import WorkflowsMixin
 
@@ -679,6 +681,37 @@ class Client(WorkflowsMixin):
         )
         return self._parse_sandbox_response(resp)
 
+    def resume_sandbox(
+        self,
+        job_id: str,
+        *,
+        manifest_digest: str | None = None,
+        request_id: str | None = None,
+        tier: str | JobTier = JobTier.ON_DEMAND,
+        preemption_outcome: str | PreemptionOutcome | None = None,
+        cpu_millis: int | None = None,
+        memory_mib: int | None = None,
+        name: str | None = None,
+        wait_ready: bool | None = None,
+    ) -> SandboxInfo:
+        """Resume a stopped sandbox keeping its `job_id` (`mode="resume"`).
+
+        When `manifest_digest` is omitted (`None`), the control plane defaults to the
+        sandbox's recorded `last_snapshot` (Issue #402).
+        """
+        return self.create_sandbox(
+            request_id=request_id,
+            mode=CreateMode.RESUME,
+            job_id=job_id,
+            manifest_digest=manifest_digest,
+            tier=tier,
+            preemption_outcome=preemption_outcome,
+            cpu_millis=cpu_millis,
+            memory_mib=memory_mib,
+            name=name,
+            wait_ready=wait_ready,
+        )
+
     def get_sandbox(self, job_id: str) -> SandboxInfo:
         """Inspect a sandbox via `GET /v1/sandboxes/<shard>:<sequence>`."""
         jid = validate_job_id(job_id)
@@ -900,6 +933,32 @@ class Client(WorkflowsMixin):
         if kv:
             return Snapshot.from_dict(kv, source_job_id=jid, mode=mode_enum)
         raise TransportError("expected JSON object from POST /v1/sandboxes/<id>/snapshot")
+
+    def delete_snapshot(
+        self,
+        manifest_digest: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> ApiDeletedSnapshot:
+        """Delete a snapshot manifest ownership record (`DELETE /v1/snapshots/<manifest_hex64>`).
+
+        Validates `manifest_digest` client-side (non-empty 64-hex, non-zero, no path
+        traversal) before sending any HTTP request. Optional `tenant_id` is passed as
+        `?tenant_id=<u64>` for admin / unauthenticated callers (Issue #402).
+        """
+        hex64 = validate_snapshot_manifest_digest(manifest_digest, "manifest_digest")
+        path = f"/v1/snapshots/{hex64}"
+        if tenant_id is not None:
+            tid = self._validate_u64(tenant_id, "tenant_id", non_zero=False)
+            path = f"{path}?tenant_id={tid}"
+        resp = self._request("DELETE", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if isinstance(parsed, dict):
+            return ApiDeletedSnapshot.from_dict(parsed)
+        text = self._decode_text(resp)
+        if text.strip():
+            return ApiDeletedSnapshot.from_text(text)
+        raise TransportError("expected JSON object from DELETE /v1/snapshots/<manifest_digest>")
 
     def fork_sandbox(
         self,
