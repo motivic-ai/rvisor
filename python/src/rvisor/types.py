@@ -74,9 +74,10 @@ class PreemptionOutcome(str, Enum):
 
 
 class CreateMode(str, Enum):
-    """Create or resume mode for `POST /v1/sandboxes`."""
+    """Create, clone, or resume mode for `POST /v1/sandboxes`."""
 
     CREATE = "create"
+    CLONE = "clone"
     RESUME = "resume"
 
     @classmethod
@@ -87,7 +88,9 @@ class CreateMode(str, Enum):
         for member in cls:
             if member.value == normalized:
                 return member
-        raise ValueError(f"invalid CreateMode {value!r} (expected 'create' or 'resume')")
+        raise ValueError(
+            f"invalid CreateMode {value!r} (expected 'create', 'clone', or 'resume')"
+        )
 
 
 class SnapshotMode(str, Enum):
@@ -523,17 +526,22 @@ class ExecResult:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Snapshot descriptor returned by `POST /v1/sandboxes/<id>/snapshot`."""
+    """Snapshot descriptor returned by `POST /v1/sandboxes/<id>/snapshot` or `RVRP` `SnapshotSandbox`."""
 
     snapshot_id: str
     manifest_digest: str
     source_job_id: str | None = None
     mode: SnapshotMode | None = None
+    captured_parts: int | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def id(self) -> str:
         return self.snapshot_id
+
+    @property
+    def job_id(self) -> str | None:
+        return self.source_job_id
 
     @classmethod
     def from_dict(
@@ -543,16 +551,36 @@ class Snapshot:
         source_job_id: str | None = None,
         mode: SnapshotMode | None = None,
     ) -> Snapshot:
-        snap_id = _opt_str(data, "snapshot_id")
         digest = _opt_str(data, "manifest_digest")
+        snap_id = _opt_str(data, "snapshot_id") or digest
         if not snap_id or not digest:
             raise ValueError("snapshot response missing 'snapshot_id' or 'manifest_digest'")
+        resolved_job_id = source_job_id or _opt_str(data, "job_id", "source_job_id")
+        resolved_mode = mode
+        if resolved_mode is None:
+            raw_mode = _opt_str(data, "mode")
+            if raw_mode:
+                resolved_mode = SnapshotMode.coerce(raw_mode)
         return cls(
             snapshot_id=snap_id,
             manifest_digest=digest,
-            source_job_id=source_job_id,
-            mode=mode,
+            source_job_id=resolved_job_id,
+            mode=resolved_mode,
+            captured_parts=_opt_int(data, "captured_parts"),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "snapshot_id": self.snapshot_id,
+            "manifest_digest": self.manifest_digest,
+        }
+        if self.source_job_id is not None:
+            out["job_id"] = self.source_job_id
+        if self.mode is not None:
+            out["mode"] = self.mode.value
+        if self.captured_parts is not None:
+            out["captured_parts"] = self.captured_parts
+        return out
 
 
 @dataclass(frozen=True)
