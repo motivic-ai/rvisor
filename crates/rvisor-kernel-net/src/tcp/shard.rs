@@ -75,6 +75,46 @@ fn user_timeout_deadline_us(timers: &TimersRow, opts: &TcpOptsRow) -> u64 {
     }
 }
 
+/// Rebase an armed future deadline (`0` = disarmed) from `src_now_us` onto `dst_now_us`.
+/// Already-expired deadlines clamp to `dst_now_us.max(1)` so they fire immediately without
+/// underflowing or becoming `0` (disarmed).
+#[inline]
+fn rebase_deadline(deadline_us: u64, src_now_us: u64, dst_now_us: u64) -> u64 {
+    if deadline_us == 0 {
+        return 0;
+    }
+    let delta = (dst_now_us as i128) - (src_now_us as i128);
+    let shifted = (deadline_us as i128) + delta;
+    let floor = dst_now_us.max(1) as i128;
+    if shifted <= floor {
+        floor as u64
+    } else if shifted >= u64::MAX as i128 {
+        u64::MAX
+    } else {
+        shifted as u64
+    }
+}
+
+/// Rebase a recorded past timestamp (`0` = unset) from `src_now_us` onto `dst_now_us`.
+/// Clamps to `[1, u64::MAX]` so a recorded timestamp never underflows to `0` (unset).
+#[inline]
+fn rebase_past_timestamp(ts_us: u64, src_now_us: u64, dst_now_us: u64) -> u64 {
+    if ts_us == 0 {
+        return 0;
+    }
+    let delta = (dst_now_us as i128) - (src_now_us as i128);
+    let shifted = (ts_us as i128) + delta;
+    shifted.clamp(1, u64::MAX as i128) as u64
+}
+
+/// Rebase RFC 7323 `ts_offset` so `((dst_now_us / 1000) + new_offset) == ((src_now_us / 1000) + old_offset)`.
+#[inline]
+fn rebase_ts_offset(ts_offset: u32, src_now_us: u64, dst_now_us: u64) -> u32 {
+    ts_offset
+        .wrapping_add((src_now_us / 1_000) as u32)
+        .wrapping_sub((dst_now_us / 1_000) as u32)
+}
+
 /// Per-shard TCP configuration parameters.
 #[derive(Copy, Clone, Debug)]
 pub struct TcpConfig {
@@ -100,6 +140,9 @@ pub struct TcpConfig {
     pub max_rto_us: u32,
     pub timewait_reuse: bool,
     pub ignore_rst_in_timewait: bool,
+    /// RFC 5961 §7 maximum challenge ACKs emitted per 1-second epoch per shard
+    /// (Linux `net.ipv4.tcp_challenge_ack_limit`, default `1000`).
+    pub challenge_ack_limit: u32,
 }
 
 impl Default for TcpConfig {
@@ -127,6 +170,7 @@ impl Default for TcpConfig {
             max_rto_us: DEFAULT_MAX_RTO_US,
             timewait_reuse: true,
             ignore_rst_in_timewait: true,
+            challenge_ack_limit: CHALLENGE_ACK_LIMIT_PER_SEC,
         }
     }
 }
@@ -245,6 +289,9 @@ pub struct ShardSnapshot {
     pub shard_id: u16,
     pub schema_version: NetSchemaVersion,
     pub v3_activated: bool,
+    /// Monotonic clock value in microseconds on the source host when this shard snapshot was
+    /// captured (`None` for legacy snapshots without a recorded clock base).
+    pub clock_base_us: Option<u64>,
     pub live_connections: usize,
     pub next_slot: u32,
     pub isn_counter: u32,
@@ -331,12 +378,17 @@ pub struct TcpShard {
     live_count: usize,
     isn_counter: u32,
 
+    // Latest monotonic clock value observed by this shard (microseconds), recorded in snapshots
+    // so cross-host restore can rebase TSval offsets and active deadlines.
+    last_clock_us: u64,
+
     // RFC 5961 Challenge ACK rate limiter:
     challenge_ack_epoch_sec: u64,
     challenge_ack_count_in_sec: u32,
 
     // Diagnostic counters:
     pub challenge_acks_sent: u64,
+    pub challenge_acks_suppressed: u64,
     pub paws_drops: u64,
     pub segments_valid_in: u64,
     pub segments_invalid_in: u64,
@@ -380,9 +432,11 @@ impl TcpShard {
             next_slot: 0,
             live_count: 0,
             isn_counter: 0x1020_3040u32.wrapping_add((shard_id as u32).wrapping_mul(0x0101_0101)),
+            last_clock_us: 0,
             challenge_ack_epoch_sec: 0,
             challenge_ack_count_in_sec: 0,
             challenge_acks_sent: 0,
+            challenge_acks_suppressed: 0,
             paws_drops: 0,
             segments_valid_in: 0,
             segments_invalid_in: 0,
@@ -401,6 +455,16 @@ impl TcpShard {
     #[inline]
     pub fn next_slot(&self) -> u32 {
         self.next_slot
+    }
+
+    #[inline]
+    fn observe_clock(&mut self, now_us: u64) {
+        self.last_clock_us = self.last_clock_us.max(now_us);
+    }
+
+    #[inline]
+    pub fn last_clock_us(&self) -> u64 {
+        self.last_clock_us
     }
 
     #[inline]
@@ -647,6 +711,7 @@ impl TcpShard {
 
     #[inline]
     fn current_tsval(&mut self, idx: usize, hot: &TcpHotRow, now_us: u64) -> u32 {
+        self.observe_clock(now_us);
         let aux = &mut self.aux[idx];
         aux.tsval_clock_us = aux.tsval_clock_us.max(now_us);
         ((aux.tsval_clock_us / 1_000) as u32).wrapping_add(hot.ts_offset)
@@ -665,6 +730,7 @@ impl TcpShard {
         sandbox_epoch: SandboxEpoch,
         now_us: u64,
     ) -> ConnHandle {
+        self.observe_clock(now_us);
         let rcv_cap = self.config.default_rcvbuf;
         let snd_cap = self.config.default_sndbuf;
         let h = self.alloc_slot(rcv_cap, snd_cap);
@@ -775,6 +841,7 @@ impl TcpShard {
         now_us: u64,
         sink: &mut impl TxFrameSink,
     ) -> Result<(), Errno> {
+        self.observe_clock(now_us);
         if !self.is_handle_live(h) {
             return Err(Errno::EBADF);
         }
@@ -891,6 +958,7 @@ impl TcpShard {
         now_us: u64,
         sink: &mut impl TxFrameSink,
     ) -> ConnHandle {
+        self.observe_clock(now_us);
         let h = self.alloc_slot(listener_rcvbuf, listener_sndbuf);
         let idx = h.index as usize;
         let iss = self.gen_isn(now_us);
@@ -1044,6 +1112,7 @@ impl TcpShard {
         sink: &mut impl TxFrameSink,
         actions: &mut DeferredActions,
     ) -> ConnHandle {
+        self.observe_clock(now_us);
         let h = self.alloc_slot(listener_rcvbuf, listener_sndbuf);
         let idx = h.index as usize;
         let iss = seg.ack.wrapping_sub(1);
@@ -1171,6 +1240,7 @@ impl TcpShard {
         actions: &mut DeferredActions,
         batch_mode: bool,
     ) -> SegmentOutcome {
+        self.observe_clock(now_us);
         let key = FlowKey::new(&seg.dst_ip, seg.dst_port, &seg.src_ip, seg.src_port);
         let Some(h) = self.flow_map.get(&key) else {
             return SegmentOutcome::NoMatchingFlow;
@@ -1296,17 +1366,21 @@ impl TcpShard {
         if !acceptable {
             self.segments_invalid_in += 1;
             if state == TcpState::SynReceived {
-                // RFC 9293: unacceptable non-RST in SYN_RECEIVED -> send ACK (or RST if invalid ACK).
-                self.emit_ack(idx, &tuple, &mut hot, &mut meta, &mut timers, now_us, sink);
+                // RFC 9293 + RFC 5961 §7: unacceptable non-RST in SYN_RECEIVED -> rate-limited ACK.
+                if self.consume_challenge_ack_budget(now_us) {
+                    self.emit_ack(idx, &tuple, &mut hot, &mut meta, &mut timers, now_us, sink);
+                }
             } else {
-                // Out-of-window segment (e.g. keepalive probe or old duplicate): send ACK.
+                // Out-of-window segment (e.g. keepalive probe or old duplicate): rate-limited ACK.
                 if (tuple.flags & TUPLE_FLAG_SACK_PERM) != 0 && !seg.payload.is_empty() {
                     let end = seg.seq.wrapping_add(seg.payload.len() as u32);
                     if seq_le(end, hot.rcv_nxt) {
                         self.aux[idx].ooo.record_dsack(seg.seq, end);
                     }
                 }
-                self.emit_ack(idx, &tuple, &mut hot, &mut meta, &mut timers, now_us, sink);
+                if self.consume_challenge_ack_budget(now_us) {
+                    self.emit_ack(idx, &tuple, &mut hot, &mut meta, &mut timers, now_us, sink);
+                }
             }
             hot.encode(self.hot.row_bytes_mut(idx));
             if meta != orig_meta {
@@ -2347,6 +2421,7 @@ impl TcpShard {
         now_us: u64,
         sink: &mut impl TxFrameSink,
     ) -> Result<usize, Errno> {
+        self.observe_clock(now_us);
         if !self.is_handle_live(h) {
             return Err(Errno::EBADF);
         }
@@ -2430,6 +2505,7 @@ impl TcpShard {
         now_us: u64,
         sink: &mut impl TxFrameSink,
     ) -> Result<usize, Errno> {
+        self.observe_clock(now_us);
         if !self.is_handle_live(h) {
             return Err(Errno::EBADF);
         }
@@ -2545,6 +2621,7 @@ impl TcpShard {
         sink: &mut impl TxFrameSink,
         actions: &mut DeferredActions,
     ) -> Result<(), Errno> {
+        self.observe_clock(now_us);
         if !self.is_handle_live(h) {
             return Err(Errno::EBADF);
         }
@@ -2626,6 +2703,7 @@ impl TcpShard {
         sink: &mut impl TxFrameSink,
         actions: &mut DeferredActions,
     ) -> Result<(), Errno> {
+        self.observe_clock(now_us);
         if !self.is_handle_live(h) {
             return Err(Errno::EBADF);
         }
@@ -2811,6 +2889,7 @@ impl TcpShard {
 
     /// Flush all queued TX segments and coalesced batch ACKs in this shard.
     pub fn flush_pending_tx(&mut self, now_us: u64, sink: &mut impl TxFrameSink) -> usize {
+        self.observe_clock(now_us);
         let mut emitted = 0usize;
         let pending = core::mem::take(&mut self.tx_pending);
         for slot in pending {
@@ -2881,6 +2960,7 @@ impl TcpShard {
         sink: &mut impl TxFrameSink,
         actions: &mut DeferredActions,
     ) -> usize {
+        self.observe_clock(now_us);
         let mut fired = 0usize;
         let candidates = core::mem::take(&mut self.timer_active);
         for slot in candidates {
@@ -4210,6 +4290,23 @@ impl TcpShard {
         self.emit_zero_window_probe(idx, tuple, hot, now_us, sink);
     }
 
+    /// RFC 5961 §7 per-second challenge-ACK token bucket using the stack's deterministic clock.
+    #[inline]
+    fn consume_challenge_ack_budget(&mut self, now_us: u64) -> bool {
+        let sec = now_us / 1_000_000;
+        if sec != self.challenge_ack_epoch_sec {
+            self.challenge_ack_epoch_sec = sec;
+            self.challenge_ack_count_in_sec = 0;
+        }
+        if self.challenge_ack_count_in_sec >= self.config.challenge_ack_limit {
+            self.challenge_acks_suppressed += 1;
+            return false;
+        }
+        self.challenge_ack_count_in_sec += 1;
+        self.challenge_acks_sent += 1;
+        true
+    }
+
     fn maybe_send_challenge_ack(
         &mut self,
         idx: usize,
@@ -4218,16 +4315,9 @@ impl TcpShard {
         now_us: u64,
         sink: &mut impl TxFrameSink,
     ) {
-        let sec = now_us / 1_000_000;
-        if sec != self.challenge_ack_epoch_sec {
-            self.challenge_ack_epoch_sec = sec;
-            self.challenge_ack_count_in_sec = 0;
-        }
-        if self.challenge_ack_count_in_sec >= CHALLENGE_ACK_LIMIT_PER_SEC {
+        if !self.consume_challenge_ack_budget(now_us) {
             return;
         }
-        self.challenge_ack_count_in_sec += 1;
-        self.challenge_acks_sent += 1;
 
         let mut opts = TcpOptions::default();
         if (tuple.flags & TUPLE_FLAG_TS_ENABLED) != 0 {
@@ -4773,6 +4863,7 @@ impl TcpShard {
         out.shard_id = self.shard_id;
         out.schema_version = self.schema_version;
         out.v3_activated = self.v3_activated;
+        out.clock_base_us = (self.last_clock_us > 0).then_some(self.last_clock_us);
         out.live_connections = self.live_count;
         out.next_slot = self.next_slot;
         out.isn_counter = self.isn_counter;
@@ -4841,6 +4932,7 @@ impl TcpShard {
             shard_id: self.shard_id,
             schema_version: self.schema_version,
             v3_activated: self.v3_activated,
+            clock_base_us: (self.last_clock_us > 0).then_some(self.last_clock_us),
             live_connections: self.live_count,
             next_slot: self.next_slot,
             isn_counter: self.isn_counter,
@@ -4924,18 +5016,34 @@ impl TcpShard {
     }
 
     /// Reconstruct a live [`TcpShard`] from a full [`ShardSnapshot`], rebuilding
-    /// transient `FlowMap`, active timer indices, and CoW extent rings from frozen columns!
+    /// transient `FlowMap`, active timer indices, and CoW extent rings from frozen columns.
+    ///
+    /// Preserves timestamps and deadlines verbatim (same-host clock base). For cross-host
+    /// restore across differing monotonic clocks, use [`Self::restore_from_snapshot_at`].
     pub fn restore_from_snapshot(
         snap: &ShardSnapshot,
         config: TcpConfig,
     ) -> Result<Self, SnapshotError> {
+        Self::restore_from_snapshot_at(snap, config, None, None)
+    }
+
+    /// Reconstruct a live [`TcpShard`] from a full [`ShardSnapshot`], rebasing RFC 7323
+    /// `ts_offset`, `AuxConnState::tsval_clock_us`, RACK/CUBIC timestamps, and active timer
+    /// deadlines from `src_clock_us.or(snap.clock_base_us)` onto `dst_now_us` when both are
+    /// present. Legacy snapshots with no recorded clock base restore without rebasing.
+    pub fn restore_from_snapshot_at(
+        snap: &ShardSnapshot,
+        config: TcpConfig,
+        src_clock_us: Option<u64>,
+        dst_now_us: Option<u64>,
+    ) -> Result<Self, SnapshotError> {
         let headers = ColumnStore::restore_from_pages(&snap.headers)?;
         let tuples = ColumnStore::restore_from_pages(&snap.tuples)?;
-        let hot = ColumnStore::restore_from_pages(&snap.hot)?;
-        let sack_cubic_rack = ColumnStore::restore_from_pages(&snap.sack_cubic_rack)?;
+        let mut hot = ColumnStore::restore_from_pages(&snap.hot)?;
+        let mut sack_cubic_rack = ColumnStore::restore_from_pages(&snap.sack_cubic_rack)?;
         let buf_meta = ColumnStore::restore_from_pages(&snap.buf_meta)?;
-        let timers = ColumnStore::restore_from_pages(&snap.timers)?;
-        let opts = ColumnStore::restore_from_pages(&snap.opts)?;
+        let mut timers = ColumnStore::restore_from_pages(&snap.timers)?;
+        let mut opts = ColumnStore::restore_from_pages(&snap.opts)?;
         let stats = ColumnStore::restore_from_pages(&snap.stats)?;
         let ecn_v2 = match &snap.ecn_v2 {
             Some(d) => Some(ColumnStore::restore_from_pages(d)?),
@@ -4944,6 +5052,11 @@ impl TcpShard {
         let rtt_ns_v3 = match &snap.rtt_ns_v3 {
             Some(d) => Some(ColumnStore::restore_from_pages(d)?),
             None => None,
+        };
+
+        let rebase_pair = match (src_clock_us.or(snap.clock_base_us), dst_now_us) {
+            (Some(src), Some(dst)) => Some((src, dst)),
+            _ => None,
         };
 
         let n = snap.next_slot as usize;
@@ -4958,6 +5071,7 @@ impl TcpShard {
         let mut flow_map = FlowMap::with_capacity((snap.live_connections * 2).max(64));
         let mut free_list = Vec::new();
         let mut live_count = 0usize;
+        let mut earliest_armed = u64::MAX;
 
         for (idx, tracked) in timer_tracked.iter_mut().enumerate().take(n) {
             let meta = BufMetaRow::decode(buf_meta.row_bytes(idx));
@@ -4970,9 +5084,57 @@ impl TcpShard {
                 live_count += 1;
                 let h = ConnHandle::new(snap.shard_id, idx as u32, slot_gen);
                 let tuple = ConnTupleRow::decode(tuples.row_bytes(idx));
-                let hot_row = TcpHotRow::decode(hot.row_bytes(idx));
-                let warm_row = SackCubicRackRow::decode(sack_cubic_rack.row_bytes(idx));
-                let t_row = TimersRow::decode(timers.row_bytes(idx));
+                let mut hot_row = TcpHotRow::decode(hot.row_bytes(idx));
+                let mut warm_row = SackCubicRackRow::decode(sack_cubic_rack.row_bytes(idx));
+                let mut t_row = TimersRow::decode(timers.row_bytes(idx));
+                let mut opts_row = TcpOptsRow::decode(opts.row_bytes(idx));
+
+                if let Some((src_now, dst_now)) = rebase_pair {
+                    // 1. Rebase RFC 7323 TSval offset and monotonic TSval floor.
+                    hot_row.ts_offset = rebase_ts_offset(hot_row.ts_offset, src_now, dst_now);
+                    hot_row.encode(hot.row_bytes_mut(idx));
+                    a.tsval_clock_us = dst_now;
+
+                    // 2. Rebase all active timer deadlines and past activity timestamps.
+                    t_row.rto_deadline_us =
+                        rebase_deadline(t_row.rto_deadline_us, src_now, dst_now);
+                    t_row.delack_deadline_us =
+                        rebase_deadline(t_row.delack_deadline_us, src_now, dst_now);
+                    t_row.persist_deadline_us =
+                        rebase_deadline(t_row.persist_deadline_us, src_now, dst_now);
+                    t_row.keepalive_deadline_us =
+                        rebase_deadline(t_row.keepalive_deadline_us, src_now, dst_now);
+                    t_row.timewait_deadline_us =
+                        rebase_deadline(t_row.timewait_deadline_us, src_now, dst_now);
+                    t_row.tlp_deadline_us =
+                        rebase_deadline(t_row.tlp_deadline_us, src_now, dst_now);
+                    t_row.user_timeout_start_us =
+                        rebase_past_timestamp(t_row.user_timeout_start_us, src_now, dst_now);
+                    t_row.last_activity_us =
+                        rebase_past_timestamp(t_row.last_activity_us, src_now, dst_now);
+                    t_row.encode(timers.row_bytes_mut(idx));
+
+                    // 3. Rebase RACK and CUBIC timestamps so post-restore loss detection and
+                    //    congestion-avoidance epochs remain monotonic on the destination host.
+                    let orig_warm = warm_row;
+                    warm_row.rack_xmit_ts_us =
+                        rebase_past_timestamp(warm_row.rack_xmit_ts_us, src_now, dst_now);
+                    warm_row.cubic_epoch_start_us =
+                        rebase_past_timestamp(warm_row.cubic_epoch_start_us, src_now, dst_now);
+                    if warm_row != orig_warm {
+                        warm_row.encode(sack_cubic_rack.row_bytes_mut(idx));
+                    }
+                    if warm_row.rack_xmit_ts_us > 0 {
+                        a.sent.set_last_xmit_us(warm_row.rack_xmit_ts_us);
+                    }
+
+                    // 4. Restart truncated-u32 receive autotuning RTT window cleanly on dst clock.
+                    if opts_row.rcv_auto_start_us != 0 {
+                        opts_row.rcv_auto_start_us = 0;
+                        opts_row.rcv_auto_bytes = 0;
+                        opts_row.encode(opts.row_bytes_mut(idx));
+                    }
+                }
 
                 let eff_mss = tuple.local_mss.min(tuple.remote_mss).max(536) as u32;
                 a.scoreboard = SackScoreboard::restore_from_top4(
@@ -4999,9 +5161,19 @@ impl TcpShard {
                     );
                 }
 
-                if t_row.earliest_deadline().is_some() {
+                let ut_deadline = user_timeout_deadline_us(&t_row, &opts_row);
+                let slot_earliest = match (
+                    t_row.earliest_deadline(),
+                    (ut_deadline > 0).then_some(ut_deadline),
+                ) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                };
+                if let Some(d) = slot_earliest {
                     *tracked = true;
                     timer_active.push(idx as u32);
+                    earliest_armed = earliest_armed.min(d);
                 }
             } else {
                 free_list.push(idx as u32);
@@ -5065,15 +5237,20 @@ impl TcpShard {
             tx_queued,
             timer_active,
             timer_tracked,
-            timer_armed: Arc::new(AtomicU64::new(u64::MAX)),
+            timer_armed: Arc::new(AtomicU64::new(earliest_armed)),
             flow_map,
             free_list,
             next_slot: snap.next_slot,
             live_count,
             isn_counter: snap.isn_counter,
+            last_clock_us: dst_now_us
+                .or(src_clock_us)
+                .or(snap.clock_base_us)
+                .unwrap_or(0),
             challenge_ack_epoch_sec: 0,
             challenge_ack_count_in_sec: 0,
             challenge_acks_sent: 0,
+            challenge_acks_suppressed: 0,
             paws_drops: 0,
             segments_valid_in: 0,
             segments_invalid_in: 0,
