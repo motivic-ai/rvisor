@@ -64,8 +64,8 @@ pub use rvisor_protocol::{
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use types::{
-    AliasBinding, AliasListResponse, ApiKeyMetadata, ApiVersionInfo, CreateMode,
-    CreateSandboxRequest, CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse,
+    AliasBinding, AliasListResponse, ApiDeletedSnapshot, ApiKeyMetadata, ApiVersionInfo,
+    CreateMode, CreateSandboxRequest, CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse,
     DeleteIngressRouteResponse, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL,
     ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest,
     ExecResponse, ForkRequest, FrontendQuotasResponse, FrontendSandboxItem,
@@ -80,7 +80,7 @@ pub use types::{
     format_job_id, generate_request_id, job_runtime_str, job_tier_str, parse_create_mode,
     parse_digest, parse_exit_reason, parse_job_id, parse_job_runtime, parse_job_tier,
     parse_kv_lines, parse_preemption_outcome, parse_request_id, preemption_outcome_str,
-    validate_path_segment,
+    validate_path_segment, validate_snapshot_manifest_digest,
 };
 pub use workflows::{
     CreateWorkflowRequest, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
