@@ -17,6 +17,7 @@
 
 mod backend;
 pub mod directory;
+pub mod functions;
 mod http;
 pub mod internal_ingress;
 mod json;
@@ -45,6 +46,10 @@ pub use directory::{
     IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
     MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
     PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
+};
+pub use functions::{
+    FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate,
+    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, validate_function_name,
 };
 pub use internal_ingress::{
     DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_WAKEUP_TIMEOUT_MS,
@@ -437,6 +442,7 @@ impl ApiServer {
             ingress: config.ingress,
             certs: config.certs,
             service_tokens: config.service_tokens,
+            functions: Arc::new(FunctionPoolStore::default()),
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
@@ -596,6 +602,11 @@ impl ApiServer {
     /// Access the server's live [`ServiceTokenStore`].
     pub fn service_tokens(&self) -> &ServiceTokenStore {
         &self.state.service_tokens
+    }
+
+    /// Access the server's live [`FunctionPoolStore`].
+    pub fn functions(&self) -> &FunctionPoolStore {
+        &self.state.functions
     }
 
     /// Block until the accept loop terminates (used by the standalone CLI binary).

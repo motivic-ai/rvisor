@@ -1143,6 +1143,7 @@ mod tests {
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
             service_tokens: crate::service_auth::ServiceTokenStore::new(),
+            functions: Arc::new(crate::functions::FunctionPoolStore::default()),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),

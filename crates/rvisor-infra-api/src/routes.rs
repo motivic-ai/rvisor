@@ -24,6 +24,7 @@ use rvisor_protocol::{
 
 use crate::backend::{BackendError, LogBackend};
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
+use crate::functions::{self, FunctionPoolStore};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::internal_ingress::{self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter};
 use crate::json::{JsonObject, JsonValue, parse_json};
@@ -80,6 +81,7 @@ pub(crate) struct ApiState {
     pub(crate) ingress: IngressDirectory,
     pub(crate) certs: CertificateKeySource,
     pub(crate) service_tokens: ServiceTokenStore,
+    pub(crate) functions: std::sync::Arc<FunctionPoolStore>,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
@@ -149,6 +151,9 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         || req.path.starts_with("/v1/service-tokens/")
     {
         return service_auth::dispatch_services(req, auth, state);
+    }
+    if req.path == "/v1/functions" || req.path.starts_with("/v1/functions/") {
+        return functions::dispatch_functions(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {
