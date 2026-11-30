@@ -20,8 +20,8 @@ use rvisor_kernel_task::{ClockOffsets, StopTheWorldCoordinator, TaskTables};
 use rvisor_protocol::JobId;
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, BlobProfileRecorder, CaptureInput, CaptureOptions,
-    CommittedSnapshot, PreloadReport, SnapshotEngine, SnapshotError, SnapshotExtentBacking,
-    SnapshotLineage, SnapshotManifest, SnapshotParts,
+    CommittedSnapshot, GuestCpuFeatures, PreloadReport, SnapshotEngine, SnapshotError,
+    SnapshotExtentBacking, SnapshotLineage, SnapshotManifest, SnapshotParts,
 };
 use rvisor_worker_pager::{PagerClient, PagerClientBlobStore};
 
@@ -84,6 +84,8 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
     fn sandbox_epoch(&self) -> u64;
 
     fn lineage(&self) -> SnapshotLineage;
+
+    fn guest_cpu(&self) -> Option<GuestCpuFeatures>;
 }
 
 /// Concrete platform-typed live snapshot state attached to a [`crate::runtime::RunningSandbox`].
@@ -107,13 +109,14 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
     pub(crate) fs_guard: FsSnapshotGuard,
+    pub(crate) guest_cpu: Option<GuestCpuFeatures>,
 }
 
 impl<P: Platform + 'static> LiveSnapshotState<P> {
     fn capture(
         &self,
         store: &Arc<dyn BlobStore>,
-        options: CaptureOptions,
+        mut options: CaptureOptions,
         end: Option<&mut dyn FnMut(&CommittedSnapshot) -> bool>,
     ) -> Result<CommittedSnapshot, WardenError> {
         options.parts.validate()?;
@@ -121,6 +124,10 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             return Err(WardenError::Snapshot(SnapshotError::InvalidParts(
                 "live sandbox snapshots require SnapshotParts::MEMORY (FS_ONLY is unsupported)",
             )));
+        }
+        crate::cpu_snapshot::check_host_can_capture_snapshot()?;
+        if options.guest_cpu.is_none() {
+            options.guest_cpu = self.guest_cpu;
         }
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -272,6 +279,10 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn guest_cpu(&self) -> Option<GuestCpuFeatures> {
+        self.guest_cpu
     }
 }
 
@@ -474,6 +485,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
+                guest_cpu: None,
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
@@ -552,6 +564,7 @@ mod tests {
                 profile_recorder: None,
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
+                guest_cpu: None,
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());

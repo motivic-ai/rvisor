@@ -40,6 +40,7 @@ use rvisor_kernel_task::{
 };
 use rvisor_protocol::{HostArch, JobId};
 
+use crate::cpu_compat::GuestCpuFeatures;
 use crate::error::SnapshotError;
 use crate::extent_tree::{
     ExtentBacking, ExtentEntry, ExtentTreeConfig, ExtentTreeReader, ExtentTreeWriter, ExtentUpdate,
@@ -304,6 +305,9 @@ pub struct CaptureOptions {
     pub gpu_meta: Option<GpuSnapshotMeta>,
     /// Optional [`BlobProfile`] guiding `Full` snapshot hot-first contiguous layout.
     pub layout_profile: Option<BlobProfile>,
+    /// Optional guest-visible CPU feature descriptor recorded in
+    /// [`SnapshotManifest::guest_cpu`] (Issue #457 / #960).
+    pub guest_cpu: Option<GuestCpuFeatures>,
 }
 
 impl CaptureOptions {
@@ -327,6 +331,7 @@ impl CaptureOptions {
             fs_roots: Vec::new(),
             gpu_meta: None,
             layout_profile: None,
+            guest_cpu: None,
         }
     }
 
@@ -722,7 +727,7 @@ impl FrozenSnapshot {
             gpu_meta: options.gpu_meta,
             transient_secrets,
             live_tasks,
-            guest_cpu: None,
+            guest_cpu: options.guest_cpu,
         };
         let (manifest_id, manifest_meta) = manifest.commit(store.as_ref())?;
         stats.index_bytes_written += manifest_meta.size;
@@ -867,6 +872,15 @@ impl SnapshotEngine {
             return Err(SnapshotError::InvalidManifest(
                 "gpu_meta supplied without SnapshotParts::GPU".into(),
             ));
+        }
+        if let Some(ref guest_cpu) = options.guest_cpu
+            && guest_cpu.arch() != options.arch
+        {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "manifest arch {:?} does not match guest_cpu arch {:?}",
+                options.arch,
+                guest_cpu.arch()
+            )));
         }
         if options.blob_cap < PAGE_SIZE || !options.blob_cap.is_multiple_of(PAGE_SIZE) {
             return Err(SnapshotError::InvalidArgument(format!(
