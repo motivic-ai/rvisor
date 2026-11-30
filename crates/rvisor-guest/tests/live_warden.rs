@@ -481,6 +481,124 @@ mod linux_live {
     }
 
     #[test]
+    fn live_warden_signal_registration_clear_and_rejections() {
+        let Some(bins) = discover_binaries() else {
+            return;
+        };
+        let work = TempWorkDir::new("signal-knobs");
+
+        // 1. Fresh process has no signal registrations (`signal get --json` -> `{}`)
+        let get_empty = run_in_warden(&bins, work.path(), &["signal", "get", "--json"]);
+        assert_eq!(
+            get_empty.code,
+            Some(0),
+            "signal get stderr: {}",
+            get_empty.stderr
+        );
+        assert_eq!(
+            get_empty.stdout.trim(),
+            "{}",
+            "stdout: {}",
+            get_empty.stdout
+        );
+
+        // 2. Register catchable signal `SIGUSR1` for `maintenance` against live `/run/rvisor/signal`
+        let set_usr1 = run_in_warden(
+            &bins,
+            work.path(),
+            &["signal", "set", "maintenance", "SIGUSR1", "--json"],
+        );
+        assert_eq!(
+            set_usr1.code,
+            Some(0),
+            "signal set stderr: {}",
+            set_usr1.stderr
+        );
+        assert!(
+            set_usr1.stdout.contains("\"event\": \"maintenance\""),
+            "stdout: {}",
+            set_usr1.stdout
+        );
+        assert!(
+            set_usr1.stdout.contains("\"signo\": 10"),
+            "stdout: {}",
+            set_usr1.stdout
+        );
+        assert!(
+            set_usr1.stdout.contains("\"updated\": true"),
+            "stdout: {}",
+            set_usr1.stdout
+        );
+
+        // 3. Register real-time signal `RTMIN+2` for `cloned`
+        let set_rt = run_in_warden(
+            &bins,
+            work.path(),
+            &["signal", "set", "cloned", "RTMIN+2", "--json"],
+        );
+        assert_eq!(
+            set_rt.code,
+            Some(0),
+            "signal set RT stderr: {}",
+            set_rt.stderr
+        );
+        assert!(
+            set_rt.stdout.contains("\"event\": \"cloned\""),
+            "stdout: {}",
+            set_rt.stdout
+        );
+        assert!(
+            set_rt.stdout.contains("\"signo\": 34"),
+            "stdout: {}",
+            set_rt.stdout
+        );
+
+        // 4. Clear `maintenance` registration against live `/run/rvisor/signal`
+        let clear_maint = run_in_warden(
+            &bins,
+            work.path(),
+            &["signal", "clear", "maintenance", "--json"],
+        );
+        assert_eq!(
+            clear_maint.code,
+            Some(0),
+            "signal clear stderr: {}",
+            clear_maint.stderr
+        );
+        assert!(
+            clear_maint.stdout.contains("\"event\": \"maintenance\""),
+            "stdout: {}",
+            clear_maint.stdout
+        );
+        assert!(
+            clear_maint.stdout.contains("\"cleared\": true"),
+            "stdout: {}",
+            clear_maint.stdout
+        );
+
+        // 5. Uncatchable signals (`SIGKILL`, `SIGSTOP`) and invalid numbers are rejected
+        for bad_sig in ["SIGKILL", "9", "SIGSTOP", "19", "99"] {
+            let rejected = run_in_warden(
+                &bins,
+                work.path(),
+                &["signal", "set", "maintenance", bad_sig],
+            );
+            assert_eq!(
+                rejected.code,
+                Some(1),
+                "expected failure for `{bad_sig}`; stdout: {}, stderr: {}",
+                rejected.stdout,
+                rejected.stderr
+            );
+            assert!(
+                rejected.stderr.contains("invalid input"),
+                "expected invalid input error for `{bad_sig}`, stderr: {}",
+                rejected.stderr
+            );
+        }
+    }
+
+    #[test]
     fn live_warden_standalone_mode_limitations() {
         let Some(bins) = discover_binaries() else {
             return;
