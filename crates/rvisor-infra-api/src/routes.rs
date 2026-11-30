@@ -2026,8 +2026,13 @@ pub(crate) fn execute_snapshot(
         mode,
         parts: SnapshotParts::FS_AND_MEMORY,
     };
-    let resp = send_snapshot_request(&worker.listen_addr, req, SNAPSHOT_RPC_TIMEOUT)
-        .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
+    let resp = send_snapshot_request(
+        &worker.listen_addr,
+        req,
+        SNAPSHOT_RPC_TIMEOUT,
+        state.peer_key.as_ref(),
+    )
+    .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
     if resp.status != SnapshotStatus::Committed {
         return Err(SnapshotOpError::Refused(resp.status, resp.message));
     }
@@ -2908,7 +2913,12 @@ fn deliver_terminate_to_worker(
         grace_ms,
     };
 
-    match send_terminate_request(&worker.listen_addr, term_req, rpc_timeout) {
+    match send_terminate_request(
+        &worker.listen_addr,
+        term_req,
+        rpc_timeout,
+        state.peer_key.as_ref(),
+    ) {
         Ok(reply) => match reply.status {
             TerminateStatus::Delivered => TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
                 status: TerminateStatus::Delivered,
