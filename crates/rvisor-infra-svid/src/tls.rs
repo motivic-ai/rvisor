@@ -17,6 +17,7 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 use crate::ca::{LeafSvid, TrustBundleStore};
 use crate::identity::{PeerPolicy, SvidError, SvidId};
+use crate::revocation::RevocationStore;
 use crate::x509::ParsedCert;
 
 #[derive(Clone)]
@@ -113,13 +114,14 @@ impl ResolvesClientCert for RotatingSvidStore {
 }
 
 /// Custom `rustls` [`ServerCertVerifier`] enforcing SPIFFE trust-bundle chain verification,
-/// certificate validity, and [`PeerPolicy`] authorization.
+/// certificate validity, [`PeerPolicy`] authorization, and optional [`RevocationStore`] checks.
 #[derive(Debug)]
 pub struct SvidServerCertVerifier {
     trust_bundle: TrustBundleStore,
     policy: PeerPolicy,
     provider: Arc<CryptoProvider>,
     time_override_secs: Option<i64>,
+    revocation_store: Option<Arc<RevocationStore>>,
 }
 
 impl SvidServerCertVerifier {
@@ -130,12 +132,20 @@ impl SvidServerCertVerifier {
             policy,
             provider: Arc::new(rustls::crypto::ring::default_provider()),
             time_override_secs: None,
+            revocation_store: None,
         }
     }
 
     /// Overrides the verification clock (useful for deterministic expiration tests).
     pub fn with_time_override(mut self, unix_secs: i64) -> Self {
         self.time_override_secs = Some(unix_secs);
+        self
+    }
+
+    /// Attaches a live [`RevocationStore`] checked on every handshake after chain and policy
+    /// verification succeed.
+    pub fn with_revocation_store(mut self, store: Arc<RevocationStore>) -> Self {
+        self.revocation_store = Some(store);
         self
     }
 
@@ -150,12 +160,22 @@ impl SvidServerCertVerifier {
             .unwrap_or_else(|| now.as_secs() as i64);
         let inter_slices: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
         let bundle = self.trust_bundle.current();
-        let svid_id = bundle
-            .verify_leaf_chain(end_entity.as_ref(), &inter_slices, now_secs)
+        let (svid_id, parsed_leaf) = bundle
+            .verify_leaf_chain_parsed(end_entity.as_ref(), &inter_slices, now_secs)
             .map_err(map_svid_err_to_rustls)?;
         self.policy
             .verify(&svid_id)
             .map_err(map_svid_err_to_rustls)?;
+        if let Some(ref revocations) = self.revocation_store {
+            let spiffe_uri = svid_id.to_spiffe_uri();
+            let now_u64 = u64::try_from(now_secs).unwrap_or(0);
+            if revocations
+                .is_revoked(&spiffe_uri, &parsed_leaf.serial, now_u64)
+                .is_some()
+            {
+                return Err(rustls::Error::InvalidCertificate(CertificateError::Revoked));
+            }
+        }
         Ok(svid_id)
     }
 }
@@ -204,13 +224,15 @@ impl ServerCertVerifier for SvidServerCertVerifier {
 }
 
 /// Custom `rustls` [`ClientCertVerifier`] requiring client authentication and enforcing
-/// SPIFFE trust-bundle chain verification, certificate validity, and [`PeerPolicy`].
+/// SPIFFE trust-bundle chain verification, certificate validity, [`PeerPolicy`], and optional
+/// [`RevocationStore`] checks.
 #[derive(Debug)]
 pub struct SvidClientCertVerifier {
     trust_bundle: TrustBundleStore,
     policy: PeerPolicy,
     provider: Arc<CryptoProvider>,
     time_override_secs: Option<i64>,
+    revocation_store: Option<Arc<RevocationStore>>,
 }
 
 impl SvidClientCertVerifier {
@@ -221,12 +243,20 @@ impl SvidClientCertVerifier {
             policy,
             provider: Arc::new(rustls::crypto::ring::default_provider()),
             time_override_secs: None,
+            revocation_store: None,
         }
     }
 
     /// Overrides the verification clock (useful for deterministic expiration tests).
     pub fn with_time_override(mut self, unix_secs: i64) -> Self {
         self.time_override_secs = Some(unix_secs);
+        self
+    }
+
+    /// Attaches a live [`RevocationStore`] checked on every handshake after chain and policy
+    /// verification succeed.
+    pub fn with_revocation_store(mut self, store: Arc<RevocationStore>) -> Self {
+        self.revocation_store = Some(store);
         self
     }
 }
@@ -255,12 +285,22 @@ impl ClientCertVerifier for SvidClientCertVerifier {
             .unwrap_or_else(|| now.as_secs() as i64);
         let inter_slices: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
         let bundle = self.trust_bundle.current();
-        let svid_id = bundle
-            .verify_leaf_chain(end_entity.as_ref(), &inter_slices, now_secs)
+        let (svid_id, parsed_leaf) = bundle
+            .verify_leaf_chain_parsed(end_entity.as_ref(), &inter_slices, now_secs)
             .map_err(map_svid_err_to_rustls)?;
         self.policy
             .verify(&svid_id)
             .map_err(map_svid_err_to_rustls)?;
+        if let Some(ref revocations) = self.revocation_store {
+            let spiffe_uri = svid_id.to_spiffe_uri();
+            let now_u64 = u64::try_from(now_secs).unwrap_or(0);
+            if revocations
+                .is_revoked(&spiffe_uri, &parsed_leaf.serial, now_u64)
+                .is_some()
+            {
+                return Err(rustls::Error::InvalidCertificate(CertificateError::Revoked));
+            }
+        }
         Ok(ClientCertVerified::assertion())
     }
 

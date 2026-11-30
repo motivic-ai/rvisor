@@ -207,6 +207,11 @@ impl RootCa {
         CertificateDer::from(self.cert.raw_der.clone())
     }
 
+    /// Returns the Root CA's Ed25519 key material.
+    pub fn key_material(&self) -> &Ed25519KeyMaterial {
+        &self.key
+    }
+
     /// Signs a new [`IntermediateCa`] with `pathLenConstraint = 0`.
     pub fn issue_intermediate(
         &self,
@@ -270,6 +275,11 @@ impl IntermediateCa {
     /// Returns the Intermediate CA certificate in DER form.
     pub fn cert_der(&self) -> CertificateDer<'static> {
         CertificateDer::from(self.cert.raw_der.clone())
+    }
+
+    /// Returns the Intermediate CA's Ed25519 key material.
+    pub fn key_material(&self) -> &Ed25519KeyMaterial {
+        &self.key
     }
 
     /// Signs a short-lived workload [`LeafSvid`] (Loop 2).
@@ -388,6 +398,29 @@ impl TrustBundle {
         &self.anchors
     }
 
+    /// Returns `true` if `serial` is marked revoked in this trust bundle.
+    pub(crate) fn is_serial_revoked(&self, serial: &[u8]) -> bool {
+        self.revoked_serials.contains(serial)
+    }
+
+    /// Returns the set of revoked certificate serials in this trust bundle.
+    pub(crate) fn revoked_serials(&self) -> &HashSet<Vec<u8>> {
+        &self.revoked_serials
+    }
+
+    /// Constructs a [`TrustBundle`] from pre-validated components (used for federated merges).
+    pub(crate) fn from_parts(
+        trust_domain: String,
+        anchors: Vec<ParsedCert>,
+        revoked_serials: HashSet<Vec<u8>>,
+    ) -> Self {
+        Self {
+            trust_domain,
+            anchors,
+            revoked_serials,
+        }
+    }
+
     /// Returns a cloned bundle with an additional trust anchor (for overlap grace windows).
     pub fn with_added_anchor(&self, anchor: ParsedCert) -> Result<Self, SvidError> {
         if !anchor.is_ca {
@@ -425,6 +458,18 @@ impl TrustBundle {
         intermediates_der: &[&[u8]],
         now_unix_secs: i64,
     ) -> Result<SvidId, SvidError> {
+        self.verify_leaf_chain_parsed(end_entity_der, intermediates_der, now_unix_secs)
+            .map(|(svid_id, _)| svid_id)
+    }
+
+    /// Like [`Self::verify_leaf_chain`], also returning the parsed leaf certificate so callers
+    /// (such as revocation checks) do not need to re-parse the leaf DER.
+    pub(crate) fn verify_leaf_chain_parsed(
+        &self,
+        end_entity_der: &[u8],
+        intermediates_der: &[&[u8]],
+        now_unix_secs: i64,
+    ) -> Result<(SvidId, ParsedCert), SvidError> {
         let leaf = ParsedCert::from_der(end_entity_der)?;
         if leaf.is_ca {
             return Err(SvidError::TrustVerification(
@@ -460,7 +505,7 @@ impl TrustBundle {
 
         // Walk up the chain from `leaf` to a trusted anchor (max 4 CA hops)
         if self.verify_chain_recursive(&leaf, &parsed_inters, now_unix_secs, 0) {
-            Ok(svid_id)
+            Ok((svid_id, leaf))
         } else {
             Err(SvidError::TrustVerification(
                 "certificate chain did not verify against any active trust anchor".into(),
@@ -618,6 +663,11 @@ impl TwoLoopAuthority {
     /// Returns the shared hot-swappable [`TrustBundleStore`].
     pub fn trust_bundle_store(&self) -> TrustBundleStore {
         self.bundle_store.clone()
+    }
+
+    /// Returns the currently active [`RootCa`].
+    pub fn active_root(&self) -> &RootCa {
+        &self.active_root
     }
 
     /// Returns the currently active [`IntermediateCa`].
