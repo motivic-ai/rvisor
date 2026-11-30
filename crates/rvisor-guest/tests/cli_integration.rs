@@ -598,3 +598,70 @@ fn cli_signal_get_set_clear_and_rejections() {
     let missing_clear_arg = fx.run_cli(&["signal", "clear"]);
     assert_eq!(missing_clear_arg.status.code(), Some(2));
 }
+
+#[test]
+fn cli_version_flags_and_subcommand_without_sandbox() {
+    let nonexistent = std::env::temp_dir().join(format!(
+        "rvisor-guest-nonexistent-{}-{}",
+        std::process::id(),
+        NEXT_CLI_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let expected_text = format!("rvisor-guest {}", rvisor_guest::BINARY_VERSION_TAG);
+
+    for args in [&["-V"][..], &["--version"][..], &["version"][..]] {
+        let out = Command::new(bin_path())
+            .env("RVISOR_GUEST_DIR", &nonexistent)
+            .env("RVISOR_CGROUP_DIR", &nonexistent)
+            .args(args)
+            .output()
+            .expect("spawn rvisor-guest");
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            stderr_str(&out)
+        );
+        assert_eq!(stdout_str(&out).trim(), expected_text, "args={args:?}");
+        assert!(stderr_str(&out).is_empty(), "args={args:?}");
+    }
+
+    for args in [&["version", "--json"][..], &["--json", "version"][..]] {
+        let out = Command::new(bin_path())
+            .env("RVISOR_GUEST_DIR", &nonexistent)
+            .env("RVISOR_CGROUP_DIR", &nonexistent)
+            .args(args)
+            .output()
+            .expect("spawn rvisor-guest");
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            stderr_str(&out)
+        );
+        let stdout = stdout_str(&out);
+        assert!(
+            stdout.contains("\"binary\": \"rvisor-guest\""),
+            "stdout={stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "\"binary_version\": {}",
+                rvisor_guest::BINARY_VERSION
+            )),
+            "stdout={stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "\"binary_version_tag\": \"{}\"",
+                rvisor_guest::BINARY_VERSION_TAG
+            )),
+            "stdout={stdout}"
+        );
+        assert!(stderr_str(&out).is_empty(), "args={args:?}");
+    }
+
+    let extra_arg = Command::new(bin_path())
+        .env("RVISOR_GUEST_DIR", &nonexistent)
+        .args(["version", "extra"])
+        .output()
+        .expect("spawn rvisor-guest");
+    assert_eq!(extra_arg.status.code(), Some(2));
+}
