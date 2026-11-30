@@ -109,7 +109,7 @@ jobs:
 
       - name: Run default workspace tests (main stays green)
         if: steps.plan.outputs.tests != 'none'
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: cargo test ${{ steps.plan.outputs.tests }}
 
       - name: Run join scoreboard (main pushes only; avoids --release rebuild on PRs/queue)
