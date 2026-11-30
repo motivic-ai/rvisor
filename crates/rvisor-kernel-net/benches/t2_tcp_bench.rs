@@ -23,6 +23,8 @@
 //!    512 KiB drop-tail queue (the warden-switch NIC ring), against an unbounded queue, in
 //!    virtual time: slow start overshoots the queue, and recovery must not need an RTO.
 //!    `-- burst` runs only this section.
+//! 9. Handshakes through a listener (connect, accept, reset) with other listeners bound, which
+//!    is the listener lookup unmatched SYNs take. `-- accept` runs only this section.
 
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
@@ -33,7 +35,7 @@ use std::thread;
 use std::time::Instant;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_net::abi::{AF_INET, DeferredActions, SandboxEpoch};
+use rvisor_kernel_net::abi::{AF_INET, DeferredActions, SOL_SOCKET, SandboxEpoch};
 use rvisor_kernel_net::nat::{EgressPortBlock, NatOutcome, NatTable};
 use rvisor_kernel_net::stack::{NetStack, PathSpec, PeerConnState, TestNet, TwoNodeLink};
 use rvisor_kernel_net::tcp::{
@@ -852,6 +854,56 @@ fn bench_netstack_rtt(rounds: usize) -> (f64, f64) {
     (percentile(&samples, 0.50), percentile(&samples, 0.99))
 }
 
+/// Microseconds per handshake: connect, accept and reset `rounds` connections to one listener
+/// while `others` listeners are bound on other ports.
+fn bench_accept(others: u16, rounds: usize) -> f64 {
+    let mut link = TwoNodeLink::new(TcpConfig {
+        checksum: ChecksumMode::Offloaded,
+        ..TcpConfig::default()
+    });
+    for port in 0..others {
+        let s = link.b.tcp_socket(AF_INET).unwrap();
+        link.b
+            .tcp_bind(s, SocketAddr::v4(0, 0, 0, 0, 8000 + port))
+            .unwrap();
+        link.b.tcp_listen(s, 8).unwrap();
+    }
+    let srv = link.b.tcp_socket(AF_INET).unwrap();
+    link.b
+        .tcp_bind(srv, SocketAddr::v4(0, 0, 0, 0, 7000))
+        .unwrap();
+    link.b.tcp_listen(srv, 64).unwrap();
+    let mut linger = [0u8; 8];
+    linger[..4].copy_from_slice(&1i32.to_ne_bytes());
+    let t = Instant::now();
+    for _ in 0..rounds {
+        let cli = link.a.tcp_socket(AF_INET).unwrap();
+        link.a
+            .tcp_connect(cli, SocketAddr::v4(10, 0, 0, 2, 7000), link.now_us)
+            .unwrap();
+        link.pump(8);
+        let (conn, _) = link.b.tcp_accept(srv).expect("accepted");
+        let _ = link.a.tcp_setsockopt(cli, 1, 13, &linger, link.now_us);
+        let _ = link.a.tcp_close(cli, link.now_us);
+        link.pump(8);
+        let _ = link.b.tcp_close(conn, link.now_us);
+    }
+    t.elapsed().as_secs_f64() * 1e6 / rounds as f64
+}
+
+fn run_accept_section() {
+    println!(
+        "## 8. Handshakes through a listener (connect, accept, reset; 20,000 per rep, 7 reps: median [min-max])"
+    );
+    println!("| Other listeners bound | us per handshake |");
+    println!("|---:|---:|");
+    for others in [0u16, 16, 256] {
+        let mut v: Vec<f64> = (0..7).map(|_| bench_accept(others, 20_000)).collect();
+        v.sort_by(f64::total_cmp);
+        println!("| {others} | {:.3} [{:.3}-{:.3}] |", v[3], v[0], v[6]);
+    }
+}
+
 fn run_netstack_section() {
     const REPS: usize = 7;
     println!(
@@ -923,7 +975,17 @@ fn drain(stack: &NetStack, now_us: u64) -> Vec<CapturedFrame> {
 
 /// Bulk `total` bytes from `a` to `b` over a path with `rtt_us` round trip and a 10 Gbps
 /// bottleneck. Returns (goodput in simulated Gbps, largest window `b` advertised in KiB).
-fn bench_bdp_flow(rtt_us: u64, sndbuf: u32, total: usize) -> (f64, u32) {
+const SO_SNDBUF: i32 = 7;
+
+/// `so_sndbuf`: the application sets `SO_SNDBUF` to this (the stack doubles it, as Linux does)
+/// instead of the sender running with `default_sndbuf`. Returns goodput, the largest advertised
+/// window and the sender's `SO_SNDBUF` at the end, both in KiB.
+fn bench_bdp_flow(
+    rtt_us: u64,
+    sndbuf: u32,
+    so_sndbuf: Option<u32>,
+    total: usize,
+) -> (f64, u32, u32) {
     let cfg = TcpConfig {
         checksum: ChecksumMode::Offloaded,
         default_sndbuf: sndbuf,
@@ -939,6 +1001,10 @@ fn bench_bdp_flow(rtt_us: u64, sndbuf: u32, total: usize) -> (f64, u32) {
     b.tcp_bind(srv, SocketAddr::v4(0, 0, 0, 0, 7000)).unwrap();
     b.tcp_listen(srv, 8).unwrap();
     let cli = a.tcp_socket(AF_INET).unwrap();
+    if let Some(v) = so_sndbuf {
+        a.tcp_setsockopt(cli, SOL_SOCKET, SO_SNDBUF, &(v as i32).to_ne_bytes(), now)
+            .unwrap();
+    }
     a.tcp_connect(cli, SocketAddr::v4(10, 0, 0, 2, 7000), now)
         .unwrap();
 
@@ -1004,7 +1070,10 @@ fn bench_bdp_flow(rtt_us: u64, sndbuf: u32, total: usize) -> (f64, u32) {
     }
     let elapsed_us = now - start.unwrap();
     let gbps = total as f64 * 8.0 / (elapsed_us as f64 * 1e3);
-    (gbps, max_wnd / 1024)
+    let mut out = [0u8; 4];
+    a.tcp_getsockopt(cli, SOL_SOCKET, SO_SNDBUF, &mut out, now)
+        .unwrap();
+    (gbps, max_wnd / 1024, u32::from_ne_bytes(out) / 1024)
 }
 
 fn run_bdp_section() {
@@ -1012,16 +1081,22 @@ fn run_bdp_section() {
     println!(
         "## 7. One Flow Over an Emulated Path ({BDP_LINK_GBPS} Gbps bottleneck, no loss, 256 MiB, virtual time)"
     );
-    println!("| RTT | BDP | Sender SO_SNDBUF | Goodput (Gbps) | Largest advertised window (KiB) |");
-    println!("|---:|---:|---:|---:|---:|");
+    println!(
+        "| RTT | BDP | Sender send buffer | Goodput (Gbps) | Largest advertised window (KiB) | Sender SO_SNDBUF at end (KiB) |"
+    );
+    println!("|---:|---:|---|---:|---:|---:|");
+    let rows: [(u32, Option<u32>, &str); 3] = [
+        (256 * 1024, None, "256 KiB default"),
+        (256 * 1024, Some(128 * 1024), "SO_SNDBUF 128 KiB (256 KiB)"),
+        (4 << 20, None, "4096 KiB default"),
+    ];
     for rtt_us in [1_000u64, 10_000] {
-        for sndbuf in [256 * 1024u32, 4 << 20] {
-            let (gbps, wnd) = bench_bdp_flow(rtt_us, sndbuf, TOTAL);
+        for (sndbuf, so_sndbuf, label) in rows {
+            let (gbps, wnd, end) = bench_bdp_flow(rtt_us, sndbuf, so_sndbuf, TOTAL);
             println!(
-                "| {} ms | {} KiB | {} KiB | {gbps:.3} | {wnd} |",
+                "| {} ms | {} KiB | {label} | {gbps:.3} | {wnd} | {end} |",
                 rtt_us / 1_000,
                 rtt_us * BDP_LINK_GBPS * 1_000 / 8 / 1024,
-                sndbuf / 1024,
             );
         }
     }
@@ -1118,6 +1193,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "netstack") {
         run_netstack_section();
+        return;
+    }
+    if args.iter().any(|a| a == "accept") {
+        run_accept_section();
         return;
     }
 

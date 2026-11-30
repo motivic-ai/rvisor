@@ -9,11 +9,13 @@ use std::fmt;
 use std::io::{Read, Write};
 
 use rvisor_protocol::{
-    Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, LeaderTerm,
-    LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
+    Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, JobRuntime,
+    LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
 };
 
-use crate::log::{CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome};
+use crate::log::{
+    CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome, ShardStateMachineVersion,
+};
 
 /// 4-byte magic framing internal log client/server RPC messages (`"RVSC"`).
 pub const CONTROL_FRAME_MAGIC: [u8; 4] = *b"RVSC";
@@ -156,6 +158,7 @@ pub struct PendingCreate {
 pub struct JobSummary {
     pub job_id: JobId,
     pub tenant_id: TenantId,
+    pub runtime: JobRuntime,
     pub state: JobState,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
@@ -303,6 +306,14 @@ pub enum ControlMessage {
     ManifestOwnedReply {
         owned: bool,
     },
+    /// Query the shard's supported and effective state-machine versions.
+    /// An N-1 log server closes the connection on unknown message 29; callers treat
+    /// connection close or wire error as [`crate::SHARD_SM_VERSION_V1`] (fail-closed).
+    GetShardCapabilities,
+    ShardCapabilitiesReply {
+        supported_version: ShardStateMachineVersion,
+        effective_version: ShardStateMachineVersion,
+    },
 }
 
 impl ControlMessage {
@@ -334,6 +345,8 @@ impl ControlMessage {
     const MSG_RECORD_MANIFEST_OWNER_REPLY: u16 = 26;
     const MSG_MANIFEST_OWNED: u16 = 27;
     const MSG_MANIFEST_OWNED_REPLY: u16 = 28;
+    const MSG_GET_SHARD_CAPABILITIES: u16 = 29;
+    const MSG_SHARD_CAPABILITIES_REPLY: u16 = 30;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -590,6 +603,7 @@ impl ControlMessage {
                 for s in jobs {
                     payload.extend_from_slice(&s.job_id.to_le_bytes());
                     put_u64(&mut payload, s.tenant_id);
+                    payload.push(s.runtime as u8);
                     payload.push(s.state as u8);
                     put_u64(&mut payload, s.worker_id);
                     put_u32(&mut payload, s.attempt.0);
@@ -665,6 +679,15 @@ impl ControlMessage {
             Self::ManifestOwnedReply { owned } => {
                 payload.push(u8::from(*owned));
                 Self::MSG_MANIFEST_OWNED_REPLY
+            }
+            Self::GetShardCapabilities => Self::MSG_GET_SHARD_CAPABILITIES,
+            Self::ShardCapabilitiesReply {
+                supported_version,
+                effective_version,
+            } => {
+                put_u16(&mut payload, *supported_version);
+                put_u16(&mut payload, *effective_version);
+                Self::MSG_SHARD_CAPABILITIES_REPLY
             }
         };
 
@@ -1012,6 +1035,7 @@ impl ControlMessage {
                 for _ in 0..count {
                     let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
                     let tenant_id = cur.get_u64()?;
+                    let runtime = JobRuntime::from_u8(cur.get_u8()?)?;
                     let state = JobState::from_u8(cur.get_u8()?)?;
                     let worker_id = cur.get_u64()?;
                     let attempt = Attempt(cur.get_u32()?);
@@ -1040,6 +1064,7 @@ impl ControlMessage {
                     jobs.push(JobSummary {
                         job_id,
                         tenant_id,
+                        runtime,
                         state,
                         worker_id,
                         attempt,
@@ -1099,6 +1124,11 @@ impl ControlMessage {
             },
             Self::MSG_MANIFEST_OWNED_REPLY => Self::ManifestOwnedReply {
                 owned: cur.get_bool("manifest_owned_reply.owned")?,
+            },
+            Self::MSG_GET_SHARD_CAPABILITIES => Self::GetShardCapabilities,
+            Self::MSG_SHARD_CAPABILITIES_REPLY => Self::ShardCapabilitiesReply {
+                supported_version: cur.get_u16()?,
+                effective_version: cur.get_u16()?,
             },
             v => {
                 return Err(WireError::InvalidDiscriminant {

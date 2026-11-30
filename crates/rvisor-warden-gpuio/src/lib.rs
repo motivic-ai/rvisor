@@ -40,6 +40,7 @@ pub mod arena;
 pub mod cli;
 #[cfg(target_os = "linux")]
 pub mod client;
+pub mod cuda_checkpoint;
 #[cfg(target_os = "linux")]
 pub mod devcgroup;
 pub mod error;
@@ -60,6 +61,10 @@ pub use arena::{ARENA_SLOT_ALIGN, ArenaLease, MIN_ARENA_SIZE, SharedArena};
 pub use cli::{BrokerConfig, CliOptions, USAGE, parse_cli_args, run_broker, run_broker_cli};
 #[cfg(target_os = "linux")]
 pub use client::BrokerClient;
+pub use cuda_checkpoint::{
+    CuCheckpointCheckpointArgs, CuCheckpointGpuPair, CuCheckpointLockArgs, CuCheckpointRestoreArgs,
+    CuCheckpointState, CuCheckpointUnlockArgs, CudaCheckpointError, LibcudaCheckpoint,
+};
 #[cfg(target_os = "linux")]
 pub use devcgroup::{
     ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DeviceCgroup, DeviceRule, current_cgroup_dir,

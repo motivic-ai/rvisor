@@ -10,14 +10,18 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
+use std::time::Duration;
+
 use rvisor_infra_log::rpc::{
     CONTROL_FRAME_MAGIC, ControlFrameHeader, ControlMessage, JobSummary, MAX_CONTROL_FRAME_PAYLOAD,
     PendingCreate, RpcError, WorkerSummary, read_control_frame, read_frame_after_magic,
     write_control_frame,
 };
 use rvisor_infra_log::{
-    CreateOutcome, ExitOutcome, JobState, LiveJobRoot, LogError, PlacementOutcome, ShardLog,
-    ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream, route_shard,
+    CURRENT_SHARD_SM_VERSION, CreateOutcome, ExitOutcome, JobState, LiveJobRoot, LogClient,
+    LogError, LogServer, PlacementOutcome, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2,
+    ShardCapabilities, ShardLog, ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream,
+    probe_shard_capabilities, route_shard,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
@@ -876,6 +880,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 JobSummary {
                     job_id: JobId::new(2, 9),
                     tenant_id: 99,
+                    runtime: rvisor_protocol::JobRuntime::Rvisor,
                     state: JobState::Exited,
                     worker_id: 100,
                     attempt: Attempt(3),
@@ -887,6 +892,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                 JobSummary {
                     job_id: JobId::new(2, 10),
                     tenant_id: 100,
+                    runtime: rvisor_protocol::JobRuntime::Bare,
                     state: JobState::Running,
                     worker_id: 101,
                     attempt: Attempt(1),
@@ -966,6 +972,15 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
         },
         ControlMessage::ManifestOwnedReply { owned: true },
         ControlMessage::ManifestOwnedReply { owned: false },
+        ControlMessage::GetShardCapabilities,
+        ControlMessage::ShardCapabilitiesReply {
+            supported_version: SHARD_SM_VERSION_V2,
+            effective_version: SHARD_SM_VERSION_V1,
+        },
+        ControlMessage::ShardCapabilitiesReply {
+            supported_version: SHARD_SM_VERSION_V2,
+            effective_version: SHARD_SM_VERSION_V2,
+        },
     ];
 
     for (i, msg) in messages.iter().enumerate() {
@@ -2484,4 +2499,145 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
             .unwrap(),
         ControlMessage::RecordManifestOwnerReply { error: Some(_) }
     ));
+}
+
+#[test]
+fn shard_log_v1_gates_stop_and_manifest_owner_until_v2() {
+    let shard = 5;
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory_with_version(shard, term, SHARD_SM_VERSION_V1);
+    assert_eq!(log.state_machine_version(), SHARD_SM_VERSION_V1);
+    assert_eq!(
+        log.capabilities(),
+        ShardCapabilities {
+            supported_version: CURRENT_SHARD_SM_VERSION,
+            effective_version: SHARD_SM_VERSION_V1,
+        }
+    );
+
+    let created = log
+        .append_create(term, make_create([0x71; 16], 10_000), 1_000)
+        .unwrap();
+    let job_id = created.job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 2),
+    )
+    .unwrap();
+    let index_before = log.log_index();
+
+    // At v1, ExitReason::Moved without an open move intent returns NonTerminalMoved and leaves
+    // the job live (matching pre-#355 replicas bit-for-bit).
+    let moved = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Moved,
+        exited_at_unix_ms: 2_000,
+    };
+    assert_eq!(
+        log.append_exit(term, moved).unwrap(),
+        ExitOutcome::NonTerminalMoved { record: moved }
+    );
+    assert_eq!(log.job(job_id).unwrap().state, JobState::Placed);
+    assert_eq!(log.log_index(), index_before);
+
+    // At v1, record_manifest_owner is refused with UnsupportedCapability and mutates nothing.
+    let manifest = [0xC1; 32];
+    assert!(matches!(
+        log.record_manifest_owner(term, job_id, manifest),
+        Err(LogError::UnsupportedCapability {
+            feature: "record_manifest_owner",
+            required: SHARD_SM_VERSION_V2,
+            effective: SHARD_SM_VERSION_V1,
+        })
+    ));
+    assert!(!log.manifest_owned(99, &manifest));
+    assert_eq!(log.log_index(), index_before);
+
+    // Upgrading to v2 enables both manifest-owner recording and stop exits.
+    log.set_state_machine_version(SHARD_SM_VERSION_V2);
+    assert_eq!(
+        log.capabilities(),
+        ShardCapabilities {
+            supported_version: CURRENT_SHARD_SM_VERSION,
+            effective_version: SHARD_SM_VERSION_V2,
+        }
+    );
+    assert!(log.record_manifest_owner(term, job_id, manifest).unwrap());
+    assert!(log.manifest_owned(99, &manifest));
+    assert!(matches!(
+        log.append_exit(term, moved).unwrap(),
+        ExitOutcome::Recorded {
+            record,
+            exit_count: 1,
+            ..
+        } if record == moved
+    ));
+    assert_eq!(log.job(job_id).unwrap().state, JobState::Exited);
+    assert_eq!(
+        log.job(job_id).unwrap().last_exit.map(|e| e.reason),
+        Some(ExitReason::Moved)
+    );
+}
+
+#[test]
+fn rvsc_shard_capabilities_tcp_roundtrip_and_old_peer_fallback() {
+    // 1. Live v2 LogServer pinned to effective_version = V1, then raised to V2.
+    let log = ShardLog::in_memory_with_version(2, LeaderTerm(1), SHARD_SM_VERSION_V1);
+    let shared = SharedShardLog::new(log);
+    let mut server = LogServer::bind("127.0.0.1:0", shared.clone()).expect("bind log server");
+    let addr = server.local_addr();
+
+    let mut client = LogClient::connect(addr, Duration::from_secs(2)).expect("connect");
+    // Pong wire layout remains unchanged and strictly decodable.
+    let (sid, term, idx) = client.ping().expect("ping");
+    assert_eq!((sid, term, idx), (2, LeaderTerm(1), 0));
+
+    let caps_v1 = client
+        .get_shard_capabilities()
+        .expect("get_shard_capabilities v1");
+    assert_eq!(
+        caps_v1,
+        ShardCapabilities {
+            supported_version: CURRENT_SHARD_SM_VERSION,
+            effective_version: SHARD_SM_VERSION_V1,
+        }
+    );
+    assert_eq!(
+        probe_shard_capabilities(addr, Duration::from_secs(2)),
+        caps_v1
+    );
+
+    shared.set_state_machine_version(SHARD_SM_VERSION_V2);
+    let caps_v2 = client
+        .get_shard_capabilities()
+        .expect("get_shard_capabilities v2");
+    assert_eq!(
+        caps_v2,
+        ShardCapabilities {
+            supported_version: CURRENT_SHARD_SM_VERSION,
+            effective_version: SHARD_SM_VERSION_V2,
+        }
+    );
+    server.shutdown();
+
+    // 2. Simulated N-1 peer that closes the connection when it receives unknown msg_type 29.
+    let old_listener = TcpListener::bind("127.0.0.1:0").expect("bind simulated old peer");
+    let old_addr = old_listener.local_addr().expect("old local_addr");
+    let old_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = old_listener.accept() {
+            let mut hdr = [0u8; ControlFrameHeader::WIRE_LEN];
+            let _ = stream.read_exact(&mut hdr);
+            // Close immediately without replying (exact N-1 behavior on unknown msg_type).
+            drop(stream);
+        }
+    });
+
+    let probed = probe_shard_capabilities(old_addr, Duration::from_secs(2));
+    assert_eq!(probed, ShardCapabilities::V1);
+    old_handle.join().expect("old peer thread");
 }
