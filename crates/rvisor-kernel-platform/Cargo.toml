@@ -48,6 +48,10 @@ name = "systrap_mt"
 harness = false
 
 [[bench]]
+name = "systrap_wait"
+harness = false
+
+[[bench]]
 name = "trap_split"
 harness = false
 
