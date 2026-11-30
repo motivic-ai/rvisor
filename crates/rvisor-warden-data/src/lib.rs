@@ -30,8 +30,8 @@ pub use client::{
 };
 pub use error::WardenDataError;
 pub use guardian::{
-    BreachCallback, DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian, LeaseKind,
-    LeaseWatchdogHandle, LocalLeaseStatus,
+    BreachCallback, DEFAULT_SAFETY_MARGIN, DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian,
+    LeaseKind, LeaseWatchdogHandle, LocalLeaseStatus,
 };
 pub use guest_file::{
     DATA_FILE_DIR, DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_PATH, DATA_FILE_RDEV, DataFile,
