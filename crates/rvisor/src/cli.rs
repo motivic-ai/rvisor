@@ -3968,7 +3968,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --api-key-file <PATH>        Read that key from PATH, written with a fresh random key (mode 0600) if missing;\n\
              \x20                              the env file names PATH, never the key\n\
              \x20 --insecure-no-auth           Allow a non-loopback --listen without a key\n\
-             \x20 --client-env <PATH>          Write RVISOR_API_URL, RVISOR_API_KEY and RVISOR_SPEC_DIGEST (mode 0600) to PATH,\n\
+             \x20 --client-env <PATH>          Write RVISOR_API_URL, RVISOR_RPC_URL, RVISOR_API_KEY and RVISOR_SPEC_DIGEST (mode 0600) to PATH,\n\
              \x20                              the one file a client on another machine needs\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
