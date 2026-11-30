@@ -568,11 +568,9 @@ fn decode_options(cur: &mut Cursor<'_>) -> Result<SocketOptions, SnapshotError> 
         tcp_maxseg: cur.read_i32()?,
         tcp_user_timeout: cur.read_u32()?,
         ip_ttl: cur.read_i32()?,
-        ip_multicast_ttl: 1,
-        ip_multicast_loop: true,
-        ip_multicast_if: [0; 4],
         ipv6_v6only: cur.read_bool()?,
         ipv6_unicast_hops: cur.read_i32()?,
+        ..SocketOptions::default()
     })
 }
 

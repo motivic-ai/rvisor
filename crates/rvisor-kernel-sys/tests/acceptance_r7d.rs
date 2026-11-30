@@ -524,3 +524,100 @@ fn r7d_nanosleep_uses_interruptible_wait_and_handles_signal_and_stop() {
 
     env.teardown();
 }
+
+#[test]
+fn r7d_sysinfo_times_and_gettimeofday_reflect_clock_rebase() {
+    let mut env = TestKernelEnv::new_stub();
+    let buf_va = env
+        .mm
+        .mmap_anonymous_abi(
+            &env.thread,
+            env.as_handle,
+            0,
+            PAGE_U64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .expect("mmap buffer page");
+
+    let read_sysinfo_uptime = |env: &mut TestKernelEnv<_>| -> u64 {
+        let mut ctx = env.make_ctx();
+        assert_eq!(
+            dispatch_syscall_arm64(
+                syscall::SYS_SYSINFO as usize,
+                &mut ctx,
+                &SyscallArgs {
+                    args: [buf_va, 0, 0, 0, 0, 0],
+                },
+            ),
+            SyscallOutcome::Return(0)
+        );
+        let mut bytes = [0u8; 8];
+        env.mm.copy_in(env.as_handle, buf_va, &mut bytes).unwrap();
+        u64::from_le_bytes(bytes)
+    };
+
+    let read_times_ticks = |env: &mut TestKernelEnv<_>| -> u64 {
+        let mut ctx = env.make_ctx();
+        match dispatch_syscall_arm64(
+            syscall::SYS_TIMES as usize,
+            &mut ctx,
+            &SyscallArgs {
+                args: [0, 0, 0, 0, 0, 0],
+            },
+        ) {
+            SyscallOutcome::Return(ticks) => ticks,
+            other => panic!("unexpected times outcome: {other:?}"),
+        }
+    };
+
+    let read_gettimeofday_secs = |env: &mut TestKernelEnv<_>| -> i64 {
+        let mut ctx = env.make_ctx();
+        assert_eq!(
+            dispatch_syscall_arm64(
+                syscall::SYS_GETTIMEOFDAY as usize,
+                &mut ctx,
+                &SyscallArgs {
+                    args: [buf_va, 0, 0, 0, 0, 0],
+                },
+            ),
+            SyscallOutcome::Return(0)
+        );
+        let mut bytes = [0u8; 8];
+        env.mm.copy_in(env.as_handle, buf_va, &mut bytes).unwrap();
+        i64::from_le_bytes(bytes)
+    };
+
+    let uptime_before = read_sysinfo_uptime(&mut env);
+    let ticks_before = read_times_ticks(&mut env);
+    let tod_before = read_gettimeofday_secs(&mut env);
+
+    // Apply synthetic restore offsets: +500s monotonic, +900s boottime, +1200s realtime.
+    env.tasks
+        .clock_rebase()
+        .set_offsets(rvisor_kernel_task::ClockOffsets {
+            monotonic_offset_ns: 500_000_000_000,
+            boottime_offset_ns: 900_000_000_000,
+            realtime_offset_ns: 1_200_000_000_000,
+        });
+
+    let uptime_after = read_sysinfo_uptime(&mut env);
+    let ticks_after = read_times_ticks(&mut env);
+    let tod_after = read_gettimeofday_secs(&mut env);
+
+    assert!(
+        uptime_after >= uptime_before + 899 && uptime_after <= uptime_before + 905,
+        "sysinfo uptime must reflect rebased CLOCK_BOOTTIME: {uptime_before} -> {uptime_after}"
+    );
+    // USER_HZ = 100 ticks/sec, so +500s monotonic => +50_000 ticks.
+    assert!(
+        ticks_after >= ticks_before + 49_900 && ticks_after <= ticks_before + 50_500,
+        "times(2) must reflect rebased CLOCK_MONOTONIC: {ticks_before} -> {ticks_after}"
+    );
+    assert!(
+        tod_after >= tod_before + 1_199 && tod_after <= tod_before + 1_205,
+        "gettimeofday(2) must reflect rebased CLOCK_REALTIME: {tod_before} -> {tod_after}"
+    );
+
+    env.teardown();
+}

@@ -7,7 +7,9 @@
 //! so restarts across signals, stop-the-world pauses, or wall-clock jumps never
 //! drift.
 
+use core::fmt;
 use core::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::time::{
@@ -104,24 +106,6 @@ impl ClockId {
     #[inline]
     pub fn now_timespec(self) -> Timespec {
         Timespec::from_nanos(self.now_nanos())
-    }
-
-    /// Compute an absolute [`Deadline`] `duration_nanos` from now in this clock.
-    #[inline]
-    pub fn deadline_after(self, duration_nanos: u64) -> Deadline {
-        let now = self.now_nanos();
-        Deadline {
-            clock: self,
-            expiry_nanos: now.saturating_add(duration_nanos),
-        }
-    }
-
-    /// Validate a relative [`Timespec`] duration and convert it to an absolute
-    /// [`Deadline`] in this clock.
-    #[inline]
-    pub fn deadline_after_timespec(self, duration: Timespec) -> Result<Deadline, Errno> {
-        let nanos = timespec_to_nanos(duration)?;
-        Ok(self.deadline_after(nanos))
     }
 
     /// Validate an absolute [`Timespec`] timestamp and wrap it as a [`Deadline`]
@@ -292,18 +276,50 @@ const _: () = {
     assert!(core::mem::size_of::<SnapshotClocks>() == 24);
 };
 
+/// Lock-free reader for a sandbox's live `vvar` page so syscall `clock_gettime`
+/// and guest vDSO reads serve from the exact same clock parameters.
+///
+/// Returning `None` signals that the `vvar` fast path is inactive (e.g. frozen
+/// for snapshot, in syscall-fallback mode, or unsupported on this host) and
+/// [`ClockRebase::now_nanos`] should fall back to the rebased host clock.
+pub trait VvarClockSource: Send + Sync {
+    /// Read `clock` in nanoseconds from the live `vvar` parameters, or `None`
+    /// when the `vvar` fast path is unavailable for `clock`.
+    fn now_nanos(&self, clock: ClockId) -> Option<u64>;
+}
+
 /// Per-sandbox lock-free clock rebase state (Package S5a).
 ///
-/// Computes guest monotonic/boottime/realtime timestamps as
-/// `host_clock + offset` strictly through [`rvisor_kernel_core::host()`]
-/// (Rule H1), ensuring monotonic clocks continue forward seamlessly across
-/// snapshot/restore without ever jumping backwards, while wall clocks jump to
-/// host realtime.
-#[derive(Debug)]
+/// Computes guest monotonic/boottime/realtime timestamps from the attached
+/// [`VvarClockSource`] when calibrated, falling back to `host_clock + offset`
+/// strictly through [`rvisor_kernel_core::host()`] (Rule H1), ensuring
+/// monotonic clocks continue forward seamlessly across snapshot/restore without
+/// ever jumping backwards, while wall clocks jump to host realtime.
 pub struct ClockRebase {
     monotonic_offset_ns: AtomicI64,
     realtime_offset_ns: AtomicI64,
     boottime_offset_ns: AtomicI64,
+    vdso_source: OnceLock<Arc<dyn VvarClockSource>>,
+}
+
+impl fmt::Debug for ClockRebase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClockRebase")
+            .field(
+                "monotonic_offset_ns",
+                &self.monotonic_offset_ns.load(Ordering::Relaxed),
+            )
+            .field(
+                "realtime_offset_ns",
+                &self.realtime_offset_ns.load(Ordering::Relaxed),
+            )
+            .field(
+                "boottime_offset_ns",
+                &self.boottime_offset_ns.load(Ordering::Relaxed),
+            )
+            .field("has_vdso_source", &self.vdso_source.get().is_some())
+            .finish()
+    }
 }
 
 impl Default for ClockRebase {
@@ -324,7 +340,16 @@ impl ClockRebase {
             monotonic_offset_ns: AtomicI64::new(offsets.monotonic_offset_ns),
             realtime_offset_ns: AtomicI64::new(offsets.realtime_offset_ns),
             boottime_offset_ns: AtomicI64::new(offsets.boottime_offset_ns),
+            vdso_source: OnceLock::new(),
         }
+    }
+
+    /// Attach a live [`VvarClockSource`] so [`Self::now_nanos`] serves from the
+    /// same `vvar` parameters as the guest vDSO whenever calibrated.
+    ///
+    /// Returns `true` if installed, or `false` if a source was already attached.
+    pub fn set_vdso_clock_source(&self, source: Arc<dyn VvarClockSource>) -> bool {
+        self.vdso_source.set(source).is_ok()
     }
 
     /// Read the currently active [`ClockOffsets`].
@@ -391,10 +416,14 @@ impl ClockRebase {
         offsets
     }
 
-    /// Read the rebased guest timestamp in nanoseconds for `clock` strictly
-    /// through [`rvisor_kernel_core::host()`] (Rule H1).
+    /// Read the rebased host timestamp in nanoseconds for `clock` strictly
+    /// through [`rvisor_kernel_core::host()`] (Rule H1), bypassing any attached
+    /// [`VvarClockSource`].
+    ///
+    /// Used by the `vvar` recalibrator to track the host clock rate and by
+    /// fallback paths when `vvar` is frozen or uncalibrated.
     #[inline]
-    pub fn now_nanos(&self, clock: ClockId) -> u64 {
+    pub fn host_now_nanos(&self, clock: ClockId) -> u64 {
         let h = host();
         match clock {
             ClockId::Realtime | ClockId::RealtimeCoarse => {
@@ -410,6 +439,27 @@ impl ClockRebase {
                 apply_signed_offset(h.monotonic_nanos(), off)
             }
         }
+    }
+
+    /// Read the guest timestamp in nanoseconds for `clock`, preferring the
+    /// attached [`VvarClockSource`] when calibrated so syscall reads and guest
+    /// vDSO reads observe one unified clock, and falling back to
+    /// [`Self::host_now_nanos`] otherwise.
+    #[inline]
+    pub fn now_nanos(&self, clock: ClockId) -> u64 {
+        if let Some(src) = self.vdso_source.get() {
+            if let Some(ns) = src.now_nanos(clock) {
+                return ns;
+            }
+            if clock == ClockId::Boottime
+                && let Some(mono) = src.now_nanos(ClockId::Monotonic)
+            {
+                let mono_off = self.monotonic_offset_ns.load(Ordering::Acquire);
+                let boot_off = self.boottime_offset_ns.load(Ordering::Acquire);
+                return apply_signed_offset(mono, boot_off.saturating_sub(mono_off));
+            }
+        }
+        self.host_now_nanos(clock)
     }
 
     /// Read the rebased guest timestamp as a Linux [`Timespec`].
