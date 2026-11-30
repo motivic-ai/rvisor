@@ -354,6 +354,7 @@ pub fn handover_gpu_blue<B: BrokerTransport + 'static>(
 
             let mut fds: Vec<OwnedFd> = Vec::new();
             let mut extents: Vec<ExtentPayloadDescriptor> = Vec::new();
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut external_fds: Vec<ExternalFdDescriptor> = Vec::new();
 
             let inline_meta = if let Some(ref dev) = self.state.device_file {
@@ -400,7 +401,9 @@ pub fn handover_gpu_blue<B: BrokerTransport + 'static>(
                         ))
                     })?;
                     for (device_id, fd) in exported {
-                        let fd_index = fds.len() as u32;
+                        let fd_index = u32::try_from(fds.len()).map_err(|_| {
+                            HandoverError::Protocol("handover FD count overflows u32".into())
+                        })?;
                         fds.push(fd);
                         external_fds.push(ExternalFdDescriptor {
                             kind: ExternalFdKind::CustomPipe,
@@ -432,6 +435,9 @@ pub fn handover_gpu_blue<B: BrokerTransport + 'static>(
                 }
             };
 
+            let expected_fd_count = u32::try_from(fds.len()).map_err(|_| {
+                HandoverError::Protocol("handover expected FD count overflows u32".into())
+            })?;
             let inline_payload = inline_meta.encode()?;
             let envelope = HandoverEnvelope {
                 metadata: HandoverMetadata {
@@ -447,7 +453,7 @@ pub fn handover_gpu_blue<B: BrokerTransport + 'static>(
                 external_fds,
                 manifest_id: None,
                 inline_payload,
-                expected_fd_count: fds.len() as u32,
+                expected_fd_count,
             };
 
             check_no_held_locks("blue::gpu::prepare::exit", &mut self.lock_checks_passed)?;
@@ -477,20 +483,21 @@ pub fn handover_gpu_blue<B: BrokerTransport + 'static>(
         }
 
         fn exit_after_commit(&mut self) {
-            assert_eq!(
-                held_lock_count(),
-                0,
-                "lock discipline violation at blue::gpu::exit_after_commit"
-            );
-            self.lock_checks_passed += 1;
-            // Mark handed over strictly BEFORE dropping Blue's `NvidiaDeviceFile` so
-            // dropping Blue's `FdLease`s NEVER calls `proxy.close_fd` on live broker FDs.
+            // Mark handed over strictly BEFORE asserting or dropping Blue's
+            // `NvidiaDeviceFile` so even an unwind panic can NEVER cause
+            // Blue's `FdLease`s to call `proxy.close_fd` on live broker FDs.
             if let Some(dev) = self.state.device_file.take() {
                 dev.mark_handed_over();
                 drop(dev);
             }
             self.state.quiesced = false;
             self.state.retired = true;
+            assert_eq!(
+                held_lock_count(),
+                0,
+                "lock discipline violation at blue::gpu::exit_after_commit"
+            );
+            self.lock_checks_passed += 1;
         }
     }
 
@@ -603,6 +610,12 @@ pub fn handover_gpu_green<B: GpuHandoverTransport>(
             let inline_meta = GpuHandoverInlineMeta::decode(&envelope.inline_payload)?;
 
             if !inline_meta.has_gpu {
+                if !inline_meta.broker_socket_path.is_empty() {
+                    return Err(HandoverError::InvalidEnvelope(
+                        "has_gpu is false, but inline metadata carries a non-empty broker_socket_path"
+                            .into(),
+                    ));
+                }
                 if envelope
                     .extents
                     .iter()
@@ -717,6 +730,7 @@ pub fn handover_gpu_green<B: GpuHandoverTransport>(
                 )));
             }
 
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut imported_device_ids = Vec::with_capacity(device_fds.len());
             if !device_fds.is_empty() {
                 let reg = self.config.backing_registry.as_ref().ok_or_else(|| {
@@ -860,6 +874,13 @@ pub fn handover_gpu_green<B: GpuHandoverTransport>(
                 "lock discipline violation at green::gpu::abort_staged"
             );
             self.lock_checks_passed += 1;
+            self.cleanup_staged();
+            self.aborted = true;
+        }
+    }
+
+    impl<B: GpuHandoverTransport> GreenGpuCallbacks<'_, B> {
+        fn cleanup_staged(&mut self) {
             if let Some(staged) = self.staged.take() {
                 // CRITICAL SAFETY INVARIANT: mark handed over strictly BEFORE dropping
                 // Green's staged `NvidiaDeviceFile` so pre-populated `FdLease`s NEVER
@@ -873,7 +894,12 @@ pub fn handover_gpu_green<B: GpuHandoverTransport>(
                 );
                 drop(staged);
             }
-            self.aborted = true;
+        }
+    }
+
+    impl<B: GpuHandoverTransport> Drop for GreenGpuCallbacks<'_, B> {
+        fn drop(&mut self) {
+            self.cleanup_staged();
         }
     }
 
@@ -889,7 +915,7 @@ pub fn handover_gpu_green<B: GpuHandoverTransport>(
     let outcome = run_green_handover(transport, green_build_id, lease_fence, injector, &mut cb);
     GreenGpuHandoverResult {
         outcome,
-        committed: cb.committed,
+        committed: cb.committed.take(),
         aborted: cb.aborted,
         lock_checks_passed: cb.lock_checks_passed,
     }

@@ -47,7 +47,9 @@ use rvisor_warden_snapshot::{CrashInjector, HandoverPhase, LeaseFence};
 struct HostVfs {
     vfs: Arc<Vfs>,
     thread: RegisteredThread,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fs_ctx: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::FsContext>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fds: Arc<FdTable>,
     dev: Arc<Filesystem>,
     _root: MemFs,
