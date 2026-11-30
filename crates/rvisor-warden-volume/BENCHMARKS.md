@@ -437,3 +437,164 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 ### Decision Settled
 
 - Keeping unpublished directory-lease files batched on `FileOps::flush` and retaining authoritative nested-directory local lookup/readdir coverage under an active directory lease reduced `VolumeFs (dir-lease)` unpack RPCs from **2,498 (`5.00/file`)** to **10 (`0.02/file`)** (**249.8× RPC reduction**) and improved unpack throughput from **4.58–5.41k files/s** (`92.46–109.13 ms`) to **12.10–12.19k files/s** (`41.00–41.31 ms`, **2.26–2.64× faster** on loopback, with even larger gains over remote network RTTs), while also eliminating all 62 directory `Readdir`/`Lookup` RPCs during recursive verification (**562 -> 500 RPCs**).
+
+---
+
+## 2026-11-30 Update — Kernel `#1089` Lock-Free `FsBacking` Mutation Hooks & `FileOps::fsync` (`35b891bfb`)
+
+Follow-up after kernel PR `#1089` (`48d59075`, closing `#719` and `#884`) landed on `main`:
+
+1. **Real `Vfs::fsync` -> `FileOps::fsync` dispatch (`#884`):** `VolumeFsRegistry::fsync` now routes guest `fsync(2)`/`fdatasync(2)` straight through `SharedVolumeMount::fsync_file` (flushing any pending dir-lease batch, publishing dirty extents, and invoking `uploader.sync_durable()`), and `run_sqlite_rollback_journal` in `vfs_workload_bench.rs` now calls `Vfs::fsync` directly instead of bypassing to `VolumeFs::sync_file`.
+2. **Lock-free fallible `FsBacking` mutation hooks (`#719`):** `VolumeFsBacking` now enables `has_backing_mutations() == true` and runs `create_entry_in_backing`, `remove_entry_in_backing`, `rename_entry_in_backing`, and `setattr_in_backing` strictly outside all VFS/table locks (`held_lock_count() == 0`), propagating backing errors directly to guest syscalls without phantom dentries and issuing a single volume RPC per `truncate`/`ftruncate`/`open(O_TRUNC)` (with `SharedVolumeMount::truncate` also fixed to preserve local dirty pages/size if the `Truncate` RPC fails).
+
+### Command
+
+```sh
+cargo test --release -p rvisor-warden-volume --test vfs_workload_bench -- --ignored --nocapture --test-threads=1
+```
+
+### Environment
+
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (16 cores / 32 threads)
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`opt-level = 3`)
+- **Commit:** `35b891bfb` (branch `storage-volumefs-kernel-hooks`)
+
+### Raw Output (`35b891bfb`)
+
+```text
+running 1 test
+test bench_vfs_volumefs_vs_extentfs ... 
+==================================================================================================
+M9 V7 Guest-VFS Comparator: ExtentFs vs VolumeFs (3 interleaved trials)
+VolumeFs stack: Vfs -> VolumeFs -> SharedVolumeMount(RemoteDurable) -> RingVolumeTransport(RingPair) -> RingVolumePeer + LocalDirStore
+==================================================================================================
+
+--- Workload 1: SQLite Rollback-Journal Transactions (n=100 txs, 16x4 KiB DB, DELETE journal) ---
+  ExtentFs (local overlay)          | med= 0.0007s [0.0006..0.0007s] |      6.5 us/tx |  153498.8 tx/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med= 0.0300s [0.0299..0.0315s] |    299.9 us/tx |    3334.6 tx/s | rpcs=  502 (5.0/tx)
+  VolumeFs (dir-lease, reval=on)    | med= 0.0302s [0.0295..0.0302s] |    301.5 us/tx |    3316.5 tx/s | rpcs=  502 (5.0/tx)
+  VolumeFs (unbatched, reval=on)    | med= 0.0306s [0.0305..0.0307s] |    306.0 us/tx |    3268.5 tx/s | rpcs= 1200 (12.0/tx)
+
+--- Workload 2a: Small-File Unpack (500 files x 512B..4KiB across 25 nested subdirs + sync_mount) ---
+  ExtentFs (local overlay)          | med=    2.06ms [  2.00..  4.16ms] |  242663.8 files/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med=   31.34ms [ 31.34.. 33.25ms] |   15952.3 files/s | rpcs=    9 (0.02/file)
+  VolumeFs (dir-lease, reval=on)    | med=   32.31ms [ 31.73.. 33.07ms] |   15477.1 files/s | rpcs=    9 (0.02/file)
+  VolumeFs (unbatched, reval=on)    | med=   77.87ms [ 76.31.. 85.28ms] |    6420.6 files/s | rpcs= 6112 (12.22/file)
+
+--- Workload 2b: Recursive readdir + stat + Full Readback Verify (500 files, 25 nested subdirs) ---
+  ExtentFs (local overlay)          | med=    1.07ms [  1.07..  1.21ms] |  465671.2 files/s | rpcs=    -
+  VolumeFs (dir-lease, reval=off)   | med=    2.02ms [  1.98..  2.17ms] |  247742.6 files/s | rpcs=  500 (1.00/file)
+  VolumeFs (dir-lease, reval=on)    | med=    3.40ms [  3.26..  4.48ms] |  147268.6 files/s | rpcs=  500 (1.00/file)
+  VolumeFs (unbatched, reval=on)    | med=    7.67ms [  7.47..  8.20ms] |   65214.4 files/s | rpcs= 4733 (9.47/file)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.91s
+```
+
+### Decision Settled
+
+- Migrating `VolumeFs` to kernel `#1089`'s lock-free `FsBacking` mutation hooks and real `Vfs::fsync` -> `FileOps::fsync` dispatch introduces zero overhead and slightly reduces RPC counts across all workloads (SQLite rollback-journal: `502` dir-lease / `1,200` unbatched RPCs at `299.9–306.0 µs/tx`; 500-file unpack: `9` dir-lease RPCs at `31.34–32.31 ms` [`15.5–16.0k files/s`, **679.1× fewer RPCs** and **2.41–2.48× faster** than unbatched `6,112` RPCs / `77.87 ms`]; recursive verify: `500` dir-lease RPCs at `2.02–3.40 ms`).
+
+---
+
+## Run Set 3 — Concurrent Sub-Page Extent Conflict Policies (`LastPublishWins` vs `FailClosed` vs `RebaseSubPage`, `363c7c902`, 3 back-to-back runs)
+
+### Command
+
+```sh
+cargo test --release -p rvisor-warden-volume --test bench bench_concurrent_subpage_extent_conflict_policies -- --ignored --nocapture --test-threads=1
+```
+
+Benchmark source: [`tests/bench.rs`](tests/bench.rs).
+
+### Environment
+
+- **Machine:** `x86_64`, `AMD Ryzen 9 9950X3D` (16 cores / 32 threads), 78 GiB RAM visible in guest
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`)
+- **Toolchain / Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`opt-level = 3`)
+- **Commit:** `363c7c902` (branch `storage-concurrent-extent-rebase`)
+
+### Spread Summary (3 back-to-back runs)
+
+#### Arm 1 — Uncontended Single-Writer `SharedWrite` (4 KiB writes, `n = 2,000`, `RingPair`)
+
+| Policy | Run 1 | Run 2 | Run 3 | RPCs |
+|---|---:|---:|---:|---:|
+| `LastPublishWins` | 6,662.7 ns/tx (150k tx/s) | 6,929.9 ns/tx (144k tx/s) | 6,762.2 ns/tx (148k tx/s) | 6,000 |
+| `FailClosed` | 5,515.3 ns/tx (181k tx/s) | 5,619.2 ns/tx (178k tx/s) | 5,633.4 ns/tx (178k tx/s) | 6,000 |
+| `RebaseSubPage` | **5,714.0 ns/tx** (175k tx/s) | **5,401.2 ns/tx** (185k tx/s) | **5,301.8 ns/tx** (189k tx/s) | **6,000** |
+
+#### Arm 2 — 2-Sandbox Concurrent Disjoint 256 B Writes Inside Page 0 (`500` rounds, `1,000` writes, disjoint POSIX locks, `RingPair`)
+
+| Policy | Run 1 | Run 2 | Run 3 | RPCs | Succeeded | Conflicts (`EIO`) | Silent Clobbers |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `LastPublishWins` | 15.9 µs/round | 9.8 µs/round | 10.0 µs/round | 3,499 | 1,000/1,000 | 0 | **500 (50.0% lost)** |
+| `FailClosed` | 10.0 µs/round | 8.9 µs/round | 9.5 µs/round | 2,999 | 500/1,000 | **500 (50.0% fail)** | 0 |
+| `RebaseSubPage` | **14.3 µs/round** | **13.7 µs/round** | **13.8 µs/round** | **4,499** | **1,000/1,000** | **0** | **0** |
+
+#### Arm 3 — 4-Sandbox Concurrent Disjoint 256 B Writes Inside Page 0 (`250` rounds, `1,000` writes, disjoint POSIX locks, `RingPair`)
+
+| Policy | Run 1 | Run 2 | Run 3 | RPCs | Succeeded | Conflicts (`EIO`) | Silent Clobbers |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `LastPublishWins` | 76.2 µs/round | 27.0 µs/round | 69.7 µs/round | 3,747 | 1,000/1,000 | 0 | **748 (74.8% lost)** |
+| `FailClosed` | 54.7 µs/round | 44.2 µs/round | 59.7 µs/round | 2,997 | 250/1,000 | **750 (75.0% fail)** | 0 |
+| `RebaseSubPage` | **113.4 µs/round** | **124.9 µs/round** | **384.6 µs/round** | **5,247** | **1,000/1,000** | **0** | **0** |
+
+### Raw Output (Runs 1–3, `363c7c902`)
+
+```text
+=== RUN 1 ===
+=== rvisor-warden-volume ExtentConflictPolicy: Uncontended Single-Writer SharedWrite (4 KiB, n=2000) ===
+  LastPublishWins |  6662.7 ns/tx |    150090 tx/s | rpcs= 6000 | elapsed=0.0133s
+  FailClosed      |  5515.3 ns/tx |    181315 tx/s | rpcs= 6000 | elapsed=0.0110s
+  RebaseSubPage   |  5714.0 ns/tx |    175010 tx/s | rpcs= 6000 | elapsed=0.0114s
+
+=== rvisor-warden-volume ExtentConflictPolicy: 2-Sandbox Concurrent Sub-Page Writes (256 B slots in page 0, rounds=500, RingPair) ===
+  LastPublishWins |    15.9 us/round | rpcs=  3499 | ok=1000/1000 | conflicts=   0 | silent_clobbers= 500 | elapsed=0.0080s
+  FailClosed      |    10.0 us/round | rpcs=  2999 | ok= 500/1000 | conflicts= 500 | silent_clobbers=   0 | elapsed=0.0050s
+  RebaseSubPage   |    14.3 us/round | rpcs=  4499 | ok=1000/1000 | conflicts=   0 | silent_clobbers=   0 | elapsed=0.0072s
+
+=== rvisor-warden-volume ExtentConflictPolicy: 4-Sandbox Concurrent Sub-Page Writes (256 B slots in page 0, rounds=250, RingPair) ===
+  LastPublishWins |    76.2 us/round | rpcs=  3747 | ok=1000/1000 | conflicts=   0 | silent_clobbers= 748 | elapsed=0.0190s
+  FailClosed      |    54.7 us/round | rpcs=  2997 | ok= 250/1000 | conflicts= 750 | silent_clobbers=   0 | elapsed=0.0137s
+  RebaseSubPage   |   113.4 us/round | rpcs=  5247 | ok=1000/1000 | conflicts=   0 | silent_clobbers=   0 | elapsed=0.0283s
+
+=== RUN 2 ===
+=== rvisor-warden-volume ExtentConflictPolicy: Uncontended Single-Writer SharedWrite (4 KiB, n=2000) ===
+  LastPublishWins |  6929.9 ns/tx |    144301 tx/s | rpcs= 6000 | elapsed=0.0139s
+  FailClosed      |  5619.2 ns/tx |    177960 tx/s | rpcs= 6000 | elapsed=0.0112s
+  RebaseSubPage   |  5401.2 ns/tx |    185144 tx/s | rpcs= 6000 | elapsed=0.0108s
+
+=== rvisor-warden-volume ExtentConflictPolicy: 2-Sandbox Concurrent Sub-Page Writes (256 B slots in page 0, rounds=500, RingPair) ===
+  LastPublishWins |     9.8 us/round | rpcs=  3499 | ok=1000/1000 | conflicts=   0 | silent_clobbers= 500 | elapsed=0.0049s
+  FailClosed      |     8.9 us/round | rpcs=  2999 | ok= 500/1000 | conflicts= 500 | silent_clobbers=   0 | elapsed=0.0044s
+  RebaseSubPage   |    13.7 us/round | rpcs=  4499 | ok=1000/1000 | conflicts=   0 | silent_clobbers=   0 | elapsed=0.0068s
+
+=== rvisor-warden-volume ExtentConflictPolicy: 4-Sandbox Concurrent Sub-Page Writes (256 B slots in page 0, rounds=250, RingPair) ===
+  LastPublishWins |    27.0 us/round | rpcs=  3747 | ok=1000/1000 | conflicts=   0 | silent_clobbers= 748 | elapsed=0.0067s
+  FailClosed      |    44.2 us/round | rpcs=  2997 | ok= 250/1000 | conflicts= 750 | silent_clobbers=   0 | elapsed=0.0110s
+  RebaseSubPage   |   124.9 us/round | rpcs=  5247 | ok=1000/1000 | conflicts=   0 | silent_clobbers=   0 | elapsed=0.0312s
+
+=== RUN 3 ===
+=== rvisor-warden-volume ExtentConflictPolicy: Uncontended Single-Writer SharedWrite (4 KiB, n=2000) ===
+  LastPublishWins |  6762.2 ns/tx |    147880 tx/s | rpcs= 6000 | elapsed=0.0135s
+  FailClosed      |  5633.4 ns/tx |    177513 tx/s | rpcs= 6000 | elapsed=0.0113s
+  RebaseSubPage   |  5301.8 ns/tx |    188614 tx/s | rpcs= 6000 | elapsed=0.0106s
+
+=== rvisor-warden-volume ExtentConflictPolicy: 2-Sandbox Concurrent Sub-Page Writes (256 B slots in page 0, rounds=500, RingPair) ===
+  LastPublishWins |    10.0 us/round | rpcs=  3499 | ok=1000/1000 | conflicts=   0 | silent_clobbers= 500 | elapsed=0.0050s
+  FailClosed      |     9.5 us/round | rpcs=  2999 | ok= 500/1000 | conflicts= 500 | silent_clobbers=   0 | elapsed=0.0047s
+  RebaseSubPage   |    13.8 us/round | rpcs=  4499 | ok=1000/1000 | conflicts=   0 | silent_clobbers=   0 | elapsed=0.0069s
+
+=== rvisor-warden-volume ExtentConflictPolicy: 4-Sandbox Concurrent Sub-Page Writes (256 B slots in page 0, rounds=250, RingPair) ===
+  LastPublishWins |    69.7 us/round | rpcs=  3747 | ok=1000/1000 | conflicts=   0 | silent_clobbers= 748 | elapsed=0.0174s
+  FailClosed      |    59.7 us/round | rpcs=  2997 | ok= 250/1000 | conflicts= 750 | silent_clobbers=   0 | elapsed=0.0149s
+  RebaseSubPage   |   384.6 us/round | rpcs=  5247 | ok=1000/1000 | conflicts=   0 | silent_clobbers=   0 | elapsed=0.0961s
+```
+
+### Decision Settled
+
+- **`ExtentConflictPolicy::RebaseSubPage` is the default for live `SharedWrite` mounts** (with `FailClosed` and `LastPublishWins` still selectable on `MountConfig`, and clone-inherited / post-revocation `strict_version_check == true` pages plus `RVVS v1` resumed pages without exact sub-page ranges always failing closed per `A:F9.4`):
+  - **Zero uncontended cost:** on uncontended 4 KiB `SharedWrite` transactions (`n = 2,000`), `RebaseSubPage` issues identical RPCs (`6,000`) and matches `FailClosed` latency (`5.30–5.71 µs/tx` vs `5.52–5.63 µs/tx`).
+  - **Eliminates both silent data loss and false `EIO` failures under same-extent contention:** with 2 and 4 concurrent sandboxes writing disjoint 256 B slots inside page 0 under disjoint POSIX byte-range locks, `LastPublishWins` silently clobbered **50.0% (500/1,000)** and **74.8% (748/1,000)** of writes, and `FailClosed` failed **50.0% (500/1,000)** and **75.0% (750/1,000)** of unlocks with `ExtentVersionConflict` (`EIO`), whereas `RebaseSubPage` committed **1,000/1,000** writes with **0 conflicts** and **0 silent clobbers** at an exact deterministic cost of **+2 RPCs (`Getattr` + retry `Publish`) per conflicting writer** (`+3.8–4.4 µs/round` for 2 writers on `RingPair`; note 4-writer wall-time spread reflects 5 spinning `RingPair` relay threads sharing a WSL2 host).

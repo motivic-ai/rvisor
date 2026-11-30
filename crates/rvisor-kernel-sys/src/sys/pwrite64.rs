@@ -4,7 +4,9 @@ use rvisor_kernel_arch::x86_64::syscall::SYS_PWRITE64 as SYS_PWRITE64_X86_64;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_fs::{FileKind, OpenFlags};
 
-use crate::sys::_fs::{ARM64_SYS_PWRITE64, file_info, offset_from_arg, tri};
+use crate::sys::_fs::{
+    ARM64_SYS_PWRITE64, clamp_write_rlimit_fsize, file_info, offset_from_arg, tri,
+};
 use crate::sys::_sock::{MAX_RW_COUNT, MAX_SOCK_IO, fd_from_arg, require_vfs};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -52,9 +54,21 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         .min(MAX_RW_COUNT)
         .min(MAX_SOCK_IO);
     tri!(check_pwrite(ctx, fd, offset, args.args[2]));
+    let len = tri!(clamp_write_rlimit_fsize(
+        ctx,
+        vfs,
+        fd_table,
+        fd,
+        Some(offset),
+        len
+    ));
     let mut data = vec![0u8; len];
-    tri!(ctx.copy_in(args.args[1], &mut data));
-    vfs.pwrite(ctx.thread, fd_table, fd, offset, &data)
+    let copied = if len == 0 {
+        0
+    } else {
+        tri!(ctx.copy_in_partial(args.args[1], &mut data))
+    };
+    vfs.pwrite(ctx.thread, fd_table, fd, offset, &data[..copied])
         .map(|n| n as u64)
         .into()
 }

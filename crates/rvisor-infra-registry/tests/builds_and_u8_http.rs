@@ -907,3 +907,78 @@ fn template_data_blob_manifest_rejected_without_mutation() {
     assert_eq!(resp.status, 400);
     assert_eq!(registry.get_template("existing-data"), Some(before));
 }
+
+#[test]
+fn http_version_endpoint_header_and_binary_version_flag() {
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-registry");
+    let expected_cli = format!(
+        "rvisor-infra-registry {}\n",
+        rvisor_protocol::BINARY_VERSION_TAG
+    );
+    for flag in ["-V", "--version"] {
+        let out = std::process::Command::new(bin)
+            .arg(flag)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run rvisor-infra-registry version");
+        assert!(
+            out.status.success(),
+            "flag {flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected_cli);
+    }
+
+    let tmp = TempDir::new("version-http");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let clock = Arc::new(ManualClock::new(now_unix_ms()));
+    let registry = Arc::new(
+        ManifestRegistry::open_with_clock(tmp.path().join("state"), clock.clone()).unwrap(),
+    );
+    let addr = spawn_test_server(store, registry, clock, test_gc_config());
+
+    let send_raw = |method: &str, target: &str| -> String {
+        let mut stream =
+            TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let req =
+            format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).expect("write request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read response");
+        raw
+    };
+
+    let expected_hdr = format!(
+        "{}: {}\r\n",
+        rvisor_protocol::X_RVISOR_BINARY_VERSION_HEADER,
+        rvisor_protocol::BINARY_VERSION_TAG
+    );
+
+    let ver_raw = send_raw("GET", "/v1/version");
+    assert!(
+        ver_raw.starts_with("HTTP/1.1 200 OK\r\n"),
+        "unexpected /v1/version response: {ver_raw}"
+    );
+    assert!(
+        ver_raw.contains(&expected_hdr),
+        "missing version header in /v1/version: {ver_raw}"
+    );
+    let (_, ver_body) = ver_raw.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        ver_body,
+        format!("{}\n", rvisor_protocol::BINARY_VERSION_TAG)
+    );
+
+    let health_raw = send_raw("GET", "/healthz");
+    assert!(health_raw.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(
+        health_raw.contains(&expected_hdr),
+        "missing version header in /healthz: {health_raw}"
+    );
+
+    let (post_status, _) = http_request(addr, "POST", "/v1/version", "");
+    assert_eq!(post_status, 405);
+}

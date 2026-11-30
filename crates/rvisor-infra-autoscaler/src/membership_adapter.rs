@@ -34,7 +34,7 @@ use crate::drain::{
 };
 use crate::error::AutoscalerError;
 use crate::rollout::{WorkerEvent, WorkerRolloutState};
-use crate::signals::Locality;
+use crate::signals::{GpuClassSpec, HardwareProfile, Locality};
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_LEADER_ATTEMPTS: usize = 16;
@@ -573,6 +573,12 @@ pub fn worker_record_to_rollout_state(
     }
 }
 
+/// Extract autoscaler [`GpuClassSpec`] entries from a C0 [`WorkerRecord`]'s
+/// `probe.gpu_classes`.
+pub fn gpu_classes_from_worker_record(rec: &WorkerRecord) -> Vec<GpuClassSpec> {
+    GpuClassSpec::from_gpu_slot_classes(&rec.probe.gpu_classes)
+}
+
 /// Convert a C0 [`WorkerRecord`] into a [`WorkerDrainTarget`] for [`crate::DrainOrchestrator`].
 pub fn worker_record_to_drain_target(
     rec: &WorkerRecord,
@@ -581,10 +587,15 @@ pub fn worker_record_to_drain_target(
     free_memory_mib: u32,
     active_jobs: u32,
 ) -> WorkerDrainTarget {
+    let hardware = if !rec.probe.gpu_classes.is_empty() {
+        HardwareProfile::from_probe(&rec.probe)
+    } else {
+        None
+    };
     WorkerDrainTarget {
         worker_id: rec.worker_id,
         shape_class,
-        hardware: None,
+        hardware,
         locality: Locality::new(
             rec.locality.region_id.clone(),
             rec.locality.az_id.clone(),
@@ -1073,5 +1084,86 @@ mod tests {
         let target = worker_record_to_drain_target(&rec, 1, 4000, 8192, 3);
         assert!(!target.draining);
         assert!(target.rebalance_cordoned);
+    }
+
+    #[test]
+    fn worker_record_gpu_classes_wire_into_drain_target_hardware_profile() {
+        use rvisor_protocol::{GpuClass, GpuSlotClass};
+
+        let mut probe_a100 = sample_join_req("gpu-a100", 41080, false).probe;
+        probe_a100.gpu_count = 4;
+        probe_a100.gpu_classes = vec![GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x20b2,
+                memory_mib: 81_920,
+                driver_version: "580.105.08".into(),
+                mig_profile: String::new(),
+            },
+            model: "NVIDIA A100-SXM4-80GB".into(),
+            count: 4,
+        }];
+
+        let rec_a100 = WorkerRecord {
+            worker_id: 80,
+            identity: "gpu-a100".into(),
+            listen_addr: "127.0.0.1:41080".into(),
+            probe: probe_a100,
+            locality: MembershipLocality::new("us-west-2", "us-west-2a", "vpc-gpu"),
+            lease_term: LeaseTerm(1),
+            lease_renewal_seq: 0,
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0u8; 32],
+            telemetry_interval_ms: 5_000,
+            status: WorkerStatus::Active,
+        };
+
+        let specs = gpu_classes_from_worker_record(&rec_a100);
+        assert_eq!(
+            specs,
+            vec![GpuClassSpec::new("NVIDIA A100-SXM4-80GB", 4, true)]
+        );
+        let target = worker_record_to_drain_target(&rec_a100, 2, 16_000, 65_536, 0);
+        assert_eq!(
+            target.hardware,
+            Some(HardwareProfile::new(
+                HostArch::X86_64,
+                true,
+                Some(GpuClassSpec::new("NVIDIA A100-SXM4-80GB", 4, true)),
+            ))
+        );
+
+        // MIG-only worker derives non-checkpointable GpuClassSpec.
+        let mut rec_mig = rec_a100.clone();
+        rec_mig.worker_id = 81;
+        rec_mig.probe.gpu_count = 1;
+        rec_mig.probe.gpu_classes = vec![GpuSlotClass {
+            class: GpuClass {
+                pci_vendor_id: 0x10de,
+                pci_device_id: 0x2330,
+                memory_mib: 10_240,
+                driver_version: "580.105.08".into(),
+                mig_profile: "1g.10gb".into(),
+            },
+            model: "NVIDIA H100 80GB HBM3".into(),
+            count: 7,
+        }];
+        let mig_target = worker_record_to_drain_target(&rec_mig, 3, 16_000, 65_536, 0);
+        assert_eq!(
+            mig_target.hardware.unwrap().gpu,
+            Some(GpuClassSpec::new(
+                "NVIDIA H100 80GB HBM3 (1g.10gb)",
+                7,
+                false
+            ))
+        );
+
+        // Empty gpu_classes keeps hardware = None (backward-compatible legacy behavior).
+        let mut rec_empty = rec_a100;
+        rec_empty.probe.gpu_classes.clear();
+        assert!(gpu_classes_from_worker_record(&rec_empty).is_empty());
+        let empty_target = worker_record_to_drain_target(&rec_empty, 1, 16_000, 65_536, 0);
+        assert_eq!(empty_target.hardware, None);
     }
 }

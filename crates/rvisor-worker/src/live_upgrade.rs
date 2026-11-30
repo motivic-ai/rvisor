@@ -19,7 +19,7 @@ use std::io::{IoSlice, IoSliceMut, Read, Write};
 #[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
 #[cfg(unix)]
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,10 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 use rvisor_protocol::{JobId, LeaderTerm, LeaseTerm, WorkerId};
+use rvisor_worker_switch::{SwitchUpgradeError, UpgradeCommitSummary, UpgradePrepareSummary};
+
+#[cfg(unix)]
+use crate::net::{NetConfig, StandbyWorkerNet, WorkerNet};
 
 /// Magic header for binary-encoded [`HandoverEnvelope`] payloads.
 pub const HANDOVER_ENVELOPE_MAGIC: [u8; 4] = *b"RVWU";
@@ -80,6 +84,8 @@ pub enum UpgradeError {
     Rejected { reason: String },
     /// Standby receiver rejected a peer whose `SO_PEERCRED` UID did not match `geteuid()`.
     PeerAuthFailed { expected_uid: u32, peer_uid: u32 },
+    /// Virtual switch two-phase handover failed.
+    SwitchUpgrade(SwitchUpgradeError),
     /// No valid `rvisor-warden` binary could be resolved.
     WardenBinaryNotFound(String),
     /// Operation is not supported on the current operating system.
@@ -105,6 +111,7 @@ impl fmt::Display for UpgradeError {
                 f,
                 "handover peer UID mismatch: expected {expected_uid}, got {peer_uid}"
             ),
+            Self::SwitchUpgrade(err) => write!(f, "switch live upgrade failed: {err}"),
             Self::WardenBinaryNotFound(msg) => write!(f, "warden binary resolution failed: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported on this platform: {msg}"),
         }
@@ -115,6 +122,7 @@ impl std::error::Error for UpgradeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::SwitchUpgrade(err) => Some(err),
             _ => None,
         }
     }
@@ -123,6 +131,12 @@ impl std::error::Error for UpgradeError {
 impl From<io::Error> for UpgradeError {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+impl From<SwitchUpgradeError> for UpgradeError {
+    fn from(err: SwitchUpgradeError) -> Self {
+        Self::SwitchUpgrade(err)
     }
 }
 
@@ -731,13 +745,16 @@ fn read_length_prefixed(
 }
 
 /// Send a [`HandoverEnvelope`] and all associated file descriptors over `sock` in bounded
-/// `SCM_RIGHTS` batches, then await the standby worker's [`HandoverAck`].
+/// `SCM_RIGHTS` batches without waiting for [`HandoverAck`].
+///
+/// Split from [`recv_handover_ack`] so callers performing a two-phase switch handover can run
+/// Phase 1 prepare on the transferred standby switch socket before awaiting the final ack.
 #[cfg(target_os = "linux")]
-pub fn send_handover(
+pub fn send_handover_request(
     sock: &UnixStream,
     envelope: &HandoverEnvelope,
     fds: &[BorrowedFd<'_>],
-) -> Result<HandoverAck, UpgradeError> {
+) -> Result<(), UpgradeError> {
     let expected_fds = envelope.expected_fd_count()?;
     if fds.len() != expected_fds {
         return Err(UpgradeError::Protocol(format!(
@@ -753,8 +770,46 @@ pub fn send_handover(
         send_batch_with_fds(sock, chunk)?;
     }
 
+    Ok(())
+}
+
+/// Non-Linux stub for [`send_handover_request`].
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn send_handover_request(
+    _sock: &UnixStream,
+    _envelope: &HandoverEnvelope,
+    _fds: &[BorrowedFd<'_>],
+) -> Result<(), UpgradeError> {
+    Err(UpgradeError::Unsupported(
+        "SCM_RIGHTS live worker handover is only supported on Linux",
+    ))
+}
+
+/// Read the standby worker's [`HandoverAck`] reply from `sock`.
+#[cfg(target_os = "linux")]
+pub fn recv_handover_ack(sock: &UnixStream) -> Result<HandoverAck, UpgradeError> {
     let ack_bytes = read_length_prefixed(sock, MAX_HANDOVER_ACK_BYTES, "handover ack")?;
     HandoverAck::decode(&ack_bytes)
+}
+
+/// Non-Linux stub for [`recv_handover_ack`].
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn recv_handover_ack(_sock: &UnixStream) -> Result<HandoverAck, UpgradeError> {
+    Err(UpgradeError::Unsupported(
+        "SCM_RIGHTS live worker handover is only supported on Linux",
+    ))
+}
+
+/// Send a [`HandoverEnvelope`] and all associated file descriptors over `sock` in bounded
+/// `SCM_RIGHTS` batches, then await the standby worker's [`HandoverAck`].
+#[cfg(target_os = "linux")]
+pub fn send_handover(
+    sock: &UnixStream,
+    envelope: &HandoverEnvelope,
+    fds: &[BorrowedFd<'_>],
+) -> Result<HandoverAck, UpgradeError> {
+    send_handover_request(sock, envelope, fds)?;
+    recv_handover_ack(sock)
 }
 
 /// Non-Linux stub for [`send_handover`].
@@ -938,6 +993,308 @@ impl WorkerUpgradeCoordinator {
                 Err(err)
             }
         }
+    }
+
+    /// Execute the end-to-end worker + virtual switch live self-upgrade (`U5` + `StandbySwitch`).
+    ///
+    /// When `net` is `Some`:
+    /// 1. Allocates a `UnixStream::pair()` (`active_switch_sock`, `standby_switch_sock`), sets
+    ///    `standby_switch_fd_count = 1` on the wire envelope, and sends `[listen_fds,
+    ///    standby_switch_sock, job_fds]` over `handover_sock`.
+    /// 2. Runs Phase 1 switch prepare (`net.prepare_live_upgrade(&active_switch_sock)`) while the
+    ///    active switch remains live and continues forwarding frames.
+    /// 3. Awaits the standby worker's [`HandoverAck`]:
+    ///    - On [`HandoverAck::Accepted`]: transitions `Upgrading -> HandedOff` and runs Phase 2
+    ///      commit (`net.commit_live_upgrade(&active_switch_sock)`), stopping the switch, joining
+    ///      its thread, and detaching live SHM rings without setting `STATE_CLOSED`.
+    ///    - On [`HandoverAck::Rejected`] or any transport/timeout/switch-prepare error: rolls back
+    ///      `Upgrading -> Active` without stopping `net`, leaving all live sandboxes uninterrupted.
+    #[cfg(unix)]
+    pub fn execute_handover_with_net(
+        &mut self,
+        handover_sock: &UnixStream,
+        envelope: &HandoverEnvelope,
+        listen_fds: &[BorrowedFd<'_>],
+        job_fds: &[BorrowedFd<'_>],
+        net: Option<&WorkerNet>,
+        ack_timeout: Duration,
+    ) -> Result<WorkerNetHandoverOutcome, UpgradeError> {
+        if self.state != WorkerUpgradeState::Upgrading {
+            return Err(UpgradeError::InvalidState {
+                expected: WorkerUpgradeState::Upgrading,
+                actual: self.state,
+            });
+        }
+
+        if listen_fds.len() != usize::from(envelope.listen_fd_count) {
+            self.state = WorkerUpgradeState::Active;
+            return Err(UpgradeError::Protocol(format!(
+                "listen_fds length ({}) does not match envelope.listen_fd_count ({})",
+                listen_fds.len(),
+                envelope.listen_fd_count
+            )));
+        }
+        let expected_job_fds: usize = envelope
+            .jobs
+            .iter()
+            .try_fold(0usize, |acc, j| acc.checked_add(usize::from(j.fd_count)))
+            .ok_or_else(|| {
+                self.state = WorkerUpgradeState::Active;
+                UpgradeError::Protocol("job FD count overflow".into())
+            })?;
+        if job_fds.len() != expected_job_fds {
+            self.state = WorkerUpgradeState::Active;
+            return Err(UpgradeError::Protocol(format!(
+                "job_fds length ({}) does not match envelope job FD total ({expected_job_fds})",
+                job_fds.len()
+            )));
+        }
+
+        let prev_read = handover_sock.read_timeout().ok().flatten();
+        let prev_write = handover_sock.write_timeout().ok().flatten();
+
+        if let Err(err) = handover_sock
+            .set_read_timeout(Some(ack_timeout))
+            .and_then(|()| handover_sock.set_write_timeout(Some(ack_timeout)))
+        {
+            let _ = handover_sock.set_read_timeout(prev_read);
+            let _ = handover_sock.set_write_timeout(prev_write);
+            self.state = WorkerUpgradeState::Active;
+            return Err(UpgradeError::Io(err));
+        }
+
+        let mut wire_envelope = envelope.clone();
+        wire_envelope.standby_switch_fd_count = u16::from(net.is_some());
+
+        let result = match net {
+            Some(worker_net) => (|| -> Result<WorkerNetHandoverOutcome, UpgradeError> {
+                let (active_switch_sock, standby_switch_sock) = UnixStream::pair()?;
+                active_switch_sock.set_read_timeout(Some(ack_timeout))?;
+                active_switch_sock.set_write_timeout(Some(ack_timeout))?;
+
+                let mut all_fds = Vec::with_capacity(listen_fds.len() + 1 + job_fds.len());
+                all_fds.extend_from_slice(listen_fds);
+                all_fds.push(standby_switch_sock.as_fd());
+                all_fds.extend_from_slice(job_fds);
+
+                send_handover_request(handover_sock, &wire_envelope, &all_fds)?;
+                // Release our local copy of the peer end so EOF propagates immediately if standby
+                // drops its side on abort/failure.
+                drop(standby_switch_sock);
+
+                let switch_prepare = worker_net.prepare_live_upgrade(&active_switch_sock)?;
+                let ack = recv_handover_ack(handover_sock)?;
+                match ack {
+                    HandoverAck::Accepted { .. } => {
+                        self.state = WorkerUpgradeState::HandedOff;
+                        let switch_commit = worker_net.commit_live_upgrade(&active_switch_sock)?;
+                        Ok(WorkerNetHandoverOutcome {
+                            ack,
+                            switch_prepare: Some(switch_prepare),
+                            switch_commit: Some(switch_commit),
+                        })
+                    }
+                    HandoverAck::Rejected { reason } => Err(UpgradeError::Rejected { reason }),
+                }
+            })(),
+            None => (|| -> Result<WorkerNetHandoverOutcome, UpgradeError> {
+                let mut all_fds = Vec::with_capacity(listen_fds.len() + job_fds.len());
+                all_fds.extend_from_slice(listen_fds);
+                all_fds.extend_from_slice(job_fds);
+
+                let ack = send_handover(handover_sock, &wire_envelope, &all_fds)?;
+                match ack {
+                    HandoverAck::Accepted { .. } => {
+                        self.state = WorkerUpgradeState::HandedOff;
+                        Ok(WorkerNetHandoverOutcome {
+                            ack,
+                            switch_prepare: None,
+                            switch_commit: None,
+                        })
+                    }
+                    HandoverAck::Rejected { reason } => Err(UpgradeError::Rejected { reason }),
+                }
+            })(),
+        };
+
+        let _ = handover_sock.set_read_timeout(prev_read);
+        let _ = handover_sock.set_write_timeout(prev_write);
+
+        if result.is_err() && self.state == WorkerUpgradeState::Upgrading {
+            self.state = WorkerUpgradeState::Active;
+        }
+        result
+    }
+}
+
+/// Summary returned by [`WorkerUpgradeCoordinator::execute_handover_with_net`] on commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerNetHandoverOutcome {
+    pub ack: HandoverAck,
+    pub switch_prepare: Option<UpgradePrepareSummary>,
+    pub switch_commit: Option<UpgradeCommitSummary>,
+}
+
+/// Decoded handover payload and split file descriptors received by the standby worker.
+#[cfg(unix)]
+pub struct ReceivedWorkerHandover {
+    pub envelope: HandoverEnvelope,
+    pub listen_fds: Vec<OwnedFd>,
+    pub job_fds: Vec<OwnedFd>,
+    pub standby_switch_sock: Option<UnixStream>,
+}
+
+/// Receive a [`HandoverEnvelope`] and its transferred FDs on the standby worker, splitting them
+/// in wire order: `listen_fds`, optional `standby_switch_sock` (when `standby_switch_fd_count == 1`),
+/// and `job_fds`.
+#[cfg(unix)]
+pub fn recv_worker_handover(sock: &UnixStream) -> Result<ReceivedWorkerHandover, UpgradeError> {
+    let (envelope, fds) = recv_handover(sock)?;
+    if envelope.standby_switch_fd_count > 1 {
+        return Err(UpgradeError::Protocol(format!(
+            "standby_switch_fd_count {} exceeds supported maximum (1)",
+            envelope.standby_switch_fd_count
+        )));
+    }
+    let listen_count = usize::from(envelope.listen_fd_count);
+    let switch_count = usize::from(envelope.standby_switch_fd_count);
+    let mut iter = fds.into_iter();
+    let listen_fds: Vec<OwnedFd> = iter.by_ref().take(listen_count).collect();
+    let standby_switch_sock = if switch_count == 1 {
+        let fd = iter.next().ok_or_else(|| {
+            UpgradeError::Protocol("missing standby switch FD in handover payload".into())
+        })?;
+        Some(UnixStream::from(fd))
+    } else {
+        None
+    };
+    let job_fds: Vec<OwnedFd> = iter.collect();
+    Ok(ReceivedWorkerHandover {
+        envelope,
+        listen_fds,
+        job_fds,
+        standby_switch_sock,
+    })
+}
+
+/// Prepared standby-worker handover session holding transferred FDs and an optional read-only
+/// [`StandbyWorkerNet`] (zero shared-memory writes until [`Self::accept_and_commit`]).
+#[cfg(unix)]
+pub struct StandbyHandoverSession {
+    pub envelope: HandoverEnvelope,
+    pub listen_fds: Vec<OwnedFd>,
+    pub job_fds: Vec<OwnedFd>,
+    standby_switch_sock: Option<UnixStream>,
+    standby_net: Option<StandbyWorkerNet>,
+}
+
+/// Live state owned by the standby worker after [`StandbyHandoverSession::accept_and_commit`].
+#[cfg(unix)]
+pub struct CommittedWorkerHandover {
+    pub envelope: HandoverEnvelope,
+    pub listen_fds: Vec<OwnedFd>,
+    pub job_fds: Vec<OwnedFd>,
+    pub net: Option<WorkerNet>,
+}
+
+#[cfg(unix)]
+fn propagate_socket_timeouts(from: &UnixStream, to: &UnixStream) -> io::Result<()> {
+    to.set_read_timeout(from.read_timeout()?)?;
+    to.set_write_timeout(from.write_timeout()?)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+impl StandbyHandoverSession {
+    /// Receive the handover envelope + FDs on `handover_sock` and, if the active worker transferred
+    /// a standby switch socket (`standby_switch_fd_count == 1`), run Phase 1 switch prepare in
+    /// lockstep with the active worker (zero SHM writes).
+    pub fn prepare(
+        handover_sock: &UnixStream,
+        net_cfg: Option<(&NetConfig, WorkerId, u16, [u8; 32])>,
+    ) -> Result<Self, UpgradeError> {
+        let received = recv_worker_handover(handover_sock)?;
+        let (standby_switch_sock, standby_net) = match received.standby_switch_sock {
+            Some(switch_sock) => {
+                let (cfg, worker_id, region_id, tunnel_key) = net_cfg.ok_or_else(|| {
+                    UpgradeError::Protocol(
+                        "active worker transferred a standby switch FD but standby has no NetConfig"
+                            .into(),
+                    )
+                })?;
+                propagate_socket_timeouts(handover_sock, &switch_sock)?;
+                let standby_net = StandbyWorkerNet::prepare_from_peer(
+                    cfg,
+                    worker_id,
+                    region_id,
+                    tunnel_key,
+                    &switch_sock,
+                )?;
+                (Some(switch_sock), Some(standby_net))
+            }
+            None => (None, None),
+        };
+        Ok(Self {
+            envelope: received.envelope,
+            listen_fds: received.listen_fds,
+            job_fds: received.job_fds,
+            standby_switch_sock,
+            standby_net,
+        })
+    }
+
+    /// Borrow the prepared [`StandbyWorkerNet`], if the active worker transferred one.
+    pub fn standby_net(&self) -> Option<&StandbyWorkerNet> {
+        self.standby_net.as_ref()
+    }
+
+    /// Accept the handover by sending [`HandoverAck::Accepted`] over `handover_sock` and, if a
+    /// [`StandbyWorkerNet`] was prepared, committing it into a live [`WorkerNet`] in lockstep with
+    /// the active worker's Phase 2 commit.
+    pub fn accept_and_commit(
+        self,
+        handover_sock: &UnixStream,
+        standby_pid: u32,
+        standby_version: u64,
+    ) -> Result<CommittedWorkerHandover, UpgradeError> {
+        send_handover_ack(
+            handover_sock,
+            &HandoverAck::Accepted {
+                standby_pid,
+                standby_version,
+            },
+        )?;
+        let net = match (self.standby_net, self.standby_switch_sock) {
+            (Some(standby_net), Some(switch_sock)) => {
+                propagate_socket_timeouts(handover_sock, &switch_sock)?;
+                Some(standby_net.commit_from_peer(&switch_sock)?)
+            }
+            _ => None,
+        };
+        Ok(CommittedWorkerHandover {
+            envelope: self.envelope,
+            listen_fds: self.listen_fds,
+            job_fds: self.job_fds,
+            net,
+        })
+    }
+
+    /// Abort the prepared switch upgrade (zero SHM writes) and send [`HandoverAck::Rejected`] back
+    /// to the active worker so it rolls back cleanly to [`WorkerUpgradeState::Active`].
+    pub fn reject_and_abort(
+        self,
+        handover_sock: &UnixStream,
+        reason: impl Into<String>,
+    ) -> Result<(), UpgradeError> {
+        if let Some(standby_net) = self.standby_net {
+            standby_net.abort();
+        }
+        send_handover_ack(
+            handover_sock,
+            &HandoverAck::Rejected {
+                reason: reason.into(),
+            },
+        )
     }
 }
 

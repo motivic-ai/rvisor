@@ -4589,7 +4589,7 @@ fn print_root_help() {
          \x20 function <SUBCMD>            Manage function pools (create|ls|get|update|rm|internal-ls)\n\
          \x20 cron <SUBCMD>                Manage cron triggers (create|ls|get|update|rm|internal-ls)\n\
          \x20 workflow <SUBCMD>            Manage workflow definitions, runs, and durable step checkpoints\n\
-         \x20 machines <SUBCMD>            Inspect offline Machine Registry and binary rollout skew (ls|show|cpu-class|check-version)\n\
+         \x20 machines <SUBCMD>            Inspect Machine Registry, probe host hardware, and run AMI hillclimb (ls|show|cpu-class|check-version|probe|hillclimb)\n\
          \x20 local up | up                Start a one-command local stack (real or sim)\n\
          \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
          EXIT CODES:\n\

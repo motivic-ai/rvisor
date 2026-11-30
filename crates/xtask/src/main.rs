@@ -9,6 +9,7 @@
 //!   (natively on Linux; inside the arm64 Linux dev container on macOS)
 //! - `conform [args...]`: runs the conformance harness (`rvisor-conformance`, release build)
 //! - `bench <name> [args...]`: runs benchmarks and scoreboards (`rvisor-bench`, release build);
+//!   `bench des [args...]` runs `cargo bench -p rvisor-infra-autoscaler --bench des_backtest`;
 //!   `bench hooks [args...]` runs `cargo bench -p rvisor-infra-scheduler --bench hook_chain`;
 //!   `bench net` runs `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`;
 //!   `bench storage [suite...]` runs the storage swath's `storage_runsc_bench` (rootfs/volume),
@@ -18,6 +19,7 @@
 //! - `fixtures [--arch arm64|x86_64|all] [--ubuntu]`: builds the musl-static gate test binaries under
 //!   `target/fixtures/` and fetches a pinned static musl `busybox`; `--ubuntu` also fetches and unpacks
 //!   a pinned Ubuntu 24.04 root filesystem (choices and costs in `BENCHMARKS.md`)
+//! - `-V`, `--version`, `version`: prints the `vN` binary version tag (`xtask v1`)
 
 mod untar;
 
@@ -29,6 +31,11 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+/// Mirrors `rvisor_protocol::BINARY_VERSION_TAG` so `xtask` stays dependency-free for instant
+/// bootstrap; drift against `crates/rvisor-protocol/src/lib.rs` is caught by `verify_repo_policies`
+/// and unit tests.
+const BINARY_VERSION_TAG: &str = "v1";
 
 const DEV_IMAGE_TAG: &str = "rvisor-dev:arm64";
 const DEV_DOCKERFILE: &str = "docker/dev.Dockerfile";
@@ -91,6 +98,10 @@ fn main() {
         "local-stack" => cmd_local_stack(&root, &args[1..]),
         "e2e" => cmd_e2e(&root, &args[1..]),
         "fixtures" => cmd_fixtures(&root, &args[1..]),
+        "-V" | "--version" | "version" => {
+            println!("xtask {BINARY_VERSION_TAG}");
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -116,6 +127,7 @@ fn print_usage() {
          \x20                                        Run <crate>'s tests on Linux (native or arm64 dev container)\n\
          \x20 conform [args...]                      Run conformance suite in release mode (rvisor-conformance)\n\
          \x20 bench <name> [args...]                 Run benchmark or scoreboard in release mode (e.g. `bench join`)\n\
+         \x20 bench des [args...]                    Run the autoscaler DES backtester bench (`des_backtest`)\n\
          \x20 bench hooks [args...]                  Run the scheduler hook chain scaling bench (`hook_chain`)\n\
          \x20 bench net [args...]                    Run the network swath's guest TCP bench (`guest_tcp_3col`)\n\
          \x20 bench storage [suite...]               Run the storage swath's benches (rootfs/volume, snapshot, shared-volume V7)\n\
@@ -124,7 +136,8 @@ fn print_usage() {
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
          \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu]\n\
          \x20                                        Build musl-static gate test fixtures; with --ubuntu, also\n\
-         \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem"
+         \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem\n\
+         \x20 -V, --version, version                 Print the `vN` binary version tag"
     );
 }
 
@@ -335,6 +348,13 @@ fn cmd_conform(root: &Path, args: &[String]) -> Result<(), String> {
 
 fn build_bench_cargo_args(args: &[String]) -> Vec<String> {
     let mut cargo_args: Vec<String> = match args.first().map(String::as_str) {
+        Some("des") => vec![
+            "bench".to_owned(),
+            "-p".to_owned(),
+            "rvisor-infra-autoscaler".to_owned(),
+            "--bench".to_owned(),
+            "des_backtest".to_owned(),
+        ],
         Some("net") => vec![
             "bench".to_owned(),
             "-p".to_owned(),
@@ -1431,6 +1451,7 @@ fn verify_repo_policies(root: &Path) -> Result<(), String> {
     }
 
     verify_toolchain_alignment(root)?;
+    verify_binary_version_alignment(root)?;
 
     Ok(())
 }
@@ -1513,6 +1534,35 @@ fn check_toolchain_dockerfile_match(toolchain_toml: &str, dockerfile: &str) -> R
     if !matched {
         return Err(format!(
             "toolchain drift: {DEV_DOCKERFILE} `FROM rust:...` does not match rust-toolchain.toml channel `{channel}`"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_binary_version_alignment(root: &Path) -> Result<(), String> {
+    let protocol_lib = root.join("crates/rvisor-protocol/src/lib.rs");
+    let text = fs::read_to_string(&protocol_lib)
+        .map_err(|e| format!("failed to read {}: {e}", protocol_lib.display()))?;
+    check_binary_version_tag_match(&text, BINARY_VERSION_TAG)
+}
+
+fn check_binary_version_tag_match(protocol_lib_rs: &str, xtask_tag: &str) -> Result<(), String> {
+    let protocol_tag = protocol_lib_rs.lines().find_map(|raw| {
+        let line = raw.trim();
+        let rhs = line.strip_prefix("pub const BINARY_VERSION_TAG: &str =")?;
+        let val = rhs.trim().trim_end_matches(';').trim();
+        let unquoted = val.strip_prefix('"')?.strip_suffix('"')?;
+        (!unquoted.is_empty()).then_some(unquoted)
+    });
+    let Some(protocol_tag) = protocol_tag else {
+        return Err(
+            "crates/rvisor-protocol/src/lib.rs is missing `pub const BINARY_VERSION_TAG: &str = \"...\";`"
+                .into(),
+        );
+    };
+    if protocol_tag != xtask_tag {
+        return Err(format!(
+            "binary version drift: xtask BINARY_VERSION_TAG (`{xtask_tag}`) does not match rvisor-protocol (`{protocol_tag}`)"
         ));
     }
     Ok(())
@@ -2527,10 +2577,69 @@ mod tests {
     }
 
     #[test]
-    fn build_bench_cargo_args_routes_hooks_net_and_rvisor_bench() {
+    fn binary_version_tag_matches_rvisor_protocol() {
+        verify_binary_version_alignment(&workspace_root()).unwrap();
+        assert!(
+            check_binary_version_tag_match("pub const BINARY_VERSION_TAG: &str = \"v1\";\n", "v1")
+                .is_ok()
+        );
+        assert!(
+            check_binary_version_tag_match("pub const BINARY_VERSION_TAG: &str = \"v2\";\n", "v1")
+                .is_err()
+        );
+        assert!(check_binary_version_tag_match("// missing\n", "v1").is_err());
+    }
+
+    #[test]
+    fn build_bench_cargo_args_routes_des_hooks_net_and_rvisor_bench() {
         let build = |args: &[&str]| {
             build_bench_cargo_args(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
         };
+
+        assert_eq!(
+            build(&["des"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-autoscaler",
+                "--bench",
+                "des_backtest",
+            ]
+        );
+        assert_eq!(
+            build(&["des", "--foo"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-autoscaler",
+                "--bench",
+                "des_backtest",
+                "--",
+                "--foo",
+            ]
+        );
+        assert_eq!(
+            build(&["des", "--", "--foo"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-autoscaler",
+                "--bench",
+                "des_backtest",
+                "--",
+                "--foo",
+            ]
+        );
+        assert_eq!(
+            build(&["des", "--"]),
+            vec![
+                "bench",
+                "-p",
+                "rvisor-infra-autoscaler",
+                "--bench",
+                "des_backtest",
+            ]
+        );
 
         assert_eq!(
             build(&["hooks"]),

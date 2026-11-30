@@ -120,6 +120,34 @@ impl EventsState {
     pub(crate) fn active_open_count(&self) -> usize {
         self.inner.lock().unwrap().open_seen.len()
     }
+
+    /// Export per-open `seen_generation` entries in deterministic ascending `open_id` order.
+    pub(crate) fn export_open_seen(&self) -> Vec<(u64, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let mut out: Vec<(u64, u64)> = inner
+            .open_seen
+            .iter()
+            .map(|(&open_id, &seen)| (open_id, seen))
+            .collect();
+        out.sort_by_key(|&(open_id, _)| open_id);
+        out
+    }
+
+    /// Restore event counters and per-open `seen_generation` entries mapped to new `open_id`s.
+    pub(crate) fn restore_state(
+        &self,
+        counters: EventCounters,
+        open_seen: &[(u64, u64)],
+        open_id_map: &HashMap<u64, u64>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.counters = counters;
+        for &(old_open_id, seen_gen) in open_seen {
+            if let Some(&new_open_id) = open_id_map.get(&old_open_id) {
+                inner.open_seen.insert(new_open_id, seen_gen);
+            }
+        }
+    }
 }
 
 /// `AttrOps` implementation for `/run/rvisor/events` (`0o444`, `FreshOnOffsetZero`).

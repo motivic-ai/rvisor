@@ -767,6 +767,7 @@ impl Worker {
             inherit_warden_stdout: std::env::var_os("RVISOR_WORKER_NET_GUEST_STDOUT").is_some(),
             peer_key_file: None,
             cgroup_root: None,
+            pager_admin_sock: None,
             net,
             spec_validator: None,
             snapshot_committed_hook: None,

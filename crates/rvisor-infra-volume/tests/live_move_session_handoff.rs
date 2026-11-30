@@ -896,3 +896,59 @@ fn bench_live_move_volume_handoff() {
         percentile_us(&trial_flush_p50, 50.0),
     );
 }
+
+#[test]
+fn concurrent_same_extent_subpage_rebase_over_real_volume_server() {
+    let stack = TestVolumeStack::new("subpage-rebase-real-srv", VolumeServiceConfig::default());
+    let vol_id = 404u64;
+    stack.create_volume(vol_id);
+
+    let mount_a = stack.mount(vol_id, JobId::new(1, 401), PlacementEpoch(1));
+    let mount_b = stack.mount(vol_id, JobId::new(1, 402), PlacementEpoch(1));
+    let reader = stack.mount(vol_id, JobId::new(1, 403), PlacementEpoch(1));
+
+    // Seed a 512-byte file at extent version 1.
+    let attr = mount_a
+        .create(ROOT_INODE, "shared-page.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_init = mount_a
+        .open(attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    mount_a.write(h_init, 0, &vec![b'0'; 512]).unwrap();
+    mount_a.close(h_init).unwrap();
+
+    // Both sandboxes open concurrently under SharedWrite, acquire disjoint POSIX byte-range locks
+    // inside page 0, and write disjoint 256-byte slots based on version 1.
+    let h_a = mount_a.open(attr.inode, OpenFlags::SHARED_WRITE).unwrap();
+    let h_b = mount_b.open(attr.inode, OpenFlags::SHARED_WRITE).unwrap();
+    assert_eq!(
+        mount_a
+            .lock(attr.inode, 1, LockKind::Exclusive, 0, 256)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    assert_eq!(
+        mount_b
+            .lock(attr.inode, 2, LockKind::Exclusive, 256, 256)
+            .unwrap(),
+        LockResult::Acquired
+    );
+    mount_a.write(h_a, 0, &vec![b'A'; 256]).unwrap();
+    mount_b.write(h_b, 256, &vec![b'B'; 256]).unwrap();
+
+    // A unlocks first (commits v1 -> v2), then B unlocks against stale v1:
+    // server returns RVVM ExtentVersionConflict, B rebases ONLY [256..512) onto v2, and commits v3!
+    mount_a.unlock(attr.inode, 1, 0, 256).unwrap();
+    mount_b.unlock(attr.inode, 2, 256, 256).unwrap();
+    mount_a.close(h_a).unwrap();
+    mount_b.close(h_b).unwrap();
+
+    // Independent reader verifies BOTH disjoint sub-page writes survived on the real server.
+    let h_r = reader.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+    let final_bytes = reader.read(h_r, 0, 512).unwrap();
+    reader.close(h_r).unwrap();
+    assert_eq!(&final_bytes[0..256], &vec![b'A'; 256][..]);
+    assert_eq!(&final_bytes[256..512], &vec![b'B'; 256][..]);
+
+    stack.shutdown();
+}
