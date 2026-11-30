@@ -1,13 +1,19 @@
 //! External GC root provider traits and in-memory test implementations (`A:F18.1`, `B:F13`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use rustls::ClientConfig;
+use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobClass, BlobId};
 use rvisor_infra_data::{DEFAULT_MAX_BLOB_ROOTS_TOTAL, DataClient};
 use rvisor_infra_log::{LiveJobRoot, LogClient, SharedShardLog};
-use rvisor_infra_volume::{DEFAULT_MAX_VOLUME_GC_ROOTS, MAX_GC_ROOTS_PAGE, VolumeClient};
+use rvisor_infra_volume::{
+    DEFAULT_MAX_VOLUME_GC_ROOTS, MAX_GC_ROOTS_PAGE, VolumeClient, VolumeError,
+};
 use rvisor_protocol::JobId;
 
 use crate::error::RegistryError;
@@ -540,24 +546,71 @@ impl LiveRootSource for CompositeLiveRootSource {
 ///   `root_set_epoch`: every `AllGcRoots` page returns the server's monotonic `root_set_epoch`,
 ///   and if it changes mid-walk the client discards torn partial pages and restarts from
 ///   `cursor = None` (failing closed after `max_retries`).
-/// - **Across configured servers**, endpoints are queried sequentially within one shared walk
-///   deadline:
-///   - Under **static volume sharding** (each volume owned by a fixed server), each server's
-///     root set is independent and atomic, so sequential walks are safe.
-///   - Under **Raft-replicated volume groups** (where leadership may move among members of the
-///     same group), querying every configured member unions the leader's and followers' root
-///     sets so roots held by a lagging replica survive GC alongside newly committed roots.
+/// - **Across configured volume shards**, each entry in `addrs` represents one independent
+///   volume shard:
+///   - A single address (`host:port`, `[::1]:port`, or `unix:///path`) queries that server directly.
+///   - A comma-separated replica list (`n1:p1,n2:p2,n3:p3`) represents a Raft-replicated volume
+///     shard: the source follows `NotLeader { leader_hint }` redirects strictly within the
+///     configured replica set (SSRF-safe; unconfigured hints are ignored) and fails over across
+///     unreachable replicas until the current Raft leader serves a linearizable, consistent
+///     `QueryAllGcRoots` walk.
+///   - Multiple `addrs` entries remain independent shards whose root sets are unioned within the
+///     shared walk deadline and aggregate `max_total` cap (failing closed if any shard fails).
 ///   - **Cross-shard live migration** between independent volume servers (if ever added) must
 ///     retain the source volume's roots for at least `grace_period_g + max_walk_time` after
 ///     handing off to the destination server so a sequential multi-server walk cannot miss a
 ///     migrated volume.
+#[derive(Clone)]
+struct VolumeClientTls {
+    server_name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+}
+
+impl std::fmt::Debug for VolumeClientTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeClientTls")
+            .field("server_name", &self.server_name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parse a single `--volume-addr` shard specification into one or more replica endpoints.
+///
+/// Accepts either a single endpoint (`host:port`, `[::1]:port`, `unix:///path`) or a
+/// comma-separated Raft replica list (`n1:p1,n2:p2,n3:p3`). Rejects empty input, empty
+/// comma-separated segments, and leading/trailing whitespace on any segment. Deduplicates
+/// repeated endpoints while preserving their first-seen order.
+pub fn parse_volume_shard_endpoints(raw: &str) -> Result<Vec<String>, RegistryError> {
+    if raw.is_empty() {
+        return Err(RegistryError::InvalidInput(
+            "volume shard address must not be empty".into(),
+        ));
+    }
+    let mut endpoints = Vec::new();
+    for segment in raw.split(',') {
+        if segment.is_empty() || segment.trim() != segment {
+            return Err(RegistryError::InvalidInput(format!(
+                "invalid volume shard address {raw:?}: empty or whitespace-padded endpoint"
+            )));
+        }
+        let owned = segment.to_owned();
+        if !endpoints.contains(&owned) {
+            endpoints.push(owned);
+        }
+    }
+    Ok(endpoints)
+}
+
 #[derive(Clone, Debug)]
 pub struct VolumeServiceRootSource {
     addrs: Vec<String>,
+    preferred_leaders: Vec<Arc<AtomicUsize>>,
     timeout: Duration,
     max_total: usize,
     page_limit: u32,
     max_retries: usize,
+    failover_rounds: usize,
+    tls: Option<VolumeClientTls>,
 }
 
 impl VolumeServiceRootSource {
@@ -568,27 +621,38 @@ impl VolumeServiceRootSource {
     /// `rvisor_infra_volume::DEFAULT_MAX_VOLUME_GC_ROOTS`.
     pub const DEFAULT_MAX_TOTAL: usize = DEFAULT_MAX_VOLUME_GC_ROOTS;
 
-    /// Create a [`VolumeServiceRootSource`] targeting a single `host:port` or `unix:///path`
-    /// volume server with [`Self::DEFAULT_TIMEOUT`] and [`Self::DEFAULT_MAX_TOTAL`].
+    /// Default maximum failover rounds across a Raft volume shard when nodes temporarily report
+    /// `NotLeader` during leader election.
+    pub const DEFAULT_FAILOVER_ROUNDS: usize = 4;
+
+    /// Create a [`VolumeServiceRootSource`] targeting a single `host:port`, `unix:///path`, or
+    /// comma-separated Raft replica list with [`Self::DEFAULT_TIMEOUT`] and
+    /// [`Self::DEFAULT_MAX_TOTAL`].
     pub fn single(addr: impl Into<String>) -> Self {
         Self::new(vec![addr.into()], Self::DEFAULT_TIMEOUT)
     }
 
-    /// Create a [`VolumeServiceRootSource`] targeting one or more volume servers with
+    /// Create a [`VolumeServiceRootSource`] targeting one or more volume shards with
     /// [`Self::DEFAULT_MAX_TOTAL`].
     pub fn new(addrs: Vec<String>, timeout: Duration) -> Self {
         Self::with_max_total(addrs, timeout, Self::DEFAULT_MAX_TOTAL)
     }
 
     /// Create a [`VolumeServiceRootSource`] with an explicit aggregate `max_total` root cap
-    /// across all configured volume servers.
+    /// across all configured volume shards.
     pub fn with_max_total(addrs: Vec<String>, timeout: Duration, max_total: usize) -> Self {
+        let preferred_leaders = (0..addrs.len())
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
         Self {
             addrs,
+            preferred_leaders,
             timeout,
             max_total,
             page_limit: MAX_GC_ROOTS_PAGE,
             max_retries: VolumeClient::DEFAULT_GC_ROOTS_WALK_RETRIES,
+            failover_rounds: Self::DEFAULT_FAILOVER_ROUNDS,
+            tls: None,
         }
     }
 
@@ -604,7 +668,33 @@ impl VolumeServiceRootSource {
         self
     }
 
-    /// Return the configured volume-service server addresses.
+    /// Override the maximum failover rounds across a Raft volume shard during leader elections.
+    pub fn with_failover_rounds(mut self, failover_rounds: usize) -> Self {
+        self.failover_rounds = failover_rounds;
+        self
+    }
+
+    /// Enable TLS 1.3 mTLS for all outbound `rvisor-infra-volume` TCP connections.
+    ///
+    /// When configured, `unix://` / `unix:` endpoints fail closed at query time.
+    pub fn with_tls_config(
+        mut self,
+        server_name: ServerName<'static>,
+        tls_config: Arc<ClientConfig>,
+    ) -> Self {
+        self.tls = Some(VolumeClientTls {
+            server_name,
+            config: tls_config,
+        });
+        self
+    }
+
+    /// Return `true` when TLS 1.3 mTLS is configured for volume connections.
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Return the configured volume-service shard address specifications.
     pub fn addrs(&self) -> &[String] {
         &self.addrs
     }
@@ -623,6 +713,231 @@ impl VolumeServiceRootSource {
     pub fn max_retries(&self) -> usize {
         self.max_retries
     }
+
+    /// Return the configured Raft failover round cap.
+    pub fn failover_rounds(&self) -> usize {
+        self.failover_rounds
+    }
+
+    fn connect_endpoint(
+        &self,
+        endpoint: &str,
+        connect_timeout: Duration,
+    ) -> Result<VolumeClient, VolumeError> {
+        if connect_timeout.is_zero() {
+            return Err(VolumeError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out before connecting to volume service {endpoint}"),
+            )));
+        }
+        let Some(tls) = &self.tls else {
+            return VolumeClient::connect_str(endpoint, connect_timeout);
+        };
+
+        if endpoint.starts_with("unix://") || endpoint.starts_with("unix:") {
+            return Err(VolumeError::InvalidArgument(format!(
+                "mTLS is configured for TCP volume endpoints only; unix endpoint {endpoint:?} is not supported"
+            )));
+        }
+
+        let resolved: Vec<SocketAddr> = endpoint.to_socket_addrs()?.collect();
+        if resolved.is_empty() {
+            return Err(VolumeError::InvalidArgument(format!(
+                "cannot resolve volume address '{endpoint}'"
+            )));
+        }
+
+        let deadline = Instant::now() + connect_timeout;
+        let mut last_err: Option<VolumeError> = None;
+        for sa in resolved {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match VolumeClient::connect_tcp_tls_timeout(
+                sa,
+                remaining,
+                tls.server_name.clone(),
+                Arc::clone(&tls.config),
+            ) {
+                Ok(client) => return Ok(client),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            VolumeError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out connecting over mTLS to volume service {endpoint}"),
+            ))
+        }))
+    }
+
+    fn query_shard_roots(
+        &self,
+        shard_spec: &str,
+        preferred: &AtomicUsize,
+        remaining_cap: usize,
+        walk_deadline: Instant,
+    ) -> Result<Vec<BlobId>, RegistryError> {
+        let endpoints =
+            parse_volume_shard_endpoints(shard_spec).map_err(|err| RegistryError::RootSource {
+                source: "volumes",
+                message: format!("invalid volume shard {shard_spec:?}: {err}"),
+            })?;
+        let n = endpoints.len();
+        let mut last_err: Option<(String, VolumeError)> = None;
+
+        for round in 0..self.failover_rounds {
+            let mut visited = vec![false; n];
+            let mut visited_count = 0usize;
+            let mut idx = preferred.load(Ordering::Relaxed) % n;
+            let mut saw_not_leader_this_round = false;
+
+            while visited_count < n {
+                if visited[idx] {
+                    match (0..n).find(|&i| !visited[i]) {
+                        Some(next) => idx = next,
+                        None => break,
+                    }
+                }
+                visited[idx] = true;
+                visited_count += 1;
+
+                let remaining = walk_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(RegistryError::RootSource {
+                        source: "volumes",
+                        message: format!(
+                            "QueryAllGcRoots from volume service {shard_spec}: walk exceeded timeout {:?}",
+                            self.timeout
+                        ),
+                    });
+                }
+
+                let endpoint = &endpoints[idx];
+                let connect_budget = if n > 1 {
+                    (remaining / 2)
+                        .max(Duration::from_millis(50))
+                        .min(remaining)
+                        .min(Duration::from_secs(5))
+                } else {
+                    remaining
+                };
+
+                let attempt =
+                    self.connect_endpoint(endpoint, connect_budget)
+                        .and_then(|mut client| {
+                            let hs_rem = walk_deadline.saturating_duration_since(Instant::now());
+                            if hs_rem.is_zero() {
+                                return Err(VolumeError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "QueryAllGcRoots walk exceeded deadline before handshake",
+                                )));
+                            }
+                            client.set_timeouts(Some(hs_rem), Some(hs_rem))?;
+                            client.handshake()?;
+                            client.query_all_gc_roots_paged_with_deadline(
+                                remaining_cap,
+                                self.page_limit,
+                                self.max_retries,
+                                Some(walk_deadline),
+                            )
+                        });
+
+                match attempt {
+                    Ok(roots) => {
+                        preferred.store(idx, Ordering::Relaxed);
+                        return Ok(roots);
+                    }
+                    Err(err) => {
+                        if let Some(hint) = extract_not_leader_hint(&err) {
+                            saw_not_leader_this_round = true;
+                            let hint_idx = hint
+                                .and_then(|h| resolve_configured_hint_idx(&endpoints, h))
+                                .filter(|&i| !visited[i]);
+                            last_err = Some((endpoint.clone(), err));
+                            if let Some(target) = hint_idx {
+                                idx = target;
+                                continue;
+                            }
+                        } else if is_failover_eligible_volume_error(&err) {
+                            last_err = Some((endpoint.clone(), err));
+                        } else {
+                            return Err(RegistryError::RootSource {
+                                source: "volumes",
+                                message: format!(
+                                    "QueryAllGcRoots from volume service {endpoint}: {err}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if !saw_not_leader_this_round {
+                break;
+            }
+            if round + 1 < self.failover_rounds {
+                let remaining = walk_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let backoff = Duration::from_millis(25u64.saturating_mul(1u64 << round.min(4)))
+                    .min(Duration::from_millis(200))
+                    .min(remaining);
+                std::thread::sleep(backoff);
+            }
+        }
+
+        let msg = match last_err {
+            Some((ep, err)) => format!("QueryAllGcRoots from volume service {ep}: {err}"),
+            None => format!(
+                "QueryAllGcRoots from volume service {shard_spec}: walk exceeded timeout {:?}",
+                self.timeout
+            ),
+        };
+        Err(RegistryError::RootSource {
+            source: "volumes",
+            message: msg,
+        })
+    }
+}
+
+fn extract_not_leader_hint(err: &VolumeError) -> Option<Option<&str>> {
+    match err {
+        VolumeError::NotLeader { leader_hint, .. } => Some(leader_hint.as_deref()),
+        VolumeError::Remote { code: 27, message } => {
+            let hint = message
+                .split_once("(leader hint: ")
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            Some(hint)
+        }
+        _ => None,
+    }
+}
+
+fn is_failover_eligible_volume_error(err: &VolumeError) -> bool {
+    matches!(
+        err,
+        VolumeError::Io(_)
+            | VolumeError::Wire(_)
+            | VolumeError::NotLeader { .. }
+            | VolumeError::Remote { code: 27, .. }
+    )
+}
+
+/// Strictly match a server-provided `leader_hint` against configured shard endpoints (SSRF-safe:
+/// never resolves DNS or dials unconfigured hosts/ports).
+fn resolve_configured_hint_idx(endpoints: &[String], hint: &str) -> Option<usize> {
+    if let Some(pos) = endpoints.iter().position(|ep| ep == hint) {
+        return Some(pos);
+    }
+    let hint_sa: SocketAddr = hint.parse().ok()?;
+    endpoints
+        .iter()
+        .position(|ep| ep.parse::<SocketAddr>().ok() == Some(hint_sa))
 }
 
 impl VolumeRootSource for VolumeServiceRootSource {
@@ -655,43 +970,33 @@ impl VolumeRootSource for VolumeServiceRootSource {
                 ),
             });
         }
+        if self.failover_rounds == 0 {
+            return Err(RegistryError::RootSource {
+                source: "volumes",
+                message: "VolumeServiceRootSource configured with failover_rounds == 0".into(),
+            });
+        }
 
         let walk_deadline = Instant::now() + self.timeout;
         let mut all = Vec::new();
-        for addr in &self.addrs {
+        for (shard_idx, shard_spec) in self.addrs.iter().enumerate() {
             let remaining = walk_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(RegistryError::RootSource {
                     source: "volumes",
                     message: format!(
-                        "QueryAllGcRoots from volume service {addr}: walk exceeded timeout {:?}",
+                        "QueryAllGcRoots from volume service {shard_spec}: walk exceeded timeout {:?}",
                         self.timeout
                     ),
                 });
             }
             let remaining_cap = self.max_total.saturating_sub(all.len());
-            let roots = VolumeClient::connect_str(addr, remaining)
-                .and_then(|mut client| {
-                    let hs_rem = walk_deadline.saturating_duration_since(Instant::now());
-                    if hs_rem.is_zero() {
-                        return Err(rvisor_infra_volume::VolumeError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "QueryAllGcRoots walk exceeded deadline before handshake",
-                        )));
-                    }
-                    client.set_timeouts(Some(hs_rem), Some(hs_rem))?;
-                    client.handshake()?;
-                    client.query_all_gc_roots_paged_with_deadline(
-                        remaining_cap,
-                        self.page_limit,
-                        self.max_retries,
-                        Some(walk_deadline),
-                    )
-                })
-                .map_err(|err| RegistryError::RootSource {
-                    source: "volumes",
-                    message: format!("QueryAllGcRoots from volume service {addr}: {err}"),
-                })?;
+            let roots = self.query_shard_roots(
+                shard_spec,
+                &self.preferred_leaders[shard_idx],
+                remaining_cap,
+                walk_deadline,
+            )?;
             all.extend(roots);
         }
 

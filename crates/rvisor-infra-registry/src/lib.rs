@@ -49,6 +49,7 @@ pub mod error;
 pub mod family;
 pub mod gc;
 pub mod http;
+pub mod mtls;
 pub mod region;
 pub mod registry;
 pub mod roots;
@@ -68,6 +69,11 @@ pub use http::{
     HttpRequest, HttpResponse, MtlsHttpResponse, RegistryHttpHandler, RegistryHttpServer,
     RegistryHttpServerHandle, RegistryMtlsClient, send_mtls_http_request,
 };
+pub use mtls::{
+    DEFAULT_REGISTRY_CLIENT_ROLES, DEFAULT_VOLUME_TLS_SERVER_NAME, RegistrySvidPemMaterial,
+    build_registry_server_tls, build_volume_client_tls, load_svid_from_pem_files,
+    parse_client_roles, parse_server_name,
+};
 pub use region::{
     RegionHealthState, RegionReplicationController, RegionStateTransition, ReplicationStatus,
     SweepGate, SweepPauseGuard, SweepRunGuard,
@@ -77,6 +83,7 @@ pub use roots::{
     CompositeLiveRootSource, CompositeVolumeRootSource, DataServiceLiveRootSource,
     InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
     ShardLogLiveRootSource, VolumeRootSource, VolumeRoots, VolumeServiceRootSource,
+    parse_volume_shard_endpoints,
 };
 pub use staging::{
     BlobCollector, CollectionSummary, CondemnOutcome, CondemnPhaseResult, LocalStagingTier,
