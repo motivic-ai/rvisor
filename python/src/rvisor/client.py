@@ -409,6 +409,8 @@ class Client:
         if image is not None:
             payload["image"] = str(image)
         if argv is not None:
+            if isinstance(argv, (str, bytes)):
+                raise ValueError("argv must be a sequence of strings, not a bare string/bytes")
             payload["argv"] = [str(a) for a in argv]
         if env is not None:
             payload["env"] = {str(k): str(v) for k, v in env.items()}

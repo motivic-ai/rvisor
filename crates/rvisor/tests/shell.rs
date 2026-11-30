@@ -289,9 +289,10 @@ fn shell_needs_a_spec_digest_and_refuses_what_the_server_would_ignore() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("RVISOR_SPEC_DIGEST"));
     for args in [
-        &["shell", "--image", "ubuntu", "--spec-digest", SPEC_DIGEST][..],
+        &["shell", "--image", "ubuntu", "--spec-digest", SPEC][..],
         &["shell", "--", "ls"],
         &["shell", "--env", "TERM=dumb"],
+        &["shell", "--image", "ubuntu", "--env", "=empty"],
         &["shell", "--url", "rvrp://127.0.0.1:9"],
     ] {
         let out = stack.rvisor(args).stdin(Stdio::null()).output().unwrap();
@@ -304,7 +305,8 @@ fn shell_needs_a_spec_digest_and_refuses_what_the_server_would_ignore() {
 fn shell_with_image_and_command_creates_and_runs_over_pty() {
     let stack = Stack::start();
     let mut pty = Pty::open(24, 80);
-    let mut child = pty.spawn(stack.rvisor(&[
+    let screen = pty.screen();
+    let mut cmd = stack.rvisor(&[
         "shell",
         "--image",
         "ubuntu",
@@ -313,12 +315,13 @@ fn shell_with_image_and_command_creates_and_runs_over_pty() {
         "--",
         "/bin/bash",
         "-i",
-    ]));
-    pty.read_until("sim$ ", TIMEOUT);
-    pty.write_all(b"echo hello-image\r");
-    pty.read_until("hello-image", TIMEOUT);
-    pty.write_all(b"exit 9\r");
-    assert_eq!(child.wait(TIMEOUT), 9);
+    ]);
+    let mut child = pty.spawn(&mut cmd);
+    let at = screen.wait_for(0, b"sim$ ");
+    pty.send(b"echo hello-image\r");
+    let _at = screen.wait_for(at, b"hello-image");
+    pty.send(b"exit 9\r");
+    assert_eq!(child.wait().code(), Some(9));
     let info = stack.assert_nothing_left(false);
     assert_eq!(info.image.as_deref(), Some("ubuntu"));
 }

@@ -718,7 +718,7 @@ fn inline_spec_create_serializes_image_argv_env_tty_and_parses_spec_digest() {
     let server = MockServer::start(
         true,
         Arc::new(move |req, _| {
-            *seen_body_srv.lock().unwrap() = String::from_utf8_lossy(&req.body).into_owned();
+            *seen_body_srv.lock().unwrap() = req.body.clone();
             let resp = format!(
                 r#"{{"job_id":"0:7","state":"running","image":"ubuntu","spec_digest":"{digest_resp}"}}"#
             );

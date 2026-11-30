@@ -1858,6 +1858,8 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                     client.create_sandbox(tty=True)
                 with self.assertRaises(ValueError):
                     client.create_sandbox(image="ubuntu", spec_digest="ab" * 32, tty=True)
+                with self.assertRaises(ValueError):
+                    client.create_sandbox(image="ubuntu", argv="/bin/bash")
         finally:
             srv.shutdown()
             srv.server_close()

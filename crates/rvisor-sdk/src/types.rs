@@ -774,6 +774,9 @@ impl SandboxInfo {
         if let Some(ref img) = self.image {
             let _ = writeln!(out, "image={img}");
         }
+        if let Some(d) = self.spec_digest {
+            let _ = writeln!(out, "spec_digest={}", encode_hex(&d));
+        }
         if let Some(ref exit) = self.exit {
             let _ = writeln!(out, "exit_reason={}", exit_reason_str(exit.reason));
             let _ = writeln!(out, "exit_code={}", exit.exit_code);

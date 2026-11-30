@@ -607,6 +607,11 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 let (k, v) = raw.split_once('=').ok_or_else(|| {
                     CliExit::usage(format!("invalid --env `{raw}`: expected `KEY=VALUE`"))
                 })?;
+                if k.is_empty() {
+                    return Err(CliExit::usage(format!(
+                        "invalid --env `{raw}`: key must not be empty"
+                    )));
+                }
                 cmd_env.insert(k.to_owned(), v.to_owned());
             }
             "--tier" => {
@@ -646,7 +651,8 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
             ));
         }
         // `tty` puts the create body in PR #409's inline-spec form even when no `-- <cmd>` is given.
-        req.tty = Some(!no_tty);
+        // Use `raw` (`!no_tty && stdin_is_tty()`) so piped stdin requests `tty=false` while a real terminal requests `tty=true`.
+        req.tty = Some(raw);
         if let Some(argv) = cmd_argv {
             req.argv = Some(argv);
         }
