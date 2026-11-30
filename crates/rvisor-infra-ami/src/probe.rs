@@ -9,6 +9,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rvisor_protocol::{GpuSlotClass, HostProbe};
+
 use crate::registry::{ARCH_AARCH64, ARCH_X86_64, cpu_caps};
 use crate::verify::HostHardwareFacts;
 use crate::version::BinaryVersion;
@@ -368,6 +370,96 @@ pub fn probe_pci_gpus(sys_root: &Path) -> Result<(Option<String>, u16), ProbeErr
     }
 
     Ok((gpu_kind, gpu_count))
+}
+
+/// Map a [`GpuSlotClass`] to the canonical `gpu_kind` string used in [`crate::MachineRegistry`].
+///
+/// For NVIDIA (`0x10de`) devices, resolves via [`nvidia_gpu_kind_from_pci_device`] (falling back
+/// to `"nvidia-0xXXXX"`). For non-NVIDIA devices, falls back to `slot.model` or `"pci-VVVV:DDDD"`.
+pub fn gpu_kind_from_slot_class(slot: &GpuSlotClass) -> String {
+    if slot.class.pci_vendor_id == PCI_VENDOR_NVIDIA {
+        nvidia_gpu_kind_from_pci_device(slot.class.pci_device_id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("nvidia-0x{:04x}", slot.class.pci_device_id))
+    } else if !slot.model.is_empty() {
+        slot.model.clone()
+    } else {
+        format!(
+            "pci-{:04x}:{:04x}",
+            slot.class.pci_vendor_id, slot.class.pci_device_id
+        )
+    }
+}
+
+/// Derive `(observed_gpu_kind, observed_gpu_count)` suitable for [`HostHardwareFacts`] from a
+/// slice of [`GpuSlotClass`] entries and the host's physical `physical_gpu_count`.
+///
+/// - Multiple slot classes from the same physical GPU family (for example whole-card H100 slots
+///   plus H100 MIG `1g.10gb` slices) share one canonical `gpu_kind` and are accepted cleanly.
+/// - Distinct GPU hardware families on the same host fail closed with
+///   [`ProbeError::HeterogeneousGpus`].
+/// - When `physical_gpu_count > 0`, it is preserved as `observed_gpu_count` (since MIG slices
+///   multiply slot count above physical GPU count). When `physical_gpu_count == 0` and
+///   `gpu_classes` is non-empty, whole-card slot counts are summed (or all slot counts if only
+///   MIG slices are reported).
+pub fn gpu_facts_from_slot_classes(
+    gpu_classes: &[GpuSlotClass],
+    physical_gpu_count: u16,
+) -> Result<(Option<String>, u16), ProbeError> {
+    if gpu_classes.is_empty() {
+        return Ok((None, physical_gpu_count));
+    }
+
+    let mut gpu_kind: Option<String> = None;
+    let mut whole_card_count: u16 = 0;
+    let mut total_slot_count: u16 = 0;
+
+    for slot in gpu_classes {
+        let kind = gpu_kind_from_slot_class(slot);
+        if let Some(ref existing) = gpu_kind {
+            if existing != &kind {
+                return Err(ProbeError::HeterogeneousGpus {
+                    first: existing.clone(),
+                    other: kind,
+                });
+            }
+        } else {
+            gpu_kind = Some(kind);
+        }
+
+        if slot.class.mig_profile.is_empty() {
+            whole_card_count =
+                whole_card_count
+                    .checked_add(slot.count)
+                    .ok_or_else(|| ProbeError::Parse {
+                        field: "gpu_classes.count",
+                        detail: "GPU count overflows u16".to_owned(),
+                    })?;
+        }
+        total_slot_count =
+            total_slot_count
+                .checked_add(slot.count)
+                .ok_or_else(|| ProbeError::Parse {
+                    field: "gpu_classes.count",
+                    detail: "GPU slot count overflows u16".to_owned(),
+                })?;
+    }
+
+    let observed_count = if physical_gpu_count > 0 {
+        physical_gpu_count
+    } else if whole_card_count > 0 {
+        whole_card_count
+    } else {
+        total_slot_count
+    };
+
+    Ok((gpu_kind, observed_count))
+}
+
+/// Derive `(observed_gpu_kind, observed_gpu_count)` from [`HostProbe::gpu_classes`] and
+/// [`HostProbe::gpu_count`].
+pub fn gpu_facts_from_host_probe(probe: &HostProbe) -> Result<(Option<String>, u16), ProbeError> {
+    gpu_facts_from_slot_classes(&probe.gpu_classes, probe.gpu_count)
 }
 
 /// Probe `<sys_root>/block/*` and sum non-removable, non-pseudo block device capacities in MiB.

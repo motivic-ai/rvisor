@@ -68,6 +68,7 @@ fn make_meta(
         cpu_perf_score,
         gpu_kind: None,
         gpu_free: 0,
+        gpu_classes: Vec::new(),
         dedicated_sensitive_pool: false,
         cpu_caps_mask,
     }
