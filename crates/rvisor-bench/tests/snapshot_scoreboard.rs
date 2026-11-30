@@ -7,6 +7,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_bench::parse_byte_size;
+use rvisor_bench::snapshot::{
+    DensityColumnSample, DensityRow, RvisorScalingSample, ScalingRow, SnapshotBenchReport,
+};
 
 fn bench_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor-bench")
@@ -223,5 +226,94 @@ fn snapshot_hermetic_native_density_measures_pss_and_reaps_children() {
     assert!(
         pss_2 > pss_1,
         "expected 2 native clones ({pss_2} KiB) to use more host PSS than 1 ({pss_1} KiB)"
+    );
+}
+
+#[test]
+fn snapshot_compare_matches_density_only_when_size_bytes_matches() {
+    let make_sample = |avg_pss: f64, p50_ms: f64| DensityColumnSample {
+        total_pss_kib: (avg_pss * 4.0) as u64,
+        avg_pss_per_clone_kib: avg_pss,
+        private_dirty_kib: 1024,
+        latency_p50_ms: p50_ms,
+        latency_max_ms: p50_ms + 1.0,
+        proc_count: 4,
+        used_pss: true,
+        worker_pss_kib: None,
+        note: None,
+    };
+    let make_report = |density_size_bytes: u64, avg_pss: f64, p50_ms: f64| SnapshotBenchReport {
+        host_os: "linux",
+        host_arch: "x86_64",
+        host_cpus: 8,
+        workload_kind: "test".to_owned(),
+        runsc_release: None,
+        runsc_platform: "systrap".to_owned(),
+        rvisor_platform: "systrap".to_owned(),
+        density_size_bytes,
+        scaling: vec![ScalingRow {
+            size_bytes: 4 * 1024 * 1024,
+            pages: 1024,
+            native_note: "n/a".to_owned(),
+            runsc: Err("skipped".to_owned()),
+            rvisor: Ok(RvisorScalingSample {
+                snapshot_ms: 10.0,
+                stw_ms: 0.5,
+                restore_ms: 2.0,
+                data_kib: 4096,
+            }),
+        }],
+        density: vec![DensityRow {
+            clones: 4,
+            size_bytes: density_size_bytes,
+            pages: (density_size_bytes / 4096) as usize,
+            native: Ok(make_sample(avg_pss, p50_ms)),
+            runsc: Err("skipped".to_owned()),
+            rvisor: Ok(DensityColumnSample {
+                worker_pss_kib: Some(2048),
+                ..make_sample(avg_pss / 2.0, p50_ms + 2.0)
+            }),
+        }],
+    };
+
+    let tmp = TestTempDir::new("rvisor-snap-compare-size");
+    let baseline_path = tmp.path().join("baseline-16m.json");
+    let baseline = make_report(16 * 1024 * 1024, 16000.0, 5.0);
+    baseline.save_json(&baseline_path).expect("save baseline");
+
+    // Matching density size (16 MiB vs 16 MiB): Part A and Part B both compare cleanly.
+    let same_size = make_report(16 * 1024 * 1024, 15000.0, 4.5);
+    let cmp_match = same_size
+        .compare_baseline_file(&baseline_path)
+        .expect("compare matching size");
+    assert!(
+        cmp_match.contains("scaling[4 MiB].rvisor.snapshot_ms"),
+        "expected scaling comparison, got:\n{cmp_match}"
+    );
+    assert!(
+        cmp_match.contains("density[N=4].native.avg_pss_per_clone_kib"),
+        "expected native density comparison when size_bytes matches, got:\n{cmp_match}"
+    );
+    assert!(
+        cmp_match.contains("density[N=4].rvisor.avg_pss_per_clone_kib"),
+        "expected rvisor density comparison when size_bytes matches, got:\n{cmp_match}"
+    );
+
+    // Mismatched density size (4 MiB vs 16 MiB): Part A still compares, Part B is skipped.
+    let diff_size = make_report(4 * 1024 * 1024, 4000.0, 2.0);
+    let cmp_mismatch = diff_size
+        .compare_baseline_file(&baseline_path)
+        .expect("compare mismatched size");
+    assert!(
+        cmp_mismatch.contains("scaling[4 MiB].rvisor.snapshot_ms"),
+        "expected scaling comparison to still run, got:\n{cmp_mismatch}"
+    );
+    assert!(
+        !cmp_mismatch.contains("density[N=4]"),
+        "expected density comparison to be skipped when size_bytes differs, got:\n{cmp_mismatch}"
+    );
+    assert!(
+        !cmp_mismatch.contains("avg_pss_per_clone_kib"),
+        "expected no avg_pss_per_clone_kib diff when size_bytes differs, got:\n{cmp_mismatch}"
     );
 }

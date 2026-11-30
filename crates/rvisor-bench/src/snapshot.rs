@@ -34,7 +34,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 
-use crate::drain::{escape_json, extract_json_f64, extract_json_object, percentile, write_atomic};
+use crate::drain::{
+    escape_json, extract_json_f64, extract_json_object, extract_json_u64, percentile, write_atomic,
+};
 use crate::runtime::{
     ProbeArtifact, RuntimeBenchConfig, parse_kv_f64, prepare_probe_binary, probe_runsc_version,
     resolve_runsc_bin, run_cmd_capture, runsc_checkpoint_restore_samples_with_timeout,
@@ -503,6 +505,9 @@ impl SnapshotBenchReport {
                 let Some(row_obj) = extract_json_object(density_obj, &row_key) else {
                     continue;
                 };
+                if extract_json_u64(row_obj, "\"size_bytes\":") != Some(row.size_bytes) {
+                    continue;
+                }
                 for (name, res) in [
                     ("native", &row.native),
                     ("runsc", &row.runsc),
@@ -879,8 +884,32 @@ fn measure_native_density(
         latencies_ms.push(at.duration_since(starts[idx]).as_secs_f64() * 1000.0);
     }
 
+    for (idx, guard) in guards.iter_mut().enumerate() {
+        match guard.inner().try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "native clone {idx}/{n} (pid={}) exited before PSS sampling with {status}",
+                    pids[idx]
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to check liveness of native clone {idx}/{n} (pid={}): {e}",
+                    pids[idx]
+                ));
+            }
+        }
+    }
+
     let mem = sample_linux_trees_memory_kib(&pids, None);
     drop(guards);
+    if mem.proc_count != n {
+        return Err(format!(
+            "expected {n} live native clone processes during PSS sampling, found {} (pids={pids:?})",
+            mem.proc_count
+        ));
+    }
 
     latencies_ms.sort_by(f64::total_cmp);
     let p50 = percentile(&latencies_ms, 50.0);
@@ -951,6 +980,7 @@ ERRF="$7"
 WAIT_ITERS="$8"
 
 cleanup() {
+  trap - EXIT TERM INT
   "$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none delete -force "rvb-tmpl" >/dev/null 2>&1 || true
   i=0
   while [ "$i" -lt "$N" ]; do
@@ -959,6 +989,8 @@ cleanup() {
   done
 }
 trap cleanup EXIT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 130' INT
 
 OUT_TMPL="$BUNDLES/tmpl.out"
 "$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none create --bundle "$BUNDLES/tmpl" "rvb-tmpl" >"$OUT_TMPL" 2>"$ERRF"
@@ -1124,15 +1156,40 @@ read _ || true
         Err(_) => Err(format!("runsc density timed out after {timeout:?}")),
     };
 
-    // Signal the shell script to run its EXIT cleanup trap (`runsc delete -force` on all N containers).
+    // Signal the shell script to run its cleanup trap (`runsc delete -force` on all N containers).
     drop(stdin_pipe);
-    let teardown_deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < teardown_deadline {
-        if let Ok(Some(_)) = guard.inner().try_wait() {
-            guard.0 = None;
-            break;
+    if result.is_err() {
+        // On error or timeout the helper may not be at `read _`; send SIGTERM first so its
+        // TERM trap runs `runsc delete -force`, giving a brief grace period before SIGKILL.
+        signal(guard.inner().id(), "-TERM");
+        let term_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < term_deadline {
+            if let Ok(Some(_)) = guard.inner().try_wait() {
+                guard.0 = None;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-        thread::sleep(Duration::from_millis(20));
+    } else {
+        let teardown_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < teardown_deadline {
+            if let Ok(Some(_)) = guard.inner().try_wait() {
+                guard.0 = None;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if guard.0.is_some() {
+            signal(guard.inner().id(), "-TERM");
+            let term_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < term_deadline {
+                if let Ok(Some(_)) = guard.inner().try_wait() {
+                    guard.0 = None;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
     drop(guard);
 
@@ -1192,11 +1249,21 @@ fn measure_rvisor_density(
         // Wait until the stopped template warden process has exited so only the N clones remain.
         let worker_pid = plane.worker_pid();
         let drain_deadline = Instant::now() + Duration::from_secs(10);
+        let mut drained = false;
         while Instant::now() < drain_deadline {
             if direct_children_of(worker_pid).is_empty() {
+                drained = true;
                 break;
             }
             thread::sleep(Duration::from_millis(10));
+        }
+        if !drained {
+            let remaining = direct_children_of(worker_pid);
+            if !remaining.is_empty() {
+                return Err(format!(
+                    "template warden did not exit within 10s after stop snapshot (worker pid={worker_pid}, remaining child pids={remaining:?})"
+                ));
+            }
         }
 
         // Launch N concurrent `mode=clone` creates against the plane's API.
@@ -1261,11 +1328,26 @@ fn measure_rvisor_density(
 
         // Sample exact descendant warden trees of THIS plane's worker PID (excluding worker itself).
         let warden_roots = direct_children_of(worker_pid);
+        if warden_roots.len() != n {
+            for job in &clone_jobs {
+                let _ = plane.terminate(job);
+            }
+            return Err(format!(
+                "expected {n} live rvisor-warden clone roots under worker pid={worker_pid}, found {} ({warden_roots:?})",
+                warden_roots.len()
+            ));
+        }
         let clones_mem = sample_linux_trees_memory_kib(&warden_roots, Some(worker_pid));
         let worker_mem = sample_single_pid_memory_kib(worker_pid);
 
         for job in &clone_jobs {
             let _ = plane.terminate(job);
+        }
+        if clones_mem.proc_count < n {
+            return Err(format!(
+                "expected at least {n} live processes in rvisor clone trees, sampled {}",
+                clones_mem.proc_count
+            ));
         }
 
         latencies_ms.sort_by(f64::total_cmp);
