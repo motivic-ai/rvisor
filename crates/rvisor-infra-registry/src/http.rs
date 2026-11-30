@@ -1483,7 +1483,11 @@ pub fn send_mtls_http_request(
     let mut tls_stream = rustls::StreamOwned::new(conn, stream);
 
     while tls_stream.conn.is_handshaking() {
-        tls_stream.conn.complete_io(&mut tls_stream.sock)?;
+        match tls_stream.conn.complete_io(&mut tls_stream.sock) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
     }
 
     let header = format!(
@@ -1523,9 +1527,16 @@ fn read_http_response<R: Read>(
 
     let header_end = loop {
         if let Some(pos) = find_header_end(&buf) {
+            if pos > MAX_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP response headers exceed limit",
+                )
+                .into());
+            }
             break pos;
         }
-        if buf.len() >= MAX_HEADER_BYTES {
+        if buf.len() >= MAX_HEADER_BYTES + 4 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP response headers exceed limit",
@@ -1598,7 +1609,13 @@ fn read_http_response<R: Read>(
         };
         let name = name.trim();
         let val = val.trim();
-        if name.eq_ignore_ascii_case("content-length") {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported Transfer-Encoding in registry HTTP response",
+            )
+            .into());
+        } else if name.eq_ignore_ascii_case("content-length") {
             let parsed = val.parse::<usize>().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1714,9 +1731,21 @@ fn handle_connection(
     };
     let mut tls_stream = rustls::StreamOwned::new(conn, stream);
     while tls_stream.conn.is_handshaking() {
-        if tls_stream.conn.complete_io(&mut tls_stream.sock).is_err() {
-            let _ = tls_stream.conn.write_tls(&mut tls_stream.sock);
-            return;
+        match tls_stream.conn.complete_io(&mut tls_stream.sock) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                while tls_stream.conn.wants_write() {
+                    match tls_stream.conn.write_tls(&mut tls_stream.sock) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = tls_stream.sock.flush();
+                return;
+            }
         }
     }
 
@@ -2606,5 +2635,83 @@ impl<'a> JsonParser<'a> {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_invalid_data(
+        res: Result<(u16, String, String, Vec<u8>), RegistryError>,
+        substr: &str,
+    ) {
+        let err = res.expect_err("expected InvalidData error");
+        match err {
+            RegistryError::Io(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+                assert!(
+                    io_err.to_string().contains(substr),
+                    "expected error containing {substr:?}, got {io_err:?}"
+                );
+            }
+            other => panic!("expected RegistryError::Io(InvalidData), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_http_response_rejects_transfer_encoding_alone() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let mut cursor = io::Cursor::new(&raw[..]);
+        assert_invalid_data(
+            read_http_response(&mut cursor),
+            "unsupported Transfer-Encoding in registry HTTP response",
+        );
+    }
+
+    #[test]
+    fn read_http_response_rejects_transfer_encoding_with_content_length() {
+        let cases: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nContent-Length: 5\r\n\r\nhello",
+        ];
+        for raw in cases {
+            let mut cursor = io::Cursor::new(*raw);
+            assert_invalid_data(
+                read_http_response(&mut cursor),
+                "unsupported Transfer-Encoding in registry HTTP response",
+            );
+        }
+    }
+
+    #[test]
+    fn read_http_response_rejects_conflicting_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello";
+        let mut cursor = io::Cursor::new(&raw[..]);
+        assert_invalid_data(
+            read_http_response(&mut cursor),
+            "conflicting Content-Length headers",
+        );
+    }
+
+    #[test]
+    fn read_http_response_enforces_exact_max_header_bytes() {
+        let prefix = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Pad: ";
+        let exact_pad = MAX_HEADER_BYTES - prefix.len();
+        let mut exact_raw = format!("{prefix}{}\r\n\r\nhello", "a".repeat(exact_pad)).into_bytes();
+        let mut exact_cursor = io::Cursor::new(&exact_raw[..]);
+        let (status, reason, _ct, body) =
+            read_http_response(&mut exact_cursor).expect("exact MAX_HEADER_BYTES should succeed");
+        assert_eq!(status, 200);
+        assert_eq!(reason, "OK");
+        assert_eq!(body, b"hello");
+
+        exact_raw.clear();
+        let over_raw = format!("{prefix}{}\r\n\r\nhello", "a".repeat(exact_pad + 1)).into_bytes();
+        let mut over_cursor = io::Cursor::new(&over_raw[..]);
+        assert_invalid_data(
+            read_http_response(&mut over_cursor),
+            "HTTP response headers exceed limit",
+        );
     }
 }
