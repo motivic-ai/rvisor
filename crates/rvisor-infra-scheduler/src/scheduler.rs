@@ -8,8 +8,8 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,15 +20,20 @@ use rvisor_infra_log::{
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
-    DrainRequest, DrainResponse, ExitReport, FRAME_MAGIC, HostProbe, JobCreateRequest, JobId,
-    JobKind, JobLimits, JobRuntime, JobTier, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch,
-    PlacementRecord, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
+    DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, HostProbe,
+    JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinResponse, LeaderTerm,
+    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, PlacementRecord,
+    RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
     ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
     SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
     negotiate_protocol_version,
 };
 
-use crate::batch::{BatchBacklog, FleetRoom, batch_promote_at};
+use crate::batch::{
+    BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT, DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL,
+    DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom, batch_promote_at,
+    discover_membership_shard_count, effective_batch_room_shards,
+};
 use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
 use crate::membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipWorkerBridge,
@@ -74,6 +79,7 @@ const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const EMBEDDED_POLL_WAIT_MS: u64 = 500;
 const REMOTE_POLL_WAIT_MS: u64 = 50;
 const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
+const SESSION_BACKLOG_FRAMES: usize = 4_096;
 /// Maximum number of refused job entries retained for [`SchedulerServer::refused_job_reason`]
 /// lookups so long-lived schedulers never grow memory unboundedly on repeated invalid creates.
 pub const MAX_REFUSED_JOBS_HISTORY: usize = 16_384;
@@ -151,8 +157,12 @@ pub struct SchedulerConfig {
     pub telemetry_interval_ms: u32,
     /// Upper bound on concurrent inbound TCP connections.
     pub max_connections: usize,
-    /// Schedulers placing onto the same fleet; each gives waiting batch jobs `1/n` of the room.
+    /// Explicit floor on the number of schedulers placing onto the same fleet; each gives waiting
+    /// batch jobs at most `1/effective_shards` of the fleet headroom.
     pub batch_room_shards: u16,
+    /// Optional C0 membership `"RVMB"` TCP replica addresses used to discover the active
+    /// request-log shard count for batch fleet headroom division.
+    pub membership_addrs: Vec<SocketAddr>,
 }
 
 impl SchedulerConfig {
@@ -171,6 +181,7 @@ impl SchedulerConfig {
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             batch_room_shards: 1,
+            membership_addrs: Vec::new(),
         }
     }
 
@@ -187,6 +198,7 @@ impl SchedulerConfig {
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             batch_room_shards: 1,
+            membership_addrs: Vec::new(),
         }
     }
 
@@ -202,6 +214,7 @@ impl SchedulerConfig {
             telemetry_interval_ms: DEFAULT_TELEMETRY_INTERVAL_MS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             batch_room_shards: 1,
+            membership_addrs: Vec::new(),
         }
     }
 
@@ -456,7 +469,6 @@ enum JobPhase {
 struct ActivePlacement {
     worker_id: WorkerId,
     lease_term: LeaseTerm,
-    worker_lease_expires_at: Instant,
     leader_term: LeaderTerm,
     attempt: Attempt,
     epoch: PlacementEpoch,
@@ -518,6 +530,8 @@ struct SchedulerState {
     leader_term: LeaderTerm,
     shutdown: bool,
     workers: HashMap<WorkerId, WorkerEntry>,
+    /// Lease term of each worker's most recent session, kept after it ends.
+    latest_session: HashMap<WorkerId, LeaseTerm>,
     worker_table: WorkerTable,
     reservations: ReservationTracker,
     placement_seed: u64,
@@ -532,6 +546,7 @@ struct SchedulerState {
     pending_cancels: HashMap<RpcWaiterKey, PendingCancel>,
     pending_drains: HashMap<RpcWaiterKey, Arc<ReplySlot<DrainResponse>>>,
     pending_terminates: HashMap<RpcWaiterKey, Arc<ReplySlot<TerminateResponse>>>,
+    session_leases: HashMap<(WorkerId, LeaseTerm), Instant>,
 }
 
 impl SchedulerState {
@@ -540,6 +555,7 @@ impl SchedulerState {
             leader_term: initial_leader_term,
             shutdown: false,
             workers: HashMap::new(),
+            latest_session: HashMap::new(),
             worker_table: WorkerTable::new(),
             reservations: ReservationTracker::new(shard_id),
             placement_seed: 0,
@@ -554,7 +570,30 @@ impl SchedulerState {
             pending_cancels: HashMap::new(),
             pending_drains: HashMap::new(),
             pending_terminates: HashMap::new(),
+            session_leases: HashMap::new(),
         }
+    }
+
+    /// When the lease of session `(worker_id, lease_term)` ends; `None` once it has.
+    fn session_lease_expires_at(
+        &self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+    ) -> Option<Instant> {
+        self.session_leases.get(&(worker_id, lease_term)).copied()
+    }
+
+    fn extend_session_lease(
+        &mut self,
+        worker_id: WorkerId,
+        lease_term: LeaseTerm,
+        expires_at: Instant,
+    ) {
+        let entry = self
+            .session_leases
+            .entry((worker_id, lease_term))
+            .or_insert(expires_at);
+        *entry = (*entry).max(expires_at);
     }
 
     /// Record a permanently refused job in the bounded FIFO refusal history
@@ -651,11 +690,11 @@ impl SchedulerState {
 
     /// One window of waiting batch jobs, cut to this shard's share of the fleet's room above
     /// [`crate::BATCH_FLEET_HEADROOM_PERCENT`].
-    fn batch_fill_candidates(&mut self, now: Instant) -> Vec<CandidateJob> {
+    fn batch_fill_candidates(&mut self, membership_shards: u16, now: Instant) -> Vec<CandidateJob> {
         let mut room = FleetRoom::measure(
             &self.worker_table,
             &self.reservations,
-            self.batch_room_shards,
+            self.batch_room_shards.max(membership_shards),
         );
         if room == FleetRoom::default() {
             return Vec::new();
@@ -767,6 +806,7 @@ impl SchedulerState {
         &mut self,
         plugin_host: &PluginHost,
         unsupported_kind_refusals: &AtomicU64,
+        membership_shards: u16,
         now: Instant,
     ) -> (Vec<DispatchItem>, Option<Instant>) {
         self.promote_due_batch_jobs(now);
@@ -851,7 +891,7 @@ impl SchedulerState {
         // Batch fill runs after the ordinary pass has offered every ready job, and only when that
         // pass dispatched nothing, so it takes nothing a waiting job could have used this pass.
         if dispatches.is_empty() && self.batch_fill_due(now) {
-            let fill = self.batch_fill_candidates(now);
+            let fill = self.batch_fill_candidates(membership_shards, now);
             self.place_candidates(
                 &fill,
                 plugin_host,
@@ -894,16 +934,11 @@ impl SchedulerState {
 
         for (cand, decision) in chunk.iter().zip(result.decisions) {
             let target = decision.worker_id.and_then(|worker_id| {
-                self.workers.get(&worker_id).map(|w| {
-                    (
-                        worker_id,
-                        w.lease_term,
-                        w.lease_expires_at,
-                        Arc::clone(&w.outbound),
-                    )
-                })
+                self.workers
+                    .get(&worker_id)
+                    .map(|w| (worker_id, w.lease_term, Arc::clone(&w.outbound)))
             });
-            let Some((worker_id, lease_term, worker_lease_expires_at, outbound)) = target else {
+            let Some((worker_id, lease_term, outbound)) = target else {
                 // Keep in queue for future worker joins or capacity releases without
                 // stalling later items (e.g., Spot jobs behind a waiting on-demand job).
                 // A waiting batch job stays in the backlog instead.
@@ -968,7 +1003,6 @@ impl SchedulerState {
             job.active_placement = Some(ActivePlacement {
                 worker_id,
                 lease_term,
-                worker_lease_expires_at,
                 leader_term,
                 attempt,
                 epoch,
@@ -1036,6 +1070,7 @@ struct SchedulerShared {
     next_corr_id: AtomicU64,
     next_sock_id: AtomicU64,
     unsupported_kind_refusals: AtomicU64,
+    membership_shard_count: AtomicU16,
     open_sockets: Mutex<HashMap<u64, TcpStream>>,
     active_connections: Arc<(Mutex<usize>, Condvar)>,
 }
@@ -1453,6 +1488,7 @@ pub struct SchedulerServer {
     accept_thread: Option<JoinHandle<()>>,
     poller_thread: Option<JoinHandle<()>>,
     placer_thread: Option<JoinHandle<()>>,
+    shard_discovery_thread: Option<JoinHandle<()>>,
     membership_bridge: Mutex<Option<MembershipBridgeHandle>>,
 }
 
@@ -1483,6 +1519,8 @@ impl MembershipWorkerSink for SchedulerBridgeSink {
             }
             if lease_expires_at > worker.lease_expires_at {
                 worker.lease_expires_at = lease_expires_at;
+                let lease_term = worker.lease_term;
+                state.extend_session_lease(record.worker_id, lease_term, lease_expires_at);
             }
         }
     }
@@ -1506,9 +1544,10 @@ impl MembershipWorkerSink for SchedulerBridgeSink {
             {
                 let entry = state.workers.remove(&worker_id).expect("checked above");
                 let rpcs = state.drain_rpcs_for_session(worker_id, entry.lease_term);
-                (true, Some(entry.outbound), Some(rpcs))
+                let session = (entry.lease_term, entry.lease_expires_at);
+                (Some(session), Some(entry.outbound), Some(rpcs))
             } else {
-                (false, None, None)
+                (None, None, None)
             }
         };
         if let Some(outbound) = old_outbound {
@@ -1517,8 +1556,11 @@ impl MembershipWorkerSink for SchedulerBridgeSink {
         if let Some(rpcs) = rpcs {
             rpcs.notify_all();
         }
-        if removed && !self.shared.is_shutdown() {
+        if let Some((session_term, lease_expires_at)) = removed
+            && !self.shared.is_shutdown()
+        {
             let _ = self.shared.log.unregister_worker(worker_id);
+            arm_departure_sweep(&self.shared, worker_id, session_term, lease_expires_at);
         }
     }
 
@@ -1574,6 +1616,21 @@ impl SchedulerServer {
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
+        let membership_addrs = config.membership_addrs;
+        let probe_limit = DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT.max(shard_id.saturating_add(1));
+        let mut preferred_leader = 0usize;
+        let initial_membership_shards = if membership_addrs.is_empty() {
+            0
+        } else {
+            discover_membership_shard_count(
+                &membership_addrs,
+                &mut preferred_leader,
+                DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
+                probe_limit,
+            )
+            .unwrap_or(0)
+        };
+
         let shared = Arc::new(SchedulerShared {
             lease_duration_ms: config.lease_duration_ms,
             fence_margin_ms: config.fence_margin_ms,
@@ -1593,6 +1650,7 @@ impl SchedulerServer {
             next_corr_id: AtomicU64::new(1),
             next_sock_id: AtomicU64::new(1),
             unsupported_kind_refusals: AtomicU64::new(0),
+            membership_shard_count: AtomicU16::new(initial_membership_shards),
             open_sockets: Mutex::new(HashMap::new()),
             active_connections: Arc::new((Mutex::new(0usize), Condvar::new())),
         });
@@ -1629,12 +1687,38 @@ impl SchedulerServer {
             }
         };
 
+        let shard_discovery_thread = if membership_addrs.is_empty() {
+            None
+        } else {
+            let discovery_shared = Arc::clone(&shared);
+            match thread::Builder::new()
+                .name("rvisor-sched-shard-discovery".into())
+                .spawn(move || {
+                    run_membership_shard_discovery(
+                        discovery_shared,
+                        membership_addrs,
+                        preferred_leader,
+                        probe_limit,
+                    )
+                }) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    stop_shared(&shared);
+                    let _ = accept_thread.join();
+                    let _ = poller_thread.join();
+                    let _ = placer_thread.join();
+                    return Err(err);
+                }
+            }
+        };
+
         Ok(Self {
             addr: local_addr,
             shared,
             accept_thread: Some(accept_thread),
             poller_thread: Some(poller_thread),
             placer_thread: Some(placer_thread),
+            shard_discovery_thread,
             membership_bridge: Mutex::new(None),
         })
     }
@@ -1781,6 +1865,18 @@ impl SchedulerServer {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(MembershipBridgeHandle::stats)
+    }
+
+    /// Return the effective shard divisor currently applied to batch fleet headroom
+    /// (`max(batch_room_shards, membership_shards, telemetry_shards, 1)`).
+    pub fn effective_batch_room_shards(&self) -> u16 {
+        let mut state = self.shared.lock_state();
+        state.worker_table.refresh_host_eligibility(Instant::now());
+        let membership = self.shared.membership_shard_count.load(Ordering::Acquire);
+        let telemetry = state
+            .reservations
+            .telemetry_shard_count(&state.worker_table);
+        effective_batch_room_shards(state.batch_room_shards, membership, telemetry)
     }
 
     /// Update a connected worker's shape class and `(region, az, vpc)` locality metadata.
@@ -2006,7 +2102,10 @@ impl SchedulerServer {
             let request_id = job.request.request_id;
             let deadline_unix_ms = job.request.deadline_unix_ms;
 
-            if now >= active.worker_lease_expires_at {
+            let lease_expires_at = state
+                .session_lease_expires_at(active.worker_id, active.lease_term)
+                .unwrap_or(now);
+            if now >= lease_expires_at {
                 CancelPlan::LeaseAlreadyExpired {
                     worker_id: active.worker_id,
                     lease_term: active.lease_term,
@@ -2034,7 +2133,7 @@ impl SchedulerServer {
                     lease_term: active.lease_term,
                     attempt: active.attempt,
                     epoch: active.epoch,
-                    lease_expires_at: active.worker_lease_expires_at,
+                    lease_expires_at,
                     corr,
                     outbound,
                     req: CancelRequest {
@@ -2052,7 +2151,7 @@ impl SchedulerServer {
                     lease_term: active.lease_term,
                     attempt: active.attempt,
                     epoch: active.epoch,
-                    lease_expires_at: active.worker_lease_expires_at,
+                    lease_expires_at,
                 }
             }
         };
@@ -2169,6 +2268,13 @@ impl SchedulerServer {
     ) -> CancelPlacementOutcome {
         let (requeued, summary) = {
             let mut state = self.shared.lock_state();
+            if outcome == CancelPlacementOutcome::LeaseExpiredAndRequeued
+                && state
+                    .session_lease_expires_at(worker_id, lease_term)
+                    .is_some_and(|at| Instant::now() < at)
+            {
+                return CancelPlacementOutcome::TimedOutLeaseLive;
+            }
             let release_res = {
                 let Some(job) = state.jobs.get_mut(&job_id) else {
                     return CancelPlacementOutcome::NotPlaced;
@@ -2346,6 +2452,9 @@ impl SchedulerServer {
         if let Some(handle) = self.placer_thread.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.shard_discovery_thread.take() {
+            let _ = handle.join();
+        }
 
         let (lock, cv) = &*self.shared.active_connections;
         let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
@@ -2383,6 +2492,34 @@ fn wait_until_deadline_or_stop(deadline: Instant, stop: &AtomicBool) {
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(10)),
         );
+    }
+}
+
+fn run_membership_shard_discovery(
+    shared: Arc<SchedulerShared>,
+    addrs: Vec<SocketAddr>,
+    mut preferred_leader: usize,
+    probe_limit: u16,
+) {
+    while !shared.is_shutdown() {
+        wait_until_deadline_or_stop(
+            Instant::now() + DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL,
+            &shared.stop,
+        );
+        if shared.is_shutdown() {
+            break;
+        }
+        if let Some(count) = discover_membership_shard_count(
+            &addrs,
+            &mut preferred_leader,
+            DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
+            probe_limit,
+        ) {
+            let prev = shared.membership_shard_count.swap(count, Ordering::AcqRel);
+            if prev != count {
+                shared.placement_cv.notify_all();
+            }
+        }
     }
 }
 
@@ -2655,6 +2792,9 @@ fn handle_worker_connection(
             let host_meta = WorkerHostMeta::from_probe(&join_req.probe, lease_expires_at);
             state.worker_table.upsert(row, host_meta);
             state.reservations.advance_lease_term(worker_id, lease_term);
+            let now = Instant::now();
+            state.session_leases.retain(|_, at| now < *at);
+            state.extend_session_lease(worker_id, lease_term, lease_expires_at);
 
             let entry = WorkerEntry {
                 worker_id,
@@ -2669,6 +2809,8 @@ fn handle_worker_connection(
                 outbound: Arc::clone(&outbound),
             };
             let summary = entry.to_summary(&state.worker_table, &state.reservations);
+            let latest = state.latest_session.entry(worker_id).or_insert(lease_term);
+            *latest = (*latest).max(lease_term);
             let superseded = if let Some(old) = state.workers.insert(worker_id, entry) {
                 let rpcs = state.drain_rpcs_for_session(worker_id, old.lease_term);
                 Some((old.outbound, rpcs))
@@ -2698,96 +2840,203 @@ fn handle_worker_connection(
     // in microseconds (never waiting for periodic telemetry).
     shared.placement_cv.notify_all();
 
-    // 7. Persistent bidirectional reader loop for worker replies and exit reports.
-    loop {
-        if shared.is_shutdown() {
+    // 7. Persistent reader loop: renewals are answered here, every other frame goes in order to a
+    //    session thread, so a renewal never waits behind the log appends those frames cause.
+    let (tx, rx) = mpsc::sync_channel::<(u64, WorkerMessage)>(SESSION_BACKLOG_FRAMES);
+    let session = {
+        let shared = Arc::clone(&shared);
+        let outbound = Arc::clone(&outbound);
+        thread::Builder::new()
+            .name("rvisor-sched-session".into())
+            .spawn(move || {
+                for (corr, msg) in rx {
+                    handle_worker_message(&shared, worker_id, lease_term, &outbound, corr, msg);
+                }
+            })
+    };
+    let session = session.ok();
+    while session.is_some() && !shared.is_shutdown() {
+        let Ok(Some((frame_hdr, msg))) = read_worker_frame_polling(&mut stream, &shared.stop)
+        else {
             break;
-        }
-        let frame = match read_worker_frame_polling(&mut stream, &shared.stop) {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(_) => break,
         };
-        let (frame_hdr, msg) = frame;
-        match msg {
-            WorkerMessage::SpawnAdmitReply(reply) => {
-                handle_spawn_admit_reply(&shared, worker_id, lease_term, reply);
-            }
-            WorkerMessage::SpawnReadyEvent(ev) => {
-                handle_spawn_ready_event(&shared, worker_id, lease_term, ev);
-            }
-            WorkerMessage::ExitReport(report) => {
-                handle_exit_report(
-                    &shared,
-                    worker_id,
-                    &outbound,
-                    frame_hdr.correlation_id,
-                    report,
-                );
-            }
-            WorkerMessage::CancelResponse(resp) => {
-                handle_cancel_response(
-                    &shared,
-                    worker_id,
-                    lease_term,
-                    frame_hdr.correlation_id,
-                    resp,
-                );
-            }
-            WorkerMessage::DrainResponse(resp) => {
-                handle_drain_response(
-                    &shared,
-                    worker_id,
-                    lease_term,
-                    frame_hdr.correlation_id,
-                    resp,
-                );
-            }
-            WorkerMessage::TerminateResponse(resp) => {
-                handle_terminate_response(
-                    &shared,
-                    worker_id,
-                    lease_term,
-                    frame_hdr.correlation_id,
-                    resp,
-                );
-            }
-            _ => {
-                // Ignore unexpected message directions on an established worker session.
-            }
+        let corr = frame_hdr.correlation_id;
+        if let WorkerMessage::LeaseRenewRequest(req) = msg {
+            handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
+        } else if tx.send((corr, msg)).is_err() {
+            break;
         }
     }
 
+    // Stop placing on this session before its queued frames drain; their RPC waiters fail after.
+    let retired = retire_worker_session(&shared, worker_id, lease_term);
+    if retired.is_some() && !shared.is_shutdown() {
+        let _ = shared.log.unregister_worker(worker_id);
+    }
     outbound.shutdown();
+    drop(tx);
+    if let Some(session) = session {
+        let _ = session.join();
+    }
     let _ = writer_handle.join();
     cleanup_worker_disconnect(&shared, worker_id, lease_term);
+    // Armed at the lease as last renewed, once the queued frames (exit reports among them) have
+    // been handled, so every placement on this session still reaches a terminal record.
+    if let Some(lease_expires_at) = retired
+        && !shared.is_shutdown()
+    {
+        arm_departure_sweep(&shared, worker_id, lease_term, lease_expires_at);
+    }
+}
+
+/// Removes `(worker_id, lease_term)` from the worker set if it is still the current session,
+/// returning when that session's lease ends (renewals included); `None` if it was not current.
+fn retire_worker_session(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+) -> Option<Instant> {
+    let mut state = shared.lock_state();
+    if state
+        .workers
+        .get(&worker_id)
+        .is_some_and(|w| w.lease_term == lease_term)
+    {
+        state.worker_table.remove(worker_id);
+        state.workers.remove(&worker_id).map(|w| w.lease_expires_at)
+    } else {
+        None
+    }
+}
+
+/// Once the session's lease has lapsed, the worker has fenced itself: end its placements,
+/// unless a later session has joined since (it keeps them, and its own lapse sweeps them).
+fn arm_departure_sweep(
+    shared: &Arc<SchedulerShared>,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+    lease_expires_at: Instant,
+) {
+    let shared = Arc::clone(shared);
+    let sweep = move || {
+        wait_until_deadline_or_stop(lease_expires_at, &shared.stop);
+        let later_session = shared
+            .lock_state()
+            .latest_session
+            .get(&worker_id)
+            .is_some_and(|&t| t > lease_term);
+        if !later_session && !shared.is_shutdown() {
+            finish_departed_placements(&shared, worker_id, lease_term);
+        }
+    };
+    if let Err(err) = thread::Builder::new()
+        .name("departure-sweep".into())
+        .spawn(sweep)
+    {
+        eprintln!(
+            "rvisor-infra-scheduler: cannot arm departure sweep for worker {worker_id}: {err}"
+        );
+    }
+}
+
+fn handle_worker_message(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+    outbound: &WorkerOutbound,
+    corr: u64,
+    msg: WorkerMessage,
+) {
+    match msg {
+        WorkerMessage::SpawnAdmitReply(reply) => {
+            handle_spawn_admit_reply(shared, worker_id, lease_term, reply);
+        }
+        WorkerMessage::SpawnReadyEvent(ev) => {
+            handle_spawn_ready_event(shared, worker_id, lease_term, ev);
+        }
+        WorkerMessage::ExitReport(report) => {
+            handle_exit_report(shared, worker_id, outbound, corr, report);
+        }
+        WorkerMessage::CancelResponse(resp) => {
+            handle_cancel_response(shared, worker_id, lease_term, corr, resp);
+        }
+        WorkerMessage::DrainResponse(resp) => {
+            handle_drain_response(shared, worker_id, lease_term, corr, resp);
+        }
+        WorkerMessage::TerminateResponse(resp) => {
+            handle_terminate_response(shared, worker_id, lease_term, corr, resp);
+        }
+        _ => {
+            // Ignore unexpected message directions on an established worker session.
+        }
+    }
+}
+
+/// Renews only the live lease of this session's current term, and never one that has lapsed here.
+///
+/// The worker counts its new lease from the moment it sent this request and fences
+/// `fence_margin_ms` before it ends; the scheduler counts from the later moment it handles the
+/// request and frees the lease only after the full `lease_duration_ms`, so the scheduler's view
+/// always ends after the worker has fenced, never before.
+fn handle_lease_renew_request(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+    outbound: &WorkerOutbound,
+    correlation_id: u64,
+    req: LeaseRenewRequest,
+) {
+    let renewed = {
+        let mut state = shared.lock_state();
+        let now = Instant::now();
+        let expires_at = now.checked_add(Duration::from_millis(shared.lease_duration_ms));
+        let worker = state.workers.get_mut(&worker_id).filter(|w| {
+            req.worker_id == worker_id
+                && req.current_lease_term == lease_term
+                && w.lease_term == lease_term
+                && now < w.lease_expires_at
+        });
+        match (worker, expires_at) {
+            (Some(worker), Some(expires_at)) => {
+                worker.lease_expires_at = expires_at;
+                let newly_draining = req.draining && !worker.draining;
+                worker.draining |= req.draining;
+                state
+                    .worker_table
+                    .set_lease_expires_at(worker_id, expires_at);
+                state.extend_session_lease(worker_id, lease_term, expires_at);
+                if newly_draining {
+                    state.worker_table.set_draining(worker_id, true);
+                }
+                Some(
+                    newly_draining
+                        .then(|| state.worker_summary(worker_id))
+                        .flatten(),
+                )
+            }
+            _ => None,
+        }
+    };
+    let reply = WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+        worker_id: req.worker_id,
+        lease_term,
+        lease_duration_ms: shared.lease_duration_ms,
+        fence_margin_ms: shared.fence_margin_ms,
+        accepted: renewed.is_some(),
+    });
+    let _ = outbound.enqueue_urgent(&reply, correlation_id);
+    if let Some(Some(summary)) = renewed {
+        let _ = shared.log.register_worker(summary);
+    }
 }
 
 fn cleanup_worker_disconnect(shared: &SchedulerShared, worker_id: WorkerId, lease_term: LeaseTerm) {
-    let (removed, rpcs) = {
-        let mut state = shared.lock_state();
-        // Always fail pending RPCs bound to THIS `(worker_id, lease_term)` session,
-        // even if a newer re-join has already superseded `state.workers[worker_id]`.
-        let rpcs = state.drain_rpcs_for_session(worker_id, lease_term);
-        let removed = if state
-            .workers
-            .get(&worker_id)
-            .is_some_and(|w| w.lease_term == lease_term)
-        {
-            state.workers.remove(&worker_id);
-            state.worker_table.remove(worker_id);
-            true
-        } else {
-            false
-        };
-        (removed, rpcs)
-    };
-
+    // Always fail pending RPCs bound to THIS `(worker_id, lease_term)` session,
+    // even if a newer re-join has already superseded `state.workers[worker_id]`.
+    let rpcs = shared
+        .lock_state()
+        .drain_rpcs_for_session(worker_id, lease_term);
     rpcs.notify_all();
-
-    if removed && !shared.is_shutdown() {
-        let _ = shared.log.unregister_worker(worker_id);
-    }
 }
 
 fn handle_spawn_admit_reply(
@@ -2798,9 +3047,19 @@ fn handle_spawn_admit_reply(
 ) {
     let mut updated_summary: Option<WorkerSummary> = None;
     let mut stale_leader_ctx: Option<(LeaderTerm, u64)> = None;
+    let mut refused_for_good: Option<(ExitRecord, RefusalReason)> = None;
 
     {
         let mut state = shared.lock_state();
+        let others: Vec<WorkerId> = match reply.decision {
+            AdmitDecision::Refused(RefusalReason::InvalidSpec) => state
+                .workers
+                .keys()
+                .copied()
+                .filter(|&w| w != worker_id)
+                .collect(),
+            _ => Vec::new(),
+        };
         let Some(job) = state.jobs.get_mut(&reply.job_id) else {
             return;
         };
@@ -2821,6 +3080,23 @@ fn handle_spawn_admit_reply(
             AdmitDecision::Admitted => {
                 if let Some(active) = job.active_placement.as_mut() {
                     active.admitted = true;
+                }
+            }
+            // No worker will start it: every live worker has refused its spec (a worker also
+            // says `InvalidSpec` for a local read error), or the request has expired.
+            AdmitDecision::Refused(reason)
+                if (reason == RefusalReason::InvalidSpec
+                    && others.iter().all(|w| job.excluded_workers.contains(w)))
+                    || (reason == RefusalReason::Tombstoned
+                        && job.request.deadline_unix_ms <= unix_ms()) =>
+            {
+                if let Some(a) = job
+                    .active_placement
+                    .as_ref()
+                    .filter(|a| !a.admitted && !a.ready)
+                {
+                    refused_for_good =
+                        Some((placement_exit(reply.job_id, a, ExitReason::Failed), reason));
                 }
             }
             AdmitDecision::Refused(reason) => {
@@ -2892,6 +3168,12 @@ fn handle_spawn_admit_reply(
                 shared.commit_cv.notify_all();
             }
         }
+    }
+
+    if let Some((rec, reason)) = refused_for_good {
+        let msg = format!("worker {worker_id} refused the spawn: {reason:?}");
+        fail_placement(shared, rec, msg);
+        return;
     }
 
     if let Some((refused_leader_term, create_log_index)) = stale_leader_ctx {
@@ -3030,6 +3312,19 @@ fn handle_exit_report(
         return;
     }
 
+    if commit_exit(shared, rec) {
+        let ack = WorkerMessage::ExitAck {
+            job_id: rec.job_id,
+            attempt: rec.attempt,
+            epoch: rec.epoch,
+        };
+        let _ = outbound.enqueue(&ack, correlation_id);
+    }
+}
+
+/// Append `rec` to the log and stop tracking the job once its exit is recorded. Returns whether
+/// the worker may retire the exit from its outbox.
+fn commit_exit(shared: &SchedulerShared, rec: ExitRecord) -> bool {
     let leader_term = shared.lock_state().leader_term;
 
     let (should_ack, updated_summary) = match shared.log.append_exit(leader_term, rec) {
@@ -3147,14 +3442,77 @@ fn handle_exit_report(
     {
         let _ = shared.log.register_worker(summary);
     }
+    should_ack
+}
 
-    if should_ack {
-        let ack = WorkerMessage::ExitAck {
-            job_id: rec.job_id,
-            attempt: rec.attempt,
-            epoch: rec.epoch,
-        };
-        let _ = outbound.enqueue(&ack, correlation_id);
+/// Finish a placement that will never start: record why in its ready report, then its exit.
+fn fail_placement(shared: &SchedulerShared, rec: ExitRecord, message: String) {
+    let report = ReadyReport {
+        job_id: rec.job_id,
+        attempt: rec.attempt,
+        epoch: rec.epoch,
+        ready: false,
+        control_endpoint: String::new(),
+        error_code: rec.exit_code,
+        error_message: message,
+    };
+    let _ = shared.log.report_ready(report);
+    commit_exit(shared, rec);
+}
+
+fn placement_exit(job_id: JobId, a: &ActivePlacement, reason: ExitReason) -> ExitRecord {
+    ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        reason,
+        worker_id: a.worker_id,
+        epoch: a.epoch,
+        attempt: a.attempt,
+        exit_code: -1,
+        exited_at_unix_ms: unix_ms(),
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// End every placement still on `worker_id` at or before `lease_term`, whose lease has lapsed
+/// so it has fenced itself: `Killed` once running, `Failed` before.
+fn finish_departed_placements(
+    shared: &SchedulerShared,
+    worker_id: WorkerId,
+    lease_term: LeaseTerm,
+) {
+    let exits: Vec<ExitRecord> = {
+        let state = shared.lock_state();
+        state
+            .jobs
+            .iter()
+            .filter_map(|(&job_id, job)| {
+                let a = job.active_placement.as_ref()?;
+                (a.worker_id == worker_id && a.lease_term <= lease_term && !a.committing).then(
+                    || {
+                        let reason = if a.ready {
+                            ExitReason::Killed
+                        } else {
+                            ExitReason::Failed
+                        };
+                        placement_exit(job_id, a, reason)
+                    },
+                )
+            })
+            .collect()
+    };
+    for rec in exits {
+        if rec.reason == ExitReason::Killed {
+            commit_exit(shared, rec);
+        } else {
+            let msg = format!("worker {worker_id} departed before the spawn finished");
+            fail_placement(shared, rec, msg);
+        }
     }
 }
 
@@ -3393,9 +3751,11 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                     return;
                 }
                 let now = Instant::now();
+                let membership_shards = shared.membership_shard_count.load(Ordering::Acquire);
                 let (dispatches, earliest_retry) = state.prepare_dispatches(
                     &shared.plugin_host,
                     &shared.unsupported_kind_refusals,
+                    membership_shards,
                     now,
                 );
                 if !dispatches.is_empty() {

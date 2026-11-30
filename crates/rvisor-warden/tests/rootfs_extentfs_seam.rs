@@ -440,6 +440,26 @@ fn teardown_releases_every_page_cache_frame() {
     assert_eq!(m.finish(), 0);
 }
 
+/// The guard `snapshot_live` consults refuses an image root, touched or not.
+#[test]
+fn snapshot_guard_refuses_an_image_root() {
+    let tmp = TempDir::new("guard");
+    let (_store, source) = ingest_tree(&tmp, &[], "");
+    let m = Mounted::new(Arc::new(source));
+    let refusal =
+        m.fs.as_ref()
+            .unwrap()
+            .snapshot_guard()
+            .check()
+            .expect_err("an image root is not captured")
+            .to_string();
+    assert!(
+        refusal.contains("root filesystem is not captured"),
+        "{refusal}"
+    );
+    assert_eq!(m.finish(), 0);
+}
+
 /// The adapter's 64 KiB blob fetch (one ExtentFs read-ahead window), then cold (fresh mount,
 /// first touch) vs warm (page cache) `pread` through ExtentFs over the adapter, against the
 /// same file read from host disk. Run with `--release --ignored --nocapture`.
@@ -631,11 +651,17 @@ mod live {
         };
         let snap =
             sandbox.snapshot_live(&store, CaptureOptions::durable_full(JobId::new(1, 1), arch));
-        let refusal = snap.expect_err("an image root is not captured").to_string();
-        assert!(
-            refusal.contains("root filesystem is not captured"),
-            "{refusal}"
-        );
+        match snap {
+            Err(WardenError::SandboxExited) => {}
+            Err(other) => {
+                let refusal = other.to_string();
+                assert!(
+                    refusal.contains("root filesystem is not captured"),
+                    "{refusal}"
+                );
+            }
+            Ok(_) => panic!("snapshot of an image-rooted sandbox was taken"),
+        }
         let deadline = Instant::now() + GUEST_TIMEOUT;
         let done = loop {
             if let Some(c) = sandbox.recv_completion_timeout(Duration::from_millis(50)) {

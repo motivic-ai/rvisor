@@ -34,6 +34,10 @@
 //! ```sh
 //! cargo bench -p rvisor-infra-edge --bench guest_tcp_3col
 //! ```
+//!
+//! `GUEST_TCP_3COL_SNDBUF=<bytes>` makes both ends of the rvisor rows' Workload 2 connection
+//! request that `SO_SNDBUF` (`2097152` gives 4 MiB, doubled as on Linux); the native and
+//! `runsc` rows ignore it.
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn main() {
@@ -82,7 +86,9 @@ mod linux_x86_64 {
     };
     use rvisor_kernel_net::nat::EgressPortBlock;
     use rvisor_kernel_net::stack::NetStack;
-    use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpConfig, TcpSocketId};
+    use rvisor_kernel_net::tcp::{
+        RecoveryStats, SocketAddr as NetSocketAddr, TcpConfig, TcpSocketId,
+    };
     use rvisor_kernel_net::vfs_seam::NetSubsystem;
     use rvisor_kernel_net::wire::ip::IpAddrBytes;
     use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
@@ -109,6 +115,8 @@ mod linux_x86_64 {
     const BENCH_TIMEOUT: Duration = Duration::from_secs(30);
     const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
     const LINUX_TCP_NODELAY: i32 = 1;
+    const LINUX_SOL_SOCKET: i32 = 1;
+    const LINUX_SO_SNDBUF: i32 = 7;
     const PEER_PORT: u16 = 9090;
 
     // Workload 1 parameters: 50 warmup + 500 measured 64 B ping-pong RTTs; 256 x 16 KiB = 4 MiB bulk.
@@ -204,6 +212,8 @@ mod linux_x86_64 {
         peer_retrans: Option<u64>,
         /// Segments each stack's PAWS check dropped: `(guest, peer)`.
         paws_drops: Option<(u64, u64)>,
+        /// Fast recoveries and RTOs of each stack: `(guest, peer)`.
+        recovery: Option<(RecoveryStats, RecoveryStats)>,
         shm_rx_drops: u64,
         udp_rcvbuf_drops: Option<u64>,
     }
@@ -278,6 +288,7 @@ mod linux_x86_64 {
             a_retrans: retrans,
             peer_retrans: None,
             paws_drops: None,
+            recovery: None,
             shm_rx_drops: 0,
             udp_rcvbuf_drops: None,
         }
@@ -944,6 +955,16 @@ done
                     &nodelay_one,
                     now_us,
                 );
+                let sndbuf = ext_sndbuf();
+                if sndbuf > 0 {
+                    let _ = self.peer_stack.tcp_setsockopt(
+                        conn,
+                        LINUX_SOL_SOCKET,
+                        LINUX_SO_SNDBUF,
+                        &sndbuf.to_ne_bytes(),
+                        now_us,
+                    );
+                }
                 self.conns.push(PeerConnState {
                     sock: conn,
                     pending_echo: VecDeque::new(),
@@ -1586,6 +1607,7 @@ const SOCK_NONBLOCK: c_int = 0x800;
 const SOCK_CLOEXEC: c_int = 0x80000;
 const SOL_SOCKET: c_int = 1;
 const SO_REUSEADDR: c_int = 2;
+const SO_SNDBUF: c_int = 7;
 const SO_ERROR: c_int = 4;
 const IPPROTO_TCP: c_int = 6;
 const TCP_NODELAY: c_int = 1;
@@ -1908,6 +1930,20 @@ fn set_nodelay(fd: c_int) -> bool {
             4,
         ) == 0
     }
+}
+
+fn set_sndbuf(fd: c_int, bytes: usize) -> bool {
+    let v = bytes as c_int;
+    bytes == 0
+        || unsafe {
+            setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&v as *const c_int).cast::<c_void>(),
+                4,
+            ) == 0
+        }
 }
 
 fn query_tcp_info(fd: c_int) -> (u64, u64) {
@@ -2602,6 +2638,7 @@ fn run_external_v4(
     rtt_iters: usize,
     bulk_chunks: usize,
     bulk_chunk_bytes: usize,
+    sndbuf: usize,
 ) -> c_int {
     if rtt_iters == 0
         || rtt_iters > MAX_RTT_SAMPLES
@@ -2612,7 +2649,7 @@ fn run_external_v4(
     }
 
     let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
-    if fd < 3 || !set_nodelay(fd) {
+    if fd < 3 || !set_nodelay(fd) || !set_sndbuf(fd, sndbuf) {
         return 50;
     }
     let peer = SockAddrIn {
@@ -2634,6 +2671,7 @@ fn run_external_v6(
     rtt_iters: usize,
     bulk_chunks: usize,
     bulk_chunk_bytes: usize,
+    sndbuf: usize,
 ) -> c_int {
     if rtt_iters == 0
         || rtt_iters > MAX_RTT_SAMPLES
@@ -2644,7 +2682,7 @@ fn run_external_v6(
     }
 
     let fd = unsafe { socket(AF_INET6, SOCK_STREAM, 0) };
-    if fd < 3 || !set_nodelay(fd) {
+    if fd < 3 || !set_nodelay(fd) || !set_sndbuf(fd, sndbuf) {
         return 50;
     }
     let peer = SockAddrIn6 {
@@ -2685,9 +2723,17 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         return run_loopback(warmup, iters, chunks, chunk_bytes);
     }
     if mode == b"external" {
-        if argc != 8 {
+        if argc != 8 && argc != 9 {
             return 1;
         }
+        let sndbuf = if argc == 9 {
+            let Some(v) = parse_usize(cstr_bytes(unsafe { *argv.add(8) })) else {
+                return 1;
+            };
+            v
+        } else {
+            0
+        };
         let ip_bytes = cstr_bytes(unsafe { *argv.add(2) });
         let Some(port_u) = parse_usize(cstr_bytes(unsafe { *argv.add(3) })) else {
             return 1;
@@ -2708,10 +2754,26 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             return 1;
         };
         if let Some(ip4) = parse_ipv4(ip_bytes) {
-            return run_external_v4(ip4, port_u as u16, warmup, iters, chunks, chunk_bytes);
+            return run_external_v4(
+                ip4,
+                port_u as u16,
+                warmup,
+                iters,
+                chunks,
+                chunk_bytes,
+                sndbuf,
+            );
         }
         if let Some(ip6) = parse_ipv6(ip_bytes) {
-            return run_external_v6(ip6, port_u as u16, warmup, iters, chunks, chunk_bytes);
+            return run_external_v6(
+                ip6,
+                port_u as u16,
+                warmup,
+                iters,
+                chunks,
+                chunk_bytes,
+                sndbuf,
+            );
         }
         return 1;
     }
@@ -3017,7 +3079,17 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             EXT_RTT_ITERS.to_string().into_bytes(),
             EXT_BULK_CHUNKS.to_string().into_bytes(),
             EXT_BULK_CHUNK_BYTES.to_string().into_bytes(),
+            ext_sndbuf().to_string().into_bytes(),
         ]
+    }
+
+    /// `GUEST_TCP_3COL_SNDBUF`: the `SO_SNDBUF` both ends of the rvisor rows' TCP connection
+    /// request (the kernel doubles it, as Linux does); 0 or unset leaves the default.
+    fn ext_sndbuf() -> u32 {
+        std::env::var("GUEST_TCP_3COL_SNDBUF")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     }
 
     fn run_rvisor_loopback<P: Platform + 'static>(
@@ -3107,6 +3179,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let mut sample = parse_guest_result(&stdout, "external");
         sample.peer_retrans = Some(peer_retrans);
         sample.paws_drops = Some(paws_drops(&guest_net, &peer_stack));
+        sample.recovery = Some((
+            guest_net.stack().tcp_engine().recovery_stats(),
+            peer_stack.tcp_engine().recovery_stats(),
+        ));
         sample
     }
 
@@ -3259,6 +3335,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let mut sample = parse_guest_result(&stdout, "external");
         sample.peer_retrans = Some(peer_retrans);
         sample.paws_drops = Some(paws_drops(&guest_net, &peer_stack));
+        sample.recovery = Some((
+            guest_net.stack().tcp_engine().recovery_stats(),
+            peer_stack.tcp_engine().recovery_stats(),
+        ));
         sample.shm_rx_drops = shm_rx_drops;
         sample
     }
@@ -3474,6 +3554,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let mut sample = parse_guest_result(&stdout, "external");
         sample.peer_retrans = Some(peer_retrans);
         sample.paws_drops = Some(paws_drops(&guest_net, &peer_stack));
+        sample.recovery = Some((
+            guest_net.stack().tcp_engine().recovery_stats(),
+            peer_stack.tcp_engine().recovery_stats(),
+        ));
         sample.shm_rx_drops = shm_rx_drops;
         sample.udp_rcvbuf_drops = udp_drops;
         sample
@@ -3504,6 +3588,12 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         };
         if let Some((guest, peer)) = s.paws_drops {
             retrans_str.push_str(&format!(" paws={guest}/{peer}"));
+        }
+        if let Some((g, p)) = s.recovery {
+            retrans_str.push_str(&format!(
+                " fr={}/{} rto={}/{}",
+                g.fast_recoveries, p.fast_recoveries, g.rtos, p.rtos
+            ));
         }
         println!(
             "  trial {trial} | {label:<56} | rtt p50={:8.2} us p99={:8.2} us avg={:8.2} us | bulk={:8.1} Mbps ({:6.1} MiB/s, {:7.2} ms) | mss={:5} {retrans_str}{extra}",
@@ -3590,8 +3680,9 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             (LO_BULK_CHUNKS * LO_BULK_CHUNK_BYTES) / (1024 * 1024)
         );
         println!(
-            "workload2_external: rtt_warmup={EXT_RTT_WARMUP} rtt_iters={EXT_RTT_ITERS} (64 B echo), bulk={EXT_BULK_CHUNKS}x{EXT_BULK_CHUNK_BYTES} B ({} MiB sent + echoed)",
-            (EXT_BULK_CHUNKS * EXT_BULK_CHUNK_BYTES) / (1024 * 1024)
+            "workload2_external: rtt_warmup={EXT_RTT_WARMUP} rtt_iters={EXT_RTT_ITERS} (64 B echo), bulk={EXT_BULK_CHUNKS}x{EXT_BULK_CHUNK_BYTES} B ({} MiB sent + echoed), rvisor SO_SNDBUF request={}",
+            (EXT_BULK_CHUNKS * EXT_BULK_CHUNK_BYTES) / (1024 * 1024),
+            ext_sndbuf()
         );
         println!(
             "rvisor_tcp_config: TcpConfig::default() (mtu={}, rcvbuf={}->{}, sndbuf={}->{}, autotuning={})",

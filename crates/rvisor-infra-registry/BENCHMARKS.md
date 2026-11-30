@@ -1584,3 +1584,58 @@ ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 148.88s
 ```
+
+
+---
+
+## Step 13a — Registration Closure Trace vs Incremental Live-Voucher Cache (`registration_closure`)
+
+- **Command:** `cargo bench -p rvisor-infra-registry --bench registration_closure`
+- **Build profile & toolchain:** `bench` (`--release` / optimized), `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+- **Machine:** `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, AMD Ryzen 9 9950X3D 16-Core Processor (32 vCPUs), local filesystem (`LocalDirStore`)
+- **Commit context:** branch `storage-registry-followups` (based on `681a1881`)
+- **Methodology:** 64-way `ExtentTree`-shaped `IndexEnvelope` DAGs at 100 / 1,000 / 10,000 leaf index blobs (103 / 1,017 / 10,161 total index blobs), interleaved 3 trials per scale comparing `with_closure_cache(false)` (`full_trace`) vs `with_closure_cache(true)` (`incremental_cache`) in the same invocation across:
+  1. `fresh base register`: first registration of the full tree.
+  2. `delta register (10 dirty)`: CoW delta modifying 10 leaves (12–13 new index blobs) while the base snapshot is live.
+  3. `pin live leased snap`: promoting a currently live leased snapshot to pinned (root-only check).
+  4. `revive lapsed base`: after dropping the delta and expiring the base lease (refused once with `LeaseLapsed`), retrying registration as new.
+
+### Raw Output
+
+```text
+=== rvisor-infra-registry registration_closure benchmark (LocalDirStore) ===
+trials=3, fanout=64, delta_dirty_leaves=10
+
+--- Scale: 100 leaves (103 total index blobs, delta=12 new index blobs) ---
+Operation                | full_trace (before)              | incremental_cache (after)        | Speedup   
+----------------------------------------------------------------------------------------------------------
+fresh base register      |   0.37ms [ 0.35- 0.50]   103g/1h |   0.36ms [ 0.36- 0.43]   103g/1h |    1.0x
+delta register (10 dirty) |   0.38ms [ 0.36- 0.43]   103g/1h |   0.07ms [ 0.06- 0.07]    12g/1h |    5.9x
+pin live leased snap     |   0.00ms [ 0.00- 0.00]     0g/1h |   0.00ms [ 0.00- 0.00]     0g/1h |    1.8x
+revive lapsed base       |   0.36ms [ 0.36- 0.36]   103g/1h |   0.37ms [ 0.36- 0.37]   103g/1h |    1.0x
+
+--- Scale: 1000 leaves (1017 total index blobs, delta=12 new index blobs) ---
+Operation                | full_trace (before)              | incremental_cache (after)        | Speedup   
+----------------------------------------------------------------------------------------------------------
+fresh base register      |   3.86ms [ 3.79- 5.36]  1017g/1h |   4.27ms [ 3.86- 4.36]  1017g/1h |    0.9x
+delta register (10 dirty) |   4.10ms [ 3.98- 4.42]  1017g/1h |   0.07ms [ 0.06- 0.15]    12g/1h |   59.9x
+pin live leased snap     |   0.00ms [ 0.00- 0.01]     0g/1h |   0.00ms [ 0.00- 0.00]     0g/1h |    2.0x
+revive lapsed base       |   3.94ms [ 3.77- 4.36]  1017g/1h |   4.04ms [ 3.82- 4.17]  1017g/1h |    1.0x
+
+--- Scale: 10000 leaves (10161 total index blobs, delta=13 new index blobs) ---
+Operation                | full_trace (before)              | incremental_cache (after)        | Speedup   
+----------------------------------------------------------------------------------------------------------
+fresh base register      |  37.47ms [37.40-52.81] 10161g/1h |  37.94ms [37.87-38.36] 10161g/1h |    1.0x
+delta register (10 dirty) |  37.52ms [37.46-39.44] 10161g/1h |   0.08ms [ 0.08- 0.11]    13g/1h |  450.2x
+pin live leased snap     |   0.01ms [ 0.00- 0.01]     0g/1h |   0.00ms [ 0.00- 0.00]     0g/1h |    2.1x
+revive lapsed base       |  37.47ms [37.25-37.48] 10161g/1h |  38.06ms [37.68-38.50] 10161g/1h |    1.0x
+```
+
+### Decision
+
+- **Keep incremental verified-live-closure short-circuiting (`with_closure_cache(true)`) enabled by default** over both uncached full-closure tracing and a lapsed-id tombstone:
+  - Unlike a lapsed-id tombstone (which would skip closure verification on non-revival registrations and thereby allow a brand-new snapshot with a missing child index blob to poison global GC), the bounded in-memory `verified_index_cache` (`MAX_VERIFIED_INDEX_CACHE = 262_144`) preserves full closure safety on every registration.
+  - Short-circuiting stops BFS only at `BlobClass::Index` nodes vouched for by a currently live root (`RootVoucher::Snapshot { id, lease_gen }` or `RootVoucher::BaseImage { family_id, base_id }`), and re-verifies every relied-upon voucher under the write lock before committing (retrying uncached if a voucher lapsed mid-trace).
+  - On a 10,000-leaf (10,161-index-blob) tree, a 10-leaf delta registration drops from **37.52 ms / 10,161 GETs** to **0.08 ms / 13 GETs** (**450.2x faster**, **781.6x fewer index reads**), while fresh registration (`37.47 ms` vs `37.94 ms`) and lapsed revival (`37.47 ms` vs `38.06 ms`, `10,161` GETs) remain unchanged within run spread.
+  - `try_clear_base_image` bypasses the cache (`require_uploaded_uncached`) so external loss below the root is always detected.
+  - Pinning a live leased snapshot remains O(1) (`0` index GETs, `1` root HEAD), sound because the snapshot has been a continuous global and family GC root since its initial closure-checked registration; any lease that lapses before the write lock is refused with `LeaseLapsed` and closure-checked on retry.

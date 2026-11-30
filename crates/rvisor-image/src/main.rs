@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 const USAGE: &str = "\
 Usage:
-  rvisor-image pull <ref> --blob-dir <dir> [--platform <os/arch>] [--insecure-http] [--env K=V]... [-- <argv>...]
-  rvisor-image import <path> --blob-dir <dir> [--format <f>] [--tag <repo:tag>] [--env K=V]... [-- <argv>...]
+  rvisor-image pull <ref> --blob-dir <dir> [--platform <os/arch>] [--insecure-http] [--max-layer-uncompressed-bytes <n>] [--max-layer-entries <n>] [--max-total-uncompressed-bytes <n>] [--max-total-inodes <n>] [--env K=V]... [-- <argv>...]
+  rvisor-image import <path> --blob-dir <dir> [--format <f>] [--tag <repo:tag>] [--platform <os/arch>] [--max-archive-bytes <n>] [--max-layer-uncompressed-bytes <n>] [--max-layer-entries <n>] [--max-total-uncompressed-bytes <n>] [--max-total-inodes <n>] [--env K=V]... [-- <argv>...]
   rvisor-image spec <image-id> --blob-dir <dir> [--env K=V]... [-- <argv>...]
   rvisor-image inspect <image-id> --blob-dir <dir>
   rvisor-image ls <image-id> --blob-dir <dir> [--hash]
@@ -31,15 +31,20 @@ import   reads <path> as --format says: docker-save (the default for a file), oc
          tarball of a root filesystem) or dir (a directory tree; the default for a directory).
 spec     writes a cold-boot spec for an image already in the blob directory.
 inspect  prints the image's config and sizes.
-ls       prints one line per path: mode uid gid size nlink sha256 path [-> target] [dev=maj:min]
-         (sha256 is `-` unless --hash is given, and for anything but a regular file; a control
-         byte or backslash in a name or target is written as \\xNN).
+ls       prints one line per path, its fields separated by single spaces:
+           mode uid gid size nlink sha256 path [-> target] [dev=maj:min]
+         sha256 is `-` unless --hash is given, and for anything but a regular file. A byte up to
+         and including space, a backslash or DEL in a path or target is written as \\xNN, so
+         neither holds a space: a line splits on spaces into 7 fields, 9 for a symlink (7 if its
+         target is empty) and 8 for a device.
 
+--platform picks one image of a multi-platform index or OCI layout (default: the host's).
 pull, import and spec print three lines on stdout:
   image_id=<66 hex>      for `rvisor-warden --image`
   image_digest=<64 hex>
   spec_digest=<64 hex>   for a create request's `spec_digest`
-An empty <argv> boots the image's entrypoint and cmd; an image with neither needs an <argv>.
+An empty <argv> boots the image's entrypoint and cmd. If the image has neither, no spec is
+written and the command fails, naming the stored image_id for a later `spec <id> -- <argv>`.
 Exit status: 0, 1 for a failure, 2 for a bad command line.";
 
 const FORMATS: [&str; 4] = ["docker-save", "oci", "rootfs", "dir"];
@@ -55,6 +60,11 @@ struct Args {
     format: Option<String>,
     insecure_http: bool,
     hash: bool,
+    max_archive_bytes: Option<u64>,
+    max_layer_uncompressed_bytes: Option<u64>,
+    max_layer_entries: Option<u64>,
+    max_total_uncompressed_bytes: Option<u64>,
+    max_total_inodes: Option<u32>,
     env: Vec<String>,
     argv: Vec<String>,
 }
@@ -94,8 +104,28 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         return Err(format!("unknown command `{command}`"));
     }
     let allowed: &[&str] = match command.as_str() {
-        "pull" => &["--platform", "--insecure-http", "--env", "--"],
-        "import" => &["--format", "--tag", "--env", "--"],
+        "pull" => &[
+            "--platform",
+            "--insecure-http",
+            "--max-layer-uncompressed-bytes",
+            "--max-layer-entries",
+            "--max-total-uncompressed-bytes",
+            "--max-total-inodes",
+            "--env",
+            "--",
+        ],
+        "import" => &[
+            "--format",
+            "--tag",
+            "--platform",
+            "--max-archive-bytes",
+            "--max-layer-uncompressed-bytes",
+            "--max-layer-entries",
+            "--max-total-uncompressed-bytes",
+            "--max-total-inodes",
+            "--env",
+            "--",
+        ],
         "spec" => &["--env", "--"],
         "ls" => &["--hash"],
         _ => &[],
@@ -107,6 +137,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut format = None;
     let mut insecure_http = false;
     let mut hash = false;
+    let mut max_archive_bytes = None;
+    let mut max_layer_uncompressed_bytes = None;
+    let mut max_layer_entries = None;
+    let mut max_total_uncompressed_bytes = None;
+    let mut max_total_inodes = None;
     let mut env = Vec::new();
     let mut argv = Vec::new();
     while let Some(arg) = it.next() {
@@ -123,6 +158,36 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--platform" => platform = Some(value("--platform")?),
             "--tag" => tag = Some(value("--tag")?),
             "--format" => format = Some(value("--format")?),
+            "--max-archive-bytes" => {
+                max_archive_bytes = Some(parse_pos_u64(
+                    "--max-archive-bytes",
+                    &value("--max-archive-bytes")?,
+                )?);
+            }
+            "--max-layer-uncompressed-bytes" => {
+                max_layer_uncompressed_bytes = Some(parse_pos_u64(
+                    "--max-layer-uncompressed-bytes",
+                    &value("--max-layer-uncompressed-bytes")?,
+                )?);
+            }
+            "--max-layer-entries" => {
+                max_layer_entries = Some(parse_pos_u64(
+                    "--max-layer-entries",
+                    &value("--max-layer-entries")?,
+                )?);
+            }
+            "--max-total-uncompressed-bytes" => {
+                max_total_uncompressed_bytes = Some(parse_pos_u64(
+                    "--max-total-uncompressed-bytes",
+                    &value("--max-total-uncompressed-bytes")?,
+                )?);
+            }
+            "--max-total-inodes" => {
+                max_total_inodes = Some(parse_pos_u32(
+                    "--max-total-inodes",
+                    &value("--max-total-inodes")?,
+                )?);
+            }
             "--env" => env.push(value("--env")?),
             "--insecure-http" => insecure_http = true,
             "--hash" => hash = true,
@@ -159,9 +224,53 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         format,
         insecure_http,
         hash,
+        max_archive_bytes,
+        max_layer_uncompressed_bytes,
+        max_layer_entries,
+        max_total_uncompressed_bytes,
+        max_total_inodes,
         env,
         argv,
     })
+}
+
+fn parse_pos_u64(flag: &str, raw: &str) -> Result<u64, String> {
+    let v = raw
+        .parse::<u64>()
+        .map_err(|_| format!("`{flag} {raw}` must be a positive integer"))?;
+    if v == 0 {
+        return Err(format!("`{flag}` must be at least 1"));
+    }
+    Ok(v)
+}
+
+fn parse_pos_u32(flag: &str, raw: &str) -> Result<u32, String> {
+    let v = raw
+        .parse::<u32>()
+        .map_err(|_| format!("`{flag} {raw}` must be a positive 32-bit integer"))?;
+    if v == 0 {
+        return Err(format!("`{flag}` must be at least 1"));
+    }
+    Ok(v)
+}
+
+fn apply_budget_args(mut opts: IngestOptions, args: &Args) -> IngestOptions {
+    if let Some(v) = args.max_archive_bytes {
+        opts = opts.with_max_archive_bytes(v);
+    }
+    if let Some(v) = args.max_layer_uncompressed_bytes {
+        opts = opts.with_max_layer_uncompressed_bytes(v);
+    }
+    if let Some(v) = args.max_layer_entries {
+        opts = opts.with_max_layer_entries(v);
+    }
+    if let Some(v) = args.max_total_uncompressed_bytes {
+        opts = opts.with_max_total_uncompressed_bytes(v);
+    }
+    if let Some(v) = args.max_total_inodes {
+        opts = opts.with_max_total_inodes(v);
+    }
+    opts
 }
 
 fn run(args: &Args) -> Result<(), String> {
@@ -170,7 +279,15 @@ fn run(args: &Args) -> Result<(), String> {
     let started = Instant::now();
     let image_id = match args.command.as_str() {
         "pull" => {
-            let mut opts = PullOptions::default().with_insecure_http(args.insecure_http);
+            let mut opts = PullOptions::default()
+                .with_insecure_http(args.insecure_http)
+                .with_ingest(apply_budget_args(IngestOptions::default(), args));
+            if let Some(v) = args.max_layer_uncompressed_bytes {
+                opts = opts.with_max_layer_uncompressed_bytes(v);
+            }
+            if let Some(v) = args.max_layer_entries {
+                opts = opts.with_max_layer_entries(v);
+            }
             if let Some(platform) = &args.platform {
                 opts = opts.with_platform(platform.clone());
             }
@@ -188,9 +305,12 @@ fn run(args: &Args) -> Result<(), String> {
             pulled.image_id
         }
         "import" => {
-            let mut opts = IngestOptions::default();
+            let mut opts = apply_budget_args(IngestOptions::default(), args);
             if let Some(tag) = &args.tag {
                 opts = opts.with_repo_tag(tag);
+            }
+            if let Some(platform) = &args.platform {
+                opts = opts.with_platform(platform.clone());
             }
             let ingested = import(
                 &store,
@@ -224,7 +344,11 @@ fn run(args: &Args) -> Result<(), String> {
         return list(&mut out, &store, &reader, args.hash);
     }
     if args.argv.is_empty() && config.entrypoint.is_empty() && config.cmd.is_empty() {
-        return Err("the image has no entrypoint or cmd: give `-- <argv>...`".into());
+        return Err(format!(
+            "image {} is stored but has no entrypoint or cmd, so no spec was written: \
+             run `rvisor-image spec {0} --blob-dir <dir> -- <argv>...`",
+            hex_encode(&image_id.to_bytes())
+        ));
     }
     let spec = ColdBootSpec {
         image: image_id,
@@ -301,8 +425,11 @@ fn list(
         push_escaped(&mut line, if path.is_empty() { b"/" } else { &path });
         match inode.kind {
             InodeKind::Symlink => {
-                line.extend_from_slice(b" -> ");
-                push_escaped(&mut line, reader.readlink(ino).map_err(err)?);
+                let target = reader.readlink(ino).map_err(err)?;
+                if !target.is_empty() {
+                    line.extend_from_slice(b" -> ");
+                    push_escaped(&mut line, target);
+                }
             }
             InodeKind::CharDevice | InodeKind::BlockDevice => line.extend_from_slice(
                 format!(" dev={}:{}", inode.rdev_major, inode.rdev_minor).as_bytes(),
@@ -325,7 +452,7 @@ fn list(
 
 fn push_escaped(line: &mut Vec<u8>, bytes: &[u8]) {
     for &b in bytes {
-        if b < 0x20 || b == b'\\' || b == 0x7f {
+        if b <= b' ' || b == b'\\' || b == 0x7f {
             line.extend_from_slice(format!("\\x{b:02x}").as_bytes());
         } else {
             line.push(b);

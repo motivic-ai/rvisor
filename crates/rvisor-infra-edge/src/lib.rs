@@ -480,6 +480,10 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     }
 
     let tenant_id = parse_u64_flag(args, "--tenant-id").unwrap_or(0);
+    let known_hosts: Vec<String> = parse_all_str_flags(args, "--known-host")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     let tokens: Vec<Vec<u8>> = parse_all_str_flags(args, "--bearer-token")
         .into_iter()
         .map(|t| t.as_bytes().to_vec())
@@ -537,6 +541,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         drain_timeout,
         upstream_h2_prior_knowledge: upstream_h2,
         load_ttl: Duration::from_millis(load_ttl_ms),
+        known_hosts,
         ..ServiceRouterConfig::default()
     };
 
@@ -566,7 +571,7 @@ fn print_usage() {
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
-         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> --backend ADDR [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--bearer-token TOK ... | --public | --api ADDR [--api-token TOK]] [--worker-threads N] [--run-ms MS]\n\
+         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> --backend ADDR [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--api-token TOK]] [--worker-threads N] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\
          \x20 bench-sni [--connections N] [--payload B] Measure SNI TCP proxy overhead\n\

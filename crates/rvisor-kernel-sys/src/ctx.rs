@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{KernelSigAction, SigSet, SignalStack};
 use rvisor_kernel_abi::time::Timespec;
-use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
+use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, FpStateLayout};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
@@ -38,6 +38,14 @@ pub trait GuestMm: Send + Sync {
     /// Fixed Rule H2 guest address-space layout.
     fn layout(&self) -> AddressSpaceLayout;
 
+    /// Layout of the FP state the platform carries (`PlatformCaps::fp_state`).
+    fn fp_layout(&self) -> FpStateLayout {
+        match self.arch() {
+            ArchKind::Arm64 => rvisor_kernel_arch::arm64::DEFAULT_FP_LAYOUT,
+            ArchKind::X86_64 => rvisor_kernel_arch::x86_64::FXSAVE_FP_LAYOUT,
+        }
+    }
+
     /// Linux `brk(2)` with Linux failure semantics (returns unchanged break on failure).
     fn brk(
         &self,
@@ -48,6 +56,16 @@ pub trait GuestMm: Send + Sync {
 
     /// Query the current program break without modifying it.
     fn current_brk(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError>;
+
+    /// Start of the program break (`brk_start`).
+    fn brk_start(&self, _as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
+    /// Bytes of private writable non-stack mappings (Linux `mm->data_vm`).
+    fn data_vm(&self, _as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
 
     /// Linux anonymous `mmap(2)` accepting raw `PROT_*` and `MAP_*` bits.
     fn mmap_anonymous_abi(
@@ -226,6 +244,11 @@ impl<P: Platform> GuestMm for MmManager<P> {
     }
 
     #[inline]
+    fn fp_layout(&self) -> FpStateLayout {
+        MmManager::platform(self).caps().fp_state
+    }
+
+    #[inline]
     fn brk(
         &self,
         thread: &RegisteredThread,
@@ -238,6 +261,16 @@ impl<P: Platform> GuestMm for MmManager<P> {
     #[inline]
     fn current_brk(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
         MmManager::current_brk(self, as_handle)
+    }
+
+    #[inline]
+    fn brk_start(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        MmManager::brk_start(self, as_handle)
+    }
+
+    #[inline]
+    fn data_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        MmManager::data_vm(self, as_handle)
     }
 
     #[inline]
@@ -442,6 +475,9 @@ pub struct SyscallCtx<'a> {
     pub orig_arg0: u64,
     /// Set by `handle_rt_sigreturn` only when FP/SIMD state was actually restored into `TaskFpState`.
     pub fp_restored: bool,
+    /// x86-64 with an XSAVE platform layout: the image `rt_sigreturn` restored, whose
+    /// extended components `TaskFpState` cannot hold. `None` means they are initialised.
+    pub fp_xstate: Option<Vec<u8>>,
     /// Optional Virtual Filesystem (`rvisor-kernel-fs`) attached to this sandbox.
     pub vfs: Option<&'a Vfs>,
     /// Optional per-process file descriptor table (`rvisor-kernel-fs`).

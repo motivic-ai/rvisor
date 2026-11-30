@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+import errno
 import math
 import os
 import select
 import socket
+import stat
 import struct
 import threading
 import time
@@ -25,6 +27,7 @@ from .errors import (
     ConfigurationError,
     DataError,
     DataTimeoutError,
+    DrainingError,
     FutureResolvedError,
     LockContendedError,
     LockExpiredError,
@@ -43,6 +46,7 @@ from .errors import (
 # ---------------------------------------------------------------------------
 
 ENV_DATA_URL = "RVISOR_DATA_URL"
+DEFAULT_DATA_DEVICE_PATH = "/run/rvisor/data"
 
 DATA_FRAME_MAGIC = b"RVDT"
 MIN_DATA_PROTO_VERSION = 1
@@ -295,6 +299,13 @@ class BufWriter:
             self._buf += b"\x01"
             self._buf += _I64.pack(int(value))
 
+    def write_opt_u64(self, value: int | None) -> None:
+        if value is None:
+            self._buf += b"\x00"
+        else:
+            self._buf += b"\x01"
+            self._buf += _U64.pack(int(value))
+
     def to_bytes(self) -> bytes:
         return bytes(self._buf)
 
@@ -461,7 +472,12 @@ def decode_status_error(status: int, payload: bytes) -> DataError:
         reader.ensure_eof("NotLeader error")
         return NotLeaderError(leader_addr, msg, status_code=status)
 
-    # All other defined status codes (1..=5, 12, 17, 19, 20) carry `msg: str`.
+    if status == StatusCode.DRAINING:
+        msg = reader.read_str() if reader.remaining > 0 else "server is shutting down"
+        reader.ensure_eof("Draining error")
+        return DrainingError(msg, status_code=status)
+
+    # All other defined status codes (1..=5, 12, 17, 19) carry `msg: str`.
     if status in _STATUS_NAMES:
         msg = reader.read_str() if reader.remaining > 0 else ""
         reader.ensure_eof(f"{_STATUS_NAMES[status]} error")
@@ -484,18 +500,33 @@ def decode_status_error(status: int, payload: bytes) -> DataError:
 
 @dataclass(frozen=True)
 class _DataEndpoint:
-    kind: str  # "tcp" | "unix"
+    kind: str  # "tcp" | "unix" | "file"
     canonical: str
     host: str | None = None
     port: int | None = None
     unix_path: str | None = None
+    file_path: str | None = None
+
+
+def _default_chardev_url(device_path: str | None = None) -> str | None:
+    """Return `file://<path>` if the default sandbox data device exists and is a chardev."""
+    path = DEFAULT_DATA_DEVICE_PATH if device_path is None else device_path
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if stat.S_ISCHR(st.st_mode):
+        return f"file://{path}"
+    return None
 
 
 def resolve_data_url(
     url: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve the `RVDT` data endpoint from an explicit `url` or `RVISOR_DATA_URL`."""
+    """Resolve the `RVDT` data endpoint from `url`, `RVISOR_DATA_URL`, or `/run/rvisor/data`."""
     if url is not None:
         if any(ch in _ILLEGAL_CTRL for ch in url):
             raise ConfigurationError("data URL contains illegal control characters")
@@ -509,6 +540,9 @@ def resolve_data_url(
     val = raw.strip()
     if val:
         return val
+    chardev_url = _default_chardev_url()
+    if chardev_url is not None:
+        return chardev_url
     raise ConfigurationError(
         "rvisor data URL is not configured; set RVISOR_DATA_URL (or pass data_url=...)"
     )
@@ -521,7 +555,7 @@ def _parse_data_endpoint(raw_url: str) -> _DataEndpoint:
     if not raw:
         raise ConfigurationError("data URL must not be empty")
 
-    if raw.startswith("unix://"):
+    if raw.lower().startswith("unix://"):
         parsed = urllib.parse.urlsplit(raw)
         if parsed.netloc:
             raise ConfigurationError(
@@ -538,6 +572,26 @@ def _parse_data_endpoint(raw_url: str) -> _DataEndpoint:
             unix_path=unix_path,
         )
 
+    if raw.lower().startswith("file://"):
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.username is not None or parsed.password is not None:
+            raise ConfigurationError("file data URL must not contain embedded userinfo")
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            raise ConfigurationError(
+                f"file data URL must use empty or localhost authority "
+                f"(file:///path/to/device), got {raw_url!r}"
+            )
+        if parsed.query or parsed.fragment:
+            raise ConfigurationError("file data URL must not contain query or fragment")
+        file_path = parsed.path
+        if not file_path or not file_path.startswith("/") or file_path == "/":
+            raise ConfigurationError(f"file data URL missing device path: {raw_url!r}")
+        return _DataEndpoint(
+            kind="file",
+            canonical=f"file://{file_path}",
+            file_path=file_path,
+        )
+
     if "://" in raw:
         try:
             parsed = urllib.parse.urlsplit(raw)
@@ -547,7 +601,7 @@ def _parse_data_endpoint(raw_url: str) -> _DataEndpoint:
         if scheme not in ("tcp", "rvdt"):
             raise ConfigurationError(
                 f"unsupported data URL scheme {parsed.scheme!r} "
-                "(expected 'rvdt://', 'tcp://', 'unix://', or 'host:port')"
+                "(expected 'rvdt://', 'tcp://', 'unix://', 'file://', or 'host:port')"
             )
         if parsed.username is not None or parsed.password is not None:
             raise ConfigurationError("data URL must not contain embedded userinfo")
@@ -804,12 +858,183 @@ class RawFutureNotification:
 
 
 # ---------------------------------------------------------------------------
-# Socket Helpers & Connection Pool
+# Socket & Character-Device Helpers & Connection Pool
 # ---------------------------------------------------------------------------
 
 
-def _socket_has_pending_eof(sock: socket.socket) -> bool:
-    """Return True if an idle pooled socket is readable/errored (EOF/RST/unexpected data)."""
+class _FdTransport:
+    """Non-blocking file-descriptor transport for `file:///run/rvisor/data` character devices.
+
+    Implements the subset of the `socket.socket` interface used by `DataClient`
+    (`fileno`, `settimeout`, `recv`, `recv_into`, `sendall`, `close`) using
+    `os.open(..., O_RDWR | O_NONBLOCK)`, `os.read`, `os.write`, `select.poll`,
+    and `os.close`. Never calls `connect()`, `setsockopt()`, or `shutdown()`.
+    """
+
+    __slots__ = ("_fd", "_timeout", "_lock")
+
+    def __init__(self, fd: int, *, timeout: float | None = None) -> None:
+        self._fd = int(fd)
+        self._timeout: float | None = None if timeout is None else float(timeout)
+        self._lock = threading.Lock()
+
+    @classmethod
+    def open(cls, path: str, *, timeout: float | None = None) -> _FdTransport:
+        flags = os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags)
+        return cls(fd, timeout=timeout)
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def settimeout(self, timeout: float | None) -> None:
+        self._timeout = None if timeout is None else float(timeout)
+
+    def gettimeout(self) -> float | None:
+        return self._timeout
+
+    def _poll_wait(self, events: int, deadline: float | None) -> int:
+        while True:
+            fd = self._fd
+            if fd < 0:
+                raise OSError(errno.EBADF, "Bad file descriptor")
+            if deadline is None:
+                timeout_s: float | None = None
+                timeout_ms: float | None = None
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise socket.timeout("timed out waiting on file transport")
+                timeout_s = remaining
+                timeout_ms = remaining * 1000.0
+            try:
+                if hasattr(select, "poll"):
+                    poller = select.poll()
+                    poller.register(fd, events)
+                    ready = poller.poll(timeout_ms)
+                    if not ready:
+                        raise socket.timeout("timed out waiting on file transport")
+                    return ready[0][1]
+                rlist = [fd] if (events & select.POLLIN) else []
+                wlist = [fd] if (events & select.POLLOUT) else []
+                r_out, w_out, x_out = select.select(rlist, wlist, [fd], timeout_s)
+                if not (r_out or w_out or x_out):
+                    raise socket.timeout("timed out waiting on file transport")
+                revents = 0
+                if r_out:
+                    revents |= select.POLLIN
+                if w_out:
+                    revents |= select.POLLOUT
+                if x_out:
+                    revents |= select.POLLERR
+                return revents
+            except InterruptedError:
+                continue
+
+    def recv(self, bufsize: int) -> bytes:
+        if bufsize <= 0:
+            return b""
+        deadline = None if self._timeout is None else (time.monotonic() + self._timeout)
+        while True:
+            fd = self._fd
+            if fd < 0:
+                raise OSError(errno.EBADF, "Bad file descriptor")
+            try:
+                return os.read(fd, bufsize)
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                revents = self._poll_wait(
+                    select.POLLIN | select.POLLHUP | select.POLLERR,
+                    deadline,
+                )
+                if revents & getattr(select, "POLLNVAL", 0x20):
+                    raise OSError(errno.EBADF, "Bad file descriptor")
+                if revents & select.POLLIN:
+                    continue
+                if revents & select.POLLHUP:
+                    # Drain any final buffered bytes; if none remain, report EOF.
+                    try:
+                        return os.read(fd, bufsize)
+                    except BlockingIOError:
+                        return b""
+                    except OSError:
+                        return b""
+                if revents & select.POLLERR:
+                    # Retry os.read to surface the underlying errno, or raise EIO.
+                    try:
+                        return os.read(fd, bufsize)
+                    except BlockingIOError as exc:
+                        raise OSError(errno.EIO, "I/O error on file transport") from exc
+
+    def recv_into(self, buffer: Any, nbytes: int = 0) -> int:
+        mv = memoryview(buffer).cast("B")
+        want = len(mv) if nbytes == 0 else min(nbytes, len(mv))
+        if want <= 0:
+            return 0
+        chunk = self.recv(want)
+        n = len(chunk)
+        if n > 0:
+            mv[:n] = chunk
+        return n
+
+    def sendall(self, data: bytes | bytearray | memoryview) -> None:
+        mv = memoryview(data).cast("B")
+        total = len(mv)
+        if total == 0:
+            return
+        deadline = None if self._timeout is None else (time.monotonic() + self._timeout)
+        sent = 0
+        while sent < total:
+            fd = self._fd
+            if fd < 0:
+                raise OSError(errno.EBADF, "Bad file descriptor")
+            try:
+                n = os.write(fd, mv[sent:])
+                if n == 0:
+                    raise BrokenPipeError("short write (0 bytes) on file transport")
+                sent += n
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                revents = self._poll_wait(
+                    select.POLLOUT | select.POLLHUP | select.POLLERR,
+                    deadline,
+                )
+                if revents & getattr(select, "POLLNVAL", 0x20):
+                    raise OSError(errno.EBADF, "Bad file descriptor")
+                if revents & select.POLLOUT:
+                    continue
+                if revents & select.POLLHUP:
+                    raise BrokenPipeError("peer closed file transport")
+                if revents & select.POLLERR:
+                    try:
+                        n = os.write(fd, mv[sent:])
+                        if n == 0:
+                            raise BrokenPipeError("short write (0 bytes) on file transport")
+                        sent += n
+                    except BlockingIOError as exc:
+                        raise OSError(errno.EIO, "I/O error writing to file transport") from exc
+
+    def close(self) -> None:
+        with self._lock:
+            fd = self._fd
+            if fd < 0:
+                return
+            self._fd = -1
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _open_file_transport(path: str, *, timeout: float | None = None) -> _FdTransport:
+    """Open a character-device / fd transport for `file://` endpoints."""
+    return _FdTransport.open(path, timeout=timeout)
+
+
+def _socket_has_pending_eof(sock: Any) -> bool:
+    """Return True if an idle pooled transport is readable/errored (EOF/RST/unexpected data)."""
     try:
         if hasattr(select, "poll"):
             poller = select.poll()
@@ -825,7 +1050,7 @@ def _socket_has_pending_eof(sock: socket.socket) -> bool:
 
 
 def _recv_exact(
-    sock: socket.socket,
+    sock: Any,
     n: int,
     *,
     deadline: float | None = None,
@@ -850,12 +1075,42 @@ def _recv_exact(
     return bytes(buf)
 
 
+def _try_consume_idle_shutdown_notice(sock: Any) -> DrainingError | None:
+    """Decode an unsolicited stream-0 `Draining` frame sitting on an idle socket.
+
+    Returns the decoded `DrainingError` if such a frame is present, or `None`
+    on EOF, reset, or any other unread bytes.
+    """
+    try:
+        sock.settimeout(0.05)
+        raw_hdr = _recv_exact(sock, HEADER_SIZE)
+        magic, version, resp_flags, _resp_opcode, status, resp_stream_id, payload_len = (
+            HEADER_STRUCT.unpack(raw_hdr)
+        )
+        if (
+            magic != DATA_FRAME_MAGIC
+            or not (MIN_DATA_PROTO_VERSION <= version <= DATA_PROTO_VERSION)
+            or (resp_flags & ~KNOWN_FLAGS_MASK) != 0
+            or (resp_flags & (FLAG_RESPONSE | FLAG_STREAM_END))
+            != (FLAG_RESPONSE | FLAG_STREAM_END)
+            or status != StatusCode.DRAINING
+            or resp_stream_id != 0
+            or payload_len > MAX_FRAME_PAYLOAD
+        ):
+            return None
+        resp_payload = _recv_exact(sock, payload_len)
+        err = decode_status_error(status, resp_payload)
+        return err if isinstance(err, DrainingError) else None
+    except Exception:
+        return None
+
+
 class _RvdtConnection:
-    """A single negotiated `RVDT` v1 TCP or Unix domain socket connection."""
+    """A single negotiated `RVDT` v1 TCP, Unix domain socket, or file-device connection."""
 
     __slots__ = ("sock", "hello", "max_frame_bytes")
 
-    def __init__(self, sock: socket.socket, hello: HelloInfo) -> None:
+    def __init__(self, sock: Any, hello: HelloInfo) -> None:
         self.sock = sock
         self.hello = hello
         self.max_frame_bytes = min(
@@ -1049,7 +1304,7 @@ class DataClient:
 
     def _send_and_recv_raw(
         self,
-        sock: socket.socket,
+        sock: Any,
         *,
         opcode: int,
         flags: int,
@@ -1100,7 +1355,8 @@ class DataClient:
             raise TransportError(
                 f"RVDT response payload_len {payload_len} exceeds limit {max_frame_bytes}"
             )
-        if resp_stream_id != stream_id:
+        shutdown_notice = status == StatusCode.DRAINING and resp_stream_id == 0
+        if resp_stream_id != stream_id and not shutdown_notice:
             raise TransportError(
                 f"RVDT stream_id mismatch: expected {stream_id}, got {resp_stream_id}"
             )
@@ -1117,13 +1373,16 @@ class DataClient:
             if self._closed:
                 raise TransportError("RVDT data client is closed")
 
-        sock: socket.socket | None = None
+        sock: Any = None
         try:
             if self._endpoint.kind == "unix":
                 assert self._endpoint.unix_path is not None
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.settimeout(timeout)
                 sock.connect(self._endpoint.unix_path)
+            elif self._endpoint.kind == "file":
+                assert self._endpoint.file_path is not None
+                sock = _open_file_transport(self._endpoint.file_path, timeout=timeout)
             else:
                 assert self._endpoint.host is not None and self._endpoint.port is not None
                 sock = socket.create_connection(
@@ -1214,9 +1473,20 @@ class DataClient:
             if conn is None:
                 return self._open_connection(timeout), False
             if _socket_has_pending_eof(conn.sock):
+                draining = _try_consume_idle_shutdown_notice(conn.sock)
                 conn.close()
+                if draining is not None:
+                    self._discard_idle_pool()
+                    raise draining
                 continue
             return conn, True
+
+    def _discard_idle_pool(self) -> None:
+        with self._lock:
+            conns = list(self._pool)
+            self._pool.clear()
+        for conn in conns:
+            conn.close()
 
     def _release(self, conn: _RvdtConnection) -> None:
         with self._lock:
@@ -1289,7 +1559,11 @@ class DataClient:
                 except BaseException:
                     conn.close()
                     raise
-                self._release(conn)
+                if status == StatusCode.DRAINING:
+                    conn.close()
+                    self._discard_idle_pool()
+                else:
+                    self._release(conn)
                 raise err
             self._release(conn)
             return resp_payload
@@ -1719,6 +1993,10 @@ class DataClient:
         )
         r.ensure_eof("QueueStatsV2 response")
         return out
+
+    def queue_stats_v2(self, object_id: int) -> RawQueueStats:
+        """`0x0206` QueueStatsV2 (alias for `queue_stats`)."""
+        return self.queue_stats(object_id)
 
     # -----------------------------------------------------------------------
     # Dict (0x03xx)
@@ -2210,6 +2488,109 @@ class DataClient:
 # ---------------------------------------------------------------------------
 
 
+class _AsyncFdStream:
+    """Zero-thread `asyncio` reader/writer over a non-blocking `_FdTransport`."""
+
+    __slots__ = ("_loop", "_fd_transport", "_read_buf", "_write_buf", "transport")
+
+    def __init__(self, loop: Any, fd_transport: _FdTransport) -> None:
+        self._loop = loop
+        self._fd_transport = fd_transport
+        self._read_buf = bytearray()
+        self._write_buf = bytearray()
+        self.transport: Any = None
+
+    async def _wait_readable(self, fd: int) -> None:
+        fut = self._loop.create_future()
+
+        def _on_readable() -> None:
+            if not fut.done():
+                fut.set_result(None)
+
+        self._loop.add_reader(fd, _on_readable)
+        try:
+            await fut
+        finally:
+            try:
+                self._loop.remove_reader(fd)
+            except Exception:
+                pass
+
+    async def _wait_writable(self, fd: int) -> None:
+        fut = self._loop.create_future()
+
+        def _on_writable() -> None:
+            if not fut.done():
+                fut.set_result(None)
+
+        self._loop.add_writer(fd, _on_writable)
+        try:
+            await fut
+        finally:
+            try:
+                self._loop.remove_writer(fd)
+            except Exception:
+                pass
+
+    async def readexactly(self, n: int) -> bytes:
+        import asyncio
+
+        if n == 0:
+            return b""
+        while len(self._read_buf) < n:
+            fd = self._fd_transport.fileno()
+            if fd < 0:
+                raise asyncio.IncompleteReadError(bytes(self._read_buf), n)
+            try:
+                chunk = os.read(fd, max(4096, n - len(self._read_buf)))
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                await self._wait_readable(fd)
+                continue
+            if not chunk:
+                raise asyncio.IncompleteReadError(bytes(self._read_buf), n)
+            self._read_buf.extend(chunk)
+        out = bytes(self._read_buf[:n])
+        del self._read_buf[:n]
+        return out
+
+    def write(self, data: bytes) -> None:
+        self._write_buf.extend(data)
+
+    async def drain(self) -> None:
+        while self._write_buf:
+            fd = self._fd_transport.fileno()
+            if fd < 0:
+                raise OSError(errno.EBADF, "Bad file descriptor")
+            try:
+                n = os.write(fd, self._write_buf)
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                await self._wait_writable(fd)
+                continue
+            if n == 0:
+                raise BrokenPipeError("short write (0 bytes) on file transport")
+            del self._write_buf[:n]
+
+    def close(self) -> None:
+        fd = self._fd_transport.fileno()
+        if fd >= 0:
+            try:
+                self._loop.remove_reader(fd)
+            except Exception:
+                pass
+            try:
+                self._loop.remove_writer(fd)
+            except Exception:
+                pass
+        self._fd_transport.close()
+
+    async def wait_closed(self) -> None:
+        pass
+
+
 async def _async_send_and_recv_raw(
     reader: Any,
     writer: Any,
@@ -2261,7 +2642,8 @@ async def _async_send_and_recv_raw(
         raise TransportError(
             f"RVDT response payload_len {payload_len} exceeds limit {max_frame_bytes}"
         )
-    if resp_stream_id != stream_id:
+    shutdown_notice = status == StatusCode.DRAINING and resp_stream_id == 0
+    if resp_stream_id != stream_id and not shutdown_notice:
         raise TransportError(
             f"RVDT stream_id mismatch: expected {stream_id}, got {resp_stream_id}"
         )
@@ -2304,7 +2686,7 @@ async def async_future_await(
             total_ms = max(1, int(round(secs * 1000.0)))
             deadline = time.monotonic() + (total_ms / 1000.0)
 
-    writer: asyncio.StreamWriter | None = None
+    writer: Any = None
     cancelled = False
     try:
         try:
@@ -2314,6 +2696,13 @@ async def async_future_await(
                     asyncio.open_unix_connection(endpoint.unix_path),
                     timeout=io_timeout,
                 )
+            elif endpoint.kind == "file":
+                assert endpoint.file_path is not None
+                loop = asyncio.get_running_loop()
+                fd_transport = _open_file_transport(endpoint.file_path, timeout=io_timeout)
+                stream = _AsyncFdStream(loop, fd_transport)
+                reader = stream
+                writer = stream
             else:
                 assert endpoint.host is not None and endpoint.port is not None
                 reader, writer = await asyncio.wait_for(
