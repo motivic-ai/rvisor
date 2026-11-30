@@ -473,3 +473,121 @@ fn registry_mtls_zero_downtime_leaf_and_ca_rotation() {
         "old-CA client must be rejected after old CA is dropped from TrustBundleStore"
     );
 }
+
+#[test]
+fn registry_mtls_client_bounds_trickling_and_eof_peers() {
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+    use std::time::Instant;
+
+    let now = now_unix_secs();
+    let authority = TwoLoopAuthority::new(
+        TRUST_DOMAIN,
+        now,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("create authority");
+    let worker_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker("us-west", "w-stall")).unwrap();
+    let worker_leaf = authority
+        .issue_leaf(&worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf).unwrap()),
+        authority.trust_bundle_store(),
+        PeerPolicy::roles_in_trust_domain(TRUST_DOMAIN, [SvidRoleKind::Api]),
+    )
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    stall_listener.set_nonblocking(true).unwrap();
+    let stop_stall = Arc::clone(&stop);
+    let stall_thread = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_stall.load(Ordering::Relaxed) {
+            match stall_listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(&[0x16]);
+                    let _ = s.flush();
+                    held.push(s);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    let eof_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let eof_addr = eof_listener.local_addr().unwrap();
+    eof_listener.set_nonblocking(true).unwrap();
+    let stop_eof = Arc::clone(&stop);
+    let eof_thread = thread::spawn(move || {
+        while !stop_eof.load(Ordering::Relaxed) {
+            match eof_listener.accept() {
+                Ok((s, _)) => drop(s),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    struct StopGuard {
+        stop: Arc<AtomicBool>,
+        joins: Vec<thread::JoinHandle<()>>,
+    }
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for j in self.joins.drain(..) {
+                let _ = j.join();
+            }
+        }
+    }
+    let _guard = StopGuard {
+        stop,
+        joins: vec![stall_thread, eof_thread],
+    };
+
+    // 1. Trickling TLS peer must time out within bounded timeout.
+    let stall_client = RegistryMtlsClient::new(
+        stall_addr,
+        server_name(),
+        Arc::clone(&worker_tls),
+        Duration::from_millis(250),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let err = stall_client
+        .request("GET", "/healthz", &[])
+        .expect_err("trickling TLS peer must time out");
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "trickling registry TLS handshake exceeded timeout: elapsed={:?} err={err:?}",
+        start.elapsed()
+    );
+
+    // 2. Immediate-EOF peer fails promptly without spinning.
+    let eof_client =
+        RegistryMtlsClient::new(eof_addr, server_name(), worker_tls, Duration::from_secs(2))
+            .unwrap();
+    let start = Instant::now();
+    assert!(eof_client.request("GET", "/healthz", &[]).is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "immediate-EOF peer spun instead of failing immediately"
+    );
+}
