@@ -55,8 +55,11 @@ pub const MAX_STEP_ERROR_LEN: usize = 1024;
 /// Maximum workflow definitions per tenant.
 pub const MAX_WORKFLOWS_PER_TENANT: usize = 256;
 
-/// Maximum tracked runs per `(tenant_id, workflow_name)`.
+/// Maximum tracked runs per active workflow definition generation.
 pub const MAX_RUNS_PER_WORKFLOW: usize = 1024;
+
+/// Maximum retained historical (deleted-generation) runs per `(tenant_id, workflow_name)`.
+pub const MAX_HISTORICAL_RUNS_PER_WORKFLOW: usize = MAX_RUNS_PER_WORKFLOW * 4;
 
 /// Maximum recorded steps per workflow run (and maximum declared steps in a workflow spec).
 pub const MAX_STEPS_PER_RUN: usize = 256;
@@ -88,6 +91,7 @@ const MAX_SMALL_TOKEN_LEN: usize = 32;
 pub struct WorkflowDefinition {
     pub tenant_id: TenantId,
     pub name: String,
+    pub generation: u64,
     pub description: Option<String>,
     pub entry_function: Option<String>,
     pub steps: Vec<String>,
@@ -192,6 +196,7 @@ pub struct WorkflowRun {
     pub run_id: String,
     pub tenant_id: TenantId,
     pub workflow_name: String,
+    pub workflow_generation: u64,
     pub status: WorkflowRunStatus,
     pub idempotency_key: Option<String>,
     pub created_at_unix_ms: u64,
@@ -269,8 +274,10 @@ struct WorkflowStoreInner {
     tenant_workflow_counts: HashMap<TenantId, usize>,
     /// Runs keyed by `(tenant_id, workflow_name)` -> `BTreeMap<run_id, WorkflowRun>`.
     runs: BTreeMap<(TenantId, String), BTreeMap<String, WorkflowRun>>,
-    /// Idempotency lookup `(tenant_id, workflow_name, idempotency_key) -> run_id`.
-    idempotency_index: HashMap<(TenantId, String, String), String>,
+    /// Idempotency lookup `(tenant_id, workflow_name, workflow_generation, idempotency_key) -> run_id`.
+    idempotency_index: HashMap<(TenantId, String, u64, String), String>,
+    /// Monotonic counter for stamping each created workflow definition with a unique generation.
+    next_workflow_generation: u64,
     /// Monotonic counter for generating unique `run_id`s.
     next_run_seq: u64,
 }
@@ -323,9 +330,12 @@ impl WorkflowStore {
             )));
         }
 
+        guard.next_workflow_generation = guard.next_workflow_generation.wrapping_add(1).max(1);
+        let generation = guard.next_workflow_generation;
         let def = WorkflowDefinition {
             tenant_id,
             name: input.name,
+            generation,
             description: input.description,
             entry_function: input.entry_function,
             steps: input.steps,
@@ -434,11 +444,11 @@ impl WorkflowStore {
         validate_workflow_name(name)?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let key = (tenant_id, name.to_owned());
-        if guard.definitions.remove(&key).is_none() {
+        let Some(removed_def) = guard.definitions.remove(&key) else {
             return Err(WorkflowError::NotFound(format!(
                 "workflow `{name}` not found"
             )));
-        }
+        };
         if let Some(cnt) = guard.tenant_workflow_counts.get_mut(&tenant_id) {
             *cnt = cnt.saturating_sub(1);
             if *cnt == 0 {
@@ -446,15 +456,29 @@ impl WorkflowStore {
             }
         }
 
+        let inner = &mut *guard;
         let mut cancelled = 0usize;
-        if let Some(wf_runs) = guard.runs.get_mut(&key) {
+        if let Some(wf_runs) = inner.runs.get_mut(&key) {
             for run in wf_runs.values_mut() {
-                if run.status == WorkflowRunStatus::Running {
-                    run.status = WorkflowRunStatus::Cancelled;
-                    run.updated_at_unix_ms = now_ms;
-                    run.completed_at_unix_ms = Some(now_ms);
-                    cancelled += 1;
+                if run.workflow_generation == removed_def.generation {
+                    if let Some(ref idem) = run.idempotency_key {
+                        inner.idempotency_index.remove(&(
+                            tenant_id,
+                            name.to_owned(),
+                            removed_def.generation,
+                            idem.clone(),
+                        ));
+                    }
+                    if run.status == WorkflowRunStatus::Running {
+                        run.status = WorkflowRunStatus::Cancelled;
+                        run.updated_at_unix_ms = now_ms;
+                        run.completed_at_unix_ms = Some(now_ms);
+                        cancelled += 1;
+                    }
                 }
+            }
+            while wf_runs.len() > MAX_HISTORICAL_RUNS_PER_WORKFLOW {
+                wf_runs.pop_first();
             }
         }
         Ok(cancelled)
@@ -482,12 +506,16 @@ impl WorkflowStore {
                 "workflow `{workflow_name}` not found"
             )));
         };
+        let generation = def.generation;
+        let enabled = def.enabled;
 
         if let Some(ref idem) = idempotency_key
-            && let Some(existing_run_id) =
-                guard
-                    .idempotency_index
-                    .get(&(tenant_id, workflow_name.to_owned(), idem.clone()))
+            && let Some(existing_run_id) = guard.idempotency_index.get(&(
+                tenant_id,
+                workflow_name.to_owned(),
+                generation,
+                idem.clone(),
+            ))
             && let Some(existing_run) = guard
                 .runs
                 .get(&def_key)
@@ -496,15 +524,19 @@ impl WorkflowStore {
             return Ok((existing_run.clone(), false));
         }
 
-        if !def.enabled {
+        if !enabled {
             return Err(WorkflowError::Conflict {
                 code: "workflow_disabled",
                 message: format!("workflow `{workflow_name}` is disabled"),
             });
         }
 
-        let existing_runs = guard.runs.get(&def_key).map_or(0, BTreeMap::len);
-        if existing_runs >= MAX_RUNS_PER_WORKFLOW {
+        let active_gen_runs = guard.runs.get(&def_key).map_or(0, |m| {
+            m.values()
+                .filter(|r| r.workflow_generation == generation)
+                .count()
+        });
+        if active_gen_runs >= MAX_RUNS_PER_WORKFLOW {
             return Err(WorkflowError::QuotaExceeded(format!(
                 "workflow `{workflow_name}` run limit ({MAX_RUNS_PER_WORKFLOW}) reached"
             )));
@@ -516,6 +548,7 @@ impl WorkflowStore {
             run_id: run_id.clone(),
             tenant_id,
             workflow_name: workflow_name.to_owned(),
+            workflow_generation: generation,
             status: WorkflowRunStatus::Running,
             idempotency_key: idempotency_key.clone(),
             created_at_unix_ms: now_ms,
@@ -525,9 +558,10 @@ impl WorkflowStore {
         };
 
         if let Some(idem) = idempotency_key {
-            guard
-                .idempotency_index
-                .insert((tenant_id, workflow_name.to_owned(), idem), run_id.clone());
+            guard.idempotency_index.insert(
+                (tenant_id, workflow_name.to_owned(), generation, idem),
+                run_id.clone(),
+            );
         }
         guard
             .runs
@@ -540,8 +574,10 @@ impl WorkflowStore {
 
     /// List runs for `(tenant_id, workflow_name)`.
     ///
-    /// Returns `NotFound` if the tenant neither owns the workflow definition nor has historical
-    /// runs for it (preserving zero existence oracle across tenants).
+    /// When an active definition exists, returns only runs belonging to the active definition's
+    /// generation (so historical runs from deleted workflows never leak into a recreated
+    /// workflow's run list). When no active definition exists, returns historical runs if any,
+    /// or `NotFound` if none exist (preserving zero existence oracle across tenants).
     pub fn list_runs(
         &self,
         tenant_id: TenantId,
@@ -550,16 +586,28 @@ impl WorkflowStore {
         validate_workflow_name(workflow_name)?;
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let key = (tenant_id, workflow_name.to_owned());
-        let has_def = guard.definitions.contains_key(&key);
+        let active_def = guard.definitions.get(&key);
         let runs_map = guard.runs.get(&key);
-        if !has_def && runs_map.is_none_or(BTreeMap::is_empty) {
-            return Err(WorkflowError::NotFound(format!(
-                "workflow `{workflow_name}` not found"
-            )));
+        match active_def {
+            Some(def) => Ok(runs_map
+                .map(|m| {
+                    m.values()
+                        .filter(|r| r.workflow_generation == def.generation)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()),
+            None => {
+                if runs_map.is_none_or(BTreeMap::is_empty) {
+                    return Err(WorkflowError::NotFound(format!(
+                        "workflow `{workflow_name}` not found"
+                    )));
+                }
+                Ok(runs_map
+                    .map(|m| m.values().cloned().collect())
+                    .unwrap_or_default())
+            }
         }
-        Ok(runs_map
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default())
     }
 
     /// Get a single run strictly scoped to `(tenant_id, workflow_name, run_id)`.
@@ -684,7 +732,7 @@ impl WorkflowStore {
             });
         }
 
-        let updated_step = if let Some(existing) = run.steps.get_mut(step_key) {
+        let (updated_step, step_mutated) = if let Some(existing) = run.steps.get_mut(step_key) {
             let target_attempt = input.attempt.unwrap_or(existing.attempt);
             if target_attempt < existing.attempt {
                 return Err(WorkflowError::Conflict {
@@ -702,13 +750,13 @@ impl WorkflowStore {
                     && input.error == existing.error
                 {
                     // Exact idempotent replay of the same (step_key, attempt, status, output_digest, error).
-                    existing.clone()
+                    (existing.clone(), false)
                 } else if existing.status.can_advance_same_attempt(input.status) {
                     existing.status = input.status;
                     existing.output_digest = normalized_digest;
                     existing.error = input.error;
                     existing.updated_at_unix_ms = now_ms;
-                    existing.clone()
+                    (existing.clone(), true)
                 } else {
                     return Err(WorkflowError::Conflict {
                         code: "step_conflict",
@@ -725,7 +773,7 @@ impl WorkflowStore {
                 existing.output_digest = normalized_digest;
                 existing.error = input.error;
                 existing.updated_at_unix_ms = now_ms;
-                existing.clone()
+                (existing.clone(), true)
             }
         } else {
             if run.steps.len() >= MAX_STEPS_PER_RUN {
@@ -742,10 +790,12 @@ impl WorkflowStore {
                 updated_at_unix_ms: now_ms,
             };
             run.steps.insert(step_key.to_owned(), rec.clone());
-            rec
+            (rec, true)
         };
 
-        run.updated_at_unix_ms = now_ms;
+        if step_mutated || input.complete_run.is_some() {
+            run.updated_at_unix_ms = now_ms;
+        }
         if let Some(target_status) = input.complete_run {
             run.status = target_status;
             run.completed_at_unix_ms = Some(now_ms);
@@ -1819,6 +1869,7 @@ fn workflow_def_to_json(def: &WorkflowDefinition) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("tenant_id".into(), JsonValue::from(def.tenant_id));
     obj.insert("name".into(), JsonValue::from(def.name.as_str()));
+    obj.insert("generation".into(), JsonValue::from(def.generation));
     if let Some(ref desc) = def.description {
         obj.insert("description".into(), JsonValue::from(desc.as_str()));
     }
@@ -1878,6 +1929,10 @@ fn workflow_run_to_json(run: &WorkflowRun) -> JsonValue {
     obj.insert(
         "workflow_name".into(),
         JsonValue::from(run.workflow_name.as_str()),
+    );
+    obj.insert(
+        "workflow_generation".into(),
+        JsonValue::from(run.workflow_generation),
     );
     obj.insert("status".into(), JsonValue::from(run.status.as_str()));
     if let Some(ref key) = run.idempotency_key {
@@ -2067,7 +2122,7 @@ mod tests {
             )
             .expect("running");
 
-        let (_, step) = store
+        let (run_after_succeed, step) = store
             .record_step(
                 10,
                 "etl",
@@ -2084,9 +2139,10 @@ mod tests {
             )
             .expect("succeeded");
         assert_eq!(step.output_digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(run_after_succeed.updated_at_unix_ms, 1_012);
 
-        // Exact idempotent replay succeeds.
-        let (_, replay_step) = store
+        // Exact idempotent replay succeeds without bumping run.updated_at_unix_ms.
+        let (run_after_replay, replay_step) = store
             .record_step(
                 10,
                 "etl",
@@ -2103,6 +2159,7 @@ mod tests {
             )
             .expect("idempotent replay");
         assert_eq!(replay_step, step);
+        assert_eq!(run_after_replay.updated_at_unix_ms, 1_012);
 
         // Conflicting digest on same attempt rejected with Conflict.
         let conflict = store.record_step(
@@ -2262,5 +2319,75 @@ mod tests {
             100,
         );
         assert!(matches!(over_step, Err(WorkflowError::QuotaExceeded(_))));
+    }
+
+    #[test]
+    fn store_generations_isolate_idempotency_quota_and_bound_history() {
+        let store = WorkflowStore::new();
+        let def1 = store
+            .create_workflow(1, sample_input("recreated"), 100)
+            .expect("create gen 1");
+        let (r1, created1) = store
+            .start_run(1, "recreated", Some("same-idem".to_owned()), 101)
+            .expect("start gen 1");
+        assert!(created1);
+        assert_eq!(r1.workflow_generation, def1.generation);
+
+        let cancelled = store
+            .delete_workflow(1, "recreated", 102)
+            .expect("delete gen 1");
+        assert_eq!(cancelled, 1);
+
+        // Deleted workflow still lists historical runs while no active definition exists.
+        let hist = store.list_runs(1, "recreated").expect("historical list");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].run_id, r1.run_id);
+        assert_eq!(hist[0].status, WorkflowRunStatus::Cancelled);
+
+        // Recreate with same name -> new generation, zero leakage, fresh idempotency key.
+        let def2 = store
+            .create_workflow(1, sample_input("recreated"), 103)
+            .expect("create gen 2");
+        assert!(def2.generation > def1.generation);
+        assert!(store.list_runs(1, "recreated").unwrap().is_empty());
+
+        let (r2, created2) = store
+            .start_run(1, "recreated", Some("same-idem".to_owned()), 104)
+            .expect("start gen 2");
+        assert!(created2);
+        assert_ne!(r2.run_id, r1.run_id);
+        assert_eq!(r2.workflow_generation, def2.generation);
+        assert_eq!(r2.status, WorkflowRunStatus::Running);
+
+        // Old run remains queryable individually by run_id.
+        let old = store
+            .get_run(1, "recreated", &r1.run_id)
+            .expect("get old run");
+        assert_eq!(old.status, WorkflowRunStatus::Cancelled);
+
+        // Repeated delete+recreate with full run batches bounds historical archive cleanly.
+        for cycle in 0..6 {
+            let base = 200 + cycle * 10_000;
+            if cycle > 0 {
+                store
+                    .create_workflow(1, sample_input("recreated"), base)
+                    .expect("recreate");
+            }
+            let existing = store.list_runs(1, "recreated").unwrap().len();
+            for i in existing..MAX_RUNS_PER_WORKFLOW {
+                store
+                    .start_run(1, "recreated", None, base + i as u64 + 1)
+                    .expect("within active generation quota");
+            }
+            assert!(matches!(
+                store.start_run(1, "recreated", None, base + 5_000),
+                Err(WorkflowError::QuotaExceeded(_))
+            ));
+            store
+                .delete_workflow(1, "recreated", base + 6_000)
+                .expect("delete");
+        }
+        let retained = store.list_runs(1, "recreated").expect("retained history");
+        assert_eq!(retained.len(), MAX_HISTORICAL_RUNS_PER_WORKFLOW);
     }
 }

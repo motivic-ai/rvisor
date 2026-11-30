@@ -8,8 +8,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, MAX_DESCRIPTION_LEN, MAX_STEP_ERROR_LEN,
-    MAX_WORKFLOWS_PER_TENANT, TenantQuotaMode, TenantRecord, TenantRegistry,
+    ApiBackend, ApiConfig, ApiServer, MAX_DESCRIPTION_LEN, MAX_RUNS_PER_WORKFLOW,
+    MAX_STEP_ERROR_LEN, MAX_WORKFLOWS_PER_TENANT, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::LeaderTerm;
@@ -763,4 +763,348 @@ fn admin_discovery_bare_runtime_gating_tiers_and_validation() {
         r#"{"name":"q-overflow"}"#,
     );
     assert_eq!(st, 429, "expected 429 on workflow quota overflow: {body}");
+}
+
+#[test]
+fn delete_and_recreate_isolates_idempotency_runs_and_quota() {
+    let srv = start_server();
+    let addr = srv.local_addr();
+
+    // 1. Create workflow and start a run with an idempotency key.
+    let (st, def1) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows",
+        r#"{"name":"ephemeral-wf","steps":["s1"]}"#,
+    );
+    assert_eq!(st, 201, "create gen 1: {def1}");
+
+    let (st, r1_body) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows/ephemeral-wf/runs",
+        r#"{"idempotency_key":"shared-idem-key"}"#,
+    );
+    assert_eq!(st, 201, "start run gen 1: {r1_body}");
+    let old_run_id = json_str(&r1_body, "run_id").expect("old run_id");
+    assert_eq!(json_str(&r1_body, "status").as_deref(), Some("running"));
+
+    // Fill the remainder of gen 1's run quota so gen 1 is completely saturated.
+    for _ in 1..MAX_RUNS_PER_WORKFLOW {
+        srv.workflows()
+            .start_run(TENANT_A, "ephemeral-wf", None, 1_000)
+            .expect("fill gen 1 quota");
+    }
+    let (st, quota_body) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows/ephemeral-wf/runs",
+        "{}",
+    );
+    assert_eq!(
+        st, 429,
+        "gen 1 should hit run quota before delete: {quota_body}"
+    );
+
+    // 2. Delete workflow (cancels all active runs in gen 1).
+    let (st, del_body) = http_req(
+        addr,
+        Some(KEY_A),
+        "DELETE",
+        "/v1/workflows/ephemeral-wf",
+        "",
+    );
+    assert_eq!(st, 200, "delete gen 1: {del_body}");
+    assert!(
+        del_body.contains(&format!(r#""cancelled_runs":{MAX_RUNS_PER_WORKFLOW}"#)),
+        "body: {del_body}"
+    );
+
+    // 3. Recreate workflow with the exact same name.
+    let (st, def2) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows",
+        r#"{"name":"ephemeral-wf","steps":["s1"]}"#,
+    );
+    assert_eq!(st, 201, "recreate gen 2: {def2}");
+
+    // list_runs on recreated workflow has zero leakage from deleted gen 1.
+    let (st, list_empty) = http_req(
+        addr,
+        Some(KEY_A),
+        "GET",
+        "/v1/workflows/ephemeral-wf/runs",
+        "",
+    );
+    assert_eq!(st, 200, "list_runs after recreate: {list_empty}");
+    assert!(
+        list_empty.contains(r#""count":0"#),
+        "deleted workflow runs leaked into recreated workflow: {list_empty}"
+    );
+
+    // 4. Start a run with the SAME idempotency_key: creates a fresh running run (201),
+    //    proving both idempotency isolation and fresh per-generation quota.
+    let (st, r2_body) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows/ephemeral-wf/runs",
+        r#"{"idempotency_key":"shared-idem-key"}"#,
+    );
+    assert_eq!(
+        st, 201,
+        "recreated workflow must create fresh run with reused idempotency_key: {r2_body}"
+    );
+    let new_run_id = json_str(&r2_body, "run_id").expect("new run_id");
+    assert_ne!(new_run_id, old_run_id);
+    assert_eq!(json_str(&r2_body, "status").as_deref(), Some("running"));
+
+    // Idempotent replay within gen 2 returns new_run_id with 200.
+    let (st, r2_replay) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows/ephemeral-wf/runs",
+        r#"{"idempotency_key":"shared-idem-key"}"#,
+    );
+    assert_eq!(st, 200, "gen 2 idempotent replay: {r2_replay}");
+    assert_eq!(
+        json_str(&r2_replay, "run_id").as_deref(),
+        Some(new_run_id.as_str())
+    );
+
+    // list_runs returns ONLY gen 2's run (count=1, no old_run_id).
+    let (st, list_gen2) = http_req(
+        addr,
+        Some(KEY_A),
+        "GET",
+        "/v1/workflows/ephemeral-wf/runs",
+        "",
+    );
+    assert_eq!(st, 200, "list gen 2 runs: {list_gen2}");
+    assert!(list_gen2.contains(r#""count":1"#), "body: {list_gen2}");
+    assert!(list_gen2.contains(&new_run_id), "body: {list_gen2}");
+    assert!(!list_gen2.contains(&old_run_id), "body: {list_gen2}");
+
+    // Old historical run_id remains individually queryable as cancelled.
+    let (st, old_get) = http_req(
+        addr,
+        Some(KEY_A),
+        "GET",
+        &format!("/v1/workflows/ephemeral-wf/runs/{old_run_id}"),
+        "",
+    );
+    assert_eq!(st, 200, "get historical run: {old_get}");
+    assert_eq!(json_str(&old_get, "status").as_deref(), Some("cancelled"));
+}
+
+#[test]
+fn admin_tenant_id_targeting_disambiguates_shared_workflow_name() {
+    let srv = start_server();
+    let addr = srv.local_addr();
+
+    // Both Tenant A and Tenant B create a workflow with the same name.
+    let (st, _) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows",
+        r#"{"name":"shared-wf","description":"owned-by-a"}"#,
+    );
+    assert_eq!(st, 201);
+    let (st, _) = http_req(
+        addr,
+        Some(KEY_B),
+        "POST",
+        "/v1/workflows",
+        r#"{"name":"shared-wf","description":"owned-by-b"}"#,
+    );
+    assert_eq!(st, 201);
+
+    let (st, run_a_body) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows/shared-wf/runs",
+        "{}",
+    );
+    assert_eq!(st, 201);
+    let run_a = json_str(&run_a_body, "run_id").expect("run_a");
+
+    let (st, run_b_body) = http_req(
+        addr,
+        Some(KEY_B),
+        "POST",
+        "/v1/workflows/shared-wf/runs",
+        "{}",
+    );
+    assert_eq!(st, 201);
+    let run_b = json_str(&run_b_body, "run_id").expect("run_b");
+
+    // Admin GET targets each tenant cleanly via ?tenant_id=.
+    let (st, body_a) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/workflows/shared-wf?tenant_id={TENANT_A}"),
+        "",
+    );
+    assert_eq!(st, 200, "admin get A: {body_a}");
+    assert_eq!(
+        json_str(&body_a, "description").as_deref(),
+        Some("owned-by-a")
+    );
+    assert!(body_a.contains(&format!(r#""tenant_id":{TENANT_A}"#)));
+
+    let (st, body_b) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/workflows/shared-wf?tenant_id={TENANT_B}"),
+        "",
+    );
+    assert_eq!(st, 200, "admin get B: {body_b}");
+    assert_eq!(
+        json_str(&body_b, "description").as_deref(),
+        Some("owned-by-b")
+    );
+    assert!(body_b.contains(&format!(r#""tenant_id":{TENANT_B}"#)));
+
+    // Admin PATCH targeting Tenant B does not mutate Tenant A's workflow.
+    let (st, patched_b) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PATCH",
+        &format!("/v1/workflows/shared-wf?tenant_id={TENANT_B}"),
+        r#"{"description":"patched-by-admin"}"#,
+    );
+    assert_eq!(st, 200, "admin patch B: {patched_b}");
+    assert_eq!(
+        json_str(&patched_b, "description").as_deref(),
+        Some("patched-by-admin")
+    );
+
+    let (st, check_a) = http_req(addr, Some(KEY_A), "GET", "/v1/workflows/shared-wf", "");
+    assert_eq!(st, 200);
+    assert_eq!(
+        json_str(&check_a, "description").as_deref(),
+        Some("owned-by-a")
+    );
+
+    // Admin list_runs and get_run respect ?tenant_id= strictly.
+    let (st, runs_a) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/workflows/shared-wf/runs?tenant_id={TENANT_A}"),
+        "",
+    );
+    assert_eq!(st, 200);
+    assert!(runs_a.contains(&run_a) && !runs_a.contains(&run_b));
+
+    let (st, _) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/workflows/shared-wf/runs/{run_a}?tenant_id={TENANT_B}"),
+        "",
+    );
+    assert_eq!(st, 404);
+
+    // Admin cancel targeting Tenant B cancels only run_b; run_a remains running.
+    let (st, cancel_b) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        &format!("/v1/workflows/shared-wf/runs/{run_b}/cancel?tenant_id={TENANT_B}"),
+        "",
+    );
+    assert_eq!(st, 200, "admin cancel B: {cancel_b}");
+    assert_eq!(json_str(&cancel_b, "status").as_deref(), Some("cancelled"));
+
+    let (st, get_a) = http_req(
+        addr,
+        Some(KEY_A),
+        "GET",
+        &format!("/v1/workflows/shared-wf/runs/{run_a}"),
+        "",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(json_str(&get_a, "status").as_deref(), Some("running"));
+
+    // Admin DELETE targeting Tenant A leaves Tenant B's workflow intact.
+    let (st, del_a) = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "DELETE",
+        &format!("/v1/workflows/shared-wf?tenant_id={TENANT_A}"),
+        "",
+    );
+    assert_eq!(st, 200, "admin delete A: {del_a}");
+    assert!(del_a.contains(r#""cancelled_runs":1"#));
+
+    let (st, still_b) = http_req(addr, Some(KEY_B), "GET", "/v1/workflows/shared-wf", "");
+    assert_eq!(st, 200, "tenant B workflow should remain: {still_b}");
+}
+
+#[test]
+fn url_path_edge_cases_return_404() {
+    let srv = start_server();
+    let addr = srv.local_addr();
+
+    let (st, _) = http_req(
+        addr,
+        Some(KEY_A),
+        "POST",
+        "/v1/workflows",
+        r#"{"name":"wf"}"#,
+    );
+    assert_eq!(st, 201);
+    let (st, run_body) = http_req(addr, Some(KEY_A), "POST", "/v1/workflows/wf/runs", "{}");
+    assert_eq!(st, 201);
+    let run_id = json_str(&run_body, "run_id").expect("run_id");
+
+    // Trailing slashes and extra/empty segments must all return 404.
+    let edge_paths: Vec<(&str, String, &str)> = vec![
+        ("GET", "/v1/workflows/".to_owned(), ""),
+        ("GET", "/v1/workflows/wf/".to_owned(), ""),
+        ("GET", "/v1/workflows/wf/runs/".to_owned(), ""),
+        ("GET", format!("/v1/workflows/wf/runs/{run_id}/"), ""),
+        (
+            "POST",
+            format!("/v1/workflows/wf/runs/{run_id}/cancel/"),
+            "",
+        ),
+        (
+            "POST",
+            format!("/v1/workflows/wf/runs/{run_id}/steps/s1/"),
+            r#"{"status":"running"}"#,
+        ),
+        ("GET", "/v1/workflows/wf/unknown".to_owned(), ""),
+        ("GET", format!("/v1/workflows/wf/runs/{run_id}/extra"), ""),
+        (
+            "POST",
+            format!("/v1/workflows/wf/runs/{run_id}/steps"),
+            r#"{"status":"running"}"#,
+        ),
+        (
+            "POST",
+            format!("/v1/workflows/wf/runs/{run_id}/steps/s1/extra"),
+            r#"{"status":"running"}"#,
+        ),
+        ("GET", "/v1/workflows//wf".to_owned(), ""),
+    ];
+
+    for (method, path, body) in edge_paths {
+        let (st, resp) = http_req(addr, Some(KEY_A), method, &path, body);
+        assert_eq!(
+            st, 404,
+            "expected 404 for {method} {path}, got {st}: {resp}"
+        );
+    }
 }
