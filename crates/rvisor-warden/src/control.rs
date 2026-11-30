@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_kernel_abi::signal::SIGKILL;
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, HostArch, JobId, PlacementEpoch, RECORD_VERSION,
+    Attempt, ExitReason, ExitRecord, HostArch, JobId, PlacementEpoch, RECORD_VERSION, SnapshotMode,
     SnapshotParts, SpawnMode, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
     WardenStartFromManifest, WorkerId,
 };
@@ -25,15 +25,17 @@ use rvisor_warden_control::{
     ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WardenControlServer,
     WardenTerminate,
 };
-use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions, SnapshotError, SnapshotManifest};
+use rvisor_warden_snapshot::{
+    CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
+};
 
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
 use crate::fs_mount::SandboxFsConfig;
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
-    LiveSnapshotter, RunningSandbox, SandboxCompletion, ensure_host_initialized, monotonic_nanos,
-    now_unix_ms,
+    LiveSnapshotter, PlatformBackend, RunningSandbox, SandboxCompletion, ensure_host_initialized,
+    monotonic_nanos, now_unix_ms,
 };
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
@@ -52,6 +54,10 @@ const EXITED_FLUSH_POLL: Duration = Duration::from_millis(5);
 /// Maximum byte length for `WardenControlMessage::Error` text so wire encoding
 /// (`u16::MAX` limit) can never fail and wedge `WardenControlServer` in `Starting`.
 const MAX_WIRE_ERROR_BYTES: usize = 4_096;
+
+/// How long a `Stop`/`Move` snapshot keeps the stopped guest after replying, waiting
+/// for the worker's `Terminate`, before the warden ends the sandbox on its own.
+const STOP_HOLD: Duration = Duration::from_secs(5);
 
 /// Warden build number written into captured manifests and checked on restore.
 const SNAPSHOT_BUILD: u32 = 1;
@@ -173,7 +179,12 @@ where
                         "restore and clone of sandboxes with GPUs are not supported yet".into(),
                     ))
                 } else {
-                    start_sandbox_from_manifest(&args.blob_dir, &req, server.lease_fence())
+                    start_sandbox_from_manifest(
+                        args.platform,
+                        &args.blob_dir,
+                        &req,
+                        server.lease_fence(),
+                    )
                 };
                 match start {
                     Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
@@ -289,6 +300,7 @@ where
         identity: start_req,
         snapshotter: sandbox.live_snapshotter(),
         gpus: args.gpus.is_some(),
+        ending: Arc::clone(&term_state.ending),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
     };
@@ -324,6 +336,7 @@ where
             && fence.is_expired()
         {
             lease_expired = true;
+            term_state.ending.request();
             term_state.forced_kill = true;
             let _ = sandbox.send_sigkill();
         }
@@ -376,6 +389,7 @@ where
         &completion,
         term_state.forced_kill,
         lease_expired,
+        term_state.ending.moved(),
     );
 
     // Atomically persist exit journal BEFORE emitting `Exited` so any client or
@@ -439,6 +453,7 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
 }
 
 fn start_sandbox_from_manifest(
+    platform: PlatformBackend,
     blob_dir: &Path,
     req: &WardenStartFromManifest,
     fence: Option<LeaseFence>,
@@ -461,7 +476,8 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
-    let (sandbox, _info) = RunningSandbox::restore_native(&store, &req.manifest, options)?;
+    let (sandbox, _info) =
+        RunningSandbox::restore_on_backend(platform, &store, &req.manifest, options)?;
     Ok(sandbox)
 }
 
@@ -536,6 +552,7 @@ struct SnapshotRunner {
     identity: StartIdentity,
     snapshotter: LiveSnapshotter,
     gpus: bool,
+    ending: Arc<SandboxEnding>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -566,13 +583,26 @@ impl SnapshotRunner {
         let blob_dir = self.blob_dir.clone();
         let snapshotter = self.snapshotter.clone();
         let busy = Arc::clone(&self.busy);
+        let ending = Arc::clone(&self.ending);
         let job_id = self.identity.job_id;
+        let holds = matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move);
         let spawned = thread::Builder::new()
             .name("warden-snapshot".into())
             .spawn(move || {
-                let result = take_snapshot(&blob_dir, &snapshotter, job_id, request);
+                take_snapshot(
+                    &blob_dir,
+                    &snapshotter,
+                    job_id,
+                    request,
+                    &ending,
+                    &mut |result| {
+                        if !holds {
+                            busy.store(false, Ordering::Release);
+                        }
+                        let _ = server.notify_snapshot_result(client_id, correlation_id, result);
+                    },
+                );
                 busy.store(false, Ordering::Release);
-                let _ = server.notify_snapshot_result(client_id, correlation_id, result);
             });
         match spawned {
             Ok(h) => self.thread = Some(h),
@@ -596,35 +626,122 @@ impl SnapshotRunner {
     }
 }
 
+type SnapshotReply = Result<WardenSnapshotCommitted, (i32, String)>;
+
+/// Take the snapshot `request` asks for and `reply` once. A `Stop`/`Move` snapshot
+/// replies with the world still stopped, then holds it until the sandbox is told to
+/// end (the worker's `Terminate`) or [`STOP_HOLD`] passes, and kills the guest before
+/// it can run past the captured point; its exit is then recorded as `Moved`.
 fn take_snapshot(
     blob_dir: &Path,
     snapshotter: &LiveSnapshotter,
     job_id: JobId,
     request: WardenSnapshot,
-) -> Result<WardenSnapshotCommitted, (i32, String)> {
-    let run = || -> Result<WardenSnapshotCommitted, WardenError> {
-        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
-        let mut options = CaptureOptions::durable_full(job_id, HOST_ARCH);
-        options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
-        let committed = snapshotter.snapshot_live(&store, options)?;
-        let captured_parts = u8::try_from(committed.manifest.parts.0)
-            .map(SnapshotParts)
-            .map_err(|_| WardenError::Internal("manifest records unknown parts".into()))?;
-        Ok(WardenSnapshotCommitted {
-            manifest: committed.manifest_id,
-            captured_parts,
-            bytes_written: committed
-                .stats
-                .data_bytes_written
-                .saturating_add(committed.stats.index_bytes_written),
-        })
+    ending: &SandboxEnding,
+    reply: &mut dyn FnMut(SnapshotReply),
+) {
+    let store: Arc<dyn BlobStore> = match LocalDirStore::open(blob_dir) {
+        Ok(store) => Arc::new(store),
+        Err(err) => return reply(Err(wire_error(&WardenError::from(err)))),
     };
-    run().map_err(|err| {
-        (
-            err.error_code(),
-            truncate_wire_error(&err.to_string(), MAX_WIRE_ERROR_BYTES),
-        )
+    let mut options = CaptureOptions::durable_full(job_id, HOST_ARCH);
+    options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
+    let result = if matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move) {
+        let mut replied = false;
+        let result = snapshotter.snapshot_and_end(&store, options, &mut |committed| {
+            let message = committed_message(committed);
+            let end = message.is_ok();
+            let moved = end && ending.claim_moved();
+            reply(message.map_err(|err| wire_error(&err)));
+            replied = true;
+            if moved {
+                ending.wait_requested(STOP_HOLD);
+            }
+            end
+        });
+        if replied {
+            return;
+        }
+        result
+    } else {
+        snapshotter.snapshot_live(&store, options)
+    };
+    reply(
+        result
+            .and_then(|committed| committed_message(&committed))
+            .map_err(|err| wire_error(&err)),
+    );
+}
+
+fn committed_message(
+    committed: &CommittedSnapshot,
+) -> Result<WardenSnapshotCommitted, WardenError> {
+    // The wire requires FILESYSTEM in every committed snapshot. A live snapshot is
+    // taken only while the guest filesystem is the one a restore rebuilds, so the
+    // manifest not carrying it loses nothing.
+    let parts = committed.manifest.parts.0 | rvisor_warden_snapshot::SnapshotParts::FILESYSTEM.0;
+    let captured_parts = u8::try_from(parts)
+        .map(SnapshotParts)
+        .map_err(|_| WardenError::Internal("manifest records unknown parts".into()))?;
+    Ok(WardenSnapshotCommitted {
+        manifest: committed.manifest_id,
+        captured_parts,
+        bytes_written: committed
+            .stats
+            .data_bytes_written
+            .saturating_add(committed.stats.index_bytes_written),
     })
+}
+
+fn wire_error(err: &WardenError) -> (i32, String) {
+    (
+        err.error_code(),
+        truncate_wire_error(&err.to_string(), MAX_WIRE_ERROR_BYTES),
+    )
+}
+
+/// Whether the sandbox has been told to end (`Terminate`, lease expiry, host signal)
+/// and whether a committed `Stop`/`Move` snapshot claimed its exit as `Moved` first.
+#[derive(Default)]
+struct SandboxEnding {
+    state: Mutex<EndingState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct EndingState {
+    requested: bool,
+    moved: bool,
+}
+
+impl SandboxEnding {
+    fn lock(&self) -> MutexGuard<'_, EndingState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn request(&self) {
+        self.lock().requested = true;
+        self.changed.notify_all();
+    }
+
+    /// Claim the coming exit for a committed snapshot, unless the sandbox was
+    /// already being ended for another reason.
+    fn claim_moved(&self) -> bool {
+        let mut st = self.lock();
+        st.moved = !st.requested;
+        st.moved
+    }
+
+    fn wait_requested(&self, timeout: Duration) {
+        let st = self.lock();
+        let _ = self
+            .changed
+            .wait_timeout_while(st, timeout, |st| !st.requested);
+    }
+
+    fn moved(&self) -> bool {
+        self.lock().moved
+    }
 }
 
 enum MonitorEvent {
@@ -634,6 +751,7 @@ enum MonitorEvent {
 
 #[derive(Default)]
 struct TerminationState {
+    ending: Arc<SandboxEnding>,
     sigterm_sent: bool,
     kill_deadline_ns: Option<u64>,
     forced_kill: bool,
@@ -641,6 +759,7 @@ struct TerminationState {
 
 impl TerminationState {
     fn apply_terminate(&mut self, sandbox: &RunningSandbox, grace_ms: u32) {
+        self.ending.request();
         if self.forced_kill {
             return;
         }
@@ -714,8 +833,10 @@ fn build_exit_record(
     completion: &SandboxCompletion,
     forced_kill: bool,
     lease_expired: bool,
+    moved: bool,
 ) -> ExitRecord {
     let (reason, exit_code) = match completion.result {
+        _ if moved => (ExitReason::Moved, 0),
         Ok(TaskExit::Exited(code) | TaskExit::GroupExited(code)) => (ExitReason::Exited, code),
         Ok(TaskExit::Signaled { signo, .. }) => {
             if lease_expired && signo == SIGKILL {
