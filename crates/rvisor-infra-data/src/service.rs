@@ -144,8 +144,9 @@ pub struct DataServiceConfig {
     pub raft_compact_trailing_entries: u64,
     /// Maximum serialized snapshot size in bytes permitted for automatic Raft log compaction.
     /// Defaults to [`DEFAULT_RAFT_MAX_SNAPSHOT_BYTES`] (128 MiB) and is clamped to
-    /// `rvisor_infra_log::raft::MAX_TOTAL_SNAPSHOT_BYTES`. When estimated live state exceeds
-    /// this ceiling, automatic compaction backs off cleanly without stalling the Raft event loop.
+    /// `rvisor_infra_log::raft::MAX_TOTAL_SNAPSHOT_BYTES`. Setting this to `0` disables automatic
+    /// compaction. When estimated live state exceeds this ceiling, automatic compaction backs off
+    /// cleanly without stalling the Raft event loop.
     pub raft_max_snapshot_bytes: u64,
     /// Consecutive cross-region sync/forward failures before a peer region transitions from
     /// [`RegionHealth::Degraded`] to [`RegionHealth::Blackout`]. Defaults to
@@ -911,7 +912,11 @@ impl DataService {
     /// Safe to invoke on both Raft leaders and followers without holding any `DataService` object
     /// or catalog locks. Returns `true` if a compaction succeeded.
     pub fn maybe_compact_raft_log(&self) -> bool {
-        if self.cfg.raft_compact_bytes == 0 || !self.log.is_replicated() || self.is_shutdown() {
+        if self.cfg.raft_compact_bytes == 0
+            || self.cfg.raft_max_snapshot_bytes == 0
+            || !self.log.is_replicated()
+            || self.is_shutdown()
+        {
             return false;
         }
         let Some((applied_index, snapshot_index, applied_bytes)) = self.log.compaction_status()
@@ -977,8 +982,7 @@ impl DataService {
         // live state exceeds `raft_max_snapshot_bytes` (clamped to `MAX_TOTAL_SNAPSHOT_BYTES`)
         // stalls heartbeats/elections and spikes RSS.
         let est_snapshot_bytes = self.log.estimated_snapshot_bytes();
-        let max_snapshot_ceiling =
-            max_snapshot_bytes.saturating_sub(RAFT_SNAPSHOT_SAFETY_MARGIN_BYTES);
+        let max_snapshot_ceiling = effective_raft_snapshot_ceiling(max_snapshot_bytes);
         if let Some(est) = est_snapshot_bytes
             && est > max_snapshot_ceiling
         {
@@ -6218,6 +6222,19 @@ fn estimated_sessions_snapshot_bytes(sessions: &SessionTable) -> usize {
     total
 }
 
+/// Compute the pre-check ceiling for `estimated_snapshot_bytes()` given a clamped
+/// `max_snapshot_bytes` limit.
+///
+/// For limits >= 1 MiB, subtracts [`RAFT_SNAPSHOT_SAFETY_MARGIN_BYTES`] (64 KiB) so minor
+/// framing/lock-metadata variance never triggers a wasted synchronous `encode_snapshot()`.
+/// For smaller limits, caps the margin at `max_snapshot_bytes / 16` so valid small ceilings
+/// (e.g. <= 64 KiB) never underflow to `0` and silently disable compaction.
+#[inline]
+fn effective_raft_snapshot_ceiling(max_snapshot_bytes: u64) -> u64 {
+    let margin = RAFT_SNAPSHOT_SAFETY_MARGIN_BYTES.min(max_snapshot_bytes / 16);
+    max_snapshot_bytes.saturating_sub(margin)
+}
+
 /// Compute the effective applied-bytes trigger for automatic Raft compaction.
 ///
 /// Only the adaptive `2 * last_snapshot_bytes` term is capped at `2 * max_snapshot_bytes`;
@@ -6541,5 +6558,105 @@ mod tests {
 
         drop(cli);
         drop(server);
+    }
+
+    #[test]
+    fn effective_raft_snapshot_ceiling_handles_small_and_large_limits() {
+        assert_eq!(effective_raft_snapshot_ceiling(0), 0);
+        // Valid small ceilings (<= 64 KiB) must not underflow to 0 and disable compaction.
+        assert_eq!(effective_raft_snapshot_ceiling(4 * 1024), 4 * 1024 - 256);
+        assert_eq!(
+            effective_raft_snapshot_ceiling(64 * 1024),
+            64 * 1024 - 4 * 1024
+        );
+        // >= 1 MiB applies the full 64 KiB safety margin.
+        assert_eq!(
+            effective_raft_snapshot_ceiling(1024 * 1024),
+            1024 * 1024 - RAFT_SNAPSHOT_SAFETY_MARGIN_BYTES
+        );
+        assert_eq!(
+            effective_raft_snapshot_ceiling(DEFAULT_RAFT_MAX_SNAPSHOT_BYTES),
+            DEFAULT_RAFT_MAX_SNAPSHOT_BYTES - RAFT_SNAPSHOT_SAFETY_MARGIN_BYTES
+        );
+    }
+
+    #[test]
+    fn estimated_snapshot_bytes_matches_when_only_one_v2_trailing_table_is_non_empty() {
+        use crate::catalog::session_holder_id;
+
+        // Case A: ONLY `highest_placement_epochs` is non-empty (fenced session opened then closed;
+        // `fenced_sessions` and `held_locks` are both empty).
+        {
+            let svc = Arc::new(DataService::in_memory());
+            let server =
+                DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+                    .expect("start server")
+                    .spawn();
+            let mut cli = DataClient::connect(server.bound_addr()).expect("connect");
+
+            let job = JobId {
+                shard: 2,
+                sequence: 77,
+            };
+            let (sid, _) = cli.session_open_fenced(60_000, job, 9).unwrap();
+            cli.close_session(sid).unwrap();
+
+            let est = svc.estimated_snapshot_bytes();
+            let encoded = svc.encode_snapshot(5, LeaderTerm(2)).expect("encode");
+            assert_eq!(
+                est,
+                encoded.len(),
+                "estimated_snapshot_bytes must match exact RVDS v2 size when only highest_placement_epochs is non-empty"
+            );
+
+            drop(cli);
+            drop(server);
+        }
+
+        // Case B: ONLY `held_locks` is non-empty (plain unfenced session holds a session-bound lock;
+        // `fenced_sessions` and `highest_placement_epochs` are both empty).
+        {
+            let svc = Arc::new(DataService::in_memory());
+            let server =
+                DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+                    .expect("start server")
+                    .spawn();
+            let mut cli = DataClient::connect(server.bound_addr()).expect("connect");
+
+            let (sid_plain, _) = cli.open_session(60_000, "plain-lock-holder").unwrap();
+            let lock = cli
+                .create_or_open(&CreateOrOpenReq::named(
+                    ObjectKind::Lock,
+                    "est-v2-only-locks",
+                    "l1",
+                ))
+                .unwrap();
+            let holder = session_holder_id(sid_plain);
+            cli.lock_acquire(lock.object_id, &holder, LockMode::Exclusive, 60_000, 0)
+                .unwrap();
+
+            let est = svc.estimated_snapshot_bytes();
+            let encoded = svc.encode_snapshot(6, LeaderTerm(2)).expect("encode");
+            let lock_body_slack: usize = {
+                let cat = svc.catalog.read().unwrap_or_else(|e| e.into_inner());
+                cat.by_id
+                    .values()
+                    .filter_map(|entry| match &entry.body {
+                        PrimitiveBody::Lock(l) => {
+                            Some(l.estimated_snapshot_bytes() - l.encode_snapshot().unwrap().len())
+                        }
+                        _ => None,
+                    })
+                    .sum()
+            };
+            assert_eq!(
+                est - lock_body_slack,
+                encoded.len(),
+                "estimated_snapshot_bytes minus LockObject body slack must match exact RVDS v2 size when only held_locks is non-empty"
+            );
+
+            drop(cli);
+            drop(server);
+        }
     }
 }

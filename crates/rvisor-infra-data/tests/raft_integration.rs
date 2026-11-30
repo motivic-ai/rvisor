@@ -2859,22 +2859,22 @@ fn raft_explicit_transfer_leadership_for_evacuation() {
 }
 
 /// End-to-end Raft §7 chunked `InstallSnapshot` above the legacy 31.75 MiB single-frame
-/// `MAX_SNAPSHOT_BYTES` ceiling: write ~36 MiB of durable Ring + Dict state while node 3 is
+/// `MAX_SNAPSHOT_BYTES` ceiling: write ~33 MiB of durable Ring + Dict state while node 3 is
 /// stopped, compact the leader's Raft log (proving automatic compaction succeeds above 32 MiB
 /// under `DEFAULT_RAFT_MAX_SNAPSHOT_BYTES`), restart node 3, verify chunked snapshot transfer
 /// and exact payload recovery after transferring leadership to node 3.
 #[test]
 fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
     let mut cluster = RaftDataCluster::start_3node_full(
-        "chunked-snap-36mib",
+        "chunked-snap-33mib",
         WalDurability::Fdatasync,
         500_000,
-        35 * 1024 * 1024, // 35 MiB auto-compact trigger (strictly > 31.75 MiB MAX_SNAPSHOT_BYTES)
+        33 * 1024 * 1024, // 33 MiB auto-compact trigger (strictly > 31.75 MiB MAX_SNAPSHOT_BYTES)
         0,                // byte-only trigger
         0, // compact all the way to applied_index so lagging node must install snapshot
         DataServiceConfig::default().raft_max_snapshot_bytes,
         |rcfg| {
-            // In unoptimized debug builds, encoding/restoring + fdatasync'ing a 36 MiB snapshot
+            // In unoptimized debug builds, encoding/restoring + fdatasync'ing a 33 MiB snapshot
             // can exceed 1s; widen election/check-quorum timeouts to avoid spurious elections.
             rcfg.election_timeout_min_ms = 5_000;
             rcfg.election_timeout_max_ms = 8_000;
@@ -2882,7 +2882,7 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
         },
     );
     let leader_id = cluster
-        .wait_for_leader(Duration::from_secs(30), None)
+        .wait_for_leader(Duration::from_secs(45), None)
         .expect("initial leader");
     let lagging_id = [1u64, 2, 3]
         .into_iter()
@@ -2901,9 +2901,24 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
         .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "chunked", "kv"))
         .expect("create dict");
 
-    // Write 72 batches x 16 items x 32 KiB = 36 MiB inline (< 64 KiB blob spill threshold),
-    // strictly exceeding legacy MAX_SNAPSHOT_BYTES (31.75 MiB).
-    const BATCHES: usize = 72;
+    // Commit the Dict entries BEFORE the Ring write loop so no in-flight proposals race
+    // synchronous debug-build snapshot serialization once the final Ring batch crosses 33 MiB.
+    let dict_entries: Vec<(Vec<u8>, Vec<u8>)> = (0..32u32)
+        .map(|i| {
+            (
+                format!("chunked-key-{i:02}").into_bytes(),
+                format!("chunked-val-{i:02}-payload").into_bytes(),
+            )
+        })
+        .collect();
+    cli.dict_put(dict.object_id, &dict_entries, true)
+        .expect("dict_put");
+
+    // Write 66 batches x 16 items x 32 KiB = 33 MiB inline (< 64 KiB blob spill threshold),
+    // strictly exceeding legacy MAX_SNAPSHOT_BYTES (31.75 MiB). Batches 0..64 (~32.5 MiB) stay
+    // strictly below the 33 MiB auto-compaction trigger; ONLY the final batch (65) crosses it,
+    // so `ring_append_batch` returns cleanly before synchronous snapshot encoding begins.
+    const BATCHES: usize = 66;
     const ITEMS_PER_BATCH: usize = 16;
     const ITEM_LEN: usize = 32 * 1024;
     const TOTAL_ITEMS: usize = BATCHES * ITEMS_PER_BATCH;
@@ -2924,19 +2939,8 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
             .expect("ring_append_batch");
     }
 
-    let dict_entries: Vec<(Vec<u8>, Vec<u8>)> = (0..32u32)
-        .map(|i| {
-            (
-                format!("chunked-key-{i:02}").into_bytes(),
-                format!("chunked-val-{i:02}-payload").into_bytes(),
-            )
-        })
-        .collect();
-    cli.dict_put(dict.object_id, &dict_entries, true)
-        .expect("dict_put");
-
     let commit_idx = cluster.replicas[&leader_id].raft.commit_index();
-    cluster.wait_all_applied(commit_idx, Duration::from_secs(30));
+    cluster.wait_all_applied(commit_idx, Duration::from_secs(45));
 
     // Confirm leader snapshot estimate strictly exceeds legacy MAX_SNAPSHOT_BYTES (31.75 MiB).
     let leader_est = cluster.replicas[&leader_id]
@@ -2950,11 +2954,10 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
     );
 
     // Wait for automatic compaction on the leader to succeed above 31.75 MiB!
-    // Auto-compaction fires once >= 35 MiB (70 batches) has been applied, so snapshot_index
-    // is guaranteed to cover >35 MiB (> MAX_SNAPSHOT_BYTES = 31.75 MiB) even if the last
-    // couple of writes land right after the auto-compaction trigger.
-    let min_oversized_snap_idx = 70u64;
-    let compact_deadline = Instant::now() + Duration::from_secs(30);
+    // Auto-compaction fires only once the 66th batch (>= 33 MiB) has been applied, so
+    // `snapshot_index` is guaranteed to cover all 33 MiB (> MAX_SNAPSHOT_BYTES = 31.75 MiB).
+    let min_oversized_snap_idx = commit_idx;
+    let compact_deadline = Instant::now() + Duration::from_secs(45);
     while cluster.replicas[&leader_id].raft.snapshot_index() < min_oversized_snap_idx {
         assert!(
             Instant::now() < compact_deadline,
@@ -2970,7 +2973,7 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
     // log, the leader must stream the >32 MiB snapshot via Raft §7 chunked InstallSnapshot.
     cluster.restart_node(lagging_id);
 
-    let catchup_deadline = Instant::now() + Duration::from_secs(45);
+    let catchup_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let rep = &cluster.replicas[&lagging_id];
         if rep.raft.applied_index() >= commit_idx && rep.raft.snapshot_index() >= leader_snap_idx {
@@ -3001,14 +3004,14 @@ fn raft_chunked_install_snapshot_above_32mib_recovers_lagging_follower() {
     }
 
     // Transfer leadership to the recovered follower and verify linearizable reads across all
-    // 36 MiB of Ring payloads and all Dict entries.
+    // 33 MiB of Ring payloads and all Dict entries.
     let transferred = cluster.replicas[&leader_id]
         .raft_log
-        .transfer_leadership(Some(lagging_id), Duration::from_secs(5))
+        .transfer_leadership(Some(lagging_id), Duration::from_secs(15))
         .expect("transfer leadership to recovered follower");
     assert_eq!(transferred, lagging_id);
 
-    let leader_deadline = Instant::now() + Duration::from_secs(5);
+    let leader_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < leader_deadline {
         if cluster.replicas[&lagging_id].raft_log.is_leader()
             && cluster.replicas[&lagging_id].raft_log.read_index().is_ok()

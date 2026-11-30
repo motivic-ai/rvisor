@@ -91,7 +91,7 @@ fn usage() -> &'static str {
        --no-raft-lease-reads            Disable leader leases and always pay a ReadIndex round per linearizable read\n\
        --raft-lease-margin-ms <ms>      Leader lease safety margin in ms (default: 30; must be in 2..120 with lease reads)\n\
        --raft-compact-bytes <bytes>     Automatic Raft log compaction threshold in applied bytes (default: 67108864; 0 disables)\n\
-       --raft-max-snapshot-bytes <bytes>  Maximum snapshot size in bytes for automatic Raft compaction (default: 134217728)\n\n\
+       --raft-max-snapshot-bytes <bytes>  Maximum snapshot size in bytes for automatic Raft compaction (default: 134217728; must be >= 1)\n\n\
      Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
      In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads use the\n\
@@ -241,6 +241,9 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                 raft_max_snapshot_bytes = v
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --raft-max-snapshot-bytes `{v}`"))?;
+                if raft_max_snapshot_bytes == 0 {
+                    return Err("--raft-max-snapshot-bytes must be >= 1".into());
+                }
             }
             "--remote-region" => {
                 let spec = next_val()?;
@@ -662,6 +665,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(inline.raft_max_snapshot_bytes, 4 * 1024 * 1024);
+
+        let zero = parse(&["--raft-max-snapshot-bytes", "0"]);
+        assert!(zero.is_err());
 
         let bad = parse(&["--raft-max-snapshot-bytes", "not-a-number"]);
         assert!(bad.is_err());
