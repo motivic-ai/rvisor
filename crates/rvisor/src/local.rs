@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
+use rvisor_image::{ImageConfig, IngestOptions, ingest_rootfs_tar};
 use rvisor_sdk::{
     Client, ClientConfig, CreateSandboxRequest, Digest, ExecRequest, ForkRequest, JobTier,
     JsonObject, JsonValue, PreemptionOutcome, SnapshotMode, SnapshotRequest, TerminateOutcome,
@@ -113,6 +114,10 @@ pub struct LocalUpOptions {
     pub addr_file: Option<PathBuf>,
     pub bin_dir: Option<PathBuf>,
     pub fixtures_dir: Option<PathBuf>,
+    /// Seed the pinned Ubuntu 24.04 root filesystem into the worker blob dir for `rvisor shell`.
+    pub shell: bool,
+    /// Optional explicit path to the Ubuntu rootfs tarball (implies `shell`).
+    pub ubuntu_tarball: Option<PathBuf>,
     pub strict_g1: bool,
     pub api_key: Option<String>,
     /// Where `api_key` was read from; the env file names it instead of holding the key.
@@ -138,6 +143,8 @@ impl Default for LocalUpOptions {
             addr_file: None,
             bin_dir: None,
             fixtures_dir: None,
+            shell: false,
+            ubuntu_tarball: None,
             strict_g1: false,
             api_key: None,
             api_key_file: None,
@@ -397,6 +404,7 @@ pub struct LocalStack {
     data_addr: Option<SocketAddr>,
     data_url: Option<String>,
     guest: Option<LocalGuest>,
+    shell_guest: Option<LocalShellGuest>,
     api_key_file: Option<PathBuf>,
     /// The API's URL when it serves beyond loopback without a key.
     exposed_without_auth: Option<String>,
@@ -431,6 +439,13 @@ impl LocalStack {
                 opts.bind_host
             ));
         }
+        let want_shell = opts.shell || opts.ubuntu_tarball.is_some();
+        if want_shell && opts.mode == LocalMode::Real && opts.worker == WorkerKind::Null {
+            return Err(
+                "`--shell` requires `--worker real` (or `--mode sim`); the null worker cannot boot Ubuntu"
+                    .to_owned(),
+            );
+        }
         let (state_dir, owned_temp_dir) = match &opts.state_dir {
             Some(dir) => {
                 fs::create_dir_all(dir).map_err(|e| {
@@ -457,6 +472,7 @@ impl LocalStack {
                     data_addr: None,
                     data_url: None,
                     guest: real_parts.guest,
+                    shell_guest: real_parts.shell_guest,
                     api_key_file: None,
                     exposed_without_auth: None,
                     backend: real_parts.backend,
@@ -516,6 +532,9 @@ impl LocalStack {
             if let Some(ref guest) = stack.guest {
                 content.push_str(&guest.env_lines());
             }
+            if let Some(ref shell) = stack.shell_guest {
+                content.push_str(&shell.env_lines());
+            }
             write_file_atomic(env_file, &content)?;
         }
         if let Some(ref client_env) = opts.client_env {
@@ -531,6 +550,9 @@ impl LocalStack {
                     "RVISOR_SPEC_DIGEST={}\n",
                     hex_encode(&guest.spec_digest)
                 ));
+            }
+            if let Some(ref shell) = stack.shell_guest {
+                content.push_str(&shell.env_lines());
             }
             write_file_atomic(client_env, &content)?;
             eprintln!(
@@ -572,6 +594,11 @@ impl LocalStack {
     /// Cold-boot guest seeded into the worker blob dir (`--worker real` only).
     pub fn guest(&self) -> Option<&LocalGuest> {
         self.guest.as_ref()
+    }
+
+    /// Ubuntu interactive shell guest seeded into the worker blob dir (`--shell` with `--worker real`).
+    pub fn shell_guest(&self) -> Option<&LocalShellGuest> {
+        self.shell_guest.as_ref()
     }
 
     pub fn strict_g1(&self) -> bool {
@@ -626,6 +653,9 @@ impl LocalStack {
         }
         if let Some(ref guest) = self.guest {
             lines.push_str(&guest.env_lines());
+        }
+        if let Some(ref shell) = self.shell_guest {
+            lines.push_str(&shell.env_lines());
         }
         // A reader that stops after the line it wanted must not take the stack down (EPIPE).
         let mut stdout = io::stdout().lock();
@@ -732,6 +762,7 @@ impl LocalStack {
             data_addr: None,
             data_url: None,
             guest: None,
+            shell_guest: None,
             api_key_file: None,
             exposed_without_auth: None,
             backend: EffectiveBackend::Sim,
@@ -758,6 +789,7 @@ impl LocalStack {
             data_addr: None,
             data_url: None,
             guest: parts.guest,
+            shell_guest: parts.shell_guest,
             api_key_file: None,
             exposed_without_auth: None,
             backend: parts.backend,
@@ -791,6 +823,7 @@ struct RealParts {
     children: Vec<ChildGuard>,
     docker_cid: Option<DockerCidGuard>,
     guest: Option<LocalGuest>,
+    shell_guest: Option<LocalShellGuest>,
 }
 
 /// Guest fixture seeded as a cold-boot spec into the local worker's blob dir.
@@ -807,6 +840,24 @@ impl LocalGuest {
             "RVISOR_SPEC_DIGEST={}\nRVISOR_IMAGE_DIGEST={}\n",
             hex_encode(&self.spec_digest),
             hex_encode(&self.image_digest)
+        )
+    }
+}
+
+/// Ubuntu root filesystem imported into the local worker's blob dir for `rvisor shell`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalShellGuest {
+    pub spec_digest: Digest,
+    /// Tagged 33-byte (`66`-hex-digit) RVIM image blob id (`rvisor-image` / API `--image-alias`).
+    pub image_id: [u8; 33],
+}
+
+impl LocalShellGuest {
+    fn env_lines(&self) -> String {
+        format!(
+            "RVISOR_SHELL_SPEC_DIGEST={}\nRVISOR_UBUNTU_IMAGE_ID={}\n",
+            hex_encode(&self.spec_digest),
+            hex_encode(&self.image_id)
         )
     }
 }
@@ -939,6 +990,94 @@ fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalGuest
     })
 }
 
+const UBUNTU_TARBALL_NAME: &str = "ubuntu-base.tar.gz";
+
+#[cfg(target_arch = "aarch64")]
+const UBUNTU_FIXTURE_SUBDIR: &str = "aarch64-linux-gnu";
+#[cfg(not(target_arch = "aarch64"))]
+const UBUNTU_FIXTURE_SUBDIR: &str = "x86_64-linux-gnu";
+
+fn find_ubuntu_tarball(explicit: Option<&Path>, worker_bin: &Path) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "Ubuntu rootfs tarball `{}` does not exist or is not a file",
+            path.display()
+        ));
+    }
+    let candidates = env::var_os("RVISOR_UBUNTU_FIXTURE_DIR")
+        .map(|d| PathBuf::from(d).join(UBUNTU_TARBALL_NAME))
+        .into_iter()
+        .chain(worker_bin.parent().and_then(Path::parent).map(|t| {
+            t.join("fixtures")
+                .join(UBUNTU_FIXTURE_SUBDIR)
+                .join(UBUNTU_TARBALL_NAME)
+        }))
+        .chain(find_workspace_root().map(|r| {
+            r.join("target")
+                .join("fixtures")
+                .join(UBUNTU_FIXTURE_SUBDIR)
+                .join(UBUNTU_TARBALL_NAME)
+        }));
+    let mut tried = Vec::new();
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path);
+        }
+        tried.push(path.display().to_string());
+    }
+    Err(format!(
+        "missing Ubuntu fixture tarball `{UBUNTU_TARBALL_NAME}` (run `cargo xtask fixtures --ubuntu` or pass `--ubuntu-tarball <path>`; tried {})",
+        tried.join(", ")
+    ))
+}
+
+/// Import an Ubuntu rootfs tarball into `blob_dir` via `rvisor-image` and store a `/bin/bash`
+/// `ColdBootSpec` for `rvisor shell`.
+pub fn seed_ubuntu_shell_blob(
+    blob_dir: &Path,
+    tarball_path: &Path,
+) -> Result<LocalShellGuest, String> {
+    let store = LocalDirStore::open(blob_dir)
+        .map_err(|e| format!("failed to open blob dir `{}`: {e}", blob_dir.display()))?;
+    let file = fs::File::open(tarball_path)
+        .map_err(|e| format!("failed to open `{}`: {e}", tarball_path.display()))?;
+    let default_env = vec![
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+        "TERM=xterm-256color".to_owned(),
+        "HOME=/root".to_owned(),
+    ];
+    let config = ImageConfig {
+        entrypoint: Vec::new(),
+        cmd: vec!["/bin/bash".to_owned()],
+        env: default_env.clone(),
+        working_dir: "/root".to_owned(),
+        user: String::new(),
+    };
+    let ingested = ingest_rootfs_tar(&store, file, config, &IngestOptions::default())
+        .map_err(|e| format!("failed to import `{}`: {e}", tarball_path.display()))?;
+    let spec = ColdBootSpec {
+        image: ingested.image_id,
+        argv: vec!["/bin/bash".to_owned()],
+        env: default_env,
+    };
+    let (spec_id, _) = store
+        .put_cold_boot_spec(&spec)
+        .map_err(|e| format!("failed to store ubuntu shell cold-boot spec: {e}"))?;
+    let shell_guest = LocalShellGuest {
+        spec_digest: spec_id.digest,
+        image_id: ingested.image_id.to_bytes(),
+    };
+    eprintln!(
+        "[rvisor local] seeded ubuntu shell spec_digest={} image_id={}",
+        hex_encode(&shell_guest.spec_digest),
+        hex_encode(&shell_guest.image_id)
+    );
+    Ok(shell_guest)
+}
+
 impl RealParts {
     fn rpc_url(&self) -> Option<String> {
         self.rpc_addr.map(|a| format!("rvrp://{a}"))
@@ -984,12 +1123,15 @@ fn start_real_components(
             children: vec![child],
             docker_cid: Some(docker_cid),
             guest: None,
+            shell_guest: None,
         });
     }
 
     // 1. Prefer `rvisor-local-stack` binary when present (and using default warden worker).
+    let want_shell = opts.shell || opts.ubuntu_tarball.is_some();
     if opts.worker == WorkerKind::Warden
         && opts.api_key.is_none()
+        && !want_shell
         && let Some(local_stack_bin) = find_binary("rvisor-local-stack", opts.bin_dir.as_deref())
     {
         let internal_addr_file = state_dir.join("local-stack.addr");
@@ -1024,6 +1166,7 @@ fn start_real_components(
             children: vec![child],
             docker_cid: None,
             guest: None,
+            shell_guest: None,
         });
     }
 
@@ -1063,12 +1206,19 @@ fn start_real_components(
         fs::create_dir_all(d).map_err(|e| format!("failed to create `{}`: {e}", d.display()))?;
     }
 
-    let guest = match &worker_bins {
+    let (guest, shell_guest) = match &worker_bins {
         WorkerBins::Warden { worker_bin, .. } => {
             let dir = find_fixtures_dir(opts.fixtures_dir.as_deref(), worker_bin)?;
-            Some(seed_fixture_blobs(&blob_dir, &dir)?)
+            let guest = seed_fixture_blobs(&blob_dir, &dir)?;
+            let shell_guest = if want_shell {
+                let tarball = find_ubuntu_tarball(opts.ubuntu_tarball.as_deref(), worker_bin)?;
+                Some(seed_ubuntu_shell_blob(&blob_dir, &tarball)?)
+            } else {
+                None
+            };
+            (Some(guest), shell_guest)
         }
-        WorkerBins::Null { .. } => None,
+        WorkerBins::Null { .. } => (None, None),
     };
 
     let sched_addr_file = state_dir.join("sched.addr");
@@ -1176,6 +1326,7 @@ fn start_real_components(
         children: vec![sched_child, api_child, worker_child],
         docker_cid: None,
         guest,
+        shell_guest,
     })
 }
 
