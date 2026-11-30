@@ -863,6 +863,9 @@ impl TcpEngine {
     ) -> Result<DeferredActions, Errno> {
         let mut actions = DeferredActions::new();
         if let Some(h) = self.resolve_conn(sock) {
+            if matches!(self.state(sock), Some(TcpState::TimeWait)) {
+                return Err(net_errno::ENOTCONN);
+            }
             self.lock_shard(h.shard as usize).shutdown(
                 h,
                 shut_rd,

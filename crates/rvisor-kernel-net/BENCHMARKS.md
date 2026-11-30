@@ -3463,3 +3463,75 @@ target/release/rvisor-conformance run \
 ## What Was Not Run / Cannot Be Verified Here
 
 - **arm64 Linux** and **KVM backend** were not run (measured on `x86_64` WSL2 Linux using `systrap`).
+
+---
+
+# Phase 2 Step 8 Wave 3: gVisor `net-sockets` Conformance (`rvisor-kernel-net`)
+
+## Environment & Command
+
+- **Base commit:** `373a6ec8` (`net-step8-conform-wave2`)
+- **Toolchain & build:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden 0.1.0`, `rvisor-conformance`)
+- **Host:** Linux `x86_64`, kernel `6.18.58.1-microsoft-standard-WSL2`, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM
+- **`runsc` comparator:** `runsc version release-20261123.2` (`--platform=systrap`)
+- **gVisor test binaries:** 17 static `tier3` (`net-sockets`) binaries built from gVisor `bed29d1`
+- **Command (Wave 3 3-column run):**
+
+```bash
+target/release/rvisor-conformance run \
+  --bins-dir target/conformance-bins/x86_64 \
+  --compare-runners all \
+  --runsc-platform systrap \
+  --warden-bin target/release/rvisor-warden \
+  --preset net-sockets \
+  --jobs 8 \
+  --timeout 25
+```
+
+## 3-Column Summary (`native` | `runsc` | `rvisor`)
+
+| Metric | `native` (host) | `runsc` (`systrap`, `release-20261123.2`) | `rvisor` Wave 2 (`373a6ec8`, `systrap`) | `rvisor` Wave 3 (`systrap`) |
+|---|---:|---:|---:|---:|
+| Binaries passed | 14 / 17 (82.4%) | 8 / 17 (47.1%) | 5 / 17 (29.4%) | **5 / 17 (29.4%)** |
+| Binaries failed / crashed / timed out | 0 / 0 / 3 | 4 / 0 / 5 | 2 / 0 / 10 | **2 / 0 / 10** |
+| Subtests passed | 3,628 / 4,323 (83.9%) | 2,804 / 4,323 (64.9%) | 1,963 / 4,323 (45.4%) | **2,012 / 4,323 (46.5%)** (**+49**) |
+| Subtests failed / skipped / crashed | 0 / 258 / 3 | 81 / 81 / 5 | 230 / 114 / 10 | **204 / 114 / 10** |
+| Subtests not run | 434 | 1,352 | 2,006 | **1,983** |
+| Pass rate on native-passing subtests | 3,628 / 3,628 (100.0%) | 2,765 / 3,628 (76.2%) | 1,933 / 3,628 (53.3%) | **1,982 / 3,628 (54.6%)** |
+| Wall time | 37.24s | 39.27s | 50.05s | 50.05s |
+
+## Per-Binary Wave 2 -> Wave 3 (`--preset net-sockets`, 17 Binaries)
+
+| Binary | `native` | `runsc` (`systrap`) | `rvisor` Wave 2 (`373a6ec8`) | `rvisor` Wave 3 | Delta (`rvisor`) |
+|---|---|---|---|---|---:|
+| `socket_blocking_local_test` | `passed` (18/18) | `passed` (18/18) | `passed` (18/18) | `passed` (18/18) | 0 |
+| `socket_capability_test` | `passed` (1/2, 1 skip) | `passed` (2/2) | `failed` (0/2, 2 fail) | `failed` (0/2, 2 fail) | 0 |
+| `socket_domain_test` | `passed` (612/636, 24 skip) | `failed` (588/636, 24 fail) | `timed_out` (180/636, 73 fail) | `timed_out` (180/636, 73 fail) | 0 |
+| `socket_ip_tcp_loopback_test` | `passed` (306/318, 12 skip) | `failed` (294/318, 12 fail) | `timed_out` (72/318, 55 fail) | `timed_out` (90/318, 37 fail) | **+18** |
+| `socket_ip_udp_loopback_test` | `passed` (536/552, 16 skip) | `failed` (524/552, 12 fail) | `timed_out` (90/552, 37 fail) | `timed_out` (90/552, 37 fail) | 0 |
+| `socket_ipv4_udp_unbound_loopback_test` | `timed_out` (48/92, 1 fail) | `timed_out` (48/92, 1 fail) | `timed_out` (24/92, 2 fail) | `timed_out` (48/92, 1 fail) | **+24** |
+| `socket_ipv6_udp_unbound_loopback_test` | `passed` (4/4) | `passed` (4/4) | `passed` (4/4) | `passed` (4/4) | 0 |
+| `socket_netlink_route_test` | `passed` (44/120, 76 skip) | `timed_out` (68/120, 3 fail) | `timed_out` (13/120, 4 fail) | `timed_out` (13/120, 4 fail) | 0 |
+| `socket_netlink_uevent_test` | `passed` (3/3) | `passed` (3/3) | `passed` (3/3) | `passed` (3/3) | 0 |
+| `socket_non_stream_blocking_local_test` | `passed` (25/25) | `passed` (25/25) | `passed` (25/25) | `passed` (25/25) | 0 |
+| `socket_test` | `passed` (10/10) | `passed` (10/10) | `timed_out` (5/10, 2 fail) | `timed_out` (5/10, 2 fail) | 0 |
+| `socket_unix_dgram_local_test` | `timed_out` (362/672, 1 fail) | `timed_out` (298/672, 25 fail) | `timed_out` (144/672, 1 fail) | `timed_out` (144/672, 1 fail) | 0 |
+| `socket_unix_pair_test` | `passed` (824/949, 125 skip) | `timed_out` (165/949, 1 fail) | `failed` (813/949, 50 fail) | `failed` (813/949, 50 fail) | 0 |
+| `socket_unix_seqpacket_local_test` | `passed` (348/348) | `passed` (348/348) | `timed_out` (228/348, 1 fail) | `timed_out` (228/348, 1 fail) | 0 |
+| `socket_unix_stream_test` | `passed` (216/216) | `passed` (216/216) | `passed` (216/216) | `passed` (216/216) | 0 |
+| `tcp_socket_test` | `timed_out` (107/194, 1 fail) | `timed_out` (36/194, 1 fail) | `timed_out` (30/194, 3 fail) | `timed_out` (32/194, 1 fail) | **+2** |
+| `udp_socket_test` | `passed` (164/164) | `failed` (157/164, 7 fail) | `timed_out` (98/164, 10 fail) | `timed_out` (103/164, 5 fail) | **+5** |
+
+*(Zero subtest regressions across all 17 binaries: 0 regressions, +49 newly passing subtests. Every remaining failure/timeout before the `#980` kernel-side blockers is outside `rvisor-kernel-net`, except `IP_RECVERR`/`IPV6_RECVERR` which are queued on `net-step2-m6-demo1`.)*
+
+## Remaining Kernel-Side Blockers (`#980`)
+
+- **`SO_RCVTIMEO` / `SO_SNDTIMEO` enforcement in `rvisor-kernel-sys` (`retry_fd_blocking`):** Primary cause of timeouts in `socket_domain_test`, `socket_ip_tcp_loopback_test`, `socket_ip_udp_loopback_test`, `socket_unix_dgram_local_test`, `socket_unix_seqpacket_local_test`, and `tcp_socket_test`.
+- **`MSG_ERRQUEUE` non-blocking flag in `rvisor-kernel-sys/src/sys/recvmsg.rs`:** `UdpSocketTest.ErrorQueue/0` hangs because `retry_fd_blocking` only treats `MSG_DONTWAIT` (not `MSG_ERRQUEUE`) as non-blocking.
+- **Blocking `SOCK_STREAM` `sendmsg` loop in `rvisor-kernel-sys/src/sys/sendmsg.rs`:** `SocketTest.UnixSCMRightsOnlyPassedOnce` hangs because a 1 MiB `sendmsg` returns partial write without looping.
+- **`getsockopt` size-probe (`optlen > cap`) in `rvisor-kernel-sys/src/sys/getsockopt.rs`:** Blocks `NetlinkRouteTest.ListMemberships*` (3 failures).
+- **`sendmmsg` / `recvmmsg` (`ENOSYS`), `epoll_create` (`ENOSYS`), `splice` (`ENOSYS`), `TIOCOUTQ` copy-out (`Vfs::ioctl_with_memory`), `fchmod` on socket fd (`EINVAL`), `unshare(CLONE_NEWUSER)` / `/proc/self/uid_map`, `clone(CLONE_NEWPID)`, and capability plumbing (`CAP_NET_ADMIN`/`CAP_NET_RAW`/`CAP_DAC_OVERRIDE`) into `NetSubsystem::setsockopt` / `connect`.**
+
+## What Was Not Run / Cannot Be Verified Here
+
+- **arm64 Linux** and **KVM backend** were not run (measured on `x86_64` WSL2 Linux using `systrap`).

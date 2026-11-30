@@ -1433,11 +1433,18 @@ impl NetSubsystem {
                 }
                 InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
                 InetSocketKey::Udp { id, domain } => {
-                    let sa = if domain == AF_INET as u8 && matches!(addr, LinuxSockAddr::Unspec) {
-                        SocketAddr::new(IpAddrBytes::UNSPEC_V4, 0)
-                    } else {
-                        linux_to_inet_addr(domain, addr)?
-                    };
+                    // Linux allows `bind(AF_UNSPEC)` on an unbound `AF_INET` socket
+                    // with `0.0.0.0:0` as a compatibility quirk without locking the
+                    // local address/port (so a subsequent `connect` + `AF_UNSPEC`
+                    // disconnect resets `getsockname` back to `0.0.0.0:0`).
+                    if domain == AF_INET as u8 && matches!(addr, LinuxSockAddr::Unspec) {
+                        let local = self.stack.udp_getsockname(id)?;
+                        if local.port != 0 {
+                            return Err(Errno::EINVAL);
+                        }
+                        return Ok(());
+                    }
+                    let sa = linux_to_inet_addr(domain, addr)?;
                     let _ = self.stack.udp_bind(id, sa)?;
                     Ok(())
                 }
