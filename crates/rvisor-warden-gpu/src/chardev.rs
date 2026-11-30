@@ -30,8 +30,8 @@ use std::thread::{self, JoinHandle};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_fs::{
-    CreateInodeSpec, FileKind, FileOpContext, FileOps, Filesystem, GuestMemoryIo, O_ACCMODE,
-    OpenFlags, PollEvents, ReadinessListener, Stat, Vfs, makedev,
+    CreateInodeSpec, FileKind, FileOpContext, FileOps, Filesystem, GuestMemoryIo, IoctlFileContext,
+    O_ACCMODE, OpenFlags, PollEvents, ReadinessListener, Stat, Vfs, makedev,
 };
 use rvisor_kernel_table::RegisteredThread;
 
@@ -40,9 +40,9 @@ use crate::nvidia::{IoctlCaller, NvidiaProxy};
 use crate::passthrough::{BrokerTransport, GuestFd, GuestMemory, PassthroughError, PollNotifier};
 
 /// File kind of `/dev/nvidiactl`, `/dev/nvidia<N>`, and `/dev/nvidia-uvm`.
-pub const NVIDIA_FILE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 16);
+pub const NVIDIA_FILE_KIND: FileKind = FileKind::GPU_NVIDIA;
 /// File kind of `/dev/dxg`.
-pub const DXG_FILE_KIND: FileKind = FileKind(FileKind::CUSTOM_BASE + 17);
+pub const DXG_FILE_KIND: FileKind = FileKind::GPU_DXG;
 
 /// NVIDIA frontend major (`nvidiactl` is minor 255, GPUs are minors `0..N`).
 pub const NVIDIA_MAJOR: u32 = 195;
@@ -272,7 +272,7 @@ impl<B: BrokerTransport> FileOps for NvidiaDeviceFile<B> {
 
     fn ioctl_with_memory(
         &self,
-        ctx: &FileOpContext<'_>,
+        ctx: &IoctlFileContext<'_>,
         cmd: u64,
         arg: u64,
         mem: &dyn GuestMemoryIo,
@@ -397,7 +397,7 @@ impl<B: BrokerTransport> FileOps for DxgDeviceFile<B> {
 
     fn ioctl_with_memory(
         &self,
-        _ctx: &FileOpContext<'_>,
+        _ctx: &IoctlFileContext<'_>,
         cmd: u64,
         arg: u64,
         mem: &dyn GuestMemoryIo,

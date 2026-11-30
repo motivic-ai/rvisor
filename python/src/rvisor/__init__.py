@@ -95,9 +95,12 @@ from .errors import (
 from .registry import RegistryClient
 from .sdk import App, Image, Sandbox, reset_default_client, rvisor
 from .types import (
+    AcmeChallenge,
     AliasBinding,
     AliasListResponse,
     ApiKeyMetadata,
+    CertificateList,
+    CertificateMetadata,
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
@@ -123,6 +126,7 @@ from .types import (
     ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
+    StoreCertificateRequest,
     TenantQuotaSnapshot,
     TenantRecord,
     TerminateOutcome,
@@ -206,6 +210,10 @@ __all__ = [
     "DeleteIngressRouteResponse",
     "IngressLookupResponse",
     "CustomDomainRecord",
+    "AcmeChallenge",
+    "StoreCertificateRequest",
+    "CertificateMetadata",
+    "CertificateList",
     # Data primitives & client
     "Ring",
     "Queue",

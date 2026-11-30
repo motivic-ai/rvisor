@@ -7,7 +7,9 @@
 //! negotiates a version and supports versions `N` and `N - 1` as the protocol
 //! evolves.
 
+pub mod console;
 pub mod ids;
+pub mod peer_auth;
 pub mod records;
 pub mod warden;
 pub mod worker;
@@ -26,10 +28,11 @@ pub use warden::{
     WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 pub use worker::{
-    AdmitDecision, CancelRequest, CancelResponse, CancelStatus, DrainRequest, DrainResponse,
-    ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest, JoinResponse,
-    LeaseRenewRequest, LeaseRenewResponse, ReadyOutcome, RefusalReason, ShardWatermark,
-    SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
+    AdmitDecision, CancelRequest, CancelResponse, CancelStatus, ConsoleAttachRequest,
+    ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, DrainRequest,
+    DrainResponse, ExitReport, FrameHeader, HostArch, HostProbe, JobLimits, JoinRequest,
+    JoinResponse, LeaseRenewRequest, LeaseRenewResponse, ReadyOutcome, RefusalReason,
+    ShardWatermark, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus,
     SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
     TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
@@ -40,20 +43,27 @@ pub use worker::{
 /// `Snapshot*`, and `WardenControlMessage::RenewLease*`) while keeping all v1
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 ///
-/// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item) and `SpawnItem::tenant_id`,
-/// and changes no other layout. A new tag, message or field is a new version: it is encoded and
-/// decoded only at that version or above, and its sender uses it only on a session that
-/// negotiated it. `tenant_id` joined version 3 before any release; a build from between #327 and
-/// the `tenant_id` change does not interoperate at version 3 with a build that has it.
+/// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item), `SpawnItem::tenant_id`,
+/// and the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and changes no
+/// other layout. `tenant_id` and the console messages joined version 3 before any release; a build
+/// from between #327 and them does not interoperate at version 3 with a build that has them.
+///
+/// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
+/// version or above. On a session (worker to control plane, worker to warden) its sender uses it
+/// only once both ends negotiated that version. A one-request connection that negotiates nothing
+/// may carry it only if an older receiver, failing to decode it, closes that connection and nothing
+/// else, and the sender reads that as "not supported": the console requests to a worker's
+/// `--listen` port are the one such case (rollout rule at [`ConsoleAttachRequest`]).
 pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Version of a frame built without naming one (`encode_frame`): one below
 /// [`PROTOCOL_VERSION`], the newest that a peer at `N - 1` also reads.
 ///
-/// A frame carries [`PROTOCOL_VERSION`] only on a session whose two ends negotiated it
-/// (`JoinResponse`, `HelloAck`). Everything sent before or without a negotiation (a `JoinRequest`
-/// or `Hello`, a direct `TerminateRequest` to a worker's listen port, a warden's replies) stays
-/// at or below this, so raising [`PROTOCOL_VERSION`] changes no byte an `N - 1` peer receives.
+/// A frame carries [`PROTOCOL_VERSION`] on a session only once its two ends negotiated it
+/// (`JoinResponse`, `HelloAck`). Everything else sent before or without a negotiation (a
+/// `JoinRequest` or `Hello`, a direct `TerminateRequest` to a worker's listen port, a warden's
+/// replies) stays at or below this, so raising [`PROTOCOL_VERSION`] changes none of those bytes;
+/// the exception is a request that exists only at a newer version, under the rule above.
 pub const DEFAULT_FRAME_VERSION: u16 = PROTOCOL_VERSION - 1;
 
 /// First version whose `SpawnBatch` may carry [`SpawnSource::Bare`].
@@ -61,6 +71,9 @@ pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
 
 /// First version whose `SpawnItem` carries `tenant_id` (a `u64` after `deadline_unix_ms`).
 pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
+
+/// First version that carries the console messages ([`ConsoleAttachRequest`] and the rest).
+pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;

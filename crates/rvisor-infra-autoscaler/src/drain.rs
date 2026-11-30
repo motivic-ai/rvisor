@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 
 use rvisor_infra_scheduler::check_host_guardrails;
 use rvisor_protocol::{
-    BlobId, Digest, HostProbe, JobId, JobTier, LeaseTerm, PlacementEpoch, PreemptionOutcome,
-    ShapeClassId, TenantId, WorkerId,
+    BlobId, Digest, HostProbe, JobId, JobRuntime, JobTier, LeaseTerm, PlacementEpoch,
+    PreemptionOutcome, ShapeClassId, TenantId, WorkerId,
 };
 
 use crate::cloud::{CloudDriver, CloudInstanceId, NoticeSource};
@@ -130,6 +130,7 @@ pub struct HostedJob {
     /// Optional pool-independent hardware compatibility profile enabling `JobTier::Spot`
     /// spillover onto compatible `OnDemand` workers when spot capacity is exhausted (M4).
     pub hardware: Option<HardwareProfile>,
+    pub runtime: JobRuntime,
     pub tier: JobTier,
     pub preemption_outcome: PreemptionOutcome,
     pub epoch: PlacementEpoch,
@@ -150,17 +151,26 @@ pub struct HostedJob {
 }
 
 impl HostedJob {
-    /// Effective preemption outcome enforcing `spot.md` tier and checkpointability rules.
+    /// Effective preemption outcome enforcing `spot.md` runtime, tier, and checkpointability rules.
     ///
-    /// [`JobTier::OnDemand`] jobs are never ended by preemption policy and always take `Move`
-    /// during planned drains. Non-checkpointable [`JobTier::Spot`] jobs can only take `Terminate`.
+    /// [`JobRuntime::Bare`] jobs cannot be checkpointed or moved and always take `Terminate`
+    /// regardless of tier. Under [`JobRuntime::Rvisor`], [`JobTier::OnDemand`] jobs are never
+    /// ended by preemption policy and always take `Move` during planned drains, while
+    /// non-checkpointable reclaimable ([`JobTier::Spot`] / [`JobTier::Batch`]) jobs can only
+    /// take `Terminate`.
     pub fn effective_outcome(&self) -> PreemptionOutcome {
-        if !self.tier.is_reclaimable() {
-            PreemptionOutcome::Move
-        } else if !self.checkpointable {
-            PreemptionOutcome::Terminate
-        } else {
-            self.preemption_outcome
+        match self.runtime {
+            JobRuntime::Bare => PreemptionOutcome::Terminate,
+            JobRuntime::Rvisor => match self.tier {
+                JobTier::OnDemand => PreemptionOutcome::Move,
+                JobTier::Spot | JobTier::Batch => {
+                    if !self.checkpointable {
+                        PreemptionOutcome::Terminate
+                    } else {
+                        self.preemption_outcome
+                    }
+                }
+            },
         }
     }
 }
@@ -1427,5 +1437,84 @@ mod tests {
             deadline_unix_ms: 200_000,
         };
         assert_eq!(notice.format_line(80_000), "42 migrate 120000");
+    }
+
+    fn sample_job(
+        runtime: JobRuntime,
+        tier: JobTier,
+        preemption_outcome: PreemptionOutcome,
+        checkpointable: bool,
+    ) -> HostedJob {
+        HostedJob {
+            job_id: JobId::new(0, 1),
+            tenant_id: 1,
+            shape_class: 1,
+            hardware: None,
+            runtime,
+            tier,
+            preemption_outcome,
+            epoch: PlacementEpoch(1),
+            cpu_millis: 1000,
+            memory_mib: 512,
+            dirty_bytes: 0,
+            checkpointable,
+            warden_build_digest: [0u8; 32],
+            last_committed_pass: None,
+            pass_interval_ms: 10_000,
+            region_pinned: false,
+        }
+    }
+
+    #[test]
+    fn bare_runtime_always_terminates_regardless_of_tier() {
+        for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
+            for outcome in [
+                PreemptionOutcome::Move,
+                PreemptionOutcome::Stop,
+                PreemptionOutcome::Terminate,
+            ] {
+                let job = sample_job(JobRuntime::Bare, tier, outcome, true);
+                assert_eq!(
+                    job.effective_outcome(),
+                    PreemptionOutcome::Terminate,
+                    "bare job with tier={tier:?} outcome={outcome:?} must always terminate"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rvisor_runtime_effective_outcome_by_tier_and_checkpointability() {
+        // OnDemand always takes Move under Rvisor.
+        for outcome in [
+            PreemptionOutcome::Move,
+            PreemptionOutcome::Stop,
+            PreemptionOutcome::Terminate,
+        ] {
+            for checkpointable in [true, false] {
+                let job = sample_job(
+                    JobRuntime::Rvisor,
+                    JobTier::OnDemand,
+                    outcome,
+                    checkpointable,
+                );
+                assert_eq!(job.effective_outcome(), PreemptionOutcome::Move);
+            }
+        }
+
+        // Spot and Batch honor preemption_outcome when checkpointable, else Terminate.
+        for tier in [JobTier::Spot, JobTier::Batch] {
+            for outcome in [
+                PreemptionOutcome::Move,
+                PreemptionOutcome::Stop,
+                PreemptionOutcome::Terminate,
+            ] {
+                let cp = sample_job(JobRuntime::Rvisor, tier, outcome, true);
+                assert_eq!(cp.effective_outcome(), outcome);
+
+                let non_cp = sample_job(JobRuntime::Rvisor, tier, outcome, false);
+                assert_eq!(non_cp.effective_outcome(), PreemptionOutcome::Terminate);
+            }
+        }
     }
 }
