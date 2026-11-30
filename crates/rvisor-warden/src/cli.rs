@@ -117,6 +117,8 @@ pub struct DirectImageArgs {
     /// Optional `--data-namespace <ns>`: pins `/run/rvisor/data` to a single tenant namespace
     /// (requires `--data-socket` or `--data-worker-socket`).
     pub data_namespace: Option<String>,
+    /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
+    pub gpus: Option<SandboxGpus>,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
 }
@@ -356,9 +358,6 @@ where
                     .into(),
             );
         }
-        if gpus.is_some() {
-            return Err("`--image` cannot be combined with GPU flags yet".into());
-        }
         if nic_socket.is_some() {
             return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
         }
@@ -389,6 +388,7 @@ where
             data_socket,
             data_worker_socket,
             data_namespace,
+            gpus,
             guest_args,
         }));
     }
@@ -603,9 +603,9 @@ pub fn usage_text() -> &'static str {
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
      with --run the warden connects to it\n\n\
-     GPUs (either mode): --gpu-broker <socket> with --nvidia-driver <version> and\n  \
+     GPUs (any mode): --gpu-broker <socket> with --nvidia-driver <version> and\n  \
      --nvidia-gpu minor=<n>,id=<gpu id>,uuid=GPU-<uuid>,pci=<addr>[,pci-id=..][,vram=..][,model=..]\n  \
-     (repeatable) [--nvidia-dev-dir <dir>], or --dxg-adapter <high:low> (repeatable)\n"
+     (repeatable) [--nvidia-dev-dir <dir>] [--nvidia-driver-layer <dir>], or --dxg-adapter <high:low> (repeatable)\n"
 }
 
 /// Version banner printed for `--version`.
@@ -967,6 +967,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                gpus: None,
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
         );
@@ -988,8 +989,61 @@ mod tests {
                 data_socket: Some(PathBuf::from("/tmp/d.sock")),
                 data_worker_socket: None,
                 data_namespace: None,
+                gpus: None,
                 guest_args: vec![],
             })
+        );
+        let with_gpu = parse_args([
+            "--image",
+            &hex,
+            "--blob-dir",
+            "/b",
+            "--gpu-broker",
+            "/run/gpuio.sock",
+            "--nvidia-driver",
+            "580.196.11",
+            "--nvidia-gpu",
+            "minor=0,id=0x100,uuid=GPU-01020304-0506-0708-090a-0b0c0d0e0f10,pci=0000:01:00.0",
+            "--nvidia-driver-layer",
+            "/var/lib/rvisor/driver-layer",
+        ])
+        .unwrap();
+        let WardenCommand::DirectImage(img_gpu) = with_gpu else {
+            panic!("expected DirectImage");
+        };
+        let gpus = img_gpu.gpus.expect("GPUs parsed for --image");
+        assert_eq!(gpus.broker, PathBuf::from("/run/gpuio.sock"));
+        assert_eq!(
+            gpus.driver_layer(),
+            Some(std::path::Path::new("/var/lib/rvisor/driver-layer"))
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--blob-dir",
+                "/b",
+                "--gpu-broker",
+                "/run/gpuio.sock",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--blob-dir",
+                "/b",
+                "--nvidia-driver-layer",
+                "relative/path",
+                "--gpu-broker",
+                "/run/gpuio.sock",
+                "--nvidia-driver",
+                "580.196.11",
+                "--nvidia-gpu",
+                "minor=0,id=0x100,uuid=GPU-01020304-0506-0708-090a-0b0c0d0e0f10,pci=0000:01:00.0",
+            ])
+            .is_err()
         );
         assert!(parse_args(["--run", "/bin/a", "--data-socket"]).is_err());
         assert!(
@@ -1030,6 +1084,7 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
+                gpus: None,
                 guest_args: vec![],
             })
         );
