@@ -555,7 +555,7 @@ fn apply_capture(kind: CaptureKind, buf: &[u8], scope: &ScopeState) {
                 scope.guardian_safety_margin(),
             )
             .with_reentrant_depth(reentrant_depth);
-            let _ = guardian.register_lease(record);
+            let _ = guardian.apply_server_acquire(record);
         }
         CaptureKind::LockRenew(op) => {
             let Some(guardian) = scope.guardian() else {
@@ -586,12 +586,8 @@ fn apply_capture(kind: CaptureKind, buf: &[u8], scope: &ScopeState) {
             };
             let remaining_depth = u32::from_le_bytes(buf[0..4].try_into().unwrap());
             let tok = FencingToken(op.fencing_token);
-            match guardian.release_lease(op.object_id, &op.holder_id, Some(tok)) {
-                Ok(false) if remaining_depth == 0 => {
-                    let _ = guardian.drop_lease(op.object_id, &op.holder_id);
-                }
-                _ => {}
-            }
+            let _ =
+                guardian.apply_server_release(op.object_id, &op.holder_id, tok, remaining_depth);
         }
     }
 }

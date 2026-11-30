@@ -770,3 +770,133 @@ fn rlock_reentrant_depth_and_rwlock_multi_reader_tracking() {
     assert_eq!(hdr.status, StatusCode::Ok as u16);
     assert_eq!(guardian.active_lease_count(), 0);
 }
+
+#[test]
+fn reentrant_rwlock_shared_and_preauthorized_rlock_preserve_tracking_until_depth_zero() {
+    let dir = TempDir::new("reentrant-rw-preauth");
+    let sock = dir.0.join("data.sock");
+    let _srv = ServerGuard::start(&sock);
+
+    // Pre-create an RLock from a host client so the sandbox receives it via pre-authorization
+    // (`allow_object`), meaning `scope.lock_kind(preauth_rlock_id)` is `None`.
+    let mut host_client = DataClient::connect_unix(&sock).expect("host connect");
+    let preauth_rlock_id = host_client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RLock,
+            "ns-reent",
+            "preauth-rlock",
+        ))
+        .expect("create preauth rlock")
+        .object_id;
+
+    let guardian = Arc::new(LeaseGuardian::new());
+    let scope = DataScope::new("ns-reent")
+        .with_allowed_object(preauth_rlock_id)
+        .with_guardian(Arc::clone(&guardian))
+        .with_guardian_safety_margin(Duration::from_millis(100));
+    let env = ScopedEnv::new(&sock, scope);
+    let fd = env.open();
+
+    // --- Case 1: RWLock Shared same-holder re-entry (depth 1 -> 2 -> release 1 -> release 0) ---
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::CreateOrOpenObject,
+        1,
+        &encode_create_named(ObjectKind::RWLock, "ns-reent", "rw-reent"),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    let rw_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::LockAcquire,
+        2,
+        &encode_lock_acquire(rw_id, "reader-a", LockMode::Shared, 5_000, 0),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    let rw_tok = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()), 1);
+
+    // Second acquire by same holder: server re-enters with same token and depth=2.
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::LockAcquire,
+        3,
+        &encode_lock_acquire(rw_id, "reader-a", LockMode::Shared, 5_000, 0),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    assert_eq!(u64::from_le_bytes(body[0..8].try_into().unwrap()), rw_tok);
+    assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()), 2);
+    assert_eq!(guardian.active_lease_count(), 1);
+    assert_eq!(guardian.held_leases()[0].reentrant_depth, 2);
+
+    // First release: remaining_depth == 1 -> MUST remain tracked!
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::LockRelease,
+        4,
+        &encode_lock_release(rw_id, "reader-a", rw_tok),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 1);
+    assert_eq!(guardian.active_lease_count(), 1);
+    assert_eq!(guardian.held_leases()[0].reentrant_depth, 1);
+    assert!(guardian.check_local(rw_id, "reader-a").is_valid());
+
+    // Second release: remaining_depth == 0 -> cleared cleanly.
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::LockRelease,
+        5,
+        &encode_lock_release(rw_id, "reader-a", rw_tok),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 0);
+    assert_eq!(guardian.active_lease_count(), 0);
+
+    // --- Case 2: Pre-authorized RLock acquired with LockMode::Exclusive (server coerces to Reentrant) ---
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::LockAcquire,
+        6,
+        &encode_lock_acquire(preauth_rlock_id, "p-holder", LockMode::Exclusive, 5_000, 0),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    let rtok = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()), 1);
+
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::LockAcquire,
+        7,
+        &encode_lock_acquire(preauth_rlock_id, "p-holder", LockMode::Exclusive, 5_000, 0),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    assert_eq!(u64::from_le_bytes(body[0..8].try_into().unwrap()), rtok);
+    assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()), 2);
+    assert_eq!(guardian.active_lease_count(), 1);
+    assert_eq!(guardian.held_leases()[0].reentrant_depth, 2);
+
+    // First release: remaining_depth == 1 -> MUST remain tracked!
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::LockRelease,
+        8,
+        &encode_lock_release(preauth_rlock_id, "p-holder", rtok),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 1);
+    assert_eq!(guardian.active_lease_count(), 1);
+    assert_eq!(guardian.held_leases()[0].reentrant_depth, 1);
+
+    // Second release: remaining_depth == 0 -> cleared cleanly.
+    let (hdr, body) = env.call_raw(
+        fd,
+        Opcode::LockRelease,
+        9,
+        &encode_lock_release(preauth_rlock_id, "p-holder", rtok),
+    );
+    assert_eq!(hdr.status, StatusCode::Ok as u16);
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 0);
+    assert_eq!(guardian.active_lease_count(), 0);
+}
