@@ -556,6 +556,15 @@ impl InterfaceTable {
         Ok(())
     }
 
+    /// Remove every route in `table` that leaves through interface `oif`.
+    pub fn remove_routes_via(&mut self, oif: u32, table: u32) {
+        let before = self.routes.len();
+        self.routes.retain(|r| !(r.oif == oif && r.table == table));
+        if self.routes.len() != before {
+            self.generation += 1;
+        }
+    }
+
     /// Longest-prefix match route lookup (prefers `RT_TABLE_LOCAL` over `RT_TABLE_MAIN`,
     /// then longest `dst_len`, then lowest `priority`).
     pub fn lookup_route(&self, target: IpAddr) -> Option<&RouteEntry> {
