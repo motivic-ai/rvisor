@@ -25,7 +25,7 @@ use rvisor_lease::FencingToken;
 
 use super::client::WardenDataClient;
 use super::error::WardenDataError;
-use super::guardian::{HeldLeaseRecord, LeaseGuardian, LeaseKind};
+use super::guardian::{DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian, LeaseKind};
 use super::proto::{MAX_BATCH_ITEMS, MAX_NAME_LEN, WireReader, duration_to_ms_ceil};
 
 /// Magic bytes prefixing every encoded [`DataSessionSnapshot`] (`"RVDS"`).
@@ -58,6 +58,25 @@ pub struct SnapshotHeldLease {
     pub wall_deadline_ms: u64,
     pub safety_margin_ms: u64,
     pub reentrant_depth: u32,
+}
+
+impl SnapshotHeldLease {
+    /// Safe wall-clock stop deadline in Unix milliseconds
+    /// (`wall_deadline_ms.saturating_sub(safety_margin_ms)`).
+    #[inline]
+    pub const fn safe_wall_deadline_ms(&self) -> u64 {
+        self.wall_deadline_ms.saturating_sub(self.safety_margin_ms)
+    }
+
+    /// Returns `true` iff `now_wall_ms + safety_margin_ms >= wall_deadline_ms` (overflow-safe),
+    /// indicating the lease expired or entered its safety stop window during pause/handover.
+    #[inline]
+    pub const fn is_expired_at_wall_ms(&self, now_wall_ms: u64) -> bool {
+        match now_wall_ms.checked_add(self.safety_margin_ms) {
+            Some(guarded) => guarded >= self.wall_deadline_ms,
+            None => true,
+        }
+    }
 }
 
 impl From<&HeldLeaseRecord> for SnapshotHeldLease {
@@ -113,6 +132,19 @@ impl RestoredDataSession {
         let _ = client.restore_ring_cursors(&self.ring_cursors)?;
         Ok(())
     }
+}
+
+/// Result of restoring a [`DataSessionSnapshot`] across a warden handover.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HandoverRestoreResult {
+    /// Restored session containing Ring cursors, still-viable leases installed in
+    /// [`LeaseGuardian`] with `needs_verification = true`, and in-flight queue claims.
+    pub session: RestoredDataSession,
+    /// Leases whose wall-clock safe stop deadline (`wall_deadline_ms - safety_margin_ms`) had
+    /// already passed by `now_wall_ms`. Never resurrected into [`LeaseGuardian`].
+    pub expired_leases: Vec<SnapshotHeldLease>,
+    /// Breach events emitted on [`LeaseGuardian`] for [`Self::expired_leases`].
+    pub breach_events: Vec<DeadlineBreachEvent>,
 }
 
 /// Portable, versioned binary snapshot of a sandbox's warden-side data state (open Ring cursors,
@@ -386,6 +418,94 @@ impl DataSessionSnapshot {
             ring_cursors: self.ring_cursors.clone(),
             leases_requiring_verification: self.held_leases.clone(),
             in_flight_claims: self.in_flight_claims.clone(),
+        })
+    }
+
+    /// Restore this snapshot for a **warden handover** at monotonic anchor `now` and wall-clock
+    /// Unix timestamp `now_wall_ms`:
+    /// - Validates all held leases atomically before mutating `guardian`.
+    /// - Rejects any lease whose `now_wall_ms + safety_margin_ms >= wall_deadline_ms`: those
+    ///   leases are **never resurrected** into `guardian`, are returned in
+    ///   [`HandoverRestoreResult::expired_leases`], and trip `guardian`'s freeze latch + breach
+    ///   callback immediately.
+    /// - Installs all still-viable leases into `guardian` with `needs_verification = true` so
+    ///   local checks return `NeedsVerification` and `effective_fence_deadline` fails closed
+    ///   until the new warden verifies/renews each lease against the server via
+    ///   [`LeaseGuardian::mark_verified`] (or rejects it via
+    ///   [`LeaseGuardian::reject_unverified_lease`]).
+    pub fn restore_handover(
+        &self,
+        guardian: &LeaseGuardian,
+        now: Instant,
+        now_wall_ms: u64,
+    ) -> Result<HandoverRestoreResult, WardenDataError> {
+        let mut seen = HashSet::with_capacity(self.held_leases.len());
+        let mut viable_records = Vec::with_capacity(self.held_leases.len());
+        let mut viable_snapshots = Vec::with_capacity(self.held_leases.len());
+        let mut expired_leases = Vec::new();
+        let mut breach_events = Vec::new();
+
+        for lease in &self.held_leases {
+            if lease.safety_margin_ms == 0 {
+                return Err(WardenDataError::Snapshot(format!(
+                    "held lease safety_margin_ms must be >= 1 for object_id={} resource={:?}",
+                    lease.object_id, lease.resource
+                )));
+            }
+            if !seen.insert((lease.object_id, lease.resource.as_str())) {
+                return Err(WardenDataError::Snapshot(format!(
+                    "duplicate held lease entry for object_id={} resource={:?}",
+                    lease.object_id, lease.resource
+                )));
+            }
+            let margin = Duration::from_millis(lease.safety_margin_ms);
+            if lease.is_expired_at_wall_ms(now_wall_ms) {
+                expired_leases.push(lease.clone());
+                breach_events.push(DeadlineBreachEvent {
+                    object_id: lease.object_id,
+                    resource: lease.resource.clone(),
+                    kind: lease.kind,
+                    fencing_token: lease.fencing_token,
+                    monotonic_deadline: now,
+                    wall_deadline_ms: lease.wall_deadline_ms,
+                    safety_margin: margin,
+                    detected_at: now,
+                });
+            } else {
+                viable_snapshots.push(lease.clone());
+                viable_records.push(
+                    HeldLeaseRecord::new_pending_verification(
+                        lease.object_id,
+                        lease.resource.clone(),
+                        lease.kind,
+                        lease.fencing_token,
+                        now,
+                        lease.wall_deadline_ms,
+                        margin,
+                    )
+                    .with_reentrant_depth(lease.reentrant_depth),
+                );
+            }
+        }
+
+        guardian.clear_all_leases();
+        for rec in viable_records {
+            guardian.register_lease(rec)?;
+        }
+        if !breach_events.is_empty() {
+            guardian.record_handover_expiry(&breach_events);
+        }
+
+        Ok(HandoverRestoreResult {
+            session: RestoredDataSession {
+                mode: RestoreMode::Resume,
+                sandbox_id: self.sandbox_id,
+                ring_cursors: self.ring_cursors.clone(),
+                leases_requiring_verification: viable_snapshots,
+                in_flight_claims: self.in_flight_claims.clone(),
+            },
+            expired_leases,
+            breach_events,
         })
     }
 

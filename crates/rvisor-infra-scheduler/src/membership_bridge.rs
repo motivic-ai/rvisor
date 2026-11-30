@@ -1540,6 +1540,7 @@ mod tests {
                 page_size_bytes: 4096,
                 user_va_bits: 47,
                 warden_build_digest: [0x22; 32],
+                gpu_classes: Vec::new(),
             },
             locality,
             lease_term: LeaseTerm(lease_term),
@@ -1997,6 +1998,7 @@ mod tests {
                 page_size_bytes: 4096,
                 user_va_bits: 47,
                 warden_build_digest: [0x22; 32],
+                gpu_classes: Vec::new(),
             },
         };
         let loc = MembershipLocality::new("us-east-1", "us-east-1a", "vpc-renew");
