@@ -8,8 +8,9 @@ use std::time::Duration;
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
     CreateBenchConfig, DrainConfig, JoinReport, JoinTarget, LoadgenConfig, LoadgenTier,
-    NullWorkerConfig, RuntimeBenchConfig, run_create_scoreboard, run_drain_scoreboard, run_loadgen,
-    run_null_worker, run_runtime_scoreboard,
+    NullWorkerConfig, RuntimeBenchConfig, SnapshotBenchConfig, parse_byte_size,
+    run_create_scoreboard, run_drain_scoreboard, run_loadgen, run_null_worker,
+    run_runtime_scoreboard, run_snapshot_scoreboard,
 };
 
 fn print_usage() {
@@ -22,6 +23,7 @@ fn print_usage() {
          \x20 runtime [options]         Run the 3-column runtime scoreboard (native | runsc | rvisor)\n\
          \x20 workloads [options]       Run real-workload rows (busybox, glibc, bash prompt) in the same 3 columns\n\
          \x20 create [options]          Run the end-to-end create scoreboard through the control plane\n\
+         \x20 snapshot [options]        Run the 3-column snapshot size-scaling and multi-clone PSS density scoreboard\n\
          \x20 null-worker [options]     Run the protocol null worker (package N5)\n\
          \x20 loadgen [options]         Run the control-plane load generator (package N5)"
     );
@@ -104,6 +106,28 @@ fn print_create_usage() {
          \x20 --restores <n>            runsc checkpoint+restore cycles per trial beside the clone/resume rows (default: 100, the same n as --creates)\n\
          \x20 --skip-snapshot           Skip the clone, stop, resume and runsc checkpoint/restore rows\n\
          \x20 --bin-dir <dir>           Directory with scheduler/api/worker/warden binaries (default: own dir)"
+    );
+}
+
+fn print_snapshot_usage() {
+    eprintln!(
+        "Usage: rvisor-bench snapshot [options]\n\n\
+         Options:\n\
+         \x20 --sizes <csv>             Comma-separated dirty memory sizes (default: 4m,64m,256m)\n\
+         \x20 --clones <csv>            Comma-separated concurrent clone counts for density (default: 1,4,8)\n\
+         \x20 --density-size <size>     Dirty memory size per clone for density (default: 16m)\n\
+         \x20 --skip-density            Skip Part B (multi-clone density)\n\
+         \x20 --platform <name>         RVISOR_PLATFORM for rvisor wardens (default: systrap on x86-64, auto on arm64)\n\
+         \x20 --runsc-bin <path>        Path to runsc binary (auto-detected from PATH)\n\
+         \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
+         \x20 --skip-runsc              Skip runsc column\n\
+         \x20 --skip-rvisor             Skip rvisor column\n\
+         \x20 --warden-bin <path>       Path to rvisor-warden binary\n\
+         \x20 --bin-dir <dir>           Directory with scheduler/api/worker/warden binaries (default: own dir)\n\
+         \x20 --probe-bin <path>        Prebuilt static probe binary\n\
+         \x20 --json                    Emit compact JSON report\n\
+         \x20 --save <path>             Save JSON report to path\n\
+         \x20 --compare <path>          Compare against saved JSON baseline"
     );
 }
 
@@ -358,6 +382,132 @@ fn cmd_create(args: &[String]) {
         Err(e) => {
             eprintln!("error: create scoreboard failed: {e}");
             process::exit(1);
+        }
+    }
+}
+
+fn cmd_snapshot(args: &[String]) {
+    let mut cfg = SnapshotBenchConfig::default();
+    let mut json = false;
+    let mut save: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_snapshot_usage();
+                return;
+            }
+            "--sizes" => {
+                let raw = next_arg(args, &mut i, "--sizes");
+                let mut sizes = Vec::new();
+                for tok in raw.split(',') {
+                    let tok = tok.trim();
+                    if tok.is_empty() {
+                        eprintln!("error: invalid --sizes `{raw}`: empty element");
+                        process::exit(2);
+                    }
+                    match parse_byte_size(tok) {
+                        Ok(sz) => sizes.push(sz),
+                        Err(e) => {
+                            eprintln!("error: invalid --sizes `{raw}`: {e}");
+                            process::exit(2);
+                        }
+                    }
+                }
+                if sizes.is_empty() {
+                    eprintln!("error: --sizes requires at least one size");
+                    process::exit(2);
+                }
+                cfg.sizes = sizes;
+            }
+            "--clones" => {
+                let raw = next_arg(args, &mut i, "--clones");
+                let mut clones = Vec::new();
+                for tok in raw.split(',') {
+                    let tok = tok.trim();
+                    let n = parse_usize(tok, "--clones");
+                    if n == 0 {
+                        eprintln!("error: invalid --clones `{raw}`: clone count must be >= 1");
+                        process::exit(2);
+                    }
+                    clones.push(n);
+                }
+                if clones.is_empty() {
+                    eprintln!("error: --clones requires at least one count");
+                    process::exit(2);
+                }
+                cfg.clones = clones;
+            }
+            "--density-size" => {
+                let raw = next_arg(args, &mut i, "--density-size");
+                cfg.density_size = parse_byte_size(raw).unwrap_or_else(|e| {
+                    eprintln!("error: invalid --density-size `{raw}`: {e}");
+                    process::exit(2);
+                });
+            }
+            "--skip-density" => cfg.skip_density = true,
+            "--platform" => cfg.platform = next_arg(args, &mut i, "--platform").to_owned(),
+            "--runsc-bin" => {
+                cfg.runsc_bin = Some(PathBuf::from(next_arg(args, &mut i, "--runsc-bin")));
+            }
+            "--runsc-platform" => {
+                cfg.runsc_platform = next_arg(args, &mut i, "--runsc-platform").to_owned();
+            }
+            "--skip-runsc" => cfg.skip_runsc = true,
+            "--skip-rvisor" => cfg.skip_rvisor = true,
+            "--warden-bin" => {
+                cfg.warden_bin = Some(PathBuf::from(next_arg(args, &mut i, "--warden-bin")));
+            }
+            "--bin-dir" => cfg.bin_dir = Some(PathBuf::from(next_arg(args, &mut i, "--bin-dir"))),
+            "--probe-bin" => {
+                cfg.probe_bin = Some(PathBuf::from(next_arg(args, &mut i, "--probe-bin")));
+            }
+            "--json" => json = true,
+            "--save" => save = Some(PathBuf::from(next_arg(args, &mut i, "--save"))),
+            "--compare" => compare = Some(PathBuf::from(next_arg(args, &mut i, "--compare"))),
+            other => {
+                eprintln!("error: unknown `snapshot` option: {other}");
+                print_snapshot_usage();
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let report = match run_snapshot_scoreboard(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rvisor-bench snapshot error: {e}");
+            process::exit(1);
+        }
+    };
+
+    if let Some(ref path) = save
+        && let Err(e) = report.save_json(path)
+    {
+        eprintln!("error saving snapshot report: {e}");
+        process::exit(1);
+    }
+
+    if json {
+        println!("{}", report.format_json());
+    } else {
+        print!("{}", report.format_table());
+    }
+    if let Some(ref path) = compare {
+        match report.compare_baseline_file(path) {
+            Ok(diff) => {
+                if json {
+                    eprint!("\n{diff}");
+                } else {
+                    print!("\n{diff}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error comparing snapshot baseline: {e}");
+                process::exit(1);
+            }
         }
     }
 }
@@ -692,6 +842,9 @@ fn main() {
             println!(
                 "create       End-to-end create latency through the control plane, with stages"
             );
+            println!(
+                "snapshot     Three-column snapshot size-scaling and multi-clone PSS density (S7)"
+            );
             println!("null-worker  Protocol null worker speaking rvisor-protocol (package N5)");
             println!("loadgen      Concurrent control-plane load generator (package N5)");
         }
@@ -700,6 +853,7 @@ fn main() {
         "runtime" => cmd_runtime(&args),
         "workloads" => cmd_workloads(&args),
         "create" => cmd_create(&args),
+        "snapshot" => cmd_snapshot(&args),
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),
         "-h" | "--help" | "help" => print_usage(),

@@ -345,7 +345,16 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
     if args[0] == "storage" {
         return bench_storage(root, &args[1..]);
     }
-    if args[0] == "create" {
+    if args[0] == "create"
+        || (args[0] == "snapshot"
+            && !args[1..].iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--skip-rvisor" | "--bin-dir" | "--warden-bin" | "-h" | "--help"
+                ) || a.starts_with("--bin-dir=")
+                    || a.starts_with("--warden-bin=")
+            }))
+    {
         let mut build = Command::new("cargo");
         build.current_dir(root).args([
             "build",
@@ -359,7 +368,7 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
             "-p",
             "rvisor-warden",
         ]);
-        run_checked(&mut build, "build create-bench binaries (--release)")?;
+        run_checked(&mut build, "build control-plane bench binaries (--release)")?;
     }
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root);

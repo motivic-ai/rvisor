@@ -2161,3 +2161,116 @@ exit=0
 ```
 
 </details>
+
+---
+
+## S7 Snapshot Size-Scaling & Multi-Clone PSS Density Scoreboard (`cargo xtask bench snapshot`)
+
+- **Base commit:** `a212495c` + S7 `snapshot` scoreboard implementation (this PR)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`
+- **Machine:** Linux x86_64 (kernel `6.18.58.1-microsoft-standard-WSL2`, AMD Ryzen 9 9950X3D 16-Core / 32 threads, 78 GiB RAM, shared machine; pre-run loadavg `9.72 14.48 10.64`, post-run loadavg `8.61 14.08 10.55`)
+- **Comparator:** `runsc version release-20261123.2`, `--platform=systrap` (rootless OCI under `unshare -Urm`; empirically verified that `runsc restore --background=true --detach` shares a single read-only `--image-path` checkpoint directory across concurrent restores using distinct container IDs and bundle dirs)
+- **rvisor platform:** `RVISOR_PLATFORM=systrap`
+- **Exact commands:**
+  ```sh
+  cargo build --release --bin rvisor-warden --bin rvisor-worker --bin rvisor-infra-api --bin rvisor-infra-scheduler --bin rvisor-bench
+  for trial in 1 2 3; do
+    cargo xtask bench snapshot --sizes 4m,64m,256m --clones 1,4,8 --density-size 16m --bin-dir target/release
+  done
+  ```
+
+### 3-Trial Summary (min .. max across 3 back-to-back runs)
+
+#### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | `runsc` (`release-20261123.2`, `systrap`) | `rvisor` (`RVISOR_PLATFORM=systrap`) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | n/a | ckpt `12.61 .. 14.02 ms`, restore `32.40 .. 35.16 ms`, img `4158 KiB` | snap `9.98 .. 11.20 ms` (stw `0.19 .. 0.27 ms`), lazy restore `3.15 .. 3.41 ms`, data `4120 KiB` |
+| 64 MiB (16384 pages) | n/a | ckpt `35.40 .. 61.80 ms`, restore `35.00 .. 38.46 ms`, img `65598 KiB` | snap `106.87 .. 113.21 ms` (stw `1.91 .. 2.34 ms`), lazy restore `4.80 .. 6.01 ms`, data `65560 KiB` |
+| 256 MiB (65536 pages) | n/a | ckpt `153.14 .. 193.14 ms`, restore `35.60 .. 42.14 ms`, img `262206 KiB` | snap `403.32 .. 475.94 ms` (stw `9.35 .. 14.77 ms`), lazy restore `11.71 .. 13.82 ms`, data `262168 KiB` |
+
+#### Part B: Multi-Clone Density (16 MiB dirty per clone, live concurrent host PSS)
+
+| Clones (N) | native (host) | `runsc` (`release-20261123.2`, `systrap`, shared ro `--image-path`) | `rvisor` (`RVISOR_PLATFORM=systrap`, clone wardens + separate `worker_pss`) |
+|---|---|---|---|
+| 1 | `16404 .. 16408 KiB` (`16404.0 .. 16408.0 KiB/clone`), priv_dirty `16404 .. 16408 KiB`, lat p50 `5.05 .. 5.66 ms`, 1 proc | `42454 .. 44158 KiB` (`42454.0 .. 44158.0 KiB/clone`), priv_dirty `25896 .. 26284 KiB`, lat p50 `34.06 .. 38.02 ms`, 5 procs | `7296 .. 7410 KiB` (`7296.0 .. 7410.0 KiB/clone`), priv_dirty `2092 .. 2096 KiB`, lat p50 `10.44 .. 13.21 ms`, 2 procs; `worker_pss 1692 .. 1722 KiB` |
+| 4 | `65580 .. 65584 KiB` (`16395.0 .. 16396.0 KiB/clone`), priv_dirty `65568 .. 65572 KiB`, lat p50 `5.54 .. 6.18 ms`, 4 procs | `138040 .. 138781 KiB` (`34510.0 .. 34695.2 KiB/clone`), priv_dirty `103816 .. 104488 KiB`, lat p50 `39.94 .. 46.76 ms`, 20 procs | `13918 .. 13995 KiB` (`3479.5 .. 3498.8 KiB/clone`), priv_dirty `8368 .. 8376 KiB`, lat p50 `20.83 .. 22.65 ms`, 8 procs; `worker_pss 1728 .. 1804 KiB` |
+| 8 | `131152 .. 131156 KiB` (`16394.0 .. 16394.5 KiB/clone`), priv_dirty `131144 .. 131148 KiB`, lat p50 `5.88 .. 6.14 ms`, 8 procs | `244580 .. 247810 KiB` (`30572.5 .. 30976.2 KiB/clone`), priv_dirty `208628 .. 210004 KiB`, lat p50 `46.39 .. 59.86 ms`, 40 procs | `22518 .. 22582 KiB` (`2814.8 .. 2822.8 KiB/clone`), priv_dirty `16748 .. 16752 KiB`, lat p50 `33.71 .. 34.19 ms`, 16 procs; `worker_pss 1868 .. 1919 KiB` |
+
+### What Is Decided vs Open
+
+- **Decided:**
+  - `runsc restore --background=true --detach` supports sharing one read-only `--image-path` directory across `N` concurrent restores with distinct container IDs and bundle dirs (no per-clone checkpoint copy needed).
+  - Across 4–256 MiB dirty working sets, `rvisor` lazy restore is **3x–10x faster** than `runsc` restore (`3.15–13.82 ms` vs `32.40–42.14 ms`) and holds the parent stopped for only `0.19–14.77 ms` (`stw_ms`) vs `runsc`'s full checkpoint pause (`12.61–193.14 ms`).
+  - Under 8 concurrent clones of a 16 MiB dirty snapshot, `rvisor` uses **`2.75 MiB/clone`** (`22.0 MiB` total clone wardens + `1.9 MiB` shared `rvisor-worker`) vs **`30.0 MiB/clone`** (`239–242 MiB` total) for `runsc` (~10.9x lower host PSS/clone) and **`16.0 MiB/clone`** for native eager-dirty processes (~5.8x lower), because demand-paged clones do not fault untouched snapshot pages and share warden text/RO mappings.
+- **Not yet decided / follow-up:**
+  - Total durable snapshot wall time at 64–256 MiB is ~2.5x–2.8x slower on `rvisor` (`107–113 ms` at 64 MiB, `403–476 ms` at 256 MiB) than `runsc` (`35–62 ms` at 64 MiB, `153–193 ms` at 256 MiB); worth profiling chunk hashing/fsync in `LocalDirStore` in a separate storage/kernel pass.
+  - At `N=4` (Trial 2) and `N=8` (all 3 trials), one or more `runsc` helper processes could not open `/proc/<pid>/smaps_rollup` and fell back to `VmRSS` (`[VmRSS fallback]`); `private_dirty` and `total_pss` for `rvisor` and `native` used `smaps_rollup` on 100% of processes.
+  - Not measured on arm64 Linux, bare-metal Linux, or `>256 MiB` dirty sizes (e.g., `1g`/`4g`) in this run.
+
+<details>
+<summary>Raw 3-trial output (click to expand)</summary>
+
+```text
+================ TRIAL 1 / 3 ================
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapshot <pages> <naps>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 14.02 ms, restore 32.64 ms, img 4158 KiB | snap 10.99 ms (stw 0.19 ms), lazy restore 3.41 ms, data 4120 KiB |
+| 64 MiB (16384 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 61.80 ms, restore 35.00 ms, img 65598 KiB | snap 111.41 ms (stw 2.05 ms), lazy restore 4.97 ms, data 65560 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 192.79 ms, restore 35.60 ms, img 262206 KiB | snap 475.94 ms (stw 9.89 ms), lazy restore 13.82 ms, data 262168 KiB |
+
+### Part B: Multi-Clone Density (16 MiB dirty per clone, live concurrent host PSS)
+
+| Clones (N) | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 1 | total 16404 KiB (16404.0 KiB/clone), priv_dirty 16404 KiB, lat p50/max 5.66/5.66 ms, procs=1 | total 42454 KiB (42454.0 KiB/clone), priv_dirty 25976 KiB, lat p50/max 38.02/38.02 ms, procs=5; shared ro image-path | total 7344 KiB (7344.0 KiB/clone), priv_dirty 2092 KiB, lat p50/max 11.12/11.12 ms, procs=2; worker_pss=1692 KiB |
+| 4 | total 65584 KiB (16396.0 KiB/clone), priv_dirty 65572 KiB, lat p50/max 6.18/6.33 ms, procs=4 | total 138591 KiB (34647.8 KiB/clone), priv_dirty 104236 KiB, lat p50/max 43.97/44.55 ms, procs=20; shared ro image-path | total 13960 KiB (3490.0 KiB/clone), priv_dirty 8376 KiB, lat p50/max 22.65/24.75 ms, procs=8; worker_pss=1728 KiB |
+| 8 | total 131156 KiB (16394.5 KiB/clone), priv_dirty 131148 KiB, lat p50/max 6.05/6.93 ms, procs=8 | total 247040 KiB (30880.0 KiB/clone), priv_dirty 209212 KiB, lat p50/max 59.86/61.47 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22570 KiB (2821.2 KiB/clone), priv_dirty 16748 KiB, lat p50/max 34.07/38.99 ms, procs=16; worker_pss=1919 KiB |
+
+================ TRIAL 2 / 3 ================
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapshot <pages> <naps>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 13.66 ms, restore 35.16 ms, img 4158 KiB | snap 11.20 ms (stw 0.27 ms), lazy restore 3.27 ms, data 4120 KiB |
+| 64 MiB (16384 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 38.67 ms, restore 38.46 ms, img 65598 KiB | snap 113.21 ms (stw 2.34 ms), lazy restore 6.01 ms, data 65560 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 193.14 ms, restore 42.14 ms, img 262206 KiB | snap 451.82 ms (stw 14.77 ms), lazy restore 13.07 ms, data 262168 KiB |
+
+### Part B: Multi-Clone Density (16 MiB dirty per clone, live concurrent host PSS)
+
+| Clones (N) | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 1 | total 16408 KiB (16408.0 KiB/clone), priv_dirty 16408 KiB, lat p50/max 5.52/5.52 ms, procs=1 | total 43561 KiB (43561.0 KiB/clone), priv_dirty 25896 KiB, lat p50/max 35.14/35.14 ms, procs=5; shared ro image-path | total 7296 KiB (7296.0 KiB/clone), priv_dirty 2092 KiB, lat p50/max 13.21/13.21 ms, procs=2; worker_pss=1717 KiB |
+| 4 | total 65580 KiB (16395.0 KiB/clone), priv_dirty 65568 KiB, lat p50/max 5.54/5.78 ms, procs=4 | total 138040 KiB (34510.0 KiB/clone), priv_dirty 103816 KiB, lat p50/max 46.76/47.14 ms, procs=20 [VmRSS fallback]; shared ro image-path | total 13918 KiB (3479.5 KiB/clone), priv_dirty 8368 KiB, lat p50/max 20.89/23.15 ms, procs=8; worker_pss=1804 KiB |
+| 8 | total 131152 KiB (16394.0 KiB/clone), priv_dirty 131144 KiB, lat p50/max 6.14/7.18 ms, procs=8 | total 247810 KiB (30976.2 KiB/clone), priv_dirty 210004 KiB, lat p50/max 46.39/54.65 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22518 KiB (2814.8 KiB/clone), priv_dirty 16752 KiB, lat p50/max 34.19/39.36 ms, procs=16; worker_pss=1868 KiB |
+
+================ TRIAL 3 / 3 ================
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapshot <pages> <naps>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 12.61 ms, restore 32.40 ms, img 4158 KiB | snap 9.98 ms (stw 0.19 ms), lazy restore 3.15 ms, data 4120 KiB |
+| 64 MiB (16384 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 35.40 ms, restore 38.01 ms, img 65598 KiB | snap 106.87 ms (stw 1.91 ms), lazy restore 4.80 ms, data 65560 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 153.14 ms, restore 39.16 ms, img 262206 KiB | snap 403.32 ms (stw 9.35 ms), lazy restore 11.71 ms, data 262168 KiB |
+
+### Part B: Multi-Clone Density (16 MiB dirty per clone, live concurrent host PSS)
+
+| Clones (N) | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 1 | total 16404 KiB (16404.0 KiB/clone), priv_dirty 16404 KiB, lat p50/max 5.05/5.05 ms, procs=1 | total 44158 KiB (44158.0 KiB/clone), priv_dirty 26284 KiB, lat p50/max 34.06/34.06 ms, procs=5; shared ro image-path | total 7410 KiB (7410.0 KiB/clone), priv_dirty 2096 KiB, lat p50/max 10.44/10.44 ms, procs=2; worker_pss=1722 KiB |
+| 4 | total 65584 KiB (16396.0 KiB/clone), priv_dirty 65572 KiB, lat p50/max 5.58/5.91 ms, procs=4 | total 138781 KiB (34695.2 KiB/clone), priv_dirty 104488 KiB, lat p50/max 39.94/43.76 ms, procs=20; shared ro image-path | total 13995 KiB (3498.8 KiB/clone), priv_dirty 8376 KiB, lat p50/max 20.83/23.12 ms, procs=8; worker_pss=1774 KiB |
+| 8 | total 131156 KiB (16394.5 KiB/clone), priv_dirty 131148 KiB, lat p50/max 5.88/6.14 ms, procs=8 | total 244580 KiB (30572.5 KiB/clone), priv_dirty 208628 KiB, lat p50/max 52.08/56.66 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22582 KiB (2822.8 KiB/clone), priv_dirty 16752 KiB, lat p50/max 33.71/42.25 ms, procs=16; worker_pss=1903 KiB |
+```
+
+</details>
