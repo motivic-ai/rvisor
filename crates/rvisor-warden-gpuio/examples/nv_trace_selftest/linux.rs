@@ -12,6 +12,14 @@ const UVM_INITIALIZE: u64 = c::UVM_INITIALIZE as u64;
 /// A class no driver knows: the proxy must deny it whatever handlers exist.
 pub const UNKNOWN_CLASS: u32 = 0x00de_ad00;
 
+extern "C" fn close_and_exit(fd: *mut libc::c_void) -> libc::c_int {
+    // SAFETY: a clone child on its own stack; close and _exit touch nothing of the parent's.
+    unsafe {
+        libc::close(fd as usize as i32);
+        libc::_exit(0)
+    }
+}
+
 fn iowr(nr: u32, size: usize) -> u64 {
     (3 << 30) | ((size as u64) << 16) | (u64::from(c::NV_IOCTL_MAGIC) << 8) | u64::from(nr)
 }
@@ -166,6 +174,29 @@ pub fn run() -> i32 {
             0usize,
         );
         libc::close(dup);
+
+        // Bad pointers that the kernel answers with EFAULT: the recorder must not fault (glibc's
+        // ppoll reads its timeout itself, so a bad one faults natively and is not tried).
+        libc::poll(std::ptr::dangling_mut(), 1, 0);
+        let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+        libc::epoll_ctl(
+            ep,
+            libc::EPOLL_CTL_ADD,
+            ctl.as_raw_fd(),
+            std::ptr::dangling_mut(),
+        );
+        libc::close(ep);
+
+        // A vfork-style child (CLONE_VM | CLONE_VFORK, as posix_spawn makes) shares our
+        // memory: its close of a recorded descriptor must leave the recorder's state alone,
+        // so the next ioctl is on a known descriptor. It runs on its own stack.
+        let mut stack = vec![0u128; 4096];
+        let top = stack.as_mut_ptr().add(stack.len()).cast();
+        let flags = libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD;
+        let arg = ctl.as_raw_fd() as usize as *mut libc::c_void;
+        let pid = libc::clone(close_and_exit, top, flags, arg);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+        libc::ioctl(ctl.as_raw_fd(), request as libc::Ioctl, block.as_mut_ptr());
     }
     println!("nv_trace_selftest: done");
     0

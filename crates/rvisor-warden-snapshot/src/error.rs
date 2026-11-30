@@ -62,6 +62,8 @@ pub enum SnapshotError {
     TableNotFound(String),
     /// Caller supplied invalid arguments.
     InvalidArgument(String),
+    /// A task carries state the manifest cannot describe; nothing was captured.
+    UnsupportedTaskState(&'static str),
 }
 
 impl From<BlobError> for SnapshotError {
@@ -148,6 +150,9 @@ impl fmt::Display for SnapshotError {
             }
             Self::TableNotFound(name) => write!(f, "snapshot table not found: `{name}`"),
             Self::InvalidArgument(msg) => write!(f, "invalid snapshot argument: {msg}"),
+            Self::UnsupportedTaskState(what) => {
+                write!(f, "snapshot refused, task state is not carried yet: {what}")
+            }
         }
     }
 }
