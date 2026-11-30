@@ -730,7 +730,8 @@ pub(crate) fn translate_open_flags(arch: ArchKind, raw: u32) -> OpenFlags {
     OpenFlags::from_bits(bits)
 }
 
-/// [`Vfs::open_waiting`] for the calling task, mapping an interrupted FIFO open to a restart.
+/// [`Vfs::open_waiting`] for the calling task, mapping an interrupted FIFO open to a restart,
+/// and attaching a PTY replica as controlling terminal when opened without `O_NOCTTY`.
 fn open_for_task(
     ctx: &mut SyscallCtx<'_>,
     vfs: &Vfs,
@@ -744,7 +745,27 @@ fn open_for_task(
     match vfs.open_waiting_with_cred(
         ctx.thread, ctx.owner, fs_ctx, fd_table, path, flags, perms, cred,
     ) {
-        Ok(fd) => SyscallOutcome::Return(u64::from(fd)),
+        Ok(fd) => {
+            if (flags.bits() & (O_NOCTTY | O_PATH)) == 0
+                && let Some(real_fs_ctx) = ctx.fs_ctx
+                && let Ok((pty_id, false)) = vfs.pty_of_fd(ctx.thread, fd_table, fd)
+            {
+                let tgid = crate::sys::_task::self_tgid(ctx);
+                let (pgid, sid) = ctx
+                    .tasks
+                    .thread_group_pgid_sid(ctx.thread_group)
+                    .unwrap_or((tgid, tgid));
+                let ptys = vfs.pty_registry();
+                if sid == tgid
+                    && vfs.controlling_tty(real_fs_ctx).ok().flatten().is_none()
+                    && ptys.session(pty_id).is_some_and(|(s, _)| s == 0)
+                {
+                    let _ = ptys.set_session(pty_id, sid, pgid as i32);
+                    let _ = vfs.set_controlling_tty(real_fs_ctx, Some(pty_id));
+                }
+            }
+            SyscallOutcome::Return(u64::from(fd))
+        }
         Err(Errno::EINTR) => SyscallOutcome::Restart(RestartKind::Sys),
         Err(Errno::ERESTARTNOINTR) => SyscallOutcome::Restart(RestartKind::StopTheWorld),
         Err(err) => err.into(),

@@ -370,7 +370,7 @@ impl Pipe {
         }
         if writes(end) {
             if inner.readers == 0 {
-                ev |= PollEvents::ERR;
+                ev |= PollEvents::ERR | PollEvents::OUT | PollEvents::WRNORM;
             } else if !inner.ring.is_full() {
                 ev |= PollEvents::OUT | PollEvents::WRNORM;
             }

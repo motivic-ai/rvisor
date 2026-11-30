@@ -2210,7 +2210,6 @@ impl Vfs {
             LookupFlags::FOLLOW_LAST_SYMLINK | cred.lookup_flags(),
         )?;
         let res = (|| {
-            self.check_mount_writable(thread, target.mount)?;
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, target.mount)
@@ -2222,6 +2221,7 @@ impl Vfs {
             if !is_reg(meta.mode) {
                 return Err(Errno::EINVAL);
             }
+            self.check_mount_writable(thread, target.mount)?;
             cred.check_inode(meta.mode, meta.uid, meta.gid, MAY_WRITE)?;
             let kill_suid = !cred.cap_fsetid;
             let kind = FileKind::from_raw(meta.file_kind);
@@ -2305,13 +2305,13 @@ impl Vfs {
             if !flags.is_writable() {
                 return Err(Errno::EINVAL);
             }
-            if meta.mount.is_valid() {
-                self.check_mount_writable(thread, meta.mount)?;
-            }
             let fs = fs.ok_or(Errno::EINVAL)?;
             let kind = FileKind::from_raw(meta.kind);
             if !is_reg(fs.read_inode_meta(meta.inode)?.mode) {
                 return Err(Errno::EINVAL);
+            }
+            if meta.mount.is_valid() {
+                self.check_mount_writable(thread, meta.mount)?;
             }
             if fs.has_backing_mutations() {
                 let truncatable_kind = kind == FileKind::REGULAR
