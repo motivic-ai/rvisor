@@ -4,6 +4,7 @@ This document records reproducible optimised (`--release`) baseline measurements
 
 ## Environment & Metadata
 
+- **Settled 3-column real-workload rows on `main` (post-#430 Ubuntu userland & #515 adaptive spin):** `9e836b29` (`main` with `#430` dynamic ELF / Ubuntu 24.04 userland and `#515` x86-64 systrap adaptive spin; 3 back-to-back runs in `## Real-workload rows`)
 - **Settled 3-column in-sandbox loopback TCP scoreboard on `main`:** `d1fab880` (`main` with `#265` warden `NetSubsystem`, `#334`, and `#534` idle TCP timer fix; 3 back-to-back runs in §0b-2)
 - **Storage harnesses in one command (`bench storage`):** `e5b8bfb` (`devex-bench-storage`, on `main` `e0866d8` with #436's `Cargo.toml`)
 - **In-sandbox loopback TCP rows:** `2274b13` (`devex-bench-net`, on `main` `d8702f6`)
@@ -569,7 +570,104 @@ the prompt and echo round trips, on the same fixture. The two benches differ in 
 The rows here exist so the busybox, churn and file rows and the bash rows run in one command; for
 bash start-up numbers, cite theirs.
 
-### Measurement
+### Measurement on main (post-#430 Ubuntu userland & #515 adaptive spin)
+
+- Commit `9e836b29` (`origin/main`, including `#430` stock Ubuntu 24.04 dynamic ELF userland under `rvisor-warden` and `#515` x86-64 systrap adaptive spin by default), `rustc 1.100.0 (0ef1bc386 2026-11-09)`.
+  `--release` profile for `rvisor-bench` and `rvisor-warden`, both built from that checkout.
+  `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap`.
+- Machine: x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, Ubuntu 24.04 under WSL2, ext4. Shared host: the 1-minute load average was 6.45–10.10 during these runs (start and end of each run below).
+- Command, three times back to back (the `==` and `exit` lines in the raw output are this loop's):
+
+```sh
+cargo xtask fixtures --ubuntu
+cargo build --release -p rvisor-bench -p rvisor-warden
+for r in 1 2 3; do
+  echo "== run $r $(date -u +%H:%M:%SZ) loadavg $(cut -d' ' -f1-3 /proc/loadavg)"
+  timeout 600 target/release/rvisor-bench workloads --iters 10 --warden-bin target/release/rvisor-warden
+  echo "exit $?"
+done
+```
+
+p50 per run, in ms (run 1 / run 2 / run 3):
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| `bash -lc true` (Ubuntu root) | 2.94 / 2.47 / 2.48 | 73.93 / 69.04 / 72.40 | 146.15 / 147.81 / 143.82 |
+| `busybox sh -c true` (busybox root) | 0.88 / 0.85 / 0.93 | 35.79 / 36.93 / 34.01 | 8.49 / 7.84 / 7.73 |
+| `busybox sh -c true` (Ubuntu root) | 0.88 / 0.84 / 0.81 | 36.67 / 38.57 / 35.31 | 122.54 / 121.89 / 119.83 |
+| process churn, 200 x `/bin/true` | 53.43 / 54.20 / 55.40 | 678.06 / 679.98 / 749.15 | 575.34 / 609.01 / 889.90 |
+| file tree, 3000 files: create, `tar`, `rm` | 141.68 / 179.66 / 254.48 | 349.92 / 349.97 / 488.23 | 149.91 / 156.56 / 169.48 |
+| glibc `/usr/bin/true` (Ubuntu root) | 0.94 / 1.01 / 1.03 | 35.20 / 37.68 / 41.96 | 116.13 / 120.13 / 141.59 |
+| `bash` to first prompt (pty) | 4.26 / 7.94 / 4.55 | 65.85 / 107.41 / 79.83 | empty: `rvisor-warden: unexpected argument --tty` (exit 2) |
+
+What changed and what the spreads allow (on this shared WSL2 host):
+
+- **Dynamic ELF / Ubuntu userland rows now pass on `main`:** `bash -lc true` (Ubuntu root) and `glibc /usr/bin/true` (dynamic) both succeed in the `rvisor` column (previously empty with `ELF load error: dynamically linked ELF (PT_INTERP) passed to the static loader` before `#430`).
+- **Ubuntu root start-up rows (settled direction, dominated by `--rootfs` copy):** across all three runs, `rvisor` is slower than `runsc` on `busybox sh -c true` (Ubuntu root: 119.83–122.54 ms vs 35.31–38.57 ms), `glibc /usr/bin/true` (116.13–141.59 ms vs 35.20–41.96 ms), and `bash -lc true` (143.82–147.81 ms vs 69.04–73.93 ms). The gap between `busybox sh -c true` on the busybox root (7.73–8.49 ms) and the Ubuntu root (119.83–122.54 ms) is ~112–114 ms, reflecting the per-start host-directory copy of `--rootfs` into memory; above that copy cost, `bash -lc true` adds ~24–26 ms over `busybox sh -c true` on the same Ubuntu root.
+- **Busybox start-up on the busybox root (settled):** `rvisor` 7.73–8.49 ms vs `runsc` 34.01–36.93 ms (~4.3–4.6x faster across all three runs).
+- **File tree, 3000 files (settled vs `runsc`):** `rvisor` 149.91–169.48 ms vs `runsc` 349.92–488.23 ms (~2.1–2.9x faster across all three runs). `rvisor` writes to memory here, so this is not a like-for-like comparison with native's disk-backed copy.
+- **Process churn, 200 x `/bin/true` (overlapping, undecided):** `rvisor` (575.34–889.90 ms) was faster than `runsc` (678.06–749.15 ms) in runs 1 and 2 (575.34 vs 678.06 ms, 609.01 vs 679.98 ms) but spiked to 889.90 ms in run 3 as host 1-minute load rose from 6.45 to 10.10. Because the 3-run ranges overlap, nothing is decided.
+- **`bash` to first prompt (pty):** still empty in `rvisor`; `rvisor-warden` exits with status 2 (`unexpected argument --tty`) until `--tty` lands (kernel PR `#422`).
+- **Native** is a reference; its spread reflects host load.
+
+Not run here:
+
+- arm64: the rows are not in CI.
+- `--platform kvm`: `/dev/kvm` on this WSL2 host is nested virtualisation.
+- `bash` to first prompt (pty) under `rvisor`: blocked on `--tty` (kernel PR `#422`).
+- A quiet, dedicated bare-metal host (load average 6.45–10.10 on this shared WSL2 host).
+
+Raw output, all three runs (each exit 0):
+
+```text
+== run 1 11:11:53Z loadavg 9.68 7.12 6.51
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 9.68 7.12 6.51 end 7.30 6.81 6.43 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.94 ms (2.58-4.09) | 73.93 ms (68.09-83.59) | 146.15 ms (139.27-151.90) |
+| busybox sh -c true | 0.88 ms (0.80-0.96) | 35.79 ms (35.55-36.88) | 8.49 ms (7.65-9.34) |
+| busybox sh -c true (Ubuntu root) | 0.88 ms (0.84-1.08) | 36.67 ms (34.76-37.78) | 122.54 ms (116.97-127.88) |
+| process churn (200 x /bin/true) | 53.43 ms (52.09-56.49) | 678.06 ms (647.40-724.85) | 575.34 ms (566.66-599.25) |
+| file tree (3000 files: create, tar, rm) | 141.68 ms (138.06-171.11) | 349.92 ms (327.57-404.10) | 149.91 ms (144.55-154.94) |
+| glibc /usr/bin/true (dynamic) | 0.94 ms (0.92-1.02) | 35.20 ms (34.26-37.52) | 116.13 ms (113.06-117.32) |
+| bash to first prompt (pty) | 4.26 ms (3.90-5.86) | 65.85 ms (62.61-73.04) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+== run 2 11:12:24Z loadavg 7.30 6.81 6.43
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 7.30 6.81 6.43 end 6.45 6.67 6.40 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.47 ms (2.34-2.76) | 69.04 ms (67.06-80.93) | 147.81 ms (139.27-156.11) |
+| busybox sh -c true | 0.85 ms (0.81-0.89) | 36.93 ms (32.23-40.38) | 7.84 ms (7.44-8.02) |
+| busybox sh -c true (Ubuntu root) | 0.84 ms (0.79-0.86) | 38.57 ms (34.37-41.52) | 121.89 ms (116.44-131.01) |
+| process churn (200 x /bin/true) | 54.20 ms (52.94-58.66) | 679.98 ms (651.51-730.00) | 609.01 ms (590.32-647.57) |
+| file tree (3000 files: create, tar, rm) | 179.66 ms (163.12-211.85) | 349.97 ms (343.46-366.48) | 156.56 ms (152.12-167.51) |
+| glibc /usr/bin/true (dynamic) | 1.01 ms (0.94-1.07) | 37.68 ms (35.64-37.97) | 120.13 ms (116.01-217.32) |
+| bash to first prompt (pty) | 7.94 ms (5.15-13.31) | 107.41 ms (87.77-117.01) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+== run 3 11:12:56Z loadavg 6.45 6.67 6.40
+=== rvisor real-workload rows (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | loadavg start 6.45 6.67 6.40 end 10.10 7.46 6.67 | 10 runs per cell, p50 (min-max) ms
+runsc: runsc version release-20261123.2, --platform=systrap --rootless --ignore-cgroups --network=none --overlay2=root:memory
+
+| Workload | native | runsc | rvisor |
+|---|---|---|---|
+| bash -lc true (Ubuntu root) | 2.48 ms (2.33-2.54) | 72.40 ms (66.93-79.77) | 143.82 ms (137.23-147.02) |
+| busybox sh -c true | 0.93 ms (0.80-0.95) | 34.01 ms (31.22-327.57) | 7.73 ms (7.38-8.17) |
+| busybox sh -c true (Ubuntu root) | 0.81 ms (0.79-0.95) | 35.31 ms (33.06-38.25) | 119.83 ms (113.11-130.61) |
+| process churn (200 x /bin/true) | 55.40 ms (53.28-56.90) | 749.15 ms (714.90-809.00) | 889.90 ms (834.38-2173.48) |
+| file tree (3000 files: create, tar, rm) | 254.48 ms (196.25-296.31) | 488.23 ms (419.75-505.06) | 169.48 ms (160.02-177.89) |
+| glibc /usr/bin/true (dynamic) | 1.03 ms (0.96-1.18) | 41.96 ms (39.06-43.88) | 141.59 ms (121.16-195.11) |
+| bash to first prompt (pty) | 4.55 ms (4.00-7.04) | 79.83 ms (75.40-81.75) | (exited (exit status: 2) before a prompt:  rvisor-warden: unexpected argument `--tty`\r\n\r\nUsage:\r\n  rvisor-warden [--platform <p>] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>]\r\n  rvisor-warden [--platform <p>] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-) |
+exit 0
+```
+
+### Historical baseline (pre-#430, commit `f87932b`)
 
 - Commit `f87932b` (branch `devex-workload-rows`, with `main` `1b8be57` merged), `rustc 1.100.0`.
   Release profile for `rvisor-bench` and `rvisor-warden`, both built from that checkout.
@@ -860,6 +958,55 @@ All three exited 0, and each harness reported `1 passed`. The 1-minute load aver
 Nothing is decided here. The host was loaded and the third run's spreads are several times the first two's. KVM is nested under WSL2, so its timings are not realistic. The storage swath's files remain the source of record for these workloads. This section shows that the one command runs both harnesses on this host.
 
 Check at `51cc30c` (after the review fix, on `main` `5daf4d5`): the same loop, 3 more runs. All exited 0 with both harnesses `1 passed`. The 1-minute load average at the start of each run was `95.5`, `73.3` and `72.9`. Their numbers are not recorded here. A reviewer's single run on the same host, at load average 111–138, failed in `snapshot_runsc_bench` (`live Delta snapshot: Snapshot(Mm(InvalidAddressSpace))`). That is issue #483: 1 failure in 8 invocations here, and `bench storage` reported it and exited 1.
+
+### 0d. Settled 3-Column Runtime Scoreboard on `main` (post-#515 adaptive spin, `9e836b29`, 3 Back-to-Back Runs)
+
+Settled 3-column (`native | runsc | rvisor` with default `systrap`) release measurement on `origin/main` (`9e836b29`), which now includes PR #515 (x86-64 systrap adaptive spin by default), PR #350 (syscall-site patching), PR #430, and PR #265 (warden `NetSubsystem`).
+
+- **Commit:** `9e836b29` (`9e836b298f7eef66c37b7a42cda7a875550dcbff`, `origin/main`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` profile; freestanding zero-libc static ELF64 probe compiled by the bench with `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM, Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (shared host; 1-minute load average `6.31`, `6.31`, `6.12` on 32 threads at the start of runs 1, 2, 3)
+- **gVisor comparator:** `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap` (`--network=none` for in-sandbox loopback TCP; `unshare -Urm` OCI for snapshot/restore)
+- **Command:**
+
+```bash
+cargo build --release -p rvisor-bench -p rvisor-warden
+for r in 1 2 3; do
+  echo "== run $r $(date -u +%H:%M:%SZ) loadavg $(cut -d' ' -f1-3 /proc/loadavg)"
+  timeout 600 target/release/rvisor-bench runtime --warden-bin target/release/rvisor-warden
+  echo "exit $?"
+done
+```
+
+3-run min–max ranges (and median across the 3 runs; all 3 runs exited `0`, default flags `--startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024`, `RVISOR_PLATFORM=auto` -> `systrap`):
+
+| Metric | `native` (host) | `runsc` `release-20261123.2` (`--platform=systrap`) | `rvisor` (`auto` -> `systrap`) |
+|---|---|---|---|
+| Start-up (p50) | `0.21–0.25 ms` (med `0.22`) | `37.39–40.57 ms` (med `37.48`) | `5.34–5.56 ms` (med `5.38`) |
+| Syscall (`getpid`) | `80.69–84.52 ns/call` (med `80.81`) | `2,177.06–2,261.92 ns/call` (med `2,219.37`) | `1,551.44–1,870.92 ns/call` (med `1,705.92`) |
+| Syscall (`getpid`, libc-shaped site) | `77.93–81.07 ns/call` (med `79.90`) | `399.13–422.59 ns/call` (med `420.91`) | `290.77–301.54 ns/call` (med `293.01`) |
+| Page fault (4 KiB anon) | `1.18–1.65 us/4KiB` (med `1.21`) | `2.16–2.21 us/4KiB` (med `2.21`) | `2.47–2.66 us/4KiB` (med `2.51`) |
+| Memory per sandbox (host PSS) | `24.00 KiB` (all 3 runs) | `47,448–52,434 KiB` (med `49,690`) | `9,195–9,347 KiB` (med `9,314`) |
+| Snapshot (1,024 pages / 4 MiB) | *(no meaning for native)* | `11.73–13.41 ms` (med `12.04`) | `10.44–10.86 ms` (med `10.73`, stw `0.17–0.20 ms`) |
+| Restore (1,024 pages) | *(no meaning for native)* | `31.69–32.75 ms` (med `32.60`, `background=true`) | `3.75–4.16 ms` (med `4.04`, `lazy`) |
+| Loopback TCP 64 B RTT (p50) | `10.12–10.62 us` (p99 `18.39–29.43 us`) | `59.99–92.08 us` (p99 `323.32–409.30 us`) | `13.89–13.92 us` (p99 `29.73–34.59 us`) |
+| Loopback TCP bulk (16 MiB) | `32,669–40,002 Mbps` (`3.36–4.11 ms`) | `509–2,052 Mbps` (`65.41–263.80 ms`) | `9,132–9,438 Mbps` (`14.22–14.70 ms`) |
+
+What the 3-run spreads settle (`rvisor` vs `runsc`, zero overlap across all 3 runs):
+
+- **Libc-shaped `getpid` (#515 adaptive spin + #350 syscall-site patching):** `rvisor` (`290.77–301.54 ns/call`, 3.7% spread) is now strictly faster than `runsc` (`399.13–422.59 ns/call`) in all 3 runs (~1.32–1.45x faster, ~100–130 ns lower). At `6edcb41` (pre-#515, patching on), `rvisor` measured `319.2–576.7 ns` (med `350.3 ns`) and overlapped `runsc` (`456.6–693.3 ns`); at `f5133cf` (pre-#350 and pre-#515, unpatched `getpid`), `rvisor` systrap was `1,942–2,414 ns`.
+- **Unpatched `getpid`:** `rvisor` (`1,551–1,871 ns/call`) stays strictly faster than `runsc` (`2,177–2,262 ns/call`, ~1.16–1.46x).
+- **Start-up (p50):** `rvisor` (`5.34–5.56 ms`) is 6.7–7.6x faster than `runsc` (`37.39–40.57 ms`).
+- **Memory per sandbox (host PSS):** `rvisor` (`9.2–9.3 MiB`) is 5.1–5.7x lower than `runsc` (`47.4–52.4 MiB`).
+- **Snapshot and Restore:** `rvisor` snapshot (`10.44–10.86 ms`, stop-the-world `0.17–0.20 ms`, down from `23.69–47.75 ms` / stw `8.0–12.6 ms` at `f5133cf`) is 1.08–1.28x faster than `runsc` (`11.73–13.41 ms`) with zero overlap, and `rvisor` lazy restore (`3.75–4.16 ms`) is 7.6–8.7x faster than `runsc` background restore (`31.69–32.75 ms`).
+- **Loopback TCP:** `rvisor` p50 RTT (`13.89–13.92 us`) is 4.3–6.6x lower than `runsc` (`59.99–92.08 us`), and bulk throughput (`9,132–9,438 Mbps`) is 4.5–18.5x higher than `runsc` (`509–2,052 Mbps`).
+- **Page fault (4 KiB anon):** `rvisor` (`2.47–2.66 us/4KiB`) is dramatically faster than at `f5133cf` (`14.83–248.15 us`) and `07a05b5` (`9.97–10.42 us`), and now sits within ~0.26–0.50 us (~1.12–1.23x) of `runsc` (`2.16–2.21 us/4KiB`), which remains the only row where `runsc` is faster.
+
+Not run here / not verified on this machine:
+
+- **arm64:** not run on this x86-64 host.
+- **Bare-metal (non-nested) KVM:** not run here (`--rvisor-platforms` was left at default `auto` -> `systrap`, and `/dev/kvm` on this WSL2 host is nested).
+- **Quiet dedicated host:** this is a shared WSL2 host (load average `6.12–6.31` on 32 threads during the runs); spreads are tight here except `runsc` TCP bulk (`509–2,052 Mbps`), so exact bulk ratios still need a quiet dedicated machine.
 
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
@@ -2068,6 +2215,61 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (6-syscall zero
 | Restore | (no meaning for native host process) | 36.95 ms (min=36.16, max=37.22, background=true, unshare -Urm) | 1.90 ms (min=1.79, max=1.93, lazy) |
 ```
 
+## Verbatim Raw Output — Post-#515 Runtime Scoreboard on `main` (Commit `9e836b29`, 3 Runs)
+
+Verbatim output of the 3 back-to-back runs summarized in §0d.
+
+```text
+== run 1 11:20:44Z loadavg 6.31 8.41 7.71
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.22 ms (min=0.21, max=0.27) | 40.57 ms (min=36.47, max=43.49) | 5.34 ms (min=5.09, max=6.07) |
+| Syscall (`getpid`) | 84.52 ns/call | 2261.92 ns/call | 1705.92 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 79.90 ns/call | 422.59 ns/call | 290.77 ns/call |
+| Page fault (4 KiB anon) | 1.65 us/4KiB (mmap+fault=1.65 us/4KiB) | 2.21 us/4KiB (mmap+fault=2.39 us/4KiB) | 2.66 us/4KiB (mmap+fault=2.67 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 49690.00 KiB (procs=8, anon=15616 KiB, rss=70084 KiB, guest_rss=1356 KiB) | 9347.00 KiB (procs=2, anon=3304 KiB, rss=11096 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 12.04 ms (min=11.85, max=12.11, pages=1024, ckpt=4158 KiB, unshare -Urm) | 10.44 ms (min=10.22, max=10.72, pages=1024, stw=0.17 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 32.60 ms (min=30.62, max=36.14, background=true, unshare -Urm) | 4.16 ms (min=3.92, max=4.22, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.62 us (p99=29.43 us, n=1000) | 79.34 us (p99=338.76 us, n=1000) | 13.92 us (p99=34.59 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 37812.45 Mbps (3.55 ms) | 514.53 Mbps (260.85 ms) | 9132.09 Mbps (14.70 ms) |
+exit 0
+== run 2 11:20:47Z loadavg 6.31 8.41 7.71
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.25 ms (min=0.21, max=0.34) | 37.48 ms (min=36.50, max=43.70) | 5.56 ms (min=5.26, max=5.81) |
+| Syscall (`getpid`) | 80.81 ns/call | 2219.37 ns/call | 1870.92 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 81.07 ns/call | 420.91 ns/call | 293.01 ns/call |
+| Page fault (4 KiB anon) | 1.18 us/4KiB (mmap+fault=1.18 us/4KiB) | 2.16 us/4KiB (mmap+fault=2.33 us/4KiB) | 2.47 us/4KiB (mmap+fault=2.48 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 52434.00 KiB (procs=8, anon=15684 KiB, rss=71016 KiB, guest_rss=1608 KiB) | 9314.00 KiB (procs=2, anon=3308 KiB, rss=11072 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 11.73 ms (min=11.63, max=13.37, pages=1024, ckpt=4158 KiB, unshare -Urm) | 10.73 ms (min=10.70, max=10.84, pages=1024, stw=0.20 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 31.69 ms (min=31.54, max=34.48, background=true, unshare -Urm) | 3.75 ms (min=3.63, max=4.43, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.33 us (p99=18.39 us, n=1000) | 59.99 us (p99=323.32 us, n=1000) | 13.89 us (p99=29.73 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 32668.87 Mbps (4.11 ms) | 508.78 Mbps (263.80 ms) | 9280.15 Mbps (14.46 ms) |
+exit 0
+== run 3 11:20:49Z loadavg 6.12 8.34 7.69
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.21 ms (min=0.19, max=0.32) | 37.39 ms (min=35.52, max=38.55) | 5.38 ms (min=5.27, max=6.12) |
+| Syscall (`getpid`) | 80.69 ns/call | 2177.06 ns/call | 1551.44 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 77.93 ns/call | 399.13 ns/call | 301.54 ns/call |
+| Page fault (4 KiB anon) | 1.21 us/4KiB (mmap+fault=1.21 us/4KiB) | 2.21 us/4KiB (mmap+fault=2.33 us/4KiB) | 2.51 us/4KiB (mmap+fault=2.52 us/4KiB) |
+| Memory per sandbox (host PSS) | 24.00 KiB (procs=1, anon=12 KiB, rss=24 KiB, guest_rss=20 KiB) | 47448.00 KiB (procs=8, anon=15320 KiB, rss=70144 KiB, guest_rss=1004 KiB) | 9195.00 KiB (procs=2, anon=3304 KiB, rss=10952 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 13.41 ms (min=12.47, max=14.02, pages=1024, ckpt=4158 KiB, unshare -Urm) | 10.86 ms (min=10.78, max=11.95, pages=1024, stw=0.19 ms, data=4116 KiB) |
+| Restore | (no meaning for native host process) | 32.75 ms (min=32.57, max=36.04, background=true, unshare -Urm) | 4.04 ms (min=3.48, max=4.26, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.12 us (p99=19.96 us, n=1000) | 92.08 us (p99=409.30 us, n=1000) | 13.91 us (p99=30.84 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 40002.10 Mbps (3.36 ms) | 2051.87 Mbps (65.41 ms) | 9438.37 Mbps (14.22 ms) |
+exit 0
+```
+
 ## Verbatim Raw Output — `cargo xtask bench storage` (Commit `e5b8bfb`, 3 Runs)
 
 `run1.log`, `run2.log` and `run3.log` from the loop in §0c, concatenated. Removed: cargo's `Compiling`, `Executable` and `Blocking waiting` lines, the workspace's `unused workspace dependency` warning, and blank lines. Nothing else.
@@ -2294,6 +2496,149 @@ ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 24.11s
 exit=0
  15:51:52 up 17:37,  1 user,  load average: 85.15, 97.50, 108.63
+```
+
+</details>
+
+## Two-Machine Remote Stack Scoreboard (EC2 c7i.xlarge, Issue #859 / #356)
+
+- **Commit:** `d1fab8803db079cb9582b9eaa87ab93c24058399` (`main`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-infra-data`, `rvisor-worker`, `rvisor-warden`), Python 3.12.3
+- **Machines & network:** 2× AWS EC2 `c7i.xlarge` (4 vCPU Intel Xeon Platinum 8488C, 8 GiB RAM, Ubuntu 24.04.5 LTS, `Linux 7.0.0-1018-aws`), single AZ (`us-east-1c`), single VPC private subnet, intra-SG TCP open between the two VMs, zero external ingress. Inter-VM ICMP ping RTT: `0.380 / 0.515 / 0.641 ms` (min / avg / max, mdev `0.084 ms`, 5 packets, 0% packet loss).
+- **Exact commands:**
+  - Server (Machine A):
+    `rvisor local up --mode real --worker real --bin-dir target/release --listen <HOST_A_IP>:18080 --api-key-file <api_key_file> --client-env <client_env_file>`
+  - Client (Machine B, 3 back-to-back trials with `<client_env_file>` sourced):
+    `python3 e2e/run_e2e.py --tier g1,rpc,remote --remote-iters 20`
+
+### 3-Run Summary (`n=20` real-guest lifecycles / trial = 60 total; `n=200` `GET /v1/sandboxes/<id>` polls / trial = 600 total)
+
+| Metric | Run 1 | Run 2 | Run 3 | Notes |
+|---|---|---|---|---|
+| Inter-VM ping RTT (min / avg / max) | `0.380 / 0.515 / 0.641 ms` | *(same host pair)* | *(same host pair)* | 5 packets, 0% loss, mdev `0.084 ms` |
+| `get_sandbox_rtt_ms` p50 (min–max, `n=200`) | `0.614 ms` (`0.336–0.840`) | `0.617 ms` (`0.349–1.063`) | `0.789 ms` (`0.406–1.029`) | HTTP keep-alive `GET /v1/sandboxes/<id>` |
+| `create_to_ready_ms` p50 (min–max, `n=20`) | `27.203 ms` (`24.392–28.407`) | `26.192 ms` (`24.856–30.478`) | `26.872 ms` (`24.866–28.772`) | Real-guest lifecycle (`rvisor-worker` + `rvisor-warden`) |
+| `terminate_to_exit_ms` p50 (min–max, `n=20`) | `29.291 ms` (`21.820–32.117`) | `29.782 ms` (`27.615–37.049`) | `27.671 ms` (`24.965–30.906`) | SIGTERM delivery to recorded exit |
+| `remote.auth_enforced` (`401` without key) | `1.09 ms` | `1.13 ms` | `1.59 ms` | Unauthenticated `GET` rejected with HTTP 401 |
+| Exit code `0` / SIGTERM retries | `20/20` / `0` | `20/20` / `0` | `20/20` / `0` | `60/60` exit code `0`, `0` retries overall |
+| Suite result (`g1,rpc,remote`) | `9 passed, 1 skipped, 0 failed` | `9 passed, 1 skipped, 0 failed` | `9 passed, 1 skipped, 0 failed` | `rpc.rvrp_endpoint` skipped (see below) |
+
+### Findings & Follow-ups
+
+- `get_sandbox_rtt_ms` p50 (`0.614–0.789 ms`) sits just `~0.10–0.27 ms` above the raw inter-VM ICMP ping (`0.515 ms` avg), confirming minimal HTTP/JSON/keep-alive overhead across two hosts on a private VPC subnet.
+- `rpc.rvrp_endpoint` reported `[SKIP] RVISOR_RPC_URL not set (server without RVRP)` in all 3 trials because `rvisor local up --listen <HOST_A_IP>:18080 --client-env` wrote `RVISOR_API_URL`, `RVISOR_API_KEY`, and `RVISOR_SPEC_DIGEST` without emitting a remote `RVISOR_RPC_URL` into `--client-env` (follow-up tracked in `devex`).
+- `--tier shell` (interactive Ubuntu bash PTY across two machines) awaits the remaining `#356` shell seam PRs (`#422`, `#694`, `#695`).
+
+### Not Measured Here
+
+- `RVRP` v2 (`rvrp://` / `rvrps://`) cross-host transport
+- `--tier shell` two-machine interactive PTY
+- Cross-AZ or cross-region WAN links
+- `arm64` EC2 instances
+
+<details><summary>verbatim raw output — server startup + client ping RTT & 3 back-to-back trials (Issue #859)</summary>
+
+#### Server metadata & startup (`req-859-server.txt`, header + tail)
+
+```text
+role: server
+commit: d1fab8803db079cb9582b9eaa87ab93c24058399
+Linux 7.0.0-1018-aws
+Ubuntu 24.04.5 LTS
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           1           6
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+    Updating crates.io index
+   Compiling xtask v0.1.0 (<repo>/crates/xtask)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.19s
+     Running `target/debug/xtask fixtures --arch x86_64`
+==> Built musl-static x86_64 fixtures in <repo>/target/fixtures/x86_64-linux-musl
+ Downloading crates ...
+...
+   Compiling rvisor-infra-data v0.1.0 (<repo>/crates/rvisor-infra-data)
+    Finished `release` profile [optimized] target(s) in 3m 40s
+step=build exit=0
+step=stack_start exit=0
+RVISOR_API_URL=http://<HOST_A_IP>:18080
+RVISOR_API_KEY=<redacted>
+RVISOR_SPEC_DIGEST=364e74796837b1a5f9d43fee269bc94d18e7a723050b5c8b7e9deca4ffd6522e
+step=coord exit=0
+```
+
+#### Client output — ping RTT + 3 back-to-back `e2e/run_e2e.py` trials (verbatim)
+
+```text
+role: client
+commit: d1fab8803db079cb9582b9eaa87ab93c24058399
+Linux 7.0.0-1018-aws
+Ubuntu 24.04.5 LTS
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           1           6
+=== waiting for server ===
+step=wait_server exit=0
+=== inter-VM ping RTT ===
+PING <HOST_A_IP> (<HOST_A_IP>) 56(84) bytes of data.
+64 bytes from <HOST_A_IP>: icmp_seq=1 ttl=64 time=0.380 ms
+64 bytes from <HOST_A_IP>: icmp_seq=2 ttl=64 time=0.493 ms
+64 bytes from <HOST_A_IP>: icmp_seq=3 ttl=64 time=0.641 ms
+64 bytes from <HOST_A_IP>: icmp_seq=4 ttl=64 time=0.544 ms
+64 bytes from <HOST_A_IP>: icmp_seq=5 ttl=64 time=0.518 ms
+
+--- <HOST_A_IP> ping statistics ---
+5 packets transmitted, 5 received, 0% packet loss, time 4078ms
+rtt min/avg/max/mdev = 0.380/0.515/0.641/0.084 ms
+=== remote run 1 ===
+=== rvisor e2e (Linux 7.0.0-1018-aws x86_64, Python 3.12.3, api_url=http://<HOST_A_IP>:18080) ===
+[PASS] g1.health_and_workers                                 (  3.17 ms)  health=ok, workers=1
+[PASS] g1.create_idempotent_get_list_terminate               (319.85 ms)  job_id=0:1, terminate=delivered, exit_code=0, exit_count=1
+[PASS] g1.cold_boot_and_spot_tier                            (337.93 ms)  spot cold-boot job_id=0:2 cleaned up cleanly
+[PASS] g1.missing_sandbox_404                                (  1.02 ms)  404 NotFoundError verified
+[PASS] g1.app_lifecycle                                      (332.01 ms)  App.run() created and cleaned up 0:3
+[PASS] g1.real_guest_ready_sigterm_exit0                     (313.84 ms)  job_id=0:4 create_to_ready_ms=27.61 terminate_to_exit_ms=34.58 exit_code=0
+[SKIP] rpc.rvrp_endpoint                                      (  0.00 ms)  RVISOR_RPC_URL not set (server without RVRP)
+[PASS] remote.auth_enforced                                      (  1.09 ms)  GET without a key -> 401
+[PASS] remote.health_and_workers                                 (  0.89 ms)  workers=1
+[PASS] remote.guest_lifecycle                                    (6230.10 ms)  iters=20 create_to_ready_p50_ms=27.20 terminate_to_exit_p50_ms=29.29 exit_code=0; guest output not readable through the API yet (issue 356): exit status only
+remote_summary={"api_url": "http://<HOST_A_IP>:18080", "create_to_ready_ms": {"max": 28.407, "min": 24.392, "n": 20, "p50": 27.203}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 0.84, "min": 0.336, "n": 200, "p50": 0.614}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 20, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 32.117, "min": 21.82, "n": 20, "p50": 29.291}, "transport": "http"}
+
+Summary: 9 passed, 1 skipped, 0 failed (10 total)
+step=remote_run_1 exit=0
+=== remote run 2 ===
+=== rvisor e2e (Linux 7.0.0-1018-aws x86_64, Python 3.12.3, api_url=http://<HOST_A_IP>:18080) ===
+[PASS] g1.health_and_workers                                 (  3.88 ms)  health=ok, workers=1
+[PASS] g1.create_idempotent_get_list_terminate               (303.14 ms)  job_id=0:25, terminate=delivered, exit_code=0, exit_count=1
+[PASS] g1.cold_boot_and_spot_tier                            (332.04 ms)  spot cold-boot job_id=0:26 cleaned up cleanly
+[PASS] g1.missing_sandbox_404                                (  1.15 ms)  404 NotFoundError verified
+[PASS] g1.app_lifecycle                                      (331.73 ms)  App.run() created and cleaned up 0:27
+[PASS] g1.real_guest_ready_sigterm_exit0                     (301.10 ms)  job_id=0:28 create_to_ready_ms=25.62 terminate_to_exit_ms=23.99 exit_code=0
+[SKIP] rpc.rvrp_endpoint                                      (  0.00 ms)  RVISOR_RPC_URL not set (server without RVRP)
+[PASS] remote.auth_enforced                                      (  1.13 ms)  GET without a key -> 401
+[PASS] remote.health_and_workers                                 (  0.97 ms)  workers=1
+[PASS] remote.guest_lifecycle                                    (6251.55 ms)  iters=20 create_to_ready_p50_ms=26.19 terminate_to_exit_p50_ms=29.78 exit_code=0; guest output not readable through the API yet (issue 356): exit status only
+remote_summary={"api_url": "http://<HOST_A_IP>:18080", "create_to_ready_ms": {"max": 30.478, "min": 24.856, "n": 20, "p50": 26.192}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 1.063, "min": 0.349, "n": 200, "p50": 0.617}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 20, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 37.049, "min": 27.615, "n": 20, "p50": 29.782}, "transport": "http"}
+
+Summary: 9 passed, 1 skipped, 0 failed (10 total)
+step=remote_run_2 exit=0
+=== remote run 3 ===
+=== rvisor e2e (Linux 7.0.0-1018-aws x86_64, Python 3.12.3, api_url=http://<HOST_A_IP>:18080) ===
+[PASS] g1.health_and_workers                                 (  9.59 ms)  health=ok, workers=1
+[PASS] g1.create_idempotent_get_list_terminate               (310.60 ms)  job_id=0:49, terminate=delivered, exit_code=0, exit_count=1
+[PASS] g1.cold_boot_and_spot_tier                            (332.43 ms)  spot cold-boot job_id=0:50 cleaned up cleanly
+[PASS] g1.missing_sandbox_404                                (  1.02 ms)  404 NotFoundError verified
+[PASS] g1.app_lifecycle                                      (341.94 ms)  App.run() created and cleaned up 0:51
+[PASS] g1.real_guest_ready_sigterm_exit0                     (309.89 ms)  job_id=0:52 create_to_ready_ms=26.18 terminate_to_exit_ms=31.96 exit_code=0
+[SKIP] rpc.rvrp_endpoint                                      (  0.00 ms)  RVISOR_RPC_URL not set (server without RVRP)
+[PASS] remote.auth_enforced                                      (  1.59 ms)  GET without a key -> 401
+[PASS] remote.health_and_workers                                 (  1.32 ms)  workers=1
+[PASS] remote.guest_lifecycle                                    (6242.23 ms)  iters=20 create_to_ready_p50_ms=26.87 terminate_to_exit_p50_ms=27.67 exit_code=0; guest output not readable through the API yet (issue 356): exit status only
+remote_summary={"api_url": "http://<HOST_A_IP>:18080", "create_to_ready_ms": {"max": 28.772, "min": 24.866, "n": 20, "p50": 26.872}, "exit_codes": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "get_sandbox_rtt_ms": {"max": 1.029, "min": 0.406, "n": 200, "p50": 0.789}, "guest_output": "not readable through the API yet (issue 356): exit status only", "iterations": 20, "ok": true, "sigterm_retries": 0, "terminate_to_exit_ms": {"max": 30.906, "min": 24.965, "n": 20, "p50": 27.671}, "transport": "http"}
+
+Summary: 9 passed, 1 skipped, 0 failed (10 total)
+step=remote_run_3 exit=0
 ```
 
 </details>

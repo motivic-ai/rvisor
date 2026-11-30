@@ -732,6 +732,11 @@ impl WardenDataClient {
         self.endpoint.close();
     }
 
+    /// Returns `true` if either direction of the underlying shared-memory ring pair is closed.
+    pub fn is_closed(&self) -> bool {
+        self.endpoint.tx().is_closed() || self.endpoint.rx().is_closed()
+    }
+
     fn perform_hello(&mut self) -> Result<(), WardenDataError> {
         let req_id = self.alloc_req_id();
         encode_hello_into(

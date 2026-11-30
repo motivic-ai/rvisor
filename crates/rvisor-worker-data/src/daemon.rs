@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,11 +33,16 @@ use crate::proto::{
     encode_ring_opened_into, encode_ring_seeked_into, encode_upstream_reply_into,
     negotiate_version, truncate_utf8,
 };
-use crate::shm_queue::{LocalMultiReaderQueue, MAX_VISIBILITY_TIMEOUT, MAX_VISIBILITY_TIMEOUT_MS};
-use crate::shm_ring::LocalRing;
+use crate::shm_queue::{
+    LocalMultiReaderQueue, LocalQueueSnapshot, MAX_VISIBILITY_TIMEOUT, MAX_VISIBILITY_TIMEOUT_MS,
+};
+use crate::shm_ring::{LocalRing, LocalRingSnapshot};
 
 /// Socket timeout applied only during the initial Unix-socket `RingPair` `SCM_RIGHTS` handshake.
 const HANDSHAKE_SOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default bounded drain timeout used by [`WorkerDataHandle::shutdown`].
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default upper bound on per-Ring entry retention capacity (`1,048,576` entries).
 pub const DEFAULT_MAX_RING_CAPACITY: u32 = 1_048_576;
@@ -160,6 +166,40 @@ pub struct WorkerDataStats {
     pub requests_handled: u64,
     pub local_rings: usize,
     pub local_queues: usize,
+}
+
+/// Named local Ring entry captured inside [`WorkerDataSnapshot`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedRingSnapshot {
+    pub id: u64,
+    pub name: String,
+    pub state: LocalRingSnapshot,
+}
+
+/// Named local Queue entry captured inside [`WorkerDataSnapshot`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedQueueSnapshot {
+    pub id: u64,
+    pub name: String,
+    pub state: LocalQueueSnapshot,
+}
+
+/// Complete portable snapshot of [`WorkerDataDaemon`]'s local Rings and Queues for side-by-side
+/// `vN -> v(N+1)` worker daemon upgrade handover with zero data loss.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerDataSnapshot {
+    pub next_object_id: u64,
+    pub next_delivery_id: u64,
+    pub rings: Vec<NamedRingSnapshot>,
+    pub queues: Vec<NamedQueueSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+struct SocketOwner {
+    path: PathBuf,
+    /// `(st_dev, st_ino)` of the Unix socket bound by this daemon; unlink on shutdown only
+    /// proceeds if the path on disk still refers to this exact inode.
+    inode: Option<(u64, u64)>,
 }
 
 struct ObjectCatalog {
@@ -487,7 +527,40 @@ impl WorkerDataDaemon {
         }
 
         let listener = UnixListener::bind(&path)?;
+        self.start_with_listener(listener, Some(path))
+    }
+
+    /// Construct a new [`WorkerDataDaemon`] and adopt a pre-bound / `SCM_RIGHTS`-transferred
+    /// [`UnixListener`] directly without unlinking `socket_path` on startup.
+    ///
+    /// Intended for side-by-side worker upgrades (`vN -> v(N+1)`) where the successor adopts the
+    /// live listening socket FD directly.
+    pub fn bind_with_listener(
+        listener: UnixListener,
+        socket_path: Option<PathBuf>,
+        config: WorkerDataConfig,
+    ) -> Result<WorkerDataHandle, WorkerDataError> {
+        let daemon = Self::new(config)?;
+        daemon.start_with_listener(listener, socket_path)
+    }
+
+    /// Start serving client/warden handshakes on an already-bound [`UnixListener`] without
+    /// unlinking `socket_path` on startup.
+    ///
+    /// If `socket_path` is `Some`, its current `(st_dev, st_ino)` is recorded so shutdown/drop
+    /// will only unlink the path if it still refers to that exact socket inode and was not
+    /// handed over via [`WorkerDataHandle::detach_socket_path`] or [`WorkerDataHandle::handover`].
+    pub fn start_with_listener(
+        &self,
+        listener: UnixListener,
+        socket_path: Option<PathBuf>,
+    ) -> Result<WorkerDataHandle, WorkerDataError> {
+        let socket_owner = socket_path.map(|path| {
+            let inode = fs::symlink_metadata(&path).ok().map(|m| (m.dev(), m.ino()));
+            SocketOwner { path, inode }
+        });
         listener.set_nonblocking(true)?;
+        let handover_clone = listener.try_clone()?;
         let shared = Arc::clone(&self.shared);
         let sessions = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
         let sessions_accept = Arc::clone(&sessions);
@@ -497,7 +570,8 @@ impl WorkerDataDaemon {
 
         Ok(WorkerDataHandle {
             daemon: self.clone(),
-            socket_path: Mutex::new(Some(path)),
+            socket_owner: Mutex::new(socket_owner),
+            listener: Mutex::new(Some(handover_clone)),
             listener_thread: Mutex::new(Some(listener_thread)),
             session_threads: sessions,
         })
@@ -508,10 +582,160 @@ impl WorkerDataDaemon {
     pub fn start_in_process(&self) -> WorkerDataHandle {
         WorkerDataHandle {
             daemon: self.clone(),
-            socket_path: Mutex::new(None),
+            socket_owner: Mutex::new(None),
+            listener: Mutex::new(None),
             listener_thread: Mutex::new(None),
             session_threads: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Export a complete portable [`WorkerDataSnapshot`] of all local Rings (entries, sequence
+    /// bounds, per-reader cursors) and Queues (ready + in-flight items, metadata) for side-by-side
+    /// `vN -> v(N+1)` daemon handover.
+    pub fn export_state(&self) -> WorkerDataSnapshot {
+        let cat = self
+            .shared
+            .catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut rings: Vec<NamedRingSnapshot> = cat
+            .rings_by_name
+            .iter()
+            .filter_map(|(name, &id)| {
+                let ring = cat.rings.get(&id)?;
+                Some(NamedRingSnapshot {
+                    id,
+                    name: name.clone(),
+                    state: ring.export_snapshot(),
+                })
+            })
+            .collect();
+        rings.sort_by_key(|r| r.id);
+
+        let mut queues: Vec<NamedQueueSnapshot> = cat
+            .queues_by_name
+            .iter()
+            .filter_map(|(name, &id)| {
+                let queue = cat.queues.get(&id)?;
+                Some(NamedQueueSnapshot {
+                    id,
+                    name: name.clone(),
+                    state: queue.export_snapshot(),
+                })
+            })
+            .collect();
+        queues.sort_by_key(|q| q.id);
+
+        WorkerDataSnapshot {
+            next_object_id: cat.next_id,
+            next_delivery_id: self.shared.next_delivery_id.load(Ordering::Acquire),
+            rings,
+            queues,
+        }
+    }
+
+    /// Atomically import a [`WorkerDataSnapshot`] (e.g. from a draining `vN` daemon) into this
+    /// daemon's catalog, validating limits and invariants before replacing state.
+    pub fn import_state(&self, snapshot: WorkerDataSnapshot) -> Result<(), WorkerDataError> {
+        if snapshot.rings.len() > self.shared.config.max_rings {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "snapshot ring count {} exceeds max_rings {}",
+                snapshot.rings.len(),
+                self.shared.config.max_rings
+            )));
+        }
+        if snapshot.queues.len() > self.shared.config.max_queues {
+            return Err(WorkerDataError::InvalidConfig(format!(
+                "snapshot queue count {} exceeds max_queues {}",
+                snapshot.queues.len(),
+                self.shared.config.max_queues
+            )));
+        }
+
+        let mut new_rings_by_name = HashMap::with_capacity(snapshot.rings.len());
+        let mut new_rings = HashMap::with_capacity(snapshot.rings.len());
+        let mut max_id = 0u64;
+
+        for r in snapshot.rings {
+            if r.name.is_empty() {
+                return Err(WorkerDataError::InvalidConfig(
+                    "snapshot ring name must not be empty".into(),
+                ));
+            }
+            if r.state.capacity > self.shared.config.max_ring_capacity {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "snapshot ring {:?} capacity {} exceeds max_ring_capacity {}",
+                    r.name, r.state.capacity, self.shared.config.max_ring_capacity
+                )));
+            }
+            if r.state.max_readers > self.shared.config.max_readers_per_ring {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "snapshot ring {:?} max_readers {} exceeds max_readers_per_ring {}",
+                    r.name, r.state.max_readers, self.shared.config.max_readers_per_ring
+                )));
+            }
+            if new_rings_by_name.contains_key(&r.name) || new_rings.contains_key(&r.id) {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "duplicate ring {:?} (id={}) in snapshot",
+                    r.name, r.id
+                )));
+            }
+            let ring = Arc::new(LocalRing::from_snapshot(r.state)?);
+            max_id = max_id.max(r.id);
+            new_rings_by_name.insert(r.name, r.id);
+            new_rings.insert(r.id, ring);
+        }
+
+        let mut new_queues_by_name = HashMap::with_capacity(snapshot.queues.len());
+        let mut new_queues = HashMap::with_capacity(snapshot.queues.len());
+        let delivery_gen = Arc::clone(&self.shared.next_delivery_id);
+
+        for q in snapshot.queues {
+            if q.name.is_empty() {
+                return Err(WorkerDataError::InvalidConfig(
+                    "snapshot queue name must not be empty".into(),
+                ));
+            }
+            if q.state.capacity > self.shared.config.max_queue_capacity as usize {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "snapshot queue {:?} capacity {} exceeds max_queue_capacity {}",
+                    q.name, q.state.capacity, self.shared.config.max_queue_capacity
+                )));
+            }
+            if new_queues_by_name.contains_key(&q.name)
+                || new_queues.contains_key(&q.id)
+                || new_rings.contains_key(&q.id)
+            {
+                return Err(WorkerDataError::InvalidConfig(format!(
+                    "duplicate queue {:?} (id={}) in snapshot",
+                    q.name, q.id
+                )));
+            }
+            let queue = Arc::new(LocalMultiReaderQueue::from_snapshot(
+                q.state,
+                Arc::clone(&delivery_gen),
+            )?);
+            max_id = max_id.max(q.id);
+            new_queues_by_name.insert(q.name, q.id);
+            new_queues.insert(q.id, queue);
+        }
+
+        let next_id = snapshot.next_object_id.max(max_id.saturating_add(1)).max(1);
+        self.shared
+            .next_delivery_id
+            .fetch_max(snapshot.next_delivery_id.max(1), Ordering::AcqRel);
+
+        let mut cat = self
+            .shared
+            .catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cat.next_id = next_id;
+        cat.rings_by_name = new_rings_by_name;
+        cat.rings = new_rings;
+        cat.queues_by_name = new_queues_by_name;
+        cat.queues = new_queues;
+        Ok(())
     }
 
     /// Return current daemon statistics.
@@ -545,21 +769,19 @@ impl WorkerDataDaemon {
 /// RAII handle to a running [`WorkerDataDaemon`].
 ///
 /// Stops the accept listener, signals all session threads to exit, removes the bound Unix socket
-/// file, and joins every spawned thread cleanly on [`Drop`].
+/// file (only if its on-disk inode still matches this daemon's bound socket and it was not handed
+/// over), and joins every spawned thread cleanly on [`Drop`].
 pub struct WorkerDataHandle {
     daemon: WorkerDataDaemon,
-    socket_path: Mutex<Option<PathBuf>>,
+    socket_owner: Mutex<Option<SocketOwner>>,
+    listener: Mutex<Option<UnixListener>>,
     listener_thread: Mutex<Option<JoinHandle<()>>>,
     session_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl fmt::Debug for WorkerDataHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sock = self
-            .socket_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let sock = self.socket_path();
         f.debug_struct("WorkerDataHandle")
             .field("socket_path", &sock)
             .field("stats", &self.daemon.stats())
@@ -573,12 +795,63 @@ impl WorkerDataHandle {
         &self.daemon
     }
 
-    /// Bound Unix domain socket path, if started via [`WorkerDataDaemon::start_unix`].
+    /// Bound Unix domain socket path, if started via [`WorkerDataDaemon::start_unix`] or
+    /// [`WorkerDataDaemon::bind_with_listener`] with a path (and not yet detached/handed over).
     pub fn socket_path(&self) -> Option<PathBuf> {
-        self.socket_path
+        self.socket_owner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(|o| o.path.clone())
+    }
+
+    /// Disarm socket-path unlinking on shutdown/drop, returning the previously owned path (if any).
+    ///
+    /// Call this before shutting down a draining `vN` daemon when a successor `v(N+1)` owns the
+    /// same socket path.
+    pub fn detach_socket_path(&self) -> Option<PathBuf> {
+        self.socket_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|o| o.path)
+    }
+
+    /// Hand over the active [`UnixListener`] FD (cloned) and socket path to a side-by-side
+    /// successor `v(N+1)`, disarming socket-path unlinking on this `vN` handle so shutting down
+    /// `vN` can never delete the handed-over socket.
+    pub fn handover(&self) -> Result<(UnixListener, Option<PathBuf>), WorkerDataError> {
+        let guard = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = guard.as_ref().ok_or(WorkerDataError::Closed)?;
+        let listener_clone = listener.try_clone()?;
+        let path = self.detach_socket_path();
+        Ok((listener_clone, path))
+    }
+
+    /// Export a complete portable [`WorkerDataSnapshot`] of all local Rings and Queues.
+    pub fn export_state(&self) -> WorkerDataSnapshot {
+        self.daemon.export_state()
+    }
+
+    /// Atomically import a [`WorkerDataSnapshot`] into this running daemon.
+    pub fn import_state(&self, snapshot: WorkerDataSnapshot) -> Result<(), WorkerDataError> {
+        self.daemon.import_state(snapshot)
+    }
+
+    /// Block until `stop` becomes `true` (or shutdown is triggered), then perform a clean bounded
+    /// drain and shutdown.
+    pub fn serve_until(&self, stop: &AtomicBool) {
+        let sleep_step = self
+            .daemon
+            .shared
+            .config
+            .session_poll_interval
+            .clamp(Duration::from_millis(1), Duration::from_millis(25));
+        while !stop.load(Ordering::Acquire) && !self.daemon.shared.shutdown.load(Ordering::Acquire)
+        {
+            thread::sleep(sleep_step);
+        }
+        self.shutdown();
     }
 
     /// Attach a pre-established [`RingEndpoint`] (e.g. from [`RingPair::create`]) directly to this
@@ -607,38 +880,99 @@ impl WorkerDataHandle {
         self.daemon.stats()
     }
 
-    /// Stop the listener and all active sessions cleanly, joining every thread. Idempotent.
+    /// Stop the listener and all active sessions cleanly, unlinking the Unix socket only if its
+    /// on-disk inode still matches this daemon's bound socket, and joining every thread within
+    /// [`DEFAULT_SHUTDOWN_TIMEOUT`]. Idempotent.
     pub fn shutdown(&self) {
+        let _ = self.shutdown_with_timeout(DEFAULT_SHUTDOWN_TIMEOUT);
+    }
+
+    /// Stop the listener and all active sessions cleanly, joining every thread within `timeout`.
+    ///
+    /// Returns `true` if the listener and all session threads exited and were joined within
+    /// `timeout`, or `false` if any thread was still running when `timeout` elapsed. Idempotent.
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
         self.daemon.shared.shutdown.store(true, Ordering::SeqCst);
+        let deadline = Instant::now().checked_add(timeout);
 
-        let sock_path = self
-            .socket_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        // Release our cloned listener FD and claim socket ownership atomically under the same
+        // lock ordering (`listener` -> `socket_owner`) as `handover()` so a concurrent handover
+        // cannot lose its socket to unlink.
+        let owned_sock = {
+            let mut listener_guard = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = listener_guard.take();
+            self.socket_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        };
 
-        if let Some(handle) = self
+        let mut all_joined = true;
+
+        let listener_handle = self
             .listener_thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .take();
+        if let Some(handle) = listener_handle
+            && let Some(unfinished) = try_join_handle_bounded(handle, deadline)
         {
-            let _ = handle.join();
+            *self
+                .listener_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(unfinished);
+            all_joined = false;
         }
 
-        if let Some(path) = sock_path {
-            let _ = fs::remove_file(path);
+        // Inode-safe unlink: only remove the socket path if it still refers to the exact
+        // `(st_dev, st_ino)` bound by this daemon (and was not detached/handed over).
+        if let Some(owned) = owned_sock
+            && let Some((expected_dev, expected_ino)) = owned.inode
+            && let Ok(meta) = fs::symlink_metadata(&owned.path)
+            && meta.dev() == expected_dev
+            && meta.ino() == expected_ino
+        {
+            let _ = fs::remove_file(&owned.path);
         }
 
-        let handles = std::mem::take(
+        let mut handles = std::mem::take(
             &mut *self
                 .session_threads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        for h in handles {
-            let _ = h.join();
+        let mut remaining = Vec::new();
+        while let Some(h) = handles.pop() {
+            if let Some(unfinished) = try_join_handle_bounded(h, deadline) {
+                remaining.push(unfinished);
+                all_joined = false;
+            }
         }
+        if !remaining.is_empty() {
+            self.session_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(remaining);
+        }
+        all_joined
+    }
+}
+
+fn try_join_handle_bounded(
+    handle: JoinHandle<()>,
+    deadline: Option<Instant>,
+) -> Option<JoinHandle<()>> {
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return None;
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Some(handle);
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1064,6 +1398,14 @@ fn send_with_shutdown(
     poll_interval: Duration,
     max_wait: Duration,
 ) -> Result<(), RingError> {
+    // Attempt an immediate non-blocking send first so an already-completed in-flight request
+    // delivers its reply cleanly even if `shutdown` was signaled concurrently.
+    match endpoint.try_send(msg) {
+        Ok(()) => return Ok(()),
+        Err(RingError::Full) => {}
+        Err(err) => return Err(err),
+    }
+
     let deadline = Instant::now().checked_add(max_wait);
     loop {
         if shutdown.load(Ordering::Acquire) {
