@@ -349,6 +349,9 @@ pub struct RecvMsgOutput {
     pub rights_fds: Vec<i32>,
     /// Received `SCM_CREDENTIALS` (populated when `SO_PASSCRED` is enabled).
     pub creds: Option<PeerCredentials>,
+    /// Additional socket-level ancillary control messages (e.g. `IPV6_PKTINFO`, `IPV6_ORIGDSTADDR`,
+    /// `IP_ORIGDSTADDR`).
+    pub extra_cmsgs: Vec<LinuxCmsg>,
 }
 
 impl RecvMsgOutput {
@@ -361,6 +364,7 @@ impl RecvMsgOutput {
         if !self.rights_fds.is_empty() {
             out.push(LinuxCmsg::Rights(self.rights_fds.clone()));
         }
+        out.extend(self.extra_cmsgs.iter().cloned());
         out
     }
 }
@@ -776,6 +780,55 @@ impl NetSubsystem {
             .map(|v| Arc::clone(v.tasks()))
     }
 
+    /// Validate explicit `SCM_CREDENTIALS` on `AF_UNIX` `sendmsg(2)` (Linux `scm_check_creds`).
+    ///
+    /// - Negative PIDs always fail with `ESRCH`.
+    /// - Naming a PID other than the caller's own requires `CAP_SYS_ADMIN` (`EPERM` if lacking),
+    ///   and the target PID must refer to a currently live task (`ESRCH` if absent or reaped).
+    fn validate_scm_credentials(
+        &self,
+        thread: &RegisteredThread,
+        caller: PeerCredentials,
+        req: PeerCredentials,
+    ) -> Result<(), Errno> {
+        const CAP_SYS_ADMIN_BIT: u64 = 1u64 << 21;
+        if req.pid < 0 {
+            return Err(Errno::ESRCH);
+        }
+        if req.pid == 0 || req.pid == caller.pid {
+            return Ok(());
+        }
+        let Some(tasks) = self.resolve_tasks() else {
+            return Ok(());
+        };
+        let caller_pid = caller.pid as u32;
+        let target_pid = req.pid as u32;
+        let mut caller_seen = false;
+        let mut caller_has_sys_admin = false;
+        let mut target_alive = false;
+        for task_handle in tasks.alive_tasks() {
+            let Some(meta) = tasks.task_meta(thread, task_handle) else {
+                continue;
+            };
+            if meta.tgid == caller_pid {
+                caller_seen = true;
+                if (tasks.caps(task_handle).effective & CAP_SYS_ADMIN_BIT) != 0 {
+                    caller_has_sys_admin = true;
+                }
+            }
+            if meta.tgid == target_pid || meta.tid == target_pid {
+                target_alive = true;
+            }
+        }
+        if caller_seen && !caller_has_sys_admin {
+            return Err(Errno::EPERM);
+        }
+        if !target_alive {
+            return Err(Errno::ESRCH);
+        }
+        Ok(())
+    }
+
     fn resolve_epoll(&self) -> Option<Arc<EpollRegistry>> {
         self.vfs
             .read()
@@ -984,6 +1037,17 @@ impl NetSubsystem {
     /// Drain queued outbound external NIC TX frames into `sink`, delivering any deferred wakes.
     pub fn drain_nic_tx(&self, sink: &mut impl TxFrameSink) -> usize {
         let (n, actions) = self.stack.drain_tx_batch(sink, self.now_us());
+        self.execute_deferred(actions, None, None);
+        n
+    }
+
+    /// Move queued outbound external NIC TX frames into `out` without copying payloads (`O(1)`
+    /// swap when `out` is empty), delivering any deferred wakes.
+    pub fn drain_nic_tx_frames(
+        &self,
+        out: &mut std::collections::VecDeque<crate::wire::nic::CapturedFrame>,
+    ) -> usize {
+        let (n, actions) = self.stack.drain_tx_frames(out, self.now_us());
         self.execute_deferred(actions, None, None);
         n
     }
@@ -1380,6 +1444,17 @@ impl NetSubsystem {
                 }
                 InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
                 InetSocketKey::Udp { id, domain } => {
+                    // Linux allows `bind(AF_UNSPEC)` on an unbound `AF_INET` socket
+                    // with `0.0.0.0:0` as a compatibility quirk without locking the
+                    // local address/port (so a subsequent `connect` + `AF_UNSPEC`
+                    // disconnect resets `getsockname` back to `0.0.0.0:0`).
+                    if domain == AF_INET as u8 && matches!(addr, LinuxSockAddr::Unspec) {
+                        let local = self.stack.udp_getsockname(id)?;
+                        if local.port != 0 {
+                            return Err(Errno::EINVAL);
+                        }
+                        return Ok(());
+                    }
                     let sa = linux_to_inet_addr(domain, addr)?;
                     let _ = self.stack.udp_bind(id, sa)?;
                     Ok(())
@@ -1681,7 +1756,12 @@ impl NetSubsystem {
                         );
                         return self.stack.udp_connect(id, unspec);
                     }
-                    let sa = linux_to_inet_addr(domain, addr)?;
+                    let sa = match (domain as u16, addr) {
+                        (AF_INET6, LinuxSockAddr::Inet(v4, port)) => {
+                            SocketAddr::new(IpAddrBytes::to_ipv6_mapped(*v4), *port)
+                        }
+                        _ => linux_to_inet_addr(domain, addr)?,
+                    };
                     self.stack.udp_connect(id, sa)
                 }
                 InetSocketKey::Icmp { .. } => Err(net_errno::EOPNOTSUPP),
@@ -1939,8 +2019,8 @@ impl NetSubsystem {
         buf: &mut [u8],
         flags: MsgFlags,
     ) -> Result<(usize, Option<LinuxSockAddr>, MsgFlags), Errno> {
-        let (_guard, sock, _fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
-        self.recvfrom_resolved(vfs, thread, sock, buf, flags)
+        let (_guard, sock, fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        self.recvfrom_resolved(vfs, thread, sock, buf, flags, fd_flags)
     }
 
     fn recvfrom_resolved(
@@ -1950,41 +2030,37 @@ impl NetSubsystem {
         sock: ResolvedSocket,
         buf: &mut [u8],
         flags: MsgFlags,
+        fd_flags: OpenFlags,
     ) -> Result<(usize, Option<LinuxSockAddr>, MsgFlags), Errno> {
         match sock {
             ResolvedSocket::Inet(key) => match key {
-                InetSocketKey::TcpControl { id, domain } => {
+                InetSocketKey::TcpControl { id, .. } => {
                     let tcp_id = TcpSocketId::Control(id);
                     let peek = flags.contains(MsgFlags::PEEK);
                     let (n, actions) = self.stack.tcp_recv(tcp_id, buf, peek, self.now_us())?;
                     self.execute_deferred(actions, Some(vfs), Some(thread));
                     self.maybe_wake_tx();
-                    let peer = self
-                        .stack
-                        .tcp_getpeername(tcp_id)
-                        .ok()
-                        .map(|sa| inet_addr_to_linux(domain, sa));
-                    Ok((n, peer, MsgFlags::EMPTY))
+                    // Linux `tcp_recvmsg` does not populate `msg_name` / `src_addr` for stream sockets.
+                    Ok((n, None, MsgFlags::EMPTY))
                 }
-                InetSocketKey::TcpConn { handle, domain } => {
+                InetSocketKey::TcpConn { handle, .. } => {
                     let tcp_id = TcpSocketId::Conn(handle);
                     let peek = flags.contains(MsgFlags::PEEK);
                     let (n, actions) = self.stack.tcp_recv(tcp_id, buf, peek, self.now_us())?;
                     self.execute_deferred(actions, Some(vfs), Some(thread));
                     self.maybe_wake_tx();
-                    let peer = self
-                        .stack
-                        .tcp_getpeername(tcp_id)
-                        .ok()
-                        .map(|sa| inet_addr_to_linux(domain, sa));
-                    Ok((n, peer, MsgFlags::EMPTY))
+                    Ok((n, None, MsgFlags::EMPTY))
                 }
                 InetSocketKey::Udp { id, domain } => {
                     match self.stack.udp_recvfrom(id, buf, flags) {
                         Ok((n, src, out_flags)) => {
                             Ok((n, Some(inet_addr_to_linux(domain, src)), out_flags))
                         }
-                        Err(Errno::EAGAIN) if self.udp_is_rd_shutdown(id) => {
+                        Err(Errno::EAGAIN)
+                            if self.udp_is_rd_shutdown(id)
+                                && !fd_flags.contains(OpenFlags::NONBLOCK)
+                                && !flags.contains(MsgFlags::DONTWAIT) =>
+                        {
                             Ok((0, None, MsgFlags::EMPTY))
                         }
                         Err(e) => Err(e),
@@ -2058,6 +2134,12 @@ impl NetSubsystem {
 
         if control.rights_fds.len() > SCM_MAX_FD {
             return Err(Errno::EINVAL);
+        }
+
+        // Validate explicit `SCM_CREDENTIALS` against caller credentials & live tasks
+        // (Linux `scm_check_creds` in `net/core/scm.c`).
+        if let Some(req_creds) = control.creds {
+            self.validate_scm_credentials(thread, caller_creds, req_creds)?;
         }
 
         let udest = match dest {
@@ -2162,17 +2244,96 @@ impl NetSubsystem {
         flags: MsgFlags,
         max_rights: usize,
     ) -> Result<RecvMsgOutput, Errno> {
-        let (_guard, sock, _fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
+        let (_guard, sock, fd_flags) = Self::resolve_fd(vfs, thread, fd_table, fd)?;
 
         let ResolvedSocket::Unix(ep) = sock else {
+            if let ResolvedSocket::Inet(InetSocketKey::Udp { id, domain }) = sock {
+                return match self.stack.udp_recvfrom_with_meta(id, buf, flags) {
+                    Ok((
+                        bytes,
+                        src,
+                        dst,
+                        out_flags,
+                        (ipv6_recvpktinfo, ipv6_recvorigdstaddr, ip_recvorigdstaddr),
+                    )) => {
+                        let mut extra_cmsgs = Vec::new();
+                        if ipv6_recvpktinfo && domain == AF_INET6 as u8 {
+                            let ip6_bytes = if dst.ip.version == 6 {
+                                dst.ip.bytes
+                            } else {
+                                IpAddrBytes::to_ipv6_mapped(
+                                    dst.ip.to_v4().unwrap_or(Ipv4Addr::UNSPECIFIED),
+                                )
+                                .bytes
+                            };
+                            let ifindex: u32 = if dst.ip.is_loopback()
+                                || dst.ip.to_v4_mapped().is_some_and(|v4| v4.is_loopback())
+                            {
+                                1
+                            } else {
+                                2
+                            };
+                            let mut data = Vec::with_capacity(20);
+                            data.extend_from_slice(&ip6_bytes);
+                            data.extend_from_slice(&ifindex.to_le_bytes());
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 41,     // IPPROTO_IPV6
+                                cmsg_type: 50, // IPV6_PKTINFO
+                                data,
+                            });
+                        }
+                        if ipv6_recvorigdstaddr && domain == AF_INET6 as u8 {
+                            let (data, _) =
+                                encode_sockaddr(&inet_addr_to_linux(AF_INET6 as u8, dst), 28);
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 41,     // IPPROTO_IPV6
+                                cmsg_type: 74, // IPV6_ORIGDSTADDR
+                                data,
+                            });
+                        }
+                        if ip_recvorigdstaddr && let Some(v4) = dst.ip.to_v4() {
+                            let (data, _) = encode_sockaddr(&LinuxSockAddr::Inet(v4, dst.port), 16);
+                            extra_cmsgs.push(LinuxCmsg::Raw {
+                                level: 0,      // IPPROTO_IP
+                                cmsg_type: 20, // IP_ORIGDSTADDR
+                                data,
+                            });
+                        }
+                        Ok(RecvMsgOutput {
+                            bytes,
+                            flags: out_flags,
+                            src_addr: Some(inet_addr_to_linux(domain, src)),
+                            rights_fds: Vec::new(),
+                            creds: None,
+                            extra_cmsgs,
+                        })
+                    }
+                    Err(Errno::EAGAIN)
+                        if self.udp_is_rd_shutdown(id)
+                            && !fd_flags.contains(OpenFlags::NONBLOCK)
+                            && !flags.contains(MsgFlags::DONTWAIT) =>
+                    {
+                        Ok(RecvMsgOutput {
+                            bytes: 0,
+                            flags: MsgFlags::EMPTY,
+                            src_addr: None,
+                            rights_fds: Vec::new(),
+                            creds: None,
+                            extra_cmsgs: Vec::new(),
+                        })
+                    }
+                    Err(e) => Err(e),
+                };
+            }
             let (bytes, src_addr, out_flags) =
-                self.recvfrom_resolved(vfs, thread, sock, buf, flags)?;
+                self.recvfrom_resolved(vfs, thread, sock, buf, flags, fd_flags)?;
             return Ok(RecvMsgOutput {
                 bytes,
                 flags: out_flags,
                 src_addr,
                 rights_fds: Vec::new(),
                 creds: None,
+                extra_cmsgs: Vec::new(),
             });
         };
 
@@ -2229,6 +2390,7 @@ impl NetSubsystem {
             src_addr,
             rights_fds: installed_fds,
             creds: out.creds,
+            extra_cmsgs: Vec::new(),
         })
     }
 
@@ -2544,7 +2706,12 @@ impl FileOps for InetSocketFileOps {
             InetSocketKey::Udp { id, .. } => {
                 match self.net.stack.udp_recvfrom(id, buf, MsgFlags::EMPTY) {
                     Ok((n, _, _)) => Ok(n),
-                    Err(Errno::EAGAIN) if self.net.udp_is_rd_shutdown(id) => Ok(0),
+                    Err(Errno::EAGAIN)
+                        if self.net.udp_is_rd_shutdown(id)
+                            && !ctx.flags.contains(OpenFlags::NONBLOCK) =>
+                    {
+                        Ok(0)
+                    }
                     Err(e) => Err(e),
                 }
             }

@@ -458,8 +458,8 @@ fn run(args: &[String]) -> Res<()> {
     };
     let (dict_iters, ring_frames, ring_batch, ring_pipe) = (num(3)?, num(4)?, num(5)?, num(6)?);
     let (queue_rounds, queue_batch, msg) = (num(7)?, num(8)?, num(9)?);
-    if msg < 8 || ring_frames == 0 || ring_pipe == 0 || ring_batch == 0 || dict_iters == 0 {
-        return Err("sizes must be nonzero and msg_bytes >= 8".into());
+    if msg < 8 || ring_frames == 0 || ring_pipe == 0 || ring_batch == 0 {
+        return Err("ring sizes must be nonzero and msg_bytes >= 8".into());
     }
     let t0 = Instant::now();
     let mut t1 = t0;
@@ -470,7 +470,9 @@ fn run(args: &[String]) -> Res<()> {
 
     let mut c = Conn::open(&args[0], &args[1])?;
     let tag = &args[2];
-    dict(&mut c, tag, dict_iters, msg)?;
+    if dict_iters > 0 {
+        dict(&mut c, tag, dict_iters, msg)?;
+    }
     ring(&mut c, tag, ring_frames, ring_batch, ring_pipe, msg)?;
     if queue_rounds > 0 {
         queue(&mut c, tag, queue_rounds, queue_batch, msg)?;

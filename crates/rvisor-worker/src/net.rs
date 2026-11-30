@@ -5,33 +5,64 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 use rvisor_ring::DEFAULT_SPIN_ITERS;
 use rvisor_worker_switch::{
-    AliasDirectory, DnsError, EgressBlock, EgressPolicy, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, LocationLookup, MonotonicClock, NicPort, RateLimits,
-    SandboxRegistration, SharedMemNicPort, StandbySwitch, Switch, SwitchConfig, SwitchError,
-    SwitchUpgradeError, UdpTunnelTransport, UpgradeCommitSummary, UpgradePrepareSummary,
-    UpstreamResolver, derive_subkey,
+    AliasDirectory, DedicatedIngressIp, DnsError, EgressBlock, EgressPolicy, HostSocketUplink,
+    HostUplinkConfig, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationLookup,
+    MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, StandbySwitch,
+    Switch, SwitchConfig, SwitchError, SwitchUpgradeError, UdpTunnelTransport,
+    UpgradeCommitSummary, UpgradePrepareSummary, UpstreamResolver, derive_subkey,
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Fixed local IPv4 address assigned to every sandbox's `eth0` (`rvisor-kernel-net::DEFAULT_LOCAL_IPV4`).
+const SANDBOX_LOCAL_IPV4: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 
-/// `--net*` flags of the worker personality.
+/// How internet-bound packets leave the worker's virtual switch (`--egress-uplink`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum EgressUplinkMode {
+    /// No uplink: external egress stays denied unless an edge tunnel carries it.
+    #[default]
+    None,
+    /// Unprivileged host-socket uplink (`HostSocketUplink`): terminates sandbox flows
+    /// in a userspace TCP/UDP gateway and opens ordinary host sockets.
+    Host,
+}
+
+impl EgressUplinkMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "host" => Some(Self::Host),
+            _ => None,
+        }
+    }
+}
+
+/// `--net*` and `--egress-uplink*` flags of the worker personality.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetConfig {
-    /// Interim: the worker is not told a sandbox's tenant, so every sandbox on this
-    /// worker is placed in this one tenant. This is not tenant isolation.
+    /// Tenant of a sandbox whose spawn push names none (a control plane older than
+    /// `SPAWN_TENANT_PROTOCOL_VERSION`).
     pub tenant_id: TenantId,
     /// Egress port blocks handed out one per sandbox (single machine: no port-block group).
     pub egress_blocks: Vec<(Ipv4Addr, u16, u16)>,
+    /// Internet egress uplink mode (`--egress-uplink <none|host>`).
+    pub egress_uplink: EgressUplinkMode,
+    /// Additional CIDRs permitted by the host-socket uplink (`--egress-uplink-allow <cidr>`),
+    /// layered on top of `HostSocketUplink`'s default SSRF guardrails.
+    pub egress_uplink_allow: Vec<IpCidr>,
+    /// Additional CIDRs denied by the host-socket uplink (`--egress-uplink-deny <cidr>`),
+    /// checked before `egress_uplink_allow` and built-in rules.
+    pub egress_uplink_deny: Vec<IpCidr>,
 }
 
 /// The NIC socket a warden started with `--nic-socket` listens on, beside its control socket.
@@ -54,13 +85,43 @@ struct Attached {
     egress_blocks: Vec<EgressBlock>,
 }
 
-fn build_switch_config(worker_id: WorkerId, region_id: u16, tunnel_key: [u8; 32]) -> SwitchConfig {
-    SwitchConfig::new(
+fn build_switch_config(
+    cfg: &NetConfig,
+    worker_id: WorkerId,
+    region_id: u16,
+    tunnel_key: [u8; 32],
+) -> SwitchConfig {
+    let mut config = SwitchConfig::new(
         worker_id,
         region_id,
         tunnel_key,
         derive_subkey(&tunnel_key, b"rvisor-worker switch policy tokens"),
-    )
+    );
+    if cfg.egress_uplink == EgressUplinkMode::Host {
+        config.special_egress_allow = cfg.egress_uplink_allow.clone();
+    }
+    config
+}
+
+fn attach_uplink_if_configured(
+    switch: &Arc<Switch>,
+    egress_uplink: EgressUplinkMode,
+    allow: &[IpCidr],
+    deny: &[IpCidr],
+) -> io::Result<Option<Arc<HostSocketUplink>>> {
+    match egress_uplink {
+        EgressUplinkMode::None => Ok(None),
+        EgressUplinkMode::Host => {
+            let uplink_cfg = HostUplinkConfig {
+                allow: allow.to_vec(),
+                deny: deny.to_vec(),
+                ..HostUplinkConfig::default()
+            };
+            Ok(Some(HostSocketUplink::attach(switch, uplink_cfg).map_err(
+                |e| io::Error::other(format!("attach host egress uplink: {e}")),
+            )?))
+        }
+    }
 }
 
 fn build_egress_blocks(cfg: &NetConfig, region_id: u16) -> Vec<EgressBlock> {
@@ -78,12 +139,16 @@ fn build_egress_blocks(cfg: &NetConfig, region_id: u16) -> Vec<EgressBlock> {
 
 pub struct WorkerNet {
     switch: Arc<Switch>,
+    switch_thread: Mutex<Option<JoinHandle<()>>>,
+    uplink: Mutex<Option<Arc<HostSocketUplink>>>,
     clock: Arc<WorkerClock>,
+    region_id: u16,
     tenant_id: TenantId,
+    egress_uplink: EgressUplinkMode,
+    egress_uplink_allow: Vec<IpCidr>,
     free_blocks: Mutex<Vec<EgressBlock>>,
     pool_configured: bool,
     attached: Mutex<HashMap<JobId, Attached>>,
-    run_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl WorkerNet {
@@ -95,7 +160,7 @@ impl WorkerNet {
         region_id: u16,
         tunnel_key: [u8; 32],
     ) -> io::Result<Self> {
-        let config = build_switch_config(worker_id, region_id, tunnel_key);
+        let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
         let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
             .map_err(|e| io::Error::other(format!("switch tunnel bind: {e}")))?;
         let clock = Arc::new(WorkerClock(Instant::now()));
@@ -110,19 +175,29 @@ impl WorkerNet {
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
         let switch = Arc::new(switch);
+        let uplink = attach_uplink_if_configured(
+            &switch,
+            cfg.egress_uplink,
+            &cfg.egress_uplink_allow,
+            &cfg.egress_uplink_deny,
+        )?;
         let sw = Arc::clone(&switch);
-        let handle = thread::Builder::new()
+        let switch_thread = thread::Builder::new()
             .name("worker-switch".into())
             .spawn(move || sw.run())?;
         let free_blocks = build_egress_blocks(cfg, region_id);
         Ok(Self {
             switch,
+            switch_thread: Mutex::new(Some(switch_thread)),
+            uplink: Mutex::new(uplink),
             clock,
+            region_id,
             tenant_id: cfg.tenant_id,
+            egress_uplink: cfg.egress_uplink,
+            egress_uplink_allow: cfg.egress_uplink_allow.clone(),
             free_blocks: Mutex::new(free_blocks),
             pool_configured: !cfg.egress_blocks.is_empty(),
             attached: Mutex::new(HashMap::new()),
-            run_thread: Mutex::new(Some(handle)),
         })
     }
 
@@ -146,9 +221,33 @@ impl WorkerNet {
         self.lock_blocks().len()
     }
 
-    /// Interim seam: the tenant of a sandbox is the worker's configured tenant.
-    fn tenant_of(&self, _job_id: JobId) -> TenantId {
-        self.tenant_id
+    /// The tenant the control plane named for the job, or `--net-tenant` on a session
+    /// older than `SPAWN_TENANT_PROTOCOL_VERSION`, which names none.
+    fn tenant_of(&self, pushed: Option<TenantId>) -> TenantId {
+        pushed.unwrap_or(self.tenant_id)
+    }
+
+    fn sandbox_egress_policy(&self) -> EgressPolicy {
+        match self.egress_uplink {
+            EgressUplinkMode::None => EgressPolicy::deny_all(),
+            EgressUplinkMode::Host => {
+                let mut cidrs = Vec::with_capacity(self.egress_uplink_allow.len() + 2);
+                cidrs.extend_from_slice(&self.egress_uplink_allow);
+                cidrs.push(IpCidr::v4(Ipv4Addr::UNSPECIFIED, 0));
+                cidrs.push(IpCidr::v6(Ipv6Addr::UNSPECIFIED, 0));
+                EgressPolicy::allow_cidrs(cidrs)
+            }
+        }
+    }
+
+    fn sandbox_dedicated_ingress_ips(&self) -> Vec<DedicatedIngressIp> {
+        match self.egress_uplink {
+            EgressUplinkMode::None => Vec::new(),
+            EgressUplinkMode::Host => vec![DedicatedIngressIp {
+                region_id: self.region_id,
+                ip: IpAddr::V4(SANDBOX_LOCAL_IPV4),
+            }],
+        }
     }
 
     /// Register `job_id` and send its NIC to the warden (process `warden_pid`) listening on
@@ -156,13 +255,14 @@ impl WorkerNet {
     pub fn attach(
         &self,
         job_id: JobId,
+        tenant_id: Option<TenantId>,
         epoch: PlacementEpoch,
         lease_deadline: Instant,
         nic_socket: &Path,
         warden_pid: u32,
     ) -> Result<(), String> {
         let block = self.take_block()?;
-        let tenant_id = self.tenant_of(job_id);
+        let tenant_id = self.tenant_of(tenant_id);
         let registered = (|| {
             let sock = connect_by(nic_socket, Instant::now() + NIC_HANDOVER_TIMEOUT)
                 .map_err(|e| format!("connect warden NIC socket: {e}"))?;
@@ -187,8 +287,8 @@ impl WorkerNet {
                     epoch,
                     lease_deadline_ms: self.clock.ms_at(lease_deadline),
                     egress_blocks: block.into_iter().collect(),
-                    dedicated_ingress_ips: Vec::new(),
-                    egress_policy: EgressPolicy::deny_all(),
+                    dedicated_ingress_ips: self.sandbox_dedicated_ingress_ips(),
+                    egress_policy: self.sandbox_egress_policy(),
                     rate_limits: RateLimits::UNLIMITED,
                     nic: Arc::clone(&port) as Arc<dyn NicPort>,
                     imported_state: None,
@@ -268,9 +368,15 @@ impl WorkerNet {
     /// Idempotent: calling `stop` multiple times is safe.
     pub fn stop(&self) {
         self.switch.stop();
-        if let Some(handle) = self.lock_run_thread().take() {
-            let _ = handle.join();
+        if let Some(t) = self
+            .switch_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = t.join();
         }
+        let _ = self.uplink.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     fn take_block(&self) -> Result<Option<EgressBlock>, String> {
@@ -294,16 +400,6 @@ impl WorkerNet {
     fn lock_attached(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, Attached>> {
         self.attached.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    fn lock_run_thread(&self) -> std::sync::MutexGuard<'_, Option<thread::JoinHandle<()>>> {
-        self.run_thread.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-impl Drop for WorkerNet {
-    fn drop(&mut self) {
-        self.stop();
-    }
 }
 
 /// Standby worker-side virtual switch prepared to take over all live sandboxes from an active
@@ -315,7 +411,11 @@ impl Drop for WorkerNet {
 pub struct StandbyWorkerNet {
     standby: StandbySwitch,
     clock: Arc<WorkerClock>,
+    region_id: u16,
     tenant_id: TenantId,
+    egress_uplink: EgressUplinkMode,
+    egress_uplink_allow: Vec<IpCidr>,
+    egress_uplink_deny: Vec<IpCidr>,
     configured_blocks: Vec<EgressBlock>,
     pool_configured: bool,
 }
@@ -331,7 +431,7 @@ impl StandbyWorkerNet {
         tunnel_key: [u8; 32],
         switch_sock: &UnixStream,
     ) -> Result<Self, SwitchUpgradeError> {
-        let config = build_switch_config(worker_id, region_id, tunnel_key);
+        let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
         let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
             .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Tunnel(e)))?;
         let clock = Arc::new(WorkerClock(Instant::now()));
@@ -349,7 +449,11 @@ impl StandbyWorkerNet {
         Ok(Self {
             standby,
             clock,
+            region_id,
             tenant_id: cfg.tenant_id,
+            egress_uplink: cfg.egress_uplink,
+            egress_uplink_allow: cfg.egress_uplink_allow.clone(),
+            egress_uplink_deny: cfg.egress_uplink_deny.clone(),
             configured_blocks: build_egress_blocks(cfg, region_id),
             pool_configured: !cfg.egress_blocks.is_empty(),
         })
@@ -395,21 +499,38 @@ impl StandbyWorkerNet {
             .collect();
 
         let switch = Arc::new(switch);
+        let uplink = attach_uplink_if_configured(
+            &switch,
+            self.egress_uplink,
+            &self.egress_uplink_allow,
+            &self.egress_uplink_deny,
+        )
+        .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
         let sw = Arc::clone(&switch);
-        let handle = thread::Builder::new()
+        let switch_thread = thread::Builder::new()
             .name("worker-switch".into())
             .spawn(move || sw.run())
             .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
 
         Ok(WorkerNet {
             switch,
+            switch_thread: Mutex::new(Some(switch_thread)),
+            uplink: Mutex::new(uplink),
             clock: self.clock,
+            region_id: self.region_id,
             tenant_id: self.tenant_id,
+            egress_uplink: self.egress_uplink,
+            egress_uplink_allow: self.egress_uplink_allow,
             free_blocks: Mutex::new(free_blocks),
             pool_configured: self.pool_configured,
             attached: Mutex::new(attached),
-            run_thread: Mutex::new(Some(handle)),
         })
+    }
+}
+
+impl Drop for WorkerNet {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -498,7 +619,14 @@ mod tests {
         let me = std::process::id();
 
         let err = net
-            .attach(JobId::new(1, 1), PlacementEpoch(1), lease, &path, me + 1)
+            .attach(
+                JobId::new(1, 1),
+                None,
+                PlacementEpoch(1),
+                lease,
+                &path,
+                me + 1,
+            )
             .unwrap_err();
         assert!(err.contains("not by the warden"), "{err}");
         let (mut impostor, _) = listener.accept().unwrap();
@@ -511,7 +639,7 @@ mod tests {
             "no NIC to an impostor"
         );
 
-        net.attach(JobId::new(1, 2), PlacementEpoch(1), lease, &path, me)
+        net.attach(JobId::new(1, 2), None, PlacementEpoch(1), lease, &path, me)
             .unwrap();
         let (warden, _) = listener.accept().unwrap();
         WardenShmNicHandle::attach_from_peer_default(&warden).expect("NIC for the warden");
@@ -551,7 +679,14 @@ mod tests {
         let lease = start + Duration::from_secs(60);
         let job = JobId::new(1, 3);
         let err = net
-            .attach(job, PlacementEpoch(1), lease, &path, std::process::id())
+            .attach(
+                job,
+                None,
+                PlacementEpoch(1),
+                lease,
+                &path,
+                std::process::id(),
+            )
             .unwrap_err();
         let took = start.elapsed();
         assert!(err.contains("connect warden NIC socket"), "{err}");
@@ -564,5 +699,29 @@ mod tests {
         drop(queued);
         drop(listener);
         net.stop();
+    }
+
+    #[test]
+    fn host_egress_uplink_attaches_and_stops_cleanly() {
+        let cfg = NetConfig {
+            egress_uplink: EgressUplinkMode::Host,
+            egress_uplink_allow: vec!["127.0.0.1/32".parse().unwrap()],
+            egress_uplink_deny: vec!["10.0.0.0/8".parse().unwrap()],
+            ..NetConfig::default()
+        };
+        let net = WorkerNet::start(&cfg, 1, 0, [9; 32]).unwrap();
+        let uplink = net
+            .uplink
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("host uplink attached")
+            .clone();
+        assert!(uplink.stats().running);
+        net.stop();
+        // Once both `WorkerNet` and the local `Arc` drop, the gateway thread stops and joins.
+        drop(net);
+        assert!(Arc::strong_count(&uplink) == 1);
+        drop(uplink);
     }
 }

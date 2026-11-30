@@ -1,4 +1,4 @@
-//! Zero-dependency CRC32C checksums, fast keyed hashing, clocks, and CSPRNG token generation.
+//! Hardware-accelerated CRC32C checksums, fast keyed hashing, clocks, and CSPRNG token generation.
 
 use std::collections::hash_map::RandomState;
 use std::fs::File;
@@ -7,122 +7,16 @@ use std::io::Read;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Pure-Rust slice-by-16 CRC32C (Castagnoli, polynomial `0x82F6_3B78`) lookup tables (16 KiB,
-/// L1d-resident on modern x86_64/arm64 CPUs).
-const CRC32C_TABLES: [[u32; 256]; 16] = {
-    let mut tables = [[0u32; 256]; 16];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            if c & 1 != 0 {
-                c = 0x82F6_3B78 ^ (c >> 1);
-            } else {
-                c >>= 1;
-            }
-            k += 1;
-        }
-        tables[0][i] = c;
-        i += 1;
-    }
-    let mut t = 1usize;
-    while t < 16 {
-        let mut j = 0usize;
-        while j < 256 {
-            let prev = tables[t - 1][j];
-            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
-            j += 1;
-        }
-        t += 1;
-    }
-    tables
-};
-
 /// Compute CRC32C (Castagnoli) over `data`.
 #[inline]
 pub fn crc32c(data: &[u8]) -> u32 {
-    crc32c_update(0, data)
+    crc32c::crc32c(data)
 }
 
-#[cfg(not(feature = "crc-bench"))]
-pub use crc32c_slice16 as crc32c_update;
-
-#[cfg(feature = "crc-bench")]
-static CRC32C_CRATE: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| match std::env::var("RVISOR_DATA_CRC32C").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("slice-by-16") => false,
-        Ok("crc32c-crate") => true,
-        other => panic!("RVISOR_DATA_CRC32C must be slice-by-16 or crc32c-crate, got {other:?}"),
-    });
-
-/// The implementation `crc32c_update` uses with the `crc-bench` feature, read once from
-/// `RVISOR_DATA_CRC32C` on first use: `slice-by-16` (the default) or `crc32c-crate`.
-#[cfg(feature = "crc-bench")]
-pub fn crc32c_impl() -> &'static str {
-    if *CRC32C_CRATE {
-        "crc32c-crate"
-    } else {
-        "slice-by-16"
-    }
-}
-
-/// Update an existing CRC32C checksum with `data` through the implementation [`crc32c_impl`]
-/// names.
-#[cfg(feature = "crc-bench")]
+/// Update an existing CRC32C checksum with `data`.
 #[inline]
 pub fn crc32c_update(initial: u32, data: &[u8]) -> u32 {
-    if *CRC32C_CRATE {
-        crc32c::crc32c_append(initial, data)
-    } else {
-        crc32c_slice16(initial, data)
-    }
-}
-
-/// Update an existing CRC32C checksum with `data` using pure-Rust slice-by-16 lookup tables.
-#[inline]
-pub fn crc32c_slice16(initial: u32, data: &[u8]) -> u32 {
-    let mut crc = !initial;
-    let (chunks16, tail) = data.as_chunks::<16>();
-    for &c in chunks16 {
-        let w0 = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
-        let w1 = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-        let w2 = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
-        let w3 = u32::from_le_bytes([c[12], c[13], c[14], c[15]]);
-        crc = CRC32C_TABLES[15][(w0 & 0xFF) as usize]
-            ^ CRC32C_TABLES[14][((w0 >> 8) & 0xFF) as usize]
-            ^ CRC32C_TABLES[13][((w0 >> 16) & 0xFF) as usize]
-            ^ CRC32C_TABLES[12][((w0 >> 24) & 0xFF) as usize]
-            ^ CRC32C_TABLES[11][(w1 & 0xFF) as usize]
-            ^ CRC32C_TABLES[10][((w1 >> 8) & 0xFF) as usize]
-            ^ CRC32C_TABLES[9][((w1 >> 16) & 0xFF) as usize]
-            ^ CRC32C_TABLES[8][((w1 >> 24) & 0xFF) as usize]
-            ^ CRC32C_TABLES[7][(w2 & 0xFF) as usize]
-            ^ CRC32C_TABLES[6][((w2 >> 8) & 0xFF) as usize]
-            ^ CRC32C_TABLES[5][((w2 >> 16) & 0xFF) as usize]
-            ^ CRC32C_TABLES[4][((w2 >> 24) & 0xFF) as usize]
-            ^ CRC32C_TABLES[3][(w3 & 0xFF) as usize]
-            ^ CRC32C_TABLES[2][((w3 >> 8) & 0xFF) as usize]
-            ^ CRC32C_TABLES[1][((w3 >> 16) & 0xFF) as usize]
-            ^ CRC32C_TABLES[0][((w3 >> 24) & 0xFF) as usize];
-    }
-    let (chunks8, remainder) = tail.as_chunks::<8>();
-    for &c in chunks8 {
-        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
-        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-        crc = CRC32C_TABLES[7][(lo & 0xFF) as usize]
-            ^ CRC32C_TABLES[6][((lo >> 8) & 0xFF) as usize]
-            ^ CRC32C_TABLES[5][((lo >> 16) & 0xFF) as usize]
-            ^ CRC32C_TABLES[4][((lo >> 24) & 0xFF) as usize]
-            ^ CRC32C_TABLES[3][(hi & 0xFF) as usize]
-            ^ CRC32C_TABLES[2][((hi >> 8) & 0xFF) as usize]
-            ^ CRC32C_TABLES[1][((hi >> 16) & 0xFF) as usize]
-            ^ CRC32C_TABLES[0][((hi >> 24) & 0xFF) as usize];
-    }
-    for &b in remainder {
-        crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
-    }
-    !crc
+    crc32c::crc32c_append(initial, data)
 }
 
 /// Fast keyed non-cryptographic `BuildHasher` (wyhash-style 128-bit multiply-fold) with zero
@@ -351,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn crc32c_slice_by_16_matches_castagnoli_vector_and_reference() {
+    fn crc32c_matches_castagnoli_vector_and_reference() {
         // Standard RFC 3720 / Castagnoli check value for ASCII "123456789".
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0);
@@ -399,34 +293,10 @@ mod tests {
     }
 
     #[test]
-    fn crc32c_slice16_passes_rfc3720_known_answers() {
+    fn crc32c_passes_rfc3720_known_answers() {
         for (data, want) in rfc3720_known_answers() {
-            assert_eq!(crc32c_slice16(0, &data), want, "{data:?}");
-        }
-    }
-
-    #[cfg(feature = "crc-bench")]
-    #[test]
-    fn crc32c_crate_passes_known_answers_and_matches_slice16_on_random_inputs() {
-        for (data, want) in rfc3720_known_answers() {
-            assert_eq!(crc32c::crc32c_append(0, &data), want, "{data:?}");
-        }
-        let mut state = 0x0DDB_1A5E_5BAD_5EEDu64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for _ in 0..2000 {
-            let len = (next() % 9000) as usize;
-            let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-            let initial = next() as u32;
-            assert_eq!(
-                crc32c::crc32c_append(initial, &data),
-                crc32c_slice16(initial, &data),
-                "len {len}"
-            );
+            assert_eq!(crc32c(&data), want, "{data:?}");
+            assert_eq!(crc32c_update(0, &data), want, "{data:?}");
         }
     }
 }

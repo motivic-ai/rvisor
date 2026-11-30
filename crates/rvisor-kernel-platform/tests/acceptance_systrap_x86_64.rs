@@ -93,6 +93,13 @@ fn map_backing(
 
 unsafe extern "C" {
     fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
+    fn prctl(
+        option: core::ffi::c_int,
+        arg2: core::ffi::c_ulong,
+        arg3: core::ffi::c_ulong,
+        arg4: core::ffi::c_ulong,
+        arg5: core::ffi::c_ulong,
+    ) -> core::ffi::c_int;
     fn waitpid(
         pid: core::ffi::c_int,
         status: *mut core::ffi::c_int,
@@ -1050,26 +1057,36 @@ fn systrap_x86_64_new_stub_is_fresh_after_a_destroyed_one() {
             .collect();
         fds.sort();
         assert_eq!(fds, ["3", "4"], "round {round}: fresh stub fds");
-        let mut counts: Vec<String> = fs::read_dir(format!("/proc/{pid}/task"))
-            .expect("read stub tasks")
-            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-            .map(|tid: i32| {
-                let status = fs::read_to_string(format!("/proc/{pid}/task/{tid}/status"))
-                    .expect("task status");
-                status
-                    .lines()
-                    .find_map(|l| l.strip_prefix("Seccomp_filters:"))
-                    .unwrap_or("?")
-                    .trim()
-                    .to_owned()
-            })
-            .collect();
-        counts.sort();
+        // Slot 0 finishes installing its standalone vCPU filter asynchronously after
+        // `new_address_space` returns; poll briefly so we verify Thread 0 (1 MM filter) +
+        // slot 0 (1 standalone vCPU filter) converge to ["1", "1"] even before `run()`.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let counts = loop {
+            let mut counts: Vec<String> = fs::read_dir(format!("/proc/{pid}/task"))
+                .expect("read stub tasks")
+                .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                .map(|tid: i32| {
+                    let status = fs::read_to_string(format!("/proc/{pid}/task/{tid}/status"))
+                        .expect("task status");
+                    status
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+                        .unwrap_or("?")
+                        .trim()
+                        .to_owned()
+                })
+                .collect();
+            counts.sort();
+            if counts == ["1", "1"] || counts == ["?", "?"] || Instant::now() >= deadline {
+                break counts;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
         // Kernels before 5.9 have no `Seccomp_filters` line.
         if counts != ["?", "?"] {
             assert_eq!(
                 counts,
-                ["1", "2"],
+                ["1", "1"],
                 "round {round}: Thread 0 + slot 0 filters"
             );
         }
@@ -3286,6 +3303,10 @@ fn systrap_x86_64_mt_per_thread_tids_filters_and_reuse() {
         tasks, expected,
         "MM thread + one thread per slot, tids from the kernel"
     );
+    let slot0_tid = threads
+        .iter()
+        .find(|&&(slot, _)| slot == 0)
+        .map(|&(_, tid)| tid);
     for tid in tasks {
         let status = fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")).expect("status");
         assert!(
@@ -3297,11 +3318,12 @@ fn systrap_x86_64_mt_per_thread_tids_filters_and_reuse() {
             .find_map(|l| l.strip_prefix("Seccomp_filters:"))
             .map(|v| v.trim().parse::<u32>().unwrap());
         if let Some(n) = filters {
-            assert_eq!(
-                n,
-                if tid == pid { 1 } else { 2 },
-                "thread {tid} filter count"
-            );
+            let expected = if tid == pid || Some(tid) == slot0_tid {
+                1
+            } else {
+                2
+            };
+            assert_eq!(n, expected, "thread {tid} filter count");
         }
     }
     assert_eq!(spinner.kick_and_wait(plat.as_ref()), Ok(Exit::Kicked));
@@ -4257,4 +4279,191 @@ fn systrap_x86_64_ut_private_file_pages_are_never_patched() {
     env.plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
     env.host.release_region(file.id).expect("release file");
     env.host.unregister_source(src).expect("unregister");
+}
+
+/// Destroying or dropping never-run address spaces whose pipelined slot-0 vCPU thread may
+/// still be booting (or already parked at `STATE_STUB_READY`) leaves zero unreaped
+/// children/zombies and zero leaked file descriptors.
+#[test]
+fn systrap_x86_64_pipelined_slot0_destroy_before_run_leaves_zero_leaks() {
+    const HELPER_ENV: &str = "RVISOR_SYSTRAP_SLOT0_LEAK_HELPER";
+    const PR_SET_CHILD_SUBREAPER: core::ffi::c_int = 36;
+
+    if std::env::var_os(HELPER_ENV).is_none() {
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let child = std::process::Command::new(exe)
+            .env(HELPER_ENV, "1")
+            .args([
+                "--exact",
+                "systrap_x86_64_pipelined_slot0_destroy_before_run_leaves_zero_leaks",
+                "--nocapture",
+            ])
+            .spawn()
+            .expect("spawn isolated subreaper helper");
+        let mut guard = ChildGuard(Some(child));
+        let status = guard
+            .0
+            .as_mut()
+            .expect("child")
+            .wait()
+            .expect("wait helper");
+        guard.0 = None;
+        assert!(
+            status.success(),
+            "subreaper leak-check helper failed: {status}"
+        );
+        return;
+    }
+
+    fn count_self_fds() -> usize {
+        fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .filter_map(Result::ok)
+            .count()
+    }
+
+    // Become a subreaper so any leaked or reparented descendant is caught by waitpid(-1).
+    // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)` takes integer arguments.
+    let rc = unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    assert_eq!(rc, 0, "PR_SET_CHILD_SUBREAPER failed");
+
+    // Warm up process-global singletons (sealed code memfd, raw-cloned spawner) once
+    // before recording the baseline fd count.
+    drop(SeccompTrapPlatform::new().expect("warmup platform"));
+    let fds_before = count_self_fds();
+
+    {
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");
+        let mem = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc_backing");
+
+        // 32 never-run spaces mixing immediate destroy, destroy after map, and brief-delay
+        // destroy so slot 0 is hit both in-flight and parked at STATE_STUB_READY.
+        for i in 0..32usize {
+            let space = plat.new_address_space().expect("new_address_space");
+            match i % 3 {
+                0 => {}
+                1 => {
+                    map_backing(
+                        &plat,
+                        space,
+                        0x0040_0000,
+                        mem.id,
+                        0,
+                        PAGE_SIZE,
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map");
+                }
+                _ => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            plat.destroy_address_space(space)
+                .expect("destroy_address_space");
+        }
+
+        // 4 more never-run spaces cleaned up via `drop(plat)`.
+        for _ in 0..4 {
+            let _space = plat.new_address_space().expect("held space");
+        }
+
+        drop(plat);
+        host.release_region(mem.id).expect("release_region");
+    }
+
+    // Zero remaining children or zombies under this subreaper.
+    let mut status: core::ffi::c_int = 0;
+    // SAFETY: `waitpid(-1, &mut status, WNOHANG)` checks for any remaining child process.
+    let wrc = unsafe {
+        waitpid(-1, &raw mut status, 1 /* WNOHANG */)
+    };
+    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    assert!(
+        wrc == -1 && err == Errno::ECHILD.raw(),
+        "leaked child/zombie remained after destroy/drop: waitpid(-1)={wrc}, errno={err}"
+    );
+
+    let fds_after = count_self_fds();
+    assert_eq!(
+        fds_after, fds_before,
+        "file descriptor leak: before={fds_before}, after={fds_after}"
+    );
+}
+
+/// Racing slot-0 first-run adoption against concurrent slot-1 creation and `BOOT_SIG`
+/// delivery across 16 fresh address spaces must never lose `BOOT_SIG` or hang.
+#[test]
+fn systrap_x86_64_pipelined_slot0_concurrent_first_run_and_slot1_creation() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat = Arc::new(SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("plat"));
+    let mem = host
+        .alloc_backing(PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    // `mov eax, 39 (SYS_GETPID); syscall`
+    let code: [u8; 7] = [0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05];
+    write_region_bytes(mem.base, 0, &code);
+
+    const CODE_VA: u64 = 0x0040_0000;
+    const STACK_TOP: u64 = 0x7eff_ff00_0000;
+
+    for round in 0..16usize {
+        let space = plat.new_address_space().expect("new_address_space");
+        map_backing(
+            plat.as_ref(),
+            space,
+            CODE_VA,
+            mem.id,
+            0,
+            PAGE_SIZE,
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let vcpu_a = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu_a");
+        let vcpu_b = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu_b");
+        let barrier = Arc::new(Barrier::new(2));
+
+        let spawn_runner = |vcpu: VcpuId| {
+            let plat = Arc::clone(&plat);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut regs = X86_64::init_user_regs(CODE_VA, STACK_TOP);
+                barrier.wait();
+                let exit = plat.run(vcpu, space, &mut regs);
+                (exit, regs.orig_rax)
+            })
+        };
+
+        let ha = spawn_runner(vcpu_a);
+        let hb = spawn_runner(vcpu_b);
+        let (exit_a, nr_a) = ha.join().expect("thread A panicked");
+        let (exit_b, nr_b) = hb.join().expect("thread B panicked");
+
+        assert_eq!(exit_a, Ok(Exit::Syscall), "round {round}: vcpu_a exit");
+        assert_eq!(nr_a, syscall::SYS_GETPID, "round {round}: vcpu_a orig_rax");
+        assert_eq!(exit_b, Ok(Exit::Syscall), "round {round}: vcpu_b exit");
+        assert_eq!(nr_b, syscall::SYS_GETPID, "round {round}: vcpu_b orig_rax");
+
+        plat.destroy_vcpu(vcpu_a).expect("destroy vcpu_a");
+        plat.destroy_vcpu(vcpu_b).expect("destroy vcpu_b");
+        plat.destroy_address_space(space)
+            .expect("destroy_address_space");
+    }
+
+    drop(plat);
+    host.release_region(mem.id).expect("release_region");
 }

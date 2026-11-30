@@ -173,7 +173,7 @@ fn attach_live_sandbox(
         WardenShmNicHandle::attach_from_peer_default(&stream).expect("attach shm nic handle")
     });
 
-    net.attach(job_id, epoch, lease_deadline, &sock_path, me)
+    net.attach(job_id, None, epoch, lease_deadline, &sock_path, me)
         .expect("WorkerNet::attach");
     let handle = accept_thread.join().expect("join warden accept thread");
 
@@ -318,6 +318,9 @@ fn test_net_config() -> NetConfig {
             (Ipv4Addr::new(198, 51, 100, 10), 11_024, 1024),
             (Ipv4Addr::new(198, 51, 100, 10), 12_048, 1024),
         ],
+        egress_uplink: rvisor_worker::EgressUplinkMode::None,
+        egress_uplink_allow: Vec::new(),
+        egress_uplink_deny: Vec::new(),
     }
 }
 

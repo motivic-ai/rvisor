@@ -7,7 +7,7 @@ use rvisor_kernel_abi::fcntl::O_NONBLOCK;
 use rvisor_kernel_arch::arm64::syscall::SYS_IOCTL as SYS_IOCTL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_IOCTL as SYS_IOCTL_X86_64;
 use rvisor_kernel_core::kind::AddressSpace;
-use rvisor_kernel_fs::{FileKind, GuestMemoryIo, OpenFlags};
+use rvisor_kernel_fs::{FileKind, GuestMemoryIo, OpenFlags, PinnedBacking};
 use rvisor_kernel_mm::MmError;
 use rvisor_kernel_net::sockabi::{
     FIONBIO, FIONREAD, IFREQ_LEN, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
@@ -166,5 +166,17 @@ impl GuestMemoryIo for TaskMemory<'_> {
         self.mm
             .copy_out(self.address_space, addr, src)
             .map_err(MmError::to_errno)
+    }
+
+    fn pin_backing(&self, addr: u64, len: u64, write: bool) -> Result<PinnedBacking, Errno> {
+        let pinned = self
+            .mm
+            .pin_backing(self.address_space, addr, len, write)
+            .map_err(MmError::to_errno)?;
+        Ok(PinnedBacking {
+            extent: pinned.extent,
+            space_id: pinned.space_id,
+            hold: pinned.hold,
+        })
     }
 }

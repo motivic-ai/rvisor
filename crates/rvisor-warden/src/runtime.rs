@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::{BlobId, BlobStore};
 use rvisor_kernel_abi::errno::Errno;
@@ -24,14 +24,17 @@ use rvisor_kernel_sys::{
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables};
 use rvisor_protocol::{HostArch, JobId, JobTier};
+use rvisor_warden_control::LeaseFence;
+use rvisor_warden_data::{DeadlineBreachEvent, LeaseGuardian, LeaseWatchdogHandle};
 use rvisor_warden_guestfs::{GuestFs, GuestFsConfig, MaintenanceKind, with_calling_thread_group};
 use rvisor_warden_snapshot::{
-    BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, PassPolicy, RestoreInput,
-    RestoreMode, RestoreOptions, SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage,
+    BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, GuestCpuFeatures,
+    PassPolicy, RestoreInput, RestoreMode, RestoreOptions, SchemaRegistry, SnapshotEngine,
+    SnapshotError, SnapshotLineage,
 };
 
 use crate::error::WardenError;
-use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WeakMmHost};
+use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost};
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
 };
@@ -239,6 +242,11 @@ enum RestoreGuestfsEvent {
     Clone { job_id: JobId, epoch: u64 },
 }
 
+/// Default idle wakeup cap for [`LeaseGuardian::spawn_watchdog`] (the watchdog sleeps on a
+/// condition variable until the exact earliest safe stop deadline and wakes immediately on
+/// lease changes).
+const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
+
 /// Handle to a live guest sandbox running `run_task_loop` on a dedicated OS thread.
 ///
 /// Supports live stop-the-world snapshots ([`Self::snapshot_live`]), lazy restore
@@ -248,6 +256,7 @@ enum RestoreGuestfsEvent {
 pub struct RunningSandbox {
     quiescence: Arc<QuiescenceDomain>,
     guestfs: Arc<GuestFs>,
+    data_file: Option<WardenDataFile>,
     exited: Arc<AtomicBool>,
     control: TaskControl,
     done_rx: Option<mpsc::Receiver<SandboxCompletion>>,
@@ -257,6 +266,9 @@ pub struct RunningSandbox {
     tty: Option<TtyHandle>,
     guest_tx: Option<WardenGuestTxHandle>,
     pass_driver: Option<BackgroundPassHandle>,
+    lease_guardian: Option<Arc<LeaseGuardian>>,
+    lease_watchdog: Option<LeaseWatchdogHandle>,
+    lease_breaches: Arc<Mutex<Vec<DeadlineBreachEvent>>>,
 }
 
 impl RunningSandbox {
@@ -424,7 +436,13 @@ impl RunningSandbox {
         manifest_id: &BlobId,
         options: RestoreOptions,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
-        Self::restore_on_backend_with_nic(backend, store, manifest_id, options, None)
+        Self::restore_on_backend_with_fs(
+            backend,
+            store,
+            manifest_id,
+            options,
+            SandboxFsConfig::default(),
+        )
     }
 
     /// [`Self::restore_on_backend`] with `eth0` attached to the NIC received over `nic`.
@@ -435,6 +453,28 @@ impl RunningSandbox {
         options: RestoreOptions,
         nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Self::restore_on_backend_with_fs(
+            backend,
+            store,
+            manifest_id,
+            options,
+            SandboxFsConfig {
+                nic,
+                ..SandboxFsConfig::default()
+            },
+        )
+    }
+
+    /// Same as [`Self::restore_on_backend`], applying NIC and data-mount configuration from `fs`
+    /// (`nic`, `data_socket`, `data_worker_socket`, `data_namespace`, `data_lease_guardian`,
+    /// `data_lease_safety_margin`) to the restored sandbox's fresh `/run/rvisor`.
+    pub fn restore_on_backend_with_fs(
+        backend: PlatformBackend,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+        fs: SandboxFsConfig,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         let registry = ensure_host_initialized();
         let resolved = match backend {
             PlatformBackend::Auto => Self::resolve_auto_backend()?,
@@ -442,13 +482,13 @@ impl RunningSandbox {
         };
         match resolved {
             PlatformBackend::Auto | PlatformBackend::Ptrace => {
-                Self::restore_ptrace_with_registry(registry, store, manifest_id, options, nic)
+                Self::restore_ptrace_with_registry(registry, store, manifest_id, options, fs)
             }
             PlatformBackend::Kvm => {
-                Self::restore_kvm_with_registry(registry, store, manifest_id, options, nic)
+                Self::restore_kvm_with_registry(registry, store, manifest_id, options, fs)
             }
             PlatformBackend::SeccompTrap => {
-                Self::restore_systrap_with_registry(registry, store, manifest_id, options, nic)
+                Self::restore_systrap_with_registry(registry, store, manifest_id, options, fs)
             }
         }
     }
@@ -462,12 +502,12 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
-        nic: Option<NicSource>,
+        fs: SandboxFsConfig,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         use rvisor_kernel_platform::PtracePlatform;
 
         let platform = Arc::new(PtracePlatform::with_registry(registry)?);
-        Self::restore_with_platform(platform, store, manifest_id, options, nic)
+        Self::restore_with_platform_and_fs(platform, store, manifest_id, options, fs)
     }
 
     #[cfg(not(all(
@@ -479,7 +519,7 @@ impl RunningSandbox {
         _store: &Arc<dyn BlobStore>,
         _manifest_id: &BlobId,
         _options: RestoreOptions,
-        _nic: Option<NicSource>,
+        _fs: SandboxFsConfig,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -494,13 +534,13 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
-        nic: Option<NicSource>,
+        fs: SandboxFsConfig,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         use rvisor_kernel_platform::KvmPlatform;
 
         let platform = Arc::new(KvmPlatform::with_registry(registry)?);
         let vdso_fast_path = platform.guest_tsc_is_host_tsc();
-        Self::restore_with_vdso(platform, store, manifest_id, options, nic, vdso_fast_path)
+        Self::restore_with_fs_and_vdso(platform, store, manifest_id, options, fs, vdso_fast_path)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -509,7 +549,7 @@ impl RunningSandbox {
         _store: &Arc<dyn BlobStore>,
         _manifest_id: &BlobId,
         _options: RestoreOptions,
-        _nic: Option<NicSource>,
+        _fs: SandboxFsConfig,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -527,12 +567,12 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
-        nic: Option<NicSource>,
+        fs: SandboxFsConfig,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         use rvisor_kernel_platform::SeccompTrapPlatform;
 
         let platform = Arc::new(SeccompTrapPlatform::with_registry(registry)?);
-        Self::restore_with_platform(platform, store, manifest_id, options, nic)
+        Self::restore_with_platform_and_fs(platform, store, manifest_id, options, fs)
     }
 
     #[cfg(not(all(
@@ -544,7 +584,7 @@ impl RunningSandbox {
         _store: &Arc<dyn BlobStore>,
         _manifest_id: &BlobId,
         _options: RestoreOptions,
-        _nic: Option<NicSource>,
+        _fs: SandboxFsConfig,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -584,7 +624,8 @@ impl RunningSandbox {
         vdso_fast_path: bool,
     ) -> Result<Self, WardenError> {
         let _ = ensure_host_initialized();
-        let guest_cpu = boot_guest_cpu();
+        let recorded_guest_cpu = crate::cpu_snapshot::capture_host_guest_cpu();
+        let guest_cpu = active_arch_guest_cpu(recorded_guest_cpu).unwrap_or_else(boot_guest_cpu);
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         fs_config.arm64_hwcap = hwcap;
         fs_config.arm64_hwcap2 = hwcap2;
@@ -718,6 +759,7 @@ impl RunningSandbox {
             mm,
             fs,
             guest_cpu,
+            recorded_guest_cpu,
             setup_thread,
             as_handle,
             1,
@@ -748,17 +790,37 @@ impl RunningSandbox {
         options: RestoreOptions,
         nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
-        Self::restore_with_vdso(platform, store, manifest_id, options, nic, true)
+        Self::restore_with_platform_and_fs(
+            platform,
+            store,
+            manifest_id,
+            options,
+            SandboxFsConfig {
+                nic,
+                ..SandboxFsConfig::default()
+            },
+        )
     }
 
-    /// [`Self::restore_with_platform`] with the vDSO fast path chosen as in
-    /// [`Self::launch_with_vdso`].
-    fn restore_with_vdso<P: Platform + 'static>(
+    /// [`Self::restore_with_platform`] with explicit data-mount / filesystem configuration.
+    pub fn restore_with_platform_and_fs<P: Platform + 'static>(
         platform: Arc<P>,
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
-        nic: Option<NicSource>,
+        fs_override: SandboxFsConfig,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Self::restore_with_fs_and_vdso(platform, store, manifest_id, options, fs_override, true)
+    }
+
+    /// [`Self::restore_with_platform_and_fs`] with the vDSO fast path chosen as in
+    /// [`Self::launch_with_vdso`].
+    fn restore_with_fs_and_vdso<P: Platform + 'static>(
+        platform: Arc<P>,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+        fs_override: SandboxFsConfig,
         vdso_fast_path: bool,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         let _ = ensure_host_initialized();
@@ -795,6 +857,24 @@ impl RunningSandbox {
             SnapshotEngine::restore_snapshot(store, manifest_id, options, &mut restore_input)?;
         tasks.drain_deferred_list(&mut restore_deferred, &setup_thread, |_| {});
 
+        let recorded_guest_cpu =
+            match crate::cpu_snapshot::check_host_can_restore_manifest(&restored.manifest) {
+                Ok(cpu) => cpu,
+                Err(err) => {
+                    for &(_, h) in &restored.restored_spaces {
+                        let _ = mm.destroy_address_space(&setup_thread, h);
+                    }
+                    destroy_file_contents(
+                        mm.as_ref(),
+                        &restored.lazy_backing_files,
+                        &restored.restored_files,
+                        &setup_thread,
+                    );
+                    drop(mm);
+                    return Err(WardenError::Snapshot(err));
+                }
+            };
+
         let Some(&(as_oid, as_handle)) = restored.restored_spaces.first() else {
             destroy_file_contents(
                 mm.as_ref(),
@@ -808,19 +888,28 @@ impl RunningSandbox {
             )));
         };
 
-        // TODO(#457): restore recorded `guest_cpu` from snapshot manifest once #467 merges,
-        // verify `host_cpu_features().is_superset_of(&recorded)`, and refuse when
-        // `!rvisor_kernel_platform::guest_pac_keys_disabled()`.
-        let guest_cpu = boot_guest_cpu();
+        // Preserve the manifest's recorded boot-time `guest_cpu` when present so the
+        // restored sandbox keeps showing and re-recording the original CPU feature view
+        // rather than recomputing it from the new host (Issue #457 / #960). Fall back
+        // to the host's boot view only for legacy manifests with `guest_cpu == None`.
+        let sandbox_guest_cpu =
+            recorded_guest_cpu.or_else(crate::cpu_snapshot::capture_host_guest_cpu);
+        let guest_cpu = active_arch_guest_cpu(sandbox_guest_cpu).unwrap_or_else(boot_guest_cpu);
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         // Note: `template`, `region`, `tier`, and `lifetime` currently use placeholder
         // defaults matching cold-boot launch (`SandboxFsConfig::default()`) until real
         // sandbox metadata is carried in the snapshot manifest.
+        let nic = fs_override.nic;
         let fs_cfg = SandboxFsConfig {
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
                 .with_sandbox_epoch(restored.sandbox_epoch),
             arm64_hwcap: hwcap,
             arm64_hwcap2: hwcap2,
+            data_socket: fs_override.data_socket,
+            data_worker_socket: fs_override.data_worker_socket,
+            data_namespace: fs_override.data_namespace,
+            data_lease_guardian: fs_override.data_lease_guardian,
+            data_lease_safety_margin: fs_override.data_lease_safety_margin,
             ..SandboxFsConfig::default()
         };
         let fs = match SandboxFs::build(
@@ -966,6 +1055,7 @@ impl RunningSandbox {
             mm,
             fs,
             guest_cpu,
+            sandbox_guest_cpu,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -993,6 +1083,7 @@ impl RunningSandbox {
         mm: Arc<MmManager<P>>,
         fs: SandboxFs,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
+        recorded_guest_cpu: Option<GuestCpuFeatures>,
         mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
@@ -1047,6 +1138,8 @@ impl RunningSandbox {
         let fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
         let guestfs = Arc::clone(fs.guestfs());
+        let data_file = fs.data_file().cloned();
+        let initial_guardian = data_file.as_ref().and_then(|d| d.guardian().cloned());
 
         // Release the setup thread's quiescence registration before spawning the runner
         // so the setup thread never pins reclamation epochs or STW safe points.
@@ -1290,10 +1383,12 @@ impl RunningSandbox {
             profile_recorder,
             backings,
             fs_guard,
+            guest_cpu: recorded_guest_cpu,
         });
-        Ok(Self {
+        let mut sandbox = Self {
             quiescence,
             guestfs,
+            data_file,
             exited,
             control,
             done_rx: Some(done_rx),
@@ -1303,7 +1398,14 @@ impl RunningSandbox {
             tty,
             guest_tx: None,
             pass_driver: None,
-        })
+            lease_guardian: None,
+            lease_watchdog: None,
+            lease_breaches: Arc::new(Mutex::new(Vec::new())),
+        };
+        if let Some(guardian) = initial_guardian {
+            sandbox.attach_lease_guardian(guardian)?;
+        }
+        Ok(sandbox)
     }
 
     /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
@@ -1370,6 +1472,12 @@ impl RunningSandbox {
         self.live_snapshot.lineage()
     }
 
+    /// Guest-visible CPU feature descriptor active for this sandbox (captured at cold
+    /// boot or preserved from the restored snapshot manifest).
+    pub fn guest_cpu(&self) -> Option<GuestCpuFeatures> {
+        self.live_snapshot.guest_cpu()
+    }
+
     /// Queue a signal to the guest thread group and kick the running vCPU.
     pub fn send_signal(&self, signo: i32) -> Result<bool, Errno> {
         let ctrl_thread = self.quiescence.register();
@@ -1397,6 +1505,85 @@ impl RunningSandbox {
     /// Read-only accessor to the sandbox's `/run/rvisor` [`GuestFs`] coordinator.
     pub fn guestfs(&self) -> &Arc<GuestFs> {
         &self.guestfs
+    }
+
+    /// Guest-visible `/run/rvisor/data` backend, if configured on this sandbox.
+    pub fn data_file(&self) -> Option<&WardenDataFile> {
+        self.data_file.as_ref()
+    }
+
+    /// Detach all open `/run/rvisor/data` host/worker connections and wipe scoped grants for M3
+    /// clone hygiene. Returns the number of live connections detached (`0` if unconfigured).
+    pub fn detach_data_for_clone(&self) -> usize {
+        self.data_file
+            .as_ref()
+            .map_or(0, WardenDataFile::detach_for_clone)
+    }
+
+    /// Attached [`LeaseGuardian`], if one was configured in `SandboxFsConfig` or attached via
+    /// [`Self::attach_lease_guardian`].
+    pub fn lease_guardian(&self) -> Option<&Arc<LeaseGuardian>> {
+        self.lease_guardian.as_ref()
+    }
+
+    /// Snapshot of all [`DeadlineBreachEvent`]s recorded by the attached [`LeaseGuardian`].
+    pub fn lease_breaches(&self) -> Vec<DeadlineBreachEvent> {
+        self.lease_breaches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Attach a [`LeaseGuardian`] to this running sandbox with the default watchdog poll interval.
+    ///
+    /// Installs a breach callback that immediately records the [`DeadlineBreachEvent`] and stops
+    /// the guest via `SIGKILL` strictly before server-side lease TTL expiration
+    /// (`now + safety_margin >= monotonic_deadline`), and spawns the guardian's condition-variable
+    /// watchdog thread. Dropping `self` cleanly shuts down and joins the watchdog thread.
+    pub fn attach_lease_guardian(
+        &mut self,
+        guardian: Arc<LeaseGuardian>,
+    ) -> Result<(), WardenError> {
+        self.attach_lease_guardian_with_poll(guardian, DEFAULT_LEASE_WATCHDOG_POLL)
+    }
+
+    /// Same as [`Self::attach_lease_guardian`], with an explicit watchdog idle poll cap.
+    pub fn attach_lease_guardian_with_poll(
+        &mut self,
+        guardian: Arc<LeaseGuardian>,
+        max_poll_interval: Duration,
+    ) -> Result<(), WardenError> {
+        if let Some(prev) = self.lease_watchdog.take() {
+            prev.shutdown();
+        }
+        let control = self.control.clone();
+        let quiescence = Arc::clone(&self.quiescence);
+        let breaches = Arc::clone(&self.lease_breaches);
+        guardian.set_breach_callback(Arc::new(move |ev: &DeadlineBreachEvent| {
+            breaches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ev.clone());
+            let ctrl_thread = quiescence.register();
+            let _ = control.send_sigkill(&ctrl_thread);
+        }));
+        let watchdog = guardian.spawn_watchdog(max_poll_interval).map_err(|err| {
+            WardenError::Internal(format!("failed to spawn LeaseGuardian watchdog: {err}"))
+        })?;
+        self.lease_guardian = Some(guardian);
+        self.lease_watchdog = Some(watchdog);
+        Ok(())
+    }
+
+    /// Compose an optional placement [`LeaseFence`] with the attached [`LeaseGuardian`]'s
+    /// earliest safe stop deadline (whichever fires first, failing closed on unverified restored
+    /// leases).
+    pub fn effective_lease_fence_deadline(&self, fence: Option<LeaseFence>) -> Option<Instant> {
+        let fence_dl = fence.and_then(|f| f.deadline());
+        match &self.lease_guardian {
+            Some(g) => g.effective_fence_deadline(fence_dl),
+            None => fence_dl,
+        }
     }
 
     /// Attach a non-blocking [`WardenGuestTxBackend`] handling guest writes to
@@ -1507,6 +1694,9 @@ impl RunningSandbox {
     }
 
     fn stop_background_workers(&mut self) {
+        if let Some(watchdog) = self.lease_watchdog.take() {
+            watchdog.shutdown();
+        }
         if let Some(mut driver) = self.pass_driver.take() {
             driver.stop_and_join();
         }
@@ -1835,13 +2025,33 @@ fn syscall_trace_from_env() -> Option<SyscallTrace> {
     ))
 }
 
+/// Extract the active target architecture's [`rvisor_kernel_arch::CpuFeatures`] from a
+/// tagged [`GuestCpuFeatures`] descriptor.
+fn active_arch_guest_cpu(
+    guest_cpu: Option<GuestCpuFeatures>,
+) -> Option<rvisor_kernel_arch::CpuFeatures> {
+    match guest_cpu {
+        #[cfg(target_arch = "x86_64")]
+        Some(GuestCpuFeatures::X86_64(cpu)) => Some(cpu),
+        #[cfg(not(target_arch = "x86_64"))]
+        Some(GuestCpuFeatures::Arm64(cpu)) => Some(cpu),
+        _ => None,
+    }
+}
+
 /// Guest-visible CPU feature descriptor for a newly booted sandbox.
 fn boot_guest_cpu() -> rvisor_kernel_arch::CpuFeatures {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     {
         rvisor_kernel_platform::host_cpu_features().guest_view()
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
     {
         rvisor_kernel_arch::CpuFeatures::default()
     }

@@ -38,6 +38,8 @@ use rvisor_blob::{BlobId, BlobStore};
 #[cfg(unix)]
 use rvisor_protocol::{JobId, PlacementEpoch};
 #[cfg(unix)]
+use rvisor_warden_data::{DataSessionSnapshot, HandoverRestoreResult, LeaseGuardian};
+#[cfg(unix)]
 use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, BlueHandoverOutcome, CaptureOptions, CommittedSnapshot, CrashInjector,
     CrashPoint, ExtentPayloadDescriptor, ExternalFdDescriptor, GreenHandoverCallbacks,
@@ -49,9 +51,16 @@ use rvisor_warden_snapshot::{
 #[cfg(unix)]
 use crate::error::WardenError;
 #[cfg(unix)]
-use crate::runtime::{LiveSnapshotter, PlatformBackend, RunningSandbox};
+use crate::fs_mount::SandboxFsConfig;
+#[cfg(unix)]
+use crate::runtime::{LiveSnapshotter, PlatformBackend, RunningSandbox, now_unix_ms};
 #[cfg(unix)]
 use crate::snapshot::LiveRestoreInfo;
+
+/// Extent payload label carrying an encoded [`DataSessionSnapshot`] inside a [`HandoverEnvelope`]
+/// during M8 blue-green warden handover (additive, zero wire-format break).
+#[cfg(unix)]
+pub const DATA_SESSION_SNAPSHOT_EXTENT_LABEL: &str = "data_session_snapshot";
 
 /// Maximum FDs sent per `sendmsg` ancillary batch (well below Linux's `SCM_MAX_FD` = 253).
 #[cfg(unix)]
@@ -448,6 +457,36 @@ pub fn handover_live_sandbox_blue(
     injector: &CrashInjector,
     config: BlueLiveHandoverConfig,
 ) -> Result<BlueLiveHandoverResult, WardenError> {
+    handover_live_sandbox_blue_with_data(
+        snapshotter,
+        store,
+        transport,
+        lease_fence,
+        injector,
+        config,
+        None,
+    )
+}
+
+/// Same as [`handover_live_sandbox_blue`], optionally attaching an encoded [`DataSessionSnapshot`]
+/// (live held distributed leases, Ring cursors, and in-flight Queue claims) as an additive
+/// anonymous payload FD (`label = DATA_SESSION_SNAPSHOT_EXTENT_LABEL`) inside `HandoverEnvelope`.
+#[cfg(unix)]
+pub fn handover_live_sandbox_blue_with_data(
+    snapshotter: &LiveSnapshotter,
+    store: &Arc<dyn BlobStore>,
+    transport: &mut UnixSocketHandoverTransport,
+    lease_fence: &mut LeaseFence,
+    injector: &CrashInjector,
+    config: BlueLiveHandoverConfig,
+    data_snapshot: Option<&DataSessionSnapshot>,
+) -> Result<BlueLiveHandoverResult, WardenError> {
+    let encoded_data_snapshot = match data_snapshot {
+        Some(snap) => Some(snap.encode().map_err(|e| {
+            WardenError::Internal(format!("encode DataSessionSnapshot for handover: {e}"))
+        })?),
+        None => None,
+    };
     let stw_start = Instant::now();
 
     // Honor `BlueBeforePrepare` before even stopping the world.
@@ -482,6 +521,7 @@ pub fn handover_live_sandbox_blue(
 
     let mut table_images_opt = Some(table_images);
     let mut external_fds_opt = Some(external_fds);
+    let mut data_snapshot_bytes_opt = encoded_data_snapshot;
     let mut outcome_slot: Option<BlueHandoverOutcome> = None;
 
     let committed = snapshotter.snapshot_and_end(store, capture_options, &mut |committed| {
@@ -495,6 +535,7 @@ pub fn handover_live_sandbox_blue(
             handover_id: u64,
             table_images: Option<Vec<(TableImageDescriptor, OwnedFd)>>,
             external_fds: Option<Vec<(ExternalFdDescriptor, OwnedFd)>>,
+            data_snapshot_bytes: Option<Vec<u8>>,
         }
 
         impl BlueHandoverCallbacks<OwnedFd> for LiveBlueCallbacks<'_> {
@@ -511,13 +552,27 @@ pub fn handover_live_sandbox_blue(
                 let manifest_fd_idx = fds.len() as u32;
                 fds.push(manifest_fd);
 
-                let extents = vec![ExtentPayloadDescriptor {
+                let mut extents = vec![ExtentPayloadDescriptor {
                     object_id: 0,
                     label: "snapshot_manifest".into(),
                     byte_len: manifest_bytes.len() as u64,
                     fd_index: manifest_fd_idx,
                     sha256: None,
                 }];
+
+                // 1b. Optionally attach an encoded DataSessionSnapshot payload FD.
+                if let Some(data_bytes) = self.data_snapshot_bytes.take() {
+                    let data_fd = create_payload_fd(&data_bytes)?;
+                    let data_fd_idx = fds.len() as u32;
+                    fds.push(data_fd);
+                    extents.push(ExtentPayloadDescriptor {
+                        object_id: 0,
+                        label: DATA_SESSION_SNAPSHOT_EXTENT_LABEL.into(),
+                        byte_len: data_bytes.len() as u64,
+                        fd_index: data_fd_idx,
+                        sha256: None,
+                    });
+                }
 
                 // 2. Attach any table image FDs.
                 let mut tables = Vec::new();
@@ -577,6 +632,7 @@ pub fn handover_live_sandbox_blue(
             handover_id,
             table_images: table_images_opt.take(),
             external_fds: external_fds_opt.take(),
+            data_snapshot_bytes: data_snapshot_bytes_opt.take(),
         };
         let out = run_blue_handover(transport, lease_fence, injector, &mut cb);
         let should_kill_blue = out.commit_sent;
@@ -618,6 +674,63 @@ pub struct GreenLiveHandoverResult {
     pub table_fds: Vec<(TableImageDescriptor, OwnedFd)>,
 }
 
+/// Extract and decode a [`DataSessionSnapshot`] transferred in `extent_payloads` under
+/// [`DATA_SESSION_SNAPSHOT_EXTENT_LABEL`], if present.
+#[cfg(unix)]
+pub fn extract_data_session_snapshot(
+    extent_payloads: &[(ExtentPayloadDescriptor, Vec<u8>)],
+) -> Result<Option<DataSessionSnapshot>, HandoverError> {
+    let Some((_, bytes)) = extent_payloads
+        .iter()
+        .find(|(desc, _)| desc.label == DATA_SESSION_SNAPSHOT_EXTENT_LABEL)
+    else {
+        return Ok(None);
+    };
+    DataSessionSnapshot::decode(bytes)
+        .map(Some)
+        .map_err(|e| HandoverError::InvalidEnvelope(format!("invalid DataSessionSnapshot: {e}")))
+}
+
+/// Extract a [`DataSessionSnapshot`] from `extent_payloads` (if present) and restore it into
+/// `guardian` via [`DataSessionSnapshot::restore_handover`].
+#[cfg(unix)]
+pub fn restore_data_session_handover(
+    extent_payloads: &[(ExtentPayloadDescriptor, Vec<u8>)],
+    guardian: &LeaseGuardian,
+    now: Instant,
+    now_wall_ms: u64,
+) -> Result<Option<HandoverRestoreResult>, HandoverError> {
+    let Some(snapshot) = extract_data_session_snapshot(extent_payloads)? else {
+        return Ok(None);
+    };
+    snapshot
+        .restore_handover(guardian, now, now_wall_ms)
+        .map(Some)
+        .map_err(|e| HandoverError::Callback(format!("DataSessionSnapshot restore_handover: {e}")))
+}
+
+/// Additional Green-side data handover options for [`handover_live_sandbox_green_with_data`].
+#[cfg(unix)]
+pub struct GreenDataHandoverConfig {
+    /// Filesystem/data mount configuration applied to the resumed Green sandbox.
+    pub fs_config: SandboxFsConfig,
+    /// Optional [`LeaseGuardian`] into which any transferred [`DataSessionSnapshot`] is restored
+    /// via [`DataSessionSnapshot::restore_handover`].
+    pub guardian: Option<Arc<LeaseGuardian>>,
+    /// Wall-clock timestamp (Unix ms) used for expiry checks in `restore_handover`. Defaults to
+    /// [`now_unix_ms()`] when `None`.
+    pub now_wall_ms: Option<u64>,
+}
+
+/// Result returned by [`handover_live_sandbox_green_with_data`].
+#[cfg(unix)]
+pub struct GreenDataHandoverResult {
+    pub handover: GreenLiveHandoverResult,
+    /// Result of restoring the transferred [`DataSessionSnapshot`] via
+    /// [`DataSessionSnapshot::restore_handover`], if both a snapshot and a `guardian` were present.
+    pub data_restore: Option<HandoverRestoreResult>,
+}
+
 /// Perform the Green side of a live blue-green handover over `transport`.
 ///
 /// Validates the incoming envelope, reads and verifies all transferred payload
@@ -632,10 +745,46 @@ pub fn handover_live_sandbox_green(
     injector: &CrashInjector,
     config: GreenLiveHandoverConfig,
 ) -> GreenLiveHandoverResult {
+    handover_live_sandbox_green_with_data(
+        store,
+        transport,
+        lease_fence,
+        injector,
+        config,
+        GreenDataHandoverConfig {
+            fs_config: SandboxFsConfig::default(),
+            guardian: None,
+            now_wall_ms: None,
+        },
+    )
+    .handover
+}
+
+/// Same as [`handover_live_sandbox_green`], restoring any transferred [`DataSessionSnapshot`]
+/// into `data_config.guardian` via [`DataSessionSnapshot::restore_handover`] before sending
+/// `Ready`.
+///
+/// **Fail-closed safety:** If any held distributed lease in the transferred
+/// [`DataSessionSnapshot`] has already expired (or entered its safety stop margin) by
+/// `now_wall_ms`, `restore_handover` trips `guardian.is_frozen()` and Green aborts handover
+/// before `Ready` so Blue rolls back cleanly and Green never resumes with an expired lock.
+#[cfg(unix)]
+pub fn handover_live_sandbox_green_with_data(
+    store: &Arc<dyn BlobStore>,
+    transport: &mut UnixSocketHandoverTransport,
+    lease_fence: &mut LeaseFence,
+    injector: &CrashInjector,
+    config: GreenLiveHandoverConfig,
+    data_config: GreenDataHandoverConfig,
+) -> GreenDataHandoverResult {
     struct LiveGreenCallbacks<'a> {
         store: &'a Arc<dyn BlobStore>,
         backend: PlatformBackend,
         restore_options: Option<RestoreOptions>,
+        fs_config: Option<SandboxFsConfig>,
+        guardian: Option<Arc<LeaseGuardian>>,
+        now_wall_ms: Option<u64>,
+        data_restore: Option<HandoverRestoreResult>,
         staged_manifest_id: Option<BlobId>,
         sandbox: Option<(RunningSandbox, LiveRestoreInfo)>,
         external_fds: Vec<(ExternalFdDescriptor, OwnedFd)>,
@@ -682,6 +831,27 @@ pub fn handover_live_sandbox_green(
                 extents_out.push((desc.clone(), bytes));
             }
 
+            // If a DataSessionSnapshot was transferred and Green has a LeaseGuardian, restore it
+            // via `restore_handover` BEFORE signalling Ready. Fail closed if any held lease has
+            // already expired during handover.
+            let data_restore = if let Some(ref guardian) = self.guardian {
+                let wall_ms = self.now_wall_ms.unwrap_or_else(now_unix_ms);
+                let res =
+                    restore_data_session_handover(&extents_out, guardian, Instant::now(), wall_ms)?;
+                if let Some(ref r) = res
+                    && !r.expired_leases.is_empty()
+                {
+                    let expired_count = r.expired_leases.len();
+                    self.data_restore = res;
+                    return Err(HandoverError::Callback(format!(
+                        "{expired_count} held data lease(s) expired during handover",
+                    )));
+                }
+                res
+            } else {
+                None
+            };
+
             let mut tables_out = Vec::with_capacity(envelope.tables.len());
             for desc in &envelope.tables {
                 let fd = fd_slots
@@ -710,6 +880,7 @@ pub fn handover_live_sandbox_green(
                 ext_out.push((desc.clone(), fd));
             }
 
+            self.data_restore = data_restore;
             self.staged_manifest_id = Some(manifest_id);
             self.extent_payloads = extents_out;
             self.table_fds = tables_out;
@@ -724,10 +895,25 @@ pub fn handover_live_sandbox_green(
             let opts = self.restore_options.take().ok_or_else(|| {
                 HandoverError::Callback("resume_guest called more than once".into())
             })?;
-            let restored =
-                RunningSandbox::restore_on_backend(self.backend, self.store, &manifest_id, opts)
-                    .map_err(|e| HandoverError::Callback(format!("Green restore failed: {e}")))?;
-            self.sandbox = Some(restored);
+            let fs_cfg = self.fs_config.take().unwrap_or_default();
+            let (mut sandbox, info) = RunningSandbox::restore_on_backend_with_fs(
+                self.backend,
+                self.store,
+                &manifest_id,
+                opts,
+                fs_cfg,
+            )
+            .map_err(|e| HandoverError::Callback(format!("Green restore failed: {e}")))?;
+            if let Some(guardian) = self.guardian.as_ref()
+                && sandbox.lease_guardian().is_none()
+            {
+                sandbox
+                    .attach_lease_guardian(Arc::clone(guardian))
+                    .map_err(|e| {
+                        HandoverError::Callback(format!("Green attach_lease_guardian failed: {e}"))
+                    })?;
+            }
+            self.sandbox = Some((sandbox, info));
             Ok(())
         }
 
@@ -743,6 +929,10 @@ pub fn handover_live_sandbox_green(
         store,
         backend: config.backend,
         restore_options: Some(config.restore_options),
+        fs_config: Some(data_config.fs_config),
+        guardian: data_config.guardian,
+        now_wall_ms: data_config.now_wall_ms,
+        data_restore: None,
         staged_manifest_id: None,
         sandbox: None,
         external_fds: Vec::new(),
@@ -758,12 +948,15 @@ pub fn handover_live_sandbox_green(
         &mut cb,
     );
 
-    GreenLiveHandoverResult {
-        outcome,
-        sandbox: cb.sandbox,
-        external_fds: cb.external_fds,
-        extent_payloads: cb.extent_payloads,
-        table_fds: cb.table_fds,
+    GreenDataHandoverResult {
+        handover: GreenLiveHandoverResult {
+            outcome,
+            sandbox: cb.sandbox,
+            external_fds: cb.external_fds,
+            extent_payloads: cb.extent_payloads,
+            table_fds: cb.table_fds,
+        },
+        data_restore: cb.data_restore,
     }
 }
 

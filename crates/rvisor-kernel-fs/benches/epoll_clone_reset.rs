@@ -621,7 +621,7 @@ mod live {
                     .spawn_init_process(&h.thread, TaskHandleSet::default())
                     .expect("spawn");
                 let mut out = [EpollEvent::default(); MAX_EVENTS];
-                let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+                let zero_dl = Some(h.tasks.clock_rebase().deadline_after(ClockId::Monotonic, 0));
                 // Warmup
                 for _ in 0..1_000 {
                     let res = h
@@ -662,7 +662,7 @@ mod live {
                     .spawn_init_process(&h.thread, TaskHandleSet::default())
                     .expect("spawn");
                 let mut out = [EpollEvent::default(); MAX_EVENTS];
-                let zero_dl = Some(ClockId::Monotonic.deadline_after(0));
+                let zero_dl = Some(h.tasks.clock_rebase().deadline_after(ClockId::Monotonic, 0));
                 for _ in 0..1_000 {
                     let res = h
                         .vfs

@@ -87,7 +87,7 @@ pub use live_upgrade::{
     WorkerUpgradeCoordinator, WorkerUpgradeState, format_job_dir_name, parse_job_dir_name,
     scan_job_run_dirs,
 };
-pub use net::{NetConfig, StandbyWorkerNet, WorkerNet};
+pub use net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{ProbeOptions, probe_host};
 pub use telemetry::{

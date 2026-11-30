@@ -4486,3 +4486,131 @@ fn systrap_arm64_pipelined_slot0_external_kill_before_first_run_returns_esrch() 
 
     host.release_region(mem.id).expect("release mem");
 }
+
+#[test]
+fn k3_cache_maintenance_and_dczva_fault_access_classification() {
+    let _fd = fd_shared();
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let plat =
+        SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("SeccompTrapPlatform");
+    let space = plat.new_address_space().expect("new_address_space");
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+    let code_va = 0x00e0_0000u64;
+    let stack_va = 0x00e1_0000u64;
+    let target_va = 0x00e2_0000u64;
+    let unmapped_va = 0x00e3_0000u64;
+
+    let code_mem = host.alloc_backing(PAGE_SIZE as usize).expect("code mem");
+    let stack_mem = host.alloc_backing(PAGE_SIZE as usize).expect("stack mem");
+    let ro_mem = host.alloc_backing(PAGE_SIZE as usize).expect("ro mem");
+
+    // Sequence A (+0):  dc cvau, x0; mov x8, #SYS_GETPID; svc #0
+    // Sequence B (+12): dc zva, x0;  mov x8, #SYS_GETPID; svc #0
+    let code: [u32; 6] = [
+        0xD50B_7B20, // dc cvau, x0
+        0xD280_1588, // mov x8, #172 (SYS_GETPID)
+        0xD400_0001, // svc #0
+        0xD50B_7420, // dc zva, x0
+        0xD280_1588, // mov x8, #172 (SYS_GETPID)
+        0xD400_0001, // svc #0
+    ];
+    // SAFETY: `code_mem.base` points to `PAGE_SIZE` writable bytes.
+    unsafe {
+        let dst = core::slice::from_raw_parts_mut(code_mem.base as *mut u32, code.len());
+        dst.copy_from_slice(&code);
+    }
+
+    plat.map(
+        space,
+        GuestRange {
+            start: code_va,
+            len: PAGE_SIZE,
+        },
+        MapSource::Extents(ExtentRun {
+            region: code_mem.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    plat.map(
+        space,
+        GuestRange {
+            start: stack_va,
+            len: PAGE_SIZE,
+        },
+        MapSource::Extents(ExtentRun {
+            region: stack_mem.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+
+    // 1. `dc cvau, x0` on an unmapped page raises a Data Abort with `WnR = 1` AND `CM = 1`.
+    //    `decode_arm64_esr` must classify this as `Access::READ` (matching Linux `is_write_abort`),
+    //    so a demand-paging memory manager maps a read-only code/data VMA instead of delivering SIGSEGV.
+    let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    regs.pt.x[0] = target_va;
+    assert_eq!(
+        plat.run(vcpu, space, &mut regs),
+        Ok(Exit::Fault {
+            addr: target_va,
+            access: Access::READ,
+        }),
+        "dc cvau on unmapped page must report Access::READ despite WnR=1 in ESR_EL1"
+    );
+
+    // 2. After mapping `target_va` strictly read-only (`Prot::READ`), `dc cvau` completes cleanly.
+    plat.map(
+        space,
+        GuestRange {
+            start: target_va,
+            len: PAGE_SIZE,
+        },
+        MapSource::Extents(ExtentRun {
+            region: ro_mem.id,
+            offset: 0,
+            len: PAGE_SIZE,
+        }),
+        Prot::READ,
+    )
+    .expect("map target RO");
+    assert_eq!(
+        plat.run(vcpu, space, &mut regs),
+        Ok(Exit::Syscall),
+        "dc cvau must succeed once target page is mapped PROT_READ"
+    );
+    assert_eq!(regs.pt.x[8], syscall::SYS_GETPID);
+
+    // 3. `dc zva, x0` (when permitted at EL0) sets `WnR = 1, CM = 0` and MUST stay `Access::WRITE`
+    //    on both a `PROT_READ`-only page (`SEGV_ACCERR`) and an unmapped page (`SEGV_MAPERR`).
+    if rvisor_kernel_platform::arm64_host_info()
+        .dczid_block_bytes
+        .is_some()
+    {
+        for fault_va in [target_va, unmapped_va] {
+            let mut zva_regs = Arm64::init_user_regs(code_va + 12, stack_va + PAGE_SIZE);
+            zva_regs.pt.x[0] = fault_va;
+            assert_eq!(
+                plat.run(vcpu, space, &mut zva_regs),
+                Ok(Exit::Fault {
+                    addr: fault_va,
+                    access: Access::WRITE,
+                }),
+                "dc zva on {fault_va:#x} must report Access::WRITE"
+            );
+        }
+    }
+
+    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    plat.destroy_address_space(space)
+        .expect("destroy_address_space");
+    host.release_region(ro_mem.id).expect("release ro");
+    host.release_region(stack_mem.id).expect("release stack");
+    host.release_region(code_mem.id).expect("release code");
+}

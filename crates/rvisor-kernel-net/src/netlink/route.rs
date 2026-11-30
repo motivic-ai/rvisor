@@ -11,8 +11,8 @@ use crate::netlink::wire::{
     IFLA_MTU, IFLA_OPERSTATE, IFLA_TXQLEN, IfAddrMsg, IfInfoMsg, NLM_F_ACK, NLM_F_DUMP,
     NLM_F_MULTI, NLM_F_ROOT, NLMSG_DONE, NLMSG_ERROR, NLMSG_NOOP, NetlinkMsgBuilder, NlMsgErr,
     NlMsgHeader, ParsedNetlinkMsg, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY,
-    RTA_TABLE, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
-    RtMsg, parse_rtattrs,
+    RTA_TABLE, RTM_DELLINK, RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWLINK,
+    RTM_NEWROUTE, RTM_SETLINK, RtMsg, parse_rtattrs,
 };
 
 /// Maximum bytes packed into a single multi-part response datagram before splitting.
@@ -41,6 +41,12 @@ pub fn dispatch_route_message(
             } else {
                 handle_getlink_single(hdr, req.payload, port_id, ifaces, responses);
             }
+        }
+        RTM_NEWLINK | RTM_SETLINK => {
+            handle_setlink(hdr, req.payload, port_id, ifaces, responses);
+        }
+        RTM_DELLINK => {
+            handle_dellink(hdr, req.payload, port_id, ifaces, responses);
         }
         RTM_GETADDR => {
             if is_dump {
@@ -123,6 +129,72 @@ fn handle_getlink_single(
         }
         None => {
             responses.push(build_error_msg(req, port_id, -Errno::ENODEV.raw()));
+        }
+    }
+}
+
+fn resolve_link_target<'a>(
+    payload: &[u8],
+    ifaces: &'a InterfaceTable,
+) -> Result<Option<&'a Interface>, Errno> {
+    let info = IfInfoMsg::from_bytes(payload)?;
+    if info.ifi_index > 0 {
+        return Ok(ifaces.get_by_index(info.ifi_index as u32));
+    }
+    if payload.len() > IfInfoMsg::LEN {
+        let attrs = parse_rtattrs(&payload[IfInfoMsg::LEN..])?;
+        for attr in attrs {
+            if attr.rta_type == IFLA_IFNAME {
+                let raw = attr.value.split(|&b| b == 0).next().unwrap_or(&[]);
+                if let Ok(name) = core::str::from_utf8(raw) {
+                    return Ok(ifaces.get_by_name(name));
+                }
+                break;
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn handle_setlink(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    match resolve_link_target(payload, ifaces) {
+        Ok(Some(_iface)) => {
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        Ok(None) => {
+            responses.push(build_error_msg(req, port_id, -Errno::ENODEV.raw()));
+        }
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+        }
+    }
+}
+
+fn handle_dellink(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    match resolve_link_target(payload, ifaces) {
+        Ok(Some(_iface)) => {
+            // Loopback and built-in interfaces cannot be deleted (Linux returns EOPNOTSUPP).
+            responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        }
+        Ok(None) => {
+            responses.push(build_error_msg(req, port_id, -Errno::ENODEV.raw()));
+        }
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
         }
     }
 }
