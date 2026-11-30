@@ -1473,6 +1473,7 @@ dependencies = [
  "ring",
  "rustix",
  "rvisor-blob",
+ "rvisor-image",
  "rvisor-infra-api",
  "rvisor-infra-log",
  "rvisor-kernel-arch",
