@@ -804,9 +804,13 @@ fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut rotated_both = false;
     let mut iter = 0u32;
+    let mut writes_during_rotation = 0u32;
     while Instant::now() < deadline {
         let k = format!("during-{iter}");
-        let _ = client.dict_put(dict_id, &[(k.as_str(), "ok")], false);
+        client
+            .dict_put(dict_id, &[(k.as_str(), "ok")], false)
+            .expect("writes on existing connection must succeed during SIGHUP rotation");
+        writes_during_rotation += 1;
         iter += 1;
 
         let rvdt_der = probe_leaf_der(&probe, leader_client_addr).ok();
@@ -824,6 +828,10 @@ fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
         "timed out waiting for SIGHUP rotation on both RVDT and Raft peer listeners;\nstderr:\n{}",
         cluster.procs[leader_idx].stderr_contents()
     );
+    assert!(
+        writes_during_rotation >= 1,
+        "expected at least one successful write during SIGHUP rotation"
+    );
 
     // Post-rotation write on a brand new TLS connection
     let mut fresh_client =
@@ -834,13 +842,29 @@ fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
         .expect("post-rotation write");
 
     // Fail-safe reload: corrupt the cert PEM on disk, send SIGHUP, and verify the process stays
-    // alive and keeps serving `expected_new_der` on both listeners.
+    // alive, logs the reload failure, and keeps serving `expected_new_der` on both listeners.
     atomic_write(
         &cluster.pem_files[leader_idx].cert_path,
         "-----BEGIN CERTIFICATE-----\nCORRUPT\n-----END CERTIFICATE-----\n",
     );
     cluster.procs[leader_idx].send_sighup();
-    thread::sleep(Duration::from_millis(200));
+    let fail_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_reload_failure = false;
+    while Instant::now() < fail_deadline {
+        if cluster.procs[leader_idx]
+            .stderr_contents()
+            .contains("SIGHUP TLS reload failed")
+        {
+            saw_reload_failure = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_reload_failure,
+        "expected leader stderr to log failed SIGHUP reload;\nstderr:\n{}",
+        cluster.procs[leader_idx].stderr_contents()
+    );
 
     assert!(
         cluster.procs[leader_idx].try_exited().is_none(),

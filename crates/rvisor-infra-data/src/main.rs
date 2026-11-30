@@ -594,6 +594,24 @@ fn start_raft(
     Ok(Arc::new(RaftDataLog::from_node(Arc::new(node))))
 }
 
+/// RAII guard for the `SIGHUP` reloader thread so both normal shutdown and early startup error
+/// paths stop and join the thread cleanly without leaking it.
+#[cfg(unix)]
+struct SighupReloadGuard {
+    reload_stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for SighupReloadGuard {
+    fn drop(&mut self) {
+        self.reload_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Installs a `SIGHUP` flag and spawns a lightweight reloader thread that hot-swaps the leaf
 /// SVID and trust bundle across all three transports without dropping active connections.
 #[cfg(unix)]
@@ -604,13 +622,15 @@ fn spawn_sighup_reload_thread(
     trust_bundle_path: PathBuf,
     require_log_role: bool,
     stop: Arc<AtomicBool>,
-) -> Result<thread::JoinHandle<()>, String> {
+) -> Result<SighupReloadGuard, String> {
     use signal_hook::consts::SIGHUP;
     let reload_flag = Arc::new(AtomicBool::new(false));
+    let reload_stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(SIGHUP, Arc::clone(&reload_flag))
         .map_err(|e| format!("failed to install SIGHUP handler: {e}"))?;
-    Ok(thread::spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
+    let thread_reload_stop = Arc::clone(&reload_stop);
+    let handle = thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) && !thread_reload_stop.load(Ordering::Acquire) {
             if reload_flag.swap(false, Ordering::AcqRel) {
                 match mtls.reload_from_pem_files(
                     &cert_path,
@@ -633,7 +653,11 @@ fn spawn_sighup_reload_thread(
             }
             thread::sleep(SIGHUP_POLL_INTERVAL);
         }
-    }))
+    });
+    Ok(SighupReloadGuard {
+        reload_stop,
+        handle: Some(handle),
+    })
 }
 
 /// First SIGTERM or SIGINT sets `stop`; a second one finds it set and exits at once. A watchdog
@@ -686,6 +710,19 @@ fn run() -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     stop_on_signals(&stop, cli.shutdown_timeout + SHUTDOWN_HARD_SLACK)?;
+    #[cfg(unix)]
+    let sighup_guard = if let (Some(mtls), Some(tls)) = (&mtls, &cli.tls) {
+        Some(spawn_sighup_reload_thread(
+            mtls.clone(),
+            tls.cert_path.clone(),
+            tls.key_path.clone(),
+            tls.trust_bundle_path.clone(),
+            cli.raft.is_some(),
+            Arc::clone(&stop),
+        )?)
+    } else {
+        None
+    };
     // A peer waiting on `@<path>` must never read the address of a previous run.
     let raft_addr_file = cli.raft.as_ref().and_then(|r| r.addr_file.as_ref());
     for path in cli.addr_file.iter().chain(raft_addr_file) {
@@ -777,20 +814,6 @@ fn run() -> Result<(), String> {
         server = server.with_raft_shutdown(Arc::clone(raft_log));
     }
 
-    #[cfg(unix)]
-    let reload_thread = if let (Some(mtls), Some(tls)) = (&mtls, &cli.tls) {
-        Some(spawn_sighup_reload_thread(
-            mtls.clone(),
-            tls.cert_path.clone(),
-            tls.key_path.clone(),
-            tls.trust_bundle_path.clone(),
-            cli.raft.is_some(),
-            Arc::clone(&stop),
-        )?)
-    } else {
-        None
-    };
-
     if let Some(ref addr_file) = cli.addr_file {
         server
             .write_addr_file(addr_file)
@@ -820,12 +843,7 @@ fn run() -> Result<(), String> {
 
     let served = server.serve_until(Arc::clone(&stop));
     #[cfg(unix)]
-    {
-        stop.store(true, Ordering::Release);
-        if let Some(handle) = reload_thread {
-            let _ = handle.join();
-        }
-    }
+    drop(sighup_guard);
     if let Some(raft_log) = &raft_log {
         raft_log.shutdown();
     }
