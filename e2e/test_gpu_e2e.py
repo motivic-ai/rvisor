@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -151,8 +152,11 @@ class ScriptedBrokerTests(unittest.TestCase):
                         struct.pack("<II", 2, len(bad_bytes)) + bad_bytes,
                         3,
                     )
-                    _ver, mtype, corr, _payload, rfds = gpu_e2e._recv_rvgi_frame(cli)
+                    _ver, mtype, corr, err_payload, rfds = gpu_e2e._recv_rvgi_frame(cli)
                     self.assertEqual((mtype, corr, rfds), (gpu_e2e.MSG_ERROR, 3, []))
+                    err_code, err_no, _msg_len = struct.unpack_from("<IiI", err_payload, 0)
+                    self.assertEqual(gpu_e2e.BROKER_ERR_OS, 1)
+                    self.assertEqual((err_code, err_no), (gpu_e2e.BROKER_ERR_OS, errno.ENOENT))
 
                     # NV_ESC_CARD_INFO ioctl writes card table into arena
                     ioctl_req = struct.pack(
@@ -235,6 +239,15 @@ class JsonSchemaAndFailClosedTests(unittest.TestCase):
                     "abi_extractor_self_test",
                 ],
             )
+
+    def test_explicit_missing_fixture_bin_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_fixture = os.path.join(tmpdir, "no-such-fixture")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gpu_e2e.main(["--fixture-bin", missing_fixture, "--self-test", "--json"])
+            self.assertEqual(rc, 2)
+            self.assertIn("--fixture-bin", err.getvalue())
 
 
 if __name__ == "__main__":

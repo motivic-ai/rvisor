@@ -32,10 +32,10 @@ A changed crate selects itself and every workspace crate that depends on it, dir
 others, dev- and build-dependencies included. Cargo does not know about a test that builds or
 starts another crate's binary, or includes another crate's source: RUNS lists those, and a crate
 there is selected when one of the crates it runs is. A step runs when a crate it builds or starts
-is selected: STACK and WARDEN list those.
+is selected: STACK, WARDEN, and GPU list those.
 
 When you add such a test, add it to RUNS. When you add a workflow step, give it an `if:` on
-`stack` or `warden` and add the crates it builds or starts to that set. Markdown and docs/ select
+`stack`, `warden`, or `gpu` and add the crates it builds or starts to that set. Markdown and docs/ select
 nothing. A path this script does not recognise selects everything.
 """
 

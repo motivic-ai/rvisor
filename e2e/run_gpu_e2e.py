@@ -61,7 +61,7 @@ MSG_IOCTL_RESULT = 108
 MSG_POLL_LATCHED = 110
 MSG_POLL_NOTIFIER_FD = 112
 
-BROKER_ERR_OS = 5
+BROKER_ERR_OS = 1
 DEFAULT_ARENA_BASE = 0x3000_0000_0000
 SCRIPTED_ARENA_SIZE = 2 * 1024 * 1024
 DEFAULT_MAX_IOCTL_PARAM_LEN = 1024 * 1024
@@ -372,9 +372,13 @@ class ScriptedGpuBroker:
                 os.close(fd)
 
             if msg_type == MSG_ATTACH:
+                if len(payload) >= 6:
+                    _role, _reserved, _min_ver, max_ver = struct.unpack_from("<BBHH", payload, 0)
+                else:
+                    max_ver = version
                 reply = struct.pack(
                     "<HBB I Q Q Q",
-                    min(version, PROTOCOL_VERSION),
+                    min(max_ver, PROTOCOL_VERSION),
                     1,  # WardenRole::Active
                     0,  # has_ring = false (use UDS ioctl path)
                     DEFAULT_MAX_IOCTL_PARAM_LEN,
@@ -732,6 +736,26 @@ def _run_case(name: str, fn: Callable[[], str | None]) -> CaseResult:
         )
 
 
+def _readline_with_timeout(stream: Any, timeout: float) -> str:
+    fd = stream.fileno()
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {timeout:.1f}s waiting for line from subprocess")
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise TimeoutError(f"timed out after {timeout:.1f}s waiting for line from subprocess")
+        chunk = os.read(fd, 1)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if chunk == b"\n":
+            break
+    return buf.decode("utf-8", errors="replace")
+
+
 def case_broker_cli_and_ready(gpuio_bin: str | None, timeout: float, self_test: bool) -> str:
     if not gpuio_bin:
         if self_test:
@@ -759,7 +783,7 @@ def case_broker_cli_and_ready(gpuio_bin: str | None, timeout: float, self_test: 
         )
         try:
             assert proc_a.stdout is not None
-            ready_line = proc_a.stdout.readline().strip()
+            ready_line = _readline_with_timeout(proc_a.stdout, timeout).strip()
             if not ready_line.startswith(f"READY socket={sock_a} "):
                 stderr_a = proc_a.stderr.read() if proc_a.stderr else ""
                 raise AssertionError(f"unexpected READY line: {ready_line!r} (stderr={stderr_a!r})")
@@ -840,7 +864,7 @@ def case_broker_cli_and_ready(gpuio_bin: str | None, timeout: float, self_test: 
         )
         try:
             assert proc_b.stdout is not None
-            ready_b = proc_b.stdout.readline().strip()
+            ready_b = _readline_with_timeout(proc_b.stdout, timeout).strip()
             if not ready_b.startswith(f"READY socket={sock_b} "):
                 raise AssertionError(f"unexpected READY line (SIGTERM test): {ready_b!r}")
             rc_b = _terminate_process(proc_b, timeout=timeout)
@@ -1153,8 +1177,17 @@ def main(argv: list[str] | None = None) -> int:
     warden_bin = _discover_binary(args.warden_bin, "rvisor-warden")
     gpuio_bin = _discover_binary(args.gpuio_bin, "rvisor-warden-gpuio")
     bench_bin = _discover_binary(args.bench_bin, "rvisor-bench")
-    explicit_fixture = _discover_fixture(args.fixture_bin) if args.fixture_bin else None
-    discovered_fixture = _discover_fixture(args.fixture_bin)
+    if args.fixture_bin:
+        explicit_fixture = _discover_fixture(args.fixture_bin)
+        if explicit_fixture is None:
+            print(
+                f"error: explicit --fixture-bin does not exist or is not executable: {args.fixture_bin}",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        explicit_fixture = None
+    discovered_fixture = explicit_fixture or _discover_fixture(None)
 
     results: list[CaseResult] = [
         _run_case(
