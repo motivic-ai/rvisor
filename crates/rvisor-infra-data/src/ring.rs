@@ -30,6 +30,46 @@ struct RingEntry {
     payload: StoredValue,
 }
 
+/// Handle for a direct-parked async `RingFetch` waiter (implemented by `rpc.rs`).
+pub trait RingWaiterHandle: Send {
+    fn is_cancelled(&self) -> bool;
+    fn complete(self: Box<Self>, res: Result<Vec<u8>, DataError>);
+}
+
+/// Non-blocking long-poll waiter registered directly on a [`RingObject`] by `RvrpServer`.
+///
+/// Eliminates the per-connection `ConnWorker` thread and the `RingObject::cv` -> worker hop:
+/// `append_batch` encodes ready entries and completes the waiter directly.
+pub struct AsyncRingWaiter {
+    pub conn_id: u64,
+    pub stream_id: u64,
+    pub reader_id: String,
+    pub from_seq: u64,
+    pub start_seq: u64,
+    pub item_limit: usize,
+    pub byte_budget: usize,
+    pub deadline: Instant,
+    pub spiller: BlobSpiller,
+    pub handle: Box<dyn RingWaiterHandle>,
+}
+
+struct DeferredSpilled {
+    start_seq: u64,
+    next_seq: u64,
+    tail_seq: u64,
+    items: Vec<(u64, StoredValue)>,
+}
+
+enum ReadyWaiterPayload {
+    Encoded(Result<Vec<u8>, DataError>),
+    Spilled {
+        reader_id: String,
+        from_seq: u64,
+        spiller: BlobSpiller,
+        deferred: DeferredSpilled,
+    },
+}
+
 struct RingInner {
     capacity: usize,
     max_bytes: u64,
@@ -39,6 +79,7 @@ struct RingInner {
     entries: VecDeque<RingEntry>,
     cursors: HashMap<String, u64, FastBuildHasher>,
     waiters: usize,
+    async_waiters: Vec<AsyncRingWaiter>,
     closed: bool,
 }
 
@@ -46,6 +87,7 @@ struct RingInner {
 pub struct RingObject {
     inner: Mutex<RingInner>,
     cv: Condvar,
+    has_async_waiters: AtomicBool,
 }
 
 impl std::fmt::Debug for RingObject {
@@ -59,6 +101,92 @@ impl std::fmt::Debug for RingObject {
             .field("capacity", &g.capacity)
             .finish()
     }
+}
+
+fn encode_ready_entries_locked(
+    g: &mut RingInner,
+    reader_id: &str,
+    start_seq: u64,
+    item_limit: usize,
+    byte_budget: usize,
+    out: &mut BinWriter,
+) -> Result<Option<DeferredSpilled>, DataError> {
+    let frame_budget = MAX_DATA_FRAME_LEN as usize;
+    if start_seq >= g.tail_seq || g.entries.is_empty() {
+        if !reader_id.is_empty() && !g.cursors.contains_key(reader_id) {
+            g.cursors.insert(reader_id.to_owned(), start_seq);
+        }
+        out.write_u64(start_seq);
+        out.write_u64(g.tail_seq);
+        out.write_u32(0);
+        return Ok(None);
+    }
+
+    let start_idx = (start_seq - g.earliest_seq) as usize;
+    let mut take_count = 0usize;
+    let mut wire_bytes = 20usize;
+    let mut payload_bytes = 0usize;
+    let mut any_spilled = false;
+
+    while take_count < item_limit && start_idx + take_count < g.entries.len() {
+        let entry = &g.entries[start_idx + take_count];
+        let plen = entry.payload.byte_len();
+        let item_wire = 12 + plen;
+        if take_count > 0
+            && (payload_bytes + plen > byte_budget || wire_bytes + item_wire > frame_budget)
+        {
+            break;
+        }
+        if wire_bytes + item_wire > frame_budget {
+            return Err(DataError::InvalidFrame(format!(
+                "ring entry {} ({plen} bytes) exceeds max frame size",
+                entry.seq
+            )));
+        }
+        if entry.payload.is_spilled() {
+            any_spilled = true;
+        }
+        payload_bytes += plen;
+        wire_bytes += item_wire;
+        take_count += 1;
+    }
+
+    let next_seq = if take_count > 0 {
+        g.entries[start_idx + take_count - 1].seq + 1
+    } else {
+        start_seq
+    };
+    let tail_seq = g.tail_seq;
+
+    if !any_spilled {
+        if !reader_id.is_empty() {
+            g.cursors.insert(reader_id.to_owned(), next_seq);
+        }
+        out.reserve(wire_bytes);
+        out.write_u64(next_seq);
+        out.write_u64(tail_seq);
+        out.write_u32(take_count as u32);
+        for i in 0..take_count {
+            let entry = &g.entries[start_idx + i];
+            out.write_u64(entry.seq);
+            if let Some(slice) = entry.payload.as_inline_slice() {
+                out.write_bytes(slice);
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut items = Vec::with_capacity(take_count);
+    for i in 0..take_count {
+        let entry = &g.entries[start_idx + i];
+        items.push((entry.seq, entry.payload.clone()));
+    }
+    Ok(Some(DeferredSpilled {
+        start_seq,
+        next_seq,
+        tail_seq,
+        items,
+    }))
 }
 
 impl RingObject {
@@ -83,17 +211,118 @@ impl RingObject {
                 entries: VecDeque::with_capacity(cap.min(4096)),
                 cursors: HashMap::with_hasher(FastBuildHasher::new()),
                 waiters: 0,
+                async_waiters: Vec::new(),
                 closed: false,
             }),
             cv: Condvar::new(),
+            has_async_waiters: AtomicBool::new(false),
         }
     }
 
     /// Wake all blocked fetchers (e.g., on object deletion or server shutdown).
     pub fn close_and_wake(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.closed = true;
-        self.cv.notify_all();
+        let drained: Vec<(Box<dyn RingWaiterHandle>, Vec<u8>)> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+            self.cv.notify_all();
+            self.has_async_waiters.store(false, Ordering::Release);
+            let tail_seq = g.tail_seq;
+            g.async_waiters
+                .drain(..)
+                .map(|w| {
+                    let mut out = BinWriter::with_capacity(20);
+                    out.write_u64(w.start_seq);
+                    out.write_u64(tail_seq);
+                    out.write_u32(0);
+                    (w.handle, out.into_vec())
+                })
+                .collect()
+        };
+        for (h, body) in drained {
+            h.complete(Ok(body));
+        }
+    }
+
+    /// Reap expired or cancelled direct-parked async waiters.
+    pub fn reap_async_waiters(&self, now: Instant) {
+        if !self.has_async_waiters.load(Ordering::Acquire) {
+            return;
+        }
+        let drained: Vec<(Box<dyn RingWaiterHandle>, Result<Vec<u8>, DataError>)> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < g.async_waiters.len() {
+                let cancelled = g.async_waiters[i].handle.is_cancelled();
+                let expired = now >= g.async_waiters[i].deadline;
+                let lagged = g.async_waiters[i].start_seq < g.earliest_seq;
+                if cancelled || expired || g.closed || lagged {
+                    let w = g.async_waiters.swap_remove(i);
+                    let res = if cancelled {
+                        Err(DataError::Cancelled("ring fetch cancelled".into()))
+                    } else if lagged {
+                        Err(DataError::RingLagged {
+                            requested_seq: w.start_seq,
+                            earliest_seq: g.earliest_seq,
+                            tail_seq: g.tail_seq,
+                            msg: format!(
+                                "reader '{}' requested seq {} < earliest {}",
+                                w.reader_id, w.start_seq, g.earliest_seq
+                            ),
+                        })
+                    } else {
+                        if !w.reader_id.is_empty() && !g.cursors.contains_key(&w.reader_id) {
+                            g.cursors.insert(w.reader_id, w.start_seq);
+                        }
+                        let mut bw = BinWriter::with_capacity(20);
+                        bw.write_u64(w.start_seq);
+                        bw.write_u64(g.tail_seq);
+                        bw.write_u32(0);
+                        Ok(bw.into_vec())
+                    };
+                    out.push((w.handle, res));
+                } else {
+                    i += 1;
+                }
+            }
+            if g.async_waiters.is_empty() {
+                self.has_async_waiters.store(false, Ordering::Release);
+            }
+            out
+        };
+        for (h, res) in drained {
+            h.complete(res);
+        }
+    }
+
+    /// Cancel direct-parked async waiters for `conn_id` (optionally filtered to `stream_id`).
+    pub fn cancel_async_waiters_for_conn(&self, conn_id: u64, stream_id: Option<u64>) -> usize {
+        if !self.has_async_waiters.load(Ordering::Acquire) {
+            return 0;
+        }
+        let drained: Vec<Box<dyn RingWaiterHandle>> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < g.async_waiters.len() {
+                let matches = g.async_waiters[i].conn_id == conn_id
+                    && stream_id.is_none_or(|sid| g.async_waiters[i].stream_id == sid);
+                if matches {
+                    out.push(g.async_waiters.swap_remove(i).handle);
+                } else {
+                    i += 1;
+                }
+            }
+            if g.async_waiters.is_empty() {
+                self.has_async_waiters.store(false, Ordering::Release);
+            }
+            out
+        };
+        let n = drained.len();
+        for h in drained {
+            h.complete(Err(DataError::Cancelled("ring fetch cancelled".into())));
+        }
+        n
     }
 
     /// Wake blocked fetchers without closing the ring (e.g., on stream cancel).
@@ -117,43 +346,282 @@ impl RingObject {
     /// Append a batch of payloads under a single mutex acquisition, evicting oldest entries when
     /// over `capacity` or `max_bytes`.
     pub fn append_batch(&self, items: Vec<StoredValue>) -> RingAppendResp {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if items.is_empty() {
-            return RingAppendResp {
-                first_seq: g.tail_seq,
-                last_seq: g.tail_seq,
-                tail_seq: g.tail_seq,
-            };
-        }
-        let first_seq = g.tail_seq;
-        for payload in items {
-            let seq = g.tail_seq;
-            g.tail_seq += 1;
-            let len = payload.byte_len() as u64;
-            g.total_bytes = g.total_bytes.saturating_add(len);
-            g.entries.push_back(RingEntry { seq, payload });
-        }
-        let last_seq = g.tail_seq - 1;
+        crate::longpoll_probe::mark_append_enter();
+        let (resp, ready_async) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if items.is_empty() {
+                return RingAppendResp {
+                    first_seq: g.tail_seq,
+                    last_seq: g.tail_seq,
+                    tail_seq: g.tail_seq,
+                };
+            }
+            let first_seq = g.tail_seq;
+            for payload in items {
+                let seq = g.tail_seq;
+                g.tail_seq += 1;
+                let len = payload.byte_len() as u64;
+                g.total_bytes = g.total_bytes.saturating_add(len);
+                g.entries.push_back(RingEntry { seq, payload });
+            }
+            let last_seq = g.tail_seq - 1;
 
-        while g.entries.len() > g.capacity || (g.entries.len() > 1 && g.total_bytes > g.max_bytes) {
-            if let Some(evicted) = g.entries.pop_front() {
-                g.total_bytes = g
-                    .total_bytes
-                    .saturating_sub(evicted.payload.byte_len() as u64);
-            } else {
-                break;
+            while g.entries.len() > g.capacity
+                || (g.entries.len() > 1 && g.total_bytes > g.max_bytes)
+            {
+                if let Some(evicted) = g.entries.pop_front() {
+                    g.total_bytes = g
+                        .total_bytes
+                        .saturating_sub(evicted.payload.byte_len() as u64);
+                } else {
+                    break;
+                }
+            }
+            g.earliest_seq = g.entries.front().map_or(g.tail_seq, |e| e.seq);
+
+            crate::longpoll_probe::mark_append_notify();
+            if g.waiters > 0 {
+                self.cv.notify_all();
+            }
+
+            let mut ready_async: Vec<(Box<dyn RingWaiterHandle>, ReadyWaiterPayload)> = Vec::new();
+            if !g.async_waiters.is_empty() {
+                let mut i = 0;
+                while i < g.async_waiters.len() {
+                    let w = &g.async_waiters[i];
+                    let ready = w.start_seq < g.tail_seq
+                        || w.start_seq < g.earliest_seq
+                        || w.handle.is_cancelled();
+                    if !ready {
+                        i += 1;
+                        continue;
+                    }
+                    let w = g.async_waiters.swap_remove(i);
+                    crate::longpoll_probe::mark_fetch_woke();
+                    if w.handle.is_cancelled() {
+                        ready_async.push((
+                            w.handle,
+                            ReadyWaiterPayload::Encoded(Err(DataError::Cancelled(
+                                "ring fetch cancelled".into(),
+                            ))),
+                        ));
+                        continue;
+                    }
+                    if w.start_seq < g.earliest_seq {
+                        ready_async.push((
+                            w.handle,
+                            ReadyWaiterPayload::Encoded(Err(DataError::RingLagged {
+                                requested_seq: w.start_seq,
+                                earliest_seq: g.earliest_seq,
+                                tail_seq: g.tail_seq,
+                                msg: format!(
+                                    "reader '{}' requested seq {} < earliest {}",
+                                    w.reader_id, w.start_seq, g.earliest_seq
+                                ),
+                            })),
+                        ));
+                        continue;
+                    }
+                    let mut bw = BinWriter::with_capacity(256);
+                    match encode_ready_entries_locked(
+                        &mut g,
+                        &w.reader_id,
+                        w.start_seq,
+                        w.item_limit,
+                        w.byte_budget,
+                        &mut bw,
+                    ) {
+                        Ok(None) => {
+                            crate::longpoll_probe::mark_fetch_encoded();
+                            ready_async
+                                .push((w.handle, ReadyWaiterPayload::Encoded(Ok(bw.into_vec()))));
+                        }
+                        Ok(Some(deferred)) => {
+                            ready_async.push((
+                                w.handle,
+                                ReadyWaiterPayload::Spilled {
+                                    reader_id: w.reader_id,
+                                    from_seq: w.from_seq,
+                                    spiller: w.spiller,
+                                    deferred,
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            ready_async.push((w.handle, ReadyWaiterPayload::Encoded(Err(e))));
+                        }
+                    }
+                }
+                if g.async_waiters.is_empty() {
+                    self.has_async_waiters.store(false, Ordering::Release);
+                }
+            }
+
+            (
+                RingAppendResp {
+                    first_seq,
+                    last_seq,
+                    tail_seq: g.tail_seq,
+                },
+                ready_async,
+            )
+        };
+
+        for (h, payload) in ready_async {
+            match payload {
+                ReadyWaiterPayload::Encoded(res) => h.complete(res),
+                ReadyWaiterPayload::Spilled {
+                    reader_id,
+                    from_seq,
+                    spiller,
+                    deferred,
+                } => {
+                    let mut bw = BinWriter::with_capacity(256);
+                    let res = self
+                        .finish_deferred_spilled(&reader_id, from_seq, &spiller, deferred, &mut bw)
+                        .map(|()| bw.into_vec());
+                    crate::longpoll_probe::mark_fetch_encoded();
+                    h.complete(res);
+                }
             }
         }
-        g.earliest_seq = g.entries.front().map_or(g.tail_seq, |e| e.seq);
+        resp
+    }
 
-        if g.waiters > 0 {
-            self.cv.notify_all();
+    fn finish_deferred_spilled(
+        &self,
+        reader_id: &str,
+        from_seq: u64,
+        spiller: &BlobSpiller,
+        d: DeferredSpilled,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+        let mut resolved = Vec::with_capacity(d.items.len());
+        let mut actual_wire = 20usize;
+        for (seq, val) in d.items {
+            let bytes = spiller.resolve_to_vec(&val)?;
+            actual_wire = actual_wire.saturating_add(12).saturating_add(bytes.len());
+            if actual_wire > frame_budget {
+                return Err(DataError::InvalidFrame(format!(
+                    "ring fetch resolved response exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                )));
+            }
+            resolved.push((seq, bytes));
         }
-        RingAppendResp {
-            first_seq,
-            last_seq,
-            tail_seq: g.tail_seq,
+        if !reader_id.is_empty() {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = g.cursors.get(reader_id).copied();
+            if from_seq != u64::MAX || cur.is_none() || cur == Some(d.start_seq) {
+                g.cursors.insert(reader_id.to_owned(), d.next_seq);
+            }
         }
+        out.reserve(actual_wire);
+        out.write_u64(d.next_seq);
+        out.write_u64(d.tail_seq);
+        out.write_u32(resolved.len() as u32);
+        for (seq, bytes) in resolved {
+            out.write_u64(seq);
+            out.write_bytes(&bytes);
+        }
+        Ok(())
+    }
+
+    /// Try to fetch immediately into `out` (returning `Ok(true)`). If no entries are
+    /// available and `wait_ms > 0`, register an [`AsyncRingWaiter`] returned by `make_waiter`
+    /// and return `Ok(false)` without blocking the calling thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_fetch_or_register_waiter<F, E>(
+        &self,
+        reader_id: &str,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        out: &mut BinWriter,
+        make_waiter: F,
+    ) -> Result<Result<bool, DataError>, E>
+    where
+        F: FnOnce(u64, usize, usize, Instant) -> Result<AsyncRingWaiter, E>,
+    {
+        let item_limit = if max_items == 0 {
+            usize::MAX
+        } else {
+            max_items as usize
+        };
+        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+        let byte_budget = if max_bytes == 0 {
+            DEFAULT_RING_FETCH_MAX_BYTES.min(frame_budget)
+        } else {
+            (max_bytes as usize).min(frame_budget)
+        };
+        let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+
+        let deferred_spilled: Option<DeferredSpilled>;
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let start_seq = if from_seq == u64::MAX {
+                g.cursors.get(reader_id).copied().unwrap_or(g.earliest_seq)
+            } else {
+                from_seq
+            };
+
+            if start_seq < g.earliest_seq {
+                return Ok(Err(DataError::RingLagged {
+                    requested_seq: start_seq,
+                    earliest_seq: g.earliest_seq,
+                    tail_seq: g.tail_seq,
+                    msg: format!(
+                        "reader '{reader_id}' requested seq {start_seq} < earliest {}",
+                        g.earliest_seq
+                    ),
+                }));
+            }
+
+            if start_seq >= g.tail_seq {
+                if !g.closed
+                    && !shutdown.load(Ordering::Relaxed)
+                    && clamped_wait > 0
+                    && let Some(deadline) =
+                        Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
+                {
+                    let waiter = make_waiter(start_seq, item_limit, byte_budget, deadline)?;
+                    g.async_waiters.push(waiter);
+                    self.has_async_waiters.store(true, Ordering::Release);
+                    crate::longpoll_probe::mark_fetch_parked();
+                    return Ok(Ok(false));
+                }
+                if !reader_id.is_empty() && !g.cursors.contains_key(reader_id) {
+                    g.cursors.insert(reader_id.to_owned(), start_seq);
+                }
+                out.write_u64(start_seq);
+                out.write_u64(g.tail_seq);
+                out.write_u32(0);
+                return Ok(Ok(true));
+            }
+
+            match encode_ready_entries_locked(
+                &mut g,
+                reader_id,
+                start_seq,
+                item_limit,
+                byte_budget,
+                out,
+            ) {
+                Ok(None) => return Ok(Ok(true)),
+                Ok(Some(d)) => deferred_spilled = Some(d),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+
+        if let Some(d) = deferred_spilled {
+            return Ok(self
+                .finish_deferred_spilled(reader_id, from_seq, spiller, d, out)
+                .map(|()| true));
+        }
+        Ok(Ok(true))
     }
 
     /// Fetch entries starting at `from_seq` (or stored `reader_id` cursor when `u64::MAX`),
@@ -245,10 +713,12 @@ impl RingObject {
                 }
 
                 g.waiters += 1;
+                crate::longpoll_probe::mark_fetch_parked();
                 let (next_g, wait_res) = self
                     .cv
                     .wait_timeout(g, dl.saturating_duration_since(now))
                     .unwrap_or_else(|e| e.into_inner());
+                crate::longpoll_probe::mark_fetch_woke();
                 g = next_g;
                 g.waiters -= 1;
 

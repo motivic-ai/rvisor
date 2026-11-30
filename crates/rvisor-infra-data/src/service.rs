@@ -30,7 +30,7 @@ use crate::proto::{
 use crate::queue::QueueObject;
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
 use crate::replication::RemoteRegionPool;
-use crate::ring::{MAX_LONG_POLL_WAIT_MS, RingObject};
+use crate::ring::{AsyncRingWaiter, MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
 };
@@ -270,6 +270,13 @@ impl DurableApplyQueue {
 
 /// Complete buffered request frame eligible for pipelined durable-burst coalescing in
 /// `DataServer::handle_connection`.
+/// Outcome of [`DataService::try_ring_fetch_or_park`].
+pub(crate) enum TryRingFetch {
+    Ready,
+    Parked,
+    FallbackToWorker,
+}
+
 pub(crate) struct BufferedBurstFrame {
     pub hdr: FrameHeader,
     pub payload: Vec<u8>,
@@ -803,6 +810,9 @@ impl DataService {
                 continue;
             }
             match &entry.body {
+                PrimitiveBody::Ring(r) => {
+                    r.reap_async_waiters(Instant::now());
+                }
                 PrimitiveBody::Queue(q) => {
                     q.tick(now_ms);
                 }
@@ -1130,6 +1140,7 @@ impl DataService {
                 false
             }
         };
+        let mut cancelled_async = 0usize;
         if found {
             let entries: Vec<Arc<ObjectEntry>> = {
                 let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
@@ -1137,9 +1148,122 @@ impl DataService {
             };
             for e in entries {
                 e.wake_waiters();
+                if let PrimitiveBody::Ring(r) = &e.body {
+                    cancelled_async +=
+                        r.cancel_async_waiters_for_conn(conn_id, Some(target_stream_id));
+                }
+            }
+        } else {
+            let entries: Vec<Arc<ObjectEntry>> = {
+                let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+                cat.by_id.values().cloned().collect()
+            };
+            for e in entries {
+                if let PrimitiveBody::Ring(r) = &e.body {
+                    cancelled_async +=
+                        r.cancel_async_waiters_for_conn(conn_id, Some(target_stream_id));
+                }
             }
         }
-        found
+        found || cancelled_async > 0
+    }
+
+    /// Cancel all direct-parked async ring waiters belonging to `conn_id` (e.g. on disconnect).
+    pub(crate) fn cancel_async_waiters_for_conn(&self, conn_id: u64) {
+        let entries: Vec<Arc<ObjectEntry>> = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.by_id.values().cloned().collect()
+        };
+        for e in entries {
+            if let PrimitiveBody::Ring(r) = &e.body {
+                r.cancel_async_waiters_for_conn(conn_id, None);
+            }
+        }
+    }
+
+    /// Non-blocking `RingFetch` fast path for `RvrpServer`:
+    /// - Returns `Ok(Ok(TryRingFetch::Ready))` if encoded directly into `out`.
+    /// - Returns `Ok(Ok(TryRingFetch::Parked))` if registered directly on the `RingObject`.
+    /// - Returns `Ok(Ok(TryRingFetch::FallbackToWorker))` if this request requires remote
+    ///   forwarding or replicated `ReadIndex` (so the caller should park on `ConnWorker`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_ring_fetch_or_park<F, E>(
+        &self,
+        flags: u16,
+        payload: &[u8],
+        out: &mut BinWriter,
+        make_waiter: F,
+    ) -> Result<Result<TryRingFetch, DataError>, E>
+    where
+        F: FnOnce(
+            String,
+            u64,
+            u64,
+            usize,
+            usize,
+            Instant,
+            BlobSpiller,
+        ) -> Result<AsyncRingWaiter, E>,
+    {
+        if self.log.is_replicated() && (flags & FLAG_STALE_OK) == 0 {
+            return Ok(Ok(TryRingFetch::FallbackToWorker));
+        }
+        let mut r = BinReader::new(payload);
+        let (object_id, reader_id, from_seq, max_items, max_bytes, wait_ms) = match (|| {
+            let object_id = r.read_u64()?;
+            let reader_id = r.read_str_slice()?;
+            let from_seq = r.read_u64()?;
+            let max_items = r.read_u32()?;
+            let max_bytes = r.read_u32()?;
+            let wait_ms = r.read_u32()?;
+            r.finish()?;
+            Ok::<_, DataError>((
+                object_id, reader_id, from_seq, max_items, max_bytes, wait_ms,
+            ))
+        })() {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+
+        let entry = match self.lookup_object_kind(object_id, ObjectKind::Ring) {
+            Ok(e) => e,
+            Err(e) => return Ok(Err(e)),
+        };
+        if entry.is_remote_global(&self.cfg.region_name) {
+            return Ok(Ok(TryRingFetch::FallbackToWorker));
+        }
+
+        let PrimitiveBody::Ring(ref ring) = entry.body else {
+            unreachable!();
+        };
+        out.clear();
+        let spiller = self.spiller.clone();
+        match ring.try_fetch_or_register_waiter(
+            reader_id,
+            from_seq,
+            max_items,
+            max_bytes,
+            wait_ms,
+            &self.spiller,
+            &self.shutdown,
+            out,
+            |start_seq, item_limit, byte_budget, deadline| {
+                make_waiter(
+                    reader_id.to_owned(),
+                    from_seq,
+                    start_seq,
+                    item_limit,
+                    byte_budget,
+                    deadline,
+                    spiller,
+                )
+            },
+        ) {
+            Ok(Ok(true)) => Ok(Ok(TryRingFetch::Ready)),
+            Ok(Ok(false)) => Ok(Ok(TryRingFetch::Parked)),
+            Ok(Err(e)) => Ok(Err(e)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Cancellable streams currently registered under `stream_id`, across all connections.

@@ -808,3 +808,49 @@ fn cancel_of_a_held_burst_member_is_not_applied() {
         "the cancelled write is not applied"
     );
 }
+
+#[test]
+fn direct_parked_ring_fetch_cancels_cleanly_via_cancel_stream_and_frame_cancel() {
+    let server = start(DataService::in_memory());
+    let mut c = connect(&server);
+    let ring = create(&mut c, ObjectKind::Ring, "rc");
+    let tail = ring_tail(&mut c, ring);
+
+    let mut fetch = BinWriter::new();
+    fetch.write_u64(ring);
+    fetch.write_str("");
+    fetch.write_u64(tail);
+    fetch.write_u32(1);
+    fetch.write_u32(0);
+    fetch.write_u32(30_000);
+
+    // 1. Cancel a direct-parked RingFetch via Opcode::CancelStream, then verify a
+    // subsequent RingStats on the same connection succeeds without hanging.
+    let mut raw = RawConn::connect(&server);
+    raw.open(1, Opcode::RingFetch, 0, fetch.as_slice());
+    raw.send();
+    thread::sleep(Duration::from_millis(20));
+
+    let mut cancel_req = BinWriter::new();
+    cancel_req.write_u64(1);
+    raw.open(3, Opcode::CancelStream, 0, cancel_req.as_slice());
+    let mut stats_req = BinWriter::new();
+    stats_req.write_u64(ring);
+    raw.open(5, Opcode::RingStats, 0, stats_req.as_slice());
+    raw.send();
+    let got = raw.replies(&[1, 3, 5], false);
+    assert_eq!(got[&1], Err(RpcStatus::Cancelled as u32));
+    assert!(got[&3].is_ok());
+    assert!(got[&5].is_ok());
+
+    // 2. Cancel a direct-parked RingFetch via RVRP FRAME_CANCEL (reaped by reaper).
+    raw.open(7, Opcode::RingFetch, 0, fetch.as_slice());
+    raw.send();
+    thread::sleep(Duration::from_millis(20));
+    raw.frame(FRAME_CANCEL, 0, 0, 7, RpcStatus::Cancelled as u32, &[]);
+    raw.open(9, Opcode::RingStats, 0, stats_req.as_slice());
+    raw.send();
+    let got = raw.replies(&[7, 9], false);
+    assert_eq!(got[&7], Err(RpcStatus::Cancelled as u32));
+    assert!(got[&9].is_ok());
+}
