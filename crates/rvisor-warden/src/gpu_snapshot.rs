@@ -148,10 +148,28 @@ const GPU_EXTENT_TREE_HEADER_LEN: usize = 12;
 /// Fixed entry size: blob_id_index (4) + tgid (4) + gpu_uuid (16) + byte_len (8).
 const GPU_EXTENT_TREE_ENTRY_LEN: usize = 32;
 
+/// One decoded entry inside an `RVGE` v1 GPU memory extent tree.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct GpuExtentTreeEntry {
+    pub blob_id: BlobId,
+    pub tgid: u32,
+    pub gpu_uuid: GpuUuid,
+    pub byte_len: u64,
+}
+
+/// Decoded `RVGE` v1 GPU memory extent tree containing both unique envelope
+/// `refs` and exact per-extent metadata entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodedGpuExtentTree {
+    pub refs: Vec<BlobId>,
+    pub entries: Vec<GpuExtentTreeEntry>,
+}
+
 /// Encode a non-empty list of custom-storage [`GpuExtentRef`]s into an
 /// [`IndexEnvelope`] of kind [`IndexKind::ExtentTreeNode`].
 ///
-/// Fails closed if any referenced extent blob is missing from `store`.
+/// Fails closed if any referenced extent blob is missing from `store` or its
+/// stored byte length does not match `ext.byte_len`.
 fn encode_gpu_extent_tree_envelope(
     extents: &[GpuExtentRef],
     store: &dyn BlobStore,
@@ -168,34 +186,59 @@ fn encode_gpu_extent_tree_envelope(
         ))
     })?;
 
+    let body_len = extents
+        .len()
+        .checked_mul(GPU_EXTENT_TREE_ENTRY_LEN)
+        .ok_or_else(|| {
+            SnapshotError::InvalidExtentTree("GPU extent tree capacity overflow".into())
+        })?;
+    let total_cap = GPU_EXTENT_TREE_HEADER_LEN
+        .checked_add(body_len)
+        .ok_or_else(|| {
+            SnapshotError::InvalidExtentTree("GPU extent tree capacity overflow".into())
+        })?;
+
     let mut refs: Vec<BlobId> = Vec::new();
     let mut ref_indices: HashMap<BlobId, u32> = HashMap::new();
-    let mut payload =
-        Vec::with_capacity(GPU_EXTENT_TREE_HEADER_LEN + extents.len() * GPU_EXTENT_TREE_ENTRY_LEN);
+    let mut ref_sizes: HashMap<BlobId, u64> = HashMap::new();
+    let mut payload = Vec::with_capacity(total_cap);
     payload.extend_from_slice(&GPU_EXTENT_TREE_MAGIC);
     payload.extend_from_slice(&GPU_EXTENT_TREE_VERSION.to_le_bytes());
     payload.extend_from_slice(&0u16.to_le_bytes()); // reserved
     payload.extend_from_slice(&entry_count.to_le_bytes());
 
     for ext in extents {
-        let ref_idx = match ref_indices.get(&ext.blob_id) {
-            Some(&idx) => idx,
+        if ext.extent.len != ext.byte_len {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "GPU custom-storage extent {:?} extent.len {} != byte_len {}",
+                ext.blob_id, ext.extent.len, ext.byte_len
+            )));
+        }
+        let (ref_idx, blob_size) = match ref_indices.get(&ext.blob_id) {
+            Some(&idx) => (idx, ref_sizes[&ext.blob_id]),
             None => {
                 // Fail closed if the extent blob is not present in `store`.
-                if store.head(&ext.blob_id)?.is_none() {
+                let Some(meta) = store.head(&ext.blob_id)? else {
                     return Err(SnapshotError::InvalidExtentTree(format!(
                         "GPU custom-storage extent blob {:?} is missing from store",
                         ext.blob_id
                     )));
-                }
+                };
                 let idx = u32::try_from(refs.len()).map_err(|_| {
                     SnapshotError::InvalidExtentTree("GPU extent tree refs overflow u32".into())
                 })?;
                 refs.push(ext.blob_id);
                 ref_indices.insert(ext.blob_id, idx);
-                idx
+                ref_sizes.insert(ext.blob_id, meta.size);
+                (idx, meta.size)
             }
         };
+        if blob_size != ext.byte_len {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "GPU custom-storage extent blob {:?} stored size {blob_size} != byte_len {}",
+                ext.blob_id, ext.byte_len
+            )));
+        }
         payload.extend_from_slice(&ref_idx.to_le_bytes());
         payload.extend_from_slice(&ext.tgid.to_le_bytes());
         payload.extend_from_slice(ext.gpu_uuid.as_bytes());
@@ -205,9 +248,13 @@ fn encode_gpu_extent_tree_envelope(
     Ok(IndexEnvelope::new(IndexKind::ExtentTreeNode, refs, payload))
 }
 
-/// Validate and decode a GPU memory extent tree [`IndexEnvelope`], returning
-/// all referenced extent [`BlobId`]s in deterministic envelope order.
-fn decode_gpu_extent_tree_envelope(env: &IndexEnvelope) -> Result<Vec<BlobId>, SnapshotError> {
+/// Validate and decode a GPU memory extent tree [`IndexEnvelope`], enforcing:
+/// - `IndexKind::ExtentTreeNode`, `RVGE` v1 header, zero reserved field, exact length
+/// - unique `env.refs` with every ref referenced by at least one entry (no extra GC pins)
+/// - full decoding of `(blob_id, tgid, gpu_uuid, byte_len)` for every entry.
+fn decode_gpu_extent_tree_envelope(
+    env: &IndexEnvelope,
+) -> Result<DecodedGpuExtentTree, SnapshotError> {
     if env.kind != IndexKind::ExtentTreeNode {
         return Err(SnapshotError::InvalidExtentTree(format!(
             "expected IndexKind::ExtentTreeNode for GPU extent tree, got {:?}",
@@ -268,6 +315,18 @@ fn decode_gpu_extent_tree_envelope(env: &IndexEnvelope) -> Result<Vec<BlobId>, S
         )));
     }
 
+    // Reject duplicate BlobIds in `env.refs`.
+    let mut seen_refs: HashSet<BlobId> = HashSet::with_capacity(env.refs.len());
+    for &blob_id in &env.refs {
+        if !seen_refs.insert(blob_id) {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "duplicate BlobId {blob_id:?} in GPU extent tree refs"
+            )));
+        }
+    }
+
+    let mut used_refs = vec![false; env.refs.len()];
+    let mut entries = Vec::with_capacity(entry_count);
     let mut pos = GPU_EXTENT_TREE_HEADER_LEN;
     for entry_idx in 0..entry_count {
         let ref_idx = u32::from_le_bytes([p[pos], p[pos + 1], p[pos + 2], p[pos + 3]]) as usize;
@@ -277,10 +336,52 @@ fn decode_gpu_extent_tree_envelope(env: &IndexEnvelope) -> Result<Vec<BlobId>, S
                 env.refs.len()
             )));
         }
+        used_refs[ref_idx] = true;
+        let tgid = u32::from_le_bytes([p[pos + 4], p[pos + 5], p[pos + 6], p[pos + 7]]);
+        let mut uuid_bytes = [0u8; 16];
+        uuid_bytes.copy_from_slice(&p[pos + 8..pos + 24]);
+        let byte_len = u64::from_le_bytes([
+            p[pos + 24],
+            p[pos + 25],
+            p[pos + 26],
+            p[pos + 27],
+            p[pos + 28],
+            p[pos + 29],
+            p[pos + 30],
+            p[pos + 31],
+        ]);
+        entries.push(GpuExtentTreeEntry {
+            blob_id: env.refs[ref_idx],
+            tgid,
+            gpu_uuid: GpuUuid::from_bytes(uuid_bytes),
+            byte_len,
+        });
         pos += GPU_EXTENT_TREE_ENTRY_LEN;
     }
 
-    Ok(env.refs.clone())
+    for (ref_idx, used) in used_refs.iter().enumerate() {
+        if !used {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "GPU extent tree ref index {ref_idx} ({:?}) is unreferenced by any entry",
+                env.refs[ref_idx]
+            )));
+        }
+    }
+
+    Ok(DecodedGpuExtentTree {
+        refs: env.refs.clone(),
+        entries,
+    })
+}
+
+/// Load, verify, and decode a GPU memory extent tree root (`RVGE` v1) from `store`,
+/// returning both envelope `refs` and full per-extent entries.
+pub fn load_gpu_extent_tree_entries(
+    store: &dyn BlobStore,
+    root: &BlobId,
+) -> Result<DecodedGpuExtentTree, SnapshotError> {
+    let env = store.get_index(root)?;
+    decode_gpu_extent_tree_envelope(&env)
 }
 
 /// Load, verify, and decode a GPU memory extent tree root (`RVGE` v1) from `store`,
@@ -289,8 +390,7 @@ pub fn load_gpu_extent_tree(
     store: &dyn BlobStore,
     root: &BlobId,
 ) -> Result<Vec<BlobId>, SnapshotError> {
-    let env = store.get_index(root)?;
-    decode_gpu_extent_tree_envelope(&env)
+    Ok(load_gpu_extent_tree_entries(store, root)?.refs)
 }
 
 // ---------------------------------------------------------------------------
@@ -397,6 +497,13 @@ pub enum GpuSnapshotBridgeError {
     /// Manifest metadata and stored GPU snapshot state failed anti-tamper or
     /// structural consistency validation.
     ManifestMismatch(String),
+    /// Persisting the snapshot into `BlobStore` failed AND the subsequent
+    /// `resume_source` rollback also failed, leaving the live source sandbox
+    /// potentially stranded (caller must fence/terminate the sandbox).
+    RollbackFailed {
+        snapshot_err: Box<SnapshotError>,
+        resume_err: Box<GpuSnapshotError>,
+    },
 }
 
 impl fmt::Display for GpuSnapshotBridgeError {
@@ -405,6 +512,13 @@ impl fmt::Display for GpuSnapshotBridgeError {
             Self::Gpu(e) => write!(f, "GPU snapshot error: {e}"),
             Self::Snapshot(e) => write!(f, "snapshot store error: {e}"),
             Self::ManifestMismatch(msg) => write!(f, "GPU manifest mismatch: {msg}"),
+            Self::RollbackFailed {
+                snapshot_err,
+                resume_err,
+            } => write!(
+                f,
+                "GPU snapshot store error ({snapshot_err}) AND source resume rollback failed ({resume_err})"
+            ),
         }
     }
 }
@@ -415,6 +529,7 @@ impl std::error::Error for GpuSnapshotBridgeError {
             Self::Gpu(e) => Some(e),
             Self::Snapshot(e) => Some(e),
             Self::ManifestMismatch(_) => None,
+            Self::RollbackFailed { snapshot_err, .. } => Some(snapshot_err.as_ref()),
         }
     }
 }
@@ -520,13 +635,28 @@ pub fn unpack_gpu_snapshot_meta(
                     "gpu_memory_tree_root is set but image has no custom_storage_extents".into(),
                 ));
             }
-            let tree_refs = load_gpu_extent_tree(store, &root)?;
-            let ref_set: HashSet<BlobId> = tree_refs.into_iter().collect();
-            for ext in &image.custom_storage_extents {
-                if !ref_set.contains(&ext.blob_id) {
+            let decoded_tree = load_gpu_extent_tree_entries(store, &root)?;
+            if decoded_tree.entries.len() != image.custom_storage_extents.len() {
+                return Err(GpuSnapshotBridgeError::ManifestMismatch(format!(
+                    "GPU extent tree {root:?} entry count {} != image custom_storage_extents count {}",
+                    decoded_tree.entries.len(),
+                    image.custom_storage_extents.len()
+                )));
+            }
+            for (idx, (entry, ext)) in decoded_tree
+                .entries
+                .iter()
+                .zip(&image.custom_storage_extents)
+                .enumerate()
+            {
+                if entry.blob_id != ext.blob_id
+                    || entry.tgid != ext.tgid
+                    || entry.gpu_uuid != ext.gpu_uuid
+                    || entry.byte_len != ext.byte_len
+                {
                     return Err(GpuSnapshotBridgeError::ManifestMismatch(format!(
-                        "custom_storage_extents references blob {:?} not listed in GPU extent tree {root:?}",
-                        ext.blob_id
+                        "GPU extent tree {root:?} entry {idx} ({entry:?}) does not match image custom_storage_extents[{idx}] (blob={:?}, tgid={}, uuid={}, byte_len={})",
+                        ext.blob_id, ext.tgid, ext.gpu_uuid, ext.byte_len
                     )));
                 }
             }
@@ -592,12 +722,19 @@ pub fn capture_gpu_snapshot<'s, B: BrokerTransport>(
 
     let meta = match pack_gpu_snapshot_meta(&image, store) {
         Ok(meta) => meta,
-        Err(err) => {
+        Err(snapshot_err) => {
             let sink_ro: Option<&(dyn CustomStorageSink + 's)> = custom_sink
                 .as_deref()
                 .map(|s| s as &(dyn CustomStorageSink + 's));
-            let _ = orchestrator.resume_source(&image, proxy, process_ctrl, driver, sink_ro);
-            return Err(GpuSnapshotBridgeError::Snapshot(err));
+            if let Err(resume_err) =
+                orchestrator.resume_source(&image, proxy, process_ctrl, driver, sink_ro)
+            {
+                return Err(GpuSnapshotBridgeError::RollbackFailed {
+                    snapshot_err: Box::new(snapshot_err),
+                    resume_err: Box::new(resume_err),
+                });
+            }
+            return Err(GpuSnapshotBridgeError::Snapshot(snapshot_err));
         }
     };
 
@@ -923,6 +1060,38 @@ mod tests {
             .copy_from_slice(&99u32.to_le_bytes());
         assert!(matches!(
             decode_gpu_extent_tree_envelope(&oob_ref),
+            Err(SnapshotError::InvalidExtentTree(_))
+        ));
+
+        // Unreferenced extra BlobId in env.refs must be rejected (no extra GC pins).
+        let (b_extra, _) = store.put_data(b"extra-unreferenced").unwrap();
+        let mut extra_ref = env.clone();
+        extra_ref.refs.push(b_extra);
+        assert!(matches!(
+            decode_gpu_extent_tree_envelope(&extra_ref),
+            Err(SnapshotError::InvalidExtentTree(_))
+        ));
+
+        // Duplicate BlobId in env.refs must be rejected.
+        let mut dup_ref = env.clone();
+        dup_ref.refs.push(b1);
+        assert!(matches!(
+            decode_gpu_extent_tree_envelope(&dup_ref),
+            Err(SnapshotError::InvalidExtentTree(_))
+        ));
+
+        // Pack-time size mismatch against store blob size or extent.len fails closed.
+        let mut wrong_size = extents[0];
+        wrong_size.byte_len = 5;
+        wrong_size.extent.len = 5;
+        assert!(matches!(
+            encode_gpu_extent_tree_envelope(&[wrong_size], &store),
+            Err(SnapshotError::InvalidExtentTree(_))
+        ));
+        let mut mismatch_extent_len = extents[0];
+        mismatch_extent_len.extent.len = 4;
+        assert!(matches!(
+            encode_gpu_extent_tree_envelope(&[mismatch_extent_len], &store),
             Err(SnapshotError::InvalidExtentTree(_))
         ));
     }

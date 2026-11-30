@@ -773,9 +773,49 @@ fn hardware_mismatch_and_manifest_anti_tamper_rejection() {
             unpack_gpu_snapshot_meta(&missing_root, &store),
             Err(GpuSnapshotBridgeError::ManifestMismatch(_))
         ));
+
+        // Tampered RVGE: extra unreferenced ref, altered tgid, altered gpu_uuid, altered byte_len.
+        let orig_root = cap_custom
+            .meta
+            .gpu_memory_tree_root
+            .expect("custom storage root");
+        let orig_env = store.get_index(&orig_root).unwrap();
+
+        let (extra_blob, _) = store.put_data(b"unreferenced-gc-pin").unwrap();
+        let mut env_extra_ref = orig_env.clone();
+        env_extra_ref.refs.push(extra_blob);
+        let (bad_root_extra, _) = store.put_index(&env_extra_ref).unwrap();
+        let mut meta_extra = cap_custom.meta.clone();
+        meta_extra.gpu_memory_tree_root = Some(bad_root_extra);
+        assert!(matches!(
+            unpack_gpu_snapshot_meta(&meta_extra, &store),
+            Err(GpuSnapshotBridgeError::Snapshot(
+                rvisor_warden_snapshot::SnapshotError::InvalidExtentTree(_)
+            ))
+        ));
+
+        // Header is 12 bytes, then per entry: ref_idx(4) + tgid(4) + uuid(16) + byte_len(8).
+        for (label, offset) in [
+            ("altered tgid", 12 + 4),
+            ("altered gpu_uuid", 12 + 8),
+            ("altered byte_len", 12 + 24),
+        ] {
+            let mut tampered_env = orig_env.clone();
+            tampered_env.payload[offset] ^= 0x01;
+            let (bad_root, _) = store.put_index(&tampered_env).unwrap();
+            let mut tampered_meta = cap_custom.meta.clone();
+            tampered_meta.gpu_memory_tree_root = Some(bad_root);
+            assert!(
+                matches!(
+                    unpack_gpu_snapshot_meta(&tampered_meta, &store),
+                    Err(GpuSnapshotBridgeError::ManifestMismatch(_))
+                ),
+                "expected ManifestMismatch for tampered RVGE ({label})"
+            );
+        }
     }
 
-    // 3. Manifest missing SnapshotParts::GPU or missing gpu_meta -> ManifestMismatch.
+    // 3. Manifest missing SnapshotParts::GPU, missing SnapshotParts::MEMORY, or missing gpu_meta.
     let ok_dst_gpu = h100_gpu(1, 0x200, 0x66);
     let ok_dst_proxy = NvidiaProxy::new(
         MockNvidiaBroker::new(vec![ok_dst_gpu.clone()]),
@@ -799,6 +839,20 @@ fn hardware_mismatch_and_manifest_anti_tamper_rejection() {
         Err(GpuSnapshotBridgeError::ManifestMismatch(_))
     ));
 
+    let gpu_without_memory = build_manifest(SnapshotParts::GPU, Some(captured.meta.clone()));
+    assert!(matches!(
+        restore_gpu_from_manifest(
+            &orch,
+            &gpu_without_memory,
+            &ok_dst_proxy,
+            &mut ok_dst_ctrl,
+            &mut ok_dst_driver,
+            None,
+            &store,
+        ),
+        Err(GpuSnapshotBridgeError::ManifestMismatch(_))
+    ));
+
     let missing_gpu_meta = build_manifest(SnapshotParts::ALL, None);
     assert!(matches!(
         restore_gpu_from_manifest(
@@ -812,4 +866,212 @@ fn hardware_mismatch_and_manifest_anti_tamper_rejection() {
         ),
         Err(GpuSnapshotBridgeError::ManifestMismatch(_))
     ));
+}
+
+/// Minimal BlobStore stub that always fails `put_data` to exercise
+/// `capture_gpu_snapshot` pack-failure rollback paths.
+struct FailingPutStore;
+
+impl BlobStore for FailingPutStore {
+    fn put(
+        &self,
+        _id: &rvisor_blob::BlobId,
+        _bytes: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        Err(rvisor_blob::BlobError::Io(std::io::Error::other(
+            "injected store write failure",
+        )))
+    }
+
+    fn get(&self, id: &rvisor_blob::BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        Err(rvisor_blob::BlobError::NotFound(*id))
+    }
+
+    fn get_range(
+        &self,
+        id: &rvisor_blob::BlobId,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        Err(rvisor_blob::BlobError::NotFound(*id))
+    }
+
+    fn head(
+        &self,
+        _id: &rvisor_blob::BlobId,
+    ) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        Ok(None)
+    }
+
+    fn delete(
+        &self,
+        _id: &rvisor_blob::BlobId,
+        _expected_version: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        Ok(false)
+    }
+
+    fn list(
+        &self,
+        _class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(rvisor_blob::BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Wrapper around `MockCudaCheckpointDriver` that forces `restore_process` to
+/// fail so `capture_gpu_snapshot` surfaces `GpuSnapshotBridgeError::RollbackFailed`.
+struct FailingResumeDriver {
+    inner: MockCudaCheckpointDriver,
+}
+
+impl rvisor_warden_gpu::snapshot::CudaCheckpointDriver for FailingResumeDriver {
+    fn uses_job_file_ipc(&self) -> bool {
+        self.inner.uses_job_file_ipc()
+    }
+
+    fn lock_process(
+        &mut self,
+        tgid: u32,
+        timeout: std::time::Duration,
+    ) -> Result<(), rvisor_warden_gpu::snapshot::CudaDriverError> {
+        self.inner.lock_process(tgid, timeout)
+    }
+
+    fn unlock_process(
+        &mut self,
+        tgid: u32,
+    ) -> Result<(), rvisor_warden_gpu::snapshot::CudaDriverError> {
+        self.inner.unlock_process(tgid)
+    }
+
+    fn get_restore_thread_id(
+        &self,
+        tgid: u32,
+    ) -> Result<Option<u32>, rvisor_warden_gpu::snapshot::CudaDriverError> {
+        self.inner.get_restore_thread_id(tgid)
+    }
+
+    fn checkpoint_process<'s>(
+        &mut self,
+        tgid: u32,
+        mode: CheckpointStorageMode,
+        process_ctrl: &mut dyn rvisor_warden_gpu::snapshot::SandboxProcessControl,
+        custom_sink: Option<&mut (dyn rvisor_warden_gpu::snapshot::CustomStorageSink + 's)>,
+    ) -> Result<
+        rvisor_warden_gpu::snapshot::CheckpointArtifact,
+        rvisor_warden_gpu::snapshot::CudaDriverError,
+    > {
+        self.inner
+            .checkpoint_process(tgid, mode, process_ctrl, custom_sink)
+    }
+
+    fn restore_process<'s>(
+        &mut self,
+        tgid: u32,
+        _artifact: &rvisor_warden_gpu::snapshot::CheckpointArtifact,
+        _remapping: &rvisor_warden_gpu::snapshot::DeviceRemapping,
+        _process_ctrl: &mut dyn rvisor_warden_gpu::snapshot::SandboxProcessControl,
+        _custom_sink: Option<&(dyn rvisor_warden_gpu::snapshot::CustomStorageSink + 's)>,
+    ) -> Result<(), rvisor_warden_gpu::snapshot::CudaDriverError> {
+        Err(
+            rvisor_warden_gpu::snapshot::CudaDriverError::OperationFailed {
+                tgid,
+                reason: "injected resume_source failure".into(),
+            },
+        )
+    }
+}
+
+#[test]
+fn capture_pack_failure_resumes_source_or_surfaces_rollback_failed() {
+    let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+    let backing = InMemoryExtentBacking::new();
+    let pinned = PinnedExtentTracker::new();
+
+    // Case 1: BlobStore fails, resume_source succeeds -> source is healthy & returns Snapshot error.
+    {
+        let gpu = h100_gpu(0, 0x100, 0x91);
+        let uuid = gpu.uuid;
+        let proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let ctl = proxy.open_ctl(0).unwrap();
+        let gfd = proxy.open_gpu(0, 0).unwrap();
+        seed_checkpointable_vram(&proxy, 0xC910, 4096);
+        let mut ctrl = MockSandboxProcessControl::new(64 * 1024 * 1024, 1024 * 1024);
+        ctrl.add_task(TaskInfo {
+            tid: 700,
+            tgid: 700,
+            is_leader: true,
+            open_device_fds: vec![ctl.guest_fd, gfd.guest_fd],
+        });
+        let mut driver = MockCudaCheckpointDriver::new(true);
+        driver.register_process(700, uuid, vec![0x42; 4096], Some(701));
+
+        let err = capture_gpu_snapshot(
+            &orch,
+            &proxy,
+            &pinned,
+            &backing,
+            &mut ctrl,
+            &mut driver,
+            None,
+            &FailingPutStore,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GpuSnapshotBridgeError::Snapshot(_)),
+            "expected Snapshot error after clean rollback, got {err:?}"
+        );
+        assert_eq!(
+            driver.process_state(700),
+            Some(MockCudaProcessState::Running)
+        );
+        assert_eq!(proxy.gate().state(), GateState::Open);
+        assert_eq!(ctrl.memory_headroom_bytes(), 0);
+        assert!(!ctrl.is_world_stopped());
+    }
+
+    // Case 2: BlobStore fails AND resume_source also fails -> surfaces RollbackFailed.
+    {
+        let gpu = h100_gpu(0, 0x100, 0x92);
+        let uuid = gpu.uuid;
+        let proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let ctl = proxy.open_ctl(0).unwrap();
+        let gfd = proxy.open_gpu(0, 0).unwrap();
+        seed_checkpointable_vram(&proxy, 0xC920, 4096);
+        let mut ctrl = MockSandboxProcessControl::new(64 * 1024 * 1024, 1024 * 1024);
+        ctrl.add_task(TaskInfo {
+            tid: 710,
+            tgid: 710,
+            is_leader: true,
+            open_device_fds: vec![ctl.guest_fd, gfd.guest_fd],
+        });
+        let mut inner = MockCudaCheckpointDriver::new(true);
+        inner.register_process(710, uuid, vec![0x43; 4096], Some(711));
+        let mut driver = FailingResumeDriver { inner };
+
+        let err = capture_gpu_snapshot(
+            &orch,
+            &proxy,
+            &pinned,
+            &backing,
+            &mut ctrl,
+            &mut driver,
+            None,
+            &FailingPutStore,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GpuSnapshotBridgeError::RollbackFailed { .. }),
+            "expected RollbackFailed when resume_source fails after store error, got {err:?}"
+        );
+    }
 }
