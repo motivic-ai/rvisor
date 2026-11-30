@@ -500,11 +500,13 @@ class Client:
         *,
         offset: int = 0,
         kill_on_close: bool = False,
+        heartbeat_timeout: float | None = None,
     ) -> ConsoleSession:
         """`GET /v1/sandboxes/<id>/attach`, upgraded to `rvisor-console/1`, on its own connection.
 
         `kill_on_close` asks the server to terminate the sandbox when the stream ends without
-        an exit. A sandbox without a console or not yet placed answers `409`.
+        an exit. A sandbox without a console or not yet placed answers `409`; a busy or
+        restarting worker `503` (retryable). `heartbeat_timeout`: see `ConsoleSession`.
         """
         jid = validate_job_id(job_id)
         off = self._validate_u64(offset, "offset")
@@ -521,7 +523,7 @@ class Client:
                 raise TransportError(f"HTTP {result.status} instead of switching protocols")
             self._raise_api_error(result)
         sock, rest = result  # type: ignore[misc]
-        return ConsoleSession(sock, rest)
+        return ConsoleSession(sock, rest, heartbeat_timeout=heartbeat_timeout)
 
     def sandbox_output(self, job_id: str, *, offset: int = 0) -> SandboxOutput:
         """`GET /v1/sandboxes/<id>/output`: what the sandbox wrote from `offset`, while it

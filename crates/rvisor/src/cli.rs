@@ -25,9 +25,46 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_NOT_IMPLEMENTED: i32 = 4;
+/// `shell` and `attach` lost the console (dropped stream, silent past the heartbeat timeout)
+/// or were left with `~.`, as ssh does.
+pub const EXIT_CONNECTION_LOST: i32 = 255;
 
 /// Digest of the spec `rvisor shell` starts when `--spec-digest` is not given.
 pub const ENV_SPEC_DIGEST: &str = "RVISOR_SPEC_DIGEST";
+/// The shell spec a stack seeds, used when nothing else names one.
+pub const ENV_SHELL_SPEC_DIGEST: &str = "RVISOR_SHELL_SPEC_DIGEST";
+
+/// No frame for this long, after the server has shown it sends heartbeats (every 2 s), and
+/// the console counts as dead: five missed heartbeats, longer than TCP takes to recover a
+/// lost segment with three retransmissions (1 + 2 + 4 s).
+#[cfg(unix)]
+const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const UNAVAILABLE_RETRIES: [u64; 5] = [100, 200, 400, 800, 1600];
+
+fn worker_unavailable(err: &Error) -> bool {
+    matches!(err, Error::HttpStatus { status: 503, error: Some(code), .. } if code == "worker_unavailable")
+}
+
+/// Run `call` again while it answers `503 worker_unavailable` (the worker is busy or
+/// restarting), with backoff, until `stop` says to give up.
+pub(crate) fn retry_unavailable<T>(
+    mut call: impl FnMut() -> Result<T, Error>,
+    stop: impl Fn() -> bool,
+) -> Result<T, Error> {
+    for delay in UNAVAILABLE_RETRIES {
+        match call() {
+            Err(e) if worker_unavailable(&e) && !stop() => {
+                let until = std::time::Instant::now() + Duration::from_millis(delay);
+                while std::time::Instant::now() < until && !stop() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            other => return other,
+        }
+    }
+    call()
+}
 
 #[derive(Default)]
 struct GlobalOpts {
@@ -79,6 +116,29 @@ impl CliExit {
             code: EXIT_ERROR,
             message: Some(msg.into()),
         }
+    }
+
+    /// [`Self::from_sdk`] for the console routes, saying what their statuses mean.
+    fn from_console(err: Error) -> Self {
+        let hint = match &err {
+            Error::NotImplemented { .. } => {
+                "the worker hosting this sandbox, or its control plane, predates the console"
+            }
+            e if worker_unavailable(e) => {
+                "the worker is busy or restarting; gave up after retrying for 3 s"
+            }
+            Error::HttpStatus {
+                status: 409,
+                error: Some(code),
+                ..
+            } if code == "worker_job_not_found" => {
+                "a worker on another machine also answers this when it does not have the API's --peer-key-file"
+            }
+            _ => return Self::from_sdk(err),
+        };
+        let mut exit = Self::from_sdk(err);
+        exit.message = exit.message.map(|m| format!("{m} ({hint})"));
+        exit
     }
 
     fn from_sdk(err: Error) -> Self {
@@ -520,6 +580,7 @@ fn cmd_attach(_: &mut GlobalOpts, _: &[String]) -> Result<i32, CliExit> {
 fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut req = CreateSandboxRequest::new().with_wait_ready(true);
     let mut no_tty = false;
+    let mut heartbeat_timeout = Some(DEFAULT_HEARTBEAT_TIMEOUT);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -544,6 +605,10 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 req.memory_mib = Some(parse_u32(&raw, "--memory-mib")?);
             }
             "--no-tty" => no_tty = true,
+            "--heartbeat-timeout" => {
+                let raw = next_value(args, &mut i, "--heartbeat-timeout")?;
+                heartbeat_timeout = parse_timeout_secs(&raw, "--heartbeat-timeout")?;
+            }
             "--image" | "--" => {
                 return Err(CliExit::usage(format!(
                     "`{}` is not available for `shell` yet: the control plane starts a sandbox from a spec digest, and the spec names the image and the command",
@@ -562,12 +627,12 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         i += 1;
     }
     if req.spec_digest.is_none() {
-        let raw = std::env::var(ENV_SPEC_DIGEST)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        let raw = [ENV_SPEC_DIGEST, ENV_SHELL_SPEC_DIGEST]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
             .ok_or_else(|| {
                 CliExit::usage(format!(
-                    "`rvisor shell` needs the digest of a spec that runs a shell: pass --spec-digest <64-HEX> or set {ENV_SPEC_DIGEST}"
+                    "`rvisor shell` needs the digest of a spec that runs a shell: pass --spec-digest <64-HEX> or set {ENV_SPEC_DIGEST} (or {ENV_SHELL_SPEC_DIGEST}, which a stack prints)"
                 ))
             })?;
         req.spec_digest = Some(parse_digest(raw.trim()).map_err(CliExit::from_sdk)?);
@@ -591,6 +656,7 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let options = AttachOptions {
         offset: 0,
         kill_on_close: true,
+        heartbeat_timeout,
     };
     let raw = !no_tty && shell::stdin_is_tty();
     shell::interact(
@@ -601,13 +667,16 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         signals,
         Some(ephemeral),
     )
-    .map_err(CliExit::from_sdk)
+    .map_err(CliExit::from_console)
 }
 
 #[cfg(unix)]
 fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut id_arg: Option<String> = None;
-    let mut options = AttachOptions::default();
+    let mut options = AttachOptions {
+        heartbeat_timeout: Some(DEFAULT_HEARTBEAT_TIMEOUT),
+        ..AttachOptions::default()
+    };
     let mut no_tty = false;
     let mut i = 0;
     while i < args.len() {
@@ -622,6 +691,10 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             }
             "--kill-on-close" => options.kill_on_close = true,
             "--no-tty" => no_tty = true,
+            "--heartbeat-timeout" => {
+                let raw = next_value(args, &mut i, "--heartbeat-timeout")?;
+                options.heartbeat_timeout = parse_timeout_secs(&raw, "--heartbeat-timeout")?;
+            }
             arg if !arg.starts_with('-') && id_arg.is_none() => {
                 id_arg = Some(arg.to_owned());
             }
@@ -642,7 +715,7 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     let client = global.build_client()?;
     let signals = shell::Signals::install().map_err(|e| CliExit::err(e.to_string()))?;
     let raw = !no_tty && shell::stdin_is_tty();
-    shell::interact(&client, id, &options, raw, signals, None).map_err(CliExit::from_sdk)
+    shell::interact(&client, id, &options, raw, signals, None).map_err(CliExit::from_console)
 }
 
 fn cmd_output(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
@@ -677,9 +750,8 @@ fn cmd_output(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     let id_str = id_arg.ok_or_else(|| CliExit::usage("usage: rvisor output <shard:sequence>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
-    let out = client
-        .sandbox_output(id, offset)
-        .map_err(CliExit::from_sdk)?;
+    let out = retry_unavailable(|| client.sandbox_output(id, offset), || false)
+        .map_err(CliExit::from_console)?;
     if global.json {
         let mut obj = JsonObject::new();
         obj.insert("offset".into(), JsonValue::from(out.offset));
@@ -2117,6 +2189,23 @@ fn parse_u32(raw: &str, flag: &str) -> Result<u32, CliExit> {
         .map_err(|_| CliExit::usage(format!("invalid integer for {flag}: `{raw}`")))
 }
 
+/// Seconds, fractions allowed; `0` is `None` (off).
+#[cfg(unix)]
+fn parse_timeout_secs(raw: &str, flag: &str) -> Result<Option<Duration>, CliExit> {
+    let secs: f64 = raw
+        .trim()
+        .parse()
+        .ok()
+        .filter(|s: &f64| s.is_finite() && *s >= 0.0)
+        .ok_or_else(|| CliExit::usage(format!("{flag} takes seconds, got `{raw}`")))?;
+    if secs == 0.0 {
+        return Ok(None);
+    }
+    Duration::try_from_secs_f64(secs)
+        .map(Some)
+        .map_err(|_| CliExit::usage(format!("{flag} of `{raw}` seconds is out of range")))
+}
+
 fn parse_u64(raw: &str, flag: &str) -> Result<u64, CliExit> {
     raw.parse::<u64>()
         .map_err(|_| CliExit::usage(format!("invalid integer for {flag}: `{raw}`")))
@@ -2164,7 +2253,8 @@ fn print_root_help() {
          \x20 2  CLI usage or invalid argument\n\
          \x20 3  Resource not found (HTTP 404)\n\
          \x20 4  Endpoint not implemented (HTTP 501)\n\
-         \x20 `shell` and `attach` exit with the status of the sandbox's main process (128 + N after signal N)"
+         \x20 `shell` and `attach` exit with the status of the sandbox's main process (128 + N after signal N),\n\
+         \x20 or 255 when the console was lost or left with `~.`"
     );
 }
 
@@ -2210,17 +2300,23 @@ fn print_subcommand_help(cmd: &str) {
              With a terminal on stdin the terminal is put in raw mode for the session and its size\n\
              is forwarded; otherwise stdin is sent as it is read and its end is forwarded.\n\n\
              Options:\n\
-             \x20 --spec-digest <64-HEX>      Spec to start (env: RVISOR_SPEC_DIGEST)\n\
+             \x20 --spec-digest <64-HEX>      Spec to start (env: RVISOR_SPEC_DIGEST, then RVISOR_SHELL_SPEC_DIGEST)\n\
              \x20 --tier <on-demand|spot>     Scheduling tier (default: on-demand)\n\
              \x20 --cpu-millis <N>            CPU allocation in millicores\n\
              \x20 --memory-mib <N>            Memory allocation in MiB\n\
-             \x20 --no-tty                    Leave the local terminal in line mode (for a console that is not a terminal)"
+             \x20 --no-tty                    Leave the local terminal in line mode (for a console that is not a terminal)\n\
+             \x20 --heartbeat-timeout <SECS>  Give up on a server that sends heartbeats once it is silent this long\n\
+             \x20                             (default 10, 0 = never); a server that sends none is never given up on\n\n\
+             Escape (raw mode only): `~.` at the start of a line ends the session and terminates the\n\
+             sandbox, `~~` sends one `~`. Exit status: the shell's, or 255 when the console was lost\n\
+             or left with `~.`."
         ),
         "attach" => println!(
-            "Usage: rvisor attach <shard:sequence> [--offset N] [--kill-on-close] [--no-tty]\n\n\
+            "Usage: rvisor attach <shard:sequence> [--offset N] [--kill-on-close] [--no-tty] [--heartbeat-timeout SECS]\n\n\
              Attaches this terminal to the console of a running sandbox and exits with the status\n\
              of its main process. The sandbox is left alone when the command ends first, unless\n\
-             --kill-on-close is given. --offset replays output from that byte offset."
+             --kill-on-close is given. --offset replays output from that byte offset. In raw mode\n\
+             `~.` at the start of a line detaches (exit 255) and `~~` sends one `~`."
         ),
         "output" => println!(
             "Usage: rvisor output <shard:sequence> [--offset N] [--json]\n\n\

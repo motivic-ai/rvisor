@@ -714,6 +714,7 @@ impl LocalStack {
             strict_g1: opts.strict_g1,
             api_key: opts.api_key.clone(),
             state_dir: Some(state_dir.clone()),
+            ..SimConfig::default()
         })
         .map_err(|e| {
             format!(

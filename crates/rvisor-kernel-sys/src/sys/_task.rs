@@ -4,7 +4,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SigInfo;
 use rvisor_kernel_core::kind::ThreadGroup;
 use rvisor_kernel_table::Handle;
-use rvisor_kernel_task::{RLIMIT_NOFILE, RLimit, WaitKind, WaitResult};
+use rvisor_kernel_task::{RLIM_INFINITY, RLIMIT_DATA, RLIMIT_NOFILE, RLimit, WaitKind, WaitResult};
 
 use crate::signal::restart_record_matches;
 use crate::sys::_sock::arm_stw_deadline_restart;
@@ -168,6 +168,14 @@ pub(crate) fn do_prlimit(
         let _ = fd_table.set_nofile_limit(cur);
     }
     Ok(old)
+}
+
+/// Whether growing the data mappings to `bytes` would pass the caller's finite
+/// `RLIMIT_DATA` soft limit (Linux `may_expand_vm` / `check_data_rlimit`).
+pub(crate) fn over_data_limit(ctx: &SyscallCtx<'_>, bytes: u64) -> bool {
+    ctx.tasks
+        .rlimit(ctx.thread_group, RLIMIT_DATA)
+        .is_ok_and(|l| l.cur != RLIM_INFINITY && bytes > l.cur)
 }
 
 /// Fixed root identity: an id argument may only keep the identity (`0`) or be `-1`.

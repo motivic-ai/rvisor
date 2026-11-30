@@ -64,7 +64,7 @@ The bench's 1 ms `GET /v1/sandboxes/<job>` polling for `exit_observed` runs insi
 
 - `--platform kvm` for rvisor or runsc: this WSL2 host's `/dev/kvm` is nested, so its timings are not realistic.
 - Concurrent creates, multiple workers or shards (this measures sequential single-create latency), and keep-alive API clients.
-- Clone/restore-based creates (`SpawnSource::Manifest`): not yet wired through the worker.
+- Clone/restore-based creates: measured in the next section.
 - Exec through the warden control endpoint (F9) does not exist yet. "First guest output" is the guest's own console write, observed on the worker's stdout.
 - Interleaved cold/pool columns. Proc-column exit times are polled at 50 us, so do not read the native column below 0.1 ms.
 
@@ -227,6 +227,280 @@ runsc: first output 38.36 .. 49.65 | exit 42.64 .. 55.54
 rvisor --run: first output 3.08 .. 4.16 | exit 4.26 .. 5.93
 rvisor plane cold: create returned 16.66 .. 20.29 | exit 36.20 .. 43.42
 rvisor plane pool=4: create returned 14.75 .. 20.05 | exit 33.39 .. 45.49
+```
+
+## Clone, stop and resume through the control plane, beside `runsc checkpoint` / `restore` (`cargo xtask bench create`, snapshot rows)
+
+> **Not re-measured; nothing below is settled.** These numbers come from `9434442`, before the review fixes to the bench. At that commit the clone and resume rows also accepted a sandbox that came back `exited`, so a restore that failed at once counted as a fast clone, and runsc ran n=20 against rvisor's n=100, so the two p99 columns are not comparable. The bench now requires `running`, requires every terminate in these rows to answer `status=delivered`, and runs the same n on both sides. It was not re-run at the PR's final code commit `37c11db`: every reading of the shared host's 1-minute load average over the hour this was attempted was between 68 and 198, and a 40-minute wait for it to drop below 50 timed out. One attempt at `d928130`, with load average 84 at start and 158 at the end, measured nothing. In trial 1 the clone rows failed on a bench bug (fixed in `3ad7d2a`). In trials 2 and 3 the worker missed its lease under the load and fenced itself. Native first output in that run was 0.21 .. 2.83 ms, against 0.17 .. 0.19 ms below. Re-run `cargo xtask bench create` on a quieter host before quoting any of these numbers.
+
+- **Command:** `cargo xtask bench create` (same defaults as above, plus `--restores 20`). The snapshot rows run inside each of the three trials, after the cold and pooled rows; `--skip-snapshot` leaves them out.
+- **Commit:** `9434442bd6ead6862b7fbb712115a5b2de73cd54` (`control-api-clone`: `main` `d8702f6` + PR #276 `01896fc` + PR #275 `cfd10a4` + this work); `rustc 1.100.0`, `--release`; probe compiled by `gcc 13.3.0`.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host: load average 22 at start and 13 at the end of the run (61 s wall for all three trials).
+- **rvisor platform:** `RVISOR_PLATFORM=systrap`. **runsc:** `release-20261123.2`, `--platform=systrap`, `create`/`start`/`checkpoint`/`restore --background=true --detach` inside `unshare -Urm` (the driver storage added for the `runtime` scoreboard, now shared through `runsc_checkpoint_restore_samples`).
+
+Guest, both sides: the freestanding probe in mode `snapshot 1024 1200`: it touches 1024 pages (4 MiB), prints `ready`, then sleeps in 1200 naps of 50 ms. The fourth argument is new; it defaults to 200 as before, and both sides pass 1200 here so the rvisor template outlives a trial.
+
+What the rows measure, all sequential, fresh loopback connection per call, the bench's monotonic clock:
+
+- **clone:** one cold-booted template, one `POST /v1/sandboxes/<id>/snapshot` (`mode=fork`, it keeps running); then 100 `POST /v1/sandboxes` with `mode=clone`, the manifest, `wait_ready=true`, each terminated once ready. A new job id each time; the warden restores into it with `StartFromManifest` (clone).
+- **stop:** `POST /v1/sandboxes/<id>/snapshot` with `mode=stop` on one job. It returns once the worker answered `Committed`, which it does after the sandbox exited, and once the API committed the job's `Moved` exit (the job is then stopped).
+- **resume:** right after each stop, `POST /v1/sandboxes` with `mode=resume`, the same job id and the stop's manifest, `wait_ready=true`. 100 stop+resume cycles of one job, each resume restoring the previous resume's snapshot.
+- **runsc checkpoint / restore:** 20 cycles per trial, each a fresh container: `checkpoint --image-path` (stops the container) and `restore --detach` into a second container, timed around the `runsc` command alone.
+
+Rows are not equal work. `runsc restore` timing covers the `runsc` command only (sentry start plus reading the checkpoint image); the rvisor rows cover the whole control plane (API, log commit, placement, push, warden spawn and restore, readiness commit). The rvisor manifest is in the worker's local blob directory; nothing moves between machines.
+
+### Headline (p50 range across 3 trials; p99 range in brackets)
+
+| | rvisor via control plane | runsc |
+|---|---|---|
+| sandbox from a snapshot, running | clone **10.5 .. 13.7** [14.2 .. 22.6]; resume **11.1 .. 12.0** [13.9 .. 17.4] | `restore --detach` **31.9 .. 36.6** [34.2 .. 82.6] |
+| snapshot and stop | stop snapshot **38.7 .. 39.6** [44.9 .. 49.6] | `checkpoint` **12.0 .. 14.0** [15.2 .. 161.7] |
+| for reference: cold create, same run | 9.7 .. 10.3 [11.1 .. 14.2] | `runsc do` first output 32.1 .. 34.3 |
+
+Decided: a clone or resume through the whole control plane returns a running sandbox in about a third of the time `runsc restore` takes for the same guest on this host; the ranges do not overlap. Not decided: whether clone beats cold boot. Clone p50 (10.5–13.7) overlaps cold create (9.7–10.3) for this 4 MiB guest. Per stage (p50, trials 1..3), a clone spends a little more than a cold create in the two warden stages, `worker_recv -> boot_sent` 3.9–4.2 ms against 3.4–3.6 and `boot_sent -> warden_ready` (restore against boot) 3.0–3.4 ms against 2.7–3.0; the other stages match. This guest boots too fast for a restore to pay off.
+
+Follow-up: an rvisor stop takes about three times as long as `runsc checkpoint` (38.7–39.6 ms against 12.0–14.0). It includes the snapshot, the kill, the worker's exit wait and the exit commit; the bench does not trace its stages yet, so where the time goes is not measured here.
+
+### Not measured here
+
+- Clones placed on a worker other than the one holding the manifest: the manifest is local to its worker until the registry/pager path serves it.
+- Clones from the pre-started warden pool (the snapshot rows run with `--warden-pool-size 0`), concurrent clones, larger guests, `Delta` snapshots.
+- Guest output after a restore: the restored guest is parked, so the rows stop at "ready". Restored sandboxes lose their signal handlers (kernel, issue #257), so the bench terminates them with `grace_ms=0`.
+- `--platform kvm` for either side (nested `/dev/kvm`).
+
+### Verbatim raw output (commit `9434442`, `cargo xtask bench create`)
+
+```text
+=== rvisor end-to-end create scoreboard (M5 demo 2) ===
+host: linux/x86_64 (32 CPUs) | guest: static freestanding probe `hello` (write + exit_group) | creates=100 warmup=5 trials=3 | rvisor RVISOR_PLATFORM=systrap | runsc runsc version release-20261123.2 --platform=systrap | pool_size=4
+
+--- trial 1 (realtime-vs-monotonic drift over trial: +0.1 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.18 / 0.28 | 0.26 / 0.38 (process exit) |
+| runsc | (no create step) | 32.62 / 36.74 | 35.66 / 40.30 (process exit) |
+| rvisor --run | (no create step) | 2.43 / 2.85 | 3.37 / 3.93 (process exit) |
+| rvisor plane cold | 9.99 / 14.18 | 9.58 / 13.86 | 22.29 / 33.49 (exit committed) |
+| rvisor plane pool=4 | 7.86 / 9.28 | 7.45 / 8.80 | 19.84 / 22.67 (exit committed) |
+
+rvisor plane cold: create p99 14.18 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.20 | 0.14 / 0.20 |
+| create_committed | api_accept | 1.48 / 5.45 | 1.60 / 5.58 |
+| sched_seen | create_committed | -0.02 / 0.02 | 1.57 / 5.55 |
+| placed | sched_seen | 1.71 / 2.04 | 3.21 / 7.17 |
+| pushed | placed | 0.03 / 0.06 | 3.23 / 7.20 |
+| worker_recv | pushed | 0.07 / 0.97 | 3.31 / 7.42 |
+| boot_sent | worker_recv | 3.48 / 3.92 | 6.85 / 11.19 |
+| warden_ready | boot_sent | 2.80 / 3.40 | 9.67 / 13.90 |
+| ready_committed | warden_ready | 0.11 / 0.18 | 9.79 / 13.99 |
+| create_returned | ready_committed | 0.18 / 0.35 | 9.99 / 14.18 |
+| first_output | boot_sent | 2.70 / 3.40 | 9.58 / 13.86 |
+| warden_exited | first_output | 2.71 / 3.50 | 12.22 / 16.65 |
+| exit_recorded | warden_exited | 6.53 / 6.59 | 18.76 / 23.17 |
+| exit_sent | exit_recorded | 2.36 / 3.24 | 21.13 / 29.22 |
+| exit_committed | exit_sent | 1.13 / 1.56 | 22.29 / 33.49 |
+| exit_observed | exit_committed | 0.17 / 0.54 | 22.50 / 33.79 |
+
+rvisor plane pool=4: create p99 9.28 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.54 / 2.09 | 1.67 / 2.24 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.65 / 2.22 |
+| placed | sched_seen | 1.64 / 2.05 | 3.25 / 4.16 |
+| pushed | placed | 0.03 / 0.06 | 3.28 / 4.18 |
+| worker_recv | pushed | 0.07 / 0.09 | 3.35 / 4.26 |
+| boot_sent | worker_recv | 2.25 / 2.51 | 5.57 / 6.72 |
+| warden_ready | boot_sent | 2.00 / 2.29 | 7.55 / 8.80 |
+| ready_committed | warden_ready | 0.10 / 0.17 | 7.64 / 8.89 |
+| create_returned | ready_committed | 0.17 / 0.38 | 7.86 / 9.28 |
+| first_output | boot_sent | 1.90 / 2.21 | 7.45 / 8.80 |
+| warden_exited | first_output | 2.57 / 3.63 | 10.05 / 11.94 |
+| exit_recorded | warden_exited | 6.55 / 6.64 | 16.59 / 18.49 |
+| exit_sent | exit_recorded | 2.24 / 3.45 | 18.78 / 21.60 |
+| exit_committed | exit_sent | 1.08 / 1.73 | 19.84 / 22.67 |
+| exit_observed | exit_committed | 0.17 / 0.42 | 20.13 / 22.84 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 10.51 / 14.22 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 38.75 / 44.92 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 11.10 / 13.87 | 100 |
+| runsc checkpoint (container stopped) | 13.51 / 15.20 | 20 |
+| runsc restore --detach (running) | 36.03 / 42.40 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.17 / 0.28 | 0.17 / 0.28 |
+| create_committed | api_accept | 1.22 / 1.72 | 1.39 / 1.90 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.38 / 1.89 |
+| placed | sched_seen | 1.66 / 1.90 | 3.03 / 3.60 |
+| pushed | placed | 0.03 / 0.16 | 3.07 / 3.62 |
+| worker_recv | pushed | 0.07 / 0.13 | 3.16 / 3.69 |
+| boot_sent | worker_recv | 3.91 / 4.89 | 7.07 / 8.17 |
+| warden_ready | boot_sent | 3.01 / 3.72 | 10.11 / 11.53 |
+| ready_committed | warden_ready | 0.11 / 2.50 | 10.30 / 13.89 |
+| create_returned | ready_committed | 0.19 / 1.37 | 10.51 / 14.22 |
+
+--- trial 2 (realtime-vs-monotonic drift over trial: -0.5 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.19 / 0.38 | 0.28 / 0.48 (process exit) |
+| runsc | (no create step) | 34.25 / 39.11 | 37.22 / 42.51 (process exit) |
+| rvisor --run | (no create step) | 2.39 / 2.95 | 3.31 / 3.90 (process exit) |
+| rvisor plane cold | 9.72 / 11.14 | 9.35 / 10.72 | 21.66 / 25.39 (exit committed) |
+| rvisor plane pool=4 | 8.39 / 16.31 | 7.97 / 15.85 | 20.88 / 58.62 (exit committed) |
+
+rvisor plane cold: create p99 11.14 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.52 / 1.99 | 1.69 / 2.13 |
+| sched_seen | create_committed | -0.02 / 0.01 | 1.66 / 2.11 |
+| placed | sched_seen | 1.62 / 2.02 | 3.21 / 3.79 |
+| pushed | placed | 0.03 / 0.06 | 3.24 / 3.82 |
+| worker_recv | pushed | 0.07 / 0.12 | 3.32 / 3.88 |
+| boot_sent | worker_recv | 3.37 / 4.17 | 6.71 / 7.57 |
+| warden_ready | boot_sent | 2.74 / 3.31 | 9.42 / 10.84 |
+| ready_committed | warden_ready | 0.11 / 0.19 | 9.54 / 10.96 |
+| create_returned | ready_committed | 0.18 / 0.33 | 9.72 / 11.14 |
+| first_output | boot_sent | 2.63 / 3.19 | 9.35 / 10.72 |
+| warden_exited | first_output | 2.62 / 3.03 | 11.92 / 13.94 |
+| exit_recorded | warden_exited | 6.54 / 6.61 | 18.41 / 20.53 |
+| exit_sent | exit_recorded | 2.21 / 3.59 | 20.63 / 24.21 |
+| exit_committed | exit_sent | 1.07 / 1.54 | 21.66 / 25.39 |
+| exit_observed | exit_committed | 0.18 / 0.52 | 21.90 / 25.53 |
+
+rvisor plane pool=4: create p99 16.31 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.44 / 5.99 | 1.65 / 6.14 |
+| sched_seen | create_committed | -0.02 / 0.03 | 1.63 / 6.09 |
+| placed | sched_seen | 1.65 / 5.33 | 3.36 / 9.43 |
+| pushed | placed | 0.03 / 0.06 | 3.40 / 9.47 |
+| worker_recv | pushed | 0.07 / 0.11 | 3.47 / 9.54 |
+| boot_sent | worker_recv | 2.31 / 6.29 | 5.90 / 13.68 |
+| warden_ready | boot_sent | 2.02 / 2.52 | 8.06 / 15.98 |
+| ready_committed | warden_ready | 0.11 / 0.18 | 8.16 / 16.08 |
+| create_returned | ready_committed | 0.18 / 0.32 | 8.39 / 16.31 |
+| first_output | boot_sent | 1.93 / 2.44 | 7.97 / 15.85 |
+| warden_exited | first_output | 2.68 / 5.99 | 10.84 / 21.03 |
+| exit_recorded | warden_exited | 6.55 / 6.62 | 17.38 / 27.68 |
+| exit_sent | exit_recorded | 2.27 / 7.22 | 19.73 / 51.74 |
+| exit_committed | exit_sent | 1.08 / 4.61 | 20.88 / 58.62 |
+| exit_observed | exit_committed | 0.18 / 0.60 | 21.15 / 58.91 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 13.67 / 22.55 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 39.58 / 49.57 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 11.90 / 15.51 | 100 |
+| runsc checkpoint (container stopped) | 12.03 / 161.65 | 20 |
+| runsc restore --detach (running) | 31.94 / 34.19 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.19 / 0.28 | 0.19 / 0.28 |
+| create_committed | api_accept | 1.34 / 3.16 | 1.53 / 3.41 |
+| sched_seen | create_committed | -0.01 / 0.04 | 1.51 / 3.36 |
+| placed | sched_seen | 1.80 / 5.31 | 3.36 / 7.13 |
+| pushed | placed | 0.04 / 0.14 | 3.39 / 7.17 |
+| worker_recv | pushed | 0.09 / 0.17 | 3.50 / 7.28 |
+| boot_sent | worker_recv | 4.24 / 7.11 | 7.98 / 11.79 |
+| warden_ready | boot_sent | 3.36 / 3.95 | 11.60 / 15.35 |
+| ready_committed | warden_ready | 1.29 / 6.51 | 13.24 / 20.80 |
+| create_returned | ready_committed | 0.22 / 1.84 | 13.67 / 22.55 |
+
+--- trial 3 (realtime-vs-monotonic drift over trial: -0.5 us) ---
+| column | create returned (ready) p50 / p99 ms | first guest output p50 / p99 ms | exit p50 / p99 ms |
+|---|---|---|---|
+| native | (no create step) | 0.17 / 0.35 | 0.26 / 0.38 (process exit) |
+| runsc | (no create step) | 32.14 / 34.40 | 35.05 / 38.10 (process exit) |
+| rvisor --run | (no create step) | 2.39 / 3.10 | 3.34 / 4.05 (process exit) |
+| rvisor plane cold | 10.33 / 12.48 | 9.93 / 12.10 | 22.61 / 29.29 (exit committed) |
+| rvisor plane pool=4 | 8.27 / 9.76 | 7.83 / 9.28 | 20.59 / 22.78 (exit committed) |
+
+rvisor plane cold: create p99 12.48 ms vs 200 ms target -> within (n=100, pool hits 0/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.21 | 0.14 / 0.21 |
+| create_committed | api_accept | 1.51 / 2.19 | 1.63 / 2.33 |
+| sched_seen | create_committed | -0.02 / 0.05 | 1.61 / 2.34 |
+| placed | sched_seen | 1.74 / 2.42 | 3.37 / 4.45 |
+| pushed | placed | 0.03 / 0.07 | 3.40 / 4.49 |
+| worker_recv | pushed | 0.07 / 0.12 | 3.46 / 4.58 |
+| boot_sent | worker_recv | 3.56 / 4.94 | 7.06 / 9.08 |
+| warden_ready | boot_sent | 2.96 / 3.63 | 10.02 / 12.19 |
+| ready_committed | warden_ready | 0.12 / 0.19 | 10.15 / 12.30 |
+| create_returned | ready_committed | 0.19 / 0.36 | 10.33 / 12.48 |
+| first_output | boot_sent | 2.88 / 3.44 | 9.93 / 12.10 |
+| warden_exited | first_output | 2.76 / 3.52 | 12.68 / 16.16 |
+| exit_recorded | warden_exited | 6.56 / 6.67 | 19.22 / 22.76 |
+| exit_sent | exit_recorded | 2.34 / 3.28 | 21.53 / 28.15 |
+| exit_committed | exit_sent | 1.14 / 1.48 | 22.61 / 29.29 |
+| exit_observed | exit_committed | 0.19 / 0.52 | 22.94 / 29.49 |
+
+rvisor plane pool=4: create p99 9.76 ms vs 200 ms target -> within (n=100, pool hits 100/100)
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.14 / 0.20 | 0.14 / 0.20 |
+| create_committed | api_accept | 1.65 / 2.18 | 1.78 / 2.36 |
+| sched_seen | create_committed | -0.02 / 0.03 | 1.77 / 2.38 |
+| placed | sched_seen | 1.72 / 2.07 | 3.46 / 4.22 |
+| pushed | placed | 0.03 / 0.06 | 3.50 / 4.25 |
+| worker_recv | pushed | 0.07 / 0.13 | 3.57 / 4.36 |
+| boot_sent | worker_recv | 2.33 / 2.96 | 5.89 / 6.91 |
+| warden_ready | boot_sent | 2.08 / 2.55 | 7.91 / 9.45 |
+| ready_committed | warden_ready | 0.10 / 0.16 | 8.01 / 9.55 |
+| create_returned | ready_committed | 0.18 / 0.36 | 8.28 / 9.76 |
+| first_output | boot_sent | 2.01 / 2.37 | 7.83 / 9.28 |
+| warden_exited | first_output | 2.69 / 3.15 | 10.58 / 12.27 |
+| exit_recorded | warden_exited | 6.54 / 6.63 | 17.09 / 18.83 |
+| exit_sent | exit_recorded | 2.30 / 2.94 | 19.46 / 21.59 |
+| exit_committed | exit_sent | 1.13 / 1.61 | 20.59 / 22.78 |
+| exit_observed | exit_committed | 0.18 / 0.43 | 20.81 / 23.18 |
+
+snapshot rows: guest `probe snapshot 1024 1200` (4096 KiB touched, then parked); rvisor: one fork snapshot of a template, 100 clones (each terminated once ready), then 100 stop+resume cycles of one job, cold wardens; runsc: 20 checkpoint+restore cycles, rootless under unshare -Urm
+| row | p50 / p99 ms | n |
+|---|---|---|
+| rvisor plane: clone from manifest (create returned, ready) | 10.98 / 14.97 | 100 |
+| rvisor plane: stop snapshot (returned, sandbox exited) | 38.70 / 45.88 | 100 |
+| rvisor plane: resume from manifest (create returned, ready) | 12.02 / 17.44 | 100 |
+| runsc checkpoint (container stopped) | 14.02 / 16.27 | 20 |
+| runsc restore --detach (running) | 36.57 / 82.63 | 20 |
+
+clone stages
+| stage | from | delta p50 / p99 ms | since post p50 / p99 ms |
+|---|---|---|---|
+| api_accept | post | 0.17 / 0.29 | 0.17 / 0.29 |
+| create_committed | api_accept | 1.33 / 2.81 | 1.51 / 2.97 |
+| sched_seen | create_committed | -0.02 / 0.04 | 1.50 / 2.96 |
+| placed | sched_seen | 1.84 / 2.15 | 3.33 / 4.83 |
+| pushed | placed | 0.03 / 0.07 | 3.37 / 4.87 |
+| worker_recv | pushed | 0.07 / 0.39 | 3.45 / 5.39 |
+| boot_sent | worker_recv | 4.12 / 4.94 | 7.61 / 9.15 |
+| warden_ready | boot_sent | 3.01 / 3.50 | 10.66 / 12.60 |
+| ready_committed | warden_ready | 0.10 / 2.93 | 10.79 / 14.46 |
+| create_returned | ready_committed | 0.18 / 1.42 | 10.98 / 14.97 |
+
+--- spread of p50 across trials (min .. max ms) ---
+native: first output 0.17 .. 0.19 | exit 0.26 .. 0.28
+runsc: first output 32.14 .. 34.25 | exit 35.05 .. 37.22
+rvisor --run: first output 2.39 .. 2.43 | exit 3.31 .. 3.37
+rvisor plane cold: create returned 9.72 .. 10.33 | exit 21.66 .. 22.61
+rvisor plane pool=4: create returned 7.86 .. 8.39 | exit 19.84 .. 20.88
+rvisor plane: clone from manifest (create returned, ready): 10.51 .. 13.67
+rvisor plane: stop snapshot (returned, sandbox exited): 38.70 .. 39.58
+rvisor plane: resume from manifest (create returned, ready): 11.10 .. 12.02
+runsc checkpoint (container stopped): 12.03 .. 14.02
+runsc restore --detach (running): 31.94 .. 36.57
 ```
 
 ## Real-workload rows (`cargo xtask bench workloads`, issue 353)

@@ -557,7 +557,7 @@ impl Client {
             u8::from(options.kill_on_close)
         );
         match self.http()?.upgrade(&path, CONSOLE_PROTOCOL)? {
-            Ok(reader) => ConsoleSession::new(reader),
+            Ok(reader) => ConsoleSession::new(reader, options.heartbeat_timeout),
             Err(resp) => {
                 ensure_success(&path, &resp, &[])?;
                 Err(Error::Protocol(format!(
