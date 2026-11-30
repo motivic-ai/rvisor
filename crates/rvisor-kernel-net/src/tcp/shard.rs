@@ -20,12 +20,13 @@ use crate::tcp::columns::{
     HOT_FLAG_APP_LIMITED, HOT_FLAG_FIN_QUEUED, HOT_FLAG_FIN_SENT, HOT_FLAG_IN_RECOVERY,
     HOT_FLAG_NEED_ACK, HOT_FLAG_SHUT_RD, HOT_FLAG_SHUT_WR, HOT_FLAG_USER_CLOSED, NetSchemaVersion,
     OPT_FLAG_CORK, OPT_FLAG_KEEPALIVE, OPT_FLAG_LINGER_ON, OPT_FLAG_NODELAY, OPT_FLAG_QUICKACK,
-    RttNsV3Row, SackCubicRackRow, StatsRow, TUPLE_FLAG_ACCEPTED, TUPLE_FLAG_DEDICATED_INGRESS,
-    TUPLE_FLAG_ECN_NEGOTIATED, TUPLE_FLAG_LOOPBACK, TUPLE_FLAG_PASSIVE_OPEN, TUPLE_FLAG_SACK_PERM,
-    TUPLE_FLAG_SYN_COOKIE_BORN, TUPLE_FLAG_TS_ENABLED, TUPLE_FLAG_V6ONLY,
-    TUPLE_FLAG_WSCALE_ENABLED, TcpHotRow, TcpOptsRow, TcpState, TimersRow,
-    WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV, WARM_FLAG_PERSIST_ACTIVE,
-    WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le, seq_lt,
+    OPT_FLAG_RCVBUF_LOCK, OPT_FLAG_SNDBUF_LOCK, RttNsV3Row, SackCubicRackRow, StatsRow,
+    TUPLE_FLAG_ACCEPTED, TUPLE_FLAG_DEDICATED_INGRESS, TUPLE_FLAG_ECN_NEGOTIATED,
+    TUPLE_FLAG_LOOPBACK, TUPLE_FLAG_PASSIVE_OPEN, TUPLE_FLAG_SACK_PERM, TUPLE_FLAG_SYN_COOKIE_BORN,
+    TUPLE_FLAG_TS_ENABLED, TUPLE_FLAG_V6ONLY, TUPLE_FLAG_WSCALE_ENABLED, TcpHotRow, TcpOptsRow,
+    TcpState, TimersRow, WARM_FLAG_ECN_CWR_NEEDED, WARM_FLAG_ECN_ECHO, WARM_FLAG_FAST_CONV,
+    WARM_FLAG_PERSIST_ACTIVE, WARM_FLAG_REORDERED, WARM_FLAG_TLP_IN_FLIGHT, seq_ge, seq_gt, seq_le,
+    seq_lt,
 };
 use crate::tcp::congestion::{self, INITIAL_CWND_SEGS, PriorCongestionState, Prr};
 use crate::tcp::flow_map::{FlowKey, FlowMap};
@@ -117,9 +118,10 @@ impl Default for TcpConfig {
 
 impl TcpConfig {
     /// RFC 7323 receive shift for a SYN, sized (like Linux from `tcp_rmem[2]`) for the largest
-    /// buffer `rcvbuf` can autotune to, since the shift cannot change after the handshake.
-    pub fn rcv_wscale(&self, rcvbuf: u32) -> u8 {
-        if self.enable_rcv_autotuning {
+    /// buffer `rcvbuf` can autotune to, since the shift cannot change after the handshake. A
+    /// buffer the application sized with `SO_RCVBUF` does not autotune.
+    pub fn rcv_wscale(&self, rcvbuf: u32, opt_flags: u16) -> u8 {
+        if self.enable_rcv_autotuning && (opt_flags & OPT_FLAG_RCVBUF_LOCK) == 0 {
             TcpShard::calc_window_scale(rcvbuf.max(self.max_rcvbuf))
         } else {
             TcpShard::calc_window_scale(rcvbuf)
@@ -640,7 +642,7 @@ impl TcpShard {
         let idx = h.index as usize;
         let local_mss = self.calc_local_mss(local_ip.version, 0);
         let wscale = if self.config.enable_window_scaling {
-            self.config.rcv_wscale(rcv_cap)
+            self.config.rcv_wscale(rcv_cap, 0)
         } else {
             0
         };
@@ -761,7 +763,7 @@ impl TcpShard {
         let rcv_cap = self.rx_bufs[idx].capacity() as u32;
         let local_mss = self.calc_local_mss(local_ip.version, opts.maxseg_override);
         let rcv_wscale = if self.config.enable_window_scaling {
-            self.config.rcv_wscale(rcv_cap)
+            self.config.rcv_wscale(rcv_cap, opts.opt_flags)
         } else {
             0
         };
@@ -874,7 +876,8 @@ impl TcpShard {
             self.config.enable_ecn && (seg.flags & (TCP_ECE | TCP_CWR)) == (TCP_ECE | TCP_CWR);
 
         let rcv_wscale = if wscale_neg {
-            self.config.rcv_wscale(listener_rcvbuf)
+            self.config
+                .rcv_wscale(listener_rcvbuf, listener_opts.opt_flags)
         } else {
             0
         };
@@ -1018,7 +1021,8 @@ impl TcpShard {
         let local_mss = self.calc_local_mss(seg.dst_ip.version, listener_opts.maxseg_override);
         let wscale_neg = self.config.enable_window_scaling && snd_wscale.is_some();
         let rcv_wscale = if wscale_neg {
-            self.config.rcv_wscale(listener_rcvbuf)
+            self.config
+                .rcv_wscale(listener_rcvbuf, listener_opts.opt_flags)
         } else {
             0
         };
@@ -1595,6 +1599,17 @@ impl TcpShard {
                     (acked_total as usize).min(tx_before)
                 };
                 if data_acked > 0 {
+                    // Linux tcp_sndbuf_expand: a writer the send buffer held back gets room for
+                    // two congestion windows, up to `max_sndbuf`, unless it set SO_SNDBUF.
+                    if self.tx_bufs[idx].available() < eff_mss as usize
+                        && (opts.opt_flags & OPT_FLAG_SNDBUF_LOCK) == 0
+                    {
+                        let target = hot.cwnd.saturating_mul(2).min(self.config.max_sndbuf);
+                        if target > meta.tx_cap {
+                            meta.tx_cap = target;
+                            self.tx_bufs[idx].set_capacity(target as usize);
+                        }
+                    }
                     self.tx_bufs[idx].consume(data_acked, &mut self.extent_pool);
                     meta.tx_len = self.tx_bufs[idx].len() as u32;
                     wake_mask |= Readiness::OUT;
@@ -2343,8 +2358,9 @@ impl TcpShard {
                 let prev_wnd = hot.rcv_wnd;
 
                 // Receive buffer auto-tuning (Linux tcp_rcv_space_adjust).
-                if self.config.enable_rcv_autotuning {
-                    let mut opts = TcpOptsRow::decode(self.opts.row_bytes(idx));
+                let mut opts = TcpOptsRow::decode(self.opts.row_bytes(idx));
+                if self.config.enable_rcv_autotuning && (opts.opt_flags & OPT_FLAG_RCVBUF_LOCK) == 0
+                {
                     let rtt = hot.srtt_us.max(10_000);
                     opts.rcv_auto_bytes = opts.rcv_auto_bytes.saturating_add(n as u32);
                     let now32 = now_us as u32;
@@ -4305,6 +4321,15 @@ impl TcpShard {
             return None;
         }
         Some(TcpOptsRow::decode(self.opts.row_bytes(h.index as usize)))
+    }
+
+    pub fn buf_meta_row(&self, h: ConnHandle) -> Option<BufMetaRow> {
+        if !self.is_handle_live(h) {
+            return None;
+        }
+        Some(BufMetaRow::decode(
+            self.buf_meta.row_bytes(h.index as usize),
+        ))
     }
 
     pub fn set_opts_row(
