@@ -1291,7 +1291,8 @@ mod linux_broker {
                 h_object_parent: NvHandle(H_DEV),
                 h_object_new: NvHandle(H_OSDESC),
                 h_class: c::NV01_MEMORY_SYSTEM_OS_DESCRIPTOR,
-                flags: 0,
+                flags: (c::NVOS02_FLAGS_MAPPING_NO_MAP << c::NVOS02_FLAGS_MAPPING_SHIFT)
+                    | (c::NVOS02_FLAGS_ALLOC_NONE << c::NVOS02_FLAGS_ALLOC_SHIFT),
                 p_memory: NvP64(PIN_VA),
                 limit: pin_len - 1,
                 status: 0,
