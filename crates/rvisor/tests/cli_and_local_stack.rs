@@ -349,6 +349,27 @@ fn local_up_sim_and_full_cli_lifecycle() {
     assert_eq!(batch.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&batch.stderr).contains("JobTier::Batch"));
 
+    // `--within-ms` is rejected client-side (exit 2) on non-batch tiers and accepted in `create --help`.
+    let bad_within = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["create", "--tier", "spot", "--within-ms", "60000"],
+    );
+    assert_eq!(bad_within.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_within.stderr).contains("within_ms"));
+
+    let create_help = Command::new(rvisor_bin())
+        .args(["create", "--help"])
+        .output()
+        .expect("run create --help");
+    assert!(create_help.status.success());
+    let help_text = String::from_utf8_lossy(&create_help.stdout);
+    assert!(
+        help_text.contains("--tier <on-demand|spot|batch>"),
+        "{help_text}"
+    );
+    assert!(help_text.contains("--within-ms <MS>"), "{help_text}");
+
     // Closing stdin causes `--exit-on-stdin-eof` to shut down cleanly.
     drop(stack.inner_mut().stdin.take());
     let status = stack
@@ -1142,4 +1163,150 @@ fn local_smoke_real_reports_rvrp_endpoint() {
         .output()
         .unwrap();
     assert!(json_str(&out, "rpc_url").starts_with("rvrp://"));
+}
+
+#[test]
+fn cli_m3_snapshot_clone_and_resume_against_sim() {
+    let srv = rvisor::sim::SimServer::start(rvisor::sim::SimConfig::default()).expect("start sim");
+    let url = srv.api_url();
+
+    // Create a running sandbox.
+    let created = run_cli(&url, None, &["--json", "create"]);
+    assert!(created.status.success());
+    let job_id = json_str(&created, "job_id");
+
+    // 1. Fork-mode snapshot (JSON + text) keeps sandbox running and returns captured_parts.
+    let snap_fork = run_cli(
+        &url,
+        None,
+        &["--json", "snapshot", &job_id, "--mode", "fork"],
+    );
+    assert!(
+        snap_fork.status.success(),
+        "snapshot fork failed: {}",
+        String::from_utf8_lossy(&snap_fork.stderr)
+    );
+    let snap_fork_json = parse_json(std::str::from_utf8(&snap_fork.stdout).unwrap()).unwrap();
+    let manifest_digest = snap_fork_json
+        .get("manifest_digest")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    assert_eq!(manifest_digest.len(), 64);
+    assert_eq!(
+        snap_fork_json
+            .get("captured_parts")
+            .and_then(JsonValue::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        snap_fork_json.get("mode").and_then(JsonValue::as_str),
+        Some("fork")
+    );
+    assert_eq!(
+        json_str(&run_cli(&url, None, &["--json", "get", &job_id]), "state"),
+        "running"
+    );
+
+    // Text output includes captured_parts and manifest_digest.
+    let snap_text = run_cli(
+        &url,
+        None,
+        &["sandbox", "snapshot", &job_id, "--mode", "fork"],
+    );
+    assert!(snap_text.status.success());
+    let snap_stdout = String::from_utf8_lossy(&snap_text.stdout);
+    assert!(snap_stdout.contains("manifest_digest:"), "{snap_stdout}");
+    assert!(snap_stdout.contains("captured_parts: 3"), "{snap_stdout}");
+
+    // 2. Clone from manifest digest (both top-level and `sandbox clone`).
+    let cloned = run_cli(
+        &url,
+        None,
+        &[
+            "--json",
+            "clone",
+            "--manifest-digest",
+            &manifest_digest,
+            "--tier",
+            "spot",
+            "--cpu-millis",
+            "500",
+            "--memory-mib",
+            "256",
+            "--name",
+            "clone-1",
+            "--wait-ready",
+        ],
+    );
+    assert!(
+        cloned.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+    let clone_id = json_str(&cloned, "job_id");
+    assert_ne!(clone_id, job_id);
+    assert_eq!(json_str(&cloned, "tier"), "spot");
+
+    let cloned_text = run_cli(
+        &url,
+        None,
+        &["sandbox", "clone", "--manifest-digest", &manifest_digest],
+    );
+    assert!(cloned_text.status.success());
+    assert!(String::from_utf8_lossy(&cloned_text.stdout).contains("job_id:"));
+
+    // 3. Stop-mode snapshot transitions sandbox to `stopped`, then `resume` restores same job_id.
+    let snap_stop = run_cli(
+        &url,
+        None,
+        &["--json", "snapshot", &job_id, "--mode", "stop"],
+    );
+    assert!(
+        snap_stop.status.success(),
+        "snapshot stop failed: {}",
+        String::from_utf8_lossy(&snap_stop.stderr)
+    );
+    let stop_digest = json_str(&snap_stop, "manifest_digest");
+    assert_eq!(
+        json_str(&run_cli(&url, None, &["--json", "get", &job_id]), "state"),
+        "stopped"
+    );
+
+    let resumed = run_cli(
+        &url,
+        None,
+        &[
+            "--json",
+            "sandbox",
+            "resume",
+            &job_id,
+            "--manifest-digest",
+            &stop_digest,
+            "--wait-ready",
+        ],
+    );
+    assert!(
+        resumed.status.success(),
+        "resume failed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(json_str(&resumed, "job_id"), job_id);
+    assert_eq!(json_str(&resumed, "state"), "running");
+
+    // 4. Error cases: missing --manifest-digest on clone, invalid snapshot mode, missing ID on resume.
+    assert_eq!(run_cli(&url, None, &["clone"]).status.code(), Some(2));
+    assert_eq!(
+        run_cli(&url, None, &["clone", "--manifest-digest", "not-hex"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_cli(&url, None, &["snapshot", &job_id, "--mode", "bogus"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(run_cli(&url, None, &["resume"]).status.code(), Some(2));
 }

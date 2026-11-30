@@ -6,9 +6,11 @@
 //!
 //! ## Design Highlights
 //!
-//! - **Zero driver ABI knowledge:** The broker contains no vendor struct layouts, ioctl
-//!   allowlists, or driver version tables. It executes only raw, versioned broker operations
-//!   on host descriptors and validated offsets inside the shared parameter arena.
+//! - **Zero driver ABI knowledge in the broker:** The broker server itself contains no vendor
+//!   struct layouts, ioctl allowlists, or driver version tables. It executes only raw, versioned
+//!   broker operations on host descriptors and validated offsets inside the shared parameter arena.
+//!   (Host-side inventory probing in [`nv_query`] lives in a separate standalone helper module
+//!   used by host discovery, never by the broker server.)
 //! - **Benchmark-driven hybrid transport (see `BENCHMARKS.md`):**
 //!   - Hot-path `Ioctl`: Per-epoch lock-free Vyukov SHM ring (`memfd`) + cross-process
 //!     Linux `futex` + fixed-address shared `memfd` parameter arena (zero-copy payload).
@@ -40,9 +42,11 @@ pub mod arena;
 pub mod cli;
 #[cfg(target_os = "linux")]
 pub mod client;
+pub mod cuda_checkpoint;
 #[cfg(target_os = "linux")]
 pub mod devcgroup;
 pub mod error;
+pub mod nv_query;
 #[cfg(target_os = "linux")]
 pub mod poll;
 pub mod protocol;
@@ -60,6 +64,10 @@ pub use arena::{ARENA_SLOT_ALIGN, ArenaLease, MIN_ARENA_SIZE, SharedArena};
 pub use cli::{BrokerConfig, CliOptions, USAGE, parse_cli_args, run_broker, run_broker_cli};
 #[cfg(target_os = "linux")]
 pub use client::BrokerClient;
+pub use cuda_checkpoint::{
+    CuCheckpointCheckpointArgs, CuCheckpointGpuPair, CuCheckpointLockArgs, CuCheckpointRestoreArgs,
+    CuCheckpointState, CuCheckpointUnlockArgs, CudaCheckpointError, LibcudaCheckpoint,
+};
 #[cfg(target_os = "linux")]
 pub use devcgroup::{
     ACCESS_MKNOD, ACCESS_READ, ACCESS_WRITE, DeviceCgroup, DeviceRule, current_cgroup_dir,
@@ -69,10 +77,11 @@ pub use protocol::{
     AttachReply, AttachRole, BROKER_MAGIC, BrokerFd, BrokerFdInfo, BrokerStateSnapshot,
     CommitReply, DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN,
     DEFAULT_WORKER_COUNT, FdKind, FrameHeader, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind,
-    IoctlResult, MAX_CONTROL_PAYLOAD_LEN, MAX_IOCTL_PATCHES, MAX_PATCH_OFFSET,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PATCHES_PROTOCOL_VERSION, PROTOCOL_VERSION, PollLatchResult,
-    Request, Response, TransientMapInfo, TransientMappingId, WardenRole, is_supported_version,
-    negotiate_version,
+    IoctlResult, MAP_TRANSIENT_SCATTER_MIN_VERSION, MAX_CONTROL_PAYLOAD_LEN, MAX_IOCTL_PATCHES,
+    MAX_PATCH_OFFSET, MAX_TRANSIENT_SCATTER_RUNS, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PATCHES_PROTOCOL_VERSION, POLL_NOTIFIER_MIN_VERSION, PROTOCOL_VERSION, PollLatchResult,
+    Request, Response, TransientMapInfo, TransientMappingId, TransientScatterRun, WardenRole,
+    is_supported_version, negotiate_version,
 };
 #[cfg(target_os = "linux")]
 pub use ring::{IOCTL_RING_CAPACITY, IoctlJobRequest, IoctlRing};

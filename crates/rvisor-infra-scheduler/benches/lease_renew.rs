@@ -127,6 +127,7 @@ fn run(arm: Arm, trial: usize) -> (Vec<Duration>, Duration) {
             reclaimable: false,
             reclaim_notice_ms: 0,
             gpu_count: 0,
+            gpu_classes: Vec::new(),
             kernel_major: 6,
             kernel_minor: 12,
             page_size_bytes: 4096,

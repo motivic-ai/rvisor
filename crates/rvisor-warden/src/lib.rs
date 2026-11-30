@@ -5,12 +5,18 @@
 
 pub mod cli;
 pub mod control;
+pub mod cpu_snapshot;
 pub mod direct;
 pub mod error;
 pub mod fs_mount;
+pub mod guestfs_bridge;
+pub mod handover_transport;
 pub mod image;
+pub mod pager_session;
+pub mod pass_driver;
 pub mod rootfs;
 pub mod runtime;
+mod services;
 pub mod snapshot;
 mod tasks;
 

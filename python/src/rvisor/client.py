@@ -21,9 +21,12 @@ from .errors import (
 from .rpc import ENV_RPC_URL, RpcTransport, is_rpc_url, resolve_rpc_url
 from .transport import HttpTransport, RawHttpResponse
 from .types import (
+    AcmeChallenge,
     AliasBinding,
     AliasListResponse,
     ApiKeyMetadata,
+    CertificateList,
+    CertificateMetadata,
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
@@ -37,11 +40,16 @@ from .types import (
     IngressLookupResponse,
     IngressRouteRecord,
     IssuedApiKey,
+    IssuedServiceToken,
     JobTier,
     PreemptionOutcome,
+    RevokedServiceToken,
     SandboxInfo,
+    ServiceAuthMode,
+    ServiceTokenList,
     Snapshot,
     SnapshotMode,
+    StoreCertificateRequest,
     TenantQuotaSnapshot,
     TenantRecord,
     TerminateOutcome,
@@ -49,6 +57,7 @@ from .types import (
     WorkerInfo,
     parse_kv_lines,
     validate_digest,
+    validate_ingress_segment,
     validate_job_id,
     validate_path_segment,
     validate_request_id,
@@ -61,6 +70,7 @@ ENV_API_URL_KEYS = (
     "RVISOR_PLATFORM_GATEWAY_URL",
 )
 ENV_API_KEY = "RVISOR_API_KEY"
+ENV_API_KEY_FILE = "RVISOR_API_KEY_FILE"
 DEFAULT_TERMINATE_GRACE_MS = 5000
 
 
@@ -83,13 +93,25 @@ def resolve_api_url(url: str | None = None, env: Mapping[str, str] | None = None
 
 
 def resolve_api_key(api_key: str | None = None, env: Mapping[str, str] | None = None) -> str | None:
-    """Resolve an optional Bearer API key."""
+    """Resolve an optional Bearer API key: argument, `RVISOR_API_KEY`, then `RVISOR_API_KEY_FILE`."""
     if api_key is not None:
         trimmed = api_key.strip()
         return trimmed or None
     source = os.environ if env is None else env
     val = source.get(ENV_API_KEY, "").strip()
-    return val or None
+    if val:
+        return val
+    path = source.get(ENV_API_KEY_FILE, "").strip()
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            key = fh.read().strip()
+    except OSError as exc:
+        raise ConfigurationError(f"cannot read API key file {path!r}: {exc}") from exc
+    if not key or any(ch.isspace() for ch in key):
+        raise ConfigurationError(f"API key file {path!r} must hold one key without whitespace")
+    return key
 
 
 def generate_request_id() -> str:
@@ -340,24 +362,55 @@ class Client:
         spec_digest: str | None = None,
         image_digest: str | None = None,
         image: str | None = None,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        tty: bool | None = None,
         tier: str | JobTier = JobTier.ON_DEMAND,
+        within_ms: int | None = None,
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         shape_class: int | None = None,
         deadline_unix_ms: int | None = None,
         wait_ready: bool | None = None,
+        name: str | None = None,
     ) -> SandboxInfo:
-        """Create or resume a sandbox via `POST /v1/sandboxes`."""
+        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`."""
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
         mode_enum = CreateMode.coerce(mode)
         tier_enum = JobTier.coerce(tier)
         po_enum = PreemptionOutcome.coerce(preemption_outcome)
 
+        if mode_enum == CreateMode.CLONE and not manifest_digest:
+            raise ValueError("manifest_digest is required when mode='clone'")
         if mode_enum == CreateMode.RESUME and not job_id:
             raise ValueError("job_id is required when mode='resume'")
+        if within_ms is not None:
+            if (
+                not isinstance(within_ms, int)
+                or isinstance(within_ms, bool)
+                or within_ms <= 0
+                or within_ms > 0xFFFF_FFFF_FFFF_FFFF
+            ):
+                raise ValueError(
+                    f"within_ms must be a positive u64 integer (1..2^64-1), got {within_ms!r}"
+                )
+            if tier_enum != JobTier.BATCH:
+                raise ValueError(
+                    f"within_ms is only valid when tier is 'batch' (got tier={tier_enum.value!r})"
+                )
 
-        # RVRP CreateSandbox has no resume mode, manifest digest, shape class, deadline, or batch tier.
+        inline_spec = argv is not None or env is not None or tty is not None
+        if inline_spec:
+            if not image or not str(image).strip():
+                raise ValueError("image is required when argv, env, or tty is set")
+            if spec_digest is not None or manifest_digest is not None or mode_enum == CreateMode.RESUME:
+                raise ValueError(
+                    "argv/env/tty cannot be combined with spec_digest, manifest_digest, or mode='resume'"
+                )
+
+        # RVRP CreateSandbox has no resume/clone mode, manifest digest, shape class, deadline, batch tier,
+        # or inline spec (argv/env/tty).
         if (
             self._rpc is not None
             and mode_enum == CreateMode.CREATE
@@ -365,6 +418,8 @@ class Client:
             and manifest_digest is None
             and shape_class is None
             and deadline_unix_ms is None
+            and not inline_spec
+            and within_ms is None
             and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
         ):
             return self._rpc.create_sandbox(
@@ -376,7 +431,40 @@ class Client:
                 cpu_millis=cpu_millis,
                 memory_mib=memory_mib,
                 wait_ready=wait_ready,
+                name=name,
             )
+
+        # RVRP RestoreSandbox handles clone and resume when manifest_digest is set and no HTTP-only fields are present.
+        if (
+            self._rpc is not None
+            and mode_enum in (CreateMode.CLONE, CreateMode.RESUME)
+            and manifest_digest is not None
+            and spec_digest is None
+            and image_digest is None
+            and image is None
+            and not inline_spec
+            and shape_class is None
+            and deadline_unix_ms is None
+            and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
+            and (
+                (mode_enum == CreateMode.CLONE and job_id is None)
+                or (mode_enum == CreateMode.RESUME and job_id is not None)
+            )
+        ):
+            validated_jid = validate_job_id(job_id) if job_id is not None else None
+            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != "0:0"):
+                return self._rpc.restore_sandbox(
+                    request_id=req_id,
+                    manifest_digest=validate_digest(manifest_digest, "manifest_digest"),
+                    mode=mode_enum,
+                    job_id=validated_jid,
+                    tier=tier_enum,
+                    preemption_outcome=po_enum,
+                    cpu_millis=cpu_millis,
+                    memory_mib=memory_mib,
+                    wait_ready=wait_ready,
+                    name=name,
+                )
 
         payload: dict[str, Any] = {
             "request_id": req_id,
@@ -394,6 +482,14 @@ class Client:
             payload["image_digest"] = validate_digest(image_digest, "image_digest")
         if image is not None:
             payload["image"] = str(image)
+        if argv is not None:
+            if isinstance(argv, (str, bytes)):
+                raise ValueError("argv must be a sequence of strings, not a bare string/bytes")
+            payload["argv"] = [str(a) for a in argv]
+        if env is not None:
+            payload["env"] = {str(k): str(v) for k, v in env.items()}
+        if tty is not None:
+            payload["tty"] = bool(tty)
         if cpu_millis is not None:
             payload["cpu_millis"] = int(cpu_millis)
         if memory_mib is not None:
@@ -402,8 +498,12 @@ class Client:
             payload["shape_class"] = int(shape_class)
         if deadline_unix_ms is not None:
             payload["deadline_unix_ms"] = int(deadline_unix_ms)
+        if within_ms is not None:
+            payload["within_ms"] = int(within_ms)
         if wait_ready is not None:
             payload["wait_ready"] = bool(wait_ready)
+        if name is not None:
+            payload["name"] = str(name)
 
         path = "/v1/sandboxes?wait=false" if wait_ready is False else "/v1/sandboxes"
         resp = self._request(
@@ -542,8 +642,11 @@ class Client:
         *,
         timeout: float | None = 30.0,
         poll_interval: float = 0.05,
+        wait_through_blackout: bool = False,
     ) -> SandboxInfo:
-        """Poll `GET /v1/sandboxes/<id>` until the sandbox reports an exit."""
+        """Poll `GET /v1/sandboxes/<id>` until the sandbox reaches a terminal state
+        (`exited`, `failed`, `missing`), or enters `region_blackout` when
+        `wait_through_blackout` is `False`."""
         jid = validate_job_id(job_id)
         if timeout is not None and timeout < 0:
             raise ValueError(f"timeout must be non-negative, got {timeout!r}")
@@ -551,7 +654,7 @@ class Client:
         sleep_s = max(0.005, float(poll_interval))
         while True:
             info = self.get_sandbox(jid)
-            if info.is_exited:
+            if info.is_terminal or (info.is_region_blackout and not wait_through_blackout):
                 return info
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -608,9 +711,18 @@ class Client:
         *,
         mode: str | SnapshotMode = SnapshotMode.STOP,
     ) -> Snapshot:
-        """Snapshot a sandbox via `POST /v1/sandboxes/<id>/snapshot` (M2+/M3+)."""
+        """Snapshot a sandbox via `RVRP` `SnapshotSandbox` (for `fork`/`stop`) or `POST /v1/sandboxes/<id>/snapshot`."""
         jid = validate_job_id(job_id)
         mode_enum = SnapshotMode.coerce(mode)
+        if self._rpc is not None:
+            if mode_enum in (SnapshotMode.FORK, SnapshotMode.STOP):
+                return self._rpc.snapshot_sandbox(jid, mode=mode_enum)
+            if self._transport is None:
+                raise UnsupportedOperationError(
+                    501,
+                    f"rvrp:SnapshotSandbox: snapshot mode '{mode_enum.value}' is not supported over RVRP",
+                    code="unimplemented",
+                )
         resp = self._request(
             "POST",
             f"/v1/sandboxes/{jid}/snapshot",
@@ -618,9 +730,12 @@ class Client:
             idempotent=False,
         )
         parsed = self._try_parse_json(resp)
-        if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from POST /v1/sandboxes/<id>/snapshot")
-        return Snapshot.from_dict(parsed, source_job_id=jid, mode=mode_enum)
+        if isinstance(parsed, dict):
+            return Snapshot.from_dict(parsed, source_job_id=jid, mode=mode_enum)
+        kv = parse_kv_lines(self._decode_text(resp))
+        if kv:
+            return Snapshot.from_dict(kv, source_job_id=jid, mode=mode_enum)
+        raise TransportError("expected JSON object from POST /v1/sandboxes/<id>/snapshot")
 
     def fork_sandbox(
         self,
@@ -850,6 +965,7 @@ class Client:
         network_id: int | None = None,
         exposure_mode: str = "shared_proxy",
         tls_mode: str = "terminate",
+        auth_mode: str | ServiceAuthMode | None = None,
         cert_id: int | None = None,
         tenant_id: int | None = None,
     ) -> IngressRouteRecord:
@@ -865,6 +981,8 @@ class Client:
         }
         if network_id is not None:
             target["network_id"] = self._validate_u64(network_id, "network_id")
+        if auth_mode is not None:
+            target["auth_mode"] = ServiceAuthMode.coerce(auth_mode).value
         payload: dict[str, Any] = {
             "hostname": host,
             "exposure_mode": str(exposure_mode),
@@ -937,6 +1055,250 @@ class Client:
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from POST /v1/ingress/domains/<host>/revoke")
         return CustomDomainRecord.from_dict(parsed)
+
+    # ------------------------------------------------------------------
+    # M6 Service Bearer Tokens
+    # ------------------------------------------------------------------
+
+    def _with_optional_tenant_query(self, path: str, tenant_id: int | None) -> str:
+        if tenant_id is None:
+            return path
+        tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        return f"{path}?tenant_id={tid}"
+
+    def issue_service_token(
+        self,
+        service_id: str,
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+    ) -> IssuedServiceToken:
+        """Mint a service-scoped bearer token (`POST /v1/services/<service_id>/tokens`)."""
+        sid = validate_path_segment(service_id, "service_id")
+        path = self._with_optional_tenant_query(f"/v1/services/{sid}/tokens", tenant_id)
+        payload: dict[str, Any] = {}
+        if label is not None:
+            payload["label"] = str(label)
+        resp = self._request("POST", path, json_body=payload)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/services/<service_id>/tokens")
+        return IssuedServiceToken.from_dict(parsed)
+
+    def list_service_tokens(
+        self,
+        service_id: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> ServiceTokenList:
+        """List service-scoped bearer tokens (`GET /v1/services/<service_id>/tokens`)."""
+        sid = validate_path_segment(service_id, "service_id")
+        path = self._with_optional_tenant_query(f"/v1/services/{sid}/tokens", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/services/<service_id>/tokens")
+        return ServiceTokenList.from_dict(parsed)
+
+    def revoke_service_token(
+        self,
+        service_id: str,
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> RevokedServiceToken:
+        """Revoke one service-scoped bearer token (`DELETE /v1/services/<service_id>/tokens/<token_id>`)."""
+        sid = validate_path_segment(service_id, "service_id")
+        tid = validate_path_segment(token_id, "token_id")
+        path = self._with_optional_tenant_query(f"/v1/services/{sid}/tokens/{tid}", tenant_id)
+        resp = self._request("DELETE", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from DELETE /v1/services/<service_id>/tokens/<token_id>"
+            )
+        return RevokedServiceToken.from_dict(parsed)
+
+    def issue_workspace_service_token(
+        self,
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+    ) -> IssuedServiceToken:
+        """Mint a workspace-scoped bearer token (`POST /v1/service-tokens`)."""
+        path = self._with_optional_tenant_query("/v1/service-tokens", tenant_id)
+        payload: dict[str, Any] = {}
+        if label is not None:
+            payload["label"] = str(label)
+        resp = self._request("POST", path, json_body=payload)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/service-tokens")
+        return IssuedServiceToken.from_dict(parsed)
+
+    def list_workspace_service_tokens(
+        self,
+        *,
+        tenant_id: int | None = None,
+    ) -> ServiceTokenList:
+        """List workspace-scoped bearer tokens (`GET /v1/service-tokens`)."""
+        path = self._with_optional_tenant_query("/v1/service-tokens", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/service-tokens")
+        return ServiceTokenList.from_dict(parsed)
+
+    def revoke_workspace_service_token(
+        self,
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> RevokedServiceToken:
+        """Revoke one workspace-scoped bearer token (`DELETE /v1/service-tokens/<token_id>`)."""
+        tid = validate_path_segment(token_id, "token_id")
+        path = self._with_optional_tenant_query(f"/v1/service-tokens/{tid}", tenant_id)
+        resp = self._request("DELETE", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/service-tokens/<token_id>")
+        return RevokedServiceToken.from_dict(parsed)
+
+    # ------------------------------------------------------------------
+    # M6 Ingress TLS Certificates & ACME HTTP-01 Challenges
+    # ------------------------------------------------------------------
+
+    def set_acme_http01(
+        self,
+        hostname: str,
+        token: str,
+        key_authorization: str,
+    ) -> AcmeChallenge:
+        """Publish an ACME HTTP-01 challenge (`PUT /v1/ingress/acme/<host>/<token>`)."""
+        host = validate_ingress_segment(hostname, "hostname")
+        tok = validate_ingress_segment(token, "token")
+        if not isinstance(key_authorization, str) or not key_authorization.strip():
+            raise ValueError("key_authorization must be a non-empty string")
+        resp = self._request(
+            "PUT",
+            f"/v1/ingress/acme/{host}/{tok}",
+            json_body={"key_authorization": key_authorization},
+            idempotent=True,
+        )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from PUT /v1/ingress/acme/<host>/<token>")
+        return AcmeChallenge.from_dict(parsed)
+
+    def lookup_acme_http01(self, hostname: str, token: str) -> AcmeChallenge:
+        """Look up an ACME HTTP-01 challenge (`GET /v1/ingress/acme/<host>/<token>`, admin/edge)."""
+        host = validate_ingress_segment(hostname, "hostname")
+        tok = validate_ingress_segment(token, "token")
+        resp = self._request("GET", f"/v1/ingress/acme/{host}/{tok}")
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/ingress/acme/<host>/<token>")
+        return AcmeChallenge.from_dict(parsed)
+
+    def store_cert(
+        self,
+        cert_id: int | StoreCertificateRequest,
+        cert_chain_pem: str | None = None,
+        private_key: str | None = None,
+        *,
+        hostname: str | None = None,
+        is_wildcard: bool = False,
+        tenant_id: int | None = None,
+        expires_at_unix_ms: int | None = None,
+    ) -> CertificateMetadata:
+        """Store an ingress TLS certificate (`POST /v1/ingress/certs`)."""
+        if isinstance(cert_id, StoreCertificateRequest):
+            req = cert_id
+            cid_val = req.cert_id
+            pem_val = req.cert_chain_pem
+            key_val = req.private_key
+            host_val = req.hostname
+            wildcard_val = req.is_wildcard
+            tid_val = req.tenant_id
+            exp_val = req.expires_at_unix_ms
+        else:
+            cid_val = cert_id
+            pem_val = cert_chain_pem
+            key_val = private_key
+            host_val = hostname
+            wildcard_val = is_wildcard
+            tid_val = tenant_id
+            exp_val = expires_at_unix_ms
+
+        cid = self._validate_u64(cid_val, "cert_id", non_zero=True)
+        if not isinstance(pem_val, str) or not pem_val.strip():
+            raise ValueError("cert_chain_pem must be a non-empty string")
+        if not isinstance(key_val, str) or not key_val.strip():
+            raise ValueError("private_key must be a non-empty string")
+
+        payload: dict[str, Any] = {
+            "cert_id": cid,
+            "cert_chain_pem": pem_val,
+            "private_key": key_val,
+        }
+        if host_val is not None:
+            payload["hostname"] = validate_ingress_segment(host_val, "hostname")
+        if wildcard_val:
+            payload["is_wildcard"] = True
+        if tid_val is not None:
+            payload["tenant_id"] = self._validate_u64(tid_val, "tenant_id", non_zero=True)
+        if exp_val is not None:
+            payload["expires_at_unix_ms"] = self._validate_u64(exp_val, "expires_at_unix_ms")
+
+        resp = self._request("POST", "/v1/ingress/certs", json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/ingress/certs")
+        return CertificateMetadata.from_dict(parsed)
+
+    def list_certs(self, *, tenant_id: int | None = None) -> CertificateList:
+        """List stored ingress TLS certificate metadata (`GET /v1/ingress/certs`).
+
+        Pass ``tenant_id=0`` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to list
+        platform wildcard certificates.
+        """
+        if tenant_id is not None:
+            tid = self._validate_u64(tenant_id, "tenant_id")
+            path = f"/v1/ingress/certs?tenant_id={tid}"
+        else:
+            path = "/v1/ingress/certs"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/ingress/certs")
+        return CertificateList.from_dict(parsed)
+
+    def get_cert(
+        self,
+        cert_id: int,
+        *,
+        tenant_id: int | None = None,
+    ) -> CertificateMetadata:
+        """Fetch metadata for one stored ingress TLS certificate (`GET /v1/ingress/certs/<id>`).
+
+        Pass ``tenant_id=0`` (`PLATFORM_WILDCARD_TENANT_ID`) as an admin to fetch
+        a platform wildcard certificate.
+        """
+        cid = self._validate_u64(cert_id, "cert_id", non_zero=True)
+        if tenant_id is not None:
+            tid = self._validate_u64(tenant_id, "tenant_id")
+            path = f"/v1/ingress/certs/{cid}?tenant_id={tid}"
+        else:
+            path = f"/v1/ingress/certs/{cid}"
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/ingress/certs/<id>")
+        return CertificateMetadata.from_dict(parsed)
+
+    store_ingress_cert = store_cert
+    list_ingress_certs = list_certs
+    get_ingress_cert = get_cert
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:

@@ -9,7 +9,9 @@ from __future__ import annotations
 import os
 import queue
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -24,6 +26,7 @@ from rvisor.errors import (
     NotFoundError,
     TimeoutError as RvisorTimeoutError,
     TransportError,
+    UnsupportedOperationError,
 )
 from rvisor.rvrpc_runtime import RvrpError, StatusCode
 from rvisor.types import JobTier, PreemptionOutcome
@@ -228,10 +231,45 @@ class LiveApiTest(unittest.TestCase):
         self.assertEqual([ch.data for ch in chunks], [b"x" * 8, b"x" * 8, b"hi"])
         self.assertEqual([ch.seq for ch in chunks], [0, 1, 2])
 
-        # Resume is not expressible over RVRP and stays on HTTP.
+        # Resume without manifest_digest is not expressible over RVRP and stays on HTTP.
         with self.assertRaises(NotFoundError) as resume:
             c.create_sandbox(mode="resume", job_id="0:999999998", wait_ready=False)
         self.assertNotIn("rvrp:", str(resume.exception))
+
+        # Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
+        with self.assertRaises(NotFoundError) as clone_err:
+            c.create_sandbox(
+                mode="clone",
+                manifest_digest="ab" * 32,
+                tier=JobTier.SPOT,
+                name="py-clone",
+                wait_ready=False,
+            )
+        self.assertIn("rvrp:RestoreSandbox", str(clone_err.exception))
+
+        with self.assertRaises(NotFoundError) as resume_manifest_err:
+            c.create_sandbox(
+                mode="resume",
+                job_id="0:999999997",
+                manifest_digest="ab" * 32,
+                wait_ready=False,
+            )
+        self.assertIn("rvrp:RestoreSandbox", str(resume_manifest_err.exception))
+
+        # Snapshot with fork/stop routes over RVRP SnapshotSandbox.
+        with self.assertRaises(ApiError) as snap_pending:
+            c.snapshot_sandbox(created.id, mode="fork")
+        self.assertEqual(snap_pending.exception.status, 409)
+        self.assertIn("rvrp:SnapshotSandbox", str(snap_pending.exception))
+
+        with self.assertRaises(NotFoundError) as snap_missing:
+            c.snapshot_sandbox("0:999999996", mode="stop")
+        self.assertIn("rvrp:SnapshotSandbox", str(snap_missing.exception))
+
+        # Snapshot with template falls back to HTTP (501) on dual client.
+        with self.assertRaises(UnsupportedOperationError) as snap_tpl:
+            c.snapshot_sandbox(created.id, mode="template")
+        self.assertNotIn("rvrp:", str(snap_tpl.exception))
 
     def test_auth_and_rpc_only(self) -> None:
         with self.assertRaises(ApiError) as bad:
@@ -243,6 +281,9 @@ class LiveApiTest(unittest.TestCase):
         self.assertTrue(only.health().ok)
         sb = only.create_sandbox(wait_ready=False)
         self.assertEqual(only.get_sandbox(sb.id).id, sb.id)
+        with self.assertRaises(UnsupportedOperationError) as only_tpl:
+            only.snapshot_sandbox(sb.id, mode="template")
+        self.assertIn("rvrp:SnapshotSandbox", str(only_tpl.exception))
 
     def test_threads_share_one_connection(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
@@ -256,8 +297,18 @@ class LiveApiTest(unittest.TestCase):
     def test_reconnects_after_the_api_restarts_on_the_same_port(self) -> None:
         tmp = tempfile.mkdtemp(prefix=f"rvisor-py-rpc-restart-{os.getpid()}-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        proc, _, url = _start_api(os.path.join(tmp, "a"))
+        rpc_listen = "127.0.0.1:0"
+        if sys.platform == "linux":
+            # A bound, non-listening SO_REUSEADDR socket keeps the port out of the ephemeral pool
+            # while the API rebinds it; elsewhere that needs SO_REUSEPORT, which the API does not set.
+            hold = socket.socket()
+            self.addCleanup(hold.close)
+            hold.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            hold.bind(("127.0.0.1", 0))
+            rpc_listen = "%s:%d" % hold.getsockname()
+        proc, _, url = _start_api(os.path.join(tmp, "a"), rpc_listen)
         self.addCleanup(_stop, proc)
+        rpc_listen = url.removeprefix("rvrp://")
         streamer, pinger = Client(url, api_key=_ADMIN), Client(url, api_key=_ADMIN)
         for c in (streamer, pinger):
             self.addCleanup(c.close)
@@ -266,7 +317,7 @@ class LiveApiTest(unittest.TestCase):
         self.assertGreater(pinger.ping(), 0.0)
 
         _stop(proc)
-        proc, _, _ = _start_api(os.path.join(tmp, "b"), url.removeprefix("rvrp://"))
+        proc, _, _ = _start_api(os.path.join(tmp, "b"), rpc_listen)
         self.addCleanup(_stop, proc)
         fresh = Client(url, api_key=_ADMIN)
         self.addCleanup(fresh.close)
