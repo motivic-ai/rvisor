@@ -900,6 +900,9 @@ fn decode_udp_table(r: &mut Reader<'_>) -> Result<UdpTableSnapshot, SnapshotErro
             q.push(UdpRxDatagram {
                 src: SocketAddr { ip, port },
                 dst: SocketAddr::new(IpAddrBytes::UNSPEC_V4, 0),
+                ttl: 64,
+                tos: 0,
+                rx_timestamp_us: 0,
                 payload,
             });
         }
