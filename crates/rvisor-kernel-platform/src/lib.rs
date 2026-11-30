@@ -11,6 +11,8 @@ pub mod vdso;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod sys;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod xsave;
 
 pub use host::{BackingEntry, BackingRegistry, ConsoleSink, PortableHost, RegionKind};
 pub use systrap::SeccompTrapConfig;
