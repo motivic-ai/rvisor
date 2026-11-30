@@ -278,6 +278,21 @@ pub trait GuestMemory: Send + Sync {
             "guest memory has no region backing".into(),
         ))
     }
+
+    /// Pins the page-aligned guest range `[addr, addr + len)` as an ordered sequence of
+    /// one or more contiguous backing [`GuestPin`] runs whose lengths sum to `len`.
+    ///
+    /// Implementations that back a guest VMA across multiple regions or non-contiguous
+    /// offsets override this to return each pinned extent run in virtual-address order.
+    /// The default delegates to [`Self::pin_backing`] for single-extent ranges.
+    fn pin_backing_runs(
+        &self,
+        addr: u64,
+        len: u64,
+        write: bool,
+    ) -> Result<Vec<GuestPin>, PassthroughError> {
+        Ok(vec![self.pin_backing(addr, len, write)?])
+    }
 }
 
 /// A pinned guest range ([`GuestMemory::pin_backing`]); dropping it releases the pin.
@@ -518,6 +533,28 @@ pub trait BrokerTransport: Send + Sync {
         extent: ExtentRun,
         prot: Prot,
     ) -> Result<TransientMapping, PassthroughError>;
+
+    /// Mirror an ordered sequence of extents contiguously into a single virtual
+    /// address span inside the broker's address space.
+    ///
+    /// Transports targeting `rvisor-warden-gpuio` v5+ map multi-extent ranges into
+    /// one contiguous broker VA via `MapTransientScatter` while keeping single-extent
+    /// ranges on `MapTransient` for `N - 1` compatibility.
+    fn map_transient_runs(
+        &self,
+        extents: &[ExtentRun],
+        prot: Prot,
+    ) -> Result<TransientMapping, PassthroughError> {
+        match extents {
+            [single] => self.map_transient(*single, prot),
+            [] => Err(PassthroughError::InvalidArgument(
+                "map_transient_runs requires at least one extent".into(),
+            )),
+            _ => Err(PassthroughError::InvalidArgument(
+                "broker transport does not support multi-extent transient mappings".into(),
+            )),
+        }
+    }
 
     /// Tear down a transient extent mirror mapping immediately after pinning completes.
     fn unmap_transient(&self, id: TransientMapId) -> Result<(), PassthroughError>;
@@ -1174,8 +1211,18 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
         extent: ExtentRun,
         prot: Prot,
     ) -> Result<TransientMirrorGuard<'_, B>, PassthroughError> {
+        self.map_transient_runs_guarded(&[extent], prot)
+    }
+
+    /// Create a contiguous multi-extent transient mirror mapping inside the broker
+    /// wrapped in an RAII guard that guarantees teardown on error or drop.
+    pub fn map_transient_runs_guarded(
+        &self,
+        extents: &[ExtentRun],
+        prot: Prot,
+    ) -> Result<TransientMirrorGuard<'_, B>, PassthroughError> {
         self.ensure_active("map_transient")?;
-        let mapping = self.broker.map_transient(extent, prot)?;
+        let mapping = self.broker.map_transient_runs(extents, prot)?;
         Ok(TransientMirrorGuard {
             broker: &self.broker,
             mapping,

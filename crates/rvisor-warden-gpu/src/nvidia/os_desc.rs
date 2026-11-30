@@ -4,13 +4,14 @@
 //! is the broker, and keeps them for the object's life (`RmCreateOsDescriptor` ->
 //! `os_lock_user_pages`). As gVisor pins the application's pages (`mm.Pin`) and passes a
 //! mirror of them (`frontend.go` `rmAllocOSDescriptor`, `pinOSDescriptor`,
-//! `mirrorAppRange`), the guest memory pins the one extent backing the range
-//! ([`GuestMemory::pin_backing`]), the broker maps it, and the driver gets that address;
-//! the guest's never reaches it. The pin is registered with the proxy's
-//! [`PinnedExtentTracker`], so the fork, pause and close rules apply to it. It lives as
-//! long as the driver's memory: until the last of the object and its duplicates is freed,
-//! directly, with an ancestor, or when the descriptor owning its client closes (gVisor
-//! `osDescMem.Release`). A range backed by more than one extent run is refused.
+//! `mirrorAppRange`), the guest memory pins the one or more extent runs backing the
+//! range ([`GuestMemory::pin_backing_runs`]), the broker maps them contiguously into a
+//! single virtual address range (`MapTransient` for one run, `MapTransientScatter` for
+//! multiple runs), and the driver gets that address; the guest's never reaches it. Every
+//! pinned extent run is registered with the proxy's [`PinnedExtentTracker`], so the fork,
+//! pause and close rules apply to all of them. They live as long as the driver's memory:
+//! until the last of the object and its duplicates is freed, directly, with an ancestor,
+//! or when the descriptor owning its client closes (gVisor `osDescMem.Release`).
 
 use core::mem::offset_of;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,6 +36,11 @@ const STATUS: usize = PARAMS + offset_of!(Nvos02Parameters, status);
 const P_MEMORY: usize = PARAMS + offset_of!(Nvos02Parameters, p_memory);
 const FD: usize = offset_of!(NvIoctlNvos02ParametersWithFd, fd);
 
+/// Maximum number of disjoint backing extent runs accepted for a single
+/// OS-descriptor allocation (matches `rvisor-warden-gpuio`'s
+/// `MAX_TRANSIENT_SCATTER_RUNS`).
+const MAX_OS_DESC_RUNS: usize = 256;
+
 /// The OS-descriptor memory the proxy holds for the driver.
 #[derive(Default)]
 pub(super) struct OsDescriptors {
@@ -45,15 +51,16 @@ pub(super) struct OsDescriptors {
 
 struct OsDescPin {
     mapping: TransientMapId,
-    pin: GuestPin,
+    extra_pin_ids: Vec<PinId>,
+    pins: Vec<GuestPin>,
     owners: BTreeSet<(u32, u32)>,
 }
 
 /// A released pin: what is left to undo outside the lock.
 struct Released {
-    id: PinId,
+    pin_ids: Vec<PinId>,
     mapping: TransientMapId,
-    _pin: GuestPin,
+    _pins: Vec<GuestPin>,
 }
 
 /// [`GuestMemory::pin_backing`] already returned an extent shared with nothing.
@@ -124,12 +131,41 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let read_only = (q.flags >> c::NVOS02_FLAGS_ALLOC_USER_READ_ONLY_SHIFT)
             & c::NVOS02_FLAGS_ALLOC_USER_READ_ONLY_MASK
             == c::NVOS02_FLAGS_ALLOC_USER_READ_ONLY_YES;
-        let pin = mem.pin_backing(start, len, !read_only)?;
-        let extent = pin.extent;
-        if extent.len != len {
+        let pins = mem.pin_backing_runs(start, len, !read_only)?;
+        if pins.is_empty() || pins.len() > MAX_OS_DESC_RUNS {
             return Err(invalid(format!(
-                "OS descriptor: backing of {len} B at 0x{start:x} is {} B",
-                extent.len
+                "OS descriptor: backing run count {} must be in 1..={MAX_OS_DESC_RUNS}",
+                pins.len()
+            )));
+        }
+        let space = pins[0].space;
+        let mut total_extent_len = 0u64;
+        let mut extents = Vec::with_capacity(pins.len());
+        for pin in &pins {
+            if pin.space != space {
+                return Err(invalid(
+                    "OS descriptor: backing runs span multiple address spaces".into(),
+                ));
+            }
+            if pin.extent.len == 0
+                || !pin.extent.len.is_multiple_of(PINNED_PAGE_SIZE)
+                || !pin.extent.offset.is_multiple_of(PINNED_PAGE_SIZE)
+            {
+                return Err(invalid(format!(
+                    "OS descriptor: backing run offset {:#x} len {} is not non-zero and page-aligned",
+                    pin.extent.offset, pin.extent.len
+                )));
+            }
+            total_extent_len = total_extent_len
+                .checked_add(pin.extent.len)
+                .ok_or_else(|| {
+                    invalid("OS descriptor: backing extent total length overflow".into())
+                })?;
+            extents.push(pin.extent);
+        }
+        if total_extent_len != len {
+            return Err(invalid(format!(
+                "OS descriptor: backing of {len} B at 0x{start:x} is {total_extent_len} B"
             )));
         }
         // The driver frees the object when the descriptor owning the client closes
@@ -138,28 +174,44 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         // handles, never the tracker's `owner_fd`.
         let owner = self.client_fd(q.h_root.0).unwrap_or(fd.broker_fd);
         let key = (q.h_root.0, q.h_object_new.0);
-        let id = self
+        let pin_ids = self
             .with_pinned_extents_mut(|t| {
-                t.pin_range(
-                    owner,
-                    pin.space,
-                    GuestRange::new(start, len),
-                    extent,
-                    Some(key),
-                    &mut Exclusive,
-                )
+                let mut ids = Vec::with_capacity(pins.len());
+                let mut cur_addr = start;
+                for pin in &pins {
+                    match t.pin_range(
+                        owner,
+                        pin.space,
+                        GuestRange::new(cur_addr, pin.extent.len),
+                        pin.extent,
+                        Some(key),
+                        &mut Exclusive,
+                    ) {
+                        Ok(rec) => {
+                            ids.push(rec.id);
+                            cur_addr += pin.extent.len;
+                        }
+                        Err(e) => {
+                            for id in ids {
+                                let _ = t.unpin(id);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(ids)
             })
-            .map_err(|e| invalid(format!("OS descriptor: {e}")))?
-            .id;
+            .map_err(|e| invalid(format!("OS descriptor: {e}")))?;
+        let primary_id = pin_ids[0];
         let prot = if read_only {
             Prot::READ
         } else {
             Prot::READ.union(Prot::WRITE)
         };
-        let mirror = match self.passthrough.map_transient_guarded(extent, prot) {
+        let mirror = match self.passthrough.map_transient_runs_guarded(&extents, prot) {
             Ok(m) => m,
             Err(e) => {
-                self.unpin_extent(id);
+                self.unpin_extents(&pin_ids);
                 return Err(e);
             }
         };
@@ -186,34 +238,36 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let ret = match ok {
             Ok((ret, true)) => ret,
             Ok((ret, false)) => {
-                self.unpin_extent(id);
+                self.unpin_extents(&pin_ids);
                 if ret < 0 {
                     return Ok(ret);
                 }
                 ret
             }
             Err(e) => {
-                self.unpin_extent(id);
+                self.unpin_extents(&pin_ids);
                 return Err(e);
             }
         };
         let out = &mut staged.primary;
         if u32::from_le_bytes(out[STATUS..STATUS + 4].try_into().unwrap()) == 0 {
-            let kind = RmObjectKind::HostPinnedMemory { pin_id: id };
+            let kind = RmObjectKind::HostPinnedMemory { pin_id: primary_id };
             if let Err(e) =
                 self.track_object(q.h_root.0, q.h_object_parent.0, q.h_object_new.0, kind)
             {
                 self.free_untracked(fd, q.h_root.0, q.h_object_new.0);
-                self.unpin_extent(id);
+                self.unpin_extents(&pin_ids);
                 return Err(e);
             }
+            let extra_pin_ids = pin_ids[1..].to_vec();
             let mut d = self.os_desc.lock().unwrap_or_else(|e| e.into_inner());
-            d.owners.insert(key, id);
+            d.owners.insert(key, primary_id);
             d.pins.insert(
-                id,
+                primary_id,
                 OsDescPin {
                     mapping: mapping.id,
-                    pin,
+                    extra_pin_ids,
+                    pins,
                     owners: BTreeSet::from([key]),
                 },
             );
@@ -264,24 +318,31 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                     p.owners.remove(&key);
                     p.owners.is_empty()
                 });
-                if let Some(p) = last.then(|| d.pins.remove(&id)).flatten() {
+                if let Some(mut p) = last.then(|| d.pins.remove(&id)).flatten() {
+                    let mut pin_ids = Vec::with_capacity(1 + p.extra_pin_ids.len());
+                    pin_ids.push(id);
+                    pin_ids.append(&mut p.extra_pin_ids);
                     out.push(Released {
-                        id,
+                        pin_ids,
                         mapping: p.mapping,
-                        _pin: p.pin,
+                        _pins: p.pins,
                     });
                 }
             }
             out
         };
         for r in released {
-            self.unpin_extent(r.id);
+            self.unpin_extents(&r.pin_ids);
             let _ = self.passthrough.broker().unmap_transient(r.mapping);
         }
     }
 
-    fn unpin_extent(&self, id: PinId) {
-        let _ = self.with_pinned_extents_mut(|t| t.unpin(id));
+    fn unpin_extents(&self, ids: &[PinId]) {
+        self.with_pinned_extents_mut(|t| {
+            for &id in ids {
+                let _ = t.unpin(id);
+            }
+        });
     }
 
     /// Broker mappings that OS-descriptor objects hold.

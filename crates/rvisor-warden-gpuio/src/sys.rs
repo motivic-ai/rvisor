@@ -144,6 +144,106 @@ pub fn mmap_shared(fd: RawFd, offset: u64, len: usize, prot: i32) -> Result<*mut
     Ok(mapped.cast::<u8>())
 }
 
+/// Maps `runs` (`(fd, offset, len)`) contiguously into a freshly reserved
+/// virtual address range using `MAP_SHARED | MAP_FIXED`, returning `(base, total_len)`.
+///
+/// Reserves `[base, base + total_len)` with `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS`
+/// first so `MAP_FIXED` only populates the fresh reservation and can never clobber
+/// an unrelated mapping. On any failure partway through, unmaps the entire
+/// reservation before returning the error.
+pub fn mmap_shared_scatter(runs: &[(RawFd, u64, usize)], prot: i32) -> Result<(*mut u8, usize)> {
+    if runs.is_empty() {
+        return Err(BrokerError::InvalidArgument(
+            "scatter mmap requires at least one run".into(),
+        ));
+    }
+    let page = page_size();
+    let mut total_len: usize = 0;
+    for &(_fd, offset, len) in runs {
+        if len == 0 || !len.is_multiple_of(page) {
+            return Err(BrokerError::InvalidArgument(format!(
+                "scatter mmap run length {len} must be non-zero and page-aligned ({page})"
+            )));
+        }
+        if !offset.is_multiple_of(page as u64) {
+            return Err(BrokerError::InvalidArgument(format!(
+                "scatter mmap run offset {offset} is not page-aligned ({page})"
+            )));
+        }
+        let end_off = offset.checked_add(len as u64).ok_or_else(|| {
+            BrokerError::InvalidArgument("scatter mmap run offset + len overflows u64".into())
+        })?;
+        if libc::off_t::try_from(offset).is_err() || libc::off_t::try_from(end_off).is_err() {
+            return Err(BrokerError::InvalidArgument(format!(
+                "scatter mmap run [{offset}, {end_off}) overflows off_t"
+            )));
+        }
+        total_len = total_len.checked_add(len).ok_or_else(|| {
+            BrokerError::InvalidArgument("scatter mmap total length overflows usize".into())
+        })?;
+    }
+    if total_len > isize::MAX as usize {
+        return Err(BrokerError::InvalidArgument(
+            "scatter mmap total length exceeds isize::MAX".into(),
+        ));
+    }
+
+    // SAFETY: `addr = null` reserves an unused `[base, base + total_len)` virtual span.
+    let base = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            total_len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if base == libc::MAP_FAILED {
+        return Err(BrokerError::last_os_error("mmap(scatter_reserve)"));
+    }
+
+    let mut cur: usize = 0;
+    for &(fd, offset, len) in runs {
+        // SAFETY: `cur + len <= total_len <= isize::MAX`, so `target` lies strictly
+        // inside the fresh `[base, base + total_len)` reservation we exclusively own.
+        let target = unsafe { base.cast::<u8>().add(cur).cast::<libc::c_void>() };
+        let off = offset as libc::off_t;
+        // SAFETY: `MAP_FIXED` replaces only our own `PROT_NONE` sub-range `[target, target + len)`.
+        let mapped = unsafe {
+            libc::mmap(
+                target,
+                len,
+                prot,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                off,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            let err = BrokerError::last_os_error("mmap(scatter_fixed)");
+            // SAFETY: Unmaps the entire reservation including all runs mapped so far.
+            unsafe {
+                libc::munmap(base, total_len);
+            }
+            return Err(err);
+        }
+        if mapped != target {
+            // SAFETY: Unmaps both the unexpected mapping (if distinct) and the reservation.
+            unsafe {
+                libc::munmap(mapped, len);
+                libc::munmap(base, total_len);
+            }
+            return Err(BrokerError::Internal(
+                "mmap(MAP_FIXED) returned unexpected address".into(),
+            ));
+        }
+        cur += len;
+    }
+
+    Ok((base.cast::<u8>(), total_len))
+}
+
 /// Maps `len` private anonymous read-write bytes followed by one `PROT_NONE` guard page.
 ///
 /// The caller owns the mapping and unmaps it with `munmap_region(ptr, len + page_size())`.
