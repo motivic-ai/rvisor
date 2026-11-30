@@ -22,6 +22,9 @@ socket2 = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tappers = { workspace = true }
+
 [dev-dependencies]
 http-body-util = { workspace = true }
 rvisor-kernel-abi = { workspace = true }
