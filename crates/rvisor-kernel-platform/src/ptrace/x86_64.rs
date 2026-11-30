@@ -133,6 +133,7 @@ const PTRACE_O_TRACESYSGOOD: usize = 0x1;
 const PTRACE_O_EXITKILL: usize = 0x10_0000;
 const PTRACE_SYSCALL_STOP: i32 = SIGTRAP | 0x80;
 
+const WNOHANG: usize = 0x0000_0001;
 const WALL: usize = 0x4000_0000;
 
 /// 47-bit x86-64 Linux `TASK_SIZE_MAX` (`(1 << 47) - PAGE_SIZE`).
@@ -1428,10 +1429,36 @@ fn spawn_stub_process(
 }
 
 /// Kill `tgid` with `SIGKILL` and synchronously reap `tid` with `wait4(__WALL)`.
+///
+/// For non-leader threads (`tid != tgid`), uses `WALL | WNOHANG` polling with
+/// short backoff after `SIGKILL` rather than an unbounded blocking `wait4`: on
+/// Linux, if the OS thread that `PTRACE_SEIZE`d `tid` exits concurrently,
+/// `exit_ptrace()` unlinks and auto-reaps `tid` without waking another thread
+/// sleeping in `wait4(tid, __WALL)` on `signal->wait_chldexit` while sibling
+/// tracees remain unreaped. Polling observes `ECHILD` promptly and never wedges.
 fn kill_and_reap_tid(tgid: i32, tid: i32) {
+    let non_leader = tid != tgid;
+    let options = if non_leader { WALL | WNOHANG } else { WALL };
+    let mut spins: u32 = 0;
     loop {
         let mut status: i32 = 0;
-        match wait4_raw(tid, &mut status, WALL) {
+        match wait4_raw(tid, &mut status, options) {
+            Ok(0) => {
+                // `tid` is still tearing down from `SIGKILL` (only possible with `WNOHANG`).
+                // Reinforce `SIGKILL` on the first `Ok(0)` as well so a caller racing
+                // between `alive.swap(false)` and `Space::destroy()`'s `SIGKILL` never waits.
+                if spins == 0 || spins.is_multiple_of(64) {
+                    // SAFETY: Reinforcing `SIGKILL` to our own stub `tgid`.
+                    let _ = unsafe { raw_syscall2(SYS_KILL, tgid as usize, SIGKILL as usize) };
+                }
+                if spins < 16 {
+                    std::thread::yield_now();
+                } else {
+                    let us = (50u64 << (spins.saturating_sub(16) / 16).min(5)).min(1_000);
+                    std::thread::sleep(std::time::Duration::from_micros(us));
+                }
+                spins = spins.saturating_add(1);
+            }
             Ok(_) => {
                 if wifexited(status) || wifsignaled(status) {
                     return;
@@ -1480,12 +1507,17 @@ struct Space {
     tgid: i32,
     template: StubTemplate,
     alive: AtomicBool,
+    /// Set to `true` under `reap_lock.write()` only AFTER every registered
+    /// `vcpu_tid` and `tgid` have been reaped.
+    reaped: AtomicBool,
     /// Serializes RPCs over the control socketpair.
     ctrl: Mutex<Option<OwnedFd>>,
     /// All live traced vCPU thread IDs inside this stub process.
     vcpu_tids: Mutex<Vec<i32>>,
-    /// Held for read around cross-thread `tgkill` in `kick()`, and for write
-    /// during `destroy()` before reaping `tgid`, preventing PID-reuse races.
+    /// Held for read around cross-thread `tgkill` in `kick()`, `PTRACE_SEIZE`,
+    /// and tracer-side vCPU reaping, and for write during `destroy()` before
+    /// reaping `vcpu_tids` and `tgid`, preventing both PID-reuse races and
+    /// tracer threads exiting (`exit_ptrace`) while `destroy()` waits on them.
     reap_lock: RwLock<()>,
 }
 
@@ -1517,6 +1549,7 @@ impl Space {
             tgid: stub_pid,
             template,
             alive: AtomicBool::new(true),
+            reaped: AtomicBool::new(false),
             ctrl: Mutex::new(Some(parent_sock)),
             vcpu_tids: Mutex::new(Vec::new()),
             reap_lock: RwLock::new(()),
@@ -1668,15 +1701,23 @@ impl Space {
     /// removing `tid` from `vcpu_tids` ONLY once confirmed reaped (`wifexited`,
     /// `wifsignaled`, or `ECHILD`).
     ///
-    /// If `self.alive` is already `false`, `Space::destroy()` is killing and reaping
-    /// every registered `vcpu_tid` (or has already finished), so we return immediately
-    /// without removing `tid` from `vcpu_tids` or calling `wait4` on a possibly reaped TID.
+    /// If `self.reaped` is already `true`, `Space::destroy()` has already finished
+    /// reaping every `vcpu_tid` and `tgid`, so we return immediately without
+    /// touching a possibly recycled TID. If `!self.alive` while `!self.reaped`,
+    /// `Space::destroy()` has sent `SIGKILL` and is waiting on `reap_lock.write()`:
+    /// reap our own tracee here BEFORE releasing `reap_lock.read()` so our OS
+    /// thread never exits into `exit_ptrace()` while `Space::destroy()` waits on `tid`.
     fn reap_exiting_vcpu_tid(&self, tid: i32) {
         let _reap_read = self
             .reap_lock
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.reaped.load(Ordering::Acquire) {
+            return;
+        }
         if !self.alive.load(Ordering::Acquire) {
+            kill_and_reap_tid(self.tgid, tid);
+            self.remove_vcpu_tid(tid);
             return;
         }
         self.reap_exiting_vcpu_tid_locked(tid);
@@ -1768,6 +1809,7 @@ impl Space {
             kill_and_reap_tid(self.tgid, tid);
         }
         kill_and_reap_tid(self.tgid, self.tgid);
+        self.reaped.store(true, Ordering::Release);
     }
 }
 
@@ -1963,9 +2005,18 @@ fn exit_and_reap_vcpu_thread(attached: AttachedThread) {
         .reap_lock
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if attached.space.reaped.load(Ordering::Acquire) {
+        // `Space::destroy()` has already killed and reaped all registered
+        // `vcpu_tids` and `tgid`; do not call `wait4` on a possibly recycled TID.
+        return;
+    }
     if !attached.space.alive.load(Ordering::Acquire) {
-        // `Space::destroy()` is already killing/reaping (or has reaped) all
-        // registered `vcpu_tids`. Do NOT remove `attached.tid` here.
+        // `Space::destroy()` already sent `SIGKILL` to `tgid` and is waiting on
+        // `reap_lock.write()`. Reap our own tracee before releasing `reap_lock.read()`
+        // so this tracer OS thread cannot exit into `exit_ptrace()` while
+        // `Space::destroy()` is waiting on `attached.tid`.
+        kill_and_reap_tid(attached.space.tgid, attached.tid);
+        attached.space.remove_vcpu_tid(attached.tid);
         return;
     }
 
@@ -1996,6 +2047,9 @@ fn exit_and_reap_vcpu_thread(attached: AttachedThread) {
 
     if should_reap {
         attached.space.reap_exiting_vcpu_tid_locked(attached.tid);
+    } else if !attached.space.alive.load(Ordering::Acquire) {
+        kill_and_reap_tid(attached.space.tgid, attached.tid);
+        attached.space.remove_vcpu_tid(attached.tid);
     }
 }
 

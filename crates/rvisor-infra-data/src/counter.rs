@@ -382,6 +382,12 @@ impl CounterObject {
         g.current_value()
     }
 
+    /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        12usize.saturating_add(g.slots.len().saturating_mul(20))
+    }
+
     /// Encode canonical binary state for Raft snapshotting.
     pub fn encode_snapshot(&self, w: &mut BinWriter) {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());

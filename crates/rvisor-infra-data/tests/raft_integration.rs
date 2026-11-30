@@ -2522,3 +2522,309 @@ fn raft_auto_compaction_disabled_when_zero_and_single_node_noop() {
         );
     }
 }
+
+#[test]
+fn estimated_snapshot_bytes_matches_encoded_snapshot_across_all_primitives() {
+    use rvisor_infra_data::LockMode;
+
+    let svc = Arc::new(DataService::in_memory());
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
+        .expect("start server")
+        .spawn();
+    let mut cli = DataClient::connect(server.bound_addr()).expect("connect");
+
+    let (session_id, _) = cli.open_session(60_000, "est-sess").unwrap();
+    let ring = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Ring, "est", "ring"))
+        .unwrap();
+    let queue = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, "est", "queue"))
+        .unwrap();
+    let dict = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "est", "dict"))
+        .unwrap();
+    let ctr = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "est", "ctr"))
+        .unwrap();
+    let lock = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "est", "lock"))
+        .unwrap();
+    let fut = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, "est", "fut"))
+        .unwrap();
+
+    // Populate all primitives with durable mutations so they are logged in the snapshot.
+    let item_a = vec![b'r'; 512];
+    let item_b = vec![b'q'; 768];
+    cli.ring_append_batch(
+        ring.object_id,
+        &[item_a.as_slice(), item_b.as_slice()],
+        true,
+    )
+    .unwrap();
+    let _ = cli
+        .ring_fetch(ring.object_id, "reader-alpha", 0, 1, 64 * 1024, 0)
+        .unwrap();
+
+    cli.queue_put_batch(
+        queue.object_id,
+        &[item_a.as_slice(), item_b.as_slice()],
+        true,
+    )
+    .unwrap();
+    // Leave one item in-flight and one ready.
+    let _ = cli
+        .queue_get(queue.object_id, "worker-1", 1, 0, 30_000, false)
+        .unwrap();
+
+    cli.dict_put(
+        dict.object_id,
+        &[
+            (b"k1".to_vec(), vec![b'd'; 1024]),
+            (b"k2".to_vec(), vec![b'e'; 256]),
+        ],
+        true,
+    )
+    .unwrap();
+    cli.dict_delete(dict.object_id, &[b"k2".as_slice()], true)
+        .unwrap();
+
+    cli.counter_add(ctr.object_id, 42, true).unwrap();
+    cli.lock_acquire(lock.object_id, "holder-1", LockMode::Exclusive, 30_000, 0)
+        .unwrap();
+    cli.future_resolve(fut.object_id, fut.write_token, false, 0, b"resolved-body")
+        .unwrap();
+    let _ = cli
+        .future_subscribe(fut.object_id, fut.read_token, "sub-1", 0)
+        .unwrap();
+
+    let est = svc.estimated_snapshot_bytes();
+    let encoded = svc
+        .encode_snapshot(42, LeaderTerm(3))
+        .expect("encode snapshot");
+    let actual = encoded.len();
+    let diff = est.abs_diff(actual);
+    assert!(
+        diff <= 256,
+        "estimated_snapshot_bytes ({est}) drifted too far from actual ({actual}), diff={diff}"
+    );
+
+    // Verify wire compatibility by restoring into a fresh DataService.
+    let restored = DataService::in_memory();
+    let (idx, term) = restored.restore_snapshot(&encoded).expect("restore");
+    assert_eq!(idx, 42);
+    assert_eq!(term, LeaderTerm(3));
+    assert_eq!(restored.estimated_snapshot_bytes(), est);
+
+    let _ = cli.close_session(session_id);
+    drop(cli);
+    drop(server);
+}
+
+#[test]
+fn raft_auto_compaction_skips_oversized_state_without_churn_and_resumes_when_shrunk() {
+    let cluster = RaftDataCluster::start_3node_with_compact(
+        "auto-compact-oversized",
+        WalDurability::InMemory,
+        300_000,
+        32 * 1024 * 1024, // 32 MiB byte trigger (triggers once live ring > MAX_SNAPSHOT_BYTES)
+        600,              // 600 entries trigger (fires after delete + small dict writes)
+        8,                // 8 trailing entries
+    );
+    let leader_id = cluster
+        .wait_for_leader(Duration::from_secs(30), None)
+        .expect("initial leader");
+    let initial_term = cluster.replicas[&leader_id].raft.leader_term();
+
+    let mut cli = cluster.replicas[&leader_id].client();
+
+    let mut ring_req = CreateOrOpenReq::named(ObjectKind::Ring, "ovr", "big-ring");
+    ring_req.max_bytes = 64 * 1024 * 1024;
+    ring_req.capacity = 200_000;
+    let ring = cli.create_or_open(&ring_req).unwrap();
+    let dict = cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ovr", "small-kv"))
+        .unwrap();
+
+    // Push ~34.5 MiB into the ring (> MAX_SNAPSHOT_BYTES = 31.75 MiB) in 64 KiB batches.
+    let payload = vec![b'x'; 1024];
+    let batch: Vec<&[u8]> = vec![payload.as_slice(); 64];
+    for _ in 0..540u32 {
+        cli.ring_append_batch(ring.object_id, &batch, true)
+            .expect("ring append should succeed without leader churn");
+    }
+
+    let commit_big = cluster.replicas[&leader_id].raft.commit_index();
+    cluster.wait_all_applied(commit_big, Duration::from_secs(30));
+
+    // Confirm all 3 nodes report estimated_snapshot_bytes > MAX_SNAPSHOT_BYTES.
+    for (&nid, rep) in &cluster.replicas {
+        let est = rep
+            .raft
+            .query_state(|sm| sm.service().estimated_snapshot_bytes())
+            .expect("query_state");
+        assert!(
+            est > rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES,
+            "node {nid} expected est ({est}) > MAX_SNAPSHOT_BYTES ({})",
+            rvisor_infra_log::raft::MAX_SNAPSHOT_BYTES
+        );
+    }
+
+    // Let multiple reaper ticks fire while live state exceeds MAX_SNAPSHOT_BYTES and continue
+    // issuing writes; leadership must stay completely stable (no spin-retry stalls/elections).
+    for i in 0..10u32 {
+        thread::sleep(Duration::from_millis(40));
+        cli.dict_put(
+            dict.object_id,
+            &[(format!("probe-{i}").into_bytes(), b"ok".to_vec())],
+            true,
+        )
+        .expect("probe write while oversized should not hit NotLeader");
+    }
+
+    assert_eq!(
+        cluster.replicas[&leader_id].raft.leader_term(),
+        initial_term,
+        "leadership term must not churn while live state exceeds MAX_SNAPSHOT_BYTES"
+    );
+    assert!(
+        cluster.replicas[&leader_id].raft.is_leader(),
+        "initial leader must remain leader"
+    );
+
+    // Now delete the oversized ring so live state shrinks well below MAX_SNAPSHOT_BYTES.
+    assert!(cli.delete_object(ring.object_id).unwrap());
+
+    // Write enough small dict entries to exceed the 600-entry compaction trigger after the
+    // oversized pre-check backoff (2s) elapses.
+    for i in 0..120u32 {
+        cli.dict_put(
+            dict.object_id,
+            &[(format!("after-{i:03}").into_bytes(), b"small".to_vec())],
+            true,
+        )
+        .unwrap();
+    }
+    let commit_after = cluster.replicas[&leader_id].raft.commit_index();
+    cluster.wait_all_applied(commit_after, Duration::from_secs(15));
+
+    // Wait past the 2s pre-check backoff so automatic compaction resumes on all 3 nodes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let all_compacted = cluster
+            .replicas
+            .values()
+            .all(|rep| rep.raft.snapshot_index() >= commit_big);
+        if all_compacted {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for auto-compaction to resume after state shrank below MAX_SNAPSHOT_BYTES; snap_indices={:?}",
+            cluster
+                .replicas
+                .iter()
+                .map(|(&id, r)| (id, r.raft.snapshot_index(), r.raft.applied_index()))
+                .collect::<Vec<_>>()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Verify data integrity of the remaining small dict after compaction.
+    let got = cli
+        .dict_get(dict.object_id, &[b"after-119".as_slice()], false)
+        .unwrap();
+    assert_eq!(
+        got[0].as_ref().map(|it| it.value.as_slice()),
+        Some(b"small".as_slice())
+    );
+}
+
+/// Planned explicit leadership transfer (`RaftDataLog::transfer_leadership(Some(target_id), ...)`)
+/// for node evacuation: target becomes leader, old leader steps down and redirects to target,
+/// committed writes survive intact, and lock fencing tokens remain strictly monotonic (`t2 > t1`).
+#[test]
+fn raft_explicit_transfer_leadership_for_evacuation() {
+    let cluster = RaftDataCluster::start_3node("explicit-transfer", WalDurability::InMemory, 1_000);
+    let old_leader_id = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("initial leader");
+    let target_id = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != old_leader_id)
+        .expect("follower target");
+
+    let mut old_cli = cluster.replicas[&old_leader_id].client();
+    let ctr = old_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "evac", "hits"))
+        .expect("create counter")
+        .object_id;
+    let lock_obj = old_cli
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "evac", "lease"))
+        .expect("create lock")
+        .object_id;
+
+    assert_eq!(old_cli.counter_add(ctr, 10, true).expect("counter_add"), 10);
+    let g1 = old_cli
+        .lock_acquire(lock_obj, "holder-1", LockMode::Exclusive, 5_000, 0)
+        .expect("acquire lock on old leader");
+    let t1 = g1.fencing_token;
+
+    let transferred = cluster.replicas[&old_leader_id]
+        .raft_log
+        .transfer_leadership(Some(target_id), Duration::from_secs(2))
+        .expect("transfer_leadership to explicit target");
+    assert_eq!(transferred, target_id);
+
+    // Wait briefly for target's leader status and ReadIndex barrier to settle.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if cluster.replicas[&target_id].raft_log.is_leader()
+            && !cluster.replicas[&old_leader_id].raft_log.is_leader()
+            && cluster.replicas[&target_id].raft_log.read_index().is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        cluster.replicas[&target_id].raft_log.is_leader(),
+        "target node {target_id} should be leader after transfer"
+    );
+    assert!(
+        !cluster.replicas[&old_leader_id].raft_log.is_leader(),
+        "old leader node {old_leader_id} should have stepped down"
+    );
+
+    // Old leader must reject writes with NotLeader pointing to target.
+    let target_addr = cluster.replicas[&target_id].client_addr.clone();
+    match old_cli.counter_add(ctr, 1, true) {
+        Err(DataError::NotLeader { leader_addr, .. }) => {
+            assert_eq!(leader_addr, target_addr);
+        }
+        other => panic!("expected NotLeader redirect to {target_addr}, got {other:?}"),
+    }
+
+    // New leader has all prior writes and accepts new writes & strictly monotonic lock leases.
+    let mut target_cli = cluster.replicas[&target_id].client();
+    assert_eq!(target_cli.counter_get(ctr, false).expect("counter_get"), 10);
+    assert_eq!(
+        target_cli
+            .counter_add(ctr, 5, true)
+            .expect("counter_add on target"),
+        15
+    );
+
+    // Release or expire lock, then re-acquire on the new leader and assert t2 > t1.
+    target_cli
+        .lock_release(lock_obj, "holder-1", t1)
+        .expect("release lock on new leader");
+    let g2 = target_cli
+        .lock_acquire(lock_obj, "holder-2", LockMode::Exclusive, 5_000, 0)
+        .expect("acquire lock on new leader");
+    let t2 = g2.fencing_token;
+    assert!(
+        t2 > t1,
+        "fencing token must be strictly monotonic across transfer: t1={t1}, t2={t2}"
+    );
+}
