@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering}
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rvisor_infra_log::raft::{RaftNode, StateMachine};
 
 use crate::error::{DataError, StatusCode};
@@ -22,6 +23,10 @@ use crate::proto::{
 };
 use crate::raft_log::RaftDataLog;
 use crate::service::{BufferedBurstFrame, DataService};
+use crate::tls::{
+    BufferedConn, DEFAULT_TLS_HANDSHAKE_TIMEOUT, PendingWrite, complete_server_handshake,
+    shutdown_server_tls,
+};
 
 /// Default upper bound on concurrent accepted client connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
@@ -181,6 +186,7 @@ pub struct DataServer {
     listener: Listener,
     bound: BoundAddress,
     service: Arc<DataService>,
+    tls_config: Option<Arc<ServerConfig>>,
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     on_writes_stopped: Option<ShutdownHook>,
@@ -198,6 +204,7 @@ impl DataServer {
                     listener: Listener::Tcp(listener),
                     bound: BoundAddress::Tcp(local),
                     service,
+                    tls_config: None,
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
@@ -219,12 +226,35 @@ impl DataServer {
                     listener: Listener::Unix(listener, path.clone()),
                     bound: BoundAddress::Unix(path),
                     service,
+                    tls_config: None,
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
                 })
             }
         }
+    }
+
+    /// Bind a TCP listener with TLS 1.3 / mTLS enabled (`rvisor-infra-svid`).
+    pub fn bind_tcp_tls(
+        addr: &str,
+        service: Arc<DataService>,
+        tls_config: Arc<ServerConfig>,
+    ) -> Result<Self, DataError> {
+        Self::bind(ListenEndpoint::Tcp(addr.to_owned()), service)?.with_tls_config(tls_config)
+    }
+
+    /// Enable TLS 1.3 / mTLS on a TCP [`DataServer`].
+    ///
+    /// Returns [`DataError::InvalidArgument`] if the server is bound to a Unix domain socket.
+    pub fn with_tls_config(mut self, tls_config: Arc<ServerConfig>) -> Result<Self, DataError> {
+        if !matches!(self.listener, Listener::Tcp(_)) {
+            return Err(DataError::InvalidArgument(
+                "TLS is only supported on TCP listeners".into(),
+            ));
+        }
+        self.tls_config = Some(tls_config);
+        Ok(self)
     }
 
     /// Configure the maximum number of concurrent accepted client connections (default: `1024`).
@@ -308,6 +338,7 @@ impl DataServer {
         let res = run_accept_loop(
             self.listener,
             Arc::clone(&self.service),
+            self.tls_config,
             Arc::clone(&stop),
             self.max_connections,
             self.shutdown_timeout,
@@ -497,9 +528,11 @@ fn wait_for_dispatches(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_accept_loop(
     listener: Listener,
     service: Arc<DataService>,
+    tls_config: Option<Arc<ServerConfig>>,
     stop: Arc<AtomicBool>,
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
@@ -513,12 +546,13 @@ fn run_accept_loop(
         let slot = ConnSlotGuard::try_acquire(&active_conns, max_connections)?;
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let svc = Arc::clone(&service);
+        let tls_cfg = tls_config.clone();
         let stop_conn = Arc::clone(&stop);
         thread::Builder::new()
             .name("rvisor-data-conn".into())
             .spawn(move || {
                 let _slot = slot;
-                handle_connection(conn_id, stream, svc, stop_conn, flag);
+                handle_connection(conn_id, stream, tls_cfg, svc, stop_conn, flag);
             })
             .ok()
     };
@@ -608,22 +642,16 @@ fn close_listener(listener: Listener) {
 
 enum ConnStream {
     Tcp(TcpStream),
+    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
     #[cfg(unix)]
     Unix(UnixStream),
 }
 
 impl ConnStream {
-    fn try_clone(&self) -> io::Result<Self> {
-        match self {
-            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
-            #[cfg(unix)]
-            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
-        }
-    }
-
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_read_timeout(dur),
+            Self::Tls(s) => s.sock.set_read_timeout(dur),
             #[cfg(unix)]
             Self::Unix(s) => s.set_read_timeout(dur),
         }
@@ -632,8 +660,27 @@ impl ConnStream {
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_write_timeout(dur),
+            Self::Tls(s) => s.sock.set_write_timeout(dur),
             #[cfg(unix)]
             Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+
+    fn shutdown_tls(&mut self) {
+        if let Self::Tls(s) = self {
+            shutdown_server_tls(s);
+        }
+    }
+}
+
+impl PendingWrite for ConnStream {
+    #[inline]
+    fn wants_write(&self) -> bool {
+        match self {
+            Self::Tls(s) => s.conn.wants_write(),
+            Self::Tcp(_) => false,
+            #[cfg(unix)]
+            Self::Unix(_) => false,
         }
     }
 }
@@ -642,6 +689,7 @@ impl Read for ConnStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.read(buf),
         }
@@ -652,6 +700,7 @@ impl Write for ConnStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
             #[cfg(unix)]
             Self::Unix(s) => s.write(buf),
         }
@@ -660,6 +709,7 @@ impl Write for ConnStream {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
             #[cfg(unix)]
             Self::Unix(s) => s.flush(),
         }
@@ -667,7 +717,7 @@ impl Write for ConnStream {
 }
 
 fn read_header_interruptible(
-    reader: &mut BufReader<ConnStream>,
+    conn: &mut BufferedConn<ConnStream>,
     stop: &AtomicBool,
 ) -> Result<Option<[u8; FRAME_HEADER_LEN]>, DataError> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
@@ -677,7 +727,7 @@ fn read_header_interruptible(
         if stop.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        match reader.read(&mut hdr[off..]) {
+        match conn.read(&mut hdr[off..]) {
             Ok(0) => {
                 if off == 0 {
                     return Ok(None);
@@ -691,6 +741,7 @@ fn read_header_interruptible(
                 mid_frame_timeouts = 0;
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof && off == 0 => return Ok(None),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if off == 0 {
                     continue;
@@ -707,7 +758,7 @@ fn read_header_interruptible(
 }
 
 fn read_payload_interruptible(
-    reader: &mut BufReader<ConnStream>,
+    conn: &mut BufferedConn<ConnStream>,
     buf: &mut [u8],
     stop: &AtomicBool,
 ) -> Result<(), DataError> {
@@ -717,7 +768,7 @@ fn read_payload_interruptible(
         if stop.load(Ordering::Relaxed) {
             return Err(DataError::Draining("server shutting down".into()));
         }
-        match reader.read(&mut buf[off..]) {
+        match conn.read(&mut buf[off..]) {
             Ok(0) => {
                 return Err(DataError::InvalidFrame(
                     "unexpected EOF reading frame payload".into(),
@@ -741,7 +792,7 @@ fn read_payload_interruptible(
 }
 
 /// Returns `true` ONLY when a COMPLETE next `RVDT` frame (24-byte header + full payload) is
-/// already sitting in `reader.buffer()`, so reading the next frame cannot block on the socket!
+/// already sitting in `conn.read_buffer()`, so reading the next frame cannot block on the socket!
 #[inline]
 fn has_complete_buffered_frame(buf: &[u8]) -> bool {
     if buf.len() < FRAME_HEADER_LEN {
@@ -754,14 +805,14 @@ fn has_complete_buffered_frame(buf: &[u8]) -> bool {
     buf.len() >= FRAME_HEADER_LEN.saturating_add(payload_len)
 }
 
-/// Pop a single COMPLETE eligible durable-burst frame ALREADY sitting inside `reader.buffer()`
+/// Pop a single COMPLETE eligible durable-burst frame ALREADY sitting inside `conn.read_buffer()`
 /// without ever issuing a socket `read()` syscall (preserves B1 zero-stall guarantee!).
 fn try_pop_buffered_durable_frame(
-    reader: &mut BufReader<ConnStream>,
+    conn: &mut BufferedConn<ConnStream>,
     service: &DataService,
     remaining_bytes: usize,
 ) -> Option<BufferedBurstFrame> {
-    let buf = reader.buffer();
+    let buf = conn.read_buffer();
     if buf.len() < FRAME_HEADER_LEN {
         return None;
     }
@@ -779,25 +830,36 @@ fn try_pop_buffered_durable_frame(
         return None;
     }
     let payload = payload_slice.to_vec();
-    reader.consume(total_len);
+    conn.consume_read(total_len);
     Some(BufferedBurstFrame { hdr, payload })
 }
 
 fn handle_connection(
     conn_id: u64,
     stream: ConnStream,
+    tls_config: Option<Arc<ServerConfig>>,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
     in_dispatch: Option<DispatchFlag>,
 ) {
-    let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
-    let Ok(write_stream) = stream.try_clone() else {
-        return;
+    let stream = if let Some(tls_cfg) = tls_config {
+        let ConnStream::Tcp(tcp) = stream else {
+            return;
+        };
+        let Ok(tls_stream) =
+            complete_server_handshake(tls_cfg, tcp, DEFAULT_TLS_HANDSHAKE_TIMEOUT, &stop)
+        else {
+            return;
+        };
+        ConnStream::Tls(Box::new(tls_stream))
+    } else {
+        stream
     };
 
-    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, stream);
-    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, write_stream);
+    let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
+
+    let mut conn = BufferedConn::new(stream, IO_BUF_CAPACITY, IO_BUF_CAPACITY);
     let mut req_payload = Vec::with_capacity(64 * 1024);
     let mut resp_writer = BinWriter::with_capacity(64 * 1024);
     let mut err_writer = BinWriter::with_capacity(512);
@@ -805,20 +867,20 @@ fn handle_connection(
     let mut burst_results: Vec<(FrameHeader, Result<Vec<u8>, DataError>)> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
-        // NEVER block on socket reads while buffered responses are waiting in `writer`!
-        if !writer.buffer().is_empty()
-            && !has_complete_buffered_frame(reader.buffer())
-            && writer.flush().is_err()
+        // NEVER block on socket reads while buffered responses (or TLS ciphertext) are waiting!
+        if conn.has_pending_write()
+            && !has_complete_buffered_frame(conn.read_buffer())
+            && conn.flush().is_err()
         {
             break;
         }
 
-        let hdr_bytes = match read_header_interruptible(&mut reader, &stop) {
+        let hdr_bytes = match read_header_interruptible(&mut conn, &stop) {
             Ok(Some(b)) => b,
             Ok(None) => break,
             Err(err) => {
-                let _ = write_raw_error_frame(&mut writer, 0, 0, &err, &mut err_writer);
-                let _ = writer.flush();
+                let _ = write_raw_error_frame(&mut conn, 0, 0, &err, &mut err_writer);
+                let _ = conn.flush();
                 break;
             }
         };
@@ -826,38 +888,28 @@ fn handle_connection(
         let raw = RawFrameHeader::decode(&hdr_bytes);
         if let Err(err) = raw.check_framing() {
             // Magic mismatch or payload_len > 16 MiB: reject BEFORE allocating payload buffer!
-            let _ = write_raw_error_frame(
-                &mut writer,
-                raw.opcode,
-                raw.stream_id,
-                &err,
-                &mut err_writer,
-            );
-            let _ = writer.flush();
+            let _ =
+                write_raw_error_frame(&mut conn, raw.opcode, raw.stream_id, &err, &mut err_writer);
+            let _ = conn.flush();
             break;
         }
 
         let payload_len = raw.payload_len as usize;
         if payload_len > 0
-            && reader.buffer().len() < payload_len
-            && !writer.buffer().is_empty()
-            && writer.flush().is_err()
+            && conn.read_buffer().len() < payload_len
+            && conn.has_pending_write()
+            && conn.flush().is_err()
         {
             break;
         }
         req_payload.clear();
         req_payload.resize(payload_len, 0);
         if payload_len > 0
-            && let Err(err) = read_payload_interruptible(&mut reader, &mut req_payload, &stop)
+            && let Err(err) = read_payload_interruptible(&mut conn, &mut req_payload, &stop)
         {
-            let _ = write_raw_error_frame(
-                &mut writer,
-                raw.opcode,
-                raw.stream_id,
-                &err,
-                &mut err_writer,
-            );
-            let _ = writer.flush();
+            let _ =
+                write_raw_error_frame(&mut conn, raw.opcode, raw.stream_id, &err, &mut err_writer);
+            let _ = conn.flush();
             break;
         }
 
@@ -866,7 +918,7 @@ fn handle_connection(
             Err(err) => {
                 // Framing was valid so the stream stays aligned after returning InvalidFrame.
                 if write_raw_error_frame(
-                    &mut writer,
+                    &mut conn,
                     raw.opcode,
                     raw.stream_id,
                     &err,
@@ -876,18 +928,19 @@ fn handle_connection(
                 {
                     break;
                 }
-                if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
+                if !has_complete_buffered_frame(conn.read_buffer()) && conn.flush().is_err() {
                     break;
                 }
                 continue;
             }
         };
 
-        // Flush any buffered pipelined responses before parking on a blocking or slow op
-        // (long-poll, FLAG_DURABLE, Lock/Future, durable_default, or Global remote forward!).
-        if !writer.buffer().is_empty()
+        // Flush any buffered pipelined responses (including TLS ciphertext) before parking on
+        // a blocking or slow op (long-poll, FLAG_DURABLE, Lock/Future, durable_default, or
+        // Global remote forward!).
+        if conn.has_pending_write()
             && service.may_block_or_slow_op(hdr.opcode, hdr.flags, &req_payload)
-            && writer.flush().is_err()
+            && conn.flush().is_err()
         {
             break;
         }
@@ -896,7 +949,7 @@ fn handle_connection(
             service.cancel_stream_for_conn(conn_id, hdr.stream_id);
             let err = DataError::Cancelled(format!("stream {} cancelled", hdr.stream_id));
             if write_raw_error_frame(
-                &mut writer,
+                &mut conn,
                 hdr.opcode as u16,
                 hdr.stream_id,
                 &err,
@@ -906,22 +959,22 @@ fn handle_connection(
             {
                 break;
             }
-            if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
+            if !has_complete_buffered_frame(conn.read_buffer()) && conn.flush().is_err() {
                 break;
             }
             continue;
         }
 
         // Pipelined durable-burst fast path: ONLY triggers when >= 2 complete eligible durable
-        // frames are ALREADY sitting in `reader.buffer()` (zero latency overhead for `P=1` and
+        // frames are ALREADY sitting in `conn.read_buffer()` (zero latency overhead for `P=1` and
         // zero socket-read stalling per B1!). All frames in the burst share a single `wait_synced`.
         if req_payload.len() <= MAX_DURABLE_BURST_BYTES
-            && has_complete_buffered_frame(reader.buffer())
+            && has_complete_buffered_frame(conn.read_buffer())
             && service.is_durable_burst_candidate(hdr.opcode, hdr.flags, &req_payload)
         {
             let rem_after_first = MAX_DURABLE_BURST_BYTES - req_payload.len();
             if let Some(second) =
-                try_pop_buffered_durable_frame(&mut reader, &service, rem_after_first)
+                try_pop_buffered_durable_frame(&mut conn, &service, rem_after_first)
             {
                 let mut burst_bytes = req_payload.len() + second.payload.len();
                 burst_frames.clear();
@@ -933,8 +986,7 @@ fn handle_connection(
                 burst_frames.push(second);
                 while burst_frames.len() < MAX_DURABLE_BURST_FRAMES {
                     let rem = MAX_DURABLE_BURST_BYTES.saturating_sub(burst_bytes);
-                    let Some(next_frame) =
-                        try_pop_buffered_durable_frame(&mut reader, &service, rem)
+                    let Some(next_frame) = try_pop_buffered_durable_frame(&mut conn, &service, rem)
                     else {
                         break;
                     };
@@ -954,7 +1006,7 @@ fn handle_connection(
                                     payload.len()
                                 ));
                                 write_raw_error_frame(
-                                    &mut writer,
+                                    &mut conn,
                                     bhdr.opcode as u16,
                                     bhdr.stream_id,
                                     &err,
@@ -967,11 +1019,11 @@ fn handle_connection(
                                     bhdr.stream_id,
                                     payload.len() as u32,
                                 );
-                                write_frame(&mut writer, &resp_hdr, &payload)
+                                write_frame(&mut conn, &resp_hdr, &payload)
                             }
                         }
                         Err(err) => write_raw_error_frame(
-                            &mut writer,
+                            &mut conn,
                             bhdr.opcode as u16,
                             bhdr.stream_id,
                             &err,
@@ -986,7 +1038,7 @@ fn handle_connection(
                 if write_failed {
                     break;
                 }
-                if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
+                if !has_complete_buffered_frame(conn.read_buffer()) && conn.flush().is_err() {
                     break;
                 }
                 continue;
@@ -1033,7 +1085,7 @@ fn handle_connection(
                         payload.len()
                     ));
                     write_raw_error_frame(
-                        &mut writer,
+                        &mut conn,
                         hdr.opcode as u16,
                         hdr.stream_id,
                         &err,
@@ -1046,11 +1098,11 @@ fn handle_connection(
                         hdr.stream_id,
                         payload.len() as u32,
                     );
-                    write_frame(&mut writer, &resp_hdr, payload)
+                    write_frame(&mut conn, &resp_hdr, payload)
                 }
             }
             Err(err) => write_raw_error_frame(
-                &mut writer,
+                &mut conn,
                 hdr.opcode as u16,
                 hdr.stream_id,
                 &err,
@@ -1062,8 +1114,8 @@ fn handle_connection(
         }
 
         // Smart pipelined flush: ONLY skip flushing when a COMPLETE next frame is already
-        // buffered in `reader.buffer()`!
-        if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
+        // buffered in `conn.read_buffer()`!
+        if !has_complete_buffered_frame(conn.read_buffer()) && conn.flush().is_err() {
             break;
         }
         if is_fetch {
@@ -1072,9 +1124,10 @@ fn handle_connection(
     }
 
     if stop.load(Ordering::Relaxed) {
-        refuse_until_quiet(&mut reader, &mut writer, &mut err_writer);
+        refuse_until_quiet(&mut conn, &mut err_writer);
     }
-    let _ = writer.flush();
+    let _ = conn.flush();
+    conn.get_mut().shutdown_tls();
 }
 
 fn draining() -> DataError {
@@ -1089,25 +1142,20 @@ fn write_shutdown_notice<W: Write>(w: &mut W, scratch: &mut BinWriter) -> Result
 
 /// Shutdown epilogue of a connection: the notice, then requests already on the wire are refused
 /// one by one until the client hangs up or goes quiet.
-fn refuse_until_quiet(
-    reader: &mut BufReader<ConnStream>,
-    writer: &mut BufWriter<ConnStream>,
-    scratch: &mut BinWriter,
-) {
-    if write_shutdown_notice(writer, scratch).is_err() || writer.flush().is_err() {
+fn refuse_until_quiet(conn: &mut BufferedConn<ConnStream>, scratch: &mut BinWriter) {
+    if write_shutdown_notice(conn, scratch).is_err() || conn.flush().is_err() {
         return;
     }
     let err = draining();
-    let mut refuse = |raw_opcode: u16, stream_id: u64| {
-        write_raw_error_frame(writer, raw_opcode, stream_id, &err, scratch).is_ok()
-            && writer.flush().is_ok()
-    };
-    let _ = reader.get_ref().set_read_timeout(Some(DRAIN_QUIET));
+    let _ = conn.get_ref().set_read_timeout(Some(DRAIN_QUIET));
     let give_up = Instant::now() + DRAIN_REFUSE_MAX;
     let mut payload = Vec::new();
     while Instant::now() < give_up {
-        match read_raw_frame(reader, &mut payload) {
-            Ok(Some(raw)) if refuse(raw.opcode, raw.stream_id) => {}
+        match read_raw_frame(conn, &mut payload) {
+            Ok(Some(raw))
+                if write_raw_error_frame(conn, raw.opcode, raw.stream_id, &err, scratch)
+                    .is_ok()
+                    && conn.flush().is_ok() => {}
             _ => break,
         }
     }

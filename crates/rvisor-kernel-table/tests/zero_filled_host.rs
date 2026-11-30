@@ -14,8 +14,8 @@ use std::time::Instant;
 use rvisor_kernel_core::kind::Dentry;
 use rvisor_kernel_core::{Host, HostError, HostRegion, LockLevel, RegionId, init_host};
 use rvisor_kernel_table::{
-    AtomicRow, ChunkState, Plain, QuiescenceDomain, SparseRadixArray, Table, TableConfig, TableSet,
-    define_plain, parse_base_layout,
+    AtomicRow, ChainedHashTable, ChunkState, Plain, QuiescenceDomain, SparseRadixArray, Table,
+    TableConfig, TableSet, define_plain, parse_base_layout,
 };
 
 struct ZeroHost {
@@ -313,4 +313,81 @@ fn rows_the_crate_does_not_certify_are_written_slot_by_slot() {
     let neighbour = sparse.get(6).unwrap();
     assert_eq!(neighbour.tag, NonZeroU32::MIN);
     assert_eq!(neighbour.value.load(Ordering::Acquire), 7);
+}
+
+#[test]
+fn packed_chunk_slab_and_aborted_draft_rezero() {
+    let _host = host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let set = TableSet::new(Arc::clone(&domain));
+    let table: Table<Dentry> = set.create_table(TableConfig {
+        chunk_shift: 4,
+        initial_generation: 0,
+        magazine_shards: 1,
+        release_empty_chunks: true,
+    });
+    let lock = table.add_padded_lock_column(LockLevel::DentryRow).unwrap();
+    let atomic = table.add_atomic_column::<AtomicU64>().unwrap();
+    let guarded = table.add_guarded_column::<Meta>(lock.domain()).unwrap();
+
+    // Allocate a draft, dirty both atomic and guarded columns, then abort
+    // without publishing. The next allocation reuses slot 0 (still gen 0) and
+    // must observe cleanly zeroed columns.
+    {
+        let mut draft = table.alloc_draft(&thread).unwrap();
+        assert_eq!(draft.index(), 0);
+        atomic.init(&draft, |a| a.store(0xDEAD_BEEF, Ordering::Relaxed));
+        guarded.init(
+            &mut draft,
+            Meta {
+                ino: 42,
+                mode: 0o644,
+                nlink: 3,
+            },
+        );
+        // Drop without calling `publish()`.
+    }
+
+    // All columns of chunk 0 share a single packed `HostRegion` slab at
+    // distinct, page-aligned base addresses.
+    let hdr_reg = table.header_chunk_region(0).unwrap();
+    let lock_reg = lock.chunk_region(0).unwrap();
+    let atom_reg = atomic.chunk_region(0).unwrap();
+    let grd_reg = guarded.chunk_region(0).unwrap();
+    assert_eq!(hdr_reg.id, lock_reg.id);
+    assert_eq!(hdr_reg.id, atom_reg.id);
+    assert_eq!(hdr_reg.id, grd_reg.id);
+    assert_eq!(hdr_reg.base % 4096, 0);
+    assert_eq!(lock_reg.base % 4096, 0);
+    assert_eq!(atom_reg.base % 4096, 0);
+    assert_eq!(grd_reg.base % 4096, 0);
+    assert!(hdr_reg.base < lock_reg.base);
+    assert!(lock_reg.base < atom_reg.base);
+    assert!(atom_reg.base < grd_reg.base);
+
+    // Re-allocate slot 0 and verify it is cleanly zeroed.
+    let h = table.alloc(&thread).unwrap();
+    assert_eq!(h.index, 0);
+    assert_eq!(h.generation, 1);
+    {
+        let pin = thread.pin();
+        assert_eq!(
+            atomic.get(&pin, &table, h).unwrap().load(Ordering::Acquire),
+            0
+        );
+    }
+    let g = lock.read(&table, h).unwrap();
+    assert_eq!(*g.read(&guarded), Meta::zeroed());
+
+    // ChainedHashTable on a zero-filled host starts empty without eager writes.
+    let hash = ChainedHashTable::<Dentry>::new(64, 4, LockLevel::MountTable).unwrap();
+    let next_col = table
+        .add_atomic_column::<rvisor_kernel_table::AtomicHandle<Dentry>>()
+        .unwrap();
+    let pin = thread.pin();
+    assert!(
+        hash.lookup(&pin, &table, &next_col, 12345, |_| true)
+            .is_none()
+    );
 }
