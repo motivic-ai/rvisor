@@ -7,9 +7,6 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
-[features]
-crc-bench = ["dep:crc32c"]
-
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-lease = { workspace = true }
@@ -18,12 +15,7 @@ rvisor-infra-log = { workspace = true }
 rvisor-rpc = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
-crc32c = { workspace = true, optional = true }
-
-[[bench]]
-name = "crc32c"
-harness = false
-required-features = ["crc-bench"]
+crc32c = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = { workspace = true }
