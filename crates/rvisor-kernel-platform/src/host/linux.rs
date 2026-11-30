@@ -876,6 +876,67 @@ mod tests {
         }
     }
 
+    fn raw_nanos(clock_id: i32) -> u64 {
+        timespec_to_nanos(sys::clock_gettime_syscall(clock_id).expect("raw clock_gettime"))
+    }
+
+    #[test]
+    fn clock_reads_agree_with_raw_syscall() {
+        let host = LinuxHost::new();
+        // The vDSO and the syscall read the same kernel timekeeper, so a vDSO read lies between
+        // two raw reads around it. `CLOCK_REALTIME` gets slack for an NTP step in between.
+        type ClockCheck = (i32, fn(&LinuxHost) -> u64, u64);
+        let clocks: [ClockCheck; 3] = [
+            (CLOCK_MONOTONIC, |h| h.monotonic_nanos(), 0),
+            (CLOCK_BOOTTIME, |h| h.boottime_nanos(), 0),
+            (CLOCK_REALTIME, |h| h.realtime_nanos(), 50_000_000),
+        ];
+        for (clock_id, read, slack) in clocks {
+            for _ in 0..1000 {
+                let before = raw_nanos(clock_id);
+                let now = read(&host);
+                let after = raw_nanos(clock_id);
+                assert!(
+                    before.saturating_sub(slack) <= now && now <= after.saturating_add(slack),
+                    "clock {clock_id}: raw {before} <= host {now} <= raw {after} (slack {slack})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn monotonic_nanos_never_decreases() {
+        let host = LinuxHost::new();
+        let mut prev = host.monotonic_nanos();
+        assert_ne!(prev, 0);
+        for _ in 0..100_000 {
+            let now = host.monotonic_nanos();
+            assert!(now >= prev, "CLOCK_MONOTONIC went back: {prev} -> {now}");
+            prev = now;
+        }
+    }
+
+    #[test]
+    fn boottime_is_at_least_monotonic() {
+        let host = LinuxHost::new();
+        for _ in 0..1000 {
+            let mono = host.monotonic_nanos();
+            let boot = host.boottime_nanos();
+            assert!(
+                boot >= mono,
+                "CLOCK_BOOTTIME {boot} < CLOCK_MONOTONIC {mono}"
+            );
+        }
+    }
+
+    #[test]
+    fn clock_gettime_reports_errno_for_invalid_clock() {
+        // Clock ids at or above `MAX_CLOCKS` (16) are invalid; libc fails, and the raw syscall
+        // re-issued in its place returns the errno.
+        assert_eq!(sys::clock_gettime(1000), Err(Errno::EINVAL.raw()));
+        assert_eq!(sys::clock_gettime_syscall(1000), Err(Errno::EINVAL.raw()));
+    }
+
     #[test]
     fn pagemap_scan_enotty_caches_unsupported_state() {
         // Calling `try_pagemap_scan` against a non-pagemap fd (a fresh memfd) triggers a

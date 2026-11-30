@@ -344,8 +344,32 @@ pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-/// Read a Linux clock via `clock_gettime(2)`.
+unsafe extern "C" {
+    /// libc `clock_gettime(3)` (glibc and musl alike, both linked by `std`). `clockid_t` is
+    /// `int` and `struct timespec` is two 64-bit fields on 64-bit Linux, as in [`Timespec`].
+    #[link_name = "clock_gettime"]
+    fn libc_clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+}
+
+/// Read a Linux clock through libc, which calls the host kernel's vDSO: `CLOCK_MONOTONIC`,
+/// `CLOCK_BOOTTIME` and `CLOCK_REALTIME` are read without entering the kernel (the vDSO itself
+/// falls back to the syscall when the clocksource cannot be read from user space). Measured in
+/// `benches/host_clock.rs`; see `BENCHMARKS.md`.
+///
+/// On failure the raw syscall is issued instead, so the error comes back as an errno without
+/// reading libc's thread-local `errno`.
+#[inline]
 pub fn clock_gettime(clock_id: i32) -> Result<Timespec, i32> {
+    let mut ts = Timespec::default();
+    // SAFETY: `&mut ts` is a valid, aligned `struct timespec` output buffer.
+    if unsafe { libc_clock_gettime(clock_id, &mut ts) } == 0 {
+        return Ok(ts);
+    }
+    clock_gettime_syscall(clock_id)
+}
+
+/// Read a Linux clock via the raw `clock_gettime(2)` syscall, bypassing the vDSO.
+pub fn clock_gettime_syscall(clock_id: i32) -> Result<Timespec, i32> {
     let mut ts = Timespec::default();
     // SAFETY: `&mut ts` is a valid, aligned `struct timespec` output buffer.
     decode_ret(unsafe {
