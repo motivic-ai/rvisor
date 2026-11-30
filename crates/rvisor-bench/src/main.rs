@@ -952,9 +952,9 @@ fn print_gpu_usage() {
          \x20 --image <blob-id>           RVIM image blob ID hex (requires --blob-dir)\n\
          \x20 --blob-dir <dir>            Blob directory for --image\n\
          \x20 --rootfs <dir>              Rootfs directory for rvisor-warden --rootfs\n\
-         \x20 --driver-layer <dir>        Host NVIDIA userspace layer for --nvidia-driver-layer\n\
-         \x20 --guest-uuid <uuid>         Virtual GPU UUID inside sandbox (default: GPU-11111111-2222-3333-4444-555555555555)\n\
-         \x20 --guest-pci <addr|none>     Virtual PCI bus address dddd:bb:ss.f (default: 0000:00:00.0)\n\
+         \x20 --driver-layer <dir>        Host NVIDIA userspace layer for --nvidia-driver-layer (requires #1109+ warden)\n\
+         \x20 --guest-uuid <uuid|none>    Virtual GPU UUID inside sandbox via guest-uuid= (default: none; requires #1109+ warden)\n\
+         \x20 --guest-pci <addr|none>     Virtual PCI bus address dddd:bb:ss.f via guest-pci= (default: none; requires #1109+ warden)\n\
          \x20 --torch-python <path>       Python with CUDA-enabled PyTorch (or TORCH_PYTHON env)\n\
          \x20 --cold                      Do not hold /dev/nvidia0 open during the run\n\
          \x20 --require-gpu               Exit non-zero if no /dev/nvidiactl or nvidia module is present\n\
@@ -1054,7 +1054,12 @@ fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliA
                 cfg.driver_layer = Some(PathBuf::from(take_val(args, &mut i, flag)?));
             }
             "--guest-uuid" => {
-                cfg.guest_uuid = take_val(args, &mut i, "--guest-uuid")?;
+                let raw = take_val(args, &mut i, "--guest-uuid")?;
+                if raw.eq_ignore_ascii_case("none") {
+                    cfg.guest_uuid = None;
+                } else {
+                    cfg.guest_uuid = Some(raw);
+                }
             }
             "--guest-pci" => {
                 let raw = take_val(args, &mut i, "--guest-pci")?;
@@ -1253,6 +1258,8 @@ mod tests {
         };
         assert_eq!(config.iters, 3);
         assert_eq!(config.warmup, 1);
+        assert!(config.guest_uuid.is_none());
+        assert!(config.guest_pci.is_none());
         assert!(!config.self_test);
         assert!(!json);
         assert!(save.is_none());
@@ -1316,8 +1323,8 @@ mod tests {
         assert_eq!(config.blob_dir, Some(PathBuf::from("/tmp/blobs")));
         assert_eq!(config.driver_layer, Some(PathBuf::from("/tmp/layer")));
         assert_eq!(
-            config.guest_uuid,
-            "GPU-00000000-1111-2222-3333-444444444444"
+            config.guest_uuid.as_deref(),
+            Some("GPU-00000000-1111-2222-3333-444444444444")
         );
         assert!(config.guest_pci.is_none());
         assert_eq!(config.torch_python, Some(PathBuf::from("/env/python")));

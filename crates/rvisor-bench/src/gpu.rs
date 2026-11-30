@@ -24,15 +24,17 @@ use std::time::{Duration, Instant};
 use crate::drain::{ChildGuard, escape_json, write_atomic};
 use crate::runtime::{probe_runsc_version, resolve_runsc_bin};
 
-/// Default deterministic virtual GPU UUID assigned to the sandbox so `nvidia-smi`
-/// virtual identity and host-UUID non-leakage checks run by default.
+/// Default deterministic virtual GPU UUID used by `--self-test` (and available as a
+/// convenience constant when explicitly passing `--guest-uuid`).
 pub const DEFAULT_GUEST_UUID: &str = "GPU-11111111-2222-3333-4444-555555555555";
 
-/// Default virtual PCI bus address assigned inside the sandbox.
+/// Default virtual PCI bus address used by `--self-test` (and available as a convenience
+/// constant when explicitly passing `--guest-pci`).
 pub const DEFAULT_GUEST_PCI: &str = "0000:00:00.0";
 
 const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_JSON_DEPTH: usize = 64;
 
 /// Supported GPU scoreboard workloads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -69,6 +71,12 @@ impl GpuWorkload {
 }
 
 /// Configuration for `rvisor-bench gpu`.
+///
+/// Compatibility notes for `rvisor-warden` flags:
+/// - `--nvidia-driver-layer`, `guest-uuid=`, and `guest-pci=` require `#1109`+ `rvisor-warden`;
+///   they default to `None` so live runs against `main`'s current `rvisor-warden` do not pass
+///   unrecognized flags/keys unless explicitly requested.
+/// - Combining `--image` with GPU flags requires the Step 10 `rvisor-warden` image+GPU wiring PR.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GpuBenchConfig {
     /// Measured iterations per workload and column (default `3`, must be `>= 1`).
@@ -91,17 +99,21 @@ pub struct GpuBenchConfig {
     pub broker_bin: Option<PathBuf>,
     /// `rvisor-warden --platform` value (default `"systrap"` on `x86_64`, `"ptrace"` on `aarch64`).
     pub rvisor_platform: String,
-    /// RVIM image blob ID hex for `rvisor-warden --image <id> --blob-dir <dir>`.
+    /// RVIM image blob ID hex for `rvisor-warden --image <id> --blob-dir <dir>`
+    /// (combining `--image` with GPU flags requires the Step 10 `rvisor-warden` wiring PR).
     pub image: Option<String>,
     /// Blob directory for `rvisor-warden --image`.
     pub blob_dir: Option<PathBuf>,
     /// Rootfs directory for `rvisor-warden --rootfs <dir> --run <path>`.
     pub rootfs: Option<PathBuf>,
-    /// Host NVIDIA userspace driver layer for `rvisor-warden --nvidia-driver-layer <dir>`.
+    /// Host NVIDIA userspace driver layer for `rvisor-warden --nvidia-driver-layer <dir>`
+    /// (optional; requires `#1109`+ `rvisor-warden`).
     pub driver_layer: Option<PathBuf>,
-    /// Virtual GPU UUID presented to the guest (default [`DEFAULT_GUEST_UUID`]).
-    pub guest_uuid: String,
-    /// Optional virtual PCI address `dddd:bb:ss.f` (default `Some("0000:00:00.0")`).
+    /// Optional virtual GPU UUID presented to the guest via `guest-uuid=`
+    /// (default `None`; requires `#1109`+ `rvisor-warden`).
+    pub guest_uuid: Option<String>,
+    /// Optional virtual PCI address `dddd:bb:ss.f` via `guest-pci=`
+    /// (default `None`; requires `#1109`+ `rvisor-warden`).
     pub guest_pci: Option<String>,
     /// Path to a Python interpreter with CUDA-enabled PyTorch (or `TORCH_PYTHON` env).
     pub torch_python: Option<PathBuf>,
@@ -134,8 +146,8 @@ impl Default for GpuBenchConfig {
             blob_dir: None,
             rootfs: None,
             driver_layer: None,
-            guest_uuid: DEFAULT_GUEST_UUID.to_owned(),
-            guest_pci: Some(DEFAULT_GUEST_PCI.to_owned()),
+            guest_uuid: None,
+            guest_pci: None,
             torch_python: None,
             cold: false,
             require_gpu: false,
@@ -159,7 +171,9 @@ impl GpuBenchConfig {
         if self.image.is_some() && self.rootfs.is_some() {
             return Err("cannot combine --image and --rootfs".to_owned());
         }
-        if self.guest_uuid.trim().is_empty() {
+        if let Some(ref uuid) = self.guest_uuid
+            && uuid.trim().is_empty()
+        {
             return Err("--guest-uuid must not be empty".to_owned());
         }
         Ok(())
@@ -226,7 +240,8 @@ impl LatencySummary {
 pub struct ColumnMetrics {
     pub runs: usize,
     pub passed: usize,
-    pub wall_ms: LatencySummary,
+    /// Summary over successful runs only; `None` when `passed == 0`.
+    pub wall_ms: Option<LatencySummary>,
     pub device_ioctl_ms: Option<LatencySummary>,
     pub isolation_ok: Option<bool>,
     pub verdict: String,
@@ -260,10 +275,11 @@ impl ColumnStatus {
         match self {
             Self::Empty { reason } => format!("— ({reason})"),
             Self::Measured(m) => {
-                let mut parts = vec![format!(
-                    "{:.2} ms [{:.2}–{:.2}]",
-                    m.wall_ms.median, m.wall_ms.min, m.wall_ms.max
-                )];
+                let wall_part = match m.wall_ms {
+                    Some(w) => format!("{:.2} ms [{:.2}–{:.2}]", w.median, w.min, w.max),
+                    None => "n/a".to_owned(),
+                };
+                let mut parts = vec![wall_part];
                 if let Some(ioctl) = m.device_ioctl_ms {
                     parts.push(format!("ioctl {:.2} ms", ioctl.median));
                 }
@@ -466,11 +482,22 @@ pub fn compare_gpu_reports(
         ] {
             if let (ColumnStatus::Measured(c), ColumnStatus::Measured(b)) = (cur_col, base_col) {
                 compared += 1;
-                let delta = c.wall_ms.median - b.wall_ms.median;
-                let pct = if b.wall_ms.median > 0.0 {
-                    (delta / b.wall_ms.median) * 100.0
-                } else {
-                    0.0
+                let wall_part = match (c.wall_ms, b.wall_ms) {
+                    (Some(cw), Some(bw)) => {
+                        let delta = cw.median - bw.median;
+                        let pct = if bw.median > 0.0 {
+                            (delta / bw.median) * 100.0
+                        } else {
+                            0.0
+                        };
+                        format!(
+                            "wall {:.2} vs {:.2} ms ({:+.2} ms / {:+.1}%)",
+                            cw.median, bw.median, delta, pct
+                        )
+                    }
+                    (Some(cw), None) => format!("wall {:.2} ms vs n/a", cw.median),
+                    (None, Some(bw)) => format!("wall n/a vs {:.2} ms", bw.median),
+                    (None, None) => "wall n/a vs n/a".to_owned(),
                 };
                 let ioctl_part = match (c.device_ioctl_ms, b.device_ioctl_ms) {
                     (Some(ci), Some(bi)) => {
@@ -488,13 +515,9 @@ pub fn compare_gpu_reports(
                     String::new()
                 };
                 out.push_str(&format!(
-                    "  {:11} {:6} : wall {:.2} vs {:.2} ms ({:+.2} ms / {:+.1}%){ioctl_part}{verdict_part}\n",
+                    "  {:11} {:6} : {wall_part}{ioctl_part}{verdict_part}\n",
                     cur_row.workload.as_str(),
                     col_name,
-                    c.wall_ms.median,
-                    b.wall_ms.median,
-                    delta,
-                    pct
                 ));
             }
         }
@@ -768,7 +791,7 @@ pub fn run_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardReport
 
 fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String> {
     let host_uuid = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-    let guest_uuid = config.guest_uuid.as_str();
+    let guest_uuid = config.guest_uuid.as_deref().unwrap_or(DEFAULT_GUEST_UUID);
     let guest_pci = config.guest_pci.as_deref().unwrap_or(DEFAULT_GUEST_PCI);
 
     // 1. Verify nvidia-smi positive + leak-detection negative tests.
@@ -819,7 +842,7 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
         ColumnStatus::Measured(ColumnMetrics {
             runs: wall.len(),
             passed: wall.len(),
-            wall_ms: LatencySummary::from_samples(wall).expect("non-empty self-test samples"),
+            wall_ms: LatencySummary::from_samples(wall),
             device_ioctl_ms: ioctl.and_then(LatencySummary::from_samples),
             isolation_ok: iso,
             verdict: "PASS".to_owned(),
@@ -909,12 +932,27 @@ impl TempDirGuard {
         let dir = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
         fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create temp dir `{}`: {e}", dir.display()))?;
+        set_dir_mode_0755(&dir)?;
         Ok(Self(dir))
     }
 
     fn path(&self) -> &Path {
         &self.0
     }
+}
+
+fn set_dir_mode_0755(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to set 0755 permissions on `{}`: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 impl Drop for TempDirGuard {
@@ -1056,13 +1094,22 @@ fn proc_field(text: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Derive NVIDIA RM `gpu_id` from a PCI bus address `dddd:bb:ss.f`.
+///
+/// Matches NVIDIA's Linux RM encoding (`((domain & 0xffff) << 16) | ((bus & 0xff) << 8) | (slot & 0xff)`,
+/// matching `rvisor-warden-gpuio/src/nv_query.rs` and `crates/rvisor-warden-gpu/BENCHMARKS.md`).
 fn parse_pci_rm_id(pci: &str) -> Option<u32> {
-    let (_domain, rest) = pci.split_once(':')?;
+    let (domain_s, rest) = pci.trim().split_once(':')?;
     let (bus_s, rest) = rest.split_once(':')?;
-    let (slot_s, _func_s) = rest.split_once('.')?;
+    let (slot_s, func_s) = rest.split_once('.')?;
+    let domain = u32::from_str_radix(domain_s, 16).ok()?;
     let bus = u32::from_str_radix(bus_s, 16).ok()?;
     let slot = u32::from_str_radix(slot_s, 16).ok()?;
-    Some((bus << 8) | slot)
+    let func = u32::from_str_radix(func_s, 16).ok()?;
+    if domain > 0xffff || bus > 0xff || slot > 0x1f || func > 0x7 {
+        return None;
+    }
+    Some(((domain & 0xffff) << 16) | ((bus & 0xff) << 8) | (slot & 0xff))
 }
 
 fn read_hex_u16(path: &Path) -> Option<u16> {
@@ -1199,11 +1246,13 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
         let root = tmp.path().join("runsc-root");
         fs::create_dir_all(&root).map_err(|e| format!("failed to create runsc root: {e}"))?;
         let allow_unsupported = !runsc_supports_driver(&bin, &driver);
+        let devices = discover_nvidia_oci_devices(gpu0.minor);
         Ok(RunscContext {
             bin,
             root,
             platform: config.runsc_platform.clone(),
             allow_unsupported,
+            devices,
         })
     } else {
         Err("runsc not found in PATH".to_owned())
@@ -1243,11 +1292,51 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
     })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OciCharDevice {
+    path: String,
+    major: u32,
+    minor: u32,
+}
+
+fn discover_nvidia_oci_devices(gpu_minor: u32) -> Vec<OciCharDevice> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let candidates = [
+            "/dev/nvidiactl".to_owned(),
+            format!("/dev/nvidia{gpu_minor}"),
+            "/dev/nvidia-uvm".to_owned(),
+            "/dev/nvidia-uvm-tools".to_owned(),
+        ];
+        let mut out = Vec::new();
+        for path in candidates {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_char_device() {
+                continue;
+            }
+            let rdev = meta.rdev();
+            let major = (((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff)) as u32;
+            let minor = ((rdev & 0xff) | ((rdev >> 12) & !0xff)) as u32;
+            out.push(OciCharDevice { path, major, minor });
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = gpu_minor;
+        Vec::new()
+    }
+}
+
 struct RunscContext {
     bin: PathBuf,
     root: PathBuf,
     platform: String,
     allow_unsupported: bool,
+    devices: Vec<OciCharDevice>,
 }
 
 struct RvisorContext {
@@ -1282,7 +1371,9 @@ fn resolve_rvisor_context(
     if !gpu0.model.is_empty() {
         spec.push_str(&format!(",model={}", gpu0.model.replace(',', " ")));
     }
-    spec.push_str(&format!(",guest-uuid={}", config.guest_uuid));
+    if let Some(ref guuid) = config.guest_uuid {
+        spec.push_str(&format!(",guest-uuid={guuid}"));
+    }
     if let Some(ref gpci) = config.guest_pci {
         spec.push_str(&format!(",guest-pci={gpci}"));
     }
@@ -1323,21 +1414,25 @@ struct ColumnAccum {
 impl ColumnAccum {
     fn record(
         &mut self,
-        wall_ms: f64,
+        wall_ms: Option<f64>,
         ioctl_ms: Option<f64>,
         verdict: Result<(), String>,
         iso_ok: Option<bool>,
     ) {
         self.runs += 1;
-        self.wall_ms.push(wall_ms);
-        if let Some(io) = ioctl_ms {
-            self.ioctl_ms.push(io);
-        }
         if let Some(iso) = iso_ok {
             self.isolation_ok = Some(self.isolation_ok.unwrap_or(true) && iso);
         }
         match verdict {
-            Ok(()) => self.passed += 1,
+            Ok(()) => {
+                self.passed += 1;
+                if let Some(w) = wall_ms {
+                    self.wall_ms.push(w);
+                }
+                if let Some(io) = ioctl_ms {
+                    self.ioctl_ms.push(io);
+                }
+            }
             Err(e) => {
                 if self.first_error.is_none() {
                     self.first_error = Some(e);
@@ -1347,12 +1442,13 @@ impl ColumnAccum {
     }
 
     fn finish(self) -> ColumnStatus {
-        let Some(wall_ms) = LatencySummary::from_samples(&self.wall_ms) else {
+        if self.runs == 0 {
             return ColumnStatus::empty(
                 self.first_error
                     .unwrap_or_else(|| "no measured samples".to_owned()),
             );
-        };
+        }
+        let wall_ms = LatencySummary::from_samples(&self.wall_ms);
         let device_ioctl_ms = LatencySummary::from_samples(&self.ioctl_ms);
         let verdict = if self.passed == self.runs && self.isolation_ok.unwrap_or(true) {
             "PASS".to_owned()
@@ -1371,6 +1467,27 @@ impl ColumnAccum {
             verdict,
         })
     }
+}
+
+fn resolve_torch_work_script() -> Result<PathBuf, String> {
+    const REL: &str = "crates/rvisor-warden-gpu/tools/native_gpu_probe/torch_work.py";
+    let candidates = [
+        PathBuf::from(REL),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(REL),
+    ];
+    for cand in candidates {
+        if cand.is_file() {
+            return fs::canonicalize(&cand).map_err(|e| {
+                format!(
+                    "failed to canonicalize torch script `{}`: {e}",
+                    cand.display()
+                )
+            });
+        }
+    }
+    Err(format!("torch script not found at {REL}"))
 }
 
 fn workload_argv(
@@ -1400,10 +1517,7 @@ fn workload_argv(
                 .torch_python
                 .as_ref()
                 .ok_or_else(|| "no --torch-python or TORCH_PYTHON supplied".to_owned())?;
-            let script = Path::new("crates/rvisor-warden-gpu/tools/native_gpu_probe/torch_work.py");
-            if !script.is_file() {
-                return Err(format!("torch script not found at {}", script.display()));
-            }
+            let script = resolve_torch_work_script()?;
             Ok(vec![
                 py.display().to_string(),
                 "-B".to_owned(),
@@ -1430,10 +1544,14 @@ fn verify_workload_output(
                 forbidden_host_uuid,
                 expect_single_gpu,
             );
-            let iso = if expected_guest_uuid.is_some() || forbidden_host_uuid.is_some() {
-                Some(res.is_ok())
-            } else {
-                None
+            let has_host_uuid = forbidden_host_uuid.is_some_and(|s| !s.trim().is_empty());
+            let has_guest_uuid = expected_guest_uuid.is_some_and(|s| !s.trim().is_empty());
+            let iso = match (&res, has_host_uuid) {
+                (Ok(()), true) => Some(true),
+                (Ok(()), false) => None,
+                (Err(_), true) => Some(false),
+                (Err(_), false) if has_guest_uuid => Some(false),
+                (Err(_), false) => None,
             };
             (res, iso)
         }
@@ -1481,9 +1599,9 @@ fn run_workload_row(
                     let combined = format!("{out}\n{err}");
                     let ioctl = parse_device_ioctl_ms(&combined);
                     let (verdict, iso) = verify_workload_output(workload, &out, None, None, false);
-                    native_acc.record(dur.as_secs_f64() * 1000.0, ioctl, verdict, iso);
+                    native_acc.record(Some(dur.as_secs_f64() * 1000.0), ioctl, verdict, iso);
                 }
-                Err(e) => native_acc.record(0.0, None, Err(e), None),
+                Err(e) => native_acc.record(None, None, Err(e), None),
             }
         }
 
@@ -1497,9 +1615,9 @@ fn run_workload_row(
                         let ioctl = parse_device_ioctl_ms(&combined);
                         let (verdict, iso) =
                             verify_workload_output(workload, &out, None, None, false);
-                        runsc_acc.record(dur.as_secs_f64() * 1000.0, ioctl, verdict, iso);
+                        runsc_acc.record(Some(dur.as_secs_f64() * 1000.0), ioctl, verdict, iso);
                     }
-                    Err(e) => runsc_acc.record(0.0, None, Err(e), None),
+                    Err(e) => runsc_acc.record(None, None, Err(e), None),
                 }
             }
         }
@@ -1508,6 +1626,8 @@ fn run_workload_row(
         if let Ok(vctx) = rvisor_ctx {
             let res = run_one_rvisor(vctx, config, &argv, tmp_dir, workload.as_str(), round);
             if measured {
+                let forbidden_host =
+                    (!gpu0.host_uuid.trim().is_empty()).then_some(gpu0.host_uuid.as_str());
                 match res {
                     Ok((out, err, dur)) => {
                         let combined = format!("{out}\n{err}");
@@ -1515,15 +1635,17 @@ fn run_workload_row(
                         let (verdict, iso) = verify_workload_output(
                             workload,
                             &out,
-                            Some(&config.guest_uuid),
-                            Some(&gpu0.host_uuid),
+                            config.guest_uuid.as_deref(),
+                            forbidden_host,
                             true,
                         );
-                        rvisor_acc.record(dur.as_secs_f64() * 1000.0, ioctl, verdict, iso);
+                        rvisor_acc.record(Some(dur.as_secs_f64() * 1000.0), ioctl, verdict, iso);
                     }
                     Err(e) => {
-                        let iso = matches!(workload, GpuWorkload::NvidiaSmi).then_some(false);
-                        rvisor_acc.record(0.0, None, Err(e), iso);
+                        let iso = (matches!(workload, GpuWorkload::NvidiaSmi)
+                            && (forbidden_host.is_some() || config.guest_uuid.is_some()))
+                        .then_some(false);
+                        rvisor_acc.record(None, None, Err(e), iso);
                     }
                 }
             }
@@ -1554,7 +1676,7 @@ fn run_one_runsc(
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let bundle = tmp_dir.join(format!("bundle-{workload_tag}-{round}-{seq}"));
-    write_gpu_oci_bundle(&bundle, argv)?;
+    write_gpu_oci_bundle(&bundle, argv, &ctx.devices)?;
     let cid = format!("rvisor-gpu-{}-{seq}", std::process::id());
     let mut guard = RunscContainerGuard::new(ctx.bin.clone(), ctx.root.clone(), cid.clone());
 
@@ -1572,17 +1694,35 @@ fn run_one_runsc(
     res
 }
 
-fn write_gpu_oci_bundle(bundle: &Path, argv: &[String]) -> Result<(), String> {
+fn write_gpu_oci_bundle(
+    bundle: &Path,
+    argv: &[String],
+    devices: &[OciCharDevice],
+) -> Result<(), String> {
     let args_json: Vec<String> = argv
         .iter()
         .map(|a| format!("\"{}\"", escape_json(a)))
         .collect();
+    let devices_json: Vec<String> = devices
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"path\":\"{}\",\"type\":\"c\",\"major\":{},\"minor\":{},\"fileMode\":438,\"uid\":0,\"gid\":0,\"access\":\"rwm\"}}",
+                escape_json(&d.path),
+                d.major,
+                d.minor
+            )
+        })
+        .collect();
     let config = format!(
-        "{{\"ociVersion\":\"1.0.0\",\"process\":{{\"user\":{{\"uid\":0,\"gid\":0}},\"args\":[{}],\"env\":[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"CUDA_CACHE_DISABLE=1\"],\"cwd\":\"/\"}},\"root\":{{\"path\":\"/\",\"readonly\":true}},\"hostname\":\"gpu-scoreboard\",\"mounts\":[{{\"destination\":\"/proc\",\"type\":\"proc\",\"source\":\"proc\"}},{{\"destination\":\"/dev\",\"type\":\"tmpfs\",\"source\":\"tmpfs\"}},{{\"destination\":\"/sys\",\"type\":\"sysfs\",\"source\":\"sysfs\",\"options\":[\"nosuid\",\"noexec\",\"nodev\",\"ro\"]}}],\"linux\":{{\"namespaces\":[{{\"type\":\"pid\"}},{{\"type\":\"ipc\"}},{{\"type\":\"uts\"}},{{\"type\":\"mount\"}}]}}}}\n",
-        args_json.join(",")
+        "{{\"ociVersion\":\"1.0.0\",\"process\":{{\"user\":{{\"uid\":0,\"gid\":0}},\"args\":[{}],\"env\":[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"CUDA_CACHE_DISABLE=1\"],\"cwd\":\"/\"}},\"root\":{{\"path\":\"/\",\"readonly\":true}},\"hostname\":\"gpu-scoreboard\",\"mounts\":[{{\"destination\":\"/proc\",\"type\":\"proc\",\"source\":\"proc\"}},{{\"destination\":\"/dev\",\"type\":\"tmpfs\",\"source\":\"tmpfs\"}},{{\"destination\":\"/sys\",\"type\":\"sysfs\",\"source\":\"sysfs\",\"options\":[\"nosuid\",\"noexec\",\"nodev\",\"ro\"]}}],\"linux\":{{\"namespaces\":[{{\"type\":\"pid\"}},{{\"type\":\"ipc\"}},{{\"type\":\"uts\"}},{{\"type\":\"mount\"}}],\"devices\":[{}]}}}}
+",
+        args_json.join(","),
+        devices_json.join(",")
     );
-    fs::create_dir_all(bundle)
-        .and_then(|()| fs::write(bundle.join("config.json"), config))
+    fs::create_dir_all(bundle).map_err(|e| format!("failed to create GPU OCI bundle dir: {e}"))?;
+    set_dir_mode_0755(bundle)?;
+    fs::write(bundle.join("config.json"), config)
         .map_err(|e| format!("failed to write GPU OCI bundle: {e}"))
 }
 
@@ -1755,6 +1895,10 @@ fn column_status_to_json(status: &ColumnStatus) -> String {
             )
         }
         ColumnStatus::Measured(m) => {
+            let wall = match &m.wall_ms {
+                Some(l) => latency_summary_to_json(l),
+                None => "null".to_owned(),
+            };
             let ioctl = match &m.device_ioctl_ms {
                 Some(l) => latency_summary_to_json(l),
                 None => "null".to_owned(),
@@ -1764,10 +1908,9 @@ fn column_status_to_json(status: &ColumnStatus) -> String {
                 None => "null".to_owned(),
             };
             format!(
-                "{{\"status\":\"measured\",\"runs\":{},\"passed\":{},\"wall_ms\":{},\"device_ioctl_ms\":{ioctl},\"isolation_ok\":{iso},\"verdict\":\"{}\"}}",
+                "{{\"status\":\"measured\",\"runs\":{},\"passed\":{},\"wall_ms\":{wall},\"device_ioctl_ms\":{ioctl},\"isolation_ok\":{iso},\"verdict\":\"{}\"}}",
                 m.runs,
                 m.passed,
-                latency_summary_to_json(&m.wall_ms),
                 escape_json(&m.verdict)
             )
         }
@@ -1872,6 +2015,10 @@ fn column_status_from_json(val: &JsonVal) -> Result<ColumnStatus, String> {
             reason: obj.req_string("reason")?,
         }),
         "measured" => {
+            let wall_ms = match obj.0.get("wall_ms") {
+                None | Some(JsonVal::Null) => None,
+                Some(v) => Some(latency_summary_from_json(v)?),
+            };
             let device_ioctl_ms = match obj.0.get("device_ioctl_ms") {
                 None | Some(JsonVal::Null) => None,
                 Some(v) => Some(latency_summary_from_json(v)?),
@@ -1879,7 +2026,7 @@ fn column_status_from_json(val: &JsonVal) -> Result<ColumnStatus, String> {
             Ok(ColumnStatus::Measured(ColumnMetrics {
                 runs: obj.req_usize("runs")?,
                 passed: obj.req_usize("passed")?,
-                wall_ms: latency_summary_from_json(obj.req_value("wall_ms")?)?,
+                wall_ms,
                 device_ioctl_ms,
                 isolation_ok: obj.opt_bool("isolation_ok")?,
                 verdict: obj.req_string("verdict")?,
@@ -1890,15 +2037,19 @@ fn column_status_from_json(val: &JsonVal) -> Result<ColumnStatus, String> {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
         Self {
+            src: s,
             bytes: s.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -1923,7 +2074,13 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonVal, String> {
-        match self.peek() {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeds maximum ({MAX_JSON_DEPTH})"
+            ));
+        }
+        self.depth += 1;
+        let res = match self.peek() {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
             Some(b'"') => Ok(JsonVal::Str(self.parse_string()?)),
@@ -1945,7 +2102,9 @@ impl<'a> JsonParser<'a> {
                 c as char, self.pos
             )),
             None => Err("unexpected end of JSON input".to_owned()),
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
@@ -2010,12 +2169,17 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
+            match self.bytes[self.pos] {
+                b'"' => {
+                    out.push_str(&self.src[chunk_start..self.pos]);
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    out.push_str(&self.src[chunk_start..self.pos]);
+                    self.pos += 1;
                     if self.pos >= self.bytes.len() {
                         return Err("unterminated JSON escape".to_owned());
                     }
@@ -2047,14 +2211,10 @@ impl<'a> JsonParser<'a> {
                             return Err(format!("unsupported JSON escape `\\{}`", other as char));
                         }
                     }
+                    chunk_start = self.pos;
                 }
                 _ => {
-                    // Decode UTF-8 char starting at `self.pos - 1`.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos - 1..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
-                    let ch = rest.chars().next().ok_or("unexpected EOF")?;
-                    self.pos += ch.len_utf8() - 1;
-                    out.push(ch);
+                    self.pos += 1;
                 }
             }
         }
@@ -2090,8 +2250,8 @@ mod tests {
         let mut cfg = GpuBenchConfig::default();
         assert_eq!(cfg.iters, 3);
         assert_eq!(cfg.warmup, 1);
-        assert_eq!(cfg.guest_uuid, DEFAULT_GUEST_UUID);
-        assert_eq!(cfg.guest_pci.as_deref(), Some(DEFAULT_GUEST_PCI));
+        assert!(cfg.guest_uuid.is_none());
+        assert!(cfg.guest_pci.is_none());
         assert_eq!(
             cfg.effective_workloads(),
             vec![
@@ -2100,6 +2260,11 @@ mod tests {
                 GpuWorkload::CudaUvm,
             ]
         );
+        assert!(cfg.validate().is_ok());
+
+        cfg.guest_uuid = Some("   ".to_owned());
+        assert!(cfg.validate().is_err());
+        cfg.guest_uuid = Some(DEFAULT_GUEST_UUID.to_owned());
         assert!(cfg.validate().is_ok());
 
         cfg.torch_python = Some(PathBuf::from("/venv/bin/python"));
@@ -2260,11 +2425,243 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
         assert_eq!(parsed.all_measured_passed, report.all_measured_passed);
 
         let mut modified = parsed.clone();
-        if let ColumnStatus::Measured(ref mut m) = modified.rows[0].rvisor {
-            m.wall_ms.median += 5.0;
+        if let ColumnStatus::Measured(ref mut m) = modified.rows[0].rvisor
+            && let Some(ref mut w) = m.wall_ms
+        {
+            w.median += 5.0;
         }
         let diff = compare_gpu_reports(&modified, &report);
         assert!(diff.contains("nvidia-smi"), "{diff}");
         assert!(diff.contains("+5.00 ms"), "{diff}");
+    }
+
+    #[test]
+    fn write_gpu_oci_bundle_emits_devices_and_permissions() {
+        let tmp = TempDirGuard::new("rvisor-gpu-oci-test").unwrap();
+        let bundle = tmp.path().join("bundle");
+        let argv = vec!["/usr/bin/nvidia-smi".to_owned(), "-L".to_owned()];
+        let devices = vec![
+            OciCharDevice {
+                path: "/dev/nvidiactl".to_owned(),
+                major: 195,
+                minor: 255,
+            },
+            OciCharDevice {
+                path: "/dev/nvidia0".to_owned(),
+                major: 195,
+                minor: 0,
+            },
+            OciCharDevice {
+                path: "/dev/nvidia-uvm".to_owned(),
+                major: 511,
+                minor: 0,
+            },
+        ];
+
+        write_gpu_oci_bundle(&bundle, &argv, &devices).unwrap();
+        let raw = fs::read_to_string(bundle.join("config.json")).unwrap();
+        let val = JsonParser::new(&raw).parse_root().unwrap();
+        let root = val.as_object("oci config").unwrap();
+        let linux = root.req_value("linux").unwrap().as_object("linux").unwrap();
+        let dev_arr = linux.req_array("devices").unwrap();
+        assert_eq!(dev_arr.len(), 3);
+
+        let d0 = dev_arr[0].as_object("dev0").unwrap();
+        assert_eq!(d0.req_string("path").unwrap(), "/dev/nvidiactl");
+        assert_eq!(d0.req_string("type").unwrap(), "c");
+        assert_eq!(d0.req_usize("major").unwrap(), 195);
+        assert_eq!(d0.req_usize("minor").unwrap(), 255);
+        assert_eq!(d0.req_string("access").unwrap(), "rwm");
+
+        let d2 = dev_arr[2].as_object("dev2").unwrap();
+        assert_eq!(d2.req_string("path").unwrap(), "/dev/nvidia-uvm");
+        assert_eq!(d2.req_usize("major").unwrap(), 511);
+        assert_eq!(d2.req_usize("minor").unwrap(), 0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp_mode = fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
+            let bundle_mode = fs::metadata(&bundle).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tmp_mode, 0o755);
+            assert_eq!(bundle_mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn failed_runs_never_fabricate_zero_wall_ms() {
+        let mut acc = ColumnAccum::default();
+        acc.record(None, None, Err("timed out after 120s".to_owned()), None);
+        acc.record(
+            None,
+            None,
+            Err("exited with status 1: boom".to_owned()),
+            None,
+        );
+        acc.record(
+            Some(42.0),
+            Some(10.0),
+            Err("CUDA probe reported mismatches=3".to_owned()),
+            None,
+        );
+        let status = acc.finish();
+        let ColumnStatus::Measured(ref m) = status else {
+            panic!("expected Measured failure, got {status:?}");
+        };
+        assert_eq!(m.runs, 3);
+        assert_eq!(m.passed, 0);
+        assert_eq!(m.wall_ms, None);
+        assert_eq!(m.device_ioctl_ms, None);
+        assert!(m.verdict.starts_with("FAIL ("), "{}", m.verdict);
+        assert_eq!(status.is_measured_pass(), Some(false));
+
+        let cell = status.render_cell();
+        assert!(cell.starts_with("n/a; "), "got: {cell}");
+        assert!(!cell.contains("0.00 ms"), "got: {cell}");
+
+        let report = GpuScoreboardReport {
+            host_os: "linux".to_owned(),
+            host_arch: "x86_64".to_owned(),
+            kernel: "6.8.0".to_owned(),
+            driver_version: Some("580.95.05".to_owned()),
+            runsc_version: None,
+            runsc_platform: "systrap".to_owned(),
+            rvisor_platform: "systrap".to_owned(),
+            iters: 3,
+            warmup: 1,
+            rows: vec![WorkloadRow {
+                workload: GpuWorkload::CudaPlain,
+                native: status.clone(),
+                runsc: ColumnStatus::empty("skipped"),
+                rvisor: ColumnStatus::empty("no rootfs"),
+            }],
+            all_measured_passed: false,
+        };
+        let json = report.to_json();
+        assert!(json.contains("\"wall_ms\":null"), "{json}");
+        let parsed = GpuScoreboardReport::from_json(&json).unwrap();
+        assert_eq!(parsed.rows[0].native, status);
+
+        let diff = compare_gpu_reports(&parsed, &report);
+        assert!(diff.contains("wall n/a vs n/a"), "{diff}");
+    }
+
+    #[test]
+    fn resolve_torch_work_script_is_absolute() {
+        let path = resolve_torch_work_script().unwrap();
+        assert!(
+            path.is_absolute(),
+            "expected absolute path, got {}",
+            path.display()
+        );
+        assert!(path.is_file(), "expected file at {}", path.display());
+        assert!(path.ends_with("torch_work.py"));
+    }
+
+    #[test]
+    fn parse_pci_rm_id_multi_domain() {
+        assert_eq!(parse_pci_rm_id("0000:00:07.0"), Some(0x0000_0007));
+        assert_eq!(parse_pci_rm_id("0000:18:00.0"), Some(0x0000_1800));
+        assert_eq!(parse_pci_rm_id("0001:02:03.0"), Some(0x0001_0203));
+        assert_eq!(parse_pci_rm_id("0001:3b:0a.2"), Some(0x0001_3b0a));
+        assert_eq!(parse_pci_rm_id("not-a-pci"), None);
+        assert_eq!(parse_pci_rm_id("0000:100:00.0"), None);
+        assert_eq!(parse_pci_rm_id("0000:00:20.0"), None);
+        assert_eq!(parse_pci_rm_id("0000:00:00.8"), None);
+    }
+
+    #[test]
+    fn isolation_ok_requires_non_empty_host_uuid() {
+        let guest = DEFAULT_GUEST_UUID;
+        let host = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let good_smi = format!("{guest}, 0000:00:00.0\n");
+        let leaked_smi = format!("{host}, 0000:01:00.0\n");
+        let wrong_guest_smi = "GPU-99999999-8888-7777-6666-555555555555, 0000:00:00.0\n";
+
+        // Non-empty host UUID absent + guest UUID present => Some(true)
+        let (res, iso) = verify_workload_output(
+            GpuWorkload::NvidiaSmi,
+            &good_smi,
+            Some(guest),
+            Some(host),
+            true,
+        );
+        assert!(res.is_ok());
+        assert_eq!(iso, Some(true));
+
+        // Missing or empty host UUID => NEVER claim Some(true)
+        let (res, iso) =
+            verify_workload_output(GpuWorkload::NvidiaSmi, &good_smi, Some(guest), None, true);
+        assert!(res.is_ok());
+        assert_eq!(iso, None);
+
+        let (res, iso) = verify_workload_output(
+            GpuWorkload::NvidiaSmi,
+            &good_smi,
+            Some(guest),
+            Some(""),
+            true,
+        );
+        assert!(res.is_ok());
+        assert_eq!(iso, None);
+
+        let (res, iso) = verify_workload_output(
+            GpuWorkload::NvidiaSmi,
+            &good_smi,
+            Some(guest),
+            Some("   "),
+            true,
+        );
+        assert!(res.is_ok());
+        assert_eq!(iso, None);
+
+        // Leaked host UUID => Some(false)
+        let (res, iso) = verify_workload_output(
+            GpuWorkload::NvidiaSmi,
+            &leaked_smi,
+            Some(guest),
+            Some(host),
+            true,
+        );
+        assert!(res.is_err());
+        assert_eq!(iso, Some(false));
+
+        // Wrong guest UUID even without host UUID => Some(false)
+        let (res, iso) = verify_workload_output(
+            GpuWorkload::NvidiaSmi,
+            wrong_guest_smi,
+            Some(guest),
+            None,
+            true,
+        );
+        assert!(res.is_err());
+        assert_eq!(iso, Some(false));
+    }
+
+    #[test]
+    fn json_parser_depth_cap_and_linear_strings() {
+        let deep_arr = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 10),
+            "]".repeat(MAX_JSON_DEPTH + 10)
+        );
+        let err = JsonParser::new(&deep_arr).parse_root().unwrap_err();
+        assert!(err.contains("depth"), "{err}");
+
+        let deep_obj = format!(
+            "{}1{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH + 10),
+            "}".repeat(MAX_JSON_DEPTH + 10)
+        );
+        let err = JsonParser::new(&deep_obj).parse_root().unwrap_err();
+        assert!(err.contains("depth"), "{err}");
+
+        let payload = "café—ok\\n".repeat(4096);
+        let json = format!("\"{payload}\"");
+        let parsed = JsonParser::new(&json).parse_root().unwrap();
+        let JsonVal::Str(s) = parsed else {
+            panic!("expected string");
+        };
+        assert_eq!(s, "café—ok\n".repeat(4096));
     }
 }
