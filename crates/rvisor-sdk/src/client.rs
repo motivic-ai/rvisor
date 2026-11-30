@@ -26,8 +26,8 @@ use crate::rpc::{
     terminate_outcome, to_rpc_preemption, to_rpc_snapshot_mode, to_rpc_tier,
 };
 use crate::types::{
-    AliasBinding, AliasListResponse, ApiKeyMetadata, ApiVersionInfo, CreateMode,
-    CreateSandboxRequest, CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse,
+    AliasBinding, AliasListResponse, ApiDeletedSnapshot, ApiKeyMetadata, ApiVersionInfo,
+    CreateMode, CreateSandboxRequest, CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse,
     DeleteIngressRouteResponse, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_GATEWAY_URL,
     ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest,
     ExecResponse, ForkRequest, FrontendQuotasResponse, FrontendSandboxResponse,
@@ -36,7 +36,7 @@ use crate::types::{
     ServiceTokenList, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
     TerminateOutcome, TerminateResponse, UpsertIngressRouteRequest, WaitOptions, WorkerInfo,
     attach_ticket_request_to_json, attach_ticket_response_from_json, encode_hex, format_job_id,
-    generate_request_id, parse_kv_lines, validate_path_segment,
+    generate_request_id, parse_kv_lines, validate_path_segment, validate_snapshot_manifest_digest,
 };
 use crate::workflows::{
     CreateWorkflowRequest, DeleteWorkflowResponse, PatchWorkflowRequest, RecordWorkflowStepRequest,
@@ -498,6 +498,9 @@ impl Client {
     }
 
     /// Resume a stopped sandbox keeping its `job_id` (`mode="resume"`).
+    ///
+    /// When `manifest_digest` is `None`, the control plane defaults to the sandbox's recorded
+    /// `last_snapshot` (Issue #402).
     pub fn resume_sandbox(
         &self,
         id: JobId,
@@ -508,6 +511,12 @@ impl Client {
             req.manifest_digest = Some(d);
         }
         self.create_sandbox(&req)
+    }
+
+    /// Resume a stopped sandbox from its recorded `last_snapshot` (`mode="resume"` with no explicit
+    /// `manifest_digest`, Issue #402).
+    pub fn resume_last_snapshot(&self, id: JobId) -> Result<SandboxInfo> {
+        self.resume_sandbox(id, None)
     }
 
     /// `GET /v1/sandboxes/<shard>:<sequence>`
@@ -772,6 +781,46 @@ impl Client {
             SnapshotResponse::from_json_value(&val)
         } else {
             SnapshotResponse::from_kv_text(text)
+        }
+    }
+
+    /// `DELETE /v1/snapshots/<manifest_hex64>` — remove a snapshot manifest ownership record
+    /// for the authenticated tenant (or default tenant when unauthenticated / admin, Issue #402).
+    ///
+    /// Validates `manifest_digest` client-side (non-empty 64-hex, non-zero, no path traversal)
+    /// before sending any HTTP request.
+    pub fn delete_snapshot(&self, manifest_digest: &str) -> Result<ApiDeletedSnapshot> {
+        self.delete_snapshot_inner(manifest_digest, None)
+    }
+
+    /// `DELETE /v1/snapshots/<manifest_hex64>?tenant_id=<tenant_id>` — admin / unauthenticated
+    /// variant targeting an explicit `tenant_id` (Issue #402).
+    pub fn delete_snapshot_for_tenant(
+        &self,
+        manifest_digest: &str,
+        tenant_id: u64,
+    ) -> Result<ApiDeletedSnapshot> {
+        self.delete_snapshot_inner(manifest_digest, Some(tenant_id))
+    }
+
+    fn delete_snapshot_inner(
+        &self,
+        manifest_digest: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<ApiDeletedSnapshot> {
+        let hex = validate_snapshot_manifest_digest(manifest_digest)?;
+        let path = match tenant_id {
+            Some(tid) => format!("/v1/snapshots/{hex}?tenant_id={tid}"),
+            None => format!("/v1/snapshots/{hex}"),
+        };
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let text = resp.body_str()?.trim();
+        if text.starts_with('{') {
+            let val = parse_json(text)?;
+            ApiDeletedSnapshot::from_json_value(&val)
+        } else {
+            ApiDeletedSnapshot::from_text(text)
         }
     }
 
