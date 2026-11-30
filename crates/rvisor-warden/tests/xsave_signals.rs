@@ -100,6 +100,7 @@ fn run_guest(backend: PlatformBackend, elf: &[u8]) -> String {
         argv: vec![b"/bin/xsave-signals".to_vec()],
         envp: Vec::new(),
         execfn: b"/bin/xsave-signals".to_vec(),
+        rootfs: None,
     };
     let mut sb = RunningSandbox::launch_on_backend(backend, boot).expect("launch xsave-signals");
     let done = sb.recv_completion_timeout(Duration::from_secs(120));
