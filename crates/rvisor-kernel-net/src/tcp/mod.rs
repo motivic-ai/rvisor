@@ -7,6 +7,7 @@ pub mod engine;
 pub mod flow_map;
 pub mod rack;
 pub mod sack;
+pub mod schema_upgrade;
 pub mod shard;
 pub mod syn_cookie;
 
@@ -32,6 +33,14 @@ pub use engine::{
 pub use flow_map::{CacheAligned, FlowKey, FlowMap};
 pub use rack::SentSegTracker;
 pub use sack::{OooQueue, OooSegment, SackScoreboard};
+pub use schema_upgrade::{
+    COL_BUF_META, COL_CONN_TUPLE, COL_ECN_TELEMETRY_V2, COL_RTT_NS_V3, COL_SACK_CUBIC_RACK,
+    COL_STATS, COL_TCP_HOT, COL_TCP_OPTS, COL_TIMERS, DEFAULT_TCP_TABLE_CHUNK_SHIFT,
+    ExportedShardTable, TABLE_BYTES_PER_CONN_V2, TABLE_BYTES_PER_CONN_V3, TcpConnKind,
+    TcpConnTable, TcpV1ToV2Upgrade, TcpV1ToV3Upgrade, TcpV2ToV3Upgrade, TcpV3ToV2RollbackUpgrade,
+    export_shard_to_table_v1, read_v3_rtt_column, tcp_schema_v1, tcp_schema_v2, tcp_schema_v3,
+    tcp_table_schema, tcp_upgrade_for,
+};
 pub use shard::{
     DEFAULT_DELACK_US, DEFAULT_INITIAL_RTO_US, DEFAULT_MAX_RTO_US, DEFAULT_MIN_RTO_US,
     DEFAULT_TIMEWAIT_US, EPIPE, ETIMEDOUT, LossEvent, LossEventKind, RecoveryStats, SegmentOutcome,
