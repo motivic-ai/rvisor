@@ -1391,6 +1391,226 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
 
 def run_compute_tier(*, strict: bool) -> list[CaseResult]:
     results: list[CaseResult] = []
+    tag = secrets.token_hex(4)
+
+    api_url = _safe_api_url()
+    if not api_url:
+        results.append(
+            CaseResult(
+                tier="compute",
+                name="compute_control_plane_api_available",
+                status="fail" if strict else "skip",
+                duration_ms=0.0,
+                detail="RVISOR_API_URL not set",
+            )
+        )
+    else:
+        def case_functions_control_plane_crud() -> str:
+            fn_name = f"e2e-fn-pool-{tag}"
+            queue_id = 1000 + (int(tag, 16) % 100_000)
+            spec_digest = "a" * 64
+            with rvisor.Client() as client:
+                created_ok = False
+                deleted_ok = False
+                try:
+                    try:
+                        created = client.create_function(
+                            fn_name,
+                            queue_id,
+                            image=f"registry.local/{fn_name}:v1",
+                            spec_digest=spec_digest,
+                            tier=rvisor.JobTier.SPOT,
+                            cpu_millis=500,
+                            memory_mib=256,
+                            target_concurrency=2,
+                            min_replicas=0,
+                            max_replicas=4,
+                            queue_age_target_ms=250,
+                        )
+                    except rvisor.NotFoundError as exc:
+                        raise rvisor.UnsupportedOperationError(
+                            501,
+                            f"control plane does not implement /v1/functions (HTTP 404: {exc.message})",
+                        ) from exc
+                    created_ok = True
+                    if (
+                        created.name != fn_name
+                        or created.queue_object_id != queue_id
+                        or created.spec_digest != spec_digest
+                        or created.min_replicas != 0
+                        or created.max_replicas != 4
+                        or created.target_concurrency != 2
+                        or created.queue_age_target_ms != 250
+                    ):
+                        raise AssertionError(f"unexpected created function pool: {created}")
+
+                    fetched = client.get_function(fn_name)
+                    if fetched != created:
+                        raise AssertionError(f"get_function mismatch: {fetched} != {created}")
+
+                    listed = client.list_functions()
+                    if fn_name not in {f.name for f in listed.functions}:
+                        raise AssertionError(f"{fn_name} missing from GET /v1/functions")
+
+                    updated = client.update_function(
+                        fn_name,
+                        min_replicas=1,
+                        max_replicas=8,
+                        target_concurrency=4,
+                        queue_age_target_ms=None,
+                    )
+                    if (
+                        updated.min_replicas != 1
+                        or updated.max_replicas != 8
+                        or updated.target_concurrency != 4
+                        or updated.queue_age_target_ms is not None
+                    ):
+                        raise AssertionError(f"unexpected updated function pool: {updated}")
+
+                    refetched = client.get_function(fn_name)
+                    if (
+                        refetched.min_replicas != 1
+                        or refetched.max_replicas != 8
+                        or refetched.target_concurrency != 4
+                        or refetched.queue_age_target_ms is not None
+                    ):
+                        raise AssertionError(f"updated function pool did not persist on GET: {refetched}")
+
+                    internal_note = "internal=skipped(non-admin)"
+                    try:
+                        internal = client.list_internal_functions()
+                    except rvisor.ApiError as exc:
+                        if exc.status != 403:
+                            raise
+                    else:
+                        if fn_name not in {f.name for f in internal.functions}:
+                            raise AssertionError(f"{fn_name} missing from GET /v1/internal/functions")
+                        internal_note = "internal=ok"
+
+                    deleted = client.delete_function(fn_name)
+                    deleted_ok = True
+                    if not deleted.deleted or deleted.name != fn_name:
+                        raise AssertionError(f"unexpected delete_function response: {deleted}")
+
+                    try:
+                        client.get_function(fn_name)
+                    except rvisor.ApiError as exc:
+                        if exc.status != 404:
+                            raise AssertionError(f"expected 404 after delete_function, got {exc.status}")
+                    else:
+                        raise AssertionError(f"deleted function pool {fn_name} still resolved on GET")
+
+                    return (
+                        f"name={fn_name}, replicas=0..4->1..8, {internal_note}, delete+404=ok"
+                    )
+                finally:
+                    if created_ok and not deleted_ok:
+                        try:
+                            client.delete_function(fn_name)
+                        except rvisor.RvisorError:
+                            pass
+
+        def case_cron_triggers_control_plane_crud() -> str:
+            cron_name = f"e2e-cron-{tag}"
+            target_fn = f"e2e-fn-target-{tag}"
+            with rvisor.Client() as client:
+                created_ok = False
+                deleted_ok = False
+                try:
+                    try:
+                        created = client.create_cron_trigger(
+                            cron_name,
+                            "*/5 * * * *",
+                            target_function=target_fn,
+                            at_least_once=True,
+                            cancel_existing_run=False,
+                            enabled=True,
+                        )
+                    except rvisor.NotFoundError as exc:
+                        raise rvisor.UnsupportedOperationError(
+                            501,
+                            f"control plane does not implement /v1/triggers/cron (HTTP 404: {exc.message})",
+                        ) from exc
+                    created_ok = True
+                    if (
+                        created.name != cron_name
+                        or created.expr != "*/5 * * * *"
+                        or created.target_function != target_fn
+                        or not created.enabled
+                        or created.next_firing_unix_sec is None
+                        or created.schedule_id <= 0
+                    ):
+                        raise AssertionError(f"unexpected created cron trigger: {created}")
+
+                    fetched = client.get_cron_trigger(cron_name)
+                    if fetched != created:
+                        raise AssertionError(f"get_cron_trigger mismatch: {fetched} != {created}")
+
+                    listed = client.list_cron_triggers()
+                    if cron_name not in {t.name for t in listed.triggers}:
+                        raise AssertionError(f"{cron_name} missing from GET /v1/triggers/cron")
+
+                    paused = client.update_cron_trigger(cron_name, enabled=False)
+                    if paused.enabled is not False or paused.next_firing_unix_sec is not None:
+                        raise AssertionError(f"expected paused cron trigger, got: {paused}")
+
+                    resumed = client.update_cron_trigger(
+                        cron_name,
+                        enabled=True,
+                        expr="*/10 * * * *",
+                    )
+                    if (
+                        resumed.enabled is not True
+                        or resumed.expr != "*/10 * * * *"
+                        or resumed.next_firing_unix_sec is None
+                    ):
+                        raise AssertionError(f"expected resumed cron trigger, got: {resumed}")
+
+                    internal_note = "internal=skipped(non-admin)"
+                    try:
+                        internal = client.list_internal_cron_triggers()
+                    except rvisor.ApiError as exc:
+                        if exc.status != 403:
+                            raise
+                    else:
+                        if cron_name not in {t.name for t in internal.triggers}:
+                            raise AssertionError(
+                                f"{cron_name} missing from GET /v1/internal/triggers/cron"
+                            )
+                        internal_note = "internal=ok"
+
+                    deleted = client.delete_cron_trigger(cron_name)
+                    deleted_ok = True
+                    if not deleted.deleted or deleted.name != cron_name:
+                        raise AssertionError(f"unexpected delete_cron_trigger response: {deleted}")
+
+                    try:
+                        client.get_cron_trigger(cron_name)
+                    except rvisor.ApiError as exc:
+                        if exc.status != 404:
+                            raise AssertionError(
+                                f"expected 404 after delete_cron_trigger, got {exc.status}"
+                            )
+                    else:
+                        raise AssertionError(f"deleted cron trigger {cron_name} still resolved on GET")
+
+                    return (
+                        f"name={cron_name}, schedule_id={created.schedule_id}, "
+                        f"pause+resume=ok, {internal_note}, delete+404=ok"
+                    )
+                finally:
+                    if created_ok and not deleted_ok:
+                        try:
+                            client.delete_cron_trigger(cron_name)
+                        except rvisor.RvisorError:
+                            pass
+
+        for name, fn in [
+            ("functions_control_plane_crud", case_functions_control_plane_crud),
+            ("cron_triggers_control_plane_crud", case_cron_triggers_control_plane_crud),
+        ]:
+            results.append(_run_case("compute", name, fn, strict=strict))
+
     data_url = _safe_data_url()
     if not data_url:
         msg = "RVISOR_DATA_URL not set and no runnable rvisor-infra-data binary found"
@@ -1404,8 +1624,6 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
             )
         )
         return results
-
-    tag = secrets.token_hex(4)
 
     def case_function_remote_spawn_map_and_bytes() -> str:
         app = rvisor.App(f"e2e-fn-{tag}")
@@ -2591,7 +2809,9 @@ def main(argv: list[str] | None = None) -> int:
                     "could not find `rvisor` binary for --local-stack (run `cargo build -p rvisor` or use `cargo xtask e2e --local-stack`)"
                 )
             local_api_key = (
-                f"rvk_e2e_{secrets.token_hex(12)}" if ("m5" in tiers or "rpc" in tiers or "remote" in tiers) else None
+                f"rvk_e2e_{secrets.token_hex(12)}"
+                if ("m5" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers)
+                else None
             )
             want_local_shell = bool(args.shell or args.ubuntu_tarball or ("shell" in tiers and args.local_mode != "sim"))
             local_stack = _ManagedLocalStack(
