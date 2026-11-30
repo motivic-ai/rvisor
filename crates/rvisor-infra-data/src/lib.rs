@@ -21,13 +21,17 @@ pub mod ring;
 pub mod rpc;
 pub mod server;
 pub mod service;
+pub mod tls;
 pub mod util;
 
 pub use rvisor_blob::BlobId;
 pub use rvisor_lease::FencingToken;
-pub use rvisor_protocol::WireError;
+pub use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 
-pub use catalog::{BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredValue};
+pub use catalog::{
+    BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredValue, parse_session_holder_id,
+    session_holder_id,
+};
 pub use client::DataClient;
 pub use dict::PreparedDictTxWrite;
 pub use error::{DataError, StatusCode};
@@ -47,6 +51,7 @@ pub use proto::{
     RingFetchResp, RingSeekResp, RingStatsResp, is_supported_data_version, negotiate_data_version,
 };
 pub use raft_log::{DataRaftStateMachine, RaftDataLog};
+pub use replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth};
 pub use rpc::{DataRpcHandler, DataRpcServer};
 pub use server::{
     BoundAddress, DEFAULT_MAX_CONNECTIONS, DataServer, DataServerHandle, ListenEndpoint,
@@ -55,5 +60,9 @@ pub use server::{
 pub use service::{
     DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_RAFT_COMPACT_ENTRIES,
     DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig,
+};
+pub use tls::{
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_TLS_SERVER_NAME, default_tls_server_name,
+    parse_tls_server_name,
 };
 pub use util::{Clock, FastBuildHasher, ManualClock, SystemClock};

@@ -8,7 +8,9 @@
 use rvisor_blob::{BlobId, BlobStore};
 
 use crate::error::ImageError;
-use crate::format::{ImageConfig, ImageIndex, ImageInode, ImageInodeId, InodeKind, ROOT_INODE_ID};
+use crate::format::{
+    ImageConfig, ImageIndex, ImageInode, ImageInodeId, ImageXattr, InodeKind, ROOT_INODE_ID,
+};
 
 /// Maximum number of symbolic links followed during a single path resolution (matches Linux).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
@@ -100,6 +102,21 @@ impl ImageReader {
             .inodes
             .get((ino.0 - 1) as usize)
             .ok_or(ImageError::InodeNotFound(ino))
+    }
+
+    /// Return all extended attributes attached to inode `ino` in strictly ascending name order.
+    pub fn xattrs(&self, ino: ImageInodeId) -> Result<&[ImageXattr], ImageError> {
+        let _ = self.getattr(ino)?;
+        Ok(self.index.xattrs.get(&ino).map_or(&[], Vec::as_slice))
+    }
+
+    /// Look up a single extended attribute `name` (e.g.
+    /// [`XATTR_SECURITY_CAPABILITY`](crate::XATTR_SECURITY_CAPABILITY)) on inode `ino` via binary
+    /// search.
+    pub fn get_xattr(&self, ino: ImageInodeId, name: &[u8]) -> Result<Option<&[u8]>, ImageError> {
+        let list = self.xattrs(ino)?;
+        let found = list.binary_search_by(|x| x.name.as_slice().cmp(name));
+        Ok(found.ok().map(|idx| list[idx].value.as_slice()))
     }
 
     /// Look up a single direct child entry `name` inside directory `dir` via binary search.

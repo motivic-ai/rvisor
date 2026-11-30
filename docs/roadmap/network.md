@@ -20,6 +20,8 @@ No network-crate test is `#[ignore]`d. Proof for everything in this section: `ca
 - **End-to-end yardstick (PR `#191`).** `cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` (wrap in `timeout 1200`): one static guest, columns native Linux over veth | `runsc --network=sandbox` | rvisor Layers 1-4, in-process harness. `cargo xtask bench net` (devex, `#345`) runs it unchanged.
 - **Hardware runs recorded on `main`:**
   - **Two-host `m7i.xlarge` tunnel GSO/GRO run (issue `#550`, PR `#549`, `crates/rvisor-infra-edge/BENCHMARKS.md` §14):** **4.38 [4.06-4.41] Gbit/s** vs `base` 2.38 [1.68-2.79] Gbit/s (**90.5%** of native UDP 4.84 Gbit/s), datagram loss **0.00% [0.00-0.81%]** vs 6.03% (7 of 9 trials 0.00%), switch CPU 3.28 -> 1.92 s/GB and edge CPU 3.27 -> 1.72 s/GB.
+  - **Two-host `c7i.xlarge` real-NIC `guest_tcp_3col` run (issue `#930`, `crates/rvisor-infra-edge/BENCHMARKS.md` §15, `9e836b29`):** rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256, MSS 1448) **467.34 us** `[381.26–554.77]` 64 B echo RTT p50 (vs native Linux jumbo MSS 8949 **438.83 us** `[377.47–613.13]`) and **933.9 Mbps** `[892.6–1,401.1]` 2 MiB echo goodput, **0** retransmits, **0** SHM drops, **0** UDP drops across 3 trials.
+  - **Three-host `c7i.large` real-NIC Raft `port_block_failover` run (issue `#931`, `crates/rvisor-infra-edge/BENCHMARKS.md` §16, `9e836b29`):** `election_ms=200.35`, **271.60 ops/s** steady-state (`3.70 ms` p50 / `4.08 ms` p99 commit on `gp3` EBS), hard `SIGKILL` failover **158.80 ms** (`4.09 ms` p50 / `4.58 ms` p99 post-failover), `double_alloc_count=0`, `idempotent_ok=true`.
   - **Native arm64 Neoverse-V1 micro-benchmarks (issue `#373`, PR `#398`):** `t2_tcp_bench`, `tls_split`, `nic_ring_bench`, `tunnel_mac_bench`, `l2_wakeup_bench`, `m6_e2e_bench` recorded under "Native arm64 Run" in the three crates' `BENCHMARKS.md`.
 
 ---
@@ -211,9 +213,9 @@ An open issue means somebody still owes something (`AGENTS.md`).
 - **devex — issue `#192`:** `cargo xtask bench net` fills rvisor warden rows once `#265` + `#334` land. Follow-up `[to:devex]` asks once `#265`/`#486` land: `--net` / `--egress-uplink host` on `rvisor local up --worker real`, and gVisor socket suites in `rvisor-conformance` (Step 8).
 - **project owner:** sandbox-to-sandbox IPv4 (Open Decision 3); dedicated production `service_domain` separate from API domain outside local stack.
 
-### Hardware (to file under `#229` in Phase 2 Step 3)
+### Hardware (Phase 2 Step 3, under `#229`)
 
-1. 3 small x86-64 VMs: `portblock_failover` (`#666`) with cross-process Raft leader kill.
-2. 2 x86-64 VMs (root): 2-host `guest_tcp_3col` (`net-guest-3col-multihost`), `EdgeTunNode` (`#701`) real-NIC M6 Demo 3, and 2-host `service_router_bench` remote signer (`#650`).
+1. ~~3 small x86-64 VMs: `portblock_failover` (`#666`) with cross-process Raft leader kill~~ — **done** (`#931`, `crates/rvisor-infra-edge/BENCHMARKS.md` §16).
+2. 2 x86-64 VMs (root): ~~2-host `guest_tcp_3col` (`#887`)~~ — **done** (`#930`, `crates/rvisor-infra-edge/BENCHMARKS.md` §15); remaining: `EdgeTunNode` (`#701`) real-NIC M6 Demo 3 and 2-host `service_router_bench` remote signer (`#650`), plus a 3-column `runsc` + `KvmPlatform` run.
 3. 1 quiet x86-64 KVM VM: `l2_wakeup_bench` and `guest_tcp_3col` away from shared-host noise.
 4. 2 arm64 VMs: `multihost_tunnel` (`#549`) and 10–25 Gbit/s MAC comparison.

@@ -10,6 +10,8 @@ readme.workspace = true
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
+rvisor-image = { workspace = true }
+rvisor-infra-registry = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-worker-pager = { workspace = true }
 rvisor-worker-switch = { workspace = true }
@@ -41,4 +43,8 @@ harness = false
 
 [[bench]]
 name = "console"
+harness = false
+
+[[bench]]
+name = "live_upgrade_cutover"
 harness = false

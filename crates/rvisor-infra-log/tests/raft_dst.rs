@@ -474,9 +474,11 @@ impl Simulator {
                 RaftEffect::InstallLocalSnapshot(snap) => {
                     if let Some(expected) = self.snapshot_truth.get(&snap.last_included_index) {
                         assert_eq!(
-                            &snap.data, expected,
+                            snap.data.as_ref(),
+                            expected.as_slice(),
                             "seed {}: State Machine Safety violation on InstallSnapshot at idx {}",
-                            self.seed, snap.last_included_index
+                            self.seed,
+                            snap.last_included_index
                         );
                     }
                     if let Some(node) = self.nodes.get_mut(&from) {
@@ -2044,7 +2046,7 @@ fn dst_blocker4_crash_between_snap_rename_and_wal_rotate_recovers_cleanly() {
         last_included_index: 3,
         last_included_term: LeaderTerm(2),
         config: cfg.clone(),
-        data: SimSm::default().encode_snapshot(),
+        data: SimSm::default().encode_snapshot().into(),
     };
     {
         let (mut src_wal, _) =

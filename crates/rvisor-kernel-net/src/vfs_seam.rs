@@ -556,9 +556,25 @@ impl NetSubsystem {
         *self.tx_waker.write().unwrap() = waker;
     }
 
+    /// Replace the TX waker callback, returning the previously installed waker if any.
+    pub fn swap_tx_waker(
+        &self,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        core::mem::replace(&mut *self.tx_waker.write().unwrap(), waker)
+    }
+
     /// Install or clear the callback that wakes a parked timer thread (see [`Self::park_timers`]).
     pub fn set_timer_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.timer_waker.write().unwrap() = waker;
+    }
+
+    /// Replace the timer waker callback, returning the previously installed waker if any.
+    pub fn swap_timer_waker(
+        &self,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        core::mem::replace(&mut *self.timer_waker.write().unwrap(), waker)
     }
 
     /// Earliest armed TCP timer, in [`Self::now_us`] time, or `None` when none is armed.
@@ -1543,8 +1559,31 @@ impl NetSubsystem {
                     self.execute_deferred(actions, Some(vfs), Some(thread));
                     self.maybe_wake_tx();
                     match self.stack.tcp_state(TcpSocketId::Conn(h)) {
-                        Some(TcpState::Established) => Ok(()),
-                        Some(TcpState::SynSent) => Err(net_errno::EINPROGRESS),
+                        Some(TcpState::Established) | Some(TcpState::CloseWait) => Ok(()),
+                        Some(TcpState::SynSent) | Some(TcpState::SynReceived) => {
+                            Err(net_errno::EINPROGRESS)
+                        }
+                        Some(TcpState::Closed) | None => {
+                            let mut err_buf = [0u8; 4];
+                            let err = match self.stack.tcp_getsockopt(
+                                TcpSocketId::Conn(h),
+                                crate::abi::SOL_SOCKET,
+                                4, // SO_ERROR
+                                &mut err_buf,
+                                self.now_us(),
+                            ) {
+                                Ok(n) if n >= 4 => {
+                                    let code = i32::from_le_bytes(err_buf);
+                                    if code != 0 {
+                                        Errno(code)
+                                    } else {
+                                        net_errno::ECONNREFUSED
+                                    }
+                                }
+                                _ => net_errno::ECONNREFUSED,
+                            };
+                            Err(err)
+                        }
                         _ => Ok(()),
                     }
                 }

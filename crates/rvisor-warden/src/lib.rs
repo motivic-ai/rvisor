@@ -12,11 +12,13 @@ pub mod fs_mount;
 pub mod guestfs_bridge;
 pub mod handover_transport;
 pub mod image;
+pub mod net_handover;
 pub mod pager_session;
 pub mod pass_driver;
 pub mod rootfs;
 pub mod runtime;
 mod services;
+pub use services::NicSource;
 pub mod snapshot;
 mod tasks;
 

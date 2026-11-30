@@ -255,3 +255,121 @@ RustlsHttpTransport (https, keep-alive)          |    166.81 |    172.89 |    11
   - Both workloads meet the Step 11 target (`< 100 us/req` reused-connection delta).
   - Bounded idle pool (`MAX_IDLE_PER_HOST = 8`, `MAX_IDLE_TOTAL = 32`, `DEFAULT_IDLE_TTL = 30s`) with `Resumption::in_memory_sessions(256)` keeps memory/FD usage bounded while cutting fresh-connection handshake cost by ~85 us/req on `HEAD` after idle eviction.
 - **Not measured on this host:** `arm64` Linux TLS crypto performance and WAN S3 RTT / server-side idle-timeout churn.
+
+---
+
+## Native `arm64` Linux Hardware Run — `format_bench` (AWS Graviton3, Issue `#828` / `#139`)
+
+Reproducible native `aarch64` hardware run settling `rotary-sha256` (`neon-sha2-x4`) vs `sha2`, per-leaf LZ4 framing (`RVFB`), blob cap splitting, and fetch-unit verify + sparse `pwrite` on AWS Graviton3 (`Neoverse-V1`).
+
+### Command
+
+```sh
+cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1
+```
+
+### Environment
+
+- **Commit:** `d1fab8803db079cb9582b9eaa87ab93c24058399` (`main`)
+- **Build profile:** `--release` (optimized)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Machine:** AWS EC2 `c7g.xlarge` spot (`aarch64`, 4 vCPU AWS Graviton3 `Neoverse-V1` with `asimd sha1 sha2 sha3 sha512 sve`, 8 GiB RAM)
+- **OS / Kernel:** Ubuntu 24.04.5 LTS (`aarch64`), Linux `7.0.0-1018-aws aarch64`
+- **Source run:** Issue `#828` (exited `0`)
+
+### Verbatim Raw Output
+
+```text
+running 3 tests
+test bench_blob_cap_local_dir_and_fetch_unit ... 
+=== 3. BLOB CAP: LocalDirStore::put_data THROUGHPUT & DEDUPE (release) ===
+  blob_cap |  blobs |  put_data G/s |   req/4GiB |  req/64GiB
+      2 MiB |    128 |      1.46 G/s |       2048 |      32768
+      4 MiB |     64 |      1.59 G/s |       1024 |      16384
+      8 MiB |     32 |      1.60 G/s |        512 |       8192
+     16 MiB |     16 |      1.60 G/s |        256 |       4096
+
+--- Dedupe across 702 /usr/bin files (128.0 MiB) + 5%-patched v2 ---
+  cap= 2 MiB: logical=256.0 MiB, unique=126.8 MiB (2.02x dedupe), unique_blobs=741
+  cap= 4 MiB: logical=256.0 MiB, unique=126.8 MiB (2.02x dedupe), unique_blobs=730
+  cap= 8 MiB: logical=256.0 MiB, unique=126.8 MiB (2.02x dedupe), unique_blobs=725
+  cap=16 MiB: logical=256.0 MiB, unique=126.8 MiB (2.02x dedupe), unique_blobs=723
+
+=== 4. FETCH UNIT: LEAF VERIFY + SPARSE FILE pwrite (release) ===
+  unit=  64 KiB:  59.51 us / fetch-unit ( 1.03 GiB/s verify+pwrite)
+  unit= 128 KiB: 117.31 us / fetch-unit ( 1.04 GiB/s verify+pwrite)
+  unit= 256 KiB: 137.06 us / fetch-unit ( 1.78 GiB/s verify+pwrite)
+  unit= 512 KiB: 272.97 us / fetch-unit ( 1.79 GiB/s verify+pwrite)
+  unit=1024 KiB: 554.76 us / fetch-unit ( 1.76 GiB/s verify+pwrite)
+ok
+test bench_hashing_rotary_vs_sha2 ... 
+=== 1. HASHING: rotary-sha256 vs sha2 (release) ===
+rotary-sha256 auto backend: neon-sha2-x4 (4 lanes); supported: ["neon-sha2-x4", "neon-4", "serial"]
+
+--- 1a. Single-threaded throughput over 256 MiB (best of 3) ---
+ leaf_size |   rotary(auto) |  rotary(alt) |   sha2(0.11) |   digests/8MiB
+       4 K |       2.50 G/s |          n/a |     1.31 G/s |  65536 B (0.781%)
+      16 K |       2.61 G/s |          n/a |     1.32 G/s |  16384 B (0.195%)
+      32 K |       2.63 G/s |          n/a |     1.33 G/s |   8192 B (0.098%)
+      64 K |       2.65 G/s |          n/a |     1.33 G/s |   4096 B (0.049%)
+     128 K |       2.66 G/s |          n/a |     1.33 G/s |   2048 B (0.024%)
+     256 K |       2.66 G/s |          n/a |     1.33 G/s |   1024 B (0.012%)
+    1024 K |       2.66 G/s |          n/a |     1.33 G/s |    256 B (0.003%)
+
+--- 1b. Single-leaf verification latency (mean of 1000) ---
+ leaf_size |      sha2 (us) |  rotary-1 (us)
+       4 K |        2.92 us |        3.10 us
+      16 K |       11.51 us |       11.70 us
+      32 K |       22.97 us |       23.15 us
+      64 K |       45.90 us |       46.09 us
+     128 K |       91.82 us |       91.95 us
+     256 K |      183.46 us |      183.63 us
+    1024 K |      734.40 us |      734.59 us
+
+--- 1c. Multi-threaded scaling (1024 MiB total, 64 KiB leaves, best of 3) ---
+ threads |   rotary-sha256 |      sha2(0.11)
+       1 |        2.64 G/s |        1.33 G/s
+       4 |       10.56 G/s |        5.31 G/s
+       8 |       10.19 G/s |        5.26 G/s
+      16 |       10.53 G/s |        5.23 G/s
+      32 |       10.19 G/s |        5.24 G/s
+ok
+test bench_per_leaf_lz4_framing ... 
+=== 2. PER-LEAF FRAMING: RVFB Codec::Lz4 vs Codec::None (release) ===
+
+--- Leaf size: 16 KiB ---
+corpus          | codec    |   ratio |     enc G/s |     dec G/s |   1-leaf dec
+guest_mem_mix   | None |   1.00x |    1.23 G/s |    1.28 G/s |     11.94 us
+guest_mem_mix   | Lz4 |   3.45x |    0.85 G/s |    0.52 G/s |     29.33 us
+real_elf_bins   | None |   1.00x |    1.30 G/s |    1.28 G/s |     11.90 us
+real_elf_bins   | Lz4 |   1.84x |    0.38 G/s |    0.79 G/s |     19.38 us
+incompress_rnd  | None |   1.00x |    1.31 G/s |    1.28 G/s |     11.92 us
+incompress_rnd  | Lz4 |   1.00x |    1.08 G/s |    1.28 G/s |     11.91 us
+
+--- Leaf size: 64 KiB ---
+corpus          | codec    |   ratio |     enc G/s |     dec G/s |   1-leaf dec
+guest_mem_mix   | None |   1.00x |    1.33 G/s |    1.29 G/s |     47.49 us
+guest_mem_mix   | Lz4 |   3.45x |    0.96 G/s |    0.69 G/s |     87.86 us
+real_elf_bins   | None |   1.00x |    1.32 G/s |    1.29 G/s |     47.43 us
+real_elf_bins   | Lz4 |   1.94x |    0.44 G/s |    0.85 G/s |     72.00 us
+incompress_rnd  | None |   1.00x |    1.33 G/s |    1.29 G/s |     47.41 us
+incompress_rnd  | Lz4 |   1.00x |    1.15 G/s |    1.29 G/s |     47.40 us
+
+--- Leaf size: 256 KiB ---
+corpus          | codec    |   ratio |     enc G/s |     dec G/s |   1-leaf dec
+guest_mem_mix   | None |   1.00x |    1.34 G/s |    1.27 G/s |    192.38 us
+guest_mem_mix   | Lz4 |   3.47x |    0.77 G/s |    0.84 G/s |    291.50 us
+real_elf_bins   | None |   1.00x |    1.33 G/s |    1.27 G/s |    192.10 us
+real_elf_bins   | Lz4 |   1.98x |    0.44 G/s |    0.86 G/s |    283.76 us
+incompress_rnd  | None |   1.00x |    1.34 G/s |    1.27 G/s |    191.94 us
+incompress_rnd  | Lz4 |   1.00x |    1.18 G/s |    1.27 G/s |    191.80 us
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.56s
+```
+
+### Decisions Confirmed on Native `arm64`
+
+1. **`rotary-sha256` (`neon-sha2-x4`) delivers exactly 2.0× `sha2` on Graviton3:** Single-threaded throughput hits **`2.65 GiB/s`** at `64 KiB` leaves (vs `1.33 GiB/s` for `sha2 0.11`) and scales linearly across all 4 vCPUs to **`10.56 GiB/s`** (vs `5.31 GiB/s` for `sha2 0.11`).
+2. **`DEFAULT_FETCH_UNIT = 256 KiB` (4 × 64 KiB leaves) directly unlocks the 4-lane `neon-sha2-x4` cliff on `arm64`:** Verify + sparse `pwrite` jumps from `1.03–1.04 GiB/s` at `64–128 KiB` (1–2 leaves) to **`1.78 GiB/s`** (`137.06 µs` per 256 KiB unit) at `256 KiB` (4 leaves) and plateaus at `1.76–1.79 GiB/s` for `512–1024 KiB`.
+3. **`DEFAULT_BLOB_CAP = 8 MiB` & `RVFB` LZ4 adaptive raw fallback hold on `arm64`:** `LocalDirStore::put_data` plateaus at `1.60 GiB/s` at `8 MiB`, and incompressible `64 KiB` leaves decode at `47.40 µs` (`Codec::Lz4` raw fallback) vs `47.41 µs` (`Codec::None`).

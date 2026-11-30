@@ -1187,6 +1187,7 @@ fn corrupt_and_truncated_image_index_payloads_rejected_without_panic() {
         dirents: vec![],
         extents: vec![],
         string_pool: vec![],
+        xattrs: Default::default(),
     };
     assert!(bad_root.validate().is_err());
 
@@ -1242,6 +1243,7 @@ fn corrupt_and_truncated_image_index_payloads_rejected_without_panic() {
         ],
         extents: vec![],
         string_pool: b"ba".to_vec(),
+        xattrs: Default::default(),
     };
     assert!(unsorted_dirs.validate().is_err());
 
@@ -1302,6 +1304,7 @@ fn corrupt_and_truncated_image_index_payloads_rejected_without_panic() {
             },
         ],
         string_pool: b"f".to_vec(),
+        xattrs: Default::default(),
     };
     assert!(overlapping_extents.validate().is_err());
 

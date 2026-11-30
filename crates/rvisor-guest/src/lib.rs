@@ -32,6 +32,7 @@ pub mod hold;
 pub mod json;
 pub mod maintenance;
 pub mod meta;
+pub mod signal;
 pub mod transaction;
 
 use std::collections::BTreeMap;
@@ -46,6 +47,10 @@ pub use events::{EventChange, EventDelta, EventWatcher, Events};
 pub use hold::{HoldGuard, HoldRequest};
 pub use maintenance::{MaintenanceEvent, MaintenanceKind};
 pub use meta::{SandboxInfo, parse_job_id, parse_job_tier};
+pub use signal::{
+    SignalEvent, SignalRegistration, SignalTable, format_signal_batch, format_signal_command,
+    validate_signal_spec,
+};
 pub use transaction::{ForkRequest, Role, SnapshotRequest, TransactionResult};
 
 /// Default in-container path to the warden-served guest interface directory.
@@ -164,6 +169,33 @@ impl GuestInterface {
     pub fn read_maintenance(&self) -> Result<Vec<MaintenanceEvent>, GuestError> {
         let path = self.guest_dir.join("maintenance");
         maintenance::read_maintenance_file(&self.guest_dir, &path)
+    }
+
+    /// Read active per-thread-group signal registrations from `<guest_dir>/signal`.
+    pub fn read_signals(&self) -> Result<SignalTable, GuestError> {
+        let path = self.guest_dir.join("signal");
+        signal::read_signals_file(&self.guest_dir, &path)
+    }
+
+    /// Register or clear a catchable signal for `event` on `<guest_dir>/signal`.
+    ///
+    /// Accepts decimal `0`, `none`, `clear` (to unregister), decimal `1..=64`,
+    /// standard signal names with or without `SIG` prefix, and `RTMIN` / `RTMIN+N`.
+    /// Rejects uncatchable signals (`SIGKILL`, `SIGSTOP`) and invalid tokens.
+    pub fn set_signal(&self, event: SignalEvent, signal: &str) -> Result<(), GuestError> {
+        self.set_signals(&[(event, signal)])
+    }
+
+    /// Atomically apply a non-empty batch of `(event, signal)` updates to `<guest_dir>/signal`
+    /// in a single write.
+    pub fn set_signals(&self, updates: &[(SignalEvent, &str)]) -> Result<(), GuestError> {
+        let path = self.guest_dir.join("signal");
+        signal::write_signals_file(&self.guest_dir, &path, updates)
+    }
+
+    /// Clear any signal registration for `event` on `<guest_dir>/signal`.
+    pub fn clear_signal(&self, event: SignalEvent) -> Result<(), GuestError> {
+        self.set_signal(event, "clear")
     }
 
     /// Acquire an open-file-scoped hold guard on `<guest_dir>/hold`.
@@ -310,6 +342,10 @@ mod tests {
     use crate::json::JsonValue;
     use crate::maintenance::{MaintenanceKind, parse_maintenance};
     use crate::meta::{parse_job_id, parse_job_tier};
+    use crate::signal::{
+        SignalEvent, SignalRegistration, SignalTable, format_signal_batch, format_signal_command,
+        validate_signal_spec,
+    };
     use crate::transaction::{
         ForkRequest, Role, SnapshotRequest, TransactionResult, execute_transaction_io,
     };
@@ -746,5 +782,159 @@ error_code 0\n";
         );
         let pretty = obj.to_pretty_string();
         assert!(pretty.contains("\n  \"num\": 42"));
+    }
+
+    #[test]
+    fn signal_spec_validation_matches_guestfs() {
+        // Clear / unregister tokens
+        for tok in ["0", "none", "NONE", "clear", "Clear"] {
+            assert_eq!(validate_signal_spec(tok).unwrap(), 0, "token={tok}");
+        }
+
+        // Standard names with/without SIG prefix and case-insensitivity
+        for (tok, expected) in [
+            ("SIGHUP", 1),
+            ("hup", 1),
+            ("SIGINT", 2),
+            ("SIGABRT", 6),
+            ("IOT", 6),
+            ("SIGUSR1", 10),
+            ("usr1", 10),
+            ("SIGUSR2", 12),
+            ("SIGTERM", 15),
+            ("16", 16),
+            ("SIGCHLD", 17),
+            ("CLD", 17),
+            ("SIGCONT", 18),
+            ("SIGTSTP", 20),
+            ("SIGWINCH", 28),
+            ("SIGIO", 29),
+            ("POLL", 29),
+            ("SIGPWR", 30),
+            ("SIGSYS", 31),
+            ("RTMIN", 32),
+            ("SIGRTMIN", 32),
+            ("RTMIN+0", 32),
+            ("SIGRTMIN+5", 37),
+            ("rtmin+32", 64),
+            ("1", 1),
+            ("10", 10),
+            ("64", 64),
+        ] {
+            assert_eq!(validate_signal_spec(tok).unwrap(), expected, "token={tok}");
+        }
+
+        // Rejected: uncatchable, out-of-range, empty, whitespace/control, unknown
+        for bad in [
+            "",
+            " ",
+            "SIGUSR1\n",
+            "SIGUSR1\0",
+            "SIG USR1",
+            "SIGKILL",
+            "KILL",
+            "kill",
+            "9",
+            "SIGSTOP",
+            "STOP",
+            "stop",
+            "19",
+            "-1",
+            "65",
+            "999",
+            "RTMIN+33",
+            "RTMIN-1",
+            "RTMIN+-1",
+            "RTMIN++1",
+            "RTMIN+",
+            "RTMIN+abc",
+            "SIGNOPE",
+            "STKFLT",
+        ] {
+            let err = validate_signal_spec(bad).unwrap_err();
+            assert!(
+                matches!(err, GuestError::InvalidInput { .. }),
+                "expected InvalidInput for `{bad:?}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signal_formatting_and_table_parsing() {
+        assert_eq!(
+            format_signal_command(SignalEvent::Maintenance, "SIGUSR1").unwrap(),
+            "maintenance SIGUSR1\n"
+        );
+        assert_eq!(
+            format_signal_batch(&[
+                (SignalEvent::Cloned, "10"),
+                (SignalEvent::Resumed, "RTMIN+2"),
+                (SignalEvent::Maintenance, "clear"),
+            ])
+            .unwrap(),
+            "cloned 10\nresumed RTMIN+2\nmaintenance clear\n"
+        );
+        assert!(matches!(
+            format_signal_batch(&[]).unwrap_err(),
+            GuestError::InvalidInput { .. }
+        ));
+        assert!(matches!(
+            format_signal_batch(&[
+                (SignalEvent::Cloned, "SIGUSR1"),
+                (SignalEvent::Maintenance, "SIGKILL"),
+            ])
+            .unwrap_err(),
+            GuestError::InvalidInput { .. }
+        ));
+
+        let p = Path::new("/run/rvisor/signal");
+        let empty = SignalTable::parse("", p).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.to_json().to_compact_string(), "{}");
+
+        let table = SignalTable::parse("cloned 10\nresumed 34\nmaintenance 12\n", p).unwrap();
+        assert_eq!(table.len(), 3);
+        assert_eq!(table.get(SignalEvent::Cloned), Some(10));
+        assert_eq!(table.get(SignalEvent::Resumed), Some(34));
+        assert_eq!(table.get(SignalEvent::Maintenance), Some(12));
+        assert_eq!(
+            table.entries(),
+            vec![
+                SignalRegistration {
+                    event: SignalEvent::Cloned,
+                    signo: 10,
+                },
+                SignalRegistration {
+                    event: SignalEvent::Resumed,
+                    signo: 34,
+                },
+                SignalRegistration {
+                    event: SignalEvent::Maintenance,
+                    signo: 12,
+                },
+            ]
+        );
+        assert_eq!(
+            table.to_json().to_compact_string(),
+            r#"{"cloned":10,"resumed":34,"maintenance":12}"#
+        );
+
+        for (bad, expected_line) in [
+            ("cloned\n", 1),
+            ("cloned 10 extra\n", 1),
+            ("unknown 10\n", 1),
+            ("cloned abc\n", 1),
+            ("cloned 0\n", 1),
+            ("cloned 9\n", 1),
+            ("cloned 19\n", 1),
+            ("cloned 65\n", 1),
+            ("cloned 10\ncloned 12\n", 2),
+        ] {
+            let err = SignalTable::parse(bad, p).unwrap_err();
+            match err {
+                GuestError::ParseError { line, .. } => assert_eq!(line, Some(expected_line)),
+                other => panic!("expected ParseError for `{bad:?}`, got {other:?}"),
+            }
+        }
     }
 }

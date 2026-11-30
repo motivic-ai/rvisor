@@ -201,8 +201,10 @@ const LINUX_TASK_SIZE_MAX: u64 = 0x0001_0000_0000_0000;
 
 /// Fixed file descriptor number inside the stub process for the Unix socketpair.
 const STUB_SOCK_FD: i32 = 3;
-/// Stub fd of the MM reply memfd: the MM thread `pwrite64`s each MM status byte into it.
+/// Stub fd of the MM reply memfd: installed during child bootstrap and never mapped in the
+/// stub; the MM thread `pwrite64`s each MM status byte into it.
 const STUB_REPLY_FD: i32 = 4;
+const _: () = assert!(STUB_SOCK_FD == 3 && STUB_REPLY_FD == 4);
 /// Size of the MM reply memfd; the warden reads byte 0.
 const MM_REPLY_SIZE: usize = 4096;
 
@@ -293,8 +295,6 @@ const CMD_MMAP_INSTALL: u32 = 8;
 const CMD_MMAP_FD: u32 = 9;
 /// Close cache fd `mm_arg5`.
 const CMD_CLOSE: u32 = 10;
-/// Move the `SCM_RIGHTS` fd (always fd 0) to fd `mm_arg5` (the reply memfd at boot).
-const CMD_FD_INSTALL: u32 = 11;
 
 const EXIT_SYSCALL: u32 = 1;
 const EXIT_FAULT: u32 = 2;
@@ -699,6 +699,7 @@ struct SpawnRequest {
     shm_fd: i32,
     parent_sock_fd: i32,
     child_sock_fd: i32,
+    reply_fd: i32,
     max_fd_fallback: u32,
     probe_start_slot: u64,
     entry_off: u64,
@@ -777,11 +778,12 @@ const _: () = {
     assert!(offset_of!(SpawnRequest, shm_fd) == 16);
     assert!(offset_of!(SpawnRequest, parent_sock_fd) == 20);
     assert!(offset_of!(SpawnRequest, child_sock_fd) == 24);
-    assert!(offset_of!(SpawnRequest, max_fd_fallback) == 28);
-    assert!(offset_of!(SpawnRequest, probe_start_slot) == 32);
-    assert!(offset_of!(SpawnRequest, entry_off) == 40);
-    assert!(offset_of!(SpawnRequest, result) == 48);
-    assert!(core::mem::size_of::<SpawnRequest>() == 56);
+    assert!(offset_of!(SpawnRequest, reply_fd) == 28);
+    assert!(offset_of!(SpawnRequest, max_fd_fallback) == 32);
+    assert!(offset_of!(SpawnRequest, probe_start_slot) == 40);
+    assert!(offset_of!(SpawnRequest, entry_off) == 48);
+    assert!(offset_of!(SpawnRequest, result) == 56);
+    assert!(core::mem::size_of::<SpawnRequest>() == 64);
 };
 
 unsafe extern "C" {
@@ -821,13 +823,16 @@ global_asm!(
     // -----------------------------------------------------------------------
     // __rvisor_arm64_stub_entry(x0 = stub_base)
     // Entered on Thread 0's `STUB_MM_STACK` immediately after pure-asm child
-    // bootstrap. Zeroes `tpidr_el0`, blocks all maskable signals on Thread 0
-    // permanently, unmaps all warden memory outside `[stub_base, stub_base + STUB_REGION_SIZE)`,
-    // resets signals 1..=64 to `SIG_DFL`, installs `rt_sigaction` for the 7
-    // trapped signals (`SIGSYS` & `KICK_SIG` with `SA_RESTART`), raw-clones
-    // Thread 1 (vCPU), receives `boot_notif_fd` from Thread 1, sends `notif_fd`
-    // to warden via `SCM_RIGHTS` over `STUB_SOCK_FD` and closes it, installs
-    // Thread 0's MM-only seccomp BPF filter, and jumps into `__rvisor_arm64_stub_mm_start`.
+    // bootstrap. Zeroes `tpidr_el0`, disables PAC address keys, blocks all
+    // maskable signals on Thread 0 permanently, sets `PR_SET_NO_NEW_PRIVS`
+    // (inherited by Thread 1 and all vCPU children), and immediately raw-clones
+    // Thread 1 (spawner) so Thread 1's `seccomp(NEW_LISTENER, vcpu_bpf)` runs
+    // in parallel with Thread 0's `munmap` outside `[stub_base, stub_base +
+    // STUB_REGION_SIZE)` and 69 `rt_sigaction` syscalls. Thread 0 then waits
+    // for `boot_notif_fd` from Thread 1, publishes `STATE_STUB_READY` once all
+    // invariants hold, sends `notif_fd` to warden via `SCM_RIGHTS` over
+    // `STUB_SOCK_FD` and closes it, installs Thread 0's MM-only seccomp BPF
+    // filter, and jumps into `__rvisor_arm64_stub_mm_start`.
     // -----------------------------------------------------------------------
     ".globl __rvisor_arm64_stub_entry",
     ".hidden __rvisor_arm64_stub_entry",
@@ -848,7 +853,9 @@ global_asm!(
     "mov x8, #167",                         // SYS_PRCTL
     "svc #0",
 
-    // 2. Block all maskable signals on Thread 0 permanently before unmapping warden VMAs.
+    // 2. Block all maskable signals on Thread 0 permanently (inherited by Thread 1)
+    //    and set `PR_SET_NO_NEW_PRIVS` once (inherited by Thread 1 and all vCPU children,
+    //    so neither Thread 1 nor Thread 0 needs another `PR_SET_NO_NEW_PRIVS` before seccomp).
     "sub sp, sp, #64",
     "mov x9, #-1",
     "str x9, [sp, #32]",
@@ -860,14 +867,39 @@ global_asm!(
     "svc #0",
     "tbnz x0, #63, .Lst_arm64_boot_fatal",
 
-    // 3. Unmap [0, stub_base) (all lower warden mappings).
+    "mov x0, #38",                          // PR_SET_NO_NEW_PRIVS
+    "mov x1, #1",
+    "mov x2, #0",
+    "mov x3, #0",
+    "mov x4, #0",
+    "mov x8, #167",                         // SYS_PRCTL
+    "svc #0",
+    "tbnz x0, #63, .Lst_arm64_boot_fatal",
+
+    // 3. Immediately raw-clone Thread 1 (spawner thread) BEFORE `munmap` / `rt_sigaction`
+    //    and BEFORE installing Thread 0's MM seccomp filter, so Thread 1's `seccomp(vcpu_bpf)`
+    //    overlaps with Thread 0's `munmap` + 69 `rt_sigaction` syscalls. Thread 1 starts with
+    //    `NO_NEW_PRIVS = 1`, `PAC = 0`, `rseq == NULL`, `tpidr_el0 == 0`, all maskable signals
+    //    blocked, and its stack/PC/`vcpu_bpf_fprog` strictly inside `[stub_base, stub_base + STUB_REGION_SIZE)`.
+    "movz x0, #0x0F00",                     // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND
+    "movk x0, #0x0009, lsl #16",            // |CLONE_THREAD|CLONE_SETTLS
+    "add x1, x19, #{SPAWNER_STACK_TOP}",
+    "mov x2, #0",
+    "mov x3, #0",                           // tls = 0 -> rseq == NULL
+    "mov x4, #0",
+    "mov x8, #220",                         // SYS_CLONE
+    "svc #0",
+    "tbnz x0, #63, .Lst_arm64_boot_fatal",
+    "cbz x0, .Lst_arm64_boot_spawner_thread",
+
+    // 4. Thread 0: unmap [0, stub_base) (all lower warden mappings).
     "mov x0, #0",
     "mov x1, x19",
     "mov x8, #215",                         // SYS_MUNMAP
     "svc #0",
     "tbnz x0, #63, .Lst_arm64_boot_fatal",
 
-    // 4. Unmap [stub_base + STUB_REGION_SIZE, LINUX_TASK_SIZE_MAX).
+    // 5. Unmap [stub_base + STUB_REGION_SIZE, LINUX_TASK_SIZE_MAX).
     "mov x9, #{STUB_REGION_SIZE}",
     "add x0, x19, x9",
     "movz x1, #1, lsl #48",                 // LINUX_TASK_SIZE_MAX (1 << 48)
@@ -878,7 +910,7 @@ global_asm!(
     "tbnz x0, #63, .Lst_arm64_boot_fatal",
     ".Lst_arm64_entry_upper_done:",
 
-    // 5. Reset all signals 1..=64 (except SIGKILL=9, SIGSTOP=19) to SIG_DFL.
+    // 6. Reset all signals 1..=64 (except SIGKILL=9, SIGSTOP=19) to SIG_DFL.
     "stp xzr, xzr, [sp, #0]",
     "stp xzr, xzr, [sp, #16]",
     "mov w22, #1",
@@ -900,9 +932,9 @@ global_asm!(
     "b .Lst_arm64_reset_sig_loop",
     ".Lst_arm64_reset_sig_done:",
 
-    // 6. Install process-wide rt_sigaction for the 7 trapped signals.
+    // 7. Install process-wide rt_sigaction for the 7 trapped signals.
     //    `sa_mask = -1` blocks all maskable signals while handler & restorer execute.
-    //    6a. SIGSYS(31) and KICK_SIG(64) with `SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_RESTART`
+    //    7a. SIGSYS(31) and KICK_SIG(64) with `SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_RESTART`
     //        (0x1C00_0004) so Linux preserves exact 64-bit `x0` on `-512`/`-513` (`SIGSYS`)
     //        and restores `orig_x0` / rewinds `pc -= 4` when `KICK_SIG` interrupts `USER_NOTIF`.
     "adr x9, __rvisor_arm64_stub_sighandler",
@@ -918,7 +950,7 @@ global_asm!(
     "mov w0, #{KICK_SIG}",                  // SIGRTMAX (64)
     "bl .Lst_arm64_install_sigact",
 
-    //    6b. SIGSEGV(11), SIGBUS(7), SIGFPE(8), SIGILL(4), SIGTRAP(5) with
+    //    7b. SIGSEGV(11), SIGBUS(7), SIGFPE(8), SIGILL(4), SIGTRAP(5) with
     //        `SA_SIGINFO | SA_ONSTACK | SA_RESTORER` (0x0C00_0004).
     "movz x10, #0x0004",
     "movk x10, #0x0C00, lsl #16",
@@ -934,20 +966,6 @@ global_asm!(
     "bl .Lst_arm64_install_sigact",
     "mov w0, #5",                           // SIGTRAP
     "bl .Lst_arm64_install_sigact",
-
-    // 7. Raw-clone Thread 1 (spawner thread) BEFORE installing Thread 0's MM seccomp filter,
-    //    so Thread 1 starts with zero inherited seccomp filter, rseq == NULL, tpidr_el0 == 0,
-    //    and all maskable signals blocked (permanently: it never handles a signal).
-    "movz x0, #0x0F00",                     // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND
-    "movk x0, #0x0009, lsl #16",            // |CLONE_THREAD|CLONE_SETTLS
-    "add x1, x19, #{SPAWNER_STACK_TOP}",
-    "mov x2, #0",
-    "mov x3, #0",                           // tls = 0 -> rseq == NULL
-    "mov x4, #0",
-    "mov x8, #220",                         // SYS_CLONE
-    "svc #0",
-    "tbnz x0, #63, .Lst_arm64_boot_fatal",
-    "cbz x0, .Lst_arm64_boot_spawner_thread",
 
     // 8. Thread 0: wait for Thread 1 to publish `boot_notif_fd` (`!= u32::MAX`).
     "add x22, x20, #{OFF_BOOT_NOTIF_FD}",
@@ -967,6 +985,13 @@ global_asm!(
 
     ".Lst_arm64_have_notif_fd:",
     "tbnz w24, #31, .Lst_arm64_boot_fatal", // reject negative fd fail-closed
+
+    // All boot invariants now hold (`munmap` done, `rt_sigaction` done, `vcpu_bpf` installed
+    // and `boot_notif_fd` published): wake warden so it can kick slot 0 immediately while
+    // Thread 0 finishes `sendmsg(notif_fd)` -> `close` -> `seccomp(mm_bpf)`.
+    // `.Lst_arm64_publish_and_wake_warden` preserves x19, x20, x21, x22, x24, and sp.
+    "mov w0, #{STATE_STUB_READY}",
+    "bl .Lst_arm64_publish_and_wake_warden",
 
     // 9. Send `notif_fd` (`w24`) to warden over `STUB_SOCK_FD (3)` via `SCM_RIGHTS`,
     //    then immediately close `notif_fd` inside the stub process!
@@ -1010,23 +1035,15 @@ global_asm!(
     "b.ne .Lst_arm64_boot_fatal",
     "add sp, sp, #128",
 
-    // Close `notif_fd` in the stub so only `STUB_SOCK_FD (3)` remains open.
+    // Close `notif_fd` in the stub so only `STUB_SOCK_FD (3)` and `STUB_REPLY_FD (4)` remain open.
     "mov w0, w24",
     "mov x8, #57",                          // SYS_CLOSE
     "svc #0",
     "mov w9, #-1",
     "stlr w9, [x22]",                       // clear boot_notif_fd
 
-    // 10. Thread 0 (MM thread): install MM-only seccomp BPF filter and jump into Section 2.
-    "mov x0, #38",                          // PR_SET_NO_NEW_PRIVS
-    "mov x1, #1",
-    "mov x2, #0",
-    "mov x3, #0",
-    "mov x4, #0",
-    "mov x8, #167",                         // SYS_PRCTL
-    "svc #0",
-    "tbnz x0, #63, .Lst_arm64_boot_fatal",
-
+    // 10. Thread 0 (MM thread): install MM-only seccomp BPF filter (`NO_NEW_PRIVS` was
+    //     already set in step 2) and jump into Section 2.
     "mov x0, #22",                          // PR_SET_SECCOMP
     "mov x1, #2",                           // SECCOMP_MODE_FILTER
     "add x2, x20, #{OFF_MM_BPF_FPROG}",
@@ -1050,21 +1067,15 @@ global_asm!(
     "ret",
 
     // -----------------------------------------------------------------------
-    // Thread 1 (spawner thread) bootstrap: installs `vcpu_bpf_fprog` with
-    // `SECCOMP_FILTER_FLAG_NEW_LISTENER` (inherited by every vCPU thread it later
-    // clones, so one listener covers them all), publishes `boot_notif_fd` (no
-    // syscalls after `SYS_SECCOMP` in Section 1!), and branches into Section 3.
+    // Thread 1 (spawner thread) bootstrap: runs in parallel with Thread 0's
+    // `munmap` + `rt_sigaction`. Already has `NO_NEW_PRIVS = 1`, `PAC = 0`,
+    // `sigmask = -1`, `tpidr_el0 = 0`, and stack/PC/`vcpu_bpf_fprog` strictly
+    // inside `[stub_base, stub_base + STUB_REGION_SIZE)`. Installs `vcpu_bpf_fprog`
+    // with `SECCOMP_FILTER_FLAG_NEW_LISTENER` (inherited by every vCPU thread it
+    // later clones, so one listener covers them all), publishes `boot_notif_fd`
+    // (no syscalls after `SYS_SECCOMP` in Section 1!), and branches into Section 3.
     // -----------------------------------------------------------------------
     ".Lst_arm64_boot_spawner_thread:",
-    "mov x0, #38",                          // PR_SET_NO_NEW_PRIVS
-    "mov x1, #1",
-    "mov x2, #0",
-    "mov x3, #0",
-    "mov x4, #0",
-    "mov x8, #167",                         // SYS_PRCTL
-    "svc #0",
-    "tbnz x0, #63, .Lst_arm64_boot_fatal",
-
     "mov x0, #{SECCOMP_SET_MODE_FILTER}",
     "mov x1, #{SECCOMP_FILTER_FLAG_NEW_LISTENER}",
     "add x2, x20, #{OFF_VCPU_BPF_FPROG}",
@@ -1185,12 +1196,10 @@ global_asm!(
     "b.eq .Lst_arm64_mm_cmd_mmap",
     "cmp w9, #{CMD_CLOSE}",
     "b.eq .Lst_arm64_mm_cmd_close",
-    "cmp w9, #{CMD_FD_INSTALL}",
-    "b.eq .Lst_arm64_mm_cmd_mmap",
     "mov x0, #-22",                         // -EINVAL
     "b .Lst_arm64_mm_reply_ret",
 
-    // --- CMD_MMAP / CMD_MMAP_INSTALL / CMD_FD_INSTALL: recvmsg(fd=3) one SCM_RIGHTS fd ---
+    // --- CMD_MMAP / CMD_MMAP_INSTALL: recvmsg(fd=3) one SCM_RIGHTS fd ---
     // Guest vCPUs can rewrite this RW stack at any time, so nothing is read back from it:
     // fds 0..2 are closed and cache fds start at FD_CACHE_BASE, so the received fd is fd 0.
     ".Lst_arm64_mm_cmd_mmap:",
@@ -1248,7 +1257,7 @@ global_asm!(
     "b.eq .Lst_arm64_mm_reply_ok",
     "b .Lst_arm64_mm_reply_ret",
 
-    // --- Install tail: dup3(0, mm_arg5), close(0); CMD_MMAP_INSTALL then maps mm_arg5 ---
+    // --- CMD_MMAP_INSTALL tail: dup3(0, mm_arg5), close(0), then map mm_arg5 ---
     ".Lst_arm64_mm_install:",
     "mov x0, #0",
     "ldr x1, [x21, #{OFF_MM_ARG5}]",
@@ -1261,9 +1270,6 @@ global_asm!(
     "svc #0",
     "mov x0, x24",
     "tbnz x0, #63, .Lst_arm64_mm_reply_ret",
-    "ldr w9, [x21, #{OFF_MM_CMD}]",
-    "cmp w9, #{CMD_FD_INSTALL}",
-    "b.eq .Lst_arm64_mm_reply_ok",
 
     // --- CMD_MMAP_FD: map cache fd `mm_arg5` (a warden-chosen number in stub-RO memory) ---
     ".Lst_arm64_mm_cmd_mmap_fd:",
@@ -1446,6 +1452,8 @@ global_asm!(
     // -----------------------------------------------------------------------
     ".Lst_arm64_vspawn_start:",
     // Wake Thread 0 waiting on `shm.boot_notif_fd` from INSIDE Section 3!
+    // Thread 0 publishes `STATE_STUB_READY` once `munmap`, `rt_sigaction`, and
+    // `boot_notif_fd` are all complete.
     "dmb ish",
     "add x0, x20, #{OFF_BOOT_NOTIF_FD}",
     "mov x1, #1",                           // FUTEX_WAKE (shared)
@@ -1455,8 +1463,6 @@ global_asm!(
     "mov x5, #0",
     "mov x8, #98",                          // SYS_FUTEX
     "svc #0",
-    "mov w0, #{STATE_STUB_READY}",
-    "bl .Lst_arm64_publish_and_wake_warden",
     "mov w23, #0",                          // last spawn_seq
 
     ".Lst_arm64_vspawn_wait:",
@@ -2140,17 +2146,44 @@ global_asm!(
     "add x12, x21, #{OFF_MM_BPF_FILTERS}",
     "str x12, [x21, #{OFF_MM_BPF_FPROG_FILTER}]",
 
-    // 10. Place child socket at STUB_SOCK_FD (3) via `dup3` (skip if already 3),
-    //     close fds 0, 1, 2, and close everything >= 4 via `close_range` (with fallback).
-    "ldrsw x0, [x19, #{REQ_CHILD_SOCK_FD}]",
-    "cmp w0, #{STUB_SOCK_FD}",
+    // 10. Place child socket at STUB_SOCK_FD (3) and reply memfd at STUB_REPLY_FD (4) via
+    //     `dup3`, close fds 0, 1, 2, and close everything >= 5 via `close_range` (with fallback).
+    //     All mmaps are complete, so only `child_sock` (w22) and `reply_fd` (w23) are needed.
+    "ldr w22, [x19, #{REQ_CHILD_SOCK_FD}]",
+    "ldr w23, [x19, #{REQ_REPLY_FD}]",
+    "cmp w23, #{STUB_SOCK_FD}",
+    "b.ne .Lst_arm64_child_reply_not_sock",
+    "mov w1, #5",
+    "mov w9, #6",
+    "cmp w22, #5",
+    "csel w1, w9, w1, eq",                  // tmp = (child_sock == 5) ? 6 : 5
+    "mov w0, w23",
+    "mov w23, w1",
+    "mov x2, #0",                           // flags = 0
+    "mov x8, #24",                          // SYS_DUP3
+    "svc #0",
+    "tbnz x0, #63, .Lst_arm64_child_die_112",
+    ".Lst_arm64_child_reply_not_sock:",
+
+    "cmp w22, #{STUB_SOCK_FD}",
     "b.eq .Lst_arm64_child_sock_ready",
+    "mov w0, w22",
     "mov x1, #{STUB_SOCK_FD}",
     "mov x2, #0",                           // flags = 0
     "mov x8, #24",                          // SYS_DUP3
     "svc #0",
     "tbnz x0, #63, .Lst_arm64_child_die_109",
     ".Lst_arm64_child_sock_ready:",
+
+    "cmp w23, #{STUB_REPLY_FD}",
+    "b.eq .Lst_arm64_child_reply_ready",
+    "mov w0, w23",
+    "mov x1, #{STUB_REPLY_FD}",
+    "mov x2, #0",                           // flags = 0
+    "mov x8, #24",                          // SYS_DUP3
+    "svc #0",
+    "tbnz x0, #63, .Lst_arm64_child_die_112",
+    ".Lst_arm64_child_reply_ready:",
 
     "mov x0, #0",                           // close(0)
     "mov x8, #57",                          // SYS_CLOSE
@@ -2162,16 +2195,16 @@ global_asm!(
     "mov x8, #57",
     "svc #0",
 
-    "mov w0, #{STUB_SOCK_FD_NEXT}",         // 4
+    "mov w0, #{STUB_REPLY_FD_NEXT}",        // 5
     "mov w1, #-1",                          // 0xffffffff
     "mov x2, #0",
     "mov x8, #436",                         // SYS_CLOSE_RANGE
     "svc #0",
     "cbz x0, .Lst_arm64_child_fds_done",
 
-    // Fallback when close_range is unavailable: close 4..max_fd_fallback
+    // Fallback when close_range is unavailable: close 5..max_fd_fallback
     // plus any explicitly passed fd >= max_fd_fallback.
-    "mov w22, #{STUB_SOCK_FD_NEXT}",
+    "mov w22, #{STUB_REPLY_FD_NEXT}",
     "ldr w23, [x19, #{REQ_MAX_FD_FALLBACK}]",
     ".Lst_arm64_child_close_loop:",
     "cmp w22, w23",
@@ -2209,6 +2242,12 @@ global_asm!(
     ".Lst_arm64_ce_4:",
     "ldr w0, [x19, #{REQ_CHILD_SOCK_FD}]",
     "cmp w0, w23",
+    "b.lo .Lst_arm64_ce_5",
+    "mov x8, #57",
+    "svc #0",
+    ".Lst_arm64_ce_5:",
+    "ldr w0, [x19, #{REQ_REPLY_FD}]",
+    "cmp w0, w23",
     "b.lo .Lst_arm64_child_fds_done",
     "mov x8, #57",
     "svc #0",
@@ -2234,6 +2273,7 @@ global_asm!(
     ".Lst_arm64_child_die_109: mov x0, #109; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_110: mov x0, #110; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_111: mov x0, #111; b .Lst_arm64_child_die",
+    ".Lst_arm64_child_die_112: mov x0, #112; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die:",
     "mov x8, #94",                          // SYS_EXIT_GROUP
     "svc #0",
@@ -2270,7 +2310,8 @@ global_asm!(
     SPAWNER_STACK_SIZE = const STUB_SPAWNER_STACK_SIZE,
     SPAWNER_STACK_TOP = const STUB_SPAWNER_STACK_TOP,
     STUB_SOCK_FD = const STUB_SOCK_FD,
-    STUB_SOCK_FD_NEXT = const (STUB_SOCK_FD + 1),
+    STUB_REPLY_FD = const STUB_REPLY_FD,
+    STUB_REPLY_FD_NEXT = const (STUB_REPLY_FD + 1),
     SECCOMP_SET_MODE_FILTER = const SECCOMP_SET_MODE_FILTER,
     SECCOMP_FILTER_FLAG_NEW_LISTENER = const SECCOMP_FILTER_FLAG_NEW_LISTENER,
     SYS_SECCOMP = const SYS_SECCOMP,
@@ -2298,8 +2339,6 @@ global_asm!(
     CMD_MMAP_INSTALL = const CMD_MMAP_INSTALL,
     CMD_MMAP_FD = const CMD_MMAP_FD,
     CMD_CLOSE = const CMD_CLOSE,
-    CMD_FD_INSTALL = const CMD_FD_INSTALL,
-    STUB_REPLY_FD = const STUB_REPLY_FD,
     CMD_GET_FP = const CMD_GET_FP,
     CMD_SET_FP = const CMD_SET_FP,
     CMD_DRAIN_KICK = const CMD_DRAIN_KICK,
@@ -2374,6 +2413,7 @@ global_asm!(
     REQ_SHM_FD = const offset_of!(SpawnRequest, shm_fd),
     REQ_PARENT_SOCK_FD = const offset_of!(SpawnRequest, parent_sock_fd),
     REQ_CHILD_SOCK_FD = const offset_of!(SpawnRequest, child_sock_fd),
+    REQ_REPLY_FD = const offset_of!(SpawnRequest, reply_fd),
     REQ_MAX_FD_FALLBACK = const offset_of!(SpawnRequest, max_fd_fallback),
     REQ_PROBE_START_SLOT = const offset_of!(SpawnRequest, probe_start_slot),
     REQ_ENTRY_OFF = const offset_of!(SpawnRequest, entry_off),
@@ -3170,7 +3210,7 @@ fn fallback_max_close_fd() -> u32 {
     };
     if rc == 0 {
         rl.rlim_cur
-            .clamp((STUB_SOCK_FD + 1) as u64, FALLBACK_MAX_FD_CAP) as u32
+            .clamp((STUB_REPLY_FD + 3) as u64, FALLBACK_MAX_FD_CAP) as u32
     } else {
         FALLBACK_MAX_FD_CAP as u32
     }
@@ -3499,6 +3539,7 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, PlatformError> {
             shm_fd: -1,
             parent_sock_fd: -1,
             child_sock_fd: -1,
+            reply_fd: -1,
             max_fd_fallback: FALLBACK_MAX_FD_CAP as u32,
             probe_start_slot: 0,
             entry_off: 0,
@@ -3565,6 +3606,7 @@ impl StubSpawner {
         shm_fd: i32,
         parent_sock_fd: i32,
         child_sock_fd: i32,
+        reply_fd: i32,
     ) -> Result<i32, PlatformError> {
         let _guard = self
             .lock
@@ -3582,6 +3624,7 @@ impl StubSpawner {
             core::ptr::write_volatile(&raw mut (*req_ptr).shm_fd, shm_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).parent_sock_fd, parent_sock_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).child_sock_fd, child_sock_fd);
+            core::ptr::write_volatile(&raw mut (*req_ptr).reply_fd, reply_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).max_fd_fallback, fallback_max_close_fd());
             core::ptr::write_volatile(
                 &raw mut (*req_ptr).probe_start_slot,
@@ -4142,6 +4185,7 @@ impl StubProcess {
             shm_fd.as_raw_fd(),
             parent_sock.as_raw_fd(),
             child_sock.as_raw_fd(),
+            reply_fd.as_raw_fd(),
         ) {
             Ok(pid) => pid,
             Err(e) => {
@@ -4184,9 +4228,10 @@ impl StubProcess {
             slots: Mutex::new(SlotTable::default()),
         };
 
-        // Wait until the spawner thread (Thread 1) has installed `vcpu_bpf_fprog` with
-        // `NEW_LISTENER`, published `boot_notif_fd` to Thread 0, recorded `stub_base` and
-        // published `STATE_STUB_READY`; it then waits for spawn requests.
+        // Wait until parallel stub bootstrap has completed: Thread 0 unmapped warden VMAs
+        // and installed signal handlers, Thread 1 installed `vcpu_bpf_fprog` with
+        // `NEW_LISTENER` and published `boot_notif_fd`, and Thread 0 published
+        // `STATE_STUB_READY` after recording `stub_base`.
         let hdr = stub.global_hdr();
         if let Err(e) =
             stub.wait_for_state_inner(hdr, STATE_STUB_READY, Some(INTERNAL_RPC_TIMEOUT_NS), None)
@@ -4221,7 +4266,8 @@ impl StubProcess {
         }
 
         // Thread 0 (MM) sends `notif_fd` over `STUB_SOCK_FD`, closes `notif_fd`, installs
-        // `mm_bpf_fprog`, and publishes `mm_ack_seq == 0`.
+        // `mm_bpf_fprog`, and publishes `mm_ack_seq == 0`. `STUB_REPLY_FD (4)` is already
+        // installed from child bootstrap, so no post-boot `CMD_FD_INSTALL` RPC is needed.
         if let Err(e) = stub.wait_for_mm_ack(0) {
             stub.terminate_and_reap();
             return Err(e);
@@ -4235,21 +4281,6 @@ impl StubProcess {
                 return Err(e);
             }
         };
-
-        // Hand the stub its reply memfd; this RPC's own completion is the first reply byte.
-        let installed = {
-            let mut mm = stub
-                .mm_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            stub.rpc_mm_prepare_locked(&mm, CMD_FD_INSTALL, [0, 0, 0, 0, 0, STUB_REPLY_FD as u64]);
-            send_fd_over_socket(stub.parent_sock.as_raw_fd(), stub._reply_fd.as_raw_fd())
-                .and_then(|()| stub.rpc_mm_submit_locked(&mut mm))
-        };
-        if let Err(e) = installed {
-            stub.terminate_and_reap();
-            return Err(e);
-        }
 
         let stub_arc = Arc::new(stub);
         match stub_arc
