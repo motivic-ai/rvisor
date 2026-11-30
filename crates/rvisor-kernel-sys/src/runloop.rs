@@ -22,9 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_abi::signal::{
-    SEGV_ACCERR, SIG_DFL, SIG_IGN, SIGCONT, SIGKILL, SIGSTOP, SIGTERM, SigInfo, SigSet,
-};
+use rvisor_kernel_abi::signal::{SEGV_ACCERR, SIGCONT, SIGKILL, SIGSTOP, SIGTERM, SigInfo, SigSet};
 use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
 use rvisor_kernel_arch::x86_64::{
     FpState as X86_64FpState, Regs as X86_64Regs, X86_64, xsave_image,
@@ -36,7 +34,7 @@ use rvisor_kernel_fs::{FdTable, Vfs};
 use rvisor_kernel_mm::FaultError;
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread, held_lock_count};
-use rvisor_kernel_task::{DeferredAction, SignalDisposition, TaskTables, WaitKind, WaitResult};
+use rvisor_kernel_task::{DeferredAction, GroupStop, TaskTables, WaitKind, WaitResult};
 
 use crate::arch_regs::{
     load_x86_64_fp_state, load_x86_64_general_regs, store_x86_64_fp_state,
@@ -460,6 +458,8 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     // Load any initial or restored FP/SIMD state from the task's `TaskFpState`
     // column into the vCPU once before entering the execution loop.
     sync_fp_to_platform(platform, vcpu, tasks, &owner, None)?;
+    let task = owner.handle();
+    tasks.cpu_clock_start(task);
 
     loop {
         // 0. A sibling's `execve` killed this thread.
@@ -569,7 +569,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             stats,
                         });
                     }
-                    SignalDeliveryResult::Stopped { .. } => {
+                    SignalDeliveryResult::Stopped { signo } => {
                         let (returned_owner, maybe_exit) = wait_while_stopped(
                             platform,
                             vcpu,
@@ -578,6 +578,8 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                             thread_group,
                             thread,
                             &mut stats,
+                            signo,
+                            services.kernel,
                         )?;
                         owner = returned_owner;
                         if let Some(exit) = maybe_exit {
@@ -610,7 +612,9 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
             ArchKind::Arm64 => {
                 let mut regs = tasks.general_regs(&owner).to_arch();
                 let mut plat_regs = arm64_to_platform_regs(regs);
-                let exit = thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))?;
+                let exit = tasks.in_user_mode(task, || {
+                    thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))
+                })?;
                 apply_platform_to_arm64_regs(&mut regs, &plat_regs);
                 tasks.store_general_regs(&mut owner, regs);
                 exit
@@ -618,7 +622,9 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
             ArchKind::X86_64 => {
                 let regs = load_x86_64_general_regs(tasks, &owner);
                 let mut plat_regs = x86_64_to_platform_regs(regs);
-                let exit = thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))?;
+                let exit = tasks.in_user_mode(task, || {
+                    thread.while_offline(|| platform.run(vcpu, space, &mut plat_regs))
+                })?;
                 let out_regs = platform_to_x86_64_regs(&plat_regs);
                 store_x86_64_general_regs(tasks, &mut owner, out_regs);
                 exit
@@ -833,7 +839,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                                     stats,
                                 });
                             }
-                            SignalDeliveryResult::Stopped { .. } => {
+                            SignalDeliveryResult::Stopped { signo } => {
                                 let (returned_owner, maybe_exit) = wait_while_stopped(
                                     platform,
                                     vcpu,
@@ -842,6 +848,8 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                                     thread_group,
                                     thread,
                                     &mut stats,
+                                    signo,
+                                    services.kernel,
                                 )?;
                                 owner = returned_owner;
                                 if let Some(exit) = maybe_exit {
@@ -1178,13 +1186,18 @@ fn drain_task_deferred_with_hooks<H: RunLoopHooks>(
 }
 
 /// Keep a job-control-stopped (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) task
-/// stopped until `SIGCONT` (even if `SIGCONT` is blocked in the task's signal
-/// mask), `SIGKILL`, or thread-group exit arrives.
+/// stopped until its thread group is continued (`SIGCONT` generated, whatever
+/// its disposition or the task's mask), `SIGKILL`, or thread-group exit.
+///
+/// A stop is group state: the first thread to stop the group tells the parent
+/// (`SIGCHLD` `CLD_STOPPED`, `WUNTRACED`) and makes every other thread stop; the
+/// continue is reported when `SIGCONT` is generated. A terminal stop signal does
+/// not stop a member of an orphaned process group: nobody could continue it.
 ///
 /// Stop-the-world pauses (`WaitResult::InterruptedByStop`) park the task at a
 /// clean safe point (with its real `blocked_mask` restored for inspection /
-/// snapshotting) and then RE-ENTER the stopped wait after unparking. Unrelated
-/// signals remain queued without resuming or busy-spinning the stopped task.
+/// snapshotting) and then RE-ENTER the stopped wait after unparking.
+#[allow(clippy::too_many_arguments)]
 fn wait_while_stopped(
     platform: &dyn Platform,
     vcpu: VcpuId,
@@ -1193,12 +1206,33 @@ fn wait_while_stopped(
     thread_group: Handle<ThreadGroup>,
     thread: &mut RegisteredThread,
     stats: &mut RunLoopStats,
+    signo: i32,
+    kernel: Option<&Arc<Kernel>>,
 ) -> Result<(PrivateOwner<Task>, Option<TaskExit>), PlatformError> {
+    if signo != SIGSTOP
+        && tasks
+            .thread_group_pgid_sid(thread_group)
+            .is_some_and(|(pgid, _)| tasks.is_orphaned_process_group(pgid))
+    {
+        return Ok((owner, None));
+    }
+    match tasks.enter_group_stop(thread_group, signo, true, thread) {
+        GroupStop::Cancelled => return Ok((owner, None)),
+        GroupStop::Joined => {}
+        GroupStop::Started => {
+            tasks.stop_other_threads(thread_group, owner.handle());
+            if let Some(k) = kernel {
+                k.group_stop_started(thread_group);
+            }
+        }
+    }
     let saved_blocked = tasks.blocked_mask(&owner);
-    // Block all catchable signals EXCEPT `SIGCONT` while waiting in stopped state
-    // so unrelated unblocked signals do not wake/spin the waiter, while `SIGKILL`
-    // and `SIGCONT` (even if blocked in `saved_blocked`) wake immediately.
-    let stop_wait_mask = SigSet(!SigSet::of(SIGCONT).0).without_uncatchable();
+    // Unrelated signals stay queued while stopped. `SIGCONT` keeps the guest's own
+    // mask, so a generated `SIGCONT` stays pending exactly when the guest blocks
+    // it; the continue itself wakes the task explicitly.
+    let stop_wait_mask = SigSet(!SigSet::of(SIGCONT).0)
+        .union(saved_blocked)
+        .without_uncatchable();
 
     loop {
         // 1. Restore real blocked mask before parking at STW safe point so
@@ -1216,17 +1250,12 @@ fn wait_while_stopped(
             }
         }
 
-        // 2. Leave stopped state immediately on thread-group exit.
-        if tasks.is_group_exiting(thread_group) {
-            return Ok((owner, None));
-        }
-
-        // 3. Install `stop_wait_mask` and capture wait ticket BEFORE re-checking
-        //    group exit / `SIGKILL` / `SIGCONT` to eliminate lost wakeups.
+        // 2. Install `stop_wait_mask` and capture the wait ticket BEFORE checking
+        //    group exit, the continue and `SIGKILL`, so no wake-up is lost.
         tasks.set_blocked_mask(&mut owner, stop_wait_mask);
         let ticket = tasks.prepare_wait(owner.handle());
 
-        if tasks.is_group_exiting(thread_group) {
+        if tasks.is_group_exiting(thread_group) || !tasks.is_group_stopped(thread_group) {
             tasks.set_blocked_mask(&mut owner, saved_blocked);
             return Ok((owner, None));
         }
@@ -1236,15 +1265,9 @@ fn wait_while_stopped(
             tasks.set_blocked_mask(&mut owner, saved_blocked);
             return Ok((owner, None));
         }
-        if pending.contains(SIGCONT) {
-            let maybe_exit = consume_uncaught_sigcont(tasks, &owner, thread_group, thread);
-            tasks.set_blocked_mask(&mut owner, saved_blocked);
-            return Ok((owner, maybe_exit));
-        }
         if pending.contains(SIGSTOP) {
-            // Discard redundant `SIGSTOP` while already stopped so `wait_with_ticket`
-            // does not immediately wake in a busy loop.
-            if let Some(sig) = tasks.dequeue_deliverable_signal(&owner, thread) {
+            // Already stopped: a further `SIGSTOP` has nothing to do.
+            while let Some(sig) = tasks.dequeue_deliverable_signal(&owner, thread) {
                 if sig.signo == SIGKILL {
                     tasks.set_blocked_mask(&mut owner, saved_blocked);
                     tasks.initiate_group_exit(
@@ -1259,62 +1282,15 @@ fn wait_while_stopped(
                         }),
                     ));
                 }
-                if sig.signo == SIGCONT {
-                    if sig.disposition == SignalDisposition::Caught {
-                        let _ = tasks.queue_task_signal(owner.handle(), SIGCONT, sig.info, thread);
-                    }
-                    tasks.set_blocked_mask(&mut owner, saved_blocked);
-                    return Ok((owner, None));
-                }
             }
             continue;
         }
 
         match tasks.wait_with_ticket(&owner, thread, ticket, WaitKind::Interruptible, None) {
-            WaitResult::InterruptedByStop => {
-                // Park at STW safe point at Step 1 and re-enter the stopped wait.
-                continue;
-            }
-            WaitResult::InterruptedBySignal | WaitResult::Woken | WaitResult::TimedOut => {
-                continue;
-            }
+            WaitResult::InterruptedByStop
+            | WaitResult::InterruptedBySignal
+            | WaitResult::Woken
+            | WaitResult::TimedOut => continue,
         }
     }
-}
-
-/// Consume pending uncaught `SIGCONT` (and any coalesced pending `SIGSTOP`)
-/// when resuming from job-control stop, while leaving a caught `SIGCONT`
-/// handler pending for normal delivery (or deferred if blocked in the task's
-/// real signal mask). Returns `Some(TaskExit)` if a concurrent `SIGKILL` is
-/// dequeued so `SIGKILL` is never lost.
-fn consume_uncaught_sigcont(
-    tasks: &TaskTables,
-    owner: &PrivateOwner<Task>,
-    thread_group: Handle<ThreadGroup>,
-    thread: &RegisteredThread,
-) -> Option<TaskExit> {
-    let sigcont_caught = tasks
-        .sigaction(thread_group, SIGCONT, None, thread)
-        .is_ok_and(|act| act.handler != SIG_DFL && act.handler != SIG_IGN);
-    if sigcont_caught {
-        return None;
-    }
-
-    while tasks.pending_signals(owner, thread).contains(SIGCONT) {
-        let Some(sig) = tasks.dequeue_deliverable_signal(owner, thread) else {
-            break;
-        };
-        if sig.signo == SIGKILL {
-            tasks.initiate_group_exit(thread_group, encode_signal_exit_status(SIGKILL, false));
-            return Some(TaskExit::Signaled {
-                signo: SIGKILL,
-                core_dump: false,
-            });
-        }
-        if sig.signo == SIGCONT && sig.disposition == SignalDisposition::Caught {
-            let _ = tasks.queue_task_signal(owner.handle(), SIGCONT, sig.info, thread);
-            break;
-        }
-    }
-    None
 }

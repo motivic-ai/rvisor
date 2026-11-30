@@ -38,12 +38,14 @@ use core::cell::UnsafeCell;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::Arc;
 
 use rvisor_kernel_abi::elf::{
     ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, ET_DYN, EV_CURRENT, PT_DYNAMIC, PT_LOAD,
 };
 use rvisor_kernel_arch::AddressSpaceLayout;
 use rvisor_kernel_core::{HostError, HostRegion, PlatformError};
+use rvisor_kernel_frames::{ExtentPool, ExtentSlice, FrameError};
 
 /// Size in bytes of both the `vvar` data page and the single-page ELF64 vDSO image.
 pub const VDSO_PAGE_SIZE: usize = 4096;
@@ -57,6 +59,17 @@ pub const VDSO_VVAR_PAGE_OFFSET: u64 = 2;
 ///
 /// Always sits immediately after `vvar` (`vdso - vvar == page_size`).
 pub const VDSO_CODE_PAGE_OFFSET: u64 = 3;
+
+/// Largest deviation from the measured counter frequency that
+/// [`VvarUpdater::recalibrate_tracking`] publishes (Linux NTP's `MAXFREQ`).
+pub const TRACKING_MAX_PPM: u128 = 500;
+
+/// A counter whose rate, measured over the whole run, is this far (ppm) from nominal is
+/// not usable as a clock: [`VvarUpdater::recalibrate_tracking`] drops to syscall fallback.
+pub const TRACKING_MAX_NOMINAL_ERROR_PPM: u128 = 10_000;
+
+/// Shortest baseline (ns) over which the measured counter rate replaces the nominal one.
+const TRACKING_MIN_BASELINE_NS: u64 = 1_000_000_000;
 
 /// Compute the fixed guest virtual address of the `vvar` page for `layout`,
 /// returning `None` if `layout.vdso_reserved` is too small to contain it.
@@ -85,6 +98,26 @@ pub const fn vdso_page_for_layout(layout: &AddressSpaceLayout) -> Option<u64> {
     };
     if layout.vdso_reserved.contains_range(addr, layout.page_size) {
         Some(addr)
+    } else {
+        None
+    }
+}
+
+/// `(vvar_va, vdso_va, image)` of the vDSO a warden maps into guests on this host,
+/// or `None` where none is wired (yet).
+pub fn guest_vdso_for_host() -> Option<(u64, u64, [u8; VDSO_PAGE_SIZE])> {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some((
+            arm64::ARM64_VVAR_PAGE,
+            arm64::ARM64_VDSO_PAGE,
+            arm64::build_arm64_vdso_image(),
+        ))
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some((
+            x86_64::X86_64_VVAR_PAGE,
+            x86_64::X86_64_VDSO_PAGE,
+            x86_64::build_x86_64_vdso_image(),
+        ))
     } else {
         None
     }
@@ -125,6 +158,13 @@ pub enum VdsoInstallError {
     Host(HostError),
     Platform(PlatformError),
     Vvar(VvarError),
+    Frame(FrameError),
+}
+
+impl From<FrameError> for VdsoInstallError {
+    fn from(e: FrameError) -> Self {
+        Self::Frame(e)
+    }
 }
 
 impl From<HostError> for VdsoInstallError {
@@ -151,6 +191,7 @@ impl core::fmt::Display for VdsoInstallError {
             Self::Host(e) => write!(f, "vdso host error: {e:?}"),
             Self::Platform(e) => write!(f, "vdso platform error: {e:?}"),
             Self::Vvar(e) => write!(f, "vdso vvar error: {e}"),
+            Self::Frame(e) => write!(f, "vdso extent error: {e:?}"),
         }
     }
 }
@@ -433,6 +474,10 @@ pub struct VvarUpdater {
     last_cntfrq_hz: u64,
     last_mono_clamp_ns: u64,
     clone_generation: u64,
+    /// `(counter, caller monotonic ns)` at the last [`Self::recalibrate_tracking`].
+    last_sample: Option<(u64, u64)>,
+    /// `(counter, caller monotonic ns)` at the first [`Self::recalibrate_tracking`].
+    rate_origin: Option<(u64, u64)>,
 }
 
 // SAFETY: `VvarUpdater` represents exclusive write ownership of the underlying `vvar`
@@ -477,6 +522,8 @@ impl VvarUpdater {
             last_cntfrq_hz: 0,
             last_mono_clamp_ns: 0,
             clone_generation: 0,
+            last_sample: None,
+            rate_origin: None,
         })
     }
 
@@ -508,6 +555,8 @@ impl VvarUpdater {
             last_cntfrq_hz: snap.cntfrq_hz,
             last_mono_clamp_ns: snap.mono_clamp_ns.max(snap.mono_base_ns),
             clone_generation: snap.clone_generation,
+            last_sample: None,
+            rate_origin: None,
         })
     }
 
@@ -546,6 +595,8 @@ impl VvarUpdater {
             last_cntfrq_hz: 0,
             last_mono_clamp_ns: clamp,
             clone_generation: snap.clone_generation,
+            last_sample: None,
+            rate_origin: None,
         };
         updater.set_fallback_required();
         Ok(updater)
@@ -601,14 +652,38 @@ impl VvarUpdater {
     /// `__kernel_gettimeofday` automatically trap to `SYS_clock_gettime` / `SYS_gettimeofday`
     /// until [`Self::calibrate`] re-enables the zero-trap fast path.
     pub fn set_fallback_required(&mut self) -> VvarData {
+        self.fall_back_with(|| 0, |_| {})
+    }
+
+    /// [`Self::set_fallback_required`] for a page guests are reading, without letting
+    /// the clock they fall back to be behind the page.
+    ///
+    /// With readers held off (`seq` odd), a calibrated page reads `counter` and passes
+    /// `raise_syscall_clock` the highest `CLOCK_MONOTONIC` value a fast-path read can
+    /// have returned. The callback must make the caller's syscall clock at least that
+    /// before it returns. The value also becomes `mono_clamp_ns`.
+    pub fn fall_back_with(
+        &mut self,
+        counter: impl FnOnce() -> u64,
+        raise_syscall_clock: impl FnOnce(u64),
+    ) -> VvarData {
         let slot = self.slot();
         let old_seq = slot.seq.load(Ordering::Relaxed);
         debug_assert_eq!(old_seq & 1, 0, "seqlock must be even before write");
         let new_seq = old_seq.wrapping_add(2);
 
+        // The full fence orders the odd store before the `counter` read, as in
+        // `calibrate_inner`.
         slot.seq.store(old_seq.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
 
+        if self.calibrated {
+            let floor = self.last_mono_clamp_ns.max(self.extrapolate(counter()));
+            raise_syscall_clock(floor);
+            self.last_mono_clamp_ns = floor;
+        }
+
+        let slot = self.slot();
         slot.mult.store(0, Ordering::Relaxed);
         slot.shift.store(0, Ordering::Relaxed);
         slot.mono_clamp_ns
@@ -725,25 +800,114 @@ impl VvarUpdater {
         raw_counter: u64,
         counter_freq_hz: u64,
     ) -> Result<VvarData, VvarError> {
-        let (mult, shift) =
-            compute_mult_shift(counter_freq_hz).ok_or(VvarError::InvalidFrequency)?;
+        self.calibrate_inner(
+            host_mono_ns,
+            host_real_ns,
+            raw_counter,
+            counter_freq_hz,
+            false,
+            || raw_counter,
+        )
+    }
 
-        let mut floor_mono = self.last_mono_clamp_ns;
-        if self.calibrated
-            && counter_freq_hz == self.last_cntfrq_hz
-            && raw_counter >= self.last_cntvct_base
+    /// Recalibrate against clocks sampled at `sample_counter`, in the **same** counter
+    /// domain as the previous calibration, tracking their rate instead of the nominal
+    /// frequency.
+    ///
+    /// The published frequency is the counter rate measured against `host_mono_ns`
+    /// since the previous call, slewed so that any lead the monotonic clamp keeps over
+    /// `host_mono_ns` drains over the next interval of the same length, and bounded to
+    /// `±TRACKING_MAX_PPM` of the rate measured since the first call (nominal until that
+    /// spans a second), so the vDSO clock follows the caller's clock (for example an
+    /// NTP-disciplined `CLOCK_MONOTONIC`) without accumulating drift even when the nominal
+    /// frequency is itself an estimate. A whole-run rate more than
+    /// `TRACKING_MAX_NOMINAL_ERROR_PPM` from nominal switches the page to syscall fallback
+    /// through [`Self::fall_back_with`] (which is what `raise_syscall_clock` is for) and
+    /// returns `Err(VvarError::InvalidFrequency)`. `CLOCK_REALTIME` keeps the same
+    /// lead over `host_real_ns` as monotonic, so draining a lead never steps it backward.
+    ///
+    /// `publish_counter` is read after the seqlock goes odd and becomes the new line's
+    /// base, so a reader that finished on the old line read an earlier counter value
+    /// and a slower new rate can never step time backward for it.
+    pub fn recalibrate_tracking(
+        &mut self,
+        host_mono_ns: u64,
+        host_real_ns: u64,
+        sample_counter: u64,
+        nominal_freq_hz: u64,
+        publish_counter: impl FnOnce() -> u64,
+        raise_syscall_clock: impl FnOnce(u64),
+    ) -> Result<VvarData, VvarError> {
+        let Some(freq) = self.tracking_freq(host_mono_ns, sample_counter, nominal_freq_hz) else {
+            self.fall_back_with(publish_counter, raise_syscall_clock);
+            return Err(VvarError::InvalidFrequency);
+        };
+        let data = self.calibrate_inner(
+            host_mono_ns,
+            host_real_ns,
+            sample_counter,
+            freq,
+            true,
+            publish_counter,
+        )?;
+        self.last_sample = Some((sample_counter, host_mono_ns));
+        self.rate_origin
+            .get_or_insert((sample_counter, host_mono_ns));
+        Ok(data)
+    }
+
+    /// Frequency to publish, or `None` when the counter's whole-run rate is too far
+    /// from `nominal_freq_hz` to trust.
+    fn tracking_freq(&self, host_mono_ns: u64, counter: u64, nominal_freq_hz: u64) -> Option<u64> {
+        let nominal = u128::from(nominal_freq_hz);
+        let mut center = nominal;
+        if let Some((c0, m0)) = self.rate_origin
+            && counter > c0
+            && host_mono_ns >= m0.saturating_add(TRACKING_MIN_BASELINE_NS)
         {
-            let delta = raw_counter - self.last_cntvct_base;
-            let extrapolated = self.last_mono_base_ns.saturating_add(ticks_to_nanos_ceil(
-                delta,
-                self.last_mult,
-                self.last_shift,
-            ));
-            if extrapolated > floor_mono {
-                floor_mono = extrapolated;
+            center = u128::from(counter - c0) * 1_000_000_000 / u128::from(host_mono_ns - m0);
+            if center.abs_diff(nominal) * 1_000_000 > nominal * TRACKING_MAX_NOMINAL_ERROR_PPM {
+                return None;
             }
         }
-        let clamped_mono = host_mono_ns.max(floor_mono);
+        let center_hz = u64::try_from(center).ok()?;
+        let Some((prev_counter, prev_mono)) = self.last_sample else {
+            return Some(center_hz);
+        };
+        if !self.calibrated || counter <= prev_counter || host_mono_ns <= prev_mono {
+            return Some(center_hz);
+        }
+        let ticks = u128::from(counter - prev_counter);
+        let interval_ns = u128::from(host_mono_ns - prev_mono);
+        let lead_ns = u128::from(self.extrapolate(counter).saturating_sub(host_mono_ns));
+        let bound = center * TRACKING_MAX_PPM / 1_000_000;
+        let Some(target_ns) = interval_ns.checked_sub(lead_ns).filter(|&n| n > 0) else {
+            return u64::try_from(center + bound).ok();
+        };
+        u64::try_from((ticks * 1_000_000_000 / target_ns).clamp(center - bound, center + bound))
+            .ok()
+    }
+
+    /// Last published line evaluated at `counter`, rounded up.
+    fn extrapolate(&self, counter: u64) -> u64 {
+        self.last_mono_base_ns.saturating_add(ticks_to_nanos_ceil(
+            counter.saturating_sub(self.last_cntvct_base),
+            self.last_mult,
+            self.last_shift,
+        ))
+    }
+
+    fn calibrate_inner(
+        &mut self,
+        host_mono_ns: u64,
+        host_real_ns: u64,
+        sample_counter: u64,
+        counter_freq_hz: u64,
+        same_domain: bool,
+        publish_counter: impl FnOnce() -> u64,
+    ) -> Result<VvarData, VvarError> {
+        let (mult, shift) =
+            compute_mult_shift(counter_freq_hz).ok_or(VvarError::InvalidFrequency)?;
 
         let slot = self.slot();
         let old_seq = slot.seq.load(Ordering::Relaxed);
@@ -751,9 +915,39 @@ impl VvarUpdater {
         let odd_seq = old_seq.wrapping_add(1);
         let new_seq = old_seq.wrapping_add(2);
 
-        // Publish odd sequence number BEFORE mutating any payload fields.
+        // Publish odd sequence number BEFORE mutating any payload fields; the full fence
+        // also orders it before the `publish_counter` read below.
         slot.seq.store(odd_seq, Ordering::Relaxed);
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
+
+        let raw_counter = publish_counter().max(sample_counter);
+        let since_sample = if same_domain && !self.calibrated {
+            // Guests in fallback read the tracked clock itself until now. Start the line
+            // at the most that clock can have advanced since the sample: 1/64 is more
+            // than any rate error tracking tolerates before it falls back.
+            let ns = ticks_to_nanos_ceil(raw_counter - sample_counter, mult, shift);
+            ns.saturating_add(ns.div_ceil(64))
+        } else {
+            ticks_to_nanos(raw_counter - sample_counter, mult, shift)
+        };
+        let host_mono_ns = host_mono_ns.saturating_add(since_sample);
+        let host_real_ns = host_real_ns.saturating_add(since_sample);
+
+        let mut floor_mono = self.last_mono_clamp_ns;
+        if self.calibrated
+            && (same_domain || counter_freq_hz == self.last_cntfrq_hz)
+            && raw_counter >= self.last_cntvct_base
+        {
+            floor_mono = floor_mono.max(self.extrapolate(raw_counter));
+        }
+        let clamped_mono = host_mono_ns.max(floor_mono);
+        // Tracking keeps realtime's lead equal to monotonic's so draining it is smooth;
+        // a plain calibration publishes host realtime as is (it may step for NTP).
+        let host_real_ns = if same_domain {
+            host_real_ns.saturating_add(clamped_mono - host_mono_ns)
+        } else {
+            host_real_ns
+        };
 
         slot.cntvct_base.store(raw_counter, Ordering::Relaxed);
         slot.mono_base_ns.store(clamped_mono, Ordering::Relaxed);
@@ -812,15 +1006,121 @@ impl VvarUpdater {
         &mut self,
         host: &dyn rvisor_kernel_core::Host,
     ) -> Result<VvarData, VvarError> {
+        self.calibrate_with_clocks(|| (host.monotonic_nanos(), host.realtime_nanos()), |_| {})
+    }
+
+    /// Track caller-supplied `(monotonic_ns, realtime_ns)` clocks (for example a
+    /// sandbox's rebased guest clocks) via [`Self::recalibrate_tracking`], sampling
+    /// them between two reads of `CNTVCT_EL0`.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn calibrate_with_clocks(
+        &mut self,
+        clocks: impl FnOnce() -> (u64, u64),
+        raise_syscall_clock: impl FnOnce(u64),
+    ) -> Result<VvarData, VvarError> {
         let freq_hz = arm64::read_cntfrq_el0();
         let c0 = arm64::read_cntvct_el0();
-        let mono_ns = host.monotonic_nanos();
-        let real_ns = host.realtime_nanos();
+        let (mono_ns, real_ns) = clocks();
         let c1 = arm64::read_cntvct_el0();
-        // Midpoint brackets both host clock reads while strictly preceding our seqlock
-        // Release store, guaranteeing any guest reading after Release observes `cntvct >= counter`.
         let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
-        self.calibrate(mono_ns, real_ns, counter, freq_hz)
+        self.recalibrate_tracking(
+            mono_ns,
+            real_ns,
+            counter,
+            freq_hz,
+            arm64::read_cntvct_el0_after_stores,
+            raise_syscall_clock,
+        )
+    }
+
+    /// [`Self::fall_back_with`] on `CNTVCT_EL0`.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn fall_back_from_host(&mut self, raise_syscall_clock: impl FnOnce(u64)) -> VvarData {
+        self.fall_back_with(arm64::read_cntvct_el0_after_stores, raise_syscall_clock)
+    }
+
+    /// Track caller-supplied `(monotonic_ns, realtime_ns)` clocks via
+    /// [`Self::recalibrate_tracking`], sampling them between two `RDTSC` reads against
+    /// the process-wide TSC frequency estimate (syscall fallback without an invariant TSC).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn calibrate_with_clocks(
+        &mut self,
+        clocks: impl FnOnce() -> (u64, u64),
+        raise_syscall_clock: impl FnOnce(u64),
+    ) -> Result<VvarData, VvarError> {
+        let Some(freq_hz) = rvisor_kernel_core::try_host().and_then(x86_64::calibrate_tsc_freq_hz)
+        else {
+            self.fall_back_from_host(raise_syscall_clock);
+            return Err(VvarError::InvalidFrequency);
+        };
+        let c0 = x86_64::read_tsc();
+        let (mono_ns, real_ns) = clocks();
+        let c1 = x86_64::read_tsc();
+        let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
+        self.recalibrate_tracking(
+            mono_ns,
+            real_ns,
+            counter,
+            freq_hz,
+            x86_64::read_tsc,
+            raise_syscall_clock,
+        )
+    }
+
+    /// [`Self::fall_back_with`] on `RDTSC`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn fall_back_from_host(&mut self, raise_syscall_clock: impl FnOnce(u64)) -> VvarData {
+        self.fall_back_with(x86_64::read_tsc, raise_syscall_clock)
+    }
+
+    /// Hosts without a wired vDSO counter are always in syscall-fallback mode.
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    pub fn fall_back_from_host(&mut self, _raise_syscall_clock: impl FnOnce(u64)) -> VvarData {
+        self.set_fallback_required()
+    }
+
+    /// Hosts without a wired vDSO counter keep the page in syscall-fallback mode.
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    pub fn calibrate_with_clocks(
+        &mut self,
+        _clocks: impl FnOnce() -> (u64, u64),
+        _raise_syscall_clock: impl FnOnce(u64),
+    ) -> Result<VvarData, VvarError> {
+        self.set_fallback_required();
+        Err(VvarError::InvalidFrequency)
+    }
+
+    /// Hosts without a wired vDSO counter keep the page in syscall-fallback mode.
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    pub fn freeze_for_snapshot_from_host(&mut self) -> VvarData {
+        self.set_fallback_required()
+    }
+
+    /// Restart the seqlock at `seed` (made even) on a page no reader runs on yet.
+    ///
+    /// A thread snapshotted in the middle of a vDSO read resumes on the restored
+    /// sandbox's fresh page holding the old page's `seq`; distinct seeds make it retry
+    /// instead of mixing the two pages' fields.
+    pub fn seed_seq(&mut self, seed: u32) {
+        self.slot().seq.store(seed & !1, Ordering::Release);
+    }
+
+    /// Publish `generation` (for example the sandbox epoch after a restore or clone)
+    /// as `clone_generation` under the seqlock.
+    pub fn set_clone_generation(&mut self, generation: u64) {
+        if generation != self.clone_generation {
+            self.clone_generation = generation.wrapping_sub(1);
+            self.bump_clone_generation();
+        }
     }
 
     /// Sample `RDTSC`, calibrated TSC frequency, and host monotonic/realtime clocks on
@@ -860,6 +1160,63 @@ impl VvarUpdater {
         // Release store, guaranteeing any guest reading after Release observes `tsc >= counter`.
         let counter = c0.wrapping_add(c1.wrapping_sub(c0) / 2);
         self.calibrate(mono_ns, real_ns, counter, freq_hz)
+    }
+}
+
+/// [`VvarUpdater`] over a one-page `vvar` extent in an [`ExtentPool`] (the page a
+/// guest memory manager maps read-only into every address space).
+///
+/// Holds its own reference on the extent, so the page stays resident for as long
+/// as the updater can write to it.
+pub struct PooledVvar {
+    updater: VvarUpdater,
+    pool: Arc<ExtentPool>,
+    slice: ExtentSlice,
+}
+
+impl PooledVvar {
+    /// Zero the `vvar` record in `slice` and take ownership of writing it.
+    ///
+    /// The caller must not create a second writer for the same extent.
+    pub fn new(pool: Arc<ExtentPool>, slice: ExtentSlice) -> Result<Self, VdsoInstallError> {
+        if slice.page_count != 1 {
+            return Err(VvarError::RegionTooSmall.into());
+        }
+        let slice = pool.share_range(slice)?;
+        let ptr = match pool.host_ptr(slice) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = pool.release_range(slice);
+                return Err(e.into());
+            }
+        };
+        // SAFETY: `ptr` is the page-aligned start of a resident 4 KiB extent page that
+        // stays mapped while `self.slice` holds its reference (released in `Drop`, after
+        // which `updater` is never used). Guests map it read-only and the caller
+        // guarantees no second writer.
+        let updater = match unsafe { VvarUpdater::from_raw(ptr) } {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = pool.release_range(slice);
+                return Err(e.into());
+            }
+        };
+        Ok(Self {
+            updater,
+            pool,
+            slice,
+        })
+    }
+
+    /// Borrow the updater (calibration, snapshot freeze, clone generation).
+    pub fn updater_mut(&mut self) -> &mut VvarUpdater {
+        &mut self.updater
+    }
+}
+
+impl Drop for PooledVvar {
+    fn drop(&mut self) {
+        let _ = self.pool.release_range(self.slice);
     }
 }
 

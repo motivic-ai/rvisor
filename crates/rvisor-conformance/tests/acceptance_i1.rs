@@ -476,6 +476,7 @@ fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
         image: image_blob,
         argv: vec![fixture_name.to_owned()],
         env: Vec::new(),
+        tty: false,
     };
     let (spec_blob, _) = blob_store
         .put_cold_boot_spec(&spec)

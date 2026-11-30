@@ -6,6 +6,7 @@
 
 pub mod api_client;
 pub mod attach_proxy;
+pub mod blackout;
 pub mod control_stream;
 pub mod crypto;
 pub mod packet;
@@ -16,6 +17,7 @@ pub mod service_domains;
 pub mod service_router;
 pub mod sni_proxy;
 pub mod svid_mtls;
+pub mod tun_uplink;
 pub mod tunnel;
 
 pub use crate::service_router::DEFAULT_SERVICE_AUTH_REQUIRED;

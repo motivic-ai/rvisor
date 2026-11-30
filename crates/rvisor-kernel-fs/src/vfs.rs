@@ -3,7 +3,8 @@
 //! [`FsContextTable`], [`FileOpsRegistry`], [`AttrFileStore`], and [`MemFileStore`].
 
 use core::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
@@ -12,9 +13,10 @@ use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThre
 use rvisor_kernel_task::{Deadline, TaskTables, WaitTable};
 
 use crate::abi::{
-    Dirent, MAXSYMLINKS, MountFlags, O_NONBLOCK, O_RDONLY, O_WRONLY, OpenFlags, PollEvents,
-    S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, SeekFrom,
-    Stat, UtimeSpec, is_blk, is_chr, is_dir, is_fifo, is_reg, is_sock, is_symlink,
+    Dirent, MAXSYMLINKS, MountFlags, O_ACCMODE, O_APPEND, O_NONBLOCK, O_RDONLY, O_WRONLY,
+    OpenFlags, PollEvents, S_ALLPERMS, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT,
+    S_IFREG, S_IFSOCK, SeekFrom, Stat, UtimeSpec, is_blk, is_chr, is_dir, is_fifo, is_reg, is_sock,
+    is_symlink,
 };
 use crate::attr::AttrFileStore;
 use crate::cgroupfs::{CgroupConfig, CgroupFs};
@@ -29,7 +31,7 @@ use crate::extentfs::{
 };
 use crate::fd_table::FdTable;
 use crate::file::{FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
-use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, TableMemoryTracker};
+use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, MagicLink, TableMemoryTracker};
 use crate::fs_context::FsContextTable;
 use crate::lock::FileLocks;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
@@ -39,7 +41,7 @@ use crate::ops::{
     MmapRequest, ReadinessListener,
 };
 use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, PipeStore};
-use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
+use crate::procfs::{ProcFs, ProcFsConfig, ProcMemory, ProcProcessRegistry, VfsMountsProvider};
 use crate::pty::{
     DevPtsFs, PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySlaveFileOps,
 };
@@ -67,6 +69,17 @@ pub struct Vfs {
     ptys: Arc<PtyRegistry>,
     locks: Arc<FileLocks>,
     walk_stats: WalkStats,
+    proc_memory: RwLock<Option<Arc<dyn ProcMemory>>>,
+    proc_processes: Arc<ProcProcessRegistry>,
+    proc_files: RwLock<HashMap<u32, Weak<FdTable>>>,
+}
+
+/// What [`Vfs::open_target`] prepared: a path to open (with the description to allocate,
+/// the inode number and the partner counter a blocking FIFO open waits on), or a
+/// description already made by reopening a pathless file through a magic link.
+enum OpenTarget {
+    Path(PinnedPath, FileDescSpec, u64, Option<u64>),
+    Reopened(PinnedFile),
 }
 
 impl Vfs {
@@ -154,6 +167,9 @@ impl Vfs {
             ptys,
             locks,
             walk_stats: WalkStats::default(),
+            proc_memory: RwLock::new(None),
+            proc_processes: ProcProcessRegistry::new(),
+            proc_files: RwLock::new(HashMap::new()),
         }))
     }
 
@@ -519,6 +535,41 @@ impl Vfs {
         Ok(extentfs)
     }
 
+    /// Install the live address-space view `/proc/<pid>/{maps,statm,status}` read.
+    pub fn set_proc_memory(&self, memory: Arc<dyn ProcMemory>) {
+        *self.proc_memory.write().unwrap() = Some(memory);
+    }
+
+    /// The installed [`ProcMemory`], if any.
+    pub fn proc_memory(&self) -> Option<Arc<dyn ProcMemory>> {
+        self.proc_memory.read().unwrap().clone()
+    }
+
+    /// Per-process `/proc` metadata (`exe`, `cmdline`), updated by `execve` and `fork`;
+    /// the default provider of [`Self::mount_procfs`].
+    pub fn proc_processes(&self) -> &Arc<ProcProcessRegistry> {
+        &self.proc_processes
+    }
+
+    /// Publish process `tgid`'s file table for `/proc/<tgid>/{fd,fdinfo}` (held weakly).
+    pub fn register_proc_files(&self, tgid: u32, files: &Arc<FdTable>) {
+        self.proc_files
+            .write()
+            .unwrap()
+            .insert(tgid, Arc::downgrade(files));
+    }
+
+    /// Forget process `tgid`'s `/proc` state once its last thread has exited.
+    pub fn unregister_proc_process(&self, tgid: u32) {
+        self.proc_files.write().unwrap().remove(&tgid);
+        self.proc_processes.remove(tgid);
+    }
+
+    /// File table published for `tgid`, if it is still alive.
+    pub fn proc_files(&self, tgid: u32) -> Option<Arc<FdTable>> {
+        self.proc_files.read().unwrap().get(&tgid)?.upgrade()
+    }
+
     /// Construct and mount a [`ProcFs`] (`/proc`) wired to this `Vfs`'s `TaskTables`,
     /// `MountTable`, `TableMemoryTracker`, and `AttrFileStore`.
     pub fn mount_procfs(
@@ -536,6 +587,9 @@ impl Vfs {
         }
         if config.vfs.is_none() {
             config.vfs = Some(Arc::downgrade(self));
+        }
+        if config.process_registry.is_none() {
+            config.process_registry = Some(Arc::clone(&self.proc_processes));
         }
         let procfs = ProcFs::new(
             Arc::clone(&self.quiescence),
@@ -1203,6 +1257,44 @@ impl Vfs {
         }
     }
 
+    /// `open` of a magic link to a file without a path (`/proc/self/fd/<n>` of a pipe,
+    /// socket or anonymous inode). Sockets and anonymous inodes cannot be reopened (`ENXIO`).
+    /// A pipe gets a new description of the end the access mode asks for; a custom kind
+    /// (the warden console) goes through its [`FileOps::on_open`].
+    fn reopen_pathless(
+        &self,
+        thread: &RegisteredThread,
+        file: Handle<FileDescription>,
+        flags: OpenFlags,
+    ) -> Result<PinnedFile, Errno> {
+        let meta = {
+            let pin = thread.pin();
+            self.files.meta_lockfree(&pin, file).ok_or(Errno::ENOENT)?
+        };
+        let kind = FileKind(meta.kind);
+        let status = OpenFlags::from_bits(flags.bits() & (O_ACCMODE | O_NONBLOCK | O_APPEND));
+        if kind == FileKind::PIPE {
+            let end = match flags.bits() & O_ACCMODE {
+                O_RDONLY => PIPE_END_READ,
+                O_WRONLY => PIPE_END_WRITE,
+                _ => PIPE_END_BOTH,
+            };
+            self.pipes.open_end(meta.backend_id, end, thread)?;
+            return self
+                .create_anon_file(thread, kind, status, meta.backend_id, end)
+                .inspect_err(|_| self.pipes.release_end(meta.backend_id, end, thread));
+        }
+        if kind.raw() >= FileKind::CUSTOM_BASE
+            && let Some(ops) = self.ops.get(kind)
+        {
+            let (id, aux) = ops.on_open(thread, meta.backend_id, status)?;
+            return self
+                .create_anon_file(thread, kind, status, id, aux)
+                .inspect_err(|_| ops.abort_open(thread, id, aux));
+        }
+        Err(Errno::ENXIO)
+    }
+
     /// `open(2)` for a task: like [`Self::open`], but a blocking FIFO open waits for the
     /// other end (`EINTR` on a signal, `ERESTARTNOINTR` on stop-the-world, either way with
     /// nothing left to undo).
@@ -1218,7 +1310,12 @@ impl Vfs {
         mode_perms: u32,
     ) -> Result<u32, Errno> {
         let (target, spec, ino, fifo_wait) =
-            self.open_target(thread, fs_ctx, path, flags, mode_perms)?;
+            match self.open_target(thread, fs_ctx, path, flags, mode_perms)? {
+                OpenTarget::Path(target, spec, ino, fifo_wait) => (target, spec, ino, fifo_wait),
+                OpenTarget::Reopened(file) => {
+                    return self.install_opened(thread, fd_table, file, flags);
+                }
+            };
         if let Some(seen) = fifo_wait
             && let Err(e) =
                 self.pipes
@@ -1228,6 +1325,16 @@ impl Vfs {
             return Err(e);
         }
         let file = self.alloc_opened(thread, target, spec, ino)?;
+        self.install_opened(thread, fd_table, file, flags)
+    }
+
+    fn install_opened(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        file: PinnedFile,
+        flags: OpenFlags,
+    ) -> Result<u32, Errno> {
         match fd_table.alloc_fd(file.handle(), flags.contains(OpenFlags::CLOEXEC)) {
             Ok(fd) => Ok(fd),
             Err(e) => {
@@ -1247,13 +1354,14 @@ impl Vfs {
         flags: OpenFlags,
         mode_perms: u32,
     ) -> Result<PinnedFile, Errno> {
-        let (target, spec, ino, _) = self.open_target(thread, fs_ctx, path, flags, mode_perms)?;
-        self.alloc_opened(thread, target, spec, ino)
+        match self.open_target(thread, fs_ctx, path, flags, mode_perms)? {
+            OpenTarget::Path(target, spec, ino, _) => self.alloc_opened(thread, target, spec, ino),
+            OpenTarget::Reopened(file) => Ok(file),
+        }
     }
 
     /// Resolve, check and prepare an open: the pinned target, the description to allocate,
     /// the inode number, and the partner counter a blocking FIFO open must wait on.
-    #[allow(clippy::type_complexity)]
     fn open_target(
         &self,
         thread: &RegisteredThread,
@@ -1261,7 +1369,7 @@ impl Vfs {
         path: &[u8],
         flags: OpenFlags,
         mode_perms: u32,
-    ) -> Result<(PinnedPath, FileDescSpec, u64, Option<u64>), Errno> {
+    ) -> Result<OpenTarget, Errno> {
         let nofollow = flags.contains(OpenFlags::NOFOLLOW);
         let follow_flags = if nofollow {
             LookupFlags::EMPTY
@@ -1322,18 +1430,19 @@ impl Vfs {
         target: PinnedPath,
         flags: OpenFlags,
     ) -> Result<PinnedFile, Errno> {
-        let (target, spec, ino, _) = self.open_target_pinned(thread, fs_ctx, target, flags)?;
-        self.alloc_opened(thread, target, spec, ino)
+        match self.open_target_pinned(thread, fs_ctx, target, flags)? {
+            OpenTarget::Path(target, spec, ino, _) => self.alloc_opened(thread, target, spec, ino),
+            OpenTarget::Reopened(file) => Ok(file),
+        }
     }
 
-    #[allow(clippy::type_complexity)]
     fn open_target_pinned(
         &self,
         thread: &RegisteredThread,
         fs_ctx: Handle<FsContext>,
         target: PinnedPath,
         flags: OpenFlags,
-    ) -> Result<(PinnedPath, FileDescSpec, u64, Option<u64>), Errno> {
+    ) -> Result<OpenTarget, Errno> {
         let fs = match self.mounts.get_fs_for_thread(thread, target.mount) {
             Some(f) => f,
             None => {
@@ -1371,6 +1480,15 @@ impl Vfs {
         if let Err(e) = check {
             self.unpin_path(thread, target);
             return Err(e);
+        }
+        if is_symlink(meta.mode)
+            && !is_path
+            && let Some(MagicLink::File(file)) = fs.magic_link(thread, target.inode)
+        {
+            self.unpin_path(thread, target);
+            return self
+                .reopen_pathless(thread, file, flags)
+                .map(OpenTarget::Reopened);
         }
         if (flags.is_writable() || (truncates && is_reg(meta.mode)))
             && !is_chr(meta.mode)
@@ -1509,7 +1627,7 @@ impl Vfs {
             backend_id,
             backend_aux,
         };
-        Ok((target, spec, meta.ino, fifo_wait))
+        Ok(OpenTarget::Path(target, spec, meta.ino, fifo_wait))
     }
 
     /// Allocate the description prepared by [`Self::open_target`], transferring
@@ -2299,6 +2417,21 @@ impl Vfs {
                 FileKind::PTY_SLAVE => self.ptys.ioctl_typed(ctx.backend_id, false, req, thread),
                 _ => Err(Errno::ENOTTY),
             }
+        })
+    }
+
+    /// The PTY behind `fd` as `(pty_id, is_master)`; `ENOTTY` for any other file.
+    pub fn pty_of_fd(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+    ) -> Result<(u64, bool), Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| match ctx.kind {
+            _ if ctx.flags.contains(OpenFlags::PATH) => Err(Errno::EBADF),
+            FileKind::PTY_MASTER => Ok((ctx.backend_id, true)),
+            FileKind::PTY_SLAVE => Ok((ctx.backend_id, false)),
+            _ => Err(Errno::ENOTTY),
         })
     }
 

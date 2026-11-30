@@ -12,10 +12,12 @@ rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-image = { workspace = true }
 rvisor-infra-registry = { workspace = true }
+rvisor-infra-ami = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-worker-pager = { workspace = true }
 rvisor-worker-switch = { workspace = true }
 rvisor-worker-data = { workspace = true }
+rvisor-warden-gpu = { workspace = true }
 rvisor-warden-gpuio = { workspace = true }
 rvisor-warden-control = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
