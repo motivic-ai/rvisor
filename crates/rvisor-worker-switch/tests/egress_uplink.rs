@@ -339,7 +339,15 @@ fn bulk_both_ways_holds_backpressure_against_a_slow_reader() {
 #[test]
 fn destinations_the_switch_policy_allows_are_still_refused_by_the_uplink() {
     // No redirect and no allow list: only public unicast addresses are reachable.
-    let world = World::new(
+    // After #535, no tenant policy can open metadata/link-local (169.254.169.254) without an
+    // operator `SwitchConfig::special_egress_allow`; opening it at the switch here exercises
+    // the uplink's own defense-in-depth refusal.
+    let mut switch_cfg = rvisor_worker_switch::SwitchConfig::new(1, 1, [0x5a; 32], [0xc3; 32]);
+    switch_cfg
+        .special_egress_allow
+        .push(IpCidr::v4(Ipv4Addr::new(169, 254, 169, 254), 32));
+    let world = World::with_switch_config(
+        switch_cfg,
         HostUplinkConfig::default(),
         Arc::new(MockUpstreamResolver::new()),
     );

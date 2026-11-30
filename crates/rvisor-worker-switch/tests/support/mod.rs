@@ -315,10 +315,23 @@ impl World {
     /// A switch driven by [`Switch::run`], as the worker drives it: one epoll set, blocking
     /// when idle.
     pub fn new(uplink: HostUplinkConfig, upstream: Arc<dyn UpstreamResolver>) -> Self {
+        Self::with_switch_config(
+            SwitchConfig::new(1, REGION, [0x5a; 32], [0xc3; 32]),
+            uplink,
+            upstream,
+        )
+    }
+
+    /// Like [`Self::new`], with a caller-supplied [`SwitchConfig`].
+    pub fn with_switch_config(
+        switch_config: SwitchConfig,
+        uplink: HostUplinkConfig,
+        upstream: Arc<dyn UpstreamResolver>,
+    ) -> Self {
         let transport = Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
         let switch = Arc::new(
             Switch::new(
-                SwitchConfig::new(1, REGION, [0x5a; 32], [0xc3; 32]),
+                switch_config,
                 transport,
                 Arc::new(InMemoryLocationDirectory::new()),
                 Arc::new(InMemoryAliasDirectory::new()),
