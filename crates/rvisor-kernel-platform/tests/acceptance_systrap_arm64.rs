@@ -4242,3 +4242,140 @@ fn pipelined_slot0_isolated_child() {
     );
     host.release_region(mem.id).expect("release mem");
 }
+
+/// Regression test for the lazy slot-0 adoption PID-recycling TOCTOU: if the stub is
+/// externally `SIGKILL`ed after slot 0 has parked in `STATE_STUB_READY` but before the
+/// first `run()`, `run()` must reject the dead stub with `ESRCH` without adopting or
+/// signaling a dead/recycled `tid`, and both the first and any follow-up `run()` fail
+/// cleanly.
+#[test]
+fn systrap_arm64_pipelined_slot0_external_kill_before_first_run_returns_esrch() {
+    let _fds = fd_shared();
+    let host = LinuxHost::new();
+    let plat = SeccompTrapPlatform::new().expect("platform");
+    let mem = host
+        .alloc_backing(2 * PAGE_SIZE as usize)
+        .expect("alloc_backing");
+    let code_va = 0x00c2_0000u64;
+    let stack_va = 0x00c3_0000u64;
+    write_region_insns(mem.base, 0, &[INSN_MOV_X8_GETPID, INSN_SVC0]);
+
+    let space = plat.new_address_space().expect("space");
+    let stub_pid = plat.stub_pid(space).expect("stub_pid");
+    map_backing(
+        &plat,
+        space,
+        code_va,
+        mem.id,
+        0,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::EXEC),
+    )
+    .expect("map code");
+    map_backing(
+        &plat,
+        space,
+        stack_va,
+        mem.id,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        Prot::READ.union(Prot::WRITE),
+    )
+    .expect("map stack");
+
+    // Wait until slot 0 has cloned (so `spawn_ack_seq == 1` and `spawn_ret` is published),
+    // then kill the stub externally before the first `run()`.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let slot0_tid = loop {
+        if let [tid] = children_of(stub_pid)[..] {
+            break tid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "slot 0 of stub {stub_pid} never spawned"
+        );
+        std::thread::sleep(Duration::from_micros(200));
+    };
+    // Give slot 0 a moment to reach `STATE_STUB_READY` so both fast paths are armed.
+    std::thread::sleep(Duration::from_millis(2));
+
+    // SAFETY: `stub_pid` is our live child stub process.
+    assert_eq!(unsafe { kill(stub_pid, SIGKILL) }, 0);
+    assert_pid_reapable_or_gone(stub_pid);
+    let slot_deadline = Instant::now() + Duration::from_secs(2);
+    while std::path::Path::new(&format!("/proc/{slot0_tid}")).exists()
+        && Instant::now() < slot_deadline
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+    let mut regs = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+    assert_eq!(
+        plat.run(vcpu, space, &mut regs),
+        Err(PlatformError::Backend(Errno::ESRCH.raw()))
+    );
+    // Second `run()` after failed adoption must also fail cleanly with ESRCH.
+    assert_eq!(
+        plat.run(vcpu, space, &mut regs),
+        Err(PlatformError::Backend(Errno::ESRCH.raw()))
+    );
+
+    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    plat.destroy_address_space(space)
+        .expect("destroy_address_space");
+    assert_pid_fully_reaped(stub_pid);
+
+    // Subcase 2: kill slot 0 directly while the stub stays alive so `try_pidfd_open(tid)`
+    // opens the zombie child; `pidfd_exited(&pidfd)` must reject adoption with `ESRCH`.
+    {
+        let s2 = plat.new_address_space().expect("space 2");
+        let stub2 = plat.stub_pid(s2).expect("stub_pid 2");
+        let dl = Instant::now() + Duration::from_secs(2);
+        let tid2 = loop {
+            if let [tid] = children_of(stub2)[..] {
+                break tid;
+            }
+            assert!(Instant::now() < dl, "slot 0 of stub {stub2} never spawned");
+            std::thread::sleep(Duration::from_micros(200));
+        };
+        std::thread::sleep(Duration::from_millis(2));
+        // SAFETY: `tid2` is slot 0, a child of our stub `stub2`.
+        assert_eq!(unsafe { kill(tid2, SIGKILL) }, 0);
+        // Wait until `tid2` transitions to zombie state (`Z`) under `stub2`.
+        let z_dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            let is_zombie = fs::read_to_string(format!("/proc/{tid2}/stat"))
+                .ok()
+                .and_then(|s| {
+                    s.rsplit_once(')')?
+                        .1
+                        .split_whitespace()
+                        .next()
+                        .map(str::to_owned)
+                })
+                .is_none_or(|state| state == "Z");
+            if is_zombie {
+                break;
+            }
+            assert!(
+                Instant::now() < z_dl,
+                "slot 0 {tid2} did not exit after SIGKILL"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let v2 = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu 2");
+        let mut r2 = Arm64::init_user_regs(code_va, stack_va + PAGE_SIZE);
+        assert_eq!(
+            plat.run(v2, s2, &mut r2),
+            Err(PlatformError::Backend(Errno::ESRCH.raw()))
+        );
+        plat.destroy_vcpu(v2).expect("destroy_vcpu 2");
+        plat.destroy_address_space(s2)
+            .expect("destroy_address_space 2");
+        assert_pid_fully_reaped(stub2);
+    }
+
+    host.release_region(mem.id).expect("release mem");
+}

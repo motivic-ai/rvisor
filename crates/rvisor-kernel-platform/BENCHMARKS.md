@@ -4327,7 +4327,7 @@ rvisor-warden systrap      | median=    763.8 | min=    762.1 | max=    767.9 | 
 
 Sub-phase profiling of `StubProcess::spawn` on arm64 (527.2 µs p50 in `rvisor-dev:arm64`) showed that three serialized `seccomp(SECCOMP_SET_MODE_FILTER)` calls took 43% of spawn time (`77.7 µs` Thread 1 `vcpu_bpf`, `76.9 µs` Thread 0 `mm_bpf`, `73.5 µs` slot 0 `noclone_fprog`), and eager slot-0 spawn (`148.5 µs`) sat serially behind `wait_for_mm_ack(0)` (`88.0 µs`) and `post_boot_install` (`8.9 µs`).
 
-`fe5b66b6` (pipelined slot-0 spawn, `+51` net lines in `src/systrap/arm64.rs`) makes three minimal changes:
+`350527f6` (pipelined slot-0 spawn, `+100` net lines in `src/systrap/arm64.rs`: 149 insertions, 49 deletions; rebased onto `be8514bc` on `arm64-pipeline-slot0`) makes three minimal changes:
 1. **Bootstrap altstack `mprotect`:** child bootstrap marks slot 0's usable altstack `PROT_RW` (failing closed on error), eliminating the slot-0 `rpc_mprotect_locked` MM RPC.
 2. **Pipelined kick on `STATE_STUB_READY`:** `StubProcess::spawn` kicks slot 0 (`spawn_seq = 1`, `slot0_pending = true`) immediately upon Thread 1's `STATE_STUB_READY` — before `wait_for_mm_ack(0)`, `recv_fd(notif_fd)`, `CMD_FD_INSTALL`, and `notif_watcher.register` — and returns without waiting for slot 0. Because slot 0 is cloned with `CLONE_FILES`, Thread 0's `close(notif_fd)` closes `notif_fd` in the shared fd table before `wait_for_mm_ack(0)` completes.
 3. **Lazy adoption on first `bind_slot`:** the first `run()` adopts the pending slot 0 under `mm_lock` (`guest_may_have_run = false`, since no guest code has ever run). If the space is destroyed or the platform is dropped before any `run()`, `kill(stub_pid, SIGKILL)` kills the stub and slot 0 dies via `PR_SET_PDEATHSIG(SIGKILL)` or its immediate `getppid() != stub_pid` check.
@@ -4374,7 +4374,7 @@ cargo build --release -p rvisor-warden && cargo bench -p rvisor-kernel-platform 
 
 ## Decision
 
-**Adopt pipelined slot-0 spawn:** strictly non-overlapping wins on every wall-time and CPU-time metric across all 3 interleaved rounds (`-20.9%` Part 1 lifecycle, `-14.6%` to `-16.0%` end-to-end `fork_guest` wall time, `-8.2%` to `-9.2%` CPU time), with `+51` net lines in `src/systrap/arm64.rs` and zero new threads. Open: measure alongside `runsc` on a native arm64 VM once merged.
+**Adopt pipelined slot-0 spawn:** strictly non-overlapping wins on every wall-time and CPU-time metric across all 3 interleaved rounds (`-20.9%` Part 1 lifecycle, `-14.6%` to `-16.0%` end-to-end `fork_guest` wall time, `-8.2%` to `-9.2%` CPU time), with `+100` net lines in `src/systrap/arm64.rs` and zero new threads. Open: measure alongside `runsc` on a native arm64 VM once merged.
 
 <details><summary>Raw 3-round interleaved A/B lines: <code>b7998c0a</code> vs <code>350527f6</code></summary>
 

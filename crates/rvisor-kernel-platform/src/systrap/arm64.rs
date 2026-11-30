@@ -5053,7 +5053,15 @@ impl StubProcess {
         let pidfd = if guest_may_have_run {
             self.verify_vcpu_process(tid).ok_or(eio)?
         } else {
-            try_pidfd_open(tid).ok_or(eio)?
+            let pidfd = try_pidfd_open(tid).ok_or(eio)?;
+            // Slot 0 is a child of the stub spawner (which never reaps), so `tid`
+            // cannot be recycled while the stub is still alive. Checking stub liveness
+            // *after* opening `pidfd` closes any PID-recycling TOCTOU if the stub died
+            // while slot 0 sat unadopted, and `pidfd_exited` rejects an already-dead slot 0.
+            if self.poll_stub_exited() || pidfd_exited(&pidfd) {
+                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
+            }
+            pidfd
         };
         let slot = Arc::new(Slot {
             index,
