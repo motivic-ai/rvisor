@@ -5,14 +5,16 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::AT_FDCWD;
+use rvisor_kernel_abi::signal::{SIGXFSZ, SigInfo};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_core::kind::FsContext;
 use rvisor_kernel_fs::{
     DacCred, FdTable, FileDescMeta, FileKind, FsUsage, LookupFlags, MountFlags, OpenFlags,
-    PATH_MAX, PathHandle, PinnedPath, Stat, Vfs, major, minor,
+    PATH_MAX, PathHandle, PinnedPath, SeekFrom, Stat, Vfs, major, minor,
 };
 use rvisor_kernel_table::{Handle, RegisteredThread};
+use rvisor_kernel_task::{RLIM_INFINITY, RLIMIT_FSIZE};
 
 use crate::sys::_sock::{MAX_RW_COUNT, MAX_SOCK_IO, UIO_MAXIOV, fd_from_arg, require_vfs};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
@@ -441,19 +443,98 @@ pub(crate) fn iov_total(iovs: &[(u64, usize)]) -> usize {
     iovs.iter().map(|&(_, len)| len).sum()
 }
 
-/// Gather guest `iovs` into one buffer, stopping at the first fault after some bytes
-/// (`EFAULT` only if nothing could be copied).
-pub(crate) fn gather_iovecs(ctx: &SyscallCtx<'_>, iovs: &[(u64, usize)]) -> Result<Vec<u8>, Errno> {
-    let mut data = Vec::with_capacity(iov_total(iovs));
+/// Enforce `RLIMIT_FSIZE` for a regular-file write of `len` bytes (`explicit_offset = None`
+/// for `write`/`writev`, `Some(off)` for `pwrite64`/`pwritev`).
+///
+/// Mirrors Linux `generic_write_checks`:
+/// - Non-regular files (pipes, sockets, `/dev/null`, etc.) and 0-byte writes are exempt.
+/// - `O_APPEND` writes always start at the current file size (even for `pwrite*`).
+/// - If `start_offset >= limit`: queue `SIGXFSZ` on the calling thread and return `Err(EFBIG)`.
+/// - If `start_offset < limit` and `start_offset + len > limit`: truncate to `limit - start_offset`
+///   without sending `SIGXFSZ`.
+pub(crate) fn clamp_write_rlimit_fsize(
+    ctx: &SyscallCtx<'_>,
+    vfs: &Vfs,
+    fd_table: &FdTable,
+    fd: u32,
+    explicit_offset: Option<u64>,
+    len: usize,
+) -> Result<usize, Errno> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let limit = ctx
+        .tasks
+        .rlimit(ctx.thread_group, RLIMIT_FSIZE)
+        .map_or(RLIM_INFINITY, |l| l.cur);
+    if limit == RLIM_INFINITY {
+        return Ok(len);
+    }
+    let Ok(info) = file_info(vfs, ctx.thread, fd_table, fd) else {
+        return Ok(len);
+    };
+    if !matches!(
+        info.kind,
+        FileKind::REGULAR | FileKind::EXTENT_FILE | FileKind::MEMFD
+    ) || info.flags.contains(OpenFlags::PATH)
+        || !info.flags.is_writable()
+    {
+        return Ok(len);
+    }
+    let start_offset = if info.flags.contains(OpenFlags::APPEND) {
+        vfs.fstat(ctx.thread, fd_table, fd)?.size
+    } else if let Some(off) = explicit_offset {
+        off
+    } else {
+        vfs.lseek(ctx.thread, fd_table, fd, SeekFrom::Current(0))?
+    };
+    if start_offset >= limit {
+        let _ = ctx.tasks.queue_task_signal(
+            ctx.owner.handle(),
+            SIGXFSZ,
+            SigInfo::default(),
+            ctx.thread,
+        );
+        return Err(Errno::EFBIG);
+    }
+    let allowed = usize::try_from(limit - start_offset).unwrap_or(usize::MAX);
+    Ok(len.min(allowed))
+}
+
+/// Gather up to `max_bytes` from guest `iovs` into one buffer, preserving partial copies
+/// up to the faulting page boundary (`EFAULT` only if nothing could be copied).
+pub(crate) fn gather_iovecs_capped(
+    ctx: &SyscallCtx<'_>,
+    iovs: &[(u64, usize)],
+    max_bytes: usize,
+) -> Result<Vec<u8>, Errno> {
+    let cap = iov_total(iovs).min(max_bytes);
+    let mut data = Vec::with_capacity(cap);
     for &(base, len) in iovs {
-        let start = data.len();
-        data.resize(start + len, 0);
-        if let Err(err) = ctx.copy_in(base, &mut data[start..]) {
-            data.truncate(start);
-            if data.is_empty() {
-                return Err(err);
-            }
+        let remaining = cap.saturating_sub(data.len());
+        if remaining == 0 {
             break;
+        }
+        let n = len.min(remaining);
+        if n == 0 {
+            continue;
+        }
+        let start = data.len();
+        data.resize(start + n, 0);
+        match ctx.copy_in_partial(base, &mut data[start..]) {
+            Ok(copied) => {
+                data.truncate(start + copied);
+                if copied < n {
+                    break;
+                }
+            }
+            Err(err) => {
+                data.truncate(start);
+                if data.is_empty() {
+                    return Err(err);
+                }
+                break;
+            }
         }
     }
     Ok(data)

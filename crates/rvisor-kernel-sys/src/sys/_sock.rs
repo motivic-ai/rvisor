@@ -42,6 +42,7 @@ pub(crate) const ARM64_SYS_SHUTDOWN: usize = 210;
 pub(crate) const ARM64_SYS_SENDMSG: usize = 211;
 pub(crate) const ARM64_SYS_RECVMSG: usize = 212;
 pub(crate) const ARM64_SYS_ACCEPT4: usize = 242;
+pub(crate) const ARM64_SYS_EPOLL_PWAIT2: usize = 441;
 
 /// Linux `SOL_SOCKET` option number for `SO_TYPE`.
 pub(crate) const SO_TYPE: i32 = 3;
@@ -855,6 +856,14 @@ pub(crate) fn millis_to_deadline(tasks: &TaskTables, timeout_ms: i32) -> Option<
     }
 }
 
+/// Timeout argument for `epoll_wait`/`epoll_pwait` (milliseconds) or
+/// `epoll_pwait2` (nullable guest `struct timespec` pointer).
+#[derive(Copy, Clone)]
+pub(crate) enum EpollTimeout {
+    Millis(i32),
+    TimespecPtr(u64),
+}
+
 /// Shared implementation for `epoll_pwait(2)` and x86-64 `epoll_wait(2)`.
 pub(crate) fn epoll_wait_impl(
     ctx: &mut SyscallCtx<'_>,
@@ -862,6 +871,27 @@ pub(crate) fn epoll_wait_impl(
     events_ptr: u64,
     maxevents: i32,
     timeout_ms: i32,
+    sigmask_ptr: u64,
+    sigsetsize: u64,
+) -> SyscallOutcome {
+    epoll_wait_timeout_impl(
+        ctx,
+        epfd_raw,
+        events_ptr,
+        maxevents,
+        EpollTimeout::Millis(timeout_ms),
+        sigmask_ptr,
+        sigsetsize,
+    )
+}
+
+/// Shared implementation for `epoll_wait(2)`, `epoll_pwait(2)`, and `epoll_pwait2(2)`.
+pub(crate) fn epoll_wait_timeout_impl(
+    ctx: &mut SyscallCtx<'_>,
+    epfd_raw: u64,
+    events_ptr: u64,
+    maxevents: i32,
+    timeout: EpollTimeout,
     sigmask_ptr: u64,
     sigsetsize: u64,
 ) -> SyscallOutcome {
@@ -890,8 +920,38 @@ pub(crate) fn epoll_wait_impl(
     }
 
     let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
-    let deadline = resumed_restart_deadline(ctx, current_pc)
-        .or_else(|| millis_to_deadline(ctx.tasks, timeout_ms));
+    let deadline = match resumed_restart_deadline(ctx, current_pc) {
+        Some(saved) => Some(saved),
+        None => match timeout {
+            EpollTimeout::Millis(timeout_ms) => millis_to_deadline(ctx.tasks, timeout_ms),
+            EpollTimeout::TimespecPtr(0) => None,
+            EpollTimeout::TimespecPtr(ptr) => {
+                let ts = match ctx.read_timespec(ptr) {
+                    Ok(ts) => ts,
+                    Err(err) => {
+                        clear_matching_restart_record(ctx, current_pc);
+                        return err.into();
+                    }
+                };
+                let ns = match rvisor_kernel_task::timespec_to_nanos(ts) {
+                    Ok(ns) => ns,
+                    Err(err) => {
+                        clear_matching_restart_record(ctx, current_pc);
+                        return err.into();
+                    }
+                };
+                if ns == 0 {
+                    Some(Deadline::new(ClockId::Monotonic, 0))
+                } else {
+                    Some(
+                        ctx.tasks
+                            .clock_rebase()
+                            .deadline_after(ClockId::Monotonic, ns),
+                    )
+                }
+            }
+        },
+    };
 
     let installed_sigmask = if sigmask_ptr != 0 {
         if sigsetsize != 8 {

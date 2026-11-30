@@ -1858,3 +1858,28 @@ fn multi_platform_matrix_renders_unavailable_column_and_detects_per_platform_reg
     ])
     .expect("identical multi-platform diff should pass");
 }
+
+#[test]
+fn cli_version_flags_print_monotonic_binary_version() {
+    let bin = env!("CARGO_BIN_EXE_rvisor-conformance");
+    let expected = format!(
+        "rvisor-conformance {}\n",
+        rvisor_protocol::BINARY_VERSION_TAG
+    );
+    for flag in ["-V", "--version"] {
+        let out = std::process::Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("run rvisor-conformance version flag");
+        assert!(
+            out.status.success(),
+            "flag {flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "unexpected stdout for {flag}"
+        );
+    }
+}
