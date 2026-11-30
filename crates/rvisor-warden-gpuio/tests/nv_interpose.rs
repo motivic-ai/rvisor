@@ -270,6 +270,60 @@ fn stand_in_backing() {
     assert!(mapping_of(shared as usize).contains("rvisor-nv-standin"));
     // SAFETY: as above.
     assert_eq!(unsafe { *shared.cast::<u8>() }, 42);
+
+    // Regression (PR #476 finding 1): unmapping a backed range and mapping fresh anonymous
+    // memory at the same address must prune the stale entry and back the new mapping instead
+    // of handing out the old memfd.
+    let first_line = mapping_of(shared as usize);
+    let first_ino = first_line
+        .split_ascii_whitespace()
+        .nth(4)
+        .unwrap()
+        .to_owned();
+    // SAFETY: `shared` is our single-page mapping; remap at the exact same address.
+    unsafe {
+        assert_eq!(libc::munmap(shared, PAGE), 0);
+        let again = libc::mmap(
+            shared,
+            PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        );
+        assert_eq!(again, shared, "re-mapped at the same address");
+        *again.cast::<u8>() = 99;
+    }
+    assert_eq!(
+        back(shared as u64, PAGE as u64, 1),
+        0,
+        "re-backing after munmap+remap"
+    );
+    let second_line = mapping_of(shared as usize);
+    assert!(
+        second_line.contains("rvisor-nv-standin"),
+        "expected fresh stand-in mapping, got: {second_line}"
+    );
+    let second_ino = second_line
+        .split_ascii_whitespace()
+        .nth(4)
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        first_ino, second_ino,
+        "must allocate a fresh memfd after munmap+remap"
+    );
+    // SAFETY: `shared` is writable.
+    assert_eq!(unsafe { *shared.cast::<u8>() }, 99);
+}
+
+extern "C" fn vfork_close_all(_: *mut c_void) -> c_int {
+    // SAFETY: runs inside a CLONE_VM|CLONE_VFORK child; closes descriptors through the
+    // interposed `close_range` and immediately `_exit`s.
+    unsafe {
+        libc::close_range(3, u32::MAX, 0);
+        libc::_exit(0);
+    }
 }
 
 fn victim(root: &Path) {
@@ -431,6 +485,58 @@ fn victim(root: &Path) {
         libc::ENOTTY,
         "the parent is untouched by the fork"
     );
+
+    // Regression (PR #476 finding 2): a `vfork` / `CLONE_VM` child shares memory with the
+    // parent and skips `pthread_atfork`; its `close_range` must NOT close the parent's
+    // broker descriptors.
+    let mut stack = vec![0u8; 64 * 1024];
+    // SAFETY: `stack` lives until `waitpid` reaps the clone child; stack top is 16-byte aligned.
+    let top = unsafe { stack.as_mut_ptr().add(stack.len() & !15) };
+    let vchild = unsafe {
+        libc::clone(
+            vfork_close_all,
+            top.cast(),
+            libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(vchild > 0, "clone(CLONE_VM|CLONE_VFORK): errno {}", errno());
+    let mut vstatus = 0;
+    // SAFETY: `vchild` is our child.
+    assert_eq!(unsafe { libc::waitpid(vchild, &mut vstatus, 0) }, vchild);
+    assert_eq!(vstatus, 0);
+    assert_eq!(
+        ioctl(gpu, version, arg),
+        libc::ENOTTY,
+        "parent device fd survives vfork child's close_range"
+    );
+
+    // Regression (PR #476 finding 3): the broker is double-forked, so a program that forks
+    // one worker and loops `while (wait(NULL) > 0)` reaps only its own child and returns
+    // immediately with ECHILD instead of hanging on the broker.
+    // SAFETY: child immediately `_exit(0)`s.
+    let worker = unsafe { libc::fork() };
+    assert!(worker >= 0);
+    if worker == 0 {
+        // SAFETY: immediate exit.
+        unsafe { libc::_exit(0) };
+    }
+    let mut reaped = 0;
+    loop {
+        // SAFETY: plain `wait(NULL)`.
+        let r = unsafe { libc::wait(std::ptr::null_mut()) };
+        if r > 0 {
+            reaped += 1;
+        } else {
+            assert_eq!(errno(), libc::ECHILD);
+            break;
+        }
+    }
+    assert_eq!(
+        reaped, 1,
+        "only the program's own child was visible to wait"
+    );
+
     println!("victim: PASS");
 }
 
@@ -443,8 +549,15 @@ fn victim_under_the_interposer() {
 
 /// Pass-through mode: the same hooks, no proxy; every call reaches the stand-in file.
 fn pass_victim(root: &Path) {
-    let version = frontend(c::NV_ESC_CHECK_VERSION_STR, 72);
-    let mut block = [0u8; 72];
+    let abi = DriverAbi::for_version(DriverVersion::parse("580.196.11").unwrap(), true).unwrap();
+    let Some(IoctlKind::Simple { size }) = abi
+        .frontend_ioctl(c::NV_ESC_CHECK_VERSION_STR)
+        .map(|s| s.kind)
+    else {
+        panic!("NV_ESC_CHECK_VERSION_STR is not a flat ioctl in the R580 profile");
+    };
+    let version = frontend(c::NV_ESC_CHECK_VERSION_STR, size);
+    let mut block = vec![0u8; size as usize];
     let arg = block.as_mut_ptr().cast::<c_void>();
     let ctl = open(root, "nvidiactl");
     assert!(ctl >= 0, "open nvidiactl: errno {}", errno());
@@ -565,7 +678,7 @@ fn device_calls_go_through_the_proxy_and_the_broker() {
     let stats = fs::read_to_string(format!("{}.{pid}", stats.display())).expect("stats file");
     let version = format!("K ctl {:#x} 0x0 count=3 ", c::NV_ESC_CHECK_VERSION_STR);
     assert!(
-        stats.starts_with(&format!("nvstat 1 pid={pid} mode=interposed ioctls=7 ")),
+        stats.starts_with(&format!("nvstat 1 pid={pid} mode=interposed ioctls=8 ")),
         "{stats}"
     );
     assert!(stats.contains(&version), "{stats}");

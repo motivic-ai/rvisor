@@ -27,7 +27,34 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/rvisor-native-gpu-scoreboard.XXXXXX")
 # runsc's sandboxed root has no CAP_DAC_OVERRIDE: what it runs from $WORK must be readable.
 chmod 755 "$WORK"
 HOLDER=""
-trap '[ -n "$HOLDER" ] && kill "$HOLDER" 2>/dev/null; rm -rf "$WORK"' EXIT
+ACTIVE_RUNSC_ID=""
+SUDO=""
+RUNSC=""
+RUNSC_WHY=""
+cleanup() {
+    [ -n "$HOLDER" ] && kill "$HOLDER" 2>/dev/null || true
+    if [ -n "${RUNSC:-}" ] && [ -d "$WORK/runsc-root" ]; then
+        if [ -n "${ACTIVE_RUNSC_ID:-}" ]; then
+            # shellcheck disable=SC2086
+            $SUDO timeout 30 "$RUNSC" --root "$WORK/runsc-root" delete -force "$ACTIVE_RUNSC_ID" >/dev/null 2>&1 || true
+        fi
+        # shellcheck disable=SC2086
+        for cid in $($SUDO timeout 15 "$RUNSC" --root "$WORK/runsc-root" list -q 2>/dev/null || true); do
+            # shellcheck disable=SC2086
+            $SUDO timeout 30 "$RUNSC" --root "$WORK/runsc-root" delete -force "$cid" >/dev/null 2>&1 || true
+        done
+    fi
+    if [ -e "$WORK/runsc-root/null-netns" ]; then
+        # shellcheck disable=SC2086
+        $SUDO timeout 30 umount "$WORK/runsc-root/null-netns" 2>/dev/null || true
+    fi
+    if [ -d "$WORK/runsc-root" ]; then
+        # shellcheck disable=SC2086
+        $SUDO timeout 60 rm -rf "$WORK/runsc-root" 2>/dev/null || true
+    fi
+    rm -rf "$WORK" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
 BUDGET_END=$(($(date +%s) + ${SCOREBOARD_BUDGET_S:-1800}))
 RUNS=${SCOREBOARD_RUNS:-3}
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
@@ -256,6 +283,7 @@ cell() {
                 "RVISOR_NV_LOG=$dir/log" "LD_PRELOAD=$INTERPOSER" "${variant[@]}" $(argv "$w" "$col") ;;
         runsc-*)
             id="rvisor-scoreboard-$$-$w-$i"
+            ACTIVE_RUNSC_ID="$id"
             bundle "$(argv "$w" "$col")" "$dir"
             # shellcheck disable=SC2086 # $SUDO is empty or "sudo -n"
             set -- $SUDO "$RUNSC" --root "$WORK/runsc-root" --platform="${col#runsc-}" "${RUNSC_FLAGS[@]}" \
@@ -267,7 +295,11 @@ cell() {
     timeout -k 10 120 "$@" > "$dir/out" 2>&1
     rc=$?
     t1=$(date +%s%N)
-    [ -n "${id:-}" ] && $SUDO "$RUNSC" --root "$WORK/runsc-root" delete -force "$id" >/dev/null 2>&1
+    if [ -n "${id:-}" ]; then
+        # shellcheck disable=SC2086
+        $SUDO timeout 30 "$RUNSC" --root "$WORK/runsc-root" delete -force "$id" >/dev/null 2>&1
+        ACTIVE_RUNSC_ID=""
+    fi
     correct "$w" "$dir/out" "$rc" && ok=yes || ok=no
     ioctls=$(cat "$dir"/st.* 2>/dev/null | awk '/^nvstat/ { for (f = 1; f <= NF; f++) if ($f ~ /^ioctls=/) s += substr($f, 8) } END { print s + 0 }')
     ns=$(cat "$dir"/st.* 2>/dev/null | awk '/^nvstat/ { for (f = 1; f <= NF; f++) if ($f ~ /^ioctl_ns=/) s += substr($f, 10) } END { print s + 0 }')
@@ -323,8 +355,10 @@ for w in "${WORKLOADS[@]}"; do
     done
 done
 if [ -z "$RUNSC_WHY" ]; then
-    $SUDO umount "$WORK/runsc-root/null-netns" 2>/dev/null
-    $SUDO rm -rf "$WORK/runsc-root"
+    # shellcheck disable=SC2086
+    $SUDO timeout 30 umount "$WORK/runsc-root/null-netns" 2>/dev/null || true
+    # shellcheck disable=SC2086
+    $SUDO timeout 60 rm -rf "$WORK/runsc-root" 2>/dev/null || true
 fi
 
 section "scoreboard"

@@ -2811,14 +2811,16 @@ denied where gVisor allows: 91 of 115; gVisor denies too: 16; in neither table: 
 Command, one from a clean checkout on the NVIDIA host (`NVIDIA_USERSPACE_ROOT` only because
 this machine's installed userspace does not match its loaded module):
 `SCOREBOARD_RUNS=5 NVIDIA_USERSPACE_ROOT=<dir> crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh`.
-Commit `ad66308`, release profile, rustc 1.100.0, `runsc release-20261123.2`. Machine: KVM
-virtual machine, 15 vCPUs, 47 GiB RAM, one GeForce RTX 5090 (32 GiB) passed through, Ubuntu
-22.04.5, kernel 6.8.0-59, NVIDIA open kernel module 580.95.05 with the matching 580.95.05
-userspace (R580 ABI profile as same-branch fallback), CUDA toolkit 13.0. Exit status 0: every
-cell correct. 5 runs per cell, columns interleaved within a round. The script holds
-`/dev/nvidia0` open for the whole run, so every cell starts with the adapter initialised (as
-under persistence mode); `gpu_holders_before=1` on every cell says no other process held the
-GPU before any run.
+Commit `ad66308` (recorded before PR #408's review fixes for pin tracking, handle/UUID checks,
+FINN refusal and mmap contexts, and before PR #476's review fixes), release profile, rustc
+1.100.0, `runsc release-20261123.2`. Machine: KVM virtual machine, 15 vCPUs, 47 GiB RAM, one
+GeForce RTX 5090 (32 GiB) passed through, Ubuntu 22.04.5, kernel 6.8.0-59, NVIDIA open kernel
+module 580.95.05 with the matching 580.95.05 userspace (R580 ABI profile as same-branch
+fallback), CUDA toolkit 13.0. Exit status 0: every cell correct. 5 runs per cell, columns
+interleaved within a round. The script ran as root and held `/dev/nvidia0` open for the whole
+run, so every cell started with the adapter initialised (as under persistence mode); as root,
+`/proc/*/fd` sees every process and `gpu_holders_before=1` on every cell shows no other
+process held the GPU before any run.
 
 What the columns are:
 
@@ -2829,13 +2831,13 @@ What the columns are:
   shim preloaded inside the sandbox, so its times include gVisor's trap and nvproxy cost.
 - `interposed`: the program on the host kernel with `nv_interpose` preloaded: every
   `/dev/nvidia*` open, ioctl, mmap and poll goes through `NvidiaProxy` and a
-  `rvisor-warden-gpuio` broker child that issues the ioctls; the process ends and waits for
+  `rvisor-warden-gpuio` broker process that issues the ioctls; the process ends and waits for
   its broker at exit, so the driver's teardown is in its wall time as it is natively. It is
   the gpu swath's proxy and broker under a native process: no sandbox, no rvisor kernel, no
   trap cost, and not an isolation boundary (the process could bypass it). OS-descriptor
-  memory goes through a stand-in that copies each range into a memory file once
-  (`X standin`, about 3.5 ms for libcuda's four 2 MiB ranges); in rvisor guest memory is
-  region-backed and that cost does not exist.
+  memory goes through a stand-in that copies each range into a memory file once (`X standin`:
+  about 3.5 ms in run 1 of `cuda_plain`, 3.1 ms by per-kind median difference on `gpu 0x27`);
+  in rvisor guest memory is region-backed and that cost does not exist.
 
 Wall time, median [min-max] ms over 5 runs:
 
@@ -2845,27 +2847,36 @@ Wall time, median [min-max] ms over 5 runs:
 | `cuda_plain` | 180 [178-182] | 229 [229-230] | 516 [509-521] | 195 [193-195] |
 | `cuda_uvm` | 180 [179-182] | 225 [223-228] | 544 [538-554] | 196 [193-197] |
 
-Device ioctls of `cuda_plain`: native 414 calls, 100.2 ms; interposed 413 calls, 114.7 ms.
-Summed over the kinds both issue, the interposed column spends 14.0 ms more, of which 3.1 ms
-in `NV_ESC_RM_ALLOC_MEMORY` (the stand-in) and the rest spread over every kind at roughly
-10-30 us per call (for example `RM_ALLOC` class 0x3e in `cuda_plain`: p50 5.7 us native, 29.7 us
-interposed). Guest-memory copies are 0.5 ms of it (`X copy`). The confirmation probe
-measured the ring hop at 0.23 us in a tight loop; the difference here is per call with the
-workload's own gaps between calls, and what in the hop costs it (the broker waking from its
-futex, the proxy's staging) is not measured by this run.
+Device ioctls of `cuda_plain`: native 414 calls, 100.2 ms (100237 [98836-101425] us);
+`runsc-systrap` 414 calls, 109.8 ms (109803 [109434-110289] us); `runsc-kvm` 414 calls,
+114.6 ms (114617 [113302-116777] us); interposed 413 calls, 114.7 ms (114675 [113802-115273]
+us). Summed over the kinds both issue, the interposed column spends 14.0 ms more than native,
+of which 3.1 ms is the per-kind median difference on `NV_ESC_RM_ALLOC_MEMORY` (`gpu 0x27`,
+the stand-in) and the rest is spread over every kind at roughly 10-30 us per call (for
+example `RM_ALLOC` class 0x3e in `cuda_plain`: p50 5.7 us native, 29.7 us interposed).
+Guest-memory copies are 0.5 ms of it (`X copy`, which at `ad66308` also included the
+statistics helper's `sub_of` reads). The confirmation probe measured the ring hop at 0.23 us
+in a tight loop; the difference here is per call with the workload's own gaps between calls,
+and what in the hop costs it is not isolated by this run.
 
 What it decides:
 
 - All three workloads run correctly through `NvidiaProxy` and the broker on real hardware
   (exit status, the workload's own check, `nvidia-smi` listing exactly one GPU).
-- The interposed path costs 15-16 ms of wall time over native on the CUDA programs (8-9 %,
-  ranges disjoint), less than `runsc --nvproxy` on systrap (45-49 ms) and kvm (336-364 ms);
-  on `nvidia-smi` 2 ms over native against 25 ms (systrap) and 118 ms (kvm).
-- The proxy and broker's per-call cost on real CUDA (about 11 ms over 409 calls without the
-  stand-in, 11 % of native ioctl time) is above the "about a tenth of the time in device
-  ioctls" at which the roadmap reopens the safe-copy split; the copy layer itself is 0.5 ms,
-  so the cost is in the broker hop or the proxy's handlers, to be split by a benchmark that
-  times them apart.
+- In wall time, the interposed path adds 15-16 ms over native on the CUDA programs (8-9 %,
+  ranges disjoint) against `runsc --nvproxy` on systrap (45-49 ms) and kvm (336-364 ms), and
+  2 ms on `nvidia-smi` against 25 ms (systrap) and 118 ms (kvm). Note that `runsc`'s wall
+  time includes sandbox creation, teardown and `sudo -n`, which the interposed column does
+  not pay. In device-ioctl time alone on `cuda_plain`, the interposed column is slower than
+  `runsc-systrap` with disjoint ranges (114.7 [113.8-115.3] ms vs. 109.8 [109.4-110.3] ms)
+  and level with `runsc-kvm` (114.6 [113.3-116.8] ms), before any rvisor trap cost (roughly
+  3.1 ms of that 114.7 ms is the interposer's OS-descriptor stand-in).
+- The safe-copy split trigger in `docs/roadmap/gpu.md` ("the proxy's own work, without the
+  broker hop, costing more than about a tenth of device-ioctl time") is **not** met: the
+  copy layer is ~0.5 ms (~0.5 %), and the split run below attributes ~1.5 ms (~1.5 %) to the
+  proxy's own work; the ~11 % difference over native (per-run totals minus the 3.1 ms
+  stand-in: 9.3-13.2 %) is the whole interposed path including the broker hop, not the safe
+  proxy layer alone.
 - Known gaps, not hidden by this run: through the interposer the UUID and PCI bus id
   `nvidia-smi` shows are the host's (`uuid=as-native, bus=as-native`; `runsc` hides the bus
   id); `NV_ESC_NUMA_INFO` is refused (as gVisor does) and the workloads survive it.
@@ -3257,10 +3268,11 @@ native_gpu_scoreboard.sh: every cell correct
 
 Command, one from a clean checkout on the NVIDIA host:
 `SCOREBOARD_SPLIT=1 SCOREBOARD_RUNS=5 NVIDIA_USERSPACE_ROOT=<dir> crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh`.
-Commit `95acc77`, release profile, rustc 1.100.0, `runsc release-20261123.2`; the machine of
-the section above (KVM virtual machine, 15 vCPUs, one RTX 5090, kernel 6.8.0-59, module and
-userspace 580.95.05, CUDA 13.0). Exit status 0, every cell correct, 5 runs per cell, columns
-interleaved, adapter held open, `gpu_holders_before=1` on all 105 cells.
+Commit `95acc77` (recorded before PR #408's review fixes and PR #476's review fixes), release
+profile, rustc 1.100.0, `runsc release-20261123.2`; the machine of the section above (KVM
+virtual machine, 15 vCPUs, one RTX 5090, kernel 6.8.0-59, module and userspace 580.95.05,
+CUDA 13.0). Exit status 0, every cell correct, 5 runs per cell, columns interleaved, run as
+root with the adapter held open (`gpu_holders_before=1` on all 105 cells).
 
 The variants, all in the same run as the default columns:
 
@@ -3277,8 +3289,11 @@ its total, summed over the kinds the column shares with native): `call` is the t
 interposer's ioctl hook, `ring` the part of it from ring submission to completion, `driver`
 the native column's time for the same kinds, `proxy = call - ring` (the proxy's copy-in,
 validation, translation and copy-out, and the OS-descriptor stand-in, which runs before the
-ring: about 3.3 ms in the CUDA programs, `X standin`), `hop = ring - driver` (the broker's
-side: the futex wake, its staging and patching, and the cross-process cache traffic).
+ring: 3.3 ms in run 1 of `cuda_plain`, `X standin`), `hop = ring - driver` (computed across
+processes from medians of `ring` minus medians of `native`, so it has no spread of its own
+and includes any difference in driver time inside the broker's process/CPU alongside the
+futex wake, broker staging/patching and cache traffic; native's own per-run spread is
+100.3-103.0 ms, ~2.6 ms).
 
 `cuda_plain`, ms (413 calls):
 
@@ -3290,36 +3305,44 @@ side: the futex wake, its staging and patching, and the cross-process cache traf
 | interposed-spin | 196 [194-210] | 110.1 | 105.5 | 100.5 | 4.6 | 5.1 |
 | interposed-pinned | 192 [189-192] | 110.8 | 106.3 | 100.5 | 4.5 | 5.8 |
 
-`cuda_uvm` gives the same picture (interposed hop 9.2 ms, spin 5.1, pinned 6.6; proxy 4.6-4.8).
-Per-run totals of time in device ioctls, `cuda_plain`, us: interposed 115103
-[112856-115869], spin 111459 [110071-118255], pinned 111549 [110310-112366].
+Per-run totals of time in device ioctls, us:
+- `cuda_plain`: `runsc-systrap` 110234 [108819-111232], interposed 115103 [112856-115869],
+  spin 111459 [110071-118255], pinned 111549 [110310-112366].
+- `cuda_uvm`: interposed 113340 [112765-115382], spin 109867 [108532-111835] (disjoint),
+  pinned 110998 [110573-112805] (overlaps default); split medians: interposed hop 9.2 ms,
+  spin 5.1, pinned 6.6; proxy 4.6-4.8.
+- `nvidia-smi`: spin regresses wall time with disjoint ranges (20 [18-21] ms vs. interposed
+  14 [14-15] ms).
 
 What it shows:
 
 - Interposition alone costs nothing measurable: `passthrough` equals native in wall time
   (182 [179-183] against 182 [180-183]) and in ioctl time (100.6 against 100.5 ms).
-- The proxy's own work is about 1.5 ms over 413 calls (about 4 us per call), plus 0.5 ms of
-  guest-memory copies (`X copy`); the rest of the proxy side (about 3.3 ms) is the
-  OS-descriptor stand-in, which rvisor does not have.
-- The broker hop is 8.8 ms (about 21 us per call) with a real program's gaps between calls,
-  against the 0.23 us the confirmation probe measured in a tight loop on the same machine:
-  the broker worker sleeps on its futex between calls and the cost is the wake (both knobs
-  that keep it closer shrink the hop).
-- Pinning the broker to its own CPU takes the device-ioctl total down by about 3.5 ms
-  (111549 [110310-112366] against 115103 [112856-115869] us, disjoint); its wall time (192
-  [189-192] against 195 [192-197]) touches the default's range, so the wall-time gain is not
-  decided.
-- A longer spin lowers the hop's median by 3.7 ms, but its spread (110071-118255) covers the
-  default's: not resolved; its wall time is not lower (196 [194-210]), and it burns a CPU on
-  each side.
+- The proxy's own work (`proxy` minus the 3.3 ms `X standin`) is about 1.5 ms over 413 calls
+  (about 4 us per call), **including** ~0.5 ms of guest-memory copies (`X copy`, which at
+  `95acc77` also included the statistics-only `sub_of` head reads before `t0`, so true copy
+  cost is slightly lower); the remaining ~3.3 ms of `proxy` is the OS-descriptor stand-in,
+  which rvisor does not have.
+- The broker hop median is 8.8 ms (about 21 us per call) with a real program's gaps between
+  calls, against the 0.23 us the confirmation probe measured in a tight loop on the same
+  machine. This is consistent with the broker worker sleeping on its futex between calls,
+  though the run does not directly time the wake apart from cross-process driver/cache
+  effects.
+- The two wake knobs do not agree across workloads: on `cuda_plain`, pinning lowers the
+  device-ioctl total by ~3.5 ms with disjoint ranges (111549 [110310-112366] vs. 115103
+  [112856-115869] us; wall time 192 [189-192] touches default 195 [192-197]) while spin is
+  not resolved (110071-118255 overlaps default; wall 196 [194-210]); on `cuda_uvm`, spin is
+  disjoint (108532-111835 vs. 112765-115382) while pinning overlaps default (110573-112805);
+  and on `nvidia-smi`, spin regresses wall time (20 [18-21] vs. 14 [14-15] ms). Nothing
+  about tuning the wake is settled by this run.
 - It is a virtual machine: futex wake-up and cross-CPU latency there are not bare metal's.
 
 What it decides: the recorded decision that the broker is its own process stands (it rests on
 isolation and live upgrade); its cost on these initialisation-heavy workloads is about 9 % of
-device-ioctl time and 5 % of wall time on this machine. What would move it is a bare-metal
-measurement of the wake and a cheaper wake (pinning, or a short adaptive spin). The knobs
-used here (`RVISOR_GPUIO_SPIN`, `RVISOR_NV_BROKER_CPU`, `RVISOR_NV_PASSTHROUGH`) are for
-experiments only; no default changes.
+device-ioctl time and 5 % of wall time on this machine (putting interposed device-ioctl time ~5 ms slower than `runsc-systrap` on `cuda_plain` in this run: 115.1 vs. 110.2 ms, ranges disjoint, before rvisor trap cost). What would move it is a bare-metal measurement of the
+wake and a cheaper wake (pinning, or a short adaptive spin). The knobs used here
+(`RVISOR_GPUIO_SPIN`, `RVISOR_NV_BROKER_CPU`, `RVISOR_NV_PASSTHROUGH`) are for experiments
+only; no default changes.
 
 Raw output (the cargo build's unused-workspace-dependency warnings removed):
 

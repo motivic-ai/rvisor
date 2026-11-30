@@ -1,17 +1,17 @@
 //! The proxy, its broker child and the descriptor table behind the hooks.
 
 use std::cell::UnsafeCell;
-use std::ffi::{c_char, c_int};
+use std::ffi::{CString, OsStr, c_char, c_int};
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::mem::{offset_of, size_of};
 use std::ops::{Deref, DerefMut};
-use std::os::fd::OwnedFd;
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rvisor_warden_gpu::abi::constants as c;
 use rvisor_warden_gpu::abi::structs::{
@@ -191,7 +191,18 @@ static PID: AtomicI32 = AtomicI32::new(0);
 pub struct State {
     proxy: NvidiaProxy<GpuioBrokerTransport>,
     abi: DriverAbi,
-    broker: Child,
+    broker_pid: libc::pid_t,
+    /// Read end of the broker's stdout pipe; stays open for the broker's lifetime so
+    /// `at_exit` can tell whether `broker_pid` is still live and wait for its teardown.
+    broker_pipe: OwnedFd,
+}
+
+/// True in a `vfork` or `CLONE_VM` child, which shares memory with the parent without
+/// running `pthread_atfork`. Such a child must not touch the parent's `FDS` or broker.
+pub fn is_foreign_process() -> bool {
+    let pid = PID.load(Relaxed);
+    // SAFETY: plain system call.
+    pid != 0 && unsafe { libc::getpid() } != pid
 }
 
 pub fn get() -> Option<&'static State> {
@@ -255,18 +266,53 @@ fn ensure() -> Result<&'static State, c_int> {
     }
 }
 
+/// Ends `broker_pid` if its stdout pipe is still open (guaranteeing `broker_pid` has not
+/// been reused) and waits for its teardown to complete.
+fn stop_broker(broker_pid: libc::pid_t, pipe: &OwnedFd) {
+    let mut pfd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid single-element `pollfd`.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return;
+    }
+    // SAFETY: `pipe` is still open so `broker_pid` is our live broker process.
+    unsafe {
+        libc::kill(broker_pid, libc::SIGKILL);
+    }
+    // Drain until EOF (the kernel closes the broker's write end in `exit_files`).
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `buf` is a live stack buffer and `pipe` is an owned descriptor.
+        let n = unsafe { libc::read(pipe.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n == 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR))
+        {
+            break;
+        }
+    }
+    // Wait briefly until init/subreaper finishes reaping so all device fds are closed.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        // SAFETY: signal 0 only checks liveness.
+        if unsafe { libc::kill(broker_pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Writes the statistics, then ends the broker and waits for it: its descriptors are the
 /// process's device files, and their release (the driver's teardown) belongs to this
 /// process's lifetime as it does natively.
 extern "C" fn at_exit() {
     stats::write();
     if let Some(st) = get() {
-        let pid = st.broker.id() as libc::pid_t;
-        // SAFETY: plain system calls on this process's own child.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
-        }
+        stop_broker(st.broker_pid, &st.broker_pipe);
     }
 }
 
@@ -285,7 +331,74 @@ fn resolve_abi(version: &str) -> Result<DriverAbi, String> {
     DriverAbi::for_version(newest, true).map_err(|e| e.to_string())
 }
 
-fn spawn_broker(cfg: &Config) -> Result<(Child, GpuioBrokerTransport), String> {
+fn resolve_broker_path(broker: &str) -> Result<PathBuf, String> {
+    let p = Path::new(broker);
+    if broker.contains('/') {
+        return Ok(p.to_path_buf());
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(broker);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(format!("broker `{broker}` not found in PATH"))
+}
+
+fn pipe_cloexec() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [-1 as c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe2: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `pipe2` succeeded and returned two freshly owned descriptors.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn read_line_timeout(fd: c_int, timeout_ms: c_int) -> String {
+    let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+    while out.len() < 256 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single-element `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(1000) as c_int) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+        let mut b = 0u8;
+        // SAFETY: `b` is a live 1-byte buffer.
+        let n = unsafe { libc::read(fd, (&mut b as *mut u8).cast(), 1) };
+        if n <= 0 {
+            break;
+        }
+        out.push(b);
+        if b == b'\n' {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Spawns the broker via double-fork so it is never a direct child of the interposed process
+/// (`wait(NULL)` / `SIGCHLD` never see it). CPU pinning is applied in the intermediate child
+/// before `execve` so all broker worker threads inherit the affinity mask without racing.
+fn spawn_broker(cfg: &Config) -> Result<(libc::pid_t, OwnedFd, GpuioBrokerTransport), String> {
     let generation = GENERATION.load(Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "rvisor-nv-interpose-{}-{generation}",
@@ -295,37 +408,125 @@ fn spawn_broker(cfg: &Config) -> Result<(Child, GpuioBrokerTransport), String> {
     let socket = dir.join("broker.sock");
     let base = ARENA_BASE + u64::from(generation) * ARENA_STRIDE;
     let attach = || {
-        let mut child = Command::new(&cfg.broker)
-            .arg("--socket")
-            .arg(&socket)
-            .args(["--allow-prefix", &format!("{}/dev", cfg.root)])
-            .args(["--arena-base", &format!("{base:#x}")])
-            .env_remove("LD_PRELOAD")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn {}: {e}", cfg.broker))?;
-        if let Some(cpu) = cfg.broker_cpu {
-            // SAFETY: `set` is a zeroed CPU set this block owns; the pid is our child's.
+        let exe = resolve_broker_path(&cfg.broker)?;
+        let c_exe =
+            CString::new(exe.as_os_str().as_bytes()).map_err(|e| format!("broker path: {e}"))?;
+        let argv_owned = [
+            c_exe.clone(),
+            CString::new("--socket").unwrap(),
+            CString::new(socket.as_os_str().as_bytes()).map_err(|e| format!("socket path: {e}"))?,
+            CString::new("--allow-prefix").unwrap(),
+            CString::new(format!("{}/dev", cfg.root)).map_err(|e| format!("allow-prefix: {e}"))?,
+            CString::new("--arena-base").unwrap(),
+            CString::new(format!("{base:#x}")).unwrap(),
+        ];
+        let mut argv_ptrs: Vec<*const c_char> = argv_owned.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let env_owned: Vec<CString> = std::env::vars_os()
+            .filter(|(k, _)| k != OsStr::new("LD_PRELOAD"))
+            .filter_map(|(k, v)| {
+                let mut bytes = k.as_bytes().to_vec();
+                bytes.push(b'=');
+                bytes.extend_from_slice(v.as_bytes());
+                CString::new(bytes).ok()
+            })
+            .collect();
+        let mut env_ptrs: Vec<*const c_char> = env_owned.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
+
+        let (ready_r, ready_w) = pipe_cloexec()?;
+        let (pid_r, pid_w) = pipe_cloexec()?;
+        let ready_w_fd = ready_w.as_raw_fd();
+        let pid_w_fd = pid_w.as_raw_fd();
+        let broker_cpu = cfg.broker_cpu;
+
+        // SAFETY: Only async-signal-safe syscalls (`sched_setaffinity`, `fork`, `write`,
+        // `open`, `dup2`, `execve`, `_exit`) run between `fork` and `execve`/`_exit`, using
+        // pre-allocated `argv_ptrs` and `env_ptrs`.
+        let mid = unsafe { libc::fork() };
+        if mid < 0 {
+            return Err(format!("fork broker: {}", std::io::Error::last_os_error()));
+        }
+        if mid == 0 {
+            if let Some(cpu) = broker_cpu {
+                // SAFETY: zeroed cpu_set_t, pid 0 sets affinity of this process before exec.
+                unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_SET(cpu, &mut set);
+                    libc::sched_setaffinity(0, size_of_val(&set), &set);
+                }
+            }
+            // SAFETY: second fork reparents the broker away from the interposed process.
+            let gc = unsafe { libc::fork() };
+            if gc < 0 {
+                // SAFETY: immediate exit of intermediate child.
+                unsafe { libc::_exit(127) };
+            }
+            if gc == 0 {
+                // SAFETY: wire stdin to /dev/null and stdout to ready_w, then execve.
+                unsafe {
+                    let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                    if devnull >= 0 {
+                        let _ = libc::dup2(devnull, 0);
+                        if devnull > 2 {
+                            libc::close(devnull);
+                        }
+                    }
+                    let _ = libc::dup2(ready_w_fd, 1);
+                    libc::execve(c_exe.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                    libc::_exit(127);
+                }
+            }
+            let pid_bytes = gc.to_ne_bytes();
+            // SAFETY: report grandchild PID to parent and exit immediately.
             unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_SET(cpu, &mut set);
-                libc::sched_setaffinity(child.id() as libc::pid_t, size_of_val(&set), &set);
+                let _ = libc::write(pid_w_fd, pid_bytes.as_ptr().cast(), pid_bytes.len());
+                libc::_exit(0);
             }
         }
-        let mut ready = String::new();
-        let stdout = child.stdout.as_mut().ok_or("broker stdout not piped")?;
-        let _ = BufReader::new(stdout).read_line(&mut ready);
+        drop(ready_w);
+        drop(pid_w);
+
+        let mut status: c_int = 0;
+        // SAFETY: reap intermediate child immediately.
+        unsafe {
+            while libc::waitpid(mid, &mut status, 0) < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {}
+        }
+
+        let mut pid_bytes = [0u8; size_of::<libc::pid_t>()];
+        let mut got = 0usize;
+        while got < pid_bytes.len() {
+            // SAFETY: reading from owned pipe fd into live stack array.
+            let n = unsafe {
+                libc::read(
+                    pid_r.as_raw_fd(),
+                    pid_bytes[got..].as_mut_ptr().cast(),
+                    pid_bytes.len() - got,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            got += n as usize;
+        }
+        drop(pid_r);
+        if got != pid_bytes.len() {
+            return Err(format!("broker {} failed to start", cfg.broker));
+        }
+        let broker_pid = libc::pid_t::from_ne_bytes(pid_bytes);
+
+        let ready = read_line_timeout(ready_r.as_raw_fd(), 15_000);
         if !ready.starts_with("READY") {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_broker(broker_pid, &ready_r);
             return Err(format!("broker {} did not report ready", cfg.broker));
         }
         match GpuioBrokerTransport::attach_active(&socket) {
-            Ok(transport) => Ok((child, transport)),
+            Ok(transport) => Ok((broker_pid, ready_r, transport)),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_broker(broker_pid, &ready_r);
                 Err(format!("attach to broker: {e}"))
             }
         }
@@ -405,7 +606,7 @@ impl State {
             .nvidia
             .ok_or_else(|| format!("no NVIDIA driver under {root}"))?;
         let abi = resolve_abi(&host.driver_version)?;
-        let (child, broker) = spawn_broker(cfg)?;
+        let (broker_pid, broker_pipe, broker) = spawn_broker(cfg)?;
         // The inventory has no `gpu_id`; the driver's card table does.
         let ids = card_ids(&broker, cfg).unwrap_or_else(|e| {
             eprintln!("nv_interpose: NV_ESC_CARD_INFO through the broker: {e}");
@@ -427,7 +628,8 @@ impl State {
         Ok(Self {
             proxy,
             abi,
-            broker: child,
+            broker_pid,
+            broker_pipe,
         })
     }
 
@@ -472,13 +674,17 @@ impl State {
                 .map(|spec| spec.max_payload as usize),
             _ => Some((request >> 16 & 0x3FFF) as usize),
         };
-        let observed = stats::enabled() || config().log.is_some();
+        let stats_on = stats::enabled();
+        let observed = stats_on || config().log.is_some();
         let (sub, nested) = if observed {
             sub_of(node, request, arg)
         } else {
             (0, 0)
         };
-        rvisor_warden_gpuio::ring::take_thread_ring_ns();
+        if stats_on {
+            rvisor_warden_gpuio::ring::set_thread_ring_timing(true);
+            rvisor_warden_gpuio::ring::take_thread_ring_ns();
+        }
         let t0 = Instant::now();
         let res = match len {
             Some(len) => std::panic::catch_unwind(|| {
@@ -488,7 +694,10 @@ impl State {
                     request,
                     arg,
                     len,
-                    &SelfMemory(Some(self.proxy.passthrough().broker())),
+                    &SelfMemory {
+                        broker: Some(self.proxy.passthrough().broker()),
+                        count_copy: true,
+                    },
                     &|n: i32| Some(guest(entry(n))).filter(|g| g.0 != 0),
                 )
             })
@@ -499,13 +708,12 @@ impl State {
             }),
         };
         let ns = t0.elapsed().as_nanos() as u64;
-        stats::record(
-            node,
-            request,
-            sub,
-            ns,
-            rvisor_warden_gpuio::ring::take_thread_ring_ns(),
-        );
+        let ring_ns = if stats_on {
+            rvisor_warden_gpuio::ring::take_thread_ring_ns()
+        } else {
+            0
+        };
+        stats::record(node, request, sub, ns, ring_ns);
         let out = match &res {
             Ok(ret) if *ret >= 0 => Ok(*ret),
             Ok(ret) => Err(-*ret),
@@ -519,7 +727,11 @@ impl State {
             Err(e) => log(format_args!("refused {}: {e}", call())),
             Ok(_) if node == Node::Uvm && request == u64::from(c::UVM_PAGEABLE_MEM_ACCESS) => {
                 let mut out = [0u8; 8];
-                let _ = SelfMemory(None).read_bytes(arg, &mut out);
+                let _ = SelfMemory {
+                    broker: None,
+                    count_copy: false,
+                }
+                .read_bytes(arg, &mut out);
                 let status = u32::from_le_bytes(out[4..].try_into().unwrap());
                 log(format_args!(
                     "ok {} pageableMemAccess={} status={status:#x}",
@@ -535,7 +747,10 @@ impl State {
 
     /// What a handler pinning `[addr, addr + len)` gets from guest memory.
     pub fn back(&self, addr: u64, len: u64, write: bool) -> Result<GuestPin, c_int> {
-        let memory = SelfMemory(Some(self.proxy.passthrough().broker()));
+        let memory = SelfMemory {
+            broker: Some(self.proxy.passthrough().broker()),
+            count_copy: true,
+        };
         memory
             .pin_backing(addr, len, write)
             .map_err(|e| errno_of(&e))
@@ -607,9 +822,12 @@ fn sub_of(node: Node, request: u64, arg: u64) -> (u32, u32) {
     };
     let mut head = [0u8; HEAD];
     if size < nested + 4
-        || SelfMemory(None)
-            .read_bytes(arg, &mut head[..size.min(HEAD)])
-            .is_err()
+        || (SelfMemory {
+            broker: None,
+            count_copy: false,
+        })
+        .read_bytes(arg, &mut head[..size.min(HEAD)])
+        .is_err()
     {
         return (0, 0);
     }
@@ -702,7 +920,7 @@ pub fn release(fd: c_int) {
 
 /// `new` now names what `old` names (after `dup*`).
 pub fn alias(old: c_int, new: c_int) {
-    if new < 0 || new == old || (entry(old) == 0 && entry(new) == 0) {
+    if new < 0 || new == old || (entry(old) == 0 && entry(new) == 0) || is_foreign_process() {
         return;
     }
     let _table = TABLE.lock();
@@ -723,13 +941,24 @@ pub fn alias(old: c_int, new: c_int) {
 
 /// This process as guest memory: a bad address is `EFAULT`, never a fault here. With the
 /// broker, a range can be given region backing (see `standin`).
-struct SelfMemory<'a>(Option<&'a GpuioBrokerTransport>);
+struct SelfMemory<'a> {
+    broker: Option<&'a GpuioBrokerTransport>,
+    /// True for proxy-issued guest-memory copies (counted in `X copy`); false for
+    /// statistics-only helper reads (`sub_of`, log inspection).
+    count_copy: bool,
+}
 
-fn copy(addr: u64, local: *mut u8, len: usize, write: bool) -> Result<(), PassthroughError> {
+fn copy(
+    addr: u64,
+    local: *mut u8,
+    len: usize,
+    write: bool,
+    count_copy: bool,
+) -> Result<(), PassthroughError> {
     if len == 0 {
         return Ok(());
     }
-    let t0 = stats::enabled().then(Instant::now);
+    let t0 = (count_copy && stats::enabled()).then(Instant::now);
     let ours = libc::iovec {
         iov_base: local.cast(),
         iov_len: len,
@@ -759,17 +988,23 @@ fn copy(addr: u64, local: *mut u8, len: usize, write: bool) -> Result<(), Passth
 
 impl GuestMemory for SelfMemory<'_> {
     fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), PassthroughError> {
-        copy(addr, buf.as_mut_ptr(), buf.len(), false)
+        copy(addr, buf.as_mut_ptr(), buf.len(), false, self.count_copy)
     }
 
     fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), PassthroughError> {
-        copy(addr, data.as_ptr().cast_mut(), data.len(), true)
+        copy(
+            addr,
+            data.as_ptr().cast_mut(),
+            data.len(),
+            true,
+            self.count_copy,
+        )
     }
 
     /// The stand-in region outlives every pin on it (it stays for the process's life), so
     /// releasing a pin has nothing to undo.
     fn pin_backing(&self, addr: u64, len: u64, write: bool) -> Result<GuestPin, PassthroughError> {
-        let broker = self.0.ok_or_else(|| {
+        let broker = self.broker.ok_or_else(|| {
             PassthroughError::InvalidArgument("no broker for region backing".into())
         })?;
         let extent = crate::standin::backing(broker, addr, len, write)?;

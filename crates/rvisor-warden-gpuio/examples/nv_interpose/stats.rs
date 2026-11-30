@@ -78,7 +78,9 @@ pub fn record(node: Node, request: u64, sub: u32, ns: u64, ring_ns: u64) {
 
 pub fn forked_child() {
     SAMPLES.force_unlock();
-    *SAMPLES.lock() = None;
+    // Leak any map that another parent thread may have been mutating at fork time
+    // instead of dropping a torn HashMap in the child.
+    std::mem::forget(SAMPLES.lock().take());
     for slot in &EXTRA {
         slot[0].store(0, Relaxed);
         slot[1].store(0, Relaxed);

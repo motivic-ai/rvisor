@@ -15,9 +15,14 @@
 //! syscall or a statically linked libc (an `ioctl` or `mmap` that slips past gets `EBADF`
 //! from the placeholder, and `strace -y` shows it on the node's path). After `fork` the
 //! child's inherited device descriptors are dead and its next open starts a broker of its
-//! own. At exit the process ends its broker and waits for it, so the driver's teardown
-//! counts in its run time as it does natively. The broker connection takes descriptor
-//! numbers the process would otherwise get. Not async-signal-safe.
+//! own; a `vfork` / `CLONE_VM` child shares memory with its parent and passes straight
+//! through without touching the parent's table. OS-descriptor memory uses an in-place
+//! `memfd` stand-in remap (`standin.rs`), which has a concurrent-write window between copy
+//! and remap and shares private pages across `fork` (absent in rvisor, where guest memory is
+//! region-backed). The broker is double-forked so it never appears to `wait(2)`, and at exit
+//! the process ends its broker and waits for its teardown so teardown counts in wall time as
+//! it does natively. The broker connection takes descriptor numbers the process would
+//! otherwise get. Not async-signal-safe.
 //!
 //! Environment: `RVISOR_NV_BROKER` (broker binary, default `rvisor-warden-gpuio` on `PATH`),
 //! `RVISOR_NV_DEV_ROOT` (root holding `dev/` and `proc/`, default `/`), `RVISOR_NV_GPUS`
@@ -128,7 +133,9 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
     if !path.is_null() {
         // SAFETY: `open` takes a NUL-terminated path; libc would read it the same way.
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-        if let Some(node) = state::node_of(bytes) {
+        if let Some(node) = state::node_of(bytes)
+            && !state::is_foreign_process()
+        {
             return match state::open(node, dirfd, path, flags, mode) {
                 Ok(fd) => fd,
                 Err(errno) => {
@@ -141,7 +148,7 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
     }
     let fd = real_openat(dirfd, path, flags, mode);
     // A placeholder closed behind our back left its number in the table.
-    if entry(fd) != 0 {
+    if entry(fd) != 0 && !state::is_foreign_process() {
         state::release(fd);
     }
     fd
@@ -199,7 +206,7 @@ pub unsafe extern "C" fn __openat64_2(d: c_int, path: *const c_char, flags: c_in
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
-    if entry(fd) != 0 {
+    if entry(fd) != 0 && !state::is_foreign_process() {
         state::release(fd);
     }
     real_close(fd)
@@ -208,8 +215,15 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn close_range(first: u32, last: u32, flags: c_int) -> c_int {
     if flags & libc::CLOSE_RANGE_CLOEXEC as c_int == 0 {
+        let mut checked = false;
         for fd in first..=last.min(NFD as u32 - 1) {
             if entry(fd as c_int) != 0 {
+                if !checked {
+                    if state::is_foreign_process() {
+                        break;
+                    }
+                    checked = true;
+                }
                 state::release(fd as c_int);
             }
         }
@@ -239,7 +253,7 @@ pub unsafe extern "C" fn dup3(fd: c_int, to: c_int, flags: c_int) -> c_int {
 }
 
 fn fcntl_any(fd: c_int, cmd: c_int, arg: c_ulong) -> c_int {
-    if proxied(fd) != 0 {
+    if proxied(fd) != 0 && !state::is_foreign_process() {
         let flags = &FLAGS[fd as usize];
         match cmd {
             libc::F_GETFL => return flags.load(Relaxed) as c_int,
@@ -272,6 +286,9 @@ pub unsafe extern "C" fn fcntl64(fd: c_int, cmd: c_int, arg: c_ulong) -> c_int {
 pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
     type Ioctl = unsafe extern "C" fn(c_int, c_ulong, *mut c_void) -> c_int;
     let e = entry(fd);
+    if e != 0 && state::is_foreign_process() {
+        return real!(ioctl(fd, request, arg): Ioctl, -1);
+    }
     if e & PASS != 0 {
         let t0 = Instant::now();
         let ret = real!(ioctl(fd, request, arg): Ioctl, -1);
@@ -309,7 +326,10 @@ fn map(
     off: off_t,
 ) -> *mut c_void {
     let e = proxied(fd);
-    let Some(st) = (e != 0).then(state::get).flatten() else {
+    let Some(st) = (e != 0 && !state::is_foreign_process())
+        .then(state::get)
+        .flatten()
+    else {
         return real!(mmap(addr, len, prot, flags, fd, off): Mmap, libc::MAP_FAILED);
     };
     let t0 = Instant::now();
@@ -397,7 +417,7 @@ fn poll_any(fds: *mut pollfd, n: nfds_t, timeout: Option<Duration>) -> Option<c_
     }
     // SAFETY: `poll` takes `n` entries at `fds`; libc would read and write them the same way.
     let set = unsafe { std::slice::from_raw_parts_mut(fds, n as usize) };
-    if !set.iter().any(|p| proxied(p.fd) != 0) {
+    if !set.iter().any(|p| proxied(p.fd) != 0) || state::is_foreign_process() {
         return None;
     }
     Some(poll_mixed(state::get()?, set, timeout))
@@ -457,7 +477,7 @@ pub unsafe extern "C" fn epoll_ctl(
     fd: c_int,
     event: *mut libc::epoll_event,
 ) -> c_int {
-    if proxied(fd) != 0 {
+    if proxied(fd) != 0 && !state::is_foreign_process() {
         state::log(format_args!("refused epoll_ctl op={op} on device fd {fd}"));
         return fail(libc::EPERM);
     }

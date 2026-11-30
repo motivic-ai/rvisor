@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use rvisor_kernel_core::{ExtentRun, RegionId};
 use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
-use rvisor_warden_gpu::passthrough::{BrokerTransport, PassthroughError};
+use rvisor_warden_gpu::passthrough::{BrokerFdId, BrokerTransport, PassthroughError};
 
 use crate::state::Spin;
 
@@ -27,6 +27,8 @@ struct Backed {
     addr: u64,
     len: u64,
     region: RegionId,
+    broker_fd: BrokerFdId,
+    inode: u64,
 }
 
 static BACKED: Spin<Vec<Backed>> = Spin::new(Vec::new());
@@ -53,24 +55,49 @@ pub fn backing(
         .filter(|_| len > 0 && addr.is_multiple_of(PAGE) && len.is_multiple_of(PAGE))
         .ok_or_else(|| invalid(format!("range {addr:#x}+{len:#x} is not whole pages")))?;
     let mut backed = BACKED.lock();
-    for b in backed.iter() {
-        if addr >= b.addr && end <= b.addr + b.len {
-            return Ok(ExtentRun {
-                region: b.region,
-                offset: addr - b.addr,
-                len,
-            });
+    // Prune any cached entry overlapping `[addr, end)` whose mapping in `/proc/self/maps`
+    // no longer points at its memfd inode (for example after `munmap` + remap at the same
+    // address), so we never hand out a stale memfd or falsely reject a new range.
+    let mut maps_cache: Option<String> = None;
+    let mut i = 0;
+    while i < backed.len() {
+        let b = &backed[i];
+        if addr >= b.addr + b.len || b.addr >= end {
+            i += 1;
+            continue;
         }
-        if addr < b.addr + b.len && b.addr < end {
+        let maps = match &maps_cache {
+            Some(m) => m.as_str(),
+            None => {
+                let m = std::fs::read_to_string("/proc/self/maps")
+                    .map_err(|e| invalid(e.to_string()))?;
+                maps_cache.insert(m).as_str()
+            }
+        };
+        if addr >= b.addr && end <= b.addr + b.len {
+            if maps_matches_inode(maps, addr, end, addr - b.addr, b.inode) {
+                return Ok(ExtentRun {
+                    region: b.region,
+                    offset: addr - b.addr,
+                    len,
+                });
+            }
+            let stale = backed.swap_remove(i);
+            let _ = broker.close_fd(stale.broker_fd);
+            continue;
+        }
+        if maps_matches_inode(maps, b.addr, b.addr + b.len, 0, b.inode) {
             return Err(invalid(format!(
                 "range {addr:#x}+{len:#x} overlaps the stand-in at {:#x}+{:#x}",
                 b.addr, b.len
             )));
         }
+        let stale = backed.swap_remove(i);
+        let _ = broker.close_fd(stale.broker_fd);
     }
     let t0 = std::time::Instant::now();
     let prots = anonymous_prots(addr, end, write)?;
-    let file = memfd(addr, len)?;
+    let (file, inode) = memfd(addr, len)?;
     let broker_fd = broker.import_borrowed_fd(file.as_fd())?;
     let all = libc::PROT_READ | libc::PROT_WRITE;
     // SAFETY: replaces whole pages of this process's own anonymous memory, which
@@ -98,7 +125,13 @@ pub fn backing(
     }
     let region = RegionId(NEXT.fetch_add(1, Relaxed));
     broker.register_region_fd(region, broker_fd);
-    backed.push(Backed { addr, len, region });
+    backed.push(Backed {
+        addr,
+        len,
+        region,
+        broker_fd,
+        inode,
+    });
     crate::stats::note_standin(t0.elapsed());
     crate::state::log(format_args!(
         "stand-in region {:#x} for {addr:#x}+{len:#x}",
@@ -167,8 +200,54 @@ fn anonymous_prots(
     Err(fault)
 }
 
-/// A memory file holding a copy of `[addr, addr + len)`.
-fn memfd(addr: u64, len: u64) -> Result<OwnedFd, PassthroughError> {
+/// True if `[addr, end)` in `/proc/self/maps` is still contiguously backed by shared
+/// mappings of `expected_ino` starting at `expected_off`.
+fn maps_matches_inode(
+    maps: &str,
+    addr: u64,
+    end: u64,
+    expected_off: u64,
+    expected_ino: u64,
+) -> bool {
+    let mut at = addr;
+    for line in maps.lines() {
+        let mut f = line.split_ascii_whitespace();
+        let (Some(range), Some(perms), Some(off_s), Some(_dev), Some(ino_s)) =
+            (f.next(), f.next(), f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        let Some((lo, hi)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(lo), Ok(hi), Ok(vma_off), Ok(ino)) = (
+            u64::from_str_radix(lo, 16),
+            u64::from_str_radix(hi, 16),
+            u64::from_str_radix(off_s, 16),
+            ino_s.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if hi <= at || lo >= end {
+            continue;
+        }
+        if lo > at || ino != expected_ino || perms.as_bytes().get(3) != Some(&b's') {
+            return false;
+        }
+        let want_off = expected_off + (at - addr);
+        if vma_off + (at - lo) != want_off {
+            return false;
+        }
+        at = hi.min(end);
+        if at == end {
+            return true;
+        }
+    }
+    false
+}
+
+/// A memory file holding a copy of `[addr, addr + len)`, and its inode number.
+fn memfd(addr: u64, len: u64) -> Result<(OwnedFd, u64), PassthroughError> {
     let errno = |op| PassthroughError::BrokerErrno {
         op,
         errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
@@ -200,5 +279,10 @@ fn memfd(addr: u64, len: u64) -> Result<OwnedFd, PassthroughError> {
         }
         done += n as u64;
     }
-    Ok(file)
+    // SAFETY: `st` is zeroed POD filled by `fstat` on our live owned descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(errno("fstat"));
+    }
+    Ok((file, st.st_ino))
 }

@@ -126,7 +126,9 @@ Its OS-descriptor region backing (`standin.rs`) exists only because a native pro
 is not region-backed; rvisor's guest memory is. `tests/nv_interpose.rs` keeps it alive in CI.
 
 Experiment-only knobs, not tuning interfaces and not defaults: `RVISOR_GPUIO_SPIN` (ring spin
-iterations before the futex, both sides, read once per process; default 256),
-`ring::take_thread_ring_ns` (per-thread time from ring submission to completion), and the
-interposer's `RVISOR_NV_PASSTHROUGH` and `RVISOR_NV_BROKER_CPU`. What they measured is in
+iterations before the futex, both sides, read once per process; default 256; an operator value of
+`u32::MAX` makes waiting threads busy-spin), `ring::set_thread_ring_timing` /
+`ring::take_thread_ring_ns` (per-thread time from ring submission to completion; off by default so
+the normal hot path pays one TLS load and zero clock reads), and the interposer's
+`RVISOR_NV_PASSTHROUGH` and `RVISOR_NV_BROKER_CPU`. What they measured is in
 `crates/rvisor-warden-gpu/BENCHMARKS.md`, "Where the interposed overhead goes".
