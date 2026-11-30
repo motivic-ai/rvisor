@@ -21,6 +21,8 @@ use crate::passthrough::CapabilityMask;
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT: u8 = 1;
+const ELF64_EHDR_SIZE: usize = 64;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
@@ -592,11 +594,13 @@ impl DriverLayerManifest {
             })?;
 
         let lib_dirs = resolve_search_dirs(
+            &config.host_root,
             &canonical_root,
             &config.extra_host_lib_dirs,
             config.arch.default_host_lib_dirs(),
         )?;
         let bin_dirs = resolve_search_dirs(
+            &config.host_root,
             &canonical_root,
             &config.extra_host_bin_dirs,
             DriverLayerArch::default_host_bin_dirs(),
@@ -652,6 +656,7 @@ impl DriverLayerManifest {
                         &lib_dirs,
                         spec,
                         &config.driver_version,
+                        config.arch,
                     )? {
                         if required {
                             return Err(DriverLayerError::VersionMismatch {
@@ -747,8 +752,9 @@ impl DriverLayerManifest {
 
     /// Materializes every file and relative SONAME symlink into `layer_root`.
     ///
-    /// Guest paths are stripped of their leading `/` and validated to contain only
-    /// normal path components so nothing can be created outside `layer_root`.
+    /// Guest paths must be normalized absolute paths with unique destinations, and
+    /// every intermediate directory under `layer_root` is walked without following
+    /// symlinks so nothing can be created, unlinked, or `chmod`ded outside `layer_root`.
     pub fn materialize(
         &self,
         layer_root: &Path,
@@ -758,22 +764,22 @@ impl DriverLayerManifest {
             path: layer_root.to_path_buf(),
             source,
         })?;
+        let canonical_layer_root =
+            fs::canonicalize(layer_root).map_err(|source| DriverLayerError::Io {
+                path: layer_root.to_path_buf(),
+                source,
+            })?;
+        let mut materialized = BTreeSet::new();
 
         for entry in &self.entries {
             let rel = guest_relative_path(&entry.guest_path)?;
-            let dest = layer_root.join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|source| DriverLayerError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
+            if !materialized.insert(rel.clone()) {
+                return Err(DriverLayerError::InvalidConfig(format!(
+                    "duplicate guest path {} in manifest",
+                    entry.guest_path.display()
+                )));
             }
-            if dest.symlink_metadata().is_ok() {
-                fs::remove_file(&dest).map_err(|source| DriverLayerError::Io {
-                    path: dest.clone(),
-                    source,
-                })?;
-            }
+            let dest = prepare_confined_dest(&canonical_layer_root, &rel)?;
 
             let copied = match mode {
                 MaterializeMode::HardlinkOrCopy => match fs::hard_link(&entry.host_path, &dest) {
@@ -810,19 +816,13 @@ impl DriverLayerManifest {
             for link in &entry.symlinks {
                 validate_symlink_target(&link.target)?;
                 let link_rel = guest_relative_path(&link.guest_path)?;
-                let link_dest = layer_root.join(link_rel);
-                if let Some(parent) = link_dest.parent() {
-                    fs::create_dir_all(parent).map_err(|source| DriverLayerError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    })?;
+                if !materialized.insert(link_rel.clone()) {
+                    return Err(DriverLayerError::InvalidConfig(format!(
+                        "colliding guest path {} in manifest",
+                        link.guest_path.display()
+                    )));
                 }
-                if link_dest.symlink_metadata().is_ok() {
-                    fs::remove_file(&link_dest).map_err(|source| DriverLayerError::Io {
-                        path: link_dest.clone(),
-                        source,
-                    })?;
-                }
+                let link_dest = prepare_confined_dest(&canonical_layer_root, &link_rel)?;
                 create_symlink(Path::new(&link.target), &link_dest)?;
             }
         }
@@ -884,6 +884,12 @@ fn validate_guest_dir(path: &Path, field: &str) -> Result<(), DriverLayerError> 
 }
 
 fn guest_relative_path(guest_path: &Path) -> Result<PathBuf, DriverLayerError> {
+    if !guest_path.is_absolute() {
+        return Err(DriverLayerError::InvalidConfig(format!(
+            "guest path {} must be an absolute path",
+            guest_path.display()
+        )));
+    }
     let mut rel = PathBuf::new();
     for comp in guest_path.components() {
         match comp {
@@ -905,6 +911,90 @@ fn guest_relative_path(guest_path: &Path) -> Result<PathBuf, DriverLayerError> {
     Ok(rel)
 }
 
+/// Walks and creates parent directories under `canonical_layer_root` one normal
+/// component at a time without following any pre-existing symlink, verifies the
+/// resolved parent stays inside `canonical_layer_root`, and removes any pre-existing
+/// leaf file/symlink at the destination.
+fn prepare_confined_dest(
+    canonical_layer_root: &Path,
+    rel: &Path,
+) -> Result<PathBuf, DriverLayerError> {
+    let file_name = rel.file_name().ok_or_else(|| {
+        DriverLayerError::InvalidConfig(format!("guest path {} has no file name", rel.display()))
+    })?;
+    let mut cur = canonical_layer_root.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(DriverLayerError::InvalidConfig(format!(
+                    "guest path {} contains non-normal component",
+                    rel.display()
+                )));
+            };
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        let canonical = fs::canonicalize(&cur).unwrap_or_else(|_| cur.clone());
+                        return Err(DriverLayerError::PathEscape {
+                            path: cur,
+                            canonical,
+                            root: canonical_layer_root.to_path_buf(),
+                        });
+                    }
+                    if !meta.is_dir() {
+                        return Err(DriverLayerError::Io {
+                            path: cur,
+                            source: io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "intermediate component is not a directory",
+                            ),
+                        });
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur).map_err(|source| DriverLayerError::Io {
+                        path: cur.clone(),
+                        source,
+                    })?;
+                }
+                Err(source) => {
+                    return Err(DriverLayerError::Io { path: cur, source });
+                }
+            }
+        }
+    }
+    let canonical_parent = fs::canonicalize(&cur).map_err(|source| DriverLayerError::Io {
+        path: cur.clone(),
+        source,
+    })?;
+    if !canonical_parent.starts_with(canonical_layer_root) {
+        return Err(DriverLayerError::PathEscape {
+            path: cur,
+            canonical: canonical_parent,
+            root: canonical_layer_root.to_path_buf(),
+        });
+    }
+
+    let dest = canonical_parent.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.is_dir() {
+            return Err(DriverLayerError::Io {
+                path: dest,
+                source: io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination path is a directory",
+                ),
+            });
+        }
+        fs::remove_file(&dest).map_err(|source| DriverLayerError::Io {
+            path: dest.clone(),
+            source,
+        })?;
+    }
+    Ok(dest)
+}
+
 fn validate_symlink_target(target: &str) -> Result<(), DriverLayerError> {
     if target.is_empty()
         || target.contains('/')
@@ -920,6 +1010,7 @@ fn validate_symlink_target(target: &str) -> Result<(), DriverLayerError> {
 }
 
 fn resolve_search_dirs(
+    host_root: &Path,
     canonical_root: &Path,
     extra: &[PathBuf],
     defaults: &[&str],
@@ -928,37 +1019,81 @@ fn resolve_search_dirs(
     let mut seen = BTreeSet::new();
 
     for dir in extra {
+        for comp in dir.components() {
+            match comp {
+                Component::RootDir | Component::Normal(_) => {}
+                Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                    return Err(DriverLayerError::InvalidConfig(format!(
+                        "extra search directory {} must not contain '.', '..', or path prefixes",
+                        dir.display()
+                    )));
+                }
+            }
+        }
         let candidate = if dir.is_absolute() {
+            if !dir.starts_with(canonical_root) && !dir.starts_with(host_root) {
+                return Err(DriverLayerError::PathEscape {
+                    path: dir.clone(),
+                    canonical: dir.clone(),
+                    root: canonical_root.to_path_buf(),
+                });
+            }
             dir.clone()
         } else {
             canonical_root.join(dir)
         };
-        if let Ok(canon) = fs::canonicalize(&candidate) {
-            if !canon.starts_with(canonical_root) {
-                return Err(DriverLayerError::PathEscape {
-                    path: candidate,
-                    canonical: canon,
-                    root: canonical_root.to_path_buf(),
-                });
+        match fs::canonicalize(&candidate) {
+            Ok(canon) => {
+                if !canon.starts_with(canonical_root) {
+                    return Err(DriverLayerError::PathEscape {
+                        path: candidate,
+                        canonical: canon,
+                        root: canonical_root.to_path_buf(),
+                    });
+                }
+                if canon.is_dir() && seen.insert(canon.clone()) {
+                    dirs.push(canon);
+                }
             }
-            if canon.is_dir() && seen.insert(canon.clone()) {
-                dirs.push(canon);
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(source) => {
+                return Err(DriverLayerError::Io {
+                    path: candidate,
+                    source,
+                });
             }
         }
     }
 
     for rel in defaults {
         let candidate = canonical_root.join(rel);
-        if let Ok(canon) = fs::canonicalize(&candidate) {
-            if !canon.starts_with(canonical_root) {
-                return Err(DriverLayerError::PathEscape {
-                    path: candidate,
-                    canonical: canon,
-                    root: canonical_root.to_path_buf(),
-                });
+        match fs::canonicalize(&candidate) {
+            Ok(canon) => {
+                if !canon.starts_with(canonical_root) {
+                    return Err(DriverLayerError::PathEscape {
+                        path: candidate,
+                        canonical: canon,
+                        root: canonical_root.to_path_buf(),
+                    });
+                }
+                if canon.is_dir() && seen.insert(canon.clone()) {
+                    dirs.push(canon);
+                }
             }
-            if canon.is_dir() && seen.insert(canon.clone()) {
-                dirs.push(canon);
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(source) => {
+                return Err(DriverLayerError::Io {
+                    path: candidate,
+                    source,
+                });
             }
         }
     }
@@ -1029,6 +1164,7 @@ fn detect_mismatched_version(
     search_dirs: &[PathBuf],
     spec: &LibrarySpec,
     expected_version: &str,
+    arch: DriverLayerArch,
 ) -> Result<Option<String>, DriverLayerError> {
     let prefix = format!("{}.", spec.stem);
     for dir in search_dirs {
@@ -1045,6 +1181,15 @@ fn detect_mismatched_version(
                     root: canonical_root.to_path_buf(),
                 });
             }
+            let Ok(meta) = fs::metadata(&canonical) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if validate_elf64(&canonical, DriverFileKind::Library, arch).is_err() {
+                continue;
+            }
             if let Some(name) = canonical.file_name().and_then(|n| n.to_str())
                 && let Some(ver) = extract_driver_version_suffix(name, &prefix)
                 && ver != expected_version
@@ -1054,16 +1199,48 @@ fn detect_mismatched_version(
         }
 
         // 2. Scan directory entries for `<stem>.<other_version>` (handles libraries
-        //    without SONAME symlinks like `libnvidia-gpucomp.so.<ver>`).
+        //    without SONAME symlinks like `libnvidia-gpucomp.so.<ver>`), enforcing
+        //    root confinement, regular-file check, and ELF64 architecture match.
         let Ok(read_dir) = fs::read_dir(dir) else {
             continue;
         };
         let mut versions = BTreeSet::new();
         for entry in read_dir.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && let Some(ver) = extract_driver_version_suffix(name, &prefix)
-                && ver != expected_version
-            {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(ver) = extract_driver_version_suffix(name, &prefix) else {
+                continue;
+            };
+            if ver == expected_version {
+                continue;
+            }
+            let candidate = entry.path();
+            let canonical = match fs::canonicalize(&candidate) {
+                Ok(p) => p,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(DriverLayerError::Io {
+                        path: candidate,
+                        source,
+                    });
+                }
+            };
+            if !canonical.starts_with(canonical_root) {
+                return Err(DriverLayerError::PathEscape {
+                    path: candidate,
+                    canonical,
+                    root: canonical_root.to_path_buf(),
+                });
+            }
+            let Ok(meta) = fs::metadata(&canonical) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if validate_elf64(&canonical, DriverFileKind::Library, arch).is_ok() {
                 versions.insert(ver.to_owned());
             }
         }
@@ -1099,11 +1276,17 @@ fn validate_elf64(
         path: path.to_path_buf(),
         source,
     })?;
-    let mut hdr = [0u8; 20];
+    let mut hdr = [0u8; ELF64_EHDR_SIZE];
     if let Err(err) = file.read_exact(&mut hdr) {
-        return Err(DriverLayerError::InvalidElf {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            return Err(DriverLayerError::InvalidElf {
+                path: path.to_path_buf(),
+                reason: format!("truncated ELF64 header (< {ELF64_EHDR_SIZE} bytes): {err}"),
+            });
+        }
+        return Err(DriverLayerError::Io {
             path: path.to_path_buf(),
-            reason: format!("truncated ELF header: {err}"),
+            source: err,
         });
     }
     if hdr[0..4] != ELF_MAGIC {
@@ -1122,6 +1305,12 @@ fn validate_elf64(
         return Err(DriverLayerError::InvalidElf {
             path: path.to_path_buf(),
             reason: format!("expected little-endian ELFDATA2LSB (1), got {}", hdr[5]),
+        });
+    }
+    if hdr[6] != EV_CURRENT {
+        return Err(DriverLayerError::InvalidElf {
+            path: path.to_path_buf(),
+            reason: format!("expected ELF EV_CURRENT (1), got {}", hdr[6]),
         });
     }
     let e_type = u16::from_le_bytes([hdr[16], hdr[17]]);

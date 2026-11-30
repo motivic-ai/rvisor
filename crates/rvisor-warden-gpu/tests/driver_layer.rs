@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_warden_gpu::driver_layer::{
-    DriverFileKind, DriverLayerArch, DriverLayerConfig, DriverLayerError, DriverLayerManifest,
-    MaterializeMode,
+    DriverFileKind, DriverLayerArch, DriverLayerConfig, DriverLayerEntry, DriverLayerError,
+    DriverLayerManifest, DriverSymlink, MaterializeMode,
 };
 use rvisor_warden_gpu::inventory::host_gpu_inventory;
 use rvisor_warden_gpu::passthrough::CapabilityMask;
@@ -470,6 +470,150 @@ fn rejects_invalid_config_and_symlink_escapes_outside_host_root() {
             ),
             "symlink escaping host_root must fail closed with PathEscape"
         );
+    }
+
+    // Non-existent `..` and out-of-root absolute paths in `extra_host_lib_dirs`
+    // must fail closed lexically (no host-filesystem existence oracle).
+    let mut dotdot_cfg = DriverLayerConfig::new(
+        host.path(),
+        ver,
+        DriverLayerArch::X86_64,
+        CapabilityMask::COMPUTE,
+    );
+    dotdot_cfg
+        .extra_host_lib_dirs
+        .push(PathBuf::from("../definitely-does-not-exist-rvisor"));
+    assert!(matches!(
+        DriverLayerManifest::discover(&dotdot_cfg),
+        Err(DriverLayerError::InvalidConfig(_))
+    ));
+
+    let mut outside_abs_cfg = DriverLayerConfig::new(
+        host.path(),
+        ver,
+        DriverLayerArch::X86_64,
+        CapabilityMask::COMPUTE,
+    );
+    outside_abs_cfg
+        .extra_host_lib_dirs
+        .push(outside.path().join("nonexistent-subdir"));
+    assert!(matches!(
+        DriverLayerManifest::discover(&outside_abs_cfg),
+        Err(DriverLayerError::PathEscape { .. })
+    ));
+}
+
+#[test]
+fn materialize_rejects_symlink_escape_collisions_and_relative_guest_paths() {
+    let host = TempDir::new("mat-host");
+    let ver = "580.95.05";
+    let lib = host
+        .path()
+        .join(format!("usr/lib/x86_64-linux-gnu/libcuda.so.{ver}"));
+    write_file(&lib, &elf64(ET_DYN, EM_X86_64, b"cuda"));
+
+    let manifest = DriverLayerManifest::discover(&DriverLayerConfig::new(
+        host.path(),
+        ver,
+        DriverLayerArch::X86_64,
+        CapabilityMask::COMPUTE,
+    ))
+    .expect("discover");
+
+    // 1. Pre-existing intermediate symlink inside layer_root must fail closed with PathEscape.
+    #[cfg(unix)]
+    {
+        let layer = TempDir::new("mat-layer-escape");
+        let outside = TempDir::new("mat-outside");
+        symlink_file(outside.path(), &layer.path().join("usr"));
+        let err = manifest
+            .materialize(layer.path(), MaterializeMode::Copy)
+            .expect_err("symlink inside layer_root must fail closed");
+        assert!(matches!(err, DriverLayerError::PathEscape { .. }));
+        assert!(
+            fs::read_dir(outside.path()).unwrap().next().is_none(),
+            "nothing may be created outside layer_root"
+        );
+    }
+
+    // 2. Relative guest_path in a manually constructed manifest must be rejected.
+    let mut bad_rel = manifest.clone();
+    bad_rel.entries[0].guest_path = PathBuf::from("usr/lib/libcuda.so.580.95.05");
+    let layer_rel = TempDir::new("mat-rel");
+    assert!(matches!(
+        bad_rel.materialize(layer_rel.path(), MaterializeMode::Copy),
+        Err(DriverLayerError::InvalidConfig(_))
+    ));
+
+    // 3. Duplicate/colliding guest paths in a manually constructed manifest must be rejected.
+    let mut dup_manifest = manifest.clone();
+    let clone_entry = DriverLayerEntry {
+        symlinks: vec![DriverSymlink {
+            guest_path: dup_manifest.entries[0].guest_path.clone(),
+            target: "libcuda.so.580.95.05".to_owned(),
+        }],
+        ..dup_manifest.entries[0].clone()
+    };
+    dup_manifest.entries = vec![clone_entry];
+    let layer_dup = TempDir::new("mat-dup");
+    assert!(matches!(
+        dup_manifest.materialize(layer_dup.path(), MaterializeMode::Copy),
+        Err(DriverLayerError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn mismatch_scan_validates_elf_confinement_and_full_elf64_header() {
+    let host = TempDir::new("mismatch-checks");
+    let lib_dir = host.path().join("usr/lib/x86_64-linux-gnu");
+
+    // 1. A 32-bit library or directory with another version must NOT trigger VersionMismatch.
+    write_file(
+        &lib_dir.join("libcuda.so.580.178.04"),
+        &elf32(ET_DYN, 3 /* EM_386 */),
+    );
+    fs::create_dir_all(lib_dir.join("libcuda.so.580.199.00")).unwrap();
+    let cfg = DriverLayerConfig::new(
+        host.path(),
+        "580.95.05",
+        DriverLayerArch::X86_64,
+        CapabilityMask::COMPUTE,
+    );
+    assert!(matches!(
+        DriverLayerManifest::discover(&cfg),
+        Err(DriverLayerError::MissingRequired { .. })
+    ));
+
+    // 2. Truncated 32-byte ELF64 header (< 64-byte Elf64_Ehdr) must fail with InvalidElf.
+    let mut trunc = elf64(ET_DYN, EM_X86_64, b"");
+    trunc.truncate(32);
+    write_file(&lib_dir.join("libcuda.so.580.95.05"), &trunc);
+    assert!(matches!(
+        DriverLayerManifest::discover(&cfg),
+        Err(DriverLayerError::InvalidElf { .. })
+    ));
+
+    // 3. Wrong e_ident[6] (EV_CURRENT != 1) must fail with InvalidElf.
+    let mut bad_ev = elf64(ET_DYN, EM_X86_64, b"");
+    bad_ev[6] = 0;
+    write_file(&lib_dir.join("libcuda.so.580.95.05"), &bad_ev);
+    assert!(matches!(
+        DriverLayerManifest::discover(&cfg),
+        Err(DriverLayerError::InvalidElf { .. })
+    ));
+
+    // 4. Escaping symlink under another version in step 2 scan must fail closed with PathEscape.
+    #[cfg(unix)]
+    {
+        fs::remove_file(lib_dir.join("libcuda.so.580.95.05")).unwrap();
+        let outside = TempDir::new("mismatch-escape");
+        let ext = outside.path().join("libcuda.so.580.200.00");
+        write_file(&ext, &elf64(ET_DYN, EM_X86_64, b""));
+        symlink_file(&ext, &lib_dir.join("libcuda.so.580.200.00"));
+        assert!(matches!(
+            DriverLayerManifest::discover(&cfg),
+            Err(DriverLayerError::PathEscape { .. })
+        ));
     }
 }
 
