@@ -2479,9 +2479,12 @@ fn gvisor_cubic_slow_start_loss_and_congestion_avoidance() {
         &[],
     );
     let _ = net.drain_all_tx();
-    let cwnd_loss = net.stack.tcp_engine().hot_row(sock).unwrap().cwnd;
+    // PRR (RFC 6937) paces cwnd through the recovery; like gVisor's test, which looks after
+    // `leaveRecovery`, check the window recovery ends at.
+    let hot = net.stack.tcp_engine().hot_row(sock).unwrap();
+    assert!(hot.cwnd < cwnd1, "recovery reduces cwnd");
     assert!(
-        cwnd_loss < cwnd1 && cwnd_loss > cwnd1 / 2,
+        hot.ssthresh < cwnd1 && hot.ssthresh > cwnd1 / 2,
         "CUBIC beta=0.7 reduction"
     );
 }

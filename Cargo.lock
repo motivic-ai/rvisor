@@ -1259,6 +1259,7 @@ dependencies = [
  "ring",
  "rvisor-protocol",
  "rvisor-rpc",
+ "socket2",
 ]
 
 [[package]]
