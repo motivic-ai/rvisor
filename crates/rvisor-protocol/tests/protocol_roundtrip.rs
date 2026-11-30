@@ -1555,6 +1555,68 @@ fn peer_auth_input_and_mac_test_vector() {
     assert_eq!(parse_peer_key("a\tb"), None);
 }
 
+#[test]
+fn warden_console_resize_roundtrip_and_version_gating() {
+    let msg = WardenControlMessage::ConsoleResize {
+        rows: 42,
+        cols: 132,
+    };
+
+    // Round-trips cleanly at CONSOLE_PROTOCOL_VERSION (v3) with exact 4-byte LE payload.
+    let frame = msg
+        .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, 777)
+        .expect("encode ConsoleResize at v3");
+    let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).expect("decode ConsoleResize");
+    assert_eq!(hdr.version, rvisor_protocol::CONSOLE_PROTOCOL_VERSION);
+    assert_eq!(hdr.msg_type, 114);
+    assert_eq!(hdr.payload_len, 4);
+    assert_eq!(hdr.correlation_id, 777);
+    assert_eq!(decoded, msg);
+    assert_eq!(
+        &frame[FrameHeader::WIRE_LEN..],
+        &[42u16.to_le_bytes(), 132u16.to_le_bytes()].concat()
+    );
+
+    // Rejected on encode and decode at v1 and v2 (and via default v2 encode_frame).
+    for old in [1u16, 2u16] {
+        assert_eq!(
+            msg.encode_frame_with_version(old, 1),
+            Err(WireError::UnsupportedVersion(old))
+        );
+        assert_eq!(
+            WardenControlMessage::decode_payload(old, 114, &frame[FrameHeader::WIRE_LEN..]),
+            Err(WireError::UnsupportedVersion(old))
+        );
+    }
+    assert_eq!(
+        msg.encode_frame(1),
+        Err(WireError::UnsupportedVersion(
+            rvisor_protocol::DEFAULT_FRAME_VERSION
+        ))
+    );
+
+    // Truncated and oversized payloads are rejected.
+    assert_eq!(
+        WardenControlMessage::decode_payload(
+            rvisor_protocol::CONSOLE_PROTOCOL_VERSION,
+            114,
+            &[24, 0]
+        ),
+        Err(WireError::BufferTooShort {
+            expected: 4,
+            actual: 2,
+        })
+    );
+    assert_eq!(
+        WardenControlMessage::decode_payload(
+            rvisor_protocol::CONSOLE_PROTOCOL_VERSION,
+            114,
+            &[24, 0, 80, 0, 99]
+        ),
+        Err(WireError::TrailingBytes(1))
+    );
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

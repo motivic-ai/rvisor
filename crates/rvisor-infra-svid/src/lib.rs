@@ -9,9 +9,11 @@
 
 pub mod attest;
 pub mod ca;
+pub mod gcp_attest;
 pub mod identity;
 pub mod ticket;
 pub mod tls;
+pub mod transport;
 pub mod x509;
 
 pub use attest::{
@@ -22,6 +24,10 @@ pub use ca::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS,
     Ed25519KeyMaterial, IntermediateCa, LeafSvid, RootCa, TrustBundle, TrustBundleStore,
     TwoLoopAuthority, now_unix_secs,
+};
+pub use gcp_attest::{
+    DEFAULT_GCP_ISSUER, DEFAULT_GCP_MAX_CLOCK_SKEW_SECS, GcpIdTokenAttestor, GcpIdTokenConfig,
+    GcpJwtAlgorithm, GcpTrustKey, MAX_GCP_JWT_LEN, sign_gcp_jwt_eddsa,
 };
 pub use identity::{AllowedPeers, PeerPolicy, SvidError, SvidId, SvidRole, SvidRoleKind};
 pub use ticket::{
@@ -34,5 +40,9 @@ pub use tls::{
     build_mtls_client_config, build_mtls_client_config_with_verifier, build_mtls_server_config,
     build_mtls_server_config_with_verifier, extract_peer_svid, peer_svid_from_client_conn,
     peer_svid_from_server_conn,
+};
+pub use transport::{
+    DEFAULT_RENEW_AT_FRACTION, LeafRotationSchedule, MtlsClientStream, MtlsServerStream,
+    MtlsTcpAcceptor, MtlsTcpConnector, MtlsTransportError, SvidRotationGuard, SvidRotationWorker,
 };
 pub use x509::ParsedCert;
