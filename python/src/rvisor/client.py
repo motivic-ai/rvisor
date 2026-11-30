@@ -62,6 +62,7 @@ from .types import (
     validate_path_segment,
     validate_request_id,
 )
+from .workflows import WorkflowsMixin
 
 
 ENV_API_URL_KEYS = (
@@ -119,7 +120,7 @@ def generate_request_id() -> str:
     return secrets.token_hex(16)
 
 
-class Client:
+class Client(WorkflowsMixin):
     """Control-plane client implementing the Issue #4 contract over HTTP/1.1 and `RVRP` v2.
 
     An explicit `url` replaces both `RVISOR_API_URL` and `RVISOR_RPC_URL` (an `rvrp://` /
