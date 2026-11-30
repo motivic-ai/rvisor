@@ -307,7 +307,7 @@ impl Client {
         self.rpc.as_ref().map(RpcTransport::url)
     }
 
-    fn http(&self) -> Result<&HttpTransport> {
+    pub(crate) fn http(&self) -> Result<&HttpTransport> {
         self.http.as_ref().ok_or_else(|| {
             Error::InvalidConfig(format!(
                 "this call needs an HTTP API URL ({ENV_API_URL}); the client only has RVRP endpoint `{}`",
@@ -1245,7 +1245,7 @@ impl Client {
     }
 }
 
-fn append_tenant_query(path: String, tenant_id: Option<u64>) -> Result<String> {
+pub(crate) fn append_tenant_query(path: String, tenant_id: Option<u64>) -> Result<String> {
     match tenant_id {
         None => Ok(path),
         Some(0) => Err(Error::InvalidInput(
@@ -1308,7 +1308,7 @@ fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {
     }
 }
 
-fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16]) -> Result<()> {
+pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16]) -> Result<()> {
     if ok_statuses.contains(&resp.status) {
         return Ok(());
     }

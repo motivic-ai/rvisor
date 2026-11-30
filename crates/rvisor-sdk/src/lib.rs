@@ -19,7 +19,9 @@
 
 pub mod client;
 pub mod console;
+pub mod cron;
 pub mod error;
+pub mod functions;
 mod http;
 pub mod ingress_certs;
 pub mod json;
@@ -34,7 +36,16 @@ pub use client::{
 pub use console::{
     AttachOptions, ConsoleEvent, ConsoleExit, ConsoleSession, ConsoleWriter, SandboxOutput,
 };
+pub use cron::{
+    CreateCronTriggerRequest, CronTrigger, CronTriggerList, DeleteCronTriggerResponse,
+    MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_TRIGGER_NAME_LEN, UpdateCronTriggerRequest,
+    validate_cron_trigger_name,
+};
 pub use error::{Error, Result};
+pub use functions::{
+    CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionPool, FunctionPoolList,
+    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, UpdateFunctionPoolRequest, validate_function_name,
+};
 pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
 };
