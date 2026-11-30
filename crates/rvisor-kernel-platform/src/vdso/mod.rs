@@ -947,7 +947,7 @@ impl VvarUpdater {
         let mut center = nominal;
         if let Some((c0, m0)) = self.rate_origin
             && counter > c0
-            && host_mono_ns >= m0.saturating_add(TRACKING_MIN_BASELINE_NS)
+            && host_mono_ns.saturating_sub(m0) >= TRACKING_MIN_BASELINE_NS
         {
             center = u128::from(counter - c0) * 1_000_000_000 / u128::from(host_mono_ns - m0);
             if !trusted(center) {
@@ -1118,6 +1118,10 @@ impl VvarUpdater {
         clocks: impl FnMut() -> (u64, u64),
         raise_syscall_clock: impl FnOnce(u64),
     ) -> Result<VvarData, VvarError> {
+        if freq_hz == 0 {
+            self.fall_back_with(publish_counter, raise_syscall_clock);
+            return Err(VvarError::InvalidFrequency);
+        }
         let Some((counter, mono_ns, real_ns)) =
             sample_clocks_bracketed(freq_hz, read_counter, clocks)
         else {
