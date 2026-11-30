@@ -2432,16 +2432,25 @@ fn raft_auto_compaction_lagging_follower_install_snapshot_catchup() {
             .unwrap();
     }
 
-    // Wait for leader's automatic compaction to advance snapshot_index past `lagging_pre_idx`.
+    // Wait for ALL non-partitioned voters (both leader and healthy follower) to auto-compact past
+    // `lagging_pre_idx`. Waiting only for the leader races if the partitioned follower returns
+    // with a higher term, causes the leader to step down, and the uncompacted healthy follower
+    // wins the election and catches up the lagging follower via plain AppendEntries.
     let deadline = Instant::now() + Duration::from_secs(10);
-    let leader_snap_idx = loop {
-        let snap = cluster.replicas[&leader_id].raft.snapshot_index();
-        if snap > lagging_pre_idx + 20 {
-            break snap;
+    let min_healthy_snap_idx = loop {
+        let min_snap = cluster
+            .replicas
+            .iter()
+            .filter(|&(&id, _)| id != lagging_id)
+            .map(|(_, rep)| rep.raft.snapshot_index())
+            .min()
+            .unwrap_or(0);
+        if min_snap > lagging_pre_idx + 20 {
+            break min_snap;
         }
         assert!(
             Instant::now() < deadline,
-            "leader did not auto-compact past lagging follower (snap={snap}, lagging={lagging_pre_idx})"
+            "healthy voters did not all auto-compact past lagging follower (min_snap={min_snap}, lagging={lagging_pre_idx})"
         );
         thread::sleep(Duration::from_millis(25));
     };
@@ -2455,22 +2464,35 @@ fn raft_auto_compaction_lagging_follower_install_snapshot_catchup() {
     .unwrap();
     cli.counter_add(ctr.object_id, 7, true).unwrap();
     let tail_commit = cluster.replicas[&leader_id].raft.commit_index();
-    assert!(tail_commit > leader_snap_idx);
+    assert!(tail_commit > min_healthy_snap_idx);
 
     // Heal partition; lagging follower must catch up via InstallSnapshot + tail without loss/duplication.
     cluster.replicas[&lagging_id].raft.set_partitioned(false);
     cluster.wait_all_applied(tail_commit, Duration::from_secs(15));
-    assert!(
-        cluster.replicas[&lagging_id].raft.snapshot_index() >= leader_snap_idx,
-        "lagging follower should have installed snapshot >= {leader_snap_idx}, got {}",
-        cluster.replicas[&lagging_id].raft.snapshot_index()
-    );
+    // Poll briefly for `snapshot_index()` publication in case `applied_index` was observed before
+    // `publish_status()` stored `persisted_snapshot_index` on weakly ordered architectures.
+    let snap_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got_snap = cluster.replicas[&lagging_id].raft.snapshot_index();
+        if got_snap >= min_healthy_snap_idx {
+            break;
+        }
+        assert!(
+            Instant::now() < snap_deadline,
+            "lagging follower should have installed snapshot >= {min_healthy_snap_idx}, got {got_snap}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 
-    // Fail over to verify the caught-up follower has exact state (no lost or duplicated writes).
+    // Fail over from whichever voter currently leads to verify the caught-up follower has exact
+    // state (no lost or duplicated writes).
     drop(cli);
-    cluster.kill_node(leader_id);
+    let current_leader = cluster
+        .wait_for_leader(Duration::from_secs(10), None)
+        .expect("leader before failover");
+    cluster.kill_node(current_leader);
     let new_leader = cluster
-        .wait_for_leader(Duration::from_secs(30), Some(leader_id))
+        .wait_for_leader(Duration::from_secs(30), Some(current_leader))
         .expect("new leader after failover");
     let mut new_cli = cluster.replicas[&new_leader].client();
 
