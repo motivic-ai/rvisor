@@ -131,21 +131,25 @@ fn install<B: BrokerTransport + 'static>(
         leases: Mutex::new(BTreeMap::new()),
     });
     vfs.register_file_ops(NVIDIA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
+    let mut created: Vec<Vec<u8>> = Vec::with_capacity(gpus as usize + 2);
+    let mut create = |name: &[u8], rdev: u64, tag: u64| -> Result<(), Errno> {
+        if let Err(err) = add_node(thread, dev, name, rdev, NVIDIA_FILE_KIND, tag) {
+            for prev in created.iter().rev() {
+                let _ = dev.unlink(thread, dev.root_dentry(), prev);
+            }
+            return Err(err);
+        }
+        created.push(name.to_vec());
+        Ok(())
+    };
     let ctl = makedev(NVIDIA_MAJOR, NVIDIA_CTL_MINOR);
-    add_node(thread, dev, b"nvidiactl", ctl, NVIDIA_FILE_KIND, NODE_CTL)?;
+    create(b"nvidiactl", ctl, NODE_CTL)?;
     let uvm = makedev(NVIDIA_UVM_MAJOR, 0);
-    add_node(thread, dev, b"nvidia-uvm", uvm, NVIDIA_FILE_KIND, NODE_UVM)?;
+    create(b"nvidia-uvm", uvm, NODE_UVM)?;
     for minor in 0..gpus {
         let name = format!("nvidia{minor}");
         let rdev = makedev(NVIDIA_MAJOR, minor);
-        add_node(
-            thread,
-            dev,
-            name.as_bytes(),
-            rdev,
-            NVIDIA_FILE_KIND,
-            u64::from(minor),
-        )?;
+        create(name.as_bytes(), rdev, u64::from(minor))?;
     }
     Ok(file)
 }
