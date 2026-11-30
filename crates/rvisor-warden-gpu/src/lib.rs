@@ -17,6 +17,7 @@ pub mod abi;
 #[cfg(target_os = "linux")]
 pub mod broker_transport;
 pub mod chardev;
+mod chardev_handover;
 pub mod cuda_checkpoint;
 pub mod driver_layer;
 pub mod dxg;
