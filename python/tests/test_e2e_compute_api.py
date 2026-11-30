@@ -6,12 +6,15 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from typing import Any
 
 from test_functions_cron import _MockFunctionsCronServer
@@ -136,6 +139,10 @@ class E2EComputeApiTests(unittest.TestCase):
             }
             self.assertEqual(non_strict["functions_control_plane_crud"].status, "skip")
             self.assertEqual(non_strict["cron_triggers_control_plane_crud"].status, "skip")
+            self.assertEqual(non_strict["version_endpoint_and_binary_version_header"].status, "skip")
+            self.assertEqual(non_strict["sandbox_constraints_and_attach_ticket"].status, "skip")
+            self.assertEqual(non_strict["workflows_control_plane_crud_and_run"].status, "skip")
+            self.assertEqual(non_strict["bare_runtime_admin_only_enforcement"].status, "skip")
 
             strict = {
                 r.name: r
@@ -143,6 +150,10 @@ class E2EComputeApiTests(unittest.TestCase):
             }
             self.assertEqual(strict["functions_control_plane_crud"].status, "fail")
             self.assertEqual(strict["cron_triggers_control_plane_crud"].status, "fail")
+            self.assertEqual(strict["version_endpoint_and_binary_version_header"].status, "fail")
+            self.assertEqual(strict["sandbox_constraints_and_attach_ticket"].status, "fail")
+            self.assertEqual(strict["workflows_control_plane_crud_and_run"].status, "fail")
+            self.assertEqual(strict["bare_runtime_admin_only_enforcement"].status, "fail")
 
     def test_missing_api_url_reports_availability_case(self) -> None:
         non_strict = {
@@ -158,6 +169,42 @@ class E2EComputeApiTests(unittest.TestCase):
         }
         self.assertEqual(strict["compute_control_plane_api_available"].status, "fail")
         self.assertEqual(strict["compute_data_service_available"].status, "fail")
+
+    def test_client_env_preserves_rvisor_rpc_url(self) -> None:
+        self.assertIn("RVISOR_RPC_URL", self.e2e._CLIENT_ENV_KEYS)
+        with tempfile.TemporaryDirectory(prefix="rvisor-e2e-client-env-") as tmpdir:
+            env_path = Path(tmpdir) / "client.env"
+            env_path.write_text(
+                "RVISOR_API_URL=http://127.0.0.1:8080\n"
+                "RVISOR_API_KEY=rvk_test_key\n"
+                "RVISOR_RPC_URL=rvrp://127.0.0.1:9090\n"
+                "RVISOR_SPEC_DIGEST=" + ("a" * 64) + "\n"
+                "UNRELATED_KEY=ignored\n",
+                encoding="utf-8",
+            )
+            parsed = self.e2e._read_client_env(str(env_path))
+            self.assertEqual(parsed["RVISOR_API_URL"], "http://127.0.0.1:8080")
+            self.assertEqual(parsed["RVISOR_API_KEY"], "rvk_test_key")
+            self.assertEqual(parsed["RVISOR_RPC_URL"], "rvrp://127.0.0.1:9090")
+            self.assertEqual(parsed["RVISOR_SPEC_DIGEST"], "a" * 64)
+            self.assertNotIn("UNRELATED_KEY", parsed)
+
+    def test_binary_version_in_banner_and_json_summary(self) -> None:
+        self.assertEqual(self.e2e._BINARY_VERSION, "v1")
+        json_buf = io.StringIO()
+        with redirect_stdout(json_buf):
+            rc = self.e2e.main(["--self-test", "--tier", "g1", "--json"])
+        self.assertEqual(rc, 0, json_buf.getvalue())
+        payload = json.loads(json_buf.getvalue())
+        self.assertEqual(payload["binary_version"], "v1")
+        self.assertEqual(payload["environment"]["binary_version"], "v1")
+
+        banner_buf = io.StringIO()
+        with redirect_stdout(banner_buf):
+            rc = self.e2e.main(["--self-test", "--tier", "g1"])
+        self.assertEqual(rc, 0, banner_buf.getvalue())
+        first_line = banner_buf.getvalue().splitlines()[0]
+        self.assertIn("=== rvisor e2e (v1,", first_line)
 
 
 if __name__ == "__main__":

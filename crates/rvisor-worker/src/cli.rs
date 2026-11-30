@@ -91,6 +91,7 @@ impl Personality {
                    --inherit-warden-stdout       Forward guest console output to the worker's stdout\n\
                    --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
                    --cgroup-root <path>          Writable cgroup v2 directory for per-job limits and kill\n\
+                   --pager-admin-sock <path>     Worker-only pager admin Unix socket for job registration\n\
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
@@ -190,6 +191,11 @@ pub struct WorkerConfig {
     /// When `None`, `worker::run` auto-detects a delegated cgroup v2 subtree if
     /// available, or logs a startup notice and runs without cgroup limits.
     pub cgroup_root: Option<PathBuf>,
+    /// Optional worker-only pager admin Unix socket (`--pager-admin-sock`). When `Some`,
+    /// `worker::run` installs a [`crate::PagerLifecycleHook`] registering each
+    /// `JobRuntime::Rvisor` sandbox (with `SO_PEERCRED` UID/PID) before guest start and
+    /// unregistering it on `on_exit_committed`.
+    pub pager_admin_sock: Option<PathBuf>,
     /// `--net`: sandboxes get an `eth0` on the worker's switch.
     pub net: Option<NetConfig>,
     /// Optional admission-time spec validator invoked before reserving capacity
@@ -229,6 +235,7 @@ impl fmt::Debug for WorkerConfig {
             .field("inherit_warden_stdout", &self.inherit_warden_stdout)
             .field("peer_key_file", &self.peer_key_file)
             .field("cgroup_root", &self.cgroup_root)
+            .field("pager_admin_sock", &self.pager_admin_sock)
             .field("net", &self.net)
             .field(
                 "spec_validator",
@@ -269,6 +276,7 @@ impl PartialEq for WorkerConfig {
             && self.inherit_warden_stdout == other.inherit_warden_stdout
             && self.peer_key_file == other.peer_key_file
             && self.cgroup_root == other.cgroup_root
+            && self.pager_admin_sock == other.pager_admin_sock
             && self.net == other.net
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
@@ -298,6 +306,12 @@ impl WorkerConfig {
     /// Configure the per-job cgroup v2 root directory (`--cgroup-root`).
     pub fn with_cgroup_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.cgroup_root = Some(root.into());
+        self
+    }
+
+    /// Configure the worker-only pager admin Unix socket (`--pager-admin-sock`).
+    pub fn with_pager_admin_sock(mut self, path: impl Into<PathBuf>) -> Self {
+        self.pager_admin_sock = Some(path.into());
         self
     }
 
@@ -423,6 +437,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut inherit_warden_stdout = false;
     let mut peer_key_file: Option<PathBuf> = None;
     let mut cgroup_root: Option<PathBuf> = None;
+    let mut pager_admin_sock: Option<PathBuf> = None;
     let mut net = false;
     let mut net_config = NetConfig::default();
 
@@ -517,6 +532,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
             }
             "--cgroup-root" => {
                 cgroup_root = Some(PathBuf::from(next_val("--cgroup-root")?));
+            }
+            "--pager-admin-sock" => {
+                pager_admin_sock = Some(PathBuf::from(next_val("--pager-admin-sock")?));
             }
             "--region-id" => {
                 let raw = next_val("--region-id")?;
@@ -618,6 +636,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         inherit_warden_stdout,
         peer_key_file,
         cgroup_root,
+        pager_admin_sock,
         net: net.then_some(net_config),
         spec_validator: None,
         snapshot_committed_hook: None,
@@ -806,6 +825,7 @@ mod tests {
                 inherit_warden_stdout: false,
                 peer_key_file: None,
                 cgroup_root: None,
+                pager_admin_sock: None,
                 net: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
@@ -1008,6 +1028,7 @@ mod tests {
                 inherit_warden_stdout: false,
                 peer_key_file: None,
                 cgroup_root: Some(PathBuf::from("/sys/fs/cgroup/rvisor.slice")),
+                pager_admin_sock: None,
                 net: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
@@ -1053,5 +1074,51 @@ mod tests {
         let dbg_custom = format!("{cfg:?}");
         assert!(dbg_custom.contains("spec_validator: Some(<custom>)"));
         assert!(dbg_custom.contains("snapshot_committed_hook: Some(<custom>)"));
+    }
+
+    #[test]
+    fn parse_worker_pager_admin_sock_flag() {
+        let base = [
+            "--control-plane=127.0.0.1:7000",
+            "--listen=127.0.0.1:0",
+            "--blob-dir=/tmp/b",
+            "--journal-dir=/tmp/j",
+        ];
+
+        let CliAction::RunWorker(cfg_space) = parse_args(
+            "rvisor-worker",
+            base.iter()
+                .chain(&["--pager-admin-sock", "/run/rvisor/pager-admin.sock"]),
+        )
+        .expect("parse --pager-admin-sock <path>") else {
+            panic!("expected RunWorker");
+        };
+        assert_eq!(
+            cfg_space.pager_admin_sock,
+            Some(PathBuf::from("/run/rvisor/pager-admin.sock"))
+        );
+
+        let CliAction::RunWorker(cfg_eq) = parse_args(
+            "rvisor-worker",
+            base.iter()
+                .chain(&["--pager-admin-sock=/run/rvisor/pager-admin2.sock"]),
+        )
+        .expect("parse --pager-admin-sock=<path>") else {
+            panic!("expected RunWorker");
+        };
+        assert_eq!(
+            cfg_eq.pager_admin_sock,
+            Some(PathBuf::from("/run/rvisor/pager-admin2.sock"))
+        );
+
+        let built = cfg_eq.with_pager_admin_sock("/run/rvisor/override.sock");
+        assert_eq!(
+            built.pager_admin_sock,
+            Some(PathBuf::from("/run/rvisor/override.sock"))
+        );
+
+        let err = parse_args("rvisor-worker", base.iter().chain(&["--pager-admin-sock"]))
+            .expect_err("missing value for --pager-admin-sock must fail");
+        assert!(err.contains("--pager-admin-sock"), "{err}");
     }
 }

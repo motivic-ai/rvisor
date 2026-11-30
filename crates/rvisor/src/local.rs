@@ -1269,7 +1269,7 @@ pub fn seed_ubuntu_shell_blob(
         image: ingested.image_id,
         argv: vec!["/bin/bash".to_owned()],
         env: default_env,
-        tty: false,
+        tty: true,
     };
     let (spec_id, _) = store
         .put_cold_boot_spec(&spec)
@@ -1302,6 +1302,58 @@ fn build_scheduler_command(
         .arg("--addr-file")
         .arg(sched_addr_file);
     cmd
+}
+
+/// Build the `rvisor-infra-api` command for `--mode real`.
+///
+/// When a real worker blob store is initialized, passes `--blob-dir` so inline-spec creates
+/// (`rvisor shell --image <alias|id>`) work out of the box, and when `--shell` seeded the
+/// Ubuntu rootfs, registers `--image-alias ubuntu=<image_id>`.
+#[allow(clippy::too_many_arguments)]
+fn build_api_command(
+    api_bin: &Path,
+    sched_addr: SocketAddr,
+    api_state: &Path,
+    api_addr_file: &Path,
+    peer_key_file: Option<&Path>,
+    blob_dir: Option<&Path>,
+    shell_guest: Option<&LocalShellGuest>,
+    opts: &LocalUpOptions,
+) -> Command {
+    let mut api_cmd = Command::new(api_bin);
+    api_cmd
+        .arg("--listen")
+        .arg(SocketAddr::new(opts.bind_host, opts.port).to_string())
+        .arg("--scheduler")
+        .arg(sched_addr.to_string())
+        .arg("--state-dir")
+        .arg(api_state)
+        .arg("--addr-file")
+        .arg(api_addr_file)
+        .arg("--rpc-listen")
+        .arg(SocketAddr::new(opts.bind_host, 0).to_string());
+    api_cmd.env_remove("RVISOR_API_KEY");
+    if let Some(peer_key) = peer_key_file {
+        api_cmd.arg("--peer-key-file").arg(peer_key);
+    }
+    if let Some(blob_dir) = blob_dir {
+        api_cmd.arg("--blob-dir").arg(blob_dir);
+        if let Some(shell) = shell_guest {
+            api_cmd
+                .arg("--image-alias")
+                .arg(format!("ubuntu={}", hex_encode(&shell.image_id)));
+        }
+    }
+    if let Some(ref path) = opts.api_key_file {
+        api_cmd
+            .arg("--api-key-file")
+            .arg(fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
+    } else if let Some(ref key) = opts.api_key {
+        api_cmd.env("RVISOR_API_KEY", key);
+    } else if !opts.bind_host.is_loopback() {
+        api_cmd.arg("--allow-unauthenticated");
+    }
+    api_cmd
 }
 
 /// Build the `rvisor-worker` command for `--worker real` (`WorkerKind::Warden`).
@@ -1559,31 +1611,18 @@ fn start_real_components(
         shutdown,
     )?;
 
-    let mut api_cmd = Command::new(&api_bin);
-    api_cmd
-        .arg("--listen")
-        .arg(SocketAddr::new(opts.bind_host, opts.port).to_string())
-        .arg("--scheduler")
-        .arg(sched_addr.to_string())
-        .arg("--state-dir")
-        .arg(&api_state)
-        .arg("--addr-file")
-        .arg(&api_addr_file)
-        .arg("--rpc-listen")
-        .arg(SocketAddr::new(opts.bind_host, 0).to_string());
-    api_cmd.env_remove("RVISOR_API_KEY");
-    if let Some(ref peer_key) = peer_key_file {
-        api_cmd.arg("--peer-key-file").arg(peer_key);
-    }
-    if let Some(ref path) = opts.api_key_file {
-        api_cmd
-            .arg("--api-key-file")
-            .arg(fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
-    } else if let Some(ref key) = opts.api_key {
-        api_cmd.env("RVISOR_API_KEY", key);
-    } else if !opts.bind_host.is_loopback() {
-        api_cmd.arg("--allow-unauthenticated");
-    }
+    let api_blob_dir =
+        matches!(worker_bins, WorkerBins::Warden { .. }).then_some(blob_dir.as_path());
+    let mut api_cmd = build_api_command(
+        &api_bin,
+        sched_addr,
+        &api_state,
+        &api_addr_file,
+        peer_key_file.as_deref(),
+        api_blob_dir,
+        shell_guest.as_ref(),
+        opts,
+    );
     let mut api_child = ChildGuard::spawn(&mut api_cmd, "rvisor-infra-api")?;
     let bound_api_addr = wait_for_addr_or_stdout(
         &api_addr_file,
@@ -2831,5 +2870,138 @@ mod tests {
             ..LocalUpOptions::default()
         };
         assert!(bad_null_uplink.validate_net_options().is_err());
+    }
+
+    #[test]
+    fn api_command_passes_blob_dir_and_ubuntu_image_alias_when_shell_seeded() {
+        let opts = LocalUpOptions::default();
+        let shell_guest = LocalShellGuest {
+            spec_digest: [0x11; 32],
+            image_id: [0xab; 33],
+        };
+        let cmd = build_api_command(
+            Path::new("/bin/rvisor-infra-api"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/api-state"),
+            Path::new("/tmp/api.addr"),
+            Some(Path::new("/tmp/peer.key")),
+            Some(Path::new("/tmp/blobs")),
+            Some(&shell_guest),
+            &opts,
+        );
+        let args = cmd_args(&cmd);
+        assert!(
+            args.windows(2).any(|w| w == ["--blob-dir", "/tmp/blobs"]),
+            "expected --blob-dir /tmp/blobs in args={args:?}"
+        );
+        let expected_alias = format!("ubuntu={}", hex_encode(&shell_guest.image_id));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--image-alias", expected_alias.as_str()]),
+            "expected --image-alias {expected_alias} in args={args:?}"
+        );
+    }
+
+    #[test]
+    fn api_command_passes_blob_dir_without_alias_when_shell_absent_and_omits_both_for_null() {
+        let opts = LocalUpOptions::default();
+
+        let with_blob_only = build_api_command(
+            Path::new("/bin/rvisor-infra-api"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/api-state"),
+            Path::new("/tmp/api.addr"),
+            None,
+            Some(Path::new("/tmp/blobs")),
+            None,
+            &opts,
+        );
+        let args = cmd_args(&with_blob_only);
+        assert!(
+            args.windows(2).any(|w| w == ["--blob-dir", "/tmp/blobs"]),
+            "expected --blob-dir /tmp/blobs in args={args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--image-alias"),
+            "unexpected --image-alias in args={args:?}"
+        );
+
+        let shell_guest = LocalShellGuest {
+            spec_digest: [0x22; 32],
+            image_id: [0xcd; 33],
+        };
+        let without_blob = build_api_command(
+            Path::new("/bin/rvisor-infra-api"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/api-state"),
+            Path::new("/tmp/api.addr"),
+            None,
+            None,
+            Some(&shell_guest),
+            &opts,
+        );
+        let null_args = cmd_args(&without_blob);
+        assert!(
+            !null_args.iter().any(|a| a == "--blob-dir"),
+            "unexpected --blob-dir in args={null_args:?}"
+        );
+        assert!(
+            !null_args.iter().any(|a| a == "--image-alias"),
+            "unexpected --image-alias in args={null_args:?}"
+        );
+    }
+
+    #[test]
+    fn seed_ubuntu_shell_blob_sets_tty_true() {
+        let tmp = TempDirGuard::new("rvisor-ubuntu-tty").expect("tempdir");
+        let blob_dir = tmp.path().join("blobs");
+        let tar_path = tmp.path().join("ubuntu-base.tar");
+
+        // Minimal ustar archive with /bin/bash.
+        let payload = b"#!/bin/sh\n";
+        let mut tar = Vec::new();
+        let make_header = |name: &[u8], mode: u32, size: usize, typeflag: u8| {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name);
+            let write_octal = |dst: &mut [u8], val: u64| {
+                let width = dst.len() - 1;
+                let s = format!("{val:0width$o}\0");
+                dst.copy_from_slice(s.as_bytes());
+            };
+            write_octal(&mut h[100..108], mode as u64);
+            write_octal(&mut h[108..116], 0);
+            write_octal(&mut h[116..124], 0);
+            write_octal(&mut h[124..136], size as u64);
+            write_octal(&mut h[136..148], 1_700_000_000);
+            h[148..156].fill(b' ');
+            h[156] = typeflag;
+            h[257..263].copy_from_slice(b"ustar\0");
+            h[263..265].copy_from_slice(b"00");
+            let sum: u32 = h.iter().map(|&b| b as u32).sum();
+            let cksum = format!("{sum:06o}\0 ");
+            h[148..156].copy_from_slice(cksum.as_bytes());
+            h
+        };
+        tar.extend_from_slice(&make_header(b"bin/", 0o755, 0, b'5'));
+        tar.extend_from_slice(&make_header(b"bin/bash", 0o755, payload.len(), b'0'));
+        tar.extend_from_slice(payload);
+        let pad = (512 - (payload.len() % 512)) % 512;
+        tar.resize(tar.len() + pad + 1024, 0);
+        fs::write(&tar_path, tar).expect("write tar");
+
+        let seeded = seed_ubuntu_shell_blob(&blob_dir, &tar_path).expect("seed ubuntu shell");
+        let store = LocalDirStore::open(&blob_dir).expect("open blob store");
+        let spec_id = rvisor_blob::BlobId::new(
+            rvisor_blob::BlobTag::new(
+                rvisor_blob::HashAlgorithm::Sha256Leaf,
+                rvisor_blob::BlobClass::Index,
+            ),
+            seeded.spec_digest,
+        );
+        let spec = store
+            .get_cold_boot_spec(&spec_id)
+            .expect("read cold boot spec");
+        assert!(spec.tty, "seed_ubuntu_shell_blob must set tty: true");
+        assert_eq!(spec.argv, vec!["/bin/bash".to_owned()]);
     }
 }

@@ -18,8 +18,9 @@ use rvisor_protocol::{HostProbe, LeaderTerm, LeaseTerm, WireError, WorkerId};
 
 use crate::codec::{
     Cursor, MAX_INITIAL_VEC_CAP, crc32, put_group_id, put_host_probe, put_locality, put_opt_u64,
-    put_region_status_record, put_replicas, put_str, put_trailing_opt_lease_term, put_u16, put_u32,
-    put_u64, put_worker_record,
+    put_region_status_record, put_replicas, put_str, put_trailing_gpu_classes,
+    put_trailing_opt_lease_term, put_u16, put_u32, put_u64, put_worker_gpu_classes_table,
+    put_worker_record,
 };
 use crate::error::MembershipError;
 use crate::events::EventHub;
@@ -159,6 +160,7 @@ impl MembershipCommand {
                 put_u64(&mut out, *fence_margin_ms);
                 out.extend_from_slice(tunnel_key);
                 put_u32(&mut out, *telemetry_interval_ms);
+                put_trailing_gpu_classes(&mut out, &probe.gpu_classes)?;
             }
             Self::RenewLease {
                 worker_id,
@@ -253,17 +255,29 @@ impl MembershipCommand {
         let mut cur = Cursor::new(bytes);
         let tag = cur.get_u8()?;
         let cmd = match tag {
-            CMD_JOIN => Self::Join {
-                negotiated_protocol_version: cur.get_u16()?,
-                identity: cur.get_str("cmd_join.identity")?,
-                listen_addr: cur.get_str("cmd_join.listen_addr")?,
-                probe: cur.get_host_probe()?,
-                locality: cur.get_locality()?,
-                lease_duration_ms: cur.get_u64()?,
-                fence_margin_ms: cur.get_u64()?,
-                tunnel_key: cur.get_array::<32>()?,
-                telemetry_interval_ms: cur.get_u32()?,
-            },
+            CMD_JOIN => {
+                let negotiated_protocol_version = cur.get_u16()?;
+                let identity = cur.get_str("cmd_join.identity")?;
+                let listen_addr = cur.get_str("cmd_join.listen_addr")?;
+                let mut probe = cur.get_host_probe()?;
+                let locality = cur.get_locality()?;
+                let lease_duration_ms = cur.get_u64()?;
+                let fence_margin_ms = cur.get_u64()?;
+                let tunnel_key = cur.get_array::<32>()?;
+                let telemetry_interval_ms = cur.get_u32()?;
+                probe.gpu_classes = cur.get_trailing_gpu_classes()?;
+                Self::Join {
+                    negotiated_protocol_version,
+                    identity,
+                    listen_addr,
+                    probe,
+                    locality,
+                    lease_duration_ms,
+                    fence_margin_ms,
+                    tunnel_key,
+                    telemetry_interval_ms,
+                }
+            }
             CMD_RENEW_LEASE => Self::RenewLease {
                 worker_id: cur.get_u64()?,
                 lease_term: LeaseTerm(cur.get_u64()?),
@@ -574,7 +588,9 @@ impl MembershipStateMachine {
                 let mut out = Vec::with_capacity(256);
                 out.push(REPLY_OK);
                 put_u16(&mut out, negotiated_protocol_version);
-                if let Err(e) = put_worker_record(&mut out, &record) {
+                if let Err(e) = put_worker_record(&mut out, &record)
+                    .and_then(|()| put_trailing_gpu_classes(&mut out, &record.probe.gpu_classes))
+                {
                     return encode_invalid_reply(&e.to_string());
                 }
                 out
@@ -684,7 +700,9 @@ impl MembershipStateMachine {
 
                 let mut out = Vec::with_capacity(256);
                 out.push(REPLY_OK);
-                if let Err(e) = put_worker_record(&mut out, &cloned) {
+                if let Err(e) = put_worker_record(&mut out, &cloned)
+                    .and_then(|()| put_trailing_gpu_classes(&mut out, &cloned.probe.gpu_classes))
+                {
                     return encode_invalid_reply(&e.to_string());
                 }
                 out
@@ -721,7 +739,9 @@ impl MembershipStateMachine {
 
                 let mut out = Vec::with_capacity(256);
                 out.push(REPLY_OK);
-                if let Err(e) = put_worker_record(&mut out, &cloned) {
+                if let Err(e) = put_worker_record(&mut out, &cloned)
+                    .and_then(|()| put_trailing_gpu_classes(&mut out, &cloned.probe.gpu_classes))
+                {
                     return encode_invalid_reply(&e.to_string());
                 }
                 out
@@ -756,7 +776,9 @@ impl MembershipStateMachine {
 
                 let mut out = Vec::with_capacity(256);
                 out.push(REPLY_OK);
-                if let Err(e) = put_worker_record(&mut out, &cloned) {
+                if let Err(e) = put_worker_record(&mut out, &cloned)
+                    .and_then(|()| put_trailing_gpu_classes(&mut out, &cloned.probe.gpu_classes))
+                {
                     return encode_invalid_reply(&e.to_string());
                 }
                 out
@@ -893,7 +915,9 @@ impl MembershipStateMachine {
                 let cloned = self.workers[&worker_id].clone();
                 let mut out = Vec::with_capacity(256);
                 out.push(REPLY_OK);
-                if let Err(e) = put_worker_record(&mut out, &cloned) {
+                if let Err(e) = put_worker_record(&mut out, &cloned)
+                    .and_then(|()| put_trailing_gpu_classes(&mut out, &cloned.probe.gpu_classes))
+                {
                     return encode_invalid_reply(&e.to_string());
                 }
                 out
@@ -928,7 +952,9 @@ impl MembershipStateMachine {
                 let cloned = self.workers[&worker_id].clone();
                 let mut out = Vec::with_capacity(256);
                 out.push(REPLY_OK);
-                if let Err(e) = put_worker_record(&mut out, &cloned) {
+                if let Err(e) = put_worker_record(&mut out, &cloned)
+                    .and_then(|()| put_trailing_gpu_classes(&mut out, &cloned.probe.gpu_classes))
+                {
                     return encode_invalid_reply(&e.to_string());
                 }
                 out
@@ -981,15 +1007,23 @@ impl StateMachine for MembershipStateMachine {
             put_replicas(&mut out, replicas).map_err(|e| e.to_string())?;
         }
 
-        // Backward-compatible trailing section: omitted when empty so snapshots without
-        // region statuses remain byte-identical to legacy v1 snapshots.
-        if !self.regions.is_empty() {
+        // Backward-compatible trailing sections: omitted when empty so snapshots without
+        // region statuses or GPU slot classes remain byte-identical to legacy v1 snapshots.
+        let has_gpu_classes = self
+            .workers
+            .values()
+            .any(|w| !w.probe.gpu_classes.is_empty());
+        if !self.regions.is_empty() || has_gpu_classes {
             let region_count = u32::try_from(self.regions.len())
                 .map_err(|_| "region status table count overflow".to_owned())?;
             put_u32(&mut out, region_count);
             for rec in self.regions.values() {
                 put_region_status_record(&mut out, rec).map_err(|e| e.to_string())?;
             }
+        }
+        if has_gpu_classes {
+            put_worker_gpu_classes_table(&mut out, self.workers.values())
+                .map_err(|e| e.to_string())?;
         }
 
         let checksum = crc32(&out);
@@ -1074,6 +1108,16 @@ impl StateMachine for MembershipStateMachine {
             for _ in 0..region_count {
                 let rec = cur.get_region_status_record().map_err(|e| e.to_string())?;
                 regions.insert(rec.region_id.clone(), rec);
+            }
+        }
+        if cur.remaining() > 0 {
+            let gpu_entries = cur
+                .get_trailing_worker_gpu_classes_table()
+                .map_err(|e| e.to_string())?;
+            for (wid, classes) in gpu_entries {
+                if let Some(rec) = workers.get_mut(&wid) {
+                    rec.probe.gpu_classes = classes;
+                }
             }
         }
         cur.ensure_empty().map_err(|e| e.to_string())?;
@@ -1304,7 +1348,8 @@ pub(crate) fn decode_join_reply(
     let body = check_ok_reply(resp)?;
     let mut cur = Cursor::new(body);
     let negotiated_protocol_version = cur.get_u16()?;
-    let record = cur.get_worker_record()?;
+    let mut record = cur.get_worker_record()?;
+    record.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
     cur.ensure_empty()?;
     let response = record.to_join_response(negotiated_protocol_version);
     Ok(JoinOutcome {
@@ -1344,7 +1389,8 @@ pub(crate) fn decode_renew_reply(
 pub(crate) fn decode_worker_record_reply(resp: &[u8]) -> Result<WorkerRecord, MembershipError> {
     let body = check_ok_reply(resp)?;
     let mut cur = Cursor::new(body);
-    let rec = cur.get_worker_record()?;
+    let mut rec = cur.get_worker_record()?;
+    rec.probe.gpu_classes = cur.get_trailing_gpu_classes()?;
     cur.ensure_empty()?;
     Ok(rec)
 }
@@ -2292,5 +2338,145 @@ mod tests {
         corrupted[idx] ^= 0x55;
         let mut fresh = MembershipStateMachine::default();
         assert!(fresh.restore_snapshot(&corrupted).is_err());
+    }
+
+    #[test]
+    fn gpu_classes_command_snapshot_roundtrip_and_legacy_compat() {
+        use rvisor_protocol::{GpuClass, GpuSlotClass};
+
+        let gpu_classes = vec![
+            GpuSlotClass {
+                class: GpuClass {
+                    pci_vendor_id: 0x10de,
+                    pci_device_id: 0x2330,
+                    memory_mib: 81_920,
+                    driver_version: "580.105.08".into(),
+                    mig_profile: String::new(),
+                },
+                model: "NVIDIA H100 80GB HBM3".into(),
+                count: 4,
+            },
+            GpuSlotClass {
+                class: GpuClass {
+                    pci_vendor_id: 0x10de,
+                    pci_device_id: 0x2330,
+                    memory_mib: 81_920,
+                    driver_version: "580.105.08".into(),
+                    mig_profile: "1g.10gb".into(),
+                },
+                model: "NVIDIA H100 80GB HBM3".into(),
+                count: 7,
+            },
+        ];
+
+        // 1. Legacy CMD_JOIN without gpu_classes decodes cleanly with empty gpu_classes.
+        let legacy_join = MembershipCommand::Join {
+            negotiated_protocol_version: 3,
+            identity: "w-cpu".into(),
+            listen_addr: "10.0.0.1:9000".into(),
+            probe: sample_probe(false),
+            locality: Locality::new("us-west-2", "usw2-az1", "vpc-1"),
+            lease_duration_ms: 15_000,
+            fence_margin_ms: 3_000,
+            tunnel_key: [0x22; 32],
+            telemetry_interval_ms: 5_000,
+        };
+        let legacy_bytes = legacy_join.encode().unwrap();
+        let decoded_legacy = MembershipCommand::decode(&legacy_bytes).unwrap();
+        assert_eq!(decoded_legacy, legacy_join);
+
+        // 2. CMD_JOIN with gpu_classes round-trips and preserves gpu_classes in reply & state.
+        let mut gpu_probe = sample_probe(false);
+        gpu_probe.gpu_count = 5;
+        gpu_probe.gpu_classes = gpu_classes.clone();
+        let gpu_join = MembershipCommand::Join {
+            negotiated_protocol_version: 3,
+            identity: "w-gpu".into(),
+            listen_addr: "10.0.0.2:9000".into(),
+            probe: gpu_probe,
+            locality: Locality::new("us-west-2", "usw2-az1", "vpc-1"),
+            lease_duration_ms: 15_000,
+            fence_margin_ms: 3_000,
+            tunnel_key: [0x33; 32],
+            telemetry_interval_ms: 5_000,
+        };
+        let gpu_bytes = gpu_join.encode().unwrap();
+        assert!(gpu_bytes.len() > legacy_bytes.len());
+        assert_eq!(MembershipCommand::decode(&gpu_bytes).unwrap(), gpu_join);
+
+        let mut sm = MembershipStateMachine::default();
+        let legacy_reply = sm.apply(1, LeaderTerm(1), &legacy_bytes);
+        let legacy_outcome = decode_join_reply(1, LeaderTerm(1), &legacy_reply).unwrap();
+        assert!(legacy_outcome.record.probe.gpu_classes.is_empty());
+        let snap_without_gpu = sm.encode_snapshot().unwrap();
+
+        let gpu_reply = sm.apply(2, LeaderTerm(1), &gpu_bytes);
+        let gpu_outcome = decode_join_reply(2, LeaderTerm(1), &gpu_reply).unwrap();
+        assert_eq!(gpu_outcome.record.probe.gpu_classes, gpu_classes);
+
+        // MarkCordoned reply also preserves gpu_classes.
+        let cordon_cmd = MembershipCommand::MarkCordoned {
+            worker_id: gpu_outcome.record.worker_id,
+            lease_term: gpu_outcome.record.lease_term,
+        };
+        let cordon_reply = sm.apply(3, LeaderTerm(1), &cordon_cmd.encode().unwrap());
+        let cordoned = decode_worker_record_reply(&cordon_reply).unwrap();
+        assert_eq!(cordoned.probe.gpu_classes, gpu_classes);
+
+        // 3. Snapshot round-trip without regions preserves gpu_classes.
+        let snap_gpu_no_regions = sm.encode_snapshot().unwrap();
+        let mut restored = MembershipStateMachine::default();
+        restored.restore_snapshot(&snap_gpu_no_regions).unwrap();
+        assert!(restored.list_region_statuses().is_empty());
+        assert_eq!(
+            restored
+                .get_worker(gpu_outcome.record.worker_id)
+                .unwrap()
+                .probe
+                .gpu_classes,
+            gpu_classes
+        );
+        assert!(
+            restored
+                .get_worker(legacy_outcome.record.worker_id)
+                .unwrap()
+                .probe
+                .gpu_classes
+                .is_empty()
+        );
+
+        // 4. Snapshot round-trip WITH regions preserves both regions and gpu_classes.
+        let region_cmd = MembershipCommand::UpdateRegionStatus {
+            region_id: "us-west-2".into(),
+            state: RegionState::Healthy,
+            expected_epoch: None,
+            updated_at_unix_ms: 42,
+            reason: "ok".into(),
+        };
+        sm.apply(4, LeaderTerm(1), &region_cmd.encode().unwrap());
+        let snap_gpu_with_regions = sm.encode_snapshot().unwrap();
+        let mut restored2 = MembershipStateMachine::default();
+        restored2.restore_snapshot(&snap_gpu_with_regions).unwrap();
+        assert_eq!(restored2.list_region_statuses().len(), 1);
+        assert_eq!(
+            restored2
+                .get_worker(gpu_outcome.record.worker_id)
+                .unwrap()
+                .probe
+                .gpu_classes,
+            gpu_classes
+        );
+
+        // 5. Restoring legacy snapshot without gpu_classes succeeds cleanly.
+        restored2.restore_snapshot(&snap_without_gpu).unwrap();
+        assert_eq!(restored2.worker_count(), 1);
+        assert!(
+            restored2
+                .get_worker(legacy_outcome.record.worker_id)
+                .unwrap()
+                .probe
+                .gpu_classes
+                .is_empty()
+        );
     }
 }

@@ -49,8 +49,14 @@ const MANIFEST_FLAG_HAS_LIVE_TASKS: u16 = 1 << 1;
 /// Manifest header flag: payload carries a recorded [`GuestCpuFeatures`] descriptor for
 /// restore-time host CPU compatibility validation (Issue #457).
 const MANIFEST_FLAG_HAS_GUEST_CPU: u16 = 1 << 2;
-const MANIFEST_KNOWN_FLAGS: u16 =
-    MANIFEST_FLAG_INLINE_PARENT | MANIFEST_FLAG_HAS_LIVE_TASKS | MANIFEST_FLAG_HAS_GUEST_CPU;
+/// Manifest header flag: payload carries an opaque serialized `/run/rvisor` guestfs state
+/// blob (`GuestFsSnapshotState`) for carrying open `/run/rvisor/*` FDs, signal
+/// registrations, holds, and pending transactions across restore/clone (Issue #659).
+const MANIFEST_FLAG_HAS_GUESTFS_STATE: u16 = 1 << 3;
+const MANIFEST_KNOWN_FLAGS: u16 = MANIFEST_FLAG_INLINE_PARENT
+    | MANIFEST_FLAG_HAS_LIVE_TASKS
+    | MANIFEST_FLAG_HAS_GUEST_CPU
+    | MANIFEST_FLAG_HAS_GUESTFS_STATE;
 
 /// Binary magic header for a [`TableImageIndex`] payload (`"RVTI"`).
 pub const TABLE_IMAGE_INDEX_MAGIC: [u8; 4] = *b"RVTI";
@@ -342,6 +348,11 @@ pub struct SnapshotManifest {
     /// (`host_cpu_features().is_superset_of(&recorded)`, Issue #457). `None` for legacy
     /// manifests or captures taken without CPU feature metadata.
     pub guest_cpu: Option<GuestCpuFeatures>,
+    /// Optional serialized `/run/rvisor` guestfs state (`GuestFsSnapshotState` wire bytes)
+    /// carrying open `/run/rvisor/*` FDs, signal registrations, active holds, and pending
+    /// transactions across snapshot/restore (Issue #659). `None` for legacy manifests or
+    /// snapshots with no guestfs state to carry.
+    pub guestfs_state: Option<Vec<u8>>,
 }
 
 impl SnapshotManifest {
@@ -414,6 +425,9 @@ impl SnapshotManifest {
         }
         if self.guest_cpu.is_some() {
             flags |= MANIFEST_FLAG_HAS_GUEST_CPU;
+        }
+        if self.guestfs_state.is_some() {
+            flags |= MANIFEST_FLAG_HAS_GUESTFS_STATE;
         }
         p.extend_from_slice(&SNAPSHOT_MANIFEST_MAGIC);
         p.extend_from_slice(&self.format_version.to_le_bytes());
@@ -544,6 +558,12 @@ impl SnapshotManifest {
             let encoded = guest_cpu.encode_bytes();
             write_len_u32(&mut p, encoded.len(), "guest_cpu")?;
             p.extend_from_slice(&encoded);
+        }
+
+        // Serialized `/run/rvisor` guestfs state (present when MANIFEST_FLAG_HAS_GUESTFS_STATE is set)
+        if let Some(ref guestfs_state) = self.guestfs_state {
+            write_len_u32(&mut p, guestfs_state.len(), "guestfs_state")?;
+            p.extend_from_slice(guestfs_state);
         }
 
         Ok(IndexEnvelope::new(IndexKind::Manifest, refs.into_vec(), p))
@@ -762,6 +782,14 @@ impl SnapshotManifest {
             None
         };
 
+        let guestfs_state = if (flags & MANIFEST_FLAG_HAS_GUESTFS_STATE) != 0 {
+            let len = r.read_u32()? as usize;
+            let bytes = r.read_bytes(len)?.to_vec();
+            Some(bytes)
+        } else {
+            None
+        };
+
         if r.remaining() != 0 {
             return Err(SnapshotError::InvalidManifest(format!(
                 "SnapshotManifest has {} trailing bytes",
@@ -791,6 +819,7 @@ impl SnapshotManifest {
             transient_secrets,
             live_tasks,
             guest_cpu,
+            guestfs_state,
         };
         manifest.validate()?;
         Ok(manifest)

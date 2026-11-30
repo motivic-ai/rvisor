@@ -35,6 +35,33 @@ use crate::snapshot::{
 };
 use crate::transport::{BlobReader, BlobUploader, VolumeTransport};
 
+/// Default maximum number of client-side sub-page rebase retries on `ExtentVersionConflict`
+/// under [`ExtentConflictPolicy::RebaseSubPage`].
+pub const DEFAULT_MAX_CONFLICT_REBASE_RETRIES: usize = 16;
+
+/// Policy governing concurrent writes inside the same 4 KiB extent when another sandbox
+/// advances the extent's version between local write and `Publish` (`B:F14.4`).
+///
+/// Clone-inherited and post-revocation dirty pages (`strict_version_check == true`)
+/// ALWAYS enforce strict base-version checks and fail closed with
+/// [`VolumeClientError::ExtentVersionConflict`] regardless of this policy (`A:F9.4`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum ExtentConflictPolicy {
+    /// Omit `expected_base_versions` on live non-strict publishes so the latest publisher's
+    /// 4 KiB page buffer overwrites the server extent (may clobber disjoint concurrent writes
+    /// inside the same 4 KiB page).
+    LastPublishWins,
+    /// Send `expected_base_versions` and fail closed immediately with
+    /// [`VolumeClientError::ExtentVersionConflict`] when any extent version advanced.
+    FailClosed,
+    /// Send `expected_base_versions`; when a live non-strict dirty page conflicts on `Publish`,
+    /// fetch the server's latest extent bytes, re-apply ONLY this client's recorded local byte
+    /// ranges (`dirty_ranges`) on top of the fresh page, and retry `Publish` up to
+    /// `max_conflict_rebase_retries` times.
+    #[default]
+    RebaseSubPage,
+}
+
 /// Configuration for mounting a shared volume via [`SharedVolumeMount`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct MountConfig {
@@ -48,10 +75,12 @@ pub struct MountConfig {
     pub recall_chunk_bytes: usize,
     /// How to handle an active writable shared mapping when its exclusive lease is recalled.
     pub shared_mmap_recall_policy: SharedMmapRecallPolicy,
-    /// When `true` (default), publishes include `expected_base_versions` to detect stale
-    /// partial-extent overwrites (`B:F14.4`). Clone-inherited and post-revocation dirty pages
-    /// ALWAYS enforce strict base-version checks regardless of this setting (`A:F9.4`).
-    pub strict_extent_versions: bool,
+    /// How to resolve stale 4 KiB extent base versions on live `Publish` (`B:F14.4`).
+    /// Clone-inherited and post-revocation dirty pages ALWAYS fail closed (`A:F9.4`).
+    pub extent_conflict_policy: ExtentConflictPolicy,
+    /// Maximum client-side rebase retry attempts per chunk under
+    /// [`ExtentConflictPolicy::RebaseSubPage`].
+    pub max_conflict_rebase_retries: usize,
     /// Automatic reconnect retry budget for transient disconnects during RPCs.
     pub max_reconnect_retries: usize,
 }
@@ -67,7 +96,8 @@ impl MountConfig {
             dir_lease: DirLeaseConfig::default(),
             recall_chunk_bytes: DEFAULT_RECALL_CHUNK_BYTES,
             shared_mmap_recall_policy: SharedMmapRecallPolicy::RevokeAfterPublish,
-            strict_extent_versions: true,
+            extent_conflict_policy: ExtentConflictPolicy::RebaseSubPage,
+            max_conflict_rebase_retries: DEFAULT_MAX_CONFLICT_REBASE_RETRIES,
             max_reconnect_retries: DEFAULT_MAX_RECONNECT_RETRIES,
         }
     }
@@ -92,8 +122,24 @@ impl MountConfig {
         self
     }
 
+    pub const fn with_extent_conflict_policy(mut self, policy: ExtentConflictPolicy) -> Self {
+        self.extent_conflict_policy = policy;
+        self
+    }
+
+    pub const fn with_max_conflict_rebase_retries(mut self, retries: usize) -> Self {
+        self.max_conflict_rebase_retries = retries;
+        self
+    }
+
+    /// Convenience helper mapping `true` to [`ExtentConflictPolicy::FailClosed`] and `false` to
+    /// [`ExtentConflictPolicy::LastPublishWins`].
     pub const fn with_strict_extent_versions(mut self, strict: bool) -> Self {
-        self.strict_extent_versions = strict;
+        self.extent_conflict_policy = if strict {
+            ExtentConflictPolicy::FailClosed
+        } else {
+            ExtentConflictPolicy::LastPublishWins
+        };
         self
     }
 
@@ -666,11 +712,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 } = op
                 {
                     let snap_opt = {
-                        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        cache.inodes.get(inode).and_then(|e| {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.inodes.get_mut(inode).and_then(|e| {
                             if e.has_dirty_data() {
                                 Some((
-                                    e.snapshot_all_dirty(),
+                                    e.snapshot_dirty_chunk_for_publish(usize::MAX),
                                     e.local_size,
                                     e.dirty_mtime_unix_ms.unwrap_or(*mtime_unix_ms),
                                 ))
@@ -1932,6 +1978,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         base_version: de.base_extent_version,
                         strict_version_check: de.strict_version_check,
                         write_gen: entry.next_page_gen,
+                        dirty_ranges: Vec::new(),
+                        subpage_ranges_exact: false,
+                        last_snapshot_gen: 0,
                     },
                 );
                 entry.next_page_gen += 1;
@@ -2070,6 +2119,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         base_version: de.base_extent_version,
                         strict_version_check: true,
                         write_gen: entry.next_page_gen,
+                        dirty_ranges: Vec::new(),
+                        subpage_ranges_exact: false,
+                        last_snapshot_gen: 0,
                     },
                 );
                 entry.next_page_gen += 1;
@@ -2365,7 +2417,13 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                             }
                         }
                         entry.dirty_pages.iter().find_map(|(&off, p)| {
-                            if p.strict_version_check || self.config.strict_extent_versions {
+                            let must_fail_closed = p.strict_version_check
+                                || self.config.extent_conflict_policy
+                                    == ExtentConflictPolicy::FailClosed
+                                || (self.config.extent_conflict_policy
+                                    == ExtentConflictPolicy::RebaseSubPage
+                                    && !p.can_subpage_rebase());
+                            if must_fail_closed {
                                 let actual = server_vers.get(&off).copied().unwrap_or(0);
                                 if actual != p.base_version {
                                     return Some((off, p.base_version, actual));
@@ -2403,13 +2461,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         };
 
         let mut stats = PublishStats::default();
+        let mut rebase_attempts = 0usize;
         loop {
             let (chunk, mtime_unix_ms) = {
-                let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(entry) = cache.inodes.get(&inode) else {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = cache.inodes.get_mut(&inode) else {
                     break;
                 };
-                let chunk = entry.snapshot_dirty_chunk(chunk_limit);
+                let chunk = entry.snapshot_dirty_chunk_for_publish(chunk_limit);
                 let mtime = entry.dirty_mtime_unix_ms.unwrap_or_else(now_unix_ms);
                 (chunk, mtime)
             };
@@ -2421,8 +2480,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             let chunk_bytes: u64 = chunk.iter().map(|s| s.bytes.len() as u64).sum();
             let deltas = self.upload_dirty_snapshots(&chunk)?;
 
-            let enforce_versions =
-                self.config.strict_extent_versions || chunk.iter().any(|s| s.strict_version_check);
+            let enforce_versions = self.config.extent_conflict_policy
+                != ExtentConflictPolicy::LastPublishWins
+                || chunk.iter().any(|s| s.strict_version_check);
             let expected_base_versions = if enforce_versions {
                 Some(
                     chunk
@@ -2447,6 +2507,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     new_size,
                     committed_versions,
                 }) => {
+                    rebase_attempts = 0;
                     let ver_map: HashMap<u64, u64> = committed_versions.into_iter().collect();
                     let mut committed = Vec::with_capacity(chunk.len());
                     for (snap, delta) in chunk.into_iter().zip(deltas) {
@@ -2527,19 +2588,24 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         provided: lease_epoch,
                     });
                 }
+                Err(err @ VolumeClientError::ExtentVersionConflict { .. })
+                    if self.config.extent_conflict_policy
+                        == ExtentConflictPolicy::RebaseSubPage
+                        && rebase_attempts < self.config.max_conflict_rebase_retries
+                        && chunk.iter().all(|s| s.can_subpage_rebase) =>
+                {
+                    rebase_attempts += 1;
+                    if let Err(rebase_err) = self.rebase_conflicting_chunk(inode, &chunk) {
+                        if acquired_ephemeral_lease {
+                            self.release_ephemeral_lease(inode, lease_epoch);
+                        }
+                        return Err(rebase_err);
+                    }
+                    let _ = err;
+                }
                 Err(err) => {
                     if acquired_ephemeral_lease {
-                        let _ = self.rpc(VolumeRequest::ReleaseLease {
-                            inode,
-                            epoch: lease_epoch,
-                        });
-                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(entry) = cache.inodes.get_mut(&inode)
-                            && entry.lease.map(|l| l.epoch) == Some(lease_epoch)
-                        {
-                            entry.lease = None;
-                        }
-                        self.session.untrack_file_lease(inode);
+                        self.release_ephemeral_lease(inode, lease_epoch);
                     }
                     return Err(err);
                 }
@@ -2551,6 +2617,160 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
 
         Ok(stats)
+    }
+
+    /// Release an ephemeral lease acquired during an unleased publish that failed.
+    fn release_ephemeral_lease(&self, inode: InodeId, lease_epoch: LeaseEpoch) {
+        let _ = self.rpc(VolumeRequest::ReleaseLease {
+            inode,
+            epoch: lease_epoch,
+        });
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.inodes.get_mut(&inode)
+            && entry.lease.map(|l| l.epoch) == Some(lease_epoch)
+        {
+            entry.lease = None;
+        }
+        self.session.untrack_file_lease(inode);
+    }
+
+    /// Fetch latest server attributes and extent bytes for any dirty pages in `chunk` whose
+    /// extent version advanced, and rebase ONLY this client's recorded local byte ranges
+    /// (`dirty_ranges`) on top of the fresh server bytes without holding any lock across I/O.
+    fn rebase_conflicting_chunk(
+        &self,
+        inode: InodeId,
+        chunk: &[DirtyPageSnapshot],
+    ) -> Result<(), VolumeClientError> {
+        struct PendingPageRebase {
+            page_offset: u64,
+            old_base_version: u64,
+            server_version: u64,
+            ext_offset: Option<u64>,
+            inline_bytes: Option<(Vec<u8>, usize)>,
+        }
+
+        let (attr, extents) = self.fetch_getattr(inode)?;
+
+        let mut pending_pages: Vec<PendingPageRebase> = Vec::new();
+        let mut to_fetch: HashMap<(u64, u64), ExtentBacking> = HashMap::new();
+
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = cache.inodes.get_mut(&inode) else {
+                return Ok(());
+            };
+            entry.apply_revalidated(attr, extents);
+
+            for snap in chunk {
+                let Some(dirty) = entry.dirty_pages.get(&snap.file_offset) else {
+                    continue;
+                };
+                let server_ver = entry.base_version_at(snap.file_offset);
+                if server_ver == dirty.base_version {
+                    continue;
+                }
+                if !dirty.can_subpage_rebase() {
+                    return Err(VolumeClientError::ExtentVersionConflict {
+                        inode,
+                        file_offset: snap.file_offset,
+                        expected: dirty.base_version,
+                        actual: server_ver,
+                    });
+                }
+
+                if dirty.covers_full_page() {
+                    pending_pages.push(PendingPageRebase {
+                        page_offset: snap.file_offset,
+                        old_base_version: dirty.base_version,
+                        server_version: server_ver,
+                        ext_offset: None,
+                        inline_bytes: Some((Vec::new(), 0)),
+                    });
+                } else if let Some(clean) = entry.find_clean_extent_covering(snap.file_offset) {
+                    let ext_off = clean.extent.file_offset;
+                    let ext_len = clean.extent.len;
+                    if let Some(ref cached_bytes) = clean.bytes {
+                        let rel = (snap.file_offset - ext_off) as usize;
+                        let avail = (ext_len as usize)
+                            .saturating_sub(rel)
+                            .min(cached_bytes.len().saturating_sub(rel))
+                            .min(PAGE_SIZE);
+                        pending_pages.push(PendingPageRebase {
+                            page_offset: snap.file_offset,
+                            old_base_version: dirty.base_version,
+                            server_version: server_ver,
+                            ext_offset: Some(ext_off),
+                            inline_bytes: Some((cached_bytes[rel..rel + avail].to_vec(), avail)),
+                        });
+                    } else {
+                        to_fetch
+                            .entry((ext_off, server_ver))
+                            .or_insert_with(|| clean.extent.backing.clone());
+                        pending_pages.push(PendingPageRebase {
+                            page_offset: snap.file_offset,
+                            old_base_version: dirty.base_version,
+                            server_version: server_ver,
+                            ext_offset: Some(ext_off),
+                            inline_bytes: None,
+                        });
+                    }
+                } else {
+                    // Server extent was truncated/removed (sparse hole, version 0).
+                    pending_pages.push(PendingPageRebase {
+                        page_offset: snap.file_offset,
+                        old_base_version: dirty.base_version,
+                        server_version: 0,
+                        ext_offset: None,
+                        inline_bytes: Some((Vec::new(), 0)),
+                    });
+                }
+            }
+        }
+
+        // Fetch any uncached clean extent backings with zero locks held.
+        let mut fetched_map: HashMap<(u64, u64), Vec<u8>> = HashMap::with_capacity(to_fetch.len());
+        for ((ext_off, server_ver), backing) in to_fetch {
+            let bytes = self.read_backing(&backing)?;
+            fetched_map.insert((ext_off, server_ver), bytes);
+        }
+
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = cache.inodes.get_mut(&inode) else {
+            return Ok(());
+        };
+        for (&(ext_off, server_ver), bytes) in &fetched_map {
+            entry.populate_clean_bytes(ext_off, server_ver, bytes.clone());
+        }
+        for plan in pending_pages {
+            if let Some((bytes, len)) = plan.inline_bytes {
+                entry.rebase_dirty_page(
+                    plan.page_offset,
+                    plan.old_base_version,
+                    &bytes,
+                    len,
+                    plan.server_version,
+                );
+            } else if let Some(ext_off) = plan.ext_offset
+                && let Some(ext_bytes) = fetched_map.get(&(ext_off, plan.server_version))
+            {
+                let rel = (plan.page_offset - ext_off) as usize;
+                let avail = ext_bytes.len().saturating_sub(rel).min(PAGE_SIZE);
+                let slice = if rel < ext_bytes.len() {
+                    &ext_bytes[rel..rel + avail]
+                } else {
+                    &[]
+                };
+                entry.rebase_dirty_page(
+                    plan.page_offset,
+                    plan.old_base_version,
+                    slice,
+                    avail,
+                    plan.server_version,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Release the file lease on `inode` if no write handles, writable shared mappings,

@@ -34,13 +34,16 @@ use rvisor_kernel_table::{
 };
 use rvisor_kernel_task::{
     CLD_EXITED, ClockId, ClockOffsets, ClockRebase, DeferredAction, ExitStatus,
-    FUTEX_BITSET_MATCH_ANY, FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ForkOptions,
-    FutexError, FutexKey, FutexMemError, GuestFutexMemory, ROBUST_LIST_HEAD_SIZE, RestartKind,
-    RobustListState, SleepResult, SnapshotClocks, StopTheWorldCoordinator, StopWorldError,
-    TASK_FLAG_STOP_REQUESTED, TaskHandleSet, TaskTables, ThreadCloneOptions, WAIT_FLAG_EXCLUSIVE,
-    WCONTINUED, WNOHANG, WNOWAIT, WUNTRACED, WaitChildError, WaitChildResult, WaitKind, WaitResult,
-    WakeKind, apply_signed_offset, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled,
-    wifstopped, wstatus_exited, wstatus_signaled, wstopsig, wtermsig,
+    FUTEX_BITSET_MATCH_ANY, FUTEX_OP_ADD, FUTEX_OP_ANDN, FUTEX_OP_CMP_EQ, FUTEX_OP_CMP_GE,
+    FUTEX_OP_CMP_GT, FUTEX_OP_CMP_LE, FUTEX_OP_CMP_LT, FUTEX_OP_CMP_NE, FUTEX_OP_OPARG_SHIFT,
+    FUTEX_OP_OR, FUTEX_OP_SET, FUTEX_OP_XOR, FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS,
+    ForkOptions, FutexError, FutexKey, FutexMemError, GuestFutexMemory, ROBUST_LIST_HEAD_SIZE,
+    RestartKind, RobustListState, SleepResult, SnapshotClocks, StopTheWorldCoordinator,
+    StopWorldError, TASK_FLAG_STOP_REQUESTED, TaskHandleSet, TaskTables, ThreadCloneOptions,
+    WAIT_FLAG_EXCLUSIVE, WCONTINUED, WNOHANG, WNOWAIT, WUNTRACED, WaitChildError, WaitChildResult,
+    WaitKind, WaitResult, WakeKind, apply_signed_offset, futex_wake_op_val3, wcoredump,
+    wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped, wstatus_exited,
+    wstatus_signaled, wstopsig, wtermsig,
 };
 
 // ============================================================================
@@ -2989,4 +2992,279 @@ fn clock_rebase_delegates_to_vvar_clock_source_and_falls_back_cleanly() {
         fallback_boot >= host_boot && fallback_boot.saturating_sub(host_boot) < 1_000_000_000,
         "fallback boottime {fallback_boot} must match host_now_nanos {host_boot}"
     );
+}
+
+#[test]
+fn futex_wake_op_ops_cmps_sign_ext_buckets_and_errors() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let main_thread = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let mem = Arc::new(MockFutexMem::new());
+    mem.assert_bucket_lock_held.store(true, Ordering::Release);
+
+    let as_h = Handle::<AddressSpace>::from_raw_parts(19, 1);
+    let root = tasks
+        .spawn_init_process(
+            &main_thread,
+            TaskHandleSet {
+                address_space: as_h,
+                ..TaskHandleSet::default()
+            },
+        )
+        .unwrap();
+
+    let uaddr1 = 0x6000_1000u64;
+    let uaddr2 = 0x6000_2000u64;
+    let key1 = FutexKey::Private {
+        address_space: as_h,
+        uaddr: uaddr1,
+    };
+    let key2 = FutexKey::Private {
+        address_space: as_h,
+        uaddr: uaddr2,
+    };
+    mem.write_u32(uaddr1, 1);
+    mem.write_u32(uaddr2, 0);
+
+    // 1. All 5 atomic ops + FUTEX_OP_OPARG_SHIFT + negative 12-bit signed oparg.
+    let op_cases: &[(u32, u32, i32, u32)] = &[
+        // (initial, op, oparg, expected_after)
+        (0x1234_5678, FUTEX_OP_SET, 42, 42),
+        (0x1234_5678, FUTEX_OP_SET, -1, 0xffff_ffff),
+        (0x1234_5678, FUTEX_OP_SET, -2048, (-2048i32) as u32),
+        (10, FUTEX_OP_ADD, 5, 15),
+        (10, FUTEX_OP_ADD, -3, 7),
+        (1, FUTEX_OP_ADD, -2, 0xffff_ffff),
+        (0x00f0, FUTEX_OP_OR, 0x000f, 0x00ff),
+        (0x00ff, FUTEX_OP_ANDN, 0x000f, 0x00f0),
+        (0x00ff, FUTEX_OP_XOR, 0x00aa, 0x0055),
+        // FUTEX_OP_OPARG_SHIFT: 1 << (oparg & 31)
+        (0, FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT, 0, 1),
+        (0, FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT, 5, 1 << 5),
+        (0, FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT, 31, 1u32 << 31),
+        (0, FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT, -1, 1u32 << 31),
+        (0x0000_0001, FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, 4, 0x11),
+        (0x0000_00ff, FUTEX_OP_ANDN | FUTEX_OP_OPARG_SHIFT, 3, 0xf7),
+    ];
+    for &(init, op, oparg, expected_after) in op_cases {
+        mem.write_u32(uaddr2, init);
+        let val3 = futex_wake_op_val3(op, oparg, FUTEX_OP_CMP_EQ, 0);
+        let woken = tasks
+            .futex_table()
+            .futex_wake_op(&tasks, key1, key2, 1, 1, val3, mem.as_ref())
+            .expect("valid FUTEX_WAKE_OP must succeed");
+        assert_eq!(woken, 0);
+        assert_eq!(
+            mem.read_u32(uaddr2),
+            expected_after,
+            "op={op:#x} oparg={oparg} init={init:#x}"
+        );
+    }
+
+    // 2. Invalid op / invalid cmp -> ENOSYS without mutating *uaddr2.
+    mem.write_u32(uaddr2, 0xdead_beef);
+    for bad_op in [5u32, 6, 7, 5 | FUTEX_OP_OPARG_SHIFT] {
+        let val3 = futex_wake_op_val3(bad_op, 1, FUTEX_OP_CMP_EQ, 0);
+        assert_eq!(
+            tasks
+                .futex_table()
+                .futex_wake_op(&tasks, key1, key2, 1, 1, val3, mem.as_ref()),
+            Err(FutexError::Errno(Errno::ENOSYS))
+        );
+        assert_eq!(mem.read_u32(uaddr2), 0xdead_beef);
+    }
+    for bad_cmp in [6u32, 7, 15] {
+        let val3 = futex_wake_op_val3(FUTEX_OP_SET, 1, bad_cmp, 0);
+        assert_eq!(
+            tasks
+                .futex_table()
+                .futex_wake_op(&tasks, key1, key2, 1, 1, val3, mem.as_ref()),
+            Err(FutexError::Errno(Errno::ENOSYS))
+        );
+        assert_eq!(mem.read_u32(uaddr2), 0xdead_beef);
+    }
+
+    // 3. Misaligned keys / uaddr2 -> EINVAL.
+    let valid_val3 = futex_wake_op_val3(FUTEX_OP_SET, 0, FUTEX_OP_CMP_EQ, 0);
+    assert_eq!(
+        tasks.futex_table().futex_wake_op(
+            &tasks,
+            FutexKey::Private {
+                address_space: as_h,
+                uaddr: uaddr1 + 2,
+            },
+            key2,
+            1,
+            1,
+            valid_val3,
+            mem.as_ref(),
+        ),
+        Err(FutexError::Errno(Errno::EINVAL))
+    );
+    assert_eq!(
+        tasks.futex_table().futex_wake_op(
+            &tasks,
+            key1,
+            FutexKey::Private {
+                address_space: as_h,
+                uaddr: uaddr2 + 2,
+            },
+            1,
+            1,
+            valid_val3,
+            mem.as_ref(),
+        ),
+        Err(FutexError::Errno(Errno::EINVAL))
+    );
+
+    // 4. WouldFault on uaddr2 drops all bucket locks (both cross-bucket and same-bucket).
+    mem.set_page_resident(uaddr2, false);
+    assert_eq!(
+        tasks
+            .futex_table()
+            .futex_wake_op(&tasks, key1, key2, 1, 1, valid_val3, mem.as_ref()),
+        Err(FutexError::WouldFault(uaddr2))
+    );
+    assert_eq!(held_lock_count(), 0);
+    assert_eq!(
+        tasks
+            .futex_table()
+            .futex_wake_op(&tasks, key2, key2, 1, 1, valid_val3, mem.as_ref()),
+        Err(FutexError::WouldFault(uaddr2))
+    );
+    assert_eq!(held_lock_count(), 0);
+    mem.set_page_resident(uaddr2, true);
+
+    // Helper to spawn a thread blocked in `futex_wait` on `key` (expected value = `exp`).
+    let spawn_waiter = |key: FutexKey, exp: u32| {
+        let child = tasks
+            .clone_thread_with_options(&root.owner, ThreadCloneOptions::default(), &main_thread)
+            .unwrap();
+        let tid_h = child.task;
+        let mut owner = child.owner;
+        let t_arc = Arc::clone(&tasks);
+        let m_arc = Arc::clone(&mem);
+        let d_arc = Arc::clone(&domain);
+        let jh = thread::spawn(move || {
+            let mut reg = d_arc.register();
+            let r = t_arc.futex_table().futex_wait(
+                &t_arc,
+                &mut owner,
+                key,
+                exp,
+                None,
+                m_arc.as_ref(),
+                &mut reg,
+            );
+            let _ = t_arc.exit_task(owner, 0, &reg);
+            r
+        });
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !tasks.waiters().is_in_interruptible_wait(tid_h) {
+            assert!(Instant::now() < dl, "waiter failed to park");
+            thread::sleep(Duration::from_millis(1));
+        }
+        jh
+    };
+
+    // 5. All 6 signed comparisons including negative 12-bit signed cmparg and negative oldval.
+    let cmp_cases: &[(u32, u32, i32, bool)] = &[
+        // (oldval as u32, cmp, cmparg, should_wake_key2)
+        ((-5i32) as u32, FUTEX_OP_CMP_EQ, -5, true),
+        ((-5i32) as u32, FUTEX_OP_CMP_EQ, -4, false),
+        ((-5i32) as u32, FUTEX_OP_CMP_NE, -4, true),
+        ((-5i32) as u32, FUTEX_OP_CMP_NE, -5, false),
+        ((-2i32) as u32, FUTEX_OP_CMP_LT, -1, true),
+        ((-1i32) as u32, FUTEX_OP_CMP_LT, -1, false),
+        ((-1i32) as u32, FUTEX_OP_CMP_LT, 0, true),
+        ((-1i32) as u32, FUTEX_OP_CMP_LE, -1, true),
+        (0, FUTEX_OP_CMP_LE, -1, false),
+        (0, FUTEX_OP_CMP_GT, -1, true),
+        ((-1i32) as u32, FUTEX_OP_CMP_GT, -1, false),
+        ((-1i32) as u32, FUTEX_OP_CMP_GE, -1, true),
+        ((-2i32) as u32, FUTEX_OP_CMP_GE, -1, false),
+        ((-2048i32) as u32, FUTEX_OP_CMP_EQ, -2048, true),
+        (2047, FUTEX_OP_CMP_GE, 2047, true),
+    ];
+    for &(oldval, cmp, cmparg, expect_wake2) in cmp_cases {
+        mem.write_u32(uaddr1, 1);
+        mem.write_u32(uaddr2, oldval);
+        let w1 = spawn_waiter(key1, 1);
+        let w2 = spawn_waiter(key2, oldval);
+        let val3 = futex_wake_op_val3(FUTEX_OP_ADD, 1, cmp, cmparg);
+        let woken = tasks
+            .futex_table()
+            .futex_wake_op(&tasks, key1, key2, 1, 1, val3, mem.as_ref())
+            .unwrap();
+        assert_eq!(mem.read_u32(uaddr2), oldval.wrapping_add(1));
+        assert_eq!(w1.join().unwrap(), Ok(()));
+        if expect_wake2 {
+            assert_eq!(woken, 2, "cmp={cmp} old={} cmparg={cmparg}", oldval as i32);
+            assert_eq!(w2.join().unwrap(), Ok(()));
+        } else {
+            assert_eq!(woken, 1, "cmp={cmp} old={} cmparg={cmparg}", oldval as i32);
+            assert_eq!(tasks.futex_table().futex_wake(&tasks, key2, 1).unwrap(), 1);
+            assert_eq!(w2.join().unwrap(), Ok(()));
+        }
+    }
+
+    // 6. Both bucket orderings (`key1 != key2`, forward and reversed) + wake-count clamping.
+    for (k_a, a_addr, k_b, b_addr) in [(key1, uaddr1, key2, uaddr2), (key2, uaddr2, key1, uaddr1)] {
+        mem.write_u32(a_addr, 7);
+        mem.write_u32(b_addr, 10);
+        let wa1 = spawn_waiter(k_a, 7);
+        let wa2 = spawn_waiter(k_a, 7);
+        let wb1 = spawn_waiter(k_b, 10);
+        let wb2 = spawn_waiter(k_b, 10);
+
+        // max_wake1 = 1, max_wake2 = 1 -> wakes 1 on k_a and 1 on k_b (clamped).
+        let val3 = futex_wake_op_val3(FUTEX_OP_SET, 20, FUTEX_OP_CMP_EQ, 10);
+        let woken = tasks
+            .futex_table()
+            .futex_wake_op(&tasks, k_a, k_b, 1, 1, val3, mem.as_ref())
+            .unwrap();
+        assert_eq!(woken, 2);
+        assert_eq!(mem.read_u32(b_addr), 20);
+
+        // max_wake1 = 0, max_wake2 = 0 -> wakes 0, still updates *b_addr.
+        let val3_zero = futex_wake_op_val3(FUTEX_OP_ADD, 1, FUTEX_OP_CMP_EQ, 20);
+        let woken_zero = tasks
+            .futex_table()
+            .futex_wake_op(&tasks, k_a, k_b, 0, 0, val3_zero, mem.as_ref())
+            .unwrap();
+        assert_eq!(woken_zero, 0);
+        assert_eq!(mem.read_u32(b_addr), 21);
+
+        // Drain the remaining 1 waiter on k_a and 1 waiter on k_b.
+        let val3_rest = futex_wake_op_val3(FUTEX_OP_SET, 0, FUTEX_OP_CMP_EQ, 21);
+        let woken_rest = tasks
+            .futex_table()
+            .futex_wake_op(&tasks, k_a, k_b, 10, 10, val3_rest, mem.as_ref())
+            .unwrap();
+        assert_eq!(woken_rest, 2);
+        assert_eq!(wa1.join().unwrap(), Ok(()));
+        assert_eq!(wa2.join().unwrap(), Ok(()));
+        assert_eq!(wb1.join().unwrap(), Ok(()));
+        assert_eq!(wb2.join().unwrap(), Ok(()));
+    }
+
+    // 7. Same key (`key1 == key2`): wakes max_wake1 then if cmp true wakes max_wake2 additional.
+    mem.write_u32(uaddr1, 33);
+    let ws1 = spawn_waiter(key1, 33);
+    let ws2 = spawn_waiter(key1, 33);
+    let ws3 = spawn_waiter(key1, 33);
+    let val3_same = futex_wake_op_val3(FUTEX_OP_ADD, 1, FUTEX_OP_CMP_EQ, 33);
+    let woken_same = tasks
+        .futex_table()
+        .futex_wake_op(&tasks, key1, key1, 1, 1, val3_same, mem.as_ref())
+        .unwrap();
+    assert_eq!(woken_same, 2);
+    assert_eq!(mem.read_u32(uaddr1), 34);
+    assert_eq!(tasks.futex_table().futex_wake(&tasks, key1, 10).unwrap(), 1);
+    assert_eq!(ws1.join().unwrap(), Ok(()));
+    assert_eq!(ws2.join().unwrap(), Ok(()));
+    assert_eq!(ws3.join().unwrap(), Ok(()));
+
+    let _ = tasks.exit_task(root.owner, 0, &main_thread);
 }
