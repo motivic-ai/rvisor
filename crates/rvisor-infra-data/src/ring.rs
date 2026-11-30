@@ -36,6 +36,8 @@ pub trait RingWaiterHandle: Send {
     fn complete(self: Box<Self>, res: Result<Vec<u8>, DataError>);
 }
 
+type ReadyAsyncWaiter = (Box<dyn RingWaiterHandle>, Result<Vec<u8>, DataError>);
+
 /// Non-blocking long-poll waiter registered directly on a [`RingObject`] by `RvrpServer`.
 ///
 /// Eliminates the per-connection `ConnWorker` thread and the `RingObject::cv` -> worker hop:
@@ -248,7 +250,7 @@ impl RingObject {
         if !self.has_async_waiters.load(Ordering::Acquire) {
             return;
         }
-        let drained: Vec<(Box<dyn RingWaiterHandle>, Result<Vec<u8>, DataError>)> = {
+        let drained: Vec<ReadyAsyncWaiter> = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
             let mut i = 0;

@@ -701,14 +701,14 @@ fn proc_self_rss_and_threads() -> (u64, u64) {
     let mut rss = 0u64;
     let mut threads = 0u64;
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(v) = rest.split_whitespace().next() {
-                rss = v.parse().unwrap_or(0);
-            }
-        } else if let Some(rest) = line.strip_prefix("Threads:") {
-            if let Some(v) = rest.split_whitespace().next() {
-                threads = v.parse().unwrap_or(0);
-            }
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(v) = rest.split_whitespace().next()
+        {
+            rss = v.parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Threads:")
+            && let Some(v) = rest.split_whitespace().next()
+        {
+            threads = v.parse().unwrap_or(0);
         }
     }
     (rss, threads)
