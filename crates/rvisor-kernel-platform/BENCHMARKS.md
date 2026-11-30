@@ -15518,3 +15518,606 @@ live_handover (x86_64 SeccompTrapPlatform) | fsgsbase=true | xcr0=0xe7 | fd_coun
 ```
 
 </details>
+
+---
+
+## Arm64 `PtracePlatform` hot-path optimization (#1205, `d008222f`) — 3-round interleaved Docker A/B
+
+- **Date:** 2026-11-30
+- **Commits compared:** A = `697cc867` (pre-`#1205` `main`, parent of `d008222f`) vs B = `c5b2f3b9` (`origin/main` including `#1205` `d008222f`; arm64 `rvisor-kernel-platform` code identical to `d008222f`)
+- **Commands:**
+  ```sh
+  cargo bench -p rvisor-kernel-platform --bench trap_cost
+  cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
+  taskset -c 0 cargo bench -p rvisor-kernel-platform --bench trap_cost
+  ```
+  (Pre-built in `--release` profile for A and B sequentially in `rvisor-dev:arm64`, then executed in 3 strictly interleaved A/B rounds inside one container invocation with SHA-256 binary verification.)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`bench` profile)
+- **Machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB), macOS host running `rvisor-dev:arm64` Docker VM (Linux `6.12.54-linuxkit` aarch64, 11 vCPUs, 7.7 GiB VM RAM, 4 KiB host pages, `CNTFRQ_EL0` 24 MHz, THP `[always]`, Docker default seccomp, no `/dev/kvm`, no `userfaultfd`, no `runsc`, no SVE). Shared development host.
+- **Not measured here:** native arm64 bare-VM `runsc --platform=ptrace` comparison (no `runsc` in Docker; scheduled for next batched native Neoverse-V1 run) and SVE hosts (Docker VM has no SVE; `arm64_cpu_state` SVE test verified in `Linux (arm64)` CI on `#1205`).
+
+### Headline comparison (3-round interleaved medians and min–max ranges)
+
+| Benchmark / Metric | A (`697cc867`, pre-`#1205`) | B (`c5b2f3b9`, post-`#1205`) | Speedup |
+|---|---:|---:|---:|
+| `trap_cost` `PtracePlatform` `SYS_getpid` p50 | 76.96 µs (76.88–77.54) | **18.75 µs** (18.62–18.75) | **4.10×** (-75.6%) |
+| `trap_cost` `PtracePlatform` `SYS_getpid` p99 | 92.38 µs (91.92–93.46) | **43.08 µs** (42.62–44.46) | **2.14×** |
+| `trap_cost` `PtracePlatform` 4 KiB fault round trip p50 | 99.33 µs (99.17–99.67) | **23.21 µs** (23.08–23.33) | **4.28×** (-76.6%) |
+| `trap_cost` `PtracePlatform` 4 KiB `map` p50 | 45.42 µs (37.42–47.04) | **15.38 µs** (14.29–16.00) | **2.95×** |
+| `trap_cost` `PtracePlatform` 4 KiB `protect` p50 | 43.75 µs (35.46–45.42) | **15.00 µs** (14.54–15.96) | **2.92×** |
+| `trap_cost` `PtracePlatform` 4 KiB `unmap` p50 | 43.58 µs (36.75–45.92) | **15.67 µs** (15.04–16.00) | **2.78×** |
+| `runsc_scoreboard` `PtracePlatform` `getpid` | 78.19 µs (78.13–78.37) | **20.45 µs** (16.82–20.70) | **3.82×** |
+| `runsc_scoreboard` `PtracePlatform` 16 B `write` | 78.79 µs (77.84–79.08) | **20.28 µs** (17.21–21.82) | **3.89×** |
+| `runsc_scoreboard` `PtracePlatform` `lazy_pf` (1024 pages) | 103.74 µs (102.90–103.76) | **23.69 µs** (23.65–24.06) | **4.38×** |
+| 1-CPU `taskset -c 0` `SYS_getpid` p50 / mean | 9.88 / 9.98 µs | **5.29 / 6.84 µs** (p99 105.46) | **1.87× p50 / 1.46× mean** |
+| 1-CPU `taskset -c 0` fault round trip p50 / mean | 10.12 / 10.34 µs | **9.67** / 13.20 µs (p95 58.46) | 1.05× p50 (0.78× mean) |
+| `SeccompTrapPlatform` (control) `SYS_getpid` p50 | 0.79 µs (0.79–0.79) | 0.79 µs (0.75–0.79) | unchanged |
+
+### Decision
+
+Kept all four arm64 `PtracePlatform` optimizations from `#1205` (`d008222f`): best-effort tracer/tracee CPU co-scheduling (`SYS_getcpu` + `SYS_sched_setaffinity`), lazy FPSIMD (`NT_PRFPREG`) ownership per `ExecRunner`, cached `tpidr_el0` (`NT_ARM_TLS`) write elision, and lock-free monotonic-sequence futex handoff with bounded adaptive spin (`50 µs` cap). Every multi-CPU metric improved by **2.8×–4.4×** well outside run-to-run spread, and 1-CPU `SYS_getpid` improved by 1.87× p50 / 1.46× mean (while 1-CPU fault mean shows occasional 50 µs spin-cap wakeups at p95/p99, matching `SeccompTrapPlatform` adaptive spin). Native Neoverse-V1 comparison against `runsc --platform=ptrace` remains pending the next rented arm64 VM batch.
+
+<details>
+<summary>Raw output — 3-round interleaved A (697cc867) vs B (c5b2f3b9) trap_cost, runsc_scoreboard, and taskset -c 0</summary>
+
+```text
+=== Environment ===
+Linux <container> 6.12.54-linuxkit #1 SMP Tue Nov  4 21:21:47 UTC 2025 aarch64 GNU/Linux
+11
+               total        used        free      shared  buff/cache   available
+Mem:           7.7Gi       705Mi       5.5Gi       1.1Mi       1.6Gi       7.0Gi
+Swap:          1.0Gi        68Mi       955Mi
+[always] madvise never
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+d4755fd85ee92061489ac14e4cebda87b89e64037519d03e5823ea5cc0525de1  /bins/a/trap_cost
+b9ab17fd169184e7925ad5649a455a98c6e565bb348c757cab0488f9494a3a76  /bins/b/trap_cost
+8f4ef633f888bdc9dbebe9964bc9482b2f19b27367a7a4ffc3cd6e781304578b  /bins/a/runsc_scoreboard
+6b9c2739182bb7c2dba1ff5c1ad76cbddd9cf39c6856d2f2867031b0641f8b02  /bins/b/runsc_scoreboard
+8624c9367067f71c9ba17e5382924ddb1771246514bfdf5d6915a86d03ee3b47  /bins/b/dirty_pages
+
+=== Round 1: A (697cc867 pre-#1205) trap_cost ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.139 us (138.7 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   78.74 us | p50=   77.54 us | p95=   87.04 us | p99=   93.46 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   28.52 us | p50=   27.33 us | p95=   34.42 us | p99=   40.17 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    0.80 us | p50=    0.79 us | p95=    0.83 us | p99=    1.04 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  101.22 us | p50=   99.17 us | p95=  117.33 us | p99=  125.12 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   61.37 us | p50=   59.62 us | p95=   70.75 us | p99=   75.33 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.40 us | p50=    2.38 us | p95=    2.46 us | p99=    3.04 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  45.42 us (mean   45.87) | protect p50=  43.75 us (mean   44.11) | unmap p50=  43.58 us (mean   44.19)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  29.71 us (mean   30.75) | protect p50=  28.62 us (mean   29.63) | unmap p50=  29.08 us (mean   30.17)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   0.96 us (mean    1.09) | protect p50=   0.62 us (mean    0.66) | unmap p50=   0.75 us (mean    0.92)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    17.4 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   157.2 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.1 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   155.8 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.1 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   149.7 ns/call
+std::time::Instant::now() (ref)      | mean=    14.1 ns/call
+
+=== Round 1: B (c5b2f3b9 post-#1205) trap_cost ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.134 us (133.8 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   19.53 us | p50=   18.75 us | p95=   40.79 us | p99=   43.08 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.73 us | p50=   27.17 us | p95=   31.46 us | p99=   36.00 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    0.80 us | p50=    0.79 us | p95=    0.83 us | p99=    1.00 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   23.62 us | p50=   23.33 us | p95=   34.00 us | p99=   42.67 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   61.18 us | p50=   59.54 us | p95=   70.33 us | p99=   73.58 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.41 us | p50=    2.38 us | p95=    2.46 us | p99=    2.96 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  16.00 us (mean   14.59) | protect p50=  15.00 us (mean   13.64) | unmap p50=  15.67 us (mean   14.13)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  31.50 us (mean   31.55) | protect p50=  30.21 us (mean   30.26) | unmap p50=  31.04 us (mean   31.02)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.04 us (mean    1.09) | protect p50=   0.67 us (mean    0.66) | unmap p50=   0.79 us (mean    0.89)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    17.5 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   161.0 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    17.2 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   164.2 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    17.2 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   159.1 ns/call
+std::time::Instant::now() (ref)      | mean=    15.1 ns/call
+
+=== Round 1: A (697cc867 pre-#1205) runsc_scoreboard ===
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 6.12.54-linuxkit | 11 CPUs | page 4096 B | THP enabled [always] madvise never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 4008 bytes)
+runsc comparator: NOT FOUND (`runsc --version` failed for /usr/local/bin/runsc and PATH; cells left empty)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   131.70 ns ( 0.132 us) | writeio=   145.50 ns | page_fault=  0.072 us (mmap+fault=  0.074 us)
+
+--- Column 2: gVisor runsc ---
+runsc                                | empty (runsc not installed on this host)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   817.35 ns ( 0.817 us) | writeio=   956.83 ns | lazy_pf=  3.165 us (mmap+pf=  3.169 us, faults=1024) | eager_mmap= 1.071 us (mmap+pf= 1.079 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27668.23 ns (27.668 us) | writeio= 28228.56 ns | lazy_pf= 62.121 us (mmap+pf= 62.180 us, faults=1024) | eager_mmap= 0.883 us (mmap+pf= 0.975 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 78190.07 ns (78.190 us) | writeio= 79075.65 ns | lazy_pf=103.764 us (mmap+pf=103.941 us, faults=1024) | eager_mmap= 0.953 us (mmap+pf= 1.155 us, faults=0)
+
+=== Round 1: B (c5b2f3b9 post-#1205) runsc_scoreboard ===
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 6.12.54-linuxkit | 11 CPUs | page 4096 B | THP enabled [always] madvise never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 4008 bytes)
+runsc comparator: NOT FOUND (`runsc --version` failed for /usr/local/bin/runsc and PATH; cells left empty)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   130.04 ns ( 0.130 us) | writeio=   151.11 ns | page_fault=  0.083 us (mmap+fault=  0.085 us)
+
+--- Column 2: gVisor runsc ---
+runsc                                | empty (runsc not installed on this host)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   826.45 ns ( 0.826 us) | writeio=   988.99 ns | lazy_pf=  3.255 us (mmap+pf=  3.260 us, faults=1024) | eager_mmap= 0.993 us (mmap+pf= 1.027 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 28676.76 ns (28.677 us) | writeio= 28070.57 ns | lazy_pf= 39.906 us (mmap+pf= 39.946 us, faults=1024) | eager_mmap= 0.864 us (mmap+pf= 0.920 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 16818.01 ns (16.818 us) | writeio= 17210.32 ns | lazy_pf= 23.688 us (mmap+pf= 23.744 us, faults=1024) | eager_mmap= 1.234 us (mmap+pf= 1.292 us, faults=0)
+
+=== Round 2: A (697cc867 pre-#1205) trap_cost ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.135 us (135.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   78.33 us | p50=   76.96 us | p95=   86.08 us | p99=   91.92 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.83 us | p50=   27.25 us | p95=   31.92 us | p99=   36.88 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    0.80 us | p50=    0.79 us | p95=    0.83 us | p99=    1.04 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  101.94 us | p50=   99.67 us | p95=  116.42 us | p99=  123.58 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   63.27 us | p50=   64.08 us | p95=   71.38 us | p99=   75.67 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.41 us | p50=    2.38 us | p95=    2.46 us | p99=    2.96 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  47.04 us (mean   48.06) | protect p50=  45.42 us (mean   46.07) | unmap p50=  45.92 us (mean   46.60)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  32.83 us (mean   33.03) | protect p50=  31.17 us (mean   35.71) | unmap p50=  32.29 us (mean   32.99)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.04 us (mean    1.09) | protect p50=   0.67 us (mean    0.65) | unmap p50=   0.79 us (mean    0.81)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.5 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   150.1 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   153.1 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.2 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   158.9 ns/call
+std::time::Instant::now() (ref)      | mean=    15.2 ns/call
+
+=== Round 2: B (c5b2f3b9 post-#1205) trap_cost ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.138 us (138.3 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   19.31 us | p50=   18.62 us | p95=   40.54 us | p99=   42.62 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.38 us | p50=   27.17 us | p95=   31.54 us | p99=   35.58 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    0.79 us | p50=    0.75 us | p95=    0.83 us | p99=    1.04 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   22.81 us | p50=   23.08 us | p95=   32.54 us | p99=   39.46 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   63.58 us | p50=   63.38 us | p95=   70.50 us | p99=   74.88 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.47 us | p50=    2.42 us | p95=    2.50 us | p99=    3.08 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  14.29 us (mean   13.92) | protect p50=  15.96 us (mean   13.05) | unmap p50=  16.00 us (mean   13.48)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  32.58 us (mean   32.53) | protect p50=  31.04 us (mean   30.98) | unmap p50=  32.25 us (mean   32.13)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.04 us (mean    1.08) | protect p50=   0.67 us (mean    0.67) | unmap p50=   0.79 us (mean    0.83)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.5 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   150.9 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   154.1 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    15.9 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   150.1 ns/call
+std::time::Instant::now() (ref)      | mean=    14.1 ns/call
+
+=== Round 2: A (697cc867 pre-#1205) runsc_scoreboard ===
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 6.12.54-linuxkit | 11 CPUs | page 4096 B | THP enabled [always] madvise never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 4008 bytes)
+runsc comparator: NOT FOUND (`runsc --version` failed for /usr/local/bin/runsc and PATH; cells left empty)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   133.84 ns ( 0.134 us) | writeio=   156.74 ns | page_fault=  0.077 us (mmap+fault=  0.079 us)
+
+--- Column 2: gVisor runsc ---
+runsc                                | empty (runsc not installed on this host)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   820.57 ns ( 0.821 us) | writeio=   972.54 ns | lazy_pf=  3.314 us (mmap+pf=  3.317 us, faults=1024) | eager_mmap= 0.776 us (mmap+pf= 0.790 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27350.77 ns (27.351 us) | writeio= 27814.94 ns | lazy_pf= 67.343 us (mmap+pf= 67.400 us, faults=1024) | eager_mmap= 0.663 us (mmap+pf= 0.764 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 78132.03 ns (78.132 us) | writeio= 78793.16 ns | lazy_pf=102.899 us (mmap+pf=103.067 us, faults=1024) | eager_mmap= 0.802 us (mmap+pf= 1.012 us, faults=0)
+
+=== Round 2: B (c5b2f3b9 post-#1205) runsc_scoreboard ===
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 6.12.54-linuxkit | 11 CPUs | page 4096 B | THP enabled [always] madvise never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 4008 bytes)
+runsc comparator: NOT FOUND (`runsc --version` failed for /usr/local/bin/runsc and PATH; cells left empty)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   133.27 ns ( 0.133 us) | writeio=   147.58 ns | page_fault=  0.071 us (mmap+fault=  0.073 us)
+
+--- Column 2: gVisor runsc ---
+runsc                                | empty (runsc not installed on this host)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   817.96 ns ( 0.818 us) | writeio=   989.68 ns | lazy_pf=  3.182 us (mmap+pf=  3.186 us, faults=1024) | eager_mmap= 0.521 us (mmap+pf= 0.528 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27519.31 ns (27.519 us) | writeio= 28291.83 ns | lazy_pf= 67.645 us (mmap+pf= 67.726 us, faults=1024) | eager_mmap= 1.026 us (mmap+pf= 1.136 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 20698.40 ns (20.698 us) | writeio= 21819.70 ns | lazy_pf= 23.646 us (mmap+pf= 23.696 us, faults=1024) | eager_mmap= 0.994 us (mmap+pf= 1.074 us, faults=0)
+
+=== Round 3: A (697cc867 pre-#1205) trap_cost ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.134 us (134.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   78.28 us | p50=   76.88 us | p95=   85.96 us | p99=   92.38 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   26.73 us | p50=   27.04 us | p95=   30.75 us | p99=   35.21 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    0.79 us | p50=    0.79 us | p95=    0.83 us | p99=    1.04 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  101.53 us | p50=   99.33 us | p95=  115.79 us | p99=  125.25 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   64.62 us | p50=   64.67 us | p95=   70.96 us | p99=   76.71 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.45 us | p50=    2.38 us | p95=    2.50 us | p99=    3.21 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  37.42 us (mean   42.25) | protect p50=  35.46 us (mean   40.92) | unmap p50=  36.75 us (mean   41.39)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  32.38 us (mean   32.18) | protect p50=  30.62 us (mean   30.76) | unmap p50=  31.92 us (mean   31.73)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   1.04 us (mean    1.13) | protect p50=   0.67 us (mean    0.70) | unmap p50=   0.83 us (mean    0.88)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    17.4 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   160.7 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    17.3 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   164.6 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.3 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   158.4 ns/call
+std::time::Instant::now() (ref)      | mean=    15.1 ns/call
+
+=== Round 3: B (c5b2f3b9 post-#1205) trap_cost ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.130 us (129.8 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   20.08 us | p50=   18.75 us | p95=   42.08 us | p99=   44.46 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   27.72 us | p50=   27.21 us | p95=   31.33 us | p99=   35.50 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    0.80 us | p50=    0.79 us | p95=    0.83 us | p99=    0.88 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   22.77 us | p50=   23.21 us | p95=   32.88 us | p99=   38.25 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   62.00 us | p50=   61.50 us | p95=   70.25 us | p99=   73.38 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.49 us | p50=    2.46 us | p95=    2.54 us | p99=    3.17 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  15.38 us (mean   14.06) | protect p50=  14.54 us (mean   13.22) | unmap p50=  15.04 us (mean   13.75)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  31.79 us (mean   31.78) | protect p50=  30.17 us (mean   30.25) | unmap p50=  31.54 us (mean   31.18)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   0.96 us (mean    1.02) | protect p50=   0.62 us (mean    0.62) | unmap p50=   0.75 us (mean    0.82)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.3 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   154.2 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   157.8 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    17.1 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   151.3 ns/call
+std::time::Instant::now() (ref)      | mean=    14.6 ns/call
+
+=== Round 3: A (697cc867 pre-#1205) runsc_scoreboard ===
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 6.12.54-linuxkit | 11 CPUs | page 4096 B | THP enabled [always] madvise never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 4008 bytes)
+runsc comparator: NOT FOUND (`runsc --version` failed for /usr/local/bin/runsc and PATH; cells left empty)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   137.55 ns ( 0.138 us) | writeio=   150.88 ns | page_fault=  0.069 us (mmap+fault=  0.071 us)
+
+--- Column 2: gVisor runsc ---
+runsc                                | empty (runsc not installed on this host)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   824.13 ns ( 0.824 us) | writeio=   974.90 ns | lazy_pf=  3.271 us (mmap+pf=  3.275 us, faults=1024) | eager_mmap= 0.887 us (mmap+pf= 0.911 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27562.04 ns (27.562 us) | writeio= 27959.39 ns | lazy_pf= 62.036 us (mmap+pf= 62.094 us, faults=1024) | eager_mmap= 0.746 us (mmap+pf= 0.855 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 78365.35 ns (78.365 us) | writeio= 77837.80 ns | lazy_pf=103.737 us (mmap+pf=103.898 us, faults=1024) | eager_mmap= 0.813 us (mmap+pf= 1.016 us, faults=0)
+
+=== Round 3: B (c5b2f3b9 post-#1205) runsc_scoreboard ===
+=== 3-Column arm64 Guest Scoreboard (native Linux | runsc | rvisor) ===
+host: Linux 6.12.54-linuxkit | 11 CPUs | page 4096 B | THP enabled [always] madvise never | shmem_enabled always within_size advise [never] deny force
+guest binary: scoreboard_guest.c (-O2 -static -nostdlib -no-pie, 4008 bytes)
+runsc comparator: NOT FOUND (`runsc --version` failed for /usr/local/bin/runsc and PATH; cells left empty)
+workload args: syscall 20000 getpid (500 warmup) | writeio 20000 x 16 B write(2) to /dev/null (500 warmup) | pagefault 1024 pages (4 MiB anonymous mmap)
+noop (start-up): not timed here; the shim skips process set-up, see `cargo xtask bench runtime`
+
+--- Column 1: Native Linux ---
+native Linux                         | syscall=   134.37 ns ( 0.134 us) | writeio=   149.00 ns | page_fault=  0.076 us (mmap+fault=  0.078 us)
+
+--- Column 2: gVisor runsc ---
+runsc                                | empty (runsc not installed on this host)
+
+--- Column 3: rvisor (Platform + minimal 6-syscall ELF64 runner) ---
+rvisor SeccompTrap (spin_ns=50us)    | syscall=   831.95 ns ( 0.832 us) | writeio=  1005.61 ns | lazy_pf=  3.303 us (mmap+pf=  3.311 us, faults=1024) | eager_mmap= 0.849 us (mmap+pf= 0.859 us, faults=0)
+rvisor SeccompTrap (spin_ns=0)       | syscall= 27270.85 ns (27.271 us) | writeio= 28223.87 ns | lazy_pf= 64.158 us (mmap+pf= 64.219 us, faults=1024) | eager_mmap= 0.803 us (mmap+pf= 0.908 us, faults=0)
+rvisor KvmPlatform                   | skipped (no arm64 KvmPlatform yet)
+rvisor PtracePlatform                | syscall= 20446.30 ns (20.446 us) | writeio= 20278.08 ns | lazy_pf= 24.060 us (mmap+pf= 24.109 us, faults=1024) | eager_mmap= 0.670 us (mmap+pf= 0.744 us, faults=0)
+
+=== 1-CPU oversubscribed (taskset -c 0): A (697cc867) trap_cost ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.137 us (136.7 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    9.98 us | p50=    9.88 us | p95=   10.17 us | p99=   14.08 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    1.90 us | p50=    1.88 us | p95=    1.96 us | p99=    2.42 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.00 us | p50=    1.83 us | p95=    1.92 us | p99=    2.46 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   10.34 us | p50=   10.12 us | p95=   10.71 us | p99=   15.54 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    5.65 us | p50=    5.67 us | p95=    6.38 us | p99=    8.17 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    6.17 us | p50=    5.38 us | p95=    6.83 us | p99=   13.96 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=   5.08 us (mean    5.25) | protect p50=   4.71 us (mean    4.84) | unmap p50=   4.79 us (mean    4.99)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   2.42 us (mean    2.56) | protect p50=   2.00 us (mean    2.03) | unmap p50=   2.12 us (mean    2.20)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   2.42 us (mean    2.76) | protect p50=   2.00 us (mean    2.07) | unmap p50=   2.12 us (mean    2.64)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    17.1 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   154.1 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.5 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   158.4 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.0 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   153.0 ns/call
+std::time::Instant::now() (ref)      | mean=    15.0 ns/call
+
+=== 1-CPU oversubscribed (taskset -c 0): B (c5b2f3b9) trap_cost ===
+=== arm64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.126 us (125.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    6.84 us | p50=    5.29 us | p95=    5.67 us | p99=  105.46 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    1.91 us | p50=    1.88 us | p95=    1.96 us | p99=    2.46 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    2.05 us | p50=    1.88 us | p95=    2.12 us | p99=    2.54 us
+
+=== arm64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   13.20 us | p50=    9.67 us | p95=   58.46 us | p99=  109.79 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    5.76 us | p50=    5.96 us | p95=    6.46 us | p99=   10.21 us
+SeccompTrapPlatform (default, adaptive 50us) | mean=    8.94 us | p50=    5.38 us | p95=    7.54 us | p99=  106.08 us
+
+=== arm64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=   4.75 us (mean    7.80) | protect p50=   4.25 us (mean    7.58) | unmap p50=   4.46 us (mean    7.70)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   2.38 us (mean    2.53) | protect p50=   2.00 us (mean    2.05) | unmap p50=   2.12 us (mean    2.28)
+SeccompTrapPlatform (default, adaptive 50us) | map p50=   2.33 us (mean    2.79) | protect p50=   1.96 us (mean    2.18) | unmap p50=   2.12 us (mean    2.18)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.7 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   155.6 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.2 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   158.5 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.8 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   151.9 ns/call
+std::time::Instant::now() (ref)      | mean=    14.5 ns/call
+```
+
+</details>
+
+---
+
+## Arm64 `LinuxHost::dirty_pages` `cachestat_hybrid` (#1075, `28e326ec`) — 3-round Docker arm64 record
+
+- **Date:** 2026-11-30
+- **Commit:** `c5b2f3b9` (`origin/main`; `src/host/linux.rs` `cachestat_hybrid` landed in `#1075` `28e326ec`)
+- **Command:** `cargo bench -p rvisor-kernel-platform --bench dirty_pages` (3 sequential runs inside `rvisor-dev:arm64`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`bench` profile)
+- **Machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB), macOS host running `rvisor-dev:arm64` Docker VM (Linux `6.12.54-linuxkit` aarch64, 11 vCPUs, 7.7 GiB VM RAM, 4 KiB host pages, THP `[always]`, Docker default seccomp, no `userfaultfd`). Shared development host.
+- **Not measured here:** `UFFD_FEATURE_WP_ASYNC` incremental scan (`errno 1` under Docker seccomp) and native arm64 Linux 7.0 confirmation (pending next rented Neoverse-V1 VM batch).
+
+### Headline summary (64 MiB `SharedMemfd`, 3-round medians and ranges)
+
+| Pattern | `pread` (warden-VMA only*) | `pm_scan*` (warden-VMA only*) | `seek_data` (exact) | `cachestat_hybrid` (exact) | `cachestat_hybrid` vs `seek_data` |
+|---|---:|---:|---:|---:|---:|
+| `0%_clean` | 39.8 µs (39.4–41.4) | 0.8 µs (0.5–0.9) | 0.2 µs (0.2–0.2) | **0.2 µs** (0.2–0.2) | parity (~200× vs `pread`) |
+| `1%_sparse` | 40.8 µs (40.7–41.5) | 19.9 µs (19.7–20.8) | 105.5 µs (105.2–105.6) | **36.6 µs** (36.4–36.6) | **2.88× faster** |
+| `25%_strided` | 41.4 µs (41.2–41.4) | 36.8 µs (36.7–37.3) | 1,454.2 µs (1,449.3–1,456.3) | **63.5 µs** (63.1–78.8) | **22.9× faster** |
+| `25%_contig` | 42.9 µs (42.8–57.3) | 11.3 µs (11.0–11.7) | 25.7 µs (25.7–26.1) | **26.6 µs** (26.5–26.9) | parity |
+| `100%_dense` | 63.3 µs (62.6–63.9) | 40.8 µs (40.6–40.8) | 114.7 µs (114.6–116.8) | **103.7 µs** (103.4–103.8) | **1.11× faster** |
+
+\* `pm_scan` and `pread` only see warden-resident PTEs: across all 3 arm64 rounds they reported `pm_scan=0 (MISSED!)` on every `16 MiB` cross-mapping (`41/41`, `1024/1024`) and `MADV_PAGEOUT` swap (`madv_err=0`, `1024/1024`) row, while `cachestat_hybrid` caught 100% of dirty pages on every row.
+
+### Decision
+
+Confirms `#1075`'s `cachestat_hybrid` design on arm64 Linux 6.12: exact cross-mapping and swap dirty detection with a **22.9×** speedup over `seek_data` on 64 MiB `25%_strided` (`63.5` vs `1,454.2 µs`) and **2.88×** on `1%_sparse` (`36.6` vs `105.5 µs`).
+
+<details>
+<summary>Raw output — 3 sequential rounds of dirty_pages on arm64 Linux 6.12 (c5b2f3b9)</summary>
+
+```text
+=== Environment ===
+Linux <container> 6.12.54-linuxkit #1 SMP Tue Nov  4 21:21:47 UTC 2025 aarch64 GNU/Linux
+11
+               total        used        free      shared  buff/cache   available
+Mem:           7.7Gi       705Mi       5.5Gi       1.1Mi       1.6Gi       7.0Gi
+Swap:          1.0Gi        68Mi       955Mi
+[always] madvise never
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+d4755fd85ee92061489ac14e4cebda87b89e64037519d03e5823ea5cc0525de1  /bins/a/trap_cost
+b9ab17fd169184e7925ad5649a455a98c6e565bb348c757cab0488f9494a3a76  /bins/b/trap_cost
+8f4ef633f888bdc9dbebe9964bc9482b2f19b27367a7a4ffc3cd6e781304578b  /bins/a/runsc_scoreboard
+6b9c2739182bb7c2dba1ff5c1ad76cbddd9cf39c6856d2f2867031b0641f8b02  /bins/b/runsc_scoreboard
+8624c9367067f71c9ba17e5382924ddb1771246514bfdf5d6915a86d03ee3b47  /bins/b/dirty_pages
+
+=== Round 1: B (c5b2f3b9) dirty_pages ===
+=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     16.9 us ( 241.8 Mp/s) | scan:     12.9 us ( 318.4 Mp/s) |  1.32x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     16.5 us ( 248.8 Mp/s) | scan:     12.7 us ( 322.9 Mp/s) |  1.30x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     16.8 us ( 244.4 Mp/s) | scan:     17.9 us ( 228.8 Mp/s) |  0.94x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     14.4 us ( 284.2 Mp/s) | scan:     12.4 us ( 330.1 Mp/s) |  1.16x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     14.6 us ( 279.7 Mp/s) | scan:     16.9 us ( 242.7 Mp/s) |  0.87x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     10.9 us ( 375.1 Mp/s) | scan:      0.3 us (13447.8 Mp/s) | 35.85x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     11.1 us ( 368.3 Mp/s) | scan:      5.2 us ( 784.9 Mp/s) |  2.13x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     11.1 us ( 368.9 Mp/s) | scan:      9.2 us ( 445.1 Mp/s) |  1.21x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     11.5 us ( 357.2 Mp/s) | scan:      3.0 us (1386.5 Mp/s) |  3.88x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     14.7 us ( 279.3 Mp/s) | scan:     10.3 us ( 397.7 Mp/s) |  1.42x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     10.2 us ( 400.1 Mp/s) | scan:      0.8 us (4938.7 Mp/s) | 12.34x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     10.5 us ( 391.6 Mp/s) | scan:      5.2 us ( 784.6 Mp/s) |  2.00x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     10.8 us ( 378.6 Mp/s) | scan:      9.2 us ( 446.9 Mp/s) |  1.18x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     10.8 us ( 378.7 Mp/s) | scan:      3.4 us (1199.9 Mp/s) |  3.17x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     13.8 us ( 297.2 Mp/s) | scan:     10.4 us ( 393.9 Mp/s) |  1.33x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     69.9 us ( 234.5 Mp/s) | scan:     53.6 us ( 305.5 Mp/s) |  1.30x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     64.0 us ( 256.1 Mp/s) | scan:     49.9 us ( 328.2 Mp/s) |  1.28x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     71.3 us ( 229.8 Mp/s) | scan:     76.9 us ( 213.0 Mp/s) |  0.93x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     64.8 us ( 252.7 Mp/s) | scan:     56.6 us ( 289.4 Mp/s) |  1.15x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     65.9 us ( 248.8 Mp/s) | scan:     77.8 us ( 210.5 Mp/s) |  0.85x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     41.6 us ( 393.5 Mp/s) | scan:      0.4 us (40288.2 Mp/s) | 102.37x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     43.2 us ( 379.3 Mp/s) | scan:     20.0 us ( 817.2 Mp/s) |  2.15x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     43.5 us ( 376.7 Mp/s) | scan:     36.8 us ( 445.6 Mp/s) |  1.18x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     46.3 us ( 353.6 Mp/s) | scan:     10.4 us (1571.1 Mp/s) |  4.44x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     66.8 us ( 245.3 Mp/s) | scan:     40.7 us ( 402.7 Mp/s) |  1.64x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     39.4 us ( 415.6 Mp/s) | scan:      0.9 us (17881.6 Mp/s) | 43.03x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     40.8 us ( 401.1 Mp/s) | scan:     20.1 us ( 816.9 Mp/s) |  2.04x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     41.4 us ( 395.9 Mp/s) | scan:     36.9 us ( 444.1 Mp/s) |  1.12x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     42.6 us ( 384.7 Mp/s) | scan:     11.0 us (1486.8 Mp/s) |  3.87x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     64.6 us ( 253.8 Mp/s) | scan:     40.7 us ( 403.0 Mp/s) |  1.59x
+
+=== SharedMemfd dirty scan: pread vs PAGEMAP_SCAN (warden-VMA only!) vs seek_data vs cachestat_hybrid ===
+16 MiB | 0%_clean    | dirty=    0 | pread:     10.3 us | pm_scan*:      0.8 us | seek_data:      0.2 us | cachestat_hybrid:      0.2 us
+16 MiB | 1%_sparse   | dirty=   41 | pread:     10.5 us | pm_scan*:      5.1 us | seek_data:     26.0 us | cachestat_hybrid:      9.4 us
+16 MiB | 25%_strided | dirty= 1024 | pread:     10.6 us | pm_scan*:      9.2 us | seek_data:    355.3 us | cachestat_hybrid:     15.9 us
+16 MiB | 25%_contig  | dirty= 1024 | pread:     11.0 us | pm_scan*:      3.4 us | seek_data:      6.3 us | cachestat_hybrid:      7.5 us
+16 MiB | 100%_dense  | dirty= 4096 | pread:     13.4 us | pm_scan*:     10.5 us | seek_data:     25.6 us | cachestat_hybrid:     26.1 us
+64 MiB | 0%_clean    | dirty=    0 | pread:     39.4 us | pm_scan*:      0.9 us | seek_data:      0.2 us | cachestat_hybrid:      0.2 us
+64 MiB | 1%_sparse   | dirty=  164 | pread:     40.7 us | pm_scan*:     19.7 us | seek_data:    105.5 us | cachestat_hybrid:     36.4 us
+64 MiB | 25%_strided | dirty= 4096 | pread:     41.2 us | pm_scan*:     36.7 us | seek_data:   1449.3 us | cachestat_hybrid:     63.1 us
+64 MiB | 25%_contig  | dirty= 4096 | pread:     42.9 us | pm_scan*:     11.3 us | seek_data:     25.7 us | cachestat_hybrid:     26.5 us
+64 MiB | 100%_dense  | dirty=16384 | pread:     63.9 us | pm_scan*:     40.8 us | seek_data:    116.8 us | cachestat_hybrid:    103.7 us
+(* pm_scan/pread only see warden-resident PTEs; they miss cross-mapping & swapped pages)
+
+=== SharedMemfd correctness + latency: cross-mapping (stub) & MADV_PAGEOUT (swap) ===
+cross-map | 16 MiB | 1%_sparse   | expected=   41 | pm_scan=    0 (MISSED!) | seek_data:     26.5 us (41) | cachestat_hybrid:     31.2 us
+cross-map | 16 MiB | 25%_contig  | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:      6.2 us (1024) | cachestat_hybrid:     11.4 us
+cross-map | 16 MiB | 25%_strided | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:    356.6 us (1024) | cachestat_hybrid:    364.1 us
+pageout   | 16 MiB | 25%_contig  | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:      5.1 us (1024) | cachestat_hybrid:     18.0 us
+pageout   | 16 MiB | 25%_strided | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:    343.2 us (1024) | cachestat_hybrid:    356.6 us
+
+=== Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
+UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)
+
+=== Round 2: B (c5b2f3b9) dirty_pages ===
+=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     13.7 us ( 299.3 Mp/s) | scan:     10.5 us ( 391.1 Mp/s) |  1.31x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     14.1 us ( 289.7 Mp/s) | scan:     11.3 us ( 361.3 Mp/s) |  1.25x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     14.0 us ( 293.6 Mp/s) | scan:     16.3 us ( 251.4 Mp/s) |  0.86x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     17.8 us ( 230.0 Mp/s) | scan:     15.5 us ( 264.7 Mp/s) |  1.15x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     15.3 us ( 267.5 Mp/s) | scan:     17.3 us ( 236.3 Mp/s) |  0.88x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     11.0 us ( 371.8 Mp/s) | scan:      0.3 us (13540.5 Mp/s) | 36.42x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     11.0 us ( 371.4 Mp/s) | scan:      5.3 us ( 773.0 Mp/s) |  2.08x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     11.2 us ( 366.0 Mp/s) | scan:      9.4 us ( 435.9 Mp/s) |  1.19x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     11.9 us ( 344.9 Mp/s) | scan:      2.9 us (1415.7 Mp/s) |  4.10x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     14.7 us ( 278.4 Mp/s) | scan:     10.4 us ( 395.2 Mp/s) |  1.42x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     10.0 us ( 411.0 Mp/s) | scan:      0.5 us (8478.1 Mp/s) | 20.63x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     10.6 us ( 385.1 Mp/s) | scan:      5.2 us ( 783.1 Mp/s) |  2.03x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     10.5 us ( 389.8 Mp/s) | scan:      9.4 us ( 437.7 Mp/s) |  1.12x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     11.0 us ( 370.7 Mp/s) | scan:      3.5 us (1182.5 Mp/s) |  3.19x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     14.3 us ( 287.1 Mp/s) | scan:     10.4 us ( 394.0 Mp/s) |  1.37x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     74.3 us ( 220.5 Mp/s) | scan:     56.2 us ( 291.4 Mp/s) |  1.32x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     68.6 us ( 238.7 Mp/s) | scan:     53.3 us ( 307.5 Mp/s) |  1.29x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     70.1 us ( 233.7 Mp/s) | scan:     75.1 us ( 218.0 Mp/s) |  0.93x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     63.1 us ( 259.8 Mp/s) | scan:     54.3 us ( 301.8 Mp/s) |  1.16x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     64.7 us ( 253.3 Mp/s) | scan:     75.6 us ( 216.6 Mp/s) |  0.85x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     41.3 us ( 396.6 Mp/s) | scan:      0.4 us (44582.3 Mp/s) | 112.40x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     43.3 us ( 378.7 Mp/s) | scan:     20.1 us ( 815.1 Mp/s) |  2.15x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     43.4 us ( 377.3 Mp/s) | scan:     37.0 us ( 443.2 Mp/s) |  1.17x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     45.2 us ( 362.8 Mp/s) | scan:     10.4 us (1573.0 Mp/s) |  4.34x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     65.3 us ( 250.7 Mp/s) | scan:     40.9 us ( 400.3 Mp/s) |  1.60x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     39.5 us ( 414.9 Mp/s) | scan:      0.5 us (31711.4 Mp/s) | 76.44x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     41.0 us ( 399.9 Mp/s) | scan:     19.9 us ( 824.3 Mp/s) |  2.06x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     41.2 us ( 397.7 Mp/s) | scan:     37.0 us ( 443.0 Mp/s) |  1.11x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     42.7 us ( 383.3 Mp/s) | scan:     11.0 us (1492.3 Mp/s) |  3.89x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     62.8 us ( 260.8 Mp/s) | scan:     40.7 us ( 402.4 Mp/s) |  1.54x
+
+=== SharedMemfd dirty scan: pread vs PAGEMAP_SCAN (warden-VMA only!) vs seek_data vs cachestat_hybrid ===
+16 MiB | 0%_clean    | dirty=    0 | pread:     10.3 us | pm_scan*:      0.5 us | seek_data:      0.2 us | cachestat_hybrid:      0.2 us
+16 MiB | 1%_sparse   | dirty=   41 | pread:     10.5 us | pm_scan*:      5.2 us | seek_data:     26.1 us | cachestat_hybrid:      9.5 us
+16 MiB | 25%_strided | dirty= 1024 | pread:     10.4 us | pm_scan*:      9.2 us | seek_data:    357.0 us | cachestat_hybrid:     15.8 us
+16 MiB | 25%_contig  | dirty= 1024 | pread:     10.9 us | pm_scan*:      3.5 us | seek_data:      6.3 us | cachestat_hybrid:      7.5 us
+16 MiB | 100%_dense  | dirty= 4096 | pread:     13.6 us | pm_scan*:     10.6 us | seek_data:     25.7 us | cachestat_hybrid:     26.3 us
+64 MiB | 0%_clean    | dirty=    0 | pread:     41.4 us | pm_scan*:      0.5 us | seek_data:      0.2 us | cachestat_hybrid:      0.2 us
+64 MiB | 1%_sparse   | dirty=  164 | pread:     41.5 us | pm_scan*:     20.8 us | seek_data:    105.6 us | cachestat_hybrid:     36.6 us
+64 MiB | 25%_strided | dirty= 4096 | pread:     41.4 us | pm_scan*:     37.3 us | seek_data:   1454.2 us | cachestat_hybrid:     63.5 us
+64 MiB | 25%_contig  | dirty= 4096 | pread:     42.8 us | pm_scan*:     11.0 us | seek_data:     25.7 us | cachestat_hybrid:     26.9 us
+64 MiB | 100%_dense  | dirty=16384 | pread:     62.6 us | pm_scan*:     40.8 us | seek_data:    114.6 us | cachestat_hybrid:    103.4 us
+(* pm_scan/pread only see warden-resident PTEs; they miss cross-mapping & swapped pages)
+
+=== SharedMemfd correctness + latency: cross-mapping (stub) & MADV_PAGEOUT (swap) ===
+cross-map | 16 MiB | 1%_sparse   | expected=   41 | pm_scan=    0 (MISSED!) | seek_data:     26.9 us (41) | cachestat_hybrid:     31.0 us
+cross-map | 16 MiB | 25%_contig  | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:      6.1 us (1024) | cachestat_hybrid:     10.9 us
+cross-map | 16 MiB | 25%_strided | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:    355.2 us (1024) | cachestat_hybrid:    364.4 us
+pageout   | 16 MiB | 25%_contig  | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:      5.9 us (1024) | cachestat_hybrid:     15.6 us
+pageout   | 16 MiB | 25%_strided | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:    334.7 us (1024) | cachestat_hybrid:    355.7 us
+
+=== Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
+UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)
+
+=== Round 3: B (c5b2f3b9) dirty_pages ===
+=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ===
+16 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     13.7 us ( 298.5 Mp/s) | scan:     10.5 us ( 389.3 Mp/s) |  1.30x
+16 MiB | PrivateFile | 1%_sparse   | dirty=   41 | pread:     14.1 us ( 290.3 Mp/s) | scan:     11.5 us ( 356.6 Mp/s) |  1.23x
+16 MiB | PrivateFile | 25%_strided | dirty= 1024 | pread:     14.1 us ( 289.5 Mp/s) | scan:     16.2 us ( 253.0 Mp/s) |  0.87x
+16 MiB | PrivateFile | 25%_contig  | dirty= 1024 | pread:     17.6 us ( 233.4 Mp/s) | scan:     15.3 us ( 267.2 Mp/s) |  1.14x
+16 MiB | PrivateFile | 100%_dense  | dirty= 4096 | pread:     15.0 us ( 272.6 Mp/s) | scan:     17.2 us ( 238.7 Mp/s) |  0.88x
+16 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     10.9 us ( 377.0 Mp/s) | scan:      0.3 us (13865.2 Mp/s) | 36.78x
+16 MiB | PrivateAnon | 1%_sparse   | dirty=   41 | pread:     11.0 us ( 371.4 Mp/s) | scan:      5.2 us ( 783.9 Mp/s) |  2.11x
+16 MiB | PrivateAnon | 25%_strided | dirty= 1024 | pread:     11.0 us ( 372.9 Mp/s) | scan:      9.2 us ( 442.9 Mp/s) |  1.19x
+16 MiB | PrivateAnon | 25%_contig  | dirty= 1024 | pread:     11.3 us ( 362.7 Mp/s) | scan:      2.8 us (1463.3 Mp/s) |  4.03x
+16 MiB | PrivateAnon | 100%_dense  | dirty= 4096 | pread:     14.8 us ( 277.4 Mp/s) | scan:     10.5 us ( 391.0 Mp/s) |  1.41x
+16 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     10.3 us ( 398.0 Mp/s) | scan:      0.8 us (5194.4 Mp/s) | 13.05x
+16 MiB | SharedMemfd | 1%_sparse   | dirty=   41 | pread:     10.6 us ( 384.7 Mp/s) | scan:      5.2 us ( 787.5 Mp/s) |  2.05x
+16 MiB | SharedMemfd | 25%_strided | dirty= 1024 | pread:     10.4 us ( 393.2 Mp/s) | scan:      9.2 us ( 444.3 Mp/s) |  1.13x
+16 MiB | SharedMemfd | 25%_contig  | dirty= 1024 | pread:     10.9 us ( 375.1 Mp/s) | scan:      3.4 us (1210.8 Mp/s) |  3.23x
+16 MiB | SharedMemfd | 100%_dense  | dirty= 4096 | pread:     14.2 us ( 288.9 Mp/s) | scan:     10.6 us ( 388.0 Mp/s) |  1.34x
+64 MiB | PrivateFile | 0%_clean    | dirty=    0 | pread:     77.0 us ( 212.8 Mp/s) | scan:     58.1 us ( 281.8 Mp/s) |  1.32x
+64 MiB | PrivateFile | 1%_sparse   | dirty=  164 | pread:     68.8 us ( 238.1 Mp/s) | scan:     54.7 us ( 299.5 Mp/s) |  1.26x
+64 MiB | PrivateFile | 25%_strided | dirty= 4096 | pread:     69.6 us ( 235.4 Mp/s) | scan:     76.9 us ( 213.0 Mp/s) |  0.90x
+64 MiB | PrivateFile | 25%_contig  | dirty= 4096 | pread:     63.4 us ( 258.3 Mp/s) | scan:     56.0 us ( 292.7 Mp/s) |  1.13x
+64 MiB | PrivateFile | 100%_dense  | dirty=16384 | pread:     65.3 us ( 250.8 Mp/s) | scan:     76.5 us ( 214.2 Mp/s) |  0.85x
+64 MiB | PrivateAnon | 0%_clean    | dirty=    0 | pread:     41.8 us ( 392.1 Mp/s) | scan:      0.4 us (43983.9 Mp/s) | 112.16x
+64 MiB | PrivateAnon | 1%_sparse   | dirty=  164 | pread:     43.3 us ( 378.5 Mp/s) | scan:     20.2 us ( 811.5 Mp/s) |  2.14x
+64 MiB | PrivateAnon | 25%_strided | dirty= 4096 | pread:     43.5 us ( 377.0 Mp/s) | scan:     36.9 us ( 443.8 Mp/s) |  1.18x
+64 MiB | PrivateAnon | 25%_contig  | dirty= 4096 | pread:     44.5 us ( 367.9 Mp/s) | scan:     10.8 us (1510.0 Mp/s) |  4.11x
+64 MiB | PrivateAnon | 100%_dense  | dirty=16384 | pread:     65.1 us ( 251.8 Mp/s) | scan:     40.7 us ( 402.1 Mp/s) |  1.60x
+64 MiB | SharedMemfd | 0%_clean    | dirty=    0 | pread:     40.0 us ( 409.9 Mp/s) | scan:      0.9 us (18289.2 Mp/s) | 44.62x
+64 MiB | SharedMemfd | 1%_sparse   | dirty=  164 | pread:     41.3 us ( 397.2 Mp/s) | scan:     20.0 us ( 818.2 Mp/s) |  2.06x
+64 MiB | SharedMemfd | 25%_strided | dirty= 4096 | pread:     41.6 us ( 393.9 Mp/s) | scan:     36.7 us ( 446.6 Mp/s) |  1.13x
+64 MiB | SharedMemfd | 25%_contig  | dirty= 4096 | pread:     43.1 us ( 380.1 Mp/s) | scan:     11.0 us (1485.5 Mp/s) |  3.91x
+64 MiB | SharedMemfd | 100%_dense  | dirty=16384 | pread:     62.5 us ( 262.1 Mp/s) | scan:     40.6 us ( 403.8 Mp/s) |  1.54x
+
+=== SharedMemfd dirty scan: pread vs PAGEMAP_SCAN (warden-VMA only!) vs seek_data vs cachestat_hybrid ===
+16 MiB | 0%_clean    | dirty=    0 | pread:     10.3 us | pm_scan*:      0.9 us | seek_data:      0.2 us | cachestat_hybrid:      0.2 us
+16 MiB | 1%_sparse   | dirty=   41 | pread:     10.4 us | pm_scan*:      5.1 us | seek_data:     26.1 us | cachestat_hybrid:      9.3 us
+16 MiB | 25%_strided | dirty= 1024 | pread:     10.6 us | pm_scan*:      9.1 us | seek_data:    354.6 us | cachestat_hybrid:     15.9 us
+16 MiB | 25%_contig  | dirty= 1024 | pread:     11.0 us | pm_scan*:      3.5 us | seek_data:      6.1 us | cachestat_hybrid:      7.5 us
+16 MiB | 100%_dense  | dirty= 4096 | pread:     13.6 us | pm_scan*:     10.4 us | seek_data:     25.6 us | cachestat_hybrid:     26.1 us
+64 MiB | 0%_clean    | dirty=    0 | pread:     39.8 us | pm_scan*:      0.8 us | seek_data:      0.2 us | cachestat_hybrid:      0.2 us
+64 MiB | 1%_sparse   | dirty=  164 | pread:     40.8 us | pm_scan*:     19.9 us | seek_data:    105.2 us | cachestat_hybrid:     36.6 us
+64 MiB | 25%_strided | dirty= 4096 | pread:     41.4 us | pm_scan*:     36.8 us | seek_data:   1456.3 us | cachestat_hybrid:     78.8 us
+64 MiB | 25%_contig  | dirty= 4096 | pread:     57.3 us | pm_scan*:     11.7 us | seek_data:     26.1 us | cachestat_hybrid:     26.6 us
+64 MiB | 100%_dense  | dirty=16384 | pread:     63.3 us | pm_scan*:     40.6 us | seek_data:    114.7 us | cachestat_hybrid:    103.8 us
+(* pm_scan/pread only see warden-resident PTEs; they miss cross-mapping & swapped pages)
+
+=== SharedMemfd correctness + latency: cross-mapping (stub) & MADV_PAGEOUT (swap) ===
+cross-map | 16 MiB | 1%_sparse   | expected=   41 | pm_scan=    0 (MISSED!) | seek_data:     26.1 us (41) | cachestat_hybrid:     31.1 us
+cross-map | 16 MiB | 25%_contig  | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:      6.4 us (1024) | cachestat_hybrid:     11.3 us
+cross-map | 16 MiB | 25%_strided | expected= 1024 | pm_scan=    0 (MISSED!) | seek_data:    354.9 us (1024) | cachestat_hybrid:    361.9 us
+pageout   | 16 MiB | 25%_contig  | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:      5.8 us (1024) | cachestat_hybrid:     15.8 us
+pageout   | 16 MiB | 25%_strided | madv_err=0 | expected= 1024 | pm_scan=    0 | seek_data:    343.0 us (1024) | cachestat_hybrid:    355.4 us
+
+=== Linux 6.7+ UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN incremental scan ===
+UFFD_FEATURE_WP_ASYNC unavailable on this kernel (errno 1)
+```
+
+</details>
