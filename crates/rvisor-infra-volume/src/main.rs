@@ -12,6 +12,7 @@ use rvisor_infra_volume::{
     ListenEndpoint, LocalWalVolumeLog, SystemClock, VolumeServer, VolumeService,
     VolumeServiceConfig,
 };
+use rvisor_protocol::BINARY_VERSION_TAG;
 
 struct CliArgs {
     listen: String,
@@ -24,7 +25,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: rvisor-infra-volume --blob-dir <dir> --state-dir <dir> [--listen <host:port|unix:///path>] [--addr-file <path>] [--recall-silence-ms <ms>] [--leader-grace-ms <ms>]"
+        "Usage: rvisor-infra-volume --blob-dir <dir> --state-dir <dir> [--listen <host:port|unix:///path>] [--addr-file <path>] [--recall-silence-ms <ms>] [--leader-grace-ms <ms>] [-V|--version] [-h|--help]"
     );
 }
 
@@ -40,6 +41,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "-V" | "--version" => {
+                println!("rvisor-infra-volume {BINARY_VERSION_TAG}");
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);

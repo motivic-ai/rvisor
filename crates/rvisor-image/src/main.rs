@@ -15,6 +15,7 @@ use rvisor_image::{
     TargetPlatform, ingest_dir, ingest_docker_save, ingest_oci_dir, ingest_oci_tar,
     ingest_rootfs_tar, pull_oci_image,
 };
+use rvisor_protocol::BINARY_VERSION_TAG;
 use sha2::{Digest, Sha256};
 
 const USAGE: &str = "\
@@ -24,6 +25,7 @@ Usage:
   rvisor-image spec <image-id> --blob-dir <dir> [--env K=V]... [-- <argv>...]
   rvisor-image inspect <image-id> --blob-dir <dir>
   rvisor-image ls <image-id> --blob-dir <dir> [--hash]
+  rvisor-image version | -V | --version
 
 pull     fetches <ref> (e.g. ubuntu:24.04) from its OCI registry.
 import   reads <path> as --format says: docker-save (the default for a file), oci (an OCI layout
@@ -74,6 +76,10 @@ fn main() -> ExitCode {
     let parsed = match raw {
         Ok(raw) if raw.first().is_some_and(|a| a == "--help" || a == "-h") => {
             println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(raw) if raw.len() == 1 && matches!(raw[0].as_str(), "-V" | "--version" | "version") => {
+            println!("rvisor-image {BINARY_VERSION_TAG}");
             return ExitCode::SUCCESS;
         }
         Ok(raw) => parse_args(raw.into_iter()),

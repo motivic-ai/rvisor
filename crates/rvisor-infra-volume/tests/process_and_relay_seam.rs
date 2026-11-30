@@ -565,3 +565,25 @@ fn volume_service_over_real_three_node_raft_cluster_replicates_and_fails_over() 
     // Exercise RaftVolumeLog::compact_up_to cleanly (compacting up to the first committed entry).
     leader2_log.compact_up_to(1).unwrap();
 }
+
+#[test]
+fn binary_reports_monotonic_version_tag() {
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let expected = format!(
+        "rvisor-infra-volume {}\n",
+        rvisor_protocol::BINARY_VERSION_TAG
+    );
+    for flag in ["-V", "--version"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run rvisor-infra-volume version");
+        assert!(
+            out.status.success(),
+            "flag {flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    }
+}

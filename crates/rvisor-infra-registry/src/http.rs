@@ -2,6 +2,7 @@
 //!
 //! Endpoints:
 //! - `GET /healthz`
+//! - `GET /v1/version`
 //! - `POST /v1/templates/<name>`
 //! - `POST /v1/templates/<name>/upgrade`
 //! - `POST /v1/templates/<name>/pin`
@@ -45,6 +46,7 @@ use rvisor_blob::{
     BlobClass, BlobId, BlobStore, EvacuationConfig, EvacuationReport, FamilyId, format_key,
     hex_decode_32, parse_key,
 };
+use rvisor_protocol::{BINARY_VERSION_TAG, X_RVISOR_BINARY_VERSION_HEADER};
 
 use crate::error::RegistryError;
 use crate::family::{
@@ -109,11 +111,13 @@ impl HttpResponse {
 
     fn write_to<W: Write>(&self, stream: &mut W) -> io::Result<()> {
         let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}: {}\r\nConnection: close\r\n\r\n",
             self.status,
             self.reason,
             self.content_type,
             self.body.len(),
+            X_RVISOR_BINARY_VERSION_HEADER,
+            BINARY_VERSION_TAG,
         );
         stream.write_all(header.as_bytes())?;
         stream.write_all(&self.body)?;
@@ -176,6 +180,14 @@ impl RegistryHttpHandler {
     pub fn handle(&self, req: &HttpRequest) -> HttpResponse {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/healthz") => HttpResponse::text(200, "OK", "ok\n"),
+            ("GET", "/v1/version") => {
+                HttpResponse::text(200, "OK", format!("{BINARY_VERSION_TAG}\n"))
+            }
+            (_, "/v1/version") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/version",
+            ),
             ("POST", "/v1/gc/run") => self.handle_gc_run(),
             (_, "/v1/gc/run") => HttpResponse::json_error(
                 405,
