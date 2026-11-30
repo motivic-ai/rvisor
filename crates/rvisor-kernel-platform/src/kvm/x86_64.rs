@@ -354,8 +354,8 @@ const CPUID_LEAF7_1_EAX_AVX_DEPS: u32 = (1 << 4) | (1 << 23);
 /// Leaf 7 subleaf 1 EAX bits requiring AVX-512 (AVX512_BF16).
 const CPUID_LEAF7_1_EAX_AVX512_DEPS: u32 = 1 << 5;
 
-/// Leaf 7 subleaf 1 EDX bits always hidden from KVM guests (AVX10, APX_F).
-const CPUID_LEAF7_1_EDX_ALWAYS_STRIP: u32 = (1 << 19) | (1 << 21);
+/// Leaf 7 subleaf 1 EDX bits always hidden from KVM guests (AMX_COMPLEX, AVX10, APX_F).
+const CPUID_LEAF7_1_EDX_ALWAYS_STRIP: u32 = (1 << 8) | (1 << 19) | (1 << 21);
 /// Leaf 7 subleaf 1 EDX bits requiring AVX (AVX_VNNI_INT8, AVX_NE_CONVERT, AVX_VNNI_INT16).
 const CPUID_LEAF7_1_EDX_AVX_DEPS: u32 = (1 << 4) | (1 << 5) | (1 << 10);
 
@@ -802,6 +802,12 @@ fn detect_kvm_xsave(has_xsave: bool, has_xcrs: bool, supported: &[KvmCpuidEntry2
     if !has_cpuid_xsave {
         return HostXsave::fxsave_only();
     }
+    let has_cpuid_avx = supported
+        .iter()
+        .any(|e| e.function == 0x0000_0001 && (e.ecx & CPUID_LEAF1_ECX_AVX) != 0);
+    let has_cpuid_avx512f = supported.iter().any(|e| {
+        e.function == 0x0000_0007 && e.index == 0 && (e.ebx & CPUID_LEAF7_EBX_AVX512F) != 0
+    });
     let supported_xcr0 = supported
         .iter()
         .find(|e| e.function == 0x0000_000d && e.index == 0)
@@ -812,6 +818,12 @@ fn detect_kvm_xsave(has_xsave: bool, has_xcrs: bool, supported: &[KvmCpuidEntry2
         return HostXsave::fxsave_only();
     }
     let mut allowed = (supported_xcr0 & KVM_VECTOR_XCR0) | XFEATURE_MASK_FPSSE;
+    if !has_cpuid_avx {
+        allowed &= !(XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512);
+    }
+    if !has_cpuid_avx512f {
+        allowed &= !XFEATURE_MASK_AVX512;
+    }
     for i in 2..63u32 {
         let bit = 1u64 << i;
         if (allowed & bit) == 0 {

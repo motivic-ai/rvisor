@@ -1844,6 +1844,30 @@ fn kvm_x86_64_cpuid_feature_masking_and_fxsave_xcr0_cap() {
         assert_eq!(regs_masked.r15 as u32, 0);
         assert_eq!(regs_masked.r13 as u32, expected_fpsse_sz);
         assert_eq!(regs_masked.r14 as u32, expected_fpsse_sz);
+
+        // Passing a full-platform-mask XSAVE image to a narrowed-XCR0 vCPU must
+        // filter to that vCPU's `xcr0` (`FPSSE`) and zero higher components.
+        let mut wide_img = fp_state_to_image(&kvm, &FpState::default_user());
+        if wide_img.len() > XSTATE_MIN_SIZE {
+            wide_img[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+                .copy_from_slice(&fp_layout.feature_mask.to_le_bytes());
+            wide_img[XSTATE_MIN_SIZE..].fill(0xaa);
+        }
+        kvm.set_fp_state(vcpu_masked, &wide_img)
+            .expect("set_fp_state on narrowed-XCR0 vCPU must filter cleanly");
+        let mut narrow_out = vec![0u8; fp_layout.size as usize];
+        kvm.get_fp_state(vcpu_masked, &mut narrow_out)
+            .expect("get_fp_state on narrowed-XCR0 vCPU");
+        let narrow_bv = u64::from_le_bytes(
+            narrow_out[XSAVE_XSTATE_BV_OFFSET..XSAVE_XSTATE_BV_OFFSET + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(narrow_bv, XFEATURE_MASK_FPSSE);
+        assert!(
+            narrow_out[XSTATE_MIN_SIZE..].iter().all(|&b| b == 0),
+            "extended components above narrowed vCPU xcr0 must read back zero"
+        );
     }
 
     // vCPU 2 (when host+KVM expose AVX-512): caller mask clearing AVX512F while keeping AVX/AVX2.
