@@ -150,7 +150,7 @@ impl TaskTables {
             let next = if period == 0 {
                 0
             } else {
-                due + period * ((now - due) / period + 1)
+                due.saturating_add(period.saturating_mul(((now - due) / period).saturating_add(1)))
             };
             if expiry
                 .compare_exchange(due, next, Ordering::AcqRel, Ordering::Acquire)

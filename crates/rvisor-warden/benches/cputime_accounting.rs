@@ -158,6 +158,7 @@ fn guest_run(backend: PlatformBackend, elf: &[u8], console: &Arc<Mutex<Vec<u8>>>
         ],
         envp: Vec::new(),
         execfn: b"/bin/syscall-loop".to_vec(),
+        rootfs: None,
     };
     let mut sb = RunningSandbox::launch_on_backend(backend, boot).expect("launch guest");
     let done = sb
