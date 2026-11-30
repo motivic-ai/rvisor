@@ -97,6 +97,16 @@ impl SandboxRateLimiter {
         }
     }
 
+    /// Return the effective [`RateLimits`] configured for this limiter.
+    pub const fn limits(&self) -> RateLimits {
+        RateLimits {
+            bytes_per_sec: self.bytes.rate_per_sec,
+            burst_bytes: self.bytes.burst,
+            packets_per_sec: self.packets.rate_per_sec,
+            burst_packets: self.packets.burst,
+        }
+    }
+
     /// Atomically check and consume `byte_count` bytes and `packet_count` packets.
     ///
     /// Returns `true` if allowed (consuming from both buckets) or `false` if either
