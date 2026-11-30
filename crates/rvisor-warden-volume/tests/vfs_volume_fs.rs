@@ -1,0 +1,1491 @@
+#![forbid(unsafe_code)]
+
+//! Integration tests for [`VolumeFs`] — mounting [`SharedVolumeMount`] inside
+//! [`rvisor_kernel_fs::Vfs`] and exercising guest VFS syscalls end-to-end.
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::FsContext;
+use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
+use rvisor_kernel_fs::{
+    FdTable, MemFs, MountFlags, OpenFlags, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, SeekFrom, UtimeSpec,
+    Vfs,
+};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_protocol::{
+    BlobClass, BlobId, BlobTag, HashAlgorithm, JobId, LeaderTerm, PlacementEpoch,
+};
+use rvisor_warden_volume::{
+    BlobReader, BlobUploader, DirEntry, Extent, ExtentDelta, FileKind, InodeAttr, InodeId,
+    LeaseEpoch, LeaseMode, MountConfig, ROOT_INODE, RecallNotice, SessionId, SharedVolumeMount,
+    VOLUME_FILE_KIND, VolumeClientError, VolumeFs, VolumeFsConfig, VolumeFsHandle,
+    VolumeFsRegistry, VolumeId, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
+    VolumeTransport,
+};
+
+// ---------------------------------------------------------------------------
+// Safe Rule-H1 TestHost (`#![forbid(unsafe_code)]`)
+// ---------------------------------------------------------------------------
+
+#[repr(C, align(4096))]
+#[derive(Clone)]
+struct AlignedPage([u8; 4096]);
+
+struct TestHost {
+    next_id: AtomicU64,
+    monotonic_ns: AtomicU64,
+    regions: Mutex<HashMap<RegionId, Box<[AlignedPage]>>>,
+}
+
+impl TestHost {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            monotonic_ns: AtomicU64::new(1_000_000_000),
+            regions: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Host for TestHost {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        if len == 0 {
+            return Err(HostError::InvalidArgument);
+        }
+        let pages = len.div_ceil(4096);
+        let actual_len = pages * 4096;
+        let backing = vec![AlignedPage([0u8; 4096]); pages].into_boxed_slice();
+        let base = backing.as_ptr() as usize;
+        let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.regions.lock().unwrap().insert(id, backing);
+        Ok(HostRegion {
+            id,
+            base,
+            len: actual_len,
+        })
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
+    fn map_readonly_private(
+        &self,
+        _source_id: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<HostRegion, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        self.regions
+            .lock()
+            .unwrap()
+            .remove(&region)
+            .ok_or(HostError::NotFound)?;
+        Ok(())
+    }
+
+    fn discard_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn dirty_pages(
+        &self,
+        _region: RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+        _bitmap_out: &mut [u64],
+    ) -> Result<usize, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        self.monotonic_ns.fetch_add(1_000_000, Ordering::AcqRel)
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        1_750_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
+    }
+
+    fn write_console(&self, _bytes: &[u8]) {}
+}
+
+fn ensure_test_host() {
+    static HOST: OnceLock<TestHost> = OnceLock::new();
+    let h = HOST.get_or_init(TestHost::new);
+    let _ = init_host(h);
+}
+
+// ---------------------------------------------------------------------------
+// In-process shared mock blob store + mock volume metadata service
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MockBlobStore {
+    blobs: Mutex<HashMap<BlobId, Vec<u8>>>,
+    next_id: AtomicUsize,
+}
+
+impl MockBlobStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+impl BlobUploader for MockBlobStore {
+    fn upload_extent_data(&self, bytes: &[u8]) -> Result<(BlobId, u32, u32), VolumeClientError> {
+        let id_num = self.next_id.fetch_add(1, Ordering::AcqRel) as u64 + 1;
+        let mut digest = [0u8; 32];
+        digest[0..8].copy_from_slice(&id_num.to_le_bytes());
+        digest[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        let blob_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            digest,
+        );
+        self.blobs.lock().unwrap().insert(blob_id, bytes.to_vec());
+        Ok((blob_id, 0, bytes.len() as u32))
+    }
+}
+
+impl BlobReader for MockBlobStore {
+    fn read_extent(
+        &self,
+        blob: &BlobId,
+        offset: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, VolumeClientError> {
+        let guard = self.blobs.lock().unwrap();
+        let data = guard
+            .get(blob)
+            .ok_or_else(|| VolumeClientError::BlobIo(format!("missing blob {blob:?}")))?;
+        let start = offset as usize;
+        let end = start + len as usize;
+        if end > data.len() {
+            return Err(VolumeClientError::BlobIo("blob slice out of range".into()));
+        }
+        Ok(data[start..end].to_vec())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ServerInode {
+    attr: InodeAttr,
+    extents: BTreeMap<u64, Extent>,
+    children: BTreeMap<String, InodeId>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ServerFileLease {
+    mode: LeaseMode,
+    epoch: LeaseEpoch,
+}
+
+struct MockVolumeState {
+    volume_id: VolumeId,
+    next_session_id: SessionId,
+    next_inode: InodeId,
+    next_lease_epoch: LeaseEpoch,
+    clock_ms: u64,
+    sessions: HashMap<SessionId, JobId>,
+    inodes: HashMap<InodeId, ServerInode>,
+    file_leases: HashMap<InodeId, HashMap<JobId, ServerFileLease>>,
+}
+
+impl MockVolumeState {
+    fn new(volume_id: VolumeId) -> Self {
+        let mut inodes = HashMap::new();
+        inodes.insert(
+            ROOT_INODE,
+            ServerInode {
+                attr: InodeAttr {
+                    inode: ROOT_INODE,
+                    parent: ROOT_INODE,
+                    kind: FileKind::Directory,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    mtime_unix_ms: 1,
+                    atime_unix_ms: 1,
+                    nlink: 2,
+                },
+                extents: BTreeMap::new(),
+                children: BTreeMap::new(),
+            },
+        );
+        Self {
+            volume_id,
+            next_session_id: 1,
+            next_inode: 10,
+            next_lease_epoch: 1,
+            clock_ms: 100,
+            sessions: HashMap::new(),
+            inodes,
+            file_leases: HashMap::new(),
+        }
+    }
+
+    fn next_time_ms(&mut self) -> u64 {
+        self.clock_ms += 1;
+        self.clock_ms
+    }
+
+    fn extent_version_at(extents: &BTreeMap<u64, Extent>, offset: u64) -> u64 {
+        extents
+            .range(..=offset)
+            .next_back()
+            .filter(|(_, e)| offset < e.file_offset + e.len)
+            .map(|(_, e)| e.version)
+            .unwrap_or(0)
+    }
+
+    fn apply_extent_delta(extents: &mut BTreeMap<u64, Extent>, delta: ExtentDelta) -> (u64, u64) {
+        let prev_ver = Self::extent_version_at(extents, delta.file_offset);
+        let new_ver = prev_ver + 1;
+        let off = delta.file_offset;
+        extents.insert(
+            off,
+            Extent {
+                file_offset: delta.file_offset,
+                len: delta.len,
+                backing: delta.backing,
+                version: new_ver,
+            },
+        );
+        (off, new_ver)
+    }
+}
+
+struct SharedMockVolumeServer {
+    state: Mutex<MockVolumeState>,
+}
+
+impl SharedMockVolumeServer {
+    fn new(volume_id: VolumeId) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(MockVolumeState::new(volume_id)),
+        })
+    }
+
+    fn handle(&self, env: VolumeRequestEnvelope) -> Result<VolumeResponse, VolumeClientError> {
+        let mut st = self.state.lock().unwrap();
+
+        if let VolumeRequest::OpenSession {
+            volume_id, job_id, ..
+        } = env.request
+        {
+            if volume_id != st.volume_id {
+                return Err(VolumeClientError::NoSuchVolume(volume_id));
+            }
+            let sid = st.next_session_id;
+            st.next_session_id += 1;
+            st.sessions.insert(sid, job_id);
+            return Ok(VolumeResponse::SessionOpened {
+                session_id: sid,
+                leader_term: LeaderTerm(1),
+                revoked_leases: Vec::new(),
+            });
+        }
+
+        let job_id = *st
+            .sessions
+            .get(&env.session_id)
+            .ok_or(VolumeClientError::StaleSession(env.session_id))?;
+
+        match env.request {
+            VolumeRequest::Lookup { parent, name } => {
+                let dir = st
+                    .inodes
+                    .get(&parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("parent {parent}")))?;
+                if dir.attr.kind != FileKind::Directory {
+                    return Err(VolumeClientError::NotDir(parent));
+                }
+                let child_ino = *dir
+                    .children
+                    .get(&name)
+                    .ok_or_else(|| VolumeClientError::NotFound(name.clone()))?;
+                let child = st
+                    .inodes
+                    .get(&child_ino)
+                    .ok_or(VolumeClientError::NotFound(name))?;
+                Ok(VolumeResponse::Attr {
+                    attr: child.attr.clone(),
+                })
+            }
+
+            VolumeRequest::Readdir { dir } => {
+                let node = st
+                    .inodes
+                    .get(&dir)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("dir {dir}")))?;
+                if node.attr.kind != FileKind::Directory {
+                    return Err(VolumeClientError::NotDir(dir));
+                }
+                let entries = node
+                    .children
+                    .iter()
+                    .filter_map(|(name, ino)| {
+                        st.inodes.get(ino).map(|c| DirEntry {
+                            name: name.clone(),
+                            inode: *ino,
+                            kind: c.attr.kind,
+                        })
+                    })
+                    .collect();
+                Ok(VolumeResponse::Readdir { entries })
+            }
+
+            VolumeRequest::Getattr { inode } => {
+                let node = st
+                    .inodes
+                    .get(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                Ok(VolumeResponse::Getattr {
+                    attr: node.attr.clone(),
+                    extents: node.extents.values().cloned().collect(),
+                })
+            }
+
+            VolumeRequest::Setattr {
+                inode,
+                mode,
+                uid,
+                gid,
+                size,
+                mtime_unix_ms,
+                atime_unix_ms,
+            } => {
+                let node = st
+                    .inodes
+                    .get_mut(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                if let Some(m) = mode {
+                    node.attr.mode = m;
+                }
+                if let Some(u) = uid {
+                    node.attr.uid = u;
+                }
+                if let Some(g) = gid {
+                    node.attr.gid = g;
+                }
+                if let Some(sz) = size {
+                    node.attr.size = sz;
+                    node.extents.retain(|&off, _| off < sz);
+                }
+                if let Some(mt) = mtime_unix_ms {
+                    node.attr.mtime_unix_ms = mt;
+                }
+                if let Some(at) = atime_unix_ms {
+                    node.attr.atime_unix_ms = at;
+                }
+                Ok(VolumeResponse::Attr {
+                    attr: node.attr.clone(),
+                })
+            }
+
+            VolumeRequest::Create {
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+                exclusive,
+            } => {
+                let now = st.next_time_ms();
+                let parent_node = st
+                    .inodes
+                    .get(&parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("parent {parent}")))?;
+                if parent_node.attr.kind != FileKind::Directory {
+                    return Err(VolumeClientError::NotDir(parent));
+                }
+                if parent_node.children.contains_key(&name) {
+                    if exclusive {
+                        return Err(VolumeClientError::AlreadyExists(name));
+                    }
+                    let existing_ino = parent_node.children[&name];
+                    return Ok(VolumeResponse::Attr {
+                        attr: st.inodes[&existing_ino].attr.clone(),
+                    });
+                }
+                let ino = st.next_inode;
+                st.next_inode += 1;
+                let attr = InodeAttr {
+                    inode: ino,
+                    parent,
+                    kind: FileKind::Regular,
+                    mode,
+                    uid,
+                    gid,
+                    size: 0,
+                    mtime_unix_ms: now,
+                    atime_unix_ms: now,
+                    nlink: 1,
+                };
+                st.inodes.insert(
+                    ino,
+                    ServerInode {
+                        attr: attr.clone(),
+                        extents: BTreeMap::new(),
+                        children: BTreeMap::new(),
+                    },
+                );
+                st.inodes
+                    .get_mut(&parent)
+                    .unwrap()
+                    .children
+                    .insert(name, ino);
+                Ok(VolumeResponse::Attr { attr })
+            }
+
+            VolumeRequest::Mkdir {
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+            } => {
+                let now = st.next_time_ms();
+                let parent_node = st
+                    .inodes
+                    .get(&parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("parent {parent}")))?;
+                if parent_node.attr.kind != FileKind::Directory {
+                    return Err(VolumeClientError::NotDir(parent));
+                }
+                if parent_node.children.contains_key(&name) {
+                    return Err(VolumeClientError::AlreadyExists(name));
+                }
+                let ino = st.next_inode;
+                st.next_inode += 1;
+                let attr = InodeAttr {
+                    inode: ino,
+                    parent,
+                    kind: FileKind::Directory,
+                    mode,
+                    uid,
+                    gid,
+                    size: 0,
+                    mtime_unix_ms: now,
+                    atime_unix_ms: now,
+                    nlink: 2,
+                };
+                st.inodes.insert(
+                    ino,
+                    ServerInode {
+                        attr: attr.clone(),
+                        extents: BTreeMap::new(),
+                        children: BTreeMap::new(),
+                    },
+                );
+                let p = st.inodes.get_mut(&parent).unwrap();
+                p.children.insert(name, ino);
+                p.attr.nlink += 1;
+                Ok(VolumeResponse::Attr { attr })
+            }
+
+            VolumeRequest::Unlink {
+                parent,
+                name,
+                is_dir,
+            } => {
+                let child_ino = *st
+                    .inodes
+                    .get(&parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("parent {parent}")))?
+                    .children
+                    .get(&name)
+                    .ok_or_else(|| VolumeClientError::NotFound(name.clone()))?;
+                let child = st
+                    .inodes
+                    .get(&child_ino)
+                    .ok_or_else(|| VolumeClientError::NotFound(name.clone()))?;
+                if is_dir {
+                    if child.attr.kind != FileKind::Directory {
+                        return Err(VolumeClientError::NotDir(child_ino));
+                    }
+                    if !child.children.is_empty() {
+                        return Err(VolumeClientError::NotEmpty(child_ino));
+                    }
+                } else if child.attr.kind == FileKind::Directory {
+                    return Err(VolumeClientError::IsDir(child_ino));
+                }
+                st.inodes.get_mut(&parent).unwrap().children.remove(&name);
+                if is_dir {
+                    let p = st.inodes.get_mut(&parent).unwrap();
+                    p.attr.nlink = p.attr.nlink.saturating_sub(1);
+                }
+                st.inodes.remove(&child_ino);
+                st.file_leases.remove(&child_ino);
+                Ok(VolumeResponse::Unit)
+            }
+
+            VolumeRequest::Rename {
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+            } => {
+                let src_ino = *st
+                    .inodes
+                    .get(&old_parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("parent {old_parent}")))?
+                    .children
+                    .get(&old_name)
+                    .ok_or_else(|| VolumeClientError::NotFound(old_name.clone()))?;
+                let replaced = st
+                    .inodes
+                    .get(&new_parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("parent {new_parent}")))?
+                    .children
+                    .get(&new_name)
+                    .copied();
+                if let Some(r_ino) = replaced
+                    && r_ino != src_ino
+                    && let Some(r_node) = st.inodes.get(&r_ino)
+                    && r_node.attr.kind == FileKind::Directory
+                    && !r_node.children.is_empty()
+                {
+                    return Err(VolumeClientError::NotEmpty(r_ino));
+                }
+                st.inodes
+                    .get_mut(&old_parent)
+                    .unwrap()
+                    .children
+                    .remove(&old_name);
+                if let Some(r_ino) = replaced
+                    && r_ino != src_ino
+                {
+                    st.inodes.remove(&r_ino);
+                }
+                st.inodes
+                    .get_mut(&new_parent)
+                    .unwrap()
+                    .children
+                    .insert(new_name, src_ino);
+                let src = st.inodes.get_mut(&src_ino).unwrap();
+                src.attr.parent = new_parent;
+                Ok(VolumeResponse::Attr {
+                    attr: src.attr.clone(),
+                })
+            }
+
+            VolumeRequest::Truncate {
+                inode,
+                new_size,
+                mtime_unix_ms,
+                ..
+            } => {
+                let node = st
+                    .inodes
+                    .get_mut(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                node.attr.size = new_size;
+                node.attr.mtime_unix_ms = mtime_unix_ms;
+                node.extents.retain(|&off, _| off < new_size);
+                Ok(VolumeResponse::Attr {
+                    attr: node.attr.clone(),
+                })
+            }
+
+            VolumeRequest::AcquireLease { inode, mode } => {
+                let (size, extents): (u64, Vec<Extent>) = {
+                    let node = st
+                        .inodes
+                        .get(&inode)
+                        .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                    (node.attr.size, node.extents.values().cloned().collect())
+                };
+                let holders = st.file_leases.entry(inode).or_default();
+                let other_exclusive = holders
+                    .iter()
+                    .find(|(j, l)| **j != job_id && l.mode == LeaseMode::Exclusive)
+                    .map(|(j, _)| *j);
+                if let Some(holder_job_id) = other_exclusive {
+                    return Ok(VolumeResponse::LeasePendingRecall { holder_job_id });
+                }
+                let granted_mode =
+                    if mode == LeaseMode::Exclusive && holders.keys().any(|&j| j != job_id) {
+                        LeaseMode::SharedWrite
+                    } else {
+                        mode
+                    };
+                let epoch = st.next_lease_epoch;
+                st.next_lease_epoch += 1;
+                st.file_leases.entry(inode).or_default().insert(
+                    job_id,
+                    ServerFileLease {
+                        mode: granted_mode,
+                        epoch,
+                    },
+                );
+                let extent_versions = extents.iter().map(|e| (e.file_offset, e.version)).collect();
+                Ok(VolumeResponse::LeaseGranted {
+                    epoch,
+                    extent_versions,
+                    size,
+                    extents,
+                })
+            }
+
+            VolumeRequest::ReleaseLease { inode, epoch } => {
+                if let Some(holders) = st.file_leases.get_mut(&inode)
+                    && holders.get(&job_id).is_some_and(|l| l.epoch == epoch)
+                {
+                    holders.remove(&job_id);
+                }
+                Ok(VolumeResponse::Unit)
+            }
+
+            VolumeRequest::Publish {
+                inode,
+                lease_epoch,
+                deltas,
+                mtime_unix_ms,
+                expected_base_versions,
+            } => {
+                let held = st
+                    .file_leases
+                    .get(&inode)
+                    .and_then(|m| m.get(&job_id))
+                    .copied();
+                if held.is_none_or(|l| l.epoch != lease_epoch) {
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode,
+                        expected: held.map(|l| l.epoch),
+                        provided: lease_epoch,
+                    });
+                }
+                let node = st
+                    .inodes
+                    .get_mut(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                if let Some(expected) = expected_base_versions {
+                    for (off, exp_ver) in expected {
+                        let actual = MockVolumeState::extent_version_at(&node.extents, off);
+                        if actual != exp_ver {
+                            return Err(VolumeClientError::ExtentVersionConflict {
+                                inode,
+                                file_offset: off,
+                                expected: exp_ver,
+                                actual,
+                            });
+                        }
+                    }
+                }
+                let mut new_versions = Vec::with_capacity(deltas.len());
+                let mut max_end = node.attr.size;
+                for delta in deltas {
+                    max_end = max_end.max(delta.file_offset + delta.len);
+                    new_versions.push(MockVolumeState::apply_extent_delta(
+                        &mut node.extents,
+                        delta,
+                    ));
+                }
+                node.attr.size = max_end;
+                node.attr.mtime_unix_ms = mtime_unix_ms;
+                Ok(VolumeResponse::Publish {
+                    new_size: node.attr.size,
+                    committed_versions: new_versions,
+                })
+            }
+
+            VolumeRequest::PollRecalls { .. } => Ok(VolumeResponse::Recalls {
+                notices: Vec::new(),
+            }),
+
+            other => Err(VolumeClientError::InvalidArgument(format!(
+                "unsupported mock request: {other:?}"
+            ))),
+        }
+    }
+}
+
+struct MockTransport {
+    server: Arc<SharedMockVolumeServer>,
+}
+
+impl VolumeTransport for MockTransport {
+    fn send_request(
+        &self,
+        envelope: VolumeRequestEnvelope,
+    ) -> Result<VolumeResponse, VolumeClientError> {
+        self.server.handle(envelope)
+    }
+
+    fn drain_recalls(&self) -> Result<Vec<RecallNotice>, VolumeClientError> {
+        Ok(Vec::new())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox VFS test harness
+// ---------------------------------------------------------------------------
+
+struct SandboxVfs {
+    _domain: Arc<QuiescenceDomain>,
+    vfs: Arc<Vfs>,
+    _root_mem: MemFs,
+    thread: RegisteredThread,
+    ctx: Handle<FsContext>,
+    fds: Arc<FdTable>,
+}
+
+impl SandboxVfs {
+    fn new() -> Self {
+        ensure_test_host();
+        let domain = QuiescenceDomain::new();
+        let thread = domain.register();
+        let vfs = Vfs::new(Arc::clone(&domain)).unwrap();
+        let root_mem =
+            MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+        vfs.mount_root(&thread, root_mem.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        let fds = FdTable::with_default_limit();
+        Self {
+            _domain: domain,
+            vfs,
+            _root_mem: root_mem,
+            thread,
+            ctx,
+            fds,
+        }
+    }
+
+    fn mount_volume(
+        &self,
+        mount_path: &[u8],
+        server: &Arc<SharedMockVolumeServer>,
+        blobs: &Arc<MockBlobStore>,
+        volume_id: VolumeId,
+        job_id: JobId,
+    ) -> VolumeFsHandle {
+        self.vfs
+            .mkdir(&self.thread, self.ctx, mount_path, 0o755)
+            .unwrap();
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(volume_id, job_id, PlacementEpoch(1)),
+            MockTransport {
+                server: Arc::clone(server),
+            },
+            Arc::clone(blobs),
+            Arc::clone(blobs),
+        )
+        .unwrap();
+        VolumeFs::mount_at(
+            &self.vfs,
+            &self.thread,
+            self.ctx,
+            mount_path,
+            mount,
+            MountFlags::EMPTY,
+        )
+        .unwrap()
+    }
+
+    fn read_all(&self, fd: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = self
+                .vfs
+                .read(&self.thread, &self.fds, fd, &mut buf)
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        out
+    }
+
+    fn list_names(&self, path: &[u8]) -> Vec<String> {
+        let fd = self
+            .vfs
+            .open(
+                &self.thread,
+                self.ctx,
+                &self.fds,
+                path,
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                0,
+            )
+            .unwrap();
+        let entries = self.vfs.readdir(&self.thread, &self.fds, fd, 128).unwrap();
+        self.vfs.close(&self.thread, &self.fds, fd).unwrap();
+        let mut names: Vec<String> = entries
+            .into_iter()
+            .map(|e| String::from_utf8(e.name).unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Single-sandbox full VFS lifecycle on mounted VolumeFs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn single_sandbox_full_vfs_lifecycle() {
+    let server = SharedMockVolumeServer::new(101);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let handle = sb.mount_volume(b"/vol", &server, &blobs, 101, JobId::new(1, 1));
+
+    // Verify VOLUME_FILE_KIND constant is non-colliding.
+    assert_eq!(
+        VOLUME_FILE_KIND.raw(),
+        rvisor_kernel_fs::FileKind::CUSTOM_BASE + 20
+    );
+
+    // open(O_CREAT | O_RDWR) + write + pwrite + lseek + read + pread + fstat + stat
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/alpha.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.vfs
+            .write(&sb.thread, &sb.fds, fd, b"hello world")
+            .unwrap(),
+        11
+    );
+    assert_eq!(
+        sb.vfs
+            .pwrite(&sb.thread, &sb.fds, fd, 6, b"rvisor")
+            .unwrap(),
+        6
+    );
+
+    // lseek to Start(0) and read
+    assert_eq!(
+        sb.vfs
+            .lseek(&sb.thread, &sb.fds, fd, SeekFrom::Start(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(sb.read_all(fd), b"hello rvisor");
+
+    // pread does not disturb current offset (which is at EOF = 12)
+    let mut pread_buf = [0u8; 6];
+    assert_eq!(
+        sb.vfs
+            .pread(&sb.thread, &sb.fds, fd, 6, &mut pread_buf)
+            .unwrap(),
+        6
+    );
+    assert_eq!(&pread_buf, b"rvisor");
+    assert_eq!(
+        sb.vfs
+            .lseek(&sb.thread, &sb.fds, fd, SeekFrom::Current(0))
+            .unwrap(),
+        12
+    );
+    assert_eq!(
+        sb.vfs
+            .lseek(&sb.thread, &sb.fds, fd, SeekFrom::End(-6))
+            .unwrap(),
+        6
+    );
+
+    // fstat & stat report live size & mode
+    let fst = sb.vfs.fstat(&sb.thread, &sb.fds, fd).unwrap();
+    assert_eq!(fst.size, 12);
+    assert_eq!(fst.mode & S_IFMT, S_IFREG);
+    let st = sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/alpha.txt").unwrap();
+    assert_eq!(st.size, 12);
+
+    // ftruncate shrinks file to 5 bytes
+    sb.vfs.ftruncate(&sb.thread, &sb.fds, fd, 5).unwrap();
+    assert_eq!(sb.vfs.fstat(&sb.thread, &sb.fds, fd).unwrap().size, 5);
+
+    // close publishes close-to-open state
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+
+    // Reopen read-only and verify truncated content persisted
+    let rfd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/alpha.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb.read_all(rfd), b"hello");
+    sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+    // chmod / chown / utimens propagate to volume
+    sb.vfs
+        .chmod(&sb.thread, sb.ctx, b"/vol/alpha.txt", 0o600)
+        .unwrap();
+    sb.vfs
+        .chown(
+            &sb.thread,
+            sb.ctx,
+            b"/vol/alpha.txt",
+            Some(1000),
+            Some(1000),
+            true,
+        )
+        .unwrap();
+    sb.vfs
+        .utimens(
+            &sb.thread,
+            sb.ctx,
+            b"/vol/alpha.txt",
+            UtimeSpec::Set(2_000_000_000),
+            UtimeSpec::Set(3_000_000_000),
+            true,
+        )
+        .unwrap();
+    let st2 = sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/alpha.txt").unwrap();
+    assert_eq!(st2.mode & 0o777, 0o600);
+    assert_eq!(st2.uid, 1000);
+    assert_eq!(st2.gid, 1000);
+    assert_eq!(st2.mtime_ns, 3_000_000_000);
+
+    // mkdir + readdir + rename + symlink/readlink + unlink + rmdir
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let st_dir = sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/sub").unwrap();
+    assert_eq!(st_dir.mode & S_IFMT, S_IFDIR);
+
+    sb.vfs
+        .rename(
+            &sb.thread,
+            sb.ctx,
+            b"/vol/alpha.txt",
+            b"/vol/sub/beta.txt",
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/alpha.txt"),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        sb.vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/sub/beta.txt")
+            .unwrap()
+            .size,
+        5
+    );
+
+    // Symlink & readlink (local to mount in protocol v1)
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"beta.txt", b"/vol/sub/link_beta")
+        .unwrap();
+    assert_eq!(
+        sb.vfs
+            .readlink(&sb.thread, sb.ctx, b"/vol/sub/link_beta")
+            .unwrap(),
+        b"beta.txt"
+    );
+    let lst = sb
+        .vfs
+        .lstat(&sb.thread, sb.ctx, b"/vol/sub/link_beta")
+        .unwrap();
+    assert_eq!(lst.mode & S_IFMT, S_IFLNK);
+
+    assert_eq!(
+        sb.list_names(b"/vol/sub"),
+        vec![".", "..", "beta.txt", "link_beta"]
+    );
+
+    // Unlink symlink + regular file, then rmdir
+    sb.vfs
+        .unlink(&sb.thread, sb.ctx, b"/vol/sub/link_beta")
+        .unwrap();
+    sb.vfs
+        .unlink(&sb.thread, sb.ctx, b"/vol/sub/beta.txt")
+        .unwrap();
+    sb.vfs.rmdir(&sb.thread, sb.ctx, b"/vol/sub").unwrap();
+    assert_eq!(
+        sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/sub"),
+        Err(Errno::ENOENT)
+    );
+
+    // Snapshot export & clean unmount
+    let snap = handle.export_mount_state();
+    assert_eq!(snap.volume_id, 101);
+    assert!(handle.take_last_error().is_none());
+    handle.unmount(&sb.vfs, &sb.thread, sb.ctx).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Two-sandbox close-to-open visibility across independent Vfs instances
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_sandbox_close_to_open_visibility() {
+    let server = SharedMockVolumeServer::new(202);
+    let blobs = MockBlobStore::new();
+
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let _ha = sb_a.mount_volume(b"/shared", &server, &blobs, 202, JobId::new(1, 10));
+    let _hb = sb_b.mount_volume(b"/shared", &server, &blobs, 202, JobId::new(1, 20));
+
+    // Sandbox A creates /shared/hello.txt, writes, and closes (publishes!)
+    let fd_a = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/shared/hello.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd_a, b"from-sandbox-a")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_a).unwrap();
+
+    // Sandbox B opens /shared/hello.txt, reads, verifies fstat, overwrites + truncates, closes
+    let fd_b = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/hello.txt",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_b.vfs.fstat(&sb_b.thread, &sb_b.fds, fd_b).unwrap().size,
+        14
+    );
+    assert_eq!(sb_b.read_all(fd_b), b"from-sandbox-a");
+
+    sb_b.vfs
+        .lseek(&sb_b.thread, &sb_b.fds, fd_b, SeekFrom::Start(0))
+        .unwrap();
+    sb_b.vfs
+        .write(&sb_b.thread, &sb_b.fds, fd_b, b"from-b!")
+        .unwrap();
+    sb_b.vfs
+        .ftruncate(&sb_b.thread, &sb_b.fds, fd_b, 7)
+        .unwrap();
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b).unwrap();
+
+    // Sandbox A reopens /shared/hello.txt and observes Sandbox B's updated bytes & size!
+    let st_a = sb_a
+        .vfs
+        .stat(&sb_a.thread, sb_a.ctx, b"/shared/hello.txt")
+        .unwrap();
+    assert_eq!(st_a.size, 7);
+    let fd_a2 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/shared/hello.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_a.read_all(fd_a2), b"from-b!");
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_a2).unwrap();
+
+    // Sandbox A creates /shared/sub/nested.dat; Sandbox B observes via readdir & open
+    sb_a.vfs
+        .mkdir(&sb_a.thread, sb_a.ctx, b"/shared/sub", 0o755)
+        .unwrap();
+    let fd_nested = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/shared/sub/nested.dat",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd_nested, b"nested-payload")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_nested).unwrap();
+
+    assert_eq!(
+        sb_b.list_names(b"/shared/sub"),
+        vec![".", "..", "nested.dat"]
+    );
+    let fd_b_nested = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/sub/nested.dat",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(fd_b_nested), b"nested-payload");
+    sb_b.vfs
+        .close(&sb_b.thread, &sb_b.fds, fd_b_nested)
+        .unwrap();
+
+    // Sandbox A renames nested.dat -> moved.dat, then unlinks moved.dat; Sandbox B sees ENOENT!
+    sb_a.vfs
+        .rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/shared/sub/nested.dat",
+            b"/shared/sub/moved.dat",
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb_b.vfs.open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/sub/nested.dat",
+            OpenFlags::RDONLY,
+            0,
+        ),
+        Err(Errno::ENOENT)
+    );
+    let fd_b_moved = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/sub/moved.dat",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(fd_b_moved), b"nested-payload");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b_moved).unwrap();
+
+    sb_a.vfs
+        .unlink(&sb_a.thread, sb_a.ctx, b"/shared/sub/moved.dat")
+        .unwrap();
+    assert_eq!(
+        sb_b.vfs.open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/shared/sub/moved.dat",
+            OpenFlags::RDONLY,
+            0,
+        ),
+        Err(Errno::ENOENT)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Multiple independent VolumeFs mounts in one Vfs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multiple_volume_fs_mounts_in_same_vfs() {
+    let server1 = SharedMockVolumeServer::new(301);
+    let server2 = SharedMockVolumeServer::new(302);
+    let blobs1 = MockBlobStore::new();
+    let blobs2 = MockBlobStore::new();
+
+    let sb = SandboxVfs::new();
+    let registry = VolumeFsRegistry::new();
+
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol1", 0o755).unwrap();
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol2", 0o755).unwrap();
+
+    let mount1 = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(301, JobId::new(2, 1), PlacementEpoch(1)),
+            MockTransport {
+                server: Arc::clone(&server1),
+            },
+            Arc::clone(&blobs1),
+            Arc::clone(&blobs1),
+        )
+        .unwrap(),
+    );
+    let mount2 = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(302, JobId::new(2, 1), PlacementEpoch(1)),
+            MockTransport {
+                server: Arc::clone(&server2),
+            },
+            Arc::clone(&blobs2),
+            Arc::clone(&blobs2),
+        )
+        .unwrap(),
+    );
+
+    let _h1 = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol1",
+        Arc::clone(&mount1),
+        MountFlags::EMPTY,
+        VolumeFsConfig::compact(),
+        Arc::clone(&registry),
+    )
+    .unwrap();
+    let _h2 = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol2",
+        Arc::clone(&mount2),
+        MountFlags::EMPTY,
+        VolumeFsConfig::compact(),
+        Arc::clone(&registry),
+    )
+    .unwrap();
+
+    // Write distinct files with the same relative path on /vol1 and /vol2
+    let fd1 = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol1/data",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    let fd2 = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol2/data",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, fd1, b"volume-one-bytes")
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, fd2, b"volume-two-different-payload")
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd1).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd2).unwrap();
+
+    // Verify complete isolation via VFS and directly via each SharedVolumeMount
+    let r1 = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol1/data",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let r2 = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol2/data",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb.read_all(r1), b"volume-one-bytes");
+    assert_eq!(sb.read_all(r2), b"volume-two-different-payload");
+    assert_eq!(sb.vfs.fstat(&sb.thread, &sb.fds, r1).unwrap().size, 16);
+    assert_eq!(sb.vfs.fstat(&sb.thread, &sb.fds, r2).unwrap().size, 28);
+    sb.vfs.close(&sb.thread, &sb.fds, r1).unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, r2).unwrap();
+
+    assert_eq!(mount1.lookup(ROOT_INODE, "data").unwrap().size, 16);
+    assert_eq!(mount2.lookup(ROOT_INODE, "data").unwrap().size, 28);
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Error handling, negative cases, O_APPEND, and O_TRUNC
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_handling_and_open_flags() {
+    let server = SharedMockVolumeServer::new(404);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let _h = sb.mount_volume(b"/vol", &server, &blobs, 404, JobId::new(3, 1));
+
+    // Non-existent file -> ENOENT
+    assert_eq!(
+        sb.vfs.open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/does-not-exist",
+            OpenFlags::RDONLY,
+            0,
+        ),
+        Err(Errno::ENOENT)
+    );
+
+    // Create file and test O_APPEND + negative lseek + read-only write -> EBADF
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/log.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs.write(&sb.thread, &sb.fds, fd, b"first-").unwrap();
+    assert_eq!(
+        sb.vfs
+            .lseek(&sb.thread, &sb.fds, fd, SeekFrom::Current(-100)),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        sb.vfs.lseek(&sb.thread, &sb.fds, fd, SeekFrom::End(-100)),
+        Err(Errno::EINVAL)
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+
+    // O_APPEND appends at end even after lseek(Start(0))
+    let afd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/log.txt",
+            OpenFlags::WRONLY | OpenFlags::APPEND,
+            0,
+        )
+        .unwrap();
+    sb.vfs
+        .lseek(&sb.thread, &sb.fds, afd, SeekFrom::Start(0))
+        .unwrap();
+    sb.vfs.write(&sb.thread, &sb.fds, afd, b"second").unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, afd).unwrap();
+
+    // Read-only open rejects write with EBADF
+    let rfd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/log.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.vfs.write(&sb.thread, &sb.fds, rfd, b"nope"),
+        Err(Errno::EBADF)
+    );
+    assert_eq!(sb.read_all(rfd), b"first-second");
+    sb.vfs.close(&sb.thread, &sb.fds, rfd).unwrap();
+
+    // O_TRUNC truncates existing file on open
+    let tfd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/log.txt",
+            OpenFlags::RDWR | OpenFlags::TRUNC,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb.vfs.fstat(&sb.thread, &sb.fds, tfd).unwrap().size, 0);
+    sb.vfs.write(&sb.thread, &sb.fds, tfd, b"fresh").unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, tfd).unwrap();
+
+    let rfd2 = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/log.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb.read_all(rfd2), b"fresh");
+    sb.vfs.close(&sb.thread, &sb.fds, rfd2).unwrap();
+
+    // rmdir on non-empty volume directory (even created by another sandbox!) -> ENOTEMPTY
+    let sb2 = SandboxVfs::new();
+    let _h2 = sb2.mount_volume(b"/vol", &server, &blobs, 404, JobId::new(3, 2));
+    sb2.vfs
+        .mkdir(&sb2.thread, sb2.ctx, b"/vol/nonempty", 0o755)
+        .unwrap();
+    let f2 = sb2
+        .vfs
+        .open(
+            &sb2.thread,
+            sb2.ctx,
+            &sb2.fds,
+            b"/vol/nonempty/child",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb2.vfs.close(&sb2.thread, &sb2.fds, f2).unwrap();
+
+    assert_eq!(
+        sb.vfs.rmdir(&sb.thread, sb.ctx, b"/vol/nonempty"),
+        Err(Errno::ENOTEMPTY)
+    );
+}
