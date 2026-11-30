@@ -130,11 +130,16 @@ from .types import (
     IngressLookupResponse,
     IngressRouteRecord,
     IssuedApiKey,
+    IssuedServiceToken,
     JobRuntime,
     JobTier,
     PreemptionOutcome,
+    RevokedServiceToken,
     SandboxExit,
     SandboxInfo,
+    ServiceAuthMode,
+    ServiceTokenList,
+    ServiceTokenMetadata,
     ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
@@ -1299,6 +1304,7 @@ class _IngressNamespace:
         network_id: int | None = None,
         exposure_mode: str = "shared_proxy",
         tls_mode: str = "terminate",
+        auth_mode: str | ServiceAuthMode | None = None,
         cert_id: int | None = None,
         tenant_id: int | None = None,
         client: Client | None = None,
@@ -1310,6 +1316,7 @@ class _IngressNamespace:
             network_id=network_id,
             exposure_mode=exposure_mode,
             tls_mode=tls_mode,
+            auth_mode=auth_mode,
             cert_id=cert_id,
             tenant_id=tenant_id,
         )
@@ -1401,6 +1408,77 @@ class _IngressNamespace:
         return _get_default_client(client=client).get_cert(cert_id, tenant_id=tenant_id)
 
 
+class _TokensNamespace:
+    """Service and workspace bearer token management (`rvisor.tokens.*`)."""
+
+    @staticmethod
+    def issue_service_token(
+        service_id: str,
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> IssuedServiceToken:
+        return _get_default_client(client=client).issue_service_token(
+            service_id, label=label, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def list_service_tokens(
+        service_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> ServiceTokenList:
+        return _get_default_client(client=client).list_service_tokens(
+            service_id, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def revoke_service_token(
+        service_id: str,
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> RevokedServiceToken:
+        return _get_default_client(client=client).revoke_service_token(
+            service_id, token_id, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def issue_workspace_service_token(
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> IssuedServiceToken:
+        return _get_default_client(client=client).issue_workspace_service_token(
+            label=label, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def list_workspace_service_tokens(
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> ServiceTokenList:
+        return _get_default_client(client=client).list_workspace_service_tokens(
+            tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def revoke_workspace_service_token(
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> RevokedServiceToken:
+        return _get_default_client(client=client).revoke_workspace_service_token(
+            token_id, tenant_id=tenant_id
+        )
+
+
 class _RvisorNamespace:
     """Namespace exposed via `from rvisor import rvisor`."""
 
@@ -1408,6 +1486,7 @@ class _RvisorNamespace:
     aliases = _AliasesNamespace()
     tenants = _TenantsNamespace()
     ingress = _IngressNamespace()
+    tokens = _TokensNamespace()
 
     App = App
     Sandbox = Sandbox
@@ -1448,6 +1527,11 @@ class _RvisorNamespace:
     DeleteIngressRouteResponse = DeleteIngressRouteResponse
     IngressLookupResponse = IngressLookupResponse
     CustomDomainRecord = CustomDomainRecord
+    ServiceAuthMode = ServiceAuthMode
+    ServiceTokenMetadata = ServiceTokenMetadata
+    IssuedServiceToken = IssuedServiceToken
+    ServiceTokenList = ServiceTokenList
+    RevokedServiceToken = RevokedServiceToken
     AcmeChallenge = AcmeChallenge
     StoreCertificateRequest = StoreCertificateRequest
     CertificateMetadata = CertificateMetadata

@@ -10,7 +10,7 @@
 //! persistent CoW [`ExtentTreeReader`] root — **parent manifests are NEVER read
 //! on restore**.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -170,6 +170,9 @@ pub struct PreloadReport {
     pub blob_reads: u64,
     /// Total bytes fetched from `BlobStore` during warm preload.
     pub bytes_read: u64,
+    /// Number of preloaded 4 KiB pages bulk-installed into guest page tables
+    /// during restore (when [`RestoreOptions::bulk_map_preloaded`] is enabled).
+    pub pages_bulk_mapped: u64,
 }
 
 /// Zero-copy slice into a coalesced warm-preloaded blob batch buffer.
@@ -195,7 +198,7 @@ impl WarmPageSlice {
 /// pages it covers (zero per-page heap allocations or copies during preload).
 #[derive(Default)]
 pub struct WarmPageCache {
-    pages: RwLock<HashMap<(u64, u64), WarmPageSlice>>,
+    pages: RwLock<HashMap<u64, BTreeMap<u64, WarmPageSlice>>>,
 }
 
 impl WarmPageCache {
@@ -272,9 +275,8 @@ impl WarmPageCache {
 
         if !inserted.is_empty() {
             let mut w = self.pages.write().expect("WarmPageCache lock");
-            w.reserve(inserted.len());
-            for (k, v) in inserted {
-                w.insert(k, v);
+            for ((oid, page_idx), slice) in inserted {
+                w.entry(oid).or_default().insert(page_idx, slice);
             }
         }
 
@@ -287,14 +289,86 @@ impl WarmPageCache {
         self.pages
             .read()
             .expect("WarmPageCache lock")
-            .get(&(object_id, logical_page))
+            .get(&object_id)
+            .and_then(|m| m.get(&logical_page))
             .cloned()
+    }
+
+    /// Extract sorted contiguous runs of preloaded pages for `object_id` within
+    /// `[page_start, page_end)` without removing them from the cache.
+    pub fn contiguous_runs_in_range(
+        &self,
+        object_id: u64,
+        page_start: u64,
+        page_end: u64,
+    ) -> Vec<(u64, Vec<WarmPageSlice>)> {
+        if page_start >= page_end {
+            return Vec::new();
+        }
+        let guard = self.pages.read().expect("WarmPageCache lock");
+        let Some(obj_map) = guard.get(&object_id) else {
+            return Vec::new();
+        };
+        let mut runs: Vec<(u64, Vec<WarmPageSlice>)> = Vec::new();
+        for (&page, slice) in obj_map.range(page_start..page_end) {
+            if let Some((run_start, slices)) = runs.last_mut()
+                && run_start.checked_add(slices.len() as u64) == Some(page)
+            {
+                slices.push(slice.clone());
+            } else {
+                runs.push((page, vec![slice.clone()]));
+            }
+        }
+        runs
+    }
+
+    /// Remove and return sorted contiguous runs of preloaded pages for `object_id`
+    /// within `[page_start, page_end)` so backing staging buffers can be freed
+    /// immediately once copied into `ExtentPool`.
+    pub fn take_contiguous_runs_in_range(
+        &self,
+        object_id: u64,
+        page_start: u64,
+        page_end: u64,
+    ) -> Vec<(u64, Vec<WarmPageSlice>)> {
+        if page_start >= page_end {
+            return Vec::new();
+        }
+        let mut guard = self.pages.write().expect("WarmPageCache lock");
+        let Some(obj_map) = guard.get_mut(&object_id) else {
+            return Vec::new();
+        };
+        let keys: Vec<u64> = obj_map
+            .range(page_start..page_end)
+            .map(|(&k, _)| k)
+            .collect();
+        let mut runs: Vec<(u64, Vec<WarmPageSlice>)> = Vec::new();
+        for page in keys {
+            if let Some(slice) = obj_map.remove(&page) {
+                if let Some((run_start, slices)) = runs.last_mut()
+                    && run_start.checked_add(slices.len() as u64) == Some(page)
+                {
+                    slices.push(slice);
+                } else {
+                    runs.push((page, vec![slice]));
+                }
+            }
+        }
+        if obj_map.is_empty() {
+            guard.remove(&object_id);
+        }
+        runs
     }
 
     /// Number of 4 KiB pages currently cached warm.
     #[inline]
     pub fn len(&self) -> usize {
-        self.pages.read().expect("WarmPageCache lock").len()
+        self.pages
+            .read()
+            .expect("WarmPageCache lock")
+            .values()
+            .map(BTreeMap::len)
+            .sum()
     }
 
     #[inline]
@@ -580,6 +654,10 @@ pub struct RestoreOptions {
     /// (default: [`DEFAULT_PRELOAD_MAX_GAP_BYTES`] = `0`; set to
     /// [`WAN_PRELOAD_MAX_GAP_BYTES`] for high-RTT remote object stores).
     pub preload_max_gap_bytes: u32,
+    /// When `true` and [`Self::preload_profile`] populated warm pages, bulk-install
+    /// contiguous preloaded runs into `FileContent` and guest page tables during
+    /// restore instead of demand-faulting them page-by-page.
+    pub bulk_map_preloaded: bool,
     /// Optional profile key enabling first-touch recording into a new [`BlobProfileRecorder`].
     pub record_profile_key: Option<String>,
     /// Poll event mask broadcast to wait queues during S5b clone reset (`POLLERR | POLLHUP`).
@@ -596,6 +674,7 @@ impl RestoreOptions {
             preload_profile: None,
             preload_budget_bytes: usize::MAX,
             preload_max_gap_bytes: DEFAULT_PRELOAD_MAX_GAP_BYTES,
+            bulk_map_preloaded: true,
             record_profile_key: None,
             clone_reset_events: 0x18, // POLLERR | POLLHUP
         }
@@ -810,6 +889,20 @@ impl SnapshotEngine {
                         fc_desc.size,
                         Arc::clone(&backing) as Arc<dyn FileBacking>,
                     )?;
+                    if options.bulk_map_preloaded && preload_report.pages_preloaded > 0 {
+                        let runs =
+                            cache.contiguous_runs_in_range(fc_desc.object_id, 0, max_file_pages);
+                        if !runs.is_empty() {
+                            populate_fc_from_warm_runs(
+                                mm,
+                                fc_handle,
+                                0,
+                                runs,
+                                profile_recorder.as_deref(),
+                                fc_desc.object_id,
+                            )?;
+                        }
+                    }
                     fc_by_oid.insert(fc_desc.object_id, fc_handle);
                     restored_files.push((fc_desc.object_id, fc_handle));
                     backings.push(backing);
@@ -862,6 +955,10 @@ impl SnapshotEngine {
                                 fc_handle,
                                 vma.file_offset,
                             )?;
+                            if options.bulk_map_preloaded && preload_report.pages_preloaded > 0 {
+                                preload_report.pages_bulk_mapped +=
+                                    mm.prefault_file_range(as_handle, vma.start, vma.len)?;
+                            }
                             continue;
                         }
 
@@ -899,6 +996,26 @@ impl SnapshotEngine {
                         mm.mmap_file(
                             thread, as_handle, vma.start, vma.len, prot, abi_flags, lazy_fc, 0,
                         )?;
+                        if options.bulk_map_preloaded && preload_report.pages_preloaded > 0 {
+                            let vma_page_end = base_page_offset.saturating_add(max_vma_pages);
+                            let runs = cache.take_contiguous_runs_in_range(
+                                space_desc.object_id,
+                                base_page_offset,
+                                vma_page_end,
+                            );
+                            if !runs.is_empty() {
+                                populate_fc_from_warm_runs(
+                                    mm,
+                                    lazy_fc,
+                                    base_page_offset,
+                                    runs,
+                                    profile_recorder.as_deref(),
+                                    space_desc.object_id,
+                                )?;
+                                preload_report.pages_bulk_mapped +=
+                                    mm.prefault_file_range(as_handle, vma.start, vma.len)?;
+                            }
+                        }
                         lazy_backing_files.push(lazy_fc);
                         backings.push(backing);
                         if let Some(link) = file_link {
@@ -1059,4 +1176,81 @@ impl SnapshotEngine {
             clone_waiter_deferred_wakes,
         })
     }
+}
+
+const MAX_BULK_EXTENT_PAGES: usize = 16 * 1024; // 64 MiB cap per ExtentPool allocation
+
+fn populate_fc_from_warm_runs<P: Platform>(
+    mm: &MmManager<P>,
+    fc: Handle<FileContent>,
+    base_page_offset: u64,
+    runs: Vec<(u64, Vec<WarmPageSlice>)>,
+    recorder: Option<&BlobProfileRecorder>,
+    object_id: u64,
+) -> Result<(), SnapshotError> {
+    let pool = mm.pool();
+    for (run_start_logical, slices) in runs {
+        let mut cursor = 0usize;
+        while cursor < slices.len() {
+            let chunk_len = (slices.len() - cursor).min(MAX_BULK_EXTENT_PAGES);
+            let chunk = &slices[cursor..cursor + chunk_len];
+            let chunk_pages = chunk_len as u32;
+            let chunk_logical_start = run_start_logical
+                .checked_add(cursor as u64)
+                .ok_or_else(|| SnapshotError::InvalidManifest("warm run page overflow".into()))?;
+            let file_page_start = chunk_logical_start
+                .checked_sub(base_page_offset)
+                .ok_or_else(|| {
+                    SnapshotError::InvalidManifest("warm run below VMA base page".into())
+                })?;
+
+            let ext_slice = pool.alloc_extent(chunk_pages)?;
+
+            // Coalesce consecutive pages that sit contiguously inside the same preload
+            // batch `Arc<[u8]>` so a 1 MiB batch copies in one `copy_to_guest` call.
+            let mut idx = 0usize;
+            while idx < chunk.len() {
+                let first = &chunk[idx];
+                if first.len == 0 {
+                    idx += 1;
+                    continue;
+                }
+                let start_idx = idx;
+                let buf_start = first.offset;
+                let mut buf_end = first.offset + first.len;
+                idx += 1;
+                if first.len == PAGE_SIZE {
+                    while idx < chunk.len() {
+                        let next = &chunk[idx];
+                        if next.len == 0
+                            || !Arc::ptr_eq(&first.buf, &next.buf)
+                            || next.offset != buf_end
+                        {
+                            break;
+                        }
+                        buf_end += next.len;
+                        idx += 1;
+                        if next.len != PAGE_SIZE {
+                            break;
+                        }
+                    }
+                }
+                let dst_off = (start_idx as u64) * PAGE_SIZE_U64;
+                if pool
+                    .copy_to_guest(ext_slice.extent, dst_off, &first.buf[buf_start..buf_end])
+                    .is_err()
+                {
+                    let _ = pool.release_range(ext_slice);
+                    return Err(SnapshotError::Mm(MmError::BackingIo));
+                }
+            }
+
+            mm.insert_file_content_extent(fc, file_page_start, ext_slice, true)?;
+            if let Some(rec) = recorder {
+                rec.record(object_id, chunk_logical_start, chunk_pages);
+            }
+            cursor += chunk_len;
+        }
+    }
+    Ok(())
 }
