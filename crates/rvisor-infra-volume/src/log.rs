@@ -20,6 +20,7 @@ use crate::error::VolumeError;
 use crate::raft_sm::VolumeRaftStateMachine;
 
 type SnapshotProvider = Arc<dyn Fn() -> Result<Option<(u64, Vec<u8>)>, VolumeError> + Send + Sync>;
+type CompactedIndexProvider = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Binary magic bytes at the start of a local volume WAL file (`"RVWL"`).
 pub const WAL_MAGIC: [u8; 4] = *b"RVWL";
@@ -88,6 +89,16 @@ pub trait VolumeLog: Send + Sync {
     fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, VolumeError> {
         Ok(None)
     }
+
+    /// Highest log index compacted out of the retained log (`0` if never compacted).
+    ///
+    /// Monotonically non-decreasing. Checked after [`Self::replay_from`] by
+    /// [`crate::VolumeService::open`] and [`crate::VolumeService::sync_from_log`] so a
+    /// concurrent compaction cannot silently create a gap between `state_snapshot()` and
+    /// `replay_from()`.
+    fn compacted_up_to(&self) -> u64 {
+        0
+    }
 }
 
 /// Consensus-backed [`VolumeLog`] adapter bridging any [`rvisor_infra_log::raft::ReplicatedLog`]
@@ -114,6 +125,7 @@ pub struct RaftVolumeLog<L: ReplicatedLog + ?Sized> {
     log: Arc<L>,
     peer_addrs: Arc<RwLock<HashMap<NodeId, String>>>,
     snapshot_provider: Option<SnapshotProvider>,
+    compacted_provider: Option<CompactedIndexProvider>,
 }
 
 impl<L: ReplicatedLog + ?Sized> Clone for RaftVolumeLog<L> {
@@ -122,6 +134,7 @@ impl<L: ReplicatedLog + ?Sized> Clone for RaftVolumeLog<L> {
             log: Arc::clone(&self.log),
             peer_addrs: Arc::clone(&self.peer_addrs),
             snapshot_provider: self.snapshot_provider.as_ref().map(Arc::clone),
+            compacted_provider: self.compacted_provider.as_ref().map(Arc::clone),
         }
     }
 }
@@ -146,6 +159,7 @@ impl<L: ReplicatedLog + ?Sized> RaftVolumeLog<L> {
             log,
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
             snapshot_provider: None,
+            compacted_provider: None,
         }
     }
 
@@ -329,10 +343,14 @@ impl RaftVolumeLog<RaftNode<VolumeRaftStateMachine>> {
             let bytes = frozen.encode()?;
             Ok(Some((idx, bytes)))
         });
+        let compacted_node = Arc::clone(&node);
+        let compacted_provider: CompactedIndexProvider =
+            Arc::new(move || compacted_node.snapshot_index());
         Self {
             log: node,
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
             snapshot_provider: Some(provider),
+            compacted_provider: Some(compacted_provider),
         }
     }
 }
@@ -380,6 +398,10 @@ impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
             Some(provider) => provider(),
             None => Ok(None),
         }
+    }
+
+    fn compacted_up_to(&self) -> u64 {
+        self.compacted_provider.as_ref().map_or(0, |f| f())
     }
 }
 
@@ -827,6 +849,11 @@ impl VolumeLog for LocalWalVolumeLog {
     fn last_index(&self) -> u64 {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.last_index
+    }
+
+    fn compacted_up_to(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.compacted_up_to
     }
 }
 

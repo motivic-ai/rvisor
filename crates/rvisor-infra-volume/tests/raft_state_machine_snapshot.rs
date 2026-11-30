@@ -8,24 +8,24 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobSlice, BlobStore, LocalDirStore};
+use rvisor_blob::{BlobSlice, BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, StateMachine,
     WalDurability,
 };
 use rvisor_infra_volume::{
-    EXTENT_ALIGN, ExtentBacking, ExtentDelta, InodeId, LeaseMode, LockKind, LockResult,
-    ManualClock, ROOT_INODE, RaftVolumeLog, SessionId, SystemClock, VOLUME_RAFT_SNAPSHOT_MAGIC,
-    VOLUME_RAFT_SNAPSHOT_VERSION, VolumeConfig, VolumeError, VolumeId, VolumeLog,
-    VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeService,
-    VolumeServiceConfig,
+    EXTENT_ALIGN, ExtentBacking, ExtentDelta, InodeId, LeaseMode, LocalWalVolumeLog, LockKind,
+    LockResult, LogEntry, ManualClock, ROOT_INODE, RaftVolumeLog, SessionId, SystemClock,
+    TREE_SHARD_FANOUT, VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION, VolumeConfig,
+    VolumeError, VolumeId, VolumeLog, VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse, VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, shard_for_inode,
 };
-use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
 
 fn job(n: u64) -> JobId {
     JobId::new(0, n)
@@ -924,23 +924,35 @@ fn learner_joins_compacted_cluster_via_install_snapshot_and_promotes_to_leader()
         .unwrap();
     let mut seq = 0u64;
     let mut files = Vec::new();
-    for i in 0..12u8 {
-        let data = vec![0xA0 + i; 4096];
+    // Seed 68 files so inodes span both shard 0 (< 64) and shard 1 (>= 64), verifying
+    // cross-shard CoW hydration and clean shard-0 reuse after InstallSnapshot + flush.
+    let seed_count = (TREE_SHARD_FANOUT as usize) + 4;
+    for i in 0..seed_count {
+        let data = vec![0xA0u8.wrapping_add(i as u8); 4096];
         let ino = create_and_write_file(
             &svc1,
             &cluster.blob_store,
             sess,
             &mut seq,
             ROOT_INODE,
-            &format!("seeded_{i:02}.bin"),
+            &format!("seeded_{i:03}.bin"),
             &data,
         );
         files.push((ino, data));
     }
-    svc1.flush_volume(vol_id).unwrap();
+    let pre_flush_root = svc1.flush_volume(vol_id).unwrap();
+    let (_, pre_cow) = VolumeTreeSnapshot::load(&*cluster.blob_store, pre_flush_root).unwrap();
+    let pre_shard0_blob = *pre_cow
+        .shard_blobs
+        .get(&0)
+        .expect("shard 0 must exist in flushed CoW tree");
+    assert!(
+        pre_cow.shard_blobs.contains_key(&1),
+        "shard 1 must exist when seeding past TREE_SHARD_FANOUT"
+    );
 
-    // Add one unflushed file BEFORE compaction to prove dirty_shards + unflushed_tail_blobs
-    // survive InstallSnapshot intact and flush cleanly on the promoted learner.
+    // Add one unflushed file strictly in shard 1 BEFORE compaction so shard 0 stays clean
+    // while shard 1 becomes dirty.
     let unflushed_data = vec![0xFA; 4096];
     let unflushed_ino = create_and_write_file(
         &svc1,
@@ -950,6 +962,10 @@ fn learner_joins_compacted_cluster_via_install_snapshot_and_promotes_to_leader()
         ROOT_INODE,
         "unflushed_before_compact.bin",
         &unflushed_data,
+    );
+    assert!(
+        shard_for_inode(unflushed_ino) >= 1,
+        "new file must land in shard >= 1"
     );
     files.push((unflushed_ino, unflushed_data));
 
@@ -1003,12 +1019,264 @@ fn learner_joins_compacted_cluster_via_install_snapshot_and_promotes_to_leader()
     for (ino, want) in &files {
         assert_eq!(svc4.read_file_bytes(vol_id, *ino).unwrap(), *want);
     }
-    // Flushing on the promoted learner must succeed with hydrated CoW shards and include
-    // the previously unflushed file.
+    // Flushing on the promoted learner must preserve every file across shards 0 and 1.
+    // Note: ROOT_INODE (1, shard 0) was dirtied by inserting `unflushed_before_compact.bin` into
+    // root dir; verify a subsequent flush modifying only a shard-1 file's data reuses shard 0
+    // copy-on-write without rewriting shard 0!
     let new_root = svc4.flush_volume(vol_id).unwrap();
+    let (_, after_flush1_cow) = VolumeTreeSnapshot::load(&*cluster.blob_store, new_root).unwrap();
+    let shard0_after_flush1 = *after_flush1_cow.shard_blobs.get(&0).unwrap();
+    assert!(after_flush1_cow.shard_blobs.contains_key(&1));
+    assert_ne!(
+        shard0_after_flush1, pre_shard0_blob,
+        "root dir entry insertion dirties shard 0"
+    );
     assert_eq!(
         svc4.read_snapshot_file_bytes(new_root, unflushed_ino)
             .unwrap(),
         vec![0xFA; 4096]
     );
+    assert_eq!(
+        svc4.read_snapshot_file_bytes(new_root, files[0].0).unwrap(),
+        files[0].1
+    );
+
+    // Now mutate ONLY a shard-1 file's data extents (no root-dir mutation) and verify shard 0
+    // is reused copy-on-write with the exact same BlobId!
+    seq += 1;
+    let ex_ep = match svc4
+        .execute(VolumeRequestEnvelope {
+            session_id: sess,
+            seq,
+            request: VolumeRequest::AcquireLease {
+                inode: unflushed_ino,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected lease response: {other:?}"),
+    };
+    let updated_shard1 = vec![0xFB; 4096];
+    let (upd_blob, _) = cluster.blob_store.put_data(&updated_shard1).unwrap();
+    seq += 1;
+    svc4.execute(VolumeRequestEnvelope {
+        session_id: sess,
+        seq,
+        request: VolumeRequest::Publish {
+            inode: unflushed_ino,
+            lease_epoch: ex_ep,
+            deltas: vec![ExtentDelta {
+                file_offset: 0,
+                len: 4096,
+                backing: ExtentBacking::Blob(BlobSlice {
+                    blob_id: upd_blob,
+                    offset: 0,
+                    len: 4096,
+                }),
+            }],
+            mtime_unix_ms: 60_000,
+            expected_base_versions: None,
+        },
+    })
+    .unwrap();
+    let root_after_shard1_only = svc4.flush_volume(vol_id).unwrap();
+    let (_, cow_after_shard1_only) =
+        VolumeTreeSnapshot::load(&*cluster.blob_store, root_after_shard1_only).unwrap();
+    assert_eq!(
+        cow_after_shard1_only.shard_blobs.get(&0),
+        Some(&shard0_after_flush1),
+        "clean shard 0 must be reused copy-on-write after snapshot hydration"
+    );
+    assert_eq!(
+        svc4.read_snapshot_file_bytes(root_after_shard1_only, files[0].0)
+            .unwrap(),
+        files[0].1
+    );
+    assert_eq!(
+        svc4.read_snapshot_file_bytes(root_after_shard1_only, unflushed_ino)
+            .unwrap(),
+        updated_shard1
+    );
+}
+
+#[test]
+fn hydrate_cow_tree_fallback_marks_all_shards_dirty_on_missing_root_blob() {
+    let cluster = StatefulVolumeCluster::start("hydrate-fallback", 1, WalDurability::InMemory);
+    let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
+    let svc = VolumeService::open(
+        cluster.blob_store.clone(),
+        raft_log.clone(),
+        Arc::new(SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+
+    let vol_id: VolumeId = 88;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let (sess, _, _) = svc
+        .open_session(vol_id, job(11), PlacementEpoch(1), vec![])
+        .unwrap();
+    let mut seq = 0u64;
+    // Seed 66 files across shard 0 and shard 1 and flush to `cluster.blob_store`.
+    let mut files = Vec::new();
+    for i in 0..((TREE_SHARD_FANOUT as usize) + 2) {
+        let data = vec![0x30u8.wrapping_add(i as u8); 4096];
+        let ino = create_and_write_file(
+            &svc,
+            &cluster.blob_store,
+            sess,
+            &mut seq,
+            ROOT_INODE,
+            &format!("f_{i:03}.bin"),
+            &data,
+        );
+        files.push((ino, data));
+    }
+    svc.flush_volume(vol_id).unwrap();
+
+    // Open a VolumeService against an EMPTY MemoryStore (simulating a missing/unreadable
+    // prior `committed_root` during `hydrate_cow_trees_from_store`). The fallback MUST mark
+    // every live shard dirty so the next `flush_volume` writes BOTH shard 0 and shard 1
+    // instead of silently dropping shard 0.
+    let empty_store = Arc::new(MemoryStore::new());
+    let svc_fallback = VolumeService::open(
+        empty_store.clone(),
+        raft_log.clone(),
+        Arc::new(SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    let rebuilt_root = svc_fallback.flush_volume(vol_id).unwrap();
+    let (snap, cow) = VolumeTreeSnapshot::load(&*empty_store, rebuilt_root).unwrap();
+    assert!(cow.shard_blobs.contains_key(&0), "shard 0 must be rebuilt");
+    assert!(cow.shard_blobs.contains_key(&1), "shard 1 must be rebuilt");
+    for (ino, _) in &files {
+        assert!(
+            snap.inodes.contains_key(ino),
+            "inode {ino} must survive fallback rebuild flush"
+        );
+    }
+}
+
+struct RacingCompactionLog {
+    inner: LocalWalVolumeLog,
+    compacted_on_first_replay: AtomicUsize,
+    compacted_watermark: AtomicU64,
+    snapshot_bytes: Mutex<Option<(u64, Vec<u8>)>>,
+}
+
+impl VolumeLog for RacingCompactionLog {
+    fn append(&self, payload: &[u8]) -> Result<u64, VolumeError> {
+        self.inner.append(payload)
+    }
+
+    fn replay_from(&self, from_index: u64) -> Result<Vec<LogEntry>, VolumeError> {
+        let call = self
+            .compacted_on_first_replay
+            .fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            // Simulate a concurrent compaction advancing past `from_index - 1` right before
+            // `replay_from` returns clamped entries.
+            let target = self.inner.last_index();
+            self.compacted_watermark.store(target, Ordering::SeqCst);
+            return Ok(Vec::new());
+        }
+        self.inner.replay_from(from_index)
+    }
+
+    fn leader_term(&self) -> LeaderTerm {
+        self.inner.leader_term()
+    }
+
+    fn compact_up_to(&self, up_to_index: u64) -> Result<(), VolumeError> {
+        self.inner.compact_up_to(up_to_index)
+    }
+
+    fn last_index(&self) -> u64 {
+        self.inner.last_index()
+    }
+
+    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, VolumeError> {
+        let compacted = self.compacted_watermark.load(Ordering::SeqCst);
+        if compacted == 0 {
+            return Ok(None);
+        }
+        Ok(self.snapshot_bytes.lock().unwrap().clone())
+    }
+
+    fn compacted_up_to(&self) -> u64 {
+        self.compacted_watermark.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn sync_from_log_retries_and_fails_closed_on_compaction_race() {
+    let store = Arc::new(MemoryStore::new());
+    let racing_log = Arc::new(RacingCompactionLog {
+        inner: LocalWalVolumeLog::in_memory(),
+        compacted_on_first_replay: AtomicUsize::new(0),
+        compacted_watermark: AtomicU64::new(0),
+        snapshot_bytes: Mutex::new(None),
+    });
+
+    // Open a standby service at index 0.
+    let standby = VolumeService::open(
+        store.clone(),
+        racing_log.clone(),
+        Arc::new(SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(standby.last_applied_index(), 0);
+
+    // Append real VolumeService commands into `racing_log.inner` via a separate writer and
+    // feed the same entries into a `VolumeRaftStateMachine` to produce a valid RVVR snapshot.
+    let writer = VolumeService::open(
+        store.clone(),
+        Arc::new(LocalWalVolumeLog::in_memory()),
+        Arc::new(SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    writer.create_volume(123, VolumeConfig::default()).unwrap();
+    let entries = writer.log().replay_from(1).unwrap();
+    let mut sm = VolumeRaftStateMachine::new();
+    for e in &entries {
+        let idx = racing_log.append(&e.payload).unwrap();
+        sm.apply(idx, e.term, &e.payload);
+    }
+    let snap_idx = sm.last_applied_index();
+    let snap_bytes = sm.encode_to_bytes().unwrap();
+
+    // 1. Stateless compaction race (no snapshot covers `compacted_up_to`) -> MUST fail closed!
+    racing_log
+        .compacted_on_first_replay
+        .store(0, Ordering::SeqCst);
+    let err = standby.sync_from_log().unwrap_err();
+    assert!(
+        matches!(err, VolumeError::CorruptLog(_)),
+        "stateless compaction gap must fail closed with CorruptLog, got {err:?}"
+    );
+
+    // 2. Stateful compaction race (retry picks up covering RVVR snapshot) -> succeeds!
+    racing_log
+        .compacted_on_first_replay
+        .store(0, Ordering::SeqCst);
+    racing_log.compacted_watermark.store(0, Ordering::SeqCst);
+    *racing_log.snapshot_bytes.lock().unwrap() = Some((snap_idx, snap_bytes));
+
+    let synced = standby.sync_from_log().unwrap();
+    assert_eq!(synced, snap_idx);
+    assert!(
+        racing_log.compacted_on_first_replay.load(Ordering::SeqCst) >= 2,
+        "sync_from_log must have retried after observing the compaction race"
+    );
+    assert!(standby.gc_roots(123).is_ok());
 }

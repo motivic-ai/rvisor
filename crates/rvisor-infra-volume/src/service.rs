@@ -26,7 +26,8 @@ use crate::proto::{
     decode_extent_delta, decode_held_lease, decode_inode_attr, decode_recall_notice,
     decode_request, decode_response, decode_volume_config, encode_extent, encode_extent_backing,
     encode_extent_delta, encode_held_lease, encode_inode_attr, encode_recall_notice,
-    encode_request, encode_response, encode_volume_config,
+    encode_request, encode_response, encode_volume_config, validate_extent_wire_limits,
+    validate_response_wire_limits, validate_wire_len, validate_wire_str,
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
@@ -1230,63 +1231,90 @@ impl VolumeService {
 
     /// Catch this [`VolumeService`] up to the latest committed state in its [`VolumeLog`],
     /// restoring from a compacted state-machine snapshot when available and replaying any
-    /// trailing log entries. Returns the new [`Self::last_applied_index`].
+    /// trailing log entries. Checks [`VolumeLog::compacted_up_to`] after `replay_from` so a
+    /// concurrent compaction cannot silently skip compacted entries. Returns the new
+    /// [`Self::last_applied_index`].
     pub fn sync_from_log(&self) -> Result<u64, VolumeError> {
-        let current_idx = self.last_applied_index();
-        if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
-            && snap_idx > current_idx
-        {
-            let (decoded_idx, _term, mut restored) = decode_service_snapshot(&snap_bytes)?;
-            if decoded_idx != snap_idx {
-                return Err(VolumeError::CorruptLog(format!(
-                    "volume snapshot applied_index {decoded_idx} != provider index {snap_idx}"
-                )));
+        for _attempt in 0..MAX_SNAPSHOT_SYNC_RETRIES {
+            let current_idx = self.last_applied_index();
+            if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
+                && snap_idx > current_idx
+            {
+                let (decoded_idx, _term, mut restored) = decode_service_snapshot(&snap_bytes)?;
+                if decoded_idx != snap_idx {
+                    return Err(VolumeError::CorruptLog(format!(
+                        "volume snapshot applied_index {decoded_idx} != provider index {snap_idx}"
+                    )));
+                }
+                hydrate_cow_trees_from_store(&mut restored, &*self.store);
+                let tail = self.log.replay_from(snap_idx.saturating_add(1))?;
+                if self.log.compacted_up_to() > snap_idx {
+                    // Compaction raced ahead of our snapshot before `replay_from` ran; retry from
+                    // a newer snapshot so no entries in `(snap_idx, compacted_up_to]` are skipped.
+                    continue;
+                }
+                for entry in tail {
+                    if entry.index <= restored.last_applied_index {
+                        continue;
+                    }
+                    let cmd = LogCommand::decode(&entry.payload)?;
+                    apply_log_command(
+                        &mut restored,
+                        &*self.store,
+                        &self.config,
+                        entry.index,
+                        cmd,
+                        true,
+                    )?;
+                    restored.last_applied_index = entry.index;
+                }
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if restored.last_applied_index > guard.last_applied_index {
+                    *guard = restored;
+                    self.condvar.notify_all();
+                }
+                return Ok(guard.last_applied_index);
             }
-            hydrate_cow_trees_from_store(&mut restored, &*self.store);
-            let tail = self.log.replay_from(snap_idx.saturating_add(1))?;
-            for entry in tail {
-                if entry.index <= restored.last_applied_index {
+
+            let entries = self.log.replay_from(current_idx.saturating_add(1))?;
+            let compacted_after = self.log.compacted_up_to();
+            if compacted_after > current_idx {
+                // Log compacted past our local state before `replay_from` ran; loop to pick up
+                // a covering snapshot (or fail closed if none exists).
+                continue;
+            }
+            if entries.is_empty() {
+                return Ok(self.last_applied_index());
+            }
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut advanced = false;
+            for entry in entries {
+                if entry.index <= guard.last_applied_index {
                     continue;
                 }
                 let cmd = LogCommand::decode(&entry.payload)?;
                 apply_log_command(
-                    &mut restored,
+                    &mut guard,
                     &*self.store,
                     &self.config,
                     entry.index,
                     cmd,
                     true,
                 )?;
-                restored.last_applied_index = entry.index;
+                guard.last_applied_index = entry.index;
+                advanced = true;
             }
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if restored.last_applied_index > guard.last_applied_index {
-                *guard = restored;
+            if advanced {
+                self.condvar.notify_all();
             }
             return Ok(guard.last_applied_index);
         }
 
-        let entries = self.log.replay_from(current_idx.saturating_add(1))?;
-        if entries.is_empty() {
-            return Ok(current_idx);
-        }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in entries {
-            if entry.index <= guard.last_applied_index {
-                continue;
-            }
-            let cmd = LogCommand::decode(&entry.payload)?;
-            apply_log_command(
-                &mut guard,
-                &*self.store,
-                &self.config,
-                entry.index,
-                cmd,
-                true,
-            )?;
-            guard.last_applied_index = entry.index;
-        }
-        Ok(guard.last_applied_index)
+        let current_idx = self.last_applied_index();
+        let compacted = self.log.compacted_up_to();
+        Err(VolumeError::CorruptLog(format!(
+            "volume log compacted up to {compacted} past local applied_index {current_idx} without a covering state snapshot"
+        )))
     }
 
     /// Convenience constructor using [`SystemClock`], default [`VolumeServiceConfig`], and no
@@ -4898,13 +4926,26 @@ pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 1;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
+const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
 
 fn hydrate_cow_trees_from_store(state: &mut ServiceState, store: &dyn BlobStore) {
     for vol in state.volumes.values_mut() {
-        if !vol.cow_tree.committed_root.is_zero()
-            && let Ok((_, cow)) = VolumeTreeSnapshot::load(store, vol.cow_tree.committed_root)
-        {
-            vol.cow_tree = cow;
+        if vol.cow_tree.committed_root.is_zero() {
+            continue;
+        }
+        match VolumeTreeSnapshot::load(store, vol.cow_tree.committed_root) {
+            Ok((_, cow)) => {
+                vol.cow_tree = cow;
+            }
+            Err(_) => {
+                // Fail-safe: mark every live inode's shard dirty and clear any partial shard
+                // table so a subsequent `flush_volume` emits a complete tree instead of silently
+                // dropping unchanged shards.
+                vol.cow_tree.shard_blobs.clear();
+                for &ino in vol.inodes.keys() {
+                    vol.dirty_shards.insert(shard_for_inode(ino));
+                }
+            }
         }
     }
 }
@@ -4914,30 +4955,44 @@ fn load_service_state_from_log(
     log: &dyn VolumeLog,
     config: &VolumeServiceConfig,
 ) -> Result<ServiceState, VolumeError> {
-    let (mut state, replay_start) = match log.state_snapshot()? {
-        Some((snap_idx, snap_bytes)) if snap_idx > 0 => {
-            let (decoded_idx, _term, mut restored) = decode_service_snapshot(&snap_bytes)?;
-            if decoded_idx != snap_idx {
-                return Err(VolumeError::CorruptLog(format!(
-                    "volume snapshot applied_index {decoded_idx} != provider index {snap_idx}"
-                )));
+    let mut last_base_idx = 0u64;
+    for _attempt in 0..MAX_SNAPSHOT_SYNC_RETRIES {
+        let (mut state, base_idx) = match log.state_snapshot()? {
+            Some((snap_idx, snap_bytes)) if snap_idx > 0 => {
+                let (decoded_idx, _term, mut restored) = decode_service_snapshot(&snap_bytes)?;
+                if decoded_idx != snap_idx {
+                    return Err(VolumeError::CorruptLog(format!(
+                        "volume snapshot applied_index {decoded_idx} != provider index {snap_idx}"
+                    )));
+                }
+                hydrate_cow_trees_from_store(&mut restored, store);
+                (restored, snap_idx)
             }
-            hydrate_cow_trees_from_store(&mut restored, store);
-            (restored, snap_idx.saturating_add(1))
-        }
-        _ => (ServiceState::new(), 1),
-    };
+            _ => (ServiceState::new(), 0),
+        };
+        last_base_idx = base_idx;
 
-    let entries = log.replay_from(replay_start)?;
-    for entry in entries {
-        if entry.index <= state.last_applied_index {
+        let entries = log.replay_from(base_idx.saturating_add(1))?;
+        if log.compacted_up_to() > base_idx {
+            // Compaction raced ahead of `base_idx` before `replay_from` completed; retry from
+            // a fresher snapshot (or fail closed if stateless).
             continue;
         }
-        let cmd = LogCommand::decode(&entry.payload)?;
-        apply_log_command(&mut state, store, config, entry.index, cmd, true)?;
-        state.last_applied_index = entry.index;
+        for entry in entries {
+            if entry.index <= state.last_applied_index {
+                continue;
+            }
+            let cmd = LogCommand::decode(&entry.payload)?;
+            apply_log_command(&mut state, store, config, entry.index, cmd, true)?;
+            state.last_applied_index = entry.index;
+        }
+        return Ok(state);
     }
-    Ok(state)
+
+    let compacted = log.compacted_up_to();
+    Err(VolumeError::CorruptLog(format!(
+        "volume log compacted up to {compacted} past base index {last_base_idx} without a covering state snapshot"
+    )))
 }
 
 fn encode_recall_state(w: &mut BinWriter, r: &Option<RecallState>) {
@@ -5435,14 +5490,22 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
                 "volume snapshot has duplicate active session_id {session_id}"
             )));
         }
-        state.active_sessions.insert(
-            (vol_id, job_id),
-            SessionState {
-                session_id,
-                placement_epoch,
-                applied_seqs,
-            },
-        );
+        if state
+            .active_sessions
+            .insert(
+                (vol_id, job_id),
+                SessionState {
+                    session_id,
+                    placement_epoch,
+                    applied_seqs,
+                },
+            )
+            .is_some()
+        {
+            return Err(VolumeError::CorruptLog(format!(
+                "volume snapshot has duplicate active session for volume {vol_id} job {job_id:?}"
+            )));
+        }
     }
 
     let fenced_count = r.get_len(8)?;
@@ -5466,7 +5529,15 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         for _ in 0..n {
             notices.push(decode_recall_notice(&mut r)?);
         }
-        state.recall_queues.insert((vol_id, job_id), notices);
+        if state
+            .recall_queues
+            .insert((vol_id, job_id), notices)
+            .is_some()
+        {
+            return Err(VolumeError::CorruptLog(format!(
+                "volume snapshot has duplicate recall queue for volume {vol_id} job {job_id:?}"
+            )));
+        }
     }
 
     r.finish()?;
@@ -5486,6 +5557,61 @@ pub(crate) struct FrozenVolumeSnapshot {
 impl FrozenVolumeSnapshot {
     pub(crate) fn applied_index(&self) -> u64 {
         self.applied_index
+    }
+
+    /// Pre-validate every collection length and string cap checked by [`encode_service_snapshot`]
+    /// so `begin_async_snapshot` can fall back cleanly to synchronous `encode_snapshot` instead
+    /// of panicking on the background Raft compaction thread.
+    pub(crate) fn validate_wire_limits(&self) -> Result<(), VolumeError> {
+        let s = &self.state;
+        validate_wire_len(s.volumes.len())?;
+        for vol in s.volumes.values() {
+            validate_wire_len(vol.cow_tree.shard_blobs.len())?;
+            validate_wire_len(vol.dirty_shards.len())?;
+            validate_wire_len(vol.unflushed_tail_blobs.len())?;
+            validate_wire_len(vol.snapshots.len())?;
+            validate_wire_len(vol.inodes.len())?;
+            for node in vol.inodes.values() {
+                validate_wire_len(node.entries.len())?;
+                for name in node.entries.keys() {
+                    validate_wire_str(name)?;
+                }
+                validate_wire_len(node.extents.len())?;
+                for ext in node.extents.values() {
+                    validate_extent_wire_limits(ext)?;
+                }
+            }
+            validate_wire_len(vol.file_leases.len())?;
+            for holders in vol.file_leases.values() {
+                validate_wire_len(holders.len())?;
+            }
+            validate_wire_len(vol.dir_leases.len())?;
+            for dl in vol.dir_leases.values() {
+                validate_wire_len(dl.used_inodes.len())?;
+                validate_wire_len(dl.nested_dirs.len())?;
+            }
+            validate_wire_len(vol.locks.len())?;
+            for by_owner in vol.locks.values() {
+                validate_wire_len(by_owner.len())?;
+                for intervals in by_owner.values() {
+                    validate_wire_len(intervals.len())?;
+                }
+            }
+        }
+        validate_wire_len(s.active_sessions.len())?;
+        for sess in s.active_sessions.values() {
+            validate_wire_len(sess.applied_seqs.len())?;
+            for resp in sess.applied_seqs.values() {
+                validate_response_wire_limits(resp)?;
+            }
+        }
+        validate_wire_len(s.fenced_sessions.len())?;
+        validate_wire_len(s.pauses.len())?;
+        validate_wire_len(s.recall_queues.len())?;
+        for notices in s.recall_queues.values() {
+            validate_wire_len(notices.len())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, VolumeError> {

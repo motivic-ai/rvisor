@@ -124,15 +124,20 @@ impl StateMachine for VolumeRaftStateMachine {
 
     fn begin_async_snapshot(&self) -> Option<Box<dyn FnOnce() -> Vec<u8> + Send + 'static>> {
         let frozen = self.capture_frozen_snapshot();
+        // Pre-validate all wire length/string caps before returning `Some(...)`: a panic inside
+        // the background async-snapshot thread would leave `RaftNode`'s `in_flight_compaction`
+        // wedged. If any cap is exceeded, return `None` so `RaftNode` falls back to synchronous
+        // `encode_snapshot() -> Result<Vec<u8>, String>` and surfaces the error cleanly.
+        if frozen.validate_wire_limits().is_err() {
+            return None;
+        }
         // `frozen` holds an owned clone of in-memory volume metadata (all large file bytes live
         // in the shared `BlobStore`), so binary encoding and CRC32C run completely off the Raft
         // actor thread without stalling heartbeats or WAL appends.
-        // Fall back to synchronous `encode_snapshot()` if an encode error is somehow possible
-        // (unreachable for valid in-memory metadata unless a wire cap is exceeded).
         Some(Box::new(move || {
             frozen
                 .encode()
-                .expect("in-memory VolumeRaftStateMachine snapshot encode cannot fail")
+                .expect("pre-validated VolumeRaftStateMachine snapshot encode cannot fail")
         }))
     }
 
