@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::{
-    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DataLog, DataRaftStateMachine,
-    DataServer, DataService, DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog,
-    RaftDataLog, SystemClock, write_addr_file,
+    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DEFAULT_RAFT_COMPACT_BYTES, DataLog,
+    DataRaftStateMachine, DataServer, DataService, DataServiceConfig, DurabilityMode,
+    ListenEndpoint, LocalWalDataLog, RaftDataLog, SystemClock, write_addr_file,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, WalDurability,
@@ -58,6 +58,7 @@ struct CliArgs {
     blob_spill_threshold: usize,
     max_connections: usize,
     shutdown_timeout: Duration,
+    raft_compact_bytes: u64,
 }
 
 fn usage() -> &'static str {
@@ -80,7 +81,8 @@ fn usage() -> &'static str {
        --node-id <u64>                  This node's Raft ID (>= 1); enables Raft mode\n\
        --raft-listen <host:port>        Raft peer listen address (default: 127.0.0.1:0)\n\
        --raft-addr-file <path>          Atomically write the bound Raft address once listening\n\
-       --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\n\
+       --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\
+       --raft-compact-bytes <bytes>     Automatic Raft log compaction threshold in applied bytes (default: 67108864; 0 disables)\n\n\
      Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
      In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads pay a\n\
@@ -134,6 +136,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
     let mut max_connections = DEFAULT_MAX_CONNECTIONS;
     let mut shutdown_timeout = DEFAULT_SHUTDOWN_TIMEOUT;
+    let mut raft_compact_bytes = DEFAULT_RAFT_COMPACT_BYTES;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -195,6 +198,12 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--raft-listen" => raft_listen = Some(next_val()?),
             "--raft-addr-file" => raft_addr_file = Some(PathBuf::from(next_val()?)),
             "--raft-peer" => raft_peers.push(parse_raft_peer(&next_val()?)?),
+            "--raft-compact-bytes" => {
+                let v = next_val()?;
+                raft_compact_bytes = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --raft-compact-bytes `{v}`"))?;
+            }
             "--remote-region" => {
                 let spec = next_val()?;
                 let Some((rname, raddr)) = spec.split_once('=') else {
@@ -297,6 +306,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         blob_spill_threshold,
         max_connections,
         shutdown_timeout,
+        raft_compact_bytes,
     }))
 }
 
@@ -444,6 +454,7 @@ fn run() -> Result<(), String> {
         region_id: cli.region_id,
         blob_spill_threshold: cli.blob_spill_threshold,
         remote_regions: cli.remote_regions.clone(),
+        raft_compact_bytes: cli.raft_compact_bytes,
         ..DataServiceConfig::default()
     };
 
@@ -508,5 +519,33 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("rvisor-infra-data: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_args_raft_compact_bytes() {
+        let def = parse_args(&s(&[])).unwrap().unwrap();
+        assert_eq!(def.raft_compact_bytes, DEFAULT_RAFT_COMPACT_BYTES);
+
+        let disabled = parse_args(&s(&["--raft-compact-bytes", "0"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(disabled.raft_compact_bytes, 0);
+
+        let custom = parse_args(&s(&["--raft-compact-bytes=1048576"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom.raft_compact_bytes, 1_048_576);
+
+        let bad = parse_args(&s(&["--raft-compact-bytes", "not-a-number"]));
+        assert!(bad.is_err());
     }
 }
