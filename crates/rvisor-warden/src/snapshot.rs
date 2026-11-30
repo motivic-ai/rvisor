@@ -195,13 +195,14 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             let caller_supplied_guestfs = options.guestfs_state.is_some();
             let kick = |task| self.vcpus.kick_task(task);
             let mut stw_err: Option<WardenError> = None;
+            let capture_parts = options.parts;
             let res = SnapshotEngine::prepare_snapshot_stopped_with(
                 &input,
                 options,
                 &lineage_guard,
                 kick,
                 || {
-                    self.fs_guard.check()?;
+                    self.fs_guard.check_for_parts(capture_parts)?;
                     let alive = self.tasks.alive_tasks();
                     if let Err(err) = check_live_tasks(alive.len()) {
                         stw_err = Some(err);

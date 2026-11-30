@@ -4,7 +4,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::arm64::syscall::SYS_CLONE3 as SYS_CLONE3_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_CLONE3 as SYS_CLONE3_X86_64;
 
-use crate::process::{CLONE_PIDFD, CloneArgs, CSIGNAL, do_clone};
+use crate::process::{CLONE_PARENT, CLONE_PIDFD, CLONE_THREAD, CSIGNAL, CloneArgs, do_clone};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "clone3";
@@ -32,6 +32,9 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let (flags, child_tid, parent_tid, exit_signal, stack, stack_size, tls) =
         (w(0), w(2), w(3), w(4), w(5), w(6), w(7));
     if flags & (CLONE_PIDFD | CSIGNAL) != 0 || exit_signal > 64 {
+        return Errno::EINVAL.into();
+    }
+    if flags & (CLONE_PARENT | CLONE_THREAD) != 0 && exit_signal != 0 {
         return Errno::EINVAL.into();
     }
     if (stack == 0) != (stack_size == 0) {

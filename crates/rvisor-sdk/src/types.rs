@@ -109,6 +109,36 @@ pub fn parse_digest(input: &str) -> Result<Digest> {
     decode_hex::<32>(input, "digest")
 }
 
+/// Validate a non-zero 64-hex-character snapshot manifest digest for path interpolation
+/// (`DELETE /v1/snapshots/<manifest_hex64>`).
+///
+/// Rejects empty strings, path separators/traversal (`/` or `..`), whitespace, non-hex characters,
+/// wrong lengths, and the all-zero digest before any HTTP request is issued.
+pub fn validate_snapshot_manifest_digest(input: &str) -> Result<String> {
+    if input.is_empty() {
+        return Err(Error::InvalidInput(
+            "manifest_digest must not be empty".into(),
+        ));
+    }
+    if input.contains('/') || input.contains('\\') || input.contains("..") {
+        return Err(Error::InvalidInput(format!(
+            "invalid manifest_digest `{input}`: path separators and traversal are not allowed"
+        )));
+    }
+    if input.len() != 64 || !input.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::InvalidInput(format!(
+            "invalid manifest_digest `{input}`: expected 64 hex chars"
+        )));
+    }
+    let digest = decode_hex::<32>(input, "manifest_digest")?;
+    if digest == [0u8; 32] {
+        return Err(Error::InvalidInput(
+            "manifest_digest must be non-zero".into(),
+        ));
+    }
+    Ok(encode_hex(&digest))
+}
+
 /// Generate a fresh 16-byte [`RequestId`] for idempotent create/fork calls.
 ///
 /// Uses `/dev/urandom` when available, falling back to high-entropy time, PID,
@@ -1008,6 +1038,8 @@ pub struct SandboxInfo {
     pub image: Option<String>,
     pub region: Option<String>,
     pub spec_digest: Option<Digest>,
+    /// Latest stop-snapshot 64-hex manifest digest recorded for this sandbox, if any.
+    pub last_snapshot: Option<String>,
     pub exit: Option<SandboxExit>,
 }
 
@@ -1089,6 +1121,9 @@ impl SandboxInfo {
         if let Some(d) = self.spec_digest {
             obj.insert("spec_digest".into(), JsonValue::from(encode_hex(&d)));
         }
+        if let Some(ref snap) = self.last_snapshot {
+            obj.insert("last_snapshot".into(), JsonValue::from(snap.as_str()));
+        }
         if let Some(ref exit) = self.exit {
             obj.insert("exit".into(), exit.to_json_value());
         }
@@ -1163,6 +1198,19 @@ impl SandboxInfo {
             }
             _ => None,
         };
+        let last_snapshot = match obj.get("last_snapshot") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) if s.trim().is_empty() => None,
+            Some(JsonValue::String(s)) => {
+                let d = parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?;
+                Some(encode_hex(&d))
+            }
+            Some(_) => {
+                return Err(Error::Protocol(
+                    "invalid `last_snapshot` in sandbox response: expected 64-hex string".into(),
+                ));
+            }
+        };
         let exit = match obj.get("exit") {
             Some(v) if !v.is_null() => Some(SandboxExit::from_json_value(v)?),
             _ => None,
@@ -1181,6 +1229,7 @@ impl SandboxInfo {
             image,
             region,
             spec_digest,
+            last_snapshot,
             exit,
         })
     }
@@ -1235,6 +1284,13 @@ impl SandboxInfo {
             }
             _ => None,
         };
+        let last_snapshot = match map.get("last_snapshot") {
+            Some(s) if !s.trim().is_empty() => {
+                let d = parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?;
+                Some(encode_hex(&d))
+            }
+            _ => None,
+        };
 
         let exit = if let Some(code_str) = map.get("exit_code") {
             let exit_code = code_str.parse::<i32>().map_err(|_| {
@@ -1278,6 +1334,7 @@ impl SandboxInfo {
             image,
             region,
             spec_digest,
+            last_snapshot,
             exit,
         })
     }
@@ -1320,6 +1377,9 @@ impl SandboxInfo {
         }
         if let Some(d) = self.spec_digest {
             let _ = writeln!(out, "spec_digest={}", encode_hex(&d));
+        }
+        if let Some(ref snap) = self.last_snapshot {
+            let _ = writeln!(out, "last_snapshot={snap}");
         }
         if let Some(ref exit) = self.exit {
             let _ = writeln!(out, "exit_reason={}", exit_reason_str(exit.reason));
@@ -1886,6 +1946,66 @@ impl SnapshotResponse {
             let _ = writeln!(out, "captured_parts={parts}");
         }
         out
+    }
+}
+
+/// Response from control-plane `DELETE /v1/snapshots/<manifest_hex64>` (Issue #402).
+///
+/// Distinct from [`crate::registry::DeleteSnapshotResponse`], which models the registry's
+/// `DELETE /v1/snapshots/<id>` payload (`{"deleted":true,"snapshot_id":"..."}`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiDeletedSnapshot {
+    pub deleted: bool,
+    pub manifest_digest: String,
+}
+
+impl ApiDeletedSnapshot {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("deleted".into(), JsonValue::from(self.deleted));
+        obj.insert(
+            "manifest_digest".into(),
+            JsonValue::from(self.manifest_digest.as_str()),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for delete snapshot response".into())
+        })?;
+        let deleted = obj
+            .get("deleted")
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| {
+                Error::Protocol("missing `deleted` in delete snapshot response".into())
+            })?;
+        let raw_digest = obj
+            .get("manifest_digest")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                Error::Protocol("missing `manifest_digest` in delete snapshot response".into())
+            })?;
+        let digest = parse_digest(raw_digest).map_err(|e| Error::Protocol(e.to_string()))?;
+        Ok(Self {
+            deleted,
+            manifest_digest: encode_hex(&digest),
+        })
+    }
+
+    /// Parse plain-text `deleted <manifest_hex64>\n` response returned when `Accept` is not JSON.
+    pub fn from_text(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix("deleted ").ok_or_else(|| {
+            Error::Protocol(format!(
+                "unexpected plain-text delete snapshot response: `{trimmed}`"
+            ))
+        })?;
+        let digest = parse_digest(rest.trim()).map_err(|e| Error::Protocol(e.to_string()))?;
+        Ok(Self {
+            deleted: true,
+            manifest_digest: encode_hex(&digest),
+        })
     }
 }
 

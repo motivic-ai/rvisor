@@ -15,6 +15,7 @@ use rvisor_kernel_abi::signal::SigInfo;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
+use rvisor_kernel_fs::CgroupController;
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
@@ -34,6 +35,7 @@ use rvisor_warden_snapshot::{
     SnapshotError, SnapshotLineage,
 };
 
+use crate::cgroup::HostCgroupBridge;
 use crate::error::WardenError;
 use crate::fs_mount::{RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost};
 use crate::guestfs_bridge::{
@@ -265,6 +267,8 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 pub struct RunningSandbox {
     quiescence: Arc<QuiescenceDomain>,
     guestfs: Arc<GuestFs>,
+    cgroup_controller: Option<Arc<CgroupController>>,
+    host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
     data_file: Option<WardenDataFile>,
     exited: Arc<AtomicBool>,
     control: TaskControl,
@@ -920,6 +924,7 @@ impl RunningSandbox {
             data_namespace: fs_override.data_namespace,
             data_lease_guardian: fs_override.data_lease_guardian,
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
+            guest_cgroup_dir: fs_override.guest_cgroup_dir,
             ..SandboxFsConfig::default()
         };
         let fs = match SandboxFs::build(
@@ -1181,6 +1186,8 @@ impl RunningSandbox {
         let tty = fs.tty_handle();
         let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
         let guestfs = Arc::clone(fs.guestfs());
+        let cgroup_controller = fs.cgroup_controller().cloned();
+        let host_cgroup_bridge = fs.host_cgroup_bridge().cloned();
         let data_file = fs.data_file().cloned();
         let initial_guardian = data_file.as_ref().and_then(|d| d.guardian().cloned());
 
@@ -1451,6 +1458,8 @@ impl RunningSandbox {
         let mut sandbox = Self {
             quiescence,
             guestfs,
+            cgroup_controller,
+            host_cgroup_bridge,
             data_file,
             exited,
             control,
@@ -1571,6 +1580,16 @@ impl RunningSandbox {
         &self.guestfs
     }
 
+    /// Live [`CgroupController`] mounted at `/sys/fs/cgroup`.
+    pub fn cgroup_controller(&self) -> Option<&Arc<CgroupController>> {
+        self.cgroup_controller.as_ref()
+    }
+
+    /// Host-to-guest nested cgroup v2 synchronization bridge, if configured or discovered.
+    pub fn host_cgroup_bridge(&self) -> Option<&Arc<HostCgroupBridge>> {
+        self.host_cgroup_bridge.as_ref()
+    }
+
     /// Tracked GPU bytes (device VRAM + UVM) across attached GPUs, or `0` when none
     /// or after teardown.
     pub fn tracked_gpu_bytes(&self) -> u64 {
@@ -1578,6 +1597,30 @@ impl RunningSandbox {
             .as_ref()
             .and_then(Weak::upgrade)
             .map_or(0, |g| g.tracked_gpu_bytes())
+    }
+
+    /// Pre-lock check for whether the sandbox's current GPU state is eligible for
+    /// GPU checkpointing, returning a human-readable refusal reason if not.
+    ///
+    /// Returns `Ok(())` when no GPUs are attached, and fails closed if a GPU
+    /// sandbox's [`InstalledSandboxGpus`] has already been torn down.
+    pub fn check_gpu_checkpointable(&self) -> Result<(), String> {
+        match &self.installed_gpus {
+            None => Ok(()),
+            Some(weak) => match weak.upgrade() {
+                Some(gpus) => gpus.is_checkpointable(),
+                None => Err("GPU sandbox state is no longer live (torn down)".into()),
+            },
+        }
+    }
+
+    /// Weak handle to the sandbox's installed GPU proxies, if any.
+    ///
+    /// Kept weak so callers such as the control-socket snapshot runner can inspect
+    /// pre-lock GPU checkpointability without extending [`InstalledSandboxGpus`]
+    /// lifetime past `SandboxFs::teardown()`.
+    pub fn installed_gpus_weak(&self) -> Option<Weak<InstalledSandboxGpus>> {
+        self.installed_gpus.clone()
     }
 
     /// Guest-visible `/run/rvisor/data` backend, if configured on this sandbox.

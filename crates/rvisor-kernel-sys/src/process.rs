@@ -26,8 +26,9 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
-    ExitStatus, ForkOptions, FutexKey, FutexMemError, GuestFutexMemory, RobustListState,
-    TaskTables, ThreadCloneOptions, WaitKind, WaitResult,
+    CAP_SYS_ADMIN, ExitStatus, ForkOptions, FutexKey, FutexMemError, GuestFutexMemory,
+    RLIM_INFINITY, RLIMIT_STACK, RobustListState, TaskTables, ThreadCloneOptions, WaitKind,
+    WaitResult,
 };
 
 use crate::elf::{ElfImage, ElfLoadSpec, ElfMm, InterpResolver, LoadedElf, load_elf64};
@@ -65,6 +66,10 @@ pub const CLONE_NEWUSER: u64 = 0x1000_0000;
 pub const CLONE_NEWPID: u64 = 0x2000_0000;
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
 pub const CLONE_IO: u64 = 0x8000_0000;
+pub const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+
+const CLONE_NEW_PRIV_NS: u64 =
+    CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWCGROUP;
 
 const SUPPORTED_CLONE_FLAGS: u64 = CSIGNAL
     | CLONE_VM
@@ -73,6 +78,7 @@ const SUPPORTED_CLONE_FLAGS: u64 = CSIGNAL
     | CLONE_SIGHAND
     | CLONE_PTRACE
     | CLONE_VFORK
+    | CLONE_PARENT
     | CLONE_THREAD
     | CLONE_SYSVSEM
     | CLONE_SETTLS
@@ -81,7 +87,8 @@ const SUPPORTED_CLONE_FLAGS: u64 = CSIGNAL
     | CLONE_DETACHED
     | CLONE_UNTRACED
     | CLONE_CHILD_SETTID
-    | CLONE_IO;
+    | CLONE_IO
+    | CLONE_CLEAR_SIGHAND;
 
 /// A task created by `clone` (or the warden for init), handed to a [`TaskSpawner`].
 pub struct NewTask {
@@ -218,6 +225,11 @@ pub struct Kernel {
     /// Thread group -> the thread running `execve` in it. Every other thread of
     /// that group, including one cloned during the exec, is being killed.
     execing: Mutex<HashMap<Handle<ThreadGroup>, Handle<Task>>>,
+    /// Task -> unshared `FdTable` installed by `execve` when `CLONE_FILES` was active.
+    unshared_files: Mutex<HashMap<Handle<Task>, Arc<FdTable>>>,
+    /// Tasks whose `FdTable` is shared with another process via `clone(CLONE_FILES)`
+    /// (without `CLONE_THREAD`), requiring `unshare_files` on `execve`.
+    shared_files_tasks: Mutex<HashSet<Handle<Task>>>,
     exec_count: AtomicUsize,
     init_exit: Mutex<Option<TaskExit>>,
     stats: Mutex<RunLoopStats>,
@@ -282,6 +294,8 @@ impl Kernel {
             itimers,
             vforks: Mutex::new(HashMap::new()),
             execing: Mutex::new(HashMap::new()),
+            unshared_files: Mutex::new(HashMap::new()),
+            shared_files_tasks: Mutex::new(HashSet::new()),
             exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
             stats: Mutex::new(RunLoopStats::default()),
@@ -482,6 +496,46 @@ impl Kernel {
         done
     }
 
+    pub(crate) fn mark_files_shared(&self, task: Handle<Task>) {
+        self.shared_files_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task);
+    }
+
+    pub(crate) fn take_files_shared(&self, task: Handle<Task>) -> bool {
+        self.shared_files_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&task)
+    }
+
+    pub(crate) fn set_unshared_files(
+        &self,
+        task: Handle<Task>,
+        files: Arc<FdTable>,
+    ) -> Option<Arc<FdTable>> {
+        self.unshared_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task, files)
+    }
+
+    pub(crate) fn get_unshared_files(&self, task: Handle<Task>) -> Option<Arc<FdTable>> {
+        self.unshared_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&task)
+            .cloned()
+    }
+
+    pub(crate) fn take_unshared_files(&self, task: Handle<Task>) -> Option<Arc<FdTable>> {
+        self.unshared_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&task)
+    }
+
     /// Release everything a finished task holds and publish its exit.
     pub fn finish_task(
         &self,
@@ -520,10 +574,14 @@ impl Kernel {
         }
 
         self.release_vfork(task);
+        let _ = self.take_files_shared(task);
         if as_handle.is_valid() {
             let _ = self.mm.put_address_space(thread, as_handle);
         }
         if let Some(vfs) = &self.vfs {
+            if let Some(table) = self.take_unshared_files(task).and_then(Arc::into_inner) {
+                vfs.close_all_fds(thread, &table);
+            }
             if let Some(table) = files.and_then(Arc::into_inner) {
                 vfs.close_all_fds(thread, &table);
             }
@@ -566,6 +624,9 @@ impl Kernel {
             }
             if res.orphaned_pgrp_signaled {
                 self.vcpus.kick_all();
+            }
+            for tracee_tg in res.exitkill_signaled {
+                self.vcpus.kick_thread_group(tasks, tracee_tg);
             }
             // A session leader takes its controlling terminal with it.
             if let (Some(vfs), Some(sid)) = (&self.vfs, session)
@@ -744,6 +805,9 @@ pub fn run_guest_task(
                 let _ = kernel.mm.put_address_space(thread, as_now);
             }
             if let Some(vfs) = &kernel.vfs {
+                if let Some(table) = kernel.take_unshared_files(handle).and_then(Arc::into_inner) {
+                    vfs.close_all_fds(thread, &table);
+                }
                 if let Some(table) = files.and_then(Arc::into_inner) {
                     vfs.close_all_fds(thread, &table);
                 }
@@ -1022,6 +1086,13 @@ pub fn do_clone(ctx: &mut SyscallCtx<'_>, args: CloneArgs) -> SyscallOutcome {
 fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
     let kernel = ctx.kernel.ok_or(Errno::ENOSYS)?;
     let flags = a.flags;
+    // Namespace creation without `CLONE_NEWUSER` requires `CAP_SYS_ADMIN` (Linux returns `EPERM`).
+    if flags & CLONE_NEW_PRIV_NS != 0
+        && flags & CLONE_NEWUSER == 0
+        && (ctx.tasks.caps(ctx.owner.handle()).effective & (1u64 << CAP_SYS_ADMIN)) == 0
+    {
+        return Err(Errno::EPERM);
+    }
     if flags & !SUPPORTED_CLONE_FLAGS != 0 || a.exit_signal > 64 {
         return Err(Errno::EINVAL);
     }
@@ -1029,6 +1100,12 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
         return Err(Errno::EINVAL);
     }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if flags & CLONE_CLEAR_SIGHAND != 0 && flags & CLONE_SIGHAND != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if flags & CLONE_PARENT != 0 && flags & CLONE_NEWPID != 0 {
         return Err(Errno::EINVAL);
     }
     // Linux x86-64 `copy_thread` sets the TLS through `ARCH_SET_FS`, which refuses this.
@@ -1129,6 +1206,8 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
             ctx.owner,
             ForkOptions {
                 share_sighand: flags & CLONE_SIGHAND != 0,
+                clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0,
+                clone_parent: flags & CLONE_PARENT != 0,
                 exit_signal: a.exit_signal as i32,
                 tls: (flags & CLONE_SETTLS != 0).then_some(a.tls),
                 child_sp: (a.stack != 0).then_some(a.stack),
@@ -1178,6 +1257,10 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
     }
     if flags & CLONE_CHILD_SETTID != 0 {
         let _ = ctx.mm.copy_out(child_as, ctid, &tid.to_le_bytes());
+    }
+    if flags & CLONE_FILES != 0 && flags & CLONE_THREAD == 0 {
+        kernel.mark_files_shared(parent_task);
+        kernel.mark_files_shared(spawned.task);
     }
     if flags & CLONE_VFORK != 0 {
         kernel
@@ -1730,6 +1813,16 @@ fn execve_inner(
     let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
+    // Honor `RLIMIT_STACK`: when unlimited (`RLIM_INFINITY`), map a generous 128 MiB
+    // lazy anonymous stack VMA (zero upfront physical pages until touched).
+    const MAX_EXEC_STACK_SIZE: u64 = 128 * 1024 * 1024;
+    if let Ok(rl) = ctx.tasks.rlimit(ctx.thread_group, RLIMIT_STACK) {
+        spec.stack_size = if rl.cur == RLIM_INFINITY {
+            MAX_EXEC_STACK_SIZE
+        } else {
+            rl.cur.clamp(64 * 1024, MAX_EXEC_STACK_SIZE)
+        };
+    }
     spec.execfn = Some(&path);
     spec.vdso_base = ctx.mm.vdso_base();
     (spec.hwcap, spec.hwcap2) = kernel.guest_hwcap();
@@ -1797,8 +1890,26 @@ fn execve_inner(
     }
     tasks.clear_robust_list(ctx.owner);
     if let Some(ft) = ctx.fd_table {
-        vfs.close_on_exec(ctx.thread, ft);
+        // Linux `unshare_files`: if this process shares its fd table with another
+        // process (e.g. `clone(CLONE_FILES | CLONE_VFORK)`), clone it before closing
+        // `O_CLOEXEC` descriptors so the other process's descriptors stay intact.
+        if kernel.take_files_shared(me) && Arc::strong_count(ft) > 1 {
+            let new_ft = vfs.clone_fd_table(ctx.thread, ft)?;
+            vfs.close_on_exec(ctx.thread, &new_ft);
+            if let Some(meta) = tasks.task_meta(ctx.thread, me) {
+                vfs.register_proc_files(meta.tgid, &new_ft);
+            }
+            if let Some(old) = kernel
+                .set_unshared_files(me, new_ft)
+                .and_then(Arc::into_inner)
+            {
+                vfs.close_all_fds(ctx.thread, &old);
+            }
+        } else {
+            vfs.close_on_exec(ctx.thread, ft);
+        }
     }
+    tasks.mark_did_exec(tg);
     tasks.set_comm(me, &comm);
     tasks.exec_caps(me);
     if let Some(meta) = tasks.task_meta(ctx.thread, me) {

@@ -1956,8 +1956,8 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
 #[test]
 fn sockopt_dispatch_covers_all_27_options_and_validation() {
     assert!(
-        REGISTERED_SOCKOPTS.len() >= 27,
-        "expected at least the 27 core socket options registered via build.rs (got {})",
+        REGISTERED_SOCKOPTS.len() >= 29,
+        "expected at least the 29 core socket options registered via build.rs (got {})",
         REGISTERED_SOCKOPTS.len()
     );
 
@@ -2077,7 +2077,7 @@ fn sockopt_dispatch_covers_all_27_options_and_validation() {
         16
     );
 
-    // IPPROTO_IP: IP_TTL(2)
+    // IPPROTO_IP: IP_TTL(2) & IP_RECVERR(11)
     sockopt::setsockopt(&mut tcp, IPPROTO_IP, 2, &128i32.to_ne_bytes()).unwrap();
     sockopt::getsockopt(&mut tcp, IPPROTO_IP, 2, &mut out).unwrap();
     assert_eq!(i32::from_ne_bytes(out[..4].try_into().unwrap()), 128);
@@ -2091,10 +2091,18 @@ fn sockopt_dispatch_covers_all_27_options_and_validation() {
         sockopt::setsockopt(&mut tcp, IPPROTO_IP, 2, &256i32.to_ne_bytes()),
         Err(Errno::EINVAL)
     );
+    sockopt::setsockopt(&mut tcp, IPPROTO_IP, 11, &1i32.to_ne_bytes()).unwrap();
+    let n = sockopt::getsockopt(&mut tcp, IPPROTO_IP, 11, &mut out).unwrap();
+    assert_eq!(n, 4);
+    assert_eq!(i32::from_ne_bytes(out[..4].try_into().unwrap()), 1);
 
-    // IPPROTO_IPV6: IPV6_V6ONLY(26) & IPV6_UNICAST_HOPS(16)
+    // IPPROTO_IPV6: IPV6_V6ONLY(26), IPV6_UNICAST_HOPS(16), & IPV6_RECVERR(25)
     sockopt::setsockopt(&mut tcp, IPPROTO_IPV6, 26, &1i32.to_ne_bytes()).unwrap();
     sockopt::getsockopt(&mut tcp, IPPROTO_IPV6, 26, &mut out).unwrap();
+    assert_eq!(i32::from_ne_bytes(out[..4].try_into().unwrap()), 1);
+    sockopt::setsockopt(&mut tcp, IPPROTO_IPV6, 25, &1i32.to_ne_bytes()).unwrap();
+    let n = sockopt::getsockopt(&mut tcp, IPPROTO_IPV6, 25, &mut out).unwrap();
+    assert_eq!(n, 4);
     assert_eq!(i32::from_ne_bytes(out[..4].try_into().unwrap()), 1);
 
     sockopt::setsockopt(&mut tcp, IPPROTO_IPV6, 16, &42i32.to_ne_bytes()).unwrap();
@@ -2117,10 +2125,26 @@ fn sockopt_dispatch_covers_all_27_options_and_validation() {
         Err(net_errno::ENOPROTOOPT)
     );
 
-    // Non-TCP socket (NetlinkSocket) rejects IPPROTO_TCP options with EOPNOTSUPP.
+    // Non-TCP socket (NetlinkSocket) rejects IPPROTO_TCP / IP_RECVERR / IPV6_RECVERR options with EOPNOTSUPP.
     let mut nl = NetlinkSocket::new(SOCK_DGRAM, NETLINK_ROUTE, WaitToken(9)).unwrap();
     assert_eq!(
         sockopt::setsockopt(&mut nl, IPPROTO_TCP, 1, &1i32.to_ne_bytes()),
+        Err(net_errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        sockopt::setsockopt(&mut nl, IPPROTO_IP, 11, &1i32.to_ne_bytes()),
+        Err(net_errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        sockopt::getsockopt(&mut nl, IPPROTO_IP, 11, &mut out),
+        Err(net_errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        sockopt::setsockopt(&mut nl, IPPROTO_IPV6, 25, &1i32.to_ne_bytes()),
+        Err(net_errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        sockopt::getsockopt(&mut nl, IPPROTO_IPV6, 25, &mut out),
         Err(net_errno::EOPNOTSUPP)
     );
 }

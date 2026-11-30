@@ -162,6 +162,7 @@ pub struct SocketOptions {
     pub tcp_inq: bool,
     // IP / IPv6 options
     pub ip_ttl: i32,
+    pub ip_recverr: bool,
     pub ip_tos: u8,
     pub ip_pktinfo: bool,
     pub ip_recvttl: bool,
@@ -174,6 +175,7 @@ pub struct SocketOptions {
     pub ip_mtu_discover: i32,
     pub ipv6_v6only: bool,
     pub ipv6_unicast_hops: i32,
+    pub ipv6_recverr: bool,
     pub ipv6_tclass: u8,
     pub ipv6_recvtclass: bool,
     pub ipv6_recvhoplimit: bool,
@@ -213,6 +215,7 @@ impl Default for SocketOptions {
             tcp_window_clamp: 0,
             tcp_inq: false,
             ip_ttl: DEFAULT_IP_TTL,
+            ip_recverr: false,
             ip_tos: 0,
             ip_pktinfo: false,
             ip_recvttl: false,
@@ -225,6 +228,7 @@ impl Default for SocketOptions {
             ip_mtu_discover: 1, // IP_PMTUDISC_WANT
             ipv6_v6only: false,
             ipv6_unicast_hops: DEFAULT_IPV6_UNICAST_HOPS,
+            ipv6_recverr: false,
             ipv6_tclass: 0,
             ipv6_recvtclass: false,
             ipv6_recvhoplimit: false,

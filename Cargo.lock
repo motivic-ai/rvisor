@@ -1380,7 +1380,10 @@ dependencies = [
 name = "rvisor-warden"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rustix",
+ "rustls",
+ "rustls-pki-types",
  "rvisor-blob",
  "rvisor-image",
  "rvisor-infra-data",
@@ -1409,6 +1412,7 @@ dependencies = [
  "rvisor-worker-switch",
  "sha2 0.11.2",
  "signal-hook",
+ "tar",
 ]
 
 [[package]]
