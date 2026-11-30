@@ -37,7 +37,7 @@ use crate::guestfs_bridge::{
 };
 use crate::image::ResolvedColdBoot;
 use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
-use crate::services::NetServices;
+use crate::services::{NetServices, NicSource};
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
 use crate::vdso::GuestVdso;
@@ -421,6 +421,17 @@ impl RunningSandbox {
         manifest_id: &BlobId,
         options: RestoreOptions,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        Self::restore_on_backend_with_nic(backend, store, manifest_id, options, None)
+    }
+
+    /// [`Self::restore_on_backend`] with `eth0` attached to the NIC received over `nic`.
+    pub fn restore_on_backend_with_nic(
+        backend: PlatformBackend,
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        options: RestoreOptions,
+        nic: Option<NicSource>,
+    ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         let registry = ensure_host_initialized();
         let resolved = match backend {
             PlatformBackend::Auto => Self::resolve_auto_backend()?,
@@ -428,13 +439,13 @@ impl RunningSandbox {
         };
         match resolved {
             PlatformBackend::Auto | PlatformBackend::Ptrace => {
-                Self::restore_ptrace_with_registry(registry, store, manifest_id, options)
+                Self::restore_ptrace_with_registry(registry, store, manifest_id, options, nic)
             }
             PlatformBackend::Kvm => {
-                Self::restore_kvm_with_registry(registry, store, manifest_id, options)
+                Self::restore_kvm_with_registry(registry, store, manifest_id, options, nic)
             }
             PlatformBackend::SeccompTrap => {
-                Self::restore_systrap_with_registry(registry, store, manifest_id, options)
+                Self::restore_systrap_with_registry(registry, store, manifest_id, options, nic)
             }
         }
     }
@@ -448,11 +459,12 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
+        nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         use rvisor_kernel_platform::PtracePlatform;
 
         let platform = Arc::new(PtracePlatform::with_registry(registry)?);
-        Self::restore_with_platform(platform, store, manifest_id, options)
+        Self::restore_with_platform(platform, store, manifest_id, options, nic)
     }
 
     #[cfg(not(all(
@@ -464,6 +476,7 @@ impl RunningSandbox {
         _store: &Arc<dyn BlobStore>,
         _manifest_id: &BlobId,
         _options: RestoreOptions,
+        _nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -478,12 +491,13 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
+        nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         use rvisor_kernel_platform::KvmPlatform;
 
         let platform = Arc::new(KvmPlatform::with_registry(registry)?);
         let vdso_fast_path = platform.guest_tsc_is_host_tsc();
-        Self::restore_with_vdso(platform, store, manifest_id, options, vdso_fast_path)
+        Self::restore_with_vdso(platform, store, manifest_id, options, nic, vdso_fast_path)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -492,6 +506,7 @@ impl RunningSandbox {
         _store: &Arc<dyn BlobStore>,
         _manifest_id: &BlobId,
         _options: RestoreOptions,
+        _nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -509,11 +524,12 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
+        nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         use rvisor_kernel_platform::SeccompTrapPlatform;
 
         let platform = Arc::new(SeccompTrapPlatform::with_registry(registry)?);
-        Self::restore_with_platform(platform, store, manifest_id, options)
+        Self::restore_with_platform(platform, store, manifest_id, options, nic)
     }
 
     #[cfg(not(all(
@@ -525,6 +541,7 @@ impl RunningSandbox {
         _store: &Arc<dyn BlobStore>,
         _manifest_id: &BlobId,
         _options: RestoreOptions,
+        _nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         Err(WardenError::UnsupportedPlatform {
             os: std::env::consts::OS,
@@ -584,7 +601,7 @@ impl RunningSandbox {
         )?);
 
         let setup_thread = quiescence.register();
-        let net_config = (fs_config.guest.job_id, fs_config.nic_socket.clone());
+        let net_config = (fs_config.guest.job_id, fs_config.nic.clone());
         let fs = SandboxFs::build(
             &setup_thread,
             &tasks,
@@ -726,8 +743,9 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
+        nic: Option<NicSource>,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
-        Self::restore_with_vdso(platform, store, manifest_id, options, true)
+        Self::restore_with_vdso(platform, store, manifest_id, options, nic, true)
     }
 
     /// [`Self::restore_with_platform`] with the vDSO fast path chosen as in
@@ -737,6 +755,7 @@ impl RunningSandbox {
         store: &Arc<dyn BlobStore>,
         manifest_id: &BlobId,
         options: RestoreOptions,
+        nic: Option<NicSource>,
         vdso_fast_path: bool,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         let _ = ensure_host_initialized();
@@ -956,7 +975,7 @@ impl RunningSandbox {
             restored.backings,
             vdso_fast_path,
             Some(restore_event),
-            (info.effective_job_id, None),
+            (info.effective_job_id, nic),
         )?;
 
         Ok((sandbox, info))
@@ -983,19 +1002,14 @@ impl RunningSandbox {
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
         vdso_fast_path: bool,
         restore_event: Option<RestoreGuestfsEvent>,
-        (job_id, nic_socket): (rvisor_protocol::JobId, Option<std::path::PathBuf>),
+        (job_id, nic): (rvisor_protocol::JobId, Option<NicSource>),
     ) -> Result<Self, WardenError> {
         let (vdso, net) = match mm
             .platform_space(as_handle)
             .map_err(WardenError::Mm)
             .and_then(|_| {
                 let vdso = GuestVdso::start(mm.as_ref(), Arc::clone(&tasks), vdso_fast_path)?;
-                let net = match NetServices::attach(
-                    &fs,
-                    &mut setup_thread,
-                    job_id,
-                    nic_socket.as_deref(),
-                ) {
+                let net = match NetServices::attach(&fs, &mut setup_thread, job_id, nic.as_ref()) {
                     Ok(net) => net,
                     Err(err) => {
                         if let Some(v) = vdso {

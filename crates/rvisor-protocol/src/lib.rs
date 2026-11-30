@@ -45,8 +45,10 @@ pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 ///
 /// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item), `SpawnItem::tenant_id`,
-/// and the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and changes no
-/// other layout. `tenant_id` and the console messages joined version 3 before any release; a build
+/// the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and
+/// [`WardenControlMessage::ConsoleResize`] (tag 114, sent over a worker-to-warden control session
+/// only once both ends negotiated version >= 3 via `Hello`/`HelloAck`), and changes no other
+/// layout. `tenant_id` and the console messages joined version 3 before any release; a build
 /// from between #327 and them does not interoperate at version 3 with a build that has them.
 ///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
@@ -73,7 +75,8 @@ pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
 /// First version whose `SpawnItem` carries `tenant_id` (a `u64` after `deadline_unix_ms`).
 pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
 
-/// First version that carries the console messages ([`ConsoleAttachRequest`] and the rest).
+/// First version that carries the console messages ([`ConsoleAttachRequest`],
+/// [`WardenControlMessage::ConsoleResize`], and the rest).
 pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).

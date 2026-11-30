@@ -395,3 +395,132 @@ What it shows:
   - Both arms are far above the no-backlog p50 of 90–215 µs. The common part (100k live jobs, of any tier) is the larger cost.
   - The cause of the batch-specific part was not identified. `perf` does not run on this WSL2 kernel, so there is no profile. Before the 100 ms pause a full window went through the plugin on every pass; that was not measured.
 - **Decided: nothing.** The fill path's per-pass work is now bounded to one window per 100 ms when it places nothing. The remaining cost of an unplaceable backlog is recorded here, open.
+
+---
+
+## Netfilter-style `HookChain` scaling & CAS swap (issue #687 Section 5)
+
+```sh
+cargo bench -p rvisor-infra-scheduler --bench hook_chain
+```
+
+Source: [`benches/hook_chain.rs`](benches/hook_chain.rs). Measures:
+1. Native Rust [`HookChain`] evaluation latency (`ns/op`, p50/p99, batched 2,000 ops/sample) across `N in {0, 1, 2, 4, 8, 16, 32}` hooks (full fallthrough vs early match at index 0) plus marginal cost per hook.
+2. Wasmtime [`WasmHook`] evaluation latency with fuel metering ON (`DEFAULT_WASM_HOOK_FUEL = 100_000`, batched 500 ops/sample) across `N in {0, 1, 2, 4, 8}` hooks.
+3. Declarative whole-chain CAS swap (`HookChainHandle::swap_chain` with 4 hooks + SHA-256 chain digest) and concurrent reader throughput across `{1, 2, 4, 8}` reader threads under live swaps every 2 ms.
+
+- **Commit:** `24533842e942c94048e35e4765a977c1d921a418` (`24533842`, branch `control-scheduler-bursting-hooks-687`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, LLVM `23.1.5`
+- **Build profile:** `bench` (`--release` / optimized)
+- **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads; 768 KiB L1d, 512 KiB L1i, 16 MiB L2, 96 MiB L3), 78 GiB RAM
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`x86_64`, WSL2 VM; 1-minute load average 14.83 at start)
+- **Runs:** 3 back-to-back invocations
+
+### Summary & Spread Across 3 Trials
+
+| Arm | 3-Trial p50 Spread | Marginal / Hook (3-Trial Spread) |
+|---|---:|---:|
+| Native `HookChain` fallthrough (`N=0`) | **16.5–16.8 ns** | — |
+| Native `HookChain` fallthrough (`N=4`) | **20.0–20.3 ns** | **0.88–0.92 ns/hk** |
+| Native `HookChain` fallthrough (`N=32`) | **41.5–42.6 ns** | **0.78–0.80 ns/hk** |
+| Native `HookChain` early match (`N=1..32`) | **18.2–18.8 ns** | O(1) short-circuit |
+| Wasmtime `WasmHook` fallthrough (`N=1`, Fuel ON) | **35.5–36.2 ns** | **18.53–19.51 ns/hk** |
+| Wasmtime `WasmHook` fallthrough (`N=4`, Fuel ON) | **95.1–98.1 ns** | **19.53–20.29 ns/hk** |
+| Wasmtime `WasmHook` fallthrough (`N=8`, Fuel ON) | **207.9–261.2 ns** | **23.90–30.53 ns/hk** |
+| Wasmtime `WasmHook` early match (`N=1..8`, Fuel ON) | **55.4–58.4 ns** | O(1) short-circuit |
+| CAS whole-chain swap (4 hooks + SHA-256 digest) | **319.9–322.9 ns** (**3.10M–3.13M swaps/s**) | — |
+| Concurrent readers (`4` native hooks + live swaps every 2 ms): 1T / 2T / 4T / 8T | **50.74–51.63M** / **19.85–22.97M** / **14.97–20.42M** / **9.18–10.11M evals/s** | — |
+
+### Raw Output (Verbatim)
+
+```text
+--- Trial 1 ---
+=== rvisor-infra-scheduler Netfilter HookChain release benchmark (#687 Sec 5) ===
+
+[1] Native HookChain Evaluation Scaling (ns/op, batched 2000 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     16.8 ns |     22.2 ns |     16.7 ns |     22.1 ns |      0.00 ns/hk
+     1 |     17.9 ns |     22.9 ns |     18.3 ns |     23.8 ns |      1.06 ns/hk
+     2 |     18.7 ns |     23.6 ns |     18.4 ns |     23.6 ns |      0.95 ns/hk
+     4 |     20.3 ns |     34.3 ns |     18.5 ns |     23.1 ns |      0.88 ns/hk
+     8 |     23.3 ns |     32.2 ns |     18.5 ns |     23.9 ns |      0.82 ns/hk
+    16 |     29.6 ns |     45.9 ns |     18.7 ns |     22.0 ns |      0.80 ns/hk
+    32 |     42.6 ns |     63.2 ns |     18.7 ns |     21.9 ns |      0.80 ns/hk
+
+[2] Wasmtime WasmHook Chain Evaluation Scaling (Fuel ON, ns/op, batched 500 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     17.0 ns |     17.0 ns |     16.9 ns |     17.0 ns |      0.00 ns/hk
+     1 |     35.5 ns |     35.6 ns |     55.4 ns |     56.2 ns |     18.53 ns/hk
+     2 |     54.1 ns |     75.7 ns |     56.2 ns |     70.8 ns |     18.57 ns/hk
+     4 |     98.1 ns |    149.6 ns |     56.1 ns |     56.2 ns |     20.29 ns/hk
+     8 |    214.0 ns |    257.8 ns |     58.4 ns |     58.7 ns |     24.63 ns/hk
+
+[3] Declarative Whole-Chain CAS Swap & Concurrent Reader Scaling
+  CAS whole-chain swap (4 hooks + SHA-256 hash): p50=  322.9 ns | p99=  462.2 ns |   3096934 swaps/s
+  Concurrent readers=1 (4 native hooks + live swaps= 96):  51.08 M evals/s (10226432 ops in 200.2 ms)
+  Concurrent readers=2 (4 native hooks + live swaps= 96):  19.85 M evals/s (3975936 ops in 200.3 ms)
+  Concurrent readers=4 (4 native hooks + live swaps= 96):  14.97 M evals/s (3000576 ops in 200.4 ms)
+  Concurrent readers=8 (4 native hooks + live swaps= 94):   9.18 M evals/s (1846016 ops in 201.0 ms)
+--- Trial 2 ---
+=== rvisor-infra-scheduler Netfilter HookChain release benchmark (#687 Sec 5) ===
+
+[1] Native HookChain Evaluation Scaling (ns/op, batched 2000 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     16.5 ns |     36.9 ns |     16.4 ns |     24.8 ns |      0.00 ns/hk
+     1 |     17.7 ns |     26.1 ns |     18.2 ns |     24.2 ns |      1.23 ns/hk
+     2 |     18.5 ns |     29.8 ns |     18.2 ns |     27.1 ns |      1.04 ns/hk
+     4 |     20.0 ns |     26.9 ns |     18.3 ns |     23.5 ns |      0.90 ns/hk
+     8 |     23.2 ns |     60.5 ns |     18.4 ns |     26.7 ns |      0.84 ns/hk
+    16 |     29.1 ns |     48.8 ns |     18.5 ns |     26.9 ns |      0.79 ns/hk
+    32 |     41.5 ns |     58.9 ns |     18.5 ns |     36.4 ns |      0.78 ns/hk
+
+[2] Wasmtime WasmHook Chain Evaluation Scaling (Fuel ON, ns/op, batched 500 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     16.7 ns |     34.6 ns |     16.7 ns |     16.8 ns |      0.00 ns/hk
+     1 |     36.2 ns |     62.7 ns |     55.4 ns |     77.3 ns |     19.51 ns/hk
+     2 |     56.1 ns |     76.6 ns |     56.0 ns |     91.6 ns |     19.72 ns/hk
+     4 |     95.5 ns |    125.6 ns |     56.0 ns |     78.8 ns |     19.71 ns/hk
+     8 |    207.9 ns |    244.3 ns |     56.4 ns |     78.9 ns |     23.90 ns/hk
+
+[3] Declarative Whole-Chain CAS Swap & Concurrent Reader Scaling
+  CAS whole-chain swap (4 hooks + SHA-256 hash): p50=  319.9 ns | p99=  522.6 ns |   3125977 swaps/s
+  Concurrent readers=1 (4 native hooks + live swaps= 96):  51.63 M evals/s (10335488 ops in 200.2 ms)
+  Concurrent readers=2 (4 native hooks + live swaps= 96):  22.97 M evals/s (4600576 ops in 200.3 ms)
+  Concurrent readers=4 (4 native hooks + live swaps= 96):  17.26 M evals/s (3458560 ops in 200.4 ms)
+  Concurrent readers=8 (4 native hooks + live swaps= 94):   9.75 M evals/s (1959424 ops in 201.0 ms)
+--- Trial 3 ---
+=== rvisor-infra-scheduler Netfilter HookChain release benchmark (#687 Sec 5) ===
+
+[1] Native HookChain Evaluation Scaling (ns/op, batched 2000 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     16.5 ns |     25.8 ns |     16.5 ns |     27.4 ns |      0.00 ns/hk
+     1 |     17.8 ns |     27.5 ns |     18.2 ns |     26.8 ns |      1.33 ns/hk
+     2 |     18.7 ns |     25.1 ns |     18.3 ns |     23.3 ns |      1.13 ns/hk
+     4 |     20.1 ns |     30.6 ns |     18.3 ns |     29.5 ns |      0.92 ns/hk
+     8 |     23.2 ns |     38.0 ns |     18.4 ns |     27.0 ns |      0.85 ns/hk
+    16 |     29.3 ns |     57.4 ns |     18.6 ns |     25.5 ns |      0.80 ns/hk
+    32 |     41.7 ns |     56.6 ns |     18.8 ns |     38.0 ns |      0.79 ns/hk
+
+[2] Wasmtime WasmHook Chain Evaluation Scaling (Fuel ON, ns/op, batched 500 ops/sample)
+     N |  Fallthrough p50 | p99 |   EarlyMatch p50 | p99 |  Marginal/hook
+     0 |     17.0 ns |     17.0 ns |     16.9 ns |     17.0 ns |      0.00 ns/hk
+     1 |     35.6 ns |     54.8 ns |     55.9 ns |     80.2 ns |     18.63 ns/hk
+     2 |     54.1 ns |     80.7 ns |     56.3 ns |     94.4 ns |     18.55 ns/hk
+     4 |     95.1 ns |    131.6 ns |     56.1 ns |     75.9 ns |     19.53 ns/hk
+     8 |    261.2 ns |    318.2 ns |     56.0 ns |     76.0 ns |     30.53 ns/hk
+
+[3] Declarative Whole-Chain CAS Swap & Concurrent Reader Scaling
+  CAS whole-chain swap (4 hooks + SHA-256 hash): p50=  322.5 ns | p99=  658.8 ns |   3100679 swaps/s
+  Concurrent readers=1 (4 native hooks + live swaps= 96):  50.74 M evals/s (10160640 ops in 200.2 ms)
+  Concurrent readers=2 (4 native hooks + live swaps= 96):  20.35 M evals/s (4075776 ops in 200.3 ms)
+  Concurrent readers=4 (4 native hooks + live swaps= 96):  20.42 M evals/s (4094464 ops in 200.5 ms)
+  Concurrent readers=8 (4 native hooks + live swaps= 95):  10.11 M evals/s (2030592 ops in 200.8 ms)
+```
+
+### Decision
+
+- **Keep `std::sync::RwLock<ActiveChain>` + `Arc<HookChain>` snapshot reads with zero new dependencies and `#![forbid(unsafe_code)]`:**
+  - Single-thread evaluation overhead is **16.5–16.8 ns** at `N=0` and **0.78–0.92 ns/hook** marginal for native hooks (**18.5–20.3 ns/hook** for fuel-metered `WasmHook` up to `N=4`).
+  - Whole-chain declarative CAS swap including SHA-256 chain hashing takes **320–323 ns** (>3.1M swaps/s).
+  - Under 8 concurrent reader threads with live swaps every 2 ms, per-call `snapshot()` still sustains **9.18–10.11M evals/s** (and in batched scheduler passes, a single `snapshot()` is amortized across the entire batch, avoiding the shared `RwLock`/`Arc` cache-line contention measured here). No external lock-free pointer-swap crate (`arc-swap` / epoch reclamation) is warranted unless future per-item multi-core contention on a single `HookChainHandle` exceeds ~10M evals/s.
+- **Not measured on this host:** `arm64` Linux, bare-metal Linux (this host is `x86_64` WSL2), and multi-core scaling with a single `WasmHook` instance under lock contention (each `WasmHook` serializes its `wasmtime::Store` behind a `Mutex`; multi-threaded Wasm hook evaluation would clone/pool per-thread stores if needed).

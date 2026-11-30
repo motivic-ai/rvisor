@@ -1055,6 +1055,9 @@ dependencies = [
 [[package]]
 name = "rvisor-infra-ami"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.11.2",
+]
 
 [[package]]
 name = "rvisor-infra-api"
@@ -1159,15 +1162,24 @@ name = "rvisor-infra-scheduler"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-infra-ami",
  "rvisor-infra-log",
  "rvisor-infra-membership",
+ "rvisor-infra-svid",
  "rvisor-protocol",
+ "sha2 0.11.2",
  "wasmtime",
 ]
 
 [[package]]
 name = "rvisor-infra-svid"
 version = "0.1.0"
+dependencies = [
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "rvisor-protocol",
+]
 
 [[package]]
 name = "rvisor-infra-volume"
@@ -1397,6 +1409,7 @@ dependencies = [
  "rvisor-kernel-task",
  "rvisor-lease",
  "rvisor-ring",
+ "rvisor-worker-data",
 ]
 
 [[package]]
@@ -1476,6 +1489,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-api",
  "rvisor-infra-log",
+ "rvisor-infra-registry",
  "rvisor-kernel-arch",
  "rvisor-kernel-platform",
  "rvisor-protocol",

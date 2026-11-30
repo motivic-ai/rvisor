@@ -97,11 +97,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             });
         };
         {
-            check_layout(spec.name, spec.struct_name, spec.max_payload, c_name, size)?;
+            check_layout(
+                spec.name(),
+                spec.struct_name(),
+                spec.max_payload,
+                c_name,
+                size,
+            )?;
             if len != size {
                 return Err(invalid(format!(
                     "{}: parameter size {len} must be {size}",
-                    spec.name
+                    spec.name()
                 )));
             }
             let guest = read_guest(mem, addr, len)?;
@@ -110,7 +116,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 Uuids::PerGpu { base, count, max } => {
                     let n = read_u64(&guest, count);
                     if n > max as u64 {
-                        return Err(invalid(format!("{}: {n} GPUs > {max}", spec.name)));
+                        return Err(invalid(format!("{}: {n} GPUs > {max}", spec.name())));
                     }
                     let stride = size_of::<UvmGpuMappingAttributes>();
                     (0..n as usize).map(|i| base + i * stride).collect()
