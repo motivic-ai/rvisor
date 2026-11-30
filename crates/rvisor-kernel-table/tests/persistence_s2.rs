@@ -452,6 +452,10 @@ mod linux_host {
             self.pagemap_scan_calls.load(Ordering::Acquire)
         }
 
+        pub fn pread_fallback_calls(&self) -> usize {
+            self.pread_fallback_calls.load(Ordering::Acquire)
+        }
+
         /// Check `/proc/self/pagemap` `PM_PRESENT` for the first host page of
         /// `region` without faulting it in.
         pub fn is_first_page_present(&self, region: RegionId) -> bool {
@@ -2457,6 +2461,7 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
     }
 
     let scan_before = host.linux.pagemap_scan_calls();
+    let pread_before = host.linux.pread_fallback_calls();
     let dirty0 = clone1.dirty_pages_for_snapshot().unwrap();
     assert_eq!(
         dirty0.total_dirty_pages(),
@@ -2645,11 +2650,34 @@ fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
         assert_eq!(slice.page_offset, *expected_off);
     }
 
-    // Confirm real `PAGEMAP_SCAN` ioctl actually executed on Linux >= 6.7!
-    assert!(
-        host.linux.pagemap_scan_calls() > scan_before,
-        "expected Linux PAGEMAP_SCAN ioctl to run on kernel >= 6.7"
-    );
+    // Confirm real `PAGEMAP_SCAN` ioctl actually executed on Linux >= 6.7,
+    // and `/proc/self/pagemap` pread fallback ran on older kernels (e.g. 6.1/6.6).
+    let kernel_ge_6_7 = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .and_then(|s| {
+            let mut parts = s.trim().split('.');
+            let major: u32 = parts.next()?.parse().ok()?;
+            let minor_str = parts.next()?;
+            let minor: u32 = minor_str
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()?;
+            Some((major, minor) >= (6, 7))
+        })
+        .unwrap_or(false);
+    if kernel_ge_6_7 {
+        assert!(
+            host.linux.pagemap_scan_calls() > scan_before,
+            "expected Linux PAGEMAP_SCAN ioctl to run on kernel >= 6.7"
+        );
+    } else {
+        assert!(
+            host.linux.pread_fallback_calls() > pread_before,
+            "expected Linux /proc/self/pagemap pread fallback to run on kernel < 6.7"
+        );
+    }
 
     // 5. Real Linux MAP_PRIVATE base-bytes hazard test:
     //    Base chunk has slot 0 live and slot 1 free with stale non-zero bytes
