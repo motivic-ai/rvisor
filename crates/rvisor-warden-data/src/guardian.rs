@@ -34,6 +34,10 @@ use rvisor_lease::FencingToken;
 
 use super::error::WardenDataError;
 
+/// Default safety lead time before a lease's monotonic server-expiry deadline at which
+/// [`LeaseGuardian`] triggers the guest freeze/stop (`now + safety_margin >= monotonic_deadline`).
+pub const DEFAULT_SAFETY_MARGIN: Duration = Duration::from_secs(1);
+
 /// Distributed lock/lease primitive kind tracked by [`LeaseGuardian`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -554,6 +558,48 @@ impl LeaseGuardian {
             if let Some(margin) = new_safety_margin {
                 rec.safety_margin = margin;
             }
+            rec.needs_verification = false;
+            rec.breach_fired = false;
+            table.recompute_earliest();
+        }
+        self.inner.notify_watchdog();
+        Ok(())
+    }
+
+    /// Update an existing held lease's deadline from an authoritative server `LockRenew` reply,
+    /// permitting a shorter renewed TTL so local expiry enforcement remains strictly conservative.
+    pub(crate) fn apply_server_renew(
+        &self,
+        object_id: u64,
+        resource: &str,
+        fencing_token: FencingToken,
+        new_monotonic_deadline: Instant,
+        new_wall_deadline_ms: u64,
+    ) -> Result<(), WardenDataError> {
+        {
+            let mut table = self.inner.table.write().unwrap_or_else(|e| e.into_inner());
+            let Some(bucket) = table.by_object.get_mut(&object_id) else {
+                return Err(WardenDataError::LeaseNotFound {
+                    object_id,
+                    resource: resource.to_owned(),
+                });
+            };
+            let Some(rec) = bucket.get_mut(resource) else {
+                return Err(WardenDataError::LeaseNotFound {
+                    object_id,
+                    resource: resource.to_owned(),
+                });
+            };
+            if fencing_token != rec.fencing_token {
+                return Err(WardenDataError::StaleFencingToken {
+                    object_id,
+                    resource: resource.to_owned(),
+                    expected: rec.fencing_token,
+                    got: fencing_token,
+                });
+            }
+            rec.monotonic_deadline = new_monotonic_deadline;
+            rec.wall_deadline_ms = new_wall_deadline_ms;
             rec.needs_verification = false;
             rec.breach_fired = false;
             table.recompute_earliest();
