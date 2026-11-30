@@ -36,6 +36,7 @@ rvisor-warden-gpu = { path = "crates/rvisor-warden-gpu" }
 rvisor-warden-guestfs = { path = "crates/rvisor-warden-guestfs" }
 rvisor-warden-control = { path = "crates/rvisor-warden-control" }
 rvisor-warden-gpuio = { path = "crates/rvisor-warden-gpuio" }
+rvisor-warden-data = { path = "crates/rvisor-warden-data" }
 
 # Worker tier
 rvisor-worker = { path = "crates/rvisor-worker" }

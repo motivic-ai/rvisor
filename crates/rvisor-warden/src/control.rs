@@ -495,7 +495,11 @@ where
         None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
-    launcher(boot, SandboxFsConfig::for_job(req.job_id))
+    let fs = SandboxFsConfig {
+        data_socket: args.data_socket.clone(),
+        ..SandboxFsConfig::for_job(req.job_id)
+    };
+    launcher(boot, fs)
 }
 
 /// Identity of the started sandbox, stamped on its [`ExitRecord`].
