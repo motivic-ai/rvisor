@@ -1599,7 +1599,8 @@ fn review_pr189_pagination_loop_guard_copy_object_200_error_and_request_validati
     let err_internal = StaticXmlTransport::new(
         r#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>InternalError</Code><Message>copy failed mid-stream</Message></Error>"#,
     );
-    let s = S3Store::with_transport(ver_cfg.clone(), err_internal).unwrap();
+    // A transient code under 200 is retried (tests/s3_retry.rs); with retries off it surfaces.
+    let s = S3Store::with_transport(ver_cfg.clone().with_max_retries(0), err_internal).unwrap();
     assert!(matches!(
         s.copy_object("bkt", "d/src", &dst_id),
         Err(BlobError::HttpStatus { status: 200, .. })

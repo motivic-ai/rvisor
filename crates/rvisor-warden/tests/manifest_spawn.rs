@@ -855,6 +855,7 @@ fn worker_config(
         spec_validator: None,
         snapshot_committed_hook: hook,
         inherit_warden_stdout: false,
+        peer_key_file: None,
     }
 }
 

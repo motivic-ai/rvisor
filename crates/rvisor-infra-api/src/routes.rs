@@ -24,6 +24,7 @@ use rvisor_protocol::{
 };
 
 use crate::backend::{BackendError, LogBackend};
+use crate::console;
 use crate::cron::{self, CronTriggerStore};
 use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
 use crate::functions::{self, FunctionPoolStore};
@@ -51,7 +52,7 @@ const DEFAULT_MAX_OPEN_FDS: u32 = 1024;
 const DEFAULT_EGRESS_KBPS: u32 = 0;
 pub(crate) const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
-const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
+pub(crate) const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 const TERMINATE_PLACE_SLICE_MS: u64 = 500;
 const TERMINATE_NOT_FOUND_RETRY_MS: u64 = 2_000;
 
@@ -98,6 +99,9 @@ pub(crate) struct ApiState {
     pub(crate) default_wait_timeout_ms: u64,
     pub(crate) enable_batch_tier: bool,
     pub(crate) stop: std::sync::Arc<AtomicBool>,
+    pub(crate) attaches: console::AttachSlots,
+    /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
+    pub(crate) peer_key: Option<ring::hmac::Key>,
 }
 
 /// Dispatch one parsed HTTP request to its v1 route handler.
@@ -243,6 +247,22 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                         );
                     }
                     handle_terminate(id_str, req, auth, state, wants_json)
+                }
+                "attach" | "output" => {
+                    if req.method != "GET" {
+                        return HttpResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use GET",
+                        );
+                    }
+                    if action == "attach" {
+                        console::handle_attach(id_str, req, auth, state, wants_json)
+                    } else {
+                        console::handle_output(id_str, req, auth, state, wants_json)
+                    }
                 }
                 "snapshot" => {
                     if req.method != "POST" {
@@ -1593,10 +1613,14 @@ pub(crate) fn execute_snapshot(
             ),
         )));
     }
-    let worker = match resolve_worker(state, job_id, placement.worker_id) {
-        Ok(Ok(w)) => w,
-        Ok(Err(msg)) => return Err(SnapshotOpError::WorkerNotFound(msg)),
-        Err(err) => return Err(SnapshotOpError::BackendUnavailable(err)),
+    let worker = match resolve_worker(job_id, &placement, state) {
+        Ok(w) => w,
+        Err(WorkerLookupError::Backend(err)) => {
+            return Err(SnapshotOpError::BackendUnavailable(err));
+        }
+        Err(WorkerLookupError::NotFound(msg)) => {
+            return Err(SnapshotOpError::WorkerNotFound(msg));
+        }
     };
     let (_, leader_term, _) = state
         .backend
@@ -2177,10 +2201,10 @@ pub(crate) fn execute_terminate(
             .map_err(TerminateOpError::BackendUnavailable)?
         {
             TerminateWait::Placed(p, ready) => (p, ready),
-            TerminateWait::AlreadyExited(exit_code) => {
+            TerminateWait::AlreadyExited(exit) => {
                 return Ok(TerminateOpSuccess {
                     status: TerminateStatus::AlreadyExited,
-                    exit_code,
+                    exit_code: exit.map_or(0, |e| e.exit_code),
                 });
             }
             TerminateWait::NotFound => return Err(TerminateOpError::NotFound),
@@ -2332,15 +2356,15 @@ fn cancel_stopped(
     }
 }
 
-enum TerminateWait {
+pub(crate) enum TerminateWait {
     Placed(PlacementRecord, bool),
-    AlreadyExited(i32),
+    AlreadyExited(Option<ExitRecord>),
     NotFound,
     TimedOut,
     DeadlineExceeded,
 }
 
-fn wait_for_placement_for_terminate(
+pub(crate) fn wait_for_placement_for_terminate(
     job_id: JobId,
     state: &ApiState,
     call_deadline: Option<Instant>,
@@ -2367,9 +2391,7 @@ fn wait_for_placement_for_terminate(
             return Ok(TerminateWait::NotFound);
         }
         if st.state == JobState::Exited {
-            return Ok(TerminateWait::AlreadyExited(
-                st.exit.map_or(0, |e| e.exit_code),
-            ));
+            return Ok(TerminateWait::AlreadyExited(st.exit));
         }
         if let Some(placement) = st.placement {
             return Ok(TerminateWait::Placed(
@@ -2410,13 +2432,13 @@ fn deliver_terminate_to_worker(
         }
     };
 
-    let worker = match resolve_worker(state, job_id, placement.worker_id) {
-        Ok(Ok(w)) => w,
-        Ok(Err(msg)) => {
-            return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(msg)));
-        }
-        Err(err) => {
+    let worker = match resolve_worker(job_id, &placement, state) {
+        Ok(w) => w,
+        Err(WorkerLookupError::Backend(err)) => {
             return TerminateDeliveryOutcome::Done(Err(TerminateOpError::BackendUnavailable(err)));
+        }
+        Err(WorkerLookupError::NotFound(msg)) => {
+            return TerminateDeliveryOutcome::Done(Err(TerminateOpError::WorkerNotFound(msg)));
         }
     };
 
@@ -2466,6 +2488,61 @@ fn deliver_terminate_to_worker(
             }
         }
     }
+}
+
+pub(crate) enum WorkerLookupError {
+    Backend(BackendError),
+    NotFound(String),
+}
+
+/// The registered worker hosting `placement`, with a non-empty `listen_addr`.
+pub(crate) fn resolve_worker(
+    job_id: JobId,
+    placement: &PlacementRecord,
+    state: &ApiState,
+) -> Result<WorkerSummary, WorkerLookupError> {
+    let shard_workers = state
+        .backend
+        .list_workers_for_shard(job_id.shard)
+        .map_err(WorkerLookupError::Backend)?;
+
+    let worker = shard_workers
+        .into_iter()
+        .find(|w| w.worker_id == placement.worker_id)
+        .or_else(|| {
+            state
+                .backend
+                .list_workers()
+                .ok()?
+                .into_iter()
+                .find(|w| w.worker_id == placement.worker_id)
+        })
+        .or_else(|| {
+            state
+                .membership
+                .as_ref()?
+                .list_membership_workers()
+                .ok()?
+                .into_iter()
+                .find(|w| w.worker_id == placement.worker_id)
+                .map(|w| w.to_worker_summary())
+        });
+
+    let Some(worker) = worker else {
+        return Err(WorkerLookupError::NotFound(format!(
+            "hosting worker {} for sandbox {} is not registered",
+            placement.worker_id,
+            format_job_id(job_id)
+        )));
+    };
+
+    if worker.listen_addr.trim().is_empty() {
+        return Err(WorkerLookupError::NotFound(format!(
+            "worker {} has no listen_addr registered",
+            worker.worker_id
+        )));
+    }
+    Ok(worker)
 }
 
 const RESUME_FLAG: CreateFlags = CreateFlags::new(
@@ -2562,47 +2639,6 @@ pub(crate) fn manifest_allowed(
 
 pub(crate) fn manifest_not_found(manifest: &Digest) -> String {
     format!("snapshot manifest {} not found", hex_string(manifest))
-}
-
-/// Find the hosting worker's endpoint: the job's shard first, then every shard, then membership.
-fn resolve_worker(
-    state: &ApiState,
-    job_id: JobId,
-    worker_id: WorkerId,
-) -> Result<Result<WorkerSummary, String>, BackendError> {
-    let worker = state
-        .backend
-        .list_workers_for_shard(job_id.shard)?
-        .into_iter()
-        .find(|w| w.worker_id == worker_id)
-        .or_else(|| {
-            state
-                .backend
-                .list_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == worker_id)
-        })
-        .or_else(|| {
-            state
-                .membership
-                .as_ref()?
-                .list_membership_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == worker_id)
-                .map(|w| w.to_worker_summary())
-        });
-    Ok(match worker {
-        None => Err(format!(
-            "hosting worker {worker_id} for sandbox {} is not registered",
-            format_job_id(job_id)
-        )),
-        Some(w) if w.listen_addr.trim().is_empty() => {
-            Err(format!("worker {worker_id} has no listen_addr registered"))
-        }
-        Some(w) => Ok(w),
-    })
 }
 
 fn terminate_ok_response(job_id: JobId, status: &str, wants_json: bool) -> HttpResponse {

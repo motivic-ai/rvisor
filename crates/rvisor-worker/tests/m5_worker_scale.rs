@@ -2866,6 +2866,7 @@ fn make_in_process_worker_config(
         initial_drain_rate_bps: None,
         pass_interval_ms: 0,
         inherit_warden_stdout: false,
+        peer_key_file: None,
         spec_validator: None,
         snapshot_committed_hook: None,
     }

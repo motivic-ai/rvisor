@@ -1134,6 +1134,7 @@ mod x86_64_live_tests {
         }
 
         let done = AtomicBool::new(false);
+        let ready = AtomicBool::new(false);
         let calibrations = AtomicU64::new(0);
         let bumps = AtomicU64::new(0);
 
@@ -1141,22 +1142,33 @@ mod x86_64_live_tests {
             let updater = vdso.updater_mut();
             let host_ref = &host;
             let done_ref = &done;
+            let ready_ref = &ready;
             let cal_ref = &calibrations;
             let bump_ref = &bumps;
 
             let writer = s.spawn(move || {
-                while !done_ref.load(Ordering::Relaxed) {
+                loop {
                     updater
                         .calibrate_from_host(host_ref)
                         .expect("concurrent calibrate");
                     let n = cal_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 {
+                        ready_ref.store(true, Ordering::Release);
+                    }
                     if n.is_multiple_of(4) {
                         updater.bump_clone_generation();
                         bump_ref.fetch_add(1, Ordering::Relaxed);
                     }
+                    if done_ref.load(Ordering::Acquire) {
+                        break;
+                    }
                     thread::yield_now();
                 }
             });
+
+            while !ready.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
 
             let res = {
                 let _done_guard = SetDoneOnDrop(&done);
