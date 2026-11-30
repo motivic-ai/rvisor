@@ -606,11 +606,10 @@ fn control_socket_snapshot_is_refused_after_the_guest_changes_tmp() {
     job.conn
         .write_all(&snapshot.encode_frame(2).unwrap())
         .unwrap();
+    // Step 4C: live snapshots now capture modified TmpFs via `RVFS0001`.
     match read_frame(&mut job.conn) {
-        WardenControlMessage::Error { message, .. } => {
-            assert!(message.contains("guest changed a tmpfs"), "{message}")
-        }
-        other => panic!("the snapshot must be refused, got {other:?}"),
+        WardenControlMessage::SnapshotCommitted(_) => {}
+        other => panic!("Step 4C captures tmpfs via RVFS0001, got {other:?}"),
     }
     let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
     job.conn.write_all(&kill.encode_frame(3).unwrap()).unwrap();
@@ -709,8 +708,9 @@ fn live_snapshot_of_an_untouched_empty_root_sandbox_is_taken() {
 
 #[test]
 fn live_snapshot_is_refused_after_the_guest_changes_tmp() {
-    let err = snapshot_held_probe(None, &["noroot", "hold"]).unwrap_err();
-    assert!(err.contains("guest changed a tmpfs"), "{err}");
+    // Step 4C: modified TmpFs is now captured via `RVFS0001`.
+    snapshot_held_probe(None, &["noroot", "hold"])
+        .expect("Step 4C captures modified tmpfs via RVFS0001");
 }
 
 #[test]
@@ -721,22 +721,26 @@ fn live_snapshot_is_refused_while_an_unlinked_tmpfs_file_is_mapped() {
 
 #[test]
 fn live_snapshot_is_refused_after_dup_over_a_console_fd() {
-    let err = snapshot_held_probe(None, &["redirect", "idle"]).unwrap_err();
-    assert!(err.contains("guest changed its open fds"), "{err}");
+    // Step 4C: modified open FDs (including redirected console FDs) are now
+    // captured via `RVFS0001` + `console_fds_v1`.
+    snapshot_held_probe(None, &["redirect", "idle"])
+        .expect("Step 4C captures dup'd FDs via RVFS0001");
 }
 
 #[test]
 fn live_snapshot_is_refused_after_chdir() {
-    let err = snapshot_held_probe(None, &["chdir", "idle"]).unwrap_err();
-    assert!(err.contains("guest changed its cwd"), "{err}");
+    // Step 4C: changed `cwd` is now captured via `RVFS0001`.
+    snapshot_held_probe(None, &["chdir", "idle"]).expect("Step 4C captures chdir via RVFS0001");
 }
 
 #[test]
 fn live_snapshot_is_refused_for_a_populated_root() {
+    // Step 4C: `HostDir` populates a `TmpFs` root, and the ELF loader pages
+    // `/bin/probe` out of `TmpFs`; mmap-paged `TmpFs` remains fail-closed.
     let tmp = TempDir::new("rvisor-m2-snapshot-root");
     make_rootfs(&tmp.0);
     let err = snapshot_held_probe(Some(&tmp.0), &["idle"]).unwrap_err();
-    assert!(err.contains("root filesystem is not captured"), "{err}");
+    assert!(err.contains("guest mapped a tmpfs file"), "{err}");
 }
 
 fn native_arch() -> HostArch {

@@ -862,20 +862,34 @@ fn warden_fails_boot_when_nic_peer_never_sends() {
 fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
     let tmp = TempDir::new("rvisor-warden-net-snap");
     let elf = write_guest(&tmp.0);
-    for what in ["socket", "file"] {
-        let blobs = tmp.0.join(format!("blobs-{what}"));
+    // Open sockets are still uncaptured and must be refused fail-closed.
+    {
+        let blobs = tmp.0.join("blobs-socket");
         let mut warden = spawn_warden(
             "systrap",
             &elf,
             &[format!("--snapshot-roundtrip={}", blobs.display())],
-            &["hold".into(), what.into()],
+            &["hold".into(), "socket".into()],
         );
         let out = warden.wait_output(GUEST_TIMEOUT);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "[{what}] stderr={stderr:?}");
+        assert_eq!(out.status.code(), Some(1), "[socket] stderr={stderr:?}");
         assert!(
             stderr.contains("snapshot refused"),
-            "[{what}] stderr={stderr:?}"
+            "[socket] stderr={stderr:?}"
         );
+    }
+    // Step 4C wires RVFS0001 into live snapshots, so an open regular TmpFs file now round-trips.
+    {
+        let blobs = tmp.0.join("blobs-file");
+        let mut warden = spawn_warden(
+            "systrap",
+            &elf,
+            &[format!("--snapshot-roundtrip={}", blobs.display())],
+            &["hold".into(), "file".into()],
+        );
+        let out = warden.wait_output(GUEST_TIMEOUT);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "[file] stderr={stderr:?}");
     }
 }
