@@ -5,6 +5,7 @@
 //! and resumable exec/PTY control stream router (T7c).
 
 pub mod api_client;
+pub mod blackout;
 pub mod control_stream;
 pub mod crypto;
 pub mod packet;
