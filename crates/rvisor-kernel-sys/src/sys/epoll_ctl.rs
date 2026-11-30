@@ -42,7 +42,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         _ => return Errno::EINVAL.into(),
     };
 
-    match vfs.epoll_ctl(ctx.thread, fd_table, epfd, op, fd, event) {
+    match vfs.epoll_ctl_for_task(ctx.thread, fd_table, ctx.owner, epfd, op, fd, event) {
         Ok(()) => SyscallOutcome::Return(0),
         Err(err) => err.into(),
     }

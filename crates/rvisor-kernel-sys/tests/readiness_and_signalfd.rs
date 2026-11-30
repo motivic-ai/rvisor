@@ -39,7 +39,7 @@ use rvisor_kernel_sys::{
     dispatch_syscall_x86_64, sys,
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
-use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
+use rvisor_kernel_task::{ForkOptions, SpawnedTask, TaskHandleSet, TaskTables};
 
 const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
 const PAGE: u64 = 4096;
@@ -769,10 +769,24 @@ fn signalfd4_and_signalfd_full_lifecycle_dual_arch() {
             SigSet::of(SIGUSR1)
         );
 
-        // write(2) -> EINVAL; read(2) with < 128 bytes -> EINVAL; empty nonblock read -> EAGAIN.
+        // write(2) -> EINVAL; pread64/pwrite64 -> ESPIPE; read(2) with < 128 bytes -> EINVAL;
+        // empty nonblock read -> EAGAIN.
         assert_eq!(
             env.write_fd(sfd, b"x"),
             SyscallOutcome::Error(Errno::EINVAL)
+        );
+        let pread_buf = env.alloc(SIGNALFD_SIGINFO_SIZE);
+        assert_eq!(
+            env.err(
+                "pread64",
+                &[sfd as u64, pread_buf, SIGNALFD_SIGINFO_SIZE as u64, 0]
+            ),
+            Errno::ESPIPE
+        );
+        let pwrite_buf = env.put(b"x");
+        assert_eq!(
+            env.err("pwrite64", &[sfd as u64, pwrite_buf, 1, 0]),
+            Errno::ESPIPE
         );
         assert_eq!(env.read_fd(sfd, 64), Err(Errno::EINVAL));
         assert_eq!(env.read_fd(sfd, SIGNALFD_SIGINFO_SIZE), Err(Errno::EAGAIN));
@@ -874,6 +888,310 @@ fn signalfd4_and_signalfd_full_lifecycle_dual_arch() {
 
         env.close_fd(sfd_blk);
         env.close_fd(ep);
+        env.close_fd(sfd);
+    }
+}
+
+#[test]
+fn signalfd_multithread_tgkill_and_fork_inheritance() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+
+        // Block SIGUSR1 in thread A (creator) so cloned/forked tasks inherit the blocked mask.
+        let m_usr1 = env.put(&SigSet::of(SIGUSR1).0.to_le_bytes());
+        env.ok("rt_sigprocmask", &[SIG_BLOCK as u64, m_usr1, 0, 8]);
+
+        // Thread A creates a non-blocking signalfd for SIGUSR1.
+        let sfd = env.ok("signalfd4", &[-1i64 as u64, m_usr1, 8, SFD_NONBLOCK as u64]) as u32;
+
+        // Helper to run a syscall as an arbitrary (owner, tg, fd_table, thread) in `env`.
+        let dispatch_as = |env: &Env,
+                           owner: &mut PrivateOwner<Task>,
+                           tg: Handle<ThreadGroup>,
+                           fds: &Arc<FdTable>,
+                           thread: &mut RegisteredThread,
+                           name: &str,
+                           a: &[u64]|
+         -> SyscallOutcome {
+            let nr = env.nr(name);
+            let mut raw = [0u64; 6];
+            raw[..a.len()].copy_from_slice(a);
+            let sa = SyscallArgs { args: raw };
+            let mut deferred = DeferredList::new();
+            let mut ctx = SyscallCtx {
+                mm: &*env.mm,
+                tasks: &env.tasks,
+                owner,
+                thread_group: tg,
+                address_space: env.as_handle,
+                thread,
+                deferred: &mut deferred,
+                syscall_nr: nr as u64,
+                orig_arg0: raw[0],
+                fp_restored: false,
+                fp_xstate: None,
+                vfs: Some(&env.vfs),
+                fd_table: Some(fds),
+                fs_ctx: Some(env.fs_ctx),
+                net: None,
+                kernel: None,
+            };
+            match env.arch {
+                ArchKind::Arm64 => dispatch_syscall_arm64(nr, &mut ctx, &sa),
+                ArchKind::X86_64 => dispatch_syscall_x86_64(nr, &mut ctx, &sa),
+            }
+        };
+
+        // --- (a) Multi-thread: thread B (same thread group) receives tgkill(SIGUSR1) ---
+        let SpawnedTask {
+            task: task_b,
+            owner: mut owner_b,
+            ..
+        } = env
+            .tasks
+            .clone_thread(
+                env.tg,
+                SigSet::of(SIGUSR1),
+                &env.thread,
+                TaskHandleSet {
+                    address_space: env.as_handle,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .unwrap();
+        let mut thread_b = env.domain.register();
+
+        // Queue task-directed signal (`tgkill`) strictly to thread B.
+        env.tasks
+            .queue_task_signal(task_b, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+
+        // Thread A must NOT see readiness for thread B's task-directed signal.
+        let pfd_a = env.alloc(8);
+        let mut pfd_bytes = [0u8; 8];
+        pfd_bytes[0..4].copy_from_slice(&(sfd as i32).to_le_bytes());
+        pfd_bytes[4..6]
+            .copy_from_slice(&((PollEvents::IN | PollEvents::RDNORM).bits() as i16).to_le_bytes());
+        env.mm.copy_out(env.as_handle, pfd_a, &pfd_bytes).unwrap();
+        let zero_ts = env.put(&[0u8; 16]);
+        assert_eq!(env.ok("ppoll", &[pfd_a, 1, zero_ts, 0, 8]), 0);
+
+        // Thread B polls the signalfd created by thread A -> observes POLLIN | POLLRDNORM!
+        let pfd_b = env.alloc(8);
+        env.mm.copy_out(env.as_handle, pfd_b, &pfd_bytes).unwrap();
+        assert_eq!(
+            dispatch_as(
+                &env,
+                &mut owner_b,
+                env.tg,
+                &env.fds,
+                &mut thread_b,
+                "ppoll",
+                &[pfd_b, 1, zero_ts, 0, 8]
+            ),
+            SyscallOutcome::Return(1)
+        );
+        let got_revents = i16::from_le_bytes(env.get(pfd_b + 6, 2).try_into().unwrap());
+        assert_eq!(
+            got_revents,
+            (PollEvents::IN | PollEvents::RDNORM).bits() as i16
+        );
+
+        // Thread B registers the signalfd in epoll AFTER the signal is already pending ->
+        // `epoll_ctl_for_task` evaluates initial readiness against thread B and delivers it!
+        let ep_b = match dispatch_as(
+            &env,
+            &mut owner_b,
+            env.tg,
+            &env.fds,
+            &mut thread_b,
+            "epoll_create1",
+            &[0],
+        ) {
+            SyscallOutcome::Return(fd) => fd as u32,
+            other => panic!("epoll_create1 failed: {other:?}"),
+        };
+        let ev_b = env.put(&env.encode_epoll_event(EPOLLIN | EPOLLRDNORM, 0xB00B));
+        assert_eq!(
+            dispatch_as(
+                &env,
+                &mut owner_b,
+                env.tg,
+                &env.fds,
+                &mut thread_b,
+                "epoll_ctl",
+                &[ep_b as u64, EPOLL_CTL_ADD as u64, sfd as u64, ev_b]
+            ),
+            SyscallOutcome::Return(0)
+        );
+        let out_b = env.alloc(16);
+        assert_eq!(
+            dispatch_as(
+                &env,
+                &mut owner_b,
+                env.tg,
+                &env.fds,
+                &mut thread_b,
+                "epoll_pwait",
+                &[ep_b as u64, out_b, 1, 0, 0, 8]
+            ),
+            SyscallOutcome::Return(1)
+        );
+        let ep_ev_b = u32::from_le_bytes(env.get(out_b, 4).try_into().unwrap());
+        assert_eq!(ep_ev_b, EPOLLIN | EPOLLRDNORM);
+
+        // Thread B reads the 128-byte signalfd_siginfo.
+        let rbuf_b = env.alloc(SIGNALFD_SIGINFO_SIZE);
+        assert_eq!(
+            dispatch_as(
+                &env,
+                &mut owner_b,
+                env.tg,
+                &env.fds,
+                &mut thread_b,
+                "read",
+                &[sfd as u64, rbuf_b, SIGNALFD_SIGINFO_SIZE as u64]
+            ),
+            SyscallOutcome::Return(SIGNALFD_SIGINFO_SIZE as u64)
+        );
+        let got_sig_b = u32::from_le_bytes(env.get(rbuf_b, 4).try_into().unwrap());
+        assert_eq!(got_sig_b, SIGUSR1 as u32);
+        let _ = dispatch_as(
+            &env,
+            &mut owner_b,
+            env.tg,
+            &env.fds,
+            &mut thread_b,
+            "close",
+            &[ep_b as u64],
+        );
+
+        // --- (b) Fork-like second thread group inherits `sfd` and wakes on signal ---
+        let SpawnedTask {
+            thread_group: child_tg,
+            owner: mut child_owner,
+            ..
+        } = env
+            .tasks
+            .fork_process(
+                &env.owner,
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        assert_ne!(child_tg, env.tg);
+        let child_fds = env
+            .fds
+            .clone_table(&env.thread, env.vfs.file_table())
+            .unwrap();
+        let mut child_thread = env.domain.register();
+
+        // Child creates its own epoll and adds the inherited `sfd`.
+        let ep_c = match dispatch_as(
+            &env,
+            &mut child_owner,
+            child_tg,
+            &child_fds,
+            &mut child_thread,
+            "epoll_create1",
+            &[0],
+        ) {
+            SyscallOutcome::Return(fd) => fd as u32,
+            other => panic!("child epoll_create1 failed: {other:?}"),
+        };
+        assert_eq!(
+            dispatch_as(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "epoll_ctl",
+                &[ep_c as u64, EPOLL_CTL_ADD as u64, sfd as u64, ev_b]
+            ),
+            SyscallOutcome::Return(0)
+        );
+
+        // Background thread queues SIGUSR1 to `child_tg` while child blocks in `epoll_pwait`.
+        let domain = Arc::clone(&env.domain);
+        let tasks = Arc::clone(&env.tasks);
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let reg = domain.register();
+            tasks
+                .queue_group_signal(child_tg, SIGUSR1, SigInfo::default(), &reg)
+                .unwrap();
+        });
+        let out_c = env.alloc(16);
+        assert_eq!(
+            dispatch_as(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "epoll_pwait",
+                &[ep_c as u64, out_c, 1, 2000, 0, 8]
+            ),
+            SyscallOutcome::Return(1)
+        );
+        sender.join().unwrap();
+        let ep_ev_c = u32::from_le_bytes(env.get(out_c, 4).try_into().unwrap());
+        assert_eq!(ep_ev_c, EPOLLIN | EPOLLRDNORM);
+
+        // Child also observes readiness via `ppoll` and drains `SIGUSR1` via `read`.
+        assert_eq!(
+            dispatch_as(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "ppoll",
+                &[pfd_b, 1, zero_ts, 0, 8]
+            ),
+            SyscallOutcome::Return(1)
+        );
+        let rbuf_c = env.alloc(SIGNALFD_SIGINFO_SIZE);
+        assert_eq!(
+            dispatch_as(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "read",
+                &[sfd as u64, rbuf_c, SIGNALFD_SIGINFO_SIZE as u64]
+            ),
+            SyscallOutcome::Return(SIGNALFD_SIGINFO_SIZE as u64)
+        );
+        let got_sig_c = u32::from_le_bytes(env.get(rbuf_c, 4).try_into().unwrap());
+        assert_eq!(got_sig_c, SIGUSR1 as u32);
+
+        let _ = dispatch_as(
+            &env,
+            &mut child_owner,
+            child_tg,
+            &child_fds,
+            &mut child_thread,
+            "close",
+            &[ep_c as u64],
+        );
+        let _ = dispatch_as(
+            &env,
+            &mut child_owner,
+            child_tg,
+            &child_fds,
+            &mut child_thread,
+            "close",
+            &[sfd as u64],
+        );
         env.close_fd(sfd);
     }
 }

@@ -145,15 +145,27 @@ impl SignalFd {
     }
 
     /// Query non-blocking `POLL*` readiness (`POLLIN | POLLRDNORM` if any pending signal
-    /// matches this signalfd's mask).
-    pub fn poll_readiness(&self, tasks: &TaskTables) -> PollEvents {
+    /// matches this signalfd's mask) for the calling `(task, thread_group)`, falling back
+    /// to the creator handles when no caller context is supplied.
+    pub fn poll_readiness_for(
+        &self,
+        tasks: &TaskTables,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
+    ) -> PollEvents {
         let mask = self.mask.load(Ordering::Acquire);
-        let pending = tasks.pending_signals_for_handles(self.creator_task, self.thread_group);
+        let (task, tg) = caller.unwrap_or((self.creator_task, self.thread_group));
+        let pending = tasks.pending_signals_for_handles(task, tg);
         if (pending.0 & mask) != 0 {
             PollEvents::IN | PollEvents::RDNORM
         } else {
             PollEvents::EMPTY
         }
+    }
+
+    /// Query non-blocking `POLL*` readiness (`POLLIN | POLLRDNORM` if any pending signal
+    /// matches this signalfd's mask).
+    pub fn poll_readiness(&self, tasks: &TaskTables) -> PollEvents {
+        self.poll_readiness_for(tasks, None)
     }
 
     fn try_read_batch(
@@ -282,21 +294,34 @@ impl SignalFdStore {
         self.items.read().unwrap().len()
     }
 
+    /// Query non-blocking readiness for a signalfd backend ID in the given calling
+    /// `(task, thread_group)` context (or creator context if `caller` is `None`).
+    pub fn poll_readiness_for(
+        &self,
+        id: u64,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
+    ) -> PollEvents {
+        match self.get(id) {
+            Some(sfd) => sfd.poll_readiness_for(&self.tasks, caller),
+            None => PollEvents::NVAL,
+        }
+    }
+
     /// Atomically replace the signal mask of an existing `signalfd`, waking
     /// waiters if any already-pending signal now matches the updated mask.
     pub fn update_mask(
         &self,
         id: u64,
         mask: SigSet,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
         thread: &RegisteredThread,
     ) -> Result<(), Errno> {
         let sfd = self.get(id).ok_or(Errno::EBADF)?;
         let clean = mask.without_uncatchable();
         sfd.mask.store(clean.0, Ordering::Release);
 
-        let pending = self
-            .tasks
-            .pending_signals_for_handles(sfd.creator_task, sfd.thread_group);
+        let (task, tg) = caller.unwrap_or((sfd.creator_task, sfd.thread_group));
+        let pending = self.tasks.pending_signals_for_handles(task, tg);
         if (pending.0 & clean.0) != 0 {
             let mut deferred = DeferredList::new();
             let _ = self.tasks.wait_table().notify(
@@ -341,7 +366,7 @@ impl SignalFdStore {
 impl SignalFdNotifier for SignalFdStore {
     fn on_signal_queued(
         &self,
-        tg: Handle<ThreadGroup>,
+        _tg: Handle<ThreadGroup>,
         _task: Option<Handle<Task>>,
         signo: i32,
         thread: &RegisteredThread,
@@ -354,9 +379,7 @@ impl SignalFdNotifier for SignalFdStore {
             let items = self.items.read().unwrap();
             items
                 .values()
-                .filter(|sfd| {
-                    sfd.thread_group == tg && (sfd.mask.load(Ordering::Acquire) & bit) != 0
-                })
+                .filter(|sfd| (sfd.mask.load(Ordering::Acquire) & bit) != 0)
                 .map(|sfd| sfd.wq)
                 .collect()
         };

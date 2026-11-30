@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
@@ -344,7 +344,7 @@ pub struct TaskTables {
 
     pub(crate) next_tid: AtomicU32,
     max_rt_pending: AtomicU32,
-    signalfd_notifier: RwLock<Option<Arc<dyn SignalFdNotifier>>>,
+    signalfd_notifier: RwLock<Option<Weak<dyn SignalFdNotifier>>>,
 }
 
 impl TaskTables {
@@ -2800,7 +2800,7 @@ impl TaskTables {
     }
 
     /// Install the `signalfd` wake notifier (wired once by `rvisor-kernel-fs::Vfs`).
-    pub fn set_signalfd_notifier(&self, notifier: Arc<dyn SignalFdNotifier>) {
+    pub fn set_signalfd_notifier(&self, notifier: Weak<dyn SignalFdNotifier>) {
         *self.signalfd_notifier.write().unwrap() = Some(notifier);
     }
 
@@ -2812,7 +2812,12 @@ impl TaskTables {
         signo: i32,
         thread: &RegisteredThread,
     ) {
-        let notifier = self.signalfd_notifier.read().unwrap().clone();
+        let notifier = self
+            .signalfd_notifier
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
         if let Some(n) = notifier {
             n.on_signal_queued(tg, task, signo, thread);
         }

@@ -31,6 +31,7 @@ pub(crate) fn check_pread(
         | FileKind::INET_SOCKET
         | FileKind::NETLINK_SOCKET
         | FileKind::EVENTFD
+        | FileKind::SIGNALFD
         | FileKind::EPOLL => return Err(Errno::ESPIPE),
         _ => {}
     }

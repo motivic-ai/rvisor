@@ -129,7 +129,7 @@ impl Vfs {
         let signalfds = SignalFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let ptys = PtyRegistry::new(Arc::clone(&tasks), Arc::clone(&epoll));
 
-        tasks.set_signalfd_notifier(Arc::clone(&signalfds) as Arc<dyn SignalFdNotifier>);
+        tasks.set_signalfd_notifier(Arc::downgrade(&signalfds) as Weak<dyn SignalFdNotifier>);
 
         let locks = FileLocks::new(Arc::clone(&tasks));
 
@@ -2551,6 +2551,11 @@ impl Vfs {
             }
         } else {
             let fd_u32 = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+            let task = owner.handle();
+            let caller = self
+                .tasks
+                .task_meta(thread, task)
+                .map(|m| (task, m.thread_group));
             let pinned = fd_table.get_and_pin(thread, &self.files, fd_u32)?;
             let meta = {
                 let pin = thread.pin();
@@ -2559,7 +2564,7 @@ impl Vfs {
             let res = match meta {
                 Some(m) if FileKind::from_raw(m.kind) == FileKind::SIGNALFD => self
                     .signalfds
-                    .update_mask(m.backend_id, mask, thread)
+                    .update_mask(m.backend_id, mask, caller, thread)
                     .map(|()| fd_u32),
                 Some(_) => Err(Errno::EINVAL),
                 None => Err(Errno::EBADF),
@@ -2604,6 +2609,29 @@ impl Vfs {
     ) -> Result<(), Errno> {
         self.epoll
             .epoll_ctl(self, thread, fd_table, epfd, op, fd, event)
+    }
+
+    /// Execute `epoll_ctl(epfd, op, fd, event)` in the calling task's context so
+    /// task-relative descriptors (such as `signalfd`) evaluate initial readiness
+    /// against the caller rather than their creator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn epoll_ctl_for_task(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        owner: &PrivateOwner<Task>,
+        epfd: u32,
+        op: i32,
+        fd: u32,
+        event: Option<EpollEvent>,
+    ) -> Result<(), Errno> {
+        let task = owner.handle();
+        let caller = self
+            .tasks
+            .task_meta(thread, task)
+            .map(|m| (task, m.thread_group));
+        self.epoll
+            .epoll_ctl_with_caller(self, thread, fd_table, epfd, op, fd, event, caller)
     }
 
     /// Execute `epoll_wait(epfd, out, deadline)` using [`rvisor_kernel_task::WaitKind::Interruptible`].
@@ -3036,7 +3064,7 @@ impl Vfs {
         let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
         let ev = self
             .epoll
-            .poll_file_readiness(self, thread, pinned.handle(), 0);
+            .poll_file_readiness_raw(self, thread, pinned.handle(), 0, None);
         self.unpin_file(thread, pinned);
         Ok(ev)
     }
