@@ -24,6 +24,7 @@ use rvisor_kernel_core::kind::{Dentry, Inode, Mount};
 use rvisor_kernel_table::{Handle, OnlinePin, RegisteredThread, SeqStamp};
 
 use crate::abi::{MAXSYMLINKS, NAME_MAX, PATH_MAX, is_dir, is_symlink};
+use crate::fs::MagicLink;
 use crate::fs::{
     DENTRY_FLAG_DEAD, DENTRY_FLAG_MOUNTPOINT, DENTRY_FLAG_UNLINKED, Filesystem, LockfreeChildLookup,
 };
@@ -1546,6 +1547,31 @@ fn lookup_path_pinned(
                     .inode_mode_lockfree(&pin, cur.inode)
                     .is_some_and(is_symlink)
             };
+            let magic = if is_sym {
+                cur.fs.magic_link(thread, cur.inode)
+            } else {
+                None
+            };
+            if let Some(link) = magic {
+                parent_saved.release(mounts, thread);
+                symlink_depth += 1;
+                let jump = match link {
+                    _ if scoped.is_some() => Err(Errno::EXDEV),
+                    _ if symlink_depth > MAXSYMLINKS => Err(Errno::ELOOP),
+                    // A pathless file ends the walk on the link itself, which `open` reopens.
+                    MagicLink::File(_) if has_more_or_slash => Err(Errno::ENOTDIR),
+                    MagicLink::File(_) => continue,
+                    MagicLink::Path(mount, dentry) => pin_cursor(mounts, thread, mount, dentry),
+                };
+                match jump {
+                    Ok(next) => {
+                        let old = core::mem::replace(&mut cur, next);
+                        old.release(mounts, thread);
+                        continue;
+                    }
+                    Err(e) => return Err(finish_pinned_err(mounts, thread, cur, None, e)),
+                }
+            }
             if is_sym {
                 match cur.fs.readlink_inode(thread, cur.inode) {
                     Ok(t) => Some(t),
