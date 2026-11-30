@@ -2847,8 +2847,8 @@ Wall time, median [min-max] ms over 5 runs:
 | `cuda_plain` | 180 [178-182] | 229 [229-230] | 516 [509-521] | 195 [193-195] |
 | `cuda_uvm` | 180 [179-182] | 225 [223-228] | 544 [538-554] | 196 [193-197] |
 
-Device ioctls of `cuda_plain`: native 414 calls, 100.2 ms (100237 [98836-101425] us);
-`runsc-systrap` 414 calls, 109.8 ms (109803 [109434-110289] us); `runsc-kvm` 414 calls,
+Device ioctls of `cuda_plain`: native 414 calls, 100.2 ms (100177 [99016-101373] us);
+`runsc-systrap` 411 calls, 109.8 ms (109803 [109434-110289] us); `runsc-kvm` 411 calls,
 114.6 ms (114617 [113302-116777] us); interposed 413 calls, 114.7 ms (114675 [113802-115273]
 us). Summed over the kinds both issue, the interposed column spends 14.0 ms more than native,
 of which 3.1 ms is the per-kind median difference on `NV_ESC_RM_ALLOC_MEMORY` (`gpu 0x27`,

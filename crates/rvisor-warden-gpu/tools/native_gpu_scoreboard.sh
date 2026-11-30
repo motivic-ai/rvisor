@@ -54,7 +54,9 @@ cleanup() {
     fi
     rm -rf "$WORK" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 BUDGET_END=$(($(date +%s) + ${SCOREBOARD_BUDGET_S:-1800}))
 RUNS=${SCOREBOARD_RUNS:-3}
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}

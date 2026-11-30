@@ -449,7 +449,9 @@ fn spawn_broker(cfg: &Config) -> Result<(libc::pid_t, OwnedFd, GpuioBrokerTransp
             return Err(format!("fork broker: {}", std::io::Error::last_os_error()));
         }
         if mid == 0 {
-            if let Some(cpu) = broker_cpu {
+            if let Some(cpu) = broker_cpu
+                && cpu < libc::CPU_SETSIZE as usize
+            {
                 // SAFETY: zeroed cpu_set_t, pid 0 sets affinity of this process before exec.
                 unsafe {
                     let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -464,16 +466,29 @@ fn spawn_broker(cfg: &Config) -> Result<(libc::pid_t, OwnedFd, GpuioBrokerTransp
                 unsafe { libc::_exit(127) };
             }
             if gc == 0 {
-                // SAFETY: wire stdin to /dev/null and stdout to ready_w, then execve.
+                // SAFETY: raw syscalls wire stdin to /dev/null and stdout to ready_w without
+                // invoking any interposed libc hook or lazy `dlsym`, then `execve`.
                 unsafe {
-                    let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                    let devnull = libc::syscall(
+                        libc::SYS_openat,
+                        libc::AT_FDCWD,
+                        c"/dev/null".as_ptr(),
+                        libc::O_RDONLY,
+                        0,
+                    ) as c_int;
                     if devnull >= 0 {
-                        let _ = libc::dup2(devnull, 0);
+                        if devnull != 0 {
+                            let _ = libc::syscall(libc::SYS_dup3, devnull, 0, 0);
+                        }
                         if devnull > 2 {
-                            libc::close(devnull);
+                            let _ = libc::syscall(libc::SYS_close, devnull);
                         }
                     }
-                    let _ = libc::dup2(ready_w_fd, 1);
+                    if ready_w_fd == 1 {
+                        let _ = libc::syscall(libc::SYS_fcntl, 1, libc::F_SETFD, 0);
+                    } else {
+                        let _ = libc::syscall(libc::SYS_dup3, ready_w_fd, 1, 0);
+                    }
                     libc::execve(c_exe.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                     libc::_exit(127);
                 }
@@ -507,6 +522,9 @@ fn spawn_broker(cfg: &Config) -> Result<(libc::pid_t, OwnedFd, GpuioBrokerTransp
                     pid_bytes.len() - got,
                 )
             };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
             if n <= 0 {
                 break;
             }
