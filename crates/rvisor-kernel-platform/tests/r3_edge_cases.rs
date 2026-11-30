@@ -1167,4 +1167,201 @@ mod arm64_ptrace_tests {
         host.release_region(data.id).unwrap();
         host.release_region(code.id).unwrap();
     }
+
+    #[test]
+    fn arm64_ptrace_lazy_fp_preserves_state_across_vcpu_switch_space_move_and_destroy() {
+        use rvisor_kernel_arch::arm64::FpState;
+
+        const INSN_FMOV_D0_X0: u32 = 0x9E67_0000;
+        const INSN_INS_V0_D1_X1: u32 = 0x4E18_1C20;
+        const INSN_FMOV_X2_D0: u32 = 0x9E66_0002;
+        const INSN_UMOV_X3_V0_D1: u32 = 0x4E18_3C03;
+
+        let host = LinuxHost::new();
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space1 = platform.new_address_space().expect("space1");
+        let space2 = platform.new_address_space().expect("space2");
+        let vcpu1 = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(201),
+                cpu_features: Default::default(),
+            })
+            .expect("vcpu1");
+        let vcpu2 = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(202),
+                cpu_features: Default::default(),
+            })
+            .expect("vcpu2");
+
+        // Program:
+        //   +0x00: fmov d0, x0; ins v0.d[1], x1; svc #0   (write v0)
+        //   +0x0c: fmov x2, d0; umov x3, v0.d[1]; svc #0  (read v0)
+        let code_addr = 0x0000_0000_0107_0000u64;
+        let program = [
+            INSN_FMOV_D0_X0,
+            INSN_INS_V0_D1_X1,
+            INSN_SVC0,
+            INSN_FMOV_X2_D0,
+            INSN_UMOV_X3_V0_D1,
+            INSN_SVC0,
+        ];
+        let code1 = map_code(&host, &platform, space1, code_addr, &program);
+        let code2 = map_code(&host, &platform, space2, code_addr, &program);
+
+        // 1. Steady-state same-vCPU fast path keeps v0 live in exec_tid across runs.
+        let mut regs1 = Regs::default();
+        regs1.pt.pc = code_addr;
+        regs1.pt.x[0] = 0x0123_4567_89AB_CDEF;
+        regs1.pt.x[1] = 0xFEDC_BA98_7654_3210;
+        assert_eq!(platform.run(vcpu1, space1, &mut regs1), Ok(Exit::Syscall));
+        assert_eq!(platform.run(vcpu1, space1, &mut regs1), Ok(Exit::Syscall));
+        assert_eq!(regs1.pt.x[2], 0x0123_4567_89AB_CDEF);
+        assert_eq!(regs1.pt.x[3], 0xFEDC_BA98_7654_3210);
+
+        // Lazy get_fp_state pulls live v0 from exec_tid.
+        let mut raw = [0u8; FpState::SIZE];
+        platform.get_fp_state(vcpu1, &mut raw).expect("get_fp 1");
+        let fp1 = FpState::from_le_bytes(&raw);
+        assert_eq!(fp1.vregs[0], [0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210]);
+
+        // 2. set_fp_state invalidates the lazy cache so next run loads the new FP state.
+        let mut injected = FpState::default();
+        injected.vregs[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        platform
+            .set_fp_state(vcpu1, &injected.to_le_bytes())
+            .expect("set_fp 1");
+        regs1.pt.pc = code_addr + 12;
+        assert_eq!(platform.run(vcpu1, space1, &mut regs1), Ok(Exit::Syscall));
+        assert_eq!(regs1.pt.x[2], 0x1111_2222_3333_4444);
+        assert_eq!(regs1.pt.x[3], 0x5555_6666_7777_8888);
+
+        // 3. vcpu2 running sequentially on space1 evicts vcpu1's live FP from the single runner,
+        //    preserving both vCPUs' distinct guest-written v0 registers.
+        regs1.pt.pc = code_addr;
+        regs1.pt.x[0] = 0xAAAA_0000_0000_0001;
+        regs1.pt.x[1] = 0xAAAA_0000_0000_0002;
+        assert_eq!(platform.run(vcpu1, space1, &mut regs1), Ok(Exit::Syscall));
+
+        let mut regs2 = Regs::default();
+        regs2.pt.pc = code_addr;
+        regs2.pt.x[0] = 0xBBBB_0000_0000_0003;
+        regs2.pt.x[1] = 0xBBBB_0000_0000_0004;
+        assert_eq!(platform.run(vcpu2, space1, &mut regs2), Ok(Exit::Syscall));
+
+        // Resume vcpu1 on space1 -> reloads evicted v0; verify vcpu2's v0 via get_fp_state too.
+        regs1.pt.pc = code_addr + 12;
+        assert_eq!(platform.run(vcpu1, space1, &mut regs1), Ok(Exit::Syscall));
+        assert_eq!(regs1.pt.x[2], 0xAAAA_0000_0000_0001);
+        assert_eq!(regs1.pt.x[3], 0xAAAA_0000_0000_0002);
+
+        platform.get_fp_state(vcpu2, &mut raw).expect("get_fp 2");
+        assert_eq!(
+            FpState::from_le_bytes(&raw).vregs[0],
+            [0xBBBB_0000_0000_0003, 0xBBBB_0000_0000_0004]
+        );
+
+        // 4. Moving vcpu1 to space2 without calling get_fp_state pulls live v0 from space1's runner.
+        regs1.pt.pc = code_addr;
+        regs1.pt.x[0] = 0xCCCC_1111_2222_3333;
+        regs1.pt.x[1] = 0xCCCC_4444_5555_6666;
+        assert_eq!(platform.run(vcpu1, space1, &mut regs1), Ok(Exit::Syscall));
+
+        regs1.pt.pc = code_addr + 12;
+        assert_eq!(platform.run(vcpu1, space2, &mut regs1), Ok(Exit::Syscall));
+        assert_eq!(regs1.pt.x[2], 0xCCCC_1111_2222_3333);
+        assert_eq!(regs1.pt.x[3], 0xCCCC_4444_5555_6666);
+
+        // 5. Destroying space2 while vcpu1's FP is live flushes v0 before shutting down exec_tid.
+        regs1.pt.pc = code_addr;
+        regs1.pt.x[0] = 0xDDDD_7777_8888_9999;
+        regs1.pt.x[1] = 0xDDDD_AAAA_BBBB_CCCC;
+        assert_eq!(platform.run(vcpu1, space2, &mut regs1), Ok(Exit::Syscall));
+        platform
+            .destroy_address_space(space2)
+            .expect("destroy space2");
+
+        platform
+            .get_fp_state(vcpu1, &mut raw)
+            .expect("get_fp after space destroy");
+        assert_eq!(
+            FpState::from_le_bytes(&raw).vregs[0],
+            [0xDDDD_7777_8888_9999, 0xDDDD_AAAA_BBBB_CCCC]
+        );
+
+        platform.destroy_vcpu(vcpu1).unwrap();
+        platform.destroy_vcpu(vcpu2).unwrap();
+        platform.destroy_address_space(space1).unwrap();
+        host.release_region(code1.id).unwrap();
+        host.release_region(code2.id).unwrap();
+    }
+
+    #[test]
+    fn arm64_ptrace_cached_tpidr_el0_tracks_guest_and_warden_updates() {
+        const INSN_MRS_X10_TPIDR_EL0: u32 = 0xD53B_D04A;
+        const INSN_MSR_TPIDR_EL0_X0: u32 = 0xD51B_D040;
+
+        let host = LinuxHost::new();
+        let platform = PtracePlatform::new().expect("PtracePlatform::new");
+        let space = platform.new_address_space().expect("space");
+        let vcpu = platform
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(203),
+                cpu_features: Default::default(),
+            })
+            .expect("vcpu");
+
+        let code_addr = 0x0000_0000_0108_0000u64;
+        // +0x00: mrs x10, tpidr_el0; svc #0
+        // +0x08: msr tpidr_el0, x0;  svc #0
+        let code = map_code(
+            &host,
+            &platform,
+            space,
+            code_addr,
+            &[
+                INSN_MRS_X10_TPIDR_EL0,
+                INSN_SVC0,
+                INSN_MSR_TPIDR_EL0_X0,
+                INSN_SVC0,
+            ],
+        );
+
+        // 1. Warden sets tpidr_el0; second consecutive run exercises cached-TLS write elision.
+        let mut regs = Regs {
+            tpidr_el0: 0x1111_2222_3333_4444,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            regs.pt.pc = code_addr;
+            regs.pt.x[10] = 0;
+            assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+            assert_eq!(regs.pt.x[10], 0x1111_2222_3333_4444);
+            assert_eq!(regs.tpidr_el0, 0x1111_2222_3333_4444);
+        }
+
+        // 2. Guest modifies tpidr_el0 via unprivileged MSR -> warden observes updated value.
+        regs.pt.pc = code_addr + 8;
+        regs.pt.x[0] = 0xAAAA_BBBB_CCCC_DDDD;
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.tpidr_el0, 0xAAAA_BBBB_CCCC_DDDD);
+
+        // Next run reads back guest-modified tpidr_el0 (cache stayed coherent with guest MSR).
+        regs.pt.pc = code_addr;
+        regs.pt.x[10] = 0;
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.x[10], 0xAAAA_BBBB_CCCC_DDDD);
+
+        // 3. Warden overrides tpidr_el0 -> cache detects mismatch and writes NT_ARM_TLS.
+        regs.tpidr_el0 = 0x5555_6666_7777_8888;
+        regs.pt.pc = code_addr;
+        regs.pt.x[10] = 0;
+        assert_eq!(platform.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.x[10], 0x5555_6666_7777_8888);
+        assert_eq!(regs.tpidr_el0, 0x5555_6666_7777_8888);
+
+        platform.destroy_vcpu(vcpu).unwrap();
+        platform.destroy_address_space(space).unwrap();
+        host.release_region(code.id).unwrap();
+    }
 }
