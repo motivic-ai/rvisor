@@ -742,6 +742,7 @@ impl Worker {
             spec_validator: None,
             snapshot_committed_hook: None,
             cgroup_root: None,
+            pager_admin_sock: None,
             job_lifecycle_hooks: Vec::new(),
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));

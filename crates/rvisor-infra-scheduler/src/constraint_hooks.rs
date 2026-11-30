@@ -11,11 +11,12 @@ use std::sync::Arc;
 use rvisor_infra_ami::{
     BinaryVersion, MachineCatalogEntry, MachineProfile, MachineRegistry, VersionRolloutWindow,
 };
-use rvisor_protocol::{JobTier, WorkerId};
+use rvisor_protocol::{GpuRequirement, GpuSlotClass, JobTier, WorkerId};
 use sha2::{Digest, Sha256};
 
 use crate::admission_policy::ami_str_to_host_arch;
 use crate::bursting::WorkerLedgerSnapshot;
+use crate::gpu_class::GpuClassRequirement;
 use crate::hook_chain::{
     BuiltinPlacementFallback, BurstPlacementContext, DEFAULT_POKC_K, Hook, HookChain, HookVerdict,
     PlacementHardGuardrail,
@@ -55,6 +56,8 @@ pub struct WorkerPlacementMeta {
     pub gpu_kind: Option<String>,
     /// Available GPU count advertised by this worker metadata sidecar.
     pub gpu_free: u16,
+    /// Optional detailed GPU slot classes advertised by the worker (`HostProbe::gpu_classes`).
+    pub gpu_classes: Vec<GpuSlotClass>,
     /// Whether this worker belongs to the isolated NUMA/chiplet pool reserved for `sensitive` jobs.
     pub dedicated_sensitive_pool: bool,
     /// Guest-visible CPU ISA capability bitmask (matching [`rvisor_infra_ami::cpu_caps`]).
@@ -77,6 +80,7 @@ impl WorkerPlacementMeta {
             cpu_perf_score: perf_score_to_milli(profile.cpu_perf_score),
             gpu_kind: profile.gpu_kind.clone(),
             gpu_free: profile.gpu_count,
+            gpu_classes: Vec::new(),
             dedicated_sensitive_pool,
             cpu_caps_mask,
         }
@@ -108,10 +112,16 @@ impl WorkerPlacementMeta {
         self
     }
 
+    /// Attaches worker-advertised [`GpuSlotClass`] inventory (`HostProbe::gpu_classes`).
+    pub fn with_gpu_classes(mut self, gpu_classes: Vec<GpuSlotClass>) -> Self {
+        self.gpu_classes = gpu_classes;
+        self
+    }
+
     /// Returns `true` when this worker advertises any GPU hardware.
     #[inline]
-    pub const fn has_gpu(&self) -> bool {
-        self.gpu_kind.is_some() || self.gpu_free > 0
+    pub fn has_gpu(&self) -> bool {
+        self.gpu_kind.is_some() || self.gpu_free > 0 || !self.gpu_classes.is_empty()
     }
 }
 
@@ -510,14 +520,26 @@ impl Hook<BurstPlacementContext, Option<WorkerId>> for GpuAffinityScarcityHook {
             let Some(required_kind) = ctx.constraints.gpu_kind.as_deref() else {
                 return HookVerdict::Action(None);
             };
+            let gpu_class_req = GpuClassRequirement::from_gpu_requirement(&GpuRequirement {
+                kind: required_kind.to_owned(),
+                count: required_gpus,
+            });
             let mut best: Option<(u16, WorkerLedgerSnapshot)> = None;
             for worker in &ctx.workers {
                 let meta = self.index.get(worker.profile.worker_id);
-                let worker_gpu_kind = meta
-                    .and_then(|m| m.gpu_kind.as_deref())
-                    .or(worker.profile.gpu_kind.as_deref());
-                if worker_gpu_kind != Some(required_kind) {
-                    continue;
+                let has_advertised_classes = meta.is_some_and(|m| !m.gpu_classes.is_empty());
+                if has_advertised_classes {
+                    let classes = &meta.unwrap().gpu_classes;
+                    if !gpu_class_req.matches_inventory(worker.profile.gpu_total, classes) {
+                        continue;
+                    }
+                } else {
+                    let worker_gpu_kind = meta
+                        .and_then(|m| m.gpu_kind.as_deref())
+                        .or(worker.profile.gpu_kind.as_deref());
+                    if worker_gpu_kind != Some(required_kind) {
+                        continue;
+                    }
                 }
                 let Ok(snap) = worker.check_hard_feasibility(
                     &ctx.constraints,

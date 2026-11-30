@@ -388,7 +388,7 @@ impl<S: StateMachine> RaftNode<S> {
         let current_term = Arc::new(AtomicU64::new(core.current_term().0));
         let commit_index = Arc::new(AtomicU64::new(core.commit_index()));
         let applied_index = Arc::new(AtomicU64::new(core.applied_index()));
-        let snapshot_index = Arc::new(AtomicU64::new(core.snapshot_index()));
+        let snapshot_index = Arc::new(AtomicU64::new(core.persisted_snapshot_index()));
         let lease_until_ms = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         let epoch = Instant::now();
@@ -940,7 +940,7 @@ impl<S: StateMachine> RaftActor<S> {
         self.applied_index
             .store(self.core.applied_index(), Ordering::Release);
         self.snapshot_index
-            .store(self.core.snapshot_index(), Ordering::Release);
+            .store(self.core.persisted_snapshot_index(), Ordering::Release);
         let lease = match role {
             Role::Leader => self.core.lease_until_ms().unwrap_or(0),
             _ => 0,
@@ -1106,13 +1106,9 @@ impl<S: StateMachine> RaftActor<S> {
         for cmd in other_cmds.drain(..) {
             fail_unprocessed_cmd(cmd, exit_err.clone());
         }
-        let in_flight_compact_handle = self.in_flight_compaction.take().map(|c| {
-            let _ = c.reply.send(Err(exit_err.clone()));
-            c.handle
-        });
+        let in_flight_compaction = self.in_flight_compaction.take();
         self.prewritten_snapshots.clear();
         pending_async_compacts.clear();
-        self.fail_all_waiters(exit_err);
 
         if hard_kill || fatal.is_some() {
             if let Some(mut w) = self.wal_writer.take() {
@@ -1122,14 +1118,22 @@ impl<S: StateMachine> RaftActor<S> {
             w.shutdown_graceful();
         }
         self.transport.shutdown();
-        if let Some(h) = in_flight_compact_handle {
-            let _ = h.join();
+        if let Some(c) = in_flight_compaction {
+            let _ = c.handle.join();
+            // Drain any trailing `AsyncCompactDone` events so their `TempSnapshotFile` guards
+            // unlink temporary files before waking the caller or returning from `shutdown()`.
+            while self.event_rx.try_recv().is_ok() {}
+            self.stopped.store(true, Ordering::Release);
+            self.publish_status();
+            let _ = c.reply.send(Err(exit_err.clone()));
+        } else {
+            // Drain any trailing `AsyncCompactDone` events so their `TempSnapshotFile` guards
+            // unlink temporary files before `shutdown()` / `Drop` returns.
+            while self.event_rx.try_recv().is_ok() {}
+            self.stopped.store(true, Ordering::Release);
+            self.publish_status();
         }
-        // Drain any trailing `AsyncCompactDone` events so their `TempSnapshotFile` guards
-        // unlink temporary files before `shutdown()` / `Drop` returns.
-        while self.event_rx.try_recv().is_ok() {}
-        self.stopped.store(true, Ordering::Release);
-        self.publish_status();
+        self.fail_all_waiters(exit_err);
     }
 
     fn handle_coalesced_proposals(
@@ -1475,7 +1479,7 @@ impl<S: StateMachine> RaftActor<S> {
         };
         let _ = in_flight.handle.join();
 
-        let payload = match done.result {
+        let AsyncCompactPayload { data, prewritten } = match done.result {
             Ok(p) => p,
             Err(err) => {
                 let _ = in_flight.reply.send(Err(err));
@@ -1484,16 +1488,20 @@ impl<S: StateMachine> RaftActor<S> {
         };
 
         // If a newer snapshot (e.g., via `InstallSnapshot` from a new leader) was installed
-        // while this off-loop compaction ran, discard the stale result cleanly. Dropping
-        // `payload.prewritten` automatically unlinks the temporary file without touching `raft.snap`.
+        // while this off-loop compaction ran, discard the stale result cleanly. Drop
+        // `prewritten` strictly BEFORE waking the caller so the temp file is unlinked before
+        // `compact_up_to()` returns.
         if done.snap_index <= self.core.snapshot_index() {
+            drop(prewritten);
+            self.publish_status();
             let _ = in_flight.reply.send(Ok(()));
             return;
         }
 
         let prev_effects_len = effects.len();
-        match self.core.compact(done.snap_index, payload.data, effects) {
+        match self.core.compact(done.snap_index, data, effects) {
             Ok(false) => {
+                drop(prewritten);
                 let _ = in_flight.reply.send(Ok(()));
             }
             Ok(true) => {
@@ -1508,7 +1516,7 @@ impl<S: StateMachine> RaftActor<S> {
                             _ => None,
                         });
                 if let Some(pid) = snap_persist_id {
-                    if let Some(prewritten) = payload.prewritten {
+                    if let Some(prewritten) = prewritten {
                         self.prewritten_snapshots.insert(pid, prewritten);
                     }
                     self.compact_waiters.push(CompactWaiter {
@@ -1516,10 +1524,12 @@ impl<S: StateMachine> RaftActor<S> {
                         reply: in_flight.reply,
                     });
                 } else {
+                    drop(prewritten);
                     let _ = in_flight.reply.send(Ok(()));
                 }
             }
             Err(err) => {
+                drop(prewritten);
                 let _ = in_flight.reply.send(Err(err));
             }
         }

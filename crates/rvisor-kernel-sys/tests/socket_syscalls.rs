@@ -29,7 +29,7 @@ use rvisor_kernel_abi::fcntl::{
     AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_APPEND,
     O_CREAT, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR,
 };
-use rvisor_kernel_abi::signal::{SIGPIPE, SIGTERM, SigInfo};
+use rvisor_kernel_abi::signal::{SIGPIPE, SIGTERM, SigInfo, SigSet};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
 use rvisor_kernel_arch::arm64::syscall as arm64_sys;
@@ -3876,4 +3876,258 @@ fn sendmmsg_validates_fd_and_sends_multiple_messages() {
     assert_eq!(partial_sent, 1);
 
     env.teardown();
+}
+
+#[test]
+fn epoll_pwait2_timespec_sigmask_stw_and_dual_arch() {
+    // 1. Dual-arch dispatch table registration check (nr 441 on both arm64 and x86_64).
+    const SYS_EPOLL_PWAIT2_NR: usize = 441;
+    assert_eq!(
+        lookup_syscall_arm64(SYS_EPOLL_PWAIT2_NR).map(|e| e.name),
+        Some("epoll_pwait2")
+    );
+    assert_eq!(
+        lookup_syscall_x86_64(SYS_EPOLL_PWAIT2_NR).map(|e| e.name),
+        Some("epoll_pwait2")
+    );
+
+    for (idx, arch) in [ArchKind::Arm64, ArchKind::X86_64].into_iter().enumerate() {
+        let mut env = SocketTestEnv::new(arch, 248 + idx as u64);
+        let (nr_socketpair, nr_epoll_create1, nr_epoll_ctl, nr_write) = match arch {
+            ArchKind::Arm64 => (
+                ARM64_SOCKETPAIR,
+                arm64_sys::SYS_EPOLL_CREATE1 as usize,
+                arm64_sys::SYS_EPOLL_CTL as usize,
+                arm64_sys::SYS_WRITE as usize,
+            ),
+            ArchKind::X86_64 => (
+                x86_sys::SYS_SOCKETPAIR as usize,
+                x86_sys::SYS_EPOLL_CREATE1 as usize,
+                x86_sys::SYS_EPOLL_CTL as usize,
+                x86_sys::SYS_WRITE as usize,
+            ),
+        };
+
+        let pair_va = GUEST_MEM_BASE + 0x100;
+        expect_ok(
+            env.syscall(
+                nr_socketpair,
+                [AF_UNIX as u64, SOCK_STREAM as u64, 0, pair_va, 0, 0],
+            ),
+            "socketpair",
+        );
+        let fd_a = u64::from(env.mm.read_u32(pair_va));
+        let fd_b = u64::from(env.mm.read_u32(pair_va + 4));
+        let epfd = expect_ok(env.syscall(nr_epoll_create1, [0; 6]), "epoll_create1");
+
+        // Register fd_a for EPOLLIN with arch-specific epoll_event layout.
+        let ev_va = GUEST_MEM_BASE + 0x200;
+        let out_va = GUEST_MEM_BASE + 0x300;
+        let ts_va = GUEST_MEM_BASE + 0x400;
+        let mask_va = GUEST_MEM_BASE + 0x440;
+        match arch {
+            ArchKind::Arm64 => {
+                let mut reg = [0u8; 16];
+                reg[0..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+                reg[8..16].copy_from_slice(&0xCAFE_BABEu64.to_le_bytes());
+                env.mm.write_bytes(ev_va, &reg);
+            }
+            ArchKind::X86_64 => {
+                let mut reg = [0u8; 12];
+                reg[0..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+                reg[4..12].copy_from_slice(&0xCAFE_BABEu64.to_le_bytes());
+                env.mm.write_bytes(ev_va, &reg);
+            }
+        }
+        expect_ok(
+            env.syscall(
+                nr_epoll_ctl,
+                [epfd, EPOLL_CTL_ADD as u64, fd_a, ev_va, 0, 0],
+            ),
+            "epoll_ctl ADD",
+        );
+
+        let write_ts = |env: &SocketTestEnv, tv_sec: i64, tv_nsec: i64| {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&tv_sec.to_le_bytes());
+            raw[8..16].copy_from_slice(&tv_nsec.to_le_bytes());
+            env.mm.write_bytes(ts_va, &raw);
+        };
+
+        // 2. Zero timeout on quiet fd returns 0 immediately.
+        write_ts(&env, 0, 0);
+        assert_eq!(
+            env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, ts_va, 0, 8]),
+            SyscallOutcome::Return(0),
+            "{arch:?}: zero timespec timeout"
+        );
+
+        // 3. Relative timespec (20ms) on quiet fd times out cleanly and returns 0.
+        write_ts(&env, 0, 20_000_000);
+        let t0 = Instant::now();
+        assert_eq!(
+            env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, ts_va, 0, 8]),
+            SyscallOutcome::Return(0),
+            "{arch:?}: 20ms relative timespec timeout"
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_millis(10),
+            "{arch:?}: 20ms timeout returned too early: {:?}",
+            t0.elapsed()
+        );
+
+        // 4. Invalid timespec values -> EINVAL; bad timeout pointer -> EFAULT.
+        for &(sec, nsec) in &[(-1i64, 0i64), (0, -1), (0, 1_000_000_000)] {
+            write_ts(&env, sec, nsec);
+            assert_eq!(
+                env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, ts_va, 0, 8]),
+                SyscallOutcome::Error(Errno::EINVAL),
+                "{arch:?}: invalid timespec ({sec}, {nsec})"
+            );
+        }
+        assert_eq!(
+            env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, 0x10, 0, 8]),
+            SyscallOutcome::Error(Errno::EFAULT),
+            "{arch:?}: bad timeout pointer"
+        );
+
+        // 5. Invalid sigsetsize with non-null sigmask -> EINVAL.
+        env.mm.write_bytes(mask_va, &0u64.to_le_bytes());
+        write_ts(&env, 0, 0);
+        assert_eq!(
+            env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, ts_va, mask_va, 4]),
+            SyscallOutcome::Error(Errno::EINVAL),
+            "{arch:?}: invalid sigsetsize"
+        );
+
+        // 6. sigmask temporarily installed during wait and restored on normal return,
+        //    and unblocking a pending signal via sigmask interrupts with RestartKind::NoHand.
+        let blocked = SigSet::of(SIGTERM);
+        env.tasks
+            .set_blocked_mask(env.owner.as_mut().unwrap(), blocked);
+        // Normal timed-out return restores original blocked mask.
+        env.mm.write_bytes(mask_va, &0u64.to_le_bytes());
+        write_ts(&env, 0, 0);
+        assert_eq!(
+            env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, ts_va, mask_va, 8]),
+            SyscallOutcome::Return(0),
+            "{arch:?}: sigmask normal return"
+        );
+        assert_eq!(
+            env.tasks.blocked_mask(env.owner.as_ref().unwrap()),
+            blocked,
+            "{arch:?}: original sigmask must be restored after return"
+        );
+        assert_eq!(
+            env.tasks.restore_saved_sigmask(env.owner.as_mut().unwrap()),
+            None,
+            "{arch:?}: saved_sigmask must be cleared after normal return"
+        );
+
+        // Queue SIGTERM (currently blocked), then call epoll_pwait2 with empty sigmask:
+        // must wake with RestartKind::NoHand and keep saved_sigmask for signal delivery.
+        let info = SigInfo {
+            signo: SIGTERM,
+            ..Default::default()
+        };
+        env.tasks
+            .queue_task_signal(env.task_handle, SIGTERM, info, &env.thread)
+            .expect("queue SIGTERM");
+        write_ts(&env, 1, 0);
+        assert_eq!(
+            env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, ts_va, mask_va, 8]),
+            SyscallOutcome::Restart(RestartKind::NoHand),
+            "{arch:?}: pending signal unblocked by sigmask must interrupt epoll_pwait2"
+        );
+        // Restore mask (verifying saved_sigmask was preserved) and drain pending SIGTERM.
+        assert_eq!(
+            env.tasks.restore_saved_sigmask(env.owner.as_mut().unwrap()),
+            Some(blocked),
+            "{arch:?}: saved_sigmask must be preserved for signal delivery"
+        );
+        env.tasks
+            .set_blocked_mask(env.owner.as_mut().unwrap(), SigSet::EMPTY);
+        let _ = env
+            .tasks
+            .dequeue_deliverable_signal(env.owner.as_ref().unwrap(), &env.thread);
+
+        // 7. STW RestartRecord preserves absolute deadline across StopTheWorld.
+        {
+            let task_h = env.task_handle;
+            let ep_pc = 0x0052_1004u64;
+            env.tasks.general_regs_mut(env.owner.as_mut().unwrap()).pc = ep_pc;
+            write_ts(&env, 0, 80_000_000); // 80ms
+            let tasks_stw = Arc::clone(&env.tasks);
+            let stw = thread::spawn(move || {
+                let dl = Instant::now() + Duration::from_secs(5);
+                while !tasks_stw.waiters().is_in_interruptible_wait(task_h) {
+                    assert!(Instant::now() < dl);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                tasks_stw.request_stop_all();
+            });
+            let r1 = env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, ts_va, 0, 8]);
+            stw.join().expect("join stw");
+            assert_eq!(
+                r1,
+                SyscallOutcome::Restart(RestartKind::StopTheWorld),
+                "{arch:?}: STW interrupt"
+            );
+            let rec = *env.tasks.restart_record(env.owner.as_ref().unwrap());
+            assert!(rec.is_active());
+            assert!(rec.bypass_seccomp());
+            let saved_dl = rec
+                .deadline()
+                .expect("epoll_pwait2 must persist absolute deadline in RestartRecord");
+
+            // Unpark, sleep past 80ms, and overwrite timespec with a huge 5s timeout:
+            // resume MUST reuse the persisted deadline and return 0 promptly!
+            env.tasks.unpark_all();
+            thread::sleep(Duration::from_millis(95));
+            write_ts(&env, 5, 0);
+            let t_resume = Instant::now();
+            let r2 = env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, ts_va, 0, 8]);
+            assert_eq!(r2, SyscallOutcome::Return(0));
+            assert!(
+                t_resume.elapsed() < Duration::from_millis(500),
+                "{arch:?}: resumed epoll_pwait2 reset timeout instead of reusing {saved_dl:?}"
+            );
+            assert!(
+                !env.tasks
+                    .restart_record(env.owner.as_ref().unwrap())
+                    .is_active(),
+                "{arch:?}: RestartRecord must clear on TimedOut"
+            );
+        }
+
+        // 8. Null timeout (0) with a ready fd returns 1 immediately with valid wire event.
+        let msg_va = GUEST_MEM_BASE + 0x500;
+        env.mm.write_bytes(msg_va, b"hi");
+        expect_ok(env.syscall(nr_write, [fd_b, msg_va, 2, 0, 0, 0]), "write");
+        assert_eq!(
+            env.syscall(SYS_EPOLL_PWAIT2_NR, [epfd, out_va, 4, 0, 0, 8]),
+            SyscallOutcome::Return(1),
+            "{arch:?}: null timeout with ready fd"
+        );
+        let (got_events, got_data) = match arch {
+            ArchKind::Arm64 => {
+                let raw = env.mm.read_bytes(out_va, 16);
+                (
+                    u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                    u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+                )
+            }
+            ArchKind::X86_64 => {
+                let raw = env.mm.read_bytes(out_va, 12);
+                (
+                    u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                    u64::from_le_bytes(raw[4..12].try_into().unwrap()),
+                )
+            }
+        };
+        assert_ne!(got_events & EPOLLIN, 0);
+        assert_eq!(got_data, 0xCAFE_BABE);
+
+        env.teardown();
+    }
 }

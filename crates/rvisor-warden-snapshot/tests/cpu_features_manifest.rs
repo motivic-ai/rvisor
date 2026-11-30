@@ -81,6 +81,7 @@ fn base_manifest(arch: HostArch, guest_cpu: Option<GuestCpuFeatures>) -> Snapsho
         transient_secrets: None,
         live_tasks: Vec::new(),
         guest_cpu,
+        guestfs_state: None,
     }
 }
 
